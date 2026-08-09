@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Archive,
   CalendarClock,
@@ -42,6 +43,7 @@ import { UsageQuickButton } from './UsageQuota';
 import { BrandMark, BrandSpinner } from './brand';
 import DotMenu from './DotMenu';
 import SearchPanel from './SearchPanel';
+import { useEscClose } from '../hooks/useEscClose';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
@@ -53,18 +55,6 @@ const GROUP_VISIBLE_LIMIT = 10;
 function archiveBlocked(meta: SessionMeta): boolean {
   if (meta.status === 'running' || meta.status === 'starting') return true;
   return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceActive(g));
-}
-
-/** Escape 关闭弹层（侧栏内的裸 popover 用）。 */
-function useEscClose(open: boolean, onClose: () => void): void {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 }
 
 /** 滚动区边缘渐隐 — 按滚动位置返回 mask 类名：某方向还有内容才淡出，
@@ -112,9 +102,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const setSearchOpen = (v: boolean): void => useChatStore.setState({ sidebarSearchOpen: v });
 
-  // 赛马角色会话（raceId 标记）不入侧栏 —— 赛马寄生于宿主对话，
-  // 只能从宿主对话的 🏇 入口进赛马视图查看。
-  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId), filter), [sessions, filter]);
+  // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
+  // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
+  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter), [sessions, filter]);
   const groups = useMemo(() => groupSessions(visible, workspaces, sessions), [visible, workspaces, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
@@ -123,7 +113,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     // 宿主已归档的赛马不计入角标（与总控台泳道/待办口径一致）。
     const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
     return (
-      sessions.filter((m) => !m.archived && !m.raceId && (m.status === 'awaiting' || m.status === 'error')).length +
+      sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
       Object.values(races).filter((g) => g.stage === 'judging' && !g.adopt && !raceHostArchived(g, archivedIds)).length
     );
   }, [sessions, races]);
@@ -146,8 +136,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       className={`flex w-64 shrink-0 flex-col ${overlay ? 'h-full rounded-r-2xl bg-bg-canvas' : 'bg-transparent'
         }`}
     >
-      {/* 新会话 + 总控制台 + 小节工具条 */}
-      <div className="flex items-center gap-1.5 px-3 pb-1 pt-3">
+      {/* 新会话 + 总控制台 + 小节工具条 — pt-1.5 让按钮中心与右侧 h-12 对话标题行同高（y=64）；
+          px-4 与 SESSIONS 行对齐：右缘同落 240px，卡片左缘落 16px 竖线 */}
+      <div className="flex items-center gap-1.5 px-4 pb-1 pt-1.5">
         <button
           onClick={() => {
             // 新建对话落地页也是导航 —— 退出赛马全屏视图（赛马后台继续）。
@@ -161,12 +152,12 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         >
           <Plus size={14} /> {t('newSession')}
         </button>
-        {/* 总控制台入口 — 幽灵图标钮（与筛选/设置等侧栏图标同风格，
-            不和「新会话」主按钮抢卡片样式）；待办数角标常驻可见 */}
+        {/* 总控制台入口 — 幽灵图标钮（与搜索/筛选同款的 p-1 小钮，图标右缘
+            与 SESSIONS 行按钮对齐）；待办数角标常驻可见 */}
         <button
           title={t('mcTitle')}
           onClick={() => useChatStore.getState().openDashboard()}
-          className="relative flex shrink-0 items-center justify-center rounded-lg p-2 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           <LayoutDashboard size={15} />
           {inboxCount > 0 && (
@@ -224,9 +215,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
             {!chatCollapsed && (groups.chats.length === 0
               ? <EmptyHint />
-              : arrange(groups.chats).map(({ meta, depth, chain }) => (
-                <SessionRow key={meta.id} meta={meta} depth={depth} chain={chain} active={meta.id === activeSessionId} onClick={() => selectSession(meta.id)} />
-              ))
+              : <ArrangedRows rows={arrange(groups.chats)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} />
             )}
           </nav>
         </>
@@ -236,7 +225,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       <div className="px-2 pb-2 pt-2">
         <button
           onClick={() => useChatStore.setState({ cronOpen: true })}
-          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
         >
           <CalendarClock size={15} />
           {t('scheduled')}
@@ -244,17 +233,18 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         {archivedCount > 0 && (
           <button
             onClick={() => useChatStore.setState({ archivedOpen: true })}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             <Archive size={15} />
             <span className="min-w-0 flex-1 truncate text-left">{t('archivedEntry')}</span>
             <span className="shrink-0 rounded-md bg-bg-active px-1.5 text-[10.5px] tabular-nums text-ink-faint">{archivedCount}</span>
           </button>
         )}
-        <div className="mt-1 flex items-center justify-between px-2.5 pt-1">
+        <div className="mt-1 flex items-center justify-between px-2 pt-1">
           <span className="flex items-center gap-2 text-[11px] text-ink-faint">
-            {/* ≥20px 完整形态 + accent 金色 —— 否则退化成认不出的灰色小方框 */}
-            <BrandMark size={24} className="text-accent" />
+            {/* ≥20px 完整形态 + accent 金色 —— 否则退化成认不出的灰色小方框。
+                -ml 光学校正：24px 下墨迹偏右 4.8px，左移 4px 与上方 lucide 图标墨迹同线 */}
+            <BrandMark size={24} className="-ml-1 text-accent" />
             {t('appName')}
           </span>
           <div className="flex items-center gap-0.5">
@@ -312,6 +302,7 @@ function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo[], all
   };
 }
 
+export // export：快捷键模块（shortcuts.ts）复用同一谓词算「Alt 系会话切换」的可见序列。
 function applyFilter(sessions: SessionMeta[], f: SidebarFilter): SessionMeta[] {
   // 归档的会话不进侧栏 — 只在「已归档」入口里查看。
   let out = sessions.filter((s) => !s.archived);
@@ -390,6 +381,53 @@ function arrange(sessions: SessionMeta[]): ArrangedRow[] {
   return out;
 }
 
+/** 渲染 arrange() 的扁平行，并支持折叠嵌套子分支（普通 fork 父子嵌套，
+ *  区别于引擎切换链自带的折叠入口）。父行左侧出现小箭头，
+ *  点击收起/展开其全部后代；折叠态仅存内存，不持久化。 */
+function ArrangedRows({ rows, activeSessionId, onSelect, depthOffset = 0 }: {
+  rows: ArrangedRow[];
+  activeSessionId: string | null | undefined;
+  onSelect: (id: string) => void;
+  depthOffset?: number;
+}): JSX.Element {
+  const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const toggleChildren = (id: string): void =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  // 深度栈判定隐藏：任一祖先被收起则本行不渲染（隐藏行仍入栈，后代保持隐藏）。
+  const stack: { depth: number; collapsed: boolean }[] = [];
+  const items: { row: ArrangedRow; hasChildren: boolean; childrenCollapsed: boolean }[] = [];
+  rows.forEach((row, i) => {
+    while (stack.length && stack[stack.length - 1]!.depth >= row.depth) stack.pop();
+    const hidden = stack.some((e) => e.collapsed);
+    const childrenCollapsed = collapsed.has(row.meta.id);
+    const hasChildren = i + 1 < rows.length && rows[i + 1]!.depth > row.depth;
+    if (!hidden) items.push({ row, hasChildren, childrenCollapsed });
+    stack.push({ depth: row.depth, collapsed: childrenCollapsed });
+  });
+  return (
+    <>
+      {items.map(({ row, hasChildren, childrenCollapsed }) => (
+        <SessionRow
+          key={row.meta.id}
+          meta={row.meta}
+          depth={row.depth + depthOffset}
+          chain={row.chain}
+          active={row.meta.id === activeSessionId}
+          onClick={() => onSelect(row.meta.id)}
+          hasChildren={hasChildren}
+          childrenCollapsed={childrenCollapsed}
+          onToggleChildren={() => toggleChildren(row.meta.id)}
+        />
+      ))}
+    </>
+  );
+}
+
 // ---------------------------------------------------------------- pieces
 
 function GroupHeader({
@@ -409,35 +447,37 @@ function GroupHeader({
 }): JSX.Element {
   return (
     <div className="group/head flex min-h-[34px] items-center justify-between px-2 pb-1 pt-3">
-      <span className="text-[11px] font-semibold text-ink-faint">{label}</span>
-      <div className="flex items-center">
+      <div className="flex items-center gap-0.5">
+        <span className="text-[11px] font-semibold text-ink-faint">{label}</span>
         {onToggle && (
           <button
             onClick={onToggle}
-            className="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+            className={`rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink ${
+              collapsed ? 'opacity-100' : 'opacity-0 group-hover/head:opacity-100'
+            }`}
           >
-            <ChevronRight size={13} className={`transition-transform ${collapsed ? '' : 'rotate-90'}`} />
+            <ChevronRight size={11} className={`transition-transform ${collapsed ? '' : 'rotate-90'}`} />
           </button>
         )}
-        {onAddEngine ? (
-          <EnginePick
-            title={addTitle}
-            onPick={onAddEngine}
-            btnClass="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
-            iconSize={13}
-          />
-        ) : (
-          onAdd && (
-            <button
-              title={addTitle}
-              onClick={onAdd}
-              className="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
-            >
-              <Plus size={13} />
-            </button>
-          )
-        )}
       </div>
+      {onAddEngine ? (
+        <EnginePick
+          title={addTitle}
+          onPick={onAddEngine}
+          btnClass="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+          iconSize={13}
+        />
+      ) : (
+        onAdd && (
+          <button
+            title={addTitle}
+            onClick={onAdd}
+            className="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+          >
+            <Plus size={13} />
+          </button>
+        )
+      )}
     </div>
   );
 }
@@ -464,9 +504,10 @@ function EnginePick({
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
   useEscClose(open, () => setOpen(false));
-  // 下拉锚点：fixed 定位脱离侧栏 overflow-y 滚动容器的裁剪（absolute 会在
-  // 容器下缘被切掉底部引擎项，同 DotMenu 的修法）；下方剩余空间不足且上方
-  // 更宽裕时向上弹出，避免菜单越出窗口下缘。
+  // 下拉锚点：fixed 定位取按钮视口坐标；菜单本体 portal 到 body —— 侧栏
+  // 滚动容器的 mask-image 边缘渐隐会裁剪 fixed 后代的绘制与命中（absolute
+  // 被 overflow 切、fixed 被 mask 切，portal 才彻底脱离）。下方剩余空间不足
+  // 且上方更宽裕时向上弹出，避免菜单越出窗口下缘。
   const dropStyle = (): React.CSSProperties => {
     const r = btnRef.current?.getBoundingClientRect();
     if (!r) return {};
@@ -491,13 +532,14 @@ function EnginePick({
       >
         <Plus size={iconSize} />
       </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div
-            style={dropStyle()}
-            className={`z-20 max-h-[70vh] overflow-y-auto ${multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
-          >
+      {open &&
+        createPortal(
+          <>
+            <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+            <div
+              style={dropStyle()}
+              className={`z-20 max-h-[70vh] overflow-y-auto ${multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
+            >
             <MenuSection label={t('pickEngine')} />
             {engineOrder.map((id) => {
               // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
@@ -521,9 +563,10 @@ function EnginePick({
                 </button>
               );
             })}
-          </div>
-        </>
-      )}
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -566,7 +609,7 @@ function WorkspaceGroup({
 
   return (
     <div>
-      <div className="group flex items-center gap-1 rounded-md px-1 py-1 hover:bg-bg-hover">
+      <div className="group flex items-center gap-1 rounded-md px-2 py-1 hover:bg-bg-hover">
         <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
           {/* 文件夹开合即展开态（取代旋转箭头）；workspace 叠加 git 徽标区分 */}
           {expanded ? (
@@ -618,14 +661,12 @@ function WorkspaceGroup({
         const hiddenCount = rows.length - visibleCount;
         return (
           <>
-            {visibleRows.map(({ meta, depth, chain }) => (
-              <SessionRow key={meta.id} meta={meta} depth={depth + 1} chain={chain} active={meta.id === activeSessionId} onClick={() => onSelect(meta.id)} />
-            ))}
+            <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={1} />
             {hasMore ? (
               <button
                 onClick={() => setVisibleCount((c) => c + GROUP_VISIBLE_LIMIT)}
                 className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 22 }}
+                style={{ paddingLeft: 40 }}
               >
                 {t('sidebarShowMore', { n: hiddenCount })}
               </button>
@@ -633,7 +674,7 @@ function WorkspaceGroup({
               <button
                 onClick={() => setVisibleCount(GROUP_VISIBLE_LIMIT)}
                 className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 22 }}
+                style={{ paddingLeft: 40 }}
               >
                 {t('sidebarShowLess')}
               </button>
@@ -714,7 +755,7 @@ function ProjectGroup({
 
   return (
     <div>
-      <div className="group flex items-center gap-1 rounded-md px-1 py-1 hover:bg-bg-hover">
+      <div className="group flex items-center gap-1 rounded-md px-2 py-1 hover:bg-bg-hover">
         <button onClick={() => setExpanded(!expanded)} title={cwd} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
           {expanded ? (
             <FolderOpen size={15} className="shrink-0 text-ink-soft" />
@@ -764,14 +805,12 @@ function ProjectGroup({
         const hiddenCount = rows.length - visibleCount;
         return (
           <>
-            {visibleRows.map(({ meta, depth, chain }) => (
-              <SessionRow key={meta.id} meta={meta} depth={depth + 1} chain={chain} active={meta.id === activeSessionId} onClick={() => onSelect(meta.id)} />
-            ))}
+            <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={1} />
             {hasMore ? (
               <button
                 onClick={() => setVisibleCount((c) => c + GROUP_VISIBLE_LIMIT)}
                 className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 22 }}
+                style={{ paddingLeft: 40 }}
               >
                 {t('sidebarShowMore', { n: hiddenCount })}
               </button>
@@ -779,7 +818,7 @@ function ProjectGroup({
               <button
                 onClick={() => setVisibleCount(GROUP_VISIBLE_LIMIT)}
                 className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 22 }}
+                style={{ paddingLeft: 40 }}
               >
                 {t('sidebarShowLess')}
               </button>
@@ -791,7 +830,7 @@ function ProjectGroup({
   );
 }
 
-function SessionRow({ meta, depth, active, onClick, chain }: { meta: SessionMeta; depth: number; active: boolean; onClick: () => void; chain?: SessionMeta[] }): JSX.Element {
+function SessionRow({ meta, depth, active, onClick, chain, hasChildren, childrenCollapsed, onToggleChildren }: { meta: SessionMeta; depth: number; active: boolean; onClick: () => void; chain?: SessionMeta[]; hasChildren?: boolean; childrenCollapsed?: boolean; onToggleChildren?: () => void }): JSX.Element {
   const t = useT();
   const archiveSession = useChatStore((s) => s.archiveSession);
   const selectSession = useChatStore((s) => s.selectSession);
@@ -842,10 +881,26 @@ function SessionRow({ meta, depth, active, onClick, chain }: { meta: SessionMeta
     <>
       <div
         onClick={onClick}
-        style={{ paddingLeft: `${8 + depth * 14}px` }}
+        style={{ paddingLeft: `${8 + depth * 8}px` }}
         className={`group flex cursor-pointer items-center gap-2 rounded-md py-1.5 pr-2 text-ui text-ink ${active ? 'bg-bg-active' : 'hover:bg-bg-hover'
           }`}
       >
+        {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
+            无子分支的行留同宽占位槽，保证各 depth 标题对齐、缩进层级可见。 */}
+        {hasChildren ? (
+          <button
+            title={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleChildren?.();
+            }}
+            className="flex w-4 shrink-0 items-center justify-center rounded text-ink-faint transition hover:bg-bg-active hover:text-ink"
+          >
+            <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
+          </button>
+        ) : (
+          <span className="w-4 shrink-0" />
+        )}
         <span className="min-w-0 flex-1 truncate">{meta.title}</span>
         {/* 引擎切换链入口：常驻小徽标（分支数），点开展示被折叠的历史引擎分支。 */}
         {chain && chain.length > 0 && (
@@ -889,22 +944,41 @@ function SessionRow({ meta, depth, active, onClick, chain }: { meta: SessionMeta
       </div>
       {/* 展开的历史引擎分支（近 → 远）：每行 = 切换前的原生会话，点击回到
           该引擎的完整原生上下文无损续聊。 */}
-      {chain && chainShown &&
-        chain.map((a) => (
-          <ChainBranchRow
-            key={a.id}
-            meta={a}
-            depth={depth + 1}
-            active={a.id === activeSessionId}
-            onSelect={() => selectSession(a.id)}
-          />
-        ))}
+      {chain && chainShown && (
+        <div className="relative">
+          {/* 缩进引导线：点击折叠整条链（徽标之外的第二个折叠入口）。
+              线位贴在链行图标列左缘（+13：1px 线经 w-2.5 居中后落在 +18，
+              图标列起于 +24，见 ChainBranchRow 的行距公式）。 */}
+          <button
+            title={t('chainCollapse')}
+            onClick={() => {
+              if (ancestorActive) setChainClosed(true);
+              else setChainOpen(false);
+            }}
+            style={{ left: `${8 + depth * 8 + 13}px` }}
+            className="group/guide absolute bottom-0.5 top-0.5 z-10 w-2.5"
+          >
+            <span className="mx-auto block h-full w-px bg-line transition group-hover/guide:bg-ink-faint" />
+          </button>
+          {chain.map((a) => (
+            <ChainBranchRow
+              key={a.id}
+              meta={a}
+              depth={depth}
+              active={a.id === activeSessionId}
+              onSelect={() => selectSession(a.id)}
+            />
+          ))}
+        </div>
+      )}
     </>
   );
 }
 
 /** 引擎切换链里的祖先分支行：点击可回到该引擎的原生上下文，也支持归档。
- *  归档走与主行相同的二段确认；祖先归档后从链中消失，叶子自动顶上。 */
+ *  归档走与主行相同的二段确认；祖先归档后从链中消失，叶子自动顶上。
+ *  depth 传叶子行的深度：行距 = 父行标题列（8 基础 + 16 折叠槽 + 8 gap，
+ *  与 SessionRow 的 w-4/gap-2 槽位联动，改 SessionRow 槽宽时同步此处）。 */
 function ChainBranchRow({ meta, depth, active, onSelect }: { meta: SessionMeta; depth: number; active: boolean; onSelect: () => void }): JSX.Element {
   const t = useT();
   const archiveSession = useChatStore((s) => s.archiveSession);
@@ -930,7 +1004,7 @@ function ChainBranchRow({ meta, depth, active, onSelect }: { meta: SessionMeta; 
   return (
     <div
       onClick={onSelect}
-      style={{ paddingLeft: `${8 + depth * 14}px` }}
+      style={{ paddingLeft: `${8 + depth * 8 + 24}px` }}
       title={t('chainBranchHint')}
       onMouseLeave={() => {
         clearTimeout(timer.current);

@@ -10,6 +10,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AppSettings, ContextFallbackRule, EngineDefaults, EngineId } from '@shared/types';
+import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
+import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { log } from '../log/logger';
 
 const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude'];
@@ -40,6 +42,47 @@ function sanitizeEngineDefaults(raw: unknown): Partial<Record<EngineId, EngineDe
   return Object.keys(out).length ? out : undefined;
 }
 
+/** 注册表（mcpServers/skills）非法条目丢弃计数 —— settings.json 可被手编，
+ *  migrate()/set() 逐条校验丢弃后在此累计，供设置页 UI 计数提示。 */
+const registryDropped = { mcp: 0, skills: 0 };
+
+/** 注册表非法条目丢弃计数（启动 migrate + set 通道累计；IPC 经此取数）。 */
+export function registryDroppedCount(): { mcp: number; skills: number } {
+  return { ...registryDropped };
+}
+
+/** mcpServers 注册表消毒：与 validateMcpEntry 逐条校验，非法丢弃 + warn。 */
+function sanitizeMcpServers(raw: unknown): AppSettings['mcpServers'] {
+  if (raw === undefined) return DEFAULTS.mcpServers;
+  if (!Array.isArray(raw)) {
+    registryDropped.mcp += 1;
+    log.warn('settings', 'mcpServers 字段非法（非数组），已回退为空注册表', {});
+    return DEFAULTS.mcpServers;
+  }
+  const { entries, dropped } = sanitizeMcpServerEntries(raw);
+  if (dropped > 0) {
+    registryDropped.mcp += dropped;
+    log.warn('settings', 'mcpServers 注册表存在非法条目，已丢弃', { dropped });
+  }
+  return entries;
+}
+
+/** skills 注册表消毒：同 MCP 一套（逐条校验，非法丢弃 + warn）。 */
+function sanitizeSkills(raw: unknown): AppSettings['skills'] {
+  if (raw === undefined) return DEFAULTS.skills;
+  if (!Array.isArray(raw)) {
+    registryDropped.skills += 1;
+    log.warn('settings', 'skills 字段非法（非数组），已回退为空注册表', {});
+    return DEFAULTS.skills;
+  }
+  const { entries, dropped } = sanitizeManagedSkillEntries(raw);
+  if (dropped > 0) {
+    registryDropped.skills += dropped;
+    log.warn('settings', 'skills 注册表存在非法条目，已丢弃', { dropped });
+  }
+  return entries;
+}
+
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
   language: 'zh',
@@ -59,10 +102,18 @@ const DEFAULTS: AppSettings = {
   antigravityQuotaThreshold5h: 15,
   antigravityQuotaThreshold7d: 5,
   engineOrder: [...ENGINE_IDS],
+  engineTurnTimeoutMin: 30,
   kimiPreferKap: true,
+  workspaceAutoTrust: false,
   browserUse: false,
   computerUse: false,
+  computerUseFocusGuard: true,
   browserNavWhitelist: [],
+  fsGuard: [],
+  mcpServers: [],
+  skills: [],
+  mcpManager: true,
+  skillManager: true,
   race: {
     enableRacerC: false,
     defaultPreJudgeMode: 'off',
@@ -83,6 +134,11 @@ function pct(v: unknown): number | undefined {
   return typeof v === 'number' ? Math.max(0, Math.min(100, Math.round(v))) : undefined;
 }
 
+/** 0–720 分钟取整消毒；非数值返回 undefined，由调用侧决定回退。 */
+function timeoutMin(v: unknown): number | undefined {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(720, Math.round(v))) : undefined;
+}
+
 /** Backfill fields added over time; silently drop the legacy provider
  *  store (pre-routing builds kept providers/keys in settings.json). */
 function migrate(stored: Record<string, unknown>): AppSettings {
@@ -92,11 +148,17 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     theme?: 'notion' | 'light' | 'dark';
     /** 旧版单一切号阈值 — 拆 5h/7d 双阈值前的字段，迁移时双窗同值回填保持旧行为。 */
     antigravityQuotaThreshold?: unknown;
+    /** 旧版 claude 专属看门狗键 — 正名全引擎 engineTurnTimeoutMin 前的字段。 */
+    claudeTurnTimeoutMin?: unknown;
   };
   return {
     themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
     language: s.language ?? DEFAULTS.language,
-    defaultPermissionMode: s.defaultPermissionMode ?? DEFAULTS.defaultPermissionMode,
+    // 旧值 'plan'（单枚举时代）归一为 default —— plan 已拆为会话级独立开关。
+    defaultPermissionMode:
+      (s.defaultPermissionMode as string) === 'plan'
+        ? DEFAULTS.defaultPermissionMode
+        : (s.defaultPermissionMode ?? DEFAULTS.defaultPermissionMode),
     sendKey: s.sendKey ?? DEFAULTS.sendKey,
     autoCompactRatio:
       typeof s.autoCompactRatio === 'number' ? Math.max(0, Math.min(100, s.autoCompactRatio)) : DEFAULTS.autoCompactRatio,
@@ -132,12 +194,22 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     engineOrder: sanitizeEngineOrder(s.engineOrder),
     claudeMcpConfig: typeof s.claudeMcpConfig === 'string' ? s.claudeMcpConfig : DEFAULTS.claudeMcpConfig,
     claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
+    // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
+    engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
     kimiPreferKap: typeof s.kimiPreferKap === 'boolean' ? s.kimiPreferKap : DEFAULTS.kimiPreferKap,
+    workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
     browserUse: typeof s.browserUse === 'boolean' ? s.browserUse : DEFAULTS.browserUse,
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
+    computerUseFocusGuard:
+      typeof s.computerUseFocusGuard === 'boolean' ? s.computerUseFocusGuard : DEFAULTS.computerUseFocusGuard,
     browserNavWhitelist: Array.isArray(s.browserNavWhitelist)
       ? s.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
       : [],
+    fsGuard: sanitizeFsGuardRules(s.fsGuard),
+    mcpServers: sanitizeMcpServers(s.mcpServers),
+    skills: sanitizeSkills(s.skills),
+    mcpManager: typeof s.mcpManager === 'boolean' ? s.mcpManager : DEFAULTS.mcpManager,
+    skillManager: typeof s.skillManager === 'boolean' ? s.skillManager : DEFAULTS.skillManager,
     race: {
       enableRacerC: s.race?.enableRacerC ?? DEFAULTS.race.enableRacerC,
       defaultPreJudgeMode: s.race?.defaultPreJudgeMode ?? DEFAULTS.race.defaultPreJudgeMode,
@@ -174,10 +246,19 @@ export class SettingsStore {
   }
 
   set(patch: Partial<AppSettings>): AppSettings {
-    const next = { ...this.get(), ...patch };
+    // 注册表字段走与 migrate 同一套逐条校验（set 通道同样可能收到非法条目）。
+    const clean: Partial<AppSettings> = { ...patch };
+    if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
+    if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
+    const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;
     return next;
+  }
+
+  /** 注册表非法条目丢弃计数（设置页 UI 计数提示用）。 */
+  registryDropped(): { mcp: number; skills: number } {
+    return registryDroppedCount();
   }
 
   private persist(settings: AppSettings): void {

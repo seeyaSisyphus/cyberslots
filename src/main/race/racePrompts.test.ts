@@ -111,6 +111,34 @@ describe('finalPlanProblems', () => {
     expect(finalPlanProblems(en)).toEqual([]);
   });
 
+  it('拦截指向引擎私有虚拟路径的方案（内容没有真正交付给下游）', () => {
+    // 2026-08-08 fork 赛马事故：omp 裁判把完整方案写进 local:// 工件，
+    // 正文只剩摘要 + 虚拟路径引用，codex 执行者只能靠残篇实施。
+    const deflected = [
+      '## 实施摘要',
+      '完整方案已写入 local://fork-branch-plan.md，要点如下：',
+      '1. i18n.ts 增加 forkChat 键（中文/英文两处）；',
+      '2. ChatView.tsx 标题栏菜单追加「创建分支」项，调用 forkSession；',
+      '3. 菜单项禁用态复用 creating。',
+    ].join('\n');
+    const problems = finalPlanProblems(deflected);
+    expect(problems.some((p) => p.includes('虚拟路径'))).toBe(true);
+  });
+
+  it('不拦截对虚拟 scheme 的合法讨论（裸提及 / <占位符> 示例）', () => {
+    const legit = [
+      '## 目标',
+      '修复 OmpAdapter 对 local:// 等虚拟 URL 的过滤逻辑，避免 ChangeTracker 把虚拟位置误挂账为文件变更。',
+      '## 实施步骤',
+      '1. VIRTUAL_URI_RE 覆盖 local:// 与 xd:// 两种 scheme 的匹配；',
+      '2. mapLocations 对命中项返回 null，不进变更台账；',
+      '3. 补 local://<slug>-plan.md 形态的回归用例，防占位符被当成真实工件。',
+      '## 验收标准',
+      '构造包含虚拟路径的 tool location 事件流，变更清单不出现对应文件，且真实文件变更照常记录。',
+    ].join('\n');
+    expect(finalPlanProblems(legit)).toEqual([]);
+  });
+
   it('judgePlanFixPrompt 会回传不可审计原因与输出要求', () => {
     const prompt = judgePlanFixPrompt('已完成。', ['最终方案过短（4 字）']);
     expect(prompt).toContain('最终方案过短（4 字）');

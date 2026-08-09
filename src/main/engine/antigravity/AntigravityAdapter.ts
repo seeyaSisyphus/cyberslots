@@ -63,6 +63,8 @@ export interface AntigravityAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** 计划模式独立开关（与 permissionMode 正交）；agy headless 无 plan 概念，仅记账。 */
+  planMode?: boolean;
   /** 续接：上一次的 conversation_id（= engineSessionId）。 */
   resumeSessionId?: string;
   quietResumeFallback?: boolean;
@@ -76,6 +78,8 @@ export class AntigravityAdapter implements EngineAdapter {
   private conversationId: string;
   private modelId: string;
   private mode: PermissionMode;
+  /** plan 轴记账（agy 无引擎面可写 —— 约束由 UI/提示词层承担）。 */
+  private plan: boolean;
   private turnId = 0;
   private disposed = false;
   private promptActive = false;
@@ -105,6 +109,7 @@ export class AntigravityAdapter implements EngineAdapter {
     this.conversationId = opts.resumeSessionId ?? '';
     this.modelId = opts.modelId || DEFAULT_MODEL;
     this.mode = opts.permissionMode ?? 'default';
+    this.plan = opts.planMode === true;
     // goal 依赖 print 模式的斜杠命令展开（agy ≥1.1.9，见 resolveAntigravity
     // 的版本门注释）。旧版摘掉 goal 方法（实例属性遮蔽原型方法），
     // SessionManager 的能力快照（!!adapter.setGoal）自动为 false，
@@ -137,7 +142,7 @@ export class AntigravityAdapter implements EngineAdapter {
     // 发出可选模型列表（headless 无运行时 model 事件，静态下发）— 否则 composer 模型选择器不显示。
     this.emit({ type: 'models.update', current: this.modelId, available: AGY_MODEL_SLUGS });
     // 同步当前权限模式（否则 UI 回落显示 default，与实际默认 auto 不符）。
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // goal 快照是 adapter 内存态（agy 侧 GoalState 随进程消亡，无回放面）——
     // 重启/重建 adapter 时显式清空，冲掉渲染层可能残留的旧 GoalBar。
     this.emitGoalUpdate();
@@ -303,7 +308,8 @@ export class AntigravityAdapter implements EngineAdapter {
     // 两类都不能再带 --effort，否则 agy 拒启、回合秒死。
     if (effort && /^claude/i.test(this.modelId) && !/thinking/i.test(this.modelId)) args.push('--effort', effort);
     if (this.conversationId) args.push('--conversation', this.conversationId);
-    // 赛马全自动（auto/yolo）免交互批准；default/plan 尊重 settings（软拒绝）。
+    // 跳权旗标只看权限轴：auto/yolo 免交互批准；default 尊重 settings（软拒绝）。
+    // plan 已拆为独立开关（仅记账，见 setPlanMode），不再参与旗标判定。
     if (this.mode === 'yolo' || this.mode === 'auto') args.push('--dangerously-skip-permissions');
     return args;
   }
@@ -322,7 +328,15 @@ export class AntigravityAdapter implements EngineAdapter {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+  }
+
+  /** plan 轴独立开关：agy headless 无 plan 概念（每回合一个进程，无引擎面
+   *  可写）—— 这里仅记账并同步 UI，plan 的只读约束由 UI/提示词层承担；
+   *  与权限档正交，互不改写。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
   answerPermission(): void {

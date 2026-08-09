@@ -38,7 +38,7 @@ import {
   ClientSideConnection,
   ndJsonStream,
   type Client,
-  type McpServerStdio,
+  type McpServer,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
@@ -58,6 +58,8 @@ import { L } from '../../i18n';
 import { ThinkSplitter } from '../thinkSplitter';
 import { readInlineImage } from '../attachments';
 import { killEngineTree } from '../killTree';
+import { acpMcpServerNames } from '../mcpServerNames';
+import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { resolveOmpCli } from './resolveOmp';
@@ -86,12 +88,15 @@ const QUESTION_OPTION_RE = /^q\d+_(opt_\d+|skip)$/;
 /** 非文件系统路径前缀（omp 内部 URL scheme），不喂给 ChangeTracker。 */
 const VIRTUAL_URI_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
-/** 审批档（spawn flag 粒度）：default/plan 同档（always-ask 弹卡）；
- *  auto=write 自动批写，yolo=--auto-approve 全放行。档位变化只能换 flag
- *  重启进程生效（probe-omp-findings §3：approval 不在 ACP 运行时面）。 */
-type ApprovalBucket = 'ask' | 'write' | 'yolo';
+/** 权限轴档位全集 — plan 已拆为独立开关（SessionMeta.planMode），不在此列。 */
+const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
 
-function approvalBucket(mode: PermissionMode): ApprovalBucket {
+/** 审批档（spawn flag 粒度）：auto=write 自动批写，yolo=--auto-approve 全放行，
+ *  default=always-ask 弹卡；plan 是独立开关、不参与审批桶。档位变化只能换
+ *  flag 重启进程生效（probe-omp-findings §3：approval 不在 ACP 运行时面）。 */
+export type ApprovalBucket = 'ask' | 'write' | 'yolo';
+
+export function approvalBucket(mode: PermissionMode): ApprovalBucket {
   switch (mode) {
     case 'auto':
       return 'write';
@@ -110,8 +115,8 @@ function approvalArgs(mode: PermissionMode): string[] {
     case 'yolo':
       return ['--auto-approve'];
     default:
-      // default / plan：走 always-ask（写操作触发 request_permission 弹卡）；
-      // plan 只读态在 start 后经 set_mode('plan') 施加。
+      // default：always-ask（写操作触发 request_permission 弹卡）；
+      // plan 只读态是独立开关，在 start 后经 set_mode('plan') 施加。
       return ['--approval-mode', 'always-ask'];
   }
 }
@@ -120,10 +125,15 @@ export interface OmpAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** plan 独立开关（与 permissionMode 正交）：true = start 尾部经 ACP set_mode
+   *  施加 plan 只读态；不进审批桶（approval spawn flag 只看 permissionMode）。 */
+  planMode?: boolean;
   /** Resume an existing engine session instead of creating a new one. */
   resumeSessionId?: string;
   /** 会话没有客户端历史时恢复失败静默降级（空会话无上下文可丢）。 */
   quietResumeFallback?: boolean;
+  /** 回合活性看门狗（分钟）：连续无协议事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
+  turnTimeoutMin?: number;
   /** 无人值守（赛马角色会话）：自动批准权限/计划请求，防无人应答死锁
    * （对齐 ClaudeAdapter unattended；只读约束由 READONLY_GUARD 提示词承载）。 */
   unattended?: boolean;
@@ -139,7 +149,7 @@ export interface OmpAdapterOptions {
   extraDirs?: string[];
   /** ACP newSession/resume/fork 的 MCP 服务器注册（browser use 工具服务；
    *  缺省 = []。仅在 settings.browserUse 开时由 SessionManager 注入）。 */
-  mcpServers?: McpServerStdio[];
+  mcpServers?: McpServer[];
 }
 
 interface PendingPermission {
@@ -153,9 +163,16 @@ export class OmpAdapter implements EngineAdapter {
   private turnId = 0;
   private disposed = false;
   private promptActive = false;
+  /** 活性看门狗：回合内连续 N 分钟零协议事件判僵死（cancel 唤回→杀树）。 */
+  private readonly turnWatchdog: TurnWatchdog;
+  /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
+  private watchdogKilling = false;
   /** compact() 触发的 /compact 回合标记 — 见 prompt() 的 compactTurn。 */
   private compactTurnActive = false;
   private mode: PermissionMode;
+  /** plan 独立开关（与 mode 的审批轴正交）：运行时 ACP set_mode 承载，
+   *  不进审批桶；respawn 后由 start 尾部按此重新施加。 */
+  private plan: boolean;
   /** 当前生效模型（setModel 运行时改；respawn 时随 --model 重新下发）。 */
   private currentModelId: string | undefined;
   /** start()/respawn 消费的引擎会话恢复 id（omp 原生 session/resume 续接）。 */
@@ -188,8 +205,14 @@ export class OmpAdapter implements EngineAdapter {
     private readonly emit: EngineEventSink,
   ) {
     this.mode = opts.permissionMode ?? 'default';
+    this.plan = opts.planMode === true;
     this.currentModelId = opts.modelId;
     this.resumeSessionId = opts.resumeSessionId;
+    this.turnWatchdog = new TurnWatchdog(
+      () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
+      (min) => this.onTurnWatchdogFire(min),
+      () => this.onTurnWatchdogKill(),
+    );
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -220,6 +243,8 @@ export class OmpAdapter implements EngineAdapter {
       cwd: this.opts.cwd,
       pid: child.pid,
       resumed: !!this.resumeSessionId,
+      // ACP 通道的 MCP 注入在 newSession 参数而非命令行 — server 名单独带结构化字段。
+      mcpServers: acpMcpServerNames(this.opts.mcpServers),
     });
 
     child.stderr.setEncoding('utf8');
@@ -233,6 +258,15 @@ export class OmpAdapter implements EngineAdapter {
     child.on('exit', (code, signal) => {
       // respawn 主动杀掉的旧进程不算意外退出（this.child 已指向新进程/置空）。
       if (this.disposed || this.child !== child) return;
+      // 看门狗强杀的预期退出：火灾时已报错；SDK 连接关闭会 reject 在途
+      // prompt 收尾回合，这里只换状态标记（adapter 由 SessionManager 重建续接）。
+      if (this.watchdogKilling) {
+        this.watchdogKilling = false;
+        this.child = undefined;
+        log.warn('engine.omp', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
+        this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
+        return;
+      }
       log.warn('engine.omp', 'engine exited unexpectedly', {
         code,
         signal: signal ?? 'none',
@@ -275,9 +309,9 @@ export class OmpAdapter implements EngineAdapter {
     this.sessionId = sess.sessionId;
     this.applyConfigOptions(sess.configOptions);
 
-    // plan 只读态：ACP set_mode 支持 plan<->default；auto/yolo 的自动批准
-    // 已由 spawn flag 施加，运行时视为 default。
-    if (this.mode === 'plan') {
+    // plan 独立开关：ACP set_mode 支持 plan<->default；auto/yolo 的自动批准
+    // 已由 spawn flag 施加，与 plan 轴正交。
+    if (this.plan) {
       // 失败留痕（此前静默 catch，与 kimi 启动丢档同族）：plan 没应用上时
       // 选手是 always-ask + unattended 自动批准 = 实质可写。
       await this.applyMode('plan').catch((err) => {
@@ -288,7 +322,7 @@ export class OmpAdapter implements EngineAdapter {
     }
     // ACP approval mode is carried by spawn flags, so engine mode echoes do not
     // include auto/yolo; anchor the UI once at startup instead of manual.
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: this.plan });
 
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionId };
@@ -343,6 +377,7 @@ export class OmpAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.turnWatchdog.disarm();
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     for (const [id, pending] of this.pendingPermissions) {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
@@ -371,6 +406,7 @@ export class OmpAdapter implements EngineAdapter {
     const turnId = ++this.turnId;
     this.splitter.reset();
     this.promptActive = true;
+    this.turnWatchdog.arm();
     this.turnOutputChars = 0;
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
@@ -424,9 +460,32 @@ export class OmpAdapter implements EngineAdapter {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
       this.emit({ type: 'turn.ended', turnId, stopReason: 'error' });
     } finally {
+      this.turnWatchdog.disarm();
       this.promptActive = false;
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
+  }
+
+  /** 看门狗火灾 = 引擎连续 min 分钟零协议输出。session/cancel 是通知
+   *（调用不悬挂，但僵死时无人消费）→ fire-and-forget；宽限未收尾
+   *  由 onTurnWatchdogKill 杀树，SDK 连接关闭 reject 在途 prompt 收尾回合。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.promptActive) return;
+    log.warn('engine.omp', 'turn watchdog fired — no protocol activity', { idleMin: min, turnId: this.turnId, pid: this.child?.pid });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`omp 回合无响应（${min} 分钟无活动），已中止`, `omp turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    void this.cancel().catch(() => undefined);
+  }
+
+  private onTurnWatchdogKill(): void {
+    if (!this.promptActive || !this.child) return;
+    log.warn('engine.omp', 'cancel failed to recover the turn — killing engine tree', { pid: this.child.pid });
+    this.watchdogKilling = true;
+    killEngineTree(this.child);
   }
 
   async cancel(): Promise<void> {
@@ -461,18 +520,26 @@ export class OmpAdapter implements EngineAdapter {
     const prev = this.mode;
     this.mode = mode;
     // 审批档变化只能换 spawn flag 生效（approval 不在 ACP 运行时面）——
-    // 带新 flag 重启进程，loadSession 按原 sessionId 续接上下文。
+    // 带新 flag 重启进程，resume 按原 sessionId 续接上下文；
+    // 进程内 plan 状态由 start 尾部按 this.plan 重新施加。
     if (approvalBucket(prev) !== approvalBucket(mode) && this.sessionId) {
       await this.respawnForApproval();
       return;
     }
-    await this.applyMode(mode);
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    // 同桶：运行时 mode 只承载 plan 轴，权限档记档即可，无需引擎侧动作。
+    this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: this.plan });
   }
 
-  /** ACP set_mode 只认 plan/default；auto/yolo 折叠为 default（自动批准靠 spawn flag，需重开生效）。 */
-  private async applyMode(mode: PermissionMode): Promise<void> {
-    const modeId = mode === 'plan' ? 'plan' : 'default';
+  /** plan 独立开关（与 setMode 的审批轴正交）：ACP set_mode 只认 plan/default，
+   *  运行时切换不触发 respawn（审批档是 spawn flag，plan 不参与审批桶）。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    if (this.sessionId) await this.applyMode(active ? 'plan' : 'default');
+    this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: active });
+  }
+
+  /** ACP set_mode 只认 plan/default，只承载 plan 轴；审批档靠 spawn flag（需重开生效），不在此下发。 */
+  private async applyMode(modeId: 'plan' | 'default'): Promise<void> {
     await this.requireClient().setSessionMode({ sessionId: this.sessionId, modeId });
   }
 
@@ -509,20 +576,17 @@ export class OmpAdapter implements EngineAdapter {
     }
     // 回发档位落定：loadSession 期间 config_option_update 的 mode 回声已经
     // uiMode 过滤，这里再锚定一次，确保 UI/元数据停在用户选择的档位。
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: this.plan });
   }
 
-  /** ACP mode 回声 → cyberslots 档位。omp 的 ACP 面只有 default/plan；
-   *  auto/yolo 由 spawn flag 承载，回声不含审批档信息 —— 以适配器档位
-   *  为准，否则切 auto/yolo 后引擎一声 default 回声就把 UI 弹回手动审批。 */
-  private uiMode(engineMode: string): PermissionMode {
-    if (engineMode === 'plan') return 'plan';
-    // 强制档（plan/auto/yolo）一律以适配器为准：resume 时引擎侧档位未持久
-    // 化会回声 default，顺从就把 meta.permissionMode 弹回 default 并持久化，
-    // 下次重启丢失 plan 只读档（赛马选手变可写）—— 与 kimi KAP 丢档同族
-    //（2026-08-03 omp 选手 meta 实测被持久化为 default）。交互 default 档
-    // 时 this.mode 与回声一致，不受影响。
-    return this.mode;
+  /** ACP mode 回声 → plan 轴布尔。omp 的 ACP 面只有 default/plan，回声唯一
+   *  能携带的就是 plan 轴状态（'plan' → true / 'default' → false）。
+   *  权限轴恒以适配器记档 this.mode 为准：auto/yolo 由 spawn flag 承载，
+   *  回声不含审批档信息 —— resume 时引擎侧档位未持久化会回声 default，
+   *  顺从就把 meta.permissionMode 弹回 default 并持久化（2026-08-03 omp
+   *  选手 meta 实测被持久化为 default，与 kimi KAP 丢档同族）。 */
+  private uiMode(engineMode: string): boolean {
+    return engineMode === 'plan';
   }
 
   /** effort → ACP thinking config option。档位是动态的（实测：带模型后
@@ -598,6 +662,7 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   private onSessionUpdate(n: SessionNotification): void {
+    this.turnWatchdog.feed();
     // Drop the session/load history-replay window (legacy fallback path).
     if (this.suppressReplay) return;
     const u = n.update as Record<string, unknown> & { sessionUpdate: string };
@@ -628,20 +693,39 @@ export class OmpAdapter implements EngineAdapter {
       }
       case 'tool_call':
       case 'tool_call_update': {
-        const toolName = extractToolName(u);
+        let toolName = extractToolName(u);
         const content = mapToolContent(u);
         // task 子代理在 omp 下强制 yolo（headless 不受主会话审批约束）——
         // 显式标注给 UI，TaskCard 据此显「免审批」，不再对全部引擎误显。
-        const isTask = (toolName ?? '').toLowerCase() === 'task';
+        // omp ACP 的 tool_call 不带可靠工具名：task 按 rawInput 形态识别
+        // （单发 {agent,task} / 批量并行 {tasks:[…]}）；rawInput.name 是子代理
+        // 实例名而非工具名 —— 旧逻辑误读它，isTask 对真实 task 调用几乎永不成立
+        // （盲写死代码，17.1.8 源码/exe 核实修正）。
+        const rawIn = u.rawInput as Record<string, unknown> | undefined;
+        const isTask =
+          (toolName ?? '').toLowerCase() === 'task' ||
+          (!!rawIn && (typeof rawIn.agent === 'string' || typeof rawIn.task === 'string' || Array.isArray(rawIn.tasks)));
+        if (isTask) toolName = 'task'; // 渲染层 isTaskTool 锚点（TaskCard 分派）
+        let title = u.title == null ? undefined : String(u.title);
+        if (isTask) {
+          // 批量并行：标题带子代理数量与 context（omp mapper 只给 'task' 字面量）；
+          // 单发带实例名且标题无信息时用实例名。
+          if (Array.isArray(rawIn?.tasks)) {
+            const ctx = typeof rawIn.context === 'string' && rawIn.context ? `：${rawIn.context.slice(0, 60)}` : '';
+            title = `并行子代理 ×${(rawIn.tasks as unknown[]).length}${ctx}`;
+          } else if (typeof rawIn?.name === 'string' && rawIn.name && (!title || title === 'task')) {
+            title = rawIn.name;
+          }
+        }
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId: String(u.toolCallId ?? ''),
-          title: u.title == null ? undefined : String(u.title),
+          title,
           toolKind: u.kind == null ? undefined : String(u.kind),
           toolName,
           status: u.status == null ? undefined : (mapStatus(String(u.status)) as ToolCallStatus),
-          content: isTask ? { ...(content ?? {}), autoApproved: true } : content,
+          content: isTask ? taskContent(content) : content,
           locations: mapLocations(u.locations),
         });
         return;
@@ -678,7 +762,9 @@ export class OmpAdapter implements EngineAdapter {
       }
       case 'current_mode_update': {
         const raw = String(u.currentModeId ?? '');
-        if (raw) this.emit({ type: 'modes.update', current: this.uiMode(raw), available: ['default', 'plan'] });
+        if (!raw) return;
+        this.plan = this.uiMode(raw);
+        this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: this.plan });
         return;
       }
       case 'usage_update': {
@@ -724,6 +810,7 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   private onRequestPermission(p: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    this.turnWatchdog.feed();
     const requestId = randomUUID();
     const options: PermissionOptionView[] = (p.options ?? []).map((o) => ({
       optionId: o.optionId,
@@ -775,11 +862,8 @@ export class OmpAdapter implements EngineAdapter {
         this.modelValues = values;
         this.emit({ type: 'models.update', current, available: values });
       } else if (id === 'mode') {
-        this.emit({
-          type: 'modes.update',
-          current: this.uiMode(current),
-          available: values as PermissionMode[],
-        });
+        this.plan = this.uiMode(current);
+        this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: this.plan });
       } else if (id === 'thinking') {
         // omp ACP 的 thinking configOption 带完整精细档（off/auto + high/max 等）。
         // 推给 renderer 让 effort 选择器展示全部档位。
@@ -833,6 +917,28 @@ function mapStatus(s: string): string {
   }
 }
 
+/** task（子代理）卡内容：免审批标注（子代理强制 yolo，executor.ts 源码依据）+
+ *  最新回执文本的尾行作进度行（ACP 面无逐行进度，Spawned/Running 回执是唯一进度源）。 */
+function taskContent(content: ToolCallContent | undefined): ToolCallContent {
+  const out: ToolCallContent = { ...(content ?? {}), autoApproved: true };
+  // 收卡摘要常裹在 <task-result …>…</task-result> 里 —— 提取内文，去掉 XML 壳。
+  if (out.text) {
+    const m = /<task-result[^>]*>([\s\S]*?)<\/task-result>/.exec(out.text);
+    if (m?.[1]?.trim()) out.text = m[1].trim().slice(0, 4000);
+  }
+  if (out.text) {
+    const lines = out.text.split(/\r?\n/);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const t = lines[i]!.trim();
+      if (t) {
+        out.progress = { line: t.slice(0, 160) };
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined {
   const raw = u.content;
   const out: ToolCallContent = {};
@@ -853,7 +959,8 @@ function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined
   }
   // hashline / ast_edit 的统一 patch 文本（若引擎在 update 顶层给出）。
   if (typeof u.patch === 'string') out.patch = u.patch;
-  // 子代理（task）进度流：最新进度行 + 尾部输出（probe 待凭据补测形态）。
+  // 子代理（task）进度流字段：omp ACP 面从不发送（progress 推送只在 rpc-ui 通道），
+  // 保留兼容以防上游补齐；omp 侧实际进度行由 taskContent() 从回执文本提取。
   const prog = u.progress as { line?: unknown; tail?: unknown } | undefined;
   if (prog && (prog.line != null || Array.isArray(prog.tail))) {
     out.progress = {

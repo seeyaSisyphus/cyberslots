@@ -44,10 +44,11 @@ import { ENGINE_LABELS } from '@shared/types';
 import type { PlanEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
-import SelectionChip from './SelectionChip';
+import { isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
+import type { ChatSelection } from '@shared/types';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
-import { useT } from '../i18n';
+import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath } from './MdLink';
@@ -166,7 +167,12 @@ function FileChip({ path, sessionId }: { path: string; sessionId: string }): JSX
       onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
       className="inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
     >
-      <FileTypeIcon name={base} size={12} />
+      {/* -translate-y-px 光学校正：items-center 几何居中后，mono 正文质量集中
+          在 x 字高带（f/k/b/l 上升部拉高视心）、FileText 图标墨迹偏底部
+          （三条横线+底边），实测观感下沉约 0.8px；上移 1px 后质量中心重合。 */}
+      <span className="inline-flex shrink-0 -translate-y-px self-center">
+        <FileTypeIcon name={base} size={12} />
+      </span>
       <span className="truncate">{path}</span>
     </button>
   );
@@ -251,12 +257,14 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
  *  UserBubble 内的 renderUserTextWithChips 行内渲染，不再独立显示。 */
 function UserAttachments({ attachments }: { attachments: string[] }): JSX.Element | null {
   const [zoom, setZoom] = useState<string | null>(null);
+  // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
+  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
   const images = attachments.filter((p) => ATTACHMENT_IMAGE_RE.test(p));
   if (!images.length) return null;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
       {images.map((path) => (
-        <AttachmentThumb key={path} path={path} onOpen={setZoom} />
+        <AttachmentThumb key={path} path={path} onOpen={(src) => { if (!controlActive) setZoom(src); }} />
       ))}
       {zoom && (
         <div
@@ -270,38 +278,64 @@ function UserAttachments({ attachments }: { attachments: string[] }): JSX.Elemen
   );
 }
 
-/** 把用户气泡正文里的 `name(path)` 标记解析为行内 FileChip。
- *  只有 attachments 里已知的非图片路径才会匹配，避免误解正常文本。 */
+/** 把用户气泡正文里的 `name(path)` 标记解析为行内 chip（文件附件 → FileChip，
+ *  选区引用 → 输入框同款 oc-sel-chip 胶囊）。只有 attachments/selections 里
+ *  已知的路径才会匹配，避免误解正常文本。 */
 function renderUserTextWithChips(
   text: string,
   attachments: string[] | undefined,
+  selections: ChatSelection[] | undefined,
   sessionId: string,
+  t: (key: MsgKey, params?: Record<string, string | number>) => string,
 ): React.ReactNode {
   if (!text) return text;
-  // 从 attachments 提取非图片文件路径，按出现顺序依次查找
-  const filePaths = (attachments ?? []).filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
-  if (!filePaths.length) return text;
 
-  // 构建 markers：每个 path 对应 `name(path)` 字面量
-  const markers = filePaths.map((p) => {
+  type Marker = { marker: string; render: (key: number) => React.ReactNode };
+  const markers: Marker[] = [];
+
+  // 文件附件 markers：非图片路径 → `name(path)` 字面量
+  const filePaths = (attachments ?? []).filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
+  for (const p of filePaths) {
     const name = p.split(/[\\/]/).pop() ?? p;
-    return { marker: `${name}(${p})`, path: p };
-  });
+    markers.push({ marker: `${name}(${p})`, render: (k) => <FileChip key={`fc-${p}-${k}`} path={p} sessionId={sessionId} /> });
+  }
+
+  // 选区引用 markers：复现 Composer insertSelectionChip → serialize 的 `name+rangeLabel(path)` 格式
+  for (const s of selections ?? []) {
+    const isTerm = isTerminalSelection(s);
+    const rangeLabel = isTerm ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s);
+    const path = isTerm ? s.cwd : s.path;
+    const marker = `${s.fileName}${rangeLabel}(${path})`;
+    markers.push({
+      marker,
+      render: (k) => (
+        <span
+          key={`sc-${s.id}-${k}`}
+          className="oc-file-chip oc-sel-chip"
+          title={`${path} ${rangeLabel}`}
+        >
+          <span>{s.fileName}</span>
+          <span className="oc-sel-range">{rangeLabel}</span>
+        </span>
+      ),
+    });
+  }
+
+  if (!markers.length) return text;
 
   // 贪心前向扫描，命中 marker 就切分
   const parts: React.ReactNode[] = [];
   let cursor = 0;
   let key = 0;
-  // 循环找最靠近 cursor 的 marker
   while (cursor < text.length) {
-    let best: { idx: number; m: (typeof markers)[number] } | null = null;
+    let best: { idx: number; m: Marker } | null = null;
     for (const m of markers) {
       const idx = text.indexOf(m.marker, cursor);
       if (idx >= 0 && (best === null || idx < best.idx)) best = { idx, m };
     }
     if (!best) break;
     if (best.idx > cursor) parts.push(<span key={key++}>{text.slice(cursor, best.idx)}</span>);
-    parts.push(<FileChip key={`fc-${best.m.path}-${key++}`} path={best.m.path} sessionId={sessionId} />);
+    parts.push(best.m.render(key++));
     cursor = best.idx + best.m.marker.length;
   }
   if (cursor === 0) return text; // 无命中，返回原始字符串
@@ -356,13 +390,6 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
     <div className="group/user flex flex-col items-end">
       <div className="max-w-[80%]">
         <div className="whitespace-pre-wrap rounded-2xl bg-bg-active px-4 py-2.5 text-body">
-          {msg.selections && msg.selections.length > 0 && (
-            <div className="mb-1.5 flex flex-wrap justify-start gap-1.5">
-              {msg.selections.map((s) => (
-                <SelectionChip key={s.id} sel={s} />
-              ))}
-            </div>
-          )}
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览） */}
           <div className="relative">
             <div
@@ -370,7 +397,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
               className="overflow-hidden"
               style={textExpanded || !overflowing ? undefined : { maxHeight: USER_TEXT_CLAMP_PX }}
             >
-              {renderUserTextWithChips(msg.text, msg.attachments, sessionId)}
+              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t)}
             </div>
             {overflowing && !textExpanded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-active to-transparent" />
@@ -430,7 +457,7 @@ const USER_TEXT_CLAMP_PX = 255;
 
 /** 回合结束统计行（取代分隔线）：↑上行（缓存比例） · ↓下行 · tts · 用时。
  *  复制按钮是纯图标，在统计行行首常驻显示。
- *  kimi 引擎不展示任何 token 数（无可靠的真实 usage 上报），只留用时。 */
+ *  字符数估算（approx，kimi ACP 降级）不展示 token 数，只留用时。 */
 function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'turn_end' }>; sessionId: string }): JSX.Element | null {
   const t = useT();
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
@@ -576,7 +603,12 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   const t = useT();
   const setPlanPreview = useChatStore((s) => s.setPlanPreview);
   const previewing = useChatStore((s) => s.planPreview[sessionId] === msg.id);
-  const setMode = useChatStore((s) => s.setMode);
+  const setPlanMode = useChatStore((s) => s.setPlanMode);
+  // 会话在途（含在途发送）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
+  const busy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId];
+  });
   // 赛马角色会话：实施走赛马自己的「定稿→Builder」链路，隐藏旁路
   // 「按此计划实施」按钮；赛马视图无右侧预览面板，点卡改开弹窗预览。
   const isRaceRole = useRaceStore((s) =>
@@ -595,7 +627,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   };
 
   const implement = (): void => {
-    void setMode('default');
+    void setPlanMode(false);
     setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
   };
 
@@ -603,7 +635,9 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
     <div className="mt-2 flex justify-end">
       <button
         onClick={implement}
-        className="rounded-lg bg-bg-active px-3.5 py-1.5 text-ui font-medium text-ink transition hover:bg-bg-hover"
+        disabled={busy}
+        title={busy ? t('running') : undefined}
+        className="rounded-lg bg-bg-active px-3.5 py-1.5 text-ui font-medium text-ink transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
       >
         {t('planImplement')}
       </button>
@@ -867,6 +901,11 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
   const t = useT();
   const answered = msg.answeredOptionId !== undefined;
   const chosen = msg.options.find((o) => o.optionId === msg.answeredOptionId);
+  // 多选作答：按选项顺序 join 展示名（缺名的兜底回 id）。
+  const chosenMulti =
+    msg.answeredOptionIds && msg.answeredOptionIds.length > 0
+      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join('、')
+      : undefined;
   const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
   return (
     <div className="overflow-hidden rounded-lg border border-line">
@@ -897,7 +936,7 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
         ) : (
           <div className="flex items-start gap-1.5 text-ui leading-snug text-ink-soft">
             <Check size={13} className="mt-[2.5px] shrink-0 text-ok" />
-            <span className="min-w-0">{chosen?.name}</span>
+            <span className="min-w-0">{chosenMulti ?? chosen?.name}</span>
           </div>
         )}
       </div>
@@ -914,8 +953,8 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
   const done = entries.filter((e) => e.status === 'completed').length;
   return (
     <div className="overflow-hidden rounded-lg border border-line">
-      <div className="flex items-center gap-2 border-b border-line bg-bg-panel/60 px-3 py-2 text-ui">
-        <ListTodo size={13} className="shrink-0 text-ink-faint" />
+      <div className="flex items-baseline gap-2 border-b border-line bg-bg-panel/60 px-3 py-2 text-ui">
+        <ListTodo size={13} className="shrink-0 self-center text-ink-faint" />
         <span className="font-medium text-ink-soft">To-dos</span>
         <span className="ml-auto font-mono text-[11px] tabular-nums text-ink-faint">
           {done}/{entries.length} done
@@ -923,13 +962,13 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
       </div>
       <div className="flex flex-col gap-1.5 px-3 py-2.5">
         {entries.map((e, i) => (
-          <div key={i} className="flex items-start gap-2 text-ui">
+          <div key={i} className="flex items-baseline gap-2 text-ui">
             {e.status === 'completed' ? (
-              <CircleCheck size={13} className="mt-[3px] shrink-0 text-ink-faint" />
+              <CircleCheck size={13} className="shrink-0 self-center text-ink-faint" />
             ) : e.status === 'in_progress' ? (
-              <BrandSpinner size={13} className="mt-[3px] shrink-0 text-accent" />
+              <BrandSpinner size={13} className="shrink-0 self-center text-accent" />
             ) : (
-              <Circle size={11} className="mt-1 shrink-0 text-ink-faint" />
+              <Circle size={11} className="shrink-0 self-center text-ink-faint" />
             )}
             <span className="text-ink-soft">{e.content}</span>
           </div>
@@ -1112,6 +1151,8 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
  *  点击全屏灯箱预览（复用图片附件的交互范式）。 */
 function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
   const [zoom, setZoom] = useState<string | null>(null);
+  // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
+  const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
   if (!images?.length) return null;
   return (
     <div className="flex flex-wrap gap-2 border-t border-line px-3 py-2">
@@ -1119,7 +1160,7 @@ function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
         <img
           key={i}
           src={src}
-          onClick={() => setZoom(src)}
+          onClick={() => { if (!controlActive) setZoom(src); }}
           className="h-20 w-20 cursor-zoom-in rounded-md border border-line object-cover"
         />
       ))}

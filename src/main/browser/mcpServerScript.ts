@@ -11,12 +11,16 @@
  * 的 loopback HTTP 出口（端口现读 CYBERSLOTS_MCP_PORTFILE 指向的
  * endpoint.json + Bearer CYBERSLOTS_MCP_TOKEN），审批/审计/预算全部在
  * 主进程侧完成 —— 这就是「客户端出口统一钩子」：不依赖引擎主动发起审批。
+ * resources 仅一个状态资源（cyberslots://browser/status）供在线探测，无业务数据。
  *
  * 脚本以字符串内嵌而非走 resources/extraResources：避免 asar 打包路径问题，
  * 回滚 = 关 flag / 删 src/main/browser 目录，无打包配置残留。
  */
 
-export const MCP_SERVER_NAME = 'cyberslots-browser';
+import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
+
+/** 内置 server 名单一真源在 @shared/extensionRegistry（注册表内置条目合成复用）。 */
+export const MCP_SERVER_NAME = BUILTIN_MCP_SERVER_NAMES.browser;
 
 export const MCP_SERVER_SCRIPT = `// CyberSlots managed-browser MCP server (generated, do not edit).
 // stdio JSON-RPC (newline-delimited) → forward tools/call to main process HTTP.
@@ -68,7 +72,7 @@ rl.on('line', async (line) => {
     if (method === 'initialize') {
       send({ jsonrpc: '2.0', id, result: {
         protocolVersion: '2024-11-05',
-        capabilities: { tools: {} },
+        capabilities: { tools: {}, resources: {} },
         serverInfo: { name: '${MCP_SERVER_NAME}', version: '0.1.0' },
       } });
     } else if (method === 'ping') {
@@ -78,6 +82,16 @@ rl.on('line', async (line) => {
     } else if (method === 'tools/call') {
       const result = await callTool(params && params.name, params && params.arguments);
       send({ jsonrpc: '2.0', id, result });
+    } else if (method === 'resources/list') {
+      // 状态资源：模型常用 list_mcp_resources 探测 server 是否在线 —— 给非空应答，
+      // 避免「resources 为空 ⇒ 误判 tools 缺失」（codex 会话实测踩过）。
+      send({ jsonrpc: '2.0', id, result: { resources: [{ uri: 'cyberslots://browser/status', name: 'CyberSlots browser use 状态', mimeType: 'text/plain' }] } });
+    } else if (method === 'resources/templates/list') {
+      send({ jsonrpc: '2.0', id, result: { resourceTemplates: [] } });
+    } else if (method === 'resources/read') {
+      send({ jsonrpc: '2.0', id, result: { contents: [{ uri: (params && params.uri) || 'cyberslots://browser/status', mimeType: 'text/plain', text: 'CyberSlots browser use MCP server 在线；浏览器控制工具清单见 tools/list。' }] } });
+    } else if (method === 'prompts/list') {
+      send({ jsonrpc: '2.0', id, result: { prompts: [] } });
     } else {
       send({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found: ' + method } });
     }

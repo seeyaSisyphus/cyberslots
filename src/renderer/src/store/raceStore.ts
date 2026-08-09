@@ -13,6 +13,7 @@ import { create } from 'zustand';
 import type { RaceAdoptStrategy, RaceEventEnvelope, RaceGroup, RacePreJudgeMode, RaceRole, RaceRoleConfig, RaceRoleConfigs, RaceStage } from '@shared/race';
 import { raceRoleKey, translate } from '../i18n';
 import { rlog } from '../log/logger';
+import { useTrustStore } from './trustStore';
 import { announceSystem, autoTitleIfDefault, useChatStore } from './chatStore';
 
 interface RaceState {
@@ -37,7 +38,8 @@ interface RaceState {
   init(): Promise<void>;
   openSetup(): void;
   closeSetup(): void;
-  /** 发令：创建并立即开跑，同时进入赛马视图（寄生于宿主对话）。 */
+  /** 发令：创建并立即开跑，同时进入赛马视图（寄生于宿主对话）。
+   *  attachments 为任务附件绝对路径（图片等），随双选手规划回合发给引擎。 */
   startRace(
     prompt: string,
     cwd: string,
@@ -47,6 +49,7 @@ interface RaceState {
     preJudgeMode?: RacePreJudgeMode,
     designateStrategy?: RaceAdoptStrategy,
     designateComment?: string,
+    attachments?: string[],
   ): Promise<void>;
   openRace(raceId: string): void;
   closeRace(): void;
@@ -259,9 +262,24 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     set({ setupOpen: false });
   },
 
-  async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment) {
-    rlog.info('race', 'race start requested', { cwd, promptChars: prompt.length, parentSessionId, preJudgeMode });
-    const g = await window.cyberslots.raceCreate({ prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment }).catch((err) => {
+  async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments) {
+    // workspaceTrust 预查：任一参赛引擎未信任该目录 → 弹信任框，确认后重试整场。
+    const trustEngines = [...new Set(Object.values(roles).map((r) => r?.engine).filter((e): e is NonNullable<typeof e> => !!e && e !== 'antigravity'))];
+    // 自动信任开启时跳过预查 — 主进程 create 卡口会逐会话静默落信任。
+    const autoTrust = useChatStore.getState().settings?.workspaceAutoTrust ?? false;
+    for (const engine of autoTrust ? [] : trustEngines) {
+      const chk = await window.cyberslots.trustCheck({ engine, cwd }).catch(() => undefined);
+      if (chk && !chk.trusted) {
+        useTrustStore.getState().requestTrust({
+          engine,
+          cwd,
+          resume: () => get().startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments),
+        });
+        return;
+      }
+    }
+    rlog.info('race', 'race start requested', { cwd, promptChars: prompt.length, attachments: attachments?.length ?? 0, parentSessionId, preJudgeMode });
+    const g = await window.cyberslots.raceCreate({ prompt, attachments, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment }).catch((err) => {
       rlog.error('race', 'raceCreate ipc failed', { cwd }, err);
       throw err;
     });

@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState } from '@shared/types';
+import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState, ComputerPanelState } from '@shared/types';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际明暗（light/dark），经
@@ -43,6 +43,8 @@ if (csTheme === 'dark' || csTheme === 'light') {
 
 const api: CyberSlotsApi = {
   sessionCreate: (req) => ipcRenderer.invoke(IPC.sessionCreate, req),
+  trustCheck: (req) => ipcRenderer.invoke(IPC.trustCheck, req),
+  trustConfirm: (req) => ipcRenderer.invoke(IPC.trustConfirm, req),
   sessionList: () => ipcRenderer.invoke(IPC.sessionList),
   sessionPrompt: (req) => ipcRenderer.invoke(IPC.sessionPrompt, req),
   sessionCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionCancel, sessionId),
@@ -50,6 +52,7 @@ const api: CyberSlotsApi = {
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
   sessionSetEffort: (sessionId, effort) => ipcRenderer.invoke(IPC.sessionSetEffort, sessionId, effort),
   sessionSetMode: (sessionId, mode) => ipcRenderer.invoke(IPC.sessionSetMode, sessionId, mode),
+  sessionSetPlanMode: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetPlanMode, sessionId, active),
   sessionAnswerPermission: (req) => ipcRenderer.invoke(IPC.sessionAnswerPermission, req),
   sessionClose: (sessionId) => ipcRenderer.invoke(IPC.sessionClose, sessionId),
   sessionRename: (sessionId, title) => ipcRenderer.invoke(IPC.sessionRename, sessionId, title),
@@ -58,12 +61,12 @@ const api: CyberSlotsApi = {
   sessionMessagesSave: (sessionId, messages) =>
     ipcRenderer.invoke(IPC.sessionMessagesSave, sessionId, messages),
   sessionSearch: (req) => ipcRenderer.invoke(IPC.sessionSearch, req),
-  sessionFork: (sessionId) => ipcRenderer.invoke(IPC.sessionFork, sessionId),
+  sessionFork: (sessionId, opts) => ipcRenderer.invoke(IPC.sessionFork, sessionId, opts),
   sessionForkEngine: (sessionId, engine) => ipcRenderer.invoke(IPC.sessionForkEngine, sessionId, engine),
   sessionCompact: (sessionId) => ipcRenderer.invoke(IPC.sessionCompact, sessionId),
   sessionChangesList: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesList, sessionId),
   sessionChangesDiff: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesDiff, sessionId, path),
-  sessionChangesRevert: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesRevert, sessionId, path),
+  sessionChangesRevert: (sessionId, path, force) => ipcRenderer.invoke(IPC.sessionChangesRevert, sessionId, path, force),
   sessionChangesAccept: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesAccept, sessionId, path),
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
@@ -116,6 +119,18 @@ const api: CyberSlotsApi = {
   attachmentSaveTemp: (bytes, ext) => ipcRenderer.invoke(IPC.attachmentSaveTemp, bytes, ext),
   attachmentDataUrl: (path) => ipcRenderer.invoke(IPC.attachmentDataUrl, path),
   slashList: (req) => ipcRenderer.invoke(IPC.slashList, req),
+  extensionRegistryDropped: () => ipcRenderer.invoke(IPC.extensionRegistryDropped),
+  mcpImportEngine: (engine) => ipcRenderer.invoke(IPC.mcpImportEngine, engine),
+  skillState: () => ipcRenderer.invoke(IPC.skillState),
+  skillDiscovered: () => ipcRenderer.invoke(IPC.skillDiscovered),
+  skillInstall: (path) => ipcRenderer.invoke(IPC.skillInstall, path),
+  skillUpdateMeta: (id, patch) => ipcRenderer.invoke(IPC.skillUpdateMeta, id, patch),
+  skillSetTarget: (id, target, enabled) => ipcRenderer.invoke(IPC.skillSetTarget, id, target, enabled),
+  skillResolveConflict: (id, target, action, newName) => ipcRenderer.invoke(IPC.skillResolveConflict, id, target, action, newName),
+  skillDelete: (id) => ipcRenderer.invoke(IPC.skillDelete, id),
+  skillAdopt: (path) => ipcRenderer.invoke(IPC.skillAdopt, path),
+  skillReproject: (id, target) => ipcRenderer.invoke(IPC.skillReproject, id, target),
+  skillCleanupAll: () => ipcRenderer.invoke(IPC.skillCleanupAll),
   terminalCreate: (id, cwd) => ipcRenderer.invoke(IPC.terminalCreate, id, cwd),
   terminalInput: (id, data) => ipcRenderer.invoke(IPC.terminalInput, id, data),
   terminalResize: (id, cols, rows) => ipcRenderer.invoke(IPC.terminalResize, id, cols, rows),
@@ -144,6 +159,15 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, state: BrowserPanelState): void => listener(state);
     ipcRenderer.on(IPC.browserEvent, wrapped);
     return () => ipcRenderer.removeListener(IPC.browserEvent, wrapped);
+  },
+  // --- 受管桌面（computer use） ---
+  computerGetState: () => ipcRenderer.invoke(IPC.computerGetState),
+  computerEnsure: () => ipcRenderer.invoke(IPC.computerEnsure),
+  computerStop: () => ipcRenderer.invoke(IPC.computerStop),
+  onComputerEvent: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, state: ComputerPanelState): void => listener(state);
+    ipcRenderer.on(IPC.computerEvent, wrapped);
+    return () => ipcRenderer.removeListener(IPC.computerEvent, wrapped);
   },
   compatAuditGet: () => ipcRenderer.invoke(IPC.compatAuditGet),
   onCompatAudit: (listener) => {

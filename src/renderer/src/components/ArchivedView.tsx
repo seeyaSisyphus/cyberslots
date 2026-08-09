@@ -12,6 +12,7 @@ import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { ENGINE_LABELS } from './EngineIcon';
+import { useEscClose } from '../hooks/useEscClose';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
@@ -27,6 +28,7 @@ export default function ArchivedView(): JSX.Element | null {
     [sessions],
   );
   const groups = useMemo(() => groupArchived(archived, workspaces), [archived, workspaces]);
+  useEscClose(open, () => useChatStore.setState({ archivedOpen: false }));
 
   if (!open) return null;
   const close = (): void => useChatStore.setState({ archivedOpen: false });

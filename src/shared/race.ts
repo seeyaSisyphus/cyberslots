@@ -36,8 +36,11 @@ export interface RaceRoleConfig {
   /**
    * Permission mode override. Omitted → resolved by role:
    * builder gets a writable mode, everyone else read-only.
+   * （旧数据里的 'plan' 字符串由 resolveRoleMode 兼容翻译为 planMode:true。）
    */
   permissionMode?: PermissionMode;
+  /** 计划模式覆盖（与 permissionMode 正交）；缺省按角色解析。 */
+  planMode?: boolean;
 }
 
 export interface RaceRoleConfigs {
@@ -124,26 +127,38 @@ export function isRaceActive(g: RaceGroup): boolean {
   return g.stage !== 'done' && g.stage !== 'config' && !g.interrupted;
 }
 
-/**
- * Read-only permission mode per engine, mirroring the sidechat convention:
- * codex/opencode/omp/claude use `plan` (read-only sandbox); kimi 与 antigravity
- * 没有可用的只读沙箱 —— 赛马无人值守跑长链路，泳道又没有审批操作区：
- * kimi 用 `default`（手动审批）会永久挂起（审批死锁）；agy headless
- * 的 plan/default 不带 --dangerously-skip-permissions，工具调用被软拒，
- * 选手连文件都读不了，只会产出一句「让我获取访问权限」就交卷。
- * 两者都强制 `auto` 自动批准，只读约束由 READONLY_GUARD 提示词护栏兑底。
- * claude 的 plan 是引擎级真只读沙箱（且适配器在非 default 模式自动放行
- * can_use_tool，不会死锁），故与 codex 同走 plan。
- */
-export function readOnlyMode(engine: EngineId): PermissionMode {
-  return engine === 'kimi' || engine === 'antigravity' ? 'auto' : 'plan';
+/** 角色档位的两轴表达：审批轴（PermissionMode）× 计划开关（planMode）。 */
+export interface RaceRoleMode {
+  permissionMode: PermissionMode;
+  planMode: boolean;
 }
 
-/** Resolve the effective permission mode for a role at spawn time. */
-export function resolveRoleMode(role: RaceRole, cfg: RaceRoleConfig): PermissionMode {
-  if (cfg.permissionMode) return cfg.permissionMode;
+/**
+ * Read-only mode per engine, mirroring the sidechat convention:
+ * codex/opencode/omp/claude 用 planMode:true（只读沙箱/plan agent）；kimi 与
+ * antigravity 没有可用的只读沙箱 —— 赛马无人值守跑长链路，泳道又没有审批
+ * 操作区：kimi 用 `default`（手动审批）会永久挂起（审批死锁）；agy headless
+ * 不带 --dangerously-skip-permissions 时工具调用被软拒，选手连文件都读不了，
+ * 只会产出一句「让我获取访问权限」就交卷。
+ * 两者都强制 `auto` 自动批准，只读约束由 READONLY_GUARD 提示词护栏兑底。
+ * claude 的 plan 是引擎级真只读沙箱（且适配器在 plan 下自动放行 can_use_tool
+ * 的只读项，不会死锁），故与 codex 同走 planMode:true。
+ */
+export function readOnlyMode(engine: EngineId): RaceRoleMode {
+  return engine === 'kimi' || engine === 'antigravity'
+    ? { permissionMode: 'auto', planMode: false }
+    : { permissionMode: 'default', planMode: true };
+}
+
+/** Resolve the effective mode (both axes) for a role at spawn time. */
+export function resolveRoleMode(role: RaceRole, cfg: RaceRoleConfig): RaceRoleMode {
+  // 兼容旧配置：单枚举时代的 'plan' 字符串 = default 权限 + plan 开关。
+  if ((cfg.permissionMode as string | undefined) === 'plan') {
+    return { permissionMode: 'default', planMode: cfg.planMode ?? true };
+  }
+  if (cfg.permissionMode) return { permissionMode: cfg.permissionMode, planMode: cfg.planMode ?? false };
   // Only the builder writes; repairs reuse the builder session.
-  if (role === 'builder') return 'auto';
+  if (role === 'builder') return { permissionMode: 'auto', planMode: cfg.planMode ?? false };
   return readOnlyMode(cfg.engine);
 }
 
@@ -259,6 +274,9 @@ export interface RaceGroup {
   id: string;
   /** The shared task prompt both racers plan against. */
   prompt: string;
+  /** 任务附件（绝对路径，图片为主）：随双选手规划回合发给引擎。
+   *  持久化 —— 重试/重跑规划/重启续跑仍带得上原图。 */
+  attachments?: string[];
   /** Working directory: builder writes here; other roles read-only. */
   cwd: string;
   roles: RaceRoleConfigs;
@@ -336,6 +354,8 @@ export function toRaceGroupMeta(g: RaceGroup): RaceGroupMeta {
 /** Create a new race from scratch (config stage). */
 export interface RaceCreateRequest {
   prompt: string;
+  /** 任务附件（绝对路径，图片为主）：注入双选手规划回合。 */
+  attachments?: string[];
   cwd: string;
   roles: RaceRoleConfigs;
   /** When set, the race inherits this session's context as the racers' seed. */

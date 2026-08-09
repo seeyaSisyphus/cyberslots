@@ -134,7 +134,12 @@ export default function PlanDocPanel({
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
-  const setMode = useChatStore((s) => s.setMode);
+  const setPlanMode = useChatStore((s) => s.setPlanMode);
+  // 会话在途（含在途发送）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
+  const busy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId];
+  });
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -307,7 +312,7 @@ export default function PlanDocPanel({
 
   const implement = (): void => {
     onClose();
-    void setMode('default');
+    void setPlanMode(false);
     setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
   };
 
@@ -455,7 +460,9 @@ export default function PlanDocPanel({
         )}
         <button
           onClick={implement}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent py-2 text-ui font-medium text-white transition hover:opacity-90"
+          disabled={busy}
+          title={busy ? t('running') : undefined}
+          className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent py-2 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
         >
           <Play size={13} /> {t('planImplement')}
         </button>

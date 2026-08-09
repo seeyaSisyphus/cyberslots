@@ -87,46 +87,70 @@ export function readOmpSnapshot(explicitPath?: string): OmpConfigSnapshot {
 
 /** 拉取模型目录（`omp models --json`）并归一化。无凭据时目录为空
  *  （probe-omp-findings §4）— 调用方用「引擎默认」兑底。兼容多种
- *  输出形态（数组 / {models} / {providers:{models}}），字段宽松解析。 */
+ *  输出形态（数组 / {models} / {providers:{models}}），字段宽松解析。
+ *
+ *  默认带扩展发现：codebuddy 等 runtime-provider 扩展（pi-codebuddy-sdk）
+ *  只在使用者「已登录 + 已跑过 discovery」后才有缓存；omp 的
+ *  `--no-extensions` 会把这类扩展模型整个排除。为了设置页/赛马能看到
+ *  codebuddy 模型（与会话内 ACP 可用集对齐），先尝试带扩展的完整目录；
+ *  超时（扩展要 spawn CLI 重新发现，首次可达 ~15s）则回退到
+ *  `--no-extensions` 的静态快照，避免设置页长时间转圈。 */
 export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
-  return new Promise((resolve) => {
-    const spec = resolveOmpCli(['models', '--json', '--no-extensions'], explicitPath);
-    const child = spawn(spec.command, spec.args, {
-      shell: spec.shell ?? false,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    let out = '';
-    let err = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (d: string) => (out += d));
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (d: string) => (err += d));
-    const fail = (msg: string, err?: unknown): void => {
-      log.warn('engine.omp', 'fetch model catalog failed', { detail: msg }, err);
-      resolve({ models: [], error: msg });
-    };
-    const timer = setTimeout(() => {
-      try {
-        child.kill();
-      } catch {
-        /* ignore */
-      }
-      fail(L('omp models --json 超时', 'omp models --json timed out'));
-    }, 30_000);
-    child.on('error', (e) => {
-      clearTimeout(timer);
-      fail(`${L('无法运行 omp CLI', 'Failed to run the omp CLI')}: ${e.message}`, e);
-    });
-    child.on('close', () => {
-      clearTimeout(timer);
-      try {
-        resolve({ models: normalizeCatalog(JSON.parse(out)) });
-      } catch {
-        fail(err.trim().slice(0, 300) || L('模型目录解析失败（可能未登录/无凭据）', 'Failed to parse the model catalog (possibly not logged in / no credentials)'));
-      }
-    });
-  });
+	return new Promise((resolve) => {
+		const runOnce = (args: string[], timeoutMs: number): Promise<{ models: OmpModelEntry[] } | { error: string }> =>
+			new Promise((done) => {
+				const spec = resolveOmpCli(args, explicitPath);
+				const child = spawn(spec.command, spec.args, {
+					shell: spec.shell ?? false,
+					windowsHide: true,
+					stdio: ['ignore', 'pipe', 'pipe'],
+				});
+				let out = '';
+				let err = '';
+				child.stdout.setEncoding('utf8');
+				child.stdout.on('data', (d: string) => (out += d));
+				child.stderr.setEncoding('utf8');
+				child.stderr.on('data', (d: string) => (err += d));
+				const timer = setTimeout(() => {
+					try {
+						child.kill();
+					} catch {
+						/* ignore */
+					}
+					done({ error: L('omp models --json 超时', 'omp models --json timed out') });
+				}, timeoutMs);
+				child.on('error', (e) => {
+					clearTimeout(timer);
+					done({ error: `${L('无法运行 omp CLI', 'Failed to run the omp CLI')}: ${e.message}` });
+				});
+				child.on('close', () => {
+					clearTimeout(timer);
+					try {
+						done({ models: normalizeCatalog(JSON.parse(out)) });
+					} catch {
+						done({ error: err.trim().slice(0, 300) || L('模型目录解析失败（可能未登录/无凭据）', 'Failed to parse the model catalog (possibly not logged in / no credentials)') });
+					}
+				});
+			});
+
+		void (async () => {
+			// 1) 优先完整目录（含 codebuddy 扩展模型）。给足扩展发现时间。
+			const full = await runOnce(['models', '--json'], 40_000);
+			if ('models' in full && full.models.length > 0) {
+				resolve({ models: full.models });
+				return;
+			}
+			// 2) 失败/为空/超时 → 回退静态快照（快，无扩展）。
+			const fast = await runOnce(['models', '--json', '--no-extensions'], 15_000);
+			if ('models' in fast) {
+				resolve({ models: fast.models });
+			} else {
+				const msg = 'error' in full ? full.error : fast.error;
+				log.warn('engine.omp', 'fetch model catalog failed', { detail: msg });
+				resolve({ models: [], error: msg });
+			}
+		})();
+	});
 }
 
 type Json = Record<string, unknown>;

@@ -43,10 +43,10 @@
  * 同名同类去重：项目级优先于全局（覆盖语义）；多级项目目录近 cwd 者优先。
  */
 
-import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
+import { existsSync, statSync } from 'node:fs';
+import { readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, sep } from 'node:path';
 
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
@@ -167,6 +167,7 @@ export async function listSlashItems(
   cwd: string,
   engine: EngineId,
   pushed?: SlashCommandInfo[],
+  managedRoot?: string,
 ): Promise<SlashItem[]> {
   const all = await scanAll(cwd);
   // kimi 的项目级 generic 收窄需要 git 根基准（visible 第三参）。
@@ -184,7 +185,49 @@ export async function listSlashItems(
   }
   // 引擎推送的命令：用全生态扫描索引回贴来源后并入（未命中保留 builtin）。
   if (pushed?.length) appendEnrichedPushed(out, all, pushed, engine);
+  // 统一扩展管理：投影进引擎目录的托管 skill（realpath 解析进 managedRoot）
+  // 叠加 managed 标记 —— 菜单可据此给「受管」徽标。未投影的托管 skill 不在
+  // 引擎目录里，天然不出现（禁用 = 移除投影的真禁用，无菜单黑名单假象）。
+  if (managedRoot) await markManaged(out, managedRoot);
   return out;
+}
+
+/** 全部全局 skill 根扫描（skill 管理器「发现」列表用；不做会话可见性过滤）。
+ *  managedRoot 传入时叠加 managed 标记（投影项 realpath 解析进托管根）。 */
+export async function listAllGlobalSkills(managedRoot?: string): Promise<SlashItem[]> {
+  const all = await scanAll('');
+  const skills = all.filter((i) => i.kind === 'skill');
+  if (managedRoot) await markManaged(skills, managedRoot);
+  return skills;
+}
+
+/** realpath 规范化：剥离 Windows extended-length 前缀，win32 大小写拉平。 */
+function normReal(p: string): string {
+  const stripped = p.replace(/^\\\\\?\\/, '');
+  return process.platform === 'win32' ? stripped.toLowerCase() : stripped;
+}
+
+/** realpath 解析进 managedRoot 的扫描项标 managed=true（失败静默不标）。 */
+async function markManaged(items: SlashItem[], managedRoot: string): Promise<void> {
+  const root = await realpath(managedRoot).catch(() => managedRoot);
+  const prefix = normReal(root) + sep;
+  await Promise.all(
+    items.map(async (it) => {
+      if (it.kind !== 'skill' || !it.path) return;
+      const real = await realpath(it.path).catch(() => '');
+      if (real && normReal(real).startsWith(prefix)) it.managed = true;
+    }),
+  );
+}
+
+/** stat 跟随 symlink 判目录（readdir Dirent 是 lstat 语义：投影 symlink 的
+ *  isDirectory() 为 false，需 stat 跟随才能下钻到 SKILL.md）。 */
+function statIsDir(p: string): boolean {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /** 扫描全部根（不受可见性过滤），项目级排前—供去重与来源回贴共用。 */
@@ -383,7 +426,9 @@ async function scanSkills(root: Root): Promise<SlashItem[]> {
     }
     if (depth >= MAX_DEPTH) return;
     for (const e of entries) {
-      if (!e.isDirectory()) continue;
+      // symlink 指向目录同样下钻（托管 skill 投影 = 引擎目录里的 symlink/junction）。
+      const asDir = e.isDirectory() || (e.isSymbolicLink() && statIsDir(join(dir, e.name)));
+      if (!asDir) continue;
       if (SKIP_DESCEND.has(e.name)) continue;
       // 隐藏目录只下钻 codex 根的 .system（codex 内置技能缓存）；kimi 等引擎
       // 自身跳过 . 开头目录（kimi scanner），下钻会误显引擎不认的技能。
@@ -408,7 +453,8 @@ async function scanCommands(root: Root): Promise<SlashItem[]> {
       return;
     }
     for (const e of entries) {
-      if (e.isDirectory()) {
+      const asDir = e.isDirectory() || (e.isSymbolicLink() && statIsDir(join(dir, e.name)));
+      if (asDir) {
         if (e.name.startsWith('.') || depth >= MAX_DEPTH) continue;
         await walk(join(dir, e.name), [...rel, e.name], depth + 1);
         continue;

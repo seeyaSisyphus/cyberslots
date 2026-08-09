@@ -6,7 +6,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { CircleGauge, Clock } from 'lucide-react';
+import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
 
 import type { AgyActiveQuota, OmpQuota, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -149,7 +149,22 @@ export function useOmpQuota(active: boolean): {
   }, [active, refresh]);
   return { quota, refreshing, refresh };
 }
+/** windowId → 是否为 7d/weekly 窗口。 */
+function isWeekly(id: string): boolean {
+  const lo = id.toLowerCase();
+  return lo === 'weekly' || lo === '7d' || lo === '7day';
+}
+
+/** windowId → 本地化标签。 */
+function windowLabel(id: string, t: ReturnType<typeof useT>): string {
+  const lo = id.toLowerCase();
+  if (lo === 'daily' || lo === '5h' || lo === '5hour') return t('quota5h');
+  if (isWeekly(lo)) return t('quota7d');
+  return id;
+}
+
 /** omp Claude 余量行：全量列出所有已登录 Google 账号，每账号 email + 时间窗余量。
+ *  5h 用 Clock 图标，7d 用 CalendarDays 图标视觉区分。
  *  JSX 与 AgyQuotaRow 完全同构（供应商名列宽 / 窗口标签 / 百分比 / 倒计时成列对齐）。 */
 export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }): JSX.Element {
   const t = useT();
@@ -170,13 +185,15 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                   {account.windows.map((w) => {
                     const remain = Math.max(0, Math.round((w.remainingFraction ?? 0) * 100));
                     const cd = countdown(w.resetsAt);
-                    const id = w.windowId.toLowerCase();
-                    const label = id === 'daily' || id === '5h' || id === '5hour' ? t('quota5h')
-                      : id === 'weekly' || id === '7d' || id === '7day' ? t('quota7d')
-                      : w.windowId;
+                    const label = windowLabel(w.windowId, t);
+                    const weekly = isWeekly(w.windowId);
+                    const WinIcon = weekly ? CalendarDays : Clock;
                     return roomy ? (
                       <span key={w.windowId} className="flex w-52 items-center whitespace-nowrap">
-                        <span className="w-12 text-ink-faint">{label}</span>
+                        <span className={`flex w-14 items-center gap-1 ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                          <WinIcon size={11} className="shrink-0 self-center" />
+                          {label}
+                        </span>
                         <span className={`w-12 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
                           <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
                           {remain}%
@@ -185,7 +202,10 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                       </span>
                     ) : (
                       <span key={w.windowId} className="flex items-center whitespace-nowrap">
-                        <span className="w-11 text-ink-faint">{label}</span>
+                        <span className={`flex w-[52px] items-center gap-1 ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                          <WinIcon size={9} className="shrink-0 self-center" />
+                          {label}
+                        </span>
                         <span className={`w-11 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
                           <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
                           {remain}%
@@ -207,7 +227,9 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
 }
 
 /** omp 账号卡片网格（大窗专用）：每个账号一张卡，风格与设置页 Antigravity 账号卡片完全一致。
- *  有余量账号 border-accent/50，耗尽账号 border-line。resetsAt → countdown 字符串。 */
+ *  有余量账号 border-accent/50，耗尽账号 border-line。resetsAt → countdown 字符串。
+ *  5h/7d 用不同图标（Clock / CalendarDays）+ 标签色区分。
+ *  仅 1 个 window 时内部单列排布，消除右侧空白。 */
 export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
   const t = useT();
   if (!data.ok) {
@@ -220,6 +242,7 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
     <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
       {data.accounts.map((account, i) => {
         const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
+        const cols = account.windows.length <= 1 ? 'grid-cols-1' : 'grid-cols-2';
         return (
           <div
             key={account.email ?? i}
@@ -230,7 +253,7 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
             </div>
             <div className="flex-1 rounded-lg bg-bg-panel/60 px-2.5 py-2">
               {account.windows.length > 0 ? (
-                <div className="grid grid-cols-2 gap-x-3 gap-y-2">
+                <div className={`grid ${cols} gap-x-3 gap-y-2`}>
                   {account.windows.map((w) => {
                     const remain = w.remainingFraction !== undefined
                       ? Math.max(0, Math.round(w.remainingFraction * 100))
@@ -239,15 +262,17 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
                       : remain > 30 ? 'text-ok' : remain > 10 ? 'text-warn' : 'text-err';
                     const bar = remain === undefined ? 'bg-ink-faint/20'
                       : remain > 30 ? 'bg-ok' : remain > 10 ? 'bg-warn' : 'bg-err';
-                    const id = w.windowId.toLowerCase();
-                    const label = id === 'daily' || id === '5h' || id === '5hour' ? t('quota5h')
-                      : id === 'weekly' || id === '7d' || id === '7day' ? t('quota7d')
-                      : w.windowId;
+                    const label = windowLabel(w.windowId, t);
+                    const weekly = isWeekly(w.windowId);
+                    const WinIcon = weekly ? CalendarDays : Clock;
                     const cd = countdown(w.resetsAt);
                     return (
                       <div key={w.windowId} className="min-w-0">
                         <div className="flex items-baseline justify-between gap-1">
-                          <span className="min-w-0 truncate text-[11px] font-medium text-ink-soft">{label}</span>
+                          <span className={`flex min-w-0 items-center gap-1 truncate text-[11px] font-medium ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                            <WinIcon size={10} className="shrink-0 self-center" />
+                            {label}
+                          </span>
                           <span className={`shrink-0 font-mono text-[11px] ${color}`}>
                             {remain !== undefined ? `${remain}%` : '—'}
                           </span>

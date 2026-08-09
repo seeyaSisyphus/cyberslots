@@ -3,16 +3,34 @@
  *
  * 职责：
  * 1. 经 BrowserHost 托管独立 profile 的 Chrome，playwright-core 走 CDP 驱动；
- * 2. 七个工具原语（policy.BROWSER_TOOLS）的执行 + 上下文预算硬约束；
+ * 2. 工具原语（policy.BROWSER_TOOLS）的执行 + 上下文预算硬约束；
  * 3. 客户端出口统一钩子：所有工具调用（含 MCP 转发来的）必经本类的
  *    分级闸口 —— read 放行 / navigate 白名单分级 / write 强制审批，不依赖
- *    引擎主动发起审批；
+ *    引擎主动发起审批；审批频次精简：审批卡「本会话允许」记忆（write 按
+ *    工具粒度、白名单外导航按 host 粒度）与 auto/yolo 免审批档直通可跳过
+ *    审批，password/支付等敏感目标不吃记忆与直通（逐次审批底线）；
  * 4. 审批建模为 permission.request（origin:'browser'）复用 PermissionSheet
  *    通道，应答由 SessionManager 按 requestId 前缀 `browser:` 路由回本类；
  * 5. 以 stdio MCP server（零依赖脚本物化到 userData）形式向引擎暴露能力，
  *    工具调用经 loopback HTTP（Bearer token）回本类执行；
  * 6. 审计：只记摘要（动作类型/选择器或坐标/耗时/成功否）到 scope `browser`，
  *    截图、DOM、输入文本内容绝不落盘；compat-audit 通道不混用。
+ *
+ * 多会话隔离（sessionId → PageRef 分桶）：
+ * - 每会话独立标签页：同一 BrowserContext 内惰性 newPage，A navigate 不再
+ *   拽走 B 的页面；uid 注册表与快照底稿按会话分桶，A 导航不影响 B 的 uid；
+ * - 调用串行化：会话串行锁只包执行段（同会话整串排队、跨会话并发），审批
+ *   等待在锁外（A 等审批时 B 的同会话调用不被饿死）；
+ * - 生命周期：page close/crash 只清本桶；releaseSession(sessionId) 供
+ *   SessionManager 会话关闭时回收（关页/清桶/清授权记忆键/清锁残留）；
+ * - CDP 应用接管（computer launch cdp:true 委托）：attachCdpApp 经独立
+ *   connectOverCDP 连接把目标 Electron 应用 default context 的全部 page
+ *   注册进会话桶（origin='app'：首个 page 为活动页，其余窗口与后开 popup
+ *   经 context 'page' 事件自动入桶；page close 出桶，活动页被关落位剩余
+ *   page），与受管 Chrome 生命周期解耦；连接 disconnected 清场、
+ *   releaseSession/stop 断开连接但不杀目标应用进程；
+ * - getState 的页面信息/截图取「最近一次有工具活动的会话」的桶
+ *   （focusSessionId），面板据此给非当前会话的页面打标签。
  *
  * 回滚：全部代码集中在 src/main/browser/，settings.browserUse=false 时
  * ensure() 直接抛错、引擎侧不注册 MCP —— 零侵入。
@@ -24,7 +42,7 @@ import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 
 import { app, type WebContents } from 'electron';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 
 import { IPC } from '@shared/ipc';
@@ -36,27 +54,50 @@ import type {
   BrowserToolTier,
   EngineEventEnvelope,
   EngineId,
+  PermissionMode,
 } from '@shared/types';
 
 import type { SettingsStore } from '../config/settings';
+import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { log } from '../log/logger';
 import { BrowserHost } from './BrowserHost';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
 import {
   BUDGET,
   BROWSER_TOOLS,
+  GrantMemory,
   decideGate,
+  grantKey,
+  isAutoApproveMode,
   isSensitiveTarget,
   summarizeArgs,
   toolDef,
   truncate,
   type BrowserToolDef,
 } from './policy';
+import {
+  ATTR_WHITELIST,
+  UidRegistry,
+  isPasswordField,
+  renderSnapshot,
+  searchSnapshot,
+  type SnapNode,
+} from './snapshot';
 
 const APPROVAL_TIMEOUT_MS = 120_000;
 const ACTION_HISTORY_MAX = 100;
 const CALL_BODY_MAX = 64 * 1024;
 const TOOL_TIMEOUT_MS = 30_000;
+
+/** CDP 接管：等待应用窗口出现的上限/轮询间隔（窗口未就绪时应用可能仍在加载）。 */
+const APP_ATTACH_WAIT_MS = 5_000;
+const APP_ATTACH_POLL_MS = 250;
+
+/** 写动作后等待策略：导航监听窗口 → domcontentloaded 封顶 → DOM 静默。禁用 networkidle。 */
+const NAV_WATCH_MS = 100;
+const NAV_LOAD_CAP_MS = 10_000;
+const DOM_QUIET_MS = 100;
+const DOM_QUIET_CAP_MS = 3_000;
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -68,10 +109,66 @@ interface PendingApproval {
   sessionId: string;
   resolve: (approved: boolean) => void;
   timer: NodeJS.Timeout;
+  /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
+  memKey?: string;
 }
 
-/** 审批卡外发知悉所需的会话信息（由 SessionManager 侧注入解析器）。 */
-type SessionInfoResolver = (sessionId: string) => { engine: EngineId } | undefined;
+/** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。 */
+type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean } | undefined;
+
+/**
+ * 会话标签页桶（sessionId → PageRef）：每会话独立的页面句柄 + 页面信息 +
+ * uid 注册表/快照底稿。多会话并发时 A 导航不再拽走 B 的页面、B 的 uid 不失效。
+ * 惰性创建（首个工具调用时在同一 BrowserContext newPage），releaseSession 回收。
+ * origin='app'（CDP 接管）时桶内持有多页（appPages）：ref.page 始终是「活动页」
+ * —— 面板截图/页面状态与全部工具动作都作用于它；活动页被关时落位桶内剩余页。
+ */
+interface PageRef {
+  page: Page | undefined;
+  /** 惰性创建去重：并发首个调用共享同一次 newPage()（防重复开页）。 */
+  creating: Promise<Page> | undefined;
+  pageUrl: string | undefined;
+  pageTitle: string | undefined;
+  screenshot: string | undefined;
+  /** 页面来源：'browser' = 受管 Chrome 标签页（默认）；'app' = CDP 接管的桌面应用窗口。 */
+  origin: 'browser' | 'app' | undefined;
+  /** origin='app' 时的应用名（launch 目标 basename；list_pages/日志标注用）。 */
+  appLabel: string | undefined;
+  /** origin='app' 时接管连接 context 内的全部页面（含活动页）：attach 时
+   *  contexts()[0].pages() 全量入桶，应用新开窗口/popup 经 context 'page'
+   *  事件自动入桶，page close/crash 出桶；断开/回收时整桶清空。
+   *  受管桶（origin='browser'）恒为空集 —— 单页语义不变。 */
+  readonly appPages: Set<Page>;
+  /** uid ↔ `${loaderId}_${backendNodeId}` 注册表（按会话分桶，跨快照稳定，每轮快照 prune；
+   *  绑定活动页 —— 活动页切换即清表，见 repointAppPage）。 */
+  readonly uidRegistry: UidRegistry;
+  /** 最近一次快照的页面（换页即重置桶内注册表与快照文本）。 */
+  snapPage: Page | undefined;
+  /** 最近一次 snapshot 文本（find 的搜索底稿，按会话存）。 */
+  lastSnapshotText: string | undefined;
+}
+
+/** CDP 接管的桌面应用连接（port 归一桶：cdpApps 的 key=调试端口，同端口重复 attach 幂等）。 */
+interface CdpAppRef {
+  browser: Browser;
+  sessionId: string;
+  port: number;
+  label: string;
+  pid: number | undefined;
+  /** context 'page' 监听摘除（disconnected/releaseSession/stop 时调用，防监听泄漏）。 */
+  offPage: () => void;
+}
+
+/** attachCdpApp 入参契约（ComputerService.attachCdpApp 委托的调用形状）。 */
+interface AttachCdpRequest {
+  port: number;
+  label: string;
+  pid?: number;
+  sessionId: string;
+}
+
+/** attachCdpApp 返回契约（与 ComputerService.attachCdpApp 委托签名对齐）。 */
+type AttachCdpResult = { ok: true } | { ok: false; error: string };
 
 export class BrowserService {
   private readonly host = new BrowserHost();
@@ -80,10 +177,18 @@ export class BrowserService {
   private error: string | undefined;
 
   private pwBrowser: Browser | undefined;
-  private page: Page | undefined;
-  private pageUrl: string | undefined;
-  private pageTitle: string | undefined;
-  private screenshot: string | undefined;
+  /** sessionId → 标签页桶（页面/uid/快照全按会话隔离）。 */
+  private readonly pages = new Map<string, PageRef>();
+  /** CDP 接管的桌面应用连接（调试端口 → 连接；与受管 Chrome 的 pwBrowser 相互独立）。 */
+  private readonly cdpApps = new Map<number, CdpAppRef>();
+  /** 进行中的接管（同端口并发 attach 去重，共享同一次连接建立）。 */
+  private readonly attachingCdp = new Map<number, Promise<AttachCdpResult>>();
+  /** attach 时等待应用窗口出现的上限（可测接缝：测试覆写缩短/清零）。 */
+  private appAttachWaitMs = APP_ATTACH_WAIT_MS;
+  /** 最近一次有工具活动的会话（getState 的页面信息/截图取自它的桶）。 */
+  private focusSessionId: string | undefined;
+  /** 会话串行锁（promise 链尾）：同会话工具执行整串排队，跨会话并发放行。 */
+  private readonly locks = new Map<string, Promise<void>>();
   private actions: BrowserActionRecord[] = [];
   private seq = 0;
 
@@ -91,9 +196,15 @@ export class BrowserService {
   private httpPort = 0;
   private readonly token = randomBytes(16).toString('hex');
   private readonly pending = new Map<string, PendingApproval>();
+  /** 「本会话允许」授权记忆（内存态，stop 清空；键见 policy.grantKey）。 */
+  private readonly grants = new GrantMemory();
   private sessionInfo: SessionInfoResolver | undefined;
 
-  constructor(private readonly settings: SettingsStore) {}
+  constructor(private readonly settings: SettingsStore) {
+    // Chrome 进程退出（用户手关窗口/崩溃）→ 状态同步 off + 会话桶清场；
+    // 下一次工具调用由 execute() 的 ensure 自动重拉，无需用户手动点开关。
+    this.host.setExitHook(() => this.onChromeGone());
+  }
 
   attach(target: WebContents): void {
     this.target = target;
@@ -107,11 +218,14 @@ export class BrowserService {
   // ------------------------------------------------------------ 状态面板
 
   getState(): BrowserPanelState {
+    // 页面信息/截图取「最近一次有工具活动的会话」的桶；桶已回收则不带焦点。
+    const focus = this.focusSessionId !== undefined ? this.pages.get(this.focusSessionId) : undefined;
     return {
       status: this.status,
-      pageTitle: this.pageTitle,
-      pageUrl: this.pageUrl,
-      screenshot: this.screenshot,
+      ...(focus && this.focusSessionId !== undefined ? { focusSessionId: this.focusSessionId } : {}),
+      pageTitle: focus?.pageTitle,
+      pageUrl: focus?.pageUrl,
+      screenshot: focus?.screenshot,
       actions: [...this.actions].reverse(),
       error: this.error,
     };
@@ -155,7 +269,20 @@ export class BrowserService {
     return this.getState();
   }
 
-  /** 关停（幂等）：拒掉挂起审批 → 断 CDP → 关 HTTP → 树杀 Chrome。 */
+  /** 受管 Chrome 进程退出（用户手关窗口/崩溃）：CDP 与全部会话桶清场、状态回
+   *  off，面板即时反映；下一次 execute() 经 ensure 自动重拉。stop() 路径已清场
+   *  时早退（幂等）。 */
+  private onChromeGone(): void {
+    if (!this.pwBrowser && this.status !== 'running') return;
+    log.warn('browser', 'managed chrome exited; reset to off (auto-relaunch on next call)', {});
+    this.pwBrowser = undefined;
+    this.clearManagedBuckets();
+    if (this.status === 'running') this.status = 'off';
+    this.error = undefined;
+    this.pushState();
+  }
+
+  /** 关停（幂等）：拒掉挂起审批 → 断 CDP → 全部会话桶/锁清场 → 关 HTTP → 树杀 Chrome。 */
   async stop(): Promise<void> {
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
@@ -163,13 +290,24 @@ export class BrowserService {
       this.emitResolved(p.sessionId, id, undefined);
     }
     this.pending.clear();
+    this.grants.clear();
     try {
       await this.pwBrowser?.close();
     } catch {
       /* 已断开 */
     }
     this.pwBrowser = undefined;
-    this.page = undefined;
+    // CDP 接管的 app 连接一并断开（connectOverCDP 的 close 只拆 WebSocket
+    // 连接，不杀目标应用进程 —— 见 attachCdpApp 注释）；context 'page' 监听随摘。
+    for (const [port, appRef] of this.cdpApps) {
+      this.cdpApps.delete(port);
+      appRef.offPage();
+      await appRef.browser.close().catch(() => undefined);
+    }
+    this.pages.clear();
+    this.focusSessionId = undefined;
+    // 在途执行段随浏览器关闭自然失败收尾；链尾自愈清理有恒等守卫，直接清场无残留。
+    this.locks.clear();
     await new Promise<void>((r) => (this.http ? this.http.close(() => r()) : r()));
     this.http = undefined;
     this.httpPort = 0;
@@ -180,16 +318,202 @@ export class BrowserService {
     }
     this.host.stop();
     this.status = 'off';
-    this.pageUrl = undefined;
-    this.pageTitle = undefined;
     log.info('browser', 'service stopped');
+    this.pushState();
+  }
+
+  /**
+   * 会话回收（SessionManager 会话关闭时接线调用；幂等）：
+   * 拒掉该会话挂起审批 → 清它的「本会话允许」记忆键 → 关闭该会话标签页并清
+   * uid/快照桶 → 等串行锁在途段收尾后清残留。其他会话的页面与授权不受影响。
+   */
+  async releaseSession(sessionId: string): Promise<void> {
+    if (!sessionId) return;
+    // 1) 挂起审批按拒绝收尾（卡片不再悬置；对应 execute 走拒绝路径退出）。
+    for (const [id, p] of this.pending) {
+      if (p.sessionId !== sessionId) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      p.resolve(false);
+      this.emitResolved(p.sessionId, id, undefined);
+    }
+    // 2) 「本会话允许」记忆按 sessionId 前缀清键。
+    this.grants.deletePrefix(`${sessionId}|`);
+    // 3) 关标签页 + 清桶（先关页让在途执行段快速失败，再清桶；在途 newPage 也兜底关掉）。
+    //    app 桶只断开接管不关页面 —— page.close 会连目标应用的窗口一起关掉。
+    const ref = this.pages.get(sessionId);
+    if (ref) {
+      this.pages.delete(sessionId);
+      let page = ref.page;
+      if (!page && ref.creating) page = await ref.creating.catch(() => undefined);
+      const appOwned = ref.origin === 'app';
+      this.resetRef(ref);
+      if (!appOwned && page && !page.isClosed()) await page.close().catch(() => undefined);
+    }
+    // 3b) 该会话的 CDP 接管连接随会话回收：断开连接但不杀目标应用进程
+    //     （context 'page' 监听随摘；桶内全部 app 页句柄随上面 pages.delete 失效）。
+    for (const [port, appRef] of this.cdpApps) {
+      if (appRef.sessionId !== sessionId) continue;
+      this.cdpApps.delete(port);
+      appRef.offPage();
+      await appRef.browser.close().catch(() => undefined);
+    }
+    if (this.focusSessionId === sessionId) this.focusSessionId = undefined;
+    // 4) 串行锁残留：等在途执行段收尾后清链尾（无在途即无操作）。
+    const tail = this.locks.get(sessionId);
+    if (tail) {
+      await tail;
+      if (this.locks.get(sessionId) === tail) this.locks.delete(sessionId);
+    }
+    log.info('browser', 'session released', { sessionId });
     this.pushState();
   }
 
   private async ensurePw(port: number): Promise<void> {
     if (this.pwBrowser?.isConnected()) return;
     this.pwBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-    this.page = undefined;
+    // 重连后旧标签页全灭：受管会话桶失效（uid 随旧页面一并作废）；app 桶走独立连接不受影响。
+    this.clearManagedBuckets();
+  }
+
+  /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。 */
+  private resetRef(ref: PageRef): void {
+    ref.page = undefined;
+    ref.creating = undefined;
+    ref.pageUrl = undefined;
+    ref.pageTitle = undefined;
+    ref.origin = undefined;
+    ref.appLabel = undefined;
+    ref.appPages.clear();
+    ref.uidRegistry.clear();
+    ref.snapPage = undefined;
+    ref.lastSnapshotText = undefined;
+  }
+
+  /** 取/建会话桶（只建数据结构不开页；page 由 sessionPage 惰性创建）。 */
+  private refFor(sessionId: string): PageRef {
+    let ref = this.pages.get(sessionId);
+    if (!ref) {
+      ref = {
+        page: undefined,
+        creating: undefined,
+        pageUrl: undefined,
+        pageTitle: undefined,
+        screenshot: undefined,
+        origin: undefined,
+        appLabel: undefined,
+        appPages: new Set(),
+        uidRegistry: new UidRegistry(),
+        snapPage: undefined,
+        lastSnapshotText: undefined,
+      };
+      this.pages.set(sessionId, ref);
+    }
+    return ref;
+  }
+
+  /** 取该会话的活动标签页：桶内有活页复用，否则认领未被占用的已开页
+   *  （如 Chrome 初始空白页），都没有则在同一 BrowserContext newPage；
+   *  并发首个调用共享同一次创建。固定视口兼作截图降分辨率。
+   *  app 桶（origin='app'）活动页已关但 close 事件未投递（竞态）时，先落位
+   *  桶内剩余活页 —— 不直接回落受管标签页，保持接管语义。 */
+  private sessionPage(sessionId: string, ref: PageRef): Promise<Page> {
+    if (ref.page && !ref.page.isClosed()) return Promise.resolve(ref.page);
+    if (ref.origin === 'app') {
+      const next = this.repointAppPage(sessionId, ref);
+      if (next) return Promise.resolve(next);
+    }
+    if (!ref.creating) {
+      ref.creating = (async () => {
+        const claimed = new Set<Page>();
+        for (const r of this.pages.values()) if (r.page) claimed.add(r.page);
+        const page =
+          this.context().pages().find((p) => !p.isClosed() && !claimed.has(p)) ?? (await this.context().newPage());
+        await page.setViewportSize(BUDGET.viewport).catch(() => undefined);
+        page.on('close', () => this.onPageGone(sessionId, ref, page));
+        page.on('crash', () => this.onPageGone(sessionId, ref, page));
+        ref.page = page;
+        ref.origin = 'browser';
+        return page;
+      })().finally(() => {
+        ref.creating = undefined;
+      });
+    }
+    return ref.creating;
+  }
+
+  /** app 页入桶（attach 全量入桶与 context 'page' 事件自动入桶共用）：挂
+   *  close/crash 出桶监听。桶已回收/已非 app 接管（断开/回收竞态）、重复页、
+   *  已关页一律忽略；入桶不挪动活动页指针。 */
+  private adoptAppPage(sessionId: string, ref: PageRef, page: Page): boolean {
+    if (this.pages.get(sessionId) !== ref || ref.origin !== 'app') return false;
+    if (page.isClosed() || ref.appPages.has(page)) return false;
+    ref.appPages.add(page);
+    page.on('close', () => this.onPageGone(sessionId, ref, page));
+    page.on('crash', () => this.onPageGone(sessionId, ref, page));
+    return true;
+  }
+
+  /** app 桶活动页落位：清出已关页，活动页缺失/已关时指针落到桶内剩余活页。
+   *  换页即清 uid 注册表与快照底稿 —— uid 回指（clickByUid/fillByUid）走当前
+   *  活动页的 CDP 会话 resolveNode，只有对活动页产生快照时分配的 uid 才有效；
+   *  多页并存时各页 backendNodeId 空间独立，换页不清表会跨页误解析。
+   *  返回落位后的活动页；桶空返回 undefined（调用侧整桶重置/惰性回落）。 */
+  private repointAppPage(sessionId: string, ref: PageRef): Page | undefined {
+    for (const p of [...ref.appPages]) if (p.isClosed()) ref.appPages.delete(p);
+    if (ref.page && !ref.page.isClosed() && ref.appPages.has(ref.page)) return ref.page;
+    const next = [...ref.appPages].find((p) => !p.isClosed());
+    if (!next) return undefined;
+    ref.page = next;
+    ref.uidRegistry.clear();
+    ref.snapPage = undefined;
+    ref.lastSnapshotText = undefined;
+    ref.pageUrl = next.url();
+    ref.pageTitle = undefined;
+    void this.refreshPageInfo(ref, next).then(() => {
+      if (this.pages.get(sessionId) === ref && ref.page === next && this.focusSessionId === sessionId) this.pushState();
+    });
+    return next;
+  }
+
+  /** 标签页关闭/崩溃事件：受管桶整桶重置（不影响其他会话）；app 多页桶只把
+   *  该页清出桶，活动页被关时落位剩余页，桶空才整桶重置（语义同单页：下次
+   *  调用回落受管标签页）。焦点桶变动时推送面板。 */
+  private onPageGone(sessionId: string, ref: PageRef, page: Page): void {
+    if (ref.origin === 'app') {
+      const wasActive = ref.page === page;
+      if (!ref.appPages.delete(page)) return; // 不在桶内：桶已回收/竞态已清，旧事件忽略
+      if (this.repointAppPage(sessionId, ref)) {
+        log.info('browser', 'cdp app page closed/crashed, removed from bucket', { sessionId, active: wasActive });
+        if (this.pages.get(sessionId) === ref && this.focusSessionId === sessionId) this.pushState();
+        return;
+      }
+      // 桶空：落入下面整桶重置
+    } else if (ref.page !== page) {
+      return; // 桶已换页/已回收（releaseSession），旧事件不处理
+    }
+    this.resetRef(ref);
+    log.info('browser', 'session tab closed/crashed, bucket reset', { sessionId });
+    if (this.pages.get(sessionId) === ref && this.focusSessionId === sessionId) this.pushState();
+  }
+
+  /**
+   * 会话串行锁（promise 链）：同会话执行段整串排队，跨会话各有链条并发放行。
+   * 只包执行段 —— 审批等待在锁外（A 等审批时 B 的同会话调用不被饿死）。
+   * 链尾吞错保链条不断、自愈清理（无排队的会话不留残留条目）。
+   */
+  private withLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.locks.get(sessionId) ?? Promise.resolve();
+    const run = prev.then(fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.locks.set(sessionId, tail);
+    void tail.then(() => {
+      if (this.locks.get(sessionId) === tail) this.locks.delete(sessionId);
+    });
+    return run;
   }
 
   private context(): BrowserContext {
@@ -199,13 +523,123 @@ export class BrowserService {
     return ctx;
   }
 
-  /** 取当前活动页：优先复用已开页，没有则新建；固定视口兼作截图降分辨率。 */
-  private async currentPage(): Promise<Page> {
-    if (this.page && !this.page.isClosed()) return this.page;
-    const pages = this.context().pages();
-    this.page = pages.find((p) => !p.isClosed()) ?? (await this.context().newPage());
-    await this.page.setViewportSize(BUDGET.viewport).catch(() => undefined);
-    return this.page;
+  // ------------------------------------------------------------ CDP 应用接管（computer launch cdp:true 委托）
+
+  /**
+   * computer use launch cdp:true 的 CDP 接管委托（index.ts 装配区接线）：
+   * connectOverCDP 连到目标 Electron 应用的调试端口，把 default context 的
+   * 全部 page 注册进请求会话的页面桶（origin='app'：首个 page 保持「主 page」
+   * 活动页语义，其余窗口同桶；应用后续新开窗口/popup 经 context 'page' 事件
+   * 自动入桶）——此后该会话的 browser 工具
+   * （snapshot/find/click/fill/evaluate_script/take_screenshot 等）
+   * 直接作用于应用窗口，复用现有按页分发逻辑。
+   *
+   * 信任边界：本方法不校验调用者 —— port 只来自用户会话里显式的 launch
+   * cdp:true 动作（ComputerService 选空闲端口并给目标进程追加
+   * --remote-debugging-port 启动），且只连 127.0.0.1 loopback，不接受任意地址。
+   * 幂等：同端口已接管且连接健在时直接 ok（不重复建连、不动页面桶）。
+   */
+  async attachCdpApp(req: AttachCdpRequest): Promise<AttachCdpResult> {
+    if (!req.sessionId) return { ok: false, error: '缺少 sessionId' };
+    if (!this.settings.get().browserUse) {
+      return { ok: false, error: 'browser use 未开启（settings.browserUse=false）：CDP 接管依赖 browser 工具集，请在设置中打开后重试' };
+    }
+    const existing = this.cdpApps.get(req.port);
+    if (existing && existing.browser.isConnected()) return { ok: true };
+    if (existing) {
+      existing.offPage(); // 断线残留：旧 context 'page' 监听随摘，重接走下面全新建立
+      this.cdpApps.delete(req.port);
+    }
+    // 同端口并发 attach 共享同一次连接建立（computer 侧重试/重复触发去重）。
+    const inflight = this.attachingCdp.get(req.port);
+    if (inflight) return inflight;
+    const task = this.doAttachCdpApp(req).finally(() => this.attachingCdp.delete(req.port));
+    this.attachingCdp.set(req.port, task);
+    return task;
+  }
+
+  private async doAttachCdpApp(req: AttachCdpRequest): Promise<AttachCdpResult> {
+    let appBrowser: Browser;
+    try {
+      appBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${req.port}`);
+    } catch (err) {
+      log.warn('browser', 'cdp app attach failed: connect over CDP', { port: req.port, label: req.label, sessionId: req.sessionId });
+      return { ok: false, error: `CDP 连接失败（127.0.0.1:${req.port}）：${err instanceof Error ? err.message : String(err)}` };
+    }
+    // default context 的全部 page 都纳入接管：首个 page 保持「主 page」（活动页）
+    // 语义，多窗口应用的其余 page 同桶同 origin='app'；窗口未就绪（应用仍在
+    // 加载）时轮询重试，上限 ~5s。
+    const deadline = Date.now() + this.appAttachWaitMs;
+    let ctx = appBrowser.contexts()[0];
+    let bucketPages = ctx?.pages().filter((p) => !p.isClosed()) ?? [];
+    while (!bucketPages.length && Date.now() < deadline) {
+      await sleep(APP_ATTACH_POLL_MS);
+      ctx = appBrowser.contexts()[0];
+      bucketPages = ctx?.pages().filter((p) => !p.isClosed()) ?? [];
+    }
+    if (!ctx || !bucketPages.length) {
+      await appBrowser.close().catch(() => undefined);
+      log.warn('browser', 'cdp app attach failed: no page within wait budget', { port: req.port, label: req.label, sessionId: req.sessionId });
+      return { ok: false, error: '未找到可接管页面' };
+    }
+
+    const ref = this.refFor(req.sessionId);
+    // 与在途的受管标签页创建串行化，避免桶内页面被晚到的 newPage 覆写。
+    if (ref.creating) await ref.creating.catch(() => undefined);
+    const main = bucketPages[0]!;
+    ref.page = main;
+    ref.origin = 'app';
+    ref.appLabel = req.label;
+    ref.pageUrl = main.url();
+    ref.pageTitle = (await main.title().catch(() => '')) || req.label;
+    // 注意：不 setViewportSize —— 应用窗口尺寸归用户/应用自己管。
+    for (const p of bucketPages) this.adoptAppPage(req.sessionId, ref, p);
+    // 应用后续新开窗口/popup 自动入桶（同 origin='app'，同会话，不抢活动页）；
+    // 断开/回收时经 CdpAppRef.offPage 摘除，防监听泄漏。
+    const onCtxPage = (p: Page) => {
+      if (this.adoptAppPage(req.sessionId, ref, p)) {
+        log.info('browser', 'cdp app new page adopted', { port: req.port, label: req.label, sessionId: req.sessionId });
+      }
+    };
+    ctx.on('page', onCtxPage);
+    appBrowser.on('disconnected', () => this.onCdpAppGone(req.port));
+    this.cdpApps.set(req.port, {
+      browser: appBrowser,
+      sessionId: req.sessionId,
+      port: req.port,
+      label: req.label,
+      pid: req.pid,
+      offPage: () => ctx.off('page', onCtxPage),
+    });
+    this.focusSessionId = req.sessionId;
+    log.info('browser', 'cdp app attached', { port: req.port, label: req.label, pid: req.pid, sessionId: req.sessionId, pages: bucketPages.length });
+    this.pushState();
+    return { ok: true };
+  }
+
+  /** CDP 接管连接断开（目标应用退出/调试端口被关）：摘 context 'page' 监听、
+   *  清连接与归属会话的 app 桶（桶内全部 app 页）、面板推送。清场模式比照
+   *  onChromeGone，但只及该连接归属的会话桶 —— 受管 Chrome 与其他会话不受
+   *  影响。releaseSession/stop 已清场时早退（幂等）。 */
+  private onCdpAppGone(port: number): void {
+    const appRef = this.cdpApps.get(port);
+    if (!appRef) return;
+    this.cdpApps.delete(port);
+    appRef.offPage();
+    const ref = this.pages.get(appRef.sessionId);
+    if (ref && ref.origin === 'app') this.resetRef(ref);
+    log.warn('browser', 'cdp app disconnected', { port, label: appRef.label, sessionId: appRef.sessionId });
+    this.pushState();
+  }
+
+  /** 受管 Chrome 断连/重连时的桶清场：只清受管页面桶 —— CDP 接管的 app 页面
+   *  走独立连接，不受受管 Chrome 生命周期影响；焦点桶被清时焦点让位。 */
+  private clearManagedBuckets(): void {
+    for (const [sid, ref] of this.pages) {
+      if (ref.origin === 'app') continue;
+      this.pages.delete(sid);
+    }
+    if (this.focusSessionId !== undefined && !this.pages.has(this.focusSessionId)) this.focusSessionId = undefined;
   }
 
   // ------------------------------------------------------------ MCP 注册面
@@ -247,20 +681,14 @@ export class BrowserService {
     return file;
   }
 
-  /** codex `-c mcp_servers.*` 配置覆盖参数（TOML 值；spawn 走 argv 无 shell 转义）。 */
+  /** codex `-c mcp_servers.*` 配置覆盖参数（值一律 smol-toml 序列化，见
+   *  mcpProjection；spawn 走 argv 无 shell 转义）。 */
   codexConfigArgs(sessionId: string): string[] {
-    const env = this.mcpEnv(sessionId);
-    const envTable = Object.entries(env)
-      .map(([k, v]) => `${k}=${tomlBasic(v)}`)
-      .join(',');
-    return [
-      '-c',
-      `mcp_servers.${MCP_SERVER_NAME.replaceAll('-', '_')}.command=${tomlBasic(process.execPath)}`,
-      '-c',
-      `mcp_servers.${MCP_SERVER_NAME.replaceAll('-', '_')}.args=[${tomlBasic(this.mcpScriptPath())}]`,
-      '-c',
-      `mcp_servers.${MCP_SERVER_NAME.replaceAll('-', '_')}.env={${envTable}}`,
-    ];
+    return codexMcpOverrideArgs(MCP_SERVER_NAME, {
+      command: process.execPath,
+      args: [this.mcpScriptPath()],
+      env: this.mcpEnv(sessionId),
+    });
   }
 
   /** 未接线的引擎面（opencode 共享 server / antigravity / kimi-KAP）—— 降级记录。 */
@@ -310,7 +738,7 @@ export class BrowserService {
 
   /** 物化 MCP server 脚本（内容比对后幂等覆写，版本升级自动刷新）。 */
   private materializeMcpScript(): void {
-    const file = this.mcpScriptPath();
+    const file = join(this.mcpDir(), 'server.mjs');
     const stale = !existsSync(file) || readFileSync(file, 'utf8') !== MCP_SERVER_SCRIPT;
     if (stale) writeFileSync(file, MCP_SERVER_SCRIPT, 'utf8');
   }
@@ -364,7 +792,8 @@ export class BrowserService {
 
   /**
    * 所有动作执行的必经路径（MCP 转发 / 未来面板直调都走这里）：
-   * 分级闸口 → 审批（如需要）→ playwright 执行 → 摘要审计 + 历史 + 状态推送。
+   * 分级闸口 → 审批（如需要，不持锁）→ 执行段（会话串行锁内 playwright 执行）
+   * → 摘要审计 + 历史 + 状态推送。
    */
   async execute(sessionId: string, name: string, args: Record<string, unknown>): Promise<ToolResult> {
     const def = toolDef(name);
@@ -376,6 +805,8 @@ export class BrowserService {
     let ok = false;
     let error: string | undefined;
     try {
+      // 双保险：状态漏同步时（exit 钩子之外的路径）当场发现 CDP 断连就清场重拉。
+      if (this.status === 'running' && !this.pwBrowser?.isConnected()) this.onChromeGone();
       if (this.status !== 'running') await this.ensure();
       if (this.status !== 'running') {
         error = `受管浏览器未就绪：${this.error ?? this.status}`;
@@ -384,80 +815,422 @@ export class BrowserService {
 
       const gate = decideGate(def, args, this.settings.get().browserNavWhitelist);
       if (gate.decision === 'approve') {
-        const approved = await this.requestApproval(sessionId, def, args, summary, gate.reason);
-        if (!approved) {
-          error = '用户拒绝或审批超时';
-          return textResult(`动作被拒绝：${summary}`, true);
+        const memKey = grantKey(sessionId, def, args);
+        const sessInfo = this.sessionInfo?.(sessionId);
+        const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
+        const remembered = !!memKey && this.grants.has(memKey);
+        // 敏感目标（password/支付字段）是安全底线：不吃记忆与免审批档，仍逐次
+        // 审批。仅在可能直通时才探测（探测需触页取元素属性，有成本；走审批时
+        // buildPreview 会再探一次用于卡片高亮）。
+        if ((autoMode || remembered) && !(await this.probeActionSensitive(sessionId, def, args))) {
+          if (autoMode) {
+            log.info('browser', '免审批档直通：跳过审批直接执行', { tool: def.name, tier: def.tier, mode: sessInfo?.permissionMode, sessionId });
+          } else {
+            log.debug('browser', 'session 记忆命中：跳过审批直接执行', { tool: def.name, memKey });
+          }
+        } else {
+          const approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey);
+          if (!approved) {
+            error = '用户拒绝或审批超时';
+            return textResult(`动作被拒绝：${summary}`, true);
+          }
         }
       }
 
-      const result = await this.run(def, args);
+      // 执行段持会话串行锁：同会话整串排队、跨会话并发；审批等待在锁外。
+      const result = await this.withLock(sessionId, async () => {
+        if (sessionId) this.focusSessionId = sessionId;
+        return this.run(sessionId, def, args);
+      });
       ok = !result.isError;
       if (!ok) error = result.content[0]?.type === 'text' ? result.content[0].text : '执行失败';
       return result;
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
-      // CDP 断连（用户手关了 Chrome 等）→ 重置连接态，下次调用重新拉起。
+      // 断连分级：浏览器进程没了（用户手关 Chrome 等）→ 全部会话桶失效；
+      // 单标签页关闭/崩溃 → 只清该会话桶，下次调用惰性重建。
       if (/closed|disconnected|crash/i.test(error)) {
-        this.pwBrowser = undefined;
-        this.page = undefined;
+        if (!this.pwBrowser?.isConnected()) {
+          this.pwBrowser = undefined;
+          this.clearManagedBuckets();
+        } else {
+          const ref = this.pages.get(sessionId);
+          if (ref) this.resetRef(ref);
+        }
       }
       return textResult(`执行失败：${error}`, true);
     } finally {
-      this.recordAction(def, summary, Date.now() - startedAt, ok, error);
+      this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
     }
   }
 
-  /** playwright 执行体 —— 每个分支只做动作 + 返回预算内回执，绝不采集页面正文。 */
-  private async run(def: BrowserToolDef, args: Record<string, unknown>): Promise<ToolResult> {
-    const page = await this.currentPage();
+  /** playwright 执行体 —— 每个分支只做动作 + 返回预算内回执，页面正文仅经
+   *  snapshot（压缩可访问性树）有限下发。页面/uid/快照全走该会话的桶。 */
+  private async run(sessionId: string, def: BrowserToolDef, args: Record<string, unknown>): Promise<ToolResult> {
+    const ref = this.refFor(sessionId);
+    const page = await this.sessionPage(sessionId, ref);
     const timeout = TOOL_TIMEOUT_MS;
     switch (def.name) {
       case 'navigate_page': {
         const url = String(args.url ?? '');
         if (!/^https?:\/\//i.test(url)) return textResult('仅允许 http(s) 导航（file:/javascript: 等被禁止）', true);
         await page.goto(url, { waitUntil: 'domcontentloaded', timeout });
-        await this.refreshPageInfo(page);
-        return textResult(truncate(`已导航到 ${page.url()}（${this.pageTitle ?? ''}）`, BUDGET.confirmMaxChars));
+        await this.refreshPageInfo(ref, page);
+        return textResult(truncate(`已导航到 ${page.url()}（${ref.pageTitle ?? ''}）`, BUDGET.confirmMaxChars));
+      }
+      case 'snapshot': {
+        const text = await this.buildSnapshot(ref, page, args);
+        return textResult(text);
+      }
+      case 'find': {
+        const query = String(args.query ?? '');
+        if (!query) return textResult('find 需要 query 参数', true);
+        if (!ref.lastSnapshotText) return textResult('尚无快照可搜索：请先调用 snapshot', true);
+        let found;
+        try {
+          found = searchSnapshot(ref.lastSnapshotText, query, {
+            regex: args.regex === true,
+            maxChars: BUDGET.findResultMaxChars,
+          });
+        } catch (err) {
+          return textResult(`正则非法：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        if (!found.matches) return textResult('最近快照中无匹配行（可先重新 snapshot 再试）');
+        return textResult(found.text);
       }
       case 'click': {
+        const uid = typeof args.uid === 'number' ? args.uid : undefined;
         const selector = String(args.selector ?? '');
-        await page.click(selector, { timeout: 10_000 });
-        return textResult(`已点击 ${selector}`);
+        if (uid === undefined && !selector) return textResult('click 需要 uid 或 selector 参数', true);
+        if (uid !== undefined) {
+          const err = await this.clickByUid(ref, page, uid);
+          if (err) return textResult(err, true);
+        } else {
+          await page.click(selector, { timeout: 10_000 });
+        }
+        await this.waitAfterAction(ref, page);
+        const base = uid !== undefined ? `已点击 uid=${uid}` : `已点击 ${selector}`;
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
       case 'fill': {
+        const uid = typeof args.uid === 'number' ? args.uid : undefined;
         const selector = String(args.selector ?? '');
         const value = String(args.value ?? '');
-        await page.fill(selector, value, { timeout: 10_000 });
-        return textResult(`已输入 ${selector}（${value.length} 字符）`);
+        if (uid === undefined && !selector) return textResult('fill 需要 uid 或 selector 参数', true);
+        if (uid !== undefined) {
+          const err = await this.fillByUid(ref, page, uid, value);
+          if (err) return textResult(err, true);
+        } else {
+          await page.fill(selector, value, { timeout: 10_000 });
+        }
+        await this.waitAfterAction(ref, page);
+        const base = `已输入 ${uid !== undefined ? `uid=${uid}` : selector}（${value.length} 字符）`;
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
+      }
+      case 'fill_form': {
+        const fields = Array.isArray(args.fields) ? (args.fields as Array<Record<string, unknown>>) : [];
+        if (!fields.length) return textResult('fill_form 需要非空 fields 数组', true);
+        let filled = 0;
+        const failures: string[] = [];
+        for (const field of fields) {
+          const value = String(field?.value ?? '');
+          const uid = typeof field?.uid === 'number' ? field.uid : undefined;
+          const selector = typeof field?.selector === 'string' ? field.selector : '';
+          if (uid !== undefined) {
+            const err = await this.fillByUid(ref, page, uid, value);
+            if (err) {
+              failures.push(err);
+              continue;
+            }
+          } else if (selector) {
+            try {
+              await page.fill(selector, value, { timeout: 10_000 });
+            } catch (err) {
+              failures.push(`${selector}：${err instanceof Error ? err.message : String(err)}`);
+              continue;
+            }
+          } else {
+            failures.push('字段缺少 uid/selector');
+            continue;
+          }
+          filled++;
+        }
+        await this.waitAfterAction(ref, page);
+        const base =
+          `已批量填写 ${filled}/${fields.length} 个字段` +
+          (failures.length ? `；失败 ${failures.length} 个（首个：${truncate(failures[0] ?? '', 120)}）` : '');
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args), filled === 0);
       }
       case 'scroll_page': {
         const amount = typeof args.amount === 'number' ? args.amount : 600;
         const dx = args.direction === 'left' ? -amount : args.direction === 'right' ? amount : 0;
         const dy = args.direction === 'up' ? -amount : args.direction === 'down' || !args.direction ? amount : 0;
         await page.mouse.wheel(dx, dy);
-        return textResult(`已滚动 ${String(args.direction ?? 'down')} ${amount}px`);
+        await this.waitAfterAction(ref, page);
+        const base = `已滚动 ${String(args.direction ?? 'down')} ${amount}px`;
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
       case 'take_screenshot': {
         const data = await this.captureJpeg(page);
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
-        this.screenshot = `data:image/jpeg;base64,${data}`;
+        ref.screenshot = `data:image/jpeg;base64,${data}`;
         return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
       }
       case 'evaluate_script': {
         const script = String(args.script ?? '');
         const value: unknown = await page.evaluate(script);
+        await this.waitAfterAction(ref, page);
         const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
-        return textResult(truncate(text, BUDGET.evalResultMaxChars));
+        return textResult(await this.maybeAppendSnapshot(ref, page, truncate(text, BUDGET.evalResultMaxChars), args));
       }
       case 'list_pages': {
         const pages = this.context().pages();
         const titles = await Promise.all(pages.map((p) => p.title().catch(() => '')));
-        const list = pages.map((p, i) => ({ index: i, url: p.url(), title: titles[i] ?? '', active: p === page }));
+        const list: Array<Record<string, unknown>> = pages.map((p, i) => ({
+          index: i,
+          url: p.url(),
+          title: titles[i] ?? '',
+          active: p === page,
+          origin: 'browser',
+        }));
+        // 本会话 CDP 接管的桌面应用页面一并列出（桶内全部 page，不止活动页）：
+        // origin 'app' 标注桌面应用（区别于受管浏览器标签页），label 为应用名；
+        // active 标出当前选定页。
+        if (ref.origin === 'app') {
+          for (const p of [...ref.appPages]) {
+            if (p.isClosed()) continue;
+            list.push({
+              index: list.length,
+              url: p.url(),
+              title: await p.title().catch(() => ''),
+              active: p === page,
+              origin: 'app',
+              label: ref.appLabel ?? '',
+            });
+          }
+        }
         return textResult(JSON.stringify(list, null, 2));
       }
       default:
         return textResult(`未实现的工具：${def.name}`, true);
+    }
+  }
+
+  // ------------------------------------------------------------ 写后等待策略
+
+  /**
+   * 写动作后的统一等待：100ms 窗口监听是否触发导航 → 有则等 domcontentloaded
+   * （封顶 10s）→ 再等 DOM 稳定（MutationObserver 静默 100ms，上限 3s）。
+   * 明确禁用 networkidle（长连接/轮询页面永不收敛）。
+   */
+  private async waitAfterAction(ref: PageRef, page: Page): Promise<void> {
+    try {
+      const nav = page
+        .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: NAV_LOAD_CAP_MS })
+        .then(() => true)
+        .catch(() => false);
+      const triggered = await Promise.race([nav, sleep(NAV_WATCH_MS).then(() => false as const)]);
+      if (triggered) await nav;
+    } catch {
+      /* 页面在动作中关闭等，不阻塞回执 */
+    }
+    try {
+      // tsconfig.node 无 DOM lib：evaluate 走字符串形式，quietMs 为常量注入。
+      await Promise.race([
+        page.evaluate(`new Promise((resolve) => {
+          let timer;
+          const done = () => { observer.disconnect(); resolve(undefined); };
+          const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, ${DOM_QUIET_MS}); });
+          timer = setTimeout(done, ${DOM_QUIET_MS});
+          observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+        })`),
+        sleep(DOM_QUIET_CAP_MS),
+      ]);
+    } catch {
+      /* 导航中途 evaluate 失败等，不阻塞回执 */
+    }
+    await this.refreshPageInfo(ref, page);
+  }
+
+  // ------------------------------------------------------------ snapshot / uid 回指
+
+  /**
+   * CDP 采集 + 压缩渲染：Accessibility.getFullAXTree 拿可访问性树，
+   * DOM.getDocument{pierce:true} + Page.getFrameTree 折算每个 backendNodeId
+   * 的 loaderId（uid 键 `${loaderId}_${backendNodeId}`，跨快照稳定）与
+   * password 标记（value 一律剥离）。uid 分配走全量遍历 + prune，渲染再按
+   * depth/target/interestingOnly 裁剪 —— 被裁掉的节点 uid 依旧稳定。
+   * 注册表与快照底稿按会话分桶（ref），换页只重置本桶。app 多页桶内 uid
+   * 空间绑定活动页：快照只针对活动页采集，活动页切换（被关后落位，见
+   * repointAppPage）即清表 —— uid 回指始终走当前活动页的 CDP 会话，
+   * 不会跨页误解析。
+   */
+  private async buildSnapshot(ref: PageRef, page: Page, args: Record<string, unknown>): Promise<string> {
+    if (ref.snapPage !== page) {
+      ref.uidRegistry.clear();
+      ref.lastSnapshotText = undefined;
+    }
+    ref.snapPage = page;
+    // page.context() 而非 this.context()：app 页面归属独立 CDP 连接的上下文，
+    // 受管 Chrome 的 context 给不了它的 CDPSession。
+    const cdp = await page.context().newCDPSession(page);
+    try {
+      const [axRes, docRes, frameRes] = (await Promise.all([
+        cdp.send('Accessibility.getFullAXTree'),
+        cdp.send('DOM.getDocument', { depth: -1, pierce: true }),
+        cdp.send('Page.getFrameTree'),
+      ])) as [{ nodes: AxNodeWire[] }, { root: DomNodeWire }, { frameTree: FrameTreeWire }];
+      const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
+      const domInfo = new Map<number, { loaderId?: string; password: boolean }>();
+      collectDomInfo(docRes.root, frameRes.frameTree.frame.loaderId, loaderByFrame, domInfo);
+
+      const byId = new Map(axRes.nodes.map((n) => [n.nodeId, n]));
+      const isChild = new Set<string>();
+      for (const n of axRes.nodes) for (const c of n.childIds ?? []) isChild.add(c);
+      const roots = axRes.nodes.filter((n) => !isChild.has(n.nodeId)).flatMap((n) => this.axToSnap(n, byId, domInfo));
+
+      // uid 全量分配 + 清理消失节点（渲染裁剪不影响稳定性）。
+      const seen = new Set<string>();
+      const assignAll = (nodes: SnapNode[]): void => {
+        for (const n of nodes) {
+          if (n.key) seen.add(n.key);
+          assignAll(n.children);
+        }
+      };
+      assignAll(roots);
+      for (const key of seen) ref.uidRegistry.getOrAssign(key);
+      ref.uidRegistry.prune(seen);
+
+      const rendered = renderSnapshot(roots, ref.uidRegistry, {
+        depth: typeof args.depth === 'number' ? args.depth : undefined,
+        targetUid: typeof args.target === 'number' ? args.target : undefined,
+        interestingOnly: args.interestingOnly !== false,
+        maxChars: BUDGET.snapshotMaxChars,
+        valueMaxChars: BUDGET.snapshotValueMaxChars,
+      });
+      await this.refreshPageInfo(ref, page);
+      const header = `# url: ${ref.pageUrl ?? page.url()}\n# title: ${ref.pageTitle ?? ''}`;
+      const text = `${header}\n${rendered.text}`;
+      ref.lastSnapshotText = text;
+      return text;
+    } finally {
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  /** AX 节点 → SnapNode（ignored 节点跳过、子节点提升；password value 剥离）。 */
+  private axToSnap(
+    node: AxNodeWire,
+    byId: Map<string, AxNodeWire>,
+    domInfo: Map<number, { loaderId?: string; password: boolean }>,
+  ): SnapNode[] {
+    const children = (node.childIds ?? [])
+      .map((id) => byId.get(id))
+      .filter((c): c is AxNodeWire => !!c)
+      .flatMap((c) => this.axToSnap(c, byId, domInfo));
+    if (node.ignored) return children;
+
+    const props: Record<string, unknown> = {};
+    for (const p of node.properties ?? []) props[p.name] = p.value?.value;
+    const backend = node.backendDOMNodeId;
+    const info = backend !== undefined ? domInfo.get(backend) : undefined;
+    const attrs: SnapNode['attrs'] = {};
+    for (const [k, v] of Object.entries(props)) {
+      if (!ATTR_WHITELIST.has(k)) continue;
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') attrs[k] = v;
+    }
+    const rawValue = node.value?.value;
+    const value = isPasswordField(info?.password ? 'password' : undefined, props.protected)
+      ? undefined
+      : rawValue === undefined || rawValue === null
+        ? undefined
+        : String(rawValue);
+    return [
+      {
+        key: backend !== undefined && info?.loaderId ? `${info.loaderId}_${backend}` : undefined,
+        role: axValueText(node.role),
+        name: axValueText(node.name),
+        value,
+        attrs,
+        children,
+      },
+    ];
+  }
+
+  /** uid → DOM.resolveNode → objectId；失效时抛带「重新 snapshot」引导的错。 */
+  private async resolveUidObject(ref: PageRef, cdp: CDPSession, uid: number): Promise<string> {
+    const key = ref.uidRegistry.resolve(uid);
+    if (!key) throw new Error(`uid=${uid} 不存在（尚未 snapshot 或已清理），请先调用 snapshot`);
+    const backendNodeId = Number(key.slice(key.lastIndexOf('_') + 1));
+    const { object } = await cdp.send('DOM.resolveNode', { backendNodeId });
+    if (!object?.objectId) throw new Error('no objectId');
+    return object.objectId;
+  }
+
+  /** uid 点击（scrollIntoView + el.click()）；失效返回引导文案，成功返回 undefined。 */
+  private async clickByUid(ref: PageRef, page: Page, uid: number): Promise<string | undefined> {
+    const cdp = await page.context().newCDPSession(page);
+    let objectId: string | undefined;
+    try {
+      objectId = await this.resolveUidObject(ref, cdp, uid);
+      await cdp.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: 'function(){this.scrollIntoView({block:"center",inline:"center"});this.click();}',
+      });
+      return undefined;
+    } catch {
+      return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
+    } finally {
+      if (objectId) await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  /** uid 填值（原生 setter + input/change 事件，兼容受控组件）；语义同 clickByUid。 */
+  private async fillByUid(ref: PageRef, page: Page, uid: number, value: string): Promise<string | undefined> {
+    const cdp = await page.context().newCDPSession(page);
+    let objectId: string | undefined;
+    try {
+      objectId = await this.resolveUidObject(ref, cdp, uid);
+      await cdp.send('Runtime.callFunctionOn', {
+        objectId,
+        arguments: [{ value }],
+        functionDeclaration: `function(v){
+          const el = this;
+          el.scrollIntoView({block:'center',inline:'center'});
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+            el.focus();
+            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+            setter.call(el, v);
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+          } else if (el.isContentEditable) {
+            el.focus();
+            el.textContent = v;
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+          } else if ('value' in el) {
+            el.value = v;
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+          }
+        }`,
+      });
+      return undefined;
+    } catch {
+      return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
+    } finally {
+      if (objectId) await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  /** includeSnapshot=true 时在动作回执后附新快照（默认 false，不回灌）。 */
+  private async maybeAppendSnapshot(ref: PageRef, page: Page, base: string, args: Record<string, unknown>): Promise<string> {
+    if (args.includeSnapshot !== true) return base;
+    try {
+      return `${base}\n\n${await this.buildSnapshot(ref, page, {})}`;
+    } catch {
+      return base;
     }
   }
 
@@ -467,6 +1240,7 @@ export class BrowserService {
    * 写动作/白名单外导航的审批：复用 PermissionSheet 通道
    * （permission.request，origin:'browser'；requestId 前缀 `browser:` 供
    * SessionManager 路由回本类）。无会话上下文时写动作直接拒绝（fail closed）。
+   * memKey 为「本会话允许」应答时写入记忆的键（见 policy.grantKey）。
    */
   private async requestApproval(
     sessionId: string,
@@ -474,6 +1248,7 @@ export class BrowserService {
     args: Record<string, unknown>,
     summary: string,
     reason: string,
+    memKey?: string,
   ): Promise<boolean> {
     if (!sessionId || !this.target || this.target.isDestroyed()) {
       log.warn('browser', 'write action denied: no session context for approval', { tool: def.name });
@@ -493,6 +1268,7 @@ export class BrowserService {
         body: reason,
         options: [
           { optionId: 'allow', name: '允许', kind: 'allow_once' },
+          { optionId: 'allow_session', name: '本会话允许', kind: 'allow_always' },
           { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
         ],
         origin: 'browser',
@@ -509,11 +1285,13 @@ export class BrowserService {
         log.warn('browser', 'approval timed out', { requestId, tool: def.name });
         resolve(false);
       }, APPROVAL_TIMEOUT_MS);
-      this.pending.set(requestId, { sessionId, resolve, timer });
+      this.pending.set(requestId, { sessionId, resolve, timer, memKey });
     });
   }
 
-  /** SessionManager 应答路由的落点（requestId 前缀 `browser:` 已被拦截判定）。 */
+  /** SessionManager 应答路由的落点（requestId 前缀 `browser:` 已被拦截判定）。
+   *  'allow'/'allow_session' 判通过；'allow_session' 额外把本动作写入「本会话
+   *  允许」记忆（有 memKey 可归键时）。 */
   answerPermission(requestId: string, optionId?: string): void {
     const p = this.pending.get(requestId);
     if (!p) return;
@@ -521,7 +1299,11 @@ export class BrowserService {
     clearTimeout(p.timer);
     this.emitResolved(p.sessionId, requestId, optionId);
     log.info('browser', 'approval answered', { requestId, optionId: optionId ?? '(cancelled)' });
-    p.resolve(optionId === 'allow');
+    if (optionId === 'allow_session' && p.memKey) {
+      this.grants.add(p.memKey);
+      log.info('browser', '本会话允许已写入记忆', { memKey: p.memKey });
+    }
+    p.resolve(optionId === 'allow' || optionId === 'allow_session');
   }
 
   /** 解锁审批卡（超时/关停路径；用户应答路径渲染层已做乐观锁定，此事件兜底）。 */
@@ -536,7 +1318,7 @@ export class BrowserService {
     }
   }
 
-  /** 审批卡动作回放素材：当前页截图 + fill 敏感字段探测 + 外发知悉。 */
+  /** 审批卡动作回放素材：该会话标签页截图 + fill 敏感字段探测 + 外发知悉。 */
   private async buildPreview(
     def: BrowserToolDef,
     args: Record<string, unknown>,
@@ -548,27 +1330,10 @@ export class BrowserService {
     if (typeof args.x === 'number') preview.x = args.x;
     if (typeof args.y === 'number') preview.y = args.y;
 
-    if (def.name === 'fill' && typeof args.selector === 'string') {
-      try {
-        const page = await this.currentPage();
-        const attrs = await page
-          .$eval(args.selector, (el) => ({
-            type: el.getAttribute('type'),
-            name: el.getAttribute('name'),
-            id: el.getAttribute('id'),
-            autocomplete: el.getAttribute('autocomplete'),
-            'aria-label': el.getAttribute('aria-label'),
-            placeholder: el.getAttribute('placeholder'),
-          }))
-          .catch(() => null);
-        if (attrs && isSensitiveTarget(attrs)) preview.sensitive = true;
-      } catch {
-        /* 探测失败不强求 */
-      }
-    }
+    if (await this.probeActionSensitive(sessionId, def, args)) preview.sensitive = true;
 
     try {
-      const page = await this.currentPage();
+      const page = await this.sessionPage(sessionId, this.refFor(sessionId));
       const data = await this.captureJpeg(page);
       if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
     } catch {
@@ -583,9 +1348,45 @@ export class BrowserService {
     return preview;
   }
 
-  /** 截图压缩唯一出口：固定视口 + JPEG 质量，超预算丢弃（返回 undefined）。 */
+  /** fill/fill_form 敏感目标探测（password/支付字段）：直通豁免判定与审批卡
+   *  高亮共用同一份逻辑；uid 定位的字段无 selector 可探，维持现状不算敏感。 */
+  private async probeActionSensitive(sessionId: string, def: BrowserToolDef, args: Record<string, unknown>): Promise<boolean> {
+    if (def.name === 'fill' && typeof args.selector === 'string') {
+      if (await this.probeSensitive(sessionId, args.selector)) return true;
+    }
+    if (def.name === 'fill_form' && Array.isArray(args.fields)) {
+      for (const field of args.fields as Array<Record<string, unknown>>) {
+        if (typeof field?.selector !== 'string' || !field.selector) continue;
+        if (await this.probeSensitive(sessionId, field.selector)) return true;
+      }
+    }
+    return false;
+  }
+
+  /** fill/fill_form 敏感字段探测：取目标元素属性快照走 isSensitiveTarget，失败不强求。 */
+  private async probeSensitive(sessionId: string, selector: string): Promise<boolean> {
+    try {
+      const page = await this.sessionPage(sessionId, this.refFor(sessionId));
+      const attrs = await page
+        .$eval(selector, (el) => ({
+          type: el.getAttribute('type'),
+          name: el.getAttribute('name'),
+          id: el.getAttribute('id'),
+          autocomplete: el.getAttribute('autocomplete'),
+          'aria-label': el.getAttribute('aria-label'),
+          placeholder: el.getAttribute('placeholder'),
+        }))
+        .catch(() => null);
+      return !!attrs && isSensitiveTarget(attrs);
+    } catch {
+      return false;
+    }
+  }
+
+  /** 截图压缩唯一出口：固定视口 + JPEG 质量，超预算丢弃（返回 undefined）。
+   *  8s 显式超时 + 关动画 —— 页面繁忙时默认 30s 超时会让引擎干等（线上日志实测）。 */
   private async captureJpeg(page: Page): Promise<string | undefined> {
-    const buf = await page.screenshot({ type: 'jpeg', quality: BUDGET.screenshotQuality });
+    const buf = await page.screenshot({ type: 'jpeg', quality: BUDGET.screenshotQuality, timeout: 8_000, animations: 'disabled' });
     const b64 = buf.toString('base64');
     if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
       log.warn('browser', 'screenshot exceeds budget, dropped', { chars: b64.length });
@@ -594,17 +1395,19 @@ export class BrowserService {
     return b64;
   }
 
-  private async refreshPageInfo(page: Page): Promise<void> {
-    this.pageUrl = page.url();
-    this.pageTitle = await page.title().catch(() => '');
+  /** 页面信息刷新：写该会话的桶（面板经 focusSessionId 取焦点桶展示）。 */
+  private async refreshPageInfo(ref: PageRef, page: Page): Promise<void> {
+    ref.pageUrl = page.url();
+    ref.pageTitle = await page.title().catch(() => '');
   }
 
   // ------------------------------------------------------------ 审计
 
   /** 动作历史 + 日志：只记摘要（动作类型/目标选择器或坐标/耗时/成功否）；
    *  截图、页面 DOM、输入文本内容绝不落盘。 */
-  private recordAction(def: BrowserToolDef, summary: string, durationMs: number, ok: boolean, error?: string): void {
+  private recordAction(def: BrowserToolDef, summary: string, durationMs: number, ok: boolean, error?: string, sessionId?: string): void {
     const record: BrowserActionRecord = {
+      sessionId,
       id: `ba-${++this.seq}`,
       tool: def.name,
       tier: def.tier as BrowserToolTier,
@@ -630,15 +1433,88 @@ export class BrowserService {
 
 // ------------------------------------------------------------ helpers
 
+/** CDP Accessibility.AXNode 的最小线型（只取用到的字段）。 */
+interface AxNodeWire {
+  nodeId: string;
+  ignored?: boolean;
+  role?: { value?: unknown };
+  name?: { value?: unknown };
+  value?: { value?: unknown };
+  properties?: Array<{ name: string; value?: { value?: unknown } }>;
+  childIds?: string[];
+  backendDOMNodeId?: number;
+}
+
+/** CDP DOM.Node 的最小线型（pierce:true 后含 contentDocument/shadowRoots）。 */
+interface DomNodeWire {
+  nodeName: string;
+  backendNodeId: number;
+  /** 文档节点携带 frameId（loaderId 折算的依据）。 */
+  frameId?: string;
+  /** 扁平 [name, value, ...] 数组。 */
+  attributes?: string[];
+  children?: DomNodeWire[];
+  contentDocument?: DomNodeWire;
+  shadowRoots?: DomNodeWire[];
+  templateContent?: DomNodeWire;
+}
+
+/** CDP Page.FrameTree 的最小线型。 */
+interface FrameTreeWire {
+  frame: { id: string; loaderId: string };
+  childFrames?: FrameTreeWire[];
+}
+
+function axValueText(v: { value?: unknown } | undefined): string {
+  const raw = v?.value;
+  return raw === undefined || raw === null ? '' : String(raw);
+}
+
+/** frameId → loaderId（Page.getFrameTree 递归）。 */
+function collectFrameLoaders(tree: FrameTreeWire, out = new Map<string, string>()): Map<string, string> {
+  out.set(tree.frame.id, tree.frame.loaderId);
+  for (const c of tree.childFrames ?? []) collectFrameLoaders(c, out);
+  return out;
+}
+
+/** 走 pierce 后的 DOM 树：backendNodeId → loaderId（文档节点携带 frameId，
+ *  子节点继承；根 #document 在新版 Chrome 下可能缺 frameId —— 调用侧传入
+ *  主帧 loaderId 兜底）与 password 标记（input type=password 的 value 必须剥离）。 */
+function collectDomInfo(
+  node: DomNodeWire,
+  inheritedLoader: string | undefined,
+  loaderByFrame: Map<string, string>,
+  out: Map<number, { loaderId?: string; password: boolean }>,
+): void {
+  let loader = inheritedLoader;
+  if (node.nodeName === '#document' && node.frameId && loaderByFrame.has(node.frameId)) {
+    loader = loaderByFrame.get(node.frameId);
+  }
+  let password = false;
+  if (node.nodeName.toUpperCase() === 'INPUT' && node.attributes) {
+    for (let i = 0; i + 1 < node.attributes.length; i += 2) {
+      if (node.attributes[i]?.toLowerCase() === 'type' && node.attributes[i + 1]?.toLowerCase() === 'password') {
+        password = true;
+        break;
+      }
+    }
+  }
+  out.set(node.backendNodeId, { loaderId: loader, password });
+  for (const c of node.children ?? []) collectDomInfo(c, loader, loaderByFrame, out);
+  if (node.contentDocument) collectDomInfo(node.contentDocument, loader, loaderByFrame, out);
+  for (const sr of node.shadowRoots ?? []) collectDomInfo(sr, loader, loaderByFrame, out);
+  if (node.templateContent) collectDomInfo(node.templateContent, loader, loaderByFrame, out);
+}
+
 function textResult(text: string, isError = false): ToolResult {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
-/** TOML basic string（codex -c 覆盖值用）：转义反斜杠与双引号。 */
-function tomlBasic(value: string): string {
-  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
+/** TOML basic string（codex -c 覆盖值用）：转义反斜杠与双引号。 */
 function readBody(req: import('node:http').IncomingMessage, max: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let buf = '';

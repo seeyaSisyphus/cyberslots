@@ -1,0 +1,80 @@
+/**
+ * planVisibility 单测：输入框上方待办条的可见性规则 ——
+ * 旧回合的已完成清单不得在新回合起跑后复活（手动关闭语义之外的另一复活口）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { UnifiedMessage } from '@shared/types';
+
+import { planSignature, resolveVisiblePlan } from './planVisibility';
+
+type PlanMsg = Extract<UnifiedMessage, { kind: 'plan' }>;
+
+let seq = 0;
+function userMsg(turnId: number): UnifiedMessage {
+  seq += 1;
+  return { kind: 'user', id: `u${seq}`, turnId, text: 'q', createdAt: seq };
+}
+
+function planMsg(turnId: number, entries: PlanMsg['entries']): UnifiedMessage {
+  seq += 1;
+  return { kind: 'plan', id: `p${seq}`, turnId, entries, createdAt: seq };
+}
+
+const done7: PlanMsg['entries'] = [
+  { content: '任务一', status: 'completed' },
+  { content: '任务二', status: 'completed' },
+];
+const todo2: PlanMsg['entries'] = [
+  { content: '任务一', status: 'completed' },
+  { content: '任务二', status: 'pending' },
+];
+
+describe('resolveVisiblePlan', () => {
+  it('无 plan / 空清单 → 隐藏', () => {
+    expect(resolveVisiblePlan([userMsg(1)], false, undefined)).toBeNull();
+    expect(resolveVisiblePlan([userMsg(1), planMsg(1, [])], true, undefined)).toBeNull();
+  });
+
+  it('未完成清单正常显示', () => {
+    const msgs = [userMsg(1), planMsg(1, todo2)];
+    expect(resolveVisiblePlan(msgs, true, undefined)).not.toBeNull();
+    expect(resolveVisiblePlan(msgs, false, undefined)).not.toBeNull();
+  });
+
+  it('全部完成 + 回合结束 → 隐藏；同回合运行中 → 仍显示', () => {
+    const msgs = [userMsg(1), planMsg(1, done7)];
+    expect(resolveVisiblePlan(msgs, false, undefined)).toBeNull();
+    expect(resolveVisiblePlan(msgs, true, undefined)).not.toBeNull();
+  });
+
+  it('旧回合的已完成清单：新回合起跑后不再复活', () => {
+    const msgs = [userMsg(1), planMsg(1, done7), userMsg(2)];
+    expect(resolveVisiblePlan(msgs, true, undefined)).toBeNull();
+  });
+
+  it('旧回合清单在新回合真更新（新 turnId 的 plan）→ 重新出现', () => {
+    const msgs = [userMsg(1), planMsg(1, done7), userMsg(2), planMsg(2, todo2)];
+    const visible = resolveVisiblePlan(msgs, true, undefined);
+    expect(visible?.turnId).toBe(2);
+  });
+
+  it('旧回合未完成清单：保持现状不误伤（运行/空闲均显示）', () => {
+    const msgs = [userMsg(1), planMsg(1, todo2), userMsg(2)];
+    expect(resolveVisiblePlan(msgs, true, undefined)).not.toBeNull();
+    expect(resolveVisiblePlan(msgs, false, undefined)).not.toBeNull();
+  });
+
+  it('手动关闭：签名一致保持隐藏，条目内容真更新后恢复显示', () => {
+    const msgs = [userMsg(1), planMsg(1, todo2)];
+    const sig = planSignature(msgs[1] as PlanMsg);
+    expect(resolveVisiblePlan(msgs, true, sig)).toBeNull();
+    // 状态翻转不算更新 —— 签名不变，仍隐藏。
+    const flipped = [userMsg(1), planMsg(1, todo2.map((e) => ({ ...e, status: 'in_progress' as const })))];
+    expect(resolveVisiblePlan(flipped, true, sig)).toBeNull();
+    // 内容真更新（增删改条目）→ 恢复显示。
+    const updated = [userMsg(1), planMsg(1, [...todo2, { content: '任务三', status: 'pending' as const }])];
+    expect(resolveVisiblePlan(updated, true, sig)).not.toBeNull();
+  });
+});

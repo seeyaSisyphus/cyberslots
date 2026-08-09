@@ -32,12 +32,14 @@ import type {
   ToolCallContent,
   UsageInfo,
 } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
+import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
 type Json = Record<string, unknown>;
 
@@ -88,6 +90,8 @@ interface SubagentView {
   /** 待发的最新进度行（节流窗口内只留最后一条）。 */
   line?: string;
   lastEmit: number;
+  /** 已并入回合统计的逐步 usage 条数 — >0 时终态 cumulative usage 不重复并入（防双计）。 */
+  usageSteps?: number;
   pending?: NodeJS.Timeout;
 }
 
@@ -105,11 +109,15 @@ export interface KimiKapAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** 计划模式独立开关（与 permissionMode 正交；SessionManager 由 SessionMeta.planMode 注入）。 */
+  planMode?: boolean;
   resumeSessionId?: string;
   quietResumeFallback?: boolean;
   /** 无人值守（赛马角色会话）：自动批准权限/计划请求，防无人应答死锁
    * （对齐 ClaudeAdapter unattended；只读约束由 READONLY_GUARD 提示词承载）。 */
   unattended?: boolean;
+  /** 回合活性看门狗（分钟）：连续无 WS 事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
+  turnTimeoutMin?: number;
 }
 
 /** 回合内 usage 累计（turn.step.completed 逐步进账 = 真实 API 调用粒度）。 */
@@ -136,18 +144,23 @@ export class KimiKapAdapter implements EngineAdapter {
   private turnId = 0;
   private disposed = false;
   private mode: PermissionMode;
+  private plan: boolean;
   /**
-   * 客户端权威档位（最后 setMode 目标 / 启动注入）——与 this.mode（回声同步
-   * 值）分离。强制档（race/headless 的 auto/yolo/plan）以客户端为准：KAP 新
-   * 会话初始回声恒为 manual，顺从回声降级会被 SessionManager 持久化覆盖请求
-   * 档，重启/resume 后 start() 因 desired='default' 跳过 setMode，会话永远
-   * manual —— 2026-08-03 赛马 kimi 选手卡 "Waiting for approval" 25 分钟事
-   * 故，引擎侧实测 permission=manual。回声矛盾 = 引擎未应用 → 重新断言。
+   * 客户端权威档位（两轴正交：desiredMode = 权限档、desiredPlan = plan 开关；
+   * 最后 setMode/setPlanMode 目标 / 启动注入）——与 this.mode/this.plan（回声
+   * 同步值）分离。强制档（race/headless 的 auto/yolo）与 plan 以客户端为准：
+   * KAP 新会话初始回声恒为 manual/非 plan，顺从回声降级会被 SessionManager
+   * 持久化覆盖请求档，重启/resume 后 start() 因 desired 缺省而跳过断言，会
+   * 话永远 manual —— 2026-08-03 赛马 kimi 选手卡 "Waiting for approval" 25
+   * 分钟事故，引擎侧实测 permission=manual。回声矛盾 = 引擎未应用 → 重新断言。
    */
   private desiredMode: PermissionMode;
+  private desiredPlan: boolean;
   private lastReassertAt = 0;
 
   private active: ActivePrompt | undefined;
+  /** 活性看门狗：回合内连续 N 分钟零会话 WS 事件判僵死（abort 唤回→重启共享 server）。 */
+  private readonly turnWatchdog: TurnWatchdog;
   /** 停止点落在 prompt id 未返回的空窗：记账，id 一到立即补发 prompt 级 abort。 */
   private cancelRequested = false;
   /** 最近一次 goal.updated 的状态 — bgTurn 收尾判「引擎是否还会自起下一轮」用。 */
@@ -191,6 +204,13 @@ export class KimiKapAdapter implements EngineAdapter {
   ) {
     this.mode = opts.permissionMode ?? 'default';
     this.desiredMode = this.mode;
+    this.plan = opts.planMode === true;
+    this.desiredPlan = this.plan;
+    this.turnWatchdog = new TurnWatchdog(
+      () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
+      (min) => this.onTurnWatchdogFire(min),
+      () => this.onTurnWatchdogKill(),
+    );
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -222,6 +242,14 @@ export class KimiKapAdapter implements EngineAdapter {
         const detail = errorMessage(err);
         log.warn('engine.kimi', 'startup setMode failed — session stays engine-side manual', { sessionId: this.sessionId, mode: desiredMode, detail });
         compatAudit.record('kimi', 'rejected-method', 'kap startup setMode', detail);
+      });
+    }
+    // plan 轴同权限档：恢复客户端期望的 plan 开关（失败必须留痕）。
+    if (this.plan) {
+      await this.setPlanMode(true).catch((err) => {
+        const detail = errorMessage(err);
+        log.warn('engine.kimi', 'startup setPlanMode failed — session stays engine-side non-plan', { sessionId: this.sessionId, detail });
+        compatAudit.record('kimi', 'rejected-method', 'kap startup setPlanMode', detail);
       });
     }
 
@@ -257,10 +285,8 @@ export class KimiKapAdapter implements EngineAdapter {
     const body: Json = { metadata: { cwd: this.opts.cwd } };
     const agentConfig: Json = {};
     if (this.opts.modelId) agentConfig.model = this.opts.modelId;
-    if (this.mode !== 'default') {
-      agentConfig.permission_mode = mapModeToKap(this.mode);
-      agentConfig.plan_mode = this.mode === 'plan';
-    }
+    if (this.mode !== 'default') agentConfig.permission_mode = mapModeToKap(this.mode);
+    if (this.plan) agentConfig.plan_mode = true;
     if (Object.keys(agentConfig).length) body.agent_config = agentConfig;
     try {
       const sess = await this.api<Json>('POST', '/sessions', body);
@@ -287,6 +313,7 @@ export class KimiKapAdapter implements EngineAdapter {
       this.active.resolve('cancelled');
       this.active = undefined;
     }
+    this.turnWatchdog.disarm();
     const ws = this.ws;
     this.ws = undefined;
     try {
@@ -333,6 +360,7 @@ export class KimiKapAdapter implements EngineAdapter {
     // 不先占位会被误认为引擎自发回合（bgTurn）导致双回合错乱。
     const done = new Promise<string>((resolve) => {
       this.active = { promptId: '', localTurn, resolve };
+      this.turnWatchdog.arm();
     });
     // Watchdog: if WS events are lost entirely (a cold-subscription window
     // the ack recovery could not fix, durable-buffer overflow, ...), the
@@ -369,9 +397,34 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error' });
     } finally {
       clearInterval(watchdog);
+      this.turnWatchdog.disarm();
       this.active = undefined;
       if (!this.disposed && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
     }
+  }
+
+  /** 看门狗火灾 = server 连续 min 分钟无本会话 WS 事件。:abort 是 fetch
+   *（server 僵死时自身会挂）→ fire-and-forget；宽限未收尾重启共享 kap-server。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.active) return;
+    log.warn('engine.kimi', 'turn watchdog fired — no WS activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionId });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`kimi 回合无响应（${min} 分钟无活动），已中止`, `kimi turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    void this.cancel().catch(() => undefined);
+  }
+
+  /** 重启共享 kap-server：host 懒重启 + 会话服务端持久化（丢不了）；本回合
+   *  按取消收尾，WS 重连 + reconcile 后台自愈。外来实例（用户自起 kimi web）
+   *  host.stop 只断引用不杀 —— 本回合同样按取消收尾。 */
+  private onTurnWatchdogKill(): void {
+    if (!this.active) return;
+    log.warn('engine.kimi', 'abort failed to recover the turn — restarting shared kap-server', { sessionId: this.sessionId });
+    this.opts.host.stop();
+    this.active.resolve('cancelled');
   }
 
   async cancel(): Promise<void> {
@@ -412,50 +465,82 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
-    // plan 在 KAP 是独立开关（plan_mode），与 permission_mode 正交；
-    // 写路径是 profile 的 agent_config（prompts 路由不消费 plan_mode）。
+    // 权限轴：只写 permission_mode，不碰 plan_mode（两轴正交，进/出 plan
+    // 走 setPlanMode）。写路径是 profile 的 agent_config（按 key merge）。
     // 先记客户端权威档：POST 飞行期间的引擎回声不再把档位弹回手动。
     this.desiredMode = mode;
     await this.api('POST', `/sessions/${this.sessionId}/profile`, {
-      agent_config: { permission_mode: mapModeToKap(mode), plan_mode: mode === 'plan' },
+      agent_config: { permission_mode: mapModeToKap(mode) },
     });
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+  }
+
+  async setPlanMode(active: boolean): Promise<void> {
+    // plan 轴：KAP 独立开关 plan_mode，与 permission_mode 正交 —— 只写
+    // plan_mode，不动权限档（进/出 plan 不得改变权限档）。
+    this.desiredPlan = active;
+    await this.api('POST', `/sessions/${this.sessionId}/profile`, {
+      agent_config: { plan_mode: active },
+    });
+    this.plan = active;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
   /**
-   * 引擎回声（status/profile 热同步）→ 客户端档位。返回档位是否变化。
-   * 强制档（非 default）以客户端为权威：回声矛盾 = 引擎未应用/丢了档位 →
-   * 重新断言引擎侧并锚住 UI，不顺从降级（对齐 OmpAdapter 的折叠防御）。
+   * 引擎回声（status/profile 热同步）→ 客户端档位。权限/plan 两轴各自独立
+   * 执行「强制档锚定 / 顺从回声」逻辑（缺某轴则不动该轴）；有变化只 emit
+   * 一次。返回任一轴是否有锚定/变化。
+   * 强制档（权限非 default / plan 开启）以客户端为权威：回声矛盾 = 引擎未
+   * 应用/丢了档位 → 重新断言引擎侧并锚住 UI，不顺从降级（对齐 OmpAdapter
+   * 的折叠防御）。
    */
-  private syncModeFromEngine(reported: PermissionMode): boolean {
-    if (this.desiredMode !== 'default' && reported !== this.desiredMode) {
-      const anchored = this.mode !== this.desiredMode;
-      this.mode = this.desiredMode;
-      if (anchored) {
-        this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+  private syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean {
+    let changed = false;
+    if (reported.perm !== undefined) {
+      if (this.desiredMode !== 'default' && reported.perm !== this.desiredMode) {
+        if (this.mode !== this.desiredMode) {
+          this.mode = this.desiredMode;
+          changed = true;
+        }
+        this.reassertMode();
+      } else if (reported.perm !== this.mode) {
+        this.mode = reported.perm;
+        changed = true;
       }
-      this.reassertMode();
-      return anchored;
     }
-    if (reported === this.mode) return false;
-    this.mode = reported;
-    this.emit({ type: 'modes.update', current: reported, available: ['default', 'plan', 'auto', 'yolo'] });
-    return true;
+    if (reported.plan !== undefined) {
+      if (this.desiredPlan && !reported.plan) {
+        if (!this.plan) {
+          this.plan = true;
+          changed = true;
+        }
+        this.reassertMode();
+      } else if (reported.plan !== this.plan) {
+        this.plan = reported.plan;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    }
+    return changed;
   }
 
-  /** 把客户端强制档重写回引擎（节流 5s：回声不合时每个 status 事件都路过）。 */
+  /** 把客户端强制档重写回引擎（节流 5s：回声不合时每个 status 事件都路过）。
+   *  权限 + plan 两轴一次 POST —— agent_config 按 key merge，互不覆盖。 */
   private reassertMode(): void {
     if (!this.sessionId) return;
     const now = Date.now();
     if (now - this.lastReassertAt < 5_000) return;
     this.lastReassertAt = now;
     const mode = this.desiredMode;
+    const plan = this.desiredPlan;
     void this.api('POST', `/sessions/${this.sessionId}/profile`, {
-      agent_config: { permission_mode: mapModeToKap(mode), plan_mode: mode === 'plan' },
+      agent_config: { permission_mode: mapModeToKap(mode), plan_mode: plan },
     }).catch((err) => {
       const detail = errorMessage(err);
-      log.warn('engine.kimi', 're-assert permission mode failed', { sessionId: this.sessionId, mode, detail });
+      log.warn('engine.kimi', 're-assert permission/plan mode failed', { sessionId: this.sessionId, mode, plan, detail });
       compatAudit.record('kimi', 'rejected-method', 'kap profile re-assert mode', detail);
     });
   }
@@ -637,7 +722,7 @@ export class KimiKapAdapter implements EngineAdapter {
 
   // -------------------------------------------------- approvals/questions
 
-  answerPermission(requestId: string, optionId?: string): void {
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
     if (this.pendingApprovals.has(requestId)) {
       this.pendingApprovals.delete(requestId);
       const body: Json =
@@ -653,16 +738,30 @@ export class KimiKapAdapter implements EngineAdapter {
       );
     } else if (this.questionSteps.has(requestId)) {
       const { flow, idx } = this.questionSteps.get(requestId)!;
+      // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
+      // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切兜底按跳过。
+      if (!note?.trim() && optionId === ASK_BACK_OPTION_ID) {
+        if (idx > 0) {
+          this.questionSteps.delete(requestId);
+          this.emit({ type: 'permission.resolved', requestId });
+          this.surfaceQuestionStep(flow, idx - 1);
+          return;
+        }
+        optionId = 'skip';
+      }
       this.questionSteps.delete(requestId);
       const item = flow.items[idx] ?? {};
       const subId = String(item.id ?? `q${idx}`);
-      // 记账本问答案：跳过/取消 → skipped；multi_select 问题用 multi 形态
-      //（UI 单选，取一项），其余 single。
-      flow.answers[subId] =
-        !optionId || optionId === 'skip'
+      // 记账本问答案：自定义文本 → other（KAP questions 原生形态，服务端
+      // 展开为文本答案喂回模型）；跳过/取消 → skipped；multi_select 问题
+      // 用 multi 形态（多选卡确认回数组，单选回单元素），其余 single。
+      const noteText = note?.trim();
+      flow.answers[subId] = noteText
+        ? { kind: 'other', text: noteText }
+        : !optionId || optionId === 'skip'
           ? { kind: 'skipped' }
           : item.multi_select === true
-            ? { kind: 'multi', option_ids: [optionId] }
+            ? { kind: 'multi', option_ids: Array.isArray(optionId) ? optionId : [optionId] }
             : { kind: 'single', option_id: optionId };
       this.emit({ type: 'permission.resolved', requestId, optionId });
       // 还有后续子问题 → 继续出下一张卡（保持 awaiting）；否则整体提交。
@@ -700,6 +799,11 @@ export class KimiKapAdapter implements EngineAdapter {
     // tool_input_display 是结构化 display 块（非纯文本）— 按 kind 摘要，
     // 直接 String() 会变 [object Object]。
     const display = displaySummary(item.tool_input_display);
+    // display 块原始 kind — plan_review 需标记给渲染层（计划全文落 planDoc 卡）。
+    const displayKind =
+      item.tool_input_display != null && typeof item.tool_input_display === 'object'
+        ? String((item.tool_input_display as Json).kind ?? '')
+        : '';
     // 无人值守（赛马角色会话）：自动批准，防角色会话死锁（对齐 claude
     // unattended）；引擎侧 permission_mode 尚未生效期间的最后一道保险。
     if (this.opts.unattended) {
@@ -723,6 +827,7 @@ export class KimiKapAdapter implements EngineAdapter {
       title: [toolName, action, display && display.slice(0, 120)].filter(Boolean).join(' · '),
       // 富确认正文：plan_review 计划全文 / goal_start objective / 长命令。
       body: displayBody(item.tool_input_display),
+      planReview: displayKind === 'plan_review',
       toolCallId: item.tool_call_id == null ? undefined : String(item.tool_call_id),
       options,
     });
@@ -764,6 +869,10 @@ export class KimiKapAdapter implements EngineAdapter {
       turnId: this.currentTurn(),
       requestId,
       isQuestion: true,
+      // 多选题（multi_select）标记给渲染层：出复选卡，确认回 optionId 数组。
+      multiSelect: item.multi_select === true,
+      // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
+      canBack: idx > 0,
       title: `${prefix}${String(item.question ?? L('模型提问', 'Model question'))}`,
       body: detail || undefined,
       options,
@@ -924,6 +1033,7 @@ export class KimiKapAdapter implements EngineAdapter {
       this.lastSeq = Number(msg.seq ?? this.lastSeq);
       if (msg.epoch != null) this.epoch = String(msg.epoch);
     }
+    this.turnWatchdog.feed();
     this.onEvent(type, (msg.payload ?? {}) as Json);
   }
 
@@ -1219,7 +1329,10 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'models.update', current: model, available: this.modelCatalog });
     }
     if (p.permission != null || p.planMode != null) {
-      this.syncModeFromEngine(mapKapToMode(String(p.permission ?? 'manual'), p.planMode === true));
+      this.syncModeFromEngine({
+        perm: p.permission != null ? mapKapPerm(String(p.permission)) : undefined,
+        plan: p.planMode != null ? p.planMode === true : undefined,
+      });
     }
     // swarm 回声：含引擎自发退出（auto-exit）与模型经 AgentSwarm 工具自行进入。
     if (p.swarmMode != null && (p.swarmMode === true) !== this.curSwarm) {
@@ -1273,8 +1386,10 @@ export class KimiKapAdapter implements EngineAdapter {
     this.subagents.delete(id);
     const ok = type === 'subagent.completed';
     // 子代理的 token 消耗也是真实成本 — 并入当前回合统计。
+    // 逐步 usage 已入账的（usageSteps>0）跳过终态 cumulative，防双计；
+    // 终态 usage 不含调用次数，calls 无法回补，保持不增。
     const u = p.usage as Json | undefined;
-    if (u) {
+    if (u && !(view.usageSteps ?? 0)) {
       const cacheRead = Number(u.inputCacheRead ?? 0);
       this.stats.input += Number(u.inputOther ?? 0) + cacheRead + Number(u.inputCacheCreation ?? 0);
       this.stats.output += Number(u.output ?? 0);
@@ -1322,6 +1437,7 @@ export class KimiKapAdapter implements EngineAdapter {
         this.stats.output += Number(u.output ?? 0);
         this.stats.cached += cacheRead;
         this.stats.calls += 1;
+        view.usageSteps = (view.usageSteps ?? 0) + 1;
       }
     }
     // 其余（tool.result / turn.* 等）不进卡 — 噪音。
@@ -1386,10 +1502,13 @@ export class KimiKapAdapter implements EngineAdapter {
     const s = await this.api<Json>('GET', `/sessions/${this.sessionId}/status`);
     this.curModel = s.model == null ? this.curModel : String(s.model);
     this.emit({ type: 'models.update', current: this.curModel, available: this.modelCatalog });
-    const reported = mapKapToMode(String(s.permission ?? 'manual'), s.plan_mode === true);
+    const reported = {
+      perm: s.permission != null ? mapKapPerm(String(s.permission)) : undefined,
+      plan: s.plan_mode != null ? s.plan_mode === true : undefined,
+    };
     // 初次水合无条件广播一次锚定 UI（值 = 防降级后的权威档）。
     if (!this.syncModeFromEngine(reported)) {
-      this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+      this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     }
     this.curSwarm = s.swarm_mode === true;
     this.emit({ type: 'swarm.update', active: this.curSwarm });
@@ -1504,13 +1623,13 @@ export class KimiKapAdapter implements EngineAdapter {
 
 // ------------------------------------------------------------------ utils
 
-/** cyberslots PermissionMode → KAP permission_mode（plan 是独立开关）。 */
-function mapModeToKap(mode: PermissionMode): 'manual' | 'auto' | 'yolo' {
+/** cyberslots PermissionMode → KAP permission_mode（plan 是独立开关，不在此折叠）。 */
+export function mapModeToKap(mode: PermissionMode): 'manual' | 'auto' | 'yolo' {
   return mode === 'auto' ? 'auto' : mode === 'yolo' ? 'yolo' : 'manual';
 }
 
-function mapKapToMode(permission: string, planMode: boolean): PermissionMode {
-  if (planMode) return 'plan';
+/** KAP permission_mode → cyberslots PermissionMode（plan 轴独立回传，不在此折叠）。 */
+export function mapKapPerm(permission: string): PermissionMode {
   if (permission === 'auto') return 'auto';
   if (permission === 'yolo') return 'yolo';
   return 'default';

@@ -105,6 +105,8 @@ export function judgeFusePrompt(
     '输出纪律：最终方案正文必须是一份完整、可执行的方案，包含目标、分点实施步骤与验收标准；',
     '禁止只写「已完成」「已通过 xd://propose 审批」「待办清零」之类的状态声明，禁止以「见某文件」或外部审批代替方案正文；',
     '即使你把方案写入了文件或发起了审批，仍必须把完整方案正文原样贴回「一、最终方案」。',
+    '你运行在本平台施加的只读规划模式中：不要尝试实施（写文件/edit 一律会被拒绝，反复尝试只会浪费回合）；',
+    '引擎私有工件（local:// 等虚拟路径）与审批单对下游执行者（另一个引擎进程）完全不可见，方案只能通过本回复正文交付。',
     '二、设计溯源（表格）：| 设计点 | 来源 | 说明 |',
     '   · 粒度为主要设计点（章节/步骤级），每个主要设计点都必须入表，不许遗漏；',
     `   · 来源只能是：选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；`,
@@ -143,7 +145,7 @@ export function judgePlanFixPrompt(plan: string, problems: string[]): string {
     '- 分点、可执行的实施步骤（标注涉及文件/模块）；',
     '- 验收标准或验证方法；',
     '- 风险与回滚考量。',
-    '禁止只写状态声明（如「已完成」「已通过审批」「待办清零」），禁止以文件路径或外部审批代替正文。',
+    '禁止只写状态声明（如「已完成」「已通过审批」「待办清零」），禁止以文件路径（包括 local:// 等引擎私有虚拟路径）或外部审批代替正文。',
     '',
     `【你上一版的最终方案（仅供你回顾，不得把占位内容照抄回来）】\n${plan}`,
   ].join('\n');
@@ -174,7 +176,7 @@ export function auditPrompt(finalPlan: string, diffDigest: string): string {
     '',
     `【最终方案】\n${finalPlan}`,
     '',
-    `【改动摘要】\n${diffDigest}`,
+    `【改动摘要】\n${diffDigest.trim() ? diffDigest : '（无文件改动）'}`,
   ].join('\n');
 }
 
@@ -289,6 +291,16 @@ export function parseAuditVerdict(transcript: string): { passed: boolean; issues
   return { passed, issues: issues.slice(0, 20), body };
 }
 
+/** 引擎私有虚拟路径引用（omp 的 local:// 工件、xd:// 审批等）。出现在方案
+ *  正文里 = 方案内容没有真正交付：下一环节是另一个引擎进程，读不到这些
+ *  工件/审批（2026-08-08 实测：omp 裁判把完整方案写进 local://*-plan.md，
+ *  正文只剩一句摘要，codex 执行者只能靠残篇实施）。
+ *  只匹配指向具体工件/审批的引用（local://xxx-plan.md、xd://propose）；
+ *  字符集收紧到工件命名实际的 slug 字符（防中文标点被吞进引用名）；
+ *  裸 scheme 提及与 <占位符> 示例不匹配——本项目自身就有这些 scheme 的
+ *  过滤代码，方案可能合法讨论它们。 */
+const VIRTUAL_REF_RE = /\b(?:local|agent|pr|conflict|xd):\/\/[A-Za-z0-9][A-Za-z0-9._~/-]*/i;
+
 /** 最终方案最小完整性门槛：防裁判把「状态声明/占位符」当成方案交付。
  *  返回不可审计原因列表；空数组 = 可审计。 */
 export function finalPlanProblems(plan: string | undefined): string[] {
@@ -307,6 +319,10 @@ export function finalPlanProblems(plan: string | undefined): string[] {
     problems.push('最终方案只是一句完成状态声明（如「已完成/已交付/待办清零」），不含目标、步骤与验收标准');
   } else if (!hasStructure) {
     problems.push('最终方案缺少可执行结构：需要目标、分点实施步骤与验收标准（或 Markdown 章节/列表）');
+  }
+  const vref = VIRTUAL_REF_RE.exec(text);
+  if (vref) {
+    problems.push(`最终方案引用了引擎私有虚拟路径（${vref[0]}）：下游执行者是另一个引擎进程，读不到该工件/审批；必须把完整方案正文原样贴回，不得以虚拟路径代替`);
   }
   return problems;
 }

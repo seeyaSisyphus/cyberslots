@@ -11,6 +11,7 @@
  * - 模型逐条 prompt 在 body 里带（providerID/modelID 拆自复合 slug）。
  */
 
+import { randomUUID } from 'node:crypto';
 import { basename, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -24,23 +25,47 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime, isTextLikePath } from '../attachments';
 import { ThinkSplitter } from '../thinkSplitter';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
+import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 
 type Json = Record<string, unknown>;
 
+/** question.asked 提问流：一次请求携 1-N 个子问题（v1.1.7+ question 工具），
+ *  逐问出卡收集，收齐后 POST /question/{id}/reply（answers 按问对齐 string[][]）。 */
+interface OcQuestion {
+  question: string;
+  header?: string;
+  /** 多选题（服务端 multiple 标记）：答案 string[] 原生多值。 */
+  multiple?: boolean;
+  options: Array<{ label: string; description?: string }>;
+}
+
+interface OcQuestionFlow {
+  /** 服务端请求 id（reply/reject 端点路径段 + 回声事件 requestID）。 */
+  serverId: string;
+  questions: OcQuestion[];
+  /** 按问索引对齐的答案（string[] 为多选预留，当前 UI 单选）。 */
+  answers: string[][];
+  uiId: string;
+  toolCallId?: string;
+}
+
 export interface OpencodeAdapterOptions {
   cwd: string;
   /** 复合模型 id：`providerID/modelID`（空 = 首选 zen 免费模型）。 */
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** 计划模式独立开关（与 permissionMode 正交）：驱动逐消息 agent 选择 plan/build。 */
+  planMode?: boolean;
   /** Resume an existing opencode session (server-side persisted). */
   resumeSessionId?: string;
   /** 会话没有客户端历史时恢复失败静默降级。 */
@@ -48,6 +73,8 @@ export interface OpencodeAdapterOptions {
   /** 无人值守（赛马角色会话）：自动批准权限/计划请求，防无人应答死锁
    * （对齐 ClaudeAdapter unattended；只读约束由 READONLY_GUARD 提示词承载）。 */
   unattended?: boolean;
+  /** 回合活性看门狗（分钟）：连续无 SSE 事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
+  turnTimeoutMin?: number;
   /** 多根工作区的其余根目录。opencode 引擎侧无多根概念（单
    *  directory/worktree 边界），根外访问走 external_directory 权限
    *  审批（默认 ask）—— 这里通过会话级 permission ruleset 预放行，
@@ -55,9 +82,9 @@ export interface OpencodeAdapterOptions {
   extraDirs?: string[];
 }
 
-/** permissionMode → opencode agent（auto/yolo 附加自动应答权限）。 */
-function agentFor(mode: PermissionMode): string {
-  return mode === 'plan' ? 'plan' : 'build';
+/** plan 开关 → opencode agent（逐消息携带，与权限轴正交；auto/yolo 的自动应答另见 setMode/SSE 处理器）。 */
+function agentFor(plan: boolean): string {
+  return plan ? 'plan' : 'build';
 }
 
 /** 权限选项现用现算 — 标签随当前界面语言（模块级常量会冻结启动时语言）。 */
@@ -79,12 +106,16 @@ export class OpencodeAdapter implements EngineAdapter {
   private disposed = false;
   private modelId: string;
   private mode: PermissionMode;
+  /** plan 轴（独立于权限档）：true 时逐消息带 plan agent。 */
+  private plan: boolean;
   private catalog: OpencodeCatalog = { models: [], defaults: {} };
   /** server 代次绑定 — 进程更替后 prompt 前重订阅/验会话。 */
   private boundGen = -1;
   private hubUnsub: (() => void) | undefined;
   private hostExitUnsub: (() => void) | undefined;
   private turnDone: (() => void) | undefined;
+  /** 活性看门狗：回合内连续 N 分钟零会话 SSE 事件判僵死（abort 唤回→重启共享 server）。 */
+  private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
   private turnStartedAt = 0;
   /** partID → 已下发字符数（part.updated 全量快照 → 自算增量）。 */
@@ -108,6 +139,10 @@ export class OpencodeAdapter implements EngineAdapter {
   /** 本回合 API 调用计数 — 每个 step-finish = 一次 LLM 请求完成。 */
   private turnApiCalls = 0;
   private readonly pendingPermissions = new Set<string>();
+  /** question.asked 提问流（uiId → flow）。 */
+  private readonly questionFlows = new Map<string, OcQuestionFlow>();
+  /** 逐问出卡的步骤索引（`${uiId}#${idx}` → flow+idx）。 */
+  private readonly questionSteps = new Map<string, { flow: OcQuestionFlow; idx: number }>();
   /** 服务端命令名拦截表（小写 → 清单原始名）：GET /command 拉取，prompt 时
    *  命中改走原生命令端点。服务端按原始名精确匹配 — 必须回贴清单名，
    *  用户手输大小写不同才不至于假命中后 Command not found。 */
@@ -121,6 +156,12 @@ export class OpencodeAdapter implements EngineAdapter {
   ) {
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
+    this.plan = opts.planMode === true;
+    this.turnWatchdog = new TurnWatchdog(
+      () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
+      (min) => this.onTurnWatchdogFire(min),
+      () => this.onTurnWatchdogKill(),
+    );
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -176,7 +217,7 @@ export class OpencodeAdapter implements EngineAdapter {
       this.modelId = (free ?? this.catalog.models[0])?.slug ?? '';
     }
     this.emitModels();
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 服务端命令清单（opencode.json/插件/md 命令全集，目录扫描覆盖不到
     // 前两类）→ 斜杠面板「引擎命令」组 + prompt 拦截表。best effort。
     await this.refreshCommands().catch(() => undefined);
@@ -194,6 +235,9 @@ export class OpencodeAdapter implements EngineAdapter {
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
     this.pendingPermissions.clear();
+    this.questionFlows.clear();
+    this.questionSteps.clear();
+    this.turnWatchdog.disarm();
     this.turnDone?.();
     this.turnDone = undefined;
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
@@ -227,7 +271,7 @@ export class OpencodeAdapter implements EngineAdapter {
     const { providerID, modelID } = this.parseModel();
     const body: Json = {
       parts,
-      agent: agentFor(this.mode),
+      agent: agentFor(this.plan),
     };
     if (providerID && modelID) body.model = { providerID, modelID };
     if (effort) body.variant = effort;
@@ -261,14 +305,14 @@ export class OpencodeAdapter implements EngineAdapter {
       if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
       const parts: Json[] = [...fileParts];
       if (full.trim() || parts.length === 0) parts.unshift({ type: 'text', text: full });
-      const fallbackBody: Json = { parts, agent: agentFor(this.mode) };
+      const fallbackBody: Json = { parts, agent: agentFor(this.plan) };
       const sel = this.parseModel();
       if (sel.providerID && sel.modelID) fallbackBody.model = { providerID: sel.providerID, modelID: sel.modelID };
       await this.runTurn(`/session/${this.sessionID}/message`, fallbackBody);
       return;
     }
     const { providerID, modelID } = this.parseModel();
-    const body: Json = { command: name, arguments: args, agent: agentFor(this.mode) };
+    const body: Json = { command: name, arguments: args, agent: agentFor(this.plan) };
     if (providerID && modelID) body.model = { providerID, modelID };
     const { fileParts, pathNotes } = this.buildAttachmentParts(attachments);
     if (fileParts.length) body.parts = fileParts;
@@ -348,6 +392,7 @@ export class OpencodeAdapter implements EngineAdapter {
       const done = new Promise<void>((resolve) => {
         this.turnDone = resolve;
       });
+      this.turnWatchdog.arm();
       void this.api(path, { method: 'POST', body: JSON.stringify(body) })
         .then((res) => {
           if (!res.ok) {
@@ -361,9 +406,32 @@ export class OpencodeAdapter implements EngineAdapter {
         });
       await done;
     } finally {
+      this.turnWatchdog.disarm();
       this.turnDone = undefined;
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
+  }
+
+  /** 看门狗火灾 = server 连续 min 分钟无本会话 SSE 事件。abort 是裸 fetch
+   *（无超时，server 僵死时自身会挂）→ fire-and-forget；宽限未收尾重启共享 serve。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.turnDone) return;
+    log.warn('engine.opencode', 'turn watchdog fired — no SSE activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`opencode 回合无响应（${min} 分钟无活动），已中止`, `opencode turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    void this.cancel().catch(() => undefined);
+  }
+
+  /** 重启共享 serve 进程：host 懒重启 + 会话服务端持久化（ensureLive 原 id
+   *  续接）；onExit 广播自动 finishTurn 收尾本回合。 */
+  private onTurnWatchdogKill(): void {
+    if (!this.turnDone) return;
+    log.warn('engine.opencode', 'abort failed to recover the turn — restarting shared opencode server', { sessionId: this.sessionID });
+    this.host.stop();
   }
 
   async cancel(): Promise<void> {
@@ -372,6 +440,8 @@ export class OpencodeAdapter implements EngineAdapter {
     // 应答（曾现「停止没反应」）。reject 让引擎立刻收掉当前等待。
     // 不传 optionId：服务端收到 reject，UI 侧按「已取消」收卡。
     for (const requestId of [...this.pendingPermissions]) this.answerPermission(requestId);
+    // 提问卡同理（answerPermission(undefined) → 整单 POST reject 收尾）。
+    for (const requestId of [...this.questionSteps.keys()]) this.answerPermission(requestId);
     await this.api(`/session/${this.sessionID}/abort`, { method: 'POST', body: '{}' });
   }
 
@@ -383,8 +453,8 @@ export class OpencodeAdapter implements EngineAdapter {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
-    // 切到 auto/yolo 时自动应答所有挂起的权限请求。
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    // 切到 auto/yolo 时自动应答所有挂起的权限请求（纯权限轴行为，与 plan 状态无关）。
     if (mode === 'auto' || mode === 'yolo') {
       for (const id of [...this.pendingPermissions]) {
         this.answerPermission(id, mode === 'yolo' ? 'always' : 'once');
@@ -392,7 +462,20 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
-  answerPermission(requestId: string, optionId?: string): void {
+  /** plan 轴独立开关：opencode 的 agent 逐消息携带（无服务端写路径），翻牌后
+   *  下条 prompt 自然生效；权限档 this.mode 原样保留。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+  }
+
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // question.asked 子问题卡 → 提问流记账（选项 label 或 note 原文）。
+    const step = this.questionSteps.get(requestId);
+    if (step) {
+      this.answerQuestionStep(step, optionId, note);
+      return;
+    }
     if (!this.pendingPermissions.delete(requestId)) return;
     const response = optionId === 'once' || optionId === 'always' || optionId === 'reject' ? optionId : 'reject';
     void this.api(`/session/${this.sessionID}/permissions/${requestId}`, {
@@ -400,6 +483,120 @@ export class OpencodeAdapter implements EngineAdapter {
       body: JSON.stringify({ response }),
     }).catch(() => undefined);
     this.emit({ type: 'permission.resolved', requestId, optionId });
+    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+  }
+
+  // ------------------------------------------------------ question.asked
+
+  /** question.asked → 逐问出提问卡。结构不符时 reject + 留账（不卡死服务端等待）。 */
+  private surfaceQuestionFlow(serverId: string, props: Json): void {
+    const raw = Array.isArray(props.questions) ? props.questions : [];
+    const questions: OcQuestion[] = [];
+    for (const item of raw.slice(0, 4)) {
+      const q = item as Json;
+      const question = String(q.question ?? '');
+      if (!question) continue;
+      const options = (Array.isArray(q.options) ? q.options : [])
+        .slice(0, 4)
+        .map((o) => {
+          const opt = o as Json;
+          return { label: String(opt.label ?? ''), description: opt.description == null ? undefined : String(opt.description) };
+        })
+        .filter((o) => !!o.label);
+      questions.push({ question, header: q.header == null ? undefined : String(q.header), multiple: q.multiple === true, options });
+    }
+    if (questions.length === 0) {
+      compatAudit.record('opencode', 'parse-error', 'question.asked:no-questions', props);
+      void this.api(`/question/${serverId}/reject`, { method: 'POST', body: '{}' }).catch(() => undefined);
+      return;
+    }
+    const tool = (props.tool ?? {}) as Json;
+    const flow: OcQuestionFlow = { serverId, questions, answers: [], uiId: randomUUID(), toolCallId: firstString(tool.callID) };
+    this.questionFlows.set(flow.uiId, flow);
+    this.surfaceQuestionStep(flow, 0);
+  }
+
+  /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
+  private surfaceQuestionStep(flow: OcQuestionFlow, idx: number): void {
+    const q = flow.questions[idx]!;
+    const requestId = `${flow.uiId}#${idx}`;
+    this.questionSteps.set(requestId, { flow, idx });
+    const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
+    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    // header + 选项说明进富正文区（对照 claude/codex 提问卡展示）。
+    const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+      .filter(Boolean)
+      .join('\n');
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: true,
+      // 多选题（multiple）标记给渲染层：出复选卡，确认回 optionId 数组。
+      multiSelect: q.multiple,
+      // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
+      canBack: idx > 0,
+      title: `${prefix}${q.question}`,
+      body: detail || undefined,
+      toolCallId: flow.toolCallId,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+  }
+
+  /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单 POST reject（工具
+   *  收 QuestionRejectedError 续走，不造假答案）；收齐后 POST reply 注入。 */
+  private answerQuestionStep(step: { flow: OcQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
+    const { flow, idx } = step;
+    const requestId = `${flow.uiId}#${idx}`;
+    const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
+    // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按取消兜底。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questionSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceQuestionStep(flow, idx - 1);
+        return;
+      }
+      optionId = undefined;
+    }
+    this.questionSteps.delete(requestId);
+    if (!noteText && (!optionId || optionId === 'skip')) {
+      // 多问流程在第 N 问取消：清掉整单（含未出卡步骤）。
+      for (const [id, s] of [...this.questionSteps]) {
+        if (s.flow === flow) this.questionSteps.delete(id);
+      }
+      this.questionFlows.delete(flow.uiId);
+      void this.api(`/question/${flow.serverId}/reject`, { method: 'POST', body: '{}' }).catch(() => undefined);
+      this.emit({ type: 'permission.resolved', requestId, optionId });
+      if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+      return;
+    }
+    // 多选：string[] 原生多值（opencode answers 按问对齐 string[][]）。
+    flow.answers[idx] = noteText ? [noteText] : Array.isArray(optionId) ? optionId : [String(optionId)];
+    this.emit({ type: 'permission.resolved', requestId, optionId });
+    if (idx + 1 < flow.questions.length) {
+      this.surfaceQuestionStep(flow, idx + 1);
+      return;
+    }
+    this.questionFlows.delete(flow.uiId);
+    void this.api(`/question/${flow.serverId}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ answers: flow.answers }),
+    }).catch(() => undefined);
+    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+  }
+
+  /** question.replied/rejected 回声（他端已了结）→ 本端同单流清账收卡。 */
+  private settleQuestionFlowEcho(flow: OcQuestionFlow): void {
+    for (const [id, s] of [...this.questionSteps]) {
+      if (s.flow !== flow) continue;
+      this.questionSteps.delete(id);
+      this.emit({ type: 'permission.resolved', requestId: id });
+    }
+    this.questionFlows.delete(flow.uiId);
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -462,6 +659,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   private onSse(evt: OpencodeSseEvent): void {
     if (this.disposed) return;
+    this.turnWatchdog.feed();
     const props = evt.properties as Json;
     switch (evt.type) {
       case 'message.updated': {
@@ -555,6 +753,29 @@ export class OpencodeAdapter implements EngineAdapter {
           options: permissionOptions(),
         });
         this.emit({ type: 'session.status', status: 'awaiting' });
+        return;
+      }
+      case 'question.asked': {
+        // 模型结构化提问（v1.1.7+ question 工具）：逐问出提问卡，收齐
+        // POST /question/{id}/reply。交互模式（含 auto/yolo）一律出卡 ——
+        // 提问不是权限门，自动驳回会让模型收到「用户驳回」空答（对齐 claude
+        // bypassPermissions 空答事故）。仅无人值守（赛马）直接 reject
+        //（不造假答案、防死锁）。
+        const id = String(props.id ?? '');
+        if (!id) return;
+        if (this.opts.unattended) {
+          void this.api(`/question/${id}/reject`, { method: 'POST', body: '{}' }).catch(() => undefined);
+          return;
+        }
+        this.surfaceQuestionFlow(id, props);
+        return;
+      }
+      case 'question.replied':
+      case 'question.rejected': {
+        // 他端应答/驳回回声 — 本端挂起的同单提问流清账收卡。
+        const id = firstString(props.requestID) ?? '';
+        const flow = id ? [...this.questionFlows.values()].find((f) => f.serverId === id) : undefined;
+        if (flow) this.settleQuestionFlowEcho(flow);
         return;
       }
       case 'permission.replied': {

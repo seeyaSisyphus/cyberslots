@@ -26,6 +26,7 @@ import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
 import RaceStatsCard from './RaceStatsCard';
 import RoleTuneDialog from './RoleTuneDialog';
+import { useEscClose } from '../../hooks/useEscClose';
 
 function roleSubtitle(t: ReturnType<typeof useT>, race: RaceGroup, role: RacerRole | 'builder' | 'auditor'): string {
   const cfg = race.roles[role];
@@ -78,6 +79,20 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const openTune = useRaceStore((s) => s.openTune);
   const dismissError = useRaceStore((s) => s.dismissError);
 
+  // Esc = 顶栏「返回」：回赛马宿主对话（与按钮同一路径）。
+  const goBack = (): void => {
+    const pid = useRaceStore.getState().races[raceId]?.parentSessionId;
+    if (pid && useChatStore.getState().sessions.some((m) => m.id === pid)) {
+      // 返回对话是显式退出赛马页，不清除/不恢复该会话的赛马停留态。
+      selectSession(pid, { restoreRace: false });
+    } else {
+      const activeSessionId = useChatStore.getState().activeSessionId;
+      if (activeSessionId) useRaceStore.getState().setRaceView(activeSessionId, undefined);
+      closeRace();
+    }
+  };
+  useEscClose(true, goBack);
+
   if (!race) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-[13px] text-ink-faint">
@@ -108,20 +123,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       {/* 顶栏 */}
       <div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-2.5">
         <button
-          onClick={() => {
-            // 返回「对话」= 回到发起该赛马的宿主对话（selectSession 会顺带关掉赛马全屏）；
-            // 从总控台进入时底层不是宿主对话，故必须显式导航，不能只 closeRace。
-            // 宿主已不存在（删除等）才退回原关闭逻辑，避免选中一个不存在的会话。
-            const pid = race.parentSessionId;
-            if (pid && useChatStore.getState().sessions.some((m) => m.id === pid)) {
-              // 返回对话是显式退出赛马页，不清除/不恢复该会话的赛马停留态。
-              selectSession(pid, { restoreRace: false });
-            } else {
-              const activeSessionId = useChatStore.getState().activeSessionId;
-              if (activeSessionId) useRaceStore.getState().setRaceView(activeSessionId, undefined);
-              closeRace();
-            }
-          }}
+          onClick={goBack}
           className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           <ArrowLeft size={13} /> {t('raceBack')}

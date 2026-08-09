@@ -1,44 +1,33 @@
 /**
  * PlanWidget — “待办”行条，内嵌输入框顶部（与 Goal / 等待发送行条一体）：
- * 默认收起仅显示进度，点击展开完整列表。
+ * 默认收起仅显示进度，点击展开完整列表。可见性判定统一在 planVisibility.ts
+ * （与 Composer 外层容器共用，防「内容已藏、边框还在」的空壳条）。
  */
 
 import { useState } from 'react';
 import { Check, ChevronRight, X } from 'lucide-react';
 
-import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
-
-type PlanMsg = Extract<UnifiedMessage, { kind: 'plan' }>;
+import { planSignature, resolveVisiblePlan } from './planVisibility';
 
 export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const plan = useChatStore((s) => {
-    const msgs = s.ui[sessionId]?.messages ?? [];
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i]!;
-      if (m.kind === 'plan') return m as PlanMsg;
-    }
-    return undefined;
+    const meta = s.sessions.find((m) => m.id === sessionId);
+    const running = meta?.status === 'running' || meta?.status === 'awaiting';
+    return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]);
   });
   const running = useChatStore((s) => {
     const meta = s.sessions.find((m) => m.id === sessionId);
     return meta?.status === 'running' || meta?.status === 'awaiting';
   });
-  const dismissed = useChatStore((s) => s.planDismissed[sessionId]);
   const [open, setOpen] = useState(false);
 
-  if (!plan || plan.entries.length === 0) return null;
+  if (!plan) return null;
   const done = plan.entries.filter((e) => e.status === 'completed').length;
-  // Hide once everything is finished and the turn is over.
-  if (!running && done === plan.entries.length) return null;
-  // 手动关闭：跨回合保持隐藏。签名只用条目内容（不含状态）——
-  // 状态翻转（进行中→待办、新回合重置状态）不是模型真的更新了列表，
-  // 只有增删改条目内容才算更新、才恢复显示。
-  const signature = plan.entries.map((e) => e.content).join('\n');
-  if (dismissed === signature) return null;
+  const signature = planSignature(plan);
 
   return (
     <div className="group border-b border-line bg-bg-panel/70">

@@ -342,13 +342,36 @@ input[type='number']::-webkit-inner-spin-button {
   margin: 0.15em 0;
 }
 
+/* 行内代码胶囊居中三层校准（实测基准：Noto Sans SC 15/1.7 + Consolas 0.86em 回退栈；
+   2026-08 复测：无下伸/有下伸/CJK 三类 token × 中英文邻居行像素级墨迹分析）——
+   ① inline-block + line-height:1 收紧行盒，摆脱字体度量盒
+      （上 0.93em/下 0.23em）的先天不对称；
+   ② padding 上下对称（0.3em）：旧版上薄下厚（0.2em/0.4em）实测过度补偿，
+      无下伸 token 与 CJK token 墨迹心偏高 ~1–1.2px；对称后三类 token 盒内
+      Δmass ≤0.6px，且胶囊外缘与 CJK 邻居视心对齐（旧版偏低 1.25px → ≈0）；
+   ③ vertical-align:0.15em 整体上抬到 CJK/拉丁视心中点（0.2em 实测拉丁 token
+      墨迹心偏高 0.6~0.9px、CJK token 偏高 1.9px；0.15em 后拉丁 ≤0.5px、
+      CJK ≤1px、盒心 ≤0.4px）；
+   ④ 回退栈插入 DengXian（等线，Win10+ 自带）：胶囊内 CJK 字形由系统回退
+      （雅黑/宋体墨迹心偏高 ~1px，且与拉丁的最优上抬量差 ~0.05em，va 无法
+      两头兼顾）改用等线后墨迹心天然低 ~0.5px，拉丁/CJK token 同时收敛到
+      ±0.5px 内；非 Windows 平台无等线则落回 monospace 原行为。
+   max-width:100% 兜底超长胶囊：inline-block 受限宽时盒内换行，不撑破布局。
+   红线：本规则禁止加 overflow:hidden / text-overflow——overflow 非 visible 的
+   inline-block 基线会退化为盒底边（实测胶囊整体飞天 ~11px），如需截断请换方案。
+   pre code 下方已重置回 inline（否则横向滚动会被 max-width 裁掉）。 */
 .md-body code {
-  @apply font-mono;
+  /* 不用 @apply font-mono：栈内需插 DengXian（见上方注释④） */
+  font-family: Iosevka, "Cascadia Code", Consolas, DengXian, monospace;
   font-size: 0.86em;
   background: var(--bg-panel);
   border: 1px solid var(--line);
   border-radius: 4px;
-  padding: 0.1em 0.35em;
+  padding: 0.3em 0.35em;
+  vertical-align: 0.15em;
+  display: inline-block;
+  line-height: 1;
+  max-width: 100%;
 }
 
 .md-body pre {
@@ -361,6 +384,9 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .md-body pre code {
+  display: inline;
+  max-width: none;
+  vertical-align: baseline;
   background: none;
   border: none;
   padding: 0;

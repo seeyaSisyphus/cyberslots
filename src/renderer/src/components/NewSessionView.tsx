@@ -8,7 +8,7 @@ import { FolderGit2, FolderOpen, MessageCircle, Layers } from 'lucide-react';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
-import { engineHintKey, enginePseudoWsKey, useT } from '../i18n';
+import { engineHintTooltip, enginePseudoWsKey, useT } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandHero, BrandSpinner } from './brand';
@@ -83,7 +83,7 @@ export default function NewSessionView(): JSX.Element {
             <button
               key={id}
               ref={(el) => { tabRefs.current[id] = el; }}
-              title={unavailable ? `${t(engineHintKey(id))}${t('engineNotDetectedSuffix')}` : t(engineHintKey(id))}
+              title={unavailable ? `${engineHintTooltip(t, id)}${t('engineNotDetectedSuffix')}` : engineHintTooltip(t, id)}
               disabled={unavailable}
               onClick={() => setEngine(id)}
               className={`relative flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-ui transition ${unavailable

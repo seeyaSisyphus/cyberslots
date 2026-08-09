@@ -12,6 +12,7 @@ import type { CronTask } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
+import { useEscClose } from '../hooks/useEscClose';
 
 const EMPTY: CronTask = {
   id: '',
@@ -46,6 +47,16 @@ export default function ScheduledView(): JSX.Element | null {
       void loadCron().finally(() => setLoaded(true));
     }
   }, [open, loadCron]);
+
+  // Esc：编辑表单优先退出表单（保已输入内容），否则关闭面板。
+  useEscClose(open, () => {
+    if (editing) {
+      setEditing(null);
+      setError('');
+    } else {
+      useChatStore.setState({ cronOpen: false });
+    }
+  });
 
   if (!open) return null;
 

@@ -95,6 +95,16 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
   // 树中常驻高亮当前打开的文件（预览 / diff 对照均算）。
   const activePath = openFile ?? openDiff?.path ?? null;
 
+  // 会话级精准回退：conflicts = 与其他会话改动交织、无法只撤销本会话部分的
+  // 文件（主进程已跳过、未动盘），ChangesList 横幅只作说明，可关闭。
+  const [revertConflicts, setRevertConflicts] = useState<string[]>([]);
+  const doRevert = (path: string | undefined, force = false, after?: () => void): void =>
+    void window.cyberslots.sessionChangesRevert(sessionId, path, force).then((r) => {
+      setRevertConflicts(r.conflicts);
+      onRefreshChanges();
+      after?.();
+    });
+
   return (
     <>
       {/* 左侧详情面板：变更行 → diff 对照；文件树 → 只读预览（树保持可见） */}
@@ -108,12 +118,7 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
                 nonce={changesNonce}
                 canRevert={!openDiff.accepted}
                 onClose={() => setOpenDiff(null)}
-                onRevert={() =>
-                  void window.cyberslots.sessionChangesRevert(sessionId, openDiff.path).then(() => {
-                    onRefreshChanges();
-                    setOpenDiff(null);
-                  })
-                }
+                onRevert={() => doRevert(openDiff.path, false, () => setOpenDiff(null))}
               />
             ) : (
               <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} onClose={() => setOpenFile(null)} />
@@ -148,6 +153,9 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
               changes={changes}
               loading={changesLoading}
               sessionId={sessionId}
+              conflicts={revertConflicts}
+              onRevert={(path) => doRevert(path)}
+              onDismissConflicts={() => setRevertConflicts([])}
               onOpen={(p, accepted) => {
                 setOpenFile(null);
                 setOpenDiff({ path: p, external: false, accepted });
@@ -228,12 +236,20 @@ function ChangesList({
   changes,
   loading,
   sessionId,
+  conflicts,
+  onRevert,
+  onDismissConflicts,
   onOpen,
   onRefresh,
 }: {
   changes: SessionChangeEntry[];
   loading: boolean;
   sessionId: string;
+  /** 上次回退被跳过的文件（与其他会话改动交织，主进程未动盘）。 */
+  conflicts: string[];
+  /** 会话级精准回退（只撤销本会话的改动）；path 省略 = 全部。 */
+  onRevert: (path?: string) => void;
+  onDismissConflicts: () => void;
   onOpen: (path: string, accepted: boolean) => void;
   onRefresh: () => void;
 }): JSX.Element {
@@ -245,13 +261,6 @@ function ChangesList({
     const timer = setTimeout(() => setConfirmAll(false), 3000);
     return () => clearTimeout(timer);
   }, [confirmAll]);
-  // 多会话共编文件的单文件回退需二次确认（会影响其它会话的改动）。
-  const [confirmPath, setConfirmPath] = useState<string | null>(null);
-  useEffect(() => {
-    if (!confirmPath) return;
-    const timer = setTimeout(() => setConfirmPath(null), 3000);
-    return () => clearTimeout(timer);
-  }, [confirmPath]);
 
   if (changes.length === 0) {
     if (loading) {
@@ -268,7 +277,6 @@ function ChangesList({
   const acceptedCount = changes.length - pendingCount;
   const totalAdds = changes.reduce((n, c) => n + c.adds, 0);
   const totalDels = changes.reduce((n, c) => n + c.dels, 0);
-  const revert = (path?: string): void => void window.cyberslots.sessionChangesRevert(sessionId, path).then(onRefresh);
   const accept = (path?: string): void => void window.cyberslots.sessionChangesAccept(sessionId, path).then(onRefresh);
 
   return (
@@ -294,7 +302,7 @@ function ChangesList({
               {t('wsAcceptAll')}
             </button>
             <button
-              onClick={() => (confirmAll ? revert() : setConfirmAll(true))}
+              onClick={() => (confirmAll ? onRevert() : setConfirmAll(true))}
               title={t('wsRevertAllTitle')}
               className={`rounded-md px-2 py-0.5 text-[11px] transition ${confirmAll ? 'bg-err/10 font-medium text-err' : 'text-ink-soft hover:bg-bg-hover'
                 }`}
@@ -304,6 +312,16 @@ function ChangesList({
           </div>
         )}
       </div>
+      {conflicts.length > 0 && (
+        <div className="flex shrink-0 items-baseline gap-2 border-b border-line bg-warn/10 px-3 py-2 text-[11.5px] text-warn">
+          <span className="min-w-0 flex-1" title={conflicts.join('\n')}>
+            {t('wsRevertConflicts', { n: conflicts.length })}
+          </span>
+          <button onClick={onDismissConflicts} className="shrink-0 self-center rounded-md px-2 py-0.5 text-ink-soft transition hover:bg-bg-hover">
+            {t('wsRevertConflictsDismiss')}
+          </button>
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto py-1">
         {changes.map((c) => (
           <div key={c.path} className="group flex items-baseline gap-2 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
@@ -339,16 +357,8 @@ function ChangesList({
                 </button>
                 <button
                   title={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}
-                  onClick={() => {
-                    if (c.sessions > 1 && confirmPath !== c.path) {
-                      setConfirmPath(c.path);
-                      return;
-                    }
-                    setConfirmPath(null);
-                    revert(c.path);
-                  }}
-                  className={`shrink-0 self-center rounded-md p-1 transition hover:bg-bg-active hover:text-err ${confirmPath === c.path ? 'text-err opacity-100' : 'text-ink-faint opacity-0 group-hover:opacity-100'
-                    }`}
+                  onClick={() => onRevert(c.path)}
+                  className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
                 >
                   <RotateCcw size={13} />
                 </button>

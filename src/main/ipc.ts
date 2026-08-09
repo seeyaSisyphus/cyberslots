@@ -4,13 +4,18 @@
  */
 
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
+import { join } from 'node:path';
 
-import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SlashListRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, SkillTargetId, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
 import type { BrowserService } from './browser/BrowserService';
+import type { ComputerService } from './computer/ComputerService';
+import type { FocusGuard } from './computer/FocusGuard';
+import type { SkillService } from './extension/skillService';
+import { importEngineMcpConfig } from './extension/mcpImport';
 import type { SettingsStore } from './config/settings';
 import type { CronService } from './cron/CronService';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
@@ -26,6 +31,7 @@ import { detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, lis
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
+import { trustService } from './trust/trustService';
 import { getProviderQuotas } from './usage/providerQuota';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
@@ -77,6 +83,10 @@ export function registerIpc(
   terminal: TerminalService,
   race: RaceManager,
   browser: BrowserService,
+  computer: ComputerService,
+  skillService: SkillService,
+  // 可选：主窗防干扰守卫 —— settings.computerUseFocusGuard 变更时联动启停。
+  focusGuard?: FocusGuard,
 ): void {
   // 渲染进程日志批量落盘（send/on，无应答）；日志目录查询与打开。
   ipcMain.on(IPC.logWrite, (_e, entries: Parameters<typeof writeRendererLogs>[0]) => writeRendererLogs(entries));
@@ -87,6 +97,8 @@ export function registerIpc(
   });
 
   handle(IPC.sessionCreate, (_e, req: SessionCreateRequest) => sessions.create(req));
+  handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
+  handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
   handle(IPC.sessionList, () => sessions.list());
   handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) =>
     sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId),
@@ -102,8 +114,11 @@ export function registerIpc(
   handle(IPC.sessionSetMode, (_e, sessionId: string, mode: PermissionMode) =>
     sessions.setMode(sessionId, mode),
   );
+  handle(IPC.sessionSetPlanMode, (_e, sessionId: string, active: boolean) =>
+    sessions.setPlanMode(sessionId, active),
+  );
   handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) =>
-    sessions.answerPermission(req.sessionId, req.requestId, req.optionId),
+    sessions.answerPermission(req.sessionId, req.requestId, req.optionId, req.note),
   );
   handle(IPC.sessionClose, (_e, sessionId: string) => sessions.close(sessionId));
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
@@ -115,7 +130,9 @@ export function registerIpc(
   handle(IPC.sessionMessagesSave, (_e, sessionId: string, messages: UnifiedMessage[]) =>
     sessions.saveMessages(sessionId, messages),
   );
-  handle(IPC.sessionFork, (_e, sessionId: string) => sessions.fork(sessionId));
+  handle(IPC.sessionFork, (_e, sessionId: string, opts?: { sidechat?: boolean }) =>
+    sessions.fork(sessionId, opts),
+  );
   handle(IPC.sessionForkEngine, (_e, sessionId: string, engine: EngineId) =>
     sessions.forkToEngine(sessionId, engine),
   );
@@ -124,8 +141,8 @@ export function registerIpc(
   handle(IPC.sessionChangesDiff, (_e, sessionId: string, path: string) =>
     sessions.changesDiff(sessionId, path),
   );
-  handle(IPC.sessionChangesRevert, (_e, sessionId: string, path?: string) =>
-    sessions.changesRevert(sessionId, path),
+  handle(IPC.sessionChangesRevert, (_e, sessionId: string, path?: string, force?: boolean) =>
+    sessions.changesRevert(sessionId, path, force),
   );
   handle(IPC.sessionChangesAccept, (_e, sessionId: string, path?: string) =>
     sessions.changesAccept(sessionId, path),
@@ -162,6 +179,9 @@ export function registerIpc(
   handle(IPC.settingsGet, () => settings.get());
   handle(IPC.settingsSet, (_e, patch: Partial<AppSettings>) => {
     const next = settings.set(patch);
+    // 防干扰守卫随设置即时启停（关闭即解除穿透；browser/computerUse 主开关由
+    // 服务层 settings.get() 惰性读取，无需在此重接线）。
+    focusGuard?.setEnabled(next.computerUseFocusGuard);
     setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
     return next;
   });
@@ -251,7 +271,7 @@ export function registerIpc(
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
   handle(IPC.fsRead, (_e, path: string) => readFilePreview(path));
   handle(IPC.fsWrite, (_e, path: string, text: string, root: string) =>
-    writeFileChecked(path, text, root),
+    writeFileChecked(path, text, root, settings.get().fsGuard),
   );
   handle(IPC.fsGitStatus, (_e, root: string) => gitStatus(root));
   handle(IPC.gitBaseContent, (_e, root: string, path: string) => gitBaseContent(root, path));
@@ -263,14 +283,59 @@ export function registerIpc(
   handle(IPC.attachmentSaveTemp, (_e, bytes: Uint8Array, ext: string) => saveTempAttachment(bytes, ext));
   handle(IPC.attachmentDataUrl, (_e, path: string) => inlineImageDataUrl(path) ?? null);
 
-  // 斜线命令候选（skills/commands 目录扫描，纯只读）。
-  handle(IPC.slashList, (_e, req: SlashListRequest) => listSlashItems(req.cwd, req.engine, req.pushedCommands));
+  // 斜线命令候选（skills/commands 目录扫描，纯只读）。skillManager 开时叠加
+  // 「受管」标记（realpath 解析进 userData/skills 托管根的投影项）。
+  handle(IPC.slashList, (_e, req: SlashListRequest) =>
+    listSlashItems(
+      req.cwd,
+      req.engine,
+      req.pushedCommands,
+      settings.get().skillManager ? join(app.getPath('userData'), 'skills') : undefined,
+    ),
+  );
+
+  // 统一扩展管理（skill / MCP 注册表）：丢弃计数 / 引擎配置只读导入 / skill CRUD+投影。
+  handle(IPC.extensionRegistryDropped, () => settings.registryDropped());
+  handle(IPC.mcpImportEngine, (_e, engine: 'codex' | 'claude') => importEngineMcpConfig(engine));
+  handle(IPC.skillState, () => skillService.state());
+  handle(IPC.skillDiscovered, () => skillService.discovered());
+  handle(IPC.skillInstall, async (e, path?: string) => {
+    let dir = path;
+    if (!dir) {
+      const win = BrowserWindow.fromWebContents(e.sender);
+      const result = win
+        ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
+        : await dialog.showOpenDialog({ properties: ['openDirectory'] });
+      if (result.canceled || !result.filePaths[0]) return { ok: false, error: 'canceled' };
+      dir = result.filePaths[0];
+    }
+    return skillService.install(dir);
+  });
+  handle(IPC.skillUpdateMeta, (_e, id: string, patch: { name?: string; description?: string }) =>
+    skillService.updateMeta(id, patch),
+  );
+  handle(IPC.skillSetTarget, (_e, id: string, target: SkillTargetId, enabled: boolean) =>
+    skillService.setTarget(id, target, enabled),
+  );
+  handle(IPC.skillResolveConflict, (_e, id: string, target: SkillTargetId, action: SkillConflictAction, newName?: string) =>
+    skillService.resolveConflict(id, target, action, newName),
+  );
+  handle(IPC.skillDelete, (_e, id: string) => skillService.delete(id));
+  handle(IPC.skillAdopt, (_e, path: string) => skillService.adopt(path));
+  handle(IPC.skillReproject, (_e, id: string, target?: SkillTargetId) => skillService.reproject(id, target));
+  handle(IPC.skillCleanupAll, () => skillService.cleanupAll());
 
   // 受管浏览器（browser use 工具服务）：状态查询 / 懒启动 / 停止；
   // 工具调用本体不走 IPC —— 引擎经 MCP → loopback HTTP 出口进 BrowserService。
   handle(IPC.browserGetState, () => browser.getState());
   handle(IPC.browserEnsure, () => browser.ensure());
   handle(IPC.browserStop, () => browser.stop());
+
+  // 受管桌面（computer use 工具服务）：状态查询 / 懒启动 / 停止；
+  // 工具调用本体不走 IPC —— 引擎经 MCP → loopback HTTP 出口进 ComputerService。
+  handle(IPC.computerGetState, () => computer.getState());
+  handle(IPC.computerEnsure, () => computer.ensure());
+  handle(IPC.computerStop, () => computer.stop());
 
   // 面板内嵌终端：每会话一个管道式 shell（cwd = 会话目录）。
   handle(IPC.terminalCreate, (_e, id: string, cwd: string) => terminal.create(id, cwd));

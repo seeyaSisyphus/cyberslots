@@ -7,20 +7,24 @@
  * 工作目录取当前激活会话的 cwd（work 模式）；纯聊天会话则各角色走草稿目录。
  */
 
-import { Flag, X } from 'lucide-react';
+import { Flag, Paperclip, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
+import { IMAGE_RE, ImageThumb, Lightbox } from '../attachments';
+import { FileTypeIcon } from '../MessageItem';
 import { RaceHorse } from '../RaceHorse';
+import { TREE_NODE_MIME } from '../workspace/FileTree';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 import type { EngineId, UnifiedMessage } from '@shared/types';
 import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceRoleConfigs } from '@shared/race';
 import { RACER_ROLES, RACE_ROLES } from '@shared/race';
 import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
-import { useChatStore } from '../../store/chatStore';
+import { useChatStore, type DraftAttachment } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { useEscClose } from '../../hooks/useEscClose';
 
 interface RoleDraft {
   engine: EngineId;
@@ -72,6 +76,11 @@ export default function RaceSetup(): JSX.Element | null {
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy | undefined>(undefined);
   const [designateComment, setDesignateComment] = useState('');
   const [starting, setStarting] = useState(false);
+  // 任务附件（图片缩略图 + 文件胶囊）：粘贴/拖放/系统选文件三条链路，
+  // 与 Composer 同款；发令时随双选手规划回合发给引擎。
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const [lightbox, setLightbox] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   // AI 初审滑动胶囊：测量选中按钮位置，用 transform/宽度过渡实现平移而非瞬移（同新会话页引擎切换）。
   const preJudgeTabRefs = useRef<Partial<Record<RacePreJudgeMode, HTMLButtonElement | null>>>({});
   const [preJudgePill, setPreJudgePill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -89,6 +98,8 @@ export default function RaceSetup(): JSX.Element | null {
     setPreJudgeMode(raceDefaults?.defaultPreJudgeMode ?? 'off');
     setDesignateStrategy(raceDefaults?.defaultDesignateStrategy);
     setDesignateComment('');
+    // 每场赛马任务不同 —— 重开面板时清空上一场的附件草稿。
+    setAttachments([]);
     const rs = raceDefaults?.roles ?? {};
     setRoles(() => {
       const next = { ...DEFAULT_ROLES };
@@ -118,6 +129,8 @@ export default function RaceSetup(): JSX.Element | null {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, snap, ocCatalog]);
 
+  useEscClose(open, closeSetup);
+
   if (!open) return null;
   const cwd = activeMeta?.chatMode === 'work' ? activeMeta.cwd : '';
   const hasHistory = !!parentMessages?.some((m) => m.kind === 'user' || m.kind === 'text');
@@ -138,6 +151,66 @@ export default function RaceSetup(): JSX.Element | null {
       return { ...prev, [role]: { ...cur, modelId, effort } };
     });
 
+  const addAttachments = (items: DraftAttachment[]): void =>
+    setAttachments((prev) => {
+      const fresh = items.filter((a) => !prev.some((p) => p.path === a.path));
+      return fresh.length ? [...prev, ...fresh] : prev;
+    });
+
+  const addFiles = (fileList: File[]): void => {
+    const next: DraftAttachment[] = [];
+    for (const file of fileList) {
+      const path = window.cyberslots.getPathForFile(file);
+      if (!path) continue;
+      // 图片给缩略图预览；其余文件以胶囊列出，发令时同样作附件发出。
+      next.push(IMAGE_RE.test(path)
+        ? { path, name: file.name, isImage: true, preview: URL.createObjectURL(file) }
+        : { path, name: file.name, isImage: false });
+    }
+    if (next.length) addAttachments(next);
+  };
+
+  const onDrop = (e: React.DragEvent): void => {
+    e.preventDefault();
+    // 右侧文件树内部拖拽 → 没有 File 对象，读自定义 MIME（只收文件，目录忽略）。
+    const rawNode = e.dataTransfer.getData(TREE_NODE_MIME);
+    if (rawNode) {
+      try {
+        const node = JSON.parse(rawNode) as { name: string; path: string; dir: boolean };
+        if (!node.dir) addAttachments([{ path: node.path, name: node.name, isImage: IMAGE_RE.test(node.path) }]);
+      } catch {
+        // 损坏的拖拽数据 → 忽略。
+      }
+      return;
+    }
+    addFiles(Array.from(e.dataTransfer.files));
+  };
+
+  // 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时
+  // 文件拿到路径再当附件加入；预览直接用 File 生成 object URL。
+  const onPaste = (e: React.ClipboardEvent): void => {
+    const imageItems = Array.from(e.clipboardData.items).filter((it) => it.type.startsWith('image/'));
+    if (!imageItems.length) return;
+    e.preventDefault();
+    for (const item of imageItems) {
+      const file = item.getAsFile();
+      if (!file) continue;
+      const preview = URL.createObjectURL(file);
+      void file.arrayBuffer().then(async (buf) => {
+        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
+        addAttachments([{ path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }]);
+      });
+    }
+  };
+
+  const removeAttachment = (path: string): void =>
+    setAttachments((prev) => {
+      const hit = prev.find((a) => a.path === path);
+      if (hit?.preview) URL.revokeObjectURL(hit.preview);
+      return prev.filter((a) => a.path !== path);
+    });
+
   const fire = async (): Promise<void> => {
     const text = prompt.trim();
     if (!text || starting) return;
@@ -154,8 +227,13 @@ export default function RaceSetup(): JSX.Element | null {
         cfg.preJudge = { engine: roles.preJudge.engine, modelId: roles.preJudge.modelId.trim(), effort: roles.preJudge.effort || undefined };
       }
       const seed = withContext && hasHistory ? buildContextSeed(parentMessages) : '';
-      await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined);
+      const paths = attachments.map((a) => a.path);
+      await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined, paths.length ? paths : undefined);
       setPrompt('');
+      setAttachments((prev) => {
+        for (const a of prev) if (a.preview) URL.revokeObjectURL(a.preview);
+        return [];
+      });
     } finally {
       setStarting(false);
     }
@@ -174,13 +252,47 @@ export default function RaceSetup(): JSX.Element | null {
           </button>
         </div>
 
-        <textarea
-          autoFocus
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          placeholder={t('raceSetupPromptPlaceholder')}
-          className="mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
-        />
+        <div
+          onDrop={onDrop}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }}
+        >
+          {/* 附件条：图片缩略图（点击放大，悬停 × 移除）+ 文件胶囊 */}
+          {attachments.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {attachments.map((a) =>
+                a.isImage ? (
+                  <ImageThumb key={a.path} att={a} onOpen={() => a.preview && setLightbox(a.preview)} onRemove={() => removeAttachment(a.path)} />
+                ) : (
+                  <span
+                    key={a.path}
+                    className="inline-flex max-w-52 items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1 text-[11.5px] text-ink-soft"
+                  >
+                    <FileTypeIcon name={a.name} size={12} />
+                    <span className="truncate" title={a.path}>{a.name}</span>
+                    <button
+                      title={t('removeAttachment')}
+                      onClick={() => removeAttachment(a.path)}
+                      className="flex shrink-0 items-center justify-center rounded-full p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <X size={10} />
+                    </button>
+                  </span>
+                ),
+              )}
+            </div>
+          )}
+          <textarea
+            autoFocus
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onPaste={onPaste}
+            placeholder={t('raceSetupPromptPlaceholder')}
+            className="mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+          />
+        </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] gap-2 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
@@ -388,7 +500,28 @@ export default function RaceSetup(): JSX.Element | null {
           )}
         </div>
 
-        <div className="mt-3 flex items-center justify-end">
+        <div className="mt-3 flex items-center justify-between">
+          {/* 附件入口：系统选文件（粘贴/拖放进输入区同链路） */}
+          <div className="flex items-center gap-1.5">
+            <button
+              title={t('addFiles')}
+              onClick={() => fileInputRef.current?.click()}
+              className="flex items-center justify-center rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <Paperclip size={14} />
+            </button>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const list = Array.from(e.target.files ?? []);
+                if (list.length) addFiles(list);
+                e.target.value = '';
+              }}
+            />
+          </div>
           <button
             disabled={!prompt.trim() || starting || (preJudgeMode === 'designate' && !designateStrategy)}
             onClick={() => void fire()}
@@ -397,6 +530,7 @@ export default function RaceSetup(): JSX.Element | null {
             {starting ? <BrandSpinner size={13} /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
           </button>
         </div>
+        {lightbox && <Lightbox src={lightbox} onClose={() => setLightbox(null)} />}
       </div>
     </div>
   );

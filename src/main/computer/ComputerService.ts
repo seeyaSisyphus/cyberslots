@@ -1,0 +1,933 @@
+/**
+ * ComputerService —— computer use 工具服务层（Windows 桌面，照 BrowserService 平移）。
+ *
+ * 职责：
+ * 1. 经 ComputerHost 托管 UIA/SendInput 侧车（DesktopSidecar.cs 编译产物）；
+ * 2. 十一个工具原语（policy.COMPUTER_TOOLS）的执行 + 上下文预算硬约束；
+ *    launch 支持 cdp:true（Electron 应用 DOM 级接管）：node:net 取空闲端口 →
+ *    追加 --remote-debugging-port 启动 → 委托 attachCdpApp（由 index.ts 接线
+ *    BrowserService 侧，未接线则降级提示不影响启动）；写动作成功后自动
+ *    screen diff 验证（[verify] 屏幕像素变化百分比，见 screenDiff.ts）；
+ * 3. 客户端出口统一钩子：所有工具调用（含 MCP 转发来的）必经本类的分级
+ *    闸口 —— read 放行 / write 强制审批 / 锁屏下 write 直接拒绝（锁屏状态
+ *    由 setLockResolver 注入的解析器判定），不依赖引擎主动发起审批；审批
+ *    频次精简：审批卡「本会话允许」记忆（按工具粒度）与 auto/yolo 免审批
+ *    档直通可跳过审批，锁屏硬拒不吃记忆与直通（安全底线）；
+ *    write 会话独占（桌面唯一，多会话互斥）：首个过闸 write 的会话获取占用
+ *    （ownerSessionId 内存态），非 owner 的 write 连闸口都过不了（直接报错
+ *    含占用会话标识与预计释放时间）；read（tree/screenshot）任何会话可用不
+ *    抢占；释放三路 —— 空闲 10 分钟惰性 TTL / releaseSession 会话关闭回收 /
+ *    stop 强制释放；
+ * 4. 审批建模为 permission.request（origin:'computer'）复用 PermissionSheet
+ *    通道，应答由 SessionManager 按 requestId 前缀 `computer:` 路由回本类；
+ *    审批卡动作回放截图用 Electron desktopCapturer（主屏、toJPEG(75)、
+ *    ≤1568px）现抓，不经侧车；
+ * 5. 以 stdio MCP server（零依赖脚本物化到 userData）形式向引擎暴露能力，
+ *    工具调用经 loopback HTTP（Bearer token）回本类执行；
+ * 6. 审计：只记摘要（动作类型/坐标或元素 id/耗时/成功否）到 scope `computer`，
+ *    截图、控件树正文、输入文本内容绝不落盘；
+ * 7. 主窗防干扰守卫委托（可选接线，未接线即无行为）：write 占用获取/续租/
+ *    释放与审批等待起止经 onOwnerActive/onOwnerReleased/onApprovalWait 透出，
+ *    守卫快照经 focusGuardState 并入 getState —— 实现见 FocusGuard.ts
+ *    （占用期主窗鼠标穿透 + Ctrl+Alt+C 逃生 + 审批暂停例外）。
+ *
+ * Windows-only：非 win32 ensure() 直接抛友好错误。回滚：全部代码集中在
+ * src/main/computer/ + resources/computer-sidecar/，settings.computerUse=false
+ * 时 ensure() 直接抛错、引擎侧不注册 MCP —— 零侵入。
+ */
+
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import { createServer as createNetServer } from 'node:net';
+import { join } from 'node:path';
+
+import { app, desktopCapturer, screen, type NativeImage, type WebContents } from 'electron';
+import type { McpServerStdio } from '@agentclientprotocol/sdk';
+
+import { IPC } from '@shared/ipc';
+import type {
+  ComputerActionPreview,
+  ComputerActionRecord,
+  ComputerPanelState,
+  ComputerServiceStatus,
+  ComputerToolTier,
+  EngineEventEnvelope,
+  EngineId,
+  PermissionMode,
+} from '@shared/types';
+
+import type { SettingsStore } from '../config/settings';
+import { codexMcpOverrideArgs } from '../extension/mcpProjection';
+import { log } from '../log/logger';
+import { ComputerHost } from './ComputerHost';
+import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
+import { diffPercent, sampleBitmap } from './screenDiff';
+import {
+  BUDGET,
+  COMPUTER_TOOLS,
+  GrantMemory,
+  OWNER_IDLE_TTL_MS,
+  decideGate,
+  decideOwner,
+  grantKey,
+  isAutoApproveMode,
+  summarizeArgs,
+  toolDef,
+  truncate,
+  type ComputerToolDef,
+} from './policy';
+
+const APPROVAL_TIMEOUT_MS = 120_000;
+const ACTION_HISTORY_MAX = 100;
+const CALL_BODY_MAX = 64 * 1024;
+/** CDP 接管轮询参数：启动后首等 500ms 首试，失败每 500ms 重试，总预算 10s。 */
+const CDP_FIRST_DELAY_MS = 500;
+const CDP_RETRY_INTERVAL_MS = 500;
+const CDP_ATTACH_BUDGET_MS = 10_000;
+/** 轮询等待实现（模块级 const，测试可用假定时器接管避免真等）。 */
+const cdpSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
+interface ToolResult {
+  content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
+  isError?: boolean;
+}
+
+interface PendingApproval {
+  sessionId: string;
+  resolve: (approved: boolean) => void;
+  timer: NodeJS.Timeout;
+  /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
+  memKey?: string;
+}
+
+/** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。 */
+type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean } | undefined;
+
+export class ComputerService {
+  private readonly host = new ComputerHost();
+  private target: WebContents | undefined;
+  private status: ComputerServiceStatus = 'off';
+  private error: string | undefined;
+
+  private screenshot: string | undefined;
+  private actions: ComputerActionRecord[] = [];
+  private seq = 0;
+
+  private http: Server | undefined;
+  private httpPort = 0;
+  private readonly token = randomBytes(16).toString('hex');
+  private readonly pending = new Map<string, PendingApproval>();
+  /** 「本会话允许」授权记忆（内存态，stop 清空；键见 policy.grantKey）。 */
+  private readonly grants = new GrantMemory();
+  /** write 会话独占：当前占用会话（无 = 空闲）。桌面唯一，多会话写动作互斥。 */
+  private ownerSessionId: string | undefined;
+  /** 最后一次 owner 写动作时间戳（ms）——空闲 TTL 惰性判定的基准。 */
+  private ownerLastActionAt = 0;
+  private sessionInfo: SessionInfoResolver | undefined;
+  private lockResolver: (() => boolean) | undefined;
+  /** 写后自动验证：上一次写动作后的屏幕亮度采样（仅存内存最后一帧，stop 清空）。 */
+  private lastVerifySample: Uint8Array | undefined;
+
+  /** CDP 接管委托（launch cdp:true 时调用，返回注入 browser 工具集的成败；
+   *  由 index.ts 启动时接线 BrowserService 侧；未接线则降级提示，不影响启动）。 */
+  attachCdpApp?: (req: {
+    port: number;
+    label: string;
+    pid: number;
+    sessionId: string;
+  }) => Promise<{ ok: true } | { ok: false; error: string }>;
+
+  /** 主窗防干扰守卫委托（FocusGuard，由 index.ts 接线；未接线即无行为）：
+   *  write 占用获取与每次续租 → onOwnerActive（携带空闲到期时间戳与占用会话）；
+   *  占用释放 → onOwnerReleased；审批等待起止 → onApprovalWait；
+   *  守卫快照并入 getState → focusGuardState。 */
+  onOwnerActive?: (expiresAt: number, sessionId: string) => void;
+  onOwnerReleased?: () => void;
+  onApprovalWait?: (waiting: boolean) => void;
+  focusGuardState?: () => { active: boolean; suspendedUntil?: number };
+
+  constructor(private readonly settings: SettingsStore) {}
+
+  attach(target: WebContents): void {
+    this.target = target;
+  }
+
+  /** 注入会话信息解析器（审批卡「发往哪个模型端点」知悉）。 */
+  bindSessionResolver(fn: SessionInfoResolver): void {
+    this.sessionInfo = fn;
+  }
+
+  /** 注入锁屏状态解析器（由主进程接线侧提供，如 powerMonitor 判定）。 */
+  setLockResolver(fn: () => boolean): void {
+    this.lockResolver = fn;
+  }
+
+  private isLocked(): boolean {
+    try {
+      return this.lockResolver?.() ?? false;
+    } catch {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------------------ 状态面板
+
+  getState(): ComputerPanelState {
+    // 占用惰性 TTL 在 getState 时计算（不挂定时器）：超空闲期的占用视为已释放。
+    const owner = this.effectiveOwner();
+    const focusGuard = this.focusGuardState?.();
+    return {
+      ownerSessionId: owner?.sessionId,
+      ownerExpiresAt: owner ? owner.lastActionAt + OWNER_IDLE_TTL_MS : undefined,
+      status: this.status,
+      locked: this.isLocked(),
+      screenshot: this.screenshot,
+      actions: [...this.actions].reverse(),
+      error: this.error,
+      // 防干扰守卫快照（index.ts 接线后恒在；未接线则缺省，渲染层按 undefined 处理）。
+      ...(focusGuard ? { focusGuard } : {}),
+    };
+  }
+
+  // ------------------------------------------------------------ write 会话独占
+
+  /** 当前有效占用者（惰性 TTL 判定：超空闲期即顺手释放并记日志）。 */
+  private effectiveOwner(): { sessionId: string; lastActionAt: number } | undefined {
+    if (!this.ownerSessionId) return undefined;
+    if (Date.now() - this.ownerLastActionAt >= OWNER_IDLE_TTL_MS) {
+      this.releaseOwner('空闲超时自动释放');
+      return undefined;
+    }
+    return { sessionId: this.ownerSessionId, lastActionAt: this.ownerLastActionAt };
+  }
+
+  /** 获取/续租 write 占用：首个过闸 write 获取，owner 每次写动作刷新空闲计时。 */
+  private acquireOwner(sessionId: string): void {
+    if (this.ownerSessionId !== sessionId) {
+      log.info('computer', '电脑控制占用获取', { sessionId });
+    }
+    this.ownerSessionId = sessionId;
+    this.ownerLastActionAt = Date.now();
+    // 防干扰守卫透出：占用获取与每次续租都回调（守卫内部区分首次 engage 与 refresh）。
+    this.onOwnerActive?.(this.ownerLastActionAt + OWNER_IDLE_TTL_MS, sessionId);
+  }
+
+  /** 释放 write 占用（幂等）。 */
+  private releaseOwner(reason: string): void {
+    if (!this.ownerSessionId) return;
+    log.info('computer', '电脑控制占用释放', { sessionId: this.ownerSessionId, reason });
+    this.ownerSessionId = undefined;
+    this.ownerLastActionAt = 0;
+    this.onOwnerReleased?.();
+  }
+
+  /**
+   * 会话关闭回收（由 SessionManager 会话销毁路径接线调用）：占用者是它 →
+   * 立即释放 write 独占；同时清该会话的「本会话允许」记忆键。幂等，不触碰
+   * 其它会话的占用与记忆。
+   */
+  async releaseSession(sessionId: string): Promise<void> {
+    if (!sessionId) return;
+    if (this.ownerSessionId === sessionId) this.releaseOwner('会话关闭');
+    this.grants.deleteSession(sessionId);
+    this.pushState();
+  }
+
+  private pushState(): void {
+    if (this.target && !this.target.isDestroyed()) {
+      this.target.send(IPC.computerEvent, this.getState());
+    }
+  }
+
+  // ------------------------------------------------------------ 生命周期
+
+  /** 懒启动：侧车编译/拉起 + loopback HTTP 出口 + MCP 脚本物化（幂等）。 */
+  async ensure(): Promise<ComputerPanelState> {
+    if (process.platform !== 'win32') {
+      throw new Error(`computer use 目前仅支持 Windows（当前平台 ${process.platform}）。`);
+    }
+    if (!this.settings.get().computerUse) {
+      throw new Error('computer use 未开启（settings.computerUse=false）。请在设置中打开后重试。');
+    }
+    if (this.status === 'running' && this.host.running) return this.getState();
+    if (this.status === 'starting') {
+      // 等待进行中的启动收敛（host 内部已去重，这里只做状态对齐）。
+      await this.host.ensure().catch(() => undefined);
+      return this.getState();
+    }
+    this.status = 'starting';
+    this.error = undefined;
+    this.pushState();
+    try {
+      await this.host.ensure();
+      this.materializeMcpScript();
+      await this.ensureHttp();
+      this.status = 'running';
+      log.info('computer', 'service ready', { httpPort: this.httpPort });
+    } catch (err) {
+      this.status = 'error';
+      this.error = err instanceof Error ? err.message : String(err);
+      log.error('computer', 'service start failed', {}, err);
+    }
+    this.pushState();
+    return this.getState();
+  }
+
+  /** 关停（幂等）：拒掉挂起审批 → 关 HTTP → 树杀侧车。 */
+  async stop(): Promise<void> {
+    for (const [id, p] of this.pending) {
+      clearTimeout(p.timer);
+      p.resolve(false);
+      this.emitResolved(p.sessionId, id, undefined);
+    }
+    this.pending.clear();
+    this.grants.clear();
+    this.releaseOwner('服务停止');
+    this.lastVerifySample = undefined;
+    await new Promise<void>((r) => (this.http ? this.http.close(() => r()) : r()));
+    this.http = undefined;
+    this.httpPort = 0;
+    try {
+      rmSync(join(this.mcpDir(), 'endpoint.json'), { force: true });
+    } catch {
+      /* 忽略 */
+    }
+    this.host.stop();
+    this.status = 'off';
+    log.info('computer', 'service stopped');
+    this.pushState();
+  }
+
+  // ------------------------------------------------------------ MCP 注册面
+
+  /** ACP（kimi/omp）newSession 的 mcpServers 规格（stdio，每会话携带 sessionId）。 */
+  acpMcpServers(sessionId: string): McpServerStdio[] {
+    return [
+      {
+        name: MCP_SERVER_NAME,
+        command: process.execPath,
+        args: [this.mcpScriptPath()],
+        env: Object.entries(this.mcpEnv(sessionId)).map(([name, value]) => ({ name, value })),
+      },
+    ];
+  }
+
+  /** claude --mcp-config 配置文件路径：与用户 claudeMcpConfig 合并后按会话物化
+   *  （per-session 文件：sessionId env 随会话不同，共享文件会互相覆写）。 */
+  claudeMcpConfigPath(sessionId: string): string {
+    const ours = {
+      [MCP_SERVER_NAME]: {
+        command: process.execPath,
+        args: [this.mcpScriptPath()],
+        env: this.mcpEnv(sessionId),
+      },
+    };
+    let merged: Record<string, unknown> = {};
+    const userPath = this.settings.get().claudeMcpConfig;
+    if (userPath && existsSync(userPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(userPath, 'utf8')) as { mcpServers?: Record<string, unknown> };
+        merged = parsed.mcpServers ?? {};
+      } catch (err) {
+        log.warn('computer', '用户 claudeMcpConfig 解析失败，仅注册受管桌面 MCP', { userPath }, err);
+      }
+    }
+    const file = join(this.mcpDir(), `claude-mcp-${sessionId}.json`);
+    writeFileSync(file, JSON.stringify({ mcpServers: { ...merged, ...ours } }, null, 2), 'utf8');
+    return file;
+  }
+
+  /** codex `-c mcp_servers.*` 配置覆盖参数（值一律 smol-toml 序列化，见
+   *  mcpProjection；spawn 走 argv 无 shell 转义）。 */
+  codexConfigArgs(sessionId: string): string[] {
+    return codexMcpOverrideArgs(MCP_SERVER_NAME, {
+      command: process.execPath,
+      args: [this.mcpScriptPath()],
+      env: this.mcpEnv(sessionId),
+    });
+  }
+
+  /** 未接线的引擎面（opencode 共享 server / antigravity / kimi-KAP）—— 降级记录。 */
+  logDegraded(engine: EngineId): void {
+    log.info('computer', 'engine MCP surface not wired, computer tools degraded off for this engine', { engine });
+  }
+
+  private mcpEnv(sessionId: string): Record<string, string> {
+    return {
+      ELECTRON_RUN_AS_NODE: '1',
+      CYBERSLOTS_MCP_MANIFEST: this.manifestJson(),
+      // 端口不烘进 spec：会话创建时 HTTP 出口可能尚未拉起。脚本每次调用
+      // 现读 endpoint.json（ensureHttp 落盘），杜绝「spec 端口=0」竞态。
+      CYBERSLOTS_MCP_PORTFILE: join(this.mcpDir(), 'endpoint.json'),
+      CYBERSLOTS_MCP_TOKEN: this.token,
+      CYBERSLOTS_SESSION_ID: sessionId,
+    };
+  }
+
+  private manifestJson(): string {
+    return JSON.stringify(
+      COMPUTER_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+    );
+  }
+
+  private mcpDir(): string {
+    const dir = join(app.getPath('userData'), 'computer-mcp');
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private mcpScriptPath(): string {
+    // spec 创建可能早于 ensure()（引擎会话建档即注册 MCP）——物化必须随取随做；
+    // 同时后台拉起 HTTP 出口，保证引擎侧首次 tools/call 时 endpoint.json 已存在
+    // （browser 侧靠 warmEndpoint 由 app 启动时调用，这里在 spec 创建点自愈）。
+    this.materializeMcpScript();
+    if (this.settings.get().computerUse) {
+      void this.ensureHttp().catch((err) => log.warn('computer', 'mcp endpoint warm failed', {}, err));
+    }
+    return join(this.mcpDir(), 'server.mjs');
+  }
+
+  /** 物化 MCP server 脚本（内容比对后幂等覆写，版本升级自动刷新）。 */
+  private materializeMcpScript(): void {
+    const file = join(this.mcpDir(), 'server.mjs');
+    const stale = !existsSync(file) || readFileSync(file, 'utf8') !== MCP_SERVER_SCRIPT;
+    if (stale) writeFileSync(file, MCP_SERVER_SCRIPT, 'utf8');
+  }
+
+  // ------------------------------------------------------------ HTTP 出口
+
+  /** loopback HTTP 出口：MCP 脚本 tools/call 的统一入口（Bearer token 鉴权）。 */
+  private async ensureHttp(): Promise<void> {
+    if (this.http) return;
+    this.http = createServer((req, res) => {
+      void (async () => {
+        try {
+          if (req.method === 'GET' && req.url === '/health') {
+            res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+            return;
+          }
+          if (req.method !== 'POST' || req.url !== '/call') {
+            res.writeHead(404).end();
+            return;
+          }
+          if (req.headers.authorization !== `Bearer ${this.token}`) {
+            res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"unauthorized"}');
+            return;
+          }
+          const body = await readBody(req, CALL_BODY_MAX);
+          const { sessionId, name, args } = JSON.parse(body) as {
+            sessionId?: string;
+            name?: string;
+            args?: Record<string, unknown>;
+          };
+          if (!name) throw new Error('missing tool name');
+          // 审计：受管 stdio MCP 子进程一律带 X-Cyberslots-Client 头（见
+          // mcpServerScript）；缺头的调用多半是本机其它进程读到 token 直连
+          // loopback —— 不阻断（token 已鉴权），但留痕供排查。
+          if (typeof req.headers['x-cyberslots-client'] !== 'string' || !req.headers['x-cyberslots-client']) {
+            log.warn('computer', 'external MCP caller (no stdio client marker)', { tool: name, sessionId });
+          }
+          const result = await this.execute(sessionId ?? '', name, args ?? {});
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result));
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          res.writeHead(500, { 'content-type': 'application/json' }).end(JSON.stringify({ error: msg }));
+        }
+      })();
+    });
+    await new Promise<void>((resolve, reject) => {
+      this.http!.once('error', reject);
+      this.http!.listen(0, '127.0.0.1', () => resolve());
+    });
+    const address = this.http.address();
+    this.httpPort = typeof address === 'object' && address ? address.port : 0;
+    // 端点落盘：MCP 脚本每次调用现读（spec 创建早于 HTTP 拉起的竞态解）。
+    writeFileSync(join(this.mcpDir(), 'endpoint.json'), JSON.stringify({ port: this.httpPort }), 'utf8');
+  }
+
+  // ------------------------------------------------------------ 工具执行（出口统一钩子）
+
+  /**
+   * 所有动作执行的必经路径（MCP 转发 / 未来面板直调都走这里）：
+   * 分级闸口（含锁屏拒绝）→ 审批（如需要）→ 侧车/截图执行 → 摘要审计 +
+   * 历史 + 状态推送。
+   */
+  async execute(sessionId: string, name: string, args: Record<string, unknown>): Promise<ToolResult> {
+    const def = toolDef(name);
+    if (!def) return textResult(`未知工具：${name}`, true);
+    if (!this.settings.get().computerUse) return textResult('computer use 未开启', true);
+
+    const startedAt = Date.now();
+    const summary = summarizeArgs(name, args);
+    let ok = false;
+    let error: string | undefined;
+    try {
+      if (this.status !== 'running') await this.ensure();
+      if (this.status !== 'running') {
+        error = `受管桌面未就绪：${this.error ?? this.status}`;
+        return textResult(error, true);
+      }
+
+      const gate = decideGate(def, this.isLocked());
+      if (gate.decision === 'deny') {
+        error = gate.reason;
+        return textResult(gate.reason, true);
+      }
+      if (gate.decision === 'approve') {
+        // 会话独占：占用属于其它会话且未过期 → 连闸口都过不了（不占位、不弹
+        // 卡；yolo/「本会话允许」记忆直通也只对 owner 生效）。锁屏硬拒在
+        // decideGate 层先生效，不占占用位。
+        const ownership = decideOwner(this.effectiveOwner(), sessionId, Date.now());
+        if (ownership.decision === 'deny') {
+          error = ownership.reason;
+          return textResult(ownership.reason, true);
+        }
+        const memKey = grantKey(sessionId, def);
+        const sessInfo = this.sessionInfo?.(sessionId);
+        const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
+        const remembered = !!memKey && this.grants.has(memKey);
+        // 锁屏硬拒在 decideGate 层先生效，不受记忆与免审批档影响（安全底线）。
+        if (autoMode || remembered) {
+          if (autoMode) {
+            log.info('computer', '免审批档直通：跳过审批直接执行', { tool: def.name, tier: def.tier, mode: sessInfo?.permissionMode, sessionId });
+          } else {
+            log.debug('computer', 'session 记忆命中：跳过审批直接执行', { tool: def.name, memKey });
+          }
+        } else {
+          // 审批等待透出（防干扰守卫暂停穿透，用户必须能点到审批卡）；落定后
+          // 无论通过/拒绝/超时都在 finally 恢复，避免异常路径把穿透卡在暂停态。
+          this.onApprovalWait?.(true);
+          let approved: boolean;
+          try {
+            approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey);
+          } finally {
+            this.onApprovalWait?.(false);
+          }
+          if (!approved) {
+            error = '用户拒绝或审批超时';
+            return textResult(`动作被拒绝：${summary}`, true);
+          }
+          // 审批最长等 120s，期间用户可能锁屏 —— 执行前再查一次。
+          if (this.isLocked()) {
+            error = '审批通过后会话已进入锁屏状态，写动作未执行';
+            return textResult(error, true);
+          }
+          // 审批等待期间占用可能被其它会话取走 —— 与锁屏复查同位再查一次。
+          const recheck = decideOwner(this.effectiveOwner(), sessionId, Date.now());
+          if (recheck.decision === 'deny') {
+            error = recheck.reason;
+            return textResult(recheck.reason, true);
+          }
+        }
+        // 闸口通过 → 获取/续租 write 独占（锁屏拒绝不走到这，不占占用位）。
+        this.acquireOwner(sessionId);
+      }
+
+      const result = await this.run(def, args, sessionId);
+      ok = !result.isError;
+      if (!ok) error = result.content[0]?.type === 'text' ? result.content[0].text : '执行失败';
+      // 写后自动验证：成功的写动作与上一帧比对屏幕像素变化（首帧/无法比对时不追加）。
+      if (ok && def.tier === 'write') {
+        const verify = await this.verifyScreenChange();
+        if (verify) appendText(result, verify);
+      }
+      return result;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+      return textResult(`执行失败：${error}`, true);
+    } finally {
+      this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
+    }
+  }
+
+  /** 执行体 —— 每个分支只做动作 + 返回预算内回执，树/截图/文本正文绝不进日志。 */
+  private async run(def: ComputerToolDef, args: Record<string, unknown>, sessionId: string): Promise<ToolResult> {
+    switch (def.name) {
+      case 'screenshot': {
+        const data = await this.captureScreenJpeg();
+        if (!data) return textResult('截图超出预算上限，已丢弃', true);
+        this.screenshot = `data:image/jpeg;base64,${data}`;
+        return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
+      }
+      case 'tree': {
+        const tree = (await this.host.call('get_tree', args.includeShell === true ? { includeShell: true } : {})) as string;
+        return textResult(truncate(tree ?? '', BUDGET.treeMaxChars));
+      }
+      case 'list_windows': {
+        const result = (await this.host.call('list_windows', {})) as {
+          windows?: Array<{
+            handle?: number;
+            pid?: number;
+            title?: string;
+            x?: number;
+            y?: number;
+            w?: number;
+            h?: number;
+            minimized?: boolean;
+          }>;
+        } | undefined;
+        const lines = (result?.windows ?? []).map(
+          (w) =>
+            `${w.handle ?? '?'}|${w.pid ?? '?'}|${w.title ?? ''}|${w.x ?? '?'},${w.y ?? '?'},${w.w ?? '?'},${w.h ?? '?'}|${w.minimized === true ? 'minimized' : ''}`,
+        );
+        const header = 'handle|pid|title|x,y,w,h|minimized';
+        return textResult(truncate([header, ...lines].join('\n'), BUDGET.treeMaxChars));
+      }
+      case 'activate': {
+        const params: Record<string, unknown> = {};
+        if (typeof args.handle === 'number') params.handle = args.handle;
+        else if (typeof args.pid === 'number') params.pid = args.pid;
+        else if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
+        else return textResult('activate 需要 handle/pid/title 之一', true);
+        const result = (await this.host.call('activate', params)) as { ok?: boolean; window?: { title?: string } } | undefined;
+        if (!result?.ok) return textResult('activate 失败：未找到目标窗口或无法置前', true);
+        return textResult(truncate(`已激活窗口：${result.window?.title || '(无标题)'}`, BUDGET.confirmMaxChars));
+      }
+      case 'click':
+      case 'double_click':
+      case 'right_click': {
+        const receipt = await this.host.call(def.name, clickParams(args));
+        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+      }
+      case 'type': {
+        if (typeof args.text !== 'string') return textResult('type 需要 text 参数', true);
+        const receipt = await this.host.call('type', { ...clickParams(args), text: args.text });
+        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+      }
+      case 'scroll': {
+        const receipt = await this.host.call('scroll', { x: num(args.x, 0), y: num(args.y, 0), delta: num(args.delta, 0) });
+        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+      }
+      case 'hotkey': {
+        const keys = String(args.keys ?? '');
+        if (!keys) return textResult('hotkey 需要 keys 参数', true);
+        const receipt = await this.host.call('hotkey', { keys });
+        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+      }
+      case 'launch':
+        return this.runLaunch(args, sessionId);
+      default:
+        return textResult(`未实现的工具：${def.name}`, true);
+    }
+  }
+
+  /**
+   * launch：path/name 二选一（都缺 → isError；都给 → path 优先）+ args 透传。
+   * cdp:true（Electron 应用 DOM 级接管）：先取 127.0.0.1 空闲端口并把
+   * --remote-debugging-port 追加进 args 发给侧车，启动后轮询等 CDP 端口就绪
+   * （首等 500ms 首试，失败每 500ms 重试，总预算 10s）再委托 attachCdpApp
+   * 注入 browser 工具集；接管失败/未接线只降级提示，不影响已启动程序。
+   */
+  private async runLaunch(args: Record<string, unknown>, sessionId: string): Promise<ToolResult> {
+    const path = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+    const name = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
+    if (!path && !name) return textResult('launch 需要 path 或 name 参数（二选一）', true);
+    const extraArgs = Array.isArray(args.args) ? args.args.filter((a): a is string => typeof a === 'string') : [];
+    const cdp = args.cdp === true;
+
+    const launchArgs = [...extraArgs];
+    let port = 0;
+    if (cdp) {
+      port = await freePort();
+      launchArgs.push(`--remote-debugging-port=${port}`);
+    }
+    const receipt = (await this.host.call('launch', { ...(path ? { path } : { name: name! }), args: launchArgs })) as
+      | { resolvedPath?: unknown; pid?: unknown }
+      | string
+      | undefined;
+    const resolvedPath = typeof receipt === 'object' && receipt && typeof receipt.resolvedPath === 'string' ? receipt.resolvedPath : undefined;
+    const pid = typeof receipt === 'object' && receipt && typeof receipt.pid === 'number' ? receipt.pid : 0;
+    let text = truncate(
+      resolvedPath ? `已启动：${resolvedPath}${pid ? `（pid ${pid}）` : ''}` : String(receipt ?? 'ok'),
+      BUDGET.confirmMaxChars,
+    );
+
+    if (cdp) {
+      if (this.attachCdpApp) {
+        const attach = this.attachCdpApp;
+        const label = name ?? resolvedPath ?? path ?? 'app';
+        const req = { port, label, pid, sessionId };
+        // 失败两种形态（resolve {ok:false} / reject）统一归一成结果对象再判定。
+        const attempt = (): Promise<{ ok: true } | { ok: false; error: string }> =>
+          attach(req).catch((err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : String(err),
+          }));
+        // 轮询等应用把 CDP 端口拉起来：首等首试，失败按间隔重试直到预算耗尽；
+        // 成功立即返回，预算耗尽只降级提示并记一条摘要（不影响已启动程序）。
+        let waitedMs = CDP_FIRST_DELAY_MS;
+        await cdpSleep(CDP_FIRST_DELAY_MS);
+        let res = await attempt();
+        while (!res.ok && waitedMs < CDP_ATTACH_BUDGET_MS) {
+          await cdpSleep(CDP_RETRY_INTERVAL_MS);
+          waitedMs += CDP_RETRY_INTERVAL_MS;
+          res = await attempt();
+        }
+        if (res.ok) {
+          text += '\nCDP 接管成功：已注入 browser 工具集（list_pages 可见）';
+        } else {
+          log.warn('computer', 'CDP 接管轮询预算耗尽，降级处理', { port, pid, waitedMs, error: truncate(res.error, 120) });
+          text += `\nCDP 接管失败：等待 ${(waitedMs / 1000).toFixed(1)}s 后 CDP 未就绪（${truncate(res.error, 120)}；程序已启动，可用 UIA/坐标继续操作）`;
+        }
+      } else {
+        text += '\n（cdp 接管未接线，程序已正常启动）';
+      }
+    }
+    return textResult(text);
+  }
+
+  // ------------------------------------------------------------ 审批通道
+
+  /**
+   * 写动作审批：复用 PermissionSheet 通道（permission.request，origin:'computer'；
+   * requestId 前缀 `computer:` 供 SessionManager 路由回本类）。无会话上下文时
+   * 写动作直接拒绝（fail closed）。memKey 为「本会话允许」应答时写入记忆的键
+   * （见 policy.grantKey）。
+   */
+  private async requestApproval(
+    sessionId: string,
+    def: ComputerToolDef,
+    args: Record<string, unknown>,
+    summary: string,
+    reason: string,
+    memKey?: string,
+  ): Promise<boolean> {
+    if (!sessionId || !this.target || this.target.isDestroyed()) {
+      log.warn('computer', 'write action denied: no session context for approval', { tool: def.name });
+      return false;
+    }
+    const preview = await this.buildPreview(def, args, summary, sessionId);
+    const requestId = `computer:${randomUUID()}`;
+    const envelope: EngineEventEnvelope = {
+      sessionId,
+      ts: Date.now(),
+      event: {
+        type: 'permission.request',
+        turnId: 0,
+        requestId,
+        isQuestion: false,
+        title: `[桌面] ${summary}`,
+        body: reason,
+        options: [
+          { optionId: 'allow', name: '允许', kind: 'allow_once' },
+          { optionId: 'allow_session', name: '本会话允许', kind: 'allow_always' },
+          { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+        ],
+        origin: 'computer',
+        computerAction: preview,
+      },
+    };
+    this.target.send(IPC.engineEvent, envelope);
+    log.info('computer', 'approval requested', { requestId, sessionId, tool: def.name, tier: def.tier });
+
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId);
+        this.emitResolved(sessionId, requestId, undefined);
+        log.warn('computer', 'approval timed out', { requestId, tool: def.name });
+        resolve(false);
+      }, APPROVAL_TIMEOUT_MS);
+      this.pending.set(requestId, { sessionId, resolve, timer, memKey });
+    });
+  }
+
+  /** SessionManager 应答路由的落点（requestId 前缀 `computer:` 已被拦截判定）。
+   *  optionId 原样透传（与 BrowserService 同语义）：'allow'/'allow_session'
+   *  判通过，'allow_session' 额外把本动作写入「本会话允许」记忆（有 memKey
+   *  可归键时）。返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎
+   *  通道）。 */
+  answerPermission(requestId: string, optionId?: string): boolean {
+    const p = this.pending.get(requestId);
+    if (!p) return false;
+    this.pending.delete(requestId);
+    clearTimeout(p.timer);
+    this.emitResolved(p.sessionId, requestId, optionId);
+    log.info('computer', 'approval answered', { requestId, optionId: optionId ?? '(cancelled)' });
+    if (optionId === 'allow_session' && p.memKey) {
+      this.grants.add(p.memKey);
+      log.info('computer', '本会话允许已写入记忆', { memKey: p.memKey });
+    }
+    p.resolve(optionId === 'allow' || optionId === 'allow_session');
+    return true;
+  }
+
+  /** 解锁审批卡（超时/关停路径；用户应答路径渲染层已做乐观锁定，此事件兜底）。 */
+  private emitResolved(sessionId: string, requestId: string, optionId: string | undefined): void {
+    if (this.target && !this.target.isDestroyed()) {
+      const envelope: EngineEventEnvelope = {
+        sessionId,
+        ts: Date.now(),
+        event: { type: 'permission.resolved', requestId, optionId },
+      };
+      this.target.send(IPC.engineEvent, envelope);
+    }
+  }
+
+  /** 审批卡动作回放素材：审批时刻桌面截图（desktopCapturer，不经侧车）+ 外发知悉。 */
+  private async buildPreview(
+    def: ComputerToolDef,
+    args: Record<string, unknown>,
+    summary: string,
+    sessionId: string,
+  ): Promise<ComputerActionPreview> {
+    const preview: ComputerActionPreview = { tool: def.name, tier: def.tier, summary };
+    if (typeof args.x === 'number') preview.x = args.x;
+    if (typeof args.y === 'number') preview.y = args.y;
+
+    try {
+      const data = await this.captureScreenJpeg();
+      if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
+    } catch {
+      /* 截图失败不阻塞审批 */
+    }
+
+    const engine = this.sessionInfo?.(sessionId)?.engine;
+    preview.outbound = {
+      captures: '屏幕截图与动作结果（回执文本/截图）',
+      endpoint: engine ? `${engine} 引擎的模型端点` : '当前会话引擎的模型端点',
+    };
+    return preview;
+  }
+
+  /** 主屏缩略图唯一出口（desktopCapturer、等比缩到 ≤1568px，不经侧车）：
+   *  截图工具与写后自动验证共用同一条取帧路径。 */
+  private async capturePrimaryThumbnail(): Promise<NativeImage> {
+    const primary = screen.getPrimaryDisplay();
+    const { width, height } = primary.size;
+    const scale = Math.min(1, BUDGET.screenshotMaxDim / Math.max(width, height));
+    const thumbnailSize = {
+      width: Math.max(1, Math.round(width * scale)),
+      height: Math.max(1, Math.round(height * scale)),
+    };
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
+    const source = sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
+    if (!source || source.thumbnail.isEmpty()) throw new Error('未获取到屏幕截图源');
+    return source.thumbnail;
+  }
+
+  /** 屏幕截图唯一出口：主屏缩略图 → JPEG q75，超预算丢弃（返回 undefined）。 */
+  private async captureScreenJpeg(): Promise<string | undefined> {
+    const thumbnail = await this.capturePrimaryThumbnail();
+    const b64 = thumbnail.toJPEG(BUDGET.screenshotQuality).toString('base64');
+    if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
+      log.warn('computer', 'screenshot exceeds budget, dropped', { chars: b64.length });
+      return undefined;
+    }
+    return b64;
+  }
+
+  /** 写后验证取帧：主屏缩略图 → toBitmap 原始像素 → 固定网格亮度采样。 */
+  private async captureScreenSample(): Promise<Uint8Array | undefined> {
+    const thumbnail = await this.capturePrimaryThumbnail();
+    const bmp = thumbnail.toBitmap();
+    const size = thumbnail.getSize();
+    const pixels = size.width * size.height;
+    if (pixels <= 0) return undefined;
+    const channels = bmp.length / pixels;
+    if (!Number.isInteger(channels) || channels < 3) return undefined;
+    return sampleBitmap(bmp, size.width, size.height, channels);
+  }
+
+  /**
+   * 写后自动验证：取最新帧采样并与上一帧比对，产出 `[verify] 屏幕像素变化 N%`
+   * 摘要（<2% 追加「几乎无变化」提示）。首帧/分辨率变化/取帧失败 → 不产生摘要
+   * （不阻塞动作结果）；采样只保留内存最后一帧。
+   */
+  private async verifyScreenChange(): Promise<string> {
+    try {
+      const sample = await this.captureScreenSample();
+      if (!sample) return '';
+      const prev = this.lastVerifySample;
+      this.lastVerifySample = sample;
+      if (!prev || prev.length !== sample.length) return '';
+      const pct = diffPercent(prev, sample);
+      const line = `[verify] 屏幕像素变化 ${pct.toFixed(1)}%`;
+      return pct < 2 ? `${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）` : line;
+    } catch {
+      return '';
+    }
+  }
+
+  // ------------------------------------------------------------ 审计
+
+  /** 动作历史 + 日志：只记摘要（动作类型/坐标或元素 id/耗时/成功否）；
+   *  截图、控件树正文、输入文本内容绝不落盘。 */
+  private recordAction(def: ComputerToolDef, summary: string, durationMs: number, ok: boolean, error?: string, sessionId?: string): void {
+    const record: ComputerActionRecord = {
+      sessionId,
+      id: `ca-${++this.seq}`,
+      tool: def.name,
+      tier: def.tier as ComputerToolTier,
+      summary,
+      at: Date.now(),
+      durationMs,
+      ok,
+      error,
+    };
+    this.actions.push(record);
+    if (this.actions.length > ACTION_HISTORY_MAX) this.actions.splice(0, this.actions.length - ACTION_HISTORY_MAX);
+    log.info('computer', 'tool executed', {
+      tool: def.name,
+      tier: def.tier,
+      summary,
+      durationMs,
+      ok,
+      ...(error ? { error: truncate(error, 200) } : {}),
+    });
+    this.pushState();
+  }
+}
+
+// ------------------------------------------------------------ helpers
+
+function textResult(text: string, isError = false): ToolResult {
+  return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
+}
+
+/** 往工具结果文本末尾追加一行（首个 text 内容项；无则新建）。 */
+function appendText(result: ToolResult, line: string): void {
+  const first = result.content[0];
+  if (first && first.type === 'text') first.text = `${first.text}\n${line}`;
+  else result.content.unshift({ type: 'text', text: line });
+}
+
+/** 取一个 127.0.0.1 空闲 TCP 端口（listen(0) 取号后立刻关闭）。 */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const address = srv.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      srv.close(() => (port > 0 ? resolve(port) : reject(new Error('未能分配空闲端口'))));
+    });
+  });
+}
+
+/** 点击族参数归一：id 优先，其次 x/y。 */
+function clickParams(args: Record<string, unknown>): Record<string, unknown> {
+  if (typeof args.id === 'number') return { id: args.id };
+  return { x: num(args.x, 0), y: num(args.y, 0) };
+}
+
+function num(v: unknown, dflt: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : dflt;
+}
+
+function readBody(req: import('node:http').IncomingMessage, max: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = '';
+    req.setEncoding('utf8');
+    req.on('data', (d: string) => {
+      buf += d;
+      if (buf.length > max) {
+        reject(new Error('body too large'));
+        req.destroy();
+      }
+    });
+    req.on('end', () => resolve(buf));
+    req.on('error', reject);
+  });
+}

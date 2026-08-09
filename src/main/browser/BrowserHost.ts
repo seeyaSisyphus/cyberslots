@@ -29,6 +29,12 @@ export class BrowserHost {
   private child: ChildProcess | undefined;
   private starting: Promise<number> | undefined;
   private debugPort = 0;
+  /** 进程退出钩子（BrowserService 注入：同步 off + 会话桶清场，下次调用自动重拉）。 */
+  private exitHook: (() => void) | undefined;
+
+  setExitHook(fn: () => void): void {
+    this.exitHook = fn;
+  }
 
   /** 调试端口（0 = 未运行）。 */
   get port(): number {
@@ -61,6 +67,11 @@ export class BrowserHost {
       '--no-default-browser-check',
       '--disable-session-crashed-bubble',
       '--hide-crash-restore-bubble',
+      // 后台/最小化运行保障：受管 Chrome 经常被用户最小化或压在后台 ——
+      // 关掉遮挡/后台节流，保证 CDP 动作、定时器与截图在后台照常工作。
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
       WINDOW_SIZE,
       'about:blank',
     ];
@@ -82,6 +93,7 @@ export class BrowserHost {
         this.child = undefined;
         this.debugPort = 0;
       }
+      this.exitHook?.();
     });
     child.once('error', (err) => {
       log.error('browser.host', 'chrome spawn failed', { exe }, err);

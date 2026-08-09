@@ -24,8 +24,23 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   claude: 'Claude Code',
 };
 
-/** Session permission mode — union of both engines' surfaces (kimi: default/plan/auto/yolo). */
-export type PermissionMode = 'default' | 'plan' | 'auto' | 'yolo';
+/** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
+ *  SessionManager.buildAdapter 的 logDegraded 分支保持同步：kimi 仅 ACP 通道
+ *  有注入面（KAP 无，通道在会话启动时定终身）；opencode/antigravity 无注入面。
+ *  注意：此矩阵只管 cyberslots 自家工具的挂载——引擎自身配置文件
+ * （mcp.json / ~/.codex / opencode.json）里的 MCP 由引擎自己加载，不受影响。 */
+export type McpToolSupport = 'supported' | 'kimi-acp-only' | 'unsupported';
+export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
+  codex: 'supported',
+  kimi: 'kimi-acp-only',
+  opencode: 'unsupported',
+  omp: 'supported',
+  antigravity: 'unsupported',
+  claude: 'supported',
+};
+
+/** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
+export type PermissionMode = 'default' | 'auto' | 'yolo';
 
 export type SessionStatus =
   | 'starting' // engine process/session being created
@@ -76,12 +91,17 @@ export interface SessionMeta {
    *  到 sessions.json，重启后据此回填 —— codex 引擎会话档不跨进程保留。 */
   effort?: string;
   permissionMode: PermissionMode;
+  /** 计划模式独立开关 — 与 permissionMode 正交（进/出 plan 不再改权限档）。 */
+  planMode: boolean;
   status: SessionStatus;
   createdAt: number;
   updatedAt: number;
   pinned: boolean;
-  /** Set when this session was forked off another one (sidechat). */
+  /** Set when this session was forked off another one. */
   parentId?: string;
+  /** Sidechat 临时分支标记：不入侧栏，只活在主对话右侧 SideChatPanel；
+   *  关 tab 即删（阅后即焚）。持久化到 sessions.json，重启后仍不入侧栏。 */
+  sidechat?: boolean;
   /** 赛马角色会话标记：所属 RaceGroup id。侧栏隐藏，仅从宿主对话的
    *  赛马菜单进入赛马视图查看（赛马寄生于发起它的对话）。 */
   raceId?: string;
@@ -246,9 +266,11 @@ export type UnifiedMessage =
       toolCallId?: string;
       options: PermissionOptionView[];
       /** 请求来源（'browser' = 工具服务层出口钩子审批，缺省 = 引擎原生）。 */
-      origin?: 'engine' | 'browser';
+      origin?: 'engine' | 'browser' | 'computer';
       /** origin='browser' 时的动作回放/外发知悉信息。 */
       browserAction?: BrowserActionPreview;
+      /** origin='computer' 时的动作回放/外发知悉信息。 */
+      computerAction?: ComputerActionPreview;
       /** Filled once answered — UI locks the card. */
       answeredOptionId?: string;
       createdAt: number;
@@ -263,6 +285,13 @@ export type UnifiedMessage =
       body?: string;
       options: PermissionOptionView[];
       answeredOptionId?: string;
+      /** 多选题（模型经 multiSelect/multiple/multi_select 声明）：
+       *  卡片出复选框，确认后按数组作答；answeredOptionIds 为选项 id 集，
+       *  answeredOptionId 同时落首项（仅作未答哨兵）。 */
+      multiSelect?: boolean;
+      answeredOptionIds?: string[];
+      /** 多问流程中可回上一题（卡片头部出「上一题」按钮，点击回 __back__）。 */
+      canBack?: boolean;
       /** 用户在提问卡输入框里的自定义回答原文（Other: …），仅增不改。 */
       answeredNote?: string;
       createdAt: number;
@@ -300,6 +329,10 @@ export interface PermissionOptionView {
   kind: string; // allow_once | allow_always | reject_once | reject_always
 }
 
+/** 提问卡「回上一题」的保留 optionId（跨 IPC/适配器的魔数单点定义）：
+ *  多问流程最终提交前可回切修改答案；适配器收到后重出前一题的卡。 */
+export const ASK_BACK_OPTION_ID = '__back__';
+
 // -------------------------------------------------- browser / computer use
 
 /** 工具服务层动作分级（以服务层 schema 元数据声明，不做 toolName 字符串匹配）：
@@ -330,6 +363,8 @@ export interface BrowserActionPreview {
 /** 受管浏览器动作历史记录（摘要-only：动作类型、目标选择器/坐标、耗时、
  *  成功否；绝不携带输入文本/截图/DOM payload）。 */
 export interface BrowserActionRecord {
+  /** 触发动作的会话（全局单例服务跨会话共享，面板按此过滤）。 */
+  sessionId?: string;
   id: string;
   tool: string;
   tier: BrowserToolTier;
@@ -345,6 +380,9 @@ export type BrowserServiceStatus = 'off' | 'starting' | 'running' | 'error';
 
 /** 渲染层「浏览器」面板状态快照（browserGetState 返回 / browserEvent 全量推送）。 */
 export interface BrowserPanelState {
+  /** 最近活动的页面所属会话（pageTitle/pageUrl/screenshot 均来自该会话的标签页；
+   *  面板 actions 按会话过滤，页面信息可能来自其他会话 —— 渲染层据此打标签）。 */
+  focusSessionId?: string;
   status: BrowserServiceStatus;
   pageTitle?: string;
   pageUrl?: string;
@@ -352,6 +390,75 @@ export interface BrowserPanelState {
   screenshot?: string;
   actions: BrowserActionRecord[];
   error?: string;
+}
+
+// -------------------------------------------------- computer use
+
+/** Computer use 工具分级：read = 截图/桌面控件树（只读，按 PermissionMode 放行）；
+ *  write = 键鼠注入/启动应用/快捷键等改变系统状态的动作 —— 必须走审批；
+ *  锁屏状态下 write 一律拒绝（SendInput 在 Winlogon 安全桌面下静默丢失）。 */
+export type ComputerToolTier = 'read' | 'write';
+
+/** Computer use 审批卡片动作回放/知悉信息（origin='computer' 时随
+ *  permission.request 下发）。 */
+export interface ComputerActionPreview {
+  tool: string;
+  tier: ComputerToolTier;
+  /** 人类可读动作摘要（坐标/元素名/目标应用；输入文本只给长度，绝不带内容）。 */
+  summary: string;
+  x?: number;
+  y?: number;
+  /** 目标元素所在窗口/应用名（审批知悉用）。 */
+  targetApp?: string;
+  /** 审批时刻抓取的屏幕截图（压缩 jpeg data URL）—— 卡片动作回放用。 */
+  previewImage?: string;
+  /** 截图外发知悉：将捕获什么、发往哪个模型端点。 */
+  outbound?: { captures: string; endpoint: string };
+}
+
+/** 受管桌面动作历史记录（摘要-only，同 browser 侧规范）。 */
+export interface ComputerActionRecord {
+  /** 触发动作的会话（全局单例服务跨会话共享，面板按此过滤）。 */
+  sessionId?: string;
+  id: string;
+  tool: string;
+  tier: ComputerToolTier;
+  summary: string;
+  at: number;
+  durationMs?: number;
+  ok: boolean;
+  error?: string;
+}
+
+export type ComputerServiceStatus = 'off' | 'starting' | 'running' | 'error';
+
+/** 渲染层「电脑」面板状态快照（computerGetState 返回 / computerEvent 全量推送）。 */
+export interface ComputerPanelState {
+  /** 当前占用电脑控制的会话（write 独占：首个写动作获取，空闲超时/会话关闭释放）；无 = 空闲。 */
+  ownerSessionId?: string;
+  /** 占用空闲释放时间戳（ms）；无 = 不过期。 */
+  ownerExpiresAt?: number;
+  status: ComputerServiceStatus;
+  /** 当前 Windows 会话是否锁屏（锁屏下 write 工具直接拒绝）。 */
+  locked: boolean;
+  /** 最近一张屏幕截图（压缩 jpeg data URL）；无 = 尚未截图。 */
+  screenshot?: string;
+  actions: ComputerActionRecord[];
+  error?: string;
+  /** 主窗防干扰守卫快照（index.ts 接线 FocusGuard 后恒在）：active = 穿透中；
+   *  suspendedUntil = 手动 suspend 截止（期间 active=false）。 */
+  focusGuard?: { active: boolean; suspendedUntil?: number };
+}
+
+/** 敏感目录权限控制表规则。pattern 支持绝对路径前缀与 `*`/`**` glob
+ *  （正斜杠、Windows 盘符大小写不敏感）；匹配语义见 shared/fsGuard.ts。 */
+export interface FsGuardRule {
+  id: string;
+  pattern: string;
+  /** 管控动作：edit = 编辑/覆写；delete = 删除。 */
+  ops: Array<'edit' | 'delete'>;
+  /** deny = 直接拒绝；approve = 强制人工审批（无视自动审批模式）。 */
+  effect: 'deny' | 'approve';
 }
 
 export interface UsageInfo {
@@ -455,6 +562,9 @@ export type EngineEvent =
    *  接受、尚未发给 LLM —— 消费方（SessionManager）应借此延迟 user.echo，
    *  与官方客户端「先 pending、等 LLM 空闲点再发出」的观感对齐。 */
   | { type: 'steer.confirmed'; turnId: number; messageId: string }
+  /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
+   *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
+  | { type: 'system.notice'; turnId: number; text: string }
   | { type: 'text.delta'; turnId: number; text: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
   | {
@@ -474,21 +584,30 @@ export type EngineEvent =
       turnId: number;
       requestId: string;
       isQuestion: boolean;
+      /** 多选提问（模型经引擎协议声明）— 提问卡出复选框，应答回 optionId 数组。 */
+      multiSelect?: boolean;
+      /** 多问流程中可回上一题（卡片出回切按钮，应答为保留选项 __back__）。 */
+      canBack?: boolean;
       title: string;
       /** 富确认正文（计划全文/objective/长命令），可选。 */
       body?: string;
+      /** plan_review（退出计划模式评审）标记 — 渲染层据此把 body 落成
+       *  planDoc 正文卡（审批卡作答后会被过滤，计划需另有留痕）。 */
+      planReview?: boolean;
       toolCallId?: string;
       options: PermissionOptionView[];
       /** 请求来源：缺省 = 引擎原生审批；'browser' = 工具服务层（browser use）
        *  出口钩子发起的审批 —— 应答由主进程按 requestId 前缀路由，不进引擎。 */
-      origin?: 'engine' | 'browser';
+      origin?: 'engine' | 'browser' | 'computer';
       /** origin='browser' 时的动作回放/外发知悉信息（审批卡片增强展示）。 */
       browserAction?: BrowserActionPreview;
+      /** origin='computer' 时的动作回放/外发知悉信息。 */
+      computerAction?: ComputerActionPreview;
     }
-  | { type: 'permission.resolved'; requestId: string; optionId?: string }
+  | { type: 'permission.resolved'; requestId: string; optionId?: string | string[] }
   | { type: 'commands.update'; commands: SlashCommandInfo[] }
   | { type: 'models.update'; current: string; available: string[] }
-  | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[] }
+  | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
   /** omp ACP 推送的 thinking 配置选项值域（精细档动态扩展）。 */
   | { type: 'thinking.update'; current: string; available: string[] }
   | { type: 'usage.update'; used: number; size: number; costUsd?: number }
@@ -562,6 +681,70 @@ export interface CompatAuditSnapshot {
   engines: Partial<Record<EngineId, CompatAuditEntry[]>>;
   /** JSONL 审计日志绝对路径（UI「打开日志位置」用）。 */
   logFile: string;
+}
+
+// ----------------------------------------------------- extension registry
+
+/** 统一扩展管理（skill / MCP）：应用内注册表为唯一事实源（SSOT），按会话
+ *  创建时向各引擎投影注入；永不改写任何引擎 live 配置文件（codex.toml /
+ *  opencode.json / ~/.claude.json 等保持只读政策）。 */
+
+/** MCP server 传输方式判别联合 —— 杜绝「type=stdio 缺 command」到运行时才炸。 */
+export type McpTransport =
+  | { type: 'stdio'; command: string; args: string[]; env: Record<string, string> }
+  | { type: 'sse'; url: string; headers: Record<string, string> }
+  | { type: 'streamableHttp'; url: string; headers: Record<string, string> };
+
+/** MCP 条目可投影的引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP
+ *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
+ *  默认不挂载，不静默扩权。 */
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude';
+export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
+
+/** MCP 服务器注册表条目（settings.mcpServers）。连接规范与启用态分离：
+ *  transport 是连接参数，engines 是「对哪些引擎启用」，启停不丢配置。 */
+export interface McpServerEntry {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  engines: McpEngineFlags;
+  /** 内置条目标记（browser/computer 工具服务层收编）：仅数据与 UI 层 ——
+   *  只读展示、不参与注册表投影计算（投影仍由 BrowserService/ComputerService
+   *  原链路产生），browserUse/computerUse flag 是其启停的唯一事实源。
+   *  持久化里的 builtin 条目不信任（migrate 剔除；读取时按 flag 现合成）。 */
+  builtin?: 'browser' | 'computer';
+  /** 工具级黑名单（字段先行；Phase 3 与工具清单缓存一起生效）。 */
+  disabledTools?: string[];
+}
+
+/** skill 投影目标：引擎目录 + generic 跨引擎便捷项（~/.agents/skills，
+ *  codex/kimi/opencode 加载、claude 不加载）。omp 聚合引擎无本引擎目录、
+ *  generic 通道经 omp 聚合推送待实测 —— 暂不开放（UI 置灰）。 */
+export type SkillTargetId = 'codex' | 'kimi' | 'claude' | 'opencode' | 'generic';
+export type SkillEngineFlags = Partial<Record<SkillTargetId, boolean>>;
+
+export type SkillProjectionMethod = 'symlink' | 'copy';
+
+/** 单次投影的持久化记录 —— 清理以清单为准逐一校验后删除，不做全盘扫描猜测。 */
+export interface SkillProjectionRecord {
+  target: SkillTargetId;
+  path: string;
+  method: SkillProjectionMethod;
+  /** 投影时刻的 contentHash（copy 模式漂移检测基准）。 */
+  hash: string;
+}
+
+/** 托管 skill 注册表条目（settings.skills）：实体在 userData/skills/<name>/，
+ *  启用 = 投影（symlink 优先、copy 回退）到目标目录；禁用 = 移除自己的投影。 */
+export interface ManagedSkillEntry {
+  id: string;
+  name: string;
+  description: string;
+  engines: SkillEngineFlags;
+  /** 托管目录内容 SHA-256（更新与漂移检测基准）。 */
+  contentHash: string;
+  installedAt: number;
+  projections: SkillProjectionRecord[];
 }
 
 // ------------------------------------------------------------- settings
@@ -1025,22 +1208,48 @@ export interface AppSettings {
   /** kimi 新会话优先走 KAP 通道（kimi web REST+WS，goal/steer/fork/真实
    *  usage 全原生）；失败自动降级 ACP。关闭 = 强制走稳定的 ACP 窄面。 */
   kimiPreferKap: boolean;
+  /** 打开未信任项目/工作区时自动信任（默认关 = 弹确认框询问）：开启后
+   *  卡口静默写入信任记录并同步各引擎原生状态（kimi/codex/claude），不再打断。 */
+  workspaceAutoTrust: boolean;
   /** Claude 自定义启动命令/路径（空 = 自动探测 npm/native/PATH）。
    *  可填完整路径（cli.js/.cmd/.exe）或 PATH 上的命令名（如 cc）；
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
+  /** 回合活性看门狗（分钟，全引擎）：回合内连续 N 分钟零协议事件判僵死，
+   *  先 interrupt/abort 唤回、唤不回杀进程（下次提问自动重开/续接，上下文不丢）。
+   *  活跃长回合不触发（任何协议事件都重置计时）；0 = 关闭。默认 30。 */
+  engineTurnTimeoutMin: number;
   /** Browser use 全局开关（默认关）：受管 Chrome（独立 user-data-dir）+
    *  浏览器工具以 MCP server 形式喂给各引擎；UI 入口按此开关显隐。 */
   browserUse: boolean;
-  /** Computer use 全局开关（默认关）。Phase 3 独立排期交付，当前仅占位 ——
-   *  desktop 写动作默认逐次审批、不暴露为 MCP 工具的安全边界由该模块自带。 */
+  /** Computer use 全局开关（默认关）：UIA 侧车 + SendInput 桌面操作 +
+   *  桌面工具以 MCP server 形式喂给各引擎；写动作逐次审批、锁屏拒绝由该模块自带。 */
   computerUse: boolean;
+  /** 控制期间主窗防干扰（默认开）：桌面控制占用期间主窗鼠标穿透，防 agent 的
+   *  click/type 误触本窗；审批等待或 Ctrl+Alt+C 可临时恢复交互。 */
+  computerUseFocusGuard: boolean;
   /** navigate 域名白名单（小写主机名，支持 `*.example.com` 后缀匹配）：
    *  名单内导航按当前 PermissionMode 放行，名单外强制审批。 */
   browserNavWhitelist: string[];
+  /** 敏感目录权限控制表：命中规则的编辑/删除按 effect 处理（deny 直接拒绝 /
+   *  approve 强制人工审批）。作用于面板写文件、computer use 文件/Shell 工具
+   *  与引擎审批请求中可解析出目标路径的编辑/删除。 */
+  fsGuard: FsGuardRule[];
   /** 每引擎新会话默认（模型/思考深度）。空字段 = 跟随引擎自身配置默认；
    *  只影响新建会话 —— 历史对话继续使用会话里已选过的配置。 */
   engineDefaults?: Partial<Record<EngineId, EngineDefaults>>;
+  /** MCP 服务器注册表（统一扩展管理 SSOT）：buildAdapter 每会话投影注入，
+   *  注册表变更对进行中会话不生效（UI 明示「新会话生效」，不做热重载）；
+   *  永不改写引擎配置文件。 */
+  mcpServers: McpServerEntry[];
+  /** 托管 skill 注册表（userData/skills/<name> + projections 投影清单）。 */
+  skills: ManagedSkillEntry[];
+  /** MCP 管理器 feature flag（默认开）：关闭 = 注册表条目不参与投影
+   *  （browser/computer 内置链路与 claudeMcpConfig 遗留合并不受影响）。 */
+  mcpManager: boolean;
+  /** skill 管理器 feature flag（默认开）：关闭 = 不执行投影/清理写操作，
+   *  已存在的投影保持原状（回滚路径：开 flag 后一键清理）。 */
+  skillManager: boolean;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */

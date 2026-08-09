@@ -1,15 +1,16 @@
 /**
- * SettingsView — full-page settings with a category rail (通用 / 模型 /
- * 赛马 / 通知 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
+ * SettingsView — full-page settings with a category rail (通用 / 引擎 /
+ * 工具 / 上下文 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
  * （~/.kimi-code、~/.codex）加每引擎一个协议路由开关 — 本程序
  * 不提供任何配置文件修改功能。
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Box, ChevronRight, Eye, EyeOff, FileLock2, GripVertical, Info, Keyboard, Plus, RefreshCw, Search, Settings2, Upload, X } from 'lucide-react';
+import { ArrowLeft, Bell, Box, ChevronRight, Eye, EyeOff, FileLock2, GripVertical, Info, Keyboard, Layers, Monitor, Plus, RefreshCw, Search, Settings2, Upload, X } from 'lucide-react';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
+import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -19,14 +20,18 @@ import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
 import { effortLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
+import { useEscClose } from '../hooks/useEscClose';
+import { McpServersSection, SkillsSection } from './SettingsExtensions';
 
-type MainCategory = 'general' | 'race' | 'notifications' | 'shortcuts' | 'about';
+type MainCategory = 'general' | 'tools' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'about';
 /** 导航分类：固定页 + 引擎总览页（'engines'）+ 每引擎一个子页
  *  （「引擎」分组下按 engineOrder 列出）。 */
 type Category = MainCategory | 'engines' | EngineId;
 
 const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }> = [
   { id: 'general', key: 'settingsGeneral', icon: <Settings2 size={15} /> },
+  { id: 'tools', key: 'settingsTools', icon: <Monitor size={15} /> },
+  { id: 'context', key: 'settingsContext', icon: <Layers size={15} /> },
   { id: 'race', key: 'settingsRace', icon: <RaceHorse size={16} /> },
   { id: 'notifications', key: 'settingsNotifications', icon: <Bell size={15} /> },
   { id: 'shortcuts', key: 'settingsShortcuts', icon: <Keyboard size={15} /> },
@@ -82,6 +87,8 @@ export default function SettingsView(): JSX.Element | null {
     });
   }, [open, category, engineOrder]);
 
+  useEscClose(open, () => useChatStore.setState({ settingsOpen: false }));
+
   if (!open || !settings) return null;
 
   const close = (): void => useChatStore.setState({ settingsOpen: false });
@@ -91,7 +98,7 @@ export default function SettingsView(): JSX.Element | null {
 
   const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const navBtnCls = (active: boolean): string =>
-    `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+    `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
     }`;
 
   return (
@@ -105,7 +112,7 @@ export default function SettingsView(): JSX.Element | null {
             style={{ left: navPill.left, top: navPill.top, width: navPill.width, height: navPill.height }}
           />
         )}
-        <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+        <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
           <ArrowLeft size={15} /> {t('back')}
         </button>
         {CATEGORIES.slice(0, 1).map((c) => (
@@ -119,7 +126,7 @@ export default function SettingsView(): JSX.Element | null {
         <button
           onClick={() => setCategory('engines')}
           ref={(el) => { navRefs.current['engines'] = el; }}
-          className={`relative mb-0.5 mt-3 flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-ui transition ${category === 'engines' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+          className={`relative mb-0.5 mt-3 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${category === 'engines' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
             }`}
         >
           <Box size={15} /> {t('settingsEngines')}
@@ -133,7 +140,9 @@ export default function SettingsView(): JSX.Element | null {
               ref={(el) => { navRefs.current[id] = el; }}
               onClick={() => setCategory(id)}
               title={installed ? undefined : t('engineNotInstalledHint')}
-              className={`${navBtnCls(category === id)} pl-5 ${installed ? '' : 'opacity-55'}`}
+              // pl-[29px]：aside px-3(12) + 29 = 41px = 组标题「引擎」文字左缘
+              // （px-1(4) + Box 图标 15 + gap-2.5(10)），子项图标与之同线
+              className={`${navBtnCls(category === id)} pl-[29px] ${installed ? '' : 'opacity-55'}`}
             >
               <EngineIcon engine={id} size={14} />
               <span className="min-w-0 flex-1 truncate text-left">{ENGINE_LABELS[id]}</span>
@@ -165,6 +174,8 @@ export default function SettingsView(): JSX.Element | null {
                   : t(CATEGORIES.find((c) => c.id === category)!.key)}
             </h1>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
+            {category === 'tools' && <ToolsPane settings={settings} commit={commit} />}
+            {category === 'context' && <ContextPane settings={settings} commit={commit} />}
             {category === 'engines' && <EnginesOverviewPane settings={settings} commit={commit} onOpenEngine={setCategory} />}
             {isEngine(category) && <EnginePane engine={category} />}
             {category === 'race' && <RacePane settings={settings} commit={commit} />}
@@ -187,18 +198,18 @@ interface PaneProps {
 
 function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
-  const rules = settings.contextFallbackRules ?? [];
-  const setRules = (contextFallbackRules: ContextFallbackRule[]): void => commit({ contextFallbackRules });
   const titleGen = settings.titleGen ?? { mode: 'program', baseUrl: '', apiKey: '', model: '' };
   const patchTitleGen = (p: Partial<TitleGenSettings>): void => commit({ titleGen: { ...titleGen, ...p } });
-  // navigate 白名单草稿：输入过程不落盘，blur/Enter 时 trim + 转小写后提交（同 claudeMcpConfig 模式）。
-  const navWhitelist = (settings.browserNavWhitelist ?? []).join(', ');
-  const [navDraft, setNavDraft] = useState(navWhitelist);
-  useEffect(() => setNavDraft(navWhitelist), [navWhitelist]);
-  const commitNavWhitelist = (): void => {
-    const next = navDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    if (next.join(', ') === navWhitelist) return;
-    commit({ browserNavWhitelist: next });
+  // 回合活性看门狗（分钟，全引擎）：连续无响应判僵死；0 = 关。非法/空输入回退默认 30。
+  const timeoutMin = settings.engineTurnTimeoutMin ?? 30;
+  const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutMin));
+  useEffect(() => setTimeoutDraft(String(timeoutMin)), [timeoutMin]);
+  const saveTimeout = (): void => {
+    const raw = timeoutDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(0, Math.min(720, n)) : 30;
+    setTimeoutDraft(String(next));
+    if (next !== timeoutMin) commit({ engineTurnTimeoutMin: next });
   };
   return (
     <div className="space-y-7">
@@ -246,37 +257,29 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         />
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPermModeHint')}</p>
       </Section>
-      <Section title={t('browserUseSection')}>
-        <div className="space-y-3">
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
-              <div className="text-ui font-medium">{t('browserUseLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
-            </div>
-            <Toggle checked={settings.browserUse} onChange={(v) => commit({ browserUse: v })} />
+      <Section title={t('engineTurnTimeout')}>
+        <div className="flex items-center gap-2">
+          <input
+            value={timeoutDraft}
+            inputMode="numeric"
+            onChange={(e) => setTimeoutDraft(e.target.value)}
+            onBlur={saveTimeout}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+          />
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
+      </Section>
+      <Section title={t('workspaceTrustSection')}>
+        <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+          <div>
+            <div className="text-ui font-medium">{t('workspaceAutoTrustLabel')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('workspaceAutoTrustHint')}</div>
           </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
-            <input
-              value={navDraft}
-              placeholder={t('browserNavWhitelistPlaceholder')}
-              onChange={(e) => setNavDraft(e.target.value)}
-              onBlur={commitNavWhitelist}
-              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
-            />
-          </div>
-          {/* Phase 3 占位：开关禁用，仅让设置模型提前带上字段。 */}
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
-              <div className="text-ui font-medium">{t('computerUseLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
-            </div>
-            <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} disabled />
-          </div>
+          <Toggle checked={settings.workspaceAutoTrust} onChange={(v) => commit({ workspaceAutoTrust: v })} />
         </div>
       </Section>
+      <FsGuardSection settings={settings} commit={commit} />
       <Section title={t('titleGen')}>
         <Segmented
           value={titleGen.mode}
@@ -311,11 +314,114 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         )}
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('titleGenHint')}</p>
       </Section>
+      <DataDirCard />
+    </div>
+  );
+}
+
+/** 浏览器 / 桌面控制（browser use / computer use）— 独立设置菜单。 */
+function ToolsPane({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  // navigate 白名单草稿：输入过程不落盘，blur/Enter 时 trim + 转小写后提交（同 claudeMcpConfig 模式）。
+  const navWhitelist = (settings.browserNavWhitelist ?? []).join(', ');
+  const [navDraft, setNavDraft] = useState(navWhitelist);
+  useEffect(() => setNavDraft(navWhitelist), [navWhitelist]);
+  // 引擎支持矩阵说明：点击置灰/警示 chip 展开原因（再点收起）。
+  const [explain, setExplain] = useState<EngineId | null>(null);
+  const engineOrder = useEngineOrder();
+  const commitNavWhitelist = (): void => {
+    const next = navDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (next.join(', ') === navWhitelist) return;
+    commit({ browserNavWhitelist: next });
+  };
+  return (
+    <div className="space-y-7">
+      <Section title={t('browserUseSection')}>
+        <div className="space-y-3">
+          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+            <div>
+              <div className="text-ui font-medium">{t('browserUseLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
+            </div>
+            <Toggle checked={settings.browserUse} onChange={(v) => commit({ browserUse: v })} />
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
+            <input
+              value={navDraft}
+              placeholder={t('browserNavWhitelistPlaceholder')}
+              onChange={(e) => setNavDraft(e.target.value)}
+              onBlur={commitNavWhitelist}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+            />
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+            <div>
+              <div className="text-ui font-medium">{t('computerUseLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
+            </div>
+            <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} />
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+            <div>
+              <div className="text-ui font-medium">{t('focusGuardLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('focusGuardHint')}</div>
+            </div>
+            <Toggle checked={settings.computerUseFocusGuard} onChange={(v) => commit({ computerUseFocusGuard: v })} />
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {engineOrder.map((id) => {
+                const support = MCP_TOOL_SUPPORT[id];
+                const blocked = support !== 'supported';
+                return (
+                  <button
+                    key={id}
+                    onClick={() => blocked && setExplain(explain === id ? null : id)}
+                    className={`rounded-full border px-2.5 py-0.5 text-[11.5px] transition ${
+                      support === 'supported'
+                        ? 'cursor-default border-line text-ink-soft'
+                        : support === 'kimi-acp-only'
+                          ? 'border-amber-500/40 text-amber-600 hover:bg-bg-hover dark:text-amber-400'
+                          : 'border-line text-ink-faint opacity-60 hover:bg-bg-hover'
+                    }`}
+                  >
+                    {ENGINE_LABELS[id]}
+                  </button>
+                );
+              })}
+            </div>
+            {explain && (
+              <div className="mt-2 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
+                {ENGINE_LABELS[explain]}：{t(MCP_TOOL_SUPPORT[explain] === 'kimi-acp-only' ? 'mcpToolKimiAcp' : 'mcpToolUnsupported')}
+              </div>
+            )}
+          </div>
+        </div>
+      </Section>
+      <McpServersSection settings={settings} commit={commit} />
+      <SkillsSection settings={settings} commit={commit} />
+    </div>
+  );
+}
+
+/** 上下文管理：自动压缩阈值 + 满窗降切规则（一对满窗处理策略）。 */
+function ContextPane({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  const rules = settings.contextFallbackRules ?? [];
+  const setRules = (contextFallbackRules: ContextFallbackRule[]): void => commit({ contextFallbackRules });
+  return (
+    <div className="space-y-7">
       <Section title={t('autoCompact')}>
         <Segmented
           value={String(settings.autoCompactRatio)}
           options={[
             { id: '0', label: t('autoCompactOff') },
+            { id: '50', label: '50%' },
+            { id: '60', label: '60%' },
             { id: '70', label: '70%' },
             { id: '80', label: '80%' },
             { id: '90', label: '90%' },
@@ -360,8 +466,86 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</p>
       </Section>
-      <DataDirCard />
     </div>
+  );
+}
+
+/** 敏感目录权限控制表（settings.fsGuard）— 规则表格编辑器。
+ *  本地草稿承载「添加后尚未输入 pattern」的编辑中行；提交时过滤空 pattern
+ *  （主进程 sanitizeFsGuardRules 也会剔除）。settings 回流时仅在已提交内容
+ *  与草稿不一致时才回灌，避免打字中被打断。空数组 = 无管控（合法）。 */
+function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  const rules = settings.fsGuard ?? [];
+  const [draft, setDraft] = useState<FsGuardRule[]>(rules);
+  useEffect(() => {
+    setDraft((cur) =>
+      JSON.stringify(cur.filter((r) => r.pattern.trim())) === JSON.stringify(rules) ? cur : rules,
+    );
+  }, [rules]);
+  const persist = (next: FsGuardRule[]): void => {
+    setDraft(next);
+    commit({ fsGuard: next.filter((r) => r.pattern.trim()) });
+  };
+  const patchRow = (id: string, p: Partial<FsGuardRule>): FsGuardRule[] =>
+    draft.map((r) => (r.id === id ? { ...r, ...p } : r));
+  // 至少保留一个管控动作 —— 空 ops 规则无意义且会被消毒剔除。
+  const toggleOp = (row: FsGuardRule, op: 'edit' | 'delete'): void => {
+    const ops = row.ops.includes(op) ? row.ops.filter((o) => o !== op) : [...row.ops, op];
+    if (ops.length === 0) return;
+    persist(patchRow(row.id, { ops }));
+  };
+  // pattern 失焦提交；清空后失焦 = 删除该行（空 pattern 不允许留存）。
+  const commitPattern = (row: FsGuardRule): void => {
+    persist(row.pattern.trim() ? draft : draft.filter((r) => r.id !== row.id));
+  };
+  return (
+    <Section title={t('fsGuardSection')}>
+      <div className="space-y-2">
+        {draft.map((r) => (
+          <div key={r.id} className="flex flex-wrap items-center gap-2">
+            <input
+              value={r.pattern}
+              placeholder={t('fsGuardPatternPlaceholder')}
+              onChange={(e) => setDraft(patchRow(r.id, { pattern: e.target.value }))}
+              onBlur={() => commitPattern(r)}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+            />
+            <label className="flex cursor-pointer items-center gap-1 text-ui text-ink-soft">
+              <input type="checkbox" checked={r.ops.includes('edit')} onChange={() => toggleOp(r, 'edit')} />
+              {t('fsGuardOpEdit')}
+            </label>
+            <label className="flex cursor-pointer items-center gap-1 text-ui text-ink-soft">
+              <input type="checkbox" checked={r.ops.includes('delete')} onChange={() => toggleOp(r, 'delete')} />
+              {t('fsGuardOpDelete')}
+            </label>
+            <select
+              value={r.effect}
+              onChange={(e) => persist(patchRow(r.id, { effect: e.target.value as FsGuardRule['effect'] }))}
+              className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="deny">{t('fsGuardEffectDeny')}</option>
+              <option value="approve">{t('fsGuardEffectApprove')}</option>
+            </select>
+            <button
+              title={t('remove')}
+              onClick={() => persist(draft.filter((x) => x.id !== r.id))}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        ))}
+        <button
+          onClick={() => setDraft([...draft, { id: crypto.randomUUID(), pattern: '', ops: ['edit', 'delete'], effect: 'deny' }])}
+          className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <Plus size={13} /> {t('fsGuardAddRule')}
+        </button>
+      </div>
+      <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('fsGuardHint')}</p>
+    </Section>
   );
 }
 
@@ -2224,6 +2408,7 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+M', 'Ctrl+Shift+M'], key: 'shortcutCycleModel' },
       { keys: ['Ctrl+E', 'Ctrl+Shift+E'], key: 'shortcutCycleEffort' },
       { keys: ['Ctrl+S'], key: 'shortcutNewSidechat' },
+      { keys: ['Ctrl+K'], key: 'shortcutCancelTurn' },
       { keys: ['Enter', 'Ctrl+Enter'], key: 'shortcutSend' },
     ],
   },
@@ -2240,6 +2425,13 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+,'], key: 'shortcutOpenSettings' },
       { keys: ['Ctrl+F'], key: 'shortcutSearch' },
       { keys: ['Ctrl+S'], key: 'shortcutSaveFile' },
+      { keys: ['Alt+↑', 'Alt+↓'], key: 'shortcutCycleSession' },
+      { keys: ['Alt+1-9'], key: 'shortcutJumpSession' },
+      { keys: ['Ctrl+L'], key: 'shortcutFocusComposer' },
+      { keys: ['a-z', '0-9'], key: 'shortcutTypeToFocus' },
+      { keys: ['1-9'], key: 'shortcutAnswerPermission' },
+      { keys: ['↓', '↑', 'Enter'], key: 'shortcutSearchNav' },
+      { keys: ['Esc'], key: 'shortcutFocusSwitch' },
       { keys: ['Esc'], key: 'shortcutClose' },
     ],
   },
@@ -2283,7 +2475,7 @@ function ShortcutsPane(): JSX.Element {
 
 // -------------------------------------------------------------- primitives
 
-function Section({ title, children }: { title: string; children: React.ReactNode }): JSX.Element {
+export function Section({ title, children }: { title: string; children: React.ReactNode }): JSX.Element {
   return (
     <section>
       <div className="mb-2 text-[12px] font-semibold text-ink-soft">{title}</div>
@@ -2301,7 +2493,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
-function Segmented({
+export function Segmented({
   value,
   options,
   onChange,
@@ -2351,7 +2543,7 @@ function Segmented({
   );
 }
 
-function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }): JSX.Element {
+export function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }): JSX.Element {
   return (
     <button
       disabled={disabled}

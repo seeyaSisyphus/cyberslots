@@ -11,6 +11,7 @@ import { useRaceStore } from './raceStore';
 import type {
   AppSettings,
   BrowserPanelState,
+  ComputerPanelState,
   ChatSelection,
   CodexCatalogModel,
   CompatAuditSnapshot,
@@ -47,6 +48,7 @@ import {
 import { isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { rlog } from '../log/logger';
+import { useTrustStore } from './trustStore';
 
 export interface SidebarFilter {
   sort: 'updated' | 'created';
@@ -72,7 +74,7 @@ export interface SessionUiState {
   messages: UnifiedMessage[];
   usage?: { used: number; size: number; costUsd?: number };
   models: { current: string; available: string[] };
-  modes: { current: PermissionMode; available: PermissionMode[] };
+  modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   commands: SlashCommandInfo[];
   /** 引擎原生 swarm 模式状态（kimi KAP；swarm.update 推送，含自发退出）。 */
   swarm?: boolean;
@@ -138,6 +140,8 @@ interface ChatState {
   terminals: Record<string, TerminalTab[] | undefined>;
   /** 会话 → 待右侧预览的 plan 文档消息 id（plan 模式回合结束时自动设置）。 */
   planPreview: Record<string, string | undefined>;
+  /** 会话 → 收起暂未批复的授权卡 requestId（ephemeral — 刷新后待批复弹层复现）。 */
+  snoozedDecisions: Record<string, string[]>;
   /** 会话 → 被手动关闭的待办签名（仅条目内容快照）；内容真正更新后自动恢复显示。localStorage 持久。 */
   planDismissed: Record<string, string | undefined>;
   /** 会话 → 待右侧打开的文件预览（AI 正文文件 chip 点击；nonce 驱动重复点击）。
@@ -182,8 +186,12 @@ interface ChatState {
   compatAudit: CompatAuditSnapshot | null;
   /** 受管浏览器（browser use）全局面板状态 — 主进程 browserEvent 全量推送。 */
   browser: BrowserPanelState;
+  /** 受管桌面（computer use）全局面板状态 — 主进程 computerEvent 全量推送。 */
+  computer: ComputerPanelState;
   init(): Promise<void>;
   saveSettings(patch: Partial<AppSettings>): Promise<void>;
+  /** 主进程直写 settings 后的重拉（skill 管理操作等不经过 saveSettings 的写路径）。 */
+  refreshSettings(): Promise<void>;
   addWorkspace(name: string, folders: string[]): Promise<WorkspaceInfo>;
   updateWorkspace(ws: WorkspaceInfo): Promise<void>;
   removeWorkspace(id: string): Promise<void>;
@@ -209,6 +217,10 @@ interface ChatState {
   /** 更新某会话右侧 dock 状态（只写补丁，保留未提及字段）。 */
   setRightPanel(sessionId: string, patch: Partial<RightPanelState>): void;
   setPlanPreview(sessionId: string, messageId: string | undefined): void;
+  /** 收起授权卡暂不答复（引擎继续等待），底部待批复条可恢复。 */
+  snoozeDecision(sessionId: string, requestId: string): void;
+  /** 恢复该会话所有被收起的授权卡（弹层重新出卡）。 */
+  resumeDecisions(sessionId: string): void;
   /** 手动关闭输入框上方的待办条（记录当前 plan 签名；待办内容变化后自动恢复显示）。 */
   dismissPlan(sessionId: string, signature: string): void;
   /** AI 正文文件 chip 点击 → 右侧 files tab 打开该文件预览（仅 work 会话；相对路径按 cwd 拼绝对）。 */
@@ -256,10 +268,12 @@ interface ChatState {
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
   setModel(modelId: string): Promise<void>;
   setMode(mode: PermissionMode): Promise<void>;
+  /** 计划模式独立开关 — 与权限档正交；生效值由主进程返回后回写 meta/ui。 */
+  setPlanMode(active: boolean): Promise<void>;
   answerPermission(requestId: string, optionId?: string): Promise<void>;
   /** 看板卡面直批：对任意会话应答 permission/ask_user，不必先切入会话
    *  （sessionAnswerPermission IPC 本就按 sessionId 寻址）。 */
-  answerPermissionTo(sessionId: string, requestId: string, optionId?: string): Promise<void>;
+  answerPermissionTo(sessionId: string, requestId: string, optionId?: string | string[]): Promise<void>;
   /** 提问卡自定义回答留档（Other: …）— 只在对应 ask_user 消息上补字段，不增删消息。 */
   noteAskUserAnswer(sessionId: string, requestId: string, note: string): void;
   /** 回到总控制台看板（关闭赛马全屏/会话视图）。 */
@@ -311,19 +325,23 @@ export interface DraftAttachment {
   preview?: string;
 }
 
-const emptyUi = (meta?: Pick<SessionMeta, 'permissionMode'>): SessionUiState => ({
+const emptyUi = (meta?: Pick<SessionMeta, 'permissionMode' | 'planMode'>): SessionUiState => ({
   messages: [],
   models: { current: '', available: [] },
-  modes: { current: meta?.permissionMode ?? 'default', available: [] },
+  modes: { current: meta?.permissionMode ?? 'default', available: [], planMode: meta?.planMode === true },
   commands: [],
 });
 
 /** Seed the UI permission mode from persisted session metadata so the composer
- *  does not show "manual" before the first modes.update event arrives. */
+ *  does not show "manual" before the first modes.update event arrives.
+ *  planMode 同理补种（ui 未置真且 meta 为真时种入，不反向清除）。 */
 function seedMetaMode(ui: SessionUiState | undefined, meta: SessionMeta | undefined): SessionUiState {
   const base = ui ?? emptyUi(meta);
-  if (!meta || base.modes.current !== 'default' || meta.permissionMode === 'default') return base;
-  return { ...base, modes: { ...base.modes, current: meta.permissionMode } };
+  if (!meta) return base;
+  let modes = base.modes;
+  if (modes.current === 'default' && meta.permissionMode !== 'default') modes = { ...modes, current: meta.permissionMode };
+  if (!modes.planMode && meta.planMode) modes = { ...modes, planMode: true };
+  return modes === base.modes ? base : { ...base, modes };
 }
 
 /** 手动关闭待办条的 localStorage 键（按会话 id 键控，重启保留）。 */
@@ -368,6 +386,7 @@ function persistPlanDismissed(value: Record<string, string | undefined>): void {
 let unsubscribe: (() => void) | undefined;
 let unsubscribeCompat: (() => void) | undefined;
 let browserUnsubscribe: (() => void) | undefined;
+let computerUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
@@ -507,6 +526,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   sidechats: {},
   terminals: {},
   planPreview: {},
+  snoozedDecisions: {},
   planDismissed: readPlanDismissed(),
   pendingFilePreview: {},
   pendingChangePreview: {},
@@ -524,6 +544,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   agySwitchFor: null,
   compatAudit: null,
   browser: { status: 'off', actions: [] },
+  computer: { status: 'off', locked: false, actions: [] },
 
   /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
   async loadOpencodeCatalog(force) {
@@ -655,6 +676,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (settings.browserUse) {
       void window.cyberslots.browserGetState().then((state) => set({ browser: state })).catch(() => undefined);
     }
+    // 受管桌面：同 browser 模式 — computerEvent 全量推送 + 开关开着时补拉快照。
+    computerUnsubscribe?.();
+    computerUnsubscribe = window.cyberslots.onComputerEvent((state) => set({ computer: state }));
+    if (settings.computerUse) {
+      void window.cyberslots.computerGetState().then((state) => set({ computer: state })).catch(() => undefined);
+    }
     // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
     window.addEventListener('beforeunload', () => flushAllPersist(get));
   },
@@ -667,6 +694,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!prev?.browserUse && settings.browserUse) {
       void window.cyberslots.browserGetState().then((state) => set({ browser: state })).catch(() => undefined);
     }
+    // computerUse 同理：变化才推的模式下，刚开启时补拉一次受管桌面快照。
+    if (!prev?.computerUse && settings.computerUse) {
+      void window.cyberslots.computerGetState().then((state) => set({ computer: state })).catch(() => undefined);
+    }
+  },
+
+  /** 主进程直写 settings 后的重拉（skill 管理操作等）：settingsGet 全量回流。 */
+  async refreshSettings() {
+    set({ settings: await window.cyberslots.settingsGet() });
   },
 
   async addWorkspace(name, folders) {
@@ -699,6 +735,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async createSession(req) {
+    // workspaceTrust 预查（主进程 create/startRuntime 还有硬卡口兜底）：未信任
+    // 不开引擎、不进 creating — 弹确认框，确认后 resume 重试本动作。
+    const trustWs = req.workspaceId ? get().settings?.workspaces.find((w) => w.id === req.workspaceId) : undefined;
+    const trustCwd = trustWs?.folders[0] ?? req.cwd ?? '';
+    // 自动信任开启时跳过预查 — 主进程卡口会静默落信任，不弹窗。
+    if (trustCwd && req.engine !== 'antigravity' && !get().settings?.workspaceAutoTrust) {
+      const chk = await window.cyberslots.trustCheck({ engine: req.engine, cwd: trustCwd }).catch(() => undefined);
+      if (chk && !chk.trusted) {
+        useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
+        return;
+      }
+    }
     // 任何会话导航都退出赛马全屏视图（赛马继续后台跑，Composer 🏇 可回），
     // 否则 RaceView 压在 ChatView 上，侧栏点击看起来全部失灵。
     const raceStore = useRaceStore.getState();
@@ -706,21 +754,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
     raceStore.closeRace();
     set({ creating: true, creatingEngine: req.engine });
-    let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>>;
+    let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>> | undefined;
     try {
       const engineDef = get().settings?.engineDefaults?.[req.engine];
       meta = await window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req).catch((err) => {
+        // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
+        if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
+          useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
+          return undefined;
+        }
         rlog.error('chat', 'sessionCreate ipc failed', { engine: req.engine, cwd: req.cwd }, err);
         throw err;
       });
+      if (!meta) return;
+      const created = meta;
       // 新会话默认思考深度已随 meta.effort 落盘；未设置则走引擎配置/目录
       // 默认链（不写 override）。只作用于新建会话。
       set((s) => ({
-        sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
+        sessions: [created, ...s.sessions.filter((x) => x.id !== created.id)],
         // 新会话没有历史可水合 — 直接标记 hydrated，避免首条消息被水合门禁拖延落盘。
-        ui: { ...s.ui, [meta.id]: { ...seedMetaMode(s.ui[meta.id], meta), hydrated: true } },
-        activeSessionId: meta.id,
-        efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
+        ui: { ...s.ui, [created.id]: { ...seedMetaMode(s.ui[created.id], created), hydrated: true } },
+        activeSessionId: created.id,
+        efforts: created.effort ? { ...s.efforts, [created.id]: created.effort } : s.efforts,
       }));
     } finally {
       set({ creating: false, creatingEngine: null });
@@ -876,12 +931,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === parentId)?.engine ?? null });
     try {
       const parent = get().sessions.find((s) => s.id === parentId);
-      const meta = await window.cyberslots.sessionFork(parentId);
-      const mode: PermissionMode = parent?.engine === 'codex' ? 'plan' : 'default';
-      if (mode === 'plan') {
-        await window.cyberslots.sessionSetMode(meta.id, 'plan');
+      const meta = await window.cyberslots.sessionFork(parentId, { sidechat: true });
+      const usePlan = parent?.engine === 'codex';
+      if (usePlan) {
+        await window.cyberslots.sessionSetPlanMode(meta.id, true);
       }
-      const patched = { ...meta, permissionMode: mode };
+      const patched = { ...meta, planMode: usePlan };
       // 分支思考深度：本程序每引擎默认优先（与 createSession 同逻辑，已随
       // fork 继承父档时显式覆盖）；未配置默认则沿用 fork 继承的父会话已选档；
       // 都没有则走引擎默认解析链（不写 override）。
@@ -895,8 +950,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }));
       if (engineDef?.effort) get().setSessionEffort(meta.id, engineDef.effort);
       get().hydrateSession(meta.id);
-      if (mode === 'plan') {
-        mutateUi(set, meta.id, (ui) => ({ ...ui, modes: { ...ui.modes, current: 'plan' } }));
+      if (usePlan) {
+        mutateUi(set, meta.id, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: true } }));
       }
       void window.cyberslots.sessionWarmUp(meta.id); // 预热分支引擎
       return meta.id;
@@ -945,6 +1000,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({ planPreview: { ...s.planPreview, [sessionId]: messageId } }));
   },
 
+  snoozeDecision(sessionId, requestId) {
+    set((s) => {
+      const cur = s.snoozedDecisions[sessionId] ?? [];
+      if (cur.includes(requestId)) return {};
+      return { snoozedDecisions: { ...s.snoozedDecisions, [sessionId]: [...cur, requestId] } };
+    });
+  },
+
+  resumeDecisions(sessionId) {
+    set((s) => {
+      if (!s.snoozedDecisions[sessionId]?.length) return {};
+      const next = { ...s.snoozedDecisions };
+      delete next[sessionId];
+      return { snoozedDecisions: next };
+    });
+  },
+
   dismissPlan(sessionId, signature) {
     const next = { ...get().planDismissed, [sessionId]: signature };
     persistPlanDismissed(next);
@@ -982,6 +1054,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  的 per-session ui：旧引擎推过的模型/模式/命令残留会在新引擎首次推送前
    *  误显示；消息本为空（主进程以 messages.length===0 判定），无历史可丢。 */
   async forkToEngine(id, engine) {
+    // 切换引擎同样过 workspaceTrust：目标引擎在该目录未信任 → 先弹确认框，
+    // 确认后 resume 重试本动作（主进程 startRuntime 仍有硬卡口兜底）。
+    const forkMeta = get().sessions.find((m) => m.id === id);
+    const forkWs = forkMeta?.workspaceId
+      ? get().settings?.workspaces.find((w) => w.id === forkMeta.workspaceId)
+      : undefined;
+    const forkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
+    if (forkCwd && engine !== 'antigravity' && !get().settings?.workspaceAutoTrust) {
+      const chk = await window.cyberslots.trustCheck({ engine, cwd: forkCwd }).catch(() => undefined);
+      if (chk && !chk.trusted) {
+        useTrustStore.getState().requestTrust({ engine, cwd: forkCwd, resume: () => get().forkToEngine(id, engine) });
+        return;
+      }
+    }
     set({ creating: true, creatingEngine: engine });
     try {
       const meta = await window.cyberslots.sessionForkEngine(id, engine);
@@ -1046,10 +1132,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 原生 swarm 会话（kimi KAP）不叠加提示词前缀 — swarm_mode 由引擎
     // 强制，再拼引导语只会污染提问。
     const nativeSwarm = !!get().sessions.find((m) => m.id === sessionId)?.capabilities?.swarm;
+    const sessionEngine = get().sessions.find((m) => m.id === sessionId)?.engine;
+    // codex multi-agent v2：协作工具是 collab spawn_agent / send_message，
+    // 引导语用它的语义，别拿 kimi 的 AgentSwarm 工具名误导模型。
+    const swarmPrefix = sessionEngine === 'codex'
+      ? `请优先使用 spawn_agent 并行委派子代理拆解与执行以下任务（可并行的子任务尽量拆给多个子代理同时做，再用 wait 汇总结果）：\n${text}`
+      : `请优先使用 AgentSwarm 并行子代理拆解与执行以下任务（可并行的子任务尽量委派给子代理）：\n${text}`;
     const finalText = enginePrefix
       ? `${enginePrefix}\n\n${text}`
       : swarmBoost && !nativeSwarm
-        ? `请优先使用 AgentSwarm 并行子代理拆解与执行以下任务（可并行的子任务尽量委派给子代理）：\n${text}`
+        ? swarmPrefix
         : text;
     const userMsg: UnifiedMessage = {
       kind: 'user',
@@ -1109,6 +1201,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
         effort: effectiveEffort && effectiveEffort.explicit ? effectiveEffort.value : undefined,
         userMessageId: userMsg.id,
       }).catch((err) => {
+        // workspaceTrust 卡口兜底（历史会话懒唤醒触发）：撤回乐观气泡，
+        // 弹信任框，确认信任后整体重发本条（避免重复消息）。
+        if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
+          const m = get().sessions.find((x) => x.id === sessionId);
+          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
+          schedulePersist(get, sessionId);
+          if (m?.cwd) {
+            useTrustStore.getState().requestTrust({
+              engine: m.engine,
+              cwd: m.cwd,
+              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections),
+            });
+          }
+          return;
+        }
         // superseded（agy 并发总闸拒绝）由调用方按场景静默吞（catchAutoResume），
         // 此处不重复记 error。
         if (!String(err?.message ?? err).includes('superseded')) {
@@ -1350,7 +1457,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const { activeSessionId } = get();
     if (!activeSessionId) return;
     try {
-      // Main returns the effective mode (incl. plan toggle); sync meta and UI directly.
+      // Main returns the effective permission mode; sync meta and UI directly.
       const effective = await window.cyberslots.sessionSetMode(activeSessionId, mode);
       set((s) => ({
         sessions: s.sessions.map((m) =>
@@ -1361,6 +1468,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
       announceSystem(activeSessionId, `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+  },
+
+  async setPlanMode(active) {
+    const { activeSessionId } = get();
+    if (!activeSessionId) return;
+    try {
+      // Main returns the effective plan toggle; sync meta and UI directly.
+      const effective = await window.cyberslots.sessionSetPlanMode(activeSessionId, active);
+      set((s) => ({
+        sessions: s.sessions.map((m) =>
+          m.id === activeSessionId ? { ...m, planMode: effective } : m,
+        ),
+      }));
+      mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
+    } catch (err) {
+      // Same as setMode: surface failures without optimistic UI updates.
+      announceSystem(activeSessionId, `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`);
       return;
     }
   },
@@ -1381,11 +1507,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
     mutateUi(set, sessionId, (ui) => ({
       ...ui,
-      messages: ui.messages.map((m) =>
-        (m.kind === 'permission' || m.kind === 'ask_user') && m.requestId === requestId && m.answeredOptionId === undefined
-          ? { ...m, answeredOptionId: optionId ?? '__cancelled__' }
-          : m,
-      ),
+      messages: ui.messages.map((m) => {
+        if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== requestId || m.answeredOptionId !== undefined) return m;
+        // 多选作答：留 id 集；首项落 answeredOptionId 作未答哨兵。
+        if (Array.isArray(optionId)) {
+          return m.kind === 'ask_user'
+            ? { ...m, answeredOptionIds: optionId, answeredOptionId: optionId[0] ?? '__cancelled__' }
+            : m;
+        }
+        return { ...m, answeredOptionId: optionId ?? '__cancelled__' };
+      }),
     }));
   },
 
@@ -2106,6 +2237,15 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         return { sessions, efforts };
       });
       return;
+    case 'system.notice':
+      // 主进程会话内系统公告（MCP 注入面降级提示等）—— 与 announceSystem 同形
+      // 插入 kind:'system' 消息并落盘（turnId -1 无回合哨兵）。
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        messages: [...ui.messages, { kind: 'system', id: crypto.randomUUID(), turnId: -1, text: event.text, createdAt: Date.now() }],
+      }));
+      schedulePersist(get, sessionId);
+      return;
     case 'models.update':
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
@@ -2118,12 +2258,16 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     case 'modes.update':
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
-        modes: { current: event.current, available: event.available.length ? event.available : ui.modes.available },
+        modes: {
+          current: event.current,
+          available: event.available.length ? event.available : ui.modes.available,
+          planMode: event.planMode,
+        },
       }));
       set((s) => ({
         sessions: s.sessions.map((m) =>
           m.id === sessionId
-            ? { ...m, permissionMode: event.current }
+            ? { ...m, permissionMode: event.current, planMode: event.planMode }
             : m,
         ),
       }));
@@ -2155,6 +2299,14 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
           usage: { used: event.used, size: event.size, costUsd: event.costUsd },
         };
       });
+      // 满窗降切的事件驱动判定：引擎内部压缩在回合中途触发（kimi KAP 实测
+      // ≈68% 窗口、omp ≈85%），等回合结束再判多半被引擎抢先 —— 一达阈值立即
+      // 热切；换模型不产生文本、不打断进行中回合（KAP setModel 对后续 prompt
+      // 生效）。回合边界的兜底判定见 turn.ended 分支。
+      const ratio = get().settings?.autoCompactRatio ?? 0;
+      if (ratio > 0 && event.size > 0 && event.used / event.size >= ratio / 100) {
+        tryContextFallback(get, set, sessionId, { used: event.used, size: event.size });
+      }
       return;
     case 'goal.update': {
       const g = event.goal;
@@ -2240,7 +2392,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, goalDone] }));
       }
       // Plan 模式产出的长文本 = 计划文档 → 自动弹右侧 md 预览。
-      if (get().ui[sessionId]?.modes.current === 'plan' && event.stopReason !== 'error') {
+      if (get().ui[sessionId]?.modes.planMode === true && event.stopReason !== 'error') {
         const msgs = get().ui[sessionId]?.messages ?? [];
         for (let i = msgs.length - 1; i >= 0; i--) {
           const m = msgs[i]!;
@@ -2362,29 +2514,10 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
           // 满窗降切：当前模型命中规则表（如 k3 256k → k3，同能力仅窗口
           // 不同）且列表里有目标模型 → 不压缩，直接热切继续跑，长任务
           // 不被压缩打断；无命中才走自动压缩。赛马角色同样生效（热切不
-          // 污染 transcript），仅压缩对赛马排除。
-          const models = get().ui[sessionId]?.models;
-          const fallback = guarded
-            ? undefined
-            : findContextFallback(models?.current, models?.available, get().settings?.contextFallbackRules);
-          if (fallback) {
-            const from = models!.current;
-            void window.cyberslots.sessionSetModel(sessionId, fallback);
-            // 乐观更新当前模型 — 引擎侧 models.update 未必回推，不更新会在
-            // 下个回合末重复触发切换/公告。
-            mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: fallback } }));
-            set((s) => ({
-              sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: fallback } : m)),
-            }));
-            const lang = get().settings?.language ?? 'zh';
-            const pct = Math.round((u.used / u.size) * 100);
-            announceSystem(
-              sessionId,
-              lang === 'zh'
-                ? `🔀 上下文已用 ${pct}%，已自动切换模型：${from} → ${fallback}（能力一致，任务继续）`
-                : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`,
-            );
-          } else if (!isRaceRole && !guarded) {
+          // 污染 transcript），仅压缩对赛马排除。主判定已前移到 usage.update
+          // （事件驱动，见该分支），此处为回合边界兜底。
+          const switched = !guarded && tryContextFallback(get, set, sessionId, u);
+          if (!switched && !isRaceRole && !guarded) {
             autoCompactGuard.set(sessionId, { baselineUsed: u.used, skipTurns: 3 });
             // catch：不支持的引擎（antigravity 无 adapter.compact）会 reject。
             void window.cyberslots.sessionCompact(sessionId).catch(() => undefined);
@@ -2419,7 +2552,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。
         // 仅对"像文档"的文本生效：模型偶尔把工具调用 JSON 当正文吐
         // （e2e 实测），那类内容不该包成计划卡。
-        if (event.type === 'text.delta' && ui.modes.current === 'plan') {
+        if (event.type === 'text.delta' && ui.modes.planMode) {
           const last = messages[messages.length - 1];
           if (last && last.kind === 'text' && !last.planDoc && looksLikePlanDoc(last.text)) {
             messages = [...messages.slice(0, -1), { ...last, planDoc: true }];
@@ -2428,6 +2561,17 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         return { ...ui, messages };
       });
       schedulePersist(get, sessionId);
+      // 计划评审到达即开右侧 md 预览 — 读计划无需先答复审批卡（配合「稍后决定」）。
+      if (event.type === 'permission.request' && event.planReview && event.body) {
+        const msgs = get().ui[sessionId]?.messages ?? [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i]!;
+          if (m.kind === 'text' && m.planDoc && m.text === event.body) {
+            get().setPlanPreview(sessionId, m.id);
+            break;
+          }
+        }
+      }
       // steer 确认回显（user.echo 携带 messageId）到达 = 引擎真正消费了该
       // 输入 → 移除仍标 steering 的队列项，避免残留「引导中」或二次发送。
       if (event.type === 'user.echo' && event.messageId) {
@@ -2533,6 +2677,34 @@ function findContextFallback(
     return candidates.find((m) => normalizeModelId(m) === stripped) ?? candidates[0]!;
   }
   return null;
+}
+
+/** 满窗降切执行：当前模型命中规则表（findContextFallback）→ 热切目标模型
+ *  + 乐观更新 + 对话区系统公告，返回 true；未命中返回 false（调用方回退自动
+ *  压缩）。热切不产生文本、对 transcript 无害，回合中途/赛马角色均可安全
+ *  调用；候选「须不命中 match」的约束使切完规则对目标模型不再命中，天然
+ *  防重复触发。
+ *  乐观更新当前模型 — 引擎侧 models.update 未必回推，不更新会在下个
+ *  usage.update/回合末重复触发切换/公告。 */
+function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used: number; size: number }): boolean {
+  const models = get().ui[sessionId]?.models;
+  const fallback = findContextFallback(models?.current, models?.available, get().settings?.contextFallbackRules);
+  if (!fallback) return false;
+  const from = models!.current;
+  void window.cyberslots.sessionSetModel(sessionId, fallback);
+  mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: fallback } }));
+  set((s) => ({
+    sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: fallback } : m)),
+  }));
+  const lang = get().settings?.language ?? 'zh';
+  const pct = Math.round((u.used / u.size) * 100);
+  announceSystem(
+    sessionId,
+    lang === 'zh'
+      ? `🔀 上下文已用 ${pct}%，已自动切换模型：${from} → ${fallback}（能力一致，任务继续）`
+      : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`,
+  );
+  return true;
 }
 
 /** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */
@@ -2643,12 +2815,14 @@ function foldMessage(
     }
 
     case 'tool.upsert': {
-      // 工具调用开始 = 之前的文本流已结束，收尾遗留的流式 caret。
-      const base = endStreaming(messages);
-      const idx = base.findIndex((m) => m.kind === 'tool_call' && m.toolCallId === event.toolCallId);
+      // 既有工具卡的就地刷新（状态/进度更新）不插入新块 —— 不得动尾部文本段的
+      // streaming：kimi 在正文流式输出途中会对仍在跑的工具（如后台子代理）高频
+      // 推 tool_call_update，每次误收尾都会把一条回复切成几十条碎消息（实测
+      // 正文中字、行内代码被劈开）。
+      const idx = messages.findIndex((m) => m.kind === 'tool_call' && m.toolCallId === event.toolCallId);
       if (idx >= 0) {
-        const prev = base[idx]!;
-        if (prev.kind !== 'tool_call') return base;
+        const prev = messages[idx]!;
+        if (prev.kind !== 'tool_call') return messages;
         const merged: UnifiedMessage = {
           ...prev,
           title: event.title ?? prev.title,
@@ -2658,10 +2832,12 @@ function foldMessage(
           content: event.content ?? prev.content,
           locations: event.locations ?? prev.locations,
         };
-        const next = [...base];
+        const next = [...messages];
         next[idx] = merged;
         return next;
       }
+      // 新工具调用开始 = 之前的文本流已结束，收尾遗留的流式 caret。
+      const base = endStreaming(messages);
       return [
         ...base,
         {
@@ -2681,22 +2857,56 @@ function foldMessage(
     }
 
     case 'plan.update': {
-      const base = endStreaming(messages);
-      const idx = base.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
+      // 既有计划面板（同回合）的就地刷新不插入新块 —— 同 tool.upsert，不得
+      // 误收尾尾部流式文本段。
+      const idx = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
       if (idx >= 0) {
-        const next = [...base];
+        const next = [...messages];
         next[idx] = { ...(next[idx] as Extract<UnifiedMessage, { kind: 'plan' }>), entries: event.entries };
         return next;
       }
+      const base = endStreaming(messages);
       return [
         ...base,
         { kind: 'plan', id: crypto.randomUUID(), turnId: event.turnId, entries: event.entries, createdAt: now },
       ];
     }
 
-    case 'permission.request':
+    case 'permission.request': {
+      const base = endStreaming(messages);
+      // 同一 requestId 的提问卡重出（多问流程「回上一题」后改答）：复位旧卡
+      // —— 清作答痕迹、刷新题面，不追加重复卡。
+      if (event.isQuestion) {
+        const hit = base.findIndex((m) => m.kind === 'ask_user' && m.requestId === event.requestId);
+        const prev = hit >= 0 ? base[hit] : undefined;
+        if (prev && prev.kind === 'ask_user') {
+          const next = [...base];
+          next[hit] = {
+            ...prev,
+            question: event.title,
+            multiSelect: event.multiSelect,
+            canBack: event.canBack,
+            body: event.body,
+            options: event.options,
+            answeredOptionId: undefined,
+            answeredOptionIds: undefined,
+            answeredNote: undefined,
+            createdAt: now,
+          };
+          return next;
+        }
+      }
+      // plan_review（退出计划模式评审）：计划全文同时落一条 planDoc 正文卡 ——
+      // 审批卡作答后建流即过滤（已作答不留痕），计划从此无处可读（实测：拒绝
+      // ExitPlanMode 后「计划没了」）；正文卡持久在流内，可开右侧预览。
+      // 同文去重：模型按批注修改后重交同文计划不重复出卡。
+      const planDoc: UnifiedMessage[] =
+        event.planReview && event.body && !base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.body)
+          ? [{ kind: 'text', id: crypto.randomUUID(), turnId: event.turnId, text: event.body, streaming: false, planDoc: true, createdAt: now }]
+          : [];
       return [
-        ...endStreaming(messages),
+        ...base,
+        ...planDoc,
         event.isQuestion
           ? {
               kind: 'ask_user',
@@ -2704,6 +2914,9 @@ function foldMessage(
               turnId: event.turnId,
               requestId: event.requestId,
               question: event.title,
+              // 多选题（模型声明）— 卡片出复选框，确认回 optionId 数组。
+              multiSelect: event.multiSelect,
+              canBack: event.canBack,
               body: event.body,
               options: event.options,
               createdAt: now,
@@ -2719,16 +2932,23 @@ function foldMessage(
               options: event.options,
               origin: event.origin,
               browserAction: event.browserAction,
+              computerAction: event.computerAction,
               createdAt: now,
             },
       ];
+    }
 
     case 'permission.resolved':
-      return messages.map((m) =>
-        (m.kind === 'permission' || m.kind === 'ask_user') && m.requestId === event.requestId
-          ? { ...m, answeredOptionId: event.optionId ?? '__cancelled__' }
-          : m,
-      );
+      return messages.map((m) => {
+        if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== event.requestId) return m;
+        // 多选作答：留 id 集；首项落 answeredOptionId 作未答哨兵。
+        if (Array.isArray(event.optionId)) {
+          return m.kind === 'ask_user'
+            ? { ...m, answeredOptionIds: event.optionId, answeredOptionId: event.optionId[0] ?? '__cancelled__' }
+            : m;
+        }
+        return { ...m, answeredOptionId: event.optionId ?? '__cancelled__' };
+      });
 
     case 'turn.ended': {
       const closed = messages.map((m) => {

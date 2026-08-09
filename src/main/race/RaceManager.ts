@@ -22,6 +22,7 @@ import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
+import { inlineOmpLocalArtifacts } from './engineArtifacts';
 
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
@@ -146,13 +147,14 @@ export class RaceManager implements RaceSessionHost {
       cwd: spec.cwd,
       modelId: spec.modelId,
       permissionMode: spec.permissionMode,
+      planMode: spec.planMode,
       title: spec.title,
       raceId: spec.raceId,
     });
     return meta.id;
   }
 
-  prompt(sessionId: string, text: string, effort?: string): Promise<void> {
+  prompt(sessionId: string, text: string, effort?: string, attachments?: string[]): Promise<void> {
     // 编排器直发的 prompt 在会话历史里回显为用户气泡（仅预览截断，
     // 完整内容照常发给引擎），否则重启后打开角色会话只见独白。
     const echo =
@@ -161,11 +163,14 @@ export class RaceManager implements RaceSessionHost {
     // 重复堆大段指令没有阅读价值 → 改发一行重试标记（历史只增不减，
     // 失败回合的诊断信息保留；指令仍完整发给引擎）。
     const lastUser = [...this.sessions.getMessages(sessionId)].reverse().find((m) => m.kind === 'user');
+    const isRetry = lastUser?.text === echo;
     this.sessions.announceUser(
       sessionId,
-      lastUser?.text === echo ? L('↻ 已按相同指令重试本回合（指令原文见上一条，不再重复展示）', '↻ Retried this turn with the same instruction (original above, not repeated)') : echo,
+      isRetry ? L('↻ 已按相同指令重试本回合（指令原文见上一条，不再重复展示）', '↻ Retried this turn with the same instruction (original above, not repeated)') : echo,
+      // 重试标记不重复展示附件缩略图（上一条气泡里已有）。
+      isRetry ? undefined : attachments,
     );
-    return this.sessions.prompt(sessionId, text, undefined, effort);
+    return this.sessions.prompt(sessionId, text, attachments, effort);
   }
 
   /** 赛马开局账号预检（步骤4）：首个 prompt 发出前对全部 agy 席位统一检查
@@ -186,7 +191,17 @@ export class RaceManager implements RaceSessionHost {
   }
 
   transcript(sessionId: string): string {
-    return this.sessions.transcript(sessionId);
+    const text = this.sessions.transcript(sessionId);
+    // omp 裁判/选手在 plan 模式下惯于把产物写进 local:// 引擎私有工件，
+    // 正文只剩「见 local://…」式的摘要；下一环节是另一个引擎进程，读不到
+    // 该引用 → 主进程代为定位工件并把全文内联回交接文本（兜底桥）。
+    const ref = this.sessions.engineRef(sessionId);
+    if (ref?.engine !== 'omp' || !ref.engineSessionId || !text.includes('local://')) return text;
+    const { text: inlined, resolved } = inlineOmpLocalArtifacts(text, ref.engineSessionId);
+    if (resolved.length) {
+      log.info('race', 'omp local:// artifact inlined into race handoff', { sessionId, count: resolved.length, names: resolved });
+    }
+    return inlined;
   }
 
   changesDigest(sessionId: string): Promise<string> {
@@ -202,6 +217,10 @@ export class RaceManager implements RaceSessionHost {
    *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。 */
   onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean) => void): () => void {
     let settle: NodeJS.Timeout | undefined;
+    // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
+    // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
+    // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
+    const settleMs = this.sessions.engineRef(sessionId)?.engine === 'codex' ? 8000 : 2000;
     const acc: UsageInfo = { inputTokens: 0, outputTokens: 0 };
     const fold = (usage?: UsageInfo): void => {
       if (!usage) return;
@@ -224,10 +243,10 @@ export class RaceManager implements RaceSessionHost {
         cb(reason, acc, event.quotaExhausted);
         return;
       }
-      // 正常/background 收束：静默 2s 后才算交卷（background 收束同样
+      // 正常/background 收束：静默 settleMs 后才算交卷（background 收束同样
       // 可能是最终产物所在回合 —— 不再一律忽略）。
       if (settle) clearTimeout(settle);
-      settle = setTimeout(() => cb('end_turn', acc), 2000);
+      settle = setTimeout(() => cb('end_turn', acc), settleMs);
     });
     return () => {
       if (settle) clearTimeout(settle);

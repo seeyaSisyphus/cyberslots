@@ -2,7 +2,8 @@
 
 CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端（codex / kimi / opencode / omp）。
 主进程 `src/main`，渲染层 `src/renderer/src`（React + Tailwind + zustand），共享类型 `src/shared`。
-`src/main/browser/` 是 browser use 工具服务层（受管 Chrome + playwright-core CDP + MCP server 喂给各引擎，`settings.browserUse` 全局开关默认关）；computer use（`src/main/computer/`）Phase 3 独立排期，未交付。
+`src/main/browser/` 是 browser use 工具服务层（受管 Chrome + playwright-core CDP + MCP server 喂给各引擎，`settings.browserUse` 全局开关默认关；工具含 navigate/click/type/scroll/eval + snapshot/find/fill_form，uid 回指，read/navigate/write 分级审批）。`src/main/computer/` 是 computer use 工具服务层（C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（csc.exe 首跑编译）+ SendInput 输入注入 + desktopCapturer 截屏，`settings.computerUse` 全局开关默认关，Windows-only；锁屏下 write 工具拒绝）。同目录 `FocusGuard.ts` 是主窗防干扰守卫：write 占用期间主窗鼠标穿透（ComputerService 经 onOwnerActive/onOwnerReleased/onApprovalWait/focusGuardState 委托透出，index.ts 接线；逃生键 Ctrl+Alt+C 用主进程 globalShortcut 临时恢复交互 60s，审批等待自动暂停穿透），`settings.computerUseFocusGuard` 开关默认开；渲染层在占用期禁用图片灯箱点击放大作冗余防护，横幅复用 computerEvent 通道状态。敏感目录权限控制表：`settings.fsGuard` 规则 + `src/shared/fsGuard.ts` 纯函数匹配器，面板写文件（fsService.writeFileChecked）已接入闸口。
+`src/main/extension/` 是统一扩展管理子系统（skill / MCP）：注册表存 settings.json（`settings.mcpServers / skills` + `mcpManager / skillManager` flag，SSOT；`src/shared/extensionRegistry.ts` 运行时校验，非法条目丢弃计数不阻塞启动）；MCP 按会话投影（`mcpProjection.ts`：codex `-c mcp_servers.*` 走 smol-toml 序列化、长度上限显式报错 / kimi ACP / claude 合并 JSON 临时文件，同名 server 加 `origin__` 命名空间前缀；永不改写引擎 live 配置，opencode/antigravity/kimi-KAP 降级不报错）；托管 skill 在 `userData/skills/<name>/`，`skillProjector.ts` 单点投影引擎目录（symlink 优先 copy 回退、只增不覆盖、origin 自证 + projections 清单清理、copy 漂移检测一键重投影；omp 目标待实测暂不开放）。日志 scope `extension` / `extension.mcp`，只记 id/计数/耗时/成败摘要。设置页 UI：`src/renderer/src/components/SettingsExtensions.tsx`。
 
 ## 常用命令
 
@@ -10,6 +11,10 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 类型检查（改完代码必跑）：`npm run typecheck`（= node + web 双配置）
 - 构建 / 打包：`npm run build` / `npm run dist`
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
+
+## 快捷键体系约定
+
+新增全局快捷键一律走 `src/renderer/src/shortcuts.ts` 的 `installGlobalShortcuts` 统一注册，守卫 predicate（`isEditableTarget` / `inTerminal` / `inCodeMirror`）复用该模块；弹层 Esc 关闭用 `src/renderer/src/hooks/useEscClose.ts` 共享 hook。不要再散落写 window keydown。完整键位表见设置页「快捷键」。
 
 ## 日志系统规范（强制）
 
@@ -19,7 +24,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 落盘：`userData/logs/main|renderer-YYYY-MM-DD.jsonl`（JSONL 按天切分，保留 14 天）；`compat-audit.jsonl` 是独立的协议审计通道，不混用。
 - **禁止** `console.log/warn/error` 直接表达程序行为（logger 内部镜像除外）；新增模块必须接 logger。
 - 引擎 CLI 自己的日志/stdout 正文不进本日志；只记本程序侧：生命周期、spawn 命令行摘要（脱敏）、exit code、意外退出时的 stderr 尾部、协议异常摘要。
-- browser/computer 工具服务层用 scope `browser` / `browser.host`（将来 `computer`）：只记动作摘要（动作类型/目标选择器或坐标/耗时/成功否）；截图、页面 DOM、页面正文、输入文本内容**绝不落盘**。
+- browser/computer 工具服务层用 scope `browser` / `browser.host` / `computer` / `computer.host`：只记动作摘要（动作类型/目标选择器或坐标/耗时/成功否）；截图、页面 DOM、页面正文、输入文本内容**绝不落盘**。
 - `data` 只放摘要（id/计数/耗时/路径），禁止正文/payload/消息流（`text.delta` 等事件流绝不入日志）；敏感字段名自动打码，但密钥本身永不入参。
 - IPC handler 抛错由 `src/main/ipc.ts` 的统一 `handle()` 包装自动记 error，handler 内不要重复记同一个错。
 
@@ -112,4 +117,5 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 4. **禁止用 `leading-none` 修混字号对齐**——em 盒居中 ≠ 基线对齐，sans/mono ascent 比例不同，实测反而更糟（-1.5px → -1.75px）。
 5. svg 直子的图标按钮一律 `flex items-center justify-center`（inline 按钮里 svg 按基线排版会偏高 ~2px）。
 6. 输入框胶囊（`.oc-file-chip`）：外对齐 `vertical-align: text-top`（不能用 baseline——首 flex 项有无基线三种胶囊各不相同）；内部小字（`</>`、行号）`line-height: 1`。
-7. BrandSpinner 全实例相位已由 `animationstart` 监听把 `startTime` 钉零全局同步——不要在实例上用 `Date.now()` 之类重算 `animation-delay`（重渲染会重定时导致漂移）。
+7. 聊天正文行内代码胶囊（`.md-body :not(pre) > code`）：居中三层校准 = `inline-block + line-height:1` 收行盒 + 上薄下厚 padding（0.2em/0.4em）+ `vertical-align: 0.2em` 上抬至 CJK/拉丁视心中点（拉丁墨迹心-CJK 视心 ≈0）。**禁止加 `overflow:hidden`/`text-overflow`**——overflow 非 visible 的 inline-block 基线退化为盒底边，胶囊整体飞天 ~11px。实测脚本 `scripts/_mdchip-align-test.mjs`（png 参数出放大图）。
+8. BrandSpinner 全实例相位已由 `animationstart` 监听把 `startTime` 钉零全局同步——不要在实例上用 `Date.now()` 之类重算 `animation-delay`（重渲染会重定时导致漂移）。

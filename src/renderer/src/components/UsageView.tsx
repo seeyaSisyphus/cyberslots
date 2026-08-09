@@ -24,16 +24,17 @@ import {
 } from 'lucide-react';
 
 import type { EngineId, UsageBucket, UsageStatsResult } from '@shared/types';
+import { useEscClose } from '../hooks/useEscClose';
 import { useChatStore } from '../store/chatStore';
 import { BrandHero, BrandSpinner } from './brand';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS } from './EngineIcon';
 import { fmtInt, fmtShort, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
 
-// kimi 不参与用量统计（无可靠的真实 token 上报），筛选器列其余引擎
-// （omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy result.usage，
-//   claude 走 result.usage + total_cost_usd，均计入统计）。
-const ENGINES: EngineId[] = ['codex', 'opencode', 'omp', 'antigravity', 'claude'];
+// 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
+// 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy
+// result.usage，claude 走 result.usage + total_cost_usd）。
+const ENGINES: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude'];
 
 // 趋势图序列色 — 固定品牌色（明暗主题下均有足够对比度），与 cc-switch 同源。
 const COLOR_INPUT = '#3b82f6';
@@ -155,6 +156,8 @@ export default function UsageView(): JSX.Element | null {
     const id = window.setInterval(() => void load(), REFRESH_MS);
     return () => window.clearInterval(id);
   }, [open, load]);
+
+  useEscClose(open, () => useChatStore.setState({ usageOpen: false }));
 
   if (!open) return null;
 

@@ -1,0 +1,239 @@
+/**
+ * shortcuts.ts — 全局快捷键统一注册点（渲染进程）。
+ *
+ * 覆盖「脱离鼠标」高频场景：会话切换（Alt+↑/↓、Alt+1-9）、聚焦输入框
+ *（Ctrl+L / 打字即聚焦）、审批应答（1-9 选项 / Esc 稍后决定）、Esc 焦点乒乓
+ *（输入框 ⇄ 消息滚动区）、中止回答（Ctrl+K）。既有快捷键（App.tsx 的 Ctrl+D/N/`/,/F、
+ * Composer 的 Ctrl+Tab/M/E、ChatView 的 Ctrl+S）保持原位不动。
+ *
+ * 守卫一律走本模块 predicate：终端 .xterm / CodeMirror .cm-editor /
+ * 可编辑区（INPUT/TEXTAREA/contenteditable）/ store 级覆盖层打开时，
+ * 裸键（数字应答、打字聚焦）全部静默，不与弹层自身的 Esc 双重触发。
+ * 新增全局快捷键请注册在这里，不要再散落写 window keydown。
+ */
+
+import type { UnifiedMessage } from '@shared/types';
+import { useChatStore } from './store/chatStore';
+import { useRaceStore } from './store/raceStore';
+import { applyFilter } from './components/Sidebar';
+
+// ------------------------------------------------------------ 守卫 predicate
+
+/** 目标是可编辑区（输入控件 / contenteditable）。 */
+export const isEditableTarget = (el: EventTarget | null): boolean =>
+  el instanceof HTMLElement &&
+  (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+
+/** 目标在内置终端里（xterm 有自己的键绑定，全局键一律让位）。 */
+export const inTerminal = (el: EventTarget | null): boolean =>
+  el instanceof HTMLElement && !!el.closest('.xterm');
+
+/** 目标在 CodeMirror 文件编辑器里（CM 自己的 Alt/Ctrl 键绑定优先）。 */
+export const inCodeMirror = (el: EventTarget | null): boolean =>
+  el instanceof HTMLElement && !!el.closest('.cm-editor');
+
+// ------------------------------------------------------ composer 注册点
+
+/** Composer 挂载时注册的能力：聚焦输入框 / 向光标处插入文本。 */
+export interface ComposerKeyHandler {
+  focus(): void;
+  insertText(s: string): void;
+}
+
+let composerHandler: ComposerKeyHandler | null = null;
+
+/** 注册当前会话的输入框能力，返回注销函数（ChatView 按会话整树重建，注册点随之轮换）。 */
+export function registerComposerHandler(handler: ComposerKeyHandler): () => void {
+  composerHandler = handler;
+  return () => {
+    if (composerHandler === handler) composerHandler = null;
+  };
+}
+
+/** 聚焦当前会话输入框（无活跃会话/未挂载时静默无操作）。 */
+export const focusComposer = (): void => composerHandler?.focus();
+
+// ------------------------------------------------------------ 会话导航
+
+/** 侧栏可见顺序的会话 id 序列（复用侧栏 applyFilter：排序/筛选口径一致）。 */
+const orderedSessionIds = (): string[] => {
+  const s = useChatStore.getState();
+  return applyFilter(s.sessions, s.filter).map((m) => m.id);
+};
+
+const cycleSession = (dir: 1 | -1): void => {
+  const ids = orderedSessionIds();
+  if (ids.length === 0) return;
+  const cur = useChatStore.getState().activeSessionId;
+  const idx = cur ? ids.indexOf(cur) : -1;
+  const next =
+    idx === -1 ? ids[dir === 1 ? 0 : ids.length - 1]! : ids[(idx + dir + ids.length) % ids.length]!;
+  if (next !== cur) useChatStore.getState().selectSession(next);
+};
+
+const jumpToSession = (n: number): void => {
+  const id = orderedSessionIds()[n - 1];
+  if (id && id !== useChatStore.getState().activeSessionId) {
+    useChatStore.getState().selectSession(id);
+  }
+};
+
+// ------------------------------------------------------------ 审批应答
+
+type Decision = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
+
+/** 当前会话第一条可见的授权/提问 —— 与 PermissionSheet 展示口径一致
+ * （未应答且未被「稍后决定」收起）。注意：多条待处理时卡片按分页展示，
+ *  这里固定应答第一条，页序不联动。 */
+const pendingDecision = (): Decision | undefined => {
+  const s = useChatStore.getState();
+  const id = s.activeSessionId;
+  if (!id) return undefined;
+  const snoozed = new Set(s.snoozedDecisions[id] ?? []);
+  return (s.ui[id]?.messages ?? []).find(
+    (m): m is Decision =>
+      (m.kind === 'permission' || m.kind === 'ask_user') &&
+      m.answeredOptionId === undefined &&
+      !snoozed.has(m.requestId),
+  );
+};
+
+const answerDecision = (d: Decision, optionId?: string): void => {
+  const sessionId = useChatStore.getState().activeSessionId;
+  if (!sessionId) return;
+  void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: d.requestId, optionId });
+};
+
+/** 数字键选第 n 个选项（ask_user 与卡片一致先滤掉 reject 项）；无 pending/越界返回 false。 */
+const answerByIndex = (n: number): boolean => {
+  const d = pendingDecision();
+  if (!d) return false;
+  const options =
+    d.kind === 'ask_user' ? d.options.filter((o) => !o.kind.startsWith('reject')) : d.options;
+  const opt = options[n - 1];
+  if (!opt) return false;
+  answerDecision(d, opt.optionId);
+  return true;
+};
+
+/** Esc：提问 = dismiss（同卡片 X）；授权 = 稍后决定（收起可恢复，拒绝走数字键显式选）。 */
+const dismissPending = (): boolean => {
+  const d = pendingDecision();
+  if (!d) return false;
+  const sessionId = useChatStore.getState().activeSessionId;
+  if (!sessionId) return false;
+  if (d.kind === 'ask_user') {
+    void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: d.requestId });
+  } else {
+    useChatStore.getState().snoozeDecision(sessionId, d.requestId);
+  }
+  return true;
+};
+
+// ------------------------------------------------------------ 覆盖层
+
+/** store 级覆盖层任一开 = 裸键静默（弹层自身的 Esc 关闭优先，不双重触发）。 */
+const anyOverlayOpen = (): boolean => {
+  const c = useChatStore.getState();
+  const r = useRaceStore.getState();
+  return (
+    c.settingsOpen ||
+    c.usageOpen ||
+    c.cronOpen ||
+    c.archivedOpen ||
+    c.sidebarSearchOpen ||
+    !!c.agySwitchFor ||
+    r.setupOpen ||
+    r.tuneOpen
+  );
+};
+
+// ------------------------------------------------------------ 主安装
+
+/** 安装全局快捷键，返回卸载函数（App 根挂载一次）。 */
+export function installGlobalShortcuts(): () => void {
+  const onKey = (e: KeyboardEvent): void => {
+    const target = e.target as HTMLElement | null;
+
+    // Alt 系：会话导航。输入框里也可用（不打断打字流），终端/编辑器让位。
+    if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+      if (inTerminal(target) || inCodeMirror(target)) return;
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        cycleSession(e.key === 'ArrowDown' ? 1 : -1);
+      } else if (/^[1-9]$/.test(e.key)) {
+        e.preventDefault();
+        jumpToSession(Number(e.key));
+      }
+      return;
+    }
+
+    // Ctrl+L：显式聚焦输入框（浏览器地址栏惯例）。
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'l') {
+      if (inTerminal(target) || inCodeMirror(target)) return;
+      if (!useChatStore.getState().activeSessionId) return;
+      e.preventDefault();
+      focusComposer();
+      return;
+    }
+
+    // Ctrl+K：中止当前回答（仅运行/等待中生效；终端里 Ctrl+K 是 kill-line，让位）。
+    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'k') {
+      if (inTerminal(target)) return;
+      if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
+      const s = useChatStore.getState();
+      const id = s.activeSessionId;
+      if (!id || s.cancelling[id]) return;
+      const meta = s.sessions.find((m) => m.id === id);
+      const busy = meta?.status === 'running' || meta?.status === 'awaiting' || !!s.sending[id];
+      if (!busy) return;
+      e.preventDefault();
+      void s.cancel();
+      return;
+    }
+
+    // Esc：弹层/赛马全屏自身有 Esc 语义时让位；有待审批 → dismiss/稍后决定；
+    // 否则焦点乒乓（输入框 ⇄ 消息滚动区，按实际焦点位置判定，可编辑区不豁免）。
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      if (inTerminal(target) || inCodeMirror(target)) return;
+      if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
+      if (dismissPending()) {
+        e.preventDefault();
+        return;
+      }
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement)) return;
+      if (active.closest('[data-composer-input]')) {
+        const scroll = document.querySelector<HTMLElement>('[data-chat-scroll]');
+        if (scroll) {
+          e.preventDefault();
+          scroll.focus();
+        }
+      } else if (active.closest('[data-chat-scroll]')) {
+        e.preventDefault();
+        focusComposer();
+      }
+      return;
+    }
+
+    // 其余裸键（无修饰）：可编辑区/终端/编辑器/覆盖层/赛马全屏一律不碰。
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    if (isEditableTarget(target) || inTerminal(target) || inCodeMirror(target)) return;
+    if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
+
+    // 数字键：有待审批 → 应答第 n 项；无 pending 落去打字聚焦（数字照常输入）。
+    if (/^[1-9]$/.test(e.key) && answerByIndex(Number(e.key))) {
+      e.preventDefault();
+      return;
+    }
+
+    // 打字即聚焦：可打印单字符路由进输入框（IME 组合中不动 — 中文走系统 IME）。
+    if (e.key.length === 1 && !e.isComposing && composerHandler) {
+      if (!useChatStore.getState().activeSessionId) return;
+      e.preventDefault();
+      composerHandler.insertText(e.key); // 内部先聚焦再插入
+    }
+  };
+  window.addEventListener('keydown', onKey);
+  return () => window.removeEventListener('keydown', onKey);
+}

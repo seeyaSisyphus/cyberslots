@@ -1,0 +1,282 @@
+/**
+ * snapshot / find 纯函数层 —— 无 electron/playwright 依赖（vitest 直测）。
+ *
+ * 设计见：
+ * - chrome-devtools-mcp TextSnapshot：uid 以 `${loaderId}_${backendNodeId}`
+ *   键控复用（UidRegistry），跨快照稳定，每轮快照清理已消失节点（prune）；
+ *   非 interesting 节点不渲染但其子节点原层级提升（hoist），保持树可读；
+ * - playwright-mcp browser_find：只对最近一次快照文本做行级搜索，
+ *   回匹配行 ±context 行，避免大页面整份快照回灌。
+ *
+ * CDP 数据采集（Accessibility.getFullAXTree / DOM.getDocument）在
+ * BrowserService 完成并折算为本文件的 SnapNode；本文件只做纯数据处理。
+ */
+
+// ---------------------------------------------------------- uid 注册表
+
+/**
+ * uid ↔ `${loaderId}_${backendNodeId}` 双向注册表：
+ * 同一节点跨快照复用同一 uid（getOrAssign）；每轮快照以「本轮全量遍历到的
+ * key 集合」prune 掉已消失节点；导航产生新 loaderId，旧 uid 自然失效。
+ */
+export class UidRegistry {
+  private keyToUid = new Map<string, number>();
+  private uidToKey = new Map<number, string>();
+  private next = 1;
+
+  getOrAssign(key: string): number {
+    const hit = this.keyToUid.get(key);
+    if (hit !== undefined) return hit;
+    const uid = this.next++;
+    this.keyToUid.set(key, uid);
+    this.uidToKey.set(uid, key);
+    return uid;
+  }
+
+  resolve(uid: number): string | undefined {
+    return this.uidToKey.get(uid);
+  }
+
+  /** 清理本轮快照中未出现的节点（每轮快照一次）；返回清理条数。 */
+  prune(seen: Set<string>): number {
+    let removed = 0;
+    for (const [key, uid] of this.keyToUid) {
+      if (seen.has(key)) continue;
+      this.keyToUid.delete(key);
+      this.uidToKey.delete(uid);
+      removed++;
+    }
+    return removed;
+  }
+
+  clear(): void {
+    this.keyToUid.clear();
+    this.uidToKey.clear();
+  }
+
+  get size(): number {
+    return this.keyToUid.size;
+  }
+}
+
+// ---------------------------------------------------------- 快照节点模型
+
+/** 折算后的可访问性树节点（value 已在采集侧剥离敏感内容）。 */
+export interface SnapNode {
+  /** `${loaderId}_${backendNodeId}` 唯一键；纯静态节点可缺（无 uid）。 */
+  key?: string;
+  role: string;
+  name: string;
+  /** 输入类元素的当前值；password 元素在采集侧一律剥离为 undefined。 */
+  value?: string;
+  /** AX 属性（渲染时再经 ATTR_WHITELIST 过滤）。 */
+  attrs: Record<string, string | number | boolean>;
+  children: SnapNode[];
+}
+
+/** 无信息量的容器角色（interestingOnly 时丢弃、子节点提升）。 */
+const IGNORED_ROLES = new Set(['none', 'generic', 'InlineTextBox', 'LineBreak']);
+
+/** 交互角色：即使无名也保留（引擎要点/填的目标）。 */
+const INTERACTIVE_ROLES = new Set([
+  'button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox',
+  'listbox', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+  'slider', 'spinbutton', 'switch', 'tab', 'treeitem',
+]);
+
+/** 渲染属性白名单（其余 AX 属性一律不下发）。 */
+export const ATTR_WHITELIST = new Set([
+  'checked', 'pressed', 'selected', 'disabled', 'expanded', 'required',
+  'readonly', 'focused', 'focusable', 'level', 'autocomplete', 'placeholder',
+  'valuemin', 'valuemax', 'valuetext', 'orientation', 'modal', 'current',
+  'haspopup', 'invalid', 'multiselectable', 'description', 'roledescription',
+]);
+
+/** interestingOnly 判定：非容器角色 +（有名 / 交互角色 / 有状态属性）。 */
+export function isInteresting(node: SnapNode): boolean {
+  if (IGNORED_ROLES.has(node.role)) return false;
+  if (INTERACTIVE_ROLES.has(node.role)) return true;
+  if (node.name.trim().length > 0) return true;
+  return Object.values(node.attrs).some((v) => v !== false && v !== '');
+}
+
+/** password 元素判定（AX protected 属性或 DOM type=password）——命中即剥离 value。 */
+export function isPasswordField(inputType: string | undefined, axProtected: unknown): boolean {
+  if ((inputType ?? '').toLowerCase() === 'password') return true;
+  return axProtected === true || axProtected === 'true' || axProtected === 1;
+}
+
+// ---------------------------------------------------------- 快照渲染
+
+export interface RenderOptions {
+  /** 最大渲染层级（缩进级，0 = 只渲染根行）。 */
+  depth?: number;
+  /** 只渲染该 uid 的子树（元素失效时返回提示文本）。 */
+  targetUid?: number;
+  /** 只渲染 interesting 节点（默认 true）。 */
+  interestingOnly?: boolean;
+  /** 输出字符硬上限（超限截断并附 page_info 提示）。 */
+  maxChars: number;
+  /** 单属性值字符上限。 */
+  valueMaxChars: number;
+}
+
+export interface RenderResult {
+  text: string;
+  truncated: boolean;
+  renderedNodes: number;
+}
+
+export const SNAPSHOT_TRUNCATED_HINT =
+  'page_info: snapshot hit the character budget and was truncated; scroll_page then re-snapshot, use find on the latest snapshot, or pass target (uid) to snapshot a subtree only.';
+
+/** 按 uid 定位子树根（uid 失效返回 undefined）。 */
+export function findSubtreeByUid(roots: SnapNode[], registry: UidRegistry, uid: number): SnapNode | undefined {
+  const key = registry.resolve(uid);
+  if (!key) return undefined;
+  const stack = [...roots];
+  while (stack.length) {
+    const node = stack.pop()!;
+    if (node.key === key) return node;
+    stack.push(...node.children);
+  }
+  return undefined;
+}
+
+/**
+ * 渲染缩进文本树：`uid=N role "name" attr=...`。
+ * - 非 interesting 节点不占行，子节点保持原缩进提升渲染；
+ * - depth 作用于渲染后层级；uid 复用注册表（渲染不再新分配，分配在采集遍历
+ *   全量完成 —— depth/target 截掉的节点 uid 依旧稳定）。
+ */
+export function renderSnapshot(roots: SnapNode[], registry: UidRegistry, opts: RenderOptions): RenderResult {
+  const interestingOnly = opts.interestingOnly ?? true;
+  let renderRoots = roots;
+  if (opts.targetUid !== undefined) {
+    const sub = findSubtreeByUid(roots, registry, opts.targetUid);
+    if (!sub) {
+      return {
+        text: `page_info: target uid=${opts.targetUid} is stale (page changed); take a fresh snapshot.`,
+        truncated: false,
+        renderedNodes: 0,
+      };
+    }
+    renderRoots = [sub];
+  }
+
+  const lines: string[] = [];
+  let total = 0;
+  let rendered = 0;
+  let truncated = false;
+
+  const visit = (node: SnapNode, level: number): void => {
+    if (truncated) return;
+    if (opts.depth !== undefined && level > opts.depth) return;
+    const keep = !interestingOnly || isInteresting(node);
+    let nextLevel = level;
+    if (keep) {
+      const line = `${'  '.repeat(level)}${formatLine(node, registry, opts.valueMaxChars)}`;
+      if (total + line.length + 1 > opts.maxChars) {
+        truncated = true;
+        return;
+      }
+      lines.push(line);
+      total += line.length + 1;
+      rendered++;
+      nextLevel = level + 1;
+    }
+    for (const child of node.children) visit(child, nextLevel);
+  };
+  for (const root of renderRoots) visit(root, 0);
+
+  let text = lines.join('\n');
+  if (truncated) text += `\n${SNAPSHOT_TRUNCATED_HINT}`;
+  return { text, truncated, renderedNodes: rendered };
+}
+
+/** 单行格式：`uid=N role "name" value="..." attr=...`（属性白名单 + 单值截断）。 */
+function formatLine(node: SnapNode, registry: UidRegistry, valueMaxChars: number): string {
+  const parts: string[] = [];
+  if (node.key) parts.push(`uid=${registry.getOrAssign(node.key)}`);
+  parts.push(node.role || 'node');
+  if (node.name) parts.push(`"${escapeStr(truncateValue(node.name, valueMaxChars * 2))}"`);
+  if (node.value !== undefined && node.value !== '') {
+    parts.push(`value="${escapeStr(truncateValue(node.value, valueMaxChars))}"`);
+  }
+  for (const [k, v] of Object.entries(node.attrs)) {
+    if (!ATTR_WHITELIST.has(k)) continue;
+    if (typeof v === 'string') parts.push(`${k}="${escapeStr(truncateValue(v, valueMaxChars))}"`);
+    else parts.push(`${k}=${String(v)}`);
+  }
+  return parts.join(' ');
+}
+
+function escapeStr(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, '\\n');
+}
+
+function truncateValue(value: string, max: number): string {
+  return value.length <= max ? value : `${value.slice(0, max)}…`;
+}
+
+// ---------------------------------------------------------- 快照内搜索（find）
+
+export interface FindResult {
+  text: string;
+  matches: number;
+}
+
+/**
+ * 对最近一次快照文本做行级搜索（text=大小写不敏感子串 / regex=RegExp('i')，
+ * 非法正则抛错由调用方转为用户可读错误），回匹配行 ±contextLines 行，
+ * 相邻区间合并、以 `...` 分隔，整体受 maxChars 约束。
+ */
+export function searchSnapshot(
+  snapshot: string,
+  query: string,
+  opts: { regex?: boolean; contextLines?: number; maxChars: number },
+): FindResult {
+  const lines = snapshot.split('\n');
+  const context = opts.contextLines ?? 3;
+  let matcher: (line: string) => boolean;
+  if (opts.regex) {
+    const re = new RegExp(query, 'i');
+    matcher = (line) => re.test(line);
+  } else {
+    const q = query.toLowerCase();
+    matcher = (line) => line.toLowerCase().includes(q);
+  }
+
+  const hits: number[] = [];
+  lines.forEach((line, i) => {
+    if (matcher(line)) hits.push(i);
+  });
+  if (!hits.length) return { text: '', matches: 0 };
+
+  const ranges: Array<[number, number]> = [];
+  for (const i of hits) {
+    const lo = Math.max(0, i - context);
+    const hi = Math.min(lines.length - 1, i + context);
+    const last = ranges[ranges.length - 1];
+    if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+    else ranges.push([lo, hi]);
+  }
+
+  const chunks: string[] = [];
+  let total = 0;
+  let truncated = false;
+  ranges.forEach(([lo, hi], idx) => {
+    if (truncated) return;
+    const chunk = `${idx > 0 ? '...\n' : ''}${lines.slice(lo, hi + 1).join('\n')}`;
+    if (total + chunk.length > opts.maxChars) {
+      truncated = true;
+      return;
+    }
+    chunks.push(chunk);
+    total += chunk.length;
+  });
+
+  let text = chunks.join('\n');
+  if (truncated) text += '\n…[more matches omitted; refine the query to narrow down]';
+  return { text, matches: hits.length };
+}

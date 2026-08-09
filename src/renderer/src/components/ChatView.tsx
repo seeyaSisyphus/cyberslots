@@ -12,7 +12,9 @@ import {
   FileDiff,
   FolderTree,
   Globe,
+  GitFork,
   MessagesSquare,
+  Monitor,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
@@ -51,6 +53,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // browser use 开关：关时浏览器 tab / rail 钮不显示；持久化的 activeTab='browser'
   // 残留由下方 activeTab 合法性 effect 兜底回退到首个可用 tab。
   const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
+  // computer use 开关：同 browser — 关时电脑 tab / rail 钮不显示。
+  const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const panelOpen = rightPanel?.open ?? false;
   const activeTab = rightPanel?.activeTab ?? 'files';
   const [sidechatOpening, setSidechatOpening] = useState(false);
@@ -145,6 +149,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     ...(sidechatOpening ? [SIDE_PENDING] : []), // fork 进行中的占位 tab
     ...(planText !== undefined ? ['plan'] : []),
     ...(browserUse ? ['browser'] : []),
+    ...(computerUse ? ['computer'] : []),
   ];
   const tabsKey = allTabs.join('|');
 
@@ -354,6 +359,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           <Globe size={16} />
         </RailButton>
       )}
+      {computerUse && (
+        <RailButton
+          title={t('railComputer')}
+          active={panelOpen && activeTab === 'computer'}
+          onClick={() => openTab('computer')}
+        >
+          <Monitor size={16} />
+        </RailButton>
+      )}
     </>
   );
 
@@ -378,9 +392,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             <span className="min-w-0 truncate text-sm font-medium">{meta?.title ?? t('sessionFallback')}</span>
           )}
           {meta && (
-            <DotMenu
-              hoverReveal={false}
-              align="left"
+            // translate-y-px 光学校正：⋯ 圆点在图标几何中心 = 标题 em 盒心；
+            // 拉丁小写墨迹心比 em 盒心低 ~1.6px（CJK 墨迹填满 em 盒无此偏差），
+            // 下移 1px 两种文字都落在 ±1px 内（FileChip 同款校正，见品牌规范）
+            <span className="flex translate-y-px items-center">
+              <DotMenu
+                hoverReveal={false}
+                align="left"
               items={[
                 {
                   icon: <Pencil size={13} />,
@@ -390,8 +408,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                     setRenaming(true);
                   },
                 },
+                {
+                  icon: <GitFork size={13} />,
+                  label: t('forkChat'),
+                  disabled: creating,
+                  onClick: () => void useChatStore.getState().forkSession(sessionId),
+                },
               ]}
-            />
+              />
+            </span>
           )}
           {isWork && meta && (
             <span className="truncate rounded-md bg-bg-panel px-2 py-[3px] font-mono text-[11px] leading-[1.2] text-ink-soft">{meta.cwd}</span>
@@ -405,7 +430,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
         {/* 消息滚动区 — relative 供刻度条测量锚点；左缘叠加 codex 同款回合导航刻度 */}
         <div className="relative min-h-0 flex-1">
-          <div ref={scrollRef} onScroll={onScroll} className="relative h-full overflow-y-auto">
+          {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动 */}
+          <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-y-auto outline-none">
             <div ref={contentRef} className="mx-auto flex min-h-full max-w-3xl flex-col gap-4 px-6 py-6">
               {messages.length === 0 && (
                 <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">

@@ -75,7 +75,7 @@ prompt 未跑（无凭据），但 pi 系 ACP surface 与 kimi 一致，预期�
 
 ## 7. 特殊语义（据能力面推断，待凭据验证）
 
-- **subagent（task 工具）/ 后台 jobs**：`jobs` 斜杠命令存在 → 异步作业会在回合后注入。OmpAdapter 需把非 prompt 发起的自发回合按 `stopReason='background'` 收尾（对齐 codex）。task 卡进度流形态待有凭据时补测。
+- **subagent（task 工具）/ 后台 jobs**：`jobs` 斜杠命令存在 → 异步作业会在回合后注入。OmpAdapter 需把非 prompt 发起的自发回合按 `stopReason='background'` 收尾（对齐 codex）。~~task 卡进度流形态待有凭据时补测。~~ **已核实（17.1.8 源码/exe 交叉验证）**：ACP 面无逐行子代理进度（`subagent_progress/lifecycle` 推送只在 rpc-ui 通道）；task 调用在 ACP 呈现为 开卡（title=intent/'task'）→ 文本回执（Spawned/Running…）→ 收卡 `<task-result>` 摘要。task 识别须按 rawInput 形态（单发 `{agent,task}` / 批量 `{tasks:[…]}`），`rawInput.name` 是子代理实例名而非工具名。OmpAdapter 已按此实现（回执尾行→progress.line、task-result 去壳、批量标题 ×N、免审批标注），子代理强制 yolo（executor.ts 源码依据）。
 - **虚拟 URL**：`agent://`/`pr://`/`conflict://`/`local://`/`xd://` 会出现在 read/tool 路径 → ChangeTracker.noteEdit 与文件预览需过滤含 `://` 的 location。
 - **magic keywords**：`ultrathink`/`orchestrate`/`workflowz` 正文触发。关闭开关待查（config.yml `magicKeywords`？）；第一版走 Composer 输入侧提示，不拦截。
 

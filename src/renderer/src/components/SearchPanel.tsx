@@ -23,8 +23,19 @@ export default function SearchPanel({ onClose }: { onClose: () => void }): JSX.E
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  // 键盘游标：↓/↑ 在结果间移动，Enter 打开（全程不用鼠标）。
+  const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout>>();
+
+  // 结果刷新游标归零；游标移动后跟随滚动到可见位置。
+  useEffect(() => {
+    setCursor(0);
+  }, [results]);
+  useEffect(() => {
+    listRef.current?.querySelectorAll('button')[cursor]?.scrollIntoView({ block: 'nearest' });
+  }, [cursor, results]);
 
   // 自动聚焦
   useEffect(() => {
@@ -95,6 +106,20 @@ export default function SearchPanel({ onClose }: { onClose: () => void }): JSX.E
           ref={inputRef}
           value={query}
           onChange={(e) => onChange(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return; // IME 组合中方向键/回车归输入法
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+              e.preventDefault();
+              const n = results.length;
+              if (n > 0) setCursor((c) => (c + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
+            } else if (e.key === 'Enter') {
+              const hit = results[cursor];
+              if (hit) {
+                e.preventDefault();
+                onHitClick(hit);
+              }
+            }
+          }}
           placeholder={t('searchPlaceholder')}
           className="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-ink-faint"
         />
@@ -109,7 +134,7 @@ export default function SearchPanel({ onClose }: { onClose: () => void }): JSX.E
       </div>
 
       {/* 结果列表 */}
-      <div className="scroll-quiet flex-1 overflow-y-auto px-2 py-1">
+      <div ref={listRef} className="scroll-quiet flex-1 overflow-y-auto px-2 py-1">
         {searching && query.trim() && (
           <div className="flex items-center justify-center py-6">
             <BrandSpinner size={16} />
@@ -125,7 +150,7 @@ export default function SearchPanel({ onClose }: { onClose: () => void }): JSX.E
             <button
               key={`${hit.sessionId}-${hit.messageId ?? 'title'}-${i}`}
               onClick={() => onHitClick(hit)}
-              className="flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-bg-hover"
+              className={`flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition hover:bg-bg-hover ${i === cursor ? 'bg-bg-hover' : ''}`}
             >
               <div className="flex items-center gap-2">
                 <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-faint" />

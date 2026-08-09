@@ -21,9 +21,12 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
+import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
+import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { NdjsonRpc } from './rpc';
@@ -35,19 +38,56 @@ type Json = Record<string, unknown>;
 
 /** 已知且刻意不渲染的通知 — 不进兼容审计；各类 *Delta 流另按后缀豁免
  *（内容面要么已由其它通知覆盖、要么刻意不渲染）。 */
-const KNOWN_IGNORED_NOTIFICATIONS = new Set(['thread/started']);
+const KNOWN_IGNORED_NOTIFICATIONS = new Set([
+  'thread/started',
+  // MCP server 启动进度心跳（starting/ready）：已知协议面，不渲染也不入未知事件审计。
+  'mcpServer/startupStatus/updated',
+]);
 
 /** 已知且刻意不渲染的 item 类型（由 delta 通知覆盖）。 */
 const KNOWN_IGNORED_ITEMS = new Set(['userMessage', 'agentMessage', 'reasoning']);
+
+/** 子代理卡片进度行节流窗口（对齐 kimi KAP 子代理卡）。 */
+const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
+
+/** codex multi-agent v2 子代理线程 → 任务卡视图状态。
+ *  app-server 把子代理线程的通知复用到同一连接（v2 通知均带 threadId/turnId/
+ *  itemId，rust-v0.146.0 协议核实）—— 一律分流到本卡片通道，绝不进父回合
+ *  状态机（否则子代理 turn/completed 会把父 prompt 回合提前结算、turn/started
+ *  覆写 activeCodexTurnId 使中止打偏、delta 与父正文交错把气泡切成碎片）。 */
+interface SubagentCard {
+  /** tool.upsert 锚点 id：`subagent:<agentThreadId>`。 */
+  toolCallId: string;
+  /** 代理路径（SubAgentActivity.agentPath，如 /root/audit_xxx）— 卡片标题来源。 */
+  path: string;
+  /** 正文 delta 滚动缓冲 — 进度行与收卡摘要的数据源（thinking 只过进度行不进缓冲）。 */
+  textBuf: string;
+  /** thinking delta 滚动缓冲（仅投影进度行）。 */
+  thinkBuf: string;
+  lastEmit: number;
+  pending?: NodeJS.Timeout;
+  /** 子代理当前 codex 回合 id（turn/started 捕获）— cancel 级联中断用。 */
+  codexTurnId?: string;
+  /** 子代理线程级 `total` 基线（首个 tokenUsage 快照反推）与增量累计 ——
+   *  收卡时并入父回合统计（子代理有独立线程用量，不进父线程 latestTotalUsage）。 */
+  usageBaseline?: UsageBreakdown;
+  usageAccum?: UsageBreakdown;
+  /** 子代理 API 调用计数（tokenUsage 推送逐条累计，同父回合口径）。 */
+  apiCalls: number;
+}
 
 export interface CodexAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** 计划模式独立开关（与权限档正交）：plan 期间沙盒锁 read-only，不动审批轴。 */
+  planMode?: boolean;
   /** Resume an existing thread instead of starting a new one. */
   resumeThreadId?: string;
   /** 会话没有客户端历史时恢复失败静默降级（空会话的 rollout 常不存在，报错纯噪音）。 */
   quietResumeFallback?: boolean;
+  /** 回合活性看门狗（分钟）：连续无协议事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
+  turnTimeoutMin?: number;
   /** 无人值守（赛马角色会话）：自动批准权限/计划请求，防无人应答死锁
    * （对齐 ClaudeAdapter unattended；只读约束由 READONLY_GUARD 提示词承载）。 */
   unattended?: boolean;
@@ -64,17 +104,39 @@ export interface CodexAdapterOptions {
   availableModels?: string[];
 }
 
+/** request_user_input 提问流：一次 server request 可携 1-3 个子问题，
+ *  逐问出卡收集，收齐后按 questionId → {answers:[原文]} 回包
+ *（codex app-server 0.144+ 协议，与 claude 的 question→string 形态不同）。 */
+interface PendingQuestion {
+  /** answers map 的键（协议显式 id，非问题原文）。 */
+  questionId: string;
+  question: string;
+  header?: string;
+  options: Array<{ label: string; description?: string }>;
+}
+
+interface PendingQuestionFlow {
+  /** onServerRequest 挂起的 Promise resolve（回 {answers} 给引擎）。 */
+  resolve: (result: unknown) => void;
+  questions: PendingQuestion[];
+  answers: Record<string, { answers: string[] }>;
+  uiId: string;
+}
+
 interface PendingApproval {
   resolve: (decision: string) => void;
 }
 
-/** permissionMode → codex approvalPolicy + sandbox mapping. */
-const MODE_MAP: Record<PermissionMode, { approvalPolicy: string; sandbox: string }> = {
-  default: { approvalPolicy: 'on-request', sandbox: 'workspace-write' },
-  plan: { approvalPolicy: 'on-request', sandbox: 'read-only' },
-  auto: { approvalPolicy: 'never', sandbox: 'workspace-write' },
-  yolo: { approvalPolicy: 'never', sandbox: 'danger-full-access' },
-};
+/** permissionMode（审批轴）× planMode（读写轴）→ codex approvalPolicy + sandbox。
+ *  两轴正交：approvalPolicy 只随权限档（default=on-request，其余 never）；
+ *  sandbox 由 plan 与档位合成 —— plan 一律 read-only（优先于 yolo），
+ *  否则 yolo=danger-full-access、其余 workspace-write。 */
+export function resolvePolicies(mode: PermissionMode, plan: boolean): { approvalPolicy: string; sandbox: string } {
+  return {
+    approvalPolicy: mode === 'default' ? 'on-request' : 'never',
+    sandbox: plan ? 'read-only' : mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
+  };
+}
 
 /** SandboxMode（kebab-case，thread/start 的 `sandbox` 字段）→ SandboxPolicy
  *  的 serde tag（camelCase，thread/settings/update 的 `sandboxPolicy.type`）。
@@ -101,7 +163,12 @@ export class CodexAdapter implements EngineAdapter {
   private disposed = false;
   private modelId: string;
   private mode: PermissionMode;
+  private plan: boolean;
   private turnDone: (() => void) | undefined;
+  /** 活性看门狗：回合内连续 N 分钟零协议事件判僵死（interrupt 唤回→杀树）。 */
+  private readonly turnWatchdog: TurnWatchdog;
+  /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
+  private watchdogKilling = false;
   /** 引擎自发回合（goal continuation / compact / review）进行中标记 —
    *  这类回合不经 prompt() 发起，此前完全隐身：状态不推进、结束事件被吞，
    *  UI 会卡在「执行中/等待授权」且中止看似无效。 */
@@ -111,6 +178,10 @@ export class CodexAdapter implements EngineAdapter {
    *  id 一到立即补发 turn/interrupt，否则那一下停止等于白点。 */
   private cancelRequested = false;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  /** request_user_input 提问流（uiId → flow）。 */
+  private readonly questionFlows = new Map<string, PendingQuestionFlow>();
+  /** 逐问出卡的步骤索引（`${uiId}#${idx}` → flow+idx）。 */
+  private readonly questionSteps = new Map<string, { flow: PendingQuestionFlow; idx: number }>();
   private readonly stderrTail: string[] = [];
   /** 最近一次补全的 token 明细（thread/tokenUsage `last`）— 仅用于
    *  contextUsed/contextMax；回合统计按 `total` 差值累计（见下）。 */
@@ -151,6 +222,12 @@ export class CodexAdapter implements EngineAdapter {
   /** 压缩开始时的占用快照 + 待回填的压缩行 id（真实释放量要等压缩后的 tokenUsage）。 */
   private compactBeforeUsed: number | undefined;
   private compactReportId: string | undefined;
+  /** 活子代理线程（agentThreadId → 卡片视图）— 多代理事件分流目标。 */
+  private readonly subagentCards = new Map<string, SubagentCard>();
+  /** 已收卡子代理的 token 与 API 调用累计 —— 下一个回合结算（prompt 或
+   *  background）时并入该行统计后清零（对齐 kimi KAP 子代理 stats 并入口径）。 */
+  private pendingSubagentUsage: UsageBreakdown | undefined;
+  private pendingSubagentApiCalls = 0;
 
   constructor(
     private readonly opts: CodexAdapterOptions,
@@ -158,6 +235,12 @@ export class CodexAdapter implements EngineAdapter {
   ) {
     this.modelId = opts.modelId ?? '';
     this.mode = opts.permissionMode ?? 'default';
+    this.plan = opts.planMode === true;
+    this.turnWatchdog = new TurnWatchdog(
+      () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
+      (min) => this.onTurnWatchdogFire(min),
+      () => this.onTurnWatchdogKill(),
+    );
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -166,7 +249,15 @@ export class CodexAdapter implements EngineAdapter {
     this.emit({ type: 'session.status', status: 'starting' });
     // 路由覆盖是 root 级 `-c` 参数，必须排在 app-server 子命令之前。
     const spec = resolveCodexCli(
-      [...(this.opts.configOverrideArgs ?? []), ...this.writableRootsArgs(), 'app-server'],
+      // features.default_mode_request_user_input：放开 Default 模式下的
+      // request_user_input 工具（0.146 起仅 Plan 模式免 flag；旧版无此键，-c 无害）。
+      [
+        ...(this.opts.configOverrideArgs ?? []),
+        '-c',
+        'features.default_mode_request_user_input=true',
+        ...this.writableRootsArgs(),
+        'app-server',
+      ],
       this.opts.cliEntry,
     );
     const child = spawn(spec.command, spec.args, {
@@ -183,6 +274,8 @@ export class CodexAdapter implements EngineAdapter {
       cwd: this.opts.cwd,
       pid: child.pid,
       resumed: !!this.opts.resumeThreadId,
+      // args 串会被 sanitize 截断（500 字符），注入的 MCP server 名走结构化短字段。
+      mcpServers: mcpServerNamesFromCodexArgs(spec.args),
     });
 
     child.stderr.setEncoding('utf8');
@@ -196,6 +289,19 @@ export class CodexAdapter implements EngineAdapter {
     child.on('exit', (code, signal) => {
       this.rpc?.close('engine exited');
       if (this.disposed) return;
+      // 看门狗强杀的预期退出：火灾时已报错，静默收尾回合；adapter 由
+      // SessionManager 按 engine-exited 重建（thread/resume 续接，上下文不丢）。
+      if (this.watchdogKilling) {
+        this.watchdogKilling = false;
+        this.child = undefined;
+        log.warn('engine.codex', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
+        if (this.turnDone) {
+          this.emit({ type: 'turn.ended', turnId: this.turnId, stopReason: 'error' });
+          this.turnDone();
+        }
+        this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
+        return;
+      }
       log.warn('engine.codex', 'engine exited unexpectedly', {
         code,
         signal: signal ?? 'none',
@@ -207,6 +313,11 @@ export class CodexAdapter implements EngineAdapter {
         source: 'engine',
         message: `${L('codex 进程意外退出', 'codex process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${this.stderrTail.slice(-8).join('\n')}`,
       });
+      // 进行中回合随进程死亡终结：补发收尾（此前 runTurn 的 await done 永久悬挂）。
+      if (this.turnDone) {
+        this.emit({ type: 'turn.ended', turnId: this.turnId, stopReason: 'error' });
+        this.turnDone();
+      }
       this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
     });
     child.on('error', (err) => {
@@ -234,11 +345,11 @@ export class CodexAdapter implements EngineAdapter {
     );
     this.rpc.notify('initialized');
 
-    const modeCfg = MODE_MAP[this.mode];
+    const policies = resolvePolicies(this.mode, this.plan);
     const threadParams: Json = {
       cwd: this.opts.cwd,
-      approvalPolicy: modeCfg.approvalPolicy,
-      sandbox: modeCfg.sandbox,
+      approvalPolicy: policies.approvalPolicy,
+      sandbox: policies.sandbox,
     };
     // 多根工作区的原生通道（codex ≥ 0.144 实验字段，需 experimentalApi，上面
     // initialize 已开）：替换语义，必须含 cwd。旧版 codex 不认识此字段会
@@ -254,7 +365,7 @@ export class CodexAdapter implements EngineAdapter {
     this.threadId = thread;
 
     this.emitModels();
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.threadId };
   }
@@ -295,11 +406,20 @@ export class CodexAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.turnWatchdog.disarm();
     this.pendingSteerIds.clear();
+    for (const card of this.subagentCards.values()) {
+      if (card.pending) clearTimeout(card.pending);
+    }
+    this.subagentCards.clear();
     for (const [id, pending] of this.pendingApprovals) {
       pending.resolve('cancel');
       this.pendingApprovals.delete(id);
     }
+    // 提问流同样清账：空 answers = 未作答（引擎侧不卡死）。
+    for (const flow of this.questionFlows.values()) flow.resolve({ answers: {} });
+    this.questionFlows.clear();
+    this.questionSteps.clear();
     this.rpc?.close('disposed');
     // 树杀：孙进程继承了 SingletonLock 句柄，残留会堵死下次启动。
     if (this.child) killEngineTree(this.child);
@@ -347,11 +467,11 @@ export class CodexAdapter implements EngineAdapter {
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
 
-    const modeCfg = MODE_MAP[this.mode];
+    const policies = resolvePolicies(this.mode, this.plan);
     const params: Json = {
       threadId: this.threadId,
       input,
-      approvalPolicy: modeCfg.approvalPolicy,
+      approvalPolicy: policies.approvalPolicy,
     };
     if (this.modelId) params.model = this.modelId;
     if (effort) params.effort = effort;
@@ -360,6 +480,7 @@ export class CodexAdapter implements EngineAdapter {
       const done = new Promise<void>((resolve) => {
         this.turnDone = resolve;
       });
+      this.turnWatchdog.arm();
       const res = await rpc.request<Json>('turn/start', params);
       const turn = res.turn as Json | undefined;
       this.activeCodexTurnId = String(turn?.id ?? '');
@@ -369,6 +490,7 @@ export class CodexAdapter implements EngineAdapter {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
       this.emit({ type: 'turn.ended', turnId, stopReason: 'error' });
     } finally {
+      this.turnWatchdog.disarm();
       this.turnDone = undefined;
       this.activeCodexTurnId = '';
       this.cancelRequested = false;
@@ -376,11 +498,38 @@ export class CodexAdapter implements EngineAdapter {
     }
   }
 
+  /** 看门狗火灾 = 引擎连续 min 分钟零协议输出（子代理线程流量也算活性）。
+   *  turn/interrupt 无超时（僵死时调用自身会挂）→ fire-and-forget；
+   *  宽限未收尾由 onTurnWatchdogKill 杀树。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.turnDone) return;
+    log.warn('engine.codex', 'turn watchdog fired — no protocol activity', { idleMin: min, turnId: this.turnId, pid: this.child?.pid });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`codex 回合无响应（${min} 分钟无活动），已中止`, `codex turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    void this.cancel().catch(() => undefined);
+  }
+
+  private onTurnWatchdogKill(): void {
+    if (!this.turnDone || !this.child) return;
+    log.warn('engine.codex', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
+    this.watchdogKilling = true;
+    killEngineTree(this.child);
+  }
+
   async cancel(): Promise<void> {
     // 先取消挂起的审批：中断时若还挂着 approval，引擎可能停在等待授权上，
     // turn/interrupt 也救不回（「停止没反应」的另一形态）。answerPermission(undefined)
     // 走既有 cancel 决策 + permission.resolved 收尾。
     for (const requestId of [...this.pendingApprovals.keys()]) this.answerPermission(requestId);
+    // 提问卡同理（answerPermission(undefined) → 整单空 answers 收尾）。
+    for (const requestId of [...this.questionSteps.keys()]) this.answerPermission(requestId);
+    // 级联中断活子代理线程：它们的回合挂在各自线程上，父线程 interrupt 波及不到
+    //（放在早退分支之前 —— 父 turn id 空窗期子代理照样要停）。
+    this.interruptSubagents();
     if (!this.activeCodexTurnId) {
       // 回合在跑但 turn id 还没到（排队消息刚派发/自发回合刚起步）：
       // 记账等 id 到达后补发中断 — 此前直接 return，停止点了等于没点。
@@ -410,33 +559,52 @@ export class CodexAdapter implements EngineAdapter {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    // 热同步线程级策略：goal continuation 等引擎自发回合不走 turn/start
-    // 传参，只认线程存量设置 — 不同步的话，切到 YOLO 后续跑回合仍会按
-    // 旧策略弹授权（沙箱受限命令）。失败静默：prompt 回合有 turn/start 兜底。
-    const modeCfg = MODE_MAP[mode];
+    await this.syncThreadPolicies();
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+  }
+
+  /** 计划模式独立开关：只动 sandbox 轴（plan=read-only），审批档不变。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    await this.syncThreadPolicies();
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+  }
+
+  /** 热同步线程级策略（setMode/setPlanMode 共用，两轴新值一起下发）：goal
+   *  continuation 等引擎自发回合不走 turn/start 传参，只认线程存量设置 — 不同步的话，
+   *  切到 YOLO 后续跑回合仍会按旧策略弹授权（沙箱受限命令）。失败静默：prompt
+   *  回合有 turn/start 兜底；旧版 codex 无此实验方法同样吞掉。 */
+  private async syncThreadPolicies(): Promise<void> {
+    const policies = resolvePolicies(this.mode, this.plan);
     // sandboxPolicy 的 tag 是 camelCase（与 thread/start 的 kebab-case `sandbox`
     // 不同套命名）；对象整体替换线程策略 — workspace-write 必须带上多根
     // 的额外可写根，否则热切一次模式就把开线程时的可写根丢掉。
-    const sandboxPolicy: Json = { type: SANDBOX_POLICY_TAG[modeCfg.sandbox] ?? modeCfg.sandbox };
+    const sandboxPolicy: Json = { type: SANDBOX_POLICY_TAG[policies.sandbox] ?? policies.sandbox };
     const roots = this.opts.extraWritableRoots ?? [];
-    if (modeCfg.sandbox === 'workspace-write' && roots.length) sandboxPolicy.writableRoots = roots;
+    if (policies.sandbox === 'workspace-write' && roots.length) sandboxPolicy.writableRoots = roots;
     try {
       await this.requireRpc().request('thread/settings/update', {
         threadId: this.threadId,
-        approvalPolicy: modeCfg.approvalPolicy,
+        approvalPolicy: policies.approvalPolicy,
         sandboxPolicy,
       });
     } catch {
       /* 旧版 codex 无此实验方法 — 忽略 */
     }
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
   }
 
-  answerPermission(requestId: string, optionId?: string): void {
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // request_user_input 子问题卡 → 提问流记账（选项 label 或 note 原文）。
+    const step = this.questionSteps.get(requestId);
+    if (step) {
+      this.answerQuestionStep(step, optionId, note);
+      return;
+    }
     const pending = this.pendingApprovals.get(requestId);
     if (!pending) return;
     this.pendingApprovals.delete(requestId);
-    pending.resolve(optionId ?? 'cancel');
+    // 审批卡恒单值；数组只会来自提问卡（上面已路由走），这里防御性取首项。
+    pending.resolve(Array.isArray(optionId) ? (optionId[0] ?? 'cancel') : (optionId ?? 'cancel'));
     this.emit({ type: 'permission.resolved', requestId, optionId });
     // 无论哪类回合都要把状态从 awaiting 拉回来 — 此前只认 prompt 回合
     // （turnDone），goal continuation 里答完授权后右上角永远卡「等待授权」。
@@ -579,7 +747,17 @@ export class CodexAdapter implements EngineAdapter {
   // -------------------------------------------------------- notifications
 
   private onNotification(method: string, params: Json): void {
+    this.turnWatchdog.feed();
     const turnId = this.turnId;
+    // 多代理分流：子代理线程的通知与父线程复用同一连接（v2 通知均带 threadId）。
+    // 非父线程一律走子代理任务卡通道 —— 此前不加区分全部按父线程处理，子代理
+    // 的事件会把父回合状态机搅乱（提前结算/中止打偏/气泡碎裂，见类头注释）。
+    // this.threadId 尚未赋值（start 途中）时按父线程处理，与旧行为一致。
+    const notifThread = String(params.threadId ?? '');
+    if (notifThread && this.threadId && notifThread !== this.threadId) {
+      this.onSubagentNotification(notifThread, method, params);
+      return;
+    }
     switch (method) {
       case 'turn/started': {
         // 捕获真实回合 id：turn/start 的响应可能迟于流式事件到达，
@@ -731,7 +909,7 @@ export class CodexAdapter implements EngineAdapter {
           type: 'turn.ended',
           turnId,
           stopReason: status === 'completed' ? 'end_turn' : status,
-          usage,
+          usage: this.mergeSubagentUsage(usage),
           durationMs: this.turnDurationMs(turn),
           apiDurationMs,
         });
@@ -751,6 +929,182 @@ export class CodexAdapter implements EngineAdapter {
         }
         return;
     }
+  }
+
+  // -------------------------------------------------- subagent 任务卡通道
+  // multi-agent v2 子代理线程的可视化（kimi KAP subagent 卡的 codex 等价物）：
+  // 线程首次活动开卡，正文/thinking delta 与命令执行节流成卡内进度行，
+  // 线程 turn/completed 收卡带尾部正文摘要。全程不触碰父回合状态机
+  // （turn 结算 / activeCodexTurnId / busy / usage 基线不直写；token 经待结算池在收卡后并入）。
+
+  private onSubagentNotification(thread: string, method: string, params: Json): void {
+    switch (method) {
+      case 'turn/started':
+        // 防御性开卡：正常时 SubAgentActivity 已先开卡并补上路径标题。
+        // 顺手捕获子代理回合 id —— cancel 级联中断要靠它（turn/interrupt 是线程级方法）。
+        const subCard = this.subagentCard(thread);
+        const subStartedTurn = params.turn as Json | undefined;
+        if (subStartedTurn?.id) subCard.codexTurnId = String(subStartedTurn.id);
+        return;
+      case 'thread/tokenUsage/updated': {
+        // 子代理 token 是独立线程累计：首个快照用 total − last 反推基线（同父回合
+        // 口径），增量累计在收卡时并入父回合统计。不进 lastTurnUsage /
+        // latestTotalUsage —— 那是父线程口径，混入会污染 diff 与上下文占用。
+        const subUsage = params.tokenUsage as Json | undefined;
+        const subTotalNow = toBreakdown(subUsage?.total as Json | undefined);
+        if (subTotalNow) {
+          const subCard = this.subagentCard(thread);
+          if (subUsage?.last) subCard.apiCalls += 1;
+          if (!subCard.usageBaseline) {
+            const lastBd = toBreakdown(subUsage?.last as Json | undefined);
+            subCard.usageBaseline = lastBd ? diffBreakdown(subTotalNow, lastBd) : subTotalNow;
+          }
+          subCard.usageAccum = diffBreakdown(subTotalNow, subCard.usageBaseline);
+        }
+        return;
+      }
+      case 'item/agentMessage/delta': {
+        const card = this.subagentCard(thread);
+        card.textBuf = (card.textBuf + String(params.delta ?? '')).slice(-4000);
+        const line = lastLine(card.textBuf);
+        if (line) this.pushSubagentLine(card, line, false);
+        return;
+      }
+      case 'item/reasoning/summaryTextDelta':
+      case 'item/reasoning/textDelta': {
+        const card = this.subagentCard(thread);
+        card.thinkBuf = (card.thinkBuf + String(params.delta ?? '')).slice(-1000);
+        const line = lastLine(card.thinkBuf);
+        if (line) this.pushSubagentLine(card, line, false);
+        return;
+      }
+      case 'item/started': {
+        const item = params.item as Json | undefined;
+        if (item?.type === 'commandExecution') {
+          const cmd = String(item.command ?? '').split(/\r?\n/, 1)[0]?.trim();
+          if (cmd) this.pushSubagentLine(this.subagentCard(thread), `⚙ ${cmd}`, true);
+        }
+        return;
+      }
+      case 'turn/completed': {
+        const status = String((params.turn as Json | undefined)?.status ?? 'completed');
+        this.closeSubagentCard(
+          thread,
+          status === 'completed' ? 'completed' : status === 'interrupted' || status === 'cancelled' ? 'canceled' : 'failed',
+        );
+        return;
+      }
+      default:
+        // 其余（plan / goal / error / item completed 等）一律忽略 ——
+        // 子代理有自己的用量与计划面，混入会污染父回合统计、上下文占用与待办面板。
+        return;
+    }
+  }
+
+  /** 开卡（幂等）：子代理线程首次活动 → 一张任务卡。 */
+  private subagentCard(thread: string): SubagentCard {
+    let card = this.subagentCards.get(thread);
+    if (card) return card;
+    card = { toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0 };
+    this.subagentCards.set(thread, card);
+    log.debug('engine.codex', 'subagent card opened', { threadId: thread });
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: card.toolCallId,
+      title: L('子代理', 'Subagent'),
+      toolName: 'subagent',
+      toolKind: 'task',
+      status: 'in_progress',
+    });
+    return card;
+  }
+
+  /** 进度行节流：窗口内只留最新一条，尾条到时必发；force = 立发（对齐 kimi）。 */
+  private pushSubagentLine(card: SubagentCard, line: string, force: boolean): void {
+    const text = line.slice(0, 160);
+    const emitNow = (): void => {
+      card.lastEmit = Date.now();
+      if (card.pending) {
+        clearTimeout(card.pending);
+        card.pending = undefined;
+      }
+      this.emit({
+        type: 'tool.upsert',
+        turnId: this.turnId,
+        toolCallId: card.toolCallId,
+        content: { progress: { line: text } },
+      });
+    };
+    const elapsed = Date.now() - card.lastEmit;
+    if (force || elapsed >= SUBAGENT_PROGRESS_THROTTLE_MS) emitNow();
+    else if (!card.pending) card.pending = setTimeout(emitNow, SUBAGENT_PROGRESS_THROTTLE_MS - elapsed);
+  }
+
+  /** cancel 级联：父线程的 turn/interrupt 不会波及子代理线程 —— 逐个补发中断；
+   *  失败静默（子代理可能已收尾，卡片由各自 turn/completed 兜底关闭）。 */
+  private interruptSubagents(): void {
+    if (!this.subagentCards.size) return;
+    let rpc;
+    try {
+      rpc = this.requireRpc();
+    } catch {
+      return; // 连接未建立 —— 没有子代理可跑
+    }
+    for (const [subThread, card] of this.subagentCards) {
+      if (!card.codexTurnId) continue;
+      void rpc.request('turn/interrupt', { threadId: subThread, turnId: card.codexTurnId }).catch(() => {});
+    }
+  }
+
+  /** 子代理 token 并入：回合结算（prompt / background 先到先结）时把已收卡子代理的
+   *  用量加进统计行，并一次清一次不重复计（对齐 kimi KAP 子代理 stats 并入口径）。 */
+  private mergeSubagentUsage(usage: UsageInfo | undefined): UsageInfo | undefined {
+    const sub = this.pendingSubagentUsage;
+    const subCalls = this.pendingSubagentApiCalls;
+    this.pendingSubagentUsage = undefined;
+    this.pendingSubagentApiCalls = 0;
+    if (!sub && !subCalls) return usage;
+    const base: UsageInfo = usage ?? {};
+    const apiCalls = (base.apiCalls ?? 0) + subCalls;
+    return {
+      ...base,
+      inputTokens: (base.inputTokens ?? 0) + (sub?.inputTokens ?? 0),
+      cachedInputTokens: (base.cachedInputTokens ?? 0) + (sub?.cachedInputTokens ?? 0),
+      outputTokens: (base.outputTokens ?? 0) + (sub?.outputTokens ?? 0),
+      totalTokens: (base.totalTokens ?? 0) + (sub ? sub.inputTokens + sub.outputTokens : 0),
+      apiCalls: apiCalls || undefined,
+    };
+  }
+
+  /** 收卡（幂等）：终态 + 尾部正文作摘要（引擎不为子代理回合提供结果摘要字段）。 */
+  private closeSubagentCard(thread: string, status: ToolCallStatus): void {
+    const card = this.subagentCards.get(thread);
+    if (!card) return;
+    if (card.pending) clearTimeout(card.pending);
+    // 子代理用量并入待结算池：下一个回合统计行（prompt 或 background）统一加上。
+    if (card.usageAccum) {
+      const acc = card.usageAccum;
+      const prev = this.pendingSubagentUsage;
+      this.pendingSubagentUsage = prev
+        ? {
+            inputTokens: prev.inputTokens + acc.inputTokens,
+            cachedInputTokens: prev.cachedInputTokens + acc.cachedInputTokens,
+            outputTokens: prev.outputTokens + acc.outputTokens,
+          }
+        : acc;
+    }
+    if (card.apiCalls) this.pendingSubagentApiCalls += card.apiCalls;
+    this.subagentCards.delete(thread);
+    log.debug('engine.codex', 'subagent card closed', { threadId: thread, status });
+    const summary = card.textBuf.trim();
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: card.toolCallId,
+      status,
+      content: summary ? { text: summary.slice(-2000) } : undefined,
+    });
   }
 
   /** 引擎自发回合收尾：发 stopReason='background' 的结束事件（关闭流式
@@ -793,7 +1147,7 @@ export class CodexAdapter implements EngineAdapter {
       // 渲染层据此补发排队消息（否则消息滞留到用户下次操作，顺序还会倒置）。
       backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
       showStats: isCompact ? undefined : true,
-      usage,
+      usage: this.mergeSubagentUsage(usage),
       durationMs: this.turnDurationMs(turn),
     });
     // prompt 回合在飞（排队消息撞进续跑）时不发 idle —— 那回合自己收尾。
@@ -863,16 +1217,44 @@ export class CodexAdapter implements EngineAdapter {
         });
         return;
       case 'collabToolCall':
-      case 'collabAgentToolCall':
+      case 'collabAgentToolCall': {
+        const tool = String(item.tool ?? '');
+        // spawn：每个接收线程对应一张子代理任务卡（SubAgentActivity 随后补路径
+        // 标题）—— 卡片即 spawn 的可视化，不再落通用的 "Agent spawn_agent" 行。
+        if (tool === 'spawn_agent') {
+          const receivers = Array.isArray(item.receiverThreadIds) ? (item.receiverThreadIds as unknown[]) : [];
+          for (const r of receivers) this.subagentCard(String(r));
+          return;
+        }
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId: id,
-          title: `Agent ${String(item.tool ?? '')}`,
+          title: `Agent ${tool}`,
           toolKind: 'other',
           status: mapItemStatus(String(item.status ?? 'inProgress')),
         });
         return;
+      }
+      case 'subAgentActivity': {
+        // 子代理生命周期（父线程上下文发出，started/completed 通知成对到达 ——
+        // 以下操作全幂等）：started 开卡/补路径标题；interrupted 收卡；
+        // interacted 是 send_message 往返的噪音。
+        const agentThread = String(item.agentThreadId ?? '');
+        if (!agentThread) return;
+        const kind = String(item.kind ?? '');
+        if (kind === 'started') {
+          const card = this.subagentCard(agentThread);
+          const path = String(item.agentPath ?? '');
+          if (path && card.path !== path) {
+            card.path = path;
+            this.emit({ type: 'tool.upsert', turnId, toolCallId: card.toolCallId, title: agentDisplayName(path) });
+          }
+        } else if (kind === 'interrupted') {
+          this.closeSubagentCard(agentThread, 'canceled');
+        }
+        return;
+      }
       case 'contextCompaction': {
         // 压缩渲染为一条工具行；完成后的真实释放量由下一次 tokenUsage 回填。
         // 仅 completed 才 upsert：in_progress 会命中 SessionManager.trackTurnText
@@ -909,12 +1291,20 @@ export class CodexAdapter implements EngineAdapter {
   // ------------------------------------------------------ server requests
 
   private onServerRequest(method: string, params: Json): Promise<unknown> {
+    this.turnWatchdog.feed();
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       const isExec = method.startsWith('item/commandExecution');
       const requestId = randomUUID();
+      // 子代理线程的审批：标题标注来源代理，不再冒名父会话弹卡
+      //（答复仍按 JSON-RPC request id 回路，路由不受 threadId 影响）。
+      const reqThread = String(params.threadId ?? '');
+      const agentTag =
+        reqThread && this.threadId && reqThread !== this.threadId
+          ? `[${agentDisplayName(this.subagentCards.get(reqThread)?.path ?? '')}] `
+          : '';
       const title = isExec
-        ? `${L('执行命令', 'Run command')}: ${String(params.command ?? L('(见工具卡片)', '(see tool card)'))}`
-        : `${L('写入文件', 'Write file')}${params.reason ? `（${String(params.reason)}）` : ''}`;
+        ? `${agentTag}${L('执行命令', 'Run command')}: ${String(params.command ?? L('(见工具卡片)', '(see tool card)'))}`
+        : `${agentTag}${L('写入文件', 'Write file')}${params.reason ? `（${String(params.reason)}）` : ''}`;
       const options: PermissionOptionView[] = [
         { optionId: 'accept', name: L('允许一次', 'Allow once'), kind: 'allow_once' },
         { optionId: 'acceptForSession', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
@@ -946,10 +1336,144 @@ export class CodexAdapter implements EngineAdapter {
         this.emit({ type: 'session.status', status: 'awaiting' });
       });
     }
+    // request_user_input = 模型结构化提问（1-3 问，选项 2-3 个，自由文本
+    // 由客户端补 Other 项）：逐问出提问卡，收齐按 questionId → {answers:[原文]}
+    // 回包。Default 模式需 spawn flag（见 start() 的 features.default_mode_request_user_input）。
+    if (method === 'item/tool/requestUserInput') {
+      return this.surfaceQuestionFlow(params);
+    }
     // 未知 server request：回 -32603 拒绝（引擎侧自行降级），同时入账 —
     // 新增审批类型不适配会卡掉对应功能，这是唯一可见信号。
     compatAudit.record('codex', 'unknown-event', `serverRequest:${method}`, params);
     return Promise.reject(new Error(`unsupported server request: ${method}`));
+  }
+
+  // ------------------------------------------------------ request_user_input
+
+  /** request_user_input → 逐问出提问卡。无可解析子问题时回空 answers（不卡死）。 */
+  private surfaceQuestionFlow(params: Json): Promise<unknown> {
+    const raw = Array.isArray(params.questions) ? params.questions : [];
+    const questions: PendingQuestion[] = [];
+    for (const item of raw.slice(0, 3)) {
+      const q = item as Json;
+      const question = String(q.question ?? '');
+      if (!question) continue;
+      const options = (Array.isArray(q.options) ? q.options : [])
+        .slice(0, 3)
+        .map((o) => {
+          const opt = o as Json;
+          return { label: String(opt.label ?? ''), description: opt.description == null ? undefined : String(opt.description) };
+        })
+        .filter((o) => !!o.label);
+      // 协议允许 options=null（纯自由文本问）——不强制 ≥2 个选项。
+      questions.push({
+        questionId: String(q.id ?? question),
+        question,
+        header: q.header == null ? undefined : String(q.header),
+        options,
+      });
+    }
+    if (questions.length === 0) {
+      compatAudit.record('codex', 'parse-error', 'requestUserInput:no-questions', params);
+      return Promise.resolve({ answers: {} });
+    }
+    // 无人值守（赛马）：不造假答案，空 answers = 未作答（工具报 Unanswered 后续走）。
+    if (this.opts.unattended) {
+      log.debug('engine.codex', 'unattended question unanswered', { count: questions.length });
+      return Promise.resolve({ answers: {} });
+    }
+    const uiId = randomUUID();
+    const busyKey = `question:${uiId}`;
+    this.busyAdd(busyKey);
+    return new Promise((resolve) => {
+      const flow: PendingQuestionFlow = {
+        resolve: (result) => {
+          this.busyRemove(busyKey);
+          resolve(result);
+        },
+        questions,
+        answers: {},
+        uiId,
+      };
+      this.questionFlows.set(uiId, flow);
+      this.surfaceQuestionStep(flow, 0);
+    });
+  }
+
+  /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
+  private surfaceQuestionStep(flow: PendingQuestionFlow, idx: number): void {
+    const q = flow.questions[idx]!;
+    const requestId = `${flow.uiId}#${idx}`;
+    this.questionSteps.set(requestId, { flow, idx });
+    const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
+    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    // header + 选项说明进富正文区（对照 claude/kimi 提问卡展示）。
+    const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+      .filter(Boolean)
+      .join('\n');
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: true,
+      // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
+      canBack: idx > 0,
+      title: `${prefix}${q.question}`,
+      body: detail || undefined,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+  }
+
+  /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单空 answers（协议
+   *  无 deny 语义，空 = 未作答，对齐 TUI 取消路径）；收齐后注入放行。 */
+  private answerQuestionStep(step: { flow: PendingQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
+    const { flow, idx } = step;
+    const requestId = `${flow.uiId}#${idx}`;
+    const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
+    // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按取消兜底。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questionSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceQuestionStep(flow, idx - 1);
+        return;
+      }
+      optionId = undefined;
+    }
+    this.questionSteps.delete(requestId);
+    if (!noteText && (!optionId || optionId === 'skip')) {
+      // 多问流程在第 N 问取消：清掉整单（含未出卡步骤）。
+      for (const [id, s] of [...this.questionSteps]) {
+        if (s.flow === flow) this.questionSteps.delete(id);
+      }
+      this.questionFlows.delete(flow.uiId);
+      this.emit({ type: 'permission.resolved', requestId, optionId });
+      flow.resolve({ answers: {} });
+      this.emitQuestionSettled();
+      return;
+    }
+    // codex 协议选项互斥（无多选），数组仅作防御性透传。
+    flow.answers[flow.questions[idx]!.questionId] = { answers: noteText ? [noteText] : Array.isArray(optionId) ? optionId : [String(optionId)] };
+    this.emit({ type: 'permission.resolved', requestId, optionId });
+    if (idx + 1 < flow.questions.length) {
+      this.surfaceQuestionStep(flow, idx + 1);
+      return;
+    }
+    this.questionFlows.delete(flow.uiId);
+    flow.resolve({ answers: flow.answers });
+    this.emitQuestionSettled();
+  }
+
+  /** 提问流收尾后的状态回收（与审批同口径：回合在跑 → running，否则 idle）。 */
+  private emitQuestionSettled(): void {
+    if (this.turnDone || this.backgroundTurnActive) {
+      this.emit({ type: 'session.status', status: 'running' });
+    } else if (!this.disposed) {
+      this.emit({ type: 'session.status', status: 'idle' });
+    }
   }
 
   // -------------------------------------------------------------- helpers
@@ -1055,6 +1579,21 @@ function mapItemStatus(s: string): ToolCallStatus {
     default:
       return 'pending';
   }
+}
+
+/** 缓冲区末尾的最后一行非空文本（子代理卡进度行，对齐 kimi lastLine）。 */
+function lastLine(buf: string): string {
+  const lines = buf.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (line) return line;
+  }
+  return '';
+}
+
+/** 代理路径 → 显示名（/root/audit_xxx → audit_xxx；空路径给通用名）。 */
+function agentDisplayName(path: string): string {
+  return path.split('/').filter(Boolean).pop() ?? (path || L('子代理', 'subagent'));
 }
 
 function classifyError(err: unknown): 'client' | 'engine' | 'provider' {

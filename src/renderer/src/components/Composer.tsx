@@ -14,10 +14,12 @@ import {
   Clock,
   CircleAlert,
   Flame,
+  Globe,
   GripVertical,
   Hand,
   Image as ImageIcon,
   Maximize2,
+  Monitor,
   Paperclip,
   Pause,
   Pencil,
@@ -32,12 +34,16 @@ import {
 } from 'lucide-react';
 
 import type { SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, OmpModelEntry, PermissionMode } from '@shared/types';
+import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode } from '@shared/types';
+import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey } from '../i18n';
+import { registerComposerHandler } from '../shortcuts';
+import { useEscClose } from '../hooks/useEscClose';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
+import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
 import { RaceHorse } from './RaceHorse';
 import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
@@ -47,25 +53,26 @@ import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
+import { resolveVisiblePlan } from './planVisibility';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_SELECTIONS: ChatSelection[] = [];
 
-const PERM_LABEL_KEYS: Record<string, MsgKey> = {
+const PERM_LABEL_KEYS: Record<PermissionMode, MsgKey> = {
   default: 'permManual',
   auto: 'permAuto',
   yolo: 'permYolo',
 };
 
 /** 权限下拉项副标题（codex 同款两行布局）— 一句话说清审批/沙箱差异。 */
-const PERM_DESC_KEYS: Record<string, MsgKey> = {
+const PERM_DESC_KEYS: Record<PermissionMode, MsgKey> = {
   default: 'permManualDesc',
   auto: 'permAutoDesc',
   yolo: 'permYoloDesc',
 };
 
 /** 权限档位图标 — 举手拦截 → 沙箱内放行 → 火焰狂奔（与 ShieldCheck 拉开轮廓差异）。 */
-const PERM_ICONS: Record<string, typeof Hand> = {
+const PERM_ICONS: Record<PermissionMode, typeof Hand> = {
   default: Hand,
   auto: ShieldCheck,
   yolo: Flame,
@@ -73,7 +80,7 @@ const PERM_ICONS: Record<string, typeof Hand> = {
 
 /** 下拉列表里的图标着色（询问=蓝 安全=绿 危险=橙）——仅限列表，
  *  输入框触发按钮上的选中图标保持中性灰，避免控件条里过于抢眼。 */
-const PERM_ICON_TINTS: Record<string, string> = {
+const PERM_ICON_TINTS: Record<PermissionMode, string> = {
   default: 'text-info',
   auto: 'text-ok',
   yolo: 'text-warn',
@@ -91,24 +98,10 @@ const EFFORT_LABEL_KEYS: Record<string, MsgKey> = {
 
 /** omp 的 ACP 思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
 
-const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
-
 /** omp 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
 const MAGIC_KEYWORD_RE = /(^|\s)(ultrathink|orchestrate|workflowz)(\s|$)/;
 
 type Attachment = DraftAttachment;
-
-/** Escape 关闭裸弹层（非 Dropdown 封装的 popover 用）。 */
-function useEscClose(open: boolean, onClose: () => void): void {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-}
 
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -128,6 +121,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     const timer = setTimeout(() => setGoalNotice(false), 2600);
     return () => clearTimeout(timer);
   }, [goalNotice]);
+  // 无会话级 MCP 注入面的引擎点 + 菜单的浏览器/电脑控制 → 同款瞬态提示。
+  const [toolBlocked, setToolBlocked] = useState<Exclude<McpToolSupport, 'supported'> | null>(null);
+  useEffect(() => {
+    if (!toolBlocked) return;
+    const timer = setTimeout(() => setToolBlocked(null), 2600);
+    return () => clearTimeout(timer);
+  }, [toolBlocked]);
   // 点击缩略图放大预览的灯箱（图片 object URL；null = 关闭）。
   const [lightbox, setLightbox] = useState<string | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
@@ -155,7 +155,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 引擎启动中：不再拦发送 — 主进程 prompt 会等启动完成后自动投递
   //（ws-b 同款体验：输入永不禁用，首条消息后台补投）。
   const starting = meta?.status === 'starting';
-  const isPlan = ui?.modes.current === 'plan';
+  const isPlan = ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
 
@@ -181,6 +181,16 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
   }, [undoDraft, sessionId]);
+
+  // 快捷键体系（shortcuts.ts）：注册输入框聚焦/插字能力；切会话挂载即自动聚焦
+  //（ChatView 按 key 整树重建 → 每次切会话聚焦一次），读消息用 Esc 乒乓切焦点。
+  useEffect(() => {
+    chipRef.current?.focus();
+    return registerComposerHandler({
+      focus: () => chipRef.current?.focus(),
+      insertText: (s) => chipRef.current?.insertTextAtCaret(s),
+    });
+  }, [sessionId]);
 
   // 会话挂载后：把草稿里的非图片附件重新插成行内胶囊（图片走缩略图区，
   // 不需要 DOM chip）。silent 插入避免 emit 在正文渲染前回写清掉文本。
@@ -268,25 +278,24 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setGoalNotice(true);
       return;
     }
-    if (isPlan) void useChatStore.getState().setMode('default'); // 互斥：退出 Plan
+    if (isPlan) void useChatStore.getState().setPlanMode(false); // 互斥：退出 Plan
     setGoalMode((v) => !v);
     chipRef.current?.focus();
   };
 
   const cycleMode = (): void => {
-    const setMode = useChatStore.getState().setMode;
+    const setPlanMode = useChatStore.getState().setPlanMode;
     if (!isPlan) setGoalMode(false); // 进入 Plan → 退出目标模式（二者互斥）
-    void setMode(isPlan ? 'default' : 'plan');
+    void setPlanMode(!isPlan);
   };
 
   // Ctrl+Tab / Shift+Tab 全局切 Agent/Plan — 必须挂在 window 上：焦点不在
   // 输入框时浏览器默认的 Tab 导航会把焦点跳到其它按钮（黄色 focus 框）。
   useEffect(() => {
     const togglePlanMode = (): void => {
-      const current = useChatStore.getState().ui[sessionId]?.modes.current;
-      const next = current === 'plan' ? 'default' : 'plan';
-      if (next === 'plan') setGoalMode(false); // 进入 Plan → 退出目标模式
-      void useChatStore.getState().setMode(next);
+      const next = !(useChatStore.getState().ui[sessionId]?.modes.planMode === true);
+      if (next) setGoalMode(false); // 进入 Plan → 退出目标模式
+      void useChatStore.getState().setPlanMode(next);
     };
     const onGlobalKey = (e: KeyboardEvent): void => {
       if (e.key !== 'Tab') return;
@@ -505,6 +514,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        // 拦截冒泡：这次 Esc 已消费（关菜单），不再触发 shortcuts.ts 的焦点乒乓。
+        e.stopPropagation();
         setSlashDismissed(text);
         return;
       }
@@ -721,11 +732,18 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </div>
           )}
 
+          {/* 无 MCP 注入面的引擎点击浏览器/电脑控制 → 瞬态提示（2.6s 自动消失）*/}
+          {toolBlocked && meta && (
+            <div className="mx-3 mb-1 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
+              {ENGINE_LABELS[meta.engine]} · {t(toolBlocked === 'kimi-acp-only' ? 'mcpToolKimiAcp' : 'mcpToolUnsupported')}
+            </div>
+          )}
+
           <div className="flex items-center gap-1.5 px-3 pb-2.5">
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框。承接了原右侧
                 独立放大按钮的功能，与引擎图标同为永不退避项（引擎仍最左）。 */}
-            <AddMenu onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} />
+            <AddMenu sessionId={sessionId} onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
             {/* 隐藏的系统文件选择器 — 选中后走与拖拽同一条 addFiles 链路 */}
             <input
               ref={fileInputRef}
@@ -833,57 +851,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   );
 }
 
-// --------------------------------------------------------- attachment thumb
-
-/** 输入框内图片缩略图：点击放大预览，悬停右上角 × 移除。 */
-function ImageThumb({ att, onOpen, onRemove }: { att: Attachment; onOpen: () => void; onRemove: () => void }): JSX.Element {
-  const t = useT();
-  return (
-    <div className="group relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-line bg-bg-panel">
-      <button onClick={onOpen} title={att.name} className="h-full w-full">
-        {att.preview ? (
-          <img src={att.preview} alt={att.name} className="h-full w-full object-cover" />
-        ) : (
-          <span className="flex h-full w-full items-center justify-center text-ink-faint">
-            <ImageIcon size={18} />
-          </span>
-        )}
-      </button>
-      <button
-        title={t('removeAttachment')}
-        onClick={onRemove}
-        className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition hover:bg-black/80 group-hover:opacity-100"
-      >
-        <X size={10} />
-      </button>
-    </div>
-  );
-}
-
-/** 图片放大预览灯箱：遮罩点击 / Esc / 右上角 × 关闭。 */
-function Lightbox({ src, onClose }: { src: string; onClose: () => void }): JSX.Element {
-  const t = useT();
-  useEscClose(true, onClose);
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-8" onClick={onClose}>
-      <button
-        title={t('close')}
-        onClick={onClose}
-        className="absolute right-4 top-4 flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-white transition hover:bg-white/20"
-      >
-        <X size={18} />
-      </button>
-      <img
-        src={src}
-        alt={t('fpPreview')}
-        onClick={(e) => e.stopPropagation()}
-        className="max-h-full max-w-full rounded-lg object-contain shadow-2xl"
-      />
-    </div>
-  );
-}
-
-
 // ------------------------------------------------------------ top rails
 
 /** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 等待发送 → 待办 → Goal
@@ -899,18 +866,12 @@ function TopRails({
 }): JSX.Element | null {
   const hasQueue = useChatStore((s) => (s.queues[sessionId]?.length ?? 0) > 0);
   const hasGoal = useChatStore((s) => !!s.goals[sessionId]);
+  // 与 PlanWidget 共用同一可见性判定 — 待办条被手动关闭/旧回合清单收起时，
+  // 外层容器也一并消失，不留空壳边框。
   const hasPlan = useChatStore((s) => {
-    const msgs = s.ui[sessionId]?.messages ?? [];
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i]!;
-      if (m.kind !== 'plan') continue;
-      if (m.entries.length === 0) return false;
-      const meta = s.sessions.find((x) => x.id === sessionId);
-      const running = meta?.status === 'running' || meta?.status === 'awaiting';
-      const done = m.entries.filter((e) => e.status === 'completed').length;
-      return running || done < m.entries.length;
-    }
-    return false;
+    const meta = s.sessions.find((x) => x.id === sessionId);
+    const running = meta?.status === 'running' || meta?.status === 'awaiting';
+    return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]) !== null;
   });
   if (!hasQueue && !hasGoal && !hasPlan) return null;
   return (
@@ -1010,7 +971,10 @@ function QueuePanel({
                   title={item.attachments.join('\n')}
                   className="flex shrink-0 items-center gap-1 self-center rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-soft"
                 >
-                  <Paperclip size={10} className="text-ink-faint" />
+                  {/* translate-y-[0.5px] 光学校正：10px 小字行盒 15px，items-center
+                      几何居中后回形针图标视心偏高 ~0.8px（实测 Δmass -0.77），
+                      下移 0.5px 后与「N 附件」文字质量中心重合（Δmass≈-0.27）。 */}
+                  <Paperclip size={10} className="translate-y-[0.5px] text-ink-faint" />
                   {item.attachments.length} {t('attachments')}
                 </span>
               )}
@@ -1073,7 +1037,7 @@ function QueuePanel({
 
 function ModeSwitch({ isPlan, onCycle, compact }: { isPlan: boolean; onCycle: () => void; compact?: boolean }): JSX.Element {
   const t = useT();
-  const setMode = useChatStore((s) => s.setMode);
+  const setPlanMode = useChatStore((s) => s.setPlanMode);
   // 窄宽只显当前激活模式（codex 小窗同款），点击在两模式间循环。
   if (compact) {
     return (
@@ -1090,13 +1054,13 @@ function ModeSwitch({ isPlan, onCycle, compact }: { isPlan: boolean; onCycle: ()
   return (
     <div title={t('shiftTabToggle')} className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5">
       <button
-        onClick={() => void setMode('default')}
+        onClick={() => void setPlanMode(false)}
         className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${!isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
       >
         {t('modeAgent')}
       </button>
       <button
-        onClick={() => void setMode('plan')}
+        onClick={() => void setPlanMode(true)}
         className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
       >
         {t('modePlan')}
@@ -1197,8 +1161,8 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
   const options: PermissionMode[] = ['default', 'auto', 'yolo'];
   // antigravity headless 无交互式审批 → 「手动审批(default)」不可用（选了只会软拒工具）。
   const isAgy = meta?.engine === 'antigravity';
-  const label = (m: string): string => (PERM_LABEL_KEYS[m] ? t(PERM_LABEL_KEYS[m]!) : m);
-  const CurrentIcon = PERM_ICONS[current] ?? ShieldCheck;
+  const label = (m: PermissionMode): string => t(PERM_LABEL_KEYS[m]);
+  const CurrentIcon = PERM_ICONS[current];
 
   return (
     <div className="relative">
@@ -1214,7 +1178,7 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
         <Dropdown onClose={() => setOpen(false)}>
           {options.map((m) => {
             const disabled = isAgy && m === 'default';
-            const Icon = PERM_ICONS[m] ?? ShieldCheck;
+            const Icon = PERM_ICONS[m];
             return (
               <DropdownItem
                 key={m}
@@ -1230,12 +1194,12 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
                   title={disabled ? t('headlessNoApproval') : undefined}
                 >
                   {/* 图标对齐标题首行：text-ui 行高 20px，3px 图标居中需下移 (20-13)/2；置灰项不着色 */}
-                  <Icon size={13} className={`mt-[3.5px] shrink-0 ${disabled ? '' : PERM_ICON_TINTS[m] ?? ''}`} />
+                  <Icon size={13} className={`mt-[3.5px] shrink-0 ${disabled ? '' : PERM_ICON_TINTS[m]}`} />
                   <span className="block">
                     {label(m)}
                     {/* 副标题小字 — 选中态不继承 accent，保持弱化层级 */}
                     <span className="mt-0.5 block whitespace-nowrap text-[11px] font-normal leading-4 text-ink-faint">
-                      {PERM_DESC_KEYS[m] ? t(PERM_DESC_KEYS[m]!) : ''}
+                      {t(PERM_DESC_KEYS[m])}
                     </span>
                   </span>
                 </span>
@@ -1962,7 +1926,7 @@ function fmtTokens(n: number): string {
 function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
   const t = useT();
   const goal = useChatStore((s) => s.goals[sessionId]);
-  const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.current === 'plan');
+  const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
   const controlGoal = useChatStore((s) => s.controlGoal);
   const [, tick] = useState(0);
   // 引擎只在结算点（回合边界/goal 工具调用）推 timeUsedSeconds，两次
@@ -2024,7 +1988,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
           {goal.objective}
         </span>
         <span
-          className="shrink-0 font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
+          className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
           title={`${t('goalTokensTitle', { n: goal.tokensUsed.toLocaleString() })}${goal.tokenBudget ? t('goalTokensBudget', { n: goal.tokenBudget.toLocaleString() }) : ''}`}
         >
           {formatElapsed(displaySeconds * 1000)}
@@ -2051,13 +2015,41 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
 
 // ----------------------------------------------------------- add (+) menu
 
-/** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框。
+/** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
  *  位置固定在引擎图标之后，不参与响应式退避。 */
-function AddMenu({ onExpand, onPickFiles }: { onExpand: () => void; onPickFiles: () => void }): JSX.Element {
+function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
+  const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
+  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
+  // kimi 仅 ACP 通道支持；通道未定按不可用处理（默认 KAP 优先）；meta 瞬态缺失不置灰。
+  const toolSupport: McpToolSupport = !meta
+    ? 'supported'
+    : MCP_TOOL_SUPPORT[meta.engine] === 'kimi-acp-only' && meta.kimiChannel === 'acp'
+      ? 'supported'
+      : MCP_TOOL_SUPPORT[meta.engine];
+  const blockedCls = toolSupport === 'supported' ? '' : ' opacity-45';
   const item =
     'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
+  // 打开受管浏览器/桌面面板：引擎无注入面 → 瞬态提示（点击有说明）；开关未开 →
+  // 跳设置页引导开启（项目无全局 toast，用设置跳转代替提示）；已开 → ensure
+  // 懒启动（幂等）+ dock 切到对应 tab。
+  const openControl = (kind: 'browser' | 'computer'): void => {
+    setOpen(false);
+    if (toolSupport !== 'supported') {
+      onToolBlocked(toolSupport);
+      return;
+    }
+    const enabled = kind === 'browser' ? browserUse : computerUse;
+    if (!enabled) {
+      useChatStore.setState({ settingsOpen: true });
+      return;
+    }
+    useChatStore.getState().setRightPanel(sessionId, { activeTab: kind, open: true });
+    void (kind === 'browser' ? window.cyberslots.browserEnsure() : window.cyberslots.computerEnsure()).catch(() => undefined);
+  };
   return (
     <div className="relative">
       <button
@@ -2088,6 +2080,14 @@ function AddMenu({ onExpand, onPickFiles }: { onExpand: () => void; onPickFiles:
           >
             <Maximize2 size={13} className="text-ink-faint" />
             {t('expandInput')}
+          </button>
+          <button onClick={() => openControl('browser')} className={item + blockedCls}>
+            <Globe size={13} className="text-ink-faint" />
+            {t('browserControl')}
+          </button>
+          <button onClick={() => openControl('computer')} className={item + blockedCls}>
+            <Monitor size={13} className="text-ink-faint" />
+            {t('computerControl')}
           </button>
         </Dropdown>
       )}

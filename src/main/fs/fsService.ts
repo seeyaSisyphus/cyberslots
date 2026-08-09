@@ -7,14 +7,16 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { cp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { basename, join, relative, resolve, sep, extname, isAbsolute } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep, extname, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { app, BrowserWindow, dialog, shell } from 'electron';
 
 import type { FileContent, FsNode, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
+import type { FsGuardRule } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { assertFsEditAllowed, realpathResolved } from './guard';
 
 const execFileAsync = promisify(execFile);
 const PREVIEW_CAP = 512 * 1024; // 512 KB
@@ -138,8 +140,19 @@ export async function readFilePreview(path: string): Promise<FileContent> {
   return { path, text: await readFile(path, 'utf8'), truncated: false, ext };
 }
 
-export async function writeFileChecked(path: string, text: string, root: string): Promise<void> {
+export async function writeFileChecked(path: string, text: string, root: string, guardRules: FsGuardRule[] = []): Promise<void> {
   assertInside(root, resolve(path));
+  if (guardRules.length) {
+    // 判前先 realpath（不存在则祖先拼回），防 symlink 绕过敏感目录表。
+    const realTarget = realpathResolved(path);
+    try {
+      assertFsEditAllowed(guardRules, realTarget);
+    } catch (err) {
+      // 只记路径与命中规则（错误消息内）— 文件内容绝不入日志。
+      log.warn('fs', 'write blocked by fsGuard rule', { path: realTarget });
+      throw err;
+    }
+  }
   await writeFile(path, text, 'utf8');
 }
 
@@ -212,7 +225,6 @@ export async function gitBaseContent(root: string, path: string): Promise<GitBas
 
 /** Open a path in an external tool. Falls back to OS default where possible. */
 export async function openIn(target: OpenTarget, path: string): Promise<void> {
-  const quoted = path;
   switch (target) {
     case 'explorer': {
       // 目录直接打开其内容（workspace/project 菜单的“在文件管理器中打开”）；
@@ -227,23 +239,23 @@ export async function openIn(target: OpenTarget, path: string): Promise<void> {
     case 'antigravity':
       await openEditor(target, path);
       return;
-    case 'wt':
-      await spawnDetached(['wt', '-d', quoted]);
-      return;
-    case 'terminal': {
-      // 快捷“打开终端”：Windows Terminal 优先，缺失时退回 PowerShell 窗口。
-      // 注意：spawnDetached 带 shell:true，命令缺失不会抛错（cmd 静默退出），
-      // 不能靠 try/catch 兑底 — 必须先探测 wt 是否存在（e2e 实测点击无反应）。
-      if (await hasCommand('wt')) await spawnDetached(['wt', '-d', `"${path}"`]);
-      else await spawnDetached(['start', 'powershell', '-NoExit'], path);
+    case 'wt': {
+      // Windows Terminal：-d 要求目录（文件预览传的是文件，先转父目录）；
+      // 且必须先探测——spawnDetached 带 shell:true，命令缺失不会抛错
+      // （cmd 静默退出），不能靠 try/catch 兑底；缺失退回经典 PowerShell。
+      const dir = await asDirectory(path);
+      if (await hasCommand('wt')) await spawnDetached(['wt', '-d', `"${dir}"`]);
+      else await spawnDetached(['start', 'powershell', '-NoExit'], dir);
       return;
     }
     case 'gitbash': {
       // Git Bash：用绝对路径 + shell:false 启动——含空格的安装路径（
       // C:\Program Files\Git）经 cmd 会被拆成 "C:\Program"，历史上
-      // “点了没反应”就是这个坑；--cd 定位到目标目录。
+      // “点了没反应”就是这个坑；--cd 定位到目标目录（文件则取父目录，
+      // spawn 的 cwd 为文件路径会 ENOENT 静默失败）。
+      const dir = await asDirectory(path);
       for (const exe of gitBashCandidates()) {
-        if (await launchExe(exe, [`--cd=${path}`], path)) return;
+        if (await launchExe(exe, [`--cd=${dir}`], dir)) return;
       }
       await reportMissing('gitbash');
       return;
@@ -254,6 +266,13 @@ export async function openIn(target: OpenTarget, path: string): Promise<void> {
 }
 
 // ------------------------------------------------------------------ helpers
+
+/** 终端类 opener 只接受目录：文件预览传的是文件路径，取父目录
+ *  （spawn 的 cwd / wt -d / git-bash --cd 收到文件路径都会静默失败）。 */
+async function asDirectory(path: string): Promise<string> {
+  const isDir = await stat(path).then((s) => s.isDirectory()).catch(() => false);
+  return isDir ? path : dirname(path);
+}
 
 /** 将拖入的外部文件/文件夹拷贝到工作区根目录（文件树拖放导入）。
  *  目标与源同路径则跳过（避免拷贝自身）；逐个尽力，单个失败不阻断其余。
@@ -403,9 +422,11 @@ export async function detectOpeners(force = false): Promise<OpenerAvailability> 
   return openerCache;
 }
 
-/** Throw if `target` escapes `root` (path-traversal / symlink guard). */
+/** Throw if `target` escapes `root` (path-traversal / symlink guard)。
+ *  root 与 target 均先 realpath（不存在的走最近已存在祖先拼回）再比较，
+ *  防 symlink 逃逸；抛错语义与消息保持不变。 */
 function assertInside(root: string, target: string): void {
-  const rel = relative(resolve(root), target);
+  const rel = relative(realpathResolved(root), realpathResolved(target));
   if (rel === '') return;
   if (rel.startsWith('..') || (rel.includes('..' + sep))) {
     throw new Error(L(`路径越界，拒绝访问工作区之外：${target}`, `Path escapes the workspace, access denied: ${target}`));

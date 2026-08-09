@@ -57,6 +57,8 @@ export interface RaceSpawnSpec {
   cwd: string;
   modelId: string;
   permissionMode: PermissionMode;
+  /** 计划模式独立开关（与 permissionMode 正交；只读角色 = plan:true+default）。 */
+  planMode: boolean;
   title: string;
   /** 所属赛马 id —— 角色会话的侧栏隐藏标记（寄生于宿主对话）。 */
   raceId: string;
@@ -69,8 +71,9 @@ export interface RaceSpawnSpec {
 export interface RaceSessionHost {
   /** Create a role session; resolves to its app-level session id. */
   spawn(spec: RaceSpawnSpec): Promise<string>;
-  /** Dispatch a prompt to a session (awaits engine readiness internally). */
-  prompt(sessionId: string, text: string, effort?: string): Promise<void>;
+  /** Dispatch a prompt to a session (awaits engine readiness internally).
+   *  attachments 为绝对路径附件（图片为主），仅规划回合首发携带。 */
+  prompt(sessionId: string, text: string, effort?: string, attachments?: string[]): Promise<void>;
   /** 开局首个 prompt 发出前的统一准备钩子（可选；如 agy 账号起跑预检 ——
    *  对全部 agy 席位统一查一次，不逐席位查）。每次 runPlanning 入口调用，
    *  实现方自行保证每场仅生效一次、失败不阻塞起跑。 */
@@ -138,6 +141,7 @@ export class RaceOrchestrator {
     const g: RaceGroup = {
       id: randomUUID(),
       prompt: req.prompt,
+      attachments: req.attachments?.length ? req.attachments : undefined,
       cwd: req.cwd,
       roles: req.roles,
       stage: 'planning',
@@ -160,6 +164,7 @@ export class RaceOrchestrator {
       raceId: g.id,
       cwd: g.cwd,
       promptChars: g.prompt.length,
+      attachments: g.attachments?.length ?? 0,
       roles: Object.fromEntries(Object.entries(g.roles).map(([r, c]) => [r, `${c.engine}${c.modelId ? ':' + c.modelId : ''}`])),
       maxRepairRounds: g.maxRepairRounds,
       parentSessionId: g.parentSessionId,
@@ -437,7 +442,8 @@ export class RaceOrchestrator {
     this.clearInterrupted(g);
     void this.safe(raceId, async () => {
       const sessionId = await this.ensureRole(g, racer);
-      await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer));
+      // 白纸重跑 = 全新会话：规划阶段的任务附件（图片）需随指令重发。
+      await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
       this.advanceIfChainDead(g);
     }).finally(() => this.retrying.delete(tag));
   }
@@ -475,7 +481,7 @@ export class RaceOrchestrator {
       }
       // 兜底白纸重跑（无会话可续 / 续接失败）。
       const sessionId = await this.ensureRole(g, racer);
-      await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer));
+      await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
       this.advanceIfChainDead(g);
     }).finally(() => this.retrying.delete(tag));
   }
@@ -591,6 +597,8 @@ export class RaceOrchestrator {
             log.info('race', 'resume: designate mode re-adopting preset strategy', {
               raceId: g.id, strategy: g.designateStrategy,
             });
+            // 必须 emit：渲染层据此乐观设置 adopt 切出 4 选 1 界面（adoptStrategy 本身不广播）。
+            this.host.emit(g.id, { type: 'race.preJudgeAutoAdopted', strategy: g.designateStrategy });
             this.adoptStrategy(g.id, g.designateStrategy, g.designateComment);
             return;
           }
@@ -646,7 +654,7 @@ export class RaceOrchestrator {
     const ids = await Promise.all(racers.map((r) => this.ensureRole(g, r)));
     // 逐选手落盘：一方失败/被中止不影响其余产物，重试只补跑缺失方。
     const failures = await this.settleRacers(
-      racers.map((r, i) => this.runRacerTurn(g, r, ids[i]!, this.planKeyOf(r), this.racerStagePrompt(g, r))),
+      racers.map((r, i) => this.runRacerTurn(g, r, ids[i]!, this.planKeyOf(r), this.racerStagePrompt(g, r), g.attachments)),
     );
     // 重跑规划已开新代 → 本链是旧代尸变，静默退出（新链自行推进）。
     if ((this.gen.get(g.id) ?? 0) !== myGen) return;
@@ -757,6 +765,7 @@ export class RaceOrchestrator {
     sessionId: string,
     key: keyof RaceArtifacts,
     text: string,
+    attachments?: string[],
   ): Promise<void> {
     if (g.artifacts?.[key]) return;
     const cfg = g.roles[role];
@@ -765,7 +774,7 @@ export class RaceOrchestrator {
     try {
       // 自动重试发「继续」断点续跑而非重发整段指令：选手阶段提示词还在
       // 引擎会话里，模型侧瞬时错（agy 的 agent error 高发）接着断点干即可。
-      out = await this.runTurnWithRetry(g, sessionId, text, cfg, continuePrompt());
+      out = await this.runTurnWithRetry(g, sessionId, text, cfg, continuePrompt(), attachments);
     } catch (err) {
       // 回合进行中被剔除，或被主动打断（剔除唤醒/重跑规划叫停）
       // → 都是预期内，静默退场不上浮（新代链/推进者会接管）。
@@ -845,6 +854,8 @@ export class RaceOrchestrator {
       log.info('race', 'designate mode: auto-adopting preset strategy', {
         raceId: g.id, strategy: g.designateStrategy,
       });
+      // 必须 emit：渲染层据此乐观设置 adopt 切出 4 选 1 界面（adoptStrategy 本身不广播）。
+      this.host.emit(g.id, { type: 'race.preJudgeAutoAdopted', strategy: g.designateStrategy });
       this.adoptStrategy(g.id, g.designateStrategy, g.designateComment);
       return;
     }
@@ -923,7 +934,7 @@ export class RaceOrchestrator {
       engine: cfg.engine,
       cwd: g.cwd,
       modelId: cfg.modelId,
-      permissionMode: resolveRoleMode('preJudge', cfg),
+      ...resolveRoleMode('preJudge', cfg),
       title: roleSessionTitle('preJudge', g.prompt),
       raceId: g.id,
     });
@@ -963,7 +974,15 @@ export class RaceOrchestrator {
   private async runAuditing(g: RaceGroup): Promise<void> {
     this.setStage(g, 'auditing');
     const builderId = g.sessions.builder!;
-    const digest = await this.host.changesDigest(builderId);
+    let digest = await this.host.changesDigest(builderId);
+    if (!digest.trim()) {
+      // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
+      // （有耗时），空摘要直接审计必误判 FAIL（2026-08-08 fork 赛马事故）。
+      // 宽限一拍再取一次 —— 真是「无改动」的方案也只多花 5s，审计语义不变。
+      log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
+      await new Promise((r) => setTimeout(r, 5000));
+      digest = await this.host.changesDigest(builderId);
+    }
     const auditorId = await this.ensureRole(g, 'auditor');
     const cfg = g.roles.auditor;
     const out = await this.runTurnWithRetry(
@@ -1041,7 +1060,7 @@ export class RaceOrchestrator {
       engine: cfg.engine,
       cwd: g.cwd,
       modelId: cfg.modelId,
-      permissionMode: resolveRoleMode(role, cfg),
+      ...resolveRoleMode(role, cfg),
       title: roleSessionTitle(role, g.prompt),
       raceId: g.id,
     });
@@ -1057,12 +1076,14 @@ export class RaceOrchestrator {
    *  "Agent execution terminated" 模型侧瞬时错是主要受众）：会话上下文
    *  还在引擎侧，发「继续」让模型接着断点干，比重发整段指令从头再跑省
    *  token 且不丢已完成的半段产物。续跑便宜且幂等 → 给 2 次续跑机会
-   *  （共 3 次尝试，递增退避）；无 retryText 保持旧行为（重发原文 1 次）。 */
-  private async runTurnWithRetry(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, retryText?: string): Promise<string> {
+   *  （共 3 次尝试，递增退避）；无 retryText 保持旧行为（重发原文 1 次）。
+   *  attachments（任务图片等）只随 attempt 1 的完整指令首发 —— 续跑/重试
+   *  回合的会话里已有原图，重复夹带只会白烧 token。 */
+  private async runTurnWithRetry(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, retryText?: string, attachments?: string[]): Promise<string> {
     const maxAttempts = retryText ? 3 : 2;
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.runTurn(g, sessionId, attempt === 1 ? text : (retryText ?? text), cfg);
+        return await this.runTurn(g, sessionId, attempt === 1 ? text : (retryText ?? text), cfg, attempt === 1 ? attachments : undefined);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         // 用户主动中止/打断/被主动唤醒（剔除或重跑规划）不自动重试。
@@ -1084,7 +1105,7 @@ export class RaceOrchestrator {
   /** Prompt a session and resolve with its transcript once the turn ends.
    *  等待登记到 pendingTurns：剔除僵死选手时可主动唤醒（reject），
    *  否则阶段链会永远挂在一个不再产生任何事件的会话上。 */
-  private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig): Promise<string> {
+  private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, attachments?: string[]): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted) => {
         this.pendingTurns.delete(sessionId);
@@ -1109,7 +1130,7 @@ export class RaceOrchestrator {
         // 消费方（runRacerTurn）一律静默，不弹横幅。
         reject(new Error(L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)')));
       });
-      this.host.prompt(sessionId, text, cfg.effort).catch((err) => {
+      this.host.prompt(sessionId, text, cfg.effort, attachments).catch((err) => {
         this.pendingTurns.delete(sessionId);
         off();
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -1150,10 +1171,10 @@ export class RaceOrchestrator {
     this.bumpStats(g, g.stage, { durationMs: Date.now() - started });
   }
 
-  /** 角色回合 token 记账。kimi code 会话无真实 token 上报（仅字符数
-   *  估算 approx），与主进程用量统计同口径 —— 一律不参与统计。 */
+  /** 角色回合 token 记账。字符数估算（approx，kimi ACP 降级）不参与统计，
+   *  与主进程用量统计同口径；kimi KAP 通道的真实 usage 照常计入。 */
   private recordUsage(g: RaceGroup, engine: EngineId, usage?: UsageInfo): void {
-    if (engine === 'kimi' || !usage || usage.approx) return;
+    if (!usage || usage.approx) return;
     if (!this.isWorkStage(g.stage)) return;
     const inputTokens = usage.inputTokens ?? 0;
     const outputTokens = usage.outputTokens ?? 0;

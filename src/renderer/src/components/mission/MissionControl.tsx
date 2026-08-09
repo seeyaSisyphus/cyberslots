@@ -28,6 +28,7 @@ import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCa
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
 import { fmtEta, nextRunAt } from './cronNext';
+import { useEscClose } from '../../hooks/useEscClose';
 
 type ChipId = 'all' | 'projects' | 'chats' | string;
 
@@ -56,11 +57,13 @@ export default function MissionControl(): JSX.Element {
   const [chip, setChip] = useState<ChipId>('all');
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [confirmStopAll, setConfirmStopAll] = useState(false);
+  useEscClose(confirmStopAll, () => setConfirmStopAll(false));
   const searchRef = useRef<HTMLInputElement>(null);
 
   // ------------------------------------------------------------ grouping
 
-  const visible = useMemo(() => sessions.filter((s) => !s.archived && !s.raceId), [sessions]);
+  const visible = useMemo(() => sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat), [sessions]);
 
   // 宿主对话已归档的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
   const archivedIds = useMemo(() => new Set(sessions.filter((s) => s.archived).map((s) => s.id)), [sessions]);
@@ -177,8 +180,9 @@ export default function MissionControl(): JSX.Element {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {/* 头部：标题 + 键盘提示 + 搜索 */}
-      <div className="flex shrink-0 items-center gap-3 px-6 pb-3 pt-5">
+      {/* 头部：标题 + 键盘提示 + 搜索 — h-12 与会话头部/新会话行同高，
+          内容中线同落 y=64（40 标题条 + 24） */}
+      <div className="flex h-12 shrink-0 items-center gap-3 px-6">
         <LayoutDashboard size={18} className="text-accent" />
         <h1 className="text-[16px] font-semibold text-ink">{t('mcTitle')}</h1>
         <span className="hidden text-[11px] text-ink-faint xl:block">{t('mcKeysHint')}</span>
@@ -201,8 +205,8 @@ export default function MissionControl(): JSX.Element {
         </div>
       </div>
 
-      {/* workspace 过滤 chips */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-6 pb-3">
+      {/* workspace 过滤 chips — pt-[5px] 让胶囊中线与左侧 SESSIONS 行同高（y=107） */}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-6 pb-3 pt-[5px]">
         <Chip label={t('all')} count={visible.length} active={chip === 'all'} onClick={() => setChip('all')} />
         {workspaces.map((ws) => {
           const n = visible.filter((s) => s.workspaceId === ws.id).length;
@@ -240,9 +244,7 @@ export default function MissionControl(): JSX.Element {
               <button
                 disabled={stopAllBusy}
                 title={stopAllBusy ? t('stopping') : t('mcStopAll')}
-                onClick={() => {
-                  for (const s of columns.running) void useChatStore.getState().cancelSession(s.id);
-                }}
+                onClick={() => setConfirmStopAll(true)}
                 className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
               >
                 {stopAllBusy ? <BrandSpinner size={11} /> : <OctagonX size={11} />}
@@ -289,6 +291,41 @@ export default function MissionControl(): JSX.Element {
           ))}
         </BoardColumn>
       </div>
+      {confirmStopAll && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/30"
+          onClick={() => setConfirmStopAll(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex w-[360px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+          >
+            <div className="mb-1 flex items-center gap-2">
+              <OctagonX size={15} className="shrink-0 text-err" />
+              <span className="text-sm font-semibold">{t('mcStopAllConfirmTitle')}</span>
+            </div>
+            <p className="mt-1 text-ui text-ink-soft">{t('mcStopAllConfirmBody')}</p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmStopAll(false)}
+                className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                onClick={() => {
+                  setConfirmStopAll(false);
+                  for (const s of columns.running) void useChatStore.getState().cancelSession(s.id);
+                }}
+                className="flex items-center gap-1.5 rounded-lg bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+              >
+                <OctagonX size={12} />
+                {t('mcStopAllConfirmBtn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

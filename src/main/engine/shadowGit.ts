@@ -7,13 +7,16 @@
  *   - snapshot()  = `git add -A` + `git write-tree` → 内容寻址的 tree hash；
  *   - show()      = `git cat-file -p <hash>:<file>` 取快照里该文件内容；
  *   - diffStat()  = `git diff --cached --numstat/--name-status <hash>` 拿全部变更；
+ *   - diffNames() = `git diff --name-only <from> <to>` 两快照树间的变更文件清单；
+ *   - merge3()    = `git merge-file -p` 三方合并（会话级精准回退的核心原语）；
  *   - revertFile()= `git checkout <hash> -- <file>`（不在快照 = 删除）。
  * tree hash 不可变、内容寻址：多会话各自持有自己的快照 hash，回退互不干扰。
  */
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { app } from 'electron';
@@ -170,6 +173,54 @@ export class ShadowGit {
       for (const [file, st] of status) if (!out.has(file)) out.set(file, { adds: 0, dels: 0, status: st });
       return out;
     });
+  }
+
+  /** 两个快照树之间发生变化的文件（相对 posix 路径；纯 tree-to-tree，不碰 index/工作树）。 */
+  async diffNames(root: string, from: string, to: string): Promise<string[]> {
+    return this.lock(root, async () => {
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return [];
+      const r = await this.git(gitdir, root, ['diff', '--name-only', '--no-renames', from, to, '--', '.']);
+      if (r.code !== 0) return [];
+      return r.stdout
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+    });
+  }
+
+  /**
+   * 三方合并（git merge-file）：把 base→other 的改动应用到 current 上。
+   * 会话级精准回退的用法：current=磁盘现状（含其他会话/手改）、base=本会话
+   * 某回合后的内容、other=该回合前的内容 → base→other 即「撤销本会话该回合」，
+   * 合并结果 = 撤销本会话改动、保留他人后续改动。
+   * conflicts>0 时 content 带冲突标记，调用方**不得写盘**。不走仓库（无需 lock）。
+   */
+  async merge3(current: string, base: string, other: string): Promise<{ content: string; conflicts: number }> {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-merge-'));
+    try {
+      const cur = join(dir, 'cur');
+      const bse = join(dir, 'base');
+      const oth = join(dir, 'oth');
+      writeFileSync(cur, current, 'utf8');
+      writeFileSync(bse, base, 'utf8');
+      writeFileSync(oth, other, 'utf8');
+      try {
+        const { stdout } = await execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
+          windowsHide: true,
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        return { content: stdout, conflicts: 0 };
+      } catch (e) {
+        // merge-file 退出码 = 冲突块数（>0）；负数/其他 = 真错误（git 不可用等）向上抛。
+        const err = e as { code?: unknown; stdout?: string };
+        const code = typeof err.code === 'number' ? err.code : -1;
+        if (code > 0) return { content: err.stdout ?? '', conflicts: code };
+        throw e;
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 
   /** 回退单文件到快照（不在快照 = 删除该文件）。 */

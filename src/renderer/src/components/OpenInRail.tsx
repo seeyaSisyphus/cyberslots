@@ -18,6 +18,7 @@ import { Code2, ExternalLink, FolderGit2, FolderOpen, Orbit } from 'lucide-react
 import type { OpenerId, OpenTarget } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { useEscClose } from '../hooks/useEscClose';
 
 /** 打开目标（含图标）— 与 FilePreview 的 OpenInMenu 选型对齐，另加 Antigravity。
  *  explorer 的显示名走 i18n（fileManager），渲染处按 labelKey 查译文。 */
@@ -28,24 +29,12 @@ const OPEN_TARGETS = [
   { id: 'antigravity' as const, labelKey: null, label: 'Antigravity', icon: Orbit },
 ] satisfies Array<{ id: OpenTarget; labelKey: 'fileManager' | null; label: string; icon: typeof Code2 }>;
 
-/** explorer/wt/terminal 系统自带、无需检测；其余（OpenerId）按本机可用性过滤。 */
+/** explorer/wt 系统自带、无需检测；其余（OpenerId）按本机可用性过滤。 */
 function needsDetect(id: OpenTarget): id is OpenerId {
   return id === 'vscode' || id === 'cursor' || id === 'antigravity' || id === 'gitbash';
 }
 
 const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
-
-/** Esc 关闭下拉。 */
-function useEscClose(open: boolean, onClose: () => void): void {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-}
 
 /**
  * 菜单主体：工具 × 文件夹。单文件夹平铺工具；多文件夹按文件夹分组，

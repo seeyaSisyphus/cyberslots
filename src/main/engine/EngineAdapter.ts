@@ -17,8 +17,14 @@ export interface EngineAdapter {
   cancel(): Promise<void>;
   setModel(modelId: string): Promise<void>;
   setMode(mode: PermissionMode): Promise<void>;
-  /** Answer a pending permission / ask-user request. */
-  answerPermission(requestId: string, optionId?: string): void;
+  /** 计划模式独立开关（与 setMode 的权限轴正交）：实现方把两轴映射到引擎
+   *  原生能力；原生单枚举的引擎（claude / kimi ACP）由适配器记住权限档、
+   *  退出 plan 时恢复断言，不得把权限档覆写为手动。 */
+  setPlanMode(active: boolean): Promise<void>;
+  /** Answer a pending permission / ask-user request. note = ask_user 的自定义
+   *  文本回答（仅支持自由文本答案的通道消费，如 kimi KAP kind:'other'）。
+   *  optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void;
   /**
    * Fork the live engine session into an independent copy (sidechat).
    * Optional — engines without native fork omit it; implementations

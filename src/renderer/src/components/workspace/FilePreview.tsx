@@ -15,7 +15,7 @@ import { Compartment, RangeSet, RangeSetBuilder, StateEffect, StateField, type E
 import { search } from '@codemirror/search';
 import { Decoration, EditorView, GutterMarker, highlightTrailingWhitespace, keymap, lineNumberMarkers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
-import { Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, Terminal, X } from 'lucide-react';
+import { Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, X } from 'lucide-react';
 
 import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore } from '../../store/chatStore';
@@ -716,7 +716,6 @@ const OPEN_TARGETS = [
   { id: 'explorer' as const, labelKey: 'fileManager' as const, label: '', icon: FolderOpen },
   { id: 'gitbash' as const, labelKey: null, label: 'Git Bash', icon: FolderGit2 },
   { id: 'wt' as const, labelKey: null, label: 'Terminal', icon: Monitor },
-  { id: 'terminal' as const, labelKey: null, label: 'Powershell', icon: Terminal },
 ] satisfies Array<{ id: OpenTarget; labelKey: 'fileManager' | null; label: string; icon: typeof Code2 }>;
 
 function OpenInMenu({ path }: { path: string }): JSX.Element {

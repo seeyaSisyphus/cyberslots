@@ -11,7 +11,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText, Plus, SquareTerminal, X } from 'lucide-react';
+import { ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
@@ -21,6 +21,7 @@ import SideChatPanel from './SideChatPanel';
 import TerminalPanel from './TerminalPanel';
 import PlanDocPanel from './PlanDocPanel';
 import BrowserPanel from './BrowserPanel';
+import ComputerPanel from './ComputerPanel';
 import { BrandHero, BrandSpinner } from './brand';
 
 /** tab id 约定：固定 tab 用字面量；动态 tab 用 `term:<id>` / `side:<会话id>`。 */
@@ -30,13 +31,14 @@ export const SIDE_PREFIX = 'side:';
 export const SIDE_PENDING = `${SIDE_PREFIX}pending`;
 
 /** 面板宽度按 tab 类型分别记忆（localStorage）；左缘把手拖拽调整。 */
-type PanelKind = 'ws' | 'term' | 'side' | 'plan' | 'browser';
+type PanelKind = 'ws' | 'term' | 'side' | 'plan' | 'browser' | 'computer';
 const WIDTH_SPEC: Record<PanelKind, { key: string; def: number; min: number; max: number }> = {
   ws: { key: 'cs.wsTreeWidth', def: 300, min: 220, max: 520 },
   term: { key: 'cs.termWidth', def: 440, min: 300, max: 800 },
   side: { key: 'cs.sidechatWidth', def: 380, min: 300, max: 720 },
   plan: { key: 'cs.planWidth', def: 420, min: 320, max: 720 },
   browser: { key: 'cs.browserWidth', def: 380, min: 300, max: 720 },
+  computer: { key: 'cs.computerWidth', def: 380, min: 300, max: 720 },
 };
 
 /** 预览面板（文件预览 / diff 对照）宽度配置 — 与树宽独立管理。 */
@@ -107,6 +109,8 @@ export default function RightDock({
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta.workspaceId));
   // browser use 开关：关时浏览器 tab 不进入 tab 栏（UI 入口按开关显隐）。
   const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
+  // computer use 开关：同 browser — 关时电脑 tab 不进入 tab 栏。
+  const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const termFolders = isWork
     ? [meta.cwd, ...(workspace?.folders ?? []).filter((f) => f !== meta.cwd)]
     : [];
@@ -137,6 +141,7 @@ export default function RightDock({
     side: readWidth('side'),
     plan: readWidth('plan'),
     browser: readWidth('browser'),
+    computer: readWidth('computer'),
   }));
   // 预览面板宽度（文件预览 / diff 对照）独立管理 — 仅 ws 面板有此分栏。
   const [previewWidth, setPreviewWidth] = useState(readPreviewWidth);
@@ -151,7 +156,9 @@ export default function RightDock({
         ? 'plan'
         : activeTab === 'browser'
           ? 'browser'
-          : 'ws';
+          : activeTab === 'computer'
+            ? 'computer'
+            : 'ws';
   const drag = useRef<{ target: 'panel' | 'preview'; startX: number; startW: number } | null>(null);
 
   // tab 描述集中生成（顺序 = 展示顺序）。
@@ -182,6 +189,9 @@ export default function RightDock({
   }
   if (browserUse) {
     tabs.push({ id: 'browser', icon: <Globe size={13} />, label: t('tabBrowser') });
+  }
+  if (computerUse) {
+    tabs.push({ id: 'computer', icon: <Monitor size={13} />, label: t('tabComputer') });
   }
 
   // tab 溢出检测：装不下时露出「全部标签页」下拉兜底；同时维护两端
@@ -250,11 +260,13 @@ export default function RightDock({
       />
 
       {/* 统一 tab 栏 — w-0 min-w-full：不参与撑宽 dock，超宽时栏内横向滚动；
-          「全部标签页」与 "+" 固定右侧不随滚动走 */}
-      <div className="flex w-0 min-w-full shrink-0 items-center border-b border-line">
+          「全部标签页」与 "+" 固定右侧不随滚动走。
+          h-12 与左侧会话头部（ChatView header）同高：tab 文字/按钮中线
+          与对话标题、执行中指示同落 y=24，栏内不再自设 py（父级 items-center 居中） */}
+      <div className="flex h-12 w-0 min-w-full shrink-0 items-center border-b border-line">
         <div
           ref={stripRef}
-          className={`no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-2 py-1.5 ${
+          className={`no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-2 ${
             fade.l ? (fade.r ? 'strip-fade-lr' : 'strip-fade-l') : fade.r ? 'strip-fade-r' : ''
           }`}
         >
@@ -271,7 +283,7 @@ export default function RightDock({
           ))}
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5 py-1.5 pr-2">
+        <div className="flex shrink-0 items-center gap-0.5 pr-2">
           {/* 溢出兜底：列出全部 tab（含滚出视野的），一眼定位并跳转 */}
           {overflowing && (
             <div className="relative">
@@ -412,6 +424,7 @@ export default function RightDock({
           <PlanDocPanel sessionId={sessionId} text={planText} width={widths.plan} onClose={() => onCloseTab('plan')} />
         )}
         {activeTab === 'browser' && browserUse && <BrowserPanel width={widths.browser} />}
+        {activeTab === 'computer' && computerUse && <ComputerPanel width={widths.computer} />}
       </div>
     </div>
   );

@@ -12,6 +12,7 @@ import type {
   AntigravityCatalog,
   AppSettings,
   BrowserPanelState,
+  ComputerPanelState,
   CompatAuditSnapshot,
   CronTask,
   EngineConfigsSnapshot,
@@ -26,6 +27,9 @@ import type {
   SessionMeta,
   SlashCommandInfo,
   UnifiedMessage,
+  ManagedSkillEntry,
+  McpServerEntry,
+  SkillTargetId,
   UsageStatsQuery,
   UsageStatsResult,
   WindowAppearance,
@@ -42,6 +46,7 @@ export const IPC = {
   sessionSetModel: 'session:set-model',
   sessionSetEffort: 'session:set-effort',
   sessionSetMode: 'session:set-mode',
+  sessionSetPlanMode: 'session:set-plan-mode',
   sessionAnswerPermission: 'session:answer-permission',
   sessionClose: 'session:close',
   sessionRename: 'session:rename',
@@ -108,6 +113,19 @@ export const IPC = {
   attachmentSaveTemp: 'attachment:save-temp',
   attachmentDataUrl: 'attachment:data-url',
   slashList: 'slash:list',
+  // 统一扩展管理（skill / MCP 注册表；settings.mcpManager/skillManager 开关）
+  extensionRegistryDropped: 'extension:registry-dropped',
+  mcpImportEngine: 'extension:mcp-import-engine',
+  skillState: 'extension:skill-state',
+  skillDiscovered: 'extension:skill-discovered',
+  skillInstall: 'extension:skill-install',
+  skillUpdateMeta: 'extension:skill-update-meta',
+  skillSetTarget: 'extension:skill-set-target',
+  skillResolveConflict: 'extension:skill-resolve-conflict',
+  skillDelete: 'extension:skill-delete',
+  skillAdopt: 'extension:skill-adopt',
+  skillReproject: 'extension:skill-reproject',
+  skillCleanupAll: 'extension:skill-cleanup-all',
   // 面板内嵌终端
   terminalCreate: 'terminal:create',
   terminalInput: 'terminal:input',
@@ -136,6 +154,10 @@ export const IPC = {
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
   browserStop: 'browser:stop',
+  // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
+  computerGetState: 'computer:get-state',
+  computerEnsure: 'computer:ensure',
+  computerStop: 'computer:stop',
   // main → renderer (send/on)
   engineEvent: 'engine:event',
   sessionActivate: 'session:activate',
@@ -143,10 +165,13 @@ export const IPC = {
   raceEvent: 'race:event',
   compatAudit: 'compat:audit',
   browserEvent: 'browser:event',
+  computerEvent: 'computer:event',
   // 日志：renderer → main 批量落盘（send，无应答）；打开日志目录。
   logWrite: 'log:write',
   logsDir: 'log:dir',
   logsOpenDir: 'log:open-dir',
+  trustCheck: 'trust:check',
+  trustConfirm: 'trust:confirm',
 } as const;
 
 export interface SessionCreateRequest {
@@ -156,6 +181,8 @@ export interface SessionCreateRequest {
   /** 新会话默认思考深度（本程序每引擎默认，随 meta 一起落盘）。 */
   effort?: string;
   permissionMode?: PermissionMode;
+  /** 计划模式开关（与 permissionMode 正交，缺省 false）。 */
+  planMode?: boolean;
   title?: string;
   /** Bind the session to a named multi-folder workspace. */
   workspaceId?: string;
@@ -197,8 +224,11 @@ export interface RendererLogPayload {
 export interface AnswerPermissionRequest {
   sessionId: string;
   requestId: string;
-  /** undefined → cancelled/dismissed */
-  optionId?: string;
+  /** undefined → cancelled/dismissed；数组 → 多选提问的选项集 */
+  optionId?: string | string[];
+  /** ask_user 的自定义文本回答（Other: …）。仅支持自由文本答案的通道
+   *  （kimi KAP questions，kind:'other'）消费；其余通道忽略。 */
+  note?: string;
 }
 
 export interface FsNode {
@@ -226,7 +256,7 @@ export interface GitBaseContent {
   status: string;
 }
 
-export type OpenTarget = 'vscode' | 'cursor' | 'antigravity' | 'explorer' | 'gitbash' | 'wt' | 'terminal';
+export type OpenTarget = 'vscode' | 'cursor' | 'antigravity' | 'explorer' | 'gitbash' | 'wt';
 
 /** 需本机安装才可用的「外部打开」目标（explorer/wt/terminal 系统自带，不检测）。 */
 export type OpenerId = 'vscode' | 'cursor' | 'antigravity' | 'gitbash';
@@ -252,6 +282,50 @@ export interface SlashItem {
   /** SKILL.md 无 frontmatter name、以目录/文件名兜底命名 —— opencode 引擎
    *  不注册此类技能（isSkillFrontmatter 要求 name），该会话隐藏此项。 */
   unnamed?: boolean;
+  /** 统一扩展管理：该项是托管 skill 的投影（realpath 解析进 userData/skills）——
+   *  斜杠菜单据此给「受管」徽标。仅在 slashList 传 managedRoot 时叠加。 */
+  managed?: boolean;
+}
+
+// ---------------------------------------------------- extension registry
+
+/** 注册表（mcpServers/skills）非法条目丢弃计数（启动 migrate + set 通道累计）。 */
+export interface RegistryDroppedCount {
+  mcp: number;
+  skills: number;
+}
+
+/** 从引擎配置只读导入 MCP server 的结果（解析失败条目跳过计数；源文件永不写回）。 */
+export interface McpImportResult {
+  entries: McpServerEntry[];
+  skipped: number;
+  error?: string;
+}
+
+/** 托管 skill 运行态叠加（注册表条目 + 漂移/缺失检测）。 */
+export interface SkillStateItem {
+  entry: ManagedSkillEntry;
+  /** copy 投影内容与托管目录不一致的目标（一键重投影修复）。 */
+  driftedTargets: SkillTargetId[];
+  /** 托管目录在磁盘上缺失（注册表条目悬空）。 */
+  missing: boolean;
+}
+
+/** skill 操作结果：conflict = 目标目录已存在非我方投影的真实目录（UI 三选：
+ *  重命名安装 / 接管现有 / 取消）。 */
+export type SkillOpResult =
+  | { ok: true }
+  | { ok: false; error: string }
+  | { ok: false; conflict: { target: SkillTargetId; path: string } };
+
+export type SkillConflictAction = 'rename-install' | 'adopt-existing' | 'cancel';
+
+/** 安装/接管结果（entry = 新注册表条目）。 */
+export interface SkillInstallResult {
+  ok: boolean;
+  /** error='canceled' = 用户取消了目录选择框（UI 静默处理）。 */
+  entry?: ManagedSkillEntry;
+  error?: string;
 }
 
 export interface SlashListRequest {
@@ -284,6 +358,13 @@ export interface SessionChangeDiff {
 
 /** 「回退到某提问」预览：files = 将撤销的本会话变更（diff ∩ 本会话台账）；
  *  unattributed = 快照后存在但不归属于本对话的变更数（仅提示，不会被回退）。 */
+/** 回退结果：reverted = 已还原的文件；conflicts = 与其他会话改动交织（或二进制
+ *  不可合并/旧台账无回合归因）而跳过的文件 —— 可用 force 整文件恢复到基线。 */
+export interface SessionRevertResult {
+  reverted: string[];
+  conflicts: string[];
+}
+
 export interface UndoPreview {
   files: SessionChangeEntry[];
   unattributed: number;
@@ -313,9 +394,36 @@ export interface SearchHit {
   snippet: string;
 }
 
+/** workspaceTrust：会话创建前的目录信任预查（trust.check）。 */
+export interface TrustCheckRequest {
+  engine: EngineId;
+  cwd: string;
+}
+export interface TrustCheckResult {
+  trusted: boolean;
+  /** store = 本程序记录；engine = 引擎原生状态；exempt = 免信任（chat/antigravity）。 */
+  source: 'store' | 'engine' | 'exempt';
+}
+
+/** workspaceTrust：用户确认信任（trust.confirm）——写本程序记录并传播到引擎原生状态。 */
+export interface TrustConfirmRequest {
+  engine: EngineId;
+  cwd: string;
+}
+export interface TrustConfirmResult {
+  /** 引擎原生状态是否也写入成功（omp/opencode 无引擎面，恒 false）。 */
+  propagated: boolean;
+  /** 传播失败的可读原因（本程序记录已写）。 */
+  warning?: string;
+}
+
 /** Renderer-facing API exposed by the preload bridge. */
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
+  /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
+  trustCheck(req: TrustCheckRequest): Promise<TrustCheckResult>;
+  /** workspaceTrust：用户确认信任 — 写本程序记录 + 传播引擎原生状态。 */
+  trustConfirm(req: TrustConfirmRequest): Promise<TrustConfirmResult>;
   sessionList(): Promise<SessionMeta[]>;
   sessionPrompt(req: SessionPromptRequest): Promise<void>;
   sessionCancel(sessionId: string): Promise<CancelSessionResult>;
@@ -325,6 +433,8 @@ export interface CyberSlotsApi {
   /** 持久化会话级思考深度；null = 清除（回落到引擎默认解析链）。 */
   sessionSetEffort(sessionId: string, effort: string | null): Promise<void>;
   sessionSetMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode>;
+  /** 计划模式独立开关；返回生效值（与权限档解耦，退 plan 不动权限）。 */
+  sessionSetPlanMode(sessionId: string, active: boolean): Promise<boolean>;
   sessionAnswerPermission(req: AnswerPermissionRequest): Promise<void>;
   sessionClose(sessionId: string): Promise<void>;
   sessionRename(sessionId: string, title: string): Promise<void>;
@@ -333,15 +443,16 @@ export interface CyberSlotsApi {
   sessionMessagesSave(sessionId: string, messages: UnifiedMessage[]): Promise<void>;
   /** 全局搜索：跨会话搜索标题和消息内容。 */
   sessionSearch(req: SessionSearchRequest): Promise<SearchHit[]>;
-  sessionFork(sessionId: string): Promise<SessionMeta>;
+  sessionFork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
   sessionForkEngine(sessionId: string, engine: EngineId): Promise<SessionMeta>;
   sessionCompact(sessionId: string): Promise<void>;
   /** 本会话 AI 编辑过的文件清单（含 +/- 行数与变更类型）。 */
   sessionChangesList(sessionId: string): Promise<SessionChangeEntry[]>;
   /** 单文件编辑前/后内容（diff 视图）。 */
   sessionChangesDiff(sessionId: string, path: string): Promise<SessionChangeDiff>;
-  /** 回退：写回编辑前基线（新建文件则删除）；path 省略 = 全部回退。 */
-  sessionChangesRevert(sessionId: string, path?: string): Promise<void>;
+  /** 回退（默认只撤销本会话的改动，保留其他会话/手改）；path 省略 = 全部回退；
+   *  force = 无视归因整文件恢复到基线；返回的 conflicts 可用 force 重试。 */
+  sessionChangesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult>;
   /** 接受：保留改动并停止跟踪（不动磁盘）；path 省略 = 全部接受。 */
   sessionChangesAccept(sessionId: string, path?: string): Promise<void>;
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
@@ -438,6 +549,32 @@ export interface CyberSlotsApi {
   attachmentDataUrl(path: string): Promise<string | null>;
   /** 斜线命令候选：扫描引擎全局 + 项目级 skills/commands（输入 / 唤起补全菜单）。 */
   slashList(req: SlashListRequest): Promise<SlashItem[]>;
+  // --- 统一扩展管理（skill / MCP 注册表；新会话生效，不做热重载） ---
+  /** 注册表非法条目丢弃计数（设置页计数提示）。 */
+  extensionRegistryDropped(): Promise<RegistryDroppedCount>;
+  /** 从引擎配置只读导入 MCP server（codex ~/.codex/config.toml / claude
+   *  ~/.claude.json）；解析失败条目跳过计数，源文件永不写回。 */
+  mcpImportEngine(engine: 'codex' | 'claude'): Promise<McpImportResult>;
+  /** 托管 skill 列表 + 运行态（copy 投影漂移 / 托管目录缺失）。 */
+  skillState(): Promise<SkillStateItem[]>;
+  /** 发现 skill：引擎目录扫描结果中未托管的项（只读展示，可接管）。 */
+  skillDiscovered(): Promise<SlashItem[]>;
+  /** 从本地目录安装托管 skill；path 省略时主进程弹目录选择框。 */
+  skillInstall(path?: string): Promise<SkillInstallResult>;
+  /** 更新名称/描述（改名会先移除全部投影、改目录名后重建）。 */
+  skillUpdateMeta(id: string, patch: { name?: string; description?: string }): Promise<SkillOpResult>;
+  /** 启停投影目标：启用 = 投影（symlink 优先 copy 回退）；禁用 = 移除我方投影。 */
+  skillSetTarget(id: string, target: SkillTargetId, enabled: boolean): Promise<SkillOpResult>;
+  /** 冲突三选：重命名安装 / 接管现有 / 取消。 */
+  skillResolveConflict(id: string, target: SkillTargetId, action: SkillConflictAction, newName?: string): Promise<SkillOpResult>;
+  /** 删除托管 skill：移除全部投影 + 删托管目录 + 删注册表条目。 */
+  skillDelete(id: string): Promise<SkillOpResult>;
+  /** 接管发现 skill：复制进托管目录转为受管（引擎目录里的原目录不动）。 */
+  skillAdopt(path: string): Promise<SkillInstallResult>;
+  /** 一键重投影（copy 漂移修复）；target 省略 = 该 skill 全部已启用目标。 */
+  skillReproject(id: string, target?: SkillTargetId): Promise<SkillOpResult>;
+  /** 清理全部投影：按 projections 清单逐一 origin 校验后删除；幂等可重建。 */
+  skillCleanupAll(): Promise<{ ok: boolean; removed: number; error?: string }>;
   /** 面板内嵌终端：确保会话 shell 存在（cwd = 会话目录）。 */
   terminalCreate(id: string, cwd: string): Promise<void>;
   /** renderer 键入 → shell stdin。 */
@@ -457,6 +594,15 @@ export interface CyberSlotsApi {
   browserStop(): Promise<void>;
   /** 订阅受管浏览器状态全量推送（main → renderer）。 */
   onBrowserEvent(listener: (state: BrowserPanelState) => void): () => void;
+  // --- 受管桌面（computer use；settings.computerUse 开启后可用） ---
+  /** 查询受管桌面面板状态（status/锁屏/截图/动作历史）。 */
+  computerGetState(): Promise<ComputerPanelState>;
+  /** 懒启动 computer use 侧车（UIA + SendInput；幂等），返回最新状态。 */
+  computerEnsure(): Promise<ComputerPanelState>;
+  /** 停止 computer use 侧车进程。 */
+  computerStop(): Promise<void>;
+  /** 订阅受管桌面状态全量推送（main → renderer）。 */
+  onComputerEvent(listener: (state: ComputerPanelState) => void): () => void;
   /** 引擎事件订阅：主进程 16ms 合批后一次可能送来单条或数组。 */
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */

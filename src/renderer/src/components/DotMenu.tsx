@@ -6,6 +6,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, MoreHorizontal } from 'lucide-react';
 
 export interface DotMenuItem {
@@ -37,9 +38,10 @@ export default function DotMenu({
   const [open, setOpen] = useState(false);
   // 记录当前处于确认态的项（按 label 区分）；关菜单即重置。
   const [confirming, setConfirming] = useState<string | null>(null);
-  // 触发按钮 ref：菜单用 fixed 定位，脱离侧栏 overflow-y 滚动容器的裁剪
-  // （absolute 会在容器下缘被切掉底部菜单项）；fixed 包含块是视口
-  // （同 RightDock 的 dropAt / OpenInRail 的技巧）。
+  // 触发按钮 ref：菜单 fixed 定位取按钮视口坐标。菜单本体 portal 到 body
+  // （见下方 createPortal）——侧栏滚动容器带 mask-image 边缘渐隐，fixed 后代
+  // 虽以视口为包含块，绘制与命中仍被祖先 mask 裁剪（实测：背景层在 nav 盒外
+  // 不接收点击 → 点中间区不收菜单；底部菜单被渐隐切掉尾部项）。
   const btnRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -81,44 +83,48 @@ export default function DotMenu({
       >
         <MoreHorizontal size={14} />
       </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={close} />
-          <div style={dropStyle()} className="z-20 max-h-[70vh] w-44 overflow-y-auto rounded-xl border border-line bg-bg-input py-1 shadow-lg">
-            {items.map((item) => {
-              const inConfirm = item.confirmLabel != null && confirming === item.label;
-              return (
-                <button
-                  key={item.label}
-                  disabled={item.disabled}
-                  title={item.title}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (item.confirmLabel && !inConfirm) {
-                      setConfirming(item.label);
-                      return;
-                    }
-                    close();
-                    item.onClick();
-                  }}
-                  onMouseLeave={() => {
-                    if (inConfirm) setConfirming(null);
-                  }}
-                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui transition ${item.disabled
-                    ? 'cursor-not-allowed text-ink-faint/50'
-                    : inConfirm
-                      ? 'bg-warn/15 text-warn'
-                      : `hover:bg-bg-hover ${item.danger ? 'text-err' : 'text-ink'}`
-                    }`}
-                >
-                  {inConfirm ? <Check size={13} /> : item.icon} {inConfirm ? item.confirmLabel : item.label}
-                </button>
-              );
-            })}
-            {footer && <div className="mt-1 border-t border-line pt-1">{footer(close)}</div>}
-          </div>
-        </>
-      )}
+      {open &&
+        createPortal(
+          <>
+            <div className="fixed inset-0 z-10" onClick={close} />
+            {/* 宽度自适应最长项（min-w 保 44 下限，max-w 兜底防超长项）：
+                项文字 nowrap，避免「添加文件夹转为工作区…」这类长项换行。 */}
+            <div style={dropStyle()} className="z-20 max-h-[70vh] w-max min-w-44 max-w-64 overflow-y-auto rounded-xl border border-line bg-bg-input py-1 shadow-lg">
+              {items.map((item) => {
+                const inConfirm = item.confirmLabel != null && confirming === item.label;
+                return (
+                  <button
+                    key={item.label}
+                    disabled={item.disabled}
+                    title={item.title}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (item.confirmLabel && !inConfirm) {
+                        setConfirming(item.label);
+                        return;
+                      }
+                      close();
+                      item.onClick();
+                    }}
+                    onMouseLeave={() => {
+                      if (inConfirm) setConfirming(null);
+                    }}
+                    className={`flex w-full items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-ui transition ${item.disabled
+                      ? 'cursor-not-allowed text-ink-faint/50'
+                      : inConfirm
+                        ? 'bg-warn/15 text-warn'
+                        : `hover:bg-bg-hover ${item.danger ? 'text-err' : 'text-ink'}`
+                      }`}
+                  >
+                    {inConfirm ? <Check size={13} /> : item.icon} {inConfirm ? item.confirmLabel : item.label}
+                  </button>
+                );
+              })}
+              {footer && <div className="mt-1 border-t border-line pt-1">{footer(close)}</div>}
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   );
 }

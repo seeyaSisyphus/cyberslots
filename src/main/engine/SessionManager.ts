@@ -13,12 +13,12 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, GoalControlAction, PermissionMode, PermissionOptionView, SessionMeta, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { EngineEvent, EngineEventEnvelope, EngineId, GoalControlAction, McpServerEntry, PermissionMode, PermissionOptionView, SessionMeta, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionSearchRequest, UndoPreview } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, UndoPreview } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { McpServerStdio } from '@agentclientprotocol/sdk';
+import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
 import type { EngineAdapter } from './EngineAdapter';
 import { KimiAdapter } from './kimi/KimiAdapter';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
@@ -36,6 +36,7 @@ import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
 import {
   buildKimiRouteMirror,
   codexRouteOverrideArgs,
+  kimiHomeDir,
   readCodexConfig,
   readKimiConfig,
   resolveCodexRouteUpstreams,
@@ -43,9 +44,13 @@ import {
 } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { L } from '../i18n';
+import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
 import { notifyWithSession } from '../notify';
 import type { AiServerHost } from '../proxy/AiServerHost';
 import { routeSlashPrompt } from '../slash/slashService';
+import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs } from '../extension/mcpProjection';
+import { mcpDegradedNotice, mcpInjectedToolHint } from './mcpToolHints';
+import type { McpDegradedChannel } from './mcpToolHints';
 
 interface LiveSession {
   meta: SessionMeta;
@@ -69,7 +74,14 @@ export interface BrowserToolProvider {
   codexConfigArgs(sessionId: string): string[];
   /** 无 MCP 接线面的引擎（opencode / antigravity / kimi-KAP）降级记录。 */
   logDegraded(engine: EngineId): void;
+  /** 会话关闭时按会话回收资源（browser 标签页 / computer 占用 / 授权记忆）。幂等。 */
+  releaseSession?(sessionId: string): Promise<void>;
 }
+
+/** computer use 工具服务提供方契约（由 src/main/computer/ComputerService 实现，
+ *  settings.computerUse 开时经 setComputerTools 注入）。形状与 BrowserToolProvider
+ *  相同；两个服务可独立/同时开启，引擎侧并列注入。 */
+export type ComputerToolProvider = BrowserToolProvider;
 
 /** 从消息文件抽取的单回合用量行（turn_end 折叠）。 */
 interface UsageRow {
@@ -103,6 +115,10 @@ export class SessionManager {
    *  本回合无产出 —— transcript 回落此段，避免慢热/截断收尾的回合被
    *  赛马误判「未产出内容」。 */
   private readonly turnFallback = new Map<string, string>();
+  /** 每会话在途的「回合末改动扫描」链（scanTurnEnd 串行化 + 等待句柄）：
+   *  shell 写文件没有 fileChange 事件，归属靠回合末影子快照 diff（有耗时），
+   *  changesDigest 先等它落地，否则审计会拿到「改动尚未归档」的空摘要。 */
+  private readonly scanSettle = new Map<string, Promise<void>>();
   /** 当前适配器代的 turnId 偏移：会话全局回合号 = base + 适配器局部号。
    *  各适配器的回合计数器都从 1 重启（切引擎/重启/resume 换实例即撞号），
    *  而渲染层按 turnId 折叠「已完成回合」——撞号会把进行中回合的过程块
@@ -111,6 +127,8 @@ export class SessionManager {
   private readonly turnIdBase = new Map<string, number>();
   /** 本进程已发出的最大会话全局回合号（重映射时同步推进，供续号取底）。 */
   private readonly maxSessionTurnId = new Map<string, number>();
+  /** MCP 降级系统提示防重：同一会话同引擎只推一次（内存态，app 重启后允许再提示一次）。 */
+  private readonly mcpDegradeNotified = new Set<string>();
   /** codex 等「steer 可确认」引擎的待回显登记：RPC 已接受、引擎尚未真正
    *  消费（drain pending input）的 steer。确认或超时后补发 user.echo。 */
   private readonly pendingSteerEcho = new Map<string, Map<string, { text: string; attachments?: string[]; timer: ReturnType<typeof setTimeout> }>>();
@@ -145,6 +163,58 @@ export class SessionManager {
     private readonly kapHost: KapServerHost,
   ) {
     this.loadPersistedMetas();
+    // kimi 引擎原生信任桥（KAP REST）：trustService 统一卡口经此读写 kimi home
+    // 的 workspace-trust 记录（ACP 每次新进程启动读同一记录，两个通道一并覆盖）。
+    trustService.setKimiTrustBridge({
+      check: (cwd) => this.kimiTrustCheck(cwd),
+      confirm: (cwd) => this.kimiTrustConfirm(cwd),
+    });
+  }
+
+  // ---------------------------------------------------------- workspaceTrust（kimi 桥）
+
+  /** 与 buildAdapter 的 kimi 分支同一套 home 解析：路由开 → 镜像 home；关 → 用户 home。 */
+  private async kimiTrustHome(): Promise<string> {
+    const settings = this.settings.get();
+    if (!settings.routing.kimi) return kimiHomeDir();
+    const kimiCfg = readKimiConfig();
+    if (!kimiCfg.exists) throw new Error(L(`未找到 Kimi Code 配置（${kimiCfg.configPath}），无法启用路由`, `Kimi Code config not found (${kimiCfg.configPath}) — cannot enable routing`));
+    const port = await this.proxy.ensureKimiFront(resolveKimiRouteUpstreams(kimiCfg));
+    return buildKimiRouteMirror(app.getPath('userData'), kimiCfg, port);
+  }
+
+  private async kimiTrustApi<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+    const home = await this.kimiTrustHome();
+    const info = await this.kapHost.ensure(home);
+    const res = await fetch(`${info.origin}/api/v1${path}`, {
+      method,
+      headers: { authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const env = (await res.json()) as { code: number; msg?: string; data?: T };
+    if (!res.ok || env.code !== 0) {
+      throw new Error(`KAP ${method} ${path} → ${res.status}/${env.code}${env.msg ? ` ${env.msg}` : ''}`);
+    }
+    return env.data as T;
+  }
+
+  private async kimiTrustCheck(cwd: string): Promise<boolean | undefined> {
+    const list = await this.kimiTrustApi<{ items?: Array<{ id: string; root: string }> }>('GET', '/workspaces');
+    const key = dirKey(cwd);
+    const hit = (list.items ?? []).find((w) => dirKey(w.root) === key);
+    // 未注册过的目录不可能有信任记录；check 不做注册副作用
+    if (!hit) return false;
+    const t = await this.kimiTrustApi<{ trusted: boolean }>('GET', `/workspaces/${encodeURIComponent(hit.id)}/trust`);
+    return !!t?.trusted;
+  }
+
+  private async kimiTrustConfirm(cwd: string): Promise<void> {
+    const key = dirKey(cwd);
+    const list = await this.kimiTrustApi<{ items?: Array<{ id: string; root: string }> }>('GET', '/workspaces');
+    const hit = (list.items ?? []).find((w) => dirKey(w.root) === key);
+    const id = hit?.id ?? (await this.kimiTrustApi<{ id: string }>('POST', '/workspaces', { root: cwd })).id;
+    await this.kimiTrustApi('POST', `/workspaces/${encodeURIComponent(id)}/trust`);
   }
 
   /** Renderer webContents that receives engine events. */
@@ -154,11 +224,17 @@ export class SessionManager {
 
   /** browser use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
   private browserTools: BrowserToolProvider | undefined;
-  /** 工具服务层审批应答拦截器（requestId 前缀 `browser:` 路由，不进引擎）。 */
+  /** computer use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
+  private computerTools: ComputerToolProvider | undefined;
+  /** 工具服务层审批应答拦截器（requestId 前缀 `browser:`/`computer:` 路由，不进引擎）。 */
   private permissionInterceptor: ((requestId: string, optionId?: string) => boolean) | undefined;
 
   setBrowserTools(provider: BrowserToolProvider | undefined): void {
     this.browserTools = provider;
+  }
+
+  setComputerTools(provider: ComputerToolProvider | undefined): void {
+    this.computerTools = provider;
   }
 
   setPermissionInterceptor(fn: ((requestId: string, optionId?: string) => boolean) | undefined): void {
@@ -181,6 +257,13 @@ export class SessionManager {
     // omp --add-dir / opencode 会话级权限预放行；kimi acp 无任何原生
     // 通道 — 已验证 CLI/ACP 均不收多根参数，仅剩提示注入).
     const cwd = workspace?.folders[0] ?? req.cwd ?? '';
+    // workspaceTrust 卡口：引擎进程/会话创建前。未信任抛 UntrustedWorkspaceError，
+    // 渲染层识别前缀弹确认框（chat/scratch 目录与 antigravity 由 trustService 豁免）。
+    if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
+      // 设置开启自动信任：静默落信任（含引擎原生传播），不打断流程。
+      if (settings.workspaceAutoTrust) await trustService.confirm(req.engine, cwd);
+      else throw new UntrustedWorkspaceError(req.engine, cwd);
+    }
     const meta: SessionMeta = {
       id,
       engine: req.engine,
@@ -203,6 +286,7 @@ export class SessionManager {
       effort: req.effort || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
       permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
+      planMode: req.planMode ?? false,
       status: 'starting',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -324,6 +408,12 @@ export class SessionManager {
   }
 
   private async startRuntime(s: LiveSession): Promise<void> {
+    // workspaceTrust 第二道卡：create 之前存在的历史会话懒唤醒也在这里拦
+    //（omp/opencode 项目代码在引擎启动时执行，spawn 前必须过信任门）。
+    if (s.meta.cwd && !(await trustService.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
+      if (this.settings.get().workspaceAutoTrust) await trustService.confirm(s.meta.engine, s.meta.cwd);
+      else throw new UntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
+    }
     // 冷启动并发软限：只约束 spawn+握手并发，不限制已运行引擎总数。
     if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
       await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
@@ -457,7 +547,7 @@ export class SessionManager {
    * records forkSeedCount so SideChatPanel can hide that inherited history
    * and only render questions asked inside the branch (§4.8).
    */
-  async fork(sessionId: string): Promise<SessionMeta> {
+  async fork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta> {
     const src = this.require(sessionId);
     await this.ensureRuntime(src);
     // claude native fork: copy the transcript file NOW for an exact fork
@@ -486,11 +576,13 @@ export class SessionManager {
       modelId: src.meta.modelId,
       effort: src.meta.effort,
       permissionMode: src.meta.permissionMode,
+      planMode: src.meta.planMode,
       engineSessionId: claudeForkNewId ?? native?.engineSessionId, // undefined → fresh session on revive
       forkPendingFromId: claudeForkPending,
       title: `⑂ ${src.meta.title.replace(/^⑂ /, '')}`,
       parentId: src.meta.id,
-      chained: undefined, // sidechat 分支平级展示，不折叠父会话（区别于 forkToEngine）
+      sidechat: opts?.sidechat || undefined, // 临时分支：不入侧栏，只活在 SideChatPanel
+      chained: undefined, // 分支不折叠父会话（区别于 forkToEngine）
       // 原生分叉（native 或 claudeFork）无需重放种子；否则注入历史。
       contextSeed: native || claudeForkAny ? undefined : serializeHistory(history),
       forkSeedCount: history.length, // 面板隐藏这段继承历史，仅显示分支内新问答
@@ -559,6 +651,7 @@ export class SessionManager {
       modelId: engineChanged ? '' : src.meta.modelId,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
+      planMode: src.meta.planMode,
       status: 'closed',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -608,10 +701,10 @@ export class SessionManager {
     return s ? this.changes.diff(sessionId, s.meta.cwd, path) : Promise.resolve({ path, before: null, after: null });
   }
 
-  /** 回退到编辑前基线（新建则删）；path 省略 = 全部。 */
-  changesRevert(sessionId: string, path?: string): Promise<void> {
+  /** 回退（默认只撤销本会话的改动；force = 整文件恢复到基线）；path 省略 = 全部。 */
+  changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.sessions.get(sessionId);
-    return s ? this.changes.revert(sessionId, s.meta.cwd, path) : Promise.resolve();
+    return s ? this.changes.revert(sessionId, s.meta.cwd, path, force) : Promise.resolve({ reverted: [], conflicts: [] });
   }
 
   /** 接受（保留改动、标记已接受）；path 省略 = 全部。 */
@@ -816,15 +909,27 @@ export class SessionManager {
     return mode;
   }
 
-  answerPermission(sessionId: string, requestId: string, optionId?: string): void {
-    // 工具服务层（browser use）审批应答按 requestId 前缀路由，不进引擎通道。
-    if (this.permissionInterceptor?.(requestId, optionId)) return;
-    this.require(sessionId).adapter?.answerPermission(requestId, optionId);
+  /** 计划模式独立开关：与 setMode 的权限轴解耦 —— 进/出 plan 不动
+   *  meta.permissionMode，修复单枚举时代「退 plan 丢 yolo」（2026-08-07）。 */
+  async setPlanMode(sessionId: string, active: boolean): Promise<boolean> {
+    const s = this.require(sessionId);
+    if (s.starting) await s.starting;
+    await s.adapter?.setPlanMode(active);
+    s.meta.planMode = active;
+    this.touch(s.meta);
+    return active;
   }
 
-  /** Push a user-message echo to the renderer for prompts sent from main (cron). */
-  announceUser(sessionId: string, text: string): void {
-    this.forward(sessionId, { type: 'user.echo', turnId: 0, text });
+  answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void {
+    // 工具服务层（browser use）审批应答按 requestId 前缀路由，不进引擎通道。
+    //（数组只会来自引擎提问卡；拦截器恒单值 — 防御性取首项。）
+    if (this.permissionInterceptor?.(requestId, Array.isArray(optionId) ? optionId[0] : optionId)) return;
+    this.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
+  }
+
+  /** Push a user-message echo to the renderer for prompts sent from main (cron/race). */
+  announceUser(sessionId: string, text: string, attachments?: string[]): void {
+    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments });
   }
 
   rename(sessionId: string, title: string): void {
@@ -890,6 +995,10 @@ export class SessionManager {
     const adapter = s.adapter;
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
+    // 工具服务层按会话回收：browser 关该会话标签页并清授权记忆，computer 释放
+    // write 独占；fire-and-forget（两边实现幂等且不 reject），delete() 经 close 覆盖。
+    void this.browserTools?.releaseSession?.(sessionId)?.catch(() => undefined);
+    void this.computerTools?.releaseSession?.(sessionId)?.catch(() => undefined);
     s.meta.status = 'closed';
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
     this.touch(s.meta);
@@ -1039,7 +1148,8 @@ export class SessionManager {
   /** 聚合各会话消息文件里的 turn_end 用量（不含费用）：requests 口径为
    *  真实 API 调用次数（usage.apiCalls 累加，缺失时按 1 回合兜底）。
    *  跨度 ≤24h 按小时桶（起点对齐），否则按本地日历天分桶，空桶补零。
-   *  kimi 会话一律不参与统计（无可靠的真实 token 上报，只有字符数估算）。 */
+   *  字符数估算行（usage.approx，kimi ACP 降级 / claude 兜底）不参与统计；
+   *  kimi KAP 通道有 turn.step.completed 真实 usage，照常计入。 */
   usageStats(query: UsageStatsQuery): UsageStatsResult {
     const HOUR = 3_600_000;
     const DAY = 24 * HOUR;
@@ -1071,7 +1181,6 @@ export class SessionManager {
 
     const totals = { requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
     for (const s of this.sessions.values()) {
-      if (s.meta.engine === 'kimi') continue;
       if (query.engine && s.meta.engine !== query.engine) continue;
       for (const r of this.usageRows(s.meta.id)) {
         if (r.ts < startTs || r.ts > endTs) continue;
@@ -1116,6 +1225,8 @@ export class SessionManager {
       const raw = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
       rows = raw.flatMap((m) => {
         if (m.kind !== 'turn_end') return [];
+        // 字符数估算行（approx，kimi ACP 降级 / claude 兜底）不入统计。
+        if (m.usage?.approx) return [];
         const rawInput = m.usage?.inputTokens ?? 0;
         const cached = m.usage?.cachedInputTokens ?? 0;
         // 部分引擎（omp/antigravity）透传 API 原始值：inputTokens 不含缓存，
@@ -1163,6 +1274,17 @@ export class SessionManager {
     const settings = this.settings.get();
     // browser use 工具服务：flag + provider 双门（flag 关掉后新会话即不注册 MCP）。
     const browserTools = settings.browserUse ? this.browserTools : undefined;
+    // computer use 工具服务：同双门；与 browser 独立/可同时开启，引擎侧并列注入。
+    const computerTools = settings.computerUse ? this.computerTools : undefined;
+    // ACP（kimi/omp）mcpServers：两个 provider 输出并列 concat；全空保持
+    // undefined（等于注入前行为，适配器对 undefined/[] 语义可能不同）。
+    const acpMcpServers = [
+      ...(browserTools?.acpMcpServers(meta.id) ?? []),
+      ...(computerTools?.acpMcpServers(meta.id) ?? []),
+    ];
+    // 统一扩展管理：MCP 注册表按引擎启用位投影（settings.mcpManager flag 关闭
+    // 即回到注入前行为）；注册表源与内置 browser/computer 源在投影层 concat。
+    const mcpEntries = settings.mcpManager ? settings.mcpServers : [];
     // 空会话（无客户端历史）恢复失败时静默降级 — 没发过消息的线程
     // 引擎侧常未落盘（no rollout），报错纯噪音。
     const quietResumeFallback = resumeSessionId ? this.getMessages(meta.id).length === 0 : undefined;
@@ -1190,10 +1312,13 @@ export class SessionManager {
         cwd: meta.cwd,
         modelId: meta.modelId,
         permissionMode: meta.permissionMode,
+        planMode: meta.planMode,
         resumeSessionId,
         quietResumeFallback,
         // 赛马角色会话无人值守：自动批准权限请求，防死锁（对齐 claude unattended）。
         unattended: !!meta.raceId,
+        // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+        turnTimeoutMin: settings.engineTurnTimeoutMin,
       };
       const sink = (event: EngineEvent): void => this.onEngineEvent(meta.id, event);
       // 通道选路：KAP（kimi web REST+WS，goal/steer/fork/真实 usage 全原生）
@@ -1208,6 +1333,10 @@ export class SessionManager {
           meta.kimiChannel = 'kap';
           // KAP 通道暂无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
           browserTools?.logDegraded('kimi');
+          computerTools?.logDegraded('kimi');
+          this.logRegistryDegraded('kimi', mcpEntries);
+          // 降级对用户可见化：仅真有工具被降级时推一条会话内系统提示（赛马会话不推）。
+          if (browserTools || computerTools) this.notifyMcpDegraded(meta, 'kimi-kap');
           return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
         } catch (err) {
           // KAP 起不来（未安装/版本不支持 web 子命令/端口被占且探测失败）
@@ -1218,7 +1347,10 @@ export class SessionManager {
         }
       }
       meta.kimiChannel = 'acp';
-      return new KimiAdapter({ ...kimiOpts, mcpServers: browserTools?.acpMcpServers(meta.id) }, sink);
+      const kimiMcp: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'kimi')];
+      // ACP 通道真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
+      this.seedMcpToolHint(meta, browserTools, computerTools);
+      return new KimiAdapter({ ...kimiOpts, mcpServers: kimiMcp.length ? kimiMcp : undefined }, sink);
     }
     if (meta.engine === 'codex') {
       // 路由开：纯 `-c` 命令行覆盖指向本地 responses 前端（零文件写入）；
@@ -1245,21 +1377,32 @@ export class SessionManager {
       // 直连未显式选模型时加载 ~/.codex/config.toml 的默认 model —
       // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
       const directModelId = meta.modelId || codexCfg.model || '';
+      // codexConfigArgs 真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
+      this.seedMcpToolHint(meta, browserTools, computerTools);
       return new CodexAdapter(
         {
           cwd: meta.cwd,
           modelId: settings.routing.codex ? meta.modelId : directModelId,
           permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
           resumeThreadId: resumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
-          configOverrideArgs: [...overrideArgs, ...(browserTools?.codexConfigArgs(meta.id) ?? [])],
+          configOverrideArgs: [
+            ...overrideArgs,
+            ...(browserTools?.codexConfigArgs(meta.id) ?? []),
+            ...(computerTools?.codexConfigArgs(meta.id) ?? []),
+            // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
+            ...this.registryCodexArgsSafe(mcpEntries),
+          ],
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
           // OS 沙盒会硬拦写的引擎）。
           extraWritableRoots: extraRoots,
           modelProvider: settings.routing.codex ? 'cyberslots' : undefined,
           availableModels,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event) => this.onEngineEvent(meta.id, event),
       );
@@ -1268,17 +1411,23 @@ export class SessionManager {
       // 共享单例 serve（按 x-opencode-directory 头路由多目录）；
       // 模型/凭据完全委托 opencode 自身配置，无协议路由。
       // opencode 为共享 server 进程：无 per-session MCP 注入面（全局配置只读
-      // 政策不改写）→ 浏览器工具对该引擎降级关闭。
+      // 政策不改写）→ 浏览器/桌面工具对该引擎降级关闭。
       browserTools?.logDegraded('opencode');
+      computerTools?.logDegraded('opencode');
+      // 降级对用户可见化：仅真有工具被降级时推一条会话内系统提示（赛马会话不推）。
+      if (browserTools || computerTools) this.notifyMcpDegraded(meta, 'opencode');
       return new OpencodeAdapter(
         {
           cwd: meta.cwd,
           modelId: meta.modelId,
           permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
           resumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
           // opencode 引擎侧无多根概念 — 其余根目录经会话级
           // external_directory 规则预放行，免逐次弹权限卡。
           extraDirs: extraRoots,
@@ -1289,29 +1438,38 @@ export class SessionManager {
       );
     }
     if (meta.engine === 'omp') {
+      const ompMcpServers: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'omp')];
       // 每会话一个 `omp acp` 子进程（ACP，同 kimi 基建）。approval 与
       // 精细思考档走 spawn flag（probe-omp-findings §3）；模型/凭据完全
       // 委托 omp 自身（~/.omp），无协议路由。
+      // ACP 通道真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
+      this.seedMcpToolHint(meta, browserTools, computerTools);
       return new OmpAdapter(
         {
           cwd: meta.cwd,
           modelId: meta.modelId,
           permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
           resumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
           // 其余根目录走 omp 原生 multi-root（spawn 级 --add-dir）。
           extraDirs: extraRoots,
-          mcpServers: browserTools?.acpMcpServers(meta.id),
+          mcpServers: ompMcpServers.length ? ompMcpServers : undefined,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'antigravity') {
       // headless `agy -p --output-format stream-json`，每回合一个进程。
-      // agy 无已知 MCP 配置面（文档未捕获）→ 浏览器工具降级关闭。
+      // agy 无已知 MCP 配置面（文档未捕获）→ 浏览器/桌面工具降级关闭。
       browserTools?.logDegraded('antigravity');
+      computerTools?.logDegraded('antigravity');
+      // 降级对用户可见化：仅真有工具被降级时推一条会话内系统提示（赛马会话不推）。
+      if (browserTools || computerTools) this.notifyMcpDegraded(meta, 'antigravity');
       // 账号切换由 agyAccounts 覆写 keyring 完成，本适配器无需感知——
       // 下一个 prompt 进程自然以新账号启动（实时读 keyring）。
       return new AntigravityAdapter(
@@ -1321,6 +1479,7 @@ export class SessionManager {
           // 读当前 settings 而非建会时快照 — 改默认后懒唤醒/重启自然生效。
           modelId: meta.modelId || settings.antigravityDefaultModel || '',
           permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
           resumeSessionId,
           // 工作态会话：把项目根传给适配器，首个 prompt 注入工作目录上下文
           // （headless agent 不把进程 cwd 当「工作区」自述，不告知就说“未设置工作区”）。
@@ -1335,11 +1494,16 @@ export class SessionManager {
       // 子进程（双向 stream-json）。模型/凭据完全委托 claude 自身
       // （OAuth token / ANTHROPIC_API_KEY），无协议路由。多根工作区的其余
       // 根目录经 --add-dir 放行（首个根是进程 cwd）。
+      // claudeMergedMcpConfigPath 真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
+      this.seedMcpToolHint(meta, browserTools, computerTools);
+      // 物化合并 mcp 配置（path + server 名列表；名列表只作 'engine spawned' 日志字段）。
+      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, mcpEntries);
       return new ClaudeAdapter(
         {
           cwd: meta.cwd,
           modelId: meta.modelId,
           permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
           resumeSessionId,
           quietResumeFallback,
           extraDirs: extraRoots,
@@ -1347,16 +1511,121 @@ export class SessionManager {
           unattended: !!meta.raceId,
           // claude 原生分叉：首个 prompt 以 --fork-session 从此父 id 分支。
           forkFromSessionId: meta.forkPendingFromId,
-          // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser use
-          // 开时改为注入「用户配置 + 受管浏览器 server」的合并文件（按会话物化）。
-          mcpConfigPath: browserTools ? browserTools.claudeMcpConfigPath(meta.id) : settings.claudeMcpConfig || undefined,
+          // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser/computer
+          // use 任一开时改为注入「用户配置 + 各受管工具 server」的三方合并文件
+          // （--mcp-config 只收一个文件；按会话物化，sessionId 烘进文件名防共享覆写）。
+          mcpConfigPath: claudeMcp.path,
+          mcpServerNames: claudeMcp.serverNames,
           // 自定义启动命令/路径（空 = 自动探测）— 支持完整路径或 PATH 命令名（如 cc）。
           cliEntry: settings.claudeCliPath || undefined,
+          // 回合活性看门狗分钟数（0 = 关）——读当前 settings，新会话/懒唤醒自然生效。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event) => this.onEngineEvent(meta.id, event),
       );
     }
     throw new Error(L(`未知引擎: ${meta.engine}`, `Unknown engine: ${meta.engine}`));
+  }
+
+  /** claude --mcp-config 只收一个文件：N 源 key 级合并后按会话物化 ——
+   *  ① 用户 claudeMcpConfig 遗留文件（只读保留，不自动迁移/下线）；
+   *  ② browser/computer 内置工具服务（各自文件已含 ① 的合并结果，深比较去重）；
+   *  ③ MCP 注册表 claude 启用项（settings.mcpServers，mcpManager flag 门控）。
+   *  同名 server 命名空间前缀防冲突（mergeMcpServerMaps：先源优先，后源改名
+   *  origin__name 并记 warn）。三源全空 = 原样透传用户配置路径（注入前行为）。
+   *  按会话物化：sessionId 烘进文件名，防共享覆写。
+   *  返回值附带合并 mcpServers 的 key 列表（'engine spawned' 日志结构化字段用，
+   *  免适配器回读临时文件）；透传用户配置时 serverNames=undefined（内容未知）。 */
+  private claudeMergedMcpConfigPath(
+    sessionId: string,
+    browserTools: BrowserToolProvider | undefined,
+    computerTools: ComputerToolProvider | undefined,
+    mcpEntries: McpServerEntry[],
+  ): { path: string | undefined; serverNames: string[] | undefined } {
+    const legacyPath = this.settings.get().claudeMcpConfig || undefined;
+    const registryServers = registryClaudeServers(mcpEntries);
+    const haveRegistry = Object.keys(registryServers).length > 0;
+    if (!browserTools && !computerTools && !haveRegistry) return { path: legacyPath, serverNames: undefined };
+    const sources: Array<{ origin: string; servers: Record<string, unknown> }> = [];
+    // 无内置 provider 时 ① 需显式读入（有 provider 时其文件已含 ①，去重即可）。
+    if (!browserTools && !computerTools && legacyPath) {
+      const legacy = readMcpServersFile(legacyPath, sessionId);
+      if (legacy) sources.push({ origin: 'user', servers: legacy });
+    }
+    for (const [origin, provider] of [['browser', browserTools], ['computer', computerTools]] as const) {
+      if (!provider) continue;
+      try {
+        const file = provider.claudeMcpConfigPath(sessionId);
+        const parsed = JSON.parse(readFileSync(file, 'utf8')) as { mcpServers?: Record<string, unknown> };
+        sources.push({ origin, servers: parsed.mcpServers ?? {} });
+      } catch (err) {
+        log.warn('session', 'tool-provider claude mcp config merge failed', { sessionId, origin }, err);
+      }
+    }
+    if (haveRegistry) sources.push({ origin: 'ext', servers: registryServers });
+    const { merged, renames } = mergeMcpServerMaps(sources);
+    for (const r of renames) {
+      log.warn('extension.mcp', 'mcp server name conflict renamed', { from: r.from, to: r.to, origin: r.origin, sessionId });
+    }
+    const dir = join(app.getPath('userData'), 'claude-mcp');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `claude-mcp-${sessionId}.json`);
+    writeFileSync(file, JSON.stringify({ mcpServers: merged }, null, 2), 'utf8');
+    return { path: file, serverNames: Object.keys(merged) };
+  }
+
+  /** 注册表 → codex `-c mcp_servers.*` 投影：长度超预算显式报错降级（记 error
+   *  后跳过注册表投影，会话创建不受影响；绝不静默截断）。sse 等引擎不支持
+   *  的 transport 逐条跳过并记 warn。 */
+  private registryCodexArgsSafe(entries: McpServerEntry[]): string[] {
+    if (!entries.length) return [];
+    try {
+      const { args, skipped } = registryCodexArgs(entries);
+      for (const s of skipped) {
+        log.warn('extension.mcp', 'mcp server skipped for codex', { name: s.name, reason: s.reason });
+      }
+      return args;
+    } catch (err) {
+      if (err instanceof McpProjectionError) {
+        log.error('extension.mcp', 'registry codex mcp args exceed budget, degraded off', { detail: err.message });
+        return [];
+      }
+      throw err;
+    }
+  }
+
+  /** 注册表条目在无注入面通道（kimi-KAP）的降级记录 —— 与内置 provider 的
+   *  logDegraded 同一语义：降级不是报错，只留痕。 */
+  private logRegistryDegraded(engine: EngineId, entries: McpServerEntry[]): void {
+    const count = entries.filter((e) => (engine === 'kimi' ? e.engines.kimi : e.engines.omp)).length;
+    if (count > 0) {
+      log.info('extension.mcp', 'engine MCP surface not wired on this channel, registry MCP servers degraded off', { engine, count });
+    }
+  }
+
+  /** 无 MCP 注入面的降级对用户可见化：除 logDegraded 留痕外，往该会话消息流
+   *  推一条系统提示（system.notice 事件 → 渲染层折叠为 kind:'system' 消息）。
+   *  赛马角色会话（meta.raceId）无人值守不推（噪音）；同一会话同引擎只推一次。 */
+  private notifyMcpDegraded(meta: SessionMeta, channel: McpDegradedChannel): void {
+    if (meta.raceId) return;
+    const key = `${meta.id}:${meta.engine}`;
+    if (this.mcpDegradeNotified.has(key)) return;
+    this.mcpDegradeNotified.add(key);
+    this.onEngineEvent(meta.id, { type: 'system.notice', turnId: -1, text: mcpDegradedNotice(channel) });
+  }
+
+  /** 注入成功会话的一次性工具使用提示：仅新会话（无消息历史）追加进
+   *  contextSeed；已有 seed（fork/undo 历史重放、多根工作区提示）用 \n\n 拼接不覆盖。
+   *  meta 变更由 startRuntimeInner 随后的 persistMetas 随车落盘。 */
+  private seedMcpToolHint(
+    meta: SessionMeta,
+    browserTools: BrowserToolProvider | undefined,
+    computerTools: ComputerToolProvider | undefined,
+  ): void {
+    const hint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
+    if (!hint) return;
+    if (this.getMessages(meta.id).length > 0) return;
+    meta.contextSeed = meta.contextSeed ? `${meta.contextSeed}\n\n${hint}` : hint;
   }
 
   /** 适配器局部回合号 → 会话全局回合号（同一适配器代内 base 恒定、局部号
@@ -1423,12 +1692,19 @@ export class SessionManager {
         }
       } else if (event.type === 'modes.update' && event.current) {
         s.meta.permissionMode = event.current;
+        s.meta.planMode = event.planMode === true;
       } else if (event.type === 'turn.ended') {
         s.meta.unread = true;
         s.meta.updatedAt = Date.now(); // 真实活动 — 回合完成刷新排序时间
         this.persistMetas();
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
-        void this.changes.scanTurnEnd(s.meta.id, s.meta.cwd);
+        // 串行化进 scanSettle 链：changesDigest（赛马审计）会等它落地再取摘要。
+        this.scanSettle.set(
+          s.meta.id,
+          (this.scanSettle.get(s.meta.id) ?? Promise.resolve())
+            .then(() => this.changes.scanTurnEnd(s.meta.id, s.meta.cwd))
+            .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
+        );
       } else if (event.type === 'turn.started') {
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);
@@ -1644,10 +1920,20 @@ export class SessionManager {
     return final;
   }
 
-  /** Builder 改动的文本摘要（供审计角色对照 diff）。 */
+  /** 赛马交接/计时用的引擎身份（引擎 id + 引擎侧会话 id）；会话不存在 → undefined。 */
+  engineRef(sessionId: string): { engine: EngineId; engineSessionId?: string } | undefined {
+    const m = this.sessions.get(sessionId)?.meta;
+    return m ? { engine: m.engine, engineSessionId: m.engineSessionId } : undefined;
+  }
+
+  /** Builder 改动的文本摘要（供审计角色对照 diff）；无改动返回空串，
+   *  占位文案由调用方（auditPrompt）决定。先等在途的回合末改动扫描落地：
+   *  shell 写文件无 fileChange 事件，归属靠影子快照 diff（有耗时），不等
+   *  就会拿到「改动尚未归档」的空摘要（2026-08-08 审计误判 FAIL 的根因）。 */
   async changesDigest(sessionId: string): Promise<string> {
+    await (this.scanSettle.get(sessionId) ?? Promise.resolve()).catch(() => {});
     const list = await this.changesList(sessionId);
-    if (!list.length) return '（无文件改动）';
+    if (!list.length) return '';
     return list
       .map((c) => `${c.status === 'accepted' ? '✓' : c.status === 'added' ? 'A' : c.status === 'deleted' ? 'D' : 'M'} ${c.path} (+${c.adds}/-${c.dels})${c.status === 'accepted' ? ' [已接受]' : ''}`)
       .join('\n');
@@ -1705,6 +1991,12 @@ export class SessionManager {
       if (!existsSync(this.metaFile)) return;
       const metas = JSON.parse(readFileSync(this.metaFile, 'utf8')) as SessionMeta[];
       for (const meta of metas) {
+        // 旧数据迁移：单枚举时代的 permissionMode:'plan' → default 权限 + planMode:true。
+        if ((meta.permissionMode as string) === 'plan') {
+          meta.permissionMode = 'default';
+          meta.planMode = true;
+        }
+        meta.planMode = meta.planMode === true;
         // Engine processes did not survive the restart — mark closed until resumed.
         // 上次仍在执行/待回答的会话 = 被重启打断：置未读，让侧栏有醒目
         // 提示，用户不会把半截任务误当已完成。
@@ -1753,7 +2045,40 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
     }
     return m;
   });
-  return changed ? out : messages;
+  const merged = mergeSplitSegments(out);
+  return changed || merged.length !== out.length ? merged : messages;
+}
+
+/** 相邻同 turn 的 text/thinking 碎段并回一条 —— 渲染层 foldMessage 曾在工具/
+ *  计划就地刷新时误收尾流式段（kimi 对运行中工具高频推 tool_call_update 触发），
+ *  把一条回复切成几十条碎消息（正文中字被劈开）。正常流程下同 turn 相邻同种段
+ *  只可能来自该 bug（段间必隔其它消息），合并无损。 */
+function mergeSplitSegments(messages: UnifiedMessage[]): UnifiedMessage[] {
+  const out: UnifiedMessage[] = [];
+  for (const m of messages) {
+    const last = out[out.length - 1];
+    if (
+      last?.kind === 'text' &&
+      m.kind === 'text' &&
+      last.turnId === m.turnId &&
+      !last.streaming &&
+      !m.streaming &&
+      !!last.planDoc === !!m.planDoc
+    ) {
+      out[out.length - 1] = { ...last, text: last.text + m.text };
+    } else if (
+      last?.kind === 'thinking' &&
+      m.kind === 'thinking' &&
+      last.turnId === m.turnId &&
+      !last.streaming &&
+      !m.streaming
+    ) {
+      out[out.length - 1] = { ...last, text: last.text + m.text, durationMs: m.durationMs ?? last.durationMs };
+    } else {
+      out.push(m);
+    }
+  }
+  return out;
 }
 
 // ------------------------------------------------------------ history seed
@@ -1939,4 +2264,16 @@ function forkClaudeTranscript(parentEngineSessionId: string): string | undefined
     /* fall through to lazy fork */
   }
   return undefined;
+}
+
+/** 读取 claude --mcp-config JSON 文件的 mcpServers map（遗留合并源；解析失败
+ *  记 warn 并返回 undefined，不阻塞会话创建）。 */
+function readMcpServersFile(path: string, sessionId: string): Record<string, unknown> | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { mcpServers?: Record<string, unknown> };
+    return parsed.mcpServers ?? {};
+  } catch (err) {
+    log.warn('extension.mcp', 'user claudeMcpConfig parse failed, skipped', { path, sessionId }, err);
+    return undefined;
+  }
 }

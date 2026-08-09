@@ -19,7 +19,7 @@ import {
   ClientSideConnection,
   ndJsonStream,
   type Client,
-  type McpServerStdio,
+  type McpServer,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
@@ -39,6 +39,8 @@ import { L } from '../../i18n';
 import { ThinkSplitter } from '../thinkSplitter';
 import { readInlineImage } from '../attachments';
 import { killEngineTree } from '../killTree';
+import { acpMcpServerNames } from '../mcpServerNames';
+import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
@@ -47,6 +49,9 @@ const INIT_TIMEOUT_MS = 30_000;
 
 /** 已知且刻意不渲染的 update kind — 不进兼容审计（不是协议漂移）。 */
 const KNOWN_IGNORED_UPDATES = new Set(['user_message_chunk', 'session_info_update', 'plan_removed']);
+
+/** 权限轴档位全集 — plan 已拆为独立开关（SessionMeta.planMode），不在此列。 */
+const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
 
 /** AskUserQuestion bridge namespace (acp-adapter/src/question.ts). */
 const QUESTION_OPTION_RE = /^q\d+_(opt_\d+|skip)$/;
@@ -58,10 +63,15 @@ export interface KimiAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** plan 独立开关（与 permissionMode 正交）：true = 引擎 modeId 断言 'plan'，
+   *  权限档只记档不发令，退 plan 时恢复断言（kimi ACP 单枚举无法表达 plan+yolo）。 */
+  planMode?: boolean;
   /** Resume an existing engine session instead of creating a new one. */
   resumeSessionId?: string;
   /** 会话没有客户端历史时恢复失败静默降级（空会话无上下文可丢）。 */
   quietResumeFallback?: boolean;
+  /** 回合活性看门狗（分钟）：连续无协议事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
+  turnTimeoutMin?: number;
   /** 无人值守（赛马角色会话）：自动批准权限/计划请求，防无人应答死锁
    * （对齐 ClaudeAdapter unattended；只读约束由 READONLY_GUARD 提示词承载）。 */
   unattended?: boolean;
@@ -69,7 +79,7 @@ export interface KimiAdapterOptions {
   cliEntry?: string;
   /** ACP newSession/resume/fork 的 MCP 服务器注册（browser use 工具服务；
    *  缺省 = []。仅在 settings.browserUse 开时由 SessionManager 注入）。 */
-  mcpServers?: McpServerStdio[];
+  mcpServers?: McpServer[];
 }
 
 interface PendingPermission {
@@ -83,6 +93,10 @@ export class KimiAdapter implements EngineAdapter {
   private turnId = 0;
   private disposed = false;
   private promptActive = false;
+  /** 活性看门狗：回合内连续 N 分钟零协议事件判僵死（cancel 唤回→杀树）。 */
+  private readonly turnWatchdog: TurnWatchdog;
+  /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
+  private watchdogKilling = false;
   /** compact() 触发的 /compact 回合标记 — 见 prompt() 的 compactTurn。 */
   private compactTurnActive = false;
   /** Latest usage_update snapshot — folded into turn.ended stats. */
@@ -102,6 +116,12 @@ export class KimiAdapter implements EngineAdapter {
     private readonly emit: EngineEventSink,
   ) {
     this.mode = opts.permissionMode ?? 'default';
+    this.plan = opts.planMode === true;
+    this.turnWatchdog = new TurnWatchdog(
+      () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
+      (min) => this.onTurnWatchdogFire(min),
+      () => this.onTurnWatchdogKill(),
+    );
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -123,6 +143,8 @@ export class KimiAdapter implements EngineAdapter {
       cwd: this.opts.cwd,
       pid: child.pid,
       resumed: !!this.opts.resumeSessionId,
+      // ACP 通道的 MCP 注入在 newSession 参数而非命令行 — server 名单独带结构化字段。
+      mcpServers: acpMcpServerNames(this.opts.mcpServers),
     });
 
     child.stderr.setEncoding('utf8');
@@ -135,6 +157,15 @@ export class KimiAdapter implements EngineAdapter {
     });
     child.on('exit', (code, signal) => {
       if (this.disposed) return;
+      // 看门狗强杀的预期退出：火灾时已报错；SDK 连接关闭会 reject 在途
+      // prompt 收尾回合，这里只换状态标记（adapter 由 SessionManager 重建续接）。
+      if (this.watchdogKilling) {
+        this.watchdogKilling = false;
+        this.child = undefined;
+        log.warn('engine.kimi', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
+        this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
+        return;
+      }
       log.warn('engine.kimi', 'engine exited unexpectedly', {
         code,
         signal: signal ?? 'none',
@@ -183,6 +214,14 @@ export class KimiAdapter implements EngineAdapter {
         compatAudit.record('kimi', 'rejected-method', 'acp startup setMode', detail);
       });
     }
+    // plan 独立开关：先记权限档（上方 setMode 在 plan 期间只记不发），后进 plan。
+    if (this.plan) {
+      await this.setPlanMode(true).catch((err) => {
+        const detail = errorMessage(err);
+        log.warn('engine.kimi', 'startup setPlanMode failed (acp) — session stays non-plan', { detail });
+        compatAudit.record('kimi', 'rejected-method', 'acp startup setSessionMode(plan)', detail);
+      });
+    }
 
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionId };
@@ -224,6 +263,7 @@ export class KimiAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.turnWatchdog.disarm();
     for (const [id, pending] of this.pendingPermissions) {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
       this.pendingPermissions.delete(id);
@@ -249,6 +289,7 @@ export class KimiAdapter implements EngineAdapter {
     const turnId = ++this.turnId;
     this.splitter.reset();
     this.promptActive = true;
+    this.turnWatchdog.arm();
     this.turnOutputChars = 0;
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
@@ -296,9 +337,32 @@ export class KimiAdapter implements EngineAdapter {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
       this.emit({ type: 'turn.ended', turnId, stopReason: 'error' });
     } finally {
+      this.turnWatchdog.disarm();
       this.promptActive = false;
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
+  }
+
+  /** 看门狗火灾 = 引擎连续 min 分钟零协议输出。session/cancel 是通知
+   *（调用不悬挂，但僵死时无人消费）→ fire-and-forget；宽限未收尾
+   *  由 onTurnWatchdogKill 杀树，SDK 连接关闭 reject 在途 prompt 收尾回合。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.promptActive) return;
+    log.warn('engine.kimi', 'turn watchdog fired — no protocol activity', { idleMin: min, turnId: this.turnId, pid: this.child?.pid });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`kimi 回合无响应（${min} 分钟无活动），已中止`, `kimi turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    void this.cancel().catch(() => undefined);
+  }
+
+  private onTurnWatchdogKill(): void {
+    if (!this.promptActive || !this.child) return;
+    log.warn('engine.kimi', 'cancel failed to recover the turn — killing engine tree', { pid: this.child.pid });
+    this.watchdogKilling = true;
+    killEngineTree(this.child);
   }
 
   async cancel(): Promise<void> {
@@ -347,17 +411,33 @@ export class KimiAdapter implements EngineAdapter {
     }
   }
 
-  /** 客户端权威档位（构造注入 / 最后 setMode 目标）——防引擎回声降级，
+  /** 客户端权威权限档（构造注入 / 最后 setMode 目标）——防引擎回声降级，
    *  对齐 KimiKapAdapter.desiredMode（KAP 曾因顺从 manual 回声丢档，2026-08-03
-   *  赛马 kimi 选手卡审批事故）。 */
+   *  赛马 kimi 选手卡审批事故）。纯审批轴：plan 已拆出，见 plan 字段。 */
   private mode: PermissionMode;
+  /** plan 独立开关（与 mode 正交）：kimi ACP 的 modeId 是单枚举
+   *  （default/plan/auto/yolo），无法表达 plan+yolo —— plan 期间引擎
+   *  modeId='plan'，权限档只记在这里，退 plan 时恢复断言。 */
+  private plan: boolean;
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    await this.requireClient().setSessionMode({ sessionId: this.sessionId, modeId: mode });
+    // plan 期间只记档不发令（引擎单枚举无法同时表达 plan+权限档）——
+    // 权限档留待退 plan 时由 setPlanMode 恢复断言。
+    if (!this.plan) {
+      await this.requireClient().setSessionMode({ sessionId: this.sessionId, modeId: mode });
+    }
     // kimi ACP does not always emit current_mode_update after setSessionMode;
     // anchor the UI/main-process mode here so new sessions do not stay manual.
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: mode, available: AVAILABLE_MODES, planMode: this.plan });
+  }
+
+  /** plan 独立开关（与 setMode 的权限轴正交）：进 plan 断言 'plan'，
+   *  退 plan 恢复断言已记权限档 —— 修复单枚举时代「退 plan 丢 yolo/auto」。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    await this.requireClient().setSessionMode({ sessionId: this.sessionId, modeId: active ? 'plan' : this.mode });
+    this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: active });
   }
 
   /** Native sidechat fork via ACP unstable_forkSession.
@@ -428,6 +508,7 @@ export class KimiAdapter implements EngineAdapter {
   }
 
   private onSessionUpdate(n: SessionNotification): void {
+    this.turnWatchdog.feed();
     const u = n.update as Record<string, unknown> & { sessionUpdate: string };
     const turnId = this.turnId;
     switch (u.sessionUpdate) {
@@ -487,8 +568,16 @@ export class KimiAdapter implements EngineAdapter {
         return;
       }
       case 'current_mode_update': {
-        const mode = String(u.currentModeId ?? '') as PermissionMode;
-        if (mode) this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
+        const reportedId = String(u.currentModeId ?? '');
+        if (!reportedId) return;
+        // 两轴化：'plan' 回声只动 plan 轴，权限轴以适配器记档为准。
+        if (reportedId === 'plan') {
+          this.plan = true;
+          this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: true });
+        } else {
+          this.plan = false;
+          this.emit({ type: 'modes.update', current: reportedId as PermissionMode, available: AVAILABLE_MODES, planMode: false });
+        }
         return;
       }
       case 'usage_update': {
@@ -513,6 +602,7 @@ export class KimiAdapter implements EngineAdapter {
   }
 
   private onRequestPermission(p: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    this.turnWatchdog.feed();
     const requestId = randomUUID();
     const options: PermissionOptionView[] = (p.options ?? []).map((o) => ({
       optionId: o.optionId,
@@ -574,22 +664,29 @@ export class KimiAdapter implements EngineAdapter {
           });
         }
       } else if (id === 'mode') {
-        // 引擎回声与客户端强制档（race/headless 的 auto/yolo/plan）矛盾时以
-        // 客户端为准并重新断言（对齐 KimiKapAdapter.syncModeFromEngine）——
-        // 顺从 default 回声会把 meta 弹回并持久化，重启后永远 manual。
-        const reported = current as PermissionMode;
-        if (this.mode !== 'default' && reported !== this.mode) {
-          this.emit({ type: 'modes.update', current: this.mode, available: values as PermissionMode[] });
-          const mode = this.mode;
-          void this.requireClient()
-            .setSessionMode({ sessionId: this.sessionId, modeId: mode })
-            .catch((err) => {
-              const detail = errorMessage(err);
-              log.warn('engine.kimi', 're-assert mode failed (acp)', { mode, detail });
-              compatAudit.record('kimi', 'rejected-method', 'acp re-assert setSessionMode', detail);
-            });
+        // 两轴化：'plan' 回声只动 plan 轴；其余回声走权限轴。
+        if (current === 'plan') {
+          this.plan = true;
+          this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: true });
         } else {
-          this.emit({ type: 'modes.update', current: reported, available: values as PermissionMode[] });
+          this.plan = false;
+          // 引擎回声与客户端强制档（race/headless 的 auto/yolo）矛盾时以
+          // 客户端为准并重新断言（对齐 KimiKapAdapter.syncModeFromEngine）——
+          // 顺从 default 回声会把 meta 弹回并持久化，重启后永远 manual。
+          const reported = current as PermissionMode;
+          if (this.mode !== 'default' && reported !== this.mode) {
+            this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: false });
+            const mode = this.mode;
+            void this.requireClient()
+              .setSessionMode({ sessionId: this.sessionId, modeId: mode })
+              .catch((err) => {
+                const detail = errorMessage(err);
+                log.warn('engine.kimi', 're-assert mode failed (acp)', { mode, detail });
+                compatAudit.record('kimi', 'rejected-method', 'acp re-assert setSessionMode', detail);
+              });
+          } else {
+            this.emit({ type: 'modes.update', current: reported, available: AVAILABLE_MODES, planMode: false });
+          }
         }
       }
     }

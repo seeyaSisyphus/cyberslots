@@ -41,6 +41,7 @@ import type {
   ToolCallContent,
   UsageInfo,
 } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { readInlineImage } from '../attachments';
 import { L } from '../../i18n';
@@ -51,17 +52,25 @@ import { claudeSpawnEnv, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCu
 
 const INIT_TIMEOUT_MS = 30_000;
 
-/** 权限模式 → Claude Code CLI --permission-mode。
- *  cyberslots 的四档语义向 Claude 的六档映射：
- *   default→default（逐次审批）、plan→plan（只读规划）、
- *   auto→acceptEdits（自动接受编辑，仍走 can_use_tool 便于台账）、
- *   yolo→bypassPermissions（完全放行）。 */
+/** 回合活性看门狗默认无活动分钟数（settings.engineTurnTimeoutMin 覆盖；0 = 关）。 */
+const TURN_WATCHDOG_DEFAULT_MIN = 30;
+/** 看门狗火灾后的 interrupt 宽限：唤得回 result 正常收尾，唤不回杀进程树。 */
+const WATCHDOG_KILL_GRACE_MS = 15_000;
+
+/** 权限档（纯审批轴）→ Claude Code CLI --permission-mode：
+ *   default→default（逐次审批）、auto→acceptEdits（自动接受编辑，仍走
+ *   can_use_tool 便于台账）、yolo→bypassPermissions（完全放行）。 */
 const MODE_MAP: Record<PermissionMode, string> = {
   default: 'default',
-  plan: 'plan',
   auto: 'acceptEdits',
   yolo: 'bypassPermissions',
 };
+
+/** 实际下发给 CLI 的权限模式：plan 是独立开关，开启时引擎置 'plan'
+ * （只读规划），权限档仅记账；关闭即恢复已记档（两轴正交）。 */
+export function effectiveClaudeMode(mode: PermissionMode, plan: boolean): string {
+  return plan ? 'plan' : (MODE_MAP[mode] ?? 'default');
+}
 
 /** 可选模型别名（`claude` 接受别名或全名；启动时静态下发填充选择器）。
  *  custom 槽位是否可用取决于 ANTHROPIC_CUSTOM_MODEL_OPTION，见 readClaudeModelSlugs。 */
@@ -74,6 +83,8 @@ export interface ClaudeAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
+  /** 计划模式独立开关（与权限档正交）：plan 期间引擎置 'plan'，权限档仅记账，退出即恢复。 */
+  planMode?: boolean;
   /** Resume an existing engine session (Claude session UUID). */
   resumeSessionId?: string;
   /** 空会话恢复失败静默降级（无客户端历史时）。 */
@@ -91,12 +102,37 @@ export interface ClaudeAdapterOptions {
   forkFromSessionId?: string;
   /** 额外 MCP 服务器配置文件路径 → --mcp-config（claude 自身的 ~/.claude MCP 仍自动加载）。 */
   mcpConfigPath?: string;
+  /** mcpConfigPath 物化时的合并 mcpServers key 列表（SessionManager 计算，免回读临时文件）；
+   *  undefined = 原样透传用户配置（内容未知）— 仅作 'engine spawned' 日志的结构化字段。 */
+  mcpServerNames?: string[];
+  /** 回合活性看门狗（分钟）：连续无协议事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
+  turnTimeoutMin?: number;
 }
 
 interface PendingPermission {
   resolve: (decision: { behavior: 'allow' | 'deny'; message?: string; updatedInput?: unknown }) => void;
   toolName: string;
   input: unknown;
+}
+
+/** AskUserQuestion 提问流：一次工具调用可携 1-4 个子问题，逐问出卡收集，
+ *  答案收齐后 allow + updatedInput.answers 注入放行（答案原文喂回模型）。
+ *  对齐 KimiKapAdapter 的 QuestionFlow。 */
+interface PendingQuestionFlow {
+  /** CLI control_request 的 request_id（最终 control_response 用）。 */
+  cliRequestId: string;
+  /** 原始工具输入（questions 全量）— 放行时合并 answers 回注。 */
+  input: unknown;
+  questions: Array<{
+    question: string;
+    header?: string;
+    multiSelect: boolean;
+    options: Array<{ label: string; description?: string }>;
+  }>;
+  /** 已收集答案（question 文本 → label 或自定义文本）。 */
+  answers: Record<string, string>;
+  /** 卡片 requestId 前缀（子问题卡 = `${uiId}#${idx}`）。 */
+  uiId: string;
 }
 
 export class ClaudeAdapter implements EngineAdapter {
@@ -106,6 +142,7 @@ export class ClaudeAdapter implements EngineAdapter {
   private disposed = false;
   private promptActive = false;
   private mode: PermissionMode;
+  private plan: boolean;
   private modelId: string;
   private effort: string | undefined;
   /** 已通过 /effort 斜杠命令生效的思考档（避免重复下发）。 */
@@ -117,6 +154,12 @@ export class ClaudeAdapter implements EngineAdapter {
   private readonly stderrTail: string[] = [];
   /** 本回合结束的 resolve（result 事件到达时兑现）。 */
   private turnDone: (() => void) | undefined;
+  /** 活性看门狗计时器：回合内任何协议事件到达即重排；连续超时零事件才火灾。 */
+  private turnWatchdog: NodeJS.Timeout | undefined;
+  /** 看门狗火灾后的 interrupt 宽限计时（唤不回即杀进程树）。 */
+  private watchdogKillTimer: NodeJS.Timeout | undefined;
+  /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
+  private watchdogKilling = false;
   /** compact() 触发的 /compact 回合标记 — 见 prompt() 的 compactPromptActive。 */
   private compactTurnActive = false;
   /** 当前回合是否为 /compact 命令回合（含用户手输）：background 收尾 + 进度提示。 */
@@ -132,6 +175,10 @@ export class ClaudeAdapter implements EngineAdapter {
   private lastApiInputTokens = 0;
   /** 待应答的 can_use_tool 权限请求（requestId → pending）。 */
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  /** AskUserQuestion 提问流（uiId → flow）。 */
+  private readonly questionFlows = new Map<string, PendingQuestionFlow>();
+  /** 子问题卡 requestId（`${uiId}#${idx}`）→ 所属流 + 序号。 */
+  private readonly questionSteps = new Map<string, { flow: PendingQuestionFlow; idx: number }>();
   /** tool_use_id → 前端展示用 toolCallId（保持 upsert 稳定）。 */
   private readonly toolCallSeen = new Set<string>();
   /** Claude 2.1.x Task* 清单（跨回合持久；引擎不推快照，客户端增量聚合）。 */
@@ -140,6 +187,8 @@ export class ClaudeAdapter implements EngineAdapter {
   private readonly pendingTaskCreates = new Map<string, { subject: string; description?: string }>();
   /** Task* 工具调用 id — 其 tool_use/tool_result 不出工具卡（已投射计划面板）。 */
   private readonly taskToolCalls = new Set<string>();
+  /** 子代理（Task 工具）卡状态：parent_tool_use_id（= Task 的 tool_use id）→ 进度/摘要缓冲。 */
+  private readonly subagentCards = new Map<string, ClaudeSubagentCard>();
   /** 本回合累计输出字符数（result 无 usage 时兜底估算）。 */
   private turnOutputChars = 0;
   private lastUsage: UsageInfo | undefined;
@@ -158,6 +207,7 @@ export class ClaudeAdapter implements EngineAdapter {
     private readonly emit: EngineEventSink,
   ) {
     this.mode = opts.permissionMode ?? 'default';
+    this.plan = opts.planMode === true;
     this.modelId = opts.modelId || 'default';
     this.effort = opts.effort || undefined;
     // opts.effort 随 --effort 启动旗标生效（若有），视为已生效初值。
@@ -192,7 +242,7 @@ export class ClaudeAdapter implements EngineAdapter {
     if (this.announcedMeta) return;
     this.announcedMeta = true;
     this.emit({ type: 'models.update', current: this.modelId, available: readClaudeModelSlugs() });
-    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'plan', 'auto', 'yolo'] });
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
   }
 
   private spawnProcess(): void {
@@ -212,6 +262,8 @@ export class ClaudeAdapter implements EngineAdapter {
       cwd: this.opts.cwd,
       pid: child.pid,
       resumed: !!this.opts.resumeSessionId && !this.ownSessionId,
+      // 合并物化配置（--mcp-config）的 server 名走结构化短字段；透传用户配置时缺省省略。
+      mcpServers: this.opts.mcpServerNames,
     });
 
     child.stdout.setEncoding('utf8');
@@ -232,6 +284,15 @@ export class ClaudeAdapter implements EngineAdapter {
     });
     child.on('exit', (code, signal) => {
       if (this.disposed) return;
+      // 看门狗强杀的预期退出：火灾时已向用户报错，这里静默收尾回合；
+      // child 置空，下次 prompt() 按 --resume 自动重开（上下文不丢）。
+      if (this.watchdogKilling) {
+        this.watchdogKilling = false;
+        this.child = undefined;
+        log.warn('engine.claude', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
+        this.finishTurn('error');
+        return;
+      }
       // 空会话静默降级：--resume 目标在引擎侧无落盘（空会话从未对话、或
       // 首条 prompt 因故未送达），无上下文可丢 —— 换新 sessionId 重开进程，
       // 对用户无感（kimi/opencode 已有同款兜底，此处补齐消费）。
@@ -292,7 +353,7 @@ export class ClaudeAdapter implements EngineAdapter {
     ];
     const model = this.resolveModelId();
     if (model) args.push('--model', model);
-    args.push('--permission-mode', MODE_MAP[this.mode] ?? 'default');
+    args.push('--permission-mode', effectiveClaudeMode(this.mode, this.plan));
     if (this.effort) args.push('--effort', this.effort);
     // 额外 MCP 服务器（claude 自身的 ~/.claude MCP 无论如何都自动加载）。
     if (this.opts.mcpConfigPath) args.push('--mcp-config', this.opts.mcpConfigPath);
@@ -314,11 +375,19 @@ export class ClaudeAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    if (this.turnWatchdog) clearTimeout(this.turnWatchdog);
+    if (this.watchdogKillTimer) clearTimeout(this.watchdogKillTimer);
     // 清空待应答权限（拒绝，避免引擎侧永久挂起）。
     for (const [id, pending] of this.pendingPermissions) {
       pending.resolve({ behavior: 'deny', message: 'session disposed' });
       this.pendingPermissions.delete(id);
     }
+    // 提问流同样清账（未收齐的 AskUserQuestion 一律拒绝放行）。
+    for (const [, flow] of this.questionFlows) {
+      this.respondPermission(flow.cliRequestId, { behavior: 'deny', message: 'session disposed' });
+    }
+    this.questionFlows.clear();
+    this.questionSteps.clear();
     if (this.turnDone) {
       this.turnDone();
       this.turnDone = undefined;
@@ -328,6 +397,10 @@ export class ClaudeAdapter implements EngineAdapter {
       this.internalCommandDone();
       this.internalCommandDone = undefined;
     }
+    for (const card of this.subagentCards.values()) {
+      if (card.pending) clearTimeout(card.pending);
+    }
+    this.subagentCards.clear();
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
   }
@@ -358,7 +431,6 @@ export class ClaudeAdapter implements EngineAdapter {
     this.toolCallSeen.clear();
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
-    const startedAt = Date.now();
 
     // 组装 user 消息内容块：文本 + 附件（图片走 image 块，其余走文本引用）。
     const content = this.buildUserContent(text, attachments);
@@ -377,14 +449,9 @@ export class ClaudeAdapter implements EngineAdapter {
         if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
         resolve();
       };
-      // 兜底超时：进程僵死时不永久挂起（30min，与长任务上限对齐）。
-      const timer = setTimeout(() => {
-        if (this.turnDone) {
-          this.emit({ type: 'error', turnId, source: 'client', message: L('claude 回合超时（30min），已中止', 'claude turn timed out (30min) — aborted') });
-          this.finishTurn('error', startedAt);
-        }
-      }, 30 * 60_000);
-      timer.unref?.();
+      // 活性看门狗：非固定 deadline——任何协议事件都在 handleLine 重排计时，
+      // 连续 N 分钟（settings.engineTurnTimeoutMin，0 = 关）零事件才火灾。活跃长回合不触发。
+      this.armTurnWatchdog();
     });
   }
 
@@ -475,14 +542,27 @@ export class ClaudeAdapter implements EngineAdapter {
 
   async setMode(mode: PermissionMode): Promise<void> {
     this.mode = mode;
-    this.emit({ type: 'modes.update', current: mode, available: ['default', 'plan', 'auto', 'yolo'] });
-    if (this.child) {
-      this.send({
-        type: 'control_request',
-        request_id: `mode-${randomUUID().slice(0, 8)}`,
-        request: { subtype: 'set_permission_mode', mode: MODE_MAP[mode] ?? 'default' },
-      });
-    }
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.pushPermissionMode();
+  }
+
+  /** 计划模式独立开关：进 plan 引擎置 'plan'（权限档仅记账）；退 plan
+   *  恢复已记权限档 —— 修复单枚举时代「退 plan 丢 yolo」。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    this.plan = active;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
+    this.pushPermissionMode();
+  }
+
+  /** 下发当前生效的 CLI 权限模式（setMode/setPlanMode 共用）：plan 期间引擎
+   *  保持 'plan'，权限档仅记账；进程未起则下次 spawn 经 buildSpawnArgs 生效。 */
+  private pushPermissionMode(): void {
+    if (!this.child) return;
+    this.send({
+      type: 'control_request',
+      request_id: `mode-${randomUUID().slice(0, 8)}`,
+      request: { subtype: 'set_permission_mode', mode: effectiveClaudeMode(this.mode, this.plan) },
+    });
   }
 
   /** 上下文压缩：走 Claude 原生 /compact 斜杠命令（stream-json 输入实测
@@ -496,7 +576,13 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
-  answerPermission(requestId: string, optionId?: string): void {
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // AskUserQuestion 子问题卡 → 提问流记账（选项 label 或 note 原文）。
+    const step = this.questionSteps.get(requestId);
+    if (step) {
+      this.answerQuestionStep(step, optionId, note);
+      return;
+    }
     const pending = this.pendingPermissions.get(requestId);
     if (!pending) return;
     this.pendingPermissions.delete(requestId);
@@ -532,13 +618,15 @@ export class ClaudeAdapter implements EngineAdapter {
       if (line.startsWith('{')) compatAudit.record('claude', 'parse-error', 'stdout-malformed-json', line);
       return;
     }
+    // 协议活性：任何成功解析的事件都重置回合看门狗（含 control_response 回执）。
+    this.armTurnWatchdog();
     const type = String(ev.type ?? '');
     switch (type) {
       case 'system':
         this.handleSystem(ev);
         return;
       case 'stream_event':
-        this.handleStreamEvent(ev.event as Record<string, unknown> | undefined);
+        this.handleStreamEvent(ev.event as Record<string, unknown> | undefined, str(ev.parent_tool_use_id) || undefined);
         return;
       case 'assistant':
       case 'user':
@@ -659,9 +747,10 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
-  /** stream_event：Anthropic SSE 原始块。只取增量 delta 做流式展示，
+  /** stream_event：Anthropic SSE 原始块。只取增量 delta 做流式展示（子代理转发的
+   *  delta 聚到对应 Task 卡进度行，不进主正文流），
    *  完整块（assistant/user）另走 handleMessage（工具调用/最终文本）。 */
-  private handleStreamEvent(event: Record<string, unknown> | undefined): void {
+  private handleStreamEvent(event: Record<string, unknown> | undefined, subagentId?: string): void {
     if (!event) return;
     // 内部 /effort 等静默命令进行中：不泄露其流式输出。
     if (this.internalCommandDone) return;
@@ -675,11 +764,15 @@ export class ClaudeAdapter implements EngineAdapter {
       const text = String(delta.text ?? '');
       if (text) {
         this.turnOutputChars += text.length;
-        this.emit({ type: 'text.delta', turnId, text });
+        if (subagentId) this.pushSubagentLine(subagentId, text, false, 'text');
+        else this.emit({ type: 'text.delta', turnId, text });
       }
     } else if (dtype === 'thinking_delta') {
       const text = String(delta.thinking ?? '');
-      if (text) this.emit({ type: 'thinking.delta', turnId, text });
+      if (text) {
+        if (subagentId) this.pushSubagentLine(subagentId, text, false, 'think');
+        else this.emit({ type: 'thinking.delta', turnId, text });
+      }
     }
     // input_json_delta（工具参数流）不逐字渲染 — 等 assistant 完整块的 tool_use。
   }
@@ -713,6 +806,8 @@ export class ClaudeAdapter implements EngineAdapter {
         this.emitToolResult(block, turnId);
       } else if (btype === 'text' && role === 'assistant') {
         // 流式 delta 已逐字推送；完整 text 块不重复 emit（防双显）。
+        // 子代理转发的完整 text 块进卡缓冲（收卡摘要兜底；进度行走 delta 滚动窗）。
+        if (subagentId) this.subagentCard(subagentId).textBuf = (this.subagentCard(subagentId).textBuf + String(block.text ?? '')).slice(-4000);
         // plan 模式下的最终文本 = 计划文档，由 stopReason 驱动的 UI 处理。
         return;
       }
@@ -748,10 +843,14 @@ export class ClaudeAdapter implements EngineAdapter {
       this.handleTaskToolUse(id, name, input, turnId);
       return;
     }
+    // Task 工具 = 子代理：登记卡片（后续 parent_tool_use_id 转发事件聚到这张卡）。
+    if (name === 'Task') this.subagentCard(id);
     this.toolCallSeen.add(id);
     // 子代理工具加 ↳ 前缀（时间线里一眼辨认是子代理在干活）。
     const baseTitle = subject ?? name;
     const title = subagentId ? `↳ ${baseTitle}` : baseTitle;
+    // 子代理的工具调用同步投一条卡进度行（立发），主线 ↳ 卡照旧。
+    if (subagentId) this.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool');
     this.emit({
       type: 'tool.upsert',
       turnId,
@@ -829,6 +928,12 @@ export class ClaudeAdapter implements EngineAdapter {
     const id = String(block.tool_use_id ?? '');
     if (!id) return;
     const isError = block.is_error === true;
+    // Task（子代理）收卡：结果文本走下方通用发卡作摘要；这里只清卡片状态。
+    const subCard = this.subagentCards.get(id);
+    if (subCard) {
+      if (subCard.pending) clearTimeout(subCard.pending);
+      this.subagentCards.delete(id);
+    }
     const content = extractResultText(block.content);
     // Task* 工具：已投射计划面板，不出发卡；成功结果合并进清单。
     if (this.taskToolCalls.delete(id)) {
@@ -845,12 +950,52 @@ export class ClaudeAdapter implements EngineAdapter {
     });
   }
 
+  /** 子代理（Task）卡登记（幂等）：Task tool_use 到来即开卡；转发事件防御性补开。 */
+  private subagentCard(taskToolUseId: string): ClaudeSubagentCard {
+    let card = this.subagentCards.get(taskToolUseId);
+    if (card) return card;
+    card = { textBuf: '', deltaBuf: '', lastEmit: 0 };
+    this.subagentCards.set(taskToolUseId, card);
+    return card;
+  }
+
+  /** 子代理活动 → 卡内进度行（节流 300ms 对齐 kimi/codex 子代理卡；force=工具行立发）。
+   *  text/think 走滚动窗取尾行；tool 直接成行。 */
+  private pushSubagentLine(taskToolUseId: string, text: string, force: boolean, source: 'text' | 'think' | 'tool'): void {
+    const card = this.subagentCard(taskToolUseId);
+    let line: string;
+    if (source === 'tool') {
+      line = text;
+    } else {
+      card.deltaBuf = (card.deltaBuf + text).slice(-1000);
+      line = lastLine(card.deltaBuf);
+      if (!line) return;
+    }
+    const clipped = line.slice(0, 160);
+    const emitNow = (): void => {
+      card.lastEmit = Date.now();
+      if (card.pending) {
+        clearTimeout(card.pending);
+        card.pending = undefined;
+      }
+      this.emit({
+        type: 'tool.upsert',
+        turnId: this.turnId,
+        toolCallId: taskToolUseId,
+        content: { progress: { line: clipped } },
+      });
+    };
+    const elapsed = Date.now() - card.lastEmit;
+    if (force || elapsed >= SUBAGENT_PROGRESS_THROTTLE_MS) emitNow();
+    else if (!card.pending) card.pending = setTimeout(emitNow, SUBAGENT_PROGRESS_THROTTLE_MS - elapsed);
+  }
+
   /** control_request(can_use_tool)：权限询问。
    *  优先级：
    *   - yolo / unattended(赛马) → 一律自动放行（防无人值守死锁）；
-   *   - ExitPlanMode 且 交互模式(default/plan) → 弹「计划审批」卡（允许=批准并执行）；
+   *   - ExitPlanMode 且 default 档 → 弹「计划审批」卡（允许=批准并执行）；
    *   - default → 弹普通权限卡；
-   *   - plan/auto(交互) → 自动放行（plan 只读工具 / acceptEdits 编辑）。 */
+   *   - auto(交互) → 自动放行（acceptEdits 编辑自动接受）。 */
   private handleControlRequest(ev: Record<string, unknown>): void {
     const request = ev.request as Record<string, unknown> | undefined;
     const requestId = String(ev.request_id ?? '');
@@ -862,19 +1007,34 @@ export class ClaudeAdapter implements EngineAdapter {
     const toolName = String(request.tool_name ?? '');
     const input = request.input;
     const isExitPlan = /^exit_?plan_?mode$/i.test(toolName);
+    // AskUserQuestion = 模型结构化提问（1-4 问，选项 2-4 个 + Other 自定义）：
+    // 交互模式（含 yolo）一律出提问卡 —— 提问不是权限门，bypassPermissions 的
+    // CLI 也照常发 can_use_tool（探针实测）；yolo 自动放行会让模型收到空答案
+    //（「用户没有回答问题」事故根因）。逐问收集后 allow + updatedInput.answers
+    // 注入 —— 答案原文（选项 label 或自定义文本）喂回模型。
+    // 仅无人值守（赛马）自动空答放行（不造假答案、防死锁）。
+    if (toolName === 'AskUserQuestion') {
+      if (this.opts.unattended) {
+        this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
+        return;
+      }
+      this.surfaceQuestionFlow(requestId, input);
+      return;
+    }
     // 无人值守（赛马）或 yolo：一律自动放行（含计划审批）。
     if (this.mode === 'yolo' || this.opts.unattended) {
       this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
       return;
     }
-    // ExitPlanMode 在交互模式（default/plan）下 = 计划审批门：弹专门卡让用户
-    // 拍板后才退出 plan 模式执行（允许=批准，拒绝=继续停在 plan）。
-    if (isExitPlan && (this.mode === 'default' || this.mode === 'plan')) {
+    // ExitPlanMode 在 default 档（plan 开）= 计划审批门：弹专门卡让用户拍板后
+    // 才退出 plan 模式执行（允许=批准，拒绝=继续停在 plan）。plan+auto/yolo
+    // 落下方非 default 自动放行分支 —— 与旧 auto 档行为一致。
+    if (isExitPlan && this.mode === 'default') {
       this.surfacePermission(requestId, toolName, input, L('批准计划并开始执行？', 'Approve the plan and start executing?'));
       return;
     }
-    // 非 default（即 plan/auto交互）且非 ExitPlanMode：自动放行
-    // （plan 只读工具无写入风险 / acceptEdits 编辑自动接受）。
+    // 非 default（auto 档）且非 ExitPlanMode 审批门：自动放行
+    //（plan 开启时只读工具无写入风险 / acceptEdits 编辑自动接受）。
     if (this.mode !== 'default') {
       this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
       return;
@@ -913,6 +1073,113 @@ export class ClaudeAdapter implements EngineAdapter {
     });
   }
 
+  // ------------------------------------------------------ AskUserQuestion
+
+  /** AskUserQuestion → 逐问出提问卡。结构不符（旧版/异常输入）退回普通权限卡兜底。 */
+  private surfaceQuestionFlow(cliRequestId: string, input: unknown): void {
+    const raw = input && typeof input === 'object' ? (input as Record<string, unknown>).questions : undefined;
+    const questions: PendingQuestionFlow['questions'] = [];
+    for (const item of (Array.isArray(raw) ? raw : []).slice(0, 4)) {
+      const q = item as Record<string, unknown>;
+      const options = (Array.isArray(q.options) ? q.options : [])
+        .slice(0, 4)
+        .map((o) => {
+          const opt = o as Record<string, unknown>;
+          return { label: String(opt.label ?? ''), description: opt.description == null ? undefined : String(opt.description) };
+        })
+        .filter((o) => !!o.label);
+      const question = String(q.question ?? '');
+      if (!question || options.length < 2) continue;
+      questions.push({
+        question,
+        header: q.header == null ? undefined : String(q.header),
+        multiSelect: q.multiSelect === true,
+        options,
+      });
+    }
+    if (questions.length === 0) {
+      this.surfacePermission(cliRequestId, 'AskUserQuestion', input, L('模型提问', 'Model question'));
+      return;
+    }
+    const flow: PendingQuestionFlow = { cliRequestId, input, questions, answers: {}, uiId: randomUUID() };
+    this.questionFlows.set(flow.uiId, flow);
+    this.surfaceQuestionStep(flow, 0);
+  }
+
+  /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
+  private surfaceQuestionStep(flow: PendingQuestionFlow, idx: number): void {
+    const q = flow.questions[idx]!;
+    const requestId = `${flow.uiId}#${idx}`;
+    this.questionSteps.set(requestId, { flow, idx });
+    const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
+    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    // header + 选项说明进富正文区（对照 KAP question 的 header/body 展示）。
+    const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+      .filter(Boolean)
+      .join('\n');
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: true,
+      // 多选题（multiSelect）标记给渲染层：出复选卡，确认回 optionId 数组。
+      multiSelect: q.multiSelect,
+      // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
+      canBack: idx > 0,
+      title: `${prefix}${q.question}`,
+      body: detail || undefined,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+  }
+
+  /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单拒绝（CLI 无
+   *  部分作答语义，对齐 TUI Esc 取消）；收齐后 allow + answers 注入放行。 */
+  private answerQuestionStep(step: { flow: PendingQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
+    const { flow, idx } = step;
+    const requestId = `${flow.uiId}#${idx}`;
+    const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
+    // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按取消兜底。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questionSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceQuestionStep(flow, idx - 1);
+        return;
+      }
+      optionId = undefined;
+    }
+    this.questionSteps.delete(requestId);
+    if (!noteText && (!optionId || optionId === 'skip')) {
+      // 多问流程在第 N 问取消：清掉整单（含未出卡步骤）。
+      for (const [id, s] of [...this.questionSteps]) {
+        if (s.flow === flow) this.questionSteps.delete(id);
+      }
+      this.questionFlows.delete(flow.uiId);
+      this.respondPermission(flow.cliRequestId, {
+        behavior: 'deny',
+        message: optionId === 'skip' ? L('用户跳过', 'User skipped') : L('用户取消', 'User cancelled'),
+      });
+      this.emit({ type: 'permission.resolved', requestId, optionId });
+      if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
+      return;
+    }
+    // 多选：选项 label 集 join 成单值（claude answers 是 question→string 形态）。
+    flow.answers[flow.questions[idx]!.question] = noteText ?? (Array.isArray(optionId) ? optionId.join(', ') : String(optionId));
+    this.emit({ type: 'permission.resolved', requestId, optionId });
+    if (idx + 1 < flow.questions.length) {
+      this.surfaceQuestionStep(flow, idx + 1);
+      return;
+    }
+    // 收齐 → allow + updatedInput.answers 注入（答案原文喂回模型）。
+    this.questionFlows.delete(flow.uiId);
+    const input = flow.input && typeof flow.input === 'object' ? (flow.input as Record<string, unknown>) : {};
+    this.respondPermission(flow.cliRequestId, { behavior: 'allow', updatedInput: { ...input, answers: flow.answers } });
+    if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
+  }
+
   private handleResult(ev: Record<string, unknown>): void {
     this.captureSession(ev.session_id);
     // 内部静默命令（/effort 等）的 result：兼现其等待，不当真回合收尾（不发 turn.ended）。
@@ -937,6 +1204,8 @@ export class ClaudeAdapter implements EngineAdapter {
     const totalInput = (num(u.input_tokens) ?? 0) + cacheRead + (num(u.cache_creation_input_tokens) ?? 0);
     const output = num(u.output_tokens) ?? 0;
     const usage: UsageInfo = {
+      // num_turns = 本回合 agentic 轮数（≈ 真实 API 调用次数），让请求数口径对齐 codex/opencode。
+      apiCalls: num(ev.num_turns) || undefined,
       inputTokens: totalInput || undefined,
       outputTokens: num(u.output_tokens),
       cachedInputTokens: cacheRead || undefined,
@@ -975,8 +1244,54 @@ export class ClaudeAdapter implements EngineAdapter {
     this.finishTurn(stopReason, undefined, usage, durationMs);
   }
 
+  /** （重）武装回合活性看门狗：清零重排；无进行中回合或超时为 0 则撤防。 */
+  private armTurnWatchdog(): void {
+    if (this.turnWatchdog) clearTimeout(this.turnWatchdog);
+    this.turnWatchdog = undefined;
+    if (!this.turnDone) return;
+    const min = this.opts.turnTimeoutMin ?? TURN_WATCHDOG_DEFAULT_MIN;
+    if (min <= 0) return; // 0 = 关闭看门狗
+    this.turnWatchdog = setTimeout(() => this.onTurnWatchdogFire(min), min * 60_000);
+    this.turnWatchdog.unref?.();
+  }
+
+  /** 看门狗火灾 = 引擎连续 min 分钟零协议输出（真僵死；活跃长回合不会到这）。
+   *  先 interrupt 唤回 —— 卡死的 MCP 工具/长命令可被打断让 result 正常收尾（'interrupted'）；
+   *  宽限内唤不回杀进程树，exit 静默收尾，下次提问 --resume 重开。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.turnDone) return;
+    log.warn('engine.claude', 'turn watchdog fired — no protocol activity', {
+      idleMin: min,
+      turnId: this.turnId,
+      pid: this.child?.pid,
+    });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`claude 回合无响应（${min} 分钟无活动），已中止`, `claude turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    this.sendInterrupt();
+    this.watchdogKillTimer = setTimeout(() => {
+      this.watchdogKillTimer = undefined;
+      if (!this.turnDone || !this.child) return;
+      log.warn('engine.claude', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
+      this.watchdogKilling = true;
+      killEngineTree(this.child);
+    }, WATCHDOG_KILL_GRACE_MS);
+    this.watchdogKillTimer.unref?.();
+  }
+
   /** 统一的回合收尾：推 turn.ended 并兼现 turnDone。 */
   private finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number): void {
+    if (this.turnWatchdog) {
+      clearTimeout(this.turnWatchdog);
+      this.turnWatchdog = undefined;
+    }
+    if (this.watchdogKillTimer) {
+      clearTimeout(this.watchdogKillTimer);
+      this.watchdogKillTimer = undefined;
+    }
     if (!this.promptActive && !this.turnDone) return;
     const finalUsage = usage ?? this.lastUsage ?? (this.turnOutputChars ? { outputTokens: estimateTokens(this.turnOutputChars), approx: true } : undefined);
     this.emit({
@@ -1028,6 +1343,9 @@ function mapToolKind(name: string): string {
 /** 从工具参数提取展示主体（命令行 / 文件路径 / 查询词）。 */
 function toolSubject(name: string, input: Record<string, unknown>): string | undefined {
   const kind = mapToolKind(name);
+  const tn = name.toLowerCase();
+  // Task（子代理）：标题取任务描述，退而取代理类型（否则满屏都是 "Task"）。
+  if (tn === 'task') return str(input.description) ?? str(input.subagent_type);
   if (kind === 'execute') return str(input.command) ?? str(input.cmd);
   const known = str(input.file_path) ?? str(input.path) ?? str(input.notebook_path) ?? str(input.pattern) ?? str(input.query) ?? str(input.url);
   if (known) return known;
@@ -1050,6 +1368,28 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
     if (cmd) out.text = cmd;
   }
   return out.text || out.diff ? out : undefined;
+}
+
+const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
+
+/** 子代理（Task 工具）卡状态。 */
+interface ClaudeSubagentCard {
+  /** 完整 text 块累计 — 收卡摘要兜底（收卡优先用 tool_result 文本）。 */
+  textBuf: string;
+  /** delta 滚动窗 — 进度行取尾行。 */
+  deltaBuf: string;
+  lastEmit: number;
+  pending?: NodeJS.Timeout;
+}
+
+/** 滚动缓冲的最后一个非空行（进度行数据源，对齐 kimi/codex 子代理卡）。 */
+function lastLine(buf: string): string {
+  const lines = buf.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const t = lines[i]!.trim();
+    if (t) return t;
+  }
+  return '';
 }
 
 /** tool_result content 可能是字符串或块数组 — 抽出文本。 */

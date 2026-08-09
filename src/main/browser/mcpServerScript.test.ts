@@ -123,8 +123,14 @@ describe('MCP server 脚本（stdio → HTTP 转发）', () => {
       expect(lastCall.sessionId).toBe('sess-1');
       expect(lastCall.authed).toBe(true);
 
-      // 未知方法 → -32601。
+      // 状态资源：在线探测应答非空（防模型以 resources 为空误判 tools 缺失）；
+      // 仍未知的方法 → -32601。
       proc.send({ jsonrpc: '2.0', id: 4, method: 'resources/list' });
+      const res = await proc.next();
+      const resources = (res.result as { resources: Array<{ uri: string }> }).resources;
+      expect(resources.map((r) => r.uri)).toEqual(['cyberslots://browser/status']);
+
+      proc.send({ jsonrpc: '2.0', id: 5, method: 'bogus/method' });
       const unknown = await proc.next();
       expect(unknown.error?.message).toContain('Method not found');
     } finally {

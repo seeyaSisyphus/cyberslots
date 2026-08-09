@@ -233,6 +233,8 @@ function WorkedFor({
           <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
         )}
       </button>
+      {/* codex 同款：折叠行下方的通宽分隔线，把「过程折叠区」与回合结论正文分开 */}
+      <div className="mt-2 border-t border-line" />
       <Collapsible open={open}>
         <div className="mt-2 flex flex-col gap-3">
           {items.map((it) =>

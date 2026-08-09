@@ -1,16 +1,19 @@
 /**
  * browser use 工具策略层 —— 纯函数、无 electron/playwright 依赖（vitest 直测）。
  *
- * 设计要点（对应方案 Phase 1/2）：
- * - 工具原语 schema 对齐 chrome-devtools-mcp（navigate_page / click / fill /
- *   scroll_page / take_screenshot / evaluate_script / list_pages）；
+ * 设计要点（对应方案 Phase 1/2 + 性能/省 token 升级）：
+ * - 工具原语 schema 对齐 chrome-devtools-mcp / playwright-mcp（navigate_page /
+ *   snapshot / find / click / fill / fill_form / scroll_page / take_screenshot /
+ *   evaluate_script / list_pages）；
  * - 动作分级以本文件的 schema 元数据（tier 字段）声明，不在事件流上做
  *   toolName 字符串匹配；
  * - 上下文预算硬约束集中在 BUDGET 常量：eval 结果截断、截图压缩参数、
- *   确认文本长度上限；页面正文/DOM 根本不采集（无 snapshot 工具）。
+ *   确认文本长度上限、snapshot 40000 字符硬上限、find 结果上限；
+ *   页面正文只经 snapshot（压缩可访问性树，属性白名单 + 单值截断 +
+ *   password value 剥离）有限下发，find 引导大页面免整份回灌。
  */
 
-import type { BrowserToolTier } from '@shared/types';
+import type { BrowserToolTier, PermissionMode } from '@shared/types';
 
 // ---------------------------------------------------------- 上下文预算
 
@@ -25,6 +28,12 @@ export const BUDGET = {
   screenshotQuality: 50,
   /** 面板/卡片里的截图 data URL 字符上限（超出丢弃并记 warn）。 */
   screenshotDataUrlMaxChars: 600_000,
+  /** snapshot 工具输出的字符硬上限（超限截断并附 page_info 提示）。 */
+  snapshotMaxChars: 40_000,
+  /** snapshot 单属性值字符上限（超出截断）。 */
+  snapshotValueMaxChars: 100,
+  /** find 工具返回的字符上限（匹配行 ±3 行上下文的总量）。 */
+  findResultMaxChars: 4_000,
 } as const;
 
 export function truncate(text: string, max: number): string {
@@ -44,6 +53,18 @@ export interface BrowserToolDef {
   inputSchema: Record<string, unknown>;
 }
 
+/** includeSnapshot 可选参数（动作类工具共用：默认 false，不回灌快照）。 */
+const INCLUDE_SNAPSHOT_PROP = {
+  type: 'boolean',
+  description: 'Append a fresh accessibility snapshot of the page to the result (default false).',
+} as const;
+
+/** uid 可选参数（click/fill/fill_form 共用：snapshot 分配的元素编号，优先于 selector）。 */
+const UID_PROP = {
+  type: 'number',
+  description: 'uid of the element from the latest snapshot; takes precedence over selector. Fails with a re-snapshot hint when stale.',
+} as const;
+
 export const BROWSER_TOOLS: BrowserToolDef[] = [
   {
     name: 'navigate_page',
@@ -56,26 +77,89 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     },
   },
   {
-    name: 'click',
-    tier: 'write',
-    description: 'Click an element located by CSS selector.',
+    name: 'snapshot',
+    tier: 'read',
+    description:
+      'Capture a compressed accessibility-tree snapshot of the current page: indented lines of `uid=N role "name" attr=...`. ' +
+      'uids stay stable across snapshots and can be passed to click/fill/fill_form. Large pages are truncated at 40000 chars — ' +
+      'scroll and re-snapshot, use find on the latest snapshot, or pass target (uid) to snapshot a subtree only.',
     inputSchema: {
       type: 'object',
-      properties: { selector: { type: 'string', description: 'CSS selector of the element to click.' } },
-      required: ['selector'],
+      properties: {
+        depth: { type: 'number', description: 'Max rendered tree depth (indent levels).' },
+        target: { type: 'number', description: 'uid of a subtree root; snapshot only that subtree.' },
+        interestingOnly: { type: 'boolean', description: 'Omit non-informative container nodes (default true).' },
+      },
+    },
+  },
+  {
+    name: 'find',
+    tier: 'read',
+    description:
+      'Search the latest snapshot text by case-insensitive substring or regex and return only matching lines with ±3 lines of context. ' +
+      'PREFER this over fetching a fresh full snapshot when locating something on a large page. Requires a prior snapshot call.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Text or regex pattern to search for.' },
+        regex: { type: 'boolean', description: 'Treat query as a regular expression (default false).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'click',
+    tier: 'write',
+    description: 'Click an element located by uid (from snapshot, preferred) or CSS selector.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        uid: UID_PROP,
+        selector: { type: 'string', description: 'CSS selector of the element to click.' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
+      },
     },
   },
   {
     name: 'fill',
     tier: 'write',
-    description: 'Type text into an input/textarea located by CSS selector (replaces existing value).',
+    description: 'Type text into an input/textarea located by uid (from snapshot, preferred) or CSS selector (replaces existing value).',
     inputSchema: {
       type: 'object',
       properties: {
+        uid: UID_PROP,
         selector: { type: 'string', description: 'CSS selector of the input element.' },
         value: { type: 'string', description: 'Text to enter.' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
-      required: ['selector', 'value'],
+      required: ['value'],
+    },
+  },
+  {
+    name: 'fill_form',
+    tier: 'write',
+    description:
+      'Fill multiple form fields in a single call (each field: uid or selector + value). ' +
+      'PREFER this over multiple separate fill calls when several fields must be filled.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fields: {
+          type: 'array',
+          description: 'Fields to fill, in order.',
+          items: {
+            type: 'object',
+            properties: {
+              uid: UID_PROP,
+              selector: { type: 'string', description: 'CSS selector of the input element.' },
+              value: { type: 'string', description: 'Text to enter.' },
+            },
+            required: ['value'],
+          },
+        },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
+      },
+      required: ['fields'],
     },
   },
   {
@@ -87,6 +171,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       properties: {
         direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
         amount: { type: 'number', description: 'Pixels to scroll (default 600).' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ['direction'],
     },
@@ -103,14 +188,19 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     description: 'Evaluate a JavaScript expression in the page and return its (truncated) result.',
     inputSchema: {
       type: 'object',
-      properties: { script: { type: 'string', description: 'JavaScript expression to evaluate.' } },
+      properties: {
+        script: { type: 'string', description: 'JavaScript expression to evaluate.' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
+      },
       required: ['script'],
     },
   },
   {
     name: 'list_pages',
     tier: 'read',
-    description: 'List open tabs (index, url, title, active) of the managed browser.',
+    description:
+      'List pages of this session (index, url, title, active, origin): managed browser tabs (origin="browser") ' +
+      'plus CDP-attached desktop app windows (origin="app", with app label).',
     inputSchema: { type: 'object', properties: {} },
   },
 ];
@@ -164,6 +254,77 @@ export function decideGate(def: BrowserToolDef, args: Record<string, unknown>, n
   return { decision: 'approve', reason: '写动作必须经用户审批' };
 }
 
+// ---------------------------------------------------------- 本会话允许（审批记忆）与免审批档
+
+/** 审批记忆容量上限（超出 FIFO 淘汰，防膨胀）。 */
+export const GRANT_MEMORY_MAX = 500;
+
+/**
+ * 「本会话允许」授权记忆键（粒度决定放行范围）：
+ * - write 工具：`${sessionId}|tool:${def.name}`（按工具粒度 —— 允许 click ≠
+ *   允许 evaluate_script）；
+ * - navigate 白名单外：`${sessionId}|nav:${host}`（URL 取小写主机名；非法 URL
+ *   不可归键，永远逐次审批）；
+ * - read → undefined（本就不审批，无需记忆）。
+ */
+export function grantKey(sessionId: string, def: BrowserToolDef, args: Record<string, unknown>): string | undefined {
+  if (def.tier === 'write') return `${sessionId}|tool:${def.name}`;
+  if (def.tier === 'navigate') {
+    const url = typeof args.url === 'string' ? args.url : '';
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      return host ? `${sessionId}|nav:${host}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/** 免审批档判定：仅明确的免审批档（auto/yolo，与引擎适配器口径一致）且不在 plan
+ *  期间通透；default 及 plan（只读意图）一律照旧审批。plan 已拆为独立开关（2026-08）。 */
+export function isAutoApproveMode(mode: PermissionMode | undefined, planMode?: boolean): boolean {
+  return planMode !== true && (mode === 'auto' || mode === 'yolo');
+}
+
+/** 「本会话允许」授权记忆：内存 Map（不持久化，stop 时清空、releaseSession
+ *  按 `${sessionId}|` 前缀清键），cap GRANT_MEMORY_MAX 条、超出 FIFO 淘汰。 */
+export class GrantMemory {
+  private readonly granted = new Map<string, true>();
+
+  has(key: string): boolean {
+    return this.granted.has(key);
+  }
+
+  add(key: string): void {
+    if (this.granted.has(key)) return;
+    if (this.granted.size >= GRANT_MEMORY_MAX) {
+      const oldest = this.granted.keys().next().value;
+      if (oldest !== undefined) this.granted.delete(oldest);
+    }
+    this.granted.set(key, true);
+  }
+
+  clear(): void {
+    this.granted.clear();
+  }
+
+  /** 按键前缀删除（会话回收：`${sessionId}|` 前缀的键全部失效）；返回清理条数。 */
+  deletePrefix(prefix: string): number {
+    let removed = 0;
+    for (const key of this.granted.keys()) {
+      if (!key.startsWith(prefix)) continue;
+      this.granted.delete(key);
+      removed++;
+    }
+    return removed;
+  }
+
+  get size(): number {
+    return this.granted.size;
+  }
+}
+
 // ---------------------------------------------------------- 敏感字段
 
 const SENSITIVE_RE = /pass(word)?|pwd|cvv|cvc|cc[-_]|credit|card|pay(ment)?|alipay|wechat|银行|支付|密码/i;
@@ -180,15 +341,35 @@ export function isSensitiveTarget(attrs: Record<string, string | null | undefine
 /** 动作的人类可读摘要 —— 输入文本只给长度，绝不携带内容（日志与审批卡
  *  共用同一摘要，天然满足「正文不落盘」。 */
 export function summarizeArgs(tool: string, args: Record<string, unknown>): string {
-  const sel = typeof args.selector === 'string' ? args.selector : undefined;
+  const target = formatTarget(args);
   switch (tool) {
     case 'navigate_page':
       return `导航 → ${typeof args.url === 'string' ? args.url : '(无效 URL)'}`;
+    case 'snapshot': {
+      const bits: string[] = [];
+      if (typeof args.depth === 'number') bits.push(`depth=${args.depth}`);
+      if (typeof args.target === 'number') bits.push(`target=uid${args.target}`);
+      if (args.interestingOnly === false) bits.push('全量');
+      return `快照${bits.length ? `（${bits.join(' ')}）` : ''}`;
+    }
+    case 'find': {
+      const len = typeof args.query === 'string' ? args.query.length : 0;
+      return `查找${args.regex === true ? '正则' : '文本'}（${len} 字符）`;
+    }
     case 'click':
-      return `点击 ${sel ?? '(无选择器)'}`;
+      return `点击 ${target}`;
     case 'fill': {
       const len = typeof args.value === 'string' ? args.value.length : 0;
-      return `输入 ${sel ?? '(无选择器)'}（${len} 字符）`;
+      return `输入 ${target}（${len} 字符）`;
+    }
+    case 'fill_form': {
+      const fields = Array.isArray(args.fields) ? args.fields : [];
+      const targets = fields
+        .slice(0, 3)
+        .map((f) => formatTarget((f ?? {}) as Record<string, unknown>))
+        .join(', ');
+      const more = fields.length > 3 ? ` 等` : '';
+      return `批量填写 ${fields.length} 个字段（${targets}${more}）`;
     }
     case 'scroll_page':
       return `滚动 ${String(args.direction ?? 'down')} ${typeof args.amount === 'number' ? args.amount : 600}px`;
@@ -203,4 +384,11 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
     default:
       return tool;
   }
+}
+
+/** 动作目标摘要：uid 或 selector（uid 优先，与执行语义一致）。 */
+function formatTarget(args: Record<string, unknown>): string {
+  if (typeof args.uid === 'number') return `uid=${args.uid}`;
+  if (typeof args.selector === 'string' && args.selector) return args.selector;
+  return '(无目标)';
 }

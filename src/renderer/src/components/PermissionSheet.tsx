@@ -2,16 +2,20 @@
  * PermissionSheet — bottom sheet for pending authorization / ask-user
  * requests (slides up above the composer, codex style). The chat stream
  * keeps only a compact historical record; actions live here.
+ * 授权卡可「稍后决定」收起（不答复引擎，回合保持等待），底部待批复条点击恢复。
  *
  * ask_user 卡片仿 ChatGPT "Asking questions" 风格：卡片外一行灰色小字
  * 标签；卡内为问题标题 + 分页器 + 关闭按钮，选项是带序号圆圈的纵向
- * 列表（整行点击作答），底部是补充说明输入行与 Skip 按钮。reject 类
- * 选项（kimi 桥接自带的 Skip）不进列表，映射为右下角 Skip 按钮。
+ * 列表（单选整行点击作答；多选题出复选框，底部「确认」按数组作答），
+ * 底部是补充说明输入行与 Skip 按钮。reject 类选项（kimi 桥接自带的
+ * Skip）不进列表，映射为右下角 Skip 按钮。
  */
 
 import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
+  Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   KeyRound,
@@ -22,6 +26,7 @@ import {
 } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 
@@ -35,18 +40,46 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
   // 必须用自己的 sessionId 应答 — store.answerPermission 只看
   // activeSessionId，在 sidechat 面板里会把答复发给主会话，导致分支
   // 授权永远无响应（e2e 实测死锁根因）。
-  const answer = (requestId: string, optionId?: string): void => {
+  const answer = (requestId: string, optionId?: string | string[]): void => {
     void window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId });
   };
-  const pending = useMemo(
+  const pendingAll = useMemo(
     () =>
       (messages ?? []).filter(
         (m): m is Decision => (m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined,
       ),
     [messages],
   );
+  // 「稍后决定」收起的卡不进弹层（不答复引擎，回合保持等待）；
+  // 全部收起时留一条待批复条，点击恢复。
+  const snoozed = useChatStore((s) => s.snoozedDecisions[sessionId]);
+  const snoozedSet = useMemo(() => new Set(snoozed ?? []), [snoozed]);
+  const pending = useMemo(() => pendingAll.filter((m) => !snoozedSet.has(m.requestId)), [pendingAll, snoozedSet]);
+  const snoozedPending = useMemo(() => pendingAll.filter((m) => snoozedSet.has(m.requestId)), [pendingAll, snoozedSet]);
   const [index, setIndex] = useState(0);
-  if (pending.length === 0) return null;
+  if (pending.length === 0) {
+    const first = snoozedPending[0];
+    if (!first) return null;
+    return (
+      <div className="shrink-0 px-6 pb-2">
+        <div className="mx-auto max-w-3xl">
+          <div className="flex items-baseline gap-2.5 rounded-xl border border-line bg-bg-panel px-3.5 py-2 shadow-lg">
+            <KeyRound size={13} className="shrink-0 self-center text-warn" />
+            <span className="min-w-0 flex-1 truncate text-ui leading-[20px] text-ink-soft">
+              {first.kind === 'permission' ? first.title : first.question}
+              {snoozedPending.length > 1 ? ` · +${snoozedPending.length - 1}` : ''}
+            </span>
+            <button
+              onClick={() => useChatStore.getState().resumeDecisions(sessionId)}
+              className="shrink-0 self-center rounded-full border border-line px-3 py-0.5 text-[12px] font-medium leading-[14px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('resumeApproval')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const clamped = Math.min(index, pending.length - 1);
   const current = pending[clamped]!;
@@ -86,15 +119,33 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
             onAnswer={(optionId) => answer(current.requestId, optionId)}
             onDismiss={() => answer(current.requestId)}
             onNote={(text) => {
-              // 原文先以 Other: … 留档到消息记录，再取消当前提问（模型收到
-              // dismiss），补充说明排入队列，回合结束后由 store 自动派发。
+              // 原文先以 Other: … 留档到消息记录。KAP questions / claude
+              // AskUserQuestion / codex request_user_input / opencode
+              // question.asked 原生支持自由文本答案（答案原文喂回模型）→
+              // 原文直接作答；其余通道无此能力 → 维持降级：取消当前提问
+              //（模型收到 dismiss），原文排入队列，回合结束后由 store 自动派发。
               useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
-              answer(current.requestId);
-              useChatStore.getState().enqueueTo(sessionId, text);
+              const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
+              const native =
+                meta?.kimiChannel === 'kap' ||
+                meta?.engine === 'claude' ||
+                meta?.engine === 'codex' ||
+                meta?.engine === 'opencode';
+              if (native) {
+                void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: current.requestId, note: text });
+              } else {
+                answer(current.requestId);
+                useChatStore.getState().enqueueTo(sessionId, text);
+              }
             }}
           />
         ) : (
-          <ApprovalCard msg={current} pager={pager} onAnswer={(optionId) => answer(current.requestId, optionId)} />
+          <ApprovalCard
+            msg={current}
+            pager={pager}
+            onAnswer={(optionId) => answer(current.requestId, optionId)}
+            onSnooze={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
+          />
         )}
       </div>
     </div>
@@ -113,7 +164,7 @@ function QuestionCard({
 }: {
   msg: Extract<UnifiedMessage, { kind: 'ask_user' }>;
   pager: ReactNode;
-  onAnswer: (optionId: string) => void;
+  onAnswer: (optionId: string | string[]) => void;
   onDismiss: () => void;
   onNote: (text: string) => void;
 }): JSX.Element {
@@ -122,6 +173,22 @@ function QuestionCard({
   const choices = msg.options.filter((o) => !o.kind.startsWith('reject'));
   const skipOption = msg.options.find((o) => o.kind.startsWith('reject'));
   const skip = (): void => (skipOption ? onAnswer(skipOption.optionId) : onDismiss());
+  // 多选题（模型声明）：选项变复选，确认后按数组作答；单选维持点选即答。
+  const multi = msg.multiSelect === true;
+  const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (id: string): void =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const confirmMulti = (): void => {
+    // 按选项原始顺序回 id 集（与模型给的选项顺序对齐）。
+    const ids = choices.filter((o) => selected.has(o.optionId)).map((o) => o.optionId);
+    if (ids.length === 0) return;
+    onAnswer(ids);
+  };
   const submitNote = (): void => {
     const text = note.trim();
     if (!text) return;
@@ -137,9 +204,18 @@ function QuestionCard({
         {t('modelQuestion')}
       </div>
       <div className="animate-[sheet-in_.18s_ease-out] rounded-2xl border border-line bg-bg-panel shadow-lg">
-        {/* 头部：问题标题 + 分页器 + 关闭（取消提问） */}
+        {/* 头部：问题标题 + 回上一题（多问流程）+ 分页器 + 关闭（取消提问） */}
         <div className="flex items-start gap-2 px-4 pb-2 pt-3.5">
           <div className="min-w-0 flex-1 text-[14px] font-semibold leading-snug">{msg.question}</div>
+          {msg.canBack === true && (
+            <button
+              onClick={() => onAnswer(ASK_BACK_OPTION_ID)}
+              title={t('prevQuestion')}
+              className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ChevronLeft size={15} />
+            </button>
+          )}
           {pager}
           <button
             onClick={onDismiss}
@@ -157,21 +233,28 @@ function QuestionCard({
           </pre>
         )}
 
-        {/* 选项列表：序号圆圈 + 名称，整行点击作答，hover 浮出箭头 */}
+        {/* 选项列表：序号圆圈 + 名称；单选整行点击作答，多选复选后确认 */}
         <div className="space-y-1 px-2.5">
-          {choices.map((o, i) => (
-            <button
-              key={o.optionId}
-              onClick={() => onAnswer(o.optionId)}
-              className="group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-bg-hover"
-            >
-              <span className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-line text-[11px] text-ink-faint transition group-hover:border-ink-faint group-hover:text-ink-soft">
-                {i + 1}
-              </span>
-              <span className="min-w-0 flex-1 truncate text-ui font-medium">{o.name}</span>
-              <ChevronRight size={14} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-            </button>
-          ))}
+          {choices.map((o, i) => {
+            const checked = multi && selected.has(o.optionId);
+            return (
+              <button
+                key={o.optionId}
+                onClick={() => (multi ? toggle(o.optionId) : onAnswer(o.optionId))}
+                className={`group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-bg-hover ${checked ? 'bg-bg-hover' : ''}`}
+              >
+                <span
+                  className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border text-[11px] transition ${
+                    checked ? 'border-accent bg-accent text-white' : 'border-line text-ink-faint group-hover:border-ink-faint group-hover:text-ink-soft'
+                  }`}
+                >
+                  {checked ? <Check size={12} /> : i + 1}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-ui font-medium">{o.name}</span>
+                {!multi && <ChevronRight size={14} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />}
+              </button>
+            );
+          })}
         </div>
 
         {/* 底部：回形针 + 补充说明输入（回车提交） + Skip */}
@@ -195,12 +278,23 @@ function QuestionCard({
               {t('send')}
             </button>
           ) : (
-            <button
-              onClick={skip}
-              className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            >
-              Skip
-            </button>
+            <span className="flex shrink-0 items-center gap-2">
+              <button
+                onClick={skip}
+                className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                Skip
+              </button>
+              {multi && (
+                <button
+                  onClick={confirmMulti}
+                  disabled={selected.size === 0}
+                  className="shrink-0 rounded-full bg-accent px-3.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {t('confirmSelection')}
+                </button>
+              )}
+            </span>
           )}
         </div>
       </div>
@@ -215,10 +309,13 @@ function ApprovalCard({
   msg,
   pager,
   onAnswer,
+  onSnooze,
 }: {
   msg: Extract<UnifiedMessage, { kind: 'permission' }>;
   pager: ReactNode;
   onAnswer: (optionId: string) => void;
+  /** 收起不答复（引擎保持等待），从底部待批复条恢复。 */
+  onSnooze: () => void;
 }): JSX.Element {
   const t = useT();
   return (
@@ -265,22 +362,65 @@ function ApprovalCard({
           )}
         </div>
       )}
+      {/* computer use 动作审批增强：回放屏幕截图 / 目标应用·坐标 / 外发知悉 */}
+      {msg.origin === 'computer' && msg.computerAction && (
+        <div className="mx-4 mt-1 space-y-1.5 rounded-lg border border-line bg-bg px-3 py-2">
+          {msg.computerAction.previewImage && (
+            <img src={msg.computerAction.previewImage} alt="" className="max-h-40 rounded-md border border-line object-contain" />
+          )}
+          {(msg.computerAction.targetApp || msg.computerAction.x !== undefined) && (
+            <div className="font-mono text-[11px] leading-4 text-ink-soft">
+              {msg.computerAction.targetApp && <span className="break-all">{msg.computerAction.targetApp}</span>}
+              {msg.computerAction.x !== undefined && (
+                <span>
+                  {' '}({msg.computerAction.x}, {msg.computerAction.y ?? 0})
+                </span>
+              )}
+            </div>
+          )}
+          {msg.computerAction.outbound && (
+            <div className="text-[11px] leading-4 text-ink-faint">
+              {t('computerPermOutbound', { captures: msg.computerAction.outbound.captures, endpoint: msg.computerAction.outbound.endpoint })}
+            </div>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap gap-2 px-4 pb-3.5 pt-2">
-        {msg.options.map((o) => {
+        {msg.options.map((o, i) => {
           const rejecting = o.kind.startsWith('reject');
           return (
             <button
               key={o.optionId}
               onClick={() => onAnswer(o.optionId)}
-              className={`rounded-lg border px-3.5 py-1.5 text-ui font-medium transition ${rejecting
+              className={`flex items-baseline gap-1.5 rounded-lg border px-3.5 py-1.5 text-ui font-medium transition ${rejecting
                   ? 'border-line text-ink-soft hover:border-err/60 hover:text-err'
                   : 'border-accent/50 bg-accent text-white hover:opacity-90'
                 }`}
             >
+              {/* 快捷键角标：焦点在非编辑区时按数字直接作答（shortcuts.ts） */}
+              {i < 9 && (
+                <kbd
+                  className={`self-center rounded border px-1 font-mono text-[10px] leading-4 ${rejecting
+                      ? 'border-line text-ink-faint'
+                      : 'border-white/40 text-white/90'
+                    }`}
+                >
+                  {i + 1}
+                </kbd>
+              )}
               {o.name}
             </button>
           );
         })}
+        {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待） */}
+        <button
+          onClick={onSnooze}
+          title={t('decideLaterHint')}
+          className="ml-auto flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+        >
+          <ChevronDown size={14} />
+          {t('decideLater')}
+        </button>
       </div>
     </div>
   );

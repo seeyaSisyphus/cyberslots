@@ -1,0 +1,314 @@
+/**
+ * CodexAdapter 多代理分流单测：codex multi-agent v2 把子代理线程的通知复用到
+ * 同一 JSON-RPC 连接（v2 通知均带 threadId）。回归锚点 —— 子代理线程事件绝不
+ * 进父回合状态机（提前结算 / activeCodexTurnId 覆写 / 正文气泡碎裂），而是
+ * 映射为子代理任务卡（kimi KAP subagent 卡的等价物）。
+ * 不经真实子进程：直调私有 onNotification/onServerRequest 驱动事件流。
+ */
+import { describe, expect, it } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+import { CodexAdapter, resolvePolicies } from './CodexAdapter';
+
+type Json = Record<string, unknown>;
+
+/** 私有面访问（仅测试）：状态机字段与通知入口。 */
+type AdapterInternals = {
+  threadId: string;
+  turnId: number;
+  activeCodexTurnId: string;
+  turnDone?: () => void;
+  onNotification(method: string, params: Json): void;
+  onServerRequest(method: string, params: Json): Promise<unknown>;
+};
+
+function makeAdapter(): { adapter: CodexAdapter; as: AdapterInternals; events: EngineEvent[] } {
+  const events: EngineEvent[] = [];
+  const adapter = new CodexAdapter({ cwd: '.' }, (e) => events.push(e));
+  const internals = adapter as unknown as AdapterInternals;
+  internals.threadId = 'thread-parent';
+  internals.turnId = 1;
+  return { adapter, as: internals, events };
+}
+
+const upserts = (events: EngineEvent[]) => events.filter((e) => e.type === 'tool.upsert');
+
+describe('CodexAdapter 子代理事件分流', () => {
+  it('子代理 delta 不进父正文流，开卡并投进度行', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/agentMessage/delta', { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: '你好，我是子代理' });
+
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    const up = upserts(events);
+    expect(up.some((e) => e.toolCallId === 'subagent:sub-1' && e.toolName === 'subagent' && e.toolKind === 'task' && e.status === 'in_progress')).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('SubAgentActivity(started) 补代理路径标题（/root/audit_x → audit_x）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/audit_x' },
+    });
+    expect(upserts(events).some((e) => e.toolCallId === 'subagent:sub-1' && e.title === 'audit_x')).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('spawn_agent collab item 直接开卡，不落通用 "Agent spawn_agent" 行', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c1', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-9'] },
+    });
+    const up = upserts(events);
+    expect(up.some((e) => e.toolCallId === 'subagent:sub-9')).toBe(true);
+    expect(up.some((e) => e.title === 'Agent spawn_agent')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('子代理 turn/completed 收卡带摘要，绝不结算父 prompt 回合', () => {
+    const { adapter, as, events } = makeAdapter();
+    let settled = false;
+    as.turnDone = () => {
+      settled = true;
+    };
+    as.onNotification('item/agentMessage/delta', { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: '审计结论正文' });
+    as.onNotification('turn/completed', { threadId: 'sub-1', turn: { id: 't1', status: 'completed' } });
+
+    expect(settled).toBe(false);
+    expect(events.some((e) => e.type === 'turn.ended')).toBe(false);
+    const close = upserts(events).find((e) => e.toolCallId === 'subagent:sub-1' && e.status === 'completed');
+    expect(close).toBeTruthy();
+    expect(close?.content?.text).toContain('审计结论正文');
+    void adapter.dispose();
+  });
+
+  it('子代理 turn/started 不覆写 activeCodexTurnId（中止不打偏）', () => {
+    const { adapter, as } = makeAdapter();
+    as.activeCodexTurnId = 'parent-turn';
+    as.onNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-turn' } });
+    expect(as.activeCodexTurnId).toBe('parent-turn');
+    // 父线程 turn/started 照常捕获（cancel/steer 锚点）。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'parent-turn-2' } });
+    expect(as.activeCodexTurnId).toBe('parent-turn-2');
+    void adapter.dispose();
+  });
+
+  it('父线程 delta 照常进正文流；无 threadId 的通知按父线程处理（旧版兼容）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/agentMessage/delta', { threadId: 'thread-parent', turnId: 't1', itemId: 'i1', delta: '父正文' });
+    as.onNotification('item/agentMessage/delta', { turnId: 't1', itemId: 'i1', delta: ' legacy' });
+    const deltas = events.filter((e) => e.type === 'text.delta');
+    expect(deltas.map((e) => (e as { text?: string }).text).join('')).toBe('父正文 legacy');
+    void adapter.dispose();
+  });
+
+  it('SubAgentActivity(interrupted) 收卡为 canceled', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/audit_x' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'interrupted', agentThreadId: 'sub-1', agentPath: '/root/audit_x' },
+    });
+    expect(upserts(events).some((e) => e.toolCallId === 'subagent:sub-1' && e.status === 'canceled')).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('子代理线程的审批请求标注来源代理', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/audit_x' },
+    });
+    const pending = as.onServerRequest('item/commandExecution/requestApproval', {
+      threadId: 'sub-1',
+      turnId: 't1',
+      itemId: 'i9',
+      command: 'rm -rf x',
+    });
+    const req = events.find((e) => e.type === 'permission.request');
+    expect(req).toBeTruthy();
+    expect((req as { title?: string }).title).toContain('[audit_x]');
+    // 收尾：答复取消，释放挂起的审批 Promise。
+    adapter.answerPermission((req as { requestId: string }).requestId);
+    await expect(pending).resolves.toEqual({ decision: 'cancel' });
+    void adapter.dispose();
+  });
+});
+
+describe('CodexAdapter 子代理用量并入与级联中断', () => {
+  it('子代理 token 收卡后并入父回合统计行', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => {};
+    // 父回合基线：首个快照 total − last = 0
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100 },
+        last: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100, totalTokens: 1100 },
+        modelContextWindow: 100000,
+      },
+    });
+    // 子代理回合 token（独立线程累计，500/50/200 + 1 次调用）
+    as.onNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-t' } });
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-1',
+      tokenUsage: {
+        total: { inputTokens: 500, cachedInputTokens: 50, outputTokens: 200 },
+        last: { inputTokens: 500, cachedInputTokens: 50, outputTokens: 200, totalTokens: 700 },
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'sub-1', turn: { id: 'sub-t', status: 'completed' } });
+    // 父回合结束：自身累计 3000/0/300 + 2 次调用
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 300 },
+        last: { inputTokens: 2000, cachedInputTokens: 0, outputTokens: 200, totalTokens: 2200 },
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+
+    const ended = events.find((e) => e.type === 'turn.ended') as
+      | { usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; apiCalls?: number } }
+      | undefined;
+    expect(ended?.usage?.inputTokens).toBe(3500);
+    expect(ended?.usage?.outputTokens).toBe(500);
+    expect(ended?.usage?.cachedInputTokens).toBe(50);
+    expect(ended?.usage?.apiCalls).toBe(3);
+    void adapter.dispose();
+  });
+
+  it('cancel 级联：父线程中断之外逐个补发活子代理线程的 turn/interrupt', async () => {
+    const { adapter, as } = makeAdapter();
+    const calls: { method: string; params: Json }[] = [];
+    (adapter as unknown as { rpc: unknown }).rpc = {
+      request: (method: string, params: Json) => {
+        calls.push({ method, params });
+        return Promise.resolve({});
+      },
+      close: () => {},
+    };
+    as.activeCodexTurnId = 'parent-t';
+    as.onNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-t' } });
+    await adapter.cancel();
+    expect(calls.some((c) => c.method === 'turn/interrupt' && c.params.threadId === 'thread-parent' && c.params.turnId === 'parent-t')).toBe(true);
+    expect(calls.some((c) => c.method === 'turn/interrupt' && c.params.threadId === 'sub-1' && c.params.turnId === 'sub-t')).toBe(true);
+    void adapter.dispose();
+  });
+});
+
+
+describe('resolvePolicies（权限档 × plan 开关 → approvalPolicy × sandbox）', () => {
+  it('plan 关闭：sandbox 随档位（workspace-write / danger-full-access）', () => {
+    expect(resolvePolicies('default', false)).toEqual({ approvalPolicy: 'on-request', sandbox: 'workspace-write' });
+    expect(resolvePolicies('auto', false)).toEqual({ approvalPolicy: 'never', sandbox: 'workspace-write' });
+    expect(resolvePolicies('yolo', false)).toEqual({ approvalPolicy: 'never', sandbox: 'danger-full-access' });
+  });
+
+  it('plan 开启：sandbox 一律 read-only（优先于 yolo），审批轴不变', () => {
+    expect(resolvePolicies('default', true)).toEqual({ approvalPolicy: 'on-request', sandbox: 'read-only' });
+    expect(resolvePolicies('auto', true)).toEqual({ approvalPolicy: 'never', sandbox: 'read-only' });
+    expect(resolvePolicies('yolo', true)).toEqual({ approvalPolicy: 'never', sandbox: 'read-only' });
+  });
+});
+
+
+// ---------------------------------------------------------------- request_user_input
+
+/**
+ * request_user_input 提问流单测：server request → 逐问出提问卡 → 收齐后
+ * questionId → {answers:[原文]} 回包。onServerRequest 返回的 Promise 即回包载体。
+ */
+const ASK_PARAMS = {
+  threadId: 'thread-parent',
+  turnId: 't1',
+  itemId: 'call1',
+  questions: [
+    {
+      id: 'need_palette', header: '范围', question: '是否需要命令面板？', isOther: false, isSecret: false,
+      options: [
+        { label: '暂不做', description: '保持现状' },
+        { label: '做', description: '加 Ctrl+K' },
+      ],
+    },
+    {
+      id: 'cancel_key', header: '快捷键', question: '取消回合用哪个键？', isOther: false, isSecret: false,
+      options: [
+        { label: 'Esc', description: '中断生成' },
+        { label: '不需要快捷键', description: '只点按钮' },
+      ],
+    },
+  ],
+};
+
+const permRequests = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+
+describe('CodexAdapter request_user_input 提问流', () => {
+  it('逐问出卡：第一问带 (1/2) 前缀，选项 = label + 跳过，header/说明进 body', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const pending = as.onServerRequest('item/tool/requestUserInput', ASK_PARAMS);
+    const reqs = permRequests(events);
+    expect(reqs).toHaveLength(1);
+    const card = reqs[0]!;
+    expect(card.isQuestion).toBe(true);
+    expect(card.title).toBe('(1/2) 是否需要命令面板？');
+    expect(card.options.map((o) => o.optionId)).toEqual(['暂不做', '做', 'skip']);
+    expect(card.body).toContain('范围');
+    expect(card.body).toContain('• 暂不做 — 保持现状');
+    adapter.answerPermission(card.requestId, 'skip');
+    await expect(pending).resolves.toEqual({ answers: {} });
+    void adapter.dispose();
+  });
+
+  it('选项作答推进下一问；note 原文作答收齐后按 questionId 注入', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const pending = as.onServerRequest('item/tool/requestUserInput', ASK_PARAMS);
+    const first = permRequests(events)[0]!;
+    adapter.answerPermission(first.requestId, '暂不做');
+    const second = permRequests(events)[1]!;
+    expect(second.title).toBe('(2/2) 取消回合用哪个键？');
+    adapter.answerPermission(second.requestId, undefined, '这是什么');
+    await expect(pending).resolves.toEqual({
+      answers: {
+        need_palette: { answers: ['暂不做'] },
+        cancel_key: { answers: ['这是什么'] },
+      },
+    });
+    void adapter.dispose();
+  });
+
+  it('第 N 问跳过 = 整单空 answers，已答部分一并丢弃', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const pending = as.onServerRequest('item/tool/requestUserInput', ASK_PARAMS);
+    adapter.answerPermission(permRequests(events)[0]!.requestId, '暂不做');
+    adapter.answerPermission(permRequests(events)[1]!.requestId, 'skip');
+    await expect(pending).resolves.toEqual({ answers: {} });
+    void adapter.dispose();
+  });
+
+  it('无人值守：不出卡，立即回空 answers', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new CodexAdapter({ cwd: '.', unattended: true }, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    await expect(as.onServerRequest('item/tool/requestUserInput', ASK_PARAMS)).resolves.toEqual({ answers: {} });
+    expect(permRequests(events)).toHaveLength(0);
+    void adapter.dispose();
+  });
+
+  it('无可解析子问题：回空 answers 并入兼容审计', async () => {
+    const { adapter, as, events } = makeAdapter();
+    await expect(as.onServerRequest('item/tool/requestUserInput', { questions: [] })).resolves.toEqual({ answers: {} });
+    expect(permRequests(events)).toHaveLength(0);
+    void adapter.dispose();
+  });
+});
