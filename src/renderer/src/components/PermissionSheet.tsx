@@ -3,6 +3,8 @@
  * requests (slides up above the composer, codex style). The chat stream
  * keeps only a compact historical record; actions live here.
  * 授权卡可「稍后决定」收起（不答复引擎，回合保持等待），底部待批复条点击恢复。
+ * ask_user 提问卡到达默认展开；头部「收起」按钮可手动收起（同样不答复引擎，
+ * 回合保持等待），底部待批复条点击恢复展开作答。
  *
  * ask_user 卡片仿 ChatGPT "Asking questions" 风格：卡片外一行灰色小字
  * 标签；卡内为问题标题 + 分页器 + 关闭按钮，选项是带序号圆圈的纵向
@@ -57,26 +59,38 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
   const pending = useMemo(() => pendingAll.filter((m) => !snoozedSet.has(m.requestId)), [pendingAll, snoozedSet]);
   const snoozedPending = useMemo(() => pendingAll.filter((m) => snoozedSet.has(m.requestId)), [pendingAll, snoozedSet]);
   const [index, setIndex] = useState(0);
+  // 待批复条：只要有被收起的待处理卡就常驻显示（即使上方还有展开卡），
+  // 点击恢复展开作答。
+  // length>0 时才访问，故此处可安全断言非空。
+  const firstSnoozed = snoozedPending[0]!;
+  const pendingBar =
+    snoozedPending.length > 0 ? (
+      <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-panel px-3.5 py-2 shadow-lg">
+        {firstSnoozed.kind === 'ask_user' ? (
+          <MessageCircleQuestion size={13} className="shrink-0 self-center text-warn" />
+        ) : (
+          <KeyRound size={13} className="shrink-0 self-center text-warn" />
+        )}
+        <button
+          onClick={() => useChatStore.getState().resumeDecisions(sessionId)}
+          className="min-w-0 flex-1 truncate text-left text-ui leading-[20px] text-ink-soft transition hover:text-ink"
+        >
+          {firstSnoozed.kind === 'permission' ? firstSnoozed.title : firstSnoozed.question}
+          {snoozedPending.length > 1 ? ` · +${snoozedPending.length - 1}` : ''}
+        </button>
+        <button
+          onClick={() => useChatStore.getState().resumeDecisions(sessionId)}
+          className="shrink-0 self-center rounded-full border border-line px-3 py-0.5 text-[12px] font-medium leading-[14px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          {snoozedPending.length === 1 && firstSnoozed.kind === 'ask_user' ? t('resumeQuestion') : t('resumeApproval')}
+        </button>
+      </div>
+    ) : null;
   if (pending.length === 0) {
-    const first = snoozedPending[0];
-    if (!first) return null;
+    if (!pendingBar) return null;
     return (
       <div className="shrink-0 px-6 pb-2">
-        <div className="mx-auto max-w-3xl">
-          <div className="flex items-baseline gap-2.5 rounded-xl border border-line bg-bg-panel px-3.5 py-2 shadow-lg">
-            <KeyRound size={13} className="shrink-0 self-center text-warn" />
-            <span className="min-w-0 flex-1 truncate text-ui leading-[20px] text-ink-soft">
-              {first.kind === 'permission' ? first.title : first.question}
-              {snoozedPending.length > 1 ? ` · +${snoozedPending.length - 1}` : ''}
-            </span>
-            <button
-              onClick={() => useChatStore.getState().resumeDecisions(sessionId)}
-              className="shrink-0 self-center rounded-full border border-line px-3 py-0.5 text-[12px] font-medium leading-[14px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            >
-              {t('resumeApproval')}
-            </button>
-          </div>
-        </div>
+        <div className="mx-auto max-w-3xl">{pendingBar}</div>
       </div>
     );
   }
@@ -110,7 +124,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
 
   return (
     <div className="shrink-0 px-6 pb-2">
-      <div className="mx-auto max-w-3xl">
+      <div className="mx-auto max-w-3xl space-y-2">
+        {pendingBar}
         {current.kind === 'ask_user' ? (
           <QuestionCard
             key={current.requestId}
@@ -118,6 +133,7 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
             pager={pager}
             onAnswer={(optionId) => answer(current.requestId, optionId)}
             onDismiss={() => answer(current.requestId)}
+            onSnooze={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
             onNote={(text) => {
               // 原文先以 Other: … 留档到消息记录。KAP questions / claude
               // AskUserQuestion / codex request_user_input / opencode
@@ -160,12 +176,14 @@ function QuestionCard({
   pager,
   onAnswer,
   onDismiss,
+  onSnooze,
   onNote,
 }: {
   msg: Extract<UnifiedMessage, { kind: 'ask_user' }>;
   pager: ReactNode;
   onAnswer: (optionId: string | string[]) => void;
   onDismiss: () => void;
+  onSnooze: () => void;
   onNote: (text: string) => void;
 }): JSX.Element {
   const t = useT();
@@ -204,7 +222,7 @@ function QuestionCard({
         {t('modelQuestion')}
       </div>
       <div className="animate-[sheet-in_.18s_ease-out] rounded-2xl border border-line bg-bg-panel shadow-lg">
-        {/* 头部：问题标题 + 回上一题（多问流程）+ 分页器 + 关闭（取消提问） */}
+        {/* 头部：问题标题 + 回上一题（多问流程）+ 分页器 + 收起 + 关闭（取消提问） */}
         <div className="flex items-start gap-2 px-4 pb-2 pt-3.5">
           <div className="min-w-0 flex-1 text-[14px] font-semibold leading-snug">{msg.question}</div>
           {msg.canBack === true && (
@@ -217,6 +235,13 @@ function QuestionCard({
             </button>
           )}
           {pager}
+          <button
+            onClick={onSnooze}
+            title={t('decideLaterHint')}
+            className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <ChevronDown size={15} />
+          </button>
           <button
             onClick={onDismiss}
             title={t('dismissQuestion')}

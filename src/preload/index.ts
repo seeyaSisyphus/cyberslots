@@ -5,9 +5,9 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState, ComputerPanelState } from '@shared/types';
+import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem } from '@shared/types';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际明暗（light/dark），经
@@ -77,12 +77,25 @@ const api: CyberSlotsApi = {
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
   sessionMarkRead: (sessionId) => ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
   sessionSetArchived: (sessionId, archived) => ipcRenderer.invoke(IPC.sessionSetArchived, sessionId, archived),
+  sessionSetPinned: (sessionId, pinned) => ipcRenderer.invoke(IPC.sessionSetPinned, sessionId, pinned),
   sessionAssignWorkspace: (cwd, workspaceId) => ipcRenderer.invoke(IPC.sessionAssignWorkspace, cwd, workspaceId),
   workspaceAnnounce: (workspaceId) => ipcRenderer.invoke(IPC.workspaceAnnounce, workspaceId),
   settingsGet: () => ipcRenderer.invoke(IPC.settingsGet),
   settingsSet: (patch) => ipcRenderer.invoke(IPC.settingsSet, patch),
+  visionTest: () => ipcRenderer.invoke(IPC.visionTest),
   dataDirGet: () => ipcRenderer.invoke(IPC.dataDirGet),
   dataDirSet: (path) => ipcRenderer.invoke(IPC.dataDirSet, path),
+  dataDirInspect: (path) => ipcRenderer.invoke(IPC.dataDirInspect, path),
+  dataDirMigrate: (path) => ipcRenderer.invoke(IPC.dataDirMigrate, path),
+  appRelaunch: () => ipcRenderer.invoke(IPC.appRelaunch),
+  onDataDirMigrateProgress: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, p: DataDirMigrateProgress): void => listener(p);
+    ipcRenderer.on(IPC.dataDirMigrateProgress, wrapped);
+    return () => ipcRenderer.removeListener(IPC.dataDirMigrateProgress, wrapped);
+  },
+  storageUsageGet: (force) => ipcRenderer.invoke(IPC.storageUsageGet, force),
+  storageShadowClean: () => ipcRenderer.invoke(IPC.storageShadowClean),
+  storageShadowGc: () => ipcRenderer.invoke(IPC.storageShadowGc),
   titleGenerate: (text) => ipcRenderer.invoke(IPC.titleGenerate, text),
   usageStats: (query) => ipcRenderer.invoke(IPC.usageStats, query),
   providerQuota: (force) => ipcRenderer.invoke(IPC.providerQuota, force),
@@ -107,7 +120,7 @@ const api: CyberSlotsApi = {
   cronRunNow: (id) => ipcRenderer.invoke(IPC.cronRunNow, id),
   dialogPickFolder: () => ipcRenderer.invoke(IPC.dialogPickFolder),
   fsTree: (root, sub) => ipcRenderer.invoke(IPC.fsTree, root, sub),
-  fsRead: (path) => ipcRenderer.invoke(IPC.fsRead, path),
+  fsRead: (path, full) => ipcRenderer.invoke(IPC.fsRead, path, full),
   fsWrite: (path, text, root) => ipcRenderer.invoke(IPC.fsWrite, path, text, root),
   fsGitStatus: (root) => ipcRenderer.invoke(IPC.fsGitStatus, root),
   gitBaseContent: (root, path) => ipcRenderer.invoke(IPC.gitBaseContent, root, path),
@@ -198,6 +211,18 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.raceEvent, wrapped);
     return () => ipcRenderer.removeListener(IPC.raceEvent, wrapped);
   },
+  // --- 应用内通知中心 ---
+  notificationList: () => ipcRenderer.invoke(IPC.notificationList),
+  notificationMarkRead: (id) => ipcRenderer.invoke(IPC.notificationMarkRead, id),
+  notificationMarkAllRead: () => ipcRenderer.invoke(IPC.notificationMarkAllRead),
+  notificationClearRead: () => ipcRenderer.invoke(IPC.notificationClearRead),
+  onNotificationCenter: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, items: NotificationCenterItem[]): void => listener(items);
+    ipcRenderer.on(IPC.notificationCenterPush, wrapped);
+    return () => ipcRenderer.removeListener(IPC.notificationCenterPush, wrapped);
+  },
+  outboxLoad: () => ipcRenderer.invoke(IPC.outboxLoad),
+  outboxSave: (outbox) => ipcRenderer.invoke(IPC.outboxSave, outbox),
   // 日志：批量转发主进程落盘（send 不等待应答；失败静默，不能反过来影响业务）。
   logWrite: (entries) => {
     try {

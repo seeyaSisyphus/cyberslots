@@ -16,11 +16,21 @@
  *
  *   下行事件（stdout NDJSON）：
  *     system/init         → session_id / model / tools / slash_commands / permissionMode
+ *                           （只随回合到达；空闲期收到的 init = 后台代理完成时
+ *                            CLI 自起的「注入回合」开始，见 handleSystem）
  *     stream_event        → Anthropic SSE 原始块（content_block_delta 的
  *                           text_delta / thinking_delta / input_json_delta）
  *     assistant / user    → 完整消息块（tool_use / tool_result / text / thinking）
  *     control_request(can_use_tool) → 权限询问，须回 control_response(allow/deny)
+ *     system/task_started      → 后台 Agent 启动（task_id + tool_use_id）
+ *     system/task_notification → 后台 Agent 终态（status/output_file/summary 全文）
  *     result              → 回合终态（usage / total_cost_usd / is_error）
+ *
+ *   后台 Agent（工具名 Agent，2.1.220 实测 scripts/probe-claude-subagents.mjs）：
+ *   tool_use 后 CLI 立即回一条占位 tool_result（"Async agent launched..."），
+ *   主回合 result 照常到达不扣留；agent 运行期内部事件以
+ *   parent_tool_use_id 转发进来（本适配器只投父卡进度行、不进主时间线），
+ *   完成时 task_notification 带 summary，随后 CLI 自起注入回合播报结果。
  *
  *   上行（stdin NDJSON）：
  *     user message        → {type:'user', message:{role,content:[...]}}
@@ -102,6 +112,9 @@ export interface ClaudeAdapterOptions {
   forkFromSessionId?: string;
   /** 额外 MCP 服务器配置文件路径 → --mcp-config（claude 自身的 ~/.claude MCP 仍自动加载）。 */
   mcpConfigPath?: string;
+  /** 会话 system prompt 追加内容 → --append-system-prompt（browser/computer MCP
+   *  工具使用提示；追加到 claude 默认 system prompt，不覆盖）。空 = 不注入。 */
+  systemPrompt?: string;
   /** mcpConfigPath 物化时的合并 mcpServers key 列表（SessionManager 计算，免回读临时文件）；
    *  undefined = 原样透传用户配置（内容未知）— 仅作 'engine spawned' 日志的结构化字段。 */
   mcpServerNames?: string[];
@@ -144,6 +157,10 @@ export class ClaudeAdapter implements EngineAdapter {
   private mode: PermissionMode;
   private plan: boolean;
   private modelId: string;
+  /** init 事件里引擎解析出的后端实际模型全名（代理场景下是上游名，官方是
+   *  具体型号）；随 turn.ended 下发，供用量统计按真实模型名聚合（'sonnet'
+   *  别名仅保留在选择器与 spawn 下发，不污染聚合）。 */
+  private resolvedModel: string | undefined;
   private effort: string | undefined;
   /** 已通过 /effort 斜杠命令生效的思考档（避免重复下发）。 */
   private appliedEffort: string | undefined;
@@ -156,6 +173,8 @@ export class ClaudeAdapter implements EngineAdapter {
   private turnDone: (() => void) | undefined;
   /** 活性看门狗计时器：回合内任何协议事件到达即重排；连续超时零事件才火灾。 */
   private turnWatchdog: NodeJS.Timeout | undefined;
+  /** 等待用户输入（提问卡/权限卡/计划审批）中：协议事件不再重排看门狗（对齐 TurnWatchdog.pause）。 */
+  private watchdogPaused = false;
   /** 看门狗火灾后的 interrupt 宽限计时（唤不回即杀进程树）。 */
   private watchdogKillTimer: NodeJS.Timeout | undefined;
   /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
@@ -187,8 +206,26 @@ export class ClaudeAdapter implements EngineAdapter {
   private readonly pendingTaskCreates = new Map<string, { subject: string; description?: string }>();
   /** Task* 工具调用 id — 其 tool_use/tool_result 不出工具卡（已投射计划面板）。 */
   private readonly taskToolCalls = new Set<string>();
-  /** 子代理（Task 工具）卡状态：parent_tool_use_id（= Task 的 tool_use id）→ 进度/摘要缓冲。 */
+  /** 子代理（Task/Agent 工具）卡状态：parent_tool_use_id（= Task/Agent 的 tool_use id）→ 进度/摘要缓冲。 */
   private readonly subagentCards = new Map<string, ClaudeSubagentCard>();
+  /** 后台异步子代理登记（2.1.220 实测协议）：system/task_started 的 tool_use_id 集
+   *  + task_id → tool_use_id 反查。此类 Agent 调用的 tool_result 是立即返回的
+   *  「Async agent launched」派发回执（不是完成）；真实完成走 system/task_notification
+   *  （status=completed/failed/stopped + summary 全文），随后 CLI 自起注入回合汇报。 */
+  private readonly asyncTaskIds = new Set<string>();
+  private readonly taskIdToToolUse = new Map<string, string>();
+  /** 注入回合（后台子代理完成通知驱动的引擎自发迷你回合）进行中：空闲期收到的
+   *  system/init 即其开始（init 只随回合到达，启动/重连无 prompt 不会自发 init
+   *  —— scripts/_probe-init-timing.mjs 实测）。建模为独立 background 回合：正文
+   *  与统计行进新时间线段，不再粘到上一回合的统计行之后。 */
+  private injectedTurnActive = false;
+  /** 注入回合收尾的兑现链（prompt() 串行化等待用，防 stream-json stdin 交错污染）。 */
+  private injectedTurnDone: (() => void) | undefined;
+  /** 同步子代理收卡去抖：tool_result 已到、但 forward 转发的 text 可能仍在异步
+   *  flush —— 延迟一个 flush 窗口再标 completed（text 到达去抖重置），避免
+   *  「子代理刚创建就 Done、text 还在流」。多并发子代理各自一槽（早先单槽实现
+   *  会互相顶掉定时器，导致先到的卡永远漏标 completed）。 */
+  private readonly pendingClose = new Map<string, { isError: boolean; summary: string | undefined; turnId: number; timer: NodeJS.Timeout }>();
   /** 本回合累计输出字符数（result 无 usage 时兜底估算）。 */
   private turnOutputChars = 0;
   private lastUsage: UsageInfo | undefined;
@@ -284,6 +321,9 @@ export class ClaudeAdapter implements EngineAdapter {
     });
     child.on('exit', (code, signal) => {
       if (this.disposed) return;
+      // 进程退出 = 其后台子代理全部陪葬（claude 侧 registerCleanup 会 kill 掉
+      // 异步 agent）—— 开着的子代理卡永远等不到终态事件，统一标 canceled。
+      this.cancelOpenSubagentCards();
       // 看门狗强杀的预期退出：火灾时已向用户报错，这里静默收尾回合；
       // child 置空，下次 prompt() 按 --resume 自动重开（上下文不丢）。
       if (this.watchdogKilling) {
@@ -324,8 +364,8 @@ export class ClaudeAdapter implements EngineAdapter {
         promptActive: this.promptActive,
         stderrTail: this.stderrTail.slice(-8).join(' | '),
       });
-      // 进程意外退出：结束进行中的回合，避免 UI 永久转圈。
-      if (this.promptActive) {
+      // 进程意外退出：结束进行中的回合（含注入回合），避免 UI 永久转圈。
+      if (this.promptActive || this.injectedTurnActive) {
         const tail = this.stderrTail.slice(-8).join('\n');
         this.emit({
           type: 'error',
@@ -357,6 +397,8 @@ export class ClaudeAdapter implements EngineAdapter {
     if (this.effort) args.push('--effort', this.effort);
     // 额外 MCP 服务器（claude 自身的 ~/.claude MCP 无论如何都自动加载）。
     if (this.opts.mcpConfigPath) args.push('--mcp-config', this.opts.mcpConfigPath);
+    // 工具使用提示追加进 system prompt（追加语义，不覆盖 claude 默认 system）。
+    if (this.opts.systemPrompt) args.push('--append-system-prompt', this.opts.systemPrompt);
     // 会话接续三选一：
     //  分叉：--resume <父> --fork-session（首个 result 回填新 id）；
     //  新建：--session-id <我方 UUID>（确定性会话号）；
@@ -401,6 +443,15 @@ export class ClaudeAdapter implements EngineAdapter {
       if (card.pending) clearTimeout(card.pending);
     }
     this.subagentCards.clear();
+    this.asyncTaskIds.clear();
+    this.taskIdToToolUse.clear();
+    for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
+    this.pendingClose.clear();
+    this.injectedTurnActive = false;
+    if (this.injectedTurnDone) {
+      this.injectedTurnDone();
+      this.injectedTurnDone = undefined;
+    }
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
   }
@@ -412,6 +463,19 @@ export class ClaudeAdapter implements EngineAdapter {
     // 并发防护：stream-json stdin 交错两条 user 消息会污染进行中的回合
     //（正常路径不会触发 —— UI busy 禁用 + 排队机制；双保险）。
     if (this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
+    // 注入回合（后台子代理完成通知驱动的引擎自发回合）进行中：等它收尾再发 ——
+    // 与上方并发防护同理，stream-json stdin 交错会污染进行中的回合。
+    if (this.injectedTurnActive) {
+      await new Promise<void>((resolve) => {
+        const prev = this.injectedTurnDone;
+        this.injectedTurnDone = () => {
+          prev?.();
+          resolve();
+        };
+      });
+      if (this.disposed) throw new Error('claude session disposed');
+      if (this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
+    }
     if (!this.child) this.spawnProcess();
     // effort 热切：Claude 的思考档是运行时斜杠命令 `/effort <level>`
     // （非 control 协议，非 spawn 旗标 —— scripts/probe-claude-effort.mjs 实测）。
@@ -451,6 +515,7 @@ export class ClaudeAdapter implements EngineAdapter {
       };
       // 活性看门狗：非固定 deadline——任何协议事件都在 handleLine 重排计时，
       // 连续 N 分钟（settings.engineTurnTimeoutMin，0 = 关）零事件才火灾。活跃长回合不触发。
+      this.watchdogPaused = false; // 新回合解除上一回合可能残留的等待挂起
       this.armTurnWatchdog();
     });
   }
@@ -485,6 +550,11 @@ export class ClaudeAdapter implements EngineAdapter {
 
   async cancel(): Promise<void> {
     if (!this.promptActive) {
+      // 注入回合进行中：直接发 interrupt 打断（不留账到下个回合）。
+      if (this.injectedTurnActive) {
+        this.sendInterrupt();
+        return;
+      }
       // 空窗期点停止：记账，下个回合一开跑立即补发 interrupt。
       this.cancelRequested = true;
       return;
@@ -577,6 +647,9 @@ export class ClaudeAdapter implements EngineAdapter {
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时（多问流程的 back/next 分支会
+    // 再次 surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
+    this.resumeTurnWatchdog();
     // AskUserQuestion 子问题卡 → 提问流记账（选项 label 或 note 原文）。
     const step = this.questionSteps.get(requestId);
     if (step) {
@@ -594,7 +667,18 @@ export class ClaudeAdapter implements EngineAdapter {
         : { behavior: 'deny', message: optionId === undefined ? L('用户取消', 'User cancelled') : L('用户拒绝', 'User rejected') },
     );
     this.emit({ type: 'permission.resolved', requestId, optionId });
-    if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
+    // 无论回合是否已收尾都要把状态从 awaiting 拉回来 —— 只认 promptActive
+    // 会在 CLI 已先发 result 收尾（AskUserQuestion 等交互工具）时永久卡「等待操作」。
+    this.emitStatusAfterAnswer();
+  }
+
+  /** 用户应答权限/提问后回落会话状态：回合在跑（含注入回合）回 running，否则 idle。 */
+  private emitStatusAfterAnswer(): void {
+    if (this.promptActive || this.injectedTurnActive) {
+      this.emit({ type: 'session.status', status: 'running' });
+    } else if (!this.disposed) {
+      this.emit({ type: 'session.status', status: 'idle' });
+    }
   }
 
   // ------------------------------------------------------- stream parsing
@@ -652,9 +736,21 @@ export class ClaudeAdapter implements EngineAdapter {
     const subtype = String(ev.subtype ?? '');
     this.captureSession(ev.session_id);
     if (subtype === 'init') {
+      // 后台子代理完成通知会驱动 CLI 自起一个迷你回合汇报（2.1.220 实测：
+      // task_notification 后紧跟新 init → 主线程 commentary → result）。init 只在
+      // 回合首到达（启动/重连后无 prompt 不会自发 init —— _probe-init-timing.mjs
+      // 实测 15s 空等零事件），故空闲期（非 prompt 回合、非内部静默命令）且已有过
+      // 真实回合（turnId>0，排掉极个别版本可能的启动 init）的 init = 注入回合开始。
+      if (!this.promptActive && !this.internalCommandDone && !this.injectedTurnActive && this.turnId > 0) {
+        this.beginInjectedTurn();
+      }
       // 会话已实例化：后续重 spawn（进程死后重起）改走 --resume，
       // 否则再传同一 --session-id 会报「会话已存在」。
       this.ownSessionId = false;
+      // 捕获后端实际模型全名（仅用于统计聚合，不覆写 this.modelId — 见下方注释）。
+      // 只在有值时更新：个别 init 不带 model 时保留上次捕获，避免清空。
+      const resolved = str(ev.model);
+      if (resolved) this.resolvedModel = resolved;
       // MCP 服务器状态回显：失败的服务器发一次非致命提示（已连接的工具直接可用）。
       this.reportMcpStatus(ev.mcp_servers);
       // slash_commands 由 init 携带（每回合重发，去重交给渲染层）。
@@ -701,6 +797,8 @@ export class ClaudeAdapter implements EngineAdapter {
             ? L('已压缩上下文：' + pre + ' → ' + post + ' tokens', 'Context compacted: ' + pre + ' → ' + post + ' tokens')
             : L('已压缩上下文', 'Context compacted'),
       });
+      // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
+      this.applyCompactTokens(post);
       return;
     }
     // 引擎 auto-compact（内部阈值，普通回合内发生）：留一条完成态工具行作解释
@@ -722,9 +820,102 @@ export class ClaudeAdapter implements EngineAdapter {
         toolKind: 'other',
         status: 'completed',
       });
+      // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
+      this.applyCompactTokens(post);
       return;
     }
+    if (subtype === 'task_started') {
+      // 后台异步子代理登记：tool_use_id ↔ task_id 映射。其 tool_result 是立即返回的
+      // 「Async agent launched」派发回执（不是完成），真实完成走 task_notification。
+      const toolUseId = str(ev.tool_use_id);
+      const taskId = str(ev.task_id);
+      if (toolUseId) this.asyncTaskIds.add(toolUseId);
+      if (toolUseId && taskId) this.taskIdToToolUse.set(taskId, toolUseId);
+      return;
+    }
+    if (subtype === 'task_notification') {
+      this.handleTaskNotification(ev);
+      return;
+    }
+    // task_progress / task_updated / background_tasks_changed：进度已由
+    // parent_tool_use_id 转发事件覆盖（更细），这些快照类事件无增量价值，忽略。
     // system/status / thinking_tokens / notification 等 — 无 UI 影响。
+  }
+
+  /** compact_boundary 到达时把压缩后的占用回灌到应用层 ContextRing。
+   *  post 存在 → used=postTokens（真实压缩后读数）；post 缺失（CLI 旧版本 /
+   *  反向代理剥掉 compactMetadata）→ used=0 兜底 —— 宁可 ContextRing 短暂
+   *  显 0（真实占用未知，下一条 assistant message.usage 自然覆盖），也不
+   *  残留压缩前的高位假红（2026-08-13 实测：代理剥 metadata 时旧实现不发
+   *  usage.update，圆环一直红到下一条 assistant 消息到达才刷新）。
+   *
+   *  更早期路径只把 postTokens 拿来做文案，没回灌 lastApiInputTokens 也没
+   *  发 usage.update —— /compact 回合 result.usage 全 0 又被 usageAllZero
+   *  兜底跳过 —— chatStore.ui.usage.used 永远停在压缩前的高位，下一回合
+   *  发送即误弹「上下文已满」。 */
+  private applyCompactTokens(post: number | undefined): void {
+    const used = post != null && post >= 0 ? post : 0;
+    // 缺失时归零：下一条 assistant message.usage 覆盖前绝不残留压缩前的
+    // 高位读数 —— 那是 Composer.ctxFull 与 tryContextFallback 误判的直接来源。
+    this.lastApiInputTokens = used;
+    if (this.lastContextSize > 0) {
+      this.emit({
+        type: 'usage.update',
+        used,
+        size: this.lastContextSize,
+      });
+    }
+  }
+
+  /** 注入回合（后台子代理完成通知驱动的引擎自发迷你回合）开始：建模为独立回合
+   *  —— 正文/统计行进新时间线段（不再粘到上一回合统计行之后）；status=running
+   *  同时挡住发送框与 prompt()（防 stream-json stdin 交错污染进行中的回合）。 */
+  private beginInjectedTurn(): void {
+    this.injectedTurnActive = true;
+    const turnId = ++this.turnId;
+    this.emit({ type: 'turn.started', turnId });
+    this.emit({ type: 'session.status', status: 'running' });
+  }
+
+  /** 后台子代理终态（2.1.220 实测：status=completed/failed/stopped，summary =
+   *  子代理最终报告全文，output_file 落盘完整输出）——此刻才真正收卡。
+   *  这是异步 Agent 卡唯一的正常完成通道（其 tool_result 只是派发回执）。 */
+  private handleTaskNotification(ev: Record<string, unknown>): void {
+    const taskId = str(ev.task_id);
+    const toolUseId = str(ev.tool_use_id) ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
+    if (!toolUseId) return;
+    const card = this.subagentCards.get(toolUseId);
+    if (!card) return; // 已收卡 / 非本会话时间线的卡 —— 忽略
+    if (card.pending) clearTimeout(card.pending);
+    const pc = this.pendingClose.get(toolUseId);
+    if (pc) {
+      clearTimeout(pc.timer);
+      this.pendingClose.delete(toolUseId);
+    }
+    this.subagentCards.delete(toolUseId);
+    this.asyncTaskIds.delete(toolUseId);
+    const status = str(ev.status);
+    const summary = str(ev.summary) ?? (card.textBuf.trim() || undefined);
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: toolUseId,
+      status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
+      content: summary ? { text: summary.slice(0, 4000) } : undefined,
+    });
+  }
+
+  /** 进程退出时收敛仍开着的子代理卡（后台代理随引擎进程陪葬，永无终态事件）。 */
+  private cancelOpenSubagentCards(): void {
+    for (const [id, card] of this.subagentCards) {
+      if (card.pending) clearTimeout(card.pending);
+      this.emit({ type: 'tool.upsert', turnId: this.turnId, toolCallId: id, status: 'canceled' });
+    }
+    this.subagentCards.clear();
+    for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
+    this.pendingClose.clear();
+    this.asyncTaskIds.clear();
+    this.taskIdToToolUse.clear();
   }
 
   /** init.mcp_servers = [{name,status}]（scripts/probe-claude-features.mjs 实测）：
@@ -803,12 +994,25 @@ export class ClaudeAdapter implements EngineAdapter {
       if (btype === 'tool_use') {
         this.emitToolUse(block, turnId, subagentId);
       } else if (btype === 'tool_result') {
-        this.emitToolResult(block, turnId);
+        this.emitToolResult(block, turnId, subagentId);
       } else if (btype === 'text' && role === 'assistant') {
-        // 流式 delta 已逐字推送；完整 text 块不重复 emit（防双显）。
-        // 子代理转发的完整 text 块进卡缓冲（收卡摘要兜底；进度行走 delta 滚动窗）。
-        if (subagentId) this.subagentCard(subagentId).textBuf = (this.subagentCard(subagentId).textBuf + String(block.text ?? '')).slice(-4000);
+        // 主线程：流式 delta 已逐字推送，完整 text 块不重复 emit（防双显）。
+        // 子代理（Task）：CLI 2.1.x 的 --forward-subagent-text 以「完整 assistant
+        // 消息」转发子代理正文（非 stream_event delta），必须在此驱动卡内进度行
+        // 并累积摘要缓冲 —— 否则子代理正文被写死缓冲、永不显示（回归锚点）。
+        if (subagentId) {
+          const text = String(block.text ?? '');
+          if (text) this.pushSubagentLine(subagentId, text, false, 'text');
+        }
         // plan 模式下的最终文本 = 计划文档，由 stopReason 驱动的 UI 处理。
+        return;
+      } else if (btype === 'thinking') {
+        // 子代理 thinking 块（同一 flag 转发 "text and thinking blocks"）——
+        // 主线程思考已由 stream_event thinking_delta 推送，这里只处理子代理。
+        if (subagentId) {
+          const thinking = String(block.thinking ?? '');
+          if (thinking) this.pushSubagentLine(subagentId, thinking, false, 'think');
+        }
         return;
       }
     }
@@ -820,19 +1024,22 @@ export class ClaudeAdapter implements EngineAdapter {
     const input = (block.input ?? {}) as Record<string, unknown>;
     const kind = mapToolKind(name);
     const subject = toolSubject(name, input);
-    // ExitPlanMode 工具 = 计划提交，额外推一条 plan.update（用 plan 文本）。
-    if (name === 'ExitPlanMode' || name === 'exit_plan_mode') {
-      const planText = String(input.plan ?? '');
-      if (planText) this.emit({ type: 'plan.update', turnId, entries: parsePlanEntries(planText) });
-    }
-    // TodoWrite 工具 = 任务清单 → plan.update（与 kimi/codex 的 plan 观感对齐）。
-    // （2.1.x 旧版工具；当前 CLI 已被下方 Task* 工具族取代，保留兼容旧版。）
-    if ((name === 'TodoWrite' || name === 'todo_write') && Array.isArray(input.todos)) {
-      const entries = (input.todos as Array<Record<string, unknown>>).map((td) => ({
-        content: String(td.content ?? td.activeForm ?? ''),
-        status: normalizeTodoStatus(String(td.status ?? 'pending')),
-      }));
-      if (entries.length) this.emit({ type: 'plan.update', turnId, entries });
+    // 计划类投射仅认主线程（子代理转发的 ExitPlanMode/TodoWrite 不进计划面板）。
+    if (!subagentId) {
+      // ExitPlanMode 工具 = 计划提交，额外推一条 plan.update（用 plan 文本）。
+      if (name === 'ExitPlanMode' || name === 'exit_plan_mode') {
+        const planText = String(input.plan ?? '');
+        if (planText) this.emit({ type: 'plan.update', turnId, entries: parsePlanEntries(planText) });
+      }
+      // TodoWrite 工具 = 任务清单 → plan.update（与 kimi/codex 的 plan 观感对齐）。
+      // （2.1.x 旧版工具；当前 CLI 已被下方 Task* 工具族取代，保留兼容旧版。）
+      if ((name === 'TodoWrite' || name === 'todo_write') && Array.isArray(input.todos)) {
+        const entries = (input.todos as Array<Record<string, unknown>>).map((td) => ({
+          content: String(td.content ?? td.activeForm ?? ''),
+          status: normalizeTodoStatus(String(td.status ?? 'pending')),
+        }));
+        if (entries.length) this.emit({ type: 'plan.update', turnId, entries });
+      }
     }
     // Claude 2.1.220 实测：TodoWrite 已从工具表移除，任务清单改由 Task* 工具族
     // 增量维护（TaskCreate {subject,description} / TaskUpdate {taskId,status|
@@ -843,20 +1050,29 @@ export class ClaudeAdapter implements EngineAdapter {
       this.handleTaskToolUse(id, name, input, turnId);
       return;
     }
-    // Task 工具 = 子代理：登记卡片（后续 parent_tool_use_id 转发事件聚到这张卡）。
-    if (name === 'Task') this.subagentCard(id);
-    this.toolCallSeen.add(id);
-    // 子代理工具加 ↳ 前缀（时间线里一眼辨认是子代理在干活）。
     const baseTitle = subject ?? name;
-    const title = subagentId ? `↳ ${baseTitle}` : baseTitle;
-    // 子代理的工具调用同步投一条卡进度行（立发），主线 ↳ 卡照旧。
-    if (subagentId) this.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool');
+    // 子代理（Task/Agent）转发的内部工具调用：只投父卡进度行，不进主时间线 ——
+    // 主正文流式输出途中每个转发工具卡都会 endStreaming 劈开段落、且回合结束后
+    // 仍在旧回合统计行后长尾堆积（多后台 subagent 事故实测）；嵌套子代理（转发
+    // 的 Task/Agent）同理只留一行进度，其内部事件不再展开。
+    if (subagentId) {
+      this.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool');
+      return;
+    }
+    this.toolCallSeen.add(id);
+    // 主线程 Task/Agent 工具 = 子代理：登记卡片（后续 parent_tool_use_id 转发
+    // 事件聚到这张卡）。注意 2.1.220 线网上工具名可能是 Agent 或 Task（取决于
+    // 模型/代理翻译；init 工具表里的 canonical 名是 Task）——两者都认。
+    const subagent = isSubagentTool(name);
+    if (subagent) this.subagentCard(id);
     this.emit({
       type: 'tool.upsert',
       turnId,
       toolCallId: id,
-      title,
-      toolKind: kind,
+      title: baseTitle,
+      // 子代理卡 toolKind='task'（对齐 kimi/codex 子代理卡口径：TaskCard 渲染、
+      // 生命周期由引擎事件驱动 —— 异步卡的真实终态走 task_notification）。
+      toolKind: subagent ? 'task' : kind,
       toolName: name,
       status: 'in_progress',
       content: toolInputContent(name, input),
@@ -924,23 +1140,44 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emit({ type: 'plan.update', turnId, entries });
   }
 
-  private emitToolResult(block: Record<string, unknown>, turnId: number): void {
+  private emitToolResult(block: Record<string, unknown>, turnId: number, subagentId?: string): void {
     const id = String(block.tool_use_id ?? '');
     if (!id) return;
     const isError = block.is_error === true;
-    // Task（子代理）收卡：结果文本走下方通用发卡作摘要；这里只清卡片状态。
-    const subCard = this.subagentCards.get(id);
-    if (subCard) {
-      if (subCard.pending) clearTimeout(subCard.pending);
-      this.subagentCards.delete(id);
-    }
     const content = extractResultText(block.content);
-    // Task* 工具：已投射计划面板，不出发卡；成功结果合并进清单。
+    // Task* 工具：已投射计划面板，不出发卡；成功结果合并进清单（主/子代理共享
+    // 同一编号空间，子代理转发的同样合并 —— 必须在下方 subagentId 拦截之前）。
     if (this.taskToolCalls.delete(id)) {
       if (!isError && content) this.applyTaskResult(id, content, turnId);
       else this.pendingTaskCreates.delete(id);
       return;
     }
+    // 子代理内部工具的转发结果：其工具调用只投了父卡进度行、主时间线无卡，跳过。
+    if (subagentId) return;
+    // 子代理（Task/Agent）卡收结果。
+    const subCard = this.subagentCards.get(id);
+    if (subCard) {
+      if (subCard.pending) {
+        clearTimeout(subCard.pending);
+        subCard.pending = undefined;
+      }
+      // 后台异步 Agent：task_started 登记过、或回执文本为「Async agent launched
+      // successfully」（2.1.220 实测模板前缀）= 派发成功而非完成 —— 卡保持
+      // in_progress，真实完成走 system/task_notification。回执文本是引擎内部
+      // 元数据（模板明确禁止引用），不作卡片摘要。
+      if (this.asyncTaskIds.has(id) || (content ?? '').startsWith('Async agent launched successfully')) {
+        this.asyncTaskIds.add(id);
+        this.pushSubagentLine(id, L('已在后台运行，完成后自动汇报…', 'Running in background — will report back on completion…'), true, 'tool');
+        return;
+      }
+      // 同步子代理收卡（旧协议路径）：结果文本优先；引擎不提供结果摘要时回退
+      // 子代理正文缓冲（textBuf 尾部），避免正文累积后随卡片删除而永久丢失。
+      this.subagentCards.delete(id);
+      const summary = content || (subCard.textBuf.trim() || undefined);
+      this.scheduleSubagentClose(id, isError, summary, turnId);
+      return;
+    }
+    // 普通工具收卡：即时标终态。
     this.emit({
       type: 'tool.upsert',
       turnId,
@@ -950,28 +1187,67 @@ export class ClaudeAdapter implements EngineAdapter {
     });
   }
 
+  /** 同步子代理（Task）收卡的延迟兑现：等 forward 转发的 text 停止一个 flush 窗口
+   *  后再标 completed（pushSubagentLine 里 text 到达会去抖重置）。多并发子代理
+   *  各自一槽，互不顶掉。 */
+  private scheduleSubagentClose(id: string, isError: boolean, summary: string | undefined, turnId: number): void {
+    const prev = this.pendingClose.get(id);
+    if (prev) clearTimeout(prev.timer);
+    const timer = setTimeout(() => {
+      this.pendingClose.delete(id);
+      this.emit({
+        type: 'tool.upsert',
+        turnId,
+        toolCallId: id,
+        status: isError ? 'failed' : 'completed',
+        content: summary ? { text: summary.slice(0, 4000) } : undefined,
+      });
+    }, SUBAGENT_CLOSE_DELAY_MS);
+    timer.unref?.();
+    this.pendingClose.set(id, { isError, summary, turnId, timer });
+  }
+
   /** 子代理（Task）卡登记（幂等）：Task tool_use 到来即开卡；转发事件防御性补开。 */
   private subagentCard(taskToolUseId: string): ClaudeSubagentCard {
     let card = this.subagentCards.get(taskToolUseId);
     if (card) return card;
-    card = { textBuf: '', deltaBuf: '', lastEmit: 0 };
+    card = { textBuf: '', thinkBuf: '', tail: [], lastEmit: 0 };
     this.subagentCards.set(taskToolUseId, card);
     return card;
   }
 
   /** 子代理活动 → 卡内进度行（节流 300ms 对齐 kimi/codex 子代理卡；force=工具行立发）。
-   *  text/think 走滚动窗取尾行；tool 直接成行。 */
+   *  text/think 分缓冲累积取尾行；tool 直接成行。每行同时累积进 tail（展开看尾部输出）。
+   *  只投已登记的主时间线子代理卡：未登记 id（嵌套子代理等）直接丢弃 —— 卡都没建
+   *  就发进度会在渲染层造出无标题幽灵卡（toolCallId 当标题的新时间线块）。 */
   private pushSubagentLine(taskToolUseId: string, text: string, force: boolean, source: 'text' | 'think' | 'tool'): void {
-    const card = this.subagentCard(taskToolUseId);
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return;
     let line: string;
     if (source === 'tool') {
       line = text;
     } else {
-      card.deltaBuf = (card.deltaBuf + text).slice(-1000);
-      line = lastLine(card.deltaBuf);
+      const cap = source === 'text' ? 4000 : 1000;
+      const next = ((source === 'text' ? card.textBuf : card.thinkBuf) + text).slice(-cap);
+      if (source === 'text') card.textBuf = next;
+      else card.thinkBuf = next;
+      line = lastLine(next);
       if (!line) return;
     }
+    // tail 累积稳定行：text/think 滚动窗尾行会在同一行内反复增长，去重连续
+    // 相同行避免堆叠同一行的中间态（tool 行天然去重）。
+    if (card.tail[card.tail.length - 1] !== line) {
+      card.tail.push(line);
+      if (card.tail.length > SUBAGENT_TAIL_MAX) card.tail.shift();
+    }
+    // text/think 到达 = 该子代理仍在 flush：若它正待收卡（pendingClose），重置收卡
+    // 计时（去抖），避免 tool_result 先到就过早 Done 而后 text 仍陆续到达。
+    if (!force) {
+      const pc = this.pendingClose.get(taskToolUseId);
+      if (pc) this.scheduleSubagentClose(taskToolUseId, pc.isError, pc.summary, pc.turnId);
+    }
     const clipped = line.slice(0, 160);
+    const tail = card.tail.slice(-SUBAGENT_TAIL_EMIT);
     const emitNow = (): void => {
       card.lastEmit = Date.now();
       if (card.pending) {
@@ -982,7 +1258,7 @@ export class ClaudeAdapter implements EngineAdapter {
         type: 'tool.upsert',
         turnId: this.turnId,
         toolCallId: taskToolUseId,
-        content: { progress: { line: clipped } },
+        content: { progress: { line: clipped, tail } },
       });
     };
     const elapsed = Date.now() - card.lastEmit;
@@ -1064,6 +1340,7 @@ export class ClaudeAdapter implements EngineAdapter {
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
+    this.pauseTurnWatchdog();
   }
 
   private respondPermission(requestId: string, decision: { behavior: 'allow' | 'deny'; message?: string; updatedInput?: unknown }): void {
@@ -1132,6 +1409,7 @@ export class ClaudeAdapter implements EngineAdapter {
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
+    this.pauseTurnWatchdog();
   }
 
   /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单拒绝（CLI 无
@@ -1163,7 +1441,11 @@ export class ClaudeAdapter implements EngineAdapter {
         message: optionId === 'skip' ? L('用户跳过', 'User skipped') : L('用户取消', 'User cancelled'),
       });
       this.emit({ type: 'permission.resolved', requestId, optionId });
-      if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
+      if (this.promptActive) {
+        this.emit({ type: 'session.status', status: 'running' });
+      } else if (!this.disposed) {
+        this.emit({ type: 'session.status', status: 'idle' });
+      }
       return;
     }
     // 多选：选项 label 集 join 成单值（claude answers 是 question→string 形态）。
@@ -1177,7 +1459,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.questionFlows.delete(flow.uiId);
     const input = flow.input && typeof flow.input === 'object' ? (flow.input as Record<string, unknown>) : {};
     this.respondPermission(flow.cliRequestId, { behavior: 'allow', updatedInput: { ...input, answers: flow.answers } });
-    if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
+    this.emitStatusAfterAnswer();
   }
 
   private handleResult(ev: Record<string, unknown>): void {
@@ -1234,32 +1516,55 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     this.lastUsage = usage;
     const durationMs = num(ev.duration_ms);
+    // 注：claude 的 result 一律走 finishTurn —— 不再按 stop_reason（tool_deferred/
+    // tool_use）提前 return。2.1.220 实测：后台子代理在跑时主线程 result 照常到达
+    // 且回合即收尾（CLI 不扣留 result）；子代理后续完成经 task_notification 收卡 +
+    // 注入回合（background）汇报，不阻塞本回合收尾。
     const stopReason = isError
       ? subtype === 'error_during_execution'
         ? 'interrupted'
         : 'error'
-      : this.compactPromptActive
+      : this.compactPromptActive || this.injectedTurnActive
         ? 'background'
         : 'end_turn';
     this.finishTurn(stopReason, undefined, usage, durationMs);
   }
 
-  /** （重）武装回合活性看门狗：清零重排；无进行中回合或超时为 0 则撤防。 */
+  /** （重）武装回合活性看门狗：清零重排；无进行中回合（含注入回合）、等待用户输入中或超时为 0 则不排。 */
   private armTurnWatchdog(): void {
     if (this.turnWatchdog) clearTimeout(this.turnWatchdog);
     this.turnWatchdog = undefined;
-    if (!this.turnDone) return;
+    if (!this.turnDone && !this.injectedTurnActive) return;
+    // 等用户输入期间（提问卡/权限卡/计划审批）：迟到协议事件不重启倒计时，
+    // 否则一条杂讯就会把「等用户」重新变成「N 分钟判僵死」（对齐 TurnWatchdog.feed 的 paused 空转）。
+    if (this.watchdogPaused) return;
     const min = this.opts.turnTimeoutMin ?? TURN_WATCHDOG_DEFAULT_MIN;
     if (min <= 0) return; // 0 = 关闭看门狗
     this.turnWatchdog = setTimeout(() => this.onTurnWatchdogFire(min), min * 60_000);
     this.turnWatchdog.unref?.();
   }
 
+  /** 等待用户输入（AskUserQuestion/权限卡/计划审批）时暂停计时：清表不撤防，
+   *  等用户期间零事件不算超时、绝不火灾（对齐 TurnWatchdog.pause）。 */
+  private pauseTurnWatchdog(): void {
+    this.watchdogPaused = true;
+    if (this.turnWatchdog) clearTimeout(this.turnWatchdog);
+    if (this.watchdogKillTimer) clearTimeout(this.watchdogKillTimer);
+    this.turnWatchdog = undefined;
+    this.watchdogKillTimer = undefined;
+  }
+
+  /** 用户应答后恢复计时：解除挂起，复用 armTurnWatchdog 从零重排（内部判 turnDone/min<=0）。 */
+  private resumeTurnWatchdog(): void {
+    this.watchdogPaused = false;
+    this.armTurnWatchdog();
+  }
+
   /** 看门狗火灾 = 引擎连续 min 分钟零协议输出（真僵死；活跃长回合不会到这）。
    *  先 interrupt 唤回 —— 卡死的 MCP 工具/长命令可被打断让 result 正常收尾（'interrupted'）；
    *  宽限内唤不回杀进程树，exit 静默收尾，下次提问 --resume 重开。 */
   private onTurnWatchdogFire(min: number): void {
-    if (!this.turnDone) return;
+    if (!this.turnDone && !this.injectedTurnActive) return;
     log.warn('engine.claude', 'turn watchdog fired — no protocol activity', {
       idleMin: min,
       turnId: this.turnId,
@@ -1274,7 +1579,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.sendInterrupt();
     this.watchdogKillTimer = setTimeout(() => {
       this.watchdogKillTimer = undefined;
-      if (!this.turnDone || !this.child) return;
+      if ((!this.turnDone && !this.injectedTurnActive) || !this.child) return;
       log.warn('engine.claude', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
       this.watchdogKilling = true;
       killEngineTree(this.child);
@@ -1282,7 +1587,10 @@ export class ClaudeAdapter implements EngineAdapter {
     this.watchdogKillTimer.unref?.();
   }
 
-  /** 统一的回合收尾：推 turn.ended 并兼现 turnDone。 */
+  /** 统一的回合收尾：看门狗清理 + turn.ended + 兑现等待方。
+   *  覆盖三种回合：prompt 回合（turnDone 兑现 + status idle）、/compact 回合
+   * （backgroundKind='compact'）、注入回合（backgroundKind='task' + showStats，
+   *  收尾后放行串行等待的 prompt）。 */
   private finishTurn(stopReason: string, startedAt?: number, usage?: UsageInfo, durationMs?: number): void {
     if (this.turnWatchdog) {
       clearTimeout(this.turnWatchdog);
@@ -1292,19 +1600,34 @@ export class ClaudeAdapter implements EngineAdapter {
       clearTimeout(this.watchdogKillTimer);
       this.watchdogKillTimer = undefined;
     }
-    if (!this.promptActive && !this.turnDone) return;
+    // 无进行中回合（含注入回合）—— 已被 dispose/cancel 兑现过，勿重复收尾。
+    if (!this.promptActive && !this.turnDone && !this.injectedTurnActive) return;
+    const injected = this.injectedTurnActive;
+    this.injectedTurnActive = false;
     const finalUsage = usage ?? this.lastUsage ?? (this.turnOutputChars ? { outputTokens: estimateTokens(this.turnOutputChars), approx: true } : undefined);
     this.emit({
       type: 'turn.ended',
       turnId: this.turnId,
       stopReason,
-      // compact 回合收尾时该标记仍为 true（本函数末尾才重置）→ 渲染层据此补发队列。
-      backgroundKind: this.compactPromptActive ? 'compact' : undefined,
+      // compact 回合收尾时该标记仍为 true（下方才重置）→ 渲染层据此补发队列。
+      // 注入回合标 'task'（对齐 omp 异步任务结果注入回合）：不弹「任务完成」通知、
+      // 不触自动压缩，但排队消息照常补发。
+      backgroundKind: this.compactPromptActive ? 'compact' : injected ? 'task' : undefined,
+      // 注入回合的主线程汇报（子代理结论汇总）是用户可见回答 —— 出统计行
+      // （对齐 goal 续跑口径），否则正文没有复制/token 行。
+      showStats: injected ? true : undefined,
       usage: finalUsage,
       durationMs: durationMs ?? (startedAt ? Date.now() - startedAt : undefined),
+      resolvedModel: this.resolvedModel,
     });
     this.compactPromptActive = false;
+    // 注入回合没有 prompt() 的 turnDone 回调（status idle 与队列放行在此补齐）。
+    if (injected && !this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     if (this.turnDone) this.turnDone();
+    // 放行在注入回合期间串行等待的 prompt（防 stdin 交错污染）。
+    const injectedDone = this.injectedTurnDone;
+    this.injectedTurnDone = undefined;
+    injectedDone?.();
   }
 
   /** 首次拿到 session_id 时回填 engineSessionId（供续接与持久化）。 */
@@ -1340,12 +1663,17 @@ function mapToolKind(name: string): string {
   return 'other';
 }
 
+/** 子代理工具判定：2.1.220 线网上工具名可能是 Task 或 Agent（取决于模型/代理
+ *  翻译；init 工具表里的 canonical 名是 Task，旧源码里 Agent 为正名 Task 为别名）。 */
+function isSubagentTool(name: string): boolean {
+  return /^(task|agent)$/i.test(name);
+}
+
 /** 从工具参数提取展示主体（命令行 / 文件路径 / 查询词）。 */
 function toolSubject(name: string, input: Record<string, unknown>): string | undefined {
   const kind = mapToolKind(name);
-  const tn = name.toLowerCase();
-  // Task（子代理）：标题取任务描述，退而取代理类型（否则满屏都是 "Task"）。
-  if (tn === 'task') return str(input.description) ?? str(input.subagent_type);
+  // Task/Agent（子代理）：标题取任务描述，退而取代理类型（否则满屏都是工具名）。
+  if (isSubagentTool(name)) return str(input.description) ?? str(input.subagent_type);
   if (kind === 'execute') return str(input.command) ?? str(input.cmd);
   const known = str(input.file_path) ?? str(input.path) ?? str(input.notebook_path) ?? str(input.pattern) ?? str(input.query) ?? str(input.url);
   if (known) return known;
@@ -1371,13 +1699,21 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
 }
 
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
+/** 同步子代理（Task）tool_result 到后、等 forward 转发的 text 停止多久才标 completed（去抖窗口）。 */
+const SUBAGENT_CLOSE_DELAY_MS = 500;
+/** 子代理卡稳定行累积上限（展开看尾部输出）。 */
+const SUBAGENT_TAIL_MAX = 40;
+/** 每次 progress emit 携带的最近行数（防 payload 膨胀；渲染层只看尾部）。 */
+const SUBAGENT_TAIL_EMIT = 20;
 
 /** 子代理（Task 工具）卡状态。 */
 interface ClaudeSubagentCard {
-  /** 完整 text 块累计 — 收卡摘要兜底（收卡优先用 tool_result 文本）。 */
+  /** 完整 text 块累计 — 进度行数据源 + 收卡摘要兜底（收卡优先用 tool_result 文本）。 */
   textBuf: string;
-  /** delta 滚动窗 — 进度行取尾行。 */
-  deltaBuf: string;
+  /** thinking 累计 — 进度行数据源（滚动窗取尾行）。 */
+  thinkBuf: string;
+  /** 稳定行累积 — 展开看尾部输出（连续相同行去重，对齐 codex 子代理卡口径）。 */
+  tail: string[];
   lastEmit: number;
   pending?: NodeJS.Timeout;
 }

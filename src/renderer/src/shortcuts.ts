@@ -116,17 +116,13 @@ const answerByIndex = (n: number): boolean => {
   return true;
 };
 
-/** Esc：提问 = dismiss（同卡片 X）；授权 = 稍后决定（收起可恢复，拒绝走数字键显式选）。 */
+/** Esc：提问/授权均先收起（不答复引擎，底部待批复条可恢复）；取消提问走卡片 X。 */
 const dismissPending = (): boolean => {
   const d = pendingDecision();
   if (!d) return false;
   const sessionId = useChatStore.getState().activeSessionId;
   if (!sessionId) return false;
-  if (d.kind === 'ask_user') {
-    void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: d.requestId });
-  } else {
-    useChatStore.getState().snoozeDecision(sessionId, d.requestId);
-  }
+  useChatStore.getState().snoozeDecision(sessionId, d.requestId);
   return true;
 };
 

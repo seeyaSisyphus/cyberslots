@@ -26,6 +26,7 @@ import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
+import { tomlScalar } from '../../extension/mcpProjection';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -371,13 +372,14 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   /** 多根工作区 → `-c sandbox_workspace_write.writable_roots=[...]` 覆盖。
-   *  值按 TOML 数组拼；JSON.stringify 的反斜杠转义与 TOML basic string
-   *  兼容，Windows 路径直接可用。danger-full-access / read-only 下无害
-   *  （只影响 workspace-write 策略的构造），所以不按模式区分。 */
+   *  值按 TOML 数组拼，元素走 tomlScalar（literal string 优先，反斜杠不转义）——
+   *  codex 0.146.0 对数组内 basic string 的 `\\` 转义有解析回归，JSON.stringify
+   *  产出的 `"C:\\foo"` 会触发 `expected a sequence`，与 mcp_servers.*.args 同因。
+   *  danger-full-access / read-only 下无害（只影响 workspace-write 策略构造）。 */
   private writableRootsArgs(): string[] {
     const roots = this.opts.extraWritableRoots ?? [];
     if (!roots.length) return [];
-    return ['-c', `sandbox_workspace_write.writable_roots=[${roots.map((r) => JSON.stringify(r)).join(',')}]`];
+    return ['-c', `sandbox_workspace_write.writable_roots=[${roots.map((r) => tomlScalar(r)).join(',')}]`];
   }
 
   private async openThread(method: string, params: Json): Promise<string> {
@@ -594,6 +596,9 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
+    // surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
+    this.turnWatchdog.resume();
     // request_user_input 子问题卡 → 提问流记账（选项 label 或 note 原文）。
     const step = this.questionSteps.get(requestId);
     if (step) {
@@ -1334,6 +1339,7 @@ export class CodexAdapter implements EngineAdapter {
           options,
         });
         this.emit({ type: 'session.status', status: 'awaiting' });
+        this.turnWatchdog.pause();
       });
     }
     // request_user_input = 模型结构化提问（1-3 问，选项 2-3 个，自由文本
@@ -1424,6 +1430,7 @@ export class CodexAdapter implements EngineAdapter {
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
   }
 
   /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单空 answers（协议

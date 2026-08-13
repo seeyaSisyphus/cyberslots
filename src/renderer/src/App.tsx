@@ -3,6 +3,7 @@ import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 import { useChatStore } from './store/chatStore';
 import { useRaceStore } from './store/raceStore';
+import { useNotificationStore } from './store/notificationStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
 import { raceHostArchived } from '@shared/race';
 import { useT } from './i18n';
@@ -14,12 +15,17 @@ import ErrorBoundary from './components/ErrorBoundary';
 import SettingsView from './components/SettingsView';
 import UsageView from './components/UsageView';
 import ScheduledView from './components/ScheduledView';
+import CronMigrateDialog from './components/CronMigrateDialog';
 import ArchivedView from './components/ArchivedView';
 import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import TrustDialog from './components/TrustDialog';
 import RaceView from './components/race/RaceView';
 import RaceSetup from './components/race/RaceSetup';
 import MissionControl from './components/mission/MissionControl';
+import NotificationCenterButton from './components/NotificationCenterButton';
+import NotificationBanner from './components/NotificationBanner';
+import SettingEffectToast from './components/SettingEffectToast';
+import ControlGlow from './components/ControlGlow';
 import { installGlobalShortcuts } from './shortcuts';
 
 /** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
@@ -64,22 +70,6 @@ function useTaskbarBadge(): void {
     ctx.fillText(count > 99 ? '99' : String(count), 16, 17);
     void window.cyberslots.badgeSet(canvas.toDataURL('image/png'), `${count} pending`);
   }, [sessions, races]);
-}
-
-/** 桌面控制防干扰横幅：FocusGuard 穿透中常驻主窗顶部（状态呼吸灯 + 文案，
- *  纯展示不放按钮 —— 穿透时鼠标本就落不到本窗）；逃生键 suspend 中改显示
- *  临时恢复文案。呼吸灯属状态指示（AGENTS.md loading 规范的 animate-pulse 例外）。 */
-function FocusGuardBanner(): JSX.Element | null {
-  const t = useT();
-  const fg = useChatStore((s) => s.computer.focusGuard);
-  if (!fg || (!fg.active && fg.suspendedUntil === undefined)) return null;
-  const suspended = !fg.active;
-  return (
-    <div className="flex shrink-0 items-baseline gap-2 border-b border-line bg-warn/10 px-4 py-1.5 text-[11.5px] leading-4 text-warn">
-      <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-warn animate-pulse" />
-      <span>{t(suspended ? 'focusGuardSuspended' : 'focusGuardActive')}</span>
-    </div>
-  );
 }
 
 export default function App(): JSX.Element {
@@ -172,6 +162,7 @@ export default function App(): JSX.Element {
   // 赛马切片独立初始化（订阅 race:event + 拉取持久化赛马列表）。
   useEffect(() => {
     void useRaceStore.getState().init();
+    void useNotificationStore.getState().init();
   }, []);
 
   // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层（WorkspaceDialog 等）
@@ -203,11 +194,12 @@ export default function App(): JSX.Element {
       <header className="drag flex h-10 shrink-0 items-center gap-2 px-4">
         {/* 品牌占标题栏最左（Windows 应用图标惯例位，品牌优先）；
             折叠按钮紧随其后 — 品牌宽度恒定，按钮在两种状态下位置依然不变，图标交叉旋转淡入淡出 */}
-        <span className="flex items-center gap-2 text-[12px] font-semibold tracking-wide text-ink-soft">
-          {/* ≥20px 才会画出窗内三星芒/出币槽细节 —— 品牌识别位用完整形态。
-              -ml 光学校正：glyph 墨迹左缘在 viewBox 4.77 单位处（机身 x5.42−描边 0.65），
-              26px 下偏右 5.2px；左移 4.5px 后与侧栏 lucide 图标墨迹（~16.6-17.3px）同线 */}
-          <BrandMark size={26} className="-ml-[4.5px] text-accent" />
+        <span className="flex items-center gap-1 text-[12px] font-semibold tracking-wide text-ink-soft">
+          {/* 20px 完整形态（≥20 画窗内三星芒/出币槽细节）。
+              -ml-[2px] 光学校正让墨迹左缘对齐侧栏 lucide 图标（~17px）；
+              gap-1(4px) 使「赛博老虎机」文字左缘 = 14+20+4 = 38px，
+              与下方新会话按钮文字左缘（8+1+7+14+8 = 38px）纵向对齐。 */}
+          <BrandMark size={20} className="-ml-[2px] text-accent" />
           {t('appName')}
         </span>
         <button
@@ -226,10 +218,13 @@ export default function App(): JSX.Element {
               }`}
           />
         </button>
+        {/* 通知中心铃铛：靠右（drag 区内 button 自动 no-drag 可点） */}
+        <span className="ml-auto flex items-center">
+          <NotificationCenterButton />
+        </span>
       </header>
 
       {/* 桌面控制防干扰横幅：守卫穿透中（或逃生键 suspend 中）常驻顶部；纯展示无按钮 */}
-      <FocusGuardBanner />
 
       <div className="relative flex min-h-0 flex-1">
         {/* 侧栏滑入滑出：margin-left 0 ↔ -256px，主内容区平滑跟随。
@@ -280,10 +275,14 @@ export default function App(): JSX.Element {
       </div>
 
       <ScheduledView />
+      <CronMigrateDialog />
       <ArchivedView />
       <RaceSetup />
       <AntigravityAccountDialog />
       <TrustDialog />
+      <ControlGlow />
+      <NotificationBanner />
+      <SettingEffectToast />
 
       {/* 启动蒙层：全屏品牌拉霸仪式，盖住首帧未就绪的主界面；主题由 preload
           在首帧前注入，深浅两色下都从第一帧就是正确外观，无二次切换。

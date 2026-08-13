@@ -16,7 +16,8 @@ import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'luc
 
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
-import MessageItem, { Collapsible, ShellCard, ThinkingBlock, ToolLine, fmtDuration, toolLabel } from './MessageItem';
+import { useT } from '../i18n';
+import MessageItem, { Collapsible, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
 import { BrandSpinner } from './brand';
 
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
@@ -136,8 +137,14 @@ function foldFinishedTurns(items: StreamItem[], messages: UnifiedMessage[]): Ren
   const collapsed = (it: StreamItem, i: number): boolean => {
     const key = itemGenKey(it);
     if (!turnEnds.has(key)) return false; // 进行中回合一律走现状。
-    if (it.type === 'tools') return true;
+    if (it.type === 'tools') {
+      // 组内有仍在跑的卡（异步后台工具跨回合执行）→ 整组不折叠，保住实时进度。
+      return !it.entries.some((e) => e.kind === 'tool_call' && (e.status === 'in_progress' || e.status === 'pending'));
+    }
     const m = it.msg;
+    // 仍在跑的子代理卡（claude 异步 Agent 跨回合执行是常态）不折叠 —— 折进
+    // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
+    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
     if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
     // 中间陈述 text（在末个过程块之前）收进折叠；trailing / planDoc 保持可见。
     // 关键修正：仅当存在真正的 trailing text（最后一个 text 段位于最后一个
@@ -185,6 +192,11 @@ export default function MessageList({
   // 启动期已发送（prompt 在途等引擎就绪）也算进行态 — 否则用户发完
   // 首条消息到回合真正开始的 1~5s 窗口内界面像死机。
   const sending = useChatStore((s) => !!s.sending[sessionId]);
+  // 主进程侧投递在途（cron/赛马等来源无 sending）：转写/引擎启动期同样算进行态。
+  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
+  // 视觉转写进行态（主进程 vision.progress）：独立于通用 Working… 指示 —
+  // 转写期发送在途/steer 期流仍活动，两种场景都要能看到转写进度。
+  const vision = useChatStore((s) => s.visionProgress[sessionId]);
   const items = foldFinishedTurns(buildStream(messages), messages);
   return (
     <>
@@ -203,7 +215,8 @@ export default function MessageList({
           </div>
         ),
       )}
-      {(status === 'running' || status === 'awaiting' || sending) && !hasVisibleActivity(messages) && <ActivityIndicator />}
+      {vision && <VisionIndicator done={vision.done} total={vision.total} startedAt={vision.startedAt} />}
+      {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !hasVisibleActivity(messages) && <ActivityIndicator />}
     </>
   );
 }
@@ -286,9 +299,16 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
 /** 进行中的活动窗：状态行（品牌 spinner + 动词流光 + 步数·用时）
  *  + 扫描线 + 历史视窗。视窗按可见行数 20/40/60px 渐进——1~2 行时收紧
  *  不留空档（早先固定 60px，仅 1 行时该行被钉在视窗底部，扫描线与明细
- *  行之间空出 40px 大缝）；3 行后定高不再增长。内容底部对齐，新行推入、
- *  旧行溢出顶部被渐隐遮罩吞掉（遮罩仅在溢出时启用，否则会把仅有的行
- *  也淡掉）。只渲染尾部若干行（完整历史在折叠态可查）。 */
+ *  行之间空出 40px 大缝）；3 行后定高不再增长。内容底部对齐。
+ *
+ *  **折叠态只 render 末尾视窗能放下的最后 N 条**——刻意不全 render tail
+ *  再靠 overflow:hidden 裁顶。那样 `justify-end` 会把整列贴底，旧条目被
+ *  顶上「裁出视窗」，而留在 60px 视窗里的「底部第 3 行」是 `tail[len-3]`
+ *  不是真正的最新一条；用户点这个看似「最底」的 Thinking 展开后，更新的
+ *  vitest / build 行会从下方冒出来，体感「折叠态最新状态不对，不是最后
+ *  一行 tool_call」。修法：折叠态 `.slice(-rows)`，bottom-aligned 后
+ *  底部行 = `tail[tail.length-1]` = 真正最新；展开态（手风琴在尾部视窗内）
+ *  回落到 render 全 tail + 解除定高，让内联正文落地。 */
 function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[] }): JSX.Element {
   const start = entries[0]?.createdAt ?? Date.now();
   const [now, setNow] = useState(() => Date.now());
@@ -296,14 +316,18 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
-  // 遮罩视窗内无法行内展开（会被裁切），故被点开的思考正文
-  // 渲染到视窗下方（抽屉）——用户主动展开，允许的高度变化。
+  // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
+  // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
   const [openThink, setOpenThink] = useState<string | null>(null);
   const steps = entries.filter((e) => e.kind === 'tool_call').length;
   const tail = entries.slice(-8);
-  // 视窗行数封顶 3 行；超过即溢出（启用顶部渐隐遮罩吞旧行）。
-  const rows = Math.min(tail.length, 3);
-  const overflowing = tail.length > rows;
+  const openInTail = !!openThink && tail.some((e) => e.id === openThink && e.kind === 'thinking');
+  // 视窗行数封顶 3 行。折叠态 only render 最后 N 条 → 底部行严格 = 最新条目；
+  // 展开态 render 全 tail（行数仍按 min(8,3) 用于高度 fallback，正式高度靠内容自决）。
+  const windowRows = Math.min(tail.length, 3);
+  const visibleTail = openInTail ? tail : tail.slice(-windowRows);
+  const rows = visibleTail.length;
+
   const revealed = openThink
     ? (entries.find((e) => e.id === openThink && e.kind === 'thinking') as ThinkMsg | undefined)
     : undefined;
@@ -321,33 +345,38 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
-          // 行高 20px × min(行数, 3)：1~2 行时视窗随之收窄，消除状态行与
-          // 明细行之间的空档；3 行后定高，增高由外层 ResizeObserver 贴底跟随。
-          height: rows * 20,
-          WebkitMaskImage: overflowing ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
-          maskImage: overflowing ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
+          // 行高 20px × N：1~2 行时视窗随之收窄，消除状态行与明细行之间的空档；
+          // N=3 后定高不再增长。思考行展开（手风琴）期间解除定高让正文落地。
+          // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早条目时启用，提示用户
+          // 上方还有历史（见 ToolSummary 展开入口）。
+          height: openInTail ? undefined : rows * 20,
+          WebkitMaskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
+          maskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
         }}
       >
         <div className="flex min-h-full flex-col justify-end">
-          {tail.map((e) => (
-            <CompactRow
-              key={e.id}
-              entry={e}
-              expanded={openThink === e.id}
-              onToggle={() => setOpenThink((prev) => (prev === e.id ? null : e.id))}
-            />
+          {visibleTail.map((e) => (
+            <div key={e.id}>
+              <CompactRow
+                entry={e}
+                expanded={openThink === e.id}
+                onToggle={() => setOpenThink((prev) => (prev === e.id ? null : e.id))}
+              />
+              {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
+              {openThink === e.id && e.kind === 'thinking' && <ThinkingReveal text={e.text} streaming={e.streaming} />}
+            </div>
           ))}
         </div>
       </div>
-      {/* 展开的思考正文（阐述推理——真内容，区别于工具行）。 */}
-      {revealed && <ThinkingReveal text={revealed.text} streaming={revealed.streaming} />}
+      {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
+      {revealed && !openInTail && <ThinkingReveal text={revealed.text} streaming={revealed.streaming} />}
     </div>
   );
 }
 
 /** 活动窗内的单行紧凑态（20px）：3px 状态刻度 + 动词 + 对象 + 辅助数。
- *  工具行纯知情不可展；思考行是真推理内容，带箭头可点击展开（正文在
- *  视窗下方阐述）。 */
+ *  工具行纯知情不可展；思考行是真推理内容，带箭头可点击展开（正文手
+ *  风琴式内联在该行正下方）。 */
 function CompactRow({
   entry,
   expanded,
@@ -360,6 +389,11 @@ function CompactRow({
   if (entry.kind === 'thinking') {
     const running = entry.streaming;
     const hasText = !!entry.text;
+    // 流式中 = "Thinking"（shimmer）；落幕 = "Thought for Xs"（对齐 codex
+    // 桌面版）。折叠态堆叠多条 thinking 时，已结束条目用静态文字 + 时长区分，
+    // 避免「最下面在思考，上一条也长『Thinking』」的错觉。无 durationMs
+    // 的历史数据退回单 "Thought"。
+    const verb = running ? 'Thinking' : `Thought${entry.durationMs ? ` for ${fmtElapsed(entry.durationMs)}` : ''}`;
     return (
       <button
         onClick={() => hasText && onToggle?.()}
@@ -367,7 +401,7 @@ function CompactRow({
         style={{ height: 20 }}
       >
         <span className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
-        <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'shimmer-text font-medium' : 'text-ink-soft'}`}>Thinking</span>
+        <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'shimmer-text font-medium' : 'text-ink-soft'}`}>{verb}</span>
         {hasText &&
           (expanded ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
@@ -399,7 +433,7 @@ function CompactRow({
   );
 }
 
-/** 活动窗内思考行展开后的推理正文（视窗下方，不受遮罩限高）：
+/** 活动窗内思考行展开后的推理正文（内联在该行正下方，不受遮罩限高）：
  *  流式中自动贴底，与 ThinkingBlock 正文同样式。 */
 function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
@@ -468,10 +502,11 @@ function ToolSummary({
   );
 }
 
-/** 活动窗计时：秒级用时（<60s 显 Ns，否则 Nm Ns）。 */
+/** 活动窗计时：秒级一位小数，整秒去掉 .0（7s / 7.5s / 1m 2s）。
+ *  直接取整会丢 <500ms，快速思考会误导成「Thought for 0s」。 */
 function fmtElapsed(ms: number): string {
   const s = Math.max(0, ms) / 1000;
-  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 60) return `${fmtSeconds(s)}s`;
   return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
 }
 
@@ -507,6 +542,27 @@ function ActivityIndicator(): JSX.Element {
       {/* 全局进行态指示 — 规范要求品牌 spinner，不用 lucide 图标旋转 */}
       <BrandSpinner size={14} className="self-center" />
       <span className="shimmer-text font-medium">Working…</span>
+    </div>
+  );
+}
+
+/** 视觉转写进行态指示（用户知情）：主进程 vision.progress 事件驱动，
+ *  显示逐图进度与已等时长；转写发生在引擎开跑前（prompt 在途）或
+ *  steer 注入前，此前整段窗口只有一句 "Working…"，大图转写 30s+ 时
+ *  用户无从得知在等什么。秒数本地 1s 自增（startedAt 由 store 锚定）。 */
+function VisionIndicator({ done, total, startedAt }: { done: number; total: number; startedAt: number }): JSX.Element {
+  const t = useT();
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+  return (
+    <div className="flex items-baseline gap-1.5 text-ui">
+      {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ shimmer 文案 */}
+      <BrandSpinner size={14} className="self-center" />
+      <span className="shimmer-text font-medium">{t('visionTranscribing', { done, total, sec })}</span>
     </div>
   );
 }

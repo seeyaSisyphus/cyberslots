@@ -156,6 +156,36 @@ describe('OmpAdapter task 卡标题与摘要', () => {
     expect(up?.content?.progress?.line).toBe('审计结论：无重大问题');
     await adapter.dispose();
   });
+
+  it('收卡 <task-result> 未带 status 也补 completed（ACP 无子代理终态信号）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-13',
+        rawInput: { agent: 'task', task: '跑审计' },
+        content: [{ type: 'content', content: { type: 'text', text: '<task-result id="job1" status="completed">\n审计结论：无重大问题\n</task-result>' } }],
+      },
+    });
+    const up = upserts(events).find((e) => e.toolCallId === 'tc-13');
+    expect(up?.status).toBe('completed');
+    await adapter.dispose();
+  });
+
+  it('无 <task-result> 的进度回执不误补终态', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-14',
+        rawInput: { agent: 'task', task: '跑审计' },
+        content: [{ type: 'content', content: { type: 'text', text: 'Spawned agent `BraveFox`\nRunning 2 agents…' } }],
+      },
+    });
+    const up = upserts(events).find((e) => e.toolCallId === 'tc-14');
+    expect(up?.status).toBeUndefined(); // status 缺失 → 渲染层保持原 in_progress
+    await adapter.dispose();
+  });
 });
 
 /**
@@ -200,6 +230,30 @@ describe('OmpAdapter 两轴（permissionMode × planMode）', () => {
     const modes = events.filter((e) => e.type === 'modes.update');
     expect(modes[0]).toMatchObject({ current: 'default', planMode: true });
     expect(modes[1]).toMatchObject({ current: 'default', planMode: false });
+    await adapter.dispose();
+  });
+});
+
+describe('OmpAdapter system prompt 注入（--append-system-prompt）', () => {
+  it('systemPrompt 注入为 spawn flag（追加语义）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new OmpAdapter({ cwd: '.', systemPrompt: '【工具提示】hint' }, (e) => events.push(e));
+    // 私有 spawn 参数构造（测试私有面，同 AdapterInternals 模式）。
+    const withSpawn = adapter as unknown as { buildSpawnArgs(): string[] };
+    const args = withSpawn.buildSpawnArgs();
+    const idx = args.indexOf('--append-system-prompt');
+    expect(idx).toBeGreaterThan(-1);
+    expect(args[idx + 1]).toBe('【工具提示】hint');
+    await adapter.dispose();
+  });
+
+  it('无 systemPrompt 不注入 flag', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
+    // 私有 spawn 参数构造（测试私有面，同 AdapterInternals 模式）。
+    const withSpawn = adapter as unknown as { buildSpawnArgs(): string[] };
+    const args = withSpawn.buildSpawnArgs();
+    expect(args).not.toContain('--append-system-prompt');
     await adapter.dispose();
   });
 });

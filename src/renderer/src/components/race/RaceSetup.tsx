@@ -25,6 +25,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
+import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 
 interface RoleDraft {
   engine: EngineId;
@@ -130,8 +131,9 @@ export default function RaceSetup(): JSX.Element | null {
   }, [open, snap, ocCatalog]);
 
   useEscClose(open, closeSetup);
+  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
 
-  if (!open) return null;
+  if (!mounted) return null;
   const cwd = activeMeta?.chatMode === 'work' ? activeMeta.cwd : '';
   const hasHistory = !!parentMessages?.some((m) => m.kind === 'user' || m.kind === 'text');
   // A/B 必选；C 可选（行内开关控制是否参赛）。
@@ -240,10 +242,10 @@ export default function RaceSetup(): JSX.Element | null {
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={closeSetup}>
+    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={closeSetup}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[86vh] w-[720px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+        className={`flex max-h-[86vh] w-[720px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="mb-3 flex items-center justify-between">
           <span className="flex items-center gap-2 text-sm font-semibold"><RaceHorse size={16} className="shrink-0" />{t('raceSetupTitle')}</span>
@@ -530,7 +532,7 @@ export default function RaceSetup(): JSX.Element | null {
             {starting ? <BrandSpinner size={13} /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
           </button>
         </div>
-        {lightbox && <Lightbox src={lightbox} onClose={() => setLightbox(null)} />}
+        <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
       </div>
     </div>
   );

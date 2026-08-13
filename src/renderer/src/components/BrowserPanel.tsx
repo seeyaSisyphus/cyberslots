@@ -38,9 +38,15 @@ function timeAgo(ts: number, t: (key: MsgKey, params?: TParams) => string): stri
   return t('timeHoursAgo', { n: Math.floor(diff / 3_600_000) });
 }
 
-/** 耗时人性化：不足 1s 显示毫秒，否则保留一位小数的秒。 */
+/** 秒值人性化：一位小数精度，整秒自动去掉 .0。 */
+function fmtSec(s: number): string {
+  const v = Math.round(s * 10) / 10;
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+}
+
+/** 耗时人性化：不足 1s 显示毫秒，否则一位小数（整秒去 .0）。 */
 function fmtDuration(ms: number): string {
-  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+  return ms < 1000 ? `${ms}ms` : `${fmtSec(ms / 1000)}s`;
 }
 
 export default function BrowserPanel({ width }: { width: number }): JSX.Element {
@@ -61,7 +67,7 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
       ? sessions.find((m) => m.id === focusId)?.title || focusId.slice(0, 8)
       : undefined;
   return (
-    <aside className="flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width }}>
+    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width }}>
       {/* 头部：状态点 + 状态文案 + 启停按钮（starting 时按钮锁死并转品牌 spinner） */}
       <div className="flex shrink-0 items-baseline gap-2 border-b border-line px-3 py-2">
         <Globe size={14} className="shrink-0 self-center text-accent" />
@@ -114,6 +120,14 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
         <div className="shrink-0 truncate px-3 pt-2 font-mono text-[11px] text-ink-soft" title={state.pageUrl}>
           {state.pageTitle ? `${state.pageTitle} — ` : ''}
           {state.pageUrl ?? ''}
+        </div>
+      )}
+
+      {/* 日常浏览器模式提示（小字不抢主视觉；行内混排规范：items-baseline + 图标 self-center） */}
+      {state.status === 'running' && state.mode === 'everyday' && (
+        <div className="flex shrink-0 items-baseline gap-1.5 px-3 pt-1 text-[11px] text-ink-faint">
+          <Info size={11} className="shrink-0 self-center" />
+          <span>{t('browserPanelEveryday')}</span>
         </div>
       )}
 

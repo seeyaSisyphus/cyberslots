@@ -12,6 +12,7 @@ import type { OpencodeModelEntry } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
 
 const RECENT_KEY = 'cs.opencodeRecentModels';
 const FAV_KEY = 'cs.opencodeFavModels';
@@ -40,6 +41,7 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
   const hiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
 
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
   const [query, setQuery] = useState('');
   const [hover, setHover] = useState<string | null>(null);
   const [recent, setRecent] = useState<string[]>(() => readList(RECENT_KEY));
@@ -159,12 +161,12 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
         <span className="min-w-0 truncate font-medium">{activeEntry?.displayName ?? (current || t('ocPickModel'))}</span>
         <ChevronDown size={12} className="shrink-0" />
       </button>
-      {open && (
+      {menuOpen && (
         <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
           {/* 定位容器无 overflow — 详情卡从弹层右侧浮出（openchamber 同款），
               列表主体保持 right-0 锚定不因详情出现/消失而跳动。 */}
-          <div className="absolute bottom-9 right-0 z-20">
+          <div className={`absolute bottom-9 right-0 z-20 ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             {detail && (
               <div className="absolute bottom-0 left-full ml-2 w-60 rounded-xl border border-line bg-bg-input p-3 shadow-lg">
                 <div className="mb-1.5 flex items-center justify-between gap-2">

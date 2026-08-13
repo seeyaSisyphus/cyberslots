@@ -5,7 +5,8 @@
  *  - kimi/omp（ACP）→ McpServer[]（session/new 注入）
  *  - codex → `-c mcp_servers.*` 配置覆盖参数（TOML 值，长度硬预算防爆命令行）
  *  - claude → `--mcp-config` JSON 的 mcpServers map
- * 覆盖值序列化一律走 smol-toml（禁止手写转义拼接），取代 BrowserService 手写 tomlBasic。
+ * 覆盖值序列化优先 TOML literal string、回落 smol-toml basic string（见 tomlScalar），
+ * 取代 BrowserService 手写 tomlBasic；禁止手写转义拼接。
  */
 
 import { stringify } from 'smol-toml';
@@ -25,13 +26,29 @@ export class McpProjectionError extends Error {
   }
 }
 
-/** 用 smol-toml 序列化单个字符串为 TOML 标量（basic string，含引号与转义）。
- *  保证往返：parse('v = ' + tomlScalar(x)).v === x。 */
+/** 序列化单个字符串为 TOML 标量。优先 literal string（单引号，反斜杠不转义）：
+ *  codex 0.146.0 对 `-c` 覆盖值里「数组/内联表内 basic string 的反斜杠转义」
+ *  有解析回归（`\\` 被误读 → 整段退化为裸字符串 → serde `expected a sequence`），
+ *  literal string 天然规避 —— Windows 路径 / JSON 清单等含反斜杠的值都受益。
+ *  仅当值不含单引号、换行与控制字符（TOML literal string 硬约束）时可用，否则
+ *  回落 basic string（smol-toml 序列化）。保证往返：
+ *  parse('v = ' + tomlScalar(x)).v === x。 */
 export function tomlScalar(value: string): string {
-  // smol-toml 产出形如 'v = "..."\n'（单行 basic string，\n/\t 等内联转义），
-  // 剥离 'v = ' 前缀与尾换行即得标量。
+  // 单引号 / 换行 / 控制字符（tab 除外）/ DEL 均不可进入 literal string。
+  let literalSafe = true;
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c === 0x27 || c === 0x7f || (c < 0x20 && c !== 0x09)) {
+      literalSafe = false;
+      break;
+    }
+  }
+  if (literalSafe) return `'${value}'`;
+  // 回落：smol-toml 产出形如 'v = "..."'（单行 basic string，\n/\t 等内联
+  //  转义；1.3.x 起无尾换行，旧版有）。剥 'v = ' 前缀，再剥可能的尾换行 ——
+  //  不能用 slice(..., -1) 假设恒有尾换行，否则新版会切掉闭合引号。
   const out = stringify({ v: value });
-  return out.slice('v = '.length, -1);
+  return out.slice('v = '.length).replace(/\r?\n$/, '');
 }
 
 /** 字符串字典 → TOML 内联表 `{K=V,...}`（空字典 → `{}`）。键需要引号时
@@ -39,10 +56,10 @@ export function tomlScalar(value: string): string {
 export function tomlInlineTable(dict: Record<string, string>): string {
   const pairs = Object.entries(dict).map(([k, v]) => {
     const scalar = tomlScalar(v);
-    // 单行输出形如 'K = "V"\n'（或 '"K Q" = "V"\n'）：行尾必为 ' = ' + 标量 + '\n'，
-    // 剥出键的渲染后与值压成 'K=V'。
+    // 单行输出形如 'K = "V"'（或 '"K Q" = "V"'，可能带尾换行）：键 = 首个
+    //  ' = ' 分隔符之前的部分。不依赖尾换行/值长度（否则新版 smol-toml 会切错键）。
     const line = stringify({ [k]: v });
-    const key = line.slice(0, line.length - scalar.length - ' = \n'.length);
+    const key = line.slice(0, line.indexOf(' = '));
     return `${key}=${scalar}`;
   });
   return `{${pairs.join(',')}}`;

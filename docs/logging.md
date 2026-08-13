@@ -15,7 +15,7 @@
 | `renderer-YYYY-MM-DD.jsonl` | 渲染进程日志（同格式） | 渲染 `rlog` → IPC 转发主进程落盘 |
 | `compat-audit.jsonl` | 引擎兼容性审计样本库（未知事件/被拒方法/解析失败的原始报文） | compatAudit（独立通道，生命周期独立） |
 
-保留策略：`main-`/`renderer-` 分片保留 **14 天**，启动时自动清理过期分片；
+保留策略：`main-`/`renderer-` 分片保留 **14 天**（默认，可在存储设置「日志保留时长」改，1–365 天，settings.logRetentionDays），启动与设置变更时自动清理过期分片（只删 `main-`/`renderer-YYYY-MM-DD.jsonl` 全匹配白名单 + 日期严格小于阈值 + 仅普通文件，目录/符号链接跳过）；
 `compat-audit.jsonl` 不参与清理（审计样本库，指纹限量写入，体积受控）。
 
 ## 2. 行格式（JSONL，每行一条）

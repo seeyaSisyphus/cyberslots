@@ -10,7 +10,8 @@ import { writeFileSync } from 'node:fs';
 
 const SIZE = 256;
 const s = SIZE / 24;
-const aa = 1 / s;
+// AA sample width for whichever size is being rendered.
+let aa = 1 / s;
 const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
 const lerp = (a, b, t) => a + (b - a) * t;
 const mix = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
@@ -141,3 +142,71 @@ writeFileSync(
   ]),
 );
 console.log('written resources/icon.png (onyx & gold)');
+
+
+// ---- ICO assembly (multi-size, PNG-compressed entries) ----
+const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256];
+
+function renderAt(size) {
+  const sg = size / 24;
+  aa = 1 / sg;
+  const out = Buffer.alloc(size * size * 4);
+  for (let py = 0; py < size; py++) {
+    for (let px = 0; px < size; px++) {
+      const x = (px + 0.5) / sg;
+      const y = (py + 0.5) / sg;
+      const c = shade(x, y);
+      const i = (py * size + px) * 4;
+      out[i] = Math.round(clamp01(c[0] / 255) * 255);
+      out[i + 1] = Math.round(clamp01(c[1] / 255) * 255);
+      out[i + 2] = Math.round(clamp01(c[2] / 255) * 255);
+      out[i + 3] = Math.round(clamp01(0.5 - tileDist(x, y) / aa) * 255);
+    }
+  }
+  return out;
+}
+
+function encodePng(size, r) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(size, 0);
+  ihdr.writeUInt32BE(size, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const raw = Buffer.alloc(size * (size * 4 + 1));
+  for (let row = 0; row < size; row++) r.copy(raw, row * (size * 4 + 1) + 1, row * size * 4, (row + 1) * size * 4);
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw, { level: 9 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function encodeIco(sizes) {
+  const frames = sizes.map((size) => {
+    const data = encodePng(size, renderAt(size));
+    return { size, dim: size >= 256 ? 0 : size, data };
+  });
+  let offset = 6 + 16 * frames.length;
+  const head = Buffer.alloc(6);
+  head.writeUInt16LE(0, 0);
+  head.writeUInt16LE(1, 2);
+  head.writeUInt16LE(frames.length, 4);
+  const entries = Buffer.alloc(16 * frames.length);
+  frames.forEach((f, i) => {
+    const e = entries.subarray(i * 16, (i + 1) * 16);
+    e[0] = f.dim;
+    e[1] = f.dim;
+    e[2] = 0;
+    e[3] = 0;
+    e.writeUInt16LE(1, 4);
+    e.writeUInt16LE(32, 6);
+    e.writeUInt32LE(f.data.length, 8);
+    e.writeUInt32LE(offset, 12);
+    offset += f.data.length;
+  });
+  return Buffer.concat([head, entries, ...frames.map((f) => f.data)]);
+}
+
+writeFileSync(new URL('../resources/icon.ico', import.meta.url), encodeIco(ICO_SIZES));
+console.log('written resources/icon.ico (' + ICO_SIZES.join('/') + ')');

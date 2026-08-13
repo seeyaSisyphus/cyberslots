@@ -3,8 +3,7 @@
  * 记忆/yolo 影响、auto/yolo 免审批档直通、answerPermission 新 optionId 路径
  * （布尔路由返回值）、stop 清空记忆；write 会话独占（owner）互斥与 TTL；
  * 新工具分发（list_windows/activate）、launch path/name 二选一 + cdp 委托、
- * 写后自动验证（[verify] screen diff）、HTTP 调用审计（X-Cyberslots-Client）、
- * 防干扰守卫委托透出（onOwnerActive/onOwnerReleased/onApprovalWait/focusGuardState）。
+ * 写后自动验证（[verify] screen diff）、HTTP 调用审计（X-Cyberslots-Client）。
  * electron / ComputerHost / logger 全部 mock，不拉真实侧车 —— run 按用例
  * stub（或恢复真实 run + 自定义 host 桩），审批走真实 requestApproval 通道。
  */
@@ -276,6 +275,29 @@ describe('write 会话独占（owner）', () => {
     expect((await p2).isError).toBeUndefined();
   });
 
+  it('releaseOwnerForSession：回合结束释放占用但保留「本会话允许」记忆；非占用会话无影响', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    await p1;
+    expect(svc.getState().ownerSessionId).toBe('s1');
+
+    // 非占用会话回合结束：不影响占用
+    svc.releaseOwnerForSession('s9');
+    expect(svc.getState().ownerSessionId).toBe('s1');
+
+    // 占用会话回合结束：立即释放
+    svc.releaseOwnerForSession('s1');
+    expect(svc.getState().ownerSessionId).toBeUndefined();
+    expect(svc.getState().ownerExpiresAt).toBeUndefined();
+
+    // 记忆仍在：s1 重新获取占用不弹审批卡（请求数不变）
+    expect((await svc.execute('s1', 'click', { id: 2 })).isError).toBeUndefined();
+    expect(requests(send).length).toBe(1);
+    expect(svc.getState().ownerSessionId).toBe('s1');
+  });
+
   it('锁屏 write 硬拒不占占用位', async () => {
     const { svc } = harness();
     svc.setLockResolver(() => true);
@@ -326,63 +348,6 @@ describe('write 会话独占（owner）', () => {
     await svc.stop();
     expect(svc.getState().ownerSessionId).toBeUndefined();
     expect(svc.getState().ownerExpiresAt).toBeUndefined();
-  });
-});
-
-describe('防干扰守卫委托（FocusGuard 挂钩）', () => {
-  it('onOwnerActive：首个过闸 write 触发（携带到期时间戳与 sessionId），owner 续租再触发', async () => {
-    const { svc } = harness();
-    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
-    const onOwnerActive = vi.fn();
-    svc.onOwnerActive = onOwnerActive;
-    await svc.execute('s1', 'click', { id: 1 });
-    expect(onOwnerActive).toHaveBeenCalledTimes(1);
-    const [expiresAt, sessionId] = onOwnerActive.mock.calls[0] as [number, string];
-    expect(sessionId).toBe('s1');
-    expect(expiresAt).toBeGreaterThan(Date.now());
-    expect(expiresAt).toBeLessThanOrEqual(Date.now() + OWNER_IDLE_TTL_MS);
-
-    await svc.execute('s1', 'click', { id: 2 }); // owner 续租刷新空闲计时
-    expect(onOwnerActive).toHaveBeenCalledTimes(2);
-  });
-
-  it('onOwnerReleased：releaseSession 与惰性 TTL 释放均触发', async () => {
-    const { svc } = harness();
-    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
-    const onOwnerReleased = vi.fn();
-    svc.onOwnerReleased = onOwnerReleased;
-    await svc.execute('s1', 'click', { id: 1 });
-    await svc.releaseSession('s1');
-    expect(onOwnerReleased).toHaveBeenCalledTimes(1);
-
-    await svc.execute('s1', 'click', { id: 2 });
-    (svc as unknown as { ownerLastActionAt: number }).ownerLastActionAt = Date.now() - OWNER_IDLE_TTL_MS - 60_000;
-    svc.getState(); // 惰性 TTL 判定顺带释放
-    expect(onOwnerReleased).toHaveBeenCalledTimes(2);
-  });
-
-  it('onApprovalWait：审批挂起 true、落定 finally false；免审批直通不触发', async () => {
-    const { svc, send } = harness();
-    const onApprovalWait = vi.fn();
-    svc.onApprovalWait = onApprovalWait;
-    const p = svc.execute('s1', 'click', { id: 1 });
-    await waitRequests(send, 1);
-    expect(onApprovalWait).toHaveBeenLastCalledWith(true);
-    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
-    await p;
-    expect(onApprovalWait.mock.calls.map((c) => c[0])).toEqual([true, false]);
-
-    // yolo 直通无审批等待：不再触发
-    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
-    await svc.execute('s1', 'click', { id: 2 });
-    expect(onApprovalWait).toHaveBeenCalledTimes(2);
-  });
-
-  it('focusGuardState：接线后 getState 并入 focusGuard 快照；未接线则缺省', () => {
-    const { svc } = harness();
-    expect(svc.getState().focusGuard).toBeUndefined();
-    svc.focusGuardState = () => ({ active: true, suspendedUntil: 123 });
-    expect(svc.getState().focusGuard).toEqual({ active: true, suspendedUntil: 123 });
   });
 });
 

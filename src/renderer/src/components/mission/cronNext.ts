@@ -52,6 +52,16 @@ export function nextRunAt(expr: string, now = Date.now()): number | null {
   return null;
 }
 
+/** 多时间点任务：所有 cron 中最快的下一次运行（tick 任一命中即触发）。 */
+export function nextRunAtAny(exprs: string[], now = Date.now()): number | null {
+  let best: number | null = null;
+  for (const expr of exprs) {
+    const n = nextRunAt(expr, now);
+    if (n != null && (best === null || n < best)) best = n;
+  }
+  return best;
+}
+
 /** 倒计时短格式："32s 内"级别无意义，最小粒度分钟：3m / 2h5m / 1d3h。 */
 export function fmtEta(ts: number, now = Date.now()): string {
   const diff = Math.max(0, ts - now);

@@ -6,24 +6,32 @@
  * dock (item 3/4/8).
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
   ArrowDown,
+  CalendarClock,
+  CalendarPlus,
   FileDiff,
   FolderTree,
   Globe,
   GitFork,
+  ListTodo,
   MessagesSquare,
   Monitor,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
+  Pin,
+  PinOff,
   SquareTerminal,
 } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { isRaceActive } from '@shared/race';
 import { useT } from '../i18n';
+import { inCodeMirror } from '../shortcuts';
 import MessageList from './MessageList';
 import Composer from './Composer';
 import PermissionSheet from './PermissionSheet';
@@ -33,13 +41,20 @@ import { RaceHorse } from './RaceHorse';
 import OpenInRail from './OpenInRail';
 import TurnRail from './TurnRail';
 import DotMenu from './DotMenu';
+import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
 
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  // 名下有进行中赛马的宿主不可归档（与侧栏行内归档/Sidebar archiveBlocked 同口径）。
+  const raceBusy = useRaceStore((s) =>
+    Object.values(s.races).some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
+  );
   const ui = useChatStore((s) => s.ui[sessionId]);
   const creating = useChatStore((s) => s.creating);
+  // 主进程投递在途（cron/赛马等来源）：心跳「执行中」同样覆盖转写/启动窗口。
+  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   const sidechatIds = useChatStore((s) => s.sidechats[sessionId]) ?? [];
   const terms = useChatStore((s) => s.terminals[sessionId]) ?? [];
   const planPreviewId = useChatStore((s) => s.planPreview[sessionId]);
@@ -69,6 +84,18 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
   const messages = ui?.messages ?? [];
   const isWork = meta?.chatMode === 'work';
+  // 定时任务徽标：只统计绑定到本会话的任务；hover 显示数量与最近一次触发时刻。
+  const cronTasks = useChatStore((s) => s.cronTasks);
+  const myCrons = useMemo(() => cronTasks.filter((x) => x.sessionId === sessionId), [cronTasks, sessionId]);
+  const nextCronAt = useMemo(() => {
+    let best: number | null = null;
+    for (const task of myCrons) {
+      // 一次性任务看 onceAt（已触发自动停用的不再参与最近触发计算）；周期任务扫 cron。
+      const n = task.onceAt != null ? (task.enabled ? task.onceAt : null) : nextRunAtAny(task.crons?.length ? task.crons : [task.cron]);
+      if (n != null && (best === null || n < best)) best = n;
+    }
+    return best;
+  }, [myCrons]);
   const openFolders =
     isWork && meta
       ? [meta.cwd, ...(workspace?.folders ?? []).filter((f) => f !== meta.cwd)].filter(Boolean)
@@ -239,8 +266,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   // Ctrl+S 新建当前对话的 sidechat（主 Composer 输入框聚焦时也可用）。
-  // 跳过终端（Ctrl+S 是 XOFF 流量控制）与 INPUT/TEXTAREA（文件编辑器里
-  // Ctrl+S 是保存、sidechat 输入框里无操作），让原处理优先。
+  // 跳过终端（Ctrl+S 是 XOFF 流量控制）、INPUT/TEXTAREA（sidechat 输入框里
+  // 无操作）与 CodeMirror 文件编辑器（Ctrl+S 是保存，CM keymap 已接管），
+  // 让原处理优先。
   const addSidechatTabRef = useRef(addSidechatTab);
   addSidechatTabRef.current = addSidechatTab;
   useEffect(() => {
@@ -249,6 +277,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       const el = e.target as HTMLElement | null;
       if (el?.closest?.('.xterm')) return;
       if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return;
+      if (inCodeMirror(el)) return;
       e.preventDefault();
       void addSidechatTabRef.current();
     };
@@ -266,9 +295,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     return;
   };
 
-  /** rail sidechat 钮：每次点击都新建一个分支 tab（关 tab 即清理分支）。 */
+  /** rail sidechat 钮：有分支 → 激活已有 sidechat；没有 → 新建一个分支。
+   *  新建多个分支的入口在 dock tab 栏右侧的 "+"（右 dock 里 sidechatIds 派生）。 */
   const onRailSidechat = async (): Promise<void> => {
-    await addSidechatTab();
+    if (sidechatIds.length) openTab(`${SIDE_PREFIX}${sidechatIds[0]!}`);
+    else await addSidechatTab();
   };
 
   /** 关 tab：动态 tab 同步清理台账，激活态落到邻居；没剩下则收起。 */
@@ -372,7 +403,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   );
 
   return (
-    <div className="relative flex h-full min-w-0">
+    <div className="view-enter relative flex h-full min-w-0">
       {/* 中间列保底宽度 — 防右侧 dock 把会话流/Composer 挤成条（溢出时由 dock 一侧收缩） */}
       <div className="flex h-full min-w-[340px] flex-1 flex-col">
         <header className="flex h-12 shrink-0 items-center gap-3 px-5">
@@ -390,6 +421,20 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             />
           ) : (
             <span className="min-w-0 truncate text-sm font-medium">{meta?.title ?? t('sessionFallback')}</span>
+          )}
+          {!renaming && myCrons.length > 0 && (
+            // 定时任务徽标：只读指示本对话挂了 N 个定时任务；hover 看数量与最近触发，
+            // 点击打开「查看本会话定时任务」。translate-y-px 与右侧 ⋯ 菜单同款光学校正。
+            <span className="flex translate-y-px items-center">
+              <button
+                onClick={() => useChatStore.getState().openCronListForSession(sessionId)}
+                title={`${t('cronTitleBadge', { count: myCrons.length })}${nextCronAt ? ` · ${t('cronTitleNext', { time: new Date(nextCronAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}` : ''}`}
+                className="flex items-center gap-1 rounded-md px-1 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-accent"
+              >
+                <CalendarClock size={13} className="self-center" />
+                <span className="self-center font-mono text-[10.5px] leading-none">{myCrons.length}</span>
+              </button>
+            </span>
           )}
           {meta && (
             // translate-y-px 光学校正：⋯ 圆点在图标几何中心 = 标题 em 盒心；
@@ -409,20 +454,46 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   },
                 },
                 {
+                  icon: meta.pinned ? <PinOff size={13} /> : <Pin size={13} />,
+                  label: meta.pinned ? t('unpinChat') : t('pinChat'),
+                  onClick: () => void useChatStore.getState().pinSession(sessionId, !meta.pinned),
+                },
+                {
                   icon: <GitFork size={13} />,
                   label: t('forkChat'),
                   disabled: creating,
                   onClick: () => void useChatStore.getState().forkSession(sessionId),
+                },
+                {
+                  icon: <Archive size={13} />,
+                  label: t('archiveChat'),
+                  confirmLabel: t('confirmArchive'),
+                  disabled: meta.status === 'running' || meta.status === 'starting' || raceBusy,
+                  title: meta.status === 'running' || meta.status === 'starting' || raceBusy ? t('archiveBlockedBusy') : undefined,
+                  onClick: () => void useChatStore.getState().archiveSession(sessionId, true),
+                },
+                {
+                  icon: <CalendarPlus size={13} />,
+                  label: t('cronStripAdd'),
+                  onClick: () => useChatStore.getState().openCronForSession(sessionId),
+                },
+                {
+                  icon: <ListTodo size={13} />,
+                  label: t('cronViewForChat'),
+                  onClick: () => useChatStore.getState().openCronListForSession(sessionId),
                 },
               ]}
               />
             </span>
           )}
           {isWork && meta && (
-            <span className="truncate rounded-md bg-bg-panel px-2 py-[3px] font-mono text-[11px] leading-[1.2] text-ink-soft">{meta.cwd}</span>
+            // pt/pb 非对称光学校正（离屏墨迹实测 scripts/_badge-align.cjs）：11px mono
+            // 路径文字墨迹质心比标题/图标/定时任务计数高 ~1.1px（py 对称 3px 时），
+            // 改 pt4/pb2 把文字压下 1px，胶囊盒总高不变保持几何居中，全行收敛 ±0.4px 内。
+            <span className="truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">{meta.cwd}</span>
           )}
           <div className="flex-1" />
-          <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting'} awaiting={meta?.status === 'awaiting'} />
+          <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching} awaiting={meta?.status === 'awaiting'} />
         </header>
 
         {/* 赛马角色会话不在侧栏，落进来后靠面包屑标明归属与回路 */}
@@ -648,7 +719,7 @@ function RailButton({
       disabled={disabled}
       onClick={onClick}
       onPointerEnter={onHover}
-      className={`flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'bg-accent-soft text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+      className={`flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
         }`}
     >
       {children}
@@ -707,7 +778,7 @@ function TermRailButton({
           else if (onClick() === 'menu') setOpen(true);
         }}
         className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-          active || open ? 'bg-accent-soft text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+          active || open ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
         }`}
       >
         <SquareTerminal size={16} />

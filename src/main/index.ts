@@ -22,10 +22,13 @@ import { KapServerHost } from './engine/kimi/KapServerHost';
 import { TerminalService } from './terminal/TerminalService';
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
-import { FocusGuard } from './computer/FocusGuard';
+import { VisionService } from './vision/VisionService';
 import { SkillService } from './extension/skillService';
+import { ensureToastShortcut } from './notify/ToastRegistrar';
+import { initNotificationCenter } from './notify/NotificationCenter';
+import { PetWindow } from './pet/PetWindow';
 import { registerIpc } from './ipc';
-import { initLogger, log } from './log/logger';
+import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import { TITLEBAR_HEIGHT, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
 import type { AppSettings, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
@@ -56,7 +59,8 @@ let terminal: TerminalService | undefined;
 let race: RaceManager | undefined;
 let browser: BrowserService | undefined;
 let computer: ComputerService | undefined;
-let focusGuard: FocusGuard | undefined;
+let vision: VisionService | undefined;
+let pet: PetWindow | undefined;
 
 function createWindow(appSettings: AppSettings): void {
   const appearance: WindowAppearance = { mode: resolveMode(appSettings.themeMode) };
@@ -92,6 +96,7 @@ function createWindow(appSettings: AppSettings): void {
   });
 
   applyWindowTheme(mainWindow, appearance);
+  pet?.watch(mainWindow);
   mainWindow.once('ready-to-show', () => mainWindow?.show());
   log.info('app.window', 'main window created', { mode: appearance.mode, isDev });
 
@@ -106,8 +111,6 @@ function createWindow(appSettings: AppSettings): void {
   race?.attach(mainWindow.webContents);
   browser?.attach(mainWindow.webContents);
   computer?.attach(mainWindow.webContents);
-  // 防干扰守卫随窗绑定：主窗重建（activate 重建走同一 createWindow）时穿透态平移到新窗。
-  focusGuard?.attach(mainWindow);
   compatAudit.attach(mainWindow.webContents);
 
   if (isDev) {
@@ -192,8 +195,16 @@ function startApp(): void {
     // Windows toast 通知按 AUMID 归属应用；须与 electron-builder appId 一致，
     // 打包安装后通知才会显示「CyberSlots」名称与图标（否则是 electron.app.Electron）。
     if (process.platform === 'win32') app.setAppUserModelId('com.cyberslots.desktop');
+    // toast 点击激活靠开始菜单 AUMID 快捷方式路由回本应用；dev 模式历史上
+    // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
+    void ensureToastShortcut();
     const settings = new SettingsStore();
+    // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置
+    // 再清一轮（用户设 <14 天时把更早的分片一并删掉）。
+    setLogRetentionDays(settings.get().logRetentionDays);
+    sweepOldShards();
     setMainLang(settings.get().language);
+    initNotificationCenter(settings, () => mainWindow);
     proxy = new AiServerHost();
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
@@ -207,29 +218,17 @@ function startApp(): void {
     race = new RaceManager(sessions, settings);
     browser = new BrowserService(settings);
     computer = new ComputerService(settings);
-    // 主窗防干扰守卫：桌面控制 write 占用期间主窗鼠标穿透（防 agent 的 click/type
-    // 误触本窗），Ctrl+Alt+C 逃生键临时恢复交互 60s，审批等待自动暂停穿透。
-    // 守卫状态变化不走 ComputerService.pushState（私有不可达）—— onState 回调
-    // 直接复用现有 computerEvent 通道推 getState() 全量，渲染层无需新增 IPC。
-    focusGuard = new FocusGuard({
-      globalShortcut,
-      onState: () => {
-        if (mainWindow && !mainWindow.isDestroyed() && computer) {
-          mainWindow.webContents.send(IPC.computerEvent, computer.getState());
-        }
-      },
-    });
-    focusGuard.setEnabled(settings.get().computerUseFocusGuard);
-    computer.onOwnerActive = (expiresAt, sessionId) => focusGuard!.engage(expiresAt, sessionId);
-    computer.onOwnerReleased = () => focusGuard!.release();
-    computer.onApprovalWait = (waiting) => focusGuard!.setApprovalPaused(waiting);
-    computer.focusGuardState = () => focusGuard!.getState();
+    vision = new VisionService(settings);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
     const skillService = new SkillService(settings);
     // browser/computer use 工具服务接线：引擎 MCP 注册面 + 审批应答路由（requestId
     // 前缀 `browser:`/`computer:` 拦截出引擎通道）+ 审批卡外发知悉的会话信息解析。
     sessions.setBrowserTools(browser);
     sessions.setComputerTools(computer);
+    sessions.setVisionTools(vision);
+    // 视觉 MCP 工具收到的相对路径按会话 cwd 解析（模型在引擎子进程里工作，
+    // 引擎 cwd = 会话 cwd；主进程自身 cwd 与会话无关，打包后直接读相对路径必失败）。
+    vision.setSessionCwdResolver((id) => sessions!.cwdOf(id));
     // computer launch cdp:true 的 CDP 接管委托：ComputerService 选空闲端口、给目标
     // 进程追加 --remote-debugging-port 启动后，由 BrowserService 把应用主窗口接管
     // 进该会话的页面桶（browser 工具集获得桌面应用 DOM 级操作能力）。
@@ -267,9 +266,23 @@ function startApp(): void {
     // 预热 MCP loopback 出口（flag 开时）：不拉 Chrome，只保证引擎 tools/call
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
-    registerIpc(sessions, settings, cron, opencodeHost, terminal, race, browser, computer, skillService, focusGuard);
+    void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
     cron.start();
+    pet = new PetWindow(() => mainWindow, settings);
+    registerIpc(sessions, settings, cron, opencodeHost, terminal, race, browser, computer, vision, skillService, pet);
     createWindow(settings.get());
+    // shadow-git 启动维护（延迟 20s 避开启动竞争）：孤儿仓库/陈旧 tmp 垃圾
+    // 清扫 + 到期（>7 天）安全 gc；失败只留痕不阻断。
+    setTimeout(() => {
+      void sessions
+        ?.shadowMaintenance('startup')
+        .then((r) => {
+          if (r.clean.removedRepos > 0 || r.clean.removedTmpPacks > 0 || r.gc) {
+            log.info('app.startup', 'shadow-git maintenance done', { clean: r.clean, gc: r.gc ?? undefined });
+          }
+        })
+        .catch((err) => log.warn('app.startup', 'shadow-git maintenance failed', undefined, err));
+    }, 20_000).unref();
     log.info('app.startup', 'app ready', { isDev, singleInstance: !isDev });
 
     app.on('activate', () => {
@@ -296,8 +309,6 @@ function startApp(): void {
     // 受管 Chrome/桌面侧车同步树杀（prod 路径还会在下方 await 链里再停一次，幂等）。
     void browser?.stop();
     void computer?.stop();
-    // 防干扰守卫随退出解除：恢复主窗交互 + 反注册逃生键（electron 退出时也会统一清理 globalShortcut）。
-    focusGuard?.release('应用退出');
     if (cleanedUp || !sessions) return;
     cleanedUp = true;
     if (isDev) {

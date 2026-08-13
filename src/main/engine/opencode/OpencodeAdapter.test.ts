@@ -12,9 +12,10 @@ import type { OpencodeSseEvent } from './OpencodeEventHub';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：SSE 入口。 */
+/** 私有面访问（仅测试）：SSE 入口 + 回合通道。 */
 type AdapterInternals = {
   onSse(evt: OpencodeSseEvent): void;
+  runTurn(path: string, body: unknown): Promise<void>;
 };
 
 const hostStub = { url: 'http://127.0.0.1:9', headers: () => ({}) } as never;
@@ -183,6 +184,53 @@ describe('OpencodeAdapter question.asked 提问流', () => {
     adapter.answerPermission(card.requestId, ['前端', '后端']);
     const reply = calls.find((c) => c.path === '/question/q2/reply');
     expect(reply?.body).toEqual({ answers: [['前端', '后端']] });
+    await adapter.dispose();
+  });
+});
+
+describe('OpencodeAdapter POST message 通道失败：纯静默（SSE 拥有回合结束权）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  /** 让 message POST 通道按网络错误（ECONNRESET）方式 reject（真正原因藏在 cause）。 */
+  function stubRejectingMessageFetch() {
+    vi.stubGlobal('fetch', (url: string, init?: { method?: string }) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      if (path === '/session/s1/message' && init?.method === 'POST') {
+        return Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: new Error('connect ECONNRESET') }));
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(true) });
+    });
+  }
+
+  const ended = (events: EngineEvent[], type: string) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended' && String(e.stopReason) === type).length;
+
+  it('POST 通道 reject：不误报「发送失败」，SSE idle 正常收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    stubRejectingMessageFetch(); // 须在 makeAdapter 之后：其内部 stubGlobal 会覆盖
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    await run;
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(ended(events, 'end_turn')).toBe(1);
+    await adapter.dispose();
+  });
+
+  it('POST 通道 reject 且 SSE 停摆：也不提前报错收尾（交 turnWatchdog/host.onExit 兜底）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    stubRejectingMessageFetch();
+    void as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    // 远超旧「SSE 静默 10s」判定窗口：仍不 emit error、不 finishTurn
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(events.some((e) => e.type === 'turn.ended')).toBe(false);
     await adapter.dispose();
   });
 });

@@ -12,10 +12,11 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Check, Copy, Download, MessageSquare, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { rehypeCodeContext } from '../rehypeCodeContext';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
@@ -119,6 +120,8 @@ function findTextRange(container: HTMLElement, searchText: string): Range | null
 function clampedQuote(s: string, max = 80): string {
   return s.length > max ? s.slice(0, max) + '…' : s;
 }
+// 模块级缓存：批注按 sessionId+text 存储，组件卸载/重挂不丢失。
+const annotationCache = new Map<string, PlanAnnotation[]>();
 
 // ── Component ──────────────────────────────────────────────────
 
@@ -135,18 +138,24 @@ export default function PlanDocPanel({
 }): JSX.Element {
   const t = useT();
   const setPlanMode = useChatStore((s) => s.setPlanMode);
-  // 会话在途（含在途发送）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
+  // 会话在途（含在途发送与主进程投递期）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId];
+    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const title = extractPlanTitle(text) ?? t('planDocTitle');
 
-  // ── Annotations ──────────────────────────────────────────────
-  const [annotations, setAnnotations] = useState<PlanAnnotation[]>([]);
+  // ── Annotations (per-session persistent) ─────────────────────
+  // 用 sessionId+text 做 key，切换会话再切回来仍然保留批注。
+  const cacheKey = `${sessionId}\0${text}`;
+  const [annotations, setAnnotations] = useState<PlanAnnotation[]>(() => annotationCache.get(cacheKey) ?? []);
+  // 同步缓存
+  useEffect(() => { annotationCache.set(cacheKey, annotations); }, [cacheKey, annotations]);
+  // sessionId/text 变化时从缓存恢复（或清空）
+  useEffect(() => { setAnnotations(annotationCache.get(cacheKey) ?? []); }, [cacheKey]);
   const [popup, setPopup] = useState<PopupState | null>(null);
   const [inputValue, setInputValue] = useState('');
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -156,19 +165,19 @@ export default function PlanDocPanel({
   /** 尺寸变化计数器 → 触发高亮重算。 */
   const [resizeTick, setResizeTick] = useState(0);
 
-  // Plan 文本换代 → 清空旧批注。
-  const prevTextRef = useRef(text);
-  useEffect(() => {
-    if (text !== prevTextRef.current) {
-      prevTextRef.current = text;
-      setAnnotations([]);
-      setPopup(null);
-    }
-  }, [text]);
+  // Plan 文本换代 → 清空旧批注。（已由 cacheKey 变化自动处理，无需额外 effect）
 
-  // 弹窗出现时自动聚焦 textarea。
+  // 弹窗出现时自动聚焦 textarea，编辑已有批注时光标移到末尾。
   useEffect(() => {
-    if (popup) setTimeout(() => inputRef.current?.focus(), 0);
+    if (popup) setTimeout(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      // 编辑已有批注 → 光标放到文字末尾
+      if (popup.editingId && el.value) {
+        el.setSelectionRange(el.value.length, el.value.length);
+      }
+    }, 0);
   }, [popup]);
 
   // 面板宽度变化 → 重算高亮位置。
@@ -205,7 +214,7 @@ export default function PlanDocPanel({
       results.push({
         id: ann.id,
         rects,
-        iconTop: first.top + (first.height - 16) / 2,
+        iconTop: first.top + (first.height - 20) / 2,
         iconRight: 6,
       });
     }
@@ -328,7 +337,7 @@ export default function PlanDocPanel({
   // ── Render ───────────────────────────────────────────────────
 
   return (
-    <aside ref={panelRef} className="relative flex min-h-0 shrink flex-col bg-bg-panel/50" style={{ width }}>
+    <aside ref={panelRef} className="panel-in relative flex min-h-0 shrink flex-col bg-bg-panel/50" style={{ width }}>
       {/* ── Header ── */}
       <div className="flex shrink-0 items-center gap-2 px-3 pb-1.5 pt-2.5">
         <NotebookText size={14} className="shrink-0 text-accent" />
@@ -357,44 +366,43 @@ export default function PlanDocPanel({
         className="relative min-h-0 flex-1 overflow-y-auto"
         onMouseUp={handleContentMouseUp}
       >
-        {/* 高亮背景层（pointer-events-none, 在文字下方） */}
+        {/* 高亮层（z-[2]：在内容 z-[1] 之上，覆盖 inline-code 的不透明背景；
+             pointer-events-none 保持文字可选中） */}
         {highlights.flatMap((h) =>
           h.rects.map((r, i) => (
             <div
               key={`${h.id}-${i}`}
-              className="pointer-events-none absolute rounded-sm"
+              className="pointer-events-none absolute z-[2] rounded-sm"
               style={{
                 top: r.top,
                 left: r.left,
                 width: r.width,
                 height: r.height,
-                background: 'color-mix(in srgb, var(--accent) 18%, transparent)',
+                background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                boxShadow: 'inset 0 -2px 0 color-mix(in srgb, var(--accent) 25%, transparent)',
               }}
             />
           )),
         )}
 
         {/* Markdown 内容（z-[1]：在高亮之上以保持可选中） */}
-        <div className="relative z-[1] md-body px-4 py-3 text-[13px]">
-          <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown>
+        <div className={`relative z-[1] md-body py-3 text-[13px] pl-4 ${highlights.length > 0 ? 'pr-8' : 'pr-4'}`}>
+          <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown>
         </div>
 
-        {/* 批注图标（z-10：在内容之上，可点击） */}
-        {highlights.map((h) => {
-          const ann = annotations.find((a) => a.id === h.id);
-          return (
+        {/* 批注序号徽章（z-10：在内容之上，可点击） */}
+        {highlights.map((h, idx) => (
             <button
               key={`icon-${h.id}`}
-              title={ann?.comment}
-              className="absolute z-10 flex h-[18px] w-[18px] items-center justify-center rounded-full border border-accent/40 bg-accent/20 text-accent shadow-sm transition hover:bg-accent/30 hover:shadow"
+              title={annotations.find((a) => a.id === h.id)?.comment}
+              className="absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-bold leading-none text-white shadow transition hover:scale-110 hover:shadow-md"
               style={{ top: h.iconTop, right: h.iconRight }}
               onMouseUp={(e) => e.stopPropagation()}
               onClick={() => openEditPopup(h.id)}
             >
-              <MessageSquare size={9} />
+              {idx + 1}
             </button>
-          );
-        })}
+          ))}
       </div>
 
       {/* ── Popup（绝对定位在 aside 内） ── */}
@@ -405,7 +413,7 @@ export default function PlanDocPanel({
           style={{ top: popup.top, left: popup.left, maxWidth: Math.min(width - 16, 320), minWidth: 220 }}
         >
           <div className="flex flex-col gap-2 p-2.5">
-            <div className="line-clamp-2 text-[11px] text-ink-faint">
+            <div className="line-clamp-2 text-[11px] text-ink-soft">
               「{clampedQuote(popup.selectedText)}」
             </div>
             <textarea
@@ -416,7 +424,7 @@ export default function PlanDocPanel({
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveAnnotation(); }
               }}
               placeholder={t('planAnnotatePlaceholder')}
-              className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none focus:border-accent"
+              className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint/60 focus:border-accent"
               rows={2}
             />
             <div className="flex items-center gap-1.5">

@@ -14,6 +14,7 @@
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { OpencodeServerHost } from './OpencodeServerHost';
+import { opencodeFetch } from './opencodeHttp';
 
 export interface OpencodeSseEvent {
   type: string;
@@ -89,7 +90,7 @@ export class OpencodeEventHub {
   }
 
   private async readStream(directory: string, ch: DirChannel, abort: AbortController): Promise<void> {
-    const res = await fetch(`${this.host.url}/event`, {
+    const res = await opencodeFetch(`${this.host.url}/event`, {
       headers: {
         Accept: 'text/event-stream',
         'Cache-Control': 'no-cache',

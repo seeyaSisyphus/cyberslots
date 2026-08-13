@@ -1,0 +1,80 @@
+// @vitest-environment jsdom
+// 需要 jsdom：MissionControl 依赖链（chatStore → logger.ts 等）模块级访问 window。
+
+import { describe, expect, it } from 'vitest';
+
+import type { SessionMeta } from '@shared/types';
+
+import { byCompletionDesc, stableRunningOrder } from './MissionControl';
+
+const meta = (id: string, updatedAt: number, completedAt?: number): SessionMeta => ({
+  id,
+  engine: 'kimi',
+  title: `t-${id}`,
+  cwd: '',
+  chatMode: 'chat',
+  modelId: '',
+  permissionMode: 'default',
+  planMode: false,
+  status: 'running',
+  createdAt: 0,
+  updatedAt,
+  completedAt,
+  pinned: false,
+});
+
+describe('stableRunningOrder · 进行中泳道稳定排序', () => {
+  it('老成员 updatedAt 被重 bump 时不换位（并行回合开跑不打乱顺序）', () => {
+    const a = meta('a', 100);
+    const b = meta('b', 200);
+    const c = meta('c', 300);
+    const prev = [a, b, c];
+    // b 新一轮开跑 → updatedAt 变最新（400），但早已在列内 → 相对顺序保持不变。
+    const b2 = meta('b', 400);
+    expect(stableRunningOrder(prev, [b2, a, c]).map((s) => s.id)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('新成员置顶（按 updatedAt 降序），老成员保持原位', () => {
+    const a = meta('a', 100);
+    const b = meta('b', 200);
+    const prev = [a, b];
+    const n1 = meta('n1', 500);
+    const n2 = meta('n2', 400);
+    expect(stableRunningOrder(prev, [a, b, n1, n2]).map((s) => s.id)).toEqual(['n1', 'n2', 'a', 'b']);
+  });
+
+  it('首帧 prev 为空 → 按 updatedAt 降序铺陈', () => {
+    const c = meta('c', 300);
+    const b = meta('b', 200);
+    const a = meta('a', 100);
+    expect(stableRunningOrder([], [c, a, b]).map((s) => s.id)).toEqual(['c', 'b', 'a']);
+  });
+
+  it('离开的成员被移除；重新加入视为新成员回到顶部', () => {
+    const a = meta('a', 100);
+    const b = meta('b', 200);
+    const prev = [a, b];
+    // b 结束离开 → 只剩 a。
+    const only = stableRunningOrder(prev, [a]);
+    expect(only.map((s) => s.id)).toEqual(['a']);
+    // b 重新开跑（新成员）→ 顶部；a 保持原位。
+    const back = stableRunningOrder(only, [a, b]);
+    expect(back.map((s) => s.id)).toEqual(['b', 'a']);
+  });
+});
+
+describe('byCompletionDesc · 最近完成列按完成时刻降序', () => {
+  it('刚完成的在队首，即使别的会话 updatedAt 更新（已读/改名/链冒泡）', () => {
+    // a 完成得早（completedAt=100），但随后被查看标已读 → updatedAt=500；
+    // b 刚完成（completedAt=400，updatedAt=400）。完成顺序 b 应在 a 前。
+    const a = meta('a', 500, 100);
+    const b = meta('b', 400, 400);
+    expect([a, b].sort(byCompletionDesc).map((s) => s.id)).toEqual(['b', 'a']);
+  });
+
+  it('completedAt 缺省（旧数据）回落 updatedAt', () => {
+    const a = meta('a', 100); // 无 completedAt → 按 updatedAt=100
+    const b = meta('b', 400, 300); // completedAt=300
+    expect([a, b].sort(byCompletionDesc).map((s) => s.id)).toEqual(['b', 'a']);
+  });
+});

@@ -1,0 +1,209 @@
+/**
+ * NotificationCenter —— 应用内通知中心（永不丢的兜底通道）。
+ *
+ * 无论窗口是否聚焦，taskComplete / question / error / goal / cron 事件都先落库
+ * 并全量推送渲染层；失焦时弹品牌化悬浮窗（NotifyPopupWindow 替代 OS 原生 toast），
+ * 聚焦时由渲染层直接弹气泡。数据落 userData/notifications.json，容量上限
+ * NOTIFY_CAP 条（超出丢最旧）。
+ *
+ * 只记摘要（kind/count/ms），通知正文不进本程序日志。
+ */
+
+import { BrowserWindow } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import type { NotificationCenterItem, NotificationKind } from '@shared/types';
+import { IPC } from '@shared/ipc';
+import { app } from 'electron';
+import type { SettingsStore } from '../config/settings';
+import { log } from '../log/logger';
+import { NotifyPopupWindow } from './NotifyPopupWindow';
+
+const SCOPE = 'notification';
+const NOTIFY_CAP = 200;
+
+interface RecordInfo {
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  sessionId?: string;
+}
+
+class NotificationCenter {
+  private items: NotificationCenterItem[] = [];
+  private loaded = false;
+  private readonly popup: NotifyPopupWindow;
+
+  constructor(
+    settings: SettingsStore,
+    private readonly getMainWindow?: () => BrowserWindow | undefined,
+  ) {
+    this.popup = new NotifyPopupWindow(settings);
+  }
+
+  /** 记录一条通知：落库 + 推送渲染层 + 失焦时弹品牌化悬浮窗。 */
+  record(info: RecordInfo): void {
+    this.ensureLoaded();
+    const item: NotificationCenterItem = {
+      id: randomUUID(),
+      sessionId: info.sessionId,
+      kind: info.kind,
+      title: info.title,
+      body: info.body,
+      createdAt: Date.now(),
+      read: false,
+      focusedAtCreate: !!BrowserWindow.getFocusedWindow(),
+    };
+    this.items.unshift(item);
+    if (this.items.length > NOTIFY_CAP) this.items.length = NOTIFY_CAP;
+    this.persist();
+    this.push();
+    if (!item.focusedAtCreate) this.toast(item);
+    log.info(SCOPE, 'recorded', { kind: info.kind, total: this.items.length, focused: item.focusedAtCreate });
+  }
+
+  /** 全部记录（最新在前）。 */
+  list(): NotificationCenterItem[] {
+    this.ensureLoaded();
+    return this.items;
+  }
+
+  /** 单条置已读；返回最新列表。 */
+  markRead(id: string): NotificationCenterItem[] {
+    this.ensureLoaded();
+    const it = this.items.find((x) => x.id === id);
+    if (it && !it.read) {
+      it.read = true;
+      this.persist();
+      this.push();
+    }
+    return this.items;
+  }
+
+  /** 全部置已读；返回最新列表。 */
+  markAllRead(): NotificationCenterItem[] {
+    this.ensureLoaded();
+    let changed = false;
+    for (const it of this.items) {
+      if (!it.read) {
+        it.read = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persist();
+      this.push();
+    }
+    return this.items;
+  }
+
+  /** 清空已读记录（未读保留）；返回最新列表。 */
+  clearRead(): NotificationCenterItem[] {
+    this.ensureLoaded();
+    const before = this.items.length;
+    this.items = this.items.filter((x) => !x.read);
+    if (this.items.length !== before) {
+      this.persist();
+      this.push();
+    }
+    return this.items;
+  }
+
+  // ------------------------------------------------------------ 内部
+
+  private ensureLoaded(): void {
+    if (this.loaded) return;
+    this.loaded = true;
+    try {
+      const f = this.file();
+      if (!existsSync(f)) return;
+      const raw = readFileSync(f, 'utf8');
+      const parsed = JSON.parse(raw) as NotificationCenterItem[];
+      this.items = Array.isArray(parsed)
+        ? parsed
+            .filter((x) => x && typeof x.id === 'string' && typeof x.title === 'string')
+            .slice(0, NOTIFY_CAP)
+        : [];
+    } catch (err) {
+      log.warn(SCOPE, 'notification store load failed, starting empty', { file: this.file() }, err);
+      this.items = [];
+    }
+  }
+
+  private file(): string {
+    return join(app.getPath('userData'), 'notifications.json');
+  }
+
+  private persist(): void {
+    try {
+      writeFileSync(this.file(), JSON.stringify(this.items), 'utf8');
+    } catch (err) {
+      log.warn(SCOPE, 'notification store persist failed', { file: this.file() }, err);
+    }
+  }
+
+  /** 全量推送渲染层（所有未销毁窗口）。 */
+  private push(): void {
+    const items = this.list();
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (w.isDestroyed()) continue;
+      const wc = w.webContents;
+      if (wc.isLoading()) continue; // 未就绪窗口等其 init 时自行拉全量
+      wc.send(IPC.notificationCenterPush, items);
+    }
+  }
+
+  /** 失焦专用：品牌化悬浮窗 + 点击路由回会话（聚焦场景由渲染层气泡表达）。 */
+  private toast(item: NotificationCenterItem): void {
+    this.popup.show({
+      ...item,
+      onPick: () => {
+        this.focusMainWindow();
+        const wc = this.mainWindow()?.webContents;
+        if (wc && !wc.isDestroyed() && item.sessionId) {
+          wc.send(IPC.sessionActivate, item.sessionId);
+          log.info(SCOPE, 'popup clicked, activate session', { sessionId: item.sessionId });
+        }
+      },
+    });
+  }
+
+  /** 当前主窗口：优先注入的主窗引用（萌宠窗/通知弹窗也是 BrowserWindow，
+   *  纯靠 getAllWindows 顺序兜底可能抓错）；未注入或已销毁时退化兜底。 */
+  private mainWindow(): BrowserWindow | undefined {
+    const injected = this.getMainWindow?.();
+    if (injected && !injected.isDestroyed()) return injected;
+    return BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
+  }
+
+  private focusMainWindow(): void {
+    const win = this.mainWindow();
+    if (!win) return;
+    if (win.isMinimized()) win.restore();
+    if (!win.isVisible()) win.show();
+    win.focus();
+  }
+}
+
+// ------------------------------------------------------------ 延迟初始化
+
+let _nc: NotificationCenter | undefined;
+
+/** app ready 后、首次使用前调用一次。 */
+export function initNotificationCenter(
+  settings: SettingsStore,
+  getMainWindow?: () => BrowserWindow | undefined,
+): void {
+  _nc = new NotificationCenter(settings, getMainWindow);
+}
+
+/**
+ * 延迟初始化的单例访问器 — 所有调用点（IPC handler / SessionManager /
+ * CronService）都在 app ready 之后，先 initNotificationCenter 再访问。
+ */
+export function notificationCenter(): NotificationCenter {
+  if (!_nc) throw new Error('NotificationCenter not initialized — call initNotificationCenter first');
+  return _nc;
+}

@@ -11,6 +11,7 @@ import remarkGfm from 'remark-gfm';
 
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
+import { rehypeCodeContext } from '../../rehypeCodeContext';
 import MdLink from '../MdLink';
 
 export default function ArtifactZoom({
@@ -56,7 +57,7 @@ export default function ArtifactZoom({
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: MdLink }}>{text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{text}</ReactMarkdown>
           </div>
         </div>
       </div>

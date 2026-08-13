@@ -41,9 +41,11 @@ import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import { dataUrlToBlob, escapeAttr } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
 import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
@@ -101,7 +103,41 @@ const EFFORT_LABEL_KEYS: Record<string, MsgKey> = {
 /** omp 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
 const MAGIC_KEYWORD_RE = /(^|\s)(ultrathink|orchestrate|workflowz)(\s|$)/;
 
+/** omp provider id → 选择器分组标题友好名（normalizeCatalog 的 providerName 在
+ *  omp 实测数据里恒为空，provider 是技术 id 如 'google-antigravity'/'ai-server'）。
+ *  未命中回落 providerName ?? provider（新增 provider 无需改这里）。 */
+const OMP_PROVIDER_LABELS: Record<string, string> = {
+  'google-antigravity': 'Antigravity',
+  trae: 'Trae',
+  minimax: 'MiniMax',
+  'ai-server': 'AI Server',
+  deepseek: 'DeepSeek',
+  kimi: 'Kimi',
+  codebuddy: 'CodeBuddy',
+};
+
 type Attachment = DraftAttachment;
+
+/** 从文本中移除已知附件路径对应的 `name(path)` 序列化标记。
+ *  回退/队列回填的消息文本可能包含旧格式的嵌入式芯片文本——
+ *  现在芯片走独立 DOM 通道，需剥离文本中的冗余副本避免双重显示。 */
+function stripChipRefs(text: string, paths: string[]): string {
+  let out = text;
+  for (const p of paths) {
+    if (IMAGE_RE.test(p)) continue;
+    const name = p.split(/[\\/]/).pop() ?? p;
+    // 精确匹配 `name(path)` 后跟可选空格（serialize 在 chip 后追加 nbsp→空格）。
+    const marker = `${name}(${p})`;
+    let idx = out.indexOf(marker);
+    while (idx >= 0) {
+      let end = idx + marker.length;
+      if (end < out.length && (out[end] === ' ' || out[end] === '\u00A0')) end++;
+      out = out.slice(0, idx) + out.slice(end);
+      idx = out.indexOf(marker);
+    }
+  }
+  return out;
+}
 
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -149,9 +185,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const cancel = useChatStore((s) => s.cancel);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
+  // 主进程侧投递在途（cron/赛马等来源）：无回合可停但消息应走排队、状态要可见。
+  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
 
   // 在途发送（含启动期等待投递）也算忙 — 后续消息走排队，避免并发 prompt。
   const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending;
+  // 广义在途 = 回合在跑（busy，可停）或投递在途（dispatching，无可停）——
+  // 排队/占位/按钮指示用它；停止按钮仍只看 busy。
+  const inFlight = busy || dispatching;
   // 引擎启动中：不再拦发送 — 主进程 prompt 会等启动完成后自动投递
   //（ws-b 同款体验：输入永不禁用，首条消息后台补投）。
   const starting = meta?.status === 'starting';
@@ -174,7 +215,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const undoDraft = useChatStore((s) => s.composerDrafts[sessionId]);
   useEffect(() => {
     if (!undoDraft) return;
-    setText(undoDraft.text);
+    const cleanText = undoDraft.attachments?.length
+      ? stripChipRefs(undoDraft.text, undoDraft.attachments)
+      : undoDraft.text;
+    setText(cleanText);
     if (undoDraft.attachments?.length) {
       restorePaths(undoDraft.attachments);
     }
@@ -200,7 +244,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     restoredFileChips.current = true;
     const files = useChatStore.getState().draftAttachments?.[sessionId] ?? [];
     for (const f of files) {
-      if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, undefined, true);
+      if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, f.dir, true);
     }
   }, [sessionId]);
 
@@ -230,21 +274,25 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   const send = (opts?: { force?: boolean }): void => {
-    const value = text.trim();
-    if (!value && attachments.length === 0 && selections.length === 0) return;
+    // text state 不含胶囊文本（chip 走 attachments 独立通道）；发送时取
+    // DOM 的完整序列化（含 `name(path)`），供 UserBubble 解析回行内 chip。
+    const fullText = chipRef.current?.getSerializedText()?.trim() ?? text.trim();
+    if (!fullText && attachments.length === 0 && selections.length === 0) return;
     // Goal 模式：发送 = 把输入作为 objective 提交（codex thread/goal/set），
     // 与 codex `/goal <objective>` 的提交语义一致，不产出普通对话回合。
     if (goalMode) {
-      if (!value) return;
+      if (!fullText) return;
       setText('');
       setGoalMode(false);
       chipRef.current?.setPlainText('');
-      void useChatStore.getState().setGoal(value);
+      void useChatStore.getState().setGoal(fullText);
       chipRef.current?.focus();
       return;
     }
     // 上下文 100%：先弹确认弹窗要求压缩，避免静默丢失早期内容。
-    if (ctxFull && !opts?.force && !busy) {
+    // busy 也弹——运行中发送会入队，压缩按钮禁用，但至少让用户知道这条
+    // 消息带着超窗上下文排队（回合结束后若仍满，自动压缩后再补发）。
+    if (ctxFull && !opts?.force) {
       setCtxFullOpen(true);
       return;
     }
@@ -256,11 +304,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     if (sels) useChatStore.getState().clearSelections(sessionId);
     // 清空行内胶囊（文件 + 选区），避免发送后胶囊残留在输入框里。
     chipRef.current?.setPlainText('');
-    if (busy) {
-      // 忙碌时入队，回合结束后自动依次发送
-      useChatStore.getState().enqueue(value, paths, sels);
+    if (inFlight) {
+      // 忙碌/投递在途时入队，回合结束（或投递完成开跑）后自动依次发送
+      useChatStore.getState().enqueue(fullText, paths, sels);
     } else {
-      void sendPrompt(value, paths, sels);
+      void sendPrompt(fullText, paths, sels);
     }
     chipRef.current?.focus();
   };
@@ -553,6 +601,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     for (const p of paths) {
       if (!IMAGE_RE.test(p)) chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
     }
+    // 异步加载图片预览：回退/队列回填时只有磁盘路径，需读盘转 data URL
+    // 才能让缩略图显示实际内容（否则 ImageThumb 退化为空白图标占位）。
+    for (const p of paths) {
+      if (!IMAGE_RE.test(p)) continue;
+      window.cyberslots.attachmentDataUrl(p).then((dataUrl) => {
+        if (!dataUrl) return;
+        setAttachments((prev) =>
+          prev.map((a) => (a.path === p && !a.preview ? { ...a, preview: dataUrl } : a)),
+        );
+      });
+    }
   };
 
   /** 非图片文件/文件夹 → 行内胶囊插到光标处（attachments 由 onFileChipsChange
@@ -639,10 +698,55 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const syncFileChips = (refs: Array<{ name: string; path: string; dir: boolean }>): void => {
     setAttachments((prev) => {
       const imgs = prev.filter((a) => a.isImage);
-      const files = refs.map((r) => ({ path: r.path, name: r.name, isImage: false }));
+      const files = refs.map((r) => ({ path: r.path, name: r.name, isImage: false, dir: r.dir || undefined }));
       const next = [...imgs, ...files];
       if (next.length === prev.length && next.every((a, i) => a.path === prev[i]!.path)) return prev;
       return next;
+    });
+  };
+
+  /** 输入框「全选 → 复制/剪切」：图片缩略图在 editable 之外，由 ChipInput
+   *  判定全选后交到这里异步写剪贴板。与「复制提问」共用 data-cyberslots-copy
+   *  契约（图片 <img data-copy-img> + 选区快照 data-sels + 胶囊 data-chip），
+   *  粘贴回任一输入框走 ChipInput.onPaste 既有还原通道。cut 时同步清空图片
+   *  附件（文本/胶囊已由 ChipInput 同步删除）。 */
+  const onFullCopyCut = (
+    e: React.ClipboardEvent<HTMLDivElement>,
+    { text, html, selids, cut }: { text: string; html: string; selids: string[]; cut: boolean },
+  ): void => {
+    const images = attachments.filter((a) => a.isImage);
+    if (!text && !images.length) return; // 空输入框无图片：无可复制内容。
+    e.preventDefault();
+    // 只带当前输入框里活着的选区快照（跨会话粘贴回注册，胶囊可点可发送）。
+    const sels = selids.length ? selections.filter((s) => selids.includes(s.id)) : [];
+    if (cut) {
+      for (const img of images) if (img.preview) URL.revokeObjectURL(img.preview);
+      setAttachments((prev) => prev.filter((a) => !a.isImage));
+    }
+    void (async () => {
+      // text/plain = 序列化正文（外部应用兼容）；text/html = 应用内可还原容器；
+      // 单图再附原生位图，外部应用（微信/Word 等）可直接粘出图片。
+      const imgDataUrls: string[] = [];
+      for (const img of images) {
+        const dataUrl = await window.cyberslots.attachmentDataUrl(img.path);
+        if (dataUrl) imgDataUrls.push(dataUrl);
+      }
+      const imgTags = imgDataUrls.map((d) => `<img data-copy-img="1" src="${d}" alt="">`);
+      const selsAttr = sels.length ? ` data-sels="${escapeAttr(JSON.stringify(sels))}"` : '';
+      const container = `<div data-cyberslots-copy="1"${selsAttr}>${imgTags.join('')}${html}</div>`;
+      const item: Record<string, Blob> = {
+        'text/plain': new Blob([text], { type: 'text/plain' }),
+        'text/html': new Blob([container], { type: 'text/html' }),
+      };
+      if (imgDataUrls.length === 1) {
+        const dataUrl = imgDataUrls[0]!;
+        const mime = dataUrl.slice(5, dataUrl.indexOf(';'));
+        item[mime] = dataUrlToBlob(dataUrl);
+      }
+      await navigator.clipboard.write([new ClipboardItem(item)]);
+    })().catch(() => {
+      // 剪贴板写入失败兜底：退回纯文本复制，不阻塞用户。
+      void navigator.clipboard.writeText(text);
     });
   };
 
@@ -660,10 +764,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             chipRef.current?.focus();
           }}
           onEditItem={(item) => {
-            setText(item.text);
+            const cleanText = item.attachments?.length
+              ? stripChipRefs(item.text, item.attachments)
+              : item.text;
+            setText(cleanText);
             if (item.attachments?.length) restorePaths(item.attachments);
             // 队列项携带的选区引用一并回填 store（文本里已含胶囊标记，
-            // 跳过行内插入避免重复；addSelection 自带去重）。
             if (item.selections?.length) {
               skipSelInsert.current = true;
               for (const sel of item.selections) useChatStore.getState().addSelection(sessionId, sel);
@@ -713,7 +819,15 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             onImagePaste={handleImagePaste}
             onSelChipsChange={syncSelChips}
             onFileChipsChange={syncFileChips}
-            placeholder={goalMode ? t('goalPlaceholder') : starting && !busy ? t('inputStarting') : busy ? t('inputBusy') : sendKey === 'ctrl-enter' ? t('inputPlaceholderCtrl') : t('inputPlaceholder')}
+            onSelectionsPaste={(sels) => {
+              // 「复制提问」粘贴还原：快照回注册目标会话 store；胶囊已由
+              // ChipInput 插进 DOM，用 skipSelInsert 跳过自动插入（与队列
+              // 回填同款防重，避免同一选区出现两颗胶囊）。
+              skipSelInsert.current = true;
+              for (const sel of sels) useChatStore.getState().addSelection(sessionId, sel);
+            }}
+            onFullCopyCut={onFullCopyCut}
+            placeholder={goalMode ? t('goalPlaceholder') : starting && !inFlight ? t('inputStarting') : inFlight ? t('inputBusy') : sendKey === 'ctrl-enter' ? t('inputPlaceholderCtrl') : t('inputPlaceholder')}
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
           />
 
@@ -785,7 +899,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               ))}
             {level < 2 && (meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'omp' || meta?.engine === 'kimi' || meta?.engine === 'claude') && <EffortPicker sessionId={sessionId} />}
             <ContextRing sessionId={sessionId} />
-            {busy ? (
+            {inFlight ? (
               text.trim() || attachments.length > 0 || selections.length > 0 ? (
                 // 有输入 → 与发送按钮合并为「加入等待队列」（时钟），本轮结束后自动发送
                 <button
@@ -795,8 +909,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 >
                   <Clock size={15} />
                 </button>
-              ) : (
-                // 输入为空 → 同位显示中止按钮
+              ) : busy ? (
+                // 回合在跑且输入为空 → 同位显示中止按钮
                 <button
                   onClick={() => void cancel()}
                   disabled={cancelling}
@@ -804,6 +918,16 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
                 >
                   {cancelling ? <BrandSpinner size={14} /> : <Square size={13} fill="currentColor" />}
+                </button>
+              ) : (
+                // 投递在途（转写/引擎启动中）且输入为空 → 只读进行中指示：
+                // 尚无回合可停，不显示中止按钮（点了也停不下任何东西，纯误导）。
+                <button
+                  disabled
+                  title={t('promptDispatching')}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white"
+                >
+                  <BrandSpinner size={14} />
                 </button>
               )
             ) : (
@@ -843,10 +967,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             send({ force: true });
           }}
           onClose={() => setCtxFullOpen(false)}
+          busy={busy}
         />
       )}
 
-      {lightbox && <Lightbox src={lightbox} onClose={() => setLightbox(null)} />}
+      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
     </div>
   );
 }
@@ -1156,7 +1281,12 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
   const ui = useChatStore((s) => s.ui[sessionId]);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const setMode = useChatStore((s) => s.setMode);
+  const busy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting' || st === 'starting' || !!s.sending[sessionId];
+  });
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
   const current = ui?.modes.current ?? 'default';
   const options: PermissionMode[] = ['default', 'auto', 'yolo'];
   // antigravity headless 无交互式审批 → 「手动审批(default)」不可用（选了只会软拒工具）。
@@ -1174,8 +1304,8 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
         {/* 选中态只显示档位图标，完整文案进 title */}
         <CurrentIcon size={13} />
       </button>
-      {open && (
-        <Dropdown onClose={() => setOpen(false)}>
+      {menuOpen && (
+        <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           {options.map((m) => {
             const disabled = isAgy && m === 'default';
             const Icon = PERM_ICONS[m];
@@ -1186,6 +1316,10 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
                 onClick={() => {
                   if (disabled) return;
                   setOpen(false);
+                  // 运行中切换权限 → 弹出生效说明（选当前档不算切换，不弹）
+                  if (busy && m !== current) {
+                    useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'permission');
+                  }
                   void setMode(m);
                 }}
               >
@@ -1251,6 +1385,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   const openRace = useRaceStore((s) => s.openRace);
   const races = useRaceStore((s) => s.races);
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
   // 归属判定：宿主对话本身，或身处该赛马的某个角色会话内。
   const mine = Object.values(races)
     .filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId))
@@ -1283,8 +1418,8 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
       >
         <RaceHorse size={15} className={plain ? 'opacity-70 transition group-hover:opacity-100' : ''} />
       </button>
-      {open && (
-        <Dropdown onClose={() => setOpen(false)}>
+      {menuOpen && (
+        <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('composerRaceMenu')}</div>
           {doneOnes.map((r) => (
             <DropdownItem
@@ -1319,10 +1454,16 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
 
 // -------------------------------------------------------- model & effort
 
-function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** 导出供单测：hook 顺序稳定性（切引擎瞬时模型列表为空时早期 return
+ *  不得跳过 useMemo——曾触发 "Rendered fewer hooks than expected"）。 */
+export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
+  const busy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting' || st === 'starting' || !!s.sending[sessionId];
+  });
   const setModel = useChatStore((s) => s.setModel);
   const catalog = useChatStore((s) => s.codexCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
@@ -1334,12 +1475,15 @@ function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const isOmp = meta?.engine === 'omp';
-  // omp：引擎启动前 models.update 未到，模型列表用目录兜底（懒加载）；
-  // 目录未就绪期间下拉里展示 BrandSpinner 加载行占位。
+  // omp：引擎启动前 models.update 未到，模型列表用目录兜底（懒加载）。
+  // 加载行占位直到引擎真正上报完整可选模型列表——仅目录就绪但引擎尚未
+  // 推送 models.update（available 仍空）时继续展示，避免「加载中」过早消失。
+  // closed/error 态不展示（恢复态会话未唤醒 / 引擎出错，不应永远 loading）。
   useEffect(() => {
     if (isOmp) void loadOmpCatalog();
   }, [isOmp, loadOmpCatalog]);
-  const ompLoading = isOmp && !ompCatalog;
+  const ompLoading =
+    isOmp && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
 
   // 引擎未运行（会话恢复/懒启动）时不会有 models.update 事件。
   // 此时用持久化的 meta.modelId + catalog 兑底，避免选择器消失。
@@ -1374,9 +1518,27 @@ function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
         ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
         : rawAvailable;
 
+  // omp 引擎：模型按 provider 分组（保持 available 顺序），其余引擎返回 null 走平铺。
+  //  provider 标题优先 OMP_PROVIDER_LABELS，回落 catalog.providerName ?? provider。
+  //  ⚠️ 必须位于下方早期 return 之前——hook 数量跨渲染必须恒定，否则切引擎时
+  //  模型列表短暂为空走 return 分支会触发 "Rendered fewer hooks than expected"。
+  const ompGroups = useMemo(() => {
+    if (!isOmp || !ompCatalog) return null;
+    const out = new Map<string, string[]>();
+    for (const slug of available) {
+      const entry = ompCatalog.models.find((m) => m.slug === slug);
+      const pid = entry?.provider ?? '';
+      const list = out.get(pid) ?? [];
+      list.push(slug);
+      out.set(pid, list);
+    }
+    return out;
+  }, [isOmp, ompCatalog, available]);
+
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
   if (!current && !available.length) {
-    // omp 目录仍在拉取且无任何可展示项 → BrandSpinner 占位，就绪后自动换回选择器。
+    // omp 目录未就绪或引擎尚未推送 models.update 且无任何可展示项 → BrandSpinner 占位。
     if (ompLoading) {
       return (
         <span title={t('ocModelLoading')} className="flex items-center px-2 py-1 text-ink-faint">
@@ -1398,6 +1560,10 @@ function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
   const activeId = current || available[0]!;
 
   const pick = (id: string): void => {
+    // 运行中切换模型 → 弹出生效说明（选当前模型不算切换，不弹）
+    if (busy && id !== activeId) {
+      useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model');
+    }
     void setModel(id);
     // 换模型后若已显式选过的思考深度不在新模型支持列表里，重置为其
     // 默认档；未显式选过则继续跟随 codex 默认解析（不写入覆盖值）。
@@ -1422,6 +1588,13 @@ function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
     }
   };
 
+  /** omp 引擎：模型按 provider 分组（保持 available 顺序），其余引擎返回 null 走平铺。
+   *  provider 标题优先 OMP_PROVIDER_LABELS，回落 catalog.providerName ?? provider。 */
+  const ompGroupLabel = (pid: string): string => {
+    const entry = ompCatalog?.models.find((m) => m.provider === pid);
+    return OMP_PROVIDER_LABELS[pid] ?? entry?.providerName ?? pid;
+  };
+
   return (
     <div className="relative min-w-0">
       <button
@@ -1439,36 +1612,52 @@ function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
         </span>
         <ChevronDown size={12} className="shrink-0" />
       </button>
-      {open && (
-        <Dropdown onClose={() => setOpen(false)} align="right">
-          {available.map((m) => {
-            const entry = entryOf(m);
-            const oEntry = ompEntryOf(m);
-            return (
-              <DropdownItem
-                key={m}
-                active={m === activeId}
-                onClick={() => {
-                  setOpen(false);
-                  pick(m);
-                }}
-              >
-                <span className="flex min-w-44 items-center gap-2">
-                  <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
-                  {entry && (
-                    <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
-                      {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
-                      {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                    </span>
-                  )}
-                  {!entry && oEntry?.contextWindow ? (
-                    <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
-                  ) : null}
-                </span>
-              </DropdownItem>
-            );
-          })}
-          {/* omp 目录拉取中 → 列表尾部加载行（当前模型仍可选，全量选项稍后补齐）*/}
+      {menuOpen && (
+        <Dropdown onClose={() => setOpen(false)} align="right" leaving={leaving}>
+          {(() => {
+            // 单模型行的渲染（omp 分组与平铺共用）。
+            const modelRow = (m: string): JSX.Element => {
+              const entry = entryOf(m);
+              const oEntry = ompEntryOf(m);
+              return (
+                <DropdownItem
+                  key={m}
+                  active={m === activeId}
+                  onClick={() => {
+                    setOpen(false);
+                    pick(m);
+                  }}
+                >
+                  <span className="flex min-w-44 items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
+                    {entry && (
+                      <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
+                        {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
+                        {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
+                      </span>
+                    )}
+                    {!entry && oEntry?.contextWindow ? (
+                      <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
+                    ) : null}
+                  </span>
+                </DropdownItem>
+              );
+            };
+            // omp 引擎：按 provider 分组，每组带标题（provider 友好名）。
+            if (ompGroups) {
+              return [...ompGroups.entries()].map(([pid, slugs]) => (
+                <div key={pid}>
+                  <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                    {ompGroupLabel(pid)}
+                  </div>
+                  {slugs.map(modelRow)}
+                </div>
+              ));
+            }
+            // 其余引擎：平铺列表。
+            return available.map(modelRow);
+          })()}
+          {/* omp 目录未就绪 / 引擎尚未推送 models.update → 列表尾部加载行（当前模型仍可选，全量选项稍后补齐）*/}
           {ompLoading && (
             <div className="flex items-center gap-2 px-3 py-2 text-[11px] text-ink-faint">
               <BrandSpinner size={12} />
@@ -1505,9 +1694,19 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
+  const busy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting' || st === 'starting' || !!s.sending[sessionId];
+  });
   const btnRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving: effortLeaving } = useMenuAnimation(open);
   useEscClose(open, () => setOpen(false));
+  // 每次打开弹层重置：一次拖拽/会话内只弹一次生效说明（防滑块拖动连发）
+  const effortNotified = useRef(false);
+  useEffect(() => {
+    if (open) effortNotified.current = false;
+  }, [open]);
   // 弹层用 fixed 定位（与 RightDock 的 dropAt 同策略）——absolute 会被
   // DockReveal 的 overflow 裁剪链切掉，sidechat 面板里弹层右侧被吃。
   const popupStyle = (): React.CSSProperties => {
@@ -1551,12 +1750,20 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   // kimi：值域来自 config.toml 声明（off + support_efforts，always_thinking
   // 模型（off）；无档位声明的模型隐控件。下发路径 = prompt 带
   // setSessionConfigOption(thinking)（kimi CLI 0.30 新增）。
+  // 运行中切换思考深度 → 弹出生效说明（生效值未变或已在本次弹层内提示过则不重复弹）
+  const notifyEffortIfBusy = (changed: boolean): void => {
+    if (!changed || effortNotified.current) return;
+    effortNotified.current = true;
+    if (busy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
+  };
+
   if (isKimi) {
     if (!resolved) return null;
     const { value: kEffort, options: kEfforts, index: kIdx } = resolved;
     const kLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
     const kSelect = (i: number): void => {
       const value = kEfforts[Math.max(0, Math.min(kEfforts.length - 1, i))]!;
+      notifyEffortIfBusy(value !== kEffort);
       useChatStore.getState().setSessionEffort(sessionId, value);
     };
     return (
@@ -1573,10 +1780,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <span className={kEffort === 'max' ? 'effort-max-label' : ''}>{kLabel(kEffort)}</span>
           <ChevronDown size={11} />
         </button>
-        {open && (
+        {menuOpen && (
           <>
-            <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className="z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
+            <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
                 <span className={`text-ui font-medium ${kEffort === 'max' ? 'effort-max-label' : ''}`}>{kLabel(kEffort)}</span>
               </div>
@@ -1608,6 +1815,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     const ompLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
     const ompSelect = (i: number): void => {
       const value = ompEfforts[Math.max(0, Math.min(ompEfforts.length - 1, i))]!;
+      notifyEffortIfBusy(value !== ompEffort);
       useChatStore.getState().setSessionEffort(sessionId, value);
     };
     return (
@@ -1621,10 +1829,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <span>{ompLabel(ompEffort)}</span>
           <ChevronDown size={11} />
         </button>
-        {open && (
+        {menuOpen && (
           <>
-            <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className="z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
+            <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
                 <span className="text-ui font-medium">{ompLabel(ompEffort)}</span>
               </div>
@@ -1648,6 +1856,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     const cLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
     const cSelect = (i: number): void => {
       const value = CLAUDE_EFFORTS[Math.max(0, Math.min(CLAUDE_EFFORTS.length - 1, i))]!;
+      notifyEffortIfBusy(value !== cEffort);
       useChatStore.getState().setSessionEffort(sessionId, value);
     };
     return (
@@ -1661,10 +1870,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <span className={cEffort === 'max' ? 'effort-max-label' : ''}>{cLabel(cEffort)}</span>
           <ChevronDown size={11} />
         </button>
-        {open && (
+        {menuOpen && (
           <>
-            <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className="z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
+            <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
                 <span className={`text-ui font-medium ${cEffort === 'max' ? 'effort-max-label' : ''}`}>{cLabel(cEffort)}</span>
               </div>
@@ -1691,6 +1900,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
 
   const select = (i: number): void => {
     const value = efforts[Math.max(0, Math.min(efforts.length - 1, i))]!;
+    notifyEffortIfBusy(value !== effort);
     useChatStore.getState().setSessionEffort(sessionId, value);
   };
 
@@ -1711,10 +1921,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
         </span>
         <ChevronDown size={11} />
       </button>
-      {open && (
+      {menuOpen && (
         <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div style={popupStyle()} className="z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
+          <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+          <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
                 <span className={`text-ui font-medium ${effort === 'xhigh' ? 'effort-max-label' : ''}`}>
                   {showFollowDefault ? t('effortFollowDefault') : label(effort)}
@@ -1883,10 +2093,12 @@ function CtxFullDialog({
   onCompact,
   onSendAnyway,
   onClose,
+  busy,
 }: {
   onCompact: () => void;
   onSendAnyway: () => void;
   onClose: () => void;
+  busy?: boolean;
 }): JSX.Element {
   const t = useT();
   useEscClose(true, onClose);
@@ -1898,6 +2110,11 @@ function CtxFullDialog({
           {t('ctxFullTitle')}
         </div>
         <p className="mb-4 text-ui leading-6 text-ink-soft">{t('ctxFullBody')}</p>
+        {busy && (
+          <div className="mb-4 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
+            {t('compactBusy')}
+          </div>
+        )}
         <div className="flex justify-end gap-2">
           <button onClick={onClose} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
             {t('cancel')}
@@ -1905,9 +2122,11 @@ function CtxFullDialog({
           <button onClick={onSendAnyway} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:border-warn/60 hover:text-warn">
             {t('ctxSendAnyway')}
           </button>
-          <button onClick={onCompact} className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
-            {t('ctxCompactNow')}
-          </button>
+          {!busy && (
+            <button onClick={onCompact} className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
+              {t('ctxCompactNow')}
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -2020,6 +2239,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
 function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
   const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -2030,12 +2250,19 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
     : MCP_TOOL_SUPPORT[meta.engine] === 'kimi-acp-only' && meta.kimiChannel === 'acp'
       ? 'supported'
       : MCP_TOOL_SUPPORT[meta.engine];
-  const blockedCls = toolSupport === 'supported' ? '' : ' opacity-45';
+  // 无注入面：置灰 + 悬浮完整说明（kimi-KAP 指向 kimiPreferKap/ACP，其余给替代引擎清单）。
+  const blocked = toolSupport !== 'supported';
+  const blockedHint = !blocked
+    ? undefined
+    : toolSupport === 'kimi-acp-only'
+      ? t('mcpToolKimiKapHint')
+      : t('mcpToolUnsupportedHint', { engine: ENGINE_LABELS[meta!.engine] });
+  const blockedCls = blocked ? ' opacity-45 cursor-not-allowed' : '';
   const item =
     'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
-  // 打开受管浏览器/桌面面板：引擎无注入面 → 瞬态提示（点击有说明）；开关未开 →
-  // 跳设置页引导开启（项目无全局 toast，用设置跳转代替提示）；已开 → ensure
-  // 懒启动（幂等）+ dock 切到对应 tab。
+  // 打开受管浏览器/桌面面板：引擎无注入面 → 瞬态提示（点击有说明，悬浮另有
+  // tooltip）；开关未开 → 跳设置页引导开启（项目无全局 toast，用设置跳转代替
+  // 提示）；已开 → ensure 懒启动（幂等）+ dock 切到对应 tab。
   const openControl = (kind: 'browser' | 'computer'): void => {
     setOpen(false);
     if (toolSupport !== 'supported') {
@@ -2059,8 +2286,8 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
       >
         <Plus size={14} />
       </button>
-      {open && (
-        <Dropdown onClose={() => setOpen(false)}>
+      {menuOpen && (
+        <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           <button
             onClick={() => {
               setOpen(false);
@@ -2081,11 +2308,11 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
             <Maximize2 size={13} className="text-ink-faint" />
             {t('expandInput')}
           </button>
-          <button onClick={() => openControl('browser')} className={item + blockedCls}>
+          <button onClick={() => openControl('browser')} className={item + blockedCls} title={blockedHint}>
             <Globe size={13} className="text-ink-faint" />
             {t('browserControl')}
           </button>
-          <button onClick={() => openControl('computer')} className={item + blockedCls}>
+          <button onClick={() => openControl('computer')} className={item + blockedCls} title={blockedHint}>
             <Monitor size={13} className="text-ink-faint" />
             {t('computerControl')}
           </button>
@@ -2155,10 +2382,12 @@ function Dropdown({
   children,
   onClose,
   align = 'left',
+  leaving = false,
 }: {
   children: React.ReactNode;
   onClose: () => void;
   align?: 'left' | 'right';
+  leaving?: boolean;
 }): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -2169,8 +2398,8 @@ function Dropdown({
   }, [onClose]);
   return (
     <>
-      <div className="fixed inset-0 z-10" onClick={onClose} />
-      <div className={`absolute bottom-9 z-20 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${align === 'left' ? 'left-0' : 'right-0'}`}>
+      <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={onClose} />
+      <div className={`absolute bottom-9 z-20 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${align === 'left' ? 'left-0' : 'right-0'}`}>
         {children}
       </div>
     </>

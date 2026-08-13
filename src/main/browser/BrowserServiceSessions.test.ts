@@ -150,6 +150,9 @@ function fakeCdp(page: FakePage): { send: Send; detach: Send } {
           };
         case 'Page.getFrameTree':
           return { frameTree: { frame: { id: 'F1', loaderId: `L-${page.tag}` } } };
+        case 'Page.captureScreenshot':
+          // captureJpeg 离屏兜底通道（fromSurface:false）。
+          return { data: Buffer.from('cdp-jpeg-bytes').toString('base64') };
         case 'DOM.resolveNode':
           return { object: { objectId: `obj-${page.tag}` } };
         default:
@@ -448,5 +451,46 @@ describe('stop 全部清理', () => {
     expect(internals(svc).grants.size).toBe(0);
     expect(svc.getState().focusSessionId).toBeUndefined();
     expect(svc.getState().status).toBe('off');
+  });
+});
+
+describe('take_screenshot 离屏兜底（窗口最小化主路径挂起，2026-08-13 线上实测）', () => {
+  it('主路径超时 → fromSurface:false CDP 兜底成功；其后离屏优先不再白等 8s', async () => {
+    const { svc, pages } = harness();
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    const p = pages[0]!;
+    let shotCalls = 0;
+    p.screenshot = async (): Promise<Buffer> => {
+      shotCalls++;
+      throw new Error('page.screenshot: Timeout 8000ms exceeded.');
+    };
+    const res = await svc.execute('s1', 'take_screenshot', {});
+    const c = res.content[0];
+    expect(c && c.type === 'image' ? c.mimeType : '').toBe('image/jpeg');
+    expect(shotCalls).toBe(1);
+
+    const res2 = await svc.execute('s1', 'take_screenshot', {});
+    expect(res2.content[0]?.type).toBe('image');
+    expect(shotCalls).toBe(1); // 离屏优先：主路径未再被白调
+  });
+
+  it('主路径与离屏兜底都失败 → 原始错误如实上报', async () => {
+    const { svc, pages } = harness();
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    const p = pages[0]!;
+    p.screenshot = async (): Promise<Buffer> => {
+      throw new Error('page.screenshot: Timeout 8000ms exceeded.');
+    };
+    p.ctx = {
+      newCDPSession: () => ({
+        send: vi.fn(async () => {
+          throw new Error('cdp gone');
+        }),
+        detach: vi.fn(async () => {}),
+      }),
+    };
+    const res = await svc.execute('s1', 'take_screenshot', {});
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toContain('Timeout 8000ms');
   });
 });

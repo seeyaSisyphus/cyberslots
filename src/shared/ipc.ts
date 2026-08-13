@@ -24,14 +24,17 @@ import type {
   OmpQuota,
   PermissionMode,
   ProviderQuotaInfo,
+  QueuedMessage,
   SessionMeta,
   SlashCommandInfo,
   UnifiedMessage,
   ManagedSkillEntry,
   McpServerEntry,
+  NotificationCenterItem,
   SkillTargetId,
   UsageStatsQuery,
   UsageStatsResult,
+  VisionTestResult,
   WindowAppearance,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
@@ -69,12 +72,24 @@ export const IPC = {
   sessionSetSwarm: 'session:set-swarm',
   sessionMarkRead: 'session:mark-read',
   sessionSetArchived: 'session:set-archived',
+  sessionSetPinned: 'session:set-pinned',
   sessionAssignWorkspace: 'session:assign-workspace',
   workspaceAnnounce: 'workspace:announce',
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
+  /** 视觉 MCP 配置连通性测试（内置 1x1 图片走一遍真实转写）。 */
+  visionTest: 'vision:test',
   dataDirGet: 'data-dir:get',
   dataDirSet: 'data-dir:set',
+  dataDirInspect: 'data-dir:inspect',
+  dataDirMigrate: 'data-dir:migrate',
+  /** 迁移进度推送（主 → 渲染，复制期间节流 ~120ms）。 */
+  dataDirMigrateProgress: 'data-dir:migrate-progress',
+  /** 迁移完成后的整 app 重启（relaunch + exit）。 */
+  appRelaunch: 'app:relaunch',
+  storageUsageGet: 'storage:usage-get',
+  storageShadowClean: 'storage:shadow-clean',
+  storageShadowGc: 'storage:shadow-gc',
   titleGenerate: 'title:generate',
   usageStats: 'usage:stats',
   providerQuota: 'usage:provider-quota',
@@ -164,12 +179,25 @@ export const IPC = {
   terminalData: 'terminal:data',
   raceEvent: 'race:event',
   compatAudit: 'compat:audit',
+  // ????????main ? renderer ?????
+  notificationCenterPush: 'notification:center-push',
   browserEvent: 'browser:event',
   computerEvent: 'computer:event',
+      /** 桌面萌宠窗点击（pet-preload.cjs send，无应答；主进程恢复主窗）。 */
+      petClick: 'pet:click',
+      /** 桌面萌宠窗拖动开始/结束（pet-preload.cjs send，无应答；主进程跟随光标并把位置落盘）。 */
+      petDragStart: 'pet:drag-start',
+      petDragEnd: 'pet:drag-end',
   // 日志：renderer → main 批量落盘（send，无应答）；打开日志目录。
   logWrite: 'log:write',
   logsDir: 'log:dir',
   logsOpenDir: 'log:open-dir',
+  notificationList: 'notification:list',
+  notificationMarkRead: 'notification:mark-read',
+  notificationMarkAllRead: 'notification:mark-all-read',
+  notificationClearRead: 'notification:clear-read',
+  outboxLoad: 'outbox:load',
+  outboxSave: 'outbox:save',
   trustCheck: 'trust:check',
   trustConfirm: 'trust:confirm',
 } as const;
@@ -210,6 +238,88 @@ export interface DataDirResult {
   pending: string;
   /** pending 与 current 相同（目标即当前目录）。 */
   applied: boolean;
+}
+
+/** 数据目录迁移目标预览（IPC 返回）。 */
+export interface DataDirInspect {
+  /** 归一化后的目标绝对路径（'' 入参解析为默认目录）。 */
+  target: string;
+  /** 目标即当前生效目录（无需任何操作）。 */
+  isCurrent: boolean;
+  /** 目标目录已存在且非空（迁移会覆盖同名文件）。 */
+  nonEmpty: boolean;
+}
+
+/** 数据目录迁移结果摘要（IPC 返回）。 */
+export interface DataDirMigrateResult {
+  target: string;
+  /** 实际复制的顶级条目数。 */
+  entries: number;
+  /** 跳过的易失条目数（Chromium 缓存/锁文件等）。 */
+  skipped: number;
+  durationMs: number;
+}
+
+/** 数据目录迁移进度（data-dir:migrate-progress 推送负载）。 */
+export interface DataDirMigrateProgress {
+  /** 正在复制的顶级条目名。 */
+  current: string;
+  /** 已处理的文件/目录总数（cp filter 逐条计数，大目录期间持续增长证明活性）。 */
+  items: number;
+  /** 已完成的顶级条目数。 */
+  entries: number;
+  /** 顶级条目总数（含跳过项）。 */
+  totalEntries: number;
+}
+
+// ------------------------------------------------------------- storage usage
+
+/** 存储占用分类 id（userData 顶级条目的归并桶；渲染层按 id 配文案）。 */
+export type StorageCategoryId =
+  | 'shadow' // shadow-git 影子快照（变更回退）
+  | 'messages' // 会话消息
+  | 'changes' // 变更台账
+  | 'pasted' // 粘贴的图片
+  | 'browser' // 内置浏览器 profile
+  | 'vision' // 视觉转写缓存
+  | 'logs' // 程序日志
+  | 'skills' // 托管技能
+  | 'scratch' // 纯聊天临时目录
+  | 'chromium' // Electron/Chromium 系统缓存
+  | 'other'; // 其余（settings/sessions/races/通知等小文件）
+
+export interface StorageCategoryUsage {
+  id: StorageCategoryId;
+  bytes: number;
+}
+
+export interface StorageUsage {
+  total: number;
+  /** 按字节降序；只含 >0 的分类。 */
+  categories: StorageCategoryUsage[];
+  /** 主进程本次扫描完成时刻（结果有缓存，force 才重扫）。 */
+  computedAt: number;
+}
+
+/** shadow-git 清扫结果（孤儿仓库 + 陈旧 tmp_pack 垃圾）。 */
+export interface ShadowCleanResult {
+  removedRepos: number;
+  removedTmpPacks: number;
+  freedBytes: number;
+}
+
+/** shadow-git 安全 gc 结果（refs 投影 + gc --prune=now）。 */
+export interface ShadowGcResult {
+  repos: number;
+  beforeBytes: number;
+  afterBytes: number;
+}
+
+/** shadow-git 维护汇总（SessionManager.shadowMaintenance 返回）。 */
+export interface ShadowMaintResult {
+  clean: ShadowCleanResult;
+  /** null = 本次未跑 gc（clean 模式 / startup 未到期）。 */
+  gc: ShadowGcResult | null;
 }
 
 export interface RendererLogPayload {
@@ -469,16 +579,35 @@ export interface CyberSlotsApi {
   sessionMarkRead(sessionId: string): Promise<void>;
   /** 归档/还原：归档仅从侧栏隐藏，数据与引擎会话全保留（区别于删除）。 */
   sessionSetArchived(sessionId: string, archived: boolean): Promise<void>;
+  /** 固定/取消固定：置顶到侧栏「固定对话」分组（纯展示态，不碰引擎进程）。 */
+  sessionSetPinned(sessionId: string, pinned: boolean): Promise<void>;
   /** 把某个 Project（按 cwd 分组）的会话挂到工作区下（Project → Workspace 升级）。 */
   sessionAssignWorkspace(cwd: string, workspaceId: string): Promise<void>;
   /** 工作区目录集变化后，向其会话注入一次性目录公告前缀。 */
   workspaceAnnounce(workspaceId: string): Promise<void>;
   settingsGet(): Promise<AppSettings>;
   settingsSet(patch: Partial<AppSettings>): Promise<AppSettings>;
+  /** 视觉 MCP「测试连接」：验证 baseUrl/apiKey/model 配置可用（不传图）。 */
+  visionTest(): Promise<VisionTestResult>;
   /** 当前生效的数据目录（app.getPath('userData')）。 */
   dataDirGet(): Promise<string>;
   /** 设置数据目录指针（'' = 恢复默认）；目录不存在时下次启动自动创建。 */
   dataDirSet(path: string): Promise<DataDirResult>;
+  /** 预览迁移目标（'' = 默认目录）：解析后路径 / 是否当前目录 / 是否非空。 */
+  dataDirInspect(path: string): Promise<DataDirInspect>;
+  /** 把当前数据目录全量复制到新目录并写指针（'' = 迁回默认目录）；
+   *  Chromium 缓存/锁文件跳过，旧目录保留不删。 */
+  dataDirMigrate(path: string): Promise<DataDirMigrateResult>;
+  /** 迁移完成后整 app 重启（relaunch + exit）。 */
+  appRelaunch(): Promise<void>;
+  /** 订阅数据目录迁移进度推送；返回退订函数。 */
+  onDataDirMigrateProgress(listener: (p: DataDirMigrateProgress) => void): () => void;
+  /** 数据目录分类占用统计（主进程带缓存；force = 重新扫描）。 */
+  storageUsageGet(force?: boolean): Promise<StorageUsage>;
+  /** 清理孤儿影子仓库 + 陈旧 tmp_pack 垃圾（不影响任何会话回退）。 */
+  storageShadowClean(): Promise<ShadowCleanResult>;
+  /** 压缩影子快照库（安全 gc：台账 hash 落成 refs 后 gc --prune=now）。 */
+  storageShadowGc(): Promise<ShadowGcResult | null>;
   /** AI 生成会话标题（主进程调用设置里的 OpenAI 兼容接口）；
    *  未配置/失败返回 null，渲染层回退截取式标题。 */
   titleGenerate(text: string): Promise<string | null>;
@@ -529,7 +658,8 @@ export interface CyberSlotsApi {
   cronRunNow(id: string): Promise<void>;
   dialogPickFolder(): Promise<string | null>;
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
-  fsRead(path: string): Promise<FileContent>;
+  /** full = true 时忽略 512KB 预览截断读全量（进入编辑态用，防截断草稿覆盖大文件）。 */
+  fsRead(path: string, full?: boolean): Promise<FileContent>;
   fsWrite(path: string, text: string, root: string): Promise<void>;
   fsGitStatus(root: string): Promise<Record<string, string>>;
   /** 取文件相对 HEAD 的基准内容 + 变更状态（编辑器行级标记用）。 */
@@ -653,6 +783,21 @@ export interface CyberSlotsApi {
   logsDir(): Promise<string>;
   /** 在系统文件管理器中打开日志目录。 */
   logsOpenDir(): Promise<void>;
+  // --- ??????? ---
+  /** ??????????????? */
+  notificationList(): Promise<NotificationCenterItem[]>;
+  /** ????????????? */
+  notificationMarkRead(id: string): Promise<NotificationCenterItem[]>;
+  /** ????????????? */
+  notificationMarkAllRead(): Promise<NotificationCenterItem[]>;
+  /** ???????????????????? */
+  notificationClearRead(): Promise<NotificationCenterItem[]>;
+  /** ????????????/??/????????main ? renderer?? */
+  onNotificationCenter(listener: (items: NotificationCenterItem[]) => void): () => void;
+  /** 读取持久化排队队列（userData/outbox.json；应用重启后恢复用）。 */
+  outboxLoad(): Promise<Record<string, QueuedMessage[]>>;
+  /** 保存排队队列快照（防抖落盘；空对象也保存以清空旧文件）。 */
+  outboxSave(outbox: Record<string, QueuedMessage[]>): Promise<void>;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

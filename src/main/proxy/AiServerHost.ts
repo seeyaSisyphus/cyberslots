@@ -24,6 +24,7 @@ import { log } from '../log/logger';
 
 const PROXY_FILES = [
   'codex-server.js',
+  'codex-multiagent.js',
   'openai-server.js',
   'client-access.js',
   'kimi-quota-guard.js',

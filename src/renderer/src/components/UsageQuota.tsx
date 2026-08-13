@@ -10,6 +10,7 @@ import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
 
 import type { AgyActiveQuota, OmpQuota, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
 import { agyWindowLabel, useT } from '../i18n';
 
@@ -314,9 +315,26 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
           {t('quotaFailed')}
         </span>
       ) : q.balances ? (
-        <span className="tabular-nums text-ink">
-          <span className={`text-ink-faint ${roomy ? 'mr-2.5' : 'mr-1'}`}>{t('quotaBalance')}</span>
-          {q.balances.map((b) => `${currencySymbol(b.currency)}${b.amount.toFixed(2)}`).join(' · ')}
+        <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
+          {q.balances.map((b, bi) =>
+            roomy ? (
+              /* roomy: 金额直接顶格内容区，与上方百分比列左对齐；余额 label 缩进到供应商名列后即内容起始 */
+              <span key={bi} className="flex w-52 items-center whitespace-nowrap">
+                <span className="w-14 text-ink-faint">{t('quotaBalance')}</span>
+                <span className="font-semibold tabular-nums text-ink">
+                  {currencySymbol(b.currency)}{b.amount.toFixed(2)}
+                </span>
+              </span>
+            ) : (
+              /* compact (flyout): 同宽 w-11 label，金额左对齐不右对齐 */
+              <span key={bi} className="flex items-center whitespace-nowrap">
+                <span className="w-[52px] text-ink-faint">{t('quotaBalance')}</span>
+                <span className="font-semibold tabular-nums text-ink">
+                  {currencySymbol(b.currency)}{b.amount.toFixed(2)}
+                </span>
+              </span>
+            )
+          )}
         </span>
       ) : (
         <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
@@ -326,7 +344,7 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
               /* 宽松模式：各段定宽成列 — 多个供应商行的窗口标签/百分比/
                  倒计时纵向对齐（百分比列右对齐，% 号跨行对齐）。 */
               <span key={tier.name} className="flex w-52 items-center whitespace-nowrap">
-                <span className="w-12 text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
+                <span className="w-14 text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
                 <span className={`w-12 text-right font-semibold tabular-nums ${utilColor(tier.utilization)}`}>
                   {Math.round(tier.utilization)}%
                 </span>
@@ -341,7 +359,7 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
               /* 紧凑模式（悬浮小窗）：每个时间窗独占一行，同样定宽成列 —
                  标签/百分比/倒计时跨供应商纵向对齐（百分比列右对齐）。 */
               <span key={tier.name} className="flex items-center whitespace-nowrap">
-                <span className="w-11 text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
+                <span className="w-[52px] text-ink-faint">{tier.name === 'five_hour' ? t('quota5h') : t('quota7d')}</span>
                 <span className={`w-11 text-right font-semibold tabular-nums ${utilColor(tier.utilization)}`}>
                   {Math.round(tier.utilization)}%
                 </span>
@@ -394,7 +412,7 @@ export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boo
               return roomy ? (
                 /* 宽松模式：与 QuotaRow 同宽成列（w-52 块 + w-12/w-12 子列，百分比右对齐） */
                 <span key={g.group} className="flex w-52 items-center whitespace-nowrap">
-                  <span className="w-12 text-ink-faint">{agyWindowLabel(t, g.group)}</span>
+                  <span className="w-14 text-ink-faint">{agyWindowLabel(t, g.group)}</span>
                   <span className={`w-12 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
                     <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
                     {remain}%
@@ -409,7 +427,7 @@ export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boo
               ) : (
                 /* 紧凑模式（悬浮小窗）：与 QuotaRow 同宽成列（w-11/w-11 子列，百分比右对齐） */
                 <span key={g.group} className="flex items-center whitespace-nowrap">
-                  <span className="w-11 text-ink-faint">{agyWindowLabel(t, g.group)}</span>
+                  <span className="w-[52px] text-ink-faint">{agyWindowLabel(t, g.group)}</span>
                   <span className={`w-11 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
                     <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
                     {remain}%
@@ -440,14 +458,19 @@ export function UsageQuickButton(): JSX.Element {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
   const timer = useRef(0);
+  const bigTimer = useRef(0);
   const [today, setToday] = useState<UsageStatsResult | null>(null);
   const { quotas } = useProviderQuotas(open);
   // Antigravity 余量已暂隐藏：不再拉取当前活动账号额度（恢复时取消注释并加回显示条件/行）
   // const { quota: agyQuota } = useActiveAgyQuota(open);
   const { quota: ompQuota } = useOmpQuota(open);
 
-  useEffect(() => () => window.clearTimeout(timer.current), []);
+  useEffect(() => () => {
+    window.clearTimeout(timer.current);
+    window.clearTimeout(bigTimer.current);
+  }, []);
 
   // 悬浮打开时拉当天聚合（kimi 已在主进程侧排除）
   useEffect(() => {
@@ -463,7 +486,13 @@ export function UsageQuickButton(): JSX.Element {
 
   const show = (): void => {
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setOpen(true), 180);
+    // 大窗打开（或正在串行等开大窗）期间不弹小窗——否则鼠标移开再移回时
+    // 小窗会浮在大窗之上（z-50 > z-30），视觉重叠。
+    timer.current = window.setTimeout(() => {
+      if (!useChatStore.getState().usageOpen && !bigTimer.current) {
+        setOpen(true);
+      }
+    }, 180);
   };
   const hide = (): void => {
     window.clearTimeout(timer.current);
@@ -471,8 +500,14 @@ export function UsageQuickButton(): JSX.Element {
   };
   const openBig = (): void => {
     window.clearTimeout(timer.current);
+    // 小窗先收起（pop-out 160ms）→ 播完再开大窗，两段动画串行不叠影：
+    // 小窗 fixed z-50 高于大窗 z-30，若同时触发，小窗收起期会浮在大窗之上。
     setOpen(false);
-    useChatStore.setState({ usageOpen: true });
+    window.clearTimeout(bigTimer.current);
+    bigTimer.current = window.setTimeout(() => {
+      useChatStore.setState({ usageOpen: true });
+      bigTimer.current = 0;  // 标记串行结束
+    }, MENU_SWAP_MS);
   };
 
   const totals = today?.totals;
@@ -489,10 +524,11 @@ export function UsageQuickButton(): JSX.Element {
         {/* 圆形仪表盘 — 比折线图更能传达「用量/额度」语义 */}
         <CircleGauge size={15} />
       </button>
-      {open && (
+      {menuOpen && (
         /* fixed 锚在侧栏左下角上方 — 小窗比按钮宽得多，absolute right-0 对齐按钮
-           会向左伸出窗口左缘被裁（实测）；锚定后完整落在侧栏区域内。 */
-        <div className="fixed bottom-11 left-2 z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg">
+           会向左伸出窗口左缘被裁（实测）；锚定后完整落在侧栏区域内。
+           pop-in/pop-out：弹出缩放淡入、收起反向播放（useMenuAnimation 控制卸载时机）。 */
+        <div className={`fixed bottom-11 left-2 z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
           <div className="mb-2 text-[11px] font-semibold text-ink">{t('usageTodayTitle')}</div>
           <FlyRow label={t('usageTotalRequests')} value={totals ? fmtInt(totals.requests) : pending} />
           <FlyRow label={t('usageTotalTokens')} value={totals ? fmtShort(totals.totalTokens, lang) : pending} />

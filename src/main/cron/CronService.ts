@@ -3,14 +3,19 @@
  * tasks equivalent). Zero-dependency 5-field cron matcher, one tick per
  * minute; each firing runs a fresh headless session (visible in the
  * sidebar afterwards) and raises a system notification on completion.
+ *
+ * A task pins its engine / model / thinking effort / workspace / prompt /
+ * attachments; the attachments are copied into
+ * `userData/cron-attachments/<taskId>/` at save time so the schedule keeps
+ * working even if the originally-picked files are later moved or deleted.
  */
 
 import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, resolve } from 'node:path';
 
-import type { CronTask } from '@shared/types';
+import type { CronTask, NotificationKind } from '@shared/types';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { cronMatches, validateCron } from './cronMatch';
@@ -51,8 +56,30 @@ export class CronService {
   save(task: CronTask): CronTask[] {
     if (!task.name.trim()) throw new Error(L('任务名不能为空', 'Task name is required'));
     if (!task.prompt.trim()) throw new Error(L('prompt 不能为空', 'Prompt is required'));
-    validateCron(task.cron);
-    const normalized: CronTask = { ...task, id: task.id || randomUUID() };
+    const isOnce = typeof task.onceAt === 'number' && Number.isFinite(task.onceAt) && task.onceAt > 0;
+    let crons: string[];
+    if (isOnce) {
+      // 一次性任务：到点触发一次，无需 cron。过期时间不在主进程拒绝 ——
+      // 「启用 + 已到期 = 立即补触发」是合法语义（tick 兜底；列表重新启用
+      // 已触发任务 = 再跑一次）；表单侧 OncePicker/保存按钮已拦截误配。
+      crons = [];
+    } else {
+      // 一个任务可配多个时间点 = 多条 cron，任一命中即触发；全部校验。
+      crons = [...new Set(this.effectiveCrons(task).map((c) => c.trim()).filter(Boolean))];
+      if (!crons.length) throw new Error(L('至少需要配置一个时间点', 'At least one schedule is required'));
+      for (const c of crons) validateCron(c);
+    }
+    const normalized: CronTask = {
+      ...task,
+      id: task.id || randomUUID(),
+      crons,
+      cron: crons[0] ?? '',
+      onceAt: isOnce ? Math.round(task.onceAt!) : undefined,
+      onceAfter: isOnce ? (task.onceAfter === 'delete' ? 'delete' : 'disable') : undefined,
+    };
+    // 附件先复制出持久副本（任务延迟到未来才触发，原始路径可能已失效）。
+    const attachments = this.materializeAttachments(normalized.id, normalized.attachments);
+    normalized.attachments = attachments.length ? attachments : undefined;
     const idx = this.tasks.findIndex((t) => t.id === normalized.id);
     if (idx >= 0) this.tasks[idx] = normalized;
     else this.tasks.push({ ...normalized, createdAt: Date.now() });
@@ -63,6 +90,16 @@ export class CronService {
   delete(id: string): CronTask[] {
     this.tasks = this.tasks.filter((t) => t.id !== id);
     this.persist();
+    // 顺带清理该任务在托管目录下的附件副本，避免磁盘泄漏。
+    try {
+      const dir = this.attachDirFor(id);
+      if (existsSync(dir)) {
+        rmSync(dir, { recursive: true, force: true });
+        log.info('cron', 'removed task attachment dir', { taskId: id, dir });
+      }
+    } catch (err) {
+      log.warn('cron', 'failed to remove task attachment dir', { taskId: id }, err);
+    }
     return this.list();
   }
 
@@ -70,7 +107,8 @@ export class CronService {
   runNow(id: string): void {
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error(`unknown cron task: ${id}`);
-    void this.run(task);
+    // 手动试跑不消耗一次性任务的计划（到点仍会触发），与重复任务语义一致。
+    void this.run(task, { manual: true });
   }
 
   // ---------------------------------------------------------------- private
@@ -82,49 +120,211 @@ export class CronService {
     this.lastMinuteKey = key;
     for (const task of this.tasks) {
       if (!task.enabled || this.running.has(task.id)) continue;
+      // 一次性任务：到点即触发（含应用关闭错过时刻的补触发），触发一次后
+      // 按 onceAfter 停用/删除（见 run 收尾）。
+      if (task.onceAt != null) {
+        if (now.getTime() >= task.onceAt) void this.run(task);
+        continue;
+      }
       try {
-        if (cronMatches(task.cron, now)) void this.run(task);
+        for (const expr of this.effectiveCrons(task)) {
+          if (cronMatches(expr, now)) {
+            void this.run(task);
+            break;
+          }
+        }
       } catch {
         /* invalid expression — surfaced at save time, skip here */
       }
     }
   }
 
-  private async run(task: CronTask): Promise<void> {
+  /** 任务的触发时间点列表：优先 `crons`，旧任务回落单条 `cron`。 */
+  private effectiveCrons(task: CronTask): string[] {
+    return task.crons?.length ? task.crons : [task.cron];
+  }
+
+  private async run(task: CronTask, opts: { manual?: boolean } = {}): Promise<void> {
     if (this.running.has(task.id)) return;
     this.running.add(task.id);
-    log.info('cron', 'task fired', { taskId: task.id, name: task.name, engine: task.engine, cwd: task.cwd });
+    log.info('cron', 'task fired', {
+      taskId: task.id,
+      name: task.name,
+      engine: task.engine,
+      modelId: task.modelId || undefined,
+      effort: task.effort || undefined,
+      workspaceId: task.workspaceId || undefined,
+      sessionId: task.sessionId || undefined,
+      attachments: task.attachments?.length ?? 0,
+      cwd: task.cwd,
+    });
     const startTs = Date.now();
+    // 本次执行实际使用的会话（失败通知点击要能定位到出错现场）；
+    // 仅在「还没建出会话就失败」时保持 undefined（此时只能聚焦窗口）。
+    let runSessionId: string | undefined;
+    /** 一次性任务是否已真正消耗（发起 prompt 即算，失败也消耗；会话忙碌顺延不算）。 */
+    let fired = false;
+    /** 一次性任务因绑定会话忙碌顺延：本轮回合不算运行、不落盘、不消耗。 */
+    let postponed = false;
     try {
+      // 会话内定时任务：跳过仍在忙碌的对话（不插话、不算失败），否则直接
+      // 在该会话里继续 prompt，沿用其引擎/模型/思考/目录，上下文延续。
+      if (task.sessionId) {
+        if (this.sessions.hasSession(task.sessionId)) {
+          if (this.sessions.isSessionBusy(task.sessionId)) {
+            // 一次性任务：不插话也不消耗 —— 顺延到下个 tick 再试（已到期会持续重试）。
+            if (task.onceAt != null) {
+              postponed = true;
+              log.info('cron', 'once task postponed (session busy)', { taskId: task.id, sessionId: task.sessionId });
+              return;
+            }
+            log.info('cron', 'task skipped (session busy)', { taskId: task.id, sessionId: task.sessionId });
+            task.lastRunAt = Date.now();
+            this.persist();
+            return;
+          }
+          runSessionId = task.sessionId;
+          fired = true;
+          this.sessions.announceUser(task.sessionId, task.prompt, task.attachments);
+          await this.sessions.prompt(task.sessionId, task.prompt, task.attachments, task.effort || undefined);
+          task.lastSessionId = task.sessionId;
+          task.lastResult = 'ok';
+          log.info('cron', 'task completed in session', { taskId: task.id, name: task.name, sessionId: task.sessionId, ms: Date.now() - startTs });
+          this.notifySuccess(task, task.sessionId);
+          return;
+        }
+        // 绑定会话已被删除（正常路径会级联清理，这里是兜底）：降级为独立任务。
+        log.warn('cron', 'bound session gone, falling back to fresh session', { taskId: task.id, sessionId: task.sessionId });
+      }
+      // 独立任务：新建无头会话。
       const meta = await this.sessions.create({
         engine: task.engine,
         cwd: task.cwd,
+        modelId: task.modelId || undefined,
+        effort: task.effort || undefined,
+        workspaceId: task.workspaceId,
         title: `⏰ ${task.name}`,
       });
       task.lastSessionId = meta.id;
+      runSessionId = meta.id;
+      fired = true;
       // Echo the prompt so the session transcript shows what was asked.
-      this.sessions.announceUser(meta.id, task.prompt);
-      await this.sessions.prompt(meta.id, task.prompt);
+      this.sessions.announceUser(meta.id, task.prompt, task.attachments);
+      await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined);
       task.lastResult = 'ok';
       log.info('cron', 'task completed', { taskId: task.id, name: task.name, sessionId: meta.id, ms: Date.now() - startTs });
-      if (this.settings.get().notifications.taskComplete) {
-        this.notify(L(`定时任务完成：${task.name}`, `Scheduled task done: ${task.name}`), L('点击查看该会话结果。', 'Click to open the result session.'), meta.id);
-      }
+      this.notifySuccess(task, meta.id);
     } catch (err) {
       task.lastResult = 'error';
       log.error('cron', 'task failed', { taskId: task.id, name: task.name, ms: Date.now() - startTs }, err);
       if (this.settings.get().notifications.error) {
-        this.notify(L(`定时任务失败：${task.name}`, `Scheduled task failed: ${task.name}`), err instanceof Error ? err.message : String(err));
+        this.notify(L(`定时任务失败：${task.name}`, `Scheduled task failed: ${task.name}`), err instanceof Error ? err.message : String(err), runSessionId, 'error');
       }
     } finally {
-      task.lastRunAt = Date.now();
       this.running.delete(task.id);
+      if (postponed) return; // 顺延：状态未变，不算运行不落盘
+      task.lastRunAt = Date.now();
+      // 一次性任务触发一次即终结：按配置自动删除（连带清托管附件副本）
+      // 或自动停用留档；手动试跑（manual）不消耗。
+      if (fired && !opts.manual && task.onceAt != null) {
+        if (task.onceAfter === 'delete') {
+          log.info('cron', 'once task consumed, auto-deleted', { taskId: task.id, name: task.name });
+          this.delete(task.id);
+          return;
+        }
+        task.enabled = false;
+        log.info('cron', 'once task consumed, auto-disabled', { taskId: task.id, name: task.name });
+      }
       this.persist();
     }
   }
 
-  private notify(title: string, body: string, sessionId?: string): void {
-    notifyWithSession({ title, body, sessionId });
+  /** 删除某会话时级联清理其绑定的定时任务（避免孤儿任务向已删会话里发）。 */
+  deleteBySession(sessionId: string): void {
+    const before = this.tasks.length;
+    this.tasks = this.tasks.filter((t) => t.sessionId !== sessionId);
+    if (this.tasks.length !== before) {
+      this.persist();
+      log.info('cron', 'removed tasks of deleted session', { sessionId, removed: before - this.tasks.length });
+    }
+  }
+
+  private notifySuccess(task: CronTask, sessionId: string): void {
+    if (this.settings.get().notifications.taskComplete) {
+      this.notify(L(`定时任务完成：${task.name}`, `Scheduled task done: ${task.name}`), L('点击查看该会话结果。', 'Click to open the result session.'), sessionId, 'cron');
+    }
+  }
+
+  private notify(title: string, body: string, sessionId?: string, kind: NotificationKind = 'cron'): void {
+    notifyWithSession({ title, body, sessionId, kind });
+  }
+
+  private get attachmentRoot(): string {
+    return join(app.getPath('userData'), 'cron-attachments');
+  }
+
+  private attachDirFor(taskId: string): string {
+    return join(this.attachmentRoot, taskId);
+  }
+
+  /** 是否已在托管附件目录内（幂等重存时直接复用，不重复复制）。 */
+  private isManagedAttachment(p: string): boolean {
+    try {
+      return resolve(p).toLowerCase().startsWith(resolve(this.attachmentRoot).toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  /** 幂等重存（同任务 id）时的「自有托管路径」：直接沿用，不重新复制；
+   *  其它任务托管目录下的路径只当普通数据源复制到本任务目录 —— 否则
+   *  fork「复制迁移」的任务会指向原任务的附件目录，原任务删除后被连带清掉。 */
+  private isOwnManagedAttachment(taskId: string, p: string): boolean {
+    if (!this.isManagedAttachment(p)) return false;
+    const taskDir = resolve(this.attachDirFor(taskId));
+    const src = resolve(p);
+    try {
+      return src.toLowerCase().startsWith(taskDir.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 把任务附件复制出持久副本到 userData/cron-attachments/<taskId>/。
+   * 已消失的源被丢弃；本任务自有托管路径直接保留。返回归一化后的绝对路径列表。
+   */
+  private materializeAttachments(taskId: string, attachments: string[] | undefined): string[] {
+    if (!attachments?.length) return [];
+    const taskDir = this.attachDirFor(taskId);
+    const out: string[] = [];
+    for (const raw of attachments) {
+      if (!raw) continue;
+      const src = resolve(raw);
+      if (!existsSync(src)) continue;
+      if (this.isOwnManagedAttachment(taskId, src)) {
+        out.push(src);
+        continue;
+      }
+      const base = basename(src);
+      if (!base) continue;
+      try {
+        mkdirSync(taskDir, { recursive: true });
+        // 同名冲突时追加 -1/-2… 序号，避免相互覆盖。
+        let dest = join(taskDir, base);
+        let i = 1;
+        while (existsSync(dest)) {
+          const ext = extname(base);
+          dest = join(taskDir, `${basename(base, ext)}-${i}${ext}`);
+          i++;
+        }
+        copyFileSync(src, dest);
+        out.push(dest);
+      } catch (err) {
+        log.warn('cron', 'attachment copy failed', { taskId, src }, err);
+      }
+    }
+    return out;
   }
 
   private get file(): string {

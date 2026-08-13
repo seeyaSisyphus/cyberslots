@@ -1,35 +1,31 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type { CodexConfigSnapshot } from '@shared/types';
 import { setMainLang } from '../i18n';
-import { mcpDegradedNotice, mcpInjectedToolHint } from './mcpToolHints';
+import { tomlScalar } from '../extension/mcpProjection';
+import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
+
+function snapWith(home: string): CodexConfigSnapshot {
+  return { home, configPath: join(home, 'config.toml'), exists: true, authMode: 'none', providers: [], catalogRef: undefined };
+}
+
+function tmp(): string {
+  return mkdtempSync(join(tmpdir(), 'mcp-tool-hints-'));
+}
 
 describe('mcpToolHints 文案组装', () => {
   afterEach(() => setMainLang('zh'));
 
-  it('opencode/antigravity 降级提示带引擎名与可替代引擎清单', () => {
-    expect(mcpDegradedNotice('opencode')).toContain('（opencode）');
-    expect(mcpDegradedNotice('antigravity')).toContain('（antigravity）');
-    expect(mcpDegradedNotice('opencode')).toContain('claude / codex / kimi / omp');
-    expect(mcpDegradedNotice('opencode')).toContain('已降级');
-  });
-
-  it('kimi-KAP 降级提示指向 kimiPreferKap 开关与 ACP 通道', () => {
-    const text = mcpDegradedNotice('kimi-kap');
-    expect(text).toContain('KAP');
-    expect(text).toContain('kimiPreferKap');
-    expect(text).toContain('ACP');
-  });
-
   it('英文界面走英文文案', () => {
     setMainLang('en');
-    expect(mcpDegradedNotice('opencode')).toContain('(opencode)');
-    expect(mcpDegradedNotice('antigravity')).toContain('(antigravity)');
-    expect(mcpDegradedNotice('kimi-kap')).toContain('kimiPreferKap');
-    expect(mcpInjectedToolHint({ browser: true, computer: false })).toContain('[Tool notice]');
+    expect(mcpInjectedToolHint({ browser: true, computer: false, vision: false })).toContain('[Tool notice]');
   });
 
   it('注入提示按实际注入列出 MCP server', () => {
-    const both = mcpInjectedToolHint({ browser: true, computer: true });
+    const both = mcpInjectedToolHint({ browser: true, computer: true, vision: false });
     expect(both).toContain('【工具提示】');
     expect(both).toContain('browser use（cyberslots-browser）');
     expect(both).toContain('computer use（cyberslots-computer）');
@@ -37,15 +33,59 @@ describe('mcpToolHints 文案组装', () => {
     expect(both).toContain('mcp__cyberslots-computer__screenshot');
     expect(both).toContain('mcp__cyberslots-browser__navigate_page');
     expect(both).toContain('list_mcp_resources');
-    const browserOnly = mcpInjectedToolHint({ browser: true, computer: false });
+    const browserOnly = mcpInjectedToolHint({ browser: true, computer: false, vision: false });
     expect(browserOnly).toContain('cyberslots-browser');
     expect(browserOnly).not.toContain('cyberslots-computer');
-    const computerOnly = mcpInjectedToolHint({ browser: false, computer: true });
+    const computerOnly = mcpInjectedToolHint({ browser: false, computer: true, vision: false });
     expect(computerOnly).not.toContain('cyberslots-browser');
     expect(computerOnly).toContain('cyberslots-computer');
   });
 
   it('两者均未注入返回空串（调用方跳过追加）', () => {
-    expect(mcpInjectedToolHint({ browser: false, computer: false })).toBe('');
+    expect(mcpInjectedToolHint({ browser: false, computer: false, vision: false })).toBe('');
+  });
+});
+
+describe('codexDeveloperInstructionsArgs（-c developer_instructions= 注入）', () => {
+  afterEach(() => {
+    for (const d of afterEachDirs) rmSync(d, { recursive: true, force: true });
+    afterEachDirs.length = 0;
+  });
+  const afterEachDirs: string[] = [];
+  const tmpDir = (): string => {
+    const d = tmp();
+    afterEachDirs.push(d);
+    return d;
+  };
+  const HINT = '【工具提示】本会话已注入 computer use MCP 工具';
+
+  it('hint 为空 → []（无注入不产生覆盖参数）', () => {
+    expect(codexDeveloperInstructionsArgs(snapWith(tmpDir()), '')).toEqual([]);
+  });
+
+  it('无 config.toml → 仅注入 hint（用户未配置 developer_instructions）', () => {
+    const args = codexDeveloperInstructionsArgs(snapWith(tmpDir()), HINT);
+    expect(args).toEqual(['-c', `developer_instructions=${tomlScalar(HINT)}`]);
+  });
+
+  it('用户已配置 developer_instructions → 前缀合并，不丢用户内容', () => {
+    const home = tmpDir();
+    writeFileSync(join(home, 'config.toml'), 'developer_instructions = "你是我的专属助手"\nmodel = "kimi/k3"\n', 'utf8');
+    const args = codexDeveloperInstructionsArgs(snapWith(home), HINT);
+    expect(args).toEqual(['-c', `developer_instructions=${tomlScalar(`你是我的专属助手\n\n${HINT}`)}`]);
+  });
+
+  it('用户 developer_instructions 为空串 → 仅注入 hint（空值不参与合并）', () => {
+    const home = tmpDir();
+    writeFileSync(join(home, 'config.toml'), 'developer_instructions = ""\n', 'utf8');
+    const args = codexDeveloperInstructionsArgs(snapWith(home), HINT);
+    expect(args).toEqual(['-c', `developer_instructions=${tomlScalar(HINT)}`]);
+  });
+
+  it('config.toml 非法 TOML → 降级仅注入 hint，不抛错不阻塞', () => {
+    const home = tmpDir();
+    writeFileSync(join(home, 'config.toml'), 'developer_instructions = "未闭合\n[broken', 'utf8');
+    const args = codexDeveloperInstructionsArgs(snapWith(home), HINT);
+    expect(args).toEqual(['-c', `developer_instructions=${tomlScalar(HINT)}`]);
   });
 });

@@ -60,7 +60,8 @@ import type {
 import type { SettingsStore } from '../config/settings';
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { log } from '../log/logger';
-import { BrowserHost } from './BrowserHost';
+import { createBrowserHost } from './hostFactory';
+import type { BrowserHostLike } from './hostTypes';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
 import {
   BUDGET,
@@ -72,6 +73,7 @@ import {
   isSensitiveTarget,
   summarizeArgs,
   toolDef,
+  validateArgs,
   truncate,
   type BrowserToolDef,
 } from './policy';
@@ -132,6 +134,11 @@ interface PageRef {
   screenshot: string | undefined;
   /** 页面来源：'browser' = 受管 Chrome 标签页（默认）；'app' = CDP 接管的桌面应用窗口。 */
   origin: 'browser' | 'app' | undefined;
+  /** 当前页面是否由本服务新建（true = 会话回收时关掉；false = 用户原有
+   *  标签/接管页面，回收时只摘监听绝不关闭）。 */
+  ownsPage: boolean;
+  /** 摘除当前页 close/crash 监听（select_page 换页 / releaseSession 回收用）。 */
+  offPage?: () => void;
   /** origin='app' 时的应用名（launch 目标 basename；list_pages/日志标注用）。 */
   appLabel: string | undefined;
   /** origin='app' 时接管连接 context 内的全部页面（含活动页）：attach 时
@@ -171,7 +178,7 @@ interface AttachCdpRequest {
 type AttachCdpResult = { ok: true } | { ok: false; error: string };
 
 export class BrowserService {
-  private readonly host = new BrowserHost();
+  private host: BrowserHostLike;
   private target: WebContents | undefined;
   private status: BrowserServiceStatus = 'off';
   private error: string | undefined;
@@ -189,6 +196,8 @@ export class BrowserService {
   private focusSessionId: string | undefined;
   /** 会话串行锁（promise 链尾）：同会话工具执行整串排队，跨会话并发放行。 */
   private readonly locks = new Map<string, Promise<void>>();
+  /** 进行中工具执行计数（跨会话并发）：>0 时 acting=true，边缘发光提示。 */
+  private actingCount = 0;
   private actions: BrowserActionRecord[] = [];
   private seq = 0;
 
@@ -201,6 +210,7 @@ export class BrowserService {
   private sessionInfo: SessionInfoResolver | undefined;
 
   constructor(private readonly settings: SettingsStore) {
+    this.host = createBrowserHost(settings);
     // Chrome 进程退出（用户手关窗口/崩溃）→ 状态同步 off + 会话桶清场；
     // 下一次工具调用由 execute() 的 ensure 自动重拉，无需用户手动点开关。
     this.host.setExitHook(() => this.onChromeGone());
@@ -221,12 +231,14 @@ export class BrowserService {
     // 页面信息/截图取「最近一次有工具活动的会话」的桶；桶已回收则不带焦点。
     const focus = this.focusSessionId !== undefined ? this.pages.get(this.focusSessionId) : undefined;
     return {
+      mode: this.host.mode,
       status: this.status,
       ...(focus && this.focusSessionId !== undefined ? { focusSessionId: this.focusSessionId } : {}),
       pageTitle: focus?.pageTitle,
       pageUrl: focus?.pageUrl,
       screenshot: focus?.screenshot,
       actions: [...this.actions].reverse(),
+      acting: this.actingCount > 0,
       error: this.error,
     };
   }
@@ -237,10 +249,34 @@ export class BrowserService {
     }
   }
 
+  /** 标记一次工具执行开始（0→1 边沿推状态）；跨会话并发计数，仅边沿推送。 */
+  private beginActing(): void {
+    if (this.actingCount++ === 0) this.pushState();
+  }
+
+  /** 标记一次工具执行结束（→0 边沿推状态）。 */
+  private endActing(): void {
+    if (--this.actingCount === 0) this.pushState();
+  }
+
+
   // ------------------------------------------------------------ 生命周期
+
+  /** 设置切换（受管 ↔ 日常）后的宿主换血：停旧宿主、换新实现并清空旧连接
+   *  的会话桶；下次工具调用经 ensure 自动重启。 */
+  private syncHost(): void {
+    const mode = this.settings.get().browserUseMode ?? 'managed';
+    if ((this.host.mode ?? 'managed') === mode) return;
+    this.host.stop();
+    this.host = createBrowserHost(this.settings);
+    this.pwBrowser = undefined;
+    this.clearManagedBuckets();
+    log.info('browser', 'host mode switched', { mode });
+  }
 
   /** 懒启动：Chrome + CDP 连接 + loopback HTTP 出口 + MCP 脚本物化（幂等）。 */
   async ensure(): Promise<BrowserPanelState> {
+    this.syncHost();
     if (!this.settings.get().browserUse) {
       throw new Error('browser use 未开启（settings.browserUse=false）。请在设置中打开后重试。');
     }
@@ -340,15 +376,18 @@ export class BrowserService {
     // 2) 「本会话允许」记忆按 sessionId 前缀清键。
     this.grants.deletePrefix(`${sessionId}|`);
     // 3) 关标签页 + 清桶（先关页让在途执行段快速失败，再清桶；在途 newPage 也兜底关掉）。
-    //    app 桶只断开接管不关页面 —— page.close 会连目标应用的窗口一起关掉。
+    //    app 桶只断开接管不关页面 —— page.close 会连目标应用的窗口一起关掉；
+    //    日常模式接管的用户原有标签同样不关（只摘监听，见 ownsPage）。
     const ref = this.pages.get(sessionId);
     if (ref) {
       this.pages.delete(sessionId);
       let page = ref.page;
       if (!page && ref.creating) page = await ref.creating.catch(() => undefined);
       const appOwned = ref.origin === 'app';
+      const ours = !appOwned && ref.ownsPage;
+      ref.offPage?.();
       this.resetRef(ref);
-      if (!appOwned && page && !page.isClosed()) await page.close().catch(() => undefined);
+      if (ours && page && !page.isClosed()) await page.close().catch(() => undefined);
     }
     // 3b) 该会话的 CDP 接管连接随会话回收：断开连接但不杀目标应用进程
     //     （context 'page' 监听随摘；桶内全部 app 页句柄随上面 pages.delete 失效）。
@@ -378,11 +417,14 @@ export class BrowserService {
 
   /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。 */
   private resetRef(ref: PageRef): void {
+    ref.offPage?.();
     ref.page = undefined;
     ref.creating = undefined;
     ref.pageUrl = undefined;
     ref.pageTitle = undefined;
     ref.origin = undefined;
+    ref.ownsPage = false;
+    ref.offPage = undefined;
     ref.appLabel = undefined;
     ref.appPages.clear();
     ref.uidRegistry.clear();
@@ -401,6 +443,7 @@ export class BrowserService {
         pageTitle: undefined,
         screenshot: undefined,
         origin: undefined,
+        ownsPage: false,
         appLabel: undefined,
         appPages: new Set(),
         uidRegistry: new UidRegistry(),
@@ -413,8 +456,10 @@ export class BrowserService {
   }
 
   /** 取该会话的活动标签页：桶内有活页复用，否则认领未被占用的已开页
-   *  （如 Chrome 初始空白页），都没有则在同一 BrowserContext newPage；
-   *  并发首个调用共享同一次创建。固定视口兼作截图降分辨率。
+   *  （受管模式任意页可认领，如初始空白页；日常模式只认领空白页 —— 绝不抢
+   *  用户正在用的标签，接续现有标签必须走 select_page），都没有则在同一
+   *  BrowserContext newPage；并发首个调用共享同一次创建。
+   *  受管页固定视口兼作截图降分辨率；日常模式尊重用户窗口/页面尺寸。
    *  app 桶（origin='app'）活动页已关但 close 事件未投递（竞态）时，先落位
    *  桶内剩余活页 —— 不直接回落受管标签页，保持接管语义。 */
   private sessionPage(sessionId: string, ref: PageRef): Promise<Page> {
@@ -427,13 +472,21 @@ export class BrowserService {
       ref.creating = (async () => {
         const claimed = new Set<Page>();
         for (const r of this.pages.values()) if (r.page) claimed.add(r.page);
-        const page =
-          this.context().pages().find((p) => !p.isClosed() && !claimed.has(p)) ?? (await this.context().newPage());
-        await page.setViewportSize(BUDGET.viewport).catch(() => undefined);
-        page.on('close', () => this.onPageGone(sessionId, ref, page));
-        page.on('crash', () => this.onPageGone(sessionId, ref, page));
+        const existing = this.context()
+          .pages()
+          .find((p) => !p.isClosed() && !claimed.has(p) && (this.host.mode !== 'everyday' || isBlankPage(p)));
+        const page = existing ?? (await this.context().newPage());
+        if (this.host.mode !== 'everyday') await page.setViewportSize(BUDGET.viewport).catch(() => undefined);
+        const onGone = () => this.onPageGone(sessionId, ref, page);
+        page.on('close', onGone);
+        page.on('crash', onGone);
+        ref.offPage = () => {
+          page.off?.('close', onGone);
+          page.off?.('crash', onGone);
+        };
         ref.page = page;
         ref.origin = 'browser';
+        ref.ownsPage = !existing;
         return page;
       })().finally(() => {
         ref.creating = undefined;
@@ -800,10 +853,16 @@ export class BrowserService {
     if (!def) return textResult(`未知工具：${name}`, true);
     if (!this.settings.get().browserUse) return textResult('browser use 未开启', true);
 
+    // 参数预校验（Chrome 启动前）：参数非法直接拒绝，避免 agent 探测性调用
+    // （如空 URL 的 navigate_page）拉起空白 Chrome 后无后续动作。
+    const argError = validateArgs(def, args);
+    if (argError) return textResult(argError, true);
+
     const startedAt = Date.now();
     const summary = summarizeArgs(name, args);
     let ok = false;
     let error: string | undefined;
+    let acting = false;
     try {
       // 双保险：状态漏同步时（exit 钩子之外的路径）当场发现 CDP 断连就清场重拉。
       if (this.status === 'running' && !this.pwBrowser?.isConnected()) this.onChromeGone();
@@ -812,6 +871,8 @@ export class BrowserService {
         error = `受管浏览器未就绪：${this.error ?? this.status}`;
         return textResult(error, true);
       }
+      this.beginActing();
+      acting = true;
 
       const gate = decideGate(def, args, this.settings.get().browserNavWhitelist);
       if (gate.decision === 'approve') {
@@ -860,6 +921,7 @@ export class BrowserService {
       }
       return textResult(`执行失败：${error}`, true);
     } finally {
+      if (acting) this.endActing();
       this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
     }
   }
@@ -867,6 +929,9 @@ export class BrowserService {
   /** playwright 执行体 —— 每个分支只做动作 + 返回预算内回执，页面正文仅经
    *  snapshot（压缩可访问性树）有限下发。页面/uid/快照全走该会话的桶。 */
   private async run(sessionId: string, def: BrowserToolDef, args: Record<string, unknown>): Promise<ToolResult> {
+    // select_page 是「换活动页」而非「在活动页上动作」：在取页前分流，
+    // 避免先 sessionPage 创建/认领一个页面再立刻换掉。
+    if (def.name === 'select_page') return this.runSelectPage(sessionId, args);
     const ref = this.refFor(sessionId);
     const page = await this.sessionPage(sessionId, ref);
     const timeout = TOOL_TIMEOUT_MS;
@@ -991,6 +1056,7 @@ export class BrowserService {
           url: p.url(),
           title: titles[i] ?? '',
           active: p === page,
+          owned: p === page && ref.ownsPage,
           origin: 'browser',
         }));
         // 本会话 CDP 接管的桌面应用页面一并列出（桶内全部 page，不止活动页）：
@@ -1014,6 +1080,44 @@ export class BrowserService {
       default:
         return textResult(`未实现的工具：${def.name}`, true);
     }
+  }
+
+  /** select_page：把某会话的活动页切换到 list_pages 给出的既有标签（接续用户
+   *  半截任务）。切换后该页标记为「接管页」—— releaseSession 只摘监听绝不关闭；
+   *  会话此前自己新建的标签页会被关掉（属本会话资源）。 */
+  private async runSelectPage(sessionId: string, args: Record<string, unknown>): Promise<ToolResult> {
+    const index = args.index;
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) {
+      return textResult('select_page 需要非负整数 index 参数（来自 list_pages）', true);
+    }
+    const ref = this.refFor(sessionId);
+    if (ref.origin === 'app') return textResult('桌面应用接管会话不支持切换页面', true);
+    if (ref.creating) await ref.creating.catch(() => undefined);
+
+    const candidates = this.context().pages().filter((p) => !p.isClosed());
+    const target = candidates[index];
+    if (!target) return textResult(`index=${index} 超出范围（当前 ${candidates.length} 个页面）`, true);
+
+    // 摘旧页监听；旧页若是本会话新建的标签则关掉（用户原有标签一律不碰）。
+    ref.offPage?.();
+    if (ref.page && !ref.page.isClosed() && ref.ownsPage) await ref.page.close().catch(() => undefined);
+
+    const onGone = () => this.onPageGone(sessionId, ref, target);
+    target.on('close', onGone);
+    target.on('crash', onGone);
+    ref.offPage = () => {
+      target.off?.('close', onGone);
+      target.off?.('crash', onGone);
+    };
+    ref.page = target;
+    ref.origin = 'browser';
+    ref.ownsPage = false; // 用户原有标签：会话回收不关
+    ref.uidRegistry.clear();
+    ref.snapPage = undefined;
+    ref.lastSnapshotText = undefined;
+    await this.refreshPageInfo(ref, target);
+    const title = (await target.title().catch(() => '')) || target.url();
+    return textResult(truncate(`已切换到标签页 index=${index}（${title}）`, BUDGET.confirmMaxChars));
   }
 
   // ------------------------------------------------------------ 写后等待策略
@@ -1384,15 +1488,60 @@ export class BrowserService {
   }
 
   /** 截图压缩唯一出口：固定视口 + JPEG 质量，超预算丢弃（返回 undefined）。
-   *  8s 显式超时 + 关动画 —— 页面繁忙时默认 30s 超时会让引擎干等（线上日志实测）。 */
+   *  8s 显式超时 + 关动画 —— 页面繁忙时默认 30s 超时会让引擎干等（线上日志实测）。
+   *  超时兜底：headed 受管 Chrome 被最小化/完全遮挡时 compositor 停止产帧，
+   *  默认 captureScreenshot（fromSurface:true）会等到超时（2026-08-13 线上连续
+   *  8s 超时实测：字体已加载、其余 CDP 动作全部正常，唯独截图挂起；探针
+   *  scripts/probe-screenshot-minimized.mjs 复现并验证兜底）；此时降级为直连
+   *  CDP `fromSurface:false` 离屏捕获（不依赖窗口可见状态，自带 6s 超时），
+   *  兜底也失败才抛原始错误。
+   *  路径自适应：兜底成功一次后改走「离屏优先」（最小化阶段不再每次白等 8s），
+   *  正常路径成功即切回（窗口恢复后回归等字体/关动画的高质量路径）。 */
+  private screenshotPreferOffscreen = false;
+
   private async captureJpeg(page: Page): Promise<string | undefined> {
-    const buf = await page.screenshot({ type: 'jpeg', quality: BUDGET.screenshotQuality, timeout: 8_000, animations: 'disabled' });
+    let buf: Buffer | undefined;
+    if (this.screenshotPreferOffscreen) {
+      buf = await this.captureJpegOffscreen(page).catch(() => undefined);
+    }
+    if (!buf) {
+      try {
+        buf = await page.screenshot({ type: 'jpeg', quality: BUDGET.screenshotQuality, timeout: 8_000, animations: 'disabled' });
+        this.screenshotPreferOffscreen = false;
+      } catch (primaryErr) {
+        const fallback = await this.captureJpegOffscreen(page).catch(() => undefined);
+        if (!fallback) throw primaryErr;
+        if (!this.screenshotPreferOffscreen) log.info('browser', 'screenshot recovered via offscreen CDP fallback');
+        this.screenshotPreferOffscreen = true;
+        buf = fallback;
+      }
+    }
     const b64 = buf.toString('base64');
     if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
       log.warn('browser', 'screenshot exceeds budget, dropped', { chars: b64.length });
       return undefined;
     }
     return b64;
+  }
+
+  /** 离屏截图兜底（captureJpeg 专用）：`fromSurface:false` 让 Chromium 离屏渲染
+   *  出帧，窗口最小化/被遮挡也能截图；6s 自超时（CDP send 本身无超时参数）。 */
+  private async captureJpegOffscreen(page: Page): Promise<Buffer | undefined> {
+    const session = await page.context().newCDPSession(page);
+    try {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const res = await Promise.race([
+        session.send('Page.captureScreenshot', { format: 'jpeg', quality: BUDGET.screenshotQuality, fromSurface: false }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('offscreen screenshot timed out')), 6_000);
+        }),
+      ]).finally(() => {
+        if (timer !== undefined) clearTimeout(timer);
+      });
+      return Buffer.from(res.data, 'base64');
+    } finally {
+      await session.detach().catch(() => undefined);
+    }
   }
 
   /** 页面信息刷新：写该会话的桶（面板经 focusSessionId 取焦点桶展示）。 */
@@ -1508,6 +1657,12 @@ function collectDomInfo(
 
 function textResult(text: string, isError = false): ToolResult {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
+}
+
+/** 空白/新标签页判定（日常模式只认领这类页，绝不抢用户正在用的标签）。 */
+function isBlankPage(page: Page): boolean {
+  const u = page.url();
+  return !u || u === 'about:blank' || u.startsWith('chrome://newtab') || u.startsWith('edge://newtab');
 }
 
 function sleep(ms: number): Promise<void> {

@@ -8,13 +8,14 @@ import { join } from 'node:path';
 
 import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, SkillTargetId, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
 import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
-import type { FocusGuard } from './computer/FocusGuard';
+import type { VisionService } from './vision/VisionService';
 import type { SkillService } from './extension/skillService';
+import type { PetWindow } from './pet/PetWindow';
 import { importEngineMcpConfig } from './extension/mcpImport';
 import type { SettingsStore } from './config/settings';
 import type { CronService } from './cron/CronService';
@@ -22,7 +23,8 @@ import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import type { TerminalService } from './terminal/TerminalService';
 import type { RaceManager } from './race/RaceManager';
 import { readEngineConfigs } from './config/engineConfigs';
-import { setDataDir } from './config/dataDir';
+import { inspectDataDir, migrateDataDir, setDataDir } from './config/dataDir';
+import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
 import { fetchOmpCatalog } from './engine/omp/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
@@ -36,7 +38,9 @@ import { getProviderQuotas } from './usage/providerQuota';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
 import { setMainLang } from './i18n';
-import { log, logDir, writeRendererLogs } from './log/logger';
+import { notificationCenter } from './notify/NotificationCenter';
+import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
+import { loadOutbox, saveOutbox } from './outbox';
 
 /**
  * IPC 统一包装：handler 抛错一律记 error 日志（含通道名与参数摘要）后原样
@@ -84,9 +88,9 @@ export function registerIpc(
   race: RaceManager,
   browser: BrowserService,
   computer: ComputerService,
+  vision: VisionService,
   skillService: SkillService,
-  // 可选：主窗防干扰守卫 —— settings.computerUseFocusGuard 变更时联动启停。
-  focusGuard?: FocusGuard,
+  pet?: PetWindow,
 ): void {
   // 渲染进程日志批量落盘（send/on，无应答）；日志目录查询与打开。
   ipcMain.on(IPC.logWrite, (_e, entries: Parameters<typeof writeRendererLogs>[0]) => writeRendererLogs(entries));
@@ -124,7 +128,11 @@ export function registerIpc(
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
     sessions.rename(sessionId, title),
   );
-  handle(IPC.sessionDelete, (_e, sessionId: string) => sessions.delete(sessionId));
+  handle(IPC.sessionDelete, (_e, sessionId: string) => {
+    // 删除对话时级联清理其绑定的定时任务，避免孤儿任务向已删会话里发。
+    cron.deleteBySession(sessionId);
+    return sessions.delete(sessionId);
+  });
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
   handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));
   handle(IPC.sessionMessagesSave, (_e, sessionId: string, messages: UnifiedMessage[]) =>
@@ -169,6 +177,9 @@ export function registerIpc(
   handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
     sessions.setArchived(sessionId, archived),
   );
+  handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
+    sessions.setPinned(sessionId, pinned),
+  );
   handle(IPC.sessionAssignWorkspace, (_e, cwd: string, workspaceId: string) =>
     sessions.assignWorkspace(cwd, workspaceId),
   );
@@ -177,18 +188,47 @@ export function registerIpc(
   );
 
   handle(IPC.settingsGet, () => settings.get());
+  handle(IPC.visionTest, () => vision.testConnection());
   handle(IPC.settingsSet, (_e, patch: Partial<AppSettings>) => {
     const next = settings.set(patch);
-    // 防干扰守卫随设置即时启停（关闭即解除穿透；browser/computerUse 主开关由
-    // 服务层 settings.get() 惰性读取，无需在此重接线）。
-    focusGuard?.setEnabled(next.computerUseFocusGuard);
     setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
+    pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）
+    // 日志保留时长变更 → 立即按新阈值清一轮过期分片（启动时那轮按旧值清过）。
+    if (patch.logRetentionDays !== undefined) {
+      setLogRetentionDays(next.logRetentionDays);
+      const swept = sweepOldShards();
+      if (swept > 0) log.info('settings', 'log retention changed, swept expired shards', { days: next.logRetentionDays, swept });
+    }
     return next;
   });
   // 数据目录：get 返回本次启动生效目录；set 写指针文件（'' = 恢复默认），
   // 目录不存在由主进程在下次启动时自动创建。
   handle(IPC.dataDirGet, () => app.getPath('userData'));
   handle(IPC.dataDirSet, (_e, path: string) => setDataDir(path));
+  // 迁移：inspect 预览目标（路径/非空警告）；migrate 复制完全量数据才写指针，
+  // 进度经 data-dir:migrate-progress 节流推送（窗口已销毁则丢弃）。
+  handle(IPC.dataDirInspect, (_e, path: string) => inspectDataDir(path));
+  handle(IPC.dataDirMigrate, (e, path: string) =>
+    migrateDataDir(path, (p) => {
+      if (!e.sender.isDestroyed()) e.sender.send(IPC.dataDirMigrateProgress, p);
+    }),
+  );
+  handle(IPC.appRelaunch, () => {
+    app.relaunch();
+    app.exit(0);
+  });
+  // 存储占用：分类统计带缓存；清理/压缩后失效缓存，前端重扫拿新值。
+  handle(IPC.storageUsageGet, (_e, force?: boolean) => scanStorageUsage(!!force));
+  handle(IPC.storageShadowClean, async () => {
+    const r = await sessions.shadowMaintenance('clean');
+    invalidateStorageUsage();
+    return r.clean;
+  });
+  handle(IPC.storageShadowGc, async () => {
+    const r = await sessions.shadowMaintenance('gc');
+    invalidateStorageUsage();
+    return r.gc;
+  });
   // AI 生成会话标题 — key 只在主进程使用；失败返回 null 由渲染层回退。
   handle(IPC.titleGenerate, (_e, text: string) => generateTitle(settings.get().titleGen, text));
   // 用量统计 — 扫描各会话消息文件的 turn_end 统计行按时间桶聚合。
@@ -206,6 +246,8 @@ export function registerIpc(
   // serve 端口，server 密码不出主进程）；按需启动 server。
   handle(IPC.opencodeCatalogGet, (_e, force?: boolean) => opencodeHost.getCatalog(force));
   // omp 模型目录 — 主进程代理 `omp models --json`，进程级缓存（force = 重拉）。
+  // 注意：fast 路径（--no-extensions）只含静态模型，会丢 codebuddy 等运行时扩展。
+  // 如果 renderer 端发现"已知运行时 provider 缺失"，应 force=true 重拉一次 full 路径。
   let ompCatalogCache: OmpCatalog | undefined;
   handle(IPC.ompCatalogGet, async (_e, force?: boolean) => {
     if (!force && ompCatalogCache && !ompCatalogCache.error) return ompCatalogCache;
@@ -269,7 +311,7 @@ export function registerIpc(
   });
 
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
-  handle(IPC.fsRead, (_e, path: string) => readFilePreview(path));
+  handle(IPC.fsRead, (_e, path: string, full?: boolean) => readFilePreview(path, full));
   handle(IPC.fsWrite, (_e, path: string, text: string, root: string) =>
     writeFileChecked(path, text, root, settings.get().fsGuard),
   );
@@ -366,4 +408,12 @@ export function registerIpc(
   handle(IPC.raceCancel, (_e, raceId: string) => race.cancel(raceId));
   handle(IPC.raceAcceptPreJudge, (_e, raceId: string) => race.acceptPreJudge(raceId));
   handle(IPC.raceDismissPreJudge, (_e, raceId: string) => race.dismissPreJudge(raceId));
+  handle(IPC.notificationList, () => notificationCenter().list());
+  handle(IPC.notificationMarkRead, (_e, id: string) => notificationCenter().markRead(id));
+  handle(IPC.notificationMarkAllRead, () => notificationCenter().markAllRead());
+  handle(IPC.notificationClearRead, () => notificationCenter().clearRead());
+
+  // 排队队列（outbox）持久化：渲染层防抖写、启动恢复读。
+  handle(IPC.outboxLoad, () => loadOutbox());
+  handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => saveOutbox(outbox));
 }

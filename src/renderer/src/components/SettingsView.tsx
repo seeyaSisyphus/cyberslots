@@ -1,16 +1,17 @@
 /**
- * SettingsView — full-page settings with a category rail (通用 / 引擎 /
- * 工具 / 上下文 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
+ * SettingsView — full-page settings with a category rail (通用 / 权限 / 存储 /
+ * 引擎 / 工具 / 上下文 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
  * （~/.kimi-code、~/.codex）加每引擎一个协议路由开关 — 本程序
  * 不提供任何配置文件修改功能。
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Box, ChevronRight, Eye, EyeOff, FileLock2, GripVertical, Info, Keyboard, Layers, Monitor, Plus, RefreshCw, Search, Settings2, Upload, X } from 'lucide-react';
+import { ArrowLeft, Bell, Box, ChevronRight, Database, Eye, EyeOff, FileLock2, FolderInput, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Plug, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, Wand2, X } from 'lucide-react';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
+import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -21,21 +22,38 @@ import { BrandHero, BrandMark, BrandSpinner } from './brand';
 import { effortLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
 import { useEscClose } from '../hooks/useEscClose';
+import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
+import { VisionSection } from './SettingsVision';
 
-type MainCategory = 'general' | 'tools' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'about';
-/** 导航分类：固定页 + 引擎总览页（'engines'）+ 每引擎一个子页
- *  （「引擎」分组下按 engineOrder 列出）。 */
-type Category = MainCategory | 'engines' | EngineId;
+type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'tool-pet' | 'about';
+/** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
+type ToolId = 'tool-browser' | 'tool-vision' | 'tool-mcp' | 'tool-skills' | 'tool-title';
+/** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
+ *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
+type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
 
 const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }> = [
   { id: 'general', key: 'settingsGeneral', icon: <Settings2 size={15} /> },
-  { id: 'tools', key: 'settingsTools', icon: <Monitor size={15} /> },
+  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在通用之后、引擎分组之前。
+  { id: 'permissions', key: 'settingsPermissions', icon: <ShieldCheck size={15} /> },
   { id: 'context', key: 'settingsContext', icon: <Layers size={15} /> },
   { id: 'race', key: 'settingsRace', icon: <RaceHorse size={16} /> },
   { id: 'notifications', key: 'settingsNotifications', icon: <Bell size={15} /> },
   { id: 'shortcuts', key: 'settingsShortcuts', icon: <Keyboard size={15} /> },
+  // 存储（数据目录 / 程序日志）— 日志落在数据目录 logs 子目录下，随数据目录迁移，成对收纳。
+  { id: 'storage', key: 'settingsStorage', icon: <Database size={15} /> },
+  { id: 'tool-pet', key: 'settingsToolPet', icon: <PawPrint size={15} /> },
   { id: 'about', key: 'settingsAbout', icon: <Info size={15} /> },
+];
+
+/** 工具分组子页 — 浏览器 / 桌面控制、视觉、MCP、技能、标题生成（原 ToolsPane + 通用页移入）。 */
+const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; hintKey: MsgKey }> = [
+  { id: 'tool-browser', key: 'settingsToolBrowser', icon: <Monitor size={15} />, hintKey: 'settingsToolBrowserHint' },
+  { id: 'tool-vision', key: 'settingsToolVision', icon: <Eye size={15} />, hintKey: 'settingsToolVisionHint' },
+  { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
+  { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
+  { id: 'tool-title', key: 'settingsToolTitle', icon: <Sparkles size={15} />, hintKey: 'settingsToolTitleHint' },
 ];
 
 /** 透明 1px 拖影 — 隐藏系统默认的半透明行快照（拖拽重排的视觉反馈
@@ -80,7 +98,11 @@ export default function SettingsView(): JSX.Element | null {
     const el = navRefs.current[category];
     if (!el) return;
     setNavPill((prev) => {
-      const next = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
+      // 胶囊向左多延伸 PILL_PAD_L，使图标左缘到背景边缘的视觉距离
+      // (px-1 4px + 6px = 10px) ≈ icon-to-text gap (gap-2.5 10px)，
+      // 同时按钮内容位置不变、图标仍与顶部 logo 对齐。
+      const PILL_PAD_L = 6;
+      const next = { left: el.offsetLeft - PILL_PAD_L, top: el.offsetTop, width: el.offsetWidth + PILL_PAD_L, height: el.offsetHeight };
       return prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
         ? prev
         : next;
@@ -88,8 +110,9 @@ export default function SettingsView(): JSX.Element | null {
   }, [open, category, engineOrder]);
 
   useEscClose(open, () => useChatStore.setState({ settingsOpen: false }));
+  const { mounted, stage } = useOverlayTransition(open);
 
-  if (!open || !settings) return null;
+  if (!mounted || !settings) return null;
 
   const close = (): void => useChatStore.setState({ settingsOpen: false });
   // 全页实时保存：单一数据源（store settings）+ 按字段 patch 写回，
@@ -97,12 +120,13 @@ export default function SettingsView(): JSX.Element | null {
   const commit = (patch: Partial<AppSettings>): void => void saveSettings(patch);
 
   const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
+  const isTool = (c: Category): c is ToolId => TOOL_CATEGORIES.some((x) => x.id === c);
   const navBtnCls = (active: boolean): string =>
     `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
     }`;
 
   return (
-    <div className="absolute inset-0 z-30 flex bg-bg-canvas">
+    <div className={`absolute inset-0 z-30 flex bg-bg-canvas ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
       {/* 分类导航 — 与画布同色融合 */}
       <aside className="relative flex w-56 shrink-0 flex-col px-3 pb-4 pt-3">
         {/* 选中项滑动高亮胶囊 — 同新建会话选引擎：跟随导航项平移 */}
@@ -115,7 +139,7 @@ export default function SettingsView(): JSX.Element | null {
         <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
           <ArrowLeft size={15} /> {t('back')}
         </button>
-        {CATEGORIES.slice(0, 1).map((c) => (
+        {CATEGORIES.slice(0, 2).map((c) => (
           <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
             {c.icon} {t(c.key)}
           </button>
@@ -154,8 +178,30 @@ export default function SettingsView(): JSX.Element | null {
             </button>
           );
         })}
+        {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
+        <button
+          onClick={() => setCategory('tools')}
+          ref={(el) => { navRefs.current['tools'] = el; }}
+          className={`relative mb-0.5 mt-3 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${category === 'tools' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+            }`}
+        >
+          <Monitor size={15} /> {t('settingsTools')}
+        </button>
+        {TOOL_CATEGORIES.map((c) => (
+          <button
+            key={c.id}
+            ref={(el) => { navRefs.current[c.id] = el; }}
+            onClick={() => setCategory(c.id)}
+            title={t(c.hintKey)}
+            // 与引擎子项同线：pl-[29px] = px-1(4) + 组标题图标 15 + gap-2.5(10)
+            className={`${navBtnCls(category === c.id)} pl-[29px]`}
+          >
+            {c.icon}
+            <span className="min-w-0 flex-1 truncate text-left">{t(c.key)}</span>
+          </button>
+        ))}
         <div className="mt-3" />
-        {CATEGORIES.slice(1).map((c) => (
+        {CATEGORIES.slice(2).map((c) => (
           <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
             {c.icon} {t(c.key)}
           </button>
@@ -169,18 +215,26 @@ export default function SettingsView(): JSX.Element | null {
             <h1 className="mb-6 text-xl font-semibold">
               {category === 'engines'
                 ? t('settingsEngines')
-                : isEngine(category)
-                  ? ENGINE_LABELS[category]
-                  : t(CATEGORIES.find((c) => c.id === category)!.key)}
+                : category === 'tools'
+                  ? t('settingsTools')
+                  : isEngine(category)
+                    ? ENGINE_LABELS[category]
+                    : isTool(category)
+                      ? t(TOOL_CATEGORIES.find((c) => c.id === category)!.key)
+                      : t(CATEGORIES.find((c) => c.id === category)!.key)}
             </h1>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
-            {category === 'tools' && <ToolsPane settings={settings} commit={commit} />}
+            {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
+            {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
+            {category === 'tools' && <ToolsOverviewPane onOpenTool={setCategory} />}
+            {isTool(category) && <ToolPane tool={category} settings={settings} commit={commit} />}
             {category === 'context' && <ContextPane settings={settings} commit={commit} />}
             {category === 'engines' && <EnginesOverviewPane settings={settings} commit={commit} onOpenEngine={setCategory} />}
             {isEngine(category) && <EnginePane engine={category} />}
             {category === 'race' && <RacePane settings={settings} commit={commit} />}
             {category === 'notifications' && <NotificationsPane settings={settings} commit={commit} />}
             {category === 'shortcuts' && <ShortcutsPane />}
+            {category === 'tool-pet' && <PetSection settings={settings} commit={commit} />}
             {category === 'about' && <AboutPane />}
           </div>
         </div>
@@ -198,8 +252,6 @@ interface PaneProps {
 
 function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
-  const titleGen = settings.titleGen ?? { mode: 'program', baseUrl: '', apiKey: '', model: '' };
-  const patchTitleGen = (p: Partial<TitleGenSettings>): void => commit({ titleGen: { ...titleGen, ...p } });
   // 回合活性看门狗（分钟，全引擎）：连续无响应判僵死；0 = 关。非法/空输入回退默认 30。
   const timeoutMin = settings.engineTurnTimeoutMin ?? 30;
   const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutMin));
@@ -244,19 +296,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           onChange={(sendKey) => commit({ sendKey: sendKey as AppSettings['sendKey'] })}
         />
       </Section>
-      <Section title={t('defaultPermMode')}>
-        {/* 档位与 Composer 权限选择器一致（plan 由 Agent/Plan 开关承载，不在此列）。 */}
-        <Segmented
-          value={settings.defaultPermissionMode}
-          options={[
-            { id: 'default', label: t('permManual') },
-            { id: 'auto', label: t('permAuto') },
-            { id: 'yolo', label: t('permYolo') },
-          ]}
-          onChange={(defaultPermissionMode) => commit({ defaultPermissionMode: defaultPermissionMode as AppSettings['defaultPermissionMode'] })}
-        />
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPermModeHint')}</p>
-      </Section>
       <Section title={t('engineTurnTimeout')}>
         <div className="flex items-center gap-2">
           <input
@@ -270,6 +309,53 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
       </Section>
+    </div>
+  );
+}
+
+/** 存储 — 数据目录（userData 落盘位置）+ 程序日志（logs 落盘位置与入口）。
+ *  日志本就在数据目录的 logs 子目录下，改数据目录日志随之迁移，成对收纳。 */
+function StoragePane({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  return (
+    <div className="space-y-7">
+      <StorageUsageCard />
+      <DataDirCard />
+      <LogsCard settings={settings} commit={commit} />
+      <p className="text-[11px] leading-5 text-ink-faint">{t('storageHint')}</p>
+    </div>
+  );
+}
+
+/** 权限 — 默认权限模式 / 工作区信任 / 敏感目录权限（从通用页移入独立菜单）。 */
+function PermissionsPane({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  return (
+    <div className="space-y-7">
+      <Section title={t('defaultPlanMode')}>
+        <Segmented
+          value={settings.defaultPlanMode ? 'plan' : 'agent'}
+          options={[
+            { id: 'agent', label: t('modeAgent') },
+            { id: 'plan', label: t('modePlan') },
+          ]}
+          onChange={(v) => commit({ defaultPlanMode: v === 'plan' })}
+        />
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPlanModeHint')}</p>
+      </Section>
+      <Section title={t('defaultPermMode')}>
+        {/* 档位与 Composer 权限选择器一致（plan 由 Agent/Plan 开关承载，不在此列）。 */}
+        <Segmented
+          value={settings.defaultPermissionMode}
+          options={[
+            { id: 'default', label: t('permManual') },
+            { id: 'auto', label: t('permAuto') },
+            { id: 'yolo', label: t('permYolo') },
+          ]}
+          onChange={(defaultPermissionMode) => commit({ defaultPermissionMode: defaultPermissionMode as AppSettings['defaultPermissionMode'] })}
+        />
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPermModeHint')}</p>
+      </Section>
       <Section title={t('workspaceTrustSection')}>
         <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
           <div>
@@ -280,6 +366,179 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         </div>
       </Section>
       <FsGuardSection settings={settings} commit={commit} />
+    </div>
+  );
+}
+
+/** 工具分组总览页 — 各工具子页索引卡（同引擎总览结构，「工具」组标题落此页）。 */
+function ToolsOverviewPane({ onOpenTool }: { onOpenTool: (id: ToolId) => void }): JSX.Element {
+  const t = useT();
+  return (
+    <div className="space-y-7">
+      <Section title={t('toolSections')}>
+        <div className="w-full space-y-1.5">
+          {TOOL_CATEGORIES.map((c) => (
+            <button
+              key={c.id}
+              onClick={() => onOpenTool(c.id)}
+              className="flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel/50 px-4 py-3 text-left transition hover:bg-bg-hover"
+            >
+              {c.icon}
+              <span className="min-w-0 flex-1">
+                <span className="block text-[13px] font-semibold">{t(c.key)}</span>
+                <span className="block truncate text-[11px] leading-5 text-ink-faint">{t(c.hintKey)}</span>
+              </span>
+              <ChevronRight size={14} className="shrink-0 text-ink-faint" />
+            </button>
+          ))}
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('toolOverviewHint')}</p>
+      </Section>
+    </div>
+  );
+}
+
+/** 工具子页路由 — 每工具一个独立设置页（原 ToolsPane 拆开，避免单页过长）。 */
+function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX.Element {
+  switch (tool) {
+    case 'tool-browser':
+      return <BrowserDesktopSection settings={settings} commit={commit} />;
+    case 'tool-vision':
+      return <VisionSection settings={settings} commit={commit} />;
+    case 'tool-mcp':
+      return <McpServersSection settings={settings} commit={commit} />;
+    case 'tool-skills':
+      return <SkillsSection settings={settings} commit={commit} />;
+    case 'tool-title':
+      return <TitleGenSection settings={settings} commit={commit} />;
+  }
+}
+
+/** 浏览器 / 桌面控制（browser use / computer use）— 独立设置子页。 */
+function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  // navigate 白名单草稿：输入过程不落盘，blur/Enter 时 trim + 转小写后提交（同 claudeMcpConfig 模式）。
+  const navWhitelist = (settings.browserNavWhitelist ?? []).join(', ');
+  const [navDraft, setNavDraft] = useState(navWhitelist);
+  useEffect(() => setNavDraft(navWhitelist), [navWhitelist]);
+  // 引擎支持矩阵说明：点击置灰/警示 chip 展开原因（再点收起）。
+  const [explain, setExplain] = useState<EngineId | null>(null);
+  const engineOrder = useEngineOrder();
+  const commitNavWhitelist = (): void => {
+    const next = navDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (next.join(', ') === navWhitelist) return;
+    commit({ browserNavWhitelist: next });
+  };
+  return (
+    <div className="space-y-7">
+      <Section title={t('browserUseSection')}>
+        <div className="space-y-3">
+          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+            <div>
+              <div className="text-ui font-medium">{t('browserUseLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
+            </div>
+            <Toggle checked={settings.browserUse} onChange={(v) => commit({ browserUse: v })} />
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseModeHint')}</div>
+            <select
+              value={settings.browserUseMode === 'everyday' ? 'everyday' : 'managed'}
+              onChange={(e) => commit({ browserUseMode: e.target.value === 'everyday' ? 'everyday' : 'managed' })}
+              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="managed">{t('browserUseModeManaged')}</option>
+              <option value="everyday">{t('browserUseModeEveryday')}</option>
+            </select>
+            {settings.browserUseMode === 'everyday' && (
+              <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
+            )}
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
+            <input
+              value={navDraft}
+              placeholder={t('browserNavWhitelistPlaceholder')}
+              onChange={(e) => setNavDraft(e.target.value)}
+              onBlur={commitNavWhitelist}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+            />
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+            <div>
+              <div className="text-ui font-medium">{t('computerUseLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
+            </div>
+            <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} />
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {engineOrder.map((id) => {
+                const support = MCP_TOOL_SUPPORT[id];
+                const blocked = support !== 'supported';
+                return (
+                  <button
+                    key={id}
+                    onClick={() => blocked && setExplain(explain === id ? null : id)}
+                    className={`rounded-full border px-2.5 py-0.5 text-[11.5px] transition ${
+                      support === 'supported'
+                        ? 'cursor-default border-line text-ink-soft'
+                        : support === 'kimi-acp-only'
+                          ? 'border-amber-500/40 text-amber-600 hover:bg-bg-hover dark:text-amber-400'
+                          : 'border-line text-ink-faint opacity-60 hover:bg-bg-hover'
+                    }`}
+                  >
+                    {ENGINE_LABELS[id]}
+                  </button>
+                );
+              })}
+            </div>
+            {explain && (
+              <div className="mt-2 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
+                {ENGINE_LABELS[explain]}：{t(MCP_TOOL_SUPPORT[explain] === 'kimi-acp-only' ? 'mcpToolKimiAcp' : 'mcpToolUnsupported')}
+              </div>
+            )}
+          </div>
+        </div>
+      </Section>
+    </div>
+  );
+}
+
+/** 桌面萌宠（settings.pet）— 独立设置子页。 */
+function PetSection({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  return (
+    <div className="space-y-7">
+      <Section title={t('petSection')}>
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('petModeHint')}</div>
+          <Segmented
+            value={settings.pet}
+            options={[
+              { id: 'off', label: t('petOff') },
+              { id: 'desktop', label: t('petDesktop') },
+              { id: 'overlay', label: t('petOverlay') },
+            ]}
+            onChange={(v) => commit({ pet: v as AppSettings['pet'] })}
+          />
+        </div>
+      </Section>
+    </div>
+  );
+}
+
+/** 标题生成（settings.titleGen）— 独立设置子页，从通用页移入工具分组。 */
+function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  const titleGen = settings.titleGen ?? { mode: 'program', baseUrl: '', apiKey: '', model: '' };
+  const patchTitleGen = (p: Partial<TitleGenSettings>): void => commit({ titleGen: { ...titleGen, ...p } });
+  return (
+    <div className="space-y-7">
       <Section title={t('titleGen')}>
         <Segmented
           value={titleGen.mode}
@@ -314,96 +573,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         )}
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('titleGenHint')}</p>
       </Section>
-      <DataDirCard />
-    </div>
-  );
-}
-
-/** 浏览器 / 桌面控制（browser use / computer use）— 独立设置菜单。 */
-function ToolsPane({ settings, commit }: PaneProps): JSX.Element {
-  const t = useT();
-  // navigate 白名单草稿：输入过程不落盘，blur/Enter 时 trim + 转小写后提交（同 claudeMcpConfig 模式）。
-  const navWhitelist = (settings.browserNavWhitelist ?? []).join(', ');
-  const [navDraft, setNavDraft] = useState(navWhitelist);
-  useEffect(() => setNavDraft(navWhitelist), [navWhitelist]);
-  // 引擎支持矩阵说明：点击置灰/警示 chip 展开原因（再点收起）。
-  const [explain, setExplain] = useState<EngineId | null>(null);
-  const engineOrder = useEngineOrder();
-  const commitNavWhitelist = (): void => {
-    const next = navDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
-    if (next.join(', ') === navWhitelist) return;
-    commit({ browserNavWhitelist: next });
-  };
-  return (
-    <div className="space-y-7">
-      <Section title={t('browserUseSection')}>
-        <div className="space-y-3">
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
-              <div className="text-ui font-medium">{t('browserUseLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
-            </div>
-            <Toggle checked={settings.browserUse} onChange={(v) => commit({ browserUse: v })} />
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
-            <input
-              value={navDraft}
-              placeholder={t('browserNavWhitelistPlaceholder')}
-              onChange={(e) => setNavDraft(e.target.value)}
-              onBlur={commitNavWhitelist}
-              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
-            />
-          </div>
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
-              <div className="text-ui font-medium">{t('computerUseLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
-            </div>
-            <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} />
-          </div>
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
-              <div className="text-ui font-medium">{t('focusGuardLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('focusGuardHint')}</div>
-            </div>
-            <Toggle checked={settings.computerUseFocusGuard} onChange={(v) => commit({ computerUseFocusGuard: v })} />
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {engineOrder.map((id) => {
-                const support = MCP_TOOL_SUPPORT[id];
-                const blocked = support !== 'supported';
-                return (
-                  <button
-                    key={id}
-                    onClick={() => blocked && setExplain(explain === id ? null : id)}
-                    className={`rounded-full border px-2.5 py-0.5 text-[11.5px] transition ${
-                      support === 'supported'
-                        ? 'cursor-default border-line text-ink-soft'
-                        : support === 'kimi-acp-only'
-                          ? 'border-amber-500/40 text-amber-600 hover:bg-bg-hover dark:text-amber-400'
-                          : 'border-line text-ink-faint opacity-60 hover:bg-bg-hover'
-                    }`}
-                  >
-                    {ENGINE_LABELS[id]}
-                  </button>
-                );
-              })}
-            </div>
-            {explain && (
-              <div className="mt-2 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-                {ENGINE_LABELS[explain]}：{t(MCP_TOOL_SUPPORT[explain] === 'kimi-acp-only' ? 'mcpToolKimiAcp' : 'mcpToolUnsupported')}
-              </div>
-            )}
-          </div>
-        </div>
-      </Section>
-      <McpServersSection settings={settings} commit={commit} />
-      <SkillsSection settings={settings} commit={commit} />
     </div>
   );
 }
@@ -549,13 +718,24 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
   );
 }
 
-/** 数据目录卡 — 自定义 userData 落盘位置。指针文件写入后需重启生效；
+/** 数据目录卡 — 自定义 userData 落盘位置。选目录后弹确认框：「迁移数据并重启」
+ *  （主进程全量复制，跳过 Chromium 缓存）或「仅切换」写指针；指针写入后重启生效，
  *  目录不存在时主进程会在下次启动自动创建。 */
 function DataDirCard(): JSX.Element {
   const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
   const [pending, setPending] = useState('');
   const [busy, setBusy] = useState(false);
+  // 迁移确认弹窗：migPath = 用户选择的原始入参（'' = 恢复默认），info = 主进程预览。
+  const [migPath, setMigPath] = useState<string | null>(null);
+  const [migInfo, setMigInfo] = useState<DataDirInspect | null>(null);
+  const [migrating, setMigrating] = useState(false);
+  const [migFailed, setMigFailed] = useState(false);
+  const [migProgress, setMigProgress] = useState<DataDirMigrateProgress | null>(null);
+  const { mounted, stage } = useOverlayTransition(migPath !== null, MODAL_DURATION);
+  useEscClose(migPath !== null, () => {
+    if (!migrating) setMigPath(null);
+  });
   useEffect(() => {
     void window.cyberslots.dataDirGet().then(setCurrent).catch(() => undefined);
   }, []);
@@ -571,6 +751,51 @@ function DataDirCard(): JSX.Element {
       setBusy(false);
     }
   };
+  const beginSwitch = async (path: string): Promise<void> => {
+    try {
+      const info = await window.cyberslots.dataDirInspect(path);
+      // 目标即当前目录：无数据可迁，直接写指针（用于撤销未重启的 pending 变更）。
+      if (info.isCurrent) {
+        void apply(path);
+        return;
+      }
+      setMigInfo(info);
+      setMigPath(path);
+      setMigFailed(false);
+    } catch {
+      /* 主进程已记日志 */
+    }
+  };
+  const migrate = async (): Promise<void> => {
+    if (migPath === null || migrating) return;
+    const path = migPath;
+    setMigrating(true);
+    setMigFailed(false);
+    setMigProgress(null);
+    const offProgress = window.cyberslots.onDataDirMigrateProgress(setMigProgress);
+    try {
+      await window.cyberslots.dataDirMigrate(path);
+    } catch {
+      setMigFailed(true);
+      setMigrating(false);
+      offProgress();
+      return;
+    }
+    offProgress();
+    // 迁移完成、指针已写；重启失败则退回手动重启提示。
+    try {
+      await window.cyberslots.appRelaunch();
+    } catch {
+      setMigPath(null);
+      void apply(path);
+    }
+  };
+  const switchOnly = (): void => {
+    if (migPath === null || migrating) return;
+    const path = migPath;
+    setMigPath(null);
+    void apply(path);
+  };
   const changed = !!pending && pending !== current;
   return (
     <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
@@ -585,7 +810,7 @@ function DataDirCard(): JSX.Element {
         <button
           onClick={() => {
             void window.cyberslots.dialogPickFolder().then((dir) => {
-              if (dir) void apply(dir);
+              if (dir) void beginSwitch(dir);
             });
           }}
           disabled={busy}
@@ -594,7 +819,7 @@ function DataDirCard(): JSX.Element {
           {busy ? <BrandSpinner size={12} /> : t('dataDirPick')}
         </button>
         <button
-          onClick={() => void apply('')}
+          onClick={() => void beginSwitch('')}
           disabled={busy || !pending}
           className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
         >
@@ -602,6 +827,219 @@ function DataDirCard(): JSX.Element {
         </button>
       </div>
       {changed && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirRestart')}</div>}
+      {mounted && migInfo && (
+        <div
+          className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+          onClick={() => {
+            if (!migrating) setMigPath(null);
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-[440px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+          >
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-2 text-sm font-semibold">
+                <FolderInput size={15} />
+                {t('dataDirModalTitle')}
+              </span>
+              <button
+                onClick={() => {
+                  if (!migrating) setMigPath(null);
+                }}
+                className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="mt-3 space-y-1 rounded-lg border border-line bg-bg-panel/50 px-3 py-2">
+              <div className="flex items-baseline gap-2">
+                <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirCurrent')}</span>
+                <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={current ?? ''}>
+                  {current}
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2">
+                <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirModalTarget')}</span>
+                <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={migInfo.target}>
+                  {migInfo.target}
+                </span>
+              </div>
+            </div>
+            {migInfo.nonEmpty && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirModalNonEmpty')}</div>}
+            {migFailed && <div className="mt-2 text-[11px] leading-5 text-err">{t('dataDirMigrateFail')}</div>}
+
+            <div className="mt-4 space-y-1.5">
+              <button
+                onClick={() => void migrate()}
+                disabled={migrating}
+                className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
+              >
+                {migrating ? (
+                  <BrandSpinner size={13} />
+                ) : (
+                  <FolderInput size={13} className="shrink-0 self-center text-accent" />
+                )}
+                <span className="min-w-0">
+                  <span className="block text-[12.5px] font-medium text-ink">
+                    {migrating ? t('dataDirMigrating') : t('dataDirModalMigrate')}
+                  </span>
+                  {migrating && migProgress ? (
+                    <span className="block truncate text-[11px] leading-4 text-ink-faint">
+                      {t('dataDirMigrateProgress', { name: migProgress.current, items: migProgress.items })}
+                    </span>
+                  ) : (
+                    <span className="block text-[11px] leading-4 text-ink-faint">{t('dataDirModalMigrateHint')}</span>
+                  )}
+                </span>
+              </button>
+              <button
+                onClick={switchOnly}
+                disabled={migrating}
+                className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
+              >
+                <ChevronRight size={13} className="shrink-0 self-center text-ink-soft" />
+                <span className="min-w-0">
+                  <span className="block text-[12.5px] font-medium text-ink">{t('dataDirModalSwitchOnly')}</span>
+                  <span className="block text-[11px] leading-4 text-ink-faint">{t('dataDirModalSwitchOnlyHint')}</span>
+                </span>
+              </button>
+            </div>
+
+            <div className="mt-4 flex items-center justify-end">
+              <button
+                onClick={() => setMigPath(null)}
+                disabled={migrating}
+                className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+              >
+                {t('cancel')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ----------------------------------------------------------------- storage usage
+
+/** 占用分类 → 文案 key（与主进程 storageUsage 归并桶一一对应）。 */
+const STORAGE_CAT_KEYS: Record<StorageCategoryId, MsgKey> = {
+  shadow: 'storageCatShadow',
+  messages: 'storageCatMessages',
+  changes: 'storageCatChanges',
+  pasted: 'storageCatPasted',
+  browser: 'storageCatBrowser',
+  vision: 'storageCatVision',
+  logs: 'storageCatLogs',
+  skills: 'storageCatSkills',
+  scratch: 'storageCatScratch',
+  chromium: 'storageCatChromium',
+  other: 'storageCatOther',
+};
+
+/** 堆叠条按序取色（分类数不定，循环使用品牌/语义色板）。 */
+const STORAGE_PALETTE = ['var(--accent)', 'var(--ok)', 'var(--warn)', 'var(--err)', 'var(--ink-soft)', 'var(--ink-faint)'];
+
+function fmtBytes(n: number): string {
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+/** 存储占用卡 — userData 分类占用一览 + 影子快照的孤儿清理 / 安全压缩。 */
+function StorageUsageCard(): JSX.Element {
+  const t = useT();
+  const [usage, setUsage] = useState<StorageUsage | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [acting, setActing] = useState<'clean' | 'gc' | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const load = (force: boolean): void => {
+    setScanning(true);
+    void window.cyberslots
+      .storageUsageGet(force)
+      .then(setUsage)
+      .catch(() => undefined)
+      .finally(() => setScanning(false));
+  };
+  useEffect(() => load(false), []);
+  const run = async (kind: 'clean' | 'gc'): Promise<void> => {
+    setActing(kind);
+    setNote(null);
+    try {
+      if (kind === 'clean') {
+        const r = await window.cyberslots.storageShadowClean();
+        setNote(r.freedBytes > 0 ? t('storageCleanDone', { size: fmtBytes(r.freedBytes), repos: r.removedRepos, tmps: r.removedTmpPacks }) : t('storageCleanNoop'));
+      } else {
+        const r = await window.cyberslots.storageShadowGc();
+        setNote(r ? t('storageGcDone', { before: fmtBytes(r.beforeBytes), after: fmtBytes(r.afterBytes) }) : t('storageCleanNoop'));
+      }
+      load(true); // 磁盘占用已变，重扫刷新
+    } catch {
+      /* 主进程已记日志 */
+    } finally {
+      setActing(null);
+    }
+  };
+  // 混排对齐规范①②：行内容高定死 26px（按钮 = leading 24 + border 上下各 1），
+  // 文本行 leading 跟随 26、items-baseline 锚定；按钮/色点/spinner 一律 self-center。
+  const actionBtn = 'inline-flex shrink-0 items-center justify-center self-center rounded-lg border border-line px-2.5 text-[11px] leading-[24px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50';
+  return (
+    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+      <div className="mb-1 flex items-baseline gap-3">
+        <span className="text-[13px] font-semibold leading-[26px]">{t('storageUsage')}</span>
+        <span className="flex-1" />
+        {scanning && (
+          <span className="self-center">
+            <BrandSpinner size={12} />
+          </span>
+        )}
+        <button onClick={() => load(true)} disabled={scanning || acting !== null} className={actionBtn}>
+          {t('storageRescan')}
+        </button>
+      </div>
+      <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('storageUsageHint')}</div>
+      {!usage && scanning && (
+        <div className="flex items-center gap-2 py-1.5 text-[11px] text-ink-faint">
+          <BrandSpinner size={12} /> {t('storageScanning')}
+        </div>
+      )}
+      {usage && usage.total > 0 && (
+        <>
+          <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-bg-hover">
+            {usage.categories.map((c, i) => (
+              <div
+                key={c.id}
+                title={`${t(STORAGE_CAT_KEYS[c.id])} ${fmtBytes(c.bytes)}`}
+                style={{ width: `${Math.max((c.bytes / usage.total) * 100, 0.4)}%`, background: STORAGE_PALETTE[i % STORAGE_PALETTE.length] }}
+              />
+            ))}
+          </div>
+          <div className="mt-2.5 space-y-1.5">
+            {usage.categories.map((c, i) => (
+              <div key={c.id} className="flex items-baseline gap-2 text-[12px] leading-[26px]">
+                <span className="h-2 w-2 shrink-0 self-center rounded-full" style={{ background: STORAGE_PALETTE[i % STORAGE_PALETTE.length] }} />
+                <span className="min-w-0 flex-1 truncate text-ink-soft">{t(STORAGE_CAT_KEYS[c.id])}</span>
+                <span className="shrink-0 font-mono text-[11px] text-ink-faint">{fmtBytes(c.bytes)}</span>
+                {c.id === 'shadow' && (
+                  <span className="flex shrink-0 items-center gap-1.5 self-center">
+                    <button onClick={() => void run('clean')} disabled={acting !== null} className={actionBtn}>
+                      {acting === 'clean' ? <BrandSpinner size={11} /> : t('storageShadowClean')}
+                    </button>
+                    <button onClick={() => void run('gc')} disabled={acting !== null} className={actionBtn}>
+                      {acting === 'gc' ? <BrandSpinner size={11} /> : t('storageShadowGc')}
+                    </button>
+                  </span>
+                )}
+              </div>
+            ))}
+          </div>
+          {note && <div className="mt-2 text-[11px] leading-5 text-ok">{note}</div>}
+        </>
+      )}
     </div>
   );
 }
@@ -782,7 +1220,6 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
       </Section>
       {/* 跨引擎视角的兼容性诊断总卡（各引擎子页内另有单引擎过滤视图） */}
       <CompatAuditCard />
-      <LogsCard />
     </div>
   );
 }
@@ -891,11 +1328,28 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const def = settings?.engineDefaults?.[engine] ?? {};
   const models = modelOptions(engine);
   const efforts = effortOptions(engine, def.modelId ?? '');
-  const patch = (p: Partial<{ modelId: string; effort: string }>): void => {
+  const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string }>): void => {
     void saveSettings({
       engineDefaults: { ...(settings?.engineDefaults ?? {}), [engine]: { ...def, ...p } },
     });
   };
+  // 系统提示词多行文本：本地草稿 + 失焦提交（同 FsGuardSection 草稿模式）。
+  // 受控 value 若直接绑 store，会在「每次击键 → 异步 saveSettings 回流」时被打断
+  //（旧值回流纠正 DOM）；这里输入只更新本地草稿，失焦才落盘，输入全程流畅。
+  // store 外部回流（refreshSettings/切引擎重载）时才回灌草稿。
+  const [sysPromptDraft, setSysPromptDraft] = useState(def.systemPrompt ?? '');
+  useEffect(() => {
+    const v = def.systemPrompt ?? '';
+    setSysPromptDraft((cur) => (cur === v ? cur : v));
+  }, [def.systemPrompt]);
+  // 每引擎系统提示词注入方式说明（与主进程注入面保持一致）：
+  // claude/omp 真追加；codex 走 developer 消息；kimi/opencode 无真注入面 → 首条消息降级。
+  const sysPromptHint =
+    engine === 'codex'
+      ? t('engineSystemPromptCodex')
+      : engine === 'kimi' || engine === 'opencode'
+        ? t('engineSystemPromptContextSeed')
+        : t('engineSystemPromptAppend');
   return (
     <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3">
       <div className="mb-1 flex items-center gap-2">
@@ -934,6 +1388,20 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
               </option>
             ))}
           </select>
+        </label>
+        <label className="flex items-start gap-2">
+          <span className="w-24 shrink-0 pt-2 text-[12px] text-ink-soft">{t('engineSystemPrompt')}</span>
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <textarea
+              value={sysPromptDraft}
+              onChange={(e) => setSysPromptDraft(e.target.value)}
+              onBlur={() => patch({ systemPrompt: sysPromptDraft })}
+              placeholder={t('engineSystemPromptPlaceholder')}
+              rows={3}
+              className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-faint"
+            />
+            <p className="text-[11px] leading-5 text-ink-faint">{sysPromptHint}</p>
+          </div>
         </label>
       </div>
     </div>
@@ -1329,6 +1797,7 @@ function AntigravityAccountsCard(): JSX.Element {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
   const sending = useChatStore((s) => s.sending);
+  const dispatching = useChatStore((s) => s.dispatching);
   const races = useRaceStore((s) => s.races);
   const [snap, setSnap] = useState<AgyAccountsSnapshot | null>(null);
   const [quota, setQuota] = useState<Record<string, AgyQuotaInfo>>({});
@@ -1467,7 +1936,7 @@ function AntigravityAccountsCard(): JSX.Element {
     let n = 0;
     for (const m of sessions) {
       if (m.engine !== 'antigravity') continue;
-      if (m.status === 'running' || m.status === 'starting' || m.status === 'awaiting' || sending[m.id]) n++;
+      if (m.status === 'running' || m.status === 'starting' || m.status === 'awaiting' || sending[m.id] || dispatching[m.id]) n++;
     }
     for (const g of Object.values(races)) {
       if (!isRaceActive(g)) continue;
@@ -1880,18 +2349,42 @@ function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element {
 /** 程序日志卡 — 本程序自身运行日志（main-/renderer-*.jsonl）的落盘位置与
  *  入口。区别于上面的引擎兼容性审计（那是协议降级记账），这里是会话/
  *  引擎进程/赛马/定时任务等程序行为的排障现场。 */
-function LogsCard(): JSX.Element {
+function LogsCard({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   const [dir, setDir] = useState('');
   useEffect(() => {
     void window.cyberslots.logsDir().then(setDir).catch(() => undefined);
   }, []);
+  // 日志保留时长（天，1–365）：非法/空输入回退默认 14；改动即存盘并触发主进程清理。
+  const retention = settings.logRetentionDays ?? 14;
+  const [retentionDraft, setRetentionDraft] = useState(String(retention));
+  useEffect(() => setRetentionDraft(String(retention)), [retention]);
+  const saveRetention = (): void => {
+    const raw = retentionDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(365, n)) : 14;
+    setRetentionDraft(String(next));
+    if (next !== retention) commit({ logRetentionDays: next });
+  };
   return (
     <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">{t('logsTitle')}</span>
       </div>
       <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('logsHint')}</div>
+      <div className="mb-3 flex items-center gap-2">
+        <span className="shrink-0 text-[11px] text-ink-soft">{t('logRetentionDays')}</span>
+        <input
+          value={retentionDraft}
+          inputMode="numeric"
+          onChange={(e) => setRetentionDraft(e.target.value)}
+          onBlur={saveRetention}
+          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+          className="w-16 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+        />
+        <span className="text-[11px] text-ink-faint">{t('logRetentionUnit')}</span>
+      </div>
+      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('logRetentionHint')}</p>
       <div className="flex items-center gap-2">
         <button
           onClick={() => void window.cyberslots.logsOpenDir()}

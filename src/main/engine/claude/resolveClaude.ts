@@ -13,7 +13,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -170,16 +170,30 @@ function pickEnv(env: Record<string, string | undefined>, key: string): string |
   return hit ? env[hit] : undefined;
 }
 
+/** readClaudeEnv 的 settings.env mtime 缓存：settings.json 未变时复用上次解析，
+ *  避免用量聚合/视觉匹配等路径逐行重复读盘（resolveClaudeActualModelId 在
+ *  usageRows 里按行调用）。进程环境每次现读，保证运行期 env 变化即时生效。 */
+let claudeEnvCache: { mtimeMs: number; env: Record<string, string | undefined> } | undefined;
+
 /** 读 ~/.claude/settings.json 的 env 段（settings env 覆盖进程环境变量，与 CLI 自身生效顺序一致）。 */
 function readClaudeEnv(): Record<string, string | undefined> {
+  let settingsEnv: Record<string, string | undefined> = {};
   try {
-    const raw = readFileSync(join(homedir(), '.claude', 'settings.json'), 'utf8');
-    // PowerShell 写的 settings.json 常带 UTF-8 BOM — JSON.parse 会直接报错，先剥掉。
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as { env?: Record<string, string | undefined> };
-    return { ...process.env, ...parsed.env };
+    const file = join(homedir(), '.claude', 'settings.json');
+    const stat = statSync(file);
+    if (claudeEnvCache && claudeEnvCache.mtimeMs === stat.mtimeMs) {
+      settingsEnv = claudeEnvCache.env;
+    } else {
+      const raw = readFileSync(file, 'utf8');
+      // PowerShell 写的 settings.json 常带 UTF-8 BOM — JSON.parse 会直接报错，先剥掉。
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as { env?: Record<string, string | undefined> };
+      settingsEnv = parsed.env ?? {};
+      claudeEnvCache = { mtimeMs: stat.mtimeMs, env: settingsEnv };
+    }
   } catch {
-    return { ...process.env }; // 无 settings.json / 解析失败 → 仅进程环境
+    /* 无 settings.json / 解析失败 → 仅进程环境 */
   }
+  return { ...process.env, ...settingsEnv };
 }
 
 /** 自定义模型槽位实际模型 id：只取 ANTHROPIC_CUSTOM_MODEL_OPTION（NAME 仅用于展示，
@@ -187,6 +201,23 @@ function readClaudeEnv(): Record<string, string | undefined> {
 export function resolveClaudeCustomModelId(): string | undefined {
   const id = pickEnv(readClaudeEnv(), 'ANTHROPIC_CUSTOM_MODEL_OPTION')?.trim();
   return id || undefined;
+}
+
+/** 把 claude 别名槽位解析为实际下发的模型 ID（供视觉 MCP 匹配等场景）。
+ *  claude 会话的 modelId 存的是别名（sonnet/opus/haiku/fable/default/custom），
+ *  而非实际模型名 —— 视觉 MCP 用 `deepseek-*` 等名单匹配 modelId 时需先解析：
+ *   - default → ANTHROPIC_MODEL；
+ *   - sonnet/opus/haiku/fable → ANTHROPIC_DEFAULT_<KEY>_MODEL；
+ *   - custom → ANTHROPIC_CUSTOM_MODEL_OPTION；
+ *   - 其余（非别名/未配置）原样返回。
+ *  读 ~/.claude/settings.json 的 env 段，与 CLI 自身生效顺序一致。 */
+export function resolveClaudeActualModelId(alias: string): string {
+  if (alias === 'custom') return resolveClaudeCustomModelId() ?? alias;
+  const env = readClaudeEnv();
+  if (alias === 'default') return pickEnv(env, 'ANTHROPIC_MODEL')?.trim() || alias;
+  const key = CLAUDE_ALIAS_KEYS.find(([a]) => a === alias)?.[1];
+  if (key) return pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`)?.trim() || alias;
+  return alias;
 }
 
 /** Claude 模型下拉可用槽位：内置别名（含 fable）+ 配置了自定义模型时追加 custom。 */

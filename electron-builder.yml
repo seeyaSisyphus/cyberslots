@@ -17,16 +17,31 @@ extraResources:
   # computer use 桌面侧车 C# 源码（ComputerHost 首次运行用系统 csc.exe 编译）
   - from: resources/computer-sidecar
     to: computer-sidecar
+  # toast 激活侧车 C# 源码（ToastRegistrar 启动时用系统 csc.exe 编译 + 注册快捷方式）
+  - from: resources/notify-sidecar
+    to: notify-sidecar
   # 品牌图标（scripts/gen-icon.mjs 生成）— 主进程运行时设为窗口/任务栏图标
   - from: resources/icon.png
     to: icon.png
+  # 快捷方式/任务栏图标必须用 .ico（PNG 会被 Windows 解析成空白占位）
+  - from: resources/icon.ico
+    to: icon.ico
+
+  # 桌面萌宠（主窗最小化时桌面宠物窗资源：帧图 + 页面 + preload）
+  - from: resources/slotbot
+    to: slotbot
+
+  # 通知弹窗（失焦时替代 OS toast 的品牌化悬浮窗资源）
+  - from: resources/notify-popup
+    to: notify-popup
+
 win:
   target:
     - target: zip
       arch: [x64]
   artifactName: ${productName}-${version}-win-${arch}.${ext}
   # exe 文件图标由 scripts/after-pack.cjs 写入（win.icon 供安装包/快捷方式使用）
-  icon: resources/icon.png
+  icon: resources/icon.ico
   # 不签名也不跑 rcedit，避免联网下载 winCodeSign；图标由 afterPack 钩子写入
   signAndEditExecutable: false
 # 免安装分发不签名；杀软误报属已知问题（代码签名列为后期项）
@@ -34,4 +49,3 @@ forceCodeSigning: false
 npmRebuild: false
 # 打包完成后用 resedit 离线写入品牌 exe 图标
 afterPack: scripts/after-pack.cjs
-

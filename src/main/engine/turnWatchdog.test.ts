@@ -83,4 +83,63 @@ describe('TurnWatchdog 回合活性看门狗', () => {
     vi.advanceTimersByTime(61_000);
     expect(calls).toEqual(['fire']);
   });
+
+  it('pause 停表不火灾：等用户期间静默远超 N 分钟零事件也不超时', () => {
+    const calls: string[] = [];
+    const wd = new TurnWatchdog(() => 30, () => calls.push('fire'), () => calls.push('kill'));
+    wd.arm();
+    wd.pause();
+    vi.advanceTimersByTime(180 * 60_000); // 3 倍超时档仍静默
+    expect(calls).toEqual([]);
+  });
+
+  it('resume 后重新从零计时：再静默 N 分钟才火灾', () => {
+    const calls: string[] = [];
+    const wd = new TurnWatchdog(() => 30, () => calls.push('fire'), () => calls.push('kill'));
+    wd.arm();
+    wd.pause();
+    vi.advanceTimersByTime(90 * 60_000);
+    wd.resume();
+    vi.advanceTimersByTime(29 * 60_000);
+    expect(calls).toEqual([]); // 恢复后不足 N 分钟不火灾
+    vi.advanceTimersByTime(1 * 60_000);
+    expect(calls).toEqual(['fire']);
+  });
+
+  it('pause 期间 feed 空转：等用户时迟到事件不重启倒计时，再久也不火灾', () => {
+    const calls: string[] = [];
+    const wd = new TurnWatchdog(() => 30, () => calls.push('fire'), () => calls.push('kill'));
+    wd.arm();
+    wd.pause();
+    wd.feed(); // 等待用户期间的迟到协议事件（usage 回声/状态更新）——不得重启倒计时
+    vi.advanceTimersByTime(180 * 60_000); // 远超 N 分钟仍静默
+    expect(calls).toEqual([]);
+  });
+
+  it('pause 后 resume 解除挂起：feed 恢复重排续跑', () => {
+    const calls: string[] = [];
+    const wd = new TurnWatchdog(() => 30, () => calls.push('fire'), () => calls.push('kill'));
+    wd.arm();
+    wd.pause();
+    wd.feed();
+    vi.advanceTimersByTime(90 * 60_000);
+    expect(calls).toEqual([]);
+    wd.resume(); // 用户应答
+    wd.feed(); // 应答后的协议事件正常重排
+    vi.advanceTimersByTime(29 * 60_000);
+    expect(calls).toEqual([]);
+    vi.advanceTimersByTime(1 * 60_000);
+    expect(calls).toEqual(['fire']);
+  });
+
+  it('火灾后 pause 取消待发强杀：不误杀', () => {
+    const calls: string[] = [];
+    const wd = new TurnWatchdog(() => 30, () => calls.push('fire'), () => calls.push('kill'));
+    wd.arm();
+    vi.advanceTimersByTime(30 * 60_000);
+    expect(calls).toEqual(['fire']);
+    wd.pause(); // 强杀宽限计时被清
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(calls).toEqual(['fire']); // 无 kill
+  });
 });

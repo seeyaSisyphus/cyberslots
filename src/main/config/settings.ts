@@ -9,8 +9,9 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, ContextFallbackRule, EngineDefaults, EngineId } from '@shared/types';
+import type { AppSettings, ContextFallbackRule, EngineDefaults, EngineId, VisionTarget } from '@shared/types';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
+import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { log } from '../log/logger';
 
@@ -37,7 +38,10 @@ function sanitizeEngineDefaults(raw: unknown): Partial<Record<EngineId, EngineDe
     const d: EngineDefaults = {};
     if (typeof entry.modelId === 'string' && entry.modelId.trim()) d.modelId = entry.modelId.trim();
     if (typeof entry.effort === 'string' && entry.effort.trim()) d.effort = entry.effort.trim();
-    if (d.modelId || d.effort) out[id] = d;
+    // systemPrompt 是多行文本：只按 trim 判断非空，但保留原值（首尾空白/换行
+    //  对用户输入有意义，trim 存储会让回流值≠输入值 → 受控输入被打断）。
+    if (typeof entry.systemPrompt === 'string' && entry.systemPrompt.trim()) d.systemPrompt = entry.systemPrompt;
+    if (d.modelId || d.effort || d.systemPrompt) out[id] = d;
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -83,10 +87,75 @@ function sanitizeSkills(raw: unknown): AppSettings['skills'] {
   return entries;
 }
 
+/** 萌宠窗位置消毒：需是有限数字对；非法回退 undefined（用默认右下角）。 */
+function sanitizePetPos(raw: unknown): { x: number; y: number } | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const p = raw as Record<string, unknown>;
+  return typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y)
+    ? { x: p.x, y: p.y }
+    : undefined;
+}
+
+/** 视觉 MCP 配置消毒：字段级校验，非法回退默认；targets 只留合法引擎
+ *  条目（engine 非合法/onError 非法整条丢弃，models 剔空串）。 */
+function sanitizeVision(raw: unknown): AppSettings['vision'] {
+  const d = defaultVisionSettings();
+  if (!raw || typeof raw !== 'object') return d;
+  const s = raw as Record<string, unknown>;
+  const targets = Array.isArray(s.targets)
+    ? s.targets
+        .filter(
+          (t): t is Record<string, unknown> =>
+          !!t && typeof t === 'object' && !Array.isArray(t) && ENGINE_IDS.includes((t as Record<string, unknown>).engine as EngineId),
+        )
+        .map(
+          (t): VisionTarget => ({
+          engine: t.engine as EngineId,
+          models: Array.isArray(t.models)
+            ? (t.models as unknown[]).filter((m): m is string => typeof m === 'string' && !!m.trim()).map((m) => m.trim())
+            : [],
+          onError: t.onError === 'block' ? 'block' : 'note',
+          }),
+        )
+    : d.targets;
+  return {
+    enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
+    baseUrl: typeof s.baseUrl === 'string' && s.baseUrl.trim() ? s.baseUrl.trim() : d.baseUrl,
+    apiKey: typeof s.apiKey === 'string' ? s.apiKey : d.apiKey,
+    model: typeof s.model === 'string' && s.model.trim() ? s.model.trim() : d.model,
+    prompt: typeof s.prompt === 'string' && s.prompt.trim() ? s.prompt.trim() : d.prompt,
+    timeoutMs:
+      typeof s.timeoutMs === 'number' && Number.isFinite(s.timeoutMs)
+        ? Math.max(1_000, Math.min(120_000, Math.round(s.timeoutMs)))
+        : d.timeoutMs,
+    maxSide:
+      typeof s.maxSide === 'number' && Number.isFinite(s.maxSide)
+        ? Math.max(256, Math.min(4096, Math.round(s.maxSide)))
+        : d.maxSide,
+    maxTokens:
+      typeof s.maxTokens === 'number' && Number.isFinite(s.maxTokens)
+        ? Math.max(256, Math.min(8192, Math.round(s.maxTokens)))
+        : d.maxTokens,
+    maxConcurrent:
+      typeof s.maxConcurrent === 'number' && Number.isFinite(s.maxConcurrent)
+        ? Math.max(1, Math.min(8, Math.round(s.maxConcurrent)))
+        : d.maxConcurrent,
+    queryConditioned: typeof s.queryConditioned === 'boolean' ? s.queryConditioned : d.queryConditioned,
+    deadlineMs:
+      typeof s.deadlineMs === 'number' && Number.isFinite(s.deadlineMs)
+        ? Math.max(5_000, Math.min(300_000, Math.round(s.deadlineMs)))
+        : d.deadlineMs,
+    // 用户显式删光的空表保留（全按用户配置：删光 = 不对任何引擎生效），
+    // 仅缺字段/未配置时回退默认三引擎（codex/claude/omp）。
+    targets,
+  };
+}
+
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
   language: 'zh',
   defaultPermissionMode: 'default',
+  defaultPlanMode: false,
   sendKey: 'enter',
   autoCompactRatio: 90,
   contextFallbackRules: [{ match: 'k3 256k', to: 'k3' }],
@@ -106,8 +175,10 @@ const DEFAULTS: AppSettings = {
   kimiPreferKap: true,
   workspaceAutoTrust: false,
   browserUse: false,
+  browserUseMode: 'managed',
   computerUse: false,
-  computerUseFocusGuard: true,
+  pet: 'overlay',
+  vision: defaultVisionSettings(),
   browserNavWhitelist: [],
   fsGuard: [],
   mcpServers: [],
@@ -117,6 +188,13 @@ const DEFAULTS: AppSettings = {
   race: {
     enableRacerC: false,
     defaultPreJudgeMode: 'off',
+    worktreeIsolation: false,
+    diffReview: false,
+    raceReport: false,
+    snapshotReplay: false,
+    diffArena: false,
+    roleLibrary: false,
+    resumeTimeline: false,
     roles: {
       racerA: { engine: 'codex', modelId: '', effort: '' },
       racerB: { engine: 'kimi', modelId: '', effort: '' },
@@ -127,6 +205,16 @@ const DEFAULTS: AppSettings = {
       preJudge: { engine: 'codex', modelId: '', effort: '' },
     },
   },
+  quickOpen: false,
+  quickOpenIndexLimit: 1000,
+  aiVault: false,
+  budgetGuard: false,
+  cliEnabled: false,
+  externalTriggers: false,
+  notifyCenter: false,
+  agentStatus: false,
+  terminalScrollback: false,
+  logRetentionDays: 14,
 };
 
 /** 0–100 百分比取整消毒；非数值返回 undefined，由调用侧决定回退。 */
@@ -137,6 +225,11 @@ function pct(v: unknown): number | undefined {
 /** 0–720 分钟取整消毒；非数值返回 undefined，由调用侧决定回退。 */
 function timeoutMin(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(720, Math.round(v))) : undefined;
+}
+
+/** 日志保留天数消毒：1–365 取整，非法/越界回退默认 14。 */
+function retentionDays(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.max(1, Math.min(365, Math.round(v))) : DEFAULTS.logRetentionDays;
 }
 
 /** Backfill fields added over time; silently drop the legacy provider
@@ -160,6 +253,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         ? DEFAULTS.defaultPermissionMode
         : (s.defaultPermissionMode ?? DEFAULTS.defaultPermissionMode),
     sendKey: s.sendKey ?? DEFAULTS.sendKey,
+    defaultPlanMode: typeof s.defaultPlanMode === 'boolean' ? s.defaultPlanMode : DEFAULTS.defaultPlanMode,
     autoCompactRatio:
       typeof s.autoCompactRatio === 'number' ? Math.max(0, Math.min(100, s.autoCompactRatio)) : DEFAULTS.autoCompactRatio,
     // 存过则以用户的为准（含故意清空），仅剔除缺字段/空白的脏行；
@@ -199,9 +293,11 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     kimiPreferKap: typeof s.kimiPreferKap === 'boolean' ? s.kimiPreferKap : DEFAULTS.kimiPreferKap,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
     browserUse: typeof s.browserUse === 'boolean' ? s.browserUse : DEFAULTS.browserUse,
+    browserUseMode: s.browserUseMode === 'everyday' ? 'everyday' : DEFAULTS.browserUseMode,
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
-    computerUseFocusGuard:
-      typeof s.computerUseFocusGuard === 'boolean' ? s.computerUseFocusGuard : DEFAULTS.computerUseFocusGuard,
+    pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
+    petPos: sanitizePetPos(s.petPos),
+    vision: sanitizeVision(s.vision),
     browserNavWhitelist: Array.isArray(s.browserNavWhitelist)
       ? s.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
       : [],
@@ -214,8 +310,31 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       enableRacerC: s.race?.enableRacerC ?? DEFAULTS.race.enableRacerC,
       defaultPreJudgeMode: s.race?.defaultPreJudgeMode ?? DEFAULTS.race.defaultPreJudgeMode,
       defaultDesignateStrategy: s.race?.defaultDesignateStrategy,
+      worktreeIsolation:
+        typeof s.race?.worktreeIsolation === 'boolean' ? s.race.worktreeIsolation : DEFAULTS.race.worktreeIsolation,
+      diffReview: typeof s.race?.diffReview === 'boolean' ? s.race.diffReview : DEFAULTS.race.diffReview,
+      raceReport: typeof s.race?.raceReport === 'boolean' ? s.race.raceReport : DEFAULTS.race.raceReport,
+      snapshotReplay:
+        typeof s.race?.snapshotReplay === 'boolean' ? s.race.snapshotReplay : DEFAULTS.race.snapshotReplay,
+      diffArena: typeof s.race?.diffArena === 'boolean' ? s.race.diffArena : DEFAULTS.race.diffArena,
+      roleLibrary: typeof s.race?.roleLibrary === 'boolean' ? s.race.roleLibrary : DEFAULTS.race.roleLibrary,
+      resumeTimeline: typeof s.race?.resumeTimeline === 'boolean' ? s.race.resumeTimeline : DEFAULTS.race.resumeTimeline,
       roles: { ...DEFAULTS.race.roles, ...(s.race?.roles ?? {}) },
     },
+    quickOpen: typeof s.quickOpen === 'boolean' ? s.quickOpen : DEFAULTS.quickOpen,
+    quickOpenIndexLimit:
+      typeof s.quickOpenIndexLimit === 'number' && Number.isFinite(s.quickOpenIndexLimit)
+        ? Math.max(50, Math.round(s.quickOpenIndexLimit))
+        : DEFAULTS.quickOpenIndexLimit,
+    aiVault: typeof s.aiVault === 'boolean' ? s.aiVault : DEFAULTS.aiVault,
+    budgetGuard: typeof s.budgetGuard === 'boolean' ? s.budgetGuard : DEFAULTS.budgetGuard,
+    cliEnabled: typeof s.cliEnabled === 'boolean' ? s.cliEnabled : DEFAULTS.cliEnabled,
+    externalTriggers: typeof s.externalTriggers === 'boolean' ? s.externalTriggers : DEFAULTS.externalTriggers,
+    notifyCenter: typeof s.notifyCenter === 'boolean' ? s.notifyCenter : DEFAULTS.notifyCenter,
+    agentStatus: typeof s.agentStatus === 'boolean' ? s.agentStatus : DEFAULTS.agentStatus,
+    terminalScrollback:
+      typeof s.terminalScrollback === 'boolean' ? s.terminalScrollback : DEFAULTS.terminalScrollback,
+    logRetentionDays: retentionDays(s.logRetentionDays),
     engineDefaults: sanitizeEngineDefaults(s.engineDefaults),
   };
 }
@@ -250,6 +369,7 @@ export class SettingsStore {
     const clean: Partial<AppSettings> = { ...patch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
+    if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;

@@ -47,7 +47,9 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const seed = meta?.forkSeedCount ?? 0;
   const visible = seed > 0 ? messages.slice(seed) : messages;
   const sending = useChatStore((s) => !!s.sending[sessionId]);
-  const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending;
+  // 主进程投递在途（cron/赛马等来源）同样算忙：此时直发会撞上在途投递。
+  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
+  const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending || dispatching;
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -95,7 +97,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   };
 
   return (
-    <aside className="flex min-h-0 shrink-0 flex-col bg-bg-panel/50" style={{ width }}>
+    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel/50" style={{ width }}>
       <div
         ref={scrollRef}
         onScroll={() => {

@@ -26,8 +26,10 @@
   --accent: #96721f;
   --accent-soft: #f1e8cf;
   --ok: #3a8f5f;
-  --warn: #96721f;
   --err: #c5493f;
+  /* 文本选区背景：用 rgba 直接值（不用 color-mix —— ::selection 渲染管线
+     在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
+  --selection-bg: rgba(180, 150, 70, 0.14);
   /* 品牌 Hero 渐变三档 + 星芒色（brand.tsx BrandHero 经 var() 取用）：浅色版深金 */
   --brand-hi: #c99d3f;
   --brand-mid: #96721f;
@@ -58,8 +60,9 @@
   --ink-faint: #84817a;
   --line: #34312e;
   /* accent/warn 对齐品牌香槟金（brand.tsx 星芒 #cea54b），不再用高饱和芥末黄 #d0a215 */
-  --accent: #cea54b;
   --accent-soft: #352e20;
+  /* 选区背景：淡雅香槟金（0.14 不透明度），避免深金高 alpha 的泥土感 */
+  --selection-bg: rgba(246, 226, 164, 0.16);
   --ok: #66a06b;
   --warn: #cea54b;
   --err: #d14d41;
@@ -119,9 +122,11 @@ input[type='number']::-webkit-inner-spin-button {
   margin-left: 6px;
 }
 
-/* 文本选区跟随主题色 — 浏览器默认蓝色选区与暖色系配色违和 */
+/* 文本选区跟随主题色 — 浏览器默认蓝色选区与暖色系配色违和。
+   用 rgba 直接值（--selection-bg），不用 color-mix：::selection 渲染管线
+   在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白。 */
 ::selection {
-  background: color-mix(in srgb, var(--accent) 25%, transparent);
+  background: var(--selection-bg);
 }
 
 /* Slim scrollbars, Notion style */
@@ -349,9 +354,10 @@ input[type='number']::-webkit-inner-spin-button {
    ② padding 上下对称（0.3em）：旧版上薄下厚（0.2em/0.4em）实测过度补偿，
       无下伸 token 与 CJK token 墨迹心偏高 ~1–1.2px；对称后三类 token 盒内
       Δmass ≤0.6px，且胶囊外缘与 CJK 邻居视心对齐（旧版偏低 1.25px → ≈0）；
-   ③ vertical-align:0.15em 整体上抬到 CJK/拉丁视心中点（0.2em 实测拉丁 token
-      墨迹心偏高 0.6~0.9px、CJK token 偏高 1.9px；0.15em 后拉丁 ≤0.5px、
-      CJK ≤1px、盒心 ≤0.4px）；
+   ③ vertical-align:0.10em 整体上抬到 CJK/拉丁视心中点（0.2em 实测拉丁 token
+      墨迹心偏高 0.6~0.9px、CJK token 偏高 1.9px；0.15em 后拉丁 ≤0.5px 但 CJK
+      仍偏高 1px；0.10em 后 CJK token 收敛到 ≈0、拉丁 token 偏低 ≤1.3px、
+      盒心 ≤1px——CJK 场景为用户主感知路径，优先收敛）；
    ④ 回退栈插入 DengXian（等线，Win10+ 自带）：胶囊内 CJK 字形由系统回退
       （雅黑/宋体墨迹心偏高 ~1px，且与拉丁的最优上抬量差 ~0.05em，va 无法
       两头兼顾）改用等线后墨迹心天然低 ~0.5px，拉丁/CJK token 同时收敛到
@@ -368,10 +374,38 @@ input[type='number']::-webkit-inner-spin-button {
   border: 1px solid var(--line);
   border-radius: 4px;
   padding: 0.3em 0.35em;
-  vertical-align: 0.15em;
+  vertical-align: 0.10em;
   display: inline-block;
   line-height: 1;
   max-width: 100%;
+}
+
+/* ⑤ 拉丁上下文微调（rehypeCodeContext 注入 code-latin-ctx）：
+   0.10em 上抬量按 CJK 邻居视心校准（③）；纯拉丁行文中，拉丁视心
+   （x-height 带）比 CJK 视心低约 1.8px（28px 行实测），0.10em 会让胶囊
+   墨迹质心相对英文文字偏高 1.2px。拉丁上下文降至 0.06em——像素级墨迹
+   质心实测（28px 行、DengXian 回退栈，2026-08）：0.10em→−1.2px、
+   0.06em→−0.2px（≈0，最优点）、0.03em→+0.8px、0em→+0.8px（线性
+   插值验证）。CJK 邻居不受影响（无此 class，保持 0.10em）。 */
+.md-body code.code-latin-ctx {
+  vertical-align: 0.06em;
+}
+
+/* ⑥ FileChip（AI 正文 + 用户气泡的可点文件 chip）纵向对齐：button 是
+   inline-flex + align-baseline，容器基线退化为图标（首 flex 项，无基线）的
+   border box 底边——15px/1.7 正文环境实测此锚定本身即居中（CJK 邻居墨迹
+   质心偏差 ≈+0.1px），**不做任何下移**。
+   ⚠️ 失真警示：13px 孤立测试页曾测出「原始偏高 −0.8/−1.9px」并据此加过
+   基础 1px + latin 2px 下移，真实 15px 环境方向整个反了（实测反而偏低
+   +2.1px，用户实拍确认）——FileChip 对齐只允许在「真实编译 CSS + 真实
+   组件 DOM + 15px md-body」环境下实测定值。
+   唯一保留的补偿：纯拉丁上下文（rehypeCodeContext 注入 code-latin-ctx，
+   MdCode 透传到 button）下移 1px——拉丁视心（x-height 带）天然比 CJK
+   视心低 ~1px（15px 实测中英文文字质心差 0.96px），下移后收敛 ≈0。
+   transform 只移墨迹不动布局锚点；用户气泡无 md-body，不命中此规则，
+   气泡邻居语种任意，走默认居中锚定。 */
+.md-body button.code-latin-ctx {
+  transform: translateY(1px);
 }
 
 .md-body pre {
@@ -536,9 +570,209 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
+/* 通知气泡（右下角浮出）：纯透明度渐现 —— 不用 transform（位移/缩放
+   都会触发 GPU 合成层，小字号文字在合成层上光栅化精度降低导致发糊）。 */
+@keyframes banner-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+
+/* ============ GPU 合成层提升（全局动画加速）============
+   所有 keyframe 动画类只用 transform + opacity（compositor 可处理属性），
+   但不加 will-change 时浏览器会在动画首帧临时创建合成层，导致第一帧
+   掉帧（jank）。显式声明 will-change 让合成层在动画开始前就绑定好，
+   整段动画全程 GPU 渲染。
+   这些类仅在动画期间挂载（动画结束后 React 卸载或移除 class），
+   不会常驻占用 GPU 显存。 */
+.pop-in, .pop-out,
+.overlay-slide-in, .overlay-slide-out,
+.overlay-fade-in, .overlay-fade-out,
+.overlay-in, .overlay-out,
+.modal-scale-in, .modal-scale-out,
+.panel-in,
+.view-enter,
+.tab-in, .tab-out,
+.pane-in, .pane-out,
+.queue-row-in,
+.race-stage-toast {
+  will-change: transform, opacity;
+}
+
+/* ============ 下拉浮层 弹出/收起（齿轮 / 排序 / DotMenu 共用）============
+   弹出：scale .96→1 + 轻上浮淡入；收起：反向播放（pop-out + forwards）。
+   duration 与 hooks/useMenuAnimation.ts 的 MENU_SWAP_MS 同步（卸载时机）。 */
+.pop-in {
+  animation: pop-in 160ms ease-out;
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(.96);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.pop-out {
+  animation: pop-out 160ms ease-in forwards;
+}
+
+@keyframes pop-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  to {
+    opacity: 0;
+    transform: translateY(-4px) scale(.96);
+  }
+}
+
+/* 浮层背后的点击关闭遮罩：淡入淡出；overlay-out 附 pointer-events-none
+   保证收场期间点不到底下正在退出的层。 */
+.overlay-in {
+  animation: overlay-fade 160ms ease-out;
+}
+
+.overlay-out {
+  animation: overlay-fade 160ms ease-in forwards;
+  pointer-events: none;
+}
+
+@keyframes overlay-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+/* ============ 全屏覆盖层 滑入/滑出（设置页 / 用量统计页）============
+   从右侧滑入 + 淡入；收场反向播放。duration 与
+   hooks/useOverlayTransition.ts 的 OVERLAY_DURATION 同步（280ms）。 */
+.overlay-slide-in {
+  animation: overlay-slide-in 280ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.overlay-slide-out {
+  animation: overlay-slide-out 280ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  pointer-events: none;
+}
+
+@keyframes overlay-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(40px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes overlay-slide-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+
+  to {
+    opacity: 0;
+    transform: translateX(40px);
+  }
+}
+
+/* ============ 模态弹窗 缩放弹入/弹出（定时任务 / 归档会话 / 赛马配置）============
+   中心缩放 + 淡入淡出；duration 与 MODAL_DURATION 同步（200ms）。
+   遮罩用 overlay-fade-in / overlay-fade-out 配合。 */
+.modal-scale-in {
+  animation: modal-scale-in 200ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.modal-scale-out {
+  animation: modal-scale-out 200ms ease-in forwards;
+  pointer-events: none;
+}
+
+.overlay-fade-in {
+  animation: overlay-fade 200ms ease-out;
+}
+
+.overlay-fade-out {
+  animation: overlay-fade 200ms ease-in reverse forwards;
+  pointer-events: none;
+}
+
+@keyframes modal-scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes modal-scale-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+
+  to {
+    opacity: 0;
+    transform: scale(0.95) translateY(8px);
+  }
+}
+
 /* Right-panel slide-in (sidechat / plan preview) */
 .panel-in {
   animation: panel-in 220ms ease-out;
+}
+
+/* 侧栏 搜索面板 ↔ 会话列表 交叉切换：进入面板淡入 + 轻微上浮（与
+   pane-out 时距一致，Sidebar usePaneSwap 的 SWAP_MS 负责卸载时机） */
+.pane-in {
+  animation: pane-in 200ms ease-out;
+}
+
+@keyframes pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 离开面板淡出 + 轻微下沉；动画结束后由 usePaneSwap 卸载 */
+.pane-out {
+  animation: pane-out 200ms ease-out forwards;
+}
+
+@keyframes pane-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  to {
+    opacity: 0;
+    transform: translateY(6px);
+  }
 }
 
 @keyframes panel-in {
@@ -550,6 +784,84 @@ input[type='number']::-webkit-inner-spin-button {
   to {
     opacity: 1;
     transform: translateX(0);
+  }
+}
+
+/* ============ 侧栏分组 折叠/展开（Workspaces / Projects / Chats）============
+   grid-template-rows 0fr→1fr 实现高度平滑动画（无需固定 max-height）。
+   内层 min-h-0 + overflow-hidden 配合 grid 行收缩。
+   注意：不要加 opacity 过渡——侧栏频繁重渲染（会话状态变更等 store 更新）时，
+   opacity 0→1 过渡会被样式重算意外重播，导致分组内容闪烁。
+   grid-template-rows 0fr 配合 overflow:hidden 已足够隐藏折叠内容，无需 opacity。 */
+.group-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease-out;
+}
+
+.group-collapse.expanded {
+  grid-template-rows: 1fr;
+}
+
+.group-collapse > .group-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+  /* grid-template-rows 过渡触发 layout（非 compositor 属性），contain 隔离
+     重排范围——内层子树的 layout 变化不向外层冒泡，减少每帧重排开销。 */
+  contain: layout style;
+}
+
+/* ============ 主视图淡入（NewSessionView / MissionControl / ChatView / RaceView）============
+   主内容区域视图切换时轻柔淡入，不影响已渲染的内容。 */
+.view-enter {
+  animation: view-enter 220ms ease-out;
+}
+
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ============ RightDock tab 条 开合（新增 tab 滑入 / 关闭 tab 滑出）============
+   新 tab 从右轻滑入 + 淡入；关闭时反向播放（RightDock 延迟卸载 160ms 后
+   才真正移除，与 tab-out 时长同步）。 */
+.tab-in {
+  animation: tab-in 160ms ease-out;
+}
+
+.tab-out {
+  animation: tab-out 160ms ease-in forwards;
+  pointer-events: none;
+}
+
+@keyframes tab-in {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes tab-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+
+  to {
+    opacity: 0;
+    transform: translateX(8px);
   }
 }
 
@@ -952,4 +1264,31 @@ input[type='number']::-webkit-inner-spin-button {
 .search-flash {
   animation: search-flash-pulse 2s ease-out;
   border-radius: 0.5rem;
+}
+
+/* ============ 控制中边缘发光（browser/computer use 执行期提示）============
+   工具执行期间屏幕四周浮现品牌金脉冲阴影，提示「程序正在自动控制」。
+   pointer-events-none 不挡交互；z-[90] 低于启动蒙层(100)与弹层。
+   用 box-shadow inset 画四边光晕（不占布局、不裁剪内容），脉冲 1.6s 呼吸。 */
+.control-glow-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  pointer-events: none;
+  animation: control-glow-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes control-glow-pulse {
+  0%, 100% {
+    box-shadow:
+      inset 0 0 0 2px color-mix(in srgb, var(--brand-star) 60%, transparent),
+      inset 0 0 18px 3px color-mix(in srgb, var(--brand-star) 30%, transparent),
+      inset 0 0 50px 6px color-mix(in srgb, var(--brand-star) 12%, transparent);
+  }
+  50% {
+    box-shadow:
+      inset 0 0 0 2px color-mix(in srgb, var(--brand-star) 85%, transparent),
+      inset 0 0 30px 5px color-mix(in srgb, var(--brand-star) 55%, transparent),
+      inset 0 0 72px 10px color-mix(in srgb, var(--brand-star) 28%, transparent);
+  }
 }

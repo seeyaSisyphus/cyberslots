@@ -21,7 +21,7 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('十个原语齐备且每个都带 tier', () => {
+  it('十一个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'click',
@@ -32,6 +32,7 @@ describe('工具清单与分级元数据', () => {
       'list_pages',
       'navigate_page',
       'scroll_page',
+      'select_page',
       'snapshot',
       'take_screenshot',
     ]);
@@ -43,6 +44,7 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('find')!.tier).toBe('read');
     expect(toolDef('take_screenshot')!.tier).toBe('read');
     expect(toolDef('list_pages')!.tier).toBe('read');
+    expect(toolDef('select_page')!.tier).toBe('read');
     expect(toolDef('navigate_page')!.tier).toBe('navigate');
     for (const n of ['click', 'fill', 'fill_form', 'scroll_page', 'evaluate_script']) {
       expect(toolDef(n)!.tier).toBe('write');

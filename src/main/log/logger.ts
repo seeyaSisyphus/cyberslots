@@ -13,13 +13,13 @@
  * - 级别：debug（默认不落盘，CS_LOG_LEVEL=debug 开启）/ info / warn / error。
  * - 同步落盘（appendFileSync）：崩溃前不丢日志优先于极致性能；
  *   调用侧务必只记摘要、不记高频大数据（text.delta 等事件流禁止入日志）。
- * - 保留期 RETENTION_DAYS 天，启动时清理过期分片。
+ * - 保留期 logRetentionDays 天（默认 14，可在存储设置改），启动与设置变更时清理过期分片。
  * - 脱敏：data 中 key/token/secret/password/authorization 字段递归打码。
  * - 日志系统自身故障绝不外抛（写盘失败只 console 提示一次）。
  */
 
 import { app } from 'electron';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -37,7 +37,8 @@ export interface RendererLogEntry {
   err?: { name?: string; message: string; stack?: string };
 }
 
-const RETENTION_DAYS = 14;
+/** 日志保留天数（默认 14）；由 settings.logRetentionDays 在启动后注入。 */
+let retentionDays = 14;
 /** data 序列化长度上限 —— 超长说明调用侧误把正文塞进了日志，截断自保。 */
 const DATA_MAX_CHARS = 4096;
 const LEVEL_ORDER: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
@@ -144,7 +145,16 @@ function record(
 ): void {
   if (stream === 'main') mirror(level, scope, msg, data, err);
   if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) return;
-  writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), buildLine(ts, level, scope, msg, data, err));
+  // logDir() 在 app ready 前/非 electron 环境（单测）会抛 —— 「自身故障绝不
+  // 外抛」覆盖路径求值本身，不只 writeLine 内部。
+  try {
+    writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), buildLine(ts, level, scope, msg, data, err));
+  } catch (err) {
+    if (!writeFailureReported) {
+      writeFailureReported = true;
+      console.error('[log] write failed (further failures muted):', err);
+    }
+  }
 }
 
 /** 主进程日志入口。scope 建议分层：app.startup / session / engine.codex /
@@ -166,27 +176,52 @@ export function writeRendererLogs(entries: RendererLogEntry[]): void {
     const level: LogLevel = e.level in LEVEL_ORDER ? e.level : 'info';
     if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) continue;
     const ts = typeof e.ts === 'number' ? new Date(e.ts) : new Date();
-    writeLine(join(logDir(), `renderer-${dayKey(ts)}.jsonl`), buildLine(ts, level, e.scope, e.msg, e.data, e.err));
+    try {
+      writeLine(join(logDir(), `renderer-${dayKey(ts)}.jsonl`), buildLine(ts, level, e.scope, e.msg, e.data, e.err));
+    } catch {
+      /* 同 record：路径求值失败不外抛 */
+    }
   }
 }
 
-/** 清理 RETENTION_DAYS 之前的分片（仅本系统 main-/renderer- 前缀，不碰
- *  compat-audit.jsonl —— 它是审计样本库，生命周期独立）。 */
-function sweepOldShards(): void {
+/** 注入日志保留天数（1–365 取整钳制）；来自 settings.logRetentionDays。 */
+export function setLogRetentionDays(days: number): void {
+  retentionDays = typeof days === 'number' && Number.isFinite(days) ? Math.max(1, Math.min(365, Math.round(days))) : 14;
+}
+
+/** 清理 retentionDays 之前的分片（仅本系统 main-/renderer- 前缀，不碰
+ *  compat-audit.jsonl —— 它是审计样本库，生命周期独立）。幂等：重复调用
+ *  不再删额外分片。返回本次删除的分片数（供调用侧提示）。 */
+export function sweepOldShards(): number {
+  let swept = 0;
+  let names: string[];
   try {
-    const cutoff = new Date();
-    cutoff.setDate(cutoff.getDate() - RETENTION_DAYS);
-    const cutoffKey = dayKey(cutoff);
-    for (const name of readdirSync(logDir())) {
-      const m = /^(main|renderer)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
-      if (m && m[2] && m[2] < cutoffKey) {
-        unlinkSync(join(logDir(), name));
-        mirror('info', 'log', `swept old shard: ${name}`);
-      }
-    }
+    names = readdirSync(logDir());
   } catch (err) {
     console.error('[log] sweep failed:', err);
+    return 0;
   }
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - retentionDays);
+  const cutoffKey = dayKey(cutoff);
+  for (const name of names) {
+    // 文件名全匹配白名单 + 日期阈值：只认本程序自产的分片名，其余一律跳过。
+    const m = /^(main|renderer)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
+    if (!m || !m[2] || !(m[2] < cutoffKey)) continue;
+    const target = join(logDir(), name);
+    try {
+      // lstat 不跟随符号链接：目录 / 符号链接一律跳过，只删普通文件，
+      // 杜绝「logs 下被放同名链接/目录指向别处」被误删。
+      if (!lstatSync(target).isFile()) continue;
+      unlinkSync(target);
+      swept += 1;
+      mirror('info', 'log', `swept old shard: ${name}`);
+    } catch (err) {
+      // 单个分片失败（被占用 / 已被并发删除）不影响其余分片的清理。
+      console.error('[log] sweep shard failed:', name, err);
+    }
+  }
+  return swept;
 }
 
 /** 启动初始化：建目录、清旧分片、写启动行。必须在 app ready 之后调用。 */

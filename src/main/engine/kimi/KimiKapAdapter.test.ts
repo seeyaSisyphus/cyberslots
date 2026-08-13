@@ -103,3 +103,114 @@ describe('KimiKapAdapter 模式两轴正交', () => {
     await adapter.dispose();
   });
 });
+
+// ---------------------------------------------------------------- buildContent
+
+/**
+ * buildContent 配额制回归锚点 —— kap-server JSON body 上限 1MiB（fastify
+ * 默认 bodyLimit，超限 50001 整回合拒收）：小图照常内联；撑破配额的图改走
+ * /files 上传 + {kind:'file', file_id} 引用（服务端同一条
+ * compressImageForModel 管线，像素零损失）；上传失败退化路径附注；超长正文
+ * 落盘临时文件换读取指引。
+ */
+import { mkdtempSync, readdirSync, readFileSync as readFile, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+type ContentInternals = {
+  buildContent(text: string, attachments?: string[]): Promise<Json[]>;
+  uploadFile(path: string): Promise<{ id: string; name: string; media_type: string; size: number }>;
+};
+
+function makeContentAdapter(upload?: (path: string) => Promise<{ id: string; name: string; media_type: string; size: number }>) {
+  const adapter = new KimiKapAdapter({ host: {} as KapServerHost, cwd: '.' }, () => undefined);
+  const internals = adapter as unknown as ContentInternals;
+  const uploads: string[] = [];
+  internals.uploadFile = async (path) => {
+    uploads.push(path);
+    if (upload) return upload(path);
+    return { id: `up-${uploads.length}`, name: path.split(/[\/]/).pop() ?? 'f', media_type: 'image/png', size: 1 };
+  };
+  return { adapter, as: internals, uploads };
+}
+
+describe('KimiKapAdapter buildContent 配额制（50001 修复）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kap-content-'));
+  const putPng = (name: string, bytes: number): string => {
+    const p = join(dir, name);
+    writeFileSync(p, Buffer.alloc(bytes, 7));
+    return p;
+  };
+
+  it('小图内联 base64，不走上传', async () => {
+    const { as, uploads } = makeContentAdapter();
+    const p = putPng('small.png', 10 * 1024);
+    const blocks = await as.buildContent('hi', [p]);
+    expect(blocks[0]).toEqual({ type: 'text', text: 'hi' });
+    expect(blocks[1]).toEqual({
+      type: 'image',
+      source: { kind: 'base64', media_type: 'image/png', data: readFile(p).toString('base64') },
+    });
+    expect(uploads).toEqual([]);
+  });
+
+  it('单张大图超配额 → /files 上传 + kind:file 引用', async () => {
+    const { as, uploads } = makeContentAdapter();
+    const p = putPng('big.png', 800 * 1024);
+    const blocks = await as.buildContent('hi', [p]);
+    expect(blocks[0]).toEqual({ type: 'text', text: 'hi' });
+    expect(blocks[1]).toEqual({ type: 'image', source: { kind: 'file', file_id: 'up-1' } });
+    expect(uploads).toEqual([p]);
+  });
+
+  it('多张图按累积预算：第一张内联、第二张转上传', async () => {
+    const { as, uploads } = makeContentAdapter();
+    const a = putPng('a.png', 500 * 1024);
+    const b = putPng('b.png', 500 * 1024);
+    const blocks = await as.buildContent('hi', [a, b]);
+    expect(blocks[1]?.type).toBe('image');
+    expect((blocks[1]?.source as Json).kind).toBe('base64');
+    expect(blocks[2]).toEqual({ type: 'image', source: { kind: 'file', file_id: 'up-1' } });
+    expect(uploads).toEqual([b]);
+  });
+
+  it('大图上传失败 → 退化路径附注，不丢附件信息', async () => {
+    const { as } = makeContentAdapter(async () => {
+      throw new Error('boom');
+    });
+    const p = putPng('fail.png', 800 * 1024);
+    const blocks = await as.buildContent('hi', [p]);
+    expect(blocks).toHaveLength(1);
+    expect(String((blocks[0] as Json).text)).toContain(`[附件] ${p}`);
+  });
+
+  it('非图片附件照常走 /files file 块', async () => {
+    const { as, uploads } = makeContentAdapter();
+    const p = join(dir, 'doc.pdf');
+    writeFileSync(p, Buffer.alloc(1024, 1));
+    const blocks = await as.buildContent('hi', [p]);
+    expect(uploads).toEqual([p]);
+    expect((blocks[1] as Json).type).toBe('file');
+    expect((blocks[1] as Json).file_id).toBe('up-1');
+  });
+
+  it('超长正文落盘临时文件 + 指引含路径，文件内容完整', async () => {
+    const { as } = makeContentAdapter();
+    const payloadDir = join(tmpdir(), 'cyberslots-kap-payloads');
+    let before: string[] = [];
+    try {
+      before = readdirSync(payloadDir);
+    } catch {
+      /* 目录可能尚未创建 */
+    }
+    const text = '日'.repeat(320 * 1024); // ~960KB UTF-8
+    const blocks = await as.buildContent(text, undefined);
+    expect(blocks).toHaveLength(1);
+    const note = String((blocks[0] as Json).text);
+    expect(note).toContain('prompt-');
+    const created = readdirSync(payloadDir).filter((n) => !before.includes(n));
+    expect(created).toHaveLength(1);
+    expect(readFile(join(payloadDir, created[0]!), 'utf8')).toBe(text);
+    rmSync(join(payloadDir, created[0]!), { force: true });
+  });
+});

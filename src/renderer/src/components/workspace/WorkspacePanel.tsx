@@ -145,7 +145,9 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
       )}
 
       <aside className="flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width: treeWidth }}>
-        <div className="min-h-0 flex-1">
+        {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画
+            （FileTree/ChangesList 本就随三元切换卸载重挂，动画不引入额外状态损失） */}
+        <div key={tab} className="panel-in h-full min-h-0">
           {tab === 'files' ? (
             <FileTree roots={roots} activePath={activePath} onOpenFile={(p) => { setOpenDiff(null); setOpenFile(p); }} />
           ) : (
@@ -339,7 +341,7 @@ function ChangesList({
                   {t('wsSessionsBadge', { n: c.sessions })}
                 </span>
               )}
-              <span className="font-mono text-[11px] text-ok">+{c.adds}</span>
+              <span className="relative -top-px font-mono text-[11px] text-ok">+{c.adds}</span>
               <span className="font-mono text-[11px] text-err">-{c.dels}</span>
             </button>
             {c.status === 'accepted' ? (

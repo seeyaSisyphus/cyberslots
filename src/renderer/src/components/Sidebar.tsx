@@ -20,11 +20,12 @@ import {
   FolderGit2,
   FolderOpen,
   FolderPlus,
-  GitBranch,
   Languages,
   LayoutDashboard,
   Moon,
   Pencil,
+  Pin,
+  PinOff,
   Plus,
   Search,
   Settings,
@@ -44,10 +45,15 @@ import { BrandMark, BrandSpinner } from './brand';
 import DotMenu from './DotMenu';
 import SearchPanel from './SearchPanel';
 import { useEscClose } from '../hooks/useEscClose';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { CollapsibleGroup } from './CollapsibleGroup';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
 const GROUP_VISIBLE_LIMIT = 10;
+/** 搜索面板 ↔ 会话列表 入场/离场动画时长（ms），与 CSS pane-in/pane-out 同步。 */
+const SWAP_MS = 200;
+
 
 /** 归档拦截：会话正在跑，或名下有进行中的赛马（被打断的不算）。
  *  非响应式取快照 — 批量归档与点击时兜底用；行内按钮的反应式
@@ -89,6 +95,25 @@ function useEdgeFade(): { ref: React.RefObject<HTMLElement>; cls: string } {
   return { ref, cls };
 }
 
+/** 搜索面板 ↔ 会话列表 交叉切换状态机：目标面板立即上屏（pane-in），离开的
+ *  面板保留 SWAP_MS 播放收场动画（pane-out + pointer-events-none）后卸载，
+ *  双向切换都能看到过渡。往返快速切换时旧计时被清、以最新方向收场。 */
+function usePaneSwap(showSearch: boolean): { panel: 'search' | 'nav'; leaving: 'search' | 'nav' | null } {
+  const [panel, setPanel] = useState<'search' | 'nav'>(showSearch ? 'search' : 'nav');
+  const [leaving, setLeaving] = useState<'search' | 'nav' | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => {
+    const target: 'search' | 'nav' = showSearch ? 'search' : 'nav';
+    if (target === panel) return;
+    setLeaving(panel);
+    setPanel(target);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setLeaving(null), SWAP_MS);
+  }, [showSearch, panel]);
+  useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
+  return { panel, leaving };
+}
+
 export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
@@ -101,6 +126,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const [wsDialog, setWsDialog] = useState<{ open: boolean; editing: WorkspaceInfo | null }>({ open: false, editing: null });
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const setSearchOpen = (v: boolean): void => useChatStore.setState({ sidebarSearchOpen: v });
+  const { panel, leaving } = usePaneSwap(searchOpen);
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
@@ -125,6 +151,39 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const [wsCollapsed, setWsCollapsed] = useState(false);
   const [projCollapsed, setProjCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
+  // 固定对话置顶组 — 无固定会话时整组不渲染（codex 同款：没 pin 就不占位）。
+  const [pinCollapsed, setPinCollapsed] = useState(false);
+  // 侧栏定位请求（通知跳转等导航场景）：退出搜索面板、展开目标所在顶层分组
+  // （只动包含目标的那一组），然后等展开动画/重渲染完成后滚动到该行。
+  const reveal = useChatStore((s) => s.sidebarReveal);
+  const revealHandled = useRef(0);
+  const revealScrollTimer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => () => clearTimeout(revealScrollTimer.current), []);
+  useEffect(() => {
+    if (!reveal || reveal.nonce === revealHandled.current) return;
+    revealHandled.current = reveal.nonce;
+    const id = reveal.sessionId;
+    // 搜索面板会顶掉会话列表 —— 定位意图优先，退出搜索。
+    if (useChatStore.getState().sidebarSearchOpen) useChatStore.setState({ sidebarSearchOpen: false });
+    if (groups.pinned.some((m) => m.id === id)) setPinCollapsed(false);
+    if (groups.workspaces.some((g) => g.sessions.some((m) => m.id === id))) setWsCollapsed(false);
+    if (groups.projects.some((g) => g.sessions.some((m) => m.id === id))) setProjCollapsed(false);
+    if (groups.chats.some((m) => m.id === id)) setChatCollapsed(false);
+    // 滚动时机：CollapsibleGroup 展开动画 200ms + 分页放大/归档还原的重渲染。
+    // 找不到（被筛选器滤掉 / 不入侧栏的会话）重试几轮后静默放弃。
+    // 计时器挂 ref 而非 effect cleanup：groups 变化引发的重跑不应取消在途重试。
+    clearTimeout(revealScrollTimer.current);
+    let tries = 0;
+    const attempt = (): void => {
+      const el = listFade.ref.current?.querySelector(`[data-session-id="${CSS.escape(id)}"]`);
+      if (el) {
+        el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+        return;
+      }
+      if (++tries < 8) revealScrollTimer.current = setTimeout(attempt, 75);
+    };
+    revealScrollTimer.current = setTimeout(attempt, 240);
+  }, [reveal, groups, listFade.ref]);
   const quickNewChat = (engine: EngineId): void => void createSession({ engine, cwd: '' });
   const quickNewProject = async (engine: EngineId): Promise<void> => {
     const dir = await window.cyberslots.dialogPickFolder();
@@ -136,9 +195,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       className={`flex w-64 shrink-0 flex-col ${overlay ? 'h-full rounded-r-2xl bg-bg-canvas' : 'bg-transparent'
         }`}
     >
-      {/* 新会话 + 总控制台 + 小节工具条 — pt-1.5 让按钮中心与右侧 h-12 对话标题行同高（y=64）；
-          px-4 与 SESSIONS 行对齐：右缘同落 240px，卡片左缘落 16px 竖线 */}
-      <div className="flex items-center gap-1.5 px-4 pb-1 pt-1.5">
+      {/* 新会话 + 总控制台 — Plus 图标左缘对齐下方 Folder 图标（均 16px from sidebar left）：
+          8(px-2) + 1(border) + 7(pl) = 16；加号左右等距 = 1+7 = 8 = gap-2。 */}
+      <div className="flex items-center gap-1.5 px-2 pb-1 pt-1.5">
         <button
           onClick={() => {
             // 新建对话落地页也是导航 —— 退出赛马全屏视图（赛马后台继续）。
@@ -148,16 +207,16 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             raceStore.closeRace();
             useChatStore.setState({ activeSessionId: null, dashboardOpen: false });
           }}
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg-panel pl-[7px] pr-3 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
         >
           <Plus size={14} /> {t('newSession')}
         </button>
-        {/* 总控制台入口 — 幽灵图标钮（与搜索/筛选同款的 p-1 小钮，图标右缘
-            与 SESSIONS 行按钮对齐）；待办数角标常驻可见 */}
+        {/* 总控制台入口 — p-1 小钮，图标右缘与 SESSIONS 行过滤按钮纵向对齐（同 pr-2）。
+            -ml-[3px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘。 */}
         <button
           title={t('mcTitle')}
           onClick={() => useChatStore.getState().openDashboard()}
-          className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          className="relative -ml-[3px] flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           <LayoutDashboard size={15} />
           {inboxCount > 0 && (
@@ -167,10 +226,11 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           )}
         </button>
       </div>
-      {/* SESSIONS 标题行 + 搜索/筛选 */}
-      <div className="flex items-center justify-between px-4 pb-1 pt-2.5">
+      {/* SESSIONS 标题行 + 搜索/筛选 — pr-2 与上方新会话行同右边距，
+          gap-1 使搜索按钮右缘与新会话按钮右缘纵向对齐（8+22+4=34px = 总控台偏移量）。 */}
+      <div className="flex items-center justify-between pl-4 pr-2 pb-1 pt-2.5">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Sessions</span>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-1">
           <button
             title={`${t('search')} (Ctrl+F)`}
             onClick={() => setSearchOpen(!searchOpen)}
@@ -182,44 +242,74 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         </div>
       </div>
 
-      {/* 分组滚动区 — 上下边缘按滚动位置渐隐，与底部功能区淡出衔接而非硬切 */}
-      {searchOpen ? (
-        <SearchPanel onClose={() => setSearchOpen(false)} />
-      ) : (
-        <>
-          {/* 分组滚动区 — 上下边缘按滚动位置渐隐，与底部功能区淡出衔接而非硬切 */}
-          <nav ref={listFade.ref} className={`scroll-quiet flex-1 overflow-y-auto px-2 pb-2 ${listFade.cls}`}>
-            <GroupHeader label={t('workspaces')} addTitle={t('newWorkspace')} onAdd={() => setWsDialog({ open: true, editing: null })} collapsed={wsCollapsed} onToggle={() => setWsCollapsed(!wsCollapsed)} />
-            {!wsCollapsed && (groups.workspaces.length === 0
-              ? <EmptyHint />
-              : groups.workspaces.map(({ workspace, sessions: list }) => (
-                <WorkspaceGroup
-                  key={workspace.id}
-                  workspace={workspace}
-                  sessions={list}
-                  activeSessionId={activeSessionId}
-                  onSelect={selectSession}
-                  onEdit={() => setWsDialog({ open: true, editing: workspace })}
-                />
-              ))
+      {/* 搜索面板 ↔ 会话列表 — absolute 叠层交叉切换：进入面板立即上屏（pane-in），
+          离开面板保留 SWAP_MS 播放收场动画（pane-out + pointer-events-none）后卸载，
+          双向切换都有过渡。 */}
+      <div className="relative min-h-0 flex-1">
+        {(panel === 'nav' || leaving === 'nav') && (
+          <nav
+            ref={listFade.ref}
+            className={`absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2 ${listFade.cls} ${
+              leaving === 'nav' ? 'pane-out pointer-events-none' : leaving !== null ? 'pane-in' : ''
+            }`}
+          >
+            {groups.pinned.length > 0 && (
+              <>
+                <GroupHeader label={t('pinnedChats')} collapsed={pinCollapsed} onToggle={() => setPinCollapsed(!pinCollapsed)} />
+                <CollapsibleGroup expanded={!pinCollapsed}>
+                  <ArrangedRows rows={arrange(groups.pinned, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
+                </CollapsibleGroup>
+              </>
             )}
+
+            <GroupHeader label={t('workspaces')} addTitle={t('newWorkspace')} onAdd={() => setWsDialog({ open: true, editing: null })} collapsed={wsCollapsed} onToggle={() => setWsCollapsed(!wsCollapsed)} />
+            <CollapsibleGroup expanded={!wsCollapsed}>
+              {groups.workspaces.length === 0
+                ? <EmptyHint />
+                : groups.workspaces.map(({ workspace, sessions: list }) => (
+                  <WorkspaceGroup
+                    key={workspace.id}
+                    workspace={workspace}
+                    sessions={list}
+                    allSessions={sessions}
+                    activeSessionId={activeSessionId}
+                    onSelect={selectSession}
+                    onEdit={() => setWsDialog({ open: true, editing: workspace })}
+                    reveal={reveal}
+                  />
+                ))
+              }
+            </CollapsibleGroup>
 
             <GroupHeader label={t('projects')} addTitle={t('newProject')} onAddEngine={(engine) => void quickNewProject(engine)} collapsed={projCollapsed} onToggle={() => setProjCollapsed(!projCollapsed)} />
-            {!projCollapsed && (groups.projects.length === 0
-              ? <EmptyHint />
-              : groups.projects.map(({ cwd, name, sessions: list }) => (
-                <ProjectGroup key={cwd} cwd={cwd} name={name} sessions={list} activeSessionId={activeSessionId} onSelect={selectSession} />
-              ))
-            )}
+            <CollapsibleGroup expanded={!projCollapsed}>
+              {groups.projects.length === 0
+                ? <EmptyHint />
+                : groups.projects.map(({ cwd, name, sessions: list }) => (
+                  <ProjectGroup key={cwd} cwd={cwd} name={name} sessions={list} allSessions={sessions} activeSessionId={activeSessionId} onSelect={selectSession} reveal={reveal} />
+                ))
+              }
+            </CollapsibleGroup>
 
             <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
-            {!chatCollapsed && (groups.chats.length === 0
-              ? <EmptyHint />
-              : <ArrangedRows rows={arrange(groups.chats)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} />
-            )}
+            <CollapsibleGroup expanded={!chatCollapsed}>
+              {groups.chats.length === 0
+                ? <EmptyHint />
+                : <ArrangedRows rows={arrange(groups.chats, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
+              }
+            </CollapsibleGroup>
           </nav>
-        </>
-      )}
+        )}
+        {(panel === 'search' || leaving === 'search') && (
+          <div
+            className={`absolute inset-0 flex flex-col overflow-hidden ${
+              leaving === 'search' ? 'pane-out pointer-events-none' : leaving !== null ? 'pane-in' : ''
+            }`}
+          >
+            <SearchPanel onClose={() => setSearchOpen(false)} />
+          </div>
+        )}
+      </div>
 
       {/* 左下角功能入口区 — 靠留白分隔，不用分隔线 */}
       <div className="px-2 pb-2 pt-2">
@@ -263,18 +353,26 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 // ------------------------------------------------------------- grouping
 
 interface Groups {
+  /** 固定对话 — 置顶区，排在 Workspaces 之前；从原分组（workspace/project/chat）移出。 */
+  pinned: SessionMeta[];
   workspaces: Array<{ workspace: WorkspaceInfo; sessions: SessionMeta[] }>;
   projects: Array<{ cwd: string; name: string; sessions: SessionMeta[] }>;
   chats: SessionMeta[];
 }
 
-function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo[], allSessions: SessionMeta[]): Groups {
+export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo[], allSessions: SessionMeta[]): Groups {
   const wsIds = new Set(workspaces.map((w) => w.id));
+  const pinned: SessionMeta[] = [];
   const chats: SessionMeta[] = [];
   const byWs = new Map<string, SessionMeta[]>();
   const byCwd = new Map<string, SessionMeta[]>();
 
   for (const s of sessions) {
+    // 固定的会话收纳进置顶组，不再占原分组（归类而非复制）。
+    if (s.pinned) {
+      pinned.push(s);
+      continue;
+    }
     if (s.workspaceId && wsIds.has(s.workspaceId)) {
       byWs.set(s.workspaceId, [...(byWs.get(s.workspaceId) ?? []), s]);
     } else if (s.chatMode === 'work') {
@@ -288,12 +386,13 @@ function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo[], all
   // cwd 集合与排序时间戳都从全量列表推导，谓词与上面的分组规则一致。
   const latestByCwd = new Map<string, number>();
   for (const s of allSessions) {
-    if (s.raceId || s.chatMode !== 'work' || (s.workspaceId && wsIds.has(s.workspaceId))) continue;
+    if (s.raceId || s.pinned || s.chatMode !== 'work' || (s.workspaceId && wsIds.has(s.workspaceId))) continue;
     if (!byCwd.has(s.cwd)) byCwd.set(s.cwd, []);
     latestByCwd.set(s.cwd, Math.max(latestByCwd.get(s.cwd) ?? 0, s.updatedAt));
   }
 
   return {
+    pinned,
     workspaces: workspaces.map((workspace) => ({ workspace, sessions: byWs.get(workspace.id) ?? [] })),
     projects: [...byCwd.entries()]
       .map(([cwd, list]) => ({ cwd, name: cwd.split(/[\\/]/).pop() ?? cwd, sessions: list }))
@@ -326,71 +425,91 @@ function applyFilter(sessions: SessionMeta[], f: SidebarFilter): SessionMeta[] {
   return [...out].sort((a, b) => (f.sort === 'created' ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
 }
 
-/** Order sessions so fork branches nest right under their parent.
- *  引擎切换链（chained）先折叠：父会话隐进最新叶子的「历史引擎分支」
- *  展开区，同一条对话在侧栏永远只占一行（视觉连续）。 */
+/** Order sessions so fork branches (including engine-switch chained branches)
+ *  nest under their nearest *visible* ancestor with depth+1 indentation.
+ *  子会话沿 parentId 链挂到最近一个仍可见的祖先下（父归档/被筛选隐藏时不提升
+ *  为一级）；整条祖先链都不可见才兜底 root。数据不动，父还原后自动缩回原位。
+ *  allSessions 仅用于沿链向上找最近可见祖先；锚点只在当前展示集里挑，跨组不拼。 */
 interface ArrangedRow {
   meta: SessionMeta;
   depth: number;
-  /** 被折叠进本行的引擎切换祖先（近 → 远），展开后可点回无损续聊。 */
-  chain?: SessionMeta[];
 }
 
-function arrange(sessions: SessionMeta[]): ArrangedRow[] {
-  const byId = new Map(sessions.map((s) => [s.id, s]));
-  // 有 chained 子分支的会话被其叶子接管，不再单独占行。
-  const hidden = new Set<string>();
-  for (const s of sessions) {
-    if (s.chained && s.parentId && byId.has(s.parentId)) hidden.add(s.parentId);
-  }
-  const chains = new Map<string, SessionMeta[]>();
-  const visible: SessionMeta[] = [];
-  for (const s of sessions) {
-    if (hidden.has(s.id)) continue;
-    // 沿 chained 链向上收集被折叠的祖先（近 → 远）。
-    const chain: SessionMeta[] = [];
-    let cursor: SessionMeta | undefined = s;
-    while (cursor?.chained && cursor.parentId) {
-      const parent = byId.get(cursor.parentId);
-      if (!parent) break;
-      chain.push(parent);
-      cursor = parent;
+export function arrange(sessions: SessionMeta[], allSessions: SessionMeta[]): ArrangedRow[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const byId = new Map(allSessions.map((s) => [s.id, s]));
+  const byParent = new Map<string, SessionMeta[]>();
+  const roots: SessionMeta[] = [];
+
+  /** Nearest visible ancestor still present in the display set; null = root. */
+  const nearestAncestor = (s: SessionMeta): string | null => {
+    let cur: string | undefined = s.parentId;
+    const seen = new Set<string>();
+    while (cur) {
+      if (seen.has(cur)) return null; // cycle in ancestry -> treat as root
+      seen.add(cur);
+      if (ids.has(cur)) return cur;
+      cur = byId.get(cur)?.parentId; // archived/filtered/absent -> keep walking up
     }
-    if (chain.length) chains.set(s.id, chain);
-    // 叶子在缩进树中顶替链根的位置：parentId 越过被折叠的祖先。
-    const effectiveParent = chain.length ? chain[chain.length - 1]!.parentId : s.parentId;
-    visible.push(effectiveParent === s.parentId ? s : { ...s, parentId: effectiveParent });
+    return null;
+  };
+
+  for (const s of sessions) {
+    const anchor = nearestAncestor(s);
+    if (anchor) byParent.set(anchor, [...(byParent.get(anchor) ?? []), s]);
+    else roots.push(s);
   }
 
-  const byParent = new Map<string, SessionMeta[]>();
-  const ids = new Set(visible.map((s) => s.id));
-  const roots: SessionMeta[] = [];
-  for (const s of visible) {
-    if (s.parentId && ids.has(s.parentId)) {
-      byParent.set(s.parentId, [...(byParent.get(s.parentId) ?? []), s]);
-    } else {
-      roots.push(s);
-    }
-  }
   const out: ArrangedRow[] = [];
-  const walk = (meta: SessionMeta, depth: number): void => {
-    out.push({ meta, depth, chain: chains.get(meta.id) });
-    for (const child of byParent.get(meta.id) ?? []) walk(child, Math.min(depth + 1, 3));
+  const walk = (meta: SessionMeta, depth: number, stack: Set<string>): void => {
+    if (stack.has(meta.id)) return; // defensive: break cycles in data
+    stack.add(meta.id);
+    out.push({ meta, depth });
+    for (const child of byParent.get(meta.id) ?? []) walk(child, Math.min(depth + 1, 3), stack);
+    stack.delete(meta.id);
   };
-  for (const r of roots) walk(r, 0);
+  for (const r of roots) walk(r, 0, new Set());
   return out;
 }
 
-/** 渲染 arrange() 的扁平行，并支持折叠嵌套子分支（普通 fork 父子嵌套，
- *  区别于引擎切换链自带的折叠入口）。父行左侧出现小箭头，
+/** 渲染 arrange() 的扁平行，并支持折叠嵌套子分支。父行左侧出现小箭头，
  *  点击收起/展开其全部后代；折叠态仅存内存，不持久化。 */
-function ArrangedRows({ rows, activeSessionId, onSelect, depthOffset = 0 }: {
+function ArrangedRows({ rows, activeSessionId, onSelect, depthOffset = 0, reveal = null }: {
   rows: ArrangedRow[];
   activeSessionId: string | null | undefined;
   onSelect: (id: string) => void;
   depthOffset?: number;
+  /** 侧栏定位请求：目标行被嵌套折叠遮住时展开其祖先链。 */
+  reveal?: { sessionId: string; nonce: number } | null;
 }): JSX.Element {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(new Set());
+  const revealHandled = useRef(0);
+  // 定位请求：目标在本组件行序列里才展开其祖先（只移除祖先 id，不动用户其他
+  // 折叠）。目标未渲染（分组分页切片外 / 被筛选）时不记 nonce，rows 变化后再试。
+  useEffect(() => {
+    if (!reveal || reveal.nonce === revealHandled.current) return;
+    const idx = rows.findIndex((r) => r.meta.id === reveal.sessionId);
+    if (idx < 0) return;
+    revealHandled.current = reveal.nonce;
+    const stack: { id: string; depth: number }[] = [];
+    let ancestors: string[] = [];
+    for (let i = 0; i <= idx; i++) {
+      const r = rows[i]!;
+      while (stack.length && stack[stack.length - 1]!.depth >= r.depth) stack.pop();
+      if (i === idx) {
+        ancestors = stack.map((s) => s.id);
+        break;
+      }
+      stack.push({ id: r.meta.id, depth: r.depth });
+    }
+    if (!ancestors.length) return;
+    setCollapsed((prev) => {
+      if (!ancestors.some((a) => prev.has(a))) return prev;
+      const next = new Set(prev);
+      for (const a of ancestors) next.delete(a);
+      return next;
+    });
+  }, [reveal, rows]);
   const toggleChildren = (id: string): void =>
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -416,7 +535,10 @@ function ArrangedRows({ rows, activeSessionId, onSelect, depthOffset = 0 }: {
           key={row.meta.id}
           meta={row.meta}
           depth={row.depth + depthOffset}
-          chain={row.chain}
+          // 分支判定用 arrange 的实时嵌套深度而非 meta.parentId：父归档或被筛选
+          // 器隐藏后挂到最近可见祖先下（仍 depth>0、当分支看待）；整链不可见才兜底
+          // root。字段不变、层级在变。
+          isBranch={row.depth > 0}
           active={row.meta.id === activeSessionId}
           onClick={() => onSelect(row.meta.id)}
           hasChildren={hasChildren}
@@ -579,15 +701,19 @@ function EmptyHint(): JSX.Element {
 function WorkspaceGroup({
   workspace,
   sessions,
+  allSessions,
   activeSessionId,
   onSelect,
   onEdit,
+  reveal = null,
 }: {
   workspace: WorkspaceInfo;
   sessions: SessionMeta[];
+  allSessions: SessionMeta[];
   activeSessionId: string | null;
   onSelect: (id: string) => void;
   onEdit: () => void;
+  reveal?: { sessionId: string; nonce: number } | null;
 }): JSX.Element {
   const t = useT();
   const removeWorkspace = useChatStore((s) => s.removeWorkspace);
@@ -597,6 +723,17 @@ function WorkspaceGroup({
   const hasSessions = useChatStore((s) => s.sessions.some((x) => x.workspaceId === workspace.id && !x.archived));
   const [expanded, setExpanded] = useState(true);
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const revealHandled = useRef(0);
+  // 定位请求：目标在本组则展开分组；落在「显示更多」分页切片外的把切片放大到包含它。
+  useEffect(() => {
+    if (!reveal || reveal.nonce === revealHandled.current) return;
+    const idx = arrange(sessions, allSessions).findIndex((r) => r.meta.id === reveal.sessionId);
+    if (idx < 0) return;
+    revealHandled.current = reveal.nonce;
+    setExpanded(true);
+    setVisibleCount((c) => Math.max(c, idx + 1));
+  }, [reveal, sessions, allSessions]);
 
   /** 归档本工作区全部未归档会话（取全量列表，不受侧栏筛选影响；
    *  进行中的跳过）。 */
@@ -609,7 +746,7 @@ function WorkspaceGroup({
 
   return (
     <div>
-      <div className="group flex items-center gap-1 rounded-md px-2 py-1 hover:bg-bg-hover">
+      <div className={`group flex items-center gap-1 rounded-md px-2 py-1 ${menuOpen ? 'bg-bg-hover' : 'hover:bg-bg-hover'}`}>
         <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
           {/* 文件夹开合即展开态（取代旋转箭头）；workspace 叠加 git 徽标区分 */}
           {expanded ? (
@@ -621,6 +758,7 @@ function WorkspaceGroup({
           <span className="shrink-0 text-[10px] text-ink-faint">×{workspace.folders.length}</span>
         </button>
         <DotMenu
+          onOpenChange={setMenuOpen}
           items={[
             { icon: <Pencil size={13} />, label: t('manageWorkspace'), onClick: onEdit },
             {
@@ -649,39 +787,41 @@ function WorkspaceGroup({
         <EnginePick
           title={t('newSession')}
           onPick={(engine) => void createSession({ engine, cwd: '', workspaceId: workspace.id })}
-          btnClass="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
-          iconSize={14}
+          btnClass="rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
+          iconSize={13}
           multiRootBadge={workspace.folders.length > 1}
         />
       </div>
-      {expanded && (() => {
-        const rows = arrange(sessions);
-        const hasMore = rows.length > visibleCount;
-        const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
-        const hiddenCount = rows.length - visibleCount;
-        return (
-          <>
-            <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={1} />
-            {hasMore ? (
-              <button
-                onClick={() => setVisibleCount((c) => c + GROUP_VISIBLE_LIMIT)}
-                className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 40 }}
-              >
-                {t('sidebarShowMore', { n: hiddenCount })}
-              </button>
-            ) : rows.length > GROUP_VISIBLE_LIMIT && (
-              <button
-                onClick={() => setVisibleCount(GROUP_VISIBLE_LIMIT)}
-                className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 40 }}
-              >
-                {t('sidebarShowLess')}
-              </button>
-            )}
-          </>
-        );
-      })()}
+      <CollapsibleGroup expanded={expanded}>
+        {(() => {
+          const rows = arrange(sessions, allSessions);
+          const hasMore = rows.length > visibleCount;
+          const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
+          const hiddenCount = rows.length - visibleCount;
+          return (
+            <>
+              <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={0} reveal={reveal} />
+              {hasMore ? (
+                <button
+                  onClick={() => setVisibleCount((c) => c + GROUP_VISIBLE_LIMIT)}
+                  className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                  style={{ paddingLeft: 32 }}
+                >
+                  {t('sidebarShowMore', { n: hiddenCount })}
+                </button>
+              ) : rows.length > GROUP_VISIBLE_LIMIT && (
+                <button
+                  onClick={() => setVisibleCount(GROUP_VISIBLE_LIMIT)}
+                  className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                  style={{ paddingLeft: 32 }}
+                >
+                  {t('sidebarShowLess')}
+                </button>
+              )}
+            </>
+          );
+        })()}
+      </CollapsibleGroup>
     </div>
   );
 }
@@ -690,14 +830,18 @@ function ProjectGroup({
   cwd,
   name,
   sessions,
+  allSessions,
   activeSessionId,
   onSelect,
+  reveal = null,
 }: {
   cwd: string;
   name: string;
   sessions: SessionMeta[];
+  allSessions: SessionMeta[];
   activeSessionId: string | null;
   onSelect: (id: string) => void;
+  reveal?: { sessionId: string; nonce: number } | null;
 }): JSX.Element {
   const t = useT();
   const convertProjectToWorkspace = useChatStore((s) => s.convertProjectToWorkspace);
@@ -715,6 +859,17 @@ function ProjectGroup({
   });
   const [expanded, setExpanded] = useState(true);
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const revealHandled = useRef(0);
+  // 定位请求：目标在本组则展开分组；落在「显示更多」分页切片外的把切片放大到包含它。
+  useEffect(() => {
+    if (!reveal || reveal.nonce === revealHandled.current) return;
+    const idx = arrange(sessions, allSessions).findIndex((r) => r.meta.id === reveal.sessionId);
+    if (idx < 0) return;
+    revealHandled.current = reveal.nonce;
+    setExpanded(true);
+    setVisibleCount((c) => Math.max(c, idx + 1));
+  }, [reveal, sessions, allSessions]);
 
   /** 归档本项目全部未归档会话 — 谓词与 groupSessions 的分组规则一致，
    *  取全量列表避免遭侧栏筛选器遮蔽；进行中的跳过。 */
@@ -755,7 +910,7 @@ function ProjectGroup({
 
   return (
     <div>
-      <div className="group flex items-center gap-1 rounded-md px-2 py-1 hover:bg-bg-hover">
+      <div className={`group flex items-center gap-1 rounded-md px-2 py-1 ${menuOpen ? 'bg-bg-hover' : 'hover:bg-bg-hover'}`}>
         <button onClick={() => setExpanded(!expanded)} title={cwd} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
           {expanded ? (
             <FolderOpen size={15} className="shrink-0 text-ink-soft" />
@@ -765,8 +920,10 @@ function ProjectGroup({
           <span className="min-w-0 truncate font-medium">{name}</span>
         </button>
         <DotMenu
+          onOpenChange={setMenuOpen}
           items={[
-            { icon: <FolderPlus size={13} />, label: t('convertToWorkspace'), onClick: () => void convert() },
+            {
+              icon: <FolderPlus size={13} />, label: t('convertToWorkspace'), onClick: () => void convert() },
             {
               icon: <Archive size={13} />,
               label: t('archiveAllChats'),
@@ -794,60 +951,73 @@ function ProjectGroup({
         <EnginePick
           title={t('newSession')}
           onPick={(engine) => void createSession({ engine, cwd })}
-          btnClass="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
-          iconSize={14}
+          btnClass="rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
+          iconSize={13}
         />
       </div>
-      {expanded && (() => {
-        const rows = arrange(sessions);
-        const hasMore = rows.length > visibleCount;
-        const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
-        const hiddenCount = rows.length - visibleCount;
-        return (
-          <>
-            <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={1} />
-            {hasMore ? (
-              <button
-                onClick={() => setVisibleCount((c) => c + GROUP_VISIBLE_LIMIT)}
-                className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 40 }}
-              >
-                {t('sidebarShowMore', { n: hiddenCount })}
-              </button>
-            ) : rows.length > GROUP_VISIBLE_LIMIT && (
-              <button
-                onClick={() => setVisibleCount(GROUP_VISIBLE_LIMIT)}
-                className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                style={{ paddingLeft: 40 }}
-              >
-                {t('sidebarShowLess')}
-              </button>
-            )}
-          </>
-        );
-      })()}
+      <CollapsibleGroup expanded={expanded}>
+        {(() => {
+          const rows = arrange(sessions, allSessions);
+          const hasMore = rows.length > visibleCount;
+          const visibleRows = hasMore ? rows.slice(0, visibleCount) : rows;
+          const hiddenCount = rows.length - visibleCount;
+          return (
+            <>
+              <ArrangedRows rows={visibleRows} activeSessionId={activeSessionId} onSelect={onSelect} depthOffset={0} reveal={reveal} />
+              {hasMore ? (
+                <button
+                  onClick={() => setVisibleCount((c) => c + GROUP_VISIBLE_LIMIT)}
+                  className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                  style={{ paddingLeft: 32 }}
+                >
+                  {t('sidebarShowMore', { n: hiddenCount })}
+                </button>
+              ) : rows.length > GROUP_VISIBLE_LIMIT && (
+                <button
+                  onClick={() => setVisibleCount(GROUP_VISIBLE_LIMIT)}
+                  className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                  style={{ paddingLeft: 32 }}
+                >
+                  {t('sidebarShowLess')}
+                </button>
+              )}
+            </>
+          );
+        })()}
+      </CollapsibleGroup>
     </div>
   );
 }
 
-function SessionRow({ meta, depth, active, onClick, chain, hasChildren, childrenCollapsed, onToggleChildren }: { meta: SessionMeta; depth: number; active: boolean; onClick: () => void; chain?: SessionMeta[]; hasChildren?: boolean; childrenCollapsed?: boolean; onToggleChildren?: () => void }): JSX.Element {
+function SessionRow({
+  meta,
+  depth,
+  isBranch,
+  active,
+  onClick,
+  hasChildren,
+  childrenCollapsed,
+  onToggleChildren,
+}: {
+  meta: SessionMeta;
+  depth: number;
+  /** 是否作为分支行渲染（arrange 实时嵌套深度 > 0）。 */
+  isBranch: boolean;
+  active: boolean;
+  onClick: () => void;
+  hasChildren?: boolean;
+  childrenCollapsed?: boolean;
+  onToggleChildren?: () => void;
+}): JSX.Element {
   const t = useT();
   const archiveSession = useChatStore((s) => s.archiveSession);
-  const selectSession = useChatStore((s) => s.selectSession);
-  const activeSessionId = useChatStore((s) => s.activeSessionId);
-  // 引擎切换链展开态：折叠的祖先分支（切换前的原生上下文，可点回无损续聊）。
-  const [chainOpen, setChainOpen] = useState(false);
-  // 另：当前活动会话是本行的隐藏祖先时默认自动展开，否则高亮无处落脚；
-  // 但用户可手动折叠（链徽标保持高亮作锚点），离开链内会话后折叠态复位。
-  const ancestorActive = !!chain?.some((a) => a.id === activeSessionId);
-  const [chainClosed, setChainClosed] = useState(false);
-  const chainShown = ancestorActive ? !chainClosed : chainOpen;
-  useEffect(() => {
-    if (!ancestorActive && chainClosed) setChainClosed(false);
-  }, [ancestorActive, chainClosed]);
   // 反应式拦截态：会话在跑 / 名下有进行中赛马（选择器返回布尔，不产生新引用）。
   const raceBusy = useRaceStore((s) => Object.values(s.races).some((g) => g.parentSessionId === meta.id && isRaceActive(g)));
-  const blocked = meta.status === 'running' || meta.status === 'starting' || raceBusy;
+  // 发送在途（消息已发出、引擎尚未回 starting/running）时 meta.status 可能仍是
+  // idle/closed —— 与总控台 SessionCard 的 dispatching 同源判定，按「启动中」展示，
+  // 避免误显「已完成/空闲」。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
+  const dispatching = useChatStore((s) => !!(s.sending[meta.id] || s.dispatching[meta.id]) && (meta.status === 'idle' || meta.status === 'closed'));
+  const blocked = meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
   // 名下赛马状态提示（会话自身空闲时兜底显示）：等用户处理
   // （裁判阶段等决策/定稿、被打断待恢复）优先于在跑；config/done 不提示。
   const raceHint = useRaceStore((s) => {
@@ -878,156 +1048,74 @@ function SessionRow({ meta, depth, active, onClick, chain, hasChildren, children
   };
 
   return (
-    <>
-      <div
-        onClick={onClick}
-        style={{ paddingLeft: `${8 + depth * 8}px` }}
-        className={`group flex cursor-pointer items-center gap-2 rounded-md py-1.5 pr-2 text-ui text-ink ${active ? 'bg-bg-active' : 'hover:bg-bg-hover'
-          }`}
-      >
-        {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
-            无子分支的行留同宽占位槽，保证各 depth 标题对齐、缩进层级可见。 */}
-        {hasChildren ? (
-          <button
-            title={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleChildren?.();
-            }}
-            className="flex w-4 shrink-0 items-center justify-center rounded text-ink-faint transition hover:bg-bg-active hover:text-ink"
-          >
-            <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
-          </button>
-        ) : (
-          <span className="w-4 shrink-0" />
-        )}
-        <span className="min-w-0 flex-1 truncate">{meta.title}</span>
-        {/* 引擎切换链入口：常驻小徽标（分支数），点开展示被折叠的历史引擎分支。 */}
-        {chain && chain.length > 0 && (
-          <button
-            title={chainShown ? t('chainCollapse') : t('chainExpand')}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (ancestorActive) setChainClosed((v) => !v);
-              else setChainOpen((v) => !v);
-            }}
-            className={`flex shrink-0 items-center gap-0.5 rounded-md px-1 py-0.5 text-[10px] tabular-nums transition ${chainShown || ancestorActive ? 'bg-bg-active text-ink' : 'text-ink-faint hover:bg-bg-active hover:text-ink'
-              }`}
-          >
-            <GitBranch size={11} />
-            {chain.length}
-          </button>
-        )}
-        {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
-            报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
-            未读（已完成未查看）金色实心点；否则显相对时间。 */}
-        <span className="flex shrink-0 items-center group-hover:hidden">
-          <RowIndicator meta={meta} raceHint={raceHint} />
-        </span>
-        <button
-          title={blocked ? t('archiveBlockedBusy') : confirming ? t('confirmArchive') : t('archive')}
-          onClick={onArchive}
-          disabled={blocked}
-          onMouseLeave={() => {
-            clearTimeout(timer.current);
-            setConfirming(false);
-          }}
-          className={`hidden rounded-md p-0.5 transition group-hover:block ${blocked
-              ? 'cursor-not-allowed text-ink-faint opacity-40'
-              : confirming
-                ? 'block bg-warn/15 text-warn'
-                : 'text-ink-faint hover:text-ink'
-            }`}
-        >
-          {confirming ? <Check size={13} /> : <Archive size={13} />}
-        </button>
-      </div>
-      {/* 展开的历史引擎分支（近 → 远）：每行 = 切换前的原生会话，点击回到
-          该引擎的完整原生上下文无损续聊。 */}
-      {chain && chainShown && (
-        <div className="relative">
-          {/* 缩进引导线：点击折叠整条链（徽标之外的第二个折叠入口）。
-              线位贴在链行图标列左缘（+13：1px 线经 w-2.5 居中后落在 +18，
-              图标列起于 +24，见 ChainBranchRow 的行距公式）。 */}
-          <button
-            title={t('chainCollapse')}
-            onClick={() => {
-              if (ancestorActive) setChainClosed(true);
-              else setChainOpen(false);
-            }}
-            style={{ left: `${8 + depth * 8 + 13}px` }}
-            className="group/guide absolute bottom-0.5 top-0.5 z-10 w-2.5"
-          >
-            <span className="mx-auto block h-full w-px bg-line transition group-hover/guide:bg-ink-faint" />
-          </button>
-          {chain.map((a) => (
-            <ChainBranchRow
-              key={a.id}
-              meta={a}
-              depth={depth}
-              active={a.id === activeSessionId}
-              onSelect={() => selectSession(a.id)}
-            />
-          ))}
-        </div>
-      )}
-    </>
-  );
-}
-
-/** 引擎切换链里的祖先分支行：点击可回到该引擎的原生上下文，也支持归档。
- *  归档走与主行相同的二段确认；祖先归档后从链中消失，叶子自动顶上。
- *  depth 传叶子行的深度：行距 = 父行标题列（8 基础 + 16 折叠槽 + 8 gap，
- *  与 SessionRow 的 w-4/gap-2 槽位联动，改 SessionRow 槽宽时同步此处）。 */
-function ChainBranchRow({ meta, depth, active, onSelect }: { meta: SessionMeta; depth: number; active: boolean; onSelect: () => void }): JSX.Element {
-  const t = useT();
-  const archiveSession = useChatStore((s) => s.archiveSession);
-  const raceBusy = useRaceStore((s) =>
-    Object.values(s.races).some((g) => g.parentSessionId === meta.id && isRaceActive(g))
-  );
-  const blocked = meta.status === 'running' || meta.status === 'starting' || raceBusy;
-  const [confirming, setConfirming] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
-
-  const onArchive = (e: React.MouseEvent): void => {
-    e.stopPropagation();
-    if (blocked) return;
-    if (!confirming) {
-      setConfirming(true);
-      timer.current = setTimeout(() => setConfirming(false), 3000);
-      return;
-    }
-    clearTimeout(timer.current);
-    void archiveSession(meta.id, true);
-  };
-
-  return (
     <div
-      onClick={onSelect}
-      style={{ paddingLeft: `${8 + depth * 8 + 24}px` }}
-      title={t('chainBranchHint')}
-      onMouseLeave={() => {
-        clearTimeout(timer.current);
-        setConfirming(false);
-      }}
-      className={`group flex cursor-pointer items-center gap-2 rounded-md py-1 pr-2 text-[11.5px] ${active ? 'bg-bg-active text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+      onClick={onClick}
+      data-session-id={meta.id}
+      style={{ paddingLeft: `${8 + depth * 8}px` }}
+      className={`group flex cursor-pointer items-baseline gap-2 rounded-md py-1.5 pr-2 text-ui text-ink ${active ? 'bg-bg-active' : 'hover:bg-bg-hover'
         }`}
     >
-      <EngineIcon engine={meta.engine} size={12} />
-      <span className="min-w-0 flex-1 truncate">{ENGINE_LABELS[meta.engine]}</span>
-      <span className="shrink-0 text-[10px] tabular-nums group-hover:hidden">{timeAgo(meta.updatedAt)}</span>
+      {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
+          无子分支的行留同宽占位槽，保证各 depth 标题对齐、缩进层级可见。 */}
+      {hasChildren ? (
+        <button
+          title={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleChildren?.();
+          }}
+          className="flex w-[15px] shrink-0 self-center items-center justify-center rounded text-ink-faint transition hover:bg-bg-active hover:text-ink"
+        >
+          <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
+        </button>
+      ) : (
+        <span className="w-[15px] shrink-0 self-center" />
+      )}
+      {/* 分支会话（fork/chained）前缀：会话显其 engine 图标，让用户在侧栏
+          任意位置一眼分辨该分支用的是哪台引擎（即便跨引擎切换，codex→kimi
+          的 chained fork 也各自带角标）。普通 root 会话不加，保持标题区干净；
+          group 头部 "..." 的 EnginePick 已能新建时定引擎，无需每行都标。
+          isBranch 由 ArrangedRows 按实时嵌套深度传入：父归档后被投影到最近
+          可见祖先下（仍显图标）；整链不可见才兜底 root（隐藏角标），与层级一致。
+          active 态下随父文本一同切到高亮色。 */}
+      {isBranch && (
+        <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
+      )}
+      <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
+          报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
+          未读（已完成未查看）金色实心点；否则显相对时间。 */}
+      <span className="flex shrink-0 self-center items-center group-hover:hidden">
+        <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
+      </span>
+      {meta.pinned && (
+        <button
+          title={t('unpinChat')}
+          onClick={(e) => {
+            e.stopPropagation();
+            void useChatStore.getState().pinSession(meta.id, false);
+          }}
+          className="hidden self-center rounded-md p-0.5 text-ink-faint transition group-hover:block hover:bg-bg-active hover:text-ink"
+        >
+          <PinOff size={13} />
+        </button>
+      )}
       <button
         title={blocked ? t('archiveBlockedBusy') : confirming ? t('confirmArchive') : t('archive')}
         onClick={onArchive}
         disabled={blocked}
-        className={`hidden shrink-0 rounded-md p-0.5 transition group-hover:block ${blocked
+        onMouseLeave={() => {
+          clearTimeout(timer.current);
+          setConfirming(false);
+        }}
+        className={`hidden self-center rounded-md p-0.5 transition group-hover:block ${blocked
             ? 'cursor-not-allowed text-ink-faint opacity-40'
             : confirming
               ? 'block bg-warn/15 text-warn'
               : 'text-ink-faint hover:text-ink'
           }`}
       >
-        {confirming ? <Check size={12} /> : <Archive size={12} />}
+        {confirming ? <Check size={13} /> : <Archive size={13} />}
       </button>
     </div>
   );
@@ -1037,12 +1125,18 @@ function ChainBranchRow({ meta, depth, active, onSelect }: { meta: SessionMeta; 
  *  红叹号=报错 / 金点=未读；空闲已读显示相对时间。会话自身空闲且名下
  *  有赛马时兜底提示赛马状态：黄问号=赛马等处理（待决策/定稿/恢复），
  *  spinner=赛马进行中。 */
-function RowIndicator({ meta, raceHint }: { meta: SessionMeta; raceHint: 'awaiting' | 'running' | null }): JSX.Element {
+function RowIndicator({ meta, raceHint, dispatching }: {
+  meta: SessionMeta;
+  raceHint: 'awaiting' | 'running' | null;
+  dispatching?: boolean;
+}): JSX.Element {
   const t = useT();
+  // 发送在途（引擎尚未回 starting/running）按「启动中」展示品牌三星动效。
+  if (dispatching) return <BrandSpinner size={15} className="shrink-0 text-[var(--brand-star)]" />;
   switch (meta.status) {
     case 'running':
     case 'starting':
-      return <BrandSpinner size={13} className="shrink-0 text-ink-soft" />;
+      return <BrandSpinner size={15} className="shrink-0 text-[var(--brand-star)]" />;
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
       return <CircleHelp size={14} className="shrink-0 animate-pulse text-warn" />;
@@ -1058,9 +1152,12 @@ function RowIndicator({ meta, raceHint }: { meta: SessionMeta; raceHint: 'awaiti
       if (raceHint === 'running')
         return (
           <span title={t('raceRunningTitle')} className="flex shrink-0 items-center">
-            <BrandSpinner size={13} className="text-ink-soft" />
+            <BrandSpinner size={15} className="text-[var(--brand-star)]" />
           </span>
         );
+      // 被打断：琥珀点（比「已完成未看」的蓝点语义更准）
+      if (meta.interrupted)
+        return <span title={t('interrupted')} className="h-2 w-2 shrink-0 rounded-full bg-warn" />;
       if (meta.unread) return <span title={t('unreadDoneTitle')} className="h-2 w-2 shrink-0 rounded-full bg-accent" />;
       return <span className="text-[10px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>;
   }
@@ -1073,6 +1170,7 @@ function FilterMenu(): JSX.Element {
   const filter = useChatStore((s) => s.filter);
   const [open, setOpen] = useState(false);
   useEscClose(open, () => setOpen(false));
+  const { menuOpen, leaving } = useMenuAnimation(open);
   const dirty = JSON.stringify(filter) !== JSON.stringify(DEFAULT_FILTER);
   const patch = (p: Partial<SidebarFilter>): void => useChatStore.setState({ filter: { ...filter, ...p } });
 
@@ -1093,10 +1191,12 @@ function FilterMenu(): JSX.Element {
       >
         <Filter size={14} />
       </button>
-      {open && (
+      {menuOpen && (
         <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute left-0 top-7 z-20 w-52 rounded-xl border border-line bg-bg-input py-1.5 shadow-lg">
+          <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+          <div className={`absolute left-0 top-7 z-20 w-52 rounded-xl border border-line bg-bg-input py-1.5 shadow-lg ${
+            leaving ? 'pop-out pointer-events-none' : 'pop-in'
+          }`}>
             <MenuSection label={t('sortBy')} />
             <MenuCheck label={t('sortUpdated')} checked={filter.sort === 'updated'} onClick={() => patch({ sort: 'updated' })} />
             <MenuCheck label={t('sortCreated')} checked={filter.sort === 'created'} onClick={() => patch({ sort: 'created' })} />
@@ -1159,6 +1259,7 @@ function GearMenu(): JSX.Element {
   );
   const [open, setOpen] = useState(false);
   useEscClose(open, () => setOpen(false));
+  const { menuOpen, leaving } = useMenuAnimation(open);
 
   return (
     <div className="relative">
@@ -1170,10 +1271,10 @@ function GearMenu(): JSX.Element {
         <Settings size={15} />
         {hasCompatIssues && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warn" />}
       </button>
-      {open && (
+      {menuOpen && (
         <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-8 right-0 z-20 w-44 rounded-xl border border-line bg-bg-input py-1.5 shadow-lg">
+          <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+          <div className={`absolute bottom-8 right-0 z-20 w-44 rounded-xl border border-line bg-bg-input py-1.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <SubMenu icon={<Languages size={13} />} label={t('language')}>
               {LANG_ITEMS.map((l) => (
                 <MenuCheck

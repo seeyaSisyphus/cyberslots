@@ -1,31 +1,75 @@
 /**
- * 系统 Chrome 解析 —— 受管浏览器只驱动作系统中已装的 Chrome/Edge
- * （playwright-core 不下载浏览器）。解析顺序：显式环境变量 CS_CHROME_PATH
- * → 各平台常见安装路径。找不到时抛错并在信息里引导用户配置
- * CS_CHROME_PATH（渲染层面板会把该错误展示出来）。
+ * 系统 Chrome/Edge 解析 —— 受管浏览器只驱动作系统中已装的 Chrome/Edge
+ * （playwright-core 不下载浏览器）；日常浏览器宿主还需要配套的默认 profile
+ * 目录（登录态所在）。本文件是「可执行文件 + profile 目录」配对清单的单一
+ * 真源：受管模式取 exe，日常模式取整对。
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-function candidates(): string[] {
+export interface BrowserSpec {
+  label: string;
+  exe: string;
+  /** 浏览器默认 profile 根目录（日常模式复用登录态）；自定义 exe 未知时为空。 */
+  profileDir: string;
+}
+
+/** 各平台常见安装位置 → (exe, 默认 profile 根)。解析顺序：显式
+ *  CS_CHROME_PATH → Chrome → Edge。 */
+function browserSpecs(): BrowserSpec[] {
+  const specs: BrowserSpec[] = [];
   const env = process.env.CS_CHROME_PATH;
-  const list = env ? [env] : [];
+  if (env) specs.push({ label: 'custom', exe: env, profileDir: '' });
+
+  const home = process.env.USERPROFILE || process.env.HOME || '';
+  const localAppData = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+
   if (process.platform === 'win32') {
-    for (const root of [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA]) {
-      if (root) list.push(join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    const chromeRoots = [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)'], process.env.LOCALAPPDATA];
+    for (const root of chromeRoots) {
+      if (!root) continue;
+      specs.push({
+        label: 'Chrome',
+        exe: join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+        profileDir: join(localAppData, 'Google', 'Chrome', 'User Data'),
+      });
     }
     // Edge 兜底（Chromium 内核，CDP 兼容；仍属「系统已装浏览器」）。
     for (const root of [process.env.PROGRAMFILES, process.env['PROGRAMFILES(X86)']]) {
-      if (root) list.push(join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'));
+      if (!root) continue;
+      specs.push({
+        label: 'Edge',
+        exe: join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+        profileDir: join(localAppData, 'Microsoft', 'Edge', 'User Data'),
+      });
     }
   } else if (process.platform === 'darwin') {
-    list.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
-    list.push('/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge');
+    specs.push(
+      {
+        label: 'Chrome',
+        exe: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        profileDir: join(home, 'Library', 'Application Support', 'Google', 'Chrome'),
+      },
+      {
+        label: 'Edge',
+        exe: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        profileDir: join(home, 'Library', 'Application Support', 'Microsoft Edge'),
+      },
+    );
   } else {
-    list.push('/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser');
+    specs.push(
+      { label: 'Chrome', exe: '/usr/bin/google-chrome', profileDir: join(home, '.config', 'google-chrome') },
+      { label: 'Chrome', exe: '/usr/bin/google-chrome-stable', profileDir: join(home, '.config', 'google-chrome') },
+      { label: 'Chromium', exe: '/usr/bin/chromium', profileDir: join(home, '.config', 'chromium') },
+      { label: 'Chromium', exe: '/usr/bin/chromium-browser', profileDir: join(home, '.config', 'chromium') },
+    );
   }
-  return list;
+  return specs;
+}
+
+function candidates(): string[] {
+  return browserSpecs().map((s) => s.exe);
 }
 
 /** 解析系统 Chrome/Edge 可执行文件路径；找不到抛错引导配置 CS_CHROME_PATH。 */
@@ -36,4 +80,20 @@ export function resolveChromePath(): string {
   throw new Error(
     '未找到系统 Chrome/Edge。请安装 Chrome，或设置环境变量 CS_CHROME_PATH 指向浏览器可执行文件后重启应用。',
   );
+}
+
+/** 日常浏览器可用的 (exe, 真实 profile) 候选（仅装了的 + profile 目录可定位的；
+ *  自定义 CS_CHROME_PATH 无法推断 profile，不参与日常模式）。 */
+export function everydayBrowserTargets(): BrowserSpec[] {
+  return browserSpecs().filter((s) => s.profileDir && existsSync(s.exe) && existsSync(s.profileDir));
+}
+
+/** profile 根目录最近修改时间（挑选「最可能是日常浏览器」的双装启发式；
+ *  目录不存在返回 -1）。 */
+export function profileMtimeMs(profileDir: string): number {
+  try {
+    return statSync(profileDir).mtimeMs;
+  } catch {
+    return -1;
+  }
 }

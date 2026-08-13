@@ -1,0 +1,84 @@
+<!doctype html>
+<!-- 桌面萌宠页：自包含（不经过渲染层构建），帧图与本页同目录。 -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+  /* 图像按窗口等比缩放，用内边距内缩留透明边距：hover 跳起/放大时头脚不超出窗口被裁剪 */
+  img { width: 100%; height: 100%; box-sizing: border-box; padding: 8px 7px 5px 7px; display: block; cursor: grab; user-select: none; -webkit-user-drag: none; }
+  img:active { cursor: grabbing; }
+  /* 悬浮到机器人上「动一下」：进入 :hover 播一次小跳动（transform 独立于 JS 切帧） */
+  #pet:hover { animation: pet-wiggle .5s ease-in-out; }
+  @keyframes pet-wiggle {
+    0%, 100% { transform: translateY(0) scale(1) rotate(0); }
+    25% { transform: translateY(-3px) scale(1.04) rotate(-2deg); }
+    55% { transform: translateY(0) scale(1.02) rotate(2deg); }
+    80% { transform: translateY(0) scale(1) rotate(0); }
+  }
+</style>
+</head>
+<body>
+<img id="pet" src="f1.png" alt="">
+<script>
+  var FRAMES = { idle: 'f1.png', squash: 'f2.png', blink: 'f3.png', jump: 'f4.png' };
+  var img = document.getElementById('pet');
+  // 预加载，避免切帧闪白
+  Object.keys(FRAMES).forEach(function (k) { var i = new Image(); i.src = FRAMES[k]; });
+  var timer = 0, clicked = false;
+  function show(f, ms, next) { img.src = f; timer = setTimeout(next, ms); }
+  // 待机循环：站立 -> 眨眼 -> 站立 -> 下压呼吸 -> 回环
+  function loop() {
+    if (clicked) return;
+    show(FRAMES.idle, 1600 + Math.random() * 1600, function () {
+      show(FRAMES.blink, 160, function () {
+        show(FRAMES.idle, 700 + Math.random() * 900, function () {
+          show(FRAMES.squash, 280, loop);
+        });
+      });
+    });
+  }
+  loop();
+  // 手势：按下 = 可能的拖动；移动超阈值判为拖动（不触发点击）；松手：
+  //  拖动 -> petAPI.dragEnd（主进程落盘位置）；点击 -> 跳帧动画 + 回传恢复主窗。
+  var dragging = false, dragged = false, sx = 0, sy = 0;
+  function press(e) {
+    if (clicked) return;
+    dragging = true; dragged = false;
+    sx = e.screenX; sy = e.screenY;
+    if (window.petAPI) window.petAPI.dragStart();
+    try { if (img.setPointerCapture) img.setPointerCapture(e.pointerId); } catch (err) {}
+  }
+  function move(e) {
+    if (!dragging || dragged) return;
+    if (Math.abs(e.screenX - sx) > 4 || Math.abs(e.screenY - sy) > 4) dragged = true;
+  }
+  function release(e) {
+    if (!dragging) return;
+    dragging = false;
+    try { if (e && img.releasePointerCapture) img.releasePointerCapture(e.pointerId); } catch (err) {}
+    if (dragged) {
+      if (window.petAPI) window.petAPI.dragEnd(true);
+      return;
+    }
+    // 点击（非拖动）：先停掉主进程跟随轮询，再做跳帧动画 + 回传恢复主窗。
+    if (window.petAPI) window.petAPI.dragEnd(false);
+    if (clicked) return;
+    clicked = true;
+    clearTimeout(timer);
+    img.src = FRAMES.jump;
+    setTimeout(function () {
+      if (window.petAPI) window.petAPI.clicked();
+      // 复位待机循环：主窗弹出、萌宠隐藏后状态不残留，下次再显示时回到正常动画。
+      clicked = false;
+      clearTimeout(timer);
+      loop();
+    }, 380);
+  }
+  img.addEventListener('mousedown', press);
+  img.addEventListener('mousemove', move);
+  img.addEventListener('mouseup', release);
+  img.addEventListener('pointercancel', release);
+</script>
+</body>
+</html>

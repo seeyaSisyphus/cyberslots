@@ -8,6 +8,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { rehypeCodeContext } from '../rehypeCodeContext';
 import {
   Bot,
   Brain,
@@ -24,6 +25,7 @@ import {
   FileCode2,
   FileText,
   Palette,
+  Play,
   Settings2,
   Image as ImageFileIcon,
   Copy,
@@ -44,7 +46,7 @@ import { ENGINE_LABELS } from '@shared/types';
 import type { PlanEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
-import { isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
+import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
 import type { ChatSelection } from '@shared/types';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
@@ -69,6 +71,7 @@ function MessageItem({ msg, sessionId }: { msg: UnifiedMessage; sessionId: strin
         <div className="md-body max-w-none">
           <ReactMarkdown
             remarkPlugins={[remarkGfm]}
+            rehypePlugins={[rehypeCodeContext]}
             components={{
               code: (props) => <MdCode {...props} sessionId={sessionId} />,
               pre: MdPre,
@@ -151,13 +154,22 @@ function MdCode({
 }): JSX.Element {
   const isBlock = /language-/.test(className ?? '');
   const raw = typeof children === 'string' ? children : null;
-  if (!isBlock && raw && looksLikeFilePath(raw)) return <FileChip path={raw.trim()} sessionId={sessionId} />;
+  if (!isBlock && raw && looksLikeFilePath(raw))
+    return <FileChip path={raw.trim()} sessionId={sessionId} className={className} />;
   return <code className={className}>{children}</code>;
 }
 
 /** 最终回复里的可点击文件 chip：类型图标 + 模型原文路径（保留相对路径
  *  上下文），点击在右侧 dock 的 files tab 打开预览（仅 work 会话生效）。 */
-function FileChip({ path, sessionId }: { path: string; sessionId: string }): JSX.Element {
+function FileChip({
+  path,
+  sessionId,
+  className,
+}: {
+  path: string;
+  sessionId: string;
+  className?: string;
+}): JSX.Element {
   const t = useT();
   const base = path.split(/[\\/]/).pop() ?? path;
   return (
@@ -165,7 +177,7 @@ function FileChip({ path, sessionId }: { path: string; sessionId: string }): JSX
       type="button"
       title={`${path} — ${t('openFileInPanel')}`}
       onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
-      className="inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      className={`file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink ${className ?? ''}`}
     >
       {/* -translate-y-px 光学校正：items-center 几何居中后，mono 正文质量集中
           在 x 字高带（f/k/b/l 上升部拉高视心）、FileText 图标墨迹偏底部
@@ -173,6 +185,10 @@ function FileChip({ path, sessionId }: { path: string; sessionId: string }): JSX
       <span className="inline-flex shrink-0 -translate-y-px self-center">
         <FileTypeIcon name={base} size={12} />
       </span>
+      {/* 文字不做纵向校正：align-baseline 下容器基线退化为图标（首 flex 项，
+          无基线）的 border box 底边，15px/1.7 正文环境实测此锚定本身即居中
+          （墨迹质心偏差 ≈+0.1px）；历史上加过 translate-y-px 下移 1px 是
+          13px 测试页的失真结论，真实环境反而偏低 +1.1px——勿恢复。 */}
       <span className="truncate">{path}</span>
     </button>
   );
@@ -182,7 +198,7 @@ function FileChip({ path, sessionId }: { path: string; sessionId: string }): JSX
 
 /** 与主进程 attachments.ts 的图片白名单一致：只有 provider 可内联的格式
  *  才走缩略图，其余（含 bmp 等）一律显示为文件 chip。 */
-const ATTACHMENT_IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
+// ATTACHMENT_IMAGE_RE 已抽到 chipMarkers.ts（气泡渲染与复制打包共用同一白名单）。
 
 /** data URL 按路径缓存：同一附件在历史/回滚预览间复用，避免重复读盘。 */
 const attachmentDataUrlCache = new Map<string, string>();
@@ -247,7 +263,7 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
       onClick={() => void window.cyberslots.openIn('explorer', path)}
       className="inline-flex max-w-52 items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
     >
-      <FileTypeIcon name={name} size={12} />
+      <span className="inline-flex shrink-0 translate-y-px self-center"><FileTypeIcon name={name} size={12} /></span>
       <span className="truncate">{name}</span>
     </button>
   );
@@ -279,8 +295,8 @@ function UserAttachments({ attachments }: { attachments: string[] }): JSX.Elemen
 }
 
 /** 把用户气泡正文里的 `name(path)` 标记解析为行内 chip（文件附件 → FileChip，
- *  选区引用 → 输入框同款 oc-sel-chip 胶囊）。只有 attachments/selections 里
- *  已知的路径才会匹配，避免误解正常文本。 */
+ *  选区引用 → 输入框同款 oc-sel-chip 胶囊）。标记切分逻辑在 chipMarkers.ts
+ *  （splitChipMarkers），与「复制提问」打包共用一份规则，避免漂移。 */
 function renderUserTextWithChips(
   text: string,
   attachments: string[] | undefined,
@@ -288,59 +304,72 @@ function renderUserTextWithChips(
   sessionId: string,
   t: (key: MsgKey, params?: Record<string, string | number>) => string,
 ): React.ReactNode {
-  if (!text) return text;
+  const parts = splitChipMarkers(text, attachments, selections, t);
+  if (!parts) return text;
 
-  type Marker = { marker: string; render: (key: number) => React.ReactNode };
-  const markers: Marker[] = [];
+  return (
+    <>
+      {parts.map((seg, i) => {
+        switch (seg.type) {
+          case 'text':
+            return <span key={`tx-${i}`}>{seg.text}</span>;
+          case 'file':
+            return <FileChip key={`fc-${seg.path}-${i}`} path={seg.path} sessionId={sessionId} />;
+          case 'sel':
+            return (
+              <span
+                key={`sc-${seg.id}-${i}`}
+                className="oc-file-chip oc-sel-chip"
+                title={`${seg.path} ${seg.rangeLabel}`}
+              >
+                <span>{seg.name}</span>
+                <span className="oc-sel-range">{seg.rangeLabel}</span>
+              </span>
+            );
+        }
+      })}
+    </>
+  );
+}
 
-  // 文件附件 markers：非图片路径 → `name(path)` 字面量
-  const filePaths = (attachments ?? []).filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
-  for (const p of filePaths) {
-    const name = p.split(/[\\/]/).pop() ?? p;
-    markers.push({ marker: `${name}(${p})`, render: (k) => <FileChip key={`fc-${p}-${k}`} path={p} sessionId={sessionId} /> });
+/** 「复制提问」打包：正文 + 图片附件 + 魔法贴胶囊 → 应用内可还原的 HTML。
+ *  导出供单测验证 HTML 契约（粘贴侧 ChipInput.onPaste 的对偶消费方）。
+ *  结构约定：
+ *  - 容器 <div data-cyberslots-copy>：图片 <img data-copy-img src=dataURL>
+ *    排在文本前（与气泡「图片在上」的视觉顺序一致）；
+ *  - 胶囊用与输入框复制同款 data-chip 白名单数据集（粘贴走既有还原通道）；
+ *  - data-sels 携带选区快照 JSON：跨会话粘贴时回注册目标会话 store，
+ *    还原出的选区胶囊可点可发送（快照本体随 HTML 走，不依赖源会话存活）。 */
+export async function buildQuestionCopyHtml(
+  text: string,
+  attachments: string[] | undefined,
+  selections: ChatSelection[] | undefined,
+  t: (key: MsgKey, params?: Record<string, string | number>) => string,
+): Promise<string> {
+  const images = (attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
+  const imgTags: string[] = [];
+  for (const p of images) {
+    const dataUrl = await window.cyberslots.attachmentDataUrl(p);
+    if (dataUrl) imgTags.push(`<img data-copy-img="1" src="${dataUrl}" alt="">`);
   }
-
-  // 选区引用 markers：复现 Composer insertSelectionChip → serialize 的 `name+rangeLabel(path)` 格式
-  for (const s of selections ?? []) {
-    const isTerm = isTerminalSelection(s);
-    const rangeLabel = isTerm ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s);
-    const path = isTerm ? s.cwd : s.path;
-    const marker = `${s.fileName}${rangeLabel}(${path})`;
-    markers.push({
-      marker,
-      render: (k) => (
-        <span
-          key={`sc-${s.id}-${k}`}
-          className="oc-file-chip oc-sel-chip"
-          title={`${path} ${rangeLabel}`}
-        >
-          <span>{s.fileName}</span>
-          <span className="oc-sel-range">{rangeLabel}</span>
-        </span>
-      ),
-    });
-  }
-
-  if (!markers.length) return text;
-
-  // 贪心前向扫描，命中 marker 就切分
-  const parts: React.ReactNode[] = [];
-  let cursor = 0;
-  let key = 0;
-  while (cursor < text.length) {
-    let best: { idx: number; m: Marker } | null = null;
-    for (const m of markers) {
-      const idx = text.indexOf(m.marker, cursor);
-      if (idx >= 0 && (best === null || idx < best.idx)) best = { idx, m };
+  const parts = splitChipMarkers(text, attachments, selections, t);
+  let body: string;
+  if (parts) {
+    body = '';
+    for (const seg of parts) {
+      if (seg.type === 'text') {
+        body += escapeHtml(seg.text);
+      } else if (seg.type === 'file') {
+        body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}">${escapeHtml(seg.name)}</span>`;
+      } else {
+        body += `<span data-chip="1" data-name="${escapeAttr(seg.name + seg.rangeLabel)}" data-path="${escapeAttr(seg.path)}" data-selid="${escapeAttr(seg.id)}"><span>${escapeHtml(seg.name)}</span><span class="oc-sel-range">${escapeHtml(seg.rangeLabel)}</span></span>`;
+      }
     }
-    if (!best) break;
-    if (best.idx > cursor) parts.push(<span key={key++}>{text.slice(cursor, best.idx)}</span>);
-    parts.push(best.m.render(key++));
-    cursor = best.idx + best.m.marker.length;
+  } else {
+    body = escapeHtml(text);
   }
-  if (cursor === 0) return text; // 无命中，返回原始字符串
-  if (cursor < text.length) parts.push(<span key={key++}>{text.slice(cursor)}</span>);
-  return <>{parts}</>;
+  const selsAttr = selections?.length ? ` data-sels="${escapeAttr(JSON.stringify(selections))}"` : '';
+  return `<div data-cyberslots-copy="1"${selsAttr}>${imgTags.join('')}${body}</div>`;
 }
 
 /** 用户提问气泡 + hover 回退入口（Claude Code 的 Undo changes up to
@@ -379,10 +408,33 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   };
 
   const copyQuestion = (): void => {
-    if (!msg.text) return;
-    void navigator.clipboard.writeText(msg.text).then(() => {
+    const images = (msg.attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
+    if (!msg.text && !images.length) return;
+    void (async () => {
+      // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；
+      // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
+      // 单图时再附原生位图表示，外部应用（微信/Word 等）可直接粘出图片。
+      const html = await buildQuestionCopyHtml(msg.text, msg.attachments, msg.selections, t);
+      const item: Record<string, Blob> = {
+        'text/plain': new Blob([msg.text], { type: 'text/plain' }),
+        'text/html': new Blob([html], { type: 'text/html' }),
+      };
+      if (images.length === 1) {
+        const dataUrl = await window.cyberslots.attachmentDataUrl(images[0]!);
+        if (dataUrl) {
+          const mime = dataUrl.slice(5, dataUrl.indexOf(';'));
+          item[mime] = dataUrlToBlob(dataUrl);
+        }
+      }
+      await navigator.clipboard.write([new ClipboardItem(item)]);
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
+    })().catch(() => {
+      // 剪贴板写入失败兜底：退回纯文本复制，不阻塞用户。
+      void navigator.clipboard.writeText(msg.text).then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      });
     });
   };
 
@@ -390,6 +442,8 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
     <div className="group/user flex flex-col items-end">
       <div className="max-w-[80%]">
         <div className="whitespace-pre-wrap rounded-2xl bg-bg-active px-4 py-2.5 text-body">
+          {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
+          {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览） */}
           <div className="relative">
             <div
@@ -412,7 +466,6 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
               {textExpanded ? t('collapse') : t('expand')}
             </button>
           )}
-          {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
         </div>
         {msg.sentAsGoal && (
           <div className="mt-1 flex items-center justify-end gap-1 pr-1 text-[11px] text-ink-faint">
@@ -501,6 +554,15 @@ function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 't
   if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
   if (msg.stopReason === 'cancelled') parts.unshift(t('msgStopped'));
   if (parts.length === 0) return null;
+  // 统计行 tooltip：↑ 段两种口径易误读（累计上行+缓存命中率 vs 上下文占用），
+  // 悬浮说明消除歧义（2026-08-13 用户实测把缓存率当成上下文占用百分比）。
+  const statsTitle = !showTokens
+    ? undefined
+    : u?.inputTokens != null && u.inputTokens > 0
+      ? t('turnStatsHintTokens')
+      : u?.contextUsed != null && u.contextUsed > 0
+        ? t('turnStatsHintCtx')
+        : undefined;
 
   // 回合快照优先（turn_end 创建时盖章），旧消息回退会话当前引擎/模型/思考深度。
   const infoEngine = msg.engine ?? engine;
@@ -535,7 +597,10 @@ function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 't
   };
 
   return (
-    <div className="group/stats -my-1 flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums text-ink-faint">
+    <div
+      title={statsTitle}
+      className="group/stats -my-1 flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums text-ink-faint"
+    >
       {/* 复制本回合回答 — 行首常驻图标，与统计文字同一中线 */}
       <button
         onClick={copyAnswer}
@@ -604,10 +669,10 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   const setPlanPreview = useChatStore((s) => s.setPlanPreview);
   const previewing = useChatStore((s) => s.planPreview[sessionId] === msg.id);
   const setPlanMode = useChatStore((s) => s.setPlanMode);
-  // 会话在途（含在途发送）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
+  // 会话在途（含在途发送与主进程投递期）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId];
+    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
   // 赛马角色会话：实施走赛马自己的「定稿→Builder」链路，隐藏旁路
   // 「按此计划实施」按钮；赛马视图无右侧预览面板，点卡改开弹窗预览。
@@ -631,17 +696,17 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
     setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
   };
 
-  const implementRow = !msg.streaming && !isRaceRole && (
-    <div className="mt-2 flex justify-end">
-      <button
-        onClick={implement}
-        disabled={busy}
-        title={busy ? t('running') : undefined}
-        className="rounded-lg bg-bg-active px-3.5 py-1.5 text-ui font-medium text-ink transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
-      >
-        {t('planImplement')}
-      </button>
-    </div>
+  // 「按此计划实施」按钮本体：完整卡片态放进卡片内部底部；预览收起态（单行小条）放进小条内。
+  const implementButton = !msg.streaming && !isRaceRole && (
+    <button
+      onClick={implement}
+      disabled={busy}
+      title={busy ? t('running') : undefined}
+      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-ui font-medium text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+    >
+      <Play size={13} />
+      {t('planImplement')}
+    </button>
   );
 
   // 预览中 → 收起成单行小条（图二），右侧收缩图标关闭预览。
@@ -652,15 +717,22 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-panel/60 px-3.5 py-2 shadow-sm">
           <Lightbulb size={14} className="shrink-0 text-ink-faint" />
           <span className="min-w-0 flex-1 truncate text-ui text-ink-soft">Plan</span>
+          {implementButton}
           <button
             title={t('planCollapse')}
-            onClick={() => setPlanPreview(sessionId, undefined)}
+            onClick={() => {
+              // 收起预览同时让右侧 dock 跟随收起：本次预览的 panel 是自动
+              // 弹出的，若它正停在「计划预览」tab 就让整个 dock 一起合拢，
+              // 避免收起卡片后右侧仍残留一个空转的预览面板。
+              const rp = useChatStore.getState().rightPanels[sessionId];
+              setPlanPreview(sessionId, undefined);
+              if (rp?.activeTab === 'plan') useChatStore.getState().setRightPanel(sessionId, { open: false });
+            }}
             className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <Minimize2 size={13} />
           </button>
         </div>
-        {implementRow}
       </div>
     );
   }
@@ -713,6 +785,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           <div className="md-body max-w-none">
             <ReactMarkdown
               remarkPlugins={[remarkGfm]}
+              rehypePlugins={[rehypeCodeContext]}
               components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
             >
               {msg.text}
@@ -720,8 +793,13 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           </div>
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg-panel to-transparent" />
         </div>
+        {/* 卡片内底部：按此计划实施（点击不触发卡片展开预览） */}
+        {implementButton && (
+          <div className="border-t border-line px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
+            <div className="flex justify-end">{implementButton}</div>
+          </div>
+        )}
       </div>
-      {implementRow}
 
       {/* 赛马角色会话的弹窗预览（无右侧面板可用）：完整 md + 下载 */}
       {modalOpen && (
@@ -753,7 +831,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown>
               </div>
             </div>
           </div>
@@ -768,9 +846,15 @@ function fmtK(n: number): string {
   return String(n);
 }
 
+/** 秒值人性化：一位小数精度，整秒自动去掉 .0（7 / 7.5 / 12.6）。 */
+export function fmtSeconds(s: number): string {
+  const v = Math.round(s * 10) / 10;
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+}
+
 export function fmtDuration(ms: number): string {
   const s = ms / 1000;
-  if (s < 60) return `${s < 10 ? s.toFixed(1) : Math.round(s)}s`;
+  if (s < 60) return `${fmtSeconds(s)}s`;
   const m = Math.floor(s / 60);
   return `${m}m ${Math.round(s % 60)}s`;
 }
@@ -987,9 +1071,10 @@ export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, 
   return <ToolLine msg={msg} />;
 }
 
-/** omp 子代理（task）工具判定：原始工具名为 task，或卡内携带进度流。 */
+/** 子代理（task）工具判定：原始工具名为 task，或 toolKind='task'（claude 的
+ *  Task/Agent 卡、kimi KAP / codex 子代理），或卡内携带进度流（omp）。 */
 function isTaskTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
-  return (msg.toolName ?? '').toLowerCase() === 'task' || !!msg.content?.progress;
+  return (msg.toolName ?? '').toLowerCase() === 'task' || msg.toolKind === 'task' || !!msg.content?.progress;
 }
 
 /** 原始工具名 → 英文过去式动词（qoder/claude code 风格明细行）。 */
@@ -1048,10 +1133,14 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         className={`group flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
+        {/* translate-y-[1.5px]：self-center 对齐的是行盒几何中心（= em 盒中心），
+            而 12px 拉丁文字墨迹质心比 em 盒中心低 ~1.5px（Segoe UI 度量实测
+            -1.46px，见行内混排对齐规范第 9 条语种视心差）；图标统一下移 1.5px
+            收口到 ±1px 契约内。spinner/刻度条/chevron 同槽同位移，完成切换不跳。 */}
         {active ? (
-          <BrandSpinner size={12} className="shrink-0 self-center text-accent" />
+          <BrandSpinner size={12} className="shrink-0 translate-y-[1.5px] self-center text-accent" />
         ) : (
-          <span className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+          <span className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
         )}
         <span className={`shrink-0 text-[12px] ${active ? 'shimmer-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`}>
           {verb}
@@ -1066,9 +1155,9 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         {msg.status === 'canceled' && <span className="shrink-0 text-[10.5px] text-ink-faint">canceled</span>}
         {detail &&
           (open ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+            <ChevronDown size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint" />
           ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+            <ChevronRight size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
           ))}
       </button>
       <Collapsible open={open && !!detail}>
@@ -1120,9 +1209,9 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         )}
         {hasDetail &&
           (open ? (
-            <ChevronDown size={12} className="shrink-0 text-ink-faint" />
+            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
           ) : (
-            <ChevronRight size={12} className="shrink-0 text-ink-faint" />
+            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
       </button>
       {/* 运行中：卡内最新进度行（节流合并的进度流，就地刷新不叠消息）；行首 accent 尖括号作“正在跑”的轻提示。 */}
@@ -1244,24 +1333,23 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           else if (hasDetail) setOpen(!open);
         }}
         title={canOpenPanel ? `${panelPath} — ${t('openFileInPanel')}` : fullPath}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'
-          }`}
+        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${active ? 'card-sweep' : ''} ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
         <FileTypeIcon name={file} />
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink">{file}</span>
+        <span className="min-w-0 flex-1 truncate font-mono text-ink">{file}</span>
         {active ? (
-          <span className="shimmer-text shrink-0 text-[11.5px] font-medium leading-none">Generating…</span>
+          <span className="shrink-0 shimmer-text text-[12px] font-medium">Generating…</span>
         ) : proposed ? (
-          <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warn">{t('previewPending')}</span>
+          <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[12px] font-medium leading-none text-warn">{t('previewPending')}</span>
         ) : msg.status === 'failed' ? (
-          <span className="shrink-0 text-[11.5px] font-medium leading-none text-err">Failed</span>
+          <span className="shrink-0 text-[12px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
-          <span className="shrink-0 text-[11.5px] leading-none text-ink-faint">Canceled</span>
+          <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : (
-          <span className="flex shrink-0 items-center gap-1.5 self-center font-mono text-[11.5px] leading-none tabular-nums">
-            {counts && counts.adds > 0 && <span className="text-ok">+{counts.adds}</span>}
-            {counts && counts.dels > 0 && <span className="text-err">-{counts.dels}</span>}
-            <span className={`font-semibold ${letterTone}`}>{letter}</span>
+          <span className="flex shrink-0 items-baseline gap-1 self-center">
+            {counts && counts.adds > 0 && <span className="font-mono text-[12px] tabular-nums text-ok">+{counts.adds}</span>}
+            {counts && counts.dels > 0 && <span className="font-mono text-[12px] tabular-nums text-err">-{counts.dels}</span>}
+            <span className={`font-mono text-[12px] tabular-nums ${letterTone}`}>{letter}</span>
           </span>
         )}
         {!canOpenPanel &&
@@ -1480,7 +1568,7 @@ function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kin
             <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">{t('raceResultPlanShortWarning')}</div>
           )}
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
           </div>
         </div>
       </Collapsible>

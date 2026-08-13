@@ -7,9 +7,12 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CircleHelp,
   CircleDollarSign,
   CornerDownLeft,
   FileDiff,
+  Folder,
+  FolderGit2,
   ListChecks,
   MessageSquarePlus,
   Pause,
@@ -67,6 +70,18 @@ function finalReply(messages: UnifiedMessage[] | undefined): string | null {
   return null;
 }
 
+/** 被打断卡片「进行到哪一步」：从尾部找最近一次有内容的工具调用 / 回答 / 提问。 */
+function lastStep(messages: UnifiedMessage[] | undefined): string | null {
+  if (!messages) return null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return m.title.trim().slice(0, 80);
+    if (m.kind === 'text' && m.text.trim()) return m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
+    if (m.kind === 'user' && m.text.trim()) return m.text.trimStart().split('\n', 1)[0]!.slice(0, 80);
+  }
+  return null;
+}
+
 function lastError(messages: UnifiedMessage[] | undefined): string | null {
   if (!messages) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -110,6 +125,7 @@ const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
   starting: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
   running: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
   awaiting: { dot: 'bg-warn animate-pulse', text: 'text-warn' },
+  interrupted: { dot: 'bg-warn', text: 'text-warn' },
   error: { dot: 'bg-err', text: 'text-err' },
   idle: { dot: 'bg-ok', text: 'text-ok' },
   closed: { dot: 'bg-ink-faint', text: 'text-ink-faint' },
@@ -162,7 +178,7 @@ function ContextBar({ used, size }: { used: number; size: number }): JSX.Element
 
 export interface SessionCardProps {
   meta: SessionMeta;
-  column: 'running' | 'inbox' | 'done';
+  column: 'running' | 'inbox' | 'interrupted' | 'done';
   selected: boolean;
   /** done 列尾部卡片不水合（懒加载帽），其余列全水合。 */
   hydrate: boolean;
@@ -176,10 +192,13 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const activity = useChatStore((s) => s.lastActivity[meta.id]);
   const queueLen = useChatStore((s) => s.queues[meta.id]?.length ?? 0);
   const cancelling = useChatStore((s) => !!s.cancelling[meta.id]);
+  const sending = useChatStore((s) => !!s.sending[meta.id]);
+  const workspaces = useChatStore((s) => s.settings?.workspaces);
   const [steerOpen, setSteerOpen] = useState(false);
   const [steerText, setSteerText] = useState('');
   const [steerTip, setSteerTip] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   const tipTimer = useRef<ReturnType<typeof setTimeout>>();
 
@@ -198,11 +217,30 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const messages = ui?.messages;
   const pending = useMemo(() => findPendingRequest(messages), [messages]);
   const plan = useMemo(() => planProgress(messages), [messages]);
+  // 归属标识（workspace/project 名）：与侧栏 groupSessions 分组规则同源——
+  // workspaceId 命中现有工作区 → 工作区名；否则（含孤儿 workspaceId）回退
+  // cwd 末段目录名；纯聊天会话无归属，不渲染该行。
+  const origin = useMemo(() => {
+    if (meta.chatMode !== 'work' || !meta.cwd) return null;
+    const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
+    return ws
+      ? { name: ws.name, workspace: true }
+      : { name: meta.cwd.split(/[\\/]/).pop() ?? meta.cwd, workspace: false };
+  }, [meta.chatMode, meta.cwd, meta.workspaceId, workspaces]);
   const err = meta.status === 'error' ? lastError(messages) : null;
   const summary = column === 'done' ? finalReply(messages) : null;
   const stats = column === 'done' ? fileStats(messages) : null;
-  const style = STATUS_STYLE[meta.status] ?? STATUS_STYLE.idle!;
-  const live = meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting';
+  const step = column === 'interrupted' ? lastStep(messages) : null;
+  // 发送在途（引擎尚未回 starting/running）时，卡片已因 sending 标记进入
+  // 「进行中」泳道，但 meta.status 可能仍是 idle/closed —— 徽章按「启动中」
+  // 展示，避免误显「已完成」（两个状态源不同步的视觉错位）。
+  // mainDispatching 覆盖 cron/赛马等主进程来源（无 sending 标记）。
+  const mainDispatching = useChatStore((s) => !!s.dispatching[meta.id]);
+  const dispatching = (sending || mainDispatching) && (meta.status === 'idle' || meta.status === 'closed');
+  const style = STATUS_STYLE[meta.interrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
+  const live = meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting' || dispatching;
+  // 状态图标源：进行中（含发送在途的「启动中」）用品牌三星动效；等待操作用黄问号。
+  const busyUi = meta.status === 'running' || meta.status === 'starting' || dispatching;
 
   const showTip = (text: string): void => {
     setSteerTip(text);
@@ -218,9 +256,26 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     showTip(result === 'steered' ? t('mcSteered') : result === 'queued' ? t('mcQueuedTip') : t('mcSentTip'));
   };
 
-  const statusLabel =
-    meta.status === 'running' || meta.status === 'starting'
+  /** 被打断卡片一键续跑：直接往该会话发送续跑消息，留在总控台不切入会话。 */
+  const resumeInterrupted = async (): Promise<void> => {
+    if (resuming) return;
+    setResuming(true);
+    try {
+      await useChatStore.getState().sendPromptTo(meta.id, t('mcInterruptedResumePrompt'));
+      // 发送成功后主进程清 interrupted 标记并回推 patch，卡片自动移入「进行中」列。
+    } catch {
+      // 发送失败不弹错：卡片保留在「被打断」区块，按钮复位可重试。
+    } finally {
+      setResuming(false);
+    }
+  };
+
+  const statusLabel = meta.interrupted
+    ? t('interrupted')
+    : meta.status === 'running' || meta.status === 'starting'
       ? t('running')
+      : dispatching
+        ? t('startingEngine')
       : meta.status === 'awaiting'
         ? t('awaiting')
         : meta.status === 'error'
@@ -231,7 +286,12 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     <div
       ref={cardRef}
       data-mc-card={meta.id}
-      onClick={() => useChatStore.getState().selectSession(meta.id)}
+      onClick={() => {
+        // 总控台打开对话 = 导航：侧栏同步定位到该会话行。
+        const cs = useChatStore.getState();
+        cs.selectSession(meta.id);
+        cs.requestSidebarReveal(meta.id);
+      }}
       className={`group cursor-pointer rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
         }`}
     >
@@ -239,19 +299,48 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       <div className="flex items-center gap-2">
         <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
-        {meta.unread && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title={t('unreadOnly')} />}
+        {meta.unread && !meta.interrupted && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title={t('unreadOnly')} />}
         <span className={`flex shrink-0 items-center gap-1 text-[11px] ${style.text}`}>
-          <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+          {/* 状态图标与左侧会话列表保持一致：执行中=品牌三星动效，等待操作=黄问号，
+              其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
+          {!meta.interrupted && meta.status === 'awaiting' ? (
+            <CircleHelp size={13} className="shrink-0 animate-pulse" />
+          ) : !meta.interrupted && busyUi ? (
+            <BrandSpinner size={12} className="shrink-0" />
+          ) : (
+            <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+          )}
           {statusLabel}
         </span>
-        <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt, lang)}</span>
+        {/* done 列显示完成时刻（与列排序键一致），其余列显示最近活动。 */}
+        <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">
+          {timeAgo(column === 'done' ? (meta.completedAt ?? meta.updatedAt) : meta.updatedAt, lang)}
+        </span>
       </div>
+
+      {/* 归属行：workspace/project 小字标识（弱化一档墨色，truncate 截断，hover 见全路径）。
+          固定紧贴标题行（mt-1），全卡片同一 y 偏移，列内扫读时纵向对齐。 */}
+      {origin && (
+        <div className="mt-1 flex items-baseline gap-1 text-[10.5px] text-ink-faint" title={meta.cwd}>
+          {origin.workspace ? (
+            <FolderGit2 size={10} className="shrink-0 self-center" />
+          ) : (
+            <Folder size={10} className="shrink-0 self-center" />
+          )}
+          <span className="min-w-0 truncate">{origin.name}</span>
+        </div>
+      )}
 
       {/* 「正在做什么」实时行（运行中 shimmer；出错/完成列不显示避免噪音） */}
       {live && activity && (
         <div className={`mt-1.5 truncate text-[12px] text-ink-soft ${meta.status !== 'awaiting' ? 'shimmer-text' : ''}`}>
           {activity}
         </div>
+      )}
+
+      {/* 被打断：一行「进行到哪一步」（实时活动缺失时从历史消息兜底取） */}
+      {column === 'interrupted' && (activity ?? step) && (
+        <div className="mt-1.5 truncate text-[12px] text-ink-soft">{(activity ?? step)!}</div>
       )}
 
       {/* 指标行：plan 环 · 上下文水位 · 排队数 · 费用 */}
@@ -396,6 +485,21 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         </div>
       )}
       {steerTip && <div className="mt-1 text-[11px] text-ok">{steerTip}</div>}
+
+      {/* 被打断：一键续跑按钮（发送续跑消息，不离开总控台） */}
+      {column === 'interrupted' && (
+        <button
+          disabled={resuming}
+          onClick={(e) => {
+            e.stopPropagation();
+            void resumeInterrupted();
+          }}
+          className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-warn/15 px-3 py-1.5 text-[11.5px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-60"
+        >
+          {resuming ? <BrandSpinner size={11} /> : <Play size={11} />}
+          {t('mcInterruptedResume')}
+        </button>
+      )}
 
       {/* 操作行：hover 浮现，不干扰浏览 */}
       <div

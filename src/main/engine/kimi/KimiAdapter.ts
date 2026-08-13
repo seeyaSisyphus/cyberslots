@@ -480,6 +480,8 @@ export class KimiAdapter implements EngineAdapter {
   }
 
   answerPermission(requestId: string, optionId?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时。
+    this.turnWatchdog.resume();
     const pending = this.pendingPermissions.get(requestId);
     if (!pending) return;
     this.pendingPermissions.delete(requestId);
@@ -636,6 +638,7 @@ export class KimiAdapter implements EngineAdapter {
         options,
       });
       this.emit({ type: 'session.status', status: 'awaiting' });
+      this.turnWatchdog.pause();
     });
   }
 

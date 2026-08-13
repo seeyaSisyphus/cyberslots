@@ -6,7 +6,7 @@
  */
 
 import { Check, Maximize2, PenLine, Square, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
@@ -15,6 +15,7 @@ import { BrandHero, BrandSpinner } from '../brand';
 import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { adoptStrategyLabel, useT } from '../../i18n';
+import { rehypeCodeContext } from '../../rehypeCodeContext';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
@@ -81,13 +82,43 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
     if (preJudge && !strategy) setStrategy(preJudge.strategy);
   }, [preJudge, strategy]);
 
-  // AI 初审评审中：显示大场面等待态（不渲染策略网格，避免误导）。
+  // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
   const preJudgeActive = race.preJudgeMode && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adopt;
+  const preJudgeSessionId = race.sessions?.preJudge;
+  const preJudgeMessages = useChatStore((s) =>
+    preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,
+  );
+  // 提取最新的文本内容（text/thinking kind），拼成单个字符串供 3 行滚动区渲染。
+  const preJudgePreview = useMemo(() => {
+    if (!preJudgeMessages) return '';
+    let tail = '';
+    for (let i = preJudgeMessages.length - 1; i >= 0; i--) {
+      const m = preJudgeMessages[i];
+      if (!m) continue;
+      if (m.kind === 'text' && m.text) { tail = m.text; break; }
+      if (m.kind === 'thinking' && m.text) { tail = m.text; break; }
+    }
+    return tail;
+  }, [preJudgeMessages]);
+  const preJudgeScrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = preJudgeScrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [preJudgePreview]);
   if (preJudgeActive && isPreJudging) {
     return (
-      <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel/70 py-10">
+      <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel/70 py-6">
         <BrandHero size={48} />
         <span className="text-[12.5px] text-ink-soft">{t('racePreJudgeReviewing')}</span>
+        {preJudgePreview && (
+          <div
+            ref={preJudgeScrollRef}
+            className="w-full max-w-lg overflow-y-auto px-4 font-mono text-[11px] leading-[16px] text-ink-faint"
+            style={{ maxHeight: 48 /* 3 lines × 16px */ }}
+          >
+            <p className="whitespace-pre-wrap break-all">{preJudgePreview}</p>
+          </div>
+        )}
       </div>
     );
   }
@@ -259,7 +290,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: MdLink }}>{race.finalPlan ?? ''}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{race.finalPlan ?? ''}</ReactMarkdown>
           </div>
         </div>
       </div>

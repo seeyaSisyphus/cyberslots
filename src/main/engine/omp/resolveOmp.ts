@@ -41,6 +41,43 @@ export function findOmpBinary(explicitPath?: string): string | undefined {
   return spec.shell ? undefined : spec.command;
 }
 
+/**
+ * Windows 下读取 User 级环境变量（注册表 HKCU\Environment）。桌面应用
+ * （Electron）从 explorer 继承启动快照，登录后写入注册表的变量（如
+ * codebuddy 的 CODEBUDDY_AUTH_TOKEN）不会自动进入已运行进程 → spawn 的
+ * omp → codebuddy CLI 整条链都拿不到 token，报 "Authentication required"。
+ * spawn 前经 PowerShell 补读注册表（reg.exe 直调在部分环境有参数解析兼容
+ * 问题，PowerShell 的 GetEnvironmentVariable(name,'User') 语义更稳）。
+ */
+function readUserEnvironmentVariable(name: string): string | undefined {
+  if (process.platform !== 'win32') return undefined;
+  try {
+    const res = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-Command', `[Environment]::GetEnvironmentVariable('${name}','User')`],
+      { windowsHide: true, encoding: 'utf8', timeout: 5_000 },
+    );
+    if (res.status !== 0) return undefined;
+    const v = (res.stdout ?? '').trim();
+    return v || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** spawn omp 的 env：透传 process.env，Windows 下补读注册表里缺失的
+ *  codebuddy 登录变量（进程继承快照早于登录，注册表才是最新值）。 */
+export function ompSpawnEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const name of ['CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_INTERNET_ENVIRONMENT']) {
+    if (env[name] === undefined) {
+      const v = readUserEnvironmentVariable(name);
+      if (v) env[name] = v;
+    }
+  }
+  return env;
+}
+
 // 版本探测走 spawnSync（原生 exe，~百 ms 级），成功结果进程级缓存一次；
 // 失败缓存 5 分钟 — 短 TTL 会让选择器展开时的配置重读反复 spawn 未安装 CLI。
 let cachedVersion: string | null | undefined; // undefined = 未探测；null = 探测失败
@@ -103,6 +140,7 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 				const child = spawn(spec.command, spec.args, {
 					shell: spec.shell ?? false,
 					windowsHide: true,
+					env: ompSpawnEnv(),
 					stdio: ['ignore', 'pipe', 'pipe'],
 				});
 				let out = '';
@@ -117,7 +155,20 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 					} catch {
 						/* ignore */
 					}
-					done({ error: L('omp models --json 超时', 'omp models --json timed out') });
+					// 超时时若已读到部分 JSON（omp 流式输出常见），尝试解析部分结果
+					// —— 全量超时切回 --no-extensions 会丢 codebuddy 等运行时扩展，
+					// 部分解析至少保留到超时的可见模型。
+					let partial: OmpModelEntry[] = [];
+					try {
+						partial = normalizeCatalog(JSON.parse(out));
+					} catch {
+						/* 解析失败按 timeout 处理 */
+					}
+					if (partial.length > 0) {
+						done({ models: partial });
+					} else {
+						done({ error: L('omp models --json 超时', 'omp models --json timed out') });
+					}
 				}, timeoutMs);
 				child.on('error', (e) => {
 					clearTimeout(timer);
@@ -140,15 +191,15 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 				resolve({ models: full.models });
 				return;
 			}
-			// 2) 失败/为空/超时 → 回退静态快照（快，无扩展）。
+			// 2) full 失败/超时/空 → 回退静态快照（无扩展，但快）。
 			const fast = await runOnce(['models', '--json', '--no-extensions'], 15_000);
 			if ('models' in fast) {
 				resolve({ models: fast.models });
-			} else {
-				const msg = 'error' in full ? full.error : fast.error;
-				log.warn('engine.omp', 'fetch model catalog failed', { detail: msg });
-				resolve({ models: [], error: msg });
+				return;
 			}
+			const msg = 'error' in full ? full.error : fast.error;
+			log.warn('engine.omp', 'fetch model catalog failed', { detail: msg });
+			resolve({ models: [], error: msg });
 		})();
 	});
 }

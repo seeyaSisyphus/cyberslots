@@ -21,6 +21,7 @@ import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
 import { resolveOpencodeCli } from './resolveOpencode';
+import { opencodeFetch, opencodeFetchWithTimeout } from './opencodeHttp';
 
 const READY_TIMEOUT_MS = 30_000;
 
@@ -153,7 +154,7 @@ export class OpencodeServerHost {
     const deadline = Date.now() + 10_000;
     for (;;) {
       try {
-        const res = await fetch(`${url}/global/health`, { headers: this.headers() });
+        const res = await opencodeFetchWithTimeout(`${url}/global/health`, { headers: this.headers() }, 8_000);
         if (res.ok) return;
       } catch {
         /* retry */
@@ -178,7 +179,7 @@ export class OpencodeServerHost {
       return this.catalogCache.catalog;
     }
     try {
-      const res = await fetch(`${this.baseUrl}/config/providers`, { headers: this.headers() });
+      const res = await opencodeFetchWithTimeout(`${this.baseUrl}/config/providers`, { headers: this.headers() }, 12_000);
       if (!res.ok) throw new Error(`GET /config/providers → ${res.status}`);
       const body = (await res.json()) as Json;
       const catalog = normalizeCatalog(body);

@@ -1,0 +1,211 @@
+/**
+ * EverydayBrowserHost —— 「日常浏览器」宿主：附加正在运行的 Chrome/Edge，
+ * 未在运行时以其真实 profile 启动并带 CDP 调试端口。与受管宿主的本质区别：
+ * - 复用用户真实 profile（登录态/扩展/历史标签），不另建隔离实例；
+ * - stop() 只断开，绝不 kill 用户浏览器（即使由本类拉起，也留给用户继续用）；
+ * - 启动撞 profile 单实例锁时给出可操作提示（chrome://inspect 授权或关闭浏览器），
+ *   不做盲目杀进程。
+ *
+ * 附加路径：Chrome 144+ 在 chrome://inspect/#remote-debugging 打开远程调试后，
+ * 会在 profile 根目录写 DevToolsActivePort（首行端口）—— 读到且端口活着即附加。
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import type { BrowserUseMode } from '@shared/types';
+import { killEngineTree } from '../engine/killTree';
+import { log } from '../log/logger';
+import { findFreePort, isCdpReady, parseDevToolsActivePort } from './browserHostUtils';
+import { everydayBrowserTargets, profileMtimeMs, type BrowserSpec } from './chromePaths';
+import type { BrowserHostLike } from './hostTypes';
+
+const READY_TIMEOUT_MS = 30_000;
+
+export class EverydayBrowserHost implements BrowserHostLike {
+  readonly mode: BrowserUseMode = 'everyday';
+  private child: ChildProcess | undefined;
+  private starting: Promise<number> | undefined;
+  private debugPort = 0;
+  private exitHook: (() => void) | undefined;
+
+  setExitHook(fn: () => void): void {
+    this.exitHook = fn;
+  }
+
+  /** 调试端口（0 = 未就绪）。 */
+  get port(): number {
+    return this.debugPort;
+  }
+
+  get running(): boolean {
+    return this.debugPort > 0;
+  }
+
+  /** 懒启动 + 并发去重：先附加已开远程调试的日常浏览器，未找到再以真实 profile 拉起。 */
+  ensure(): Promise<number> {
+    if (this.debugPort) {
+      // 附加模式下没有子进程 exit 事件：用户手关 Chrome 后端口会静默失效。
+      // 每次 ensure 先探活，失效即清态重来（attach/launch 自动续接）。
+      return isCdpReady(this.debugPort).then((alive) => {
+        if (alive) return this.debugPort;
+        log.warn('browser.host', 'everyday cdp endpoint stale, re-ensuring', { port: this.debugPort });
+        this.debugPort = 0;
+        return this.ensure();
+      });
+    }
+    if (this.starting) return this.starting;
+    this.starting = this.start().finally(() => {
+      this.starting = undefined;
+    });
+    return this.starting;
+  }
+
+  private async start(): Promise<number> {
+    const attached = await this.attachRunning();
+    if (attached !== undefined) return attached;
+    return this.launch(this.pickLaunchTarget());
+  }
+
+  /** 逐候选读 DevToolsActivePort（Chrome/Edge 双装都会探测），端口活着即附加。 */
+  private async attachRunning(): Promise<number | undefined> {
+    for (const target of everydayBrowserTargets()) {
+      const port = readDevToolsPort(target.profileDir);
+      if (port === undefined) continue;
+      if (await isCdpReady(port)) {
+        this.debugPort = port;
+        log.info('browser.host', 'everyday chrome attached', {
+          label: target.label,
+          port,
+          profileDir: target.profileDir,
+        });
+        return port;
+      }
+      log.debug('browser.host', 'DevToolsActivePort stale, skip', {
+        label: target.label,
+        port,
+        profileDir: target.profileDir,
+      });
+    }
+    return undefined;
+  }
+
+  /** 挑选启动目标：profile 根目录最近更新者优先（Chrome/Edge 双装时猜「日常」）。 */
+  private pickLaunchTarget(): BrowserSpec {
+    const targets = everydayBrowserTargets();
+    if (!targets.length) {
+      throw new Error(
+        '未找到可用的日常浏览器。请安装 Chrome/Edge 后重试，或改用「受管浏览器」模式（独立 profile）。',
+      );
+    }
+    return targets.reduce((best, t) => (profileMtimeMs(t.profileDir) > profileMtimeMs(best.profileDir) ? t : best));
+  }
+
+  private async launch(target: BrowserSpec): Promise<number> {
+    const port = await findFreePort();
+    const args = [
+      `--remote-debugging-port=${port}`,
+      '--remote-allow-origins=*',
+      `--user-data-dir=${target.profileDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-session-crashed-bubble',
+      '--hide-crash-restore-bubble',
+      // 与受管宿主一致的自动化可靠性参数：日常浏览器被最小化/遮挡时
+      // CDP 动作、定时器照常工作（进程级参数，不写回 profile）。
+      // 最小化窗口截图挂起由 BrowserService.captureJpeg 的离屏兜底覆盖
+      //（启动参数无解，2026-08-13 探针实测）。
+      '--disable-backgrounding-occluded-windows',
+      '--disable-renderer-backgrounding',
+      '--disable-background-timer-throttling',
+    ];
+    const child = spawn(target.exe, args, {
+      windowsHide: false, // 日常浏览器必须可见 —— 用户要看到引擎在操作什么
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    this.child = child;
+    log.info('browser.host', 'everyday chrome launching', {
+      exe: target.exe,
+      port,
+      pid: child.pid,
+      profileDir: target.profileDir,
+    });
+
+    let stderrTail = '';
+    child.stderr!.setEncoding('utf8');
+    child.stderr!.on('data', (d: string) => {
+      stderrTail = (stderrTail + d).slice(-2000);
+    });
+    child.once('exit', (code) => {
+      log.warn('browser.host', 'everyday chrome exited', { code, port: this.debugPort });
+      if (this.child === child) {
+        this.child = undefined;
+        this.debugPort = 0;
+      }
+      this.exitHook?.();
+    });
+    child.once('error', (err) => {
+      log.error('browser.host', 'everyday chrome spawn failed', { exe: target.exe }, err);
+    });
+
+    try {
+      // 就绪前若子进程先退出（最常见 = profile 单实例锁），给出可操作提示。
+      const deadline = Date.now() + READY_TIMEOUT_MS;
+      for (;;) {
+        if (await isCdpReady(port)) {
+          this.debugPort = port;
+          log.info('browser.host', 'everyday devtools ready', { port });
+          return port;
+        }
+        if (child.exitCode !== null || child.signalCode !== null) {
+          this.child = undefined;
+          throw new Error(launchHint(target, stderrTail));
+        }
+        if (Date.now() > deadline) {
+          killEngineTree(child);
+          this.child = undefined;
+          throw new Error(`日常浏览器调试端口 ${port} ${READY_TIMEOUT_MS}ms 内未就绪`);
+        }
+        await sleep(250);
+      }
+    } catch (err) {
+      if (this.child === child) this.child = undefined;
+      throw err;
+    }
+  }
+
+  /** 只断开：不 kill 用户日常浏览器（即使由本类拉起）。下次 ensure 会经
+   *  DevToolsActivePort 重新附加到仍开着的浏览器。 */
+  stop(): void {
+    const launched = this.child !== undefined;
+    this.child = undefined;
+    this.debugPort = 0;
+    if (launched) log.info('browser.host', 'everyday chrome detached (left running for user)');
+  }
+}
+
+/** 读 profile 根目录 DevToolsActivePort（Chrome 144+ 远程调试开关产物）。 */
+function readDevToolsPort(profileDir: string): number | undefined {
+  const file = join(profileDir, 'DevToolsActivePort');
+  if (!existsSync(file)) return undefined;
+  try {
+    return parseDevToolsActivePort(readFileSync(file, 'utf8'))?.port;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 启动失败（通常是单实例锁）的可操作提示。 */
+function launchHint(target: BrowserSpec, stderrTail: string): string {
+  const base =
+    `无法启动日常浏览器（${target.label}）：${target.profileDir} 可能已被正在运行的浏览器占用。` +
+    '请二选一：① 关闭该浏览器的所有窗口（含托盘/后台进程）后重试；' +
+    '② 浏览器保持运行，在 chrome://inspect/#remote-debugging 打开「允许远程调试」（Chrome 144+）后重试。';
+  const tail = stderrTail.trim().slice(-300);
+  return tail ? `${base} 浏览器 stderr 尾部：${tail}` : base;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}

@@ -203,10 +203,76 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       'plus CDP-attached desktop app windows (origin="app", with app label).',
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'select_page',
+    tier: 'read',
+    description:
+      'Select a page by index from list_pages as the target of subsequent tools. ' +
+      'Adopted existing pages are never closed on session release; pages created by this session are closed.',
+    inputSchema: {
+      type: 'object',
+      properties: { index: { type: 'number', description: 'Page index from list_pages (0-based).' } },
+      required: ['index'],
+    },
+  },
 ];
 
 export function toolDef(name: string): BrowserToolDef | undefined {
   return BROWSER_TOOLS.find((t) => t.name === name);
+}
+
+// ---------------------------------------------------------- 参数预校验
+
+/**
+ * 工具参数预校验（在 Chrome 启动前调用）：参数非法直接返回错误消息，
+ * undefined 表示通过。集中所有"参数缺失/非法应直接拒绝、不应触发 Chrome
+ * 启动"的校验，避免 agent 探测性调用（如空 URL 的 navigate_page）拉起
+ * 空白 Chrome 后无后续动作。
+ *
+ * 设计取舍：只校验"参数缺失/类型非法"等硬错误；语义级校验（如 uid 是否
+ * 有效、URL 是否在白名单）依赖页面状态或属审批分级，仍走 decideGate /
+ * run() 内的运行时校验。run() 内的对应校验保留作防御性双保险。
+ */
+export function validateArgs(def: BrowserToolDef, args: Record<string, unknown>): string | undefined {
+  switch (def.name) {
+    case 'navigate_page': {
+      const url = typeof args.url === 'string' ? args.url : '';
+      if (!url) return 'navigate_page 需要 url 参数';
+      if (!/^https?:\/\//i.test(url)) return '仅允许 http(s) 导航（file:/javascript: 等被禁止）';
+      return undefined;
+    }
+    case 'find': {
+      const query = typeof args.query === 'string' ? args.query : '';
+      if (!query) return 'find 需要 query 参数';
+      return undefined;
+    }
+    case 'click': {
+      const hasUid = typeof args.uid === 'number';
+      const hasSelector = typeof args.selector === 'string' && args.selector.length > 0;
+      if (!hasUid && !hasSelector) return 'click 需要 uid 或 selector 参数';
+      return undefined;
+    }
+    case 'fill': {
+      const hasUid = typeof args.uid === 'number';
+      const hasSelector = typeof args.selector === 'string' && args.selector.length > 0;
+      if (!hasUid && !hasSelector) return 'fill 需要 uid 或 selector 参数';
+      return undefined;
+    }
+    case 'fill_form': {
+      const fields = Array.isArray(args.fields) ? args.fields : [];
+      if (!fields.length) return 'fill_form 需要非空 fields 数组';
+      return undefined;
+    }
+    case 'select_page': {
+      const index = args.index;
+      if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) {
+        return 'select_page 需要非负整数 index 参数（来自 list_pages）';
+      }
+      return undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 // ---------------------------------------------------------- 域名白名单
@@ -381,6 +447,8 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
     }
     case 'list_pages':
       return '列出标签页';
+    case 'select_page':
+      return `切换标签页 index=${typeof args.index === 'number' ? args.index : '(无效)'}`;
     default:
       return tool;
   }

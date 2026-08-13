@@ -17,10 +17,14 @@
  *   同时附带 text/html 副本（胶囊节点带 data-chip 数据集），粘贴回输入框
  *   时据此把胶囊结构化还原（纯文本里「正文与文件名」无边界，无法可靠回解）。
  * - onPaste 图片交父组件处理；含 data-chip 的应用内 HTML → 还原胶囊；
- *   其余强制纯文本粘贴（去格式）。
+ *   「复制提问」容器（data-cyberslots-copy，带图 + 胶囊 + 选区快照）→
+ *   图片转附件 + 快照回注册 + 文本/胶囊一并还原；其余强制纯文本粘贴（去格式）。
  */
 
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
+import type { ChatSelection } from '@shared/types';
+
+import { dataUrlToBlob } from '../chipMarkers';
 
 export interface ChipInputHandle {
   focus(): void;
@@ -33,6 +37,9 @@ export interface ChipInputHandle {
   setPlainText(v: string): void;
   /** 在插入点插入纯文本（打字即聚焦路由用）：先聚焦，字符落到当前/最后光标处。 */
   insertTextAtCaret(s: string): void;
+  /** 含胶囊的完整序列化文本（chip → `名(路径)`）——发送时取此值作 msg.text，
+   *  供 UserBubble 按 `name(path)` 解析回行内 chip 渲染。 */
+  getSerializedText(): string;
 }
 
 interface Props {
@@ -45,6 +52,15 @@ interface Props {
   onSelChipsChange?: (ids: string[]) => void;
   /** 编辑导致文件/文件夹胶囊增减后回报当前存活清单（Composer 据此同步 attachments）。 */
   onFileChipsChange?: (refs: Array<{ name: string; path: string; dir: boolean }>) => void;
+  /** 粘贴「复制提问」时携带的选区快照（跨会话还原：Composer 回注册目标 store）。 */
+  onSelectionsPaste?: (sels: ChatSelection[]) => void;
+  /** 全选（或输入框无文本只有图片）→ 复制/剪切：图片缩略图在 editable 之外，
+   *  由本组件判定「全选」后交父组件异步写剪贴板（text/plain + text/html 可还原
+   *  容器 + 单图原生位图）。text 为含胶囊的序列化文本，html 为选区克隆片段。 */
+  onFullCopyCut?: (
+    e: React.ClipboardEvent<HTMLDivElement>,
+    opts: { text: string; html: string; selids: string[]; cut: boolean },
+  ) => void;
   placeholder?: string;
   className?: string;
 }
@@ -75,8 +91,19 @@ function serialize(root: Node, includeChipText = true): string {
   return out;
 }
 
+/** 是否选中了整个输入框内容（Ctrl+A 语义）。图片缩略图在 editable 之外的
+ *  独立卡片行，无法被文本选择覆盖，故用「选中文本 == 全文」判定「全选」，
+ *  从而把图片一并纳入复制/剪切。nbsp 折叠成空格再比，忽略行首尾空白差异
+ *  （比选区边界比较更稳，规避 Chrome 全选边界落在首/末文本节点的歧义）。 */
+export function isFullSelection(el: HTMLElement, sel: Selection): boolean {
+  if (sel.isCollapsed) return false;
+  const norm = (s: string): string => s.replace(/ /g, ' ').trim();
+  const full = norm(el.textContent ?? '');
+  return !!full && norm(sel.toString()) === full;
+}
+
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
-  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, placeholder, className },
+  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, placeholder, className },
   ref,
 ) {
   const elRef = useRef<HTMLDivElement>(null);
@@ -86,13 +113,13 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     if (el) el.dataset.empty = el.textContent || el.querySelector('[data-chip]') ? 'false' : 'true';
   };
 
-  /** 序列化 + 空态 + 选区胶囊存活名单一次性同步给父组件。 */
+  /** 序列化 + 空态 + 选区胶囊存活名单一次性同步给父组件。
+   *  onChange 拿到的 value 排除胶囊文本（chip 数据走 onFileChipsChange 独立通道），
+   *  避免 value 混入 `name(path)` 导致草稿回填时与胶囊 DOM 双重显示。 */
   const emit = (): void => {
     const el = elRef.current;
     if (!el) return;
-    // includeChipText=true：把行内文件名胶囊写进 msg.text，发送后用户气泡
-    // 可以按 name(path) 解析成 chip 节点渲染（与输入框视觉一致）。
-    onChange(serialize(el, true));
+    onChange(serialize(el, false));
     syncEmpty();
     onSelChipsChange?.(
       Array.from(el.querySelectorAll<HTMLElement>('[data-selid]')).map((n) => n.dataset.selid!),
@@ -156,13 +183,12 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
 
   // 外部 value 变更（清空 / 回填）→ 纯文本渲染并把光标移到末尾；与当前
   // 序列化一致则不动，避免打字/插 chip 过程中被回写清掉光标。
-  // 比较口径必须和 emit 一致用 includeChipText=true——emit 把胶囊序列化成
-  // `名(路径)` 存进 value，若用 false 比较永远不等，会误触发重写把
-  // `名(路径)` 纯文本显示进输入框（还销毁无 data-filepath 的选区胶囊）。
+  // 比较口径用 includeChipText=false——emit 不含胶囊文本，value 也不含，
+  // 二者同口径比较才不会误触发重写。
   useEffect(() => {
     const el = elRef.current;
     if (!el) return;
-    if (serialize(el, true) !== value) {
+    if (serialize(el, false) !== value) {
       // 文件胶囊是独立数据通道：先把存活清单暂存，回填正文后再插回末尾，
       // 避免回退/队列回填/切会话时把行内文件引用清掉。
       const chips = Array.from(el.querySelectorAll<HTMLElement>('[data-filepath]')).map((n) => ({
@@ -257,6 +283,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       document.execCommand('insertText', false, s);
       emit();
     },
+    getSerializedText: () => serialize(elRef.current ?? document.createElement('div'), true),
   }));
 
   const onInput = (): void => {
@@ -264,8 +291,30 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   };
 
   const onCopyCut = (e: React.ClipboardEvent<HTMLDivElement>): void => {
+    const el = elRef.current;
     const sel = window.getSelection();
-    if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+    if (!el || !sel || sel.rangeCount === 0) return;
+    // 输入框无文本/胶囊内容（只有上方图片缩略图）时，Ctrl+A 选不中任何
+    // 文本 —— 视作「全选」，让图片也随复制/剪切带走。有内容时按选区是否
+    // 覆盖整个 editable 判定全选。两种情形都交父组件异步写剪贴板。
+    const isEmpty = !el.querySelector('[data-chip]') && !(el.textContent ?? '').replace(/ /g, '').trim();
+    if (isEmpty || (!sel.isCollapsed && isFullSelection(el, sel))) {
+      if (onFullCopyCut) {
+        const holder = document.createElement('div');
+        holder.appendChild(sel.getRangeAt(0).cloneContents());
+        const selids = Array.from(holder.querySelectorAll<HTMLElement>('[data-selid]')).map(
+          (n) => n.dataset.selid!,
+        );
+        onFullCopyCut(e, { text: serialize(holder, true), html: holder.innerHTML, selids, cut: e.type === 'cut' });
+      }
+      // cut：文本/胶囊 DOM 由本组件同步删除；图片附件由父组件清空。
+      if (e.type === 'cut') {
+        if (!sel.isCollapsed) sel.getRangeAt(0).deleteContents();
+        onInput();
+      }
+      return;
+    }
+    if (sel.isCollapsed) return;
     const frag = sel.getRangeAt(0).cloneContents();
     const holder = document.createElement('div');
     holder.appendChild(frag);
@@ -360,13 +409,56 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   };
 
   const onPaste = (e: React.ClipboardEvent<HTMLDivElement>): void => {
+    const html = e.clipboardData.getData('text/html');
+    // 应用内「复制提问」容器（data-cyberslots-copy：图片 + 胶囊 + 选区快照）
+    // → 结构化还原：图片转附件、选区快照回注册、文本/胶囊走既有还原通道。
+    // 必须先于「普通图片粘贴」判断——复制内容同时携带 text/html 与原生位图，
+    // 若让 onImagePaste 先消费会把正文和其余图片一并丢掉。
+    if (html.includes('data-cyberslots-copy')) {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const root = doc.querySelector<HTMLElement>('[data-cyberslots-copy]');
+      if (root) {
+        e.preventDefault();
+        // 1) 选区快照回注册目标会话 store（胶囊可点可发送；重复内容 store 自去重）。
+        const selsAttr = root.getAttribute('data-sels');
+        if (selsAttr) {
+          try {
+            const sels = JSON.parse(selsAttr) as ChatSelection[];
+            if (Array.isArray(sels) && sels.length) onSelectionsPaste?.(sels);
+          } catch {
+            // 损坏的快照 → 忽略，胶囊仍按纯引用还原。
+          }
+        }
+        // 2) 图片 → 合成 DataTransferItem 交父组件（临时文件 + 缩略图，同普通粘贴链路）。
+        const imgs = Array.from(root.querySelectorAll<HTMLImageElement>('img[data-copy-img]'));
+        if (imgs.length) {
+          const dt = new DataTransfer();
+          for (const img of imgs) {
+            const src = img.getAttribute('src') ?? '';
+            if (!src.startsWith('data:image/')) continue;
+            try {
+              const blob = dataUrlToBlob(src);
+              const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+              dt.items.add(new File([blob], `pasted.${ext}`, { type: blob.type }));
+            } catch {
+              // 图片数据损坏 → 跳过该图。
+            }
+          }
+          if (dt.items.length) onImagePaste?.(Array.from(dt.items));
+        }
+        // 3) 文本 + 胶囊（data-chip 节点）→ 既有还原通道；img 节点先摘除避免被吞。
+        imgs.forEach((img) => img.remove());
+        pasteHtmlFragment(root);
+        onInput();
+        return;
+      }
+    }
     // 图片交父组件（Composer 走临时文件 + 缩略图）。
     if (onImagePaste?.(Array.from(e.clipboardData.items))) {
       e.preventDefault();
       return;
     }
     // 应用内复制附带的 text/html 含 data-chip 胶囊节点 → 结构化还原。
-    const html = e.clipboardData.getData('text/html');
     if (html.includes('data-chip')) {
       const doc = new DOMParser().parseFromString(html, 'text/html');
       if (doc.querySelector('[data-chip]')) {

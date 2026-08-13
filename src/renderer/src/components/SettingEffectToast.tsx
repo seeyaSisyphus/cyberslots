@@ -1,0 +1,104 @@
+/**
+ * SettingEffectToast ? ????? ??/????/?? ???????????
+ * ???????????? store.raiseSettingEffectNotice ???????
+ * ?? 5s ??????? hover ????????????????????
+ * ??? App ???fixed ????????????????????
+ */
+
+import { useEffect, useRef } from 'react';
+import { X } from 'lucide-react';
+
+import type { EngineId } from '@shared/types';
+import type { MsgKey } from '../i18n';
+import { useT } from '../i18n';
+import { useChatStore, type SettingEffectItem } from '../store/chatStore';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { BrandMark } from './brand';
+
+/** ????????????? 5 ??? */
+const SETTING_EFFECT_MS = 5000;
+
+/** ?????? i18n ???????????? */
+const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
+  model: 'settingEffectItemModel',
+  effort: 'settingEffectItemEffort',
+  permission: 'settingEffectItemPermission',
+};
+
+/** ??? + ???????????? i18n key? */
+function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): MsgKey {
+  if (item === 'effort') return 'settingEffectEffort';
+  if (item === 'model') {
+    // claude/omp/kimi ??????????codex/opencode/antigravity ?????????
+    return engine === 'claude' || engine === 'omp' || engine === 'kimi'
+      ? 'settingEffectModelHot'
+      : 'settingEffectModelNextTurn';
+  }
+  switch (engine) {
+    case 'codex':
+      return 'settingEffectPermCodex';
+    case 'opencode':
+      return 'settingEffectPermOpencode';
+    case 'claude':
+      return 'settingEffectPermClaude';
+    case 'kimi':
+      return 'settingEffectPermKimi';
+    case 'omp':
+      return 'settingEffectPermOmp';
+    case 'antigravity':
+      return 'settingEffectPermAgy';
+    default:
+      // ?????????????????????????????
+      return 'settingEffectPermCodex';
+  }
+}
+
+export default function SettingEffectToast(): JSX.Element | null {
+  const t = useT();
+  const notice = useChatStore((s) => s.settingEffectNotice);
+  const dismiss = useChatStore((s) => s.dismissSettingEffectNotice);
+  // open=true ??? pop-in?false ?????? pop-out ????
+  const { menuOpen, leaving } = useMenuAnimation(notice != null);
+  // 离场动画期 notice 已被清空：把最后一条保留在 ref 里，避免播 pop-out 时被过早写定停止
+  const lastNotice = useRef(notice);
+
+  useEffect(() => {
+    if (notice) lastNotice.current = notice;
+  }, [notice]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => dismiss(), SETTING_EFFECT_MS);
+    return () => clearTimeout(timer);
+  }, [notice, dismiss]);
+
+  if (!menuOpen) return null;
+  const shown = notice ?? lastNotice.current;
+  if (!shown) return null;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className={`pointer-events-auto group fixed bottom-20 right-5 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl ${
+        leaving ? 'pop-out pointer-events-none' : 'pop-in'
+      }`}
+    >
+      <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
+        <BrandMark size={16} className="shrink-0 self-center text-accent" />
+        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
+          {t('settingEffectTitle', { item: t(ITEM_NAME_KEYS[shown.item]) })}
+        </span>
+        {/* ??????????????????????????????? */}
+        <button
+          onClick={dismiss}
+          title={t('close')}
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100 group-hover:opacity-100"
+        >
+          <X size={14} />
+        </button>
+      </div>
+      <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
+    </div>
+  );
+}

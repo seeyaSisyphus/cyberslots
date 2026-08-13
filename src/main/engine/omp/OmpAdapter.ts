@@ -56,13 +56,13 @@ import type {
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { ThinkSplitter } from '../thinkSplitter';
-import { readInlineImage } from '../attachments';
+import { readInlineImageCapped } from '../imageCap';
 import { killEngineTree } from '../killTree';
 import { acpMcpServerNames } from '../mcpServerNames';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
-import { resolveOmpCli } from './resolveOmp';
+import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 
 const INIT_TIMEOUT_MS = 30_000;
 /** 后台自发回合的静默收尾窗口（无更多事件即判定该 background 回合结束）。 */
@@ -150,6 +150,10 @@ export interface OmpAdapterOptions {
   /** ACP newSession/resume/fork 的 MCP 服务器注册（browser use 工具服务；
    *  缺省 = []。仅在 settings.browserUse 开时由 SessionManager 注入）。 */
   mcpServers?: McpServer[];
+  /** 会话 system prompt 追加内容 → `omp acp --append-system-prompt`
+   *  （browser/computer MCP 工具使用提示；本适配器每会话一个进程，
+   *  进程级 flag 即会话级，resume 也重新生效）。空 = 不注入。 */
+  systemPrompt?: string;
 }
 
 interface PendingPermission {
@@ -217,22 +221,30 @@ export class OmpAdapter implements EngineAdapter {
 
   // ------------------------------------------------------------ lifecycle
 
-  async start(): Promise<{ engineSessionId: string }> {
-    this.emit({ type: 'session.status', status: 'starting' });
+  /** spawn 参数构造（独立方法便于测试断言）：approval/思考/tools 走 flag，
+   *  多根走可重复 --add-dir（omp 原生 multi-root；进程级即会话级 —
+   *  本适配器每会话一个 omp 进程）。 */
+  private buildSpawnArgs(): string[] {
     const args = ['acp', ...approvalArgs(this.mode)];
     if (this.currentModelId) args.push('--model', this.currentModelId);
     if (this.opts.thinking) args.push('--thinking', this.opts.thinking);
     if (this.opts.tools?.length) args.push('--tools', this.opts.tools.join(','));
+    // 工具使用提示追加进 system prompt（追加语义，不覆盖 omp 默认 system）。
+    if (this.opts.systemPrompt) args.push('--append-system-prompt', this.opts.systemPrompt);
     // 多根工作区：omp 的 ACP session/new 无多根字段，但 acp 子命令接受
     // 进程级可重复 --add-dir（baseOptions → 该进程创建/加载的每个会话）。
-    // 本适配器每会话一个 omp 进程，故进程级即会话级。
     for (const dir of this.opts.extraDirs ?? []) args.push('--add-dir', dir);
-    const spec = resolveOmpCli(args, this.opts.cliPath);
+    return args;
+  }
+
+  async start(): Promise<{ engineSessionId: string }> {
+    this.emit({ type: 'session.status', status: 'starting' });
+    const spec = resolveOmpCli(this.buildSpawnArgs(), this.opts.cliPath);
 
     const child = spawn(spec.command, spec.args, {
       cwd: this.opts.cwd,
       shell: spec.shell ?? false,
-      env: { ...process.env },
+      env: ompSpawnEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -414,14 +426,16 @@ export class OmpAdapter implements EngineAdapter {
     try {
       // 附件装配（探针实测 omp 17.1.8）：图片走 ACP 原生 image 块
       //（base64 内联，模型直接可见 —— resource_link 在 omp 侧只退化成
-      //  纯文本路径，模型看不到图）；非图片/读失败/旧版无 image 能力时
+      //  纯文本路径，模型看不到图）；内联前经 readInlineImageCapped 压缩
+      //  超长边（4K 截图原图 base64 可达数十 MB，单帧 ndjson 有撑爆管道
+      //  与服务端 body 上限的风险）；非图片/读失败/旧版无 image 能力时
       // 退化 resource_link 路径引用。
       // 空文本块有毒：kimi ACP 实测空 text 块直接 Internal error，
       //  上游 API 对空 text content 亦一律 400 —— 正文空白时不发文本块。
       const blocks: Array<Record<string, unknown>> = [];
       if (text.trim()) blocks.push({ type: 'text', text });
       for (const path of attachments ?? []) {
-        const img = this.imagePromptCap ? readInlineImage(path) : undefined;
+        const img = this.imagePromptCap ? readInlineImageCapped(path) : undefined;
         if (img) {
           blocks.push({ type: 'image', data: img.data, mimeType: img.mediaType });
         } else {
@@ -634,6 +648,8 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   answerPermission(requestId: string, optionId?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时。
+    this.turnWatchdog.resume();
     const pending = this.pendingPermissions.get(requestId);
     if (!pending) return;
     this.pendingPermissions.delete(requestId);
@@ -717,6 +733,15 @@ export class OmpAdapter implements EngineAdapter {
             title = rawIn.name;
           }
         }
+        let status: ToolCallStatus | undefined =
+          u.status == null ? undefined : (mapStatus(String(u.status)) as ToolCallStatus);
+        // omp ACP 面无子代理生命周期终态（probe-omp-findings §7）：子代理
+        // 完成的结果经 <task-result> 收卡回执返回，但该 update 不一定携带
+        // completed 状态 —— 收到收卡回执即补终态，TaskCard 提前收敛为
+        // Done，不必等整个主回合结束才由 turn.ended 兜底。
+        if (isTask && status !== 'failed' && status !== 'canceled' && (content?.text ?? '').includes('<task-result')) {
+          status = 'completed';
+        }
         this.emit({
           type: 'tool.upsert',
           turnId,
@@ -724,7 +749,7 @@ export class OmpAdapter implements EngineAdapter {
           title,
           toolKind: u.kind == null ? undefined : String(u.kind),
           toolName,
-          status: u.status == null ? undefined : (mapStatus(String(u.status)) as ToolCallStatus),
+          status,
           content: isTask ? taskContent(content) : content,
           locations: mapLocations(u.locations),
         });
@@ -845,6 +870,7 @@ export class OmpAdapter implements EngineAdapter {
         options,
       });
       this.emit({ type: 'session.status', status: 'awaiting' });
+      this.turnWatchdog.pause();
     });
   }
 

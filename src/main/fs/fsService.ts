@@ -123,10 +123,11 @@ export async function resolveWorkspaceFile(root: string, rawPath: string): Promi
   return suffixHit ?? baseHit;
 }
 
-export async function readFilePreview(path: string): Promise<FileContent> {
+export async function readFilePreview(path: string, full = false): Promise<FileContent> {
   const info = await stat(path);
   const ext = extname(path).slice(1).toLowerCase();
-  if (info.size > PREVIEW_CAP) {
+  // full = true：编辑器进入编辑态时读全量（截断草稿保存会半个文件覆盖整个文件）。
+  if (!full && info.size > PREVIEW_CAP) {
     const buf = Buffer.alloc(PREVIEW_CAP);
     const { open } = await import('node:fs/promises');
     const fh = await open(path, 'r');
@@ -158,10 +159,15 @@ export async function writeFileChecked(path: string, text: string, root: string,
 
 /** Porcelain git status keyed by absolute path → short code (M/A/D/U/R…)。
  *  `??`（未跟踪）归一化为 U —— 对用户即「新增文件」，跟 VS Code 徽标一致，
- *  避免树里出现语义不明的 `?`。 */
+ *  避免树里出现语义不明的 `?`。
+ *  —— 用 `-uall`：默认 `normal` 会把整棵 untracked 子目录折叠成一条 `?? dir/`
+ *  路径，丢掉了 dir 下面的文件。树的前缀汇总依赖「叶子级路径」才能把祖先
+ *  目录（如 src/sentry-upload/）点亮、再让子文件挂上 U 徽标，IDE 体验的「不
+ *  展开也能看到目录下还有未跟踪文件」就是靠这个；仓库 root 一次性扫，由
+ *  .gitignore 把 build/node_modules 之类大目录挡掉，不必担心性能。 */
 export async function gitStatus(root: string): Promise<Record<string, string>> {
   try {
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z'], {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z', '-uall'], {
       cwd: root,
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,

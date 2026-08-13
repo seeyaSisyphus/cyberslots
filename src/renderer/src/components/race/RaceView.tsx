@@ -15,6 +15,7 @@ import { RaceHorse } from '../RaceHorse';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { raceRoleKey, raceStageKey, useT } from '../../i18n';
+import { rehypeCodeContext } from '../../rehypeCodeContext';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
@@ -93,6 +94,18 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   };
   useEscClose(true, goBack);
 
+  // 回看态：用户从电路点入某个已到达的阶段。viewStage 仅影响本
+  // 视图展示（只读），不碰 race.stage——执行由主进程编排器跑，
+  // 与"看哪个阶段"彻底解耦，回看绝不打断执行。
+  // ⚠️ hook 必须位于下方 if (!race) 早期 return 之前——race 被移除/
+  // 数据未到时走 return 分支会少渲染 hook，触发 "Rendered fewer hooks
+  // than expected"。
+  const [viewStage, setViewStage] = useState<RaceStage | null>(null);
+  // 实际阶段推进到"恰好等于正在回看的阶段"时自动归位，不抽掉用户。
+  useEffect(() => {
+    if (race && viewStage === race.stage) setViewStage(null);
+  }, [race, viewStage]);
+
   if (!race) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-[13px] text-ink-faint">
@@ -103,22 +116,13 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   }
 
   const stage = race.stage;
-  // 回看态：用户从电路点入某个已到达的阶段。viewStage 仅影响本
-  // 视图展示（只读），不碰 race.stage——执行由主进程编排器跑，
-  // 与“看哪个阶段”彻底解耦，回看绝不打断执行。
-  const [viewStage, setViewStage] = useState<RaceStage | null>(null);
   const reviewing = viewStage !== null && viewStage !== stage;
   const shown = viewStage ?? stage;
-  // 实际阶段推进到“恰好等于正在回看的阶段”时自动归位，不抽掉用户。
-  useEffect(() => {
-    if (viewStage === stage) setViewStage(null);
-  }, [stage, viewStage]);
-
   const racing = stage === 'planning' || stage === 'rebuttal';
   const buildish = stage === 'building' || stage === 'auditing' || stage === 'repairing' || stage === 'done';
 
   return (
-    <div className="relative flex h-full min-h-0 flex-col">
+    <div className="view-enter relative flex h-full min-h-0 flex-col">
       <StageToast raceId={raceId} />
       {/* 顶栏 */}
       <div className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-2.5">
@@ -380,7 +384,7 @@ function BuilderSection({ race, review = false }: { race: RaceGroup; review?: bo
               <div className="mt-2 min-h-0 flex-1 overflow-y-auto">
                 {race.audit.body ? (
                   <div className="md-body pr-1 text-[13px]">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: MdLink, pre: MdPre }}>{race.audit.body}</ReactMarkdown>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{race.audit.body}</ReactMarkdown>
                   </div>
                 ) : (
                   <ul className="space-y-1 text-[12px] text-ink-soft">

@@ -1,0 +1,63 @@
+/**
+ * planDoc utils 单测：collapsePlanDocsPerTurn —— 同回合只保留最新一张
+ * 计划文档卡（Plan 模式下草案与正式方案并存时，旧草案降级为普通正文）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { UnifiedMessage } from '@shared/types';
+
+import { collapsePlanDocsPerTurn } from './planDoc';
+
+let seq = 0;
+function textMsg(turnId: number, text: string, planDoc = false): UnifiedMessage {
+  seq += 1;
+  return { kind: 'text', id: `t${seq}`, turnId, text, streaming: false, createdAt: seq, planDoc };
+}
+
+describe('collapsePlanDocsPerTurn', () => {
+  it('同回合草案 + 新正式方案：旧 planDoc 降级，只保留最新一张', () => {
+    const draft = textMsg(1, '# Draft plan\nEnglish draft', true);
+    const tool = { kind: 'tool_call', id: 'tc1', turnId: 1, toolCallId: 'c1', title: 'read', toolKind: 'read', toolName: 'read', status: 'completed', createdAt: 1 } as const;
+    const finalPlan = textMsg(1, '# 正式方案\n中文计划', true);
+    const { messages, demotedIds } = collapsePlanDocsPerTurn([draft, tool, finalPlan], 1);
+    expect(demotedIds).toEqual([draft.id]);
+    const first = messages.find((m) => m.id === draft.id);
+    expect(first?.kind === 'text' && first.planDoc).toBe(false);
+    const last = messages[messages.length - 1];
+    expect(last?.kind === 'text' && last.planDoc).toBe(true);
+    expect(messages.filter((m) => m.kind === 'text' && m.planDoc)).toHaveLength(1);
+  });
+
+  it('只有一张 planDoc：不动', () => {
+    const plan = textMsg(1, '# 计划', true);
+    const { messages, demotedIds } = collapsePlanDocsPerTurn([plan], 1);
+    expect(demotedIds).toEqual([]);
+    expect(messages).toEqual([plan]);
+  });
+
+  it('最后一条不是 planDoc：不动', () => {
+    const draft = textMsg(1, '# Draft', true);
+    const note = textMsg(1, '普通陈述');
+    const { messages, demotedIds } = collapsePlanDocsPerTurn([draft, note], 1);
+    expect(demotedIds).toEqual([]);
+    expect(messages).toEqual([draft, note]);
+  });
+
+  it('其它回合的旧 planDoc 不受影响', () => {
+    const prevPlan = textMsg(0, '# 旧计划', true);
+    const plan = textMsg(1, '# 新计划', true);
+    const { messages, demotedIds } = collapsePlanDocsPerTurn([prevPlan, plan], 1);
+    expect(demotedIds).toEqual([]);
+    expect(messages).toEqual([prevPlan, plan]);
+  });
+
+  it('同回合多条旧 planDoc 全部降级', () => {
+    const a = textMsg(1, '# A', true);
+    const b = textMsg(1, '# B', true);
+    const c = textMsg(1, '# C', true);
+    const { messages, demotedIds } = collapsePlanDocsPerTurn([a, b, c], 1);
+    expect(demotedIds).toEqual([a.id, b.id]);
+    expect(messages.filter((m) => m.kind === 'text' && m.planDoc)).toHaveLength(1);
+  });
+});

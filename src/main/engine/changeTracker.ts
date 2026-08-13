@@ -407,6 +407,57 @@ export class ChangeTracker {
     }
   }
 
+  // ---------------------------------------------------- shadow repo 维护
+
+  /** 该会话台账引用的全部快照 tree hash —— 安全 gc 的保活集。 */
+  keepHashes(sessionId: string): string[] {
+    this.ensureLoaded(sessionId);
+    const s = this.sessions.get(sessionId);
+    if (!s) return [];
+    const out: string[] = [];
+    if (s.baselineHash) out.push(s.baselineHash);
+    for (const m of s.marks) out.push(m.hash);
+    for (const t of s.turns) out.push(t.before, t.after);
+    if (s.lastUndoSafety) out.push(s.lastUndoSafety.hash);
+    return out;
+  }
+
+  /** 最后一个同 root 会话删除后整仓销毁（引用计数判定在调用方）。 */
+  async destroyRoot(root: string): Promise<void> {
+    await this.shadow.destroy(root);
+    log.info('changes', 'shadow repo destroyed (last session of root deleted)', { root });
+  }
+
+  /** 孤儿清扫：删除无任何活会话引用的影子仓库 + 各仓库陈旧 tmp_pack 垃圾。 */
+  async sweepShadow(liveRoots: ReadonlySet<string>): Promise<{ removedRepos: number; removedTmpPacks: number; freedBytes: number }> {
+    const liveNames = new Set<string>();
+    for (const root of liveRoots) if (root) liveNames.add(ShadowGit.repoNameFor(root));
+    let removedRepos = 0;
+    let removedTmpPacks = 0;
+    let freedBytes = 0;
+    for (const name of await this.shadow.listRepos()) {
+      if (liveNames.has(name)) {
+        const t = await this.shadow.cleanStaleTmpPacks(name);
+        removedTmpPacks += t.removed;
+        freedBytes += t.freedBytes;
+      } else {
+        freedBytes += await this.shadow.destroyRepo(name);
+        removedRepos++;
+      }
+    }
+    if (removedRepos > 0 || removedTmpPacks > 0) {
+      log.info('changes', 'shadow repo sweep done', { removedRepos, removedTmpPacks, freedBytes });
+    }
+    return { removedRepos, removedTmpPacks, freedBytes };
+  }
+
+  /** 安全 gc（refs 投影 + gc --prune=now；详见 ShadowGit.gc）。 */
+  async gcShadow(root: string, keepSessionIds: string[]): Promise<{ beforeBytes: number; afterBytes: number } | null> {
+    const hashes: string[] = [];
+    for (const id of keepSessionIds) hashes.push(...this.keepHashes(id));
+    return this.shadow.gc(root, hashes);
+  }
+
   // ------------------------------------------------------------- internals
 
   private state(sessionId: string): SessionState {

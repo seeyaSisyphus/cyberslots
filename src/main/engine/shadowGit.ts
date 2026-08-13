@@ -16,12 +16,14 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { readdir, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { promisify } from 'node:util';
 import { app } from 'electron';
 
 import { log } from '../log/logger';
+import { dirSize } from '../fs/dirSize';
 
 const execFileAsync = promisify(execFile);
 
@@ -32,6 +34,9 @@ export type FileStatus = 'modified' | 'added' | 'deleted';
 /** 影子仓库忽略：用户真实 .git 与常见重目录，避免首次 add 卷入海量文件。 */
 const SHADOW_EXCLUDE = ['.git/', 'node_modules/', '.venv/', 'venv/', 'dist/', 'out/', 'build/', 'target/', '.next/'];
 
+/** 被打断的 pack 进程留下的 tmp_pack_* 残骸，超过该龄期即视为垃圾可删。 */
+const TMP_PACK_STALE_MS = 24 * 60 * 60 * 1000;
+
 export class ShadowGit {
   private readonly base = join(app.getPath('userData'), 'shadow-git');
   /** root → gitdir（已初始化）| null（不可用）。 */
@@ -39,8 +44,13 @@ export class ShadowGit {
   /** root → 串行锁，避免并发 git 操作抢 index 锁。 */
   private readonly locks = new Map<string, Promise<unknown>>();
 
+  /** root → 仓库目录名（sha1）；孤儿清扫按目录名反查活引用。 */
+  static repoNameFor(root: string): string {
+    return createHash('sha1').update(root).digest('hex');
+  }
+
   private gitdirFor(root: string): string {
-    return join(this.base, createHash('sha1').update(root).digest('hex'));
+    return join(this.base, ShadowGit.repoNameFor(root));
   }
 
   private lock<T>(root: string, fn: () => Promise<T>): Promise<T> {
@@ -251,5 +261,92 @@ export class ShadowGit {
     } catch {
       /* ignore */
     }
+  }
+
+  // ------------------------------------------------------------ maintenance
+
+  /** 磁盘上现存的影子仓库目录名清单（sha1(root)；无 base 目录 = []）。 */
+  async listRepos(): Promise<string[]> {
+    try {
+      const entries = await readdir(this.base, { withFileTypes: true });
+      return entries.filter((e) => e.isDirectory() && /^[0-9a-f]{40}$/i.test(e.name)).map((e) => e.name);
+    } catch {
+      return [];
+    }
+  }
+
+  /** 按目录名整仓删除（孤儿清扫用）。返回释放字节数；非法目录名拒绝。 */
+  async destroyRepo(name: string): Promise<number> {
+    if (!/^[0-9a-f]{40}$/i.test(name)) return 0;
+    const gitdir = join(this.base, name);
+    const freed = await dirSize(gitdir);
+    try {
+      rmSync(gitdir, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+    return freed;
+  }
+
+  /** 清陈旧 tmp_pack_*（被打断的 pack 进程残骸；<1 天的视为在途不动）。
+   *  返回 { removed, freedBytes }。 */
+  async cleanStaleTmpPacks(name: string): Promise<{ removed: number; freedBytes: number }> {
+    const packDir = join(this.base, name, 'objects', 'pack');
+    let entries;
+    try {
+      entries = await readdir(packDir);
+    } catch {
+      return { removed: 0, freedBytes: 0 };
+    }
+    let removed = 0;
+    let freedBytes = 0;
+    for (const f of entries) {
+      if (!f.startsWith('tmp_pack_')) continue;
+      const full = join(packDir, f);
+      try {
+        const st = await stat(full);
+        if (Date.now() - st.mtimeMs < TMP_PACK_STALE_MS) continue; // 在途 pack 保护
+        freedBytes += st.size;
+        await unlink(full);
+        removed++;
+      } catch {
+        /* ignore */
+      }
+    }
+    return { removed, freedBytes };
+  }
+
+  /**
+   * 安全 gc：把台账引用的快照 tree hash 落成 refs/shadow/<hash>（内容寻址
+   * 对象对 git 本不可达，裸 prune 会把活会话的回退能力一起删掉），再
+   * `gc --prune=now` 打包压缩。refs/shadow 每次全量重建为当前投影 —— 已删
+   * 会话的旧快照随本次 prune 清除。index 引用的当前工作树对象天然存活。
+   * 全程持 root 锁，与快照互斥；仓库不存在返回 null（不为 gc 建仓）。
+   */
+  async gc(root: string, keepHashes: Iterable<string>): Promise<{ beforeBytes: number; afterBytes: number } | null> {
+    return this.lock(root, async () => {
+      const gitdir = this.gitdirFor(root);
+      if (!existsSync(join(gitdir, 'HEAD'))) return null;
+      const before = await dirSize(gitdir);
+      // 台账 hash 落地为 refs（对象已缺失的跳过——台账损坏不阻断压缩）。
+      const refs = await this.git(gitdir, root, ['for-each-ref', '--format=%(refname)', 'refs/shadow/']);
+      for (const line of refs.stdout.split('\n')) {
+        const r = line.trim();
+        if (r) await this.git(gitdir, root, ['update-ref', '-d', r]);
+      }
+      let kept = 0;
+      for (const h of new Set(keepHashes)) {
+        if (!/^[0-9a-f]{40}$/i.test(h)) continue;
+        if ((await this.git(gitdir, root, ['update-ref', `refs/shadow/${h}`, h])).code === 0) kept++;
+      }
+      const r = await this.git(gitdir, root, ['gc', '--prune=now', '--quiet']);
+      if (r.code !== 0) {
+        log.warn('changes', 'shadow git gc failed', { root, stderr: r.stderr.slice(0, 300) });
+        return null;
+      }
+      const after = await dirSize(gitdir);
+      log.info('changes', 'shadow git gc done', { root, keptRefs: kept, beforeBytes: before, afterBytes: after });
+      return { beforeBytes: before, afterBytes: after };
+    });
   }
 }

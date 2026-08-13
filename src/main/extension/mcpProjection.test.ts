@@ -33,21 +33,25 @@ describe('tomlScalar', () => {
     }
   });
 
-  it('产出单行 basic string（含引号，反斜杠转义）', () => {
-    expect(tomlScalar('C:\\Users\\x')).toBe('"C:\\\\Users\\\\x"');
+  it('优先 literal string（反斜杠不转义，规避 codex 0.146.0 回归）；含引号/换行回落 basic string', () => {
+    expect(tomlScalar('C:\\Users\\x')).toBe("'C:\\Users\\x'");
+    expect(tomlScalar('say "hi"')).toBe("'say \"hi\"'");
+    // 含单引号 → 回落 basic string（双引号 + 转义）
+    expect(tomlScalar("a'b")).toBe('"a\'b"');
+    // 含换行 → 回落 basic string，仍单行（\n 内联转义）
     expect(tomlScalar('a\nb')).not.toContain('\n');
   });
 });
 
 describe('tomlInlineTable', () => {
   it('普通键压成 K=V 逗号连接', () => {
-    expect(tomlInlineTable({ A: '1', B: '2' })).toBe('{A="1",B="2"}');
+    expect(tomlInlineTable({ A: '1', B: '2' })).toBe("{A='1',B='2'}");
   });
 
   it('需要引号的键（含空格/点）由 smol-toml 自动加引号，且值可往返', () => {
     const dict = { 'a b': '1', 'a.b': '2' };
     const table = tomlInlineTable(dict);
-    expect(table).toBe('{"a b"="1","a.b"="2"}');
+    expect(table).toBe('{"a b"=\'1\',"a.b"=\'2\'}');
     expect(parse(`v = ${table}`).v).toEqual(dict);
   });
 
@@ -97,7 +101,7 @@ describe('registryCodexArgs', () => {
       '-c',
       `mcp_servers.remote.url=${tomlScalar('https://mcp.example.com/x')}`,
       '-c',
-      'mcp_servers.remote.http_headers={Authorization="Bearer t"}',
+      "mcp_servers.remote.http_headers={Authorization='Bearer t'}",
     ]);
   });
 
@@ -259,7 +263,7 @@ describe('codexMcpOverrideArgs', () => {
       '-c',
       `mcp_servers.cyberslots-browser.args=[${tomlScalar('D:\\mcp\\server.js')}]`,
       '-c',
-      `mcp_servers.cyberslots-browser.env={SESSION_ID="s-1","WEIRD KEY"=${tomlScalar('v"v')}}`,
+      `mcp_servers.cyberslots-browser.env={SESSION_ID='s-1',"WEIRD KEY"=${tomlScalar('v"v')}}`,
     ]);
     expect(args).toHaveLength(6);
   });

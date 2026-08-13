@@ -1,5 +1,5 @@
 /**
- * BrowserHost —— 托管带 CDP 调试端口的独立 Chrome 子进程。
+ * BrowserHost —— 受管宿主：托管带 CDP 调试端口的独立 Chrome 子进程。
  * 生命周期照抄 OpencodeServerHost：懒启动单例（starting 去重）→ 自由端口
  * → spawn → 就绪探测（轮询 /json/version）→ stop() 树杀。
  *
@@ -12,20 +12,23 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
 
 import { app } from 'electron';
 
+import type { BrowserUseMode } from '@shared/types';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
+import { findFreePort, waitForDevtools } from './browserHostUtils';
 import { resolveChromePath } from './chromePaths';
+import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
 /** 受管页固定视口（兼作截图降分辨率手段，见 policy.BUDGET）。 */
 const WINDOW_SIZE = '--window-size=1280,800';
 
-export class BrowserHost {
+export class BrowserHost implements BrowserHostLike {
+  readonly mode: BrowserUseMode = 'managed';
   private child: ChildProcess | undefined;
   private starting: Promise<number> | undefined;
   private debugPort = 0;
@@ -68,7 +71,10 @@ export class BrowserHost {
       '--disable-session-crashed-bubble',
       '--hide-crash-restore-bubble',
       // 后台/最小化运行保障：受管 Chrome 经常被用户最小化或压在后台 ——
-      // 关掉遮挡/后台节流，保证 CDP 动作、定时器与截图在后台照常工作。
+      // 关掉遮挡/后台节流，保证 CDP 动作、定时器在后台照常工作。
+      // 注：最小化窗口的截图挂起无法靠启动参数解决（2026-08-13 探针实测
+      // --disable-features=CalculateNativeWinOcclusion 对最小化无效），
+      // 由 BrowserService.captureJpeg 的 fromSurface:false 离屏兜底覆盖。
       '--disable-backgrounding-occluded-windows',
       '--disable-renderer-backgrounding',
       '--disable-background-timer-throttling',
@@ -125,32 +131,4 @@ export class BrowserHost {
       killEngineTree(child);
     }
   }
-}
-
-/** 轮询 devtools HTTP 端点直到就绪（250ms 间隔，超时抛错）。 */
-async function waitForDevtools(port: number, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-      if (res.ok) return;
-    } catch {
-      /* 未就绪，继续等 */
-    }
-    if (Date.now() > deadline) throw new Error(`Chrome devtools 端口 ${port} ${timeoutMs}ms 内未就绪`);
-    await new Promise((r) => setTimeout(r, 250));
-  }
-}
-
-/** 自由端口探测（同 OpencodeServerHost/AiServerHost 的既有实现）。 */
-function findFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const address = srv.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      srv.close(() => (port ? resolve(port) : reject(new Error('no free port'))));
-    });
-  });
 }

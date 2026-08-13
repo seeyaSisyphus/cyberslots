@@ -56,6 +56,9 @@ trigger: always_on
 ```
 需要表达「进行中 / 等待 / 加载」？
 │
+├─ 是会话/任务状态徽章（执行中 / 等待操作 / 被打断 / 已完成…）
+│   └─→ 查「会话状态图标统一映射」表（执行中=BrandSpinner，纯状态=静态圆点）
+│
 ├─ 容器宽 ≥300px 且高 ≥60px（面板级 / 整页占位）
 │   └─→ BrandHero size={48~96}（Lv2）
 │
@@ -67,6 +70,26 @@ trigger: always_on
     └─→ BrandMark（Lv0，无动效）
 ```
 
+### 会话状态图标统一映射（SSOT）
+
+「会话/任务当前处于什么状态」的**状态徽章 / 状态指示**，与「操作进行中」的 loading 是两件事：
+loading 按上方决策树选型；状态指示必须按下表，**全应用同一表达**（同一状态不得一处 spinner 一处圆点）。
+
+| 状态 | 图标 | 写法 |
+|---|---|---|
+| running / starting（执行中 / 启动中，含发送在途瞬态 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
+| awaiting（等待操作） | 黄问号呼吸 | `<CircleHelp size={13~14} className="animate-pulse text-warn" />` |
+| interrupted（被打断） | 琥珀静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-warn" />` |
+| error（出错） | 红点或红叹号 | `bg-err` 圆点 / `<CircleAlert className="text-err" />` |
+| idle / closed | 绿点 / 灰点 | `bg-ok` / `bg-ink-faint` |
+| unread（未读） | 金色小圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-accent" />` |
+
+规则：
+
+- 新增或修改任何会话状态展示（侧栏、总控台、计划面板、通知等），必须同步 `src/renderer/src/components/Sidebar.tsx` 的 `RowIndicator` 与 `src/renderer/src/components/mission/SessionCard.tsx` 两处既有实现，禁止同一状态在不同位置长得不一样。
+- 「执行中 / 启动中」是进行中语义，一律用 BrandSpinner（Lv1），**不**归入状态呼吸灯例外；只有纯存在状态（interrupted / error / idle / closed / unread）才用静态圆点。
+- 状态徽章行内 BrandSpinner 推荐 12–13px（侧栏 13 / 总控台 12），保持 11–18px 红线内；行内需配状态文字时保持 `gap-1` 混排。
+
 ## 硬性规则
 
 - 禁止 `lucide Loader2` / `animate-spin` / `animate-pulse` 表达 loading；禁止无动效的纯文字「加载中…」——文字可保留，但必须搭配 BrandSpinner 或 BrandHero。
@@ -74,7 +97,8 @@ trigger: always_on
 - 面板横幅类等待（宽 ≥300px、高 ≥60px）必须用 `BrandHero`，不要塞 15px 以下的 BrandSpinner（三星过小会退化成「三个灰点」，无品牌辨识度）。
 - 暂停/停止态用 `<BrandSpinner spinning={false} />` 定格，不要让动画误导「仍在运行」。
 - 品牌动画不加 `prefers-reduced-motion` 降级——loading 是运行状态语义而非装饰（历史决策，勿「规范化」回来）。
-- **例外（不属于 loading，不受本规范约束）**：状态呼吸灯（会话状态点、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示）。
+- 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
+- **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中 / 启动中」是进行中语义，必须用 BrandSpinner，不适用本例外。
 
 ## SVG 动效技术红线（改 brand.tsx 时）
 

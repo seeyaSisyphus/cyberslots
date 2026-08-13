@@ -1,49 +1,29 @@
 /**
- * 系统通知统一出口：展示桌面通知，并支持「点击 → 回到窗口并定位会话」。
- * 引擎行为正文不入本程序日志；这里只记点击摘要（sessionId）。
+ * 通知统一出口：先落库通知中心（永不丢），窗口失焦时才额外弹品牌化悬浮窗；
+ * 聚焦场景由渲染层气泡表达。点击悬浮窗回到窗口并定位会话。
  */
 
-import { BrowserWindow, Notification } from 'electron';
+import type { NotificationKind } from '@shared/types';
 
-import { IPC } from '@shared/ipc';
-import { log } from './log/logger';
+import { notificationCenter } from './notify/NotificationCenter';
 
-interface NotifyOptions {
+export interface NotifyOptions {
   title: string;
   body: string;
   /** 点击通知时要定位到的会话；缺省则仅恢复/聚焦窗口。 */
   sessionId?: string;
+  kind: NotificationKind;
 }
 
-/** 当前主窗口（取第一个未销毁的 BrowserWindow 兜底）。 */
-function mainWindow(): BrowserWindow | undefined {
-  return BrowserWindow.getAllWindows().find((w) => !w.isDestroyed());
-}
-
-function focusMainWindow(): void {
-  const win = mainWindow();
-  if (!win) return;
-  if (win.isMinimized()) win.restore();
-  if (!win.isVisible()) win.show();
-  win.focus();
-}
-
+/**
+ * 记录一条通知：无论聚焦与否都落库通知中心（并全量推送渲染层）。
+ * 悬浮窗只在窗口失焦时弹出（NotificationCenter 内部判定）。
+ */
 export function notifyWithSession(opts: NotifyOptions): void {
-  if (!Notification.isSupported()) return;
-  const n = new Notification({ title: opts.title, body: opts.body });
-  if (opts.sessionId) {
-    const sessionId = opts.sessionId;
-    n.on('click', () => {
-      focusMainWindow();
-      const wc = mainWindow()?.webContents;
-      if (wc && !wc.isDestroyed()) {
-        wc.send(IPC.sessionActivate, sessionId);
-        log.info('notification', 'clicked, activate session', { sessionId });
-      }
-    });
-  }
-  n.on('failed', (_event, err) => {
-    log.warn('notification', 'show failed', undefined, err);
+  notificationCenter().record({
+    kind: opts.kind,
+    title: opts.title,
+    body: opts.body,
+    sessionId: opts.sessionId,
   });
-  n.show();
 }

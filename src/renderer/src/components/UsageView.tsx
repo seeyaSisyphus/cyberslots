@@ -1,15 +1,20 @@
 /**
  * UsageView — 用量统计全屏覆盖层（侧栏左下角入口）。数据来自主进程对
- * messages/*.json 中 turn_end 统计行的聚合（usageStats IPC）：只看
- * 上行/下行 token 与请求次数，不含任何费用口径。顶部支持按引擎筛选
- * 与时间范围选择（预设 + 日历自定义），下方为汇总卡片 + 自绘 SVG 趋势图。
+ * messages/*.json 中 turn_end 统计行的聚合（usageStats IPC）+ 已删除会话
+ * 的用量台账（usage-ledger.json，删除时沉淀、统计叠加——归档/删除统一
+ * 保留已发生消耗）：只看上行/下行 token 与请求次数，不含任何费用口径。
+ * 顶部支持按引擎筛选与时间范围选择（预设 + 日历自定义），下方为汇总
+ * 卡片 + 自绘 SVG 趋势图。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
+  ArrowUp,
+  ArrowUpDown,
   ArrowUpFromLine,
   CalendarDays,
   Check,
@@ -23,18 +28,19 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { EngineId, UsageBucket, UsageStatsResult } from '@shared/types';
+import type { EngineId, ModelUsageRow, UsageBucket, UsageStatsResult } from '@shared/types';
 import { useEscClose } from '../hooks/useEscClose';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { useChatStore } from '../store/chatStore';
 import { BrandHero, BrandSpinner } from './brand';
 import { useT, type MsgKey } from '../i18n';
-import { EngineIcon, ENGINE_LABELS } from './EngineIcon';
+import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { fmtInt, fmtShort, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
 // 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy
 // result.usage，claude 走 result.usage + total_cost_usd）。
-const ENGINES: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude'];
+// 引擎筛选按钮顺序跟随设置 engineOrder（useEngineOrder），与各处引擎选择列表一致。
 
 // 趋势图序列色 — 固定品牌色（明暗主题下均有足够对比度），与 cc-switch 同源。
 const COLOR_INPUT = '#3b82f6';
@@ -125,6 +131,7 @@ export default function UsageView(): JSX.Element | null {
   const t = useT();
   const open = useChatStore((s) => s.usageOpen);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const engines = useEngineOrder();
   const [engine, setEngine] = useState<EngineId | 'all'>('all');
   const [range, setRange] = useState<RangeSel>({ preset: 'today' });
   const [data, setData] = useState<UsageStatsResult | null>(null);
@@ -158,8 +165,9 @@ export default function UsageView(): JSX.Element | null {
   }, [open, load]);
 
   useEscClose(open, () => useChatStore.setState({ usageOpen: false }));
+  const { mounted, stage } = useOverlayTransition(open);
 
-  if (!open) return null;
+  if (!mounted) return null;
 
   const close = (): void => useChatStore.setState({ usageOpen: false });
 
@@ -180,7 +188,7 @@ export default function UsageView(): JSX.Element | null {
     }`;
 
   return (
-    <div className="absolute inset-0 z-30 flex flex-col bg-bg-canvas">
+    <div className={`absolute inset-0 z-30 flex flex-col bg-bg-canvas ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
       <div className="px-6 pb-2 pt-3">
         <button
           onClick={close}
@@ -204,7 +212,7 @@ export default function UsageView(): JSX.Element | null {
                 <button title={t('usageAllEngines')} onClick={() => setEngine('all')} className={segCls(engine === 'all')}>
                   <LayoutGrid size={14} />
                 </button>
-                {ENGINES.map((e) => (
+                {engines.map((e) => (
                   <button key={e} title={ENGINE_LABELS[e]} onClick={() => setEngine(e)} className={segCls(engine === e)}>
                     <EngineIcon engine={e} size={14} />
                   </button>
@@ -253,6 +261,17 @@ export default function UsageView(): JSX.Element | null {
               </div>
             </div>
           </div>
+
+          {/* 按模型聚合 — 跨引擎同名模型合并后的分模型用量明细 */}
+          {data && data.byModel.length > 0 && (
+            <div className="mt-4 rounded-2xl border border-line bg-bg-panel p-5">
+              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-[15px] font-semibold text-ink">{t('usageByModel')}</h2>
+                <span className="text-ui text-ink-faint">{t('usageByModelHint')}</span>
+              </div>
+              <ModelBreakdown rows={data.byModel} lang={lang} />
+            </div>
+          )}
 
           {/* 套餐余量 — kimi/minimax/deepseek key 时展示（Antigravity 余量暂隐藏；恢复时条件加回 `|| agyActive?.email`） */}
           {(quotas && quotas.length > 0) && (
@@ -334,6 +353,115 @@ function MiniStat({ icon, label, value, color }: { icon: React.ReactNode; label:
         <span style={{ color }}>{icon}</span> {label}
       </div>
       <div className="mt-1 text-[17px] font-semibold tabular-nums text-ink">{value}</div>
+    </div>
+  );
+}
+
+/** 分模型聚合表 — 模型名 / 请求 / 上行总量 / 实际上行 / 下行 / 缓存率。
+ *  各列点击可排序（再次点击切换升降序），默认按请求次数降序。 */
+type ModelSortKey = 'model' | 'requests' | 'input' | 'fresh' | 'output' | 'cacheRate';
+
+interface ModelSortState {
+  key: ModelSortKey;
+  dir: 'asc' | 'desc';
+}
+
+function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'en' }): JSX.Element {
+  const t = useT();
+  // 默认按请求次数降序排列（请求最多的模型在最前）。
+  const [sort, setSort] = useState<ModelSortState>({ key: 'requests', dir: 'desc' });
+  const grid = 'grid grid-cols-[minmax(0,1fr)_4.5rem_6rem_6rem_6rem_5rem] items-center gap-x-3';
+
+  const sorted = useMemo(() => {
+    const pick = (mb: ModelUsageRow): number | string => {
+      switch (sort.key) {
+        case 'model':
+          return mb.model || t('usageDefaultModel');
+        case 'requests':
+          return mb.requests;
+        case 'input':
+          return mb.inputTokens;
+        case 'fresh':
+          return Math.max(0, mb.inputTokens - mb.cachedTokens);
+        case 'output':
+          return mb.outputTokens;
+        case 'cacheRate':
+          return mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
+      }
+    };
+    const dir = sort.dir === 'asc' ? 1 : -1;
+    return [...rows].sort((a, b) => {
+      const av = pick(a);
+      const bv = pick(b);
+      if (typeof av === 'string') {
+        return dir * av.localeCompare(bv as string, lang === 'zh' ? 'zh-Hans-CN' : 'en', { numeric: true, sensitivity: 'base' });
+      }
+      return dir * ((av as number) - (bv as number));
+    });
+  }, [rows, sort, lang, t]);
+
+  const toggle = (key: ModelSortKey): void => {
+    setSort((prev) => {
+      if (prev.key === key) return { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' };
+      // 模型名默认升序，其余数值列默认降序（最大在前）。
+      return { key, dir: key === 'model' ? 'asc' : 'desc' };
+    });
+  };
+
+  const head = (label: string, key: ModelSortKey, right = true): JSX.Element => {
+    const active = sort.key === key;
+    const Icon = active ? (sort.dir === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
+    return (
+      <button
+        type="button"
+        onClick={() => toggle(key)}
+        title={label}
+        aria-pressed={active}
+        className={`group flex cursor-pointer items-baseline gap-1 transition ${right ? 'justify-end' : ''} ${
+          active ? 'font-medium text-ink' : 'text-ink-faint hover:text-ink'
+        }`}
+      >
+        <span>{label}</span>
+        <Icon
+          size={11}
+          className={`shrink-0 self-center transition-opacity ${
+            active ? 'text-accent' : 'opacity-0 group-hover:opacity-100'
+          }`}
+        />
+      </button>
+    );
+  };
+
+  return (
+    <div className="overflow-hidden rounded-xl border border-line">
+      <div className={`${grid} border-b border-line bg-bg-input px-4 py-2 text-[11px]`}>
+        {head(t('usageColModel'), 'model', false)}
+        {head(t('usageColRequests'), 'requests')}
+        {head(t('usageColInput'), 'input')}
+        {head(t('usageColFreshInput'), 'fresh')}
+        {head(t('usageColOutput'), 'output')}
+        {head(t('usageColCacheRate'), 'cacheRate')}
+      </div>
+      {sorted.map((mb) => {
+        const fresh = Math.max(0, mb.inputTokens - mb.cachedTokens);
+        const rate = mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
+        const pct = Math.max(0, Math.min(100, rate * 100));
+        return (
+          <div key={mb.model || '__default__'} className={`${grid} border-b border-line px-4 py-2.5 last:border-b-0`}>
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+              <span className="truncate font-medium text-ink">{mb.model || t('usageDefaultModel')}</span>
+            </span>
+            <span className="text-right text-ui tabular-nums text-ink-soft">{fmtInt(mb.requests)}</span>
+            <span className="text-right text-ui tabular-nums text-ink-soft">{fmtShort(mb.inputTokens, lang)}</span>
+            <span className="text-right text-ui tabular-nums text-ink">{fmtShort(fresh, lang)}</span>
+            <span className="text-right text-ui tabular-nums text-ink-soft">{fmtShort(mb.outputTokens, lang)}</span>
+            <span className="text-right text-ui font-medium tabular-nums text-ok">
+              {pct.toFixed(pct >= 99.95 ? 0 : 1)}%
+            </span>
+          </div>
+        );
+      })}
     </div>
   );
 }

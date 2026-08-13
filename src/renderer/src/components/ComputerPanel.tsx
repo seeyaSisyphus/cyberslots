@@ -38,9 +38,15 @@ function timeAgo(ts: number, t: (key: MsgKey, params?: TParams) => string): stri
   return t('timeHoursAgo', { n: Math.floor(diff / 3_600_000) });
 }
 
-/** 耗时人性化：不足 1s 显示毫秒，否则保留一位小数的秒。 */
+/** 秒值人性化：一位小数精度，整秒自动去掉 .0。 */
+function fmtSec(s: number): string {
+  const v = Math.round(s * 10) / 10;
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+}
+
+/** 耗时人性化：不足 1s 显示毫秒，否则一位小数（整秒去 .0）。 */
 function fmtDuration(ms: number): string {
-  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+  return ms < 1000 ? `${ms}ms` : `${fmtSec(ms / 1000)}s`;
 }
 
 export default function ComputerPanel({ width }: { width: number }): JSX.Element {
@@ -61,7 +67,7 @@ export default function ComputerPanel({ width }: { width: number }): JSX.Element
   const showOwnerHint = !!ownerId && ownerId !== activeSessionId && (ownerMinsLeft === undefined || ownerMinsLeft > 0);
   const ownerName = ownerId ? (sessions.find((s) => s.id === ownerId)?.title ?? ownerId.slice(0, 8)) : '';
   return (
-    <aside className="flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width }}>
+    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width }}>
       {/* 头部：状态点 + 状态文案 + 启停按钮（starting 时按钮锁死并转品牌 spinner） */}
       <div className="flex shrink-0 items-baseline gap-2 border-b border-line px-3 py-2">
         <Monitor size={14} className="shrink-0 self-center text-accent" />

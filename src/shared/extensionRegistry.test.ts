@@ -15,6 +15,7 @@ import {
   validateSkillEntry,
 } from './extensionRegistry';
 import type { ManagedSkillEntry, McpServerEntry } from './types';
+import { defaultVisionSettings } from './vision';
 
 const HASH = 'a'.repeat(64);
 
@@ -130,8 +131,22 @@ describe('名字公共校验与内置条目合成', () => {
   });
 
   it('builtinMcpEntries 现合成两条只读内置条目（不落盘、不参与投影计算）', () => {
-    const list = builtinMcpEntries({ browserUse: true, computerUse: false });
+    const list = builtinMcpEntries({ browserUse: true, computerUse: false, vision: defaultVisionSettings() });
     expect(list.map((e) => e.builtin)).toEqual(['browser', 'computer']);
     expect(list.map((e) => e.name)).toEqual([BUILTIN_MCP_SERVER_NAMES.browser, BUILTIN_MCP_SERVER_NAMES.computer]);
+  });
+
+  it('builtinMcpEntries vision 开关开时合成第三条内置条目', () => {
+    const list = builtinMcpEntries({
+      browserUse: false,
+      computerUse: false,
+      vision: { ...defaultVisionSettings(), enabled: true },
+    });
+    expect(list.map((e) => e.builtin)).toEqual(['browser', 'computer', 'vision']);
+    expect(list.map((e) => e.name)).toEqual([
+      BUILTIN_MCP_SERVER_NAMES.browser,
+      BUILTIN_MCP_SERVER_NAMES.computer,
+      BUILTIN_MCP_SERVER_NAMES.vision,
+    ]);
   });
 });

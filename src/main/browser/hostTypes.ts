@@ -1,0 +1,18 @@
+/**
+ * browser use 宿主契约 —— BrowserService 只依赖此接口，不感知受管/日常两种
+ * 实现细节（低耦合）；各自的生命周期策略（杀进程 vs 只断开）归宿主自己。
+ */
+
+import type { BrowserUseMode } from '@shared/types';
+
+export interface BrowserHostLike {
+  readonly mode: BrowserUseMode;
+  /** 是否已就绪（ensure 成功后为 true；进程/连接退出后为 false）。 */
+  readonly running: boolean;
+  /** 进程/连接退出钩子（BrowserService 注入：状态回 off + 会话桶清场）。 */
+  setExitHook(fn: () => void): void;
+  /** 懒启动 + 并发去重；返回 CDP 调试端口。 */
+  ensure(): Promise<number>;
+  /** 关停：受管宿主杀 Chrome；日常宿主只断开（绝不 kill 用户浏览器）。 */
+  stop(): void;
+}

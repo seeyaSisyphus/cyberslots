@@ -16,8 +16,8 @@
  *    write 会话独占（桌面唯一，多会话互斥）：首个过闸 write 的会话获取占用
  *    （ownerSessionId 内存态），非 owner 的 write 连闸口都过不了（直接报错
  *    含占用会话标识与预计释放时间）；read（tree/screenshot）任何会话可用不
- *    抢占；释放三路 —— 空闲 10 分钟惰性 TTL / releaseSession 会话关闭回收 /
- *    stop 强制释放；
+ *    抢占；释放四路 —— 空闲 10 分钟惰性 TTL / releaseSession 会话关闭回收 /
+ *    releaseOwnerForSession 回合结束回收 / stop 强制释放；
  * 4. 审批建模为 permission.request（origin:'computer'）复用 PermissionSheet
  *    通道，应答由 SessionManager 按 requestId 前缀 `computer:` 路由回本类；
  *    审批卡动作回放截图用 Electron desktopCapturer（主屏、toJPEG(75)、
@@ -26,10 +26,6 @@
  *    工具调用经 loopback HTTP（Bearer token）回本类执行；
  * 6. 审计：只记摘要（动作类型/坐标或元素 id/耗时/成功否）到 scope `computer`，
  *    截图、控件树正文、输入文本内容绝不落盘；
- * 7. 主窗防干扰守卫委托（可选接线，未接线即无行为）：write 占用获取/续租/
- *    释放与审批等待起止经 onOwnerActive/onOwnerReleased/onApprovalWait 透出，
- *    守卫快照经 focusGuardState 并入 getState —— 实现见 FocusGuard.ts
- *    （占用期主窗鼠标穿透 + Ctrl+Alt+C 逃生 + 审批暂停例外）。
  *
  * Windows-only：非 win32 ensure() 直接抛友好错误。回滚：全部代码集中在
  * src/main/computer/ + resources/computer-sidecar/，settings.computerUse=false
@@ -114,6 +110,8 @@ export class ComputerService {
   private screenshot: string | undefined;
   private actions: ComputerActionRecord[] = [];
   private seq = 0;
+  /** 进行中工具执行计数（跨会话并发）：>0 时 acting=true，边缘发光提示。 */
+  private actingCount = 0;
 
   private http: Server | undefined;
   private httpPort = 0;
@@ -138,15 +136,6 @@ export class ComputerService {
     pid: number;
     sessionId: string;
   }) => Promise<{ ok: true } | { ok: false; error: string }>;
-
-  /** 主窗防干扰守卫委托（FocusGuard，由 index.ts 接线；未接线即无行为）：
-   *  write 占用获取与每次续租 → onOwnerActive（携带空闲到期时间戳与占用会话）；
-   *  占用释放 → onOwnerReleased；审批等待起止 → onApprovalWait；
-   *  守卫快照并入 getState → focusGuardState。 */
-  onOwnerActive?: (expiresAt: number, sessionId: string) => void;
-  onOwnerReleased?: () => void;
-  onApprovalWait?: (waiting: boolean) => void;
-  focusGuardState?: () => { active: boolean; suspendedUntil?: number };
 
   constructor(private readonly settings: SettingsStore) {}
 
@@ -177,7 +166,6 @@ export class ComputerService {
   getState(): ComputerPanelState {
     // 占用惰性 TTL 在 getState 时计算（不挂定时器）：超空闲期的占用视为已释放。
     const owner = this.effectiveOwner();
-    const focusGuard = this.focusGuardState?.();
     return {
       ownerSessionId: owner?.sessionId,
       ownerExpiresAt: owner ? owner.lastActionAt + OWNER_IDLE_TTL_MS : undefined,
@@ -185,9 +173,8 @@ export class ComputerService {
       locked: this.isLocked(),
       screenshot: this.screenshot,
       actions: [...this.actions].reverse(),
+      acting: this.actingCount > 0,
       error: this.error,
-      // 防干扰守卫快照（index.ts 接线后恒在；未接线则缺省，渲染层按 undefined 处理）。
-      ...(focusGuard ? { focusGuard } : {}),
     };
   }
 
@@ -210,8 +197,6 @@ export class ComputerService {
     }
     this.ownerSessionId = sessionId;
     this.ownerLastActionAt = Date.now();
-    // 防干扰守卫透出：占用获取与每次续租都回调（守卫内部区分首次 engage 与 refresh）。
-    this.onOwnerActive?.(this.ownerLastActionAt + OWNER_IDLE_TTL_MS, sessionId);
   }
 
   /** 释放 write 占用（幂等）。 */
@@ -220,7 +205,6 @@ export class ComputerService {
     log.info('computer', '电脑控制占用释放', { sessionId: this.ownerSessionId, reason });
     this.ownerSessionId = undefined;
     this.ownerLastActionAt = 0;
-    this.onOwnerReleased?.();
   }
 
   /**
@@ -235,10 +219,29 @@ export class ComputerService {
     this.pushState();
   }
 
+  /**
+   * 回合结束回收（由 SessionManager turn.ended 接线调用）：占用者是它 → 立即
+   * 释放 write 独占与防干扰穿透 —— 穿透不跨回合悬挂（用户可立即回本窗），
+   * 其它会话也不必等空闲 TTL。不触碰「本会话允许」记忆；幂等。
+   */
+  releaseOwnerForSession(sessionId: string): void {
+    if (sessionId && this.ownerSessionId === sessionId) this.releaseOwner('回合结束');
+  }
+
   private pushState(): void {
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.computerEvent, this.getState());
     }
+  }
+
+  /** 标记一次工具执行开始（0→1 边沿推状态）；跨会话并发计数，仅边沿推送。 */
+  private beginActing(): void {
+    if (this.actingCount++ === 0) this.pushState();
+  }
+
+  /** 标记一次工具执行结束（→0 边沿推状态）。 */
+  private endActing(): void {
+    if (--this.actingCount === 0) this.pushState();
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -463,6 +466,7 @@ export class ComputerService {
     const summary = summarizeArgs(name, args);
     let ok = false;
     let error: string | undefined;
+    let acting = false;
     try {
       if (this.status !== 'running') await this.ensure();
       if (this.status !== 'running') {
@@ -475,6 +479,8 @@ export class ComputerService {
         error = gate.reason;
         return textResult(gate.reason, true);
       }
+      this.beginActing();
+      acting = true;
       if (gate.decision === 'approve') {
         // 会话独占：占用属于其它会话且未过期 → 连闸口都过不了（不占位、不弹
         // 卡；yolo/「本会话允许」记忆直通也只对 owner 生效）。锁屏硬拒在
@@ -496,15 +502,7 @@ export class ComputerService {
             log.debug('computer', 'session 记忆命中：跳过审批直接执行', { tool: def.name, memKey });
           }
         } else {
-          // 审批等待透出（防干扰守卫暂停穿透，用户必须能点到审批卡）；落定后
-          // 无论通过/拒绝/超时都在 finally 恢复，避免异常路径把穿透卡在暂停态。
-          this.onApprovalWait?.(true);
-          let approved: boolean;
-          try {
-            approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey);
-          } finally {
-            this.onApprovalWait?.(false);
-          }
+          const approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey);
           if (!approved) {
             error = '用户拒绝或审批超时';
             return textResult(`动作被拒绝：${summary}`, true);
@@ -538,6 +536,7 @@ export class ComputerService {
       error = err instanceof Error ? err.message : String(err);
       return textResult(`执行失败：${error}`, true);
     } finally {
+      if (acting) this.endActing();
       this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
     }
   }

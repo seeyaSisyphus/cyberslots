@@ -3,12 +3,17 @@
  * Absolute paths flow through; boundary checks live in the main process.
  */
 
-import { useCallback, useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, FileText, Folder, FolderOpen, RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronDown, ChevronRight, Copy, Folder, FolderOpen, FolderSearch, RefreshCw } from 'lucide-react';
+
+import FileIcon from './fileIcons';
 
 import type { FsNode } from '@shared/ipc';
 import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
+import { useEscClose } from '../../hooks/useEscClose';
+import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 
 interface Props {
   /** workspace 全部根目录（首个为 primary）；普通项目传单元素数组。 */
@@ -62,11 +67,60 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
   // 拖放导入高亮（拖入区域时描边）。
   const [dragOver, setDragOver] = useState(false);
 
-  const multi = roots.length > 1;
-  const rootsKey = roots.join('|');
+  // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
+  const [menu, setMenu] = useState<{ x: number; y: number; node: FsNode } | null>(null);
+  const [menuShown, setMenuShown] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(menuShown);
+  useEscClose(menuShown, () => setMenuShown(false));
+  const closeMenu = useCallback((): void => setMenuShown(false), []);
+  const openMenu = useCallback((e: React.MouseEvent, n: FsNode): void => {
+    e.preventDefault();
+    // 贴边时向左/上翻，避免溢出视口（菜单约 176px 宽、3 行高）。
+    setMenu({
+      x: Math.min(e.clientX, window.innerWidth - 184),
+      y: Math.min(e.clientY, window.innerHeight - 120),
+      node: n,
+    });
+    setMenuShown(true);
+  }, []);
+
+  /** 相对路径 = 归属根前缀剥除（大小写不敏感比较，保留原始大小写输出）。 */
+  const relOf = (p: string): string => {
+    const r = ownerRoot(p, roots).replace(/[\\/]+$/, '');
+    const pp = p.replace(/[\\/]+$/, '');
+    const low = pp.toLowerCase();
+    return low.startsWith(r.toLowerCase() + '\\') || low.startsWith(r.toLowerCase() + '/') ? pp.slice(r.length + 1) : p;
+  };
+
+  // 改名 / 编辑文件：徽标 M/A/U/D/R 按状态染色（沿用现有 GIT_COLORS）。
+  // 与文件本身共用配色——徽标已是单字符，文件名同步染色更易扫读。
+  const fileStatusColor = (code: string): string => GIT_COLORS[code] ?? '';
+
   // Windows 路径大小写不敏感 + 分隔符混用，比较前统一归一化。
   const normKey = (p: string): string => p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+  // normKey 必须在 useMemo 工厂之前声明——渲染期同步执行工厂，let/const
+  // 没有提升会撞 TDZ（曾在第一次跑 set-git 时叠造成静默崩溃，已踩坑）。
   const activeKey = activePath ? normKey(activePath) : null;
+
+  // 「含变更后代」的目录集 — git 仅给叶文件绝对路径，按前缀汇总所有
+  // 祖先目录；子节点未展开也照常显圆点（VS Code 风）。闭包通过上面的
+  // normKey 拼前缀；deps=[git]，状态变更即重算。
+  const dirsWithChanges = useMemo<Set<string>>(() => {
+    const dirs = new Set<string>();
+    const sepRe = /[\\/]/;
+    for (const p of Object.keys(git)) {
+      const parts = normKey(p).split(sepRe);
+      let cur = '';
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur = cur ? `${cur}/${parts[i]}` : parts[i]!;
+        dirs.add(cur);
+      }
+    }
+    return dirs;
+  }, [git]);
+
+  const multi = roots.length > 1;
+  const rootsKey = roots.join('|');
 
   const loadDir = useCallback(
     async (dir: string): Promise<void> => {
@@ -146,6 +200,19 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
   const renderNodes = (dir: string, depth: number): JSX.Element[] =>
     (children[dir] ?? []).map((n) => {
       const isActive = !n.dir && activeKey !== null && normKey(n.path) === activeKey;
+      const fileCode = !n.dir ? git[n.path] : undefined;
+      // 目录级提示：任一后代变更即在右侧显圆点；未展开子节点也照常显
+      // （与 IDE 视图一致），闭包复用上面的 normKey 归一化路径。
+      const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
+      // 文件名配色：active 用 ink；文件按状态色；目录按子变更暖色
+      // （text-warn/85 略降饱和，呼应 IDE 视觉而非硬撞 warn）。
+      const nameColor = isActive
+        ? 'text-ink'
+        : fileCode
+          ? fileStatusColor(fileCode)
+          : dirChanged
+            ? 'text-warn/85'
+            : 'text-ink-soft';
       return (
         <div key={n.path}>
           <button
@@ -153,8 +220,12 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
             onDragStart={(e) => onNodeDragStart(e, n)}
             onClick={() => (n.dir ? toggle(n.path) : onOpenFile(n.path))}
             onDoubleClick={() => !n.dir && onOpenFile(n.path)}
+            onContextMenu={(e) => openMenu(e, n)}
             className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[12.5px] ${
-              isActive ? 'bg-bg-active font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+              // 文字色由内部 nameColor span 接管：active 仅给背景 / 字重；
+              // 非 active 走 hover；不再把 text-ink / text-ink-soft 压按钮上，
+              // 否则会覆盖 fileCode/dirChanged 的状态色。
+              isActive ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
             }`}
             style={{ paddingLeft: 6 + depth * 14 }}
             title={n.path}
@@ -165,13 +236,21 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
                 {expanded.has(n.path) ? <FolderOpen size={13} className="shrink-0 text-accent/80" /> : <Folder size={13} className="shrink-0 text-accent/80" />}
               </>
             ) : (
-              <FileText size={13} className={`ml-[12px] shrink-0 ${isActive ? 'text-accent' : 'text-ink-faint'}`} />
+              <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : ''}`} />
             )}
-            <span className="min-w-0 flex-1 truncate">{n.name}</span>
-            {!n.dir && git[n.path] && (
-              <span className={`shrink-0 font-mono text-[10px] font-bold ${GIT_COLORS[git[n.path]!] ?? 'text-ink-faint'}`}>
-                {git[n.path]}
+            {/* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink-soft */}
+            <span className={`min-w-0 flex-1 truncate ${nameColor}`}>{n.name}</span>
+            {!n.dir && fileCode && (
+              <span className={`shrink-0 font-mono text-[10px] font-bold ${fileStatusColor(fileCode) || 'text-ink-faint'}`}>
+                {fileCode}
               </span>
+            )}
+            {n.dir && dirChanged && (
+              // IDE 风目录含变更指示：右侧暖色小圆点，aria-label 给读屏。
+              <span
+                aria-label={t('treeDirHasChanges')}
+                className="ml-1 inline-block size-[7px] shrink-0 self-center rounded-full bg-warn"
+              />
             )}
           </button>
           {n.dir && expanded.has(n.path) && renderNodes(n.path, depth + 1)}
@@ -219,9 +298,15 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
           // 多根：每个项目一个可折叠分组（VS Code 多根风格），primary 在首。
           roots.map((r) => {
             const folded = collapsedRoots.has(r);
+            // 多根项目本身也按 dirsWithChanges 染色；与递归节点同一组 key 空间，
+            // 无需重复造前缀汇总。含变更时给 text-warn/85 + 圆点。
+            const rootChanged = dirsWithChanges.has(normKey(r));
+            const rootName = r.split(/[\\/]/).filter(Boolean).pop();
             return (
               <div key={r}>
                 <button
+                  draggable
+                  onDragStart={(e) => onNodeDragStart(e, { name: rootName ?? r, path: r, dir: true })}
                   onClick={() =>
                     setCollapsedRoots((prev) => {
                       const next = new Set(prev);
@@ -230,12 +315,21 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
                       return next;
                     })
                   }
-                  className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold text-ink hover:bg-bg-hover"
+                  className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold hover:bg-bg-hover ${
+                    rootChanged ? 'text-warn/85' : 'text-ink'
+                  }`}
                   title={r}
                 >
                   {folded ? <ChevronRight size={12} className="shrink-0" /> : <ChevronDown size={12} className="shrink-0" />}
-                  <span className="min-w-0 flex-1 truncate">{r.split(/[\\/]/).filter(Boolean).pop()}</span>
+                  <span className="min-w-0 flex-1 truncate">{rootName}</span>
                   {r === roots[0] && <span className="shrink-0 rounded bg-accent-soft px-1 text-[9px] font-normal text-accent">primary</span>}
+                  {rootChanged && (
+                    // 多根分组头：含变更时右侧暖色圆点，与递归目录对齐。
+                    <span
+                      aria-label={t('treeDirHasChanges')}
+                      className="ml-1 inline-block size-[7px] shrink-0 self-center rounded-full bg-warn"
+                    />
+                  )}
                 </button>
                 {!folded && renderNodes(r, 0)}
               </div>
@@ -245,6 +339,58 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
           renderNodes(roots[0]!, 0)
         )}
       </div>
+
+      {/* 节点右键菜单：复制路径 / 复制相对路径 / 在文件管理器中显示（VS Code 同款） */}
+      {menuOpen &&
+        menu &&
+        createPortal(
+          <>
+            <div
+              className={`fixed inset-0 z-50 ${leaving ? 'overlay-out' : 'overlay-in'}`}
+              onClick={closeMenu}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                closeMenu();
+              }}
+            />
+            <div
+              className={`fixed z-50 min-w-44 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+              style={{ left: menu.x, top: menu.y }}
+            >
+              <button
+                onClick={() => {
+                  void navigator.clipboard.writeText(menu.node.path);
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <Copy size={14} className="text-ink-softer" />
+                {t('treeCopyPath')}
+              </button>
+              <button
+                onClick={() => {
+                  void navigator.clipboard.writeText(relOf(menu.node.path));
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <Copy size={14} className="text-ink-softer" />
+                {t('treeCopyRelPath')}
+              </button>
+              <button
+                onClick={() => {
+                  void window.cyberslots.openIn('explorer', menu.node.path);
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FolderSearch size={14} className="text-ink-softer" />
+                {t('treeReveal')}
+              </button>
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -5,7 +5,6 @@
  */
 
 import { app } from 'electron';
-import { BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/promises';
@@ -13,9 +12,9 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, GoalControlAction, McpServerEntry, PermissionMode, PermissionOptionView, SessionMeta, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { EngineEvent, EngineEventEnvelope, EngineId, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, SessionMeta, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, UndoPreview } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, ShadowGcResult, ShadowMaintResult, UndoPreview } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
@@ -24,13 +23,16 @@ import { KimiAdapter } from './kimi/KimiAdapter';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
 import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
+import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
+import { UsageLedger, type UsageRow } from '../usage/usageLedger';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
+import { resolveClaudeActualModelId } from './claude/resolveClaude';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
 import {
@@ -49,8 +51,14 @@ import { notifyWithSession } from '../notify';
 import type { AiServerHost } from '../proxy/AiServerHost';
 import { routeSlashPrompt } from '../slash/slashService';
 import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs } from '../extension/mcpProjection';
-import { mcpDegradedNotice, mcpInjectedToolHint } from './mcpToolHints';
-import type { McpDegradedChannel } from './mcpToolHints';
+import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
+import { buildInitialContextSeed, mergeSystemPrompt } from './systemPromptSeed';
+import { collectImagePaths, degradeOnDeadline, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
+import { effectiveVisionDeadlineMs } from '@shared/vision';
+import { serializeHistory } from './historySeed';
+
+/** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
+const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface LiveSession {
   meta: SessionMeta;
@@ -61,6 +69,7 @@ interface LiveSession {
    *  快照不得覆盖它，否则进入对话后快速改模型会被旧快照重置。 */
   desiredModel?: string;
 }
+
 
 /** browser use 工具服务提供方契约（由 src/main/browser/BrowserService 实现，
  *  settings.browserUse 开时经 setBrowserTools 注入；engine 侧只做纯新增接线，
@@ -76,6 +85,8 @@ export interface BrowserToolProvider {
   logDegraded(engine: EngineId): void;
   /** 会话关闭时按会话回收资源（browser 标签页 / computer 占用 / 授权记忆）。幂等。 */
   releaseSession?(sessionId: string): Promise<void>;
+  /** 回合结束释放 write 占用（仅 computer 实现；占用者是该会话才动，保留授权记忆）。 */
+  releaseOwnerForSession?(sessionId: string): void;
 }
 
 /** computer use 工具服务提供方契约（由 src/main/computer/ComputerService 实现，
@@ -83,14 +94,11 @@ export interface BrowserToolProvider {
  *  相同；两个服务可独立/同时开启，引擎侧并列注入。 */
 export type ComputerToolProvider = BrowserToolProvider;
 
-/** 从消息文件抽取的单回合用量行（turn_end 折叠）。 */
-interface UsageRow {
-  ts: number;
-  /** 回合内真实 API 调用次数；无逐调用信号（omp/老数据）按 1 回合兜底。 */
-  calls: number;
-  input: number;
-  output: number;
-  cached: number;
+/** 视觉 MCP 工具服务提供方契约（src/main/vision/VisionService 实现，
+ *  settings.vision.enabled 开时经 setVisionTools 注入）。除 browser/computer
+ *  同款 MCP 注册面外，还提供主进程直调的转写核心 —— 自动转写不 spawn 子进程。 */
+export interface VisionToolProvider extends BrowserToolProvider {
+  describeImagePath(path: string, opts?: DescribeImageOptions): Promise<string>;
 }
 
 export class SessionManager {
@@ -127,14 +135,24 @@ export class SessionManager {
   private readonly turnIdBase = new Map<string, number>();
   /** 本进程已发出的最大会话全局回合号（重映射时同步推进，供续号取底）。 */
   private readonly maxSessionTurnId = new Map<string, number>();
-  /** MCP 降级系统提示防重：同一会话同引擎只推一次（内存态，app 重启后允许再提示一次）。 */
-  private readonly mcpDegradeNotified = new Set<string>();
   /** codex 等「steer 可确认」引擎的待回显登记：RPC 已接受、引擎尚未真正
    *  消费（drain pending input）的 steer。确认或超时后补发 user.echo。 */
   private readonly pendingSteerEcho = new Map<string, Map<string, { text: string; attachments?: string[]; timer: ReturnType<typeof setTimeout> }>>();
   /** steer 确认兜底：引擎接受后迟迟没有 userMessage item（回合中断/连接
    *  异常）时按已送达回显，避免队列项和气泡永久卡在「引导中」。 */
   private readonly STEER_CONFIRM_TIMEOUT_MS = 60_000;
+
+  /** 历史图片转写结果缓存（sessionId → path → outcome）。
+   *  引擎切换/fork/undo 的种子序列化 + 模型切换补注共用：同一会话多次
+   *  重建（undo→redo）或多次补注不重复转写同一张图；随会话删除清理。
+   *  内容变化由 VisionService 侧按 mtime+size 指纹兜底（缓存键含文件
+   *  指纹，变脸即失效），本层只做会话内引用去重。 */
+  private readonly historyImageCache = new Map<string, Map<string, HistoryImageOutcome>>();
+  /** 已「以文本形式进入引擎侧会话」的图片路径（sessionId → Set<path>）：
+   *  发送时被转写（prompt/steer/command）、种子转写（fork/undo）、补注
+   *  转写三类来源统一登记 —— 补注只对「未以文本进过引擎」的历史图片生效，
+   *  防重复转写/重复注入；随会话删除清理。 */
+  private readonly textedImages = new Map<string, Set<string>>();
 
   /** 逐 token IPC 合批（P0）：每帧（16ms）最多一次 webContents.send，
    *  多会话并发时把 IPC 唤醒从 N×token 频率降到 ~60 次/秒。 */
@@ -151,6 +169,8 @@ export class SessionManager {
 
   /** 消息文件异步写串行链（sessionId → promise）：保顺序、防并发覆盖。 */
   private readonly messageWriteChains = new Map<string, Promise<void>>();
+  /** 已删除会话的用量台账（删除时沉淀 turn_end 行，统计叠加 — 不受会话删除影响）。 */
+  private readonly usageLedger: UsageLedger;
   /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
@@ -162,6 +182,7 @@ export class SessionManager {
     private readonly opencodeHub: OpencodeEventHub,
     private readonly kapHost: KapServerHost,
   ) {
+    this.usageLedger = new UsageLedger(join(app.getPath('userData'), 'usage-ledger.json'));
     this.loadPersistedMetas();
     // kimi 引擎原生信任桥（KAP REST）：trustService 统一卡口经此读写 kimi home
     // 的 workspace-trust 记录（ACP 每次新进程启动读同一记录，两个通道一并覆盖）。
@@ -226,6 +247,8 @@ export class SessionManager {
   private browserTools: BrowserToolProvider | undefined;
   /** computer use 工具服务提供方（可选；flag 开时由 index.ts 注入）。 */
   private computerTools: ComputerToolProvider | undefined;
+  /** 视觉 MCP 工具服务提供方（可选；settings.vision.enabled 开时由 index.ts 注入）。 */
+  private visionTools: VisionToolProvider | undefined;
   /** 工具服务层审批应答拦截器（requestId 前缀 `browser:`/`computer:` 路由，不进引擎）。 */
   private permissionInterceptor: ((requestId: string, optionId?: string) => boolean) | undefined;
 
@@ -235,6 +258,187 @@ export class SessionManager {
 
   setComputerTools(provider: ComputerToolProvider | undefined): void {
     this.computerTools = provider;
+  }
+
+  setVisionTools(provider: VisionToolProvider | undefined): void {
+    this.visionTools = provider;
+  }
+
+  /** 视觉 MCP 匹配用的模型 ID：claude 引擎把别名槽位（sonnet/haiku 等）解析为
+   *  实际模型名（ANTHROPIC_DEFAULT_*_MODEL），否则 `deepseek-*` 等名单永远
+   *  匹配不上 claude 的别名；其余引擎原样返回。 */
+  private visionModelId(engine: EngineId, modelId: string): string {
+    return engine === 'claude' ? resolveClaudeActualModelId(modelId) : modelId;
+  }
+
+  /** 该引擎在视觉名单里配置的失败策略（无条目 = note）。 */
+  private visionOnError(engine: EngineId): 'note' | 'block' {
+    return this.settings.get().vision.targets.find((t) => t.engine === engine)?.onError ?? 'note';
+  }
+
+  /** 视觉转写发送等待上限兜底：超限解析为 fallback()（惰性 —— 降级文案/策略
+   *  在触发时才计算；fallback 抛错（block 策略）转为 rejection 向上传播）。
+   *  始终 race（不提前 return fallback）：p 已完成时立即取 p 的结果；
+   *  ms<=0 时 setTimeout(0) 只给 p 一个微任务窗口，p 仍 pending 才降级。 */
+  private withVisionDeadline<T>(sessionId: string, deadlineAt: number, p: Promise<T>, fallback: () => T): Promise<T> {
+    const ms = Math.max(0, deadlineAt - Date.now());
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      p,
+      new Promise<T>((resolve, reject) => {
+        timer = setTimeout(() => {
+          log.warn('vision', 'vision transcription deadline exceeded, degrading', { sessionId });
+          try {
+            resolve(fallback());
+          } catch (err) {
+            reject(err);
+          }
+        }, ms);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  }
+
+  /** 视觉转写进度跟踪器：当条消息图片与历史补注图片两批合计，经
+   *  vision.progress 事件推给渲染层做状态提示（用户知情）。close() 幂等；
+   *  关闭后忽略迟到 tick（deadline 降级后后台转写仍可能陆续完成）。 */
+  private visionProgressTracker(sessionId: string): {
+    track: (batchId: string) => (done: number, total: number) => void;
+    close: () => void;
+  } {
+    const batches = new Map<string, { done: number; total: number }>();
+    let open = false;
+    let closed = false;
+    return {
+      track: (batchId) => (done, total) => {
+        if (closed || total <= 0) return;
+        batches.set(batchId, { done, total });
+        open = true;
+        let d = 0;
+        let t = 0;
+        for (const b of batches.values()) {
+          d += b.done;
+          t += b.total;
+        }
+        this.forward(sessionId, { type: 'vision.progress', active: true, done: d, total: t });
+      },
+      close: () => {
+        closed = true;
+        if (open) this.forward(sessionId, { type: 'vision.progress', active: false, done: 0, total: 0 });
+      },
+    };
+  }
+
+  /** 转写结果的用户可见留痕（用户知情）：deadline 降级 / 部分失败都在会话里
+   *  落一条 system 公告 —— 用户消息气泡仍显示原图，不提示的话用户无从得知
+   *  模型实际没收到图片内容。 */
+  private announceVisionOutcome(sessionId: string, vt: VisionTranscribeResult | null): void {
+    if (!vt) return;
+    if (vt.degraded) {
+      this.forward(sessionId, {
+        type: 'system.notice',
+        turnId: -1,
+        text: L(
+          `⚠ 视觉转写超过发送等待上限，${vt.failed} 张图片未携带内容（正文已附注）。可在设置 → 视觉 MCP 调大「发送等待上限」。`,
+          `⚠ Vision transcription exceeded the send deadline — ${vt.failed} image(s) sent without content (noted inline). Raise the send deadline in Settings → Vision MCP.`,
+        ),
+      });
+    } else if (vt.failed > 0) {
+      this.forward(sessionId, {
+        type: 'system.notice',
+        turnId: -1,
+        text: L(
+          `⚠ ${vt.failed} 张图片转写失败，失败图片未携带内容（正文已附注原因）。`,
+          `⚠ ${vt.failed} image(s) failed transcription and were sent without content (reason noted inline).`,
+        ),
+      });
+    }
+  }
+
+  // -------------------------------------------------- 历史图片转写助手
+
+  /** 转写会话历史里的图片附件（供 serializeHistory 种子增强 + 模型切换补注
+   *  共用）：命中配置才转写（不命中返回空 map，种子维持旧行为零网络）；
+   *  结果按会话缓存（path → outcome），重复重建不重复消费视觉配额。 */
+  private async transcribeHistoryImagesFor(
+    sessionId: string,
+    engine: EngineId,
+    modelId: string,
+    history: UnifiedMessage[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<Map<string, HistoryImageOutcome>> {
+    const cfg = this.settings.get().vision;
+    if (!cfg.enabled || !this.visionTools) return new Map();
+    const paths = collectImagePaths(history);
+    if (!paths.length) return new Map();
+    let cache = this.historyImageCache.get(sessionId);
+    if (!cache) {
+      cache = new Map();
+      this.historyImageCache.set(sessionId, cache);
+    }
+    // 会话缓存命中直接复用；未命中的才转写（含本次新出现的路径）。
+    const missing = paths.filter((p) => !cache!.has(p));
+    if (missing.length) {
+      const fresh = await transcribeHistoryImages(cfg, engine, modelId, missing, this.visionTools, onProgress);
+      for (const [p, o] of fresh) cache.set(p, o);
+    }
+    const out = new Map<string, HistoryImageOutcome>();
+    for (const p of paths) {
+      const o = cache.get(p);
+      if (o) out.set(p, o);
+    }
+    return out;
+  }
+
+  /**
+   * 模型切换 / 续接后的历史图片补注：当前引擎+模型命中纯文本名单，而历史
+   * 里存在「未以文本进过引擎侧」的图片（当初多模态模型直发的原图 / 视觉
+   * 开关关闭期发的原图 / 重启后 textedImages 失忆）—— 引擎侧历史无法改写
+   * （同一 engineSessionId 回放原始图片 part），把这些图片批量转写为文字
+   * 描述，作为一次性前缀注入下一条 prompt，让纯文本模型能读到历史图片。
+   * 转写成功即登记 textedImages —— 该图从此在引擎侧有文本，不再重复补注；
+   * 失败不登记（下次 prompt 自然重试，vision 瞬时故障自愈）。
+   * 返回注入文本；无图/未命中/无待补图片/全部已转写 → undefined。
+   */
+  private async buildHistoryImageNote(
+    sessionId: string,
+    excludePaths?: readonly string[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<string | undefined> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return undefined;
+    // 空 modelId 不拦（配置里模型名单为空 = 全部模型，空串同样命中；
+    // 命中判定交给 transcribeHistoryImages 内部 isVisionTarget 统一处理）。
+    const history = this.getMessages(sessionId);
+    const excludeSet = excludePaths?.length ? new Set(excludePaths) : undefined;
+    const paths = collectImagePaths(history).filter((p) => !this.textedImages.get(sessionId)?.has(p) && !excludeSet?.has(p));
+    if (!paths.length) return undefined;
+    const descs = await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), history, onProgress);
+    const blocks: string[] = [];
+    const done: string[] = [];
+    for (const p of paths) {
+      const d = descs.get(p);
+      if (!d) continue;
+      const name = p.split(/[\\/]/).pop() || p;
+      if (d.ok) {
+        blocks.push(`【图片 ${blocks.length + 1}（${name}）】\n${d.text ?? ''}`);
+        done.push(p);
+      } else {
+        blocks.push(`【图片 ${blocks.length + 1}（${name}，转写失败）】${d.error ?? '未知错误'}`);
+      }
+    }
+    if (!blocks.length) return undefined;
+    if (done.length) {
+      const set = this.textedImages.get(sessionId) ?? new Set<string>();
+      for (const p of done) set.add(p);
+      this.textedImages.set(sessionId, set);
+    }
+    return [
+      '【历史图片转写】以下为本会话历史消息中曾附带的图片内容（已由视觉模型转写为文字；',
+      '这些图片未随本条消息重新发送，供你了解历史上下文用）：',
+      ...blocks,
+    ].join('\n');
   }
 
   setPermissionInterceptor(fn: ((requestId: string, optionId?: string) => boolean) | undefined): void {
@@ -272,10 +476,11 @@ export class SessionManager {
       chatMode: cwd ? 'work' : 'chat',
       workspaceId: workspace?.id,
       raceId: req.raceId,
-      contextSeed:
-        workspace && workspace.folders.length > 1
-          ? `本会话绑定多根工作区「${workspace.name}」，包含以下根目录（当前工作目录是第一个，其余目录也属于本项目范围，可用绝对路径访问）：\n${workspace.folders.join('\n')}`
-          : undefined,
+      // 初始 contextSeed：多根工作区提示 +（仅无真 system 注入面的引擎）每引擎
+      // 系统提示词降级前缀。claude/omp/codex 有真注入面（buildAdapter 里走
+      // --append-system-prompt / developer_instructions），这里不重复塞。
+      // 系统提示词置最前（权重最高）；首条用户消息注入后即清空。
+      contextSeed: buildInitialContextSeed(workspace, settings.engineDefaults, req.engine),
       // 新会话默认模型优先级：请求显式指定 → 本程序每引擎默认 → antigravity
       // 旧字段回退 → 空（引擎自身配置默认）。历史会话不经过 create，不受影响。
       modelId:
@@ -286,7 +491,7 @@ export class SessionManager {
       effort: req.effort || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
       permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
-      planMode: req.planMode ?? false,
+      planMode: req.planMode ?? settings.defaultPlanMode,
       status: 'starting',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -313,46 +518,213 @@ export class SessionManager {
     return meta;
   }
 
+  /** prompt 投递在途计数（同会话可能并发：cron 与用户同时发送等）——
+   *  0↔1 跳变时才推事件，防并发路数互相提前清除。 */
+  private readonly dispatchingCount = new Map<string, number>();
+
+  private dispatchingBegin(sessionId: string): void {
+    const n = (this.dispatchingCount.get(sessionId) ?? 0) + 1;
+    this.dispatchingCount.set(sessionId, n);
+    if (n === 1) this.forward(sessionId, { type: 'session.dispatching', active: true });
+  }
+
+  private dispatchingEnd(sessionId: string): void {
+    const n = (this.dispatchingCount.get(sessionId) ?? 0) - 1;
+    if (n <= 0) {
+      this.dispatchingCount.delete(sessionId);
+      this.forward(sessionId, { type: 'session.dispatching', active: false });
+    } else {
+      this.dispatchingCount.set(sessionId, n);
+    }
+  }
+
+  /** 投递在途事件包装：cron/赛马/回退重放等主进程来源的 prompt 没有渲染层
+   *  sending 标记 —— 收到消息到真正下发引擎之间隔着引擎启动与视觉转写
+   *（数十秒），期间会话状态一片死寂（用户实测「还以为没触发 agent」）。
+   *  进入即置位、任何出口（成功下发/报错/提前 return）清除。 */
   async prompt(sessionId: string, text: string, attachments?: string[], effort?: string, userMessageId?: string): Promise<void> {
+    this.dispatchingBegin(sessionId);
+    try {
+      await this.promptInner(sessionId, text, attachments, effort, userMessageId);
+    } finally {
+      this.dispatchingEnd(sessionId);
+    }
+  }
+
+  private async promptInner(sessionId: string, text: string, attachments?: string[], effort?: string, userMessageId?: string): Promise<void> {
     const s = this.require(sessionId);
+    // 用户一发消息就算续跑：被打断标记即清，跨 slash/正常分支都走这里。
+    if (s.meta.interrupted) {
+      s.meta.interrupted = undefined;
+      this.persistMetas();
+      this.forward(sessionId, { type: 'session.meta', patch: { interrupted: undefined } });
+    }
     // 逐提问快照（AI 未动手，race-free）——「回退到此提问」的还原点；
     // 与引擎启动并行，不拖慢首条消息的投递。
     const marking = userMessageId && s.meta.cwd
       ? this.changes.markPrompt(sessionId, s.meta.cwd, userMessageId).catch(() => undefined)
       : undefined;
-    await this.ensureRuntime(s);
-    await marking;
-    this.touch(s.meta);
+    // 并行启动引擎 + 斜杠路由解析（command/skill 分支仍等引擎就绪后执行）；
+    // 图片转写随后与引擎启动并行 —— 带图首条消息不再「先等引擎再等转写」。
+    const runtime = this.ensureRuntime(s);
+    const routePromise = text.startsWith('/')
+      ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text).catch(() => null)
+      : Promise.resolve(null);
+    const route = await routePromise;
     // Fallback-fork branches carry the parent history as a one-shot prefix.
     let engineText = text;
     let seedAttached = false;
+    // 发送侧斜杠路由文本展开标记（仅日志用；command/skill 分支提前 return
+    // 不到日志点，text 型路由才走展开）。
+    let slashCommand = false;
+    // 当条消息的图片转写（prompt/command/skill 共用同一套配置判定）。
+    const visionCfg = () => this.settings.get().vision;
+    // 转写进度跟踪（vision.progress 事件 → 渲染层「正在转写图片」状态提示）；
+    // 当条消息与历史补注两批合计；各分支出口必须 tracker.close()（finally 兜底）。
+    const tracker = this.visionProgressTracker(sessionId);
+    const transcribeAttachments = async (baseText: string): Promise<VisionTranscribeResult | null> => {
+      if (!this.visionTools || !visionCfg().enabled || !attachments?.length) return null;
+      const vt = await transcribeForModel(visionCfg(), s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), baseText, attachments, this.visionTools, tracker.track('current'));
+      // 转写成功（图片已转为文本进引擎）→ 登记 textedImages，历史补注不再重复处理。
+      if (vt.transcribed) {
+        const set = this.textedImages.get(sessionId) ?? new Set<string>();
+        for (const p of attachments ?? []) set.add(p);
+        this.textedImages.set(sessionId, set);
+      }
+      return vt;
+    };
+    // 视觉转写发送等待上限（当条转写 + 历史补注共享同一截止线）——
+    // 视觉 API 不可达时 fetch 超时 + 重试 + limiter 排队可叠加到数分钟，
+    // 此处加会话级兜底：超限按 degradeOnDeadline 降级（移除图片 + 正文附注 +
+    // 会话内公告；block 策略抛错阻止发送），**不再把原图塞给纯文本模型**
+    //（命中名单即用户声明的纯文本后端，原图只会被拒收/挂起/API 重试）。
+    // 生效值 = max(deadlineMs, 2×timeoutMs)（effectiveVisionDeadlineMs），
+    // 保证「单次超时 + 重试 1 次」的完整重试链总能跑完。
+    // 截止线在引擎启动完成后才起算（await runtime 后赋值）：引擎 spawn/握手
+    // 可能数十秒，若从 prompt 开始起算会把 deadline 吃掉，使早已完成的
+    // 转写也被降级丢弃。
     if (s.meta.contextSeed) {
       seedAttached = true;
       engineText = `${s.meta.contextSeed}\n\n用户消息：${text}`;
-    } else if (text.startsWith('/')) {
+    } else if (route) {
       // 发送侧斜杠路由：引擎不解析斜杠文本时客户端补齐执行语义
       //（opencode 命令/技能走原生端点；codex 技能原生注入；
       //  codex/antigravity 展开模板/技能文本）。
-      const route = await routeSlashPrompt(s.meta.cwd, s.meta.engine, text).catch(() => null);
-      if (route?.type === 'command' && s.adapter?.command) {
-        await s.adapter.command(route.name, route.args, attachments, route.path, route.skill);
-        this.touch(s.meta);
-        return;
-      }
-      if (route?.type === 'skill') {
-        if (s.adapter?.promptSkill) {
-          await s.adapter.promptSkill(route.name, route.path, route.args);
+      if (route.type === 'command' && s.adapter?.command) {
+        await runtime;
+        await marking;
+        const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
+        // 斜杠命令带图同样走转写：描述并入 arguments 文本、图片从附件移除
+        // （纯文本模型收到原图 part 读不了；命令端点无独立图片通道）。
+        try {
+          const [tx, historyNote] = await Promise.all([
+            this.withVisionDeadline(sessionId, deadlineAt, transcribeAttachments(route.args), () =>
+              degradeOnDeadline(route.args, attachments, this.visionOnError(s.meta.engine)),
+            ),
+            this.visionTools && visionCfg().enabled
+              ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history')), () => undefined)
+              : undefined,
+          ]);
+          this.announceVisionOutcome(sessionId, tx);
+          const argsText = [historyNote, tx?.text ?? route.args].filter(Boolean).join('\n\n');
+          await s.adapter.command(route.name, argsText, tx?.attachments ?? attachments, route.path, route.skill);
           this.touch(s.meta);
           return;
+        } finally {
+          tracker.close();
+        }
+      }
+      if (route.type === 'skill') {
+        if (s.adapter?.promptSkill) {
+          await runtime;
+          await marking;
+          const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
+          // promptSkill 无附件参数：转写描述并入 args 文本（技能模板
+          // 展开进 $ARGUMENTS 前保证模型读到图片内容）。
+          try {
+            const [tx, historyNote] = await Promise.all([
+              this.withVisionDeadline(sessionId, deadlineAt, transcribeAttachments(route.args ?? ''), () =>
+                degradeOnDeadline(route.args ?? '', attachments, this.visionOnError(s.meta.engine)),
+              ),
+              this.visionTools && visionCfg().enabled
+                ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history')), () => undefined)
+                : undefined,
+            ]);
+            this.announceVisionOutcome(sessionId, tx);
+            const argsText = [historyNote, tx?.text ?? route.args ?? ''].filter(Boolean).join('\n\n');
+            await s.adapter.promptSkill(route.name, route.path, argsText);
+            this.touch(s.meta);
+            return;
+          } finally {
+            tracker.close();
+          }
         }
         // 无原生注入面的引擎（理论兜底 — 目前仅 codex 返回 skill 路由且
         // CodexAdapter 已实现 promptSkill）：退回「读技能文件」文本展开。
         engineText = [
           `请读取技能文件 ${route.path}，严格按其中的说明执行任务。`,
           route.args ? `任务输入：${route.args}` : '（无附加输入，按技能默认流程执行。）',
-        ].join('\n');
+          ].join('\n');
       }
-      if (route?.type === 'text') engineText = route.text;
+      if (route.type === 'text') {
+        engineText = route.text;
+        slashCommand = true;
+      }
+    }
+    // 视觉 MCP 自动转写：命中用户配置（引擎 + 模型名单）且带图片附件时，
+    // 先把图片交给视觉模型转写为文字描述，再发给引擎 —— 纯文本模型不吃
+    // 图片块（会拒/污染会话），描述注入消息文本、图片路径从附件移除。
+    // 转写任务与引擎启动并行；历史图片补注（模型切换/续接场景）同批并行。
+    const visionTask =
+      this.visionTools && visionCfg().enabled && attachments?.length
+        ? transcribeForModel(
+            visionCfg(),
+            s.meta.engine,
+            this.visionModelId(s.meta.engine, s.meta.modelId || ''),
+            engineText,
+            attachments,
+            this.visionTools,
+            tracker.track('current'),
+          )
+        : undefined;
+    const historyNoteTask = this.visionTools && visionCfg().enabled
+      ? this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'))
+      : Promise.resolve(undefined);
+    // 引擎启动失败会从 await runtime 提前抛出，此后两个后台转写 promise 不再
+    // 被 await —— 预挂 catch 防 unhandled rejection（正常路径的 race 不受影响）。
+    visionTask?.catch(() => undefined);
+    historyNoteTask.catch(() => undefined);
+    let engineAttachments = attachments;
+    let visionTranscribed = false;
+    let historyNote: string | undefined;
+    try {
+      await runtime;
+      await marking;
+      const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
+      this.touch(s.meta);
+      if (visionTask) {
+        const vt = await this.withVisionDeadline(sessionId, deadlineAt, visionTask, () =>
+          degradeOnDeadline(engineText, attachments, this.visionOnError(s.meta.engine)),
+        );
+        engineText = vt.text;
+        engineAttachments = vt.attachments;
+        visionTranscribed = vt.transcribed;
+        this.announceVisionOutcome(sessionId, vt);
+        if (vt.transcribed) {
+          const set = this.textedImages.get(sessionId) ?? new Set<string>();
+          for (const p of attachments ?? []) set.add(p);
+          this.textedImages.set(sessionId, set);
+        }
+      }
+      // 历史图片补注前缀（模型切换/续接场景）：模型侧历史无法改写，把未以
+      // 文本进过引擎的历史图片转写为描述，随本条消息注入，让纯文本模型
+      // 能读到历史图片内容（如截图里的任务图）。
+      historyNote = historyNoteTask
+        ? await this.withVisionDeadline(sessionId, deadlineAt, historyNoteTask, () => undefined)
+        : undefined;
+      if (historyNote) engineText = `${historyNote}\n\n${engineText}`;
+    } finally {
+      tracker.close();
     }
     const promptStart = Date.now();
     log.info('session', 'prompt dispatched', {
@@ -361,14 +733,16 @@ export class SessionManager {
       // 当前生效模型（models.update 事件持续回填）；空串 = 引擎默认模型。
       modelId: s.meta.modelId || 'engine-default',
       chars: engineText.length,
-      attachments: attachments?.length ?? 0,
+      attachments: engineAttachments?.length ?? 0,
+      visionTranscribed,
       // 渲染层下发的就是界面显示档（含未显选时的默认档，所见即所得）；
       // undefined = 该引擎/模型无档位面（antigravity/目录未就绪）→ 跟随引擎当前档。
       effort: effort ?? 'engine-current',
-      slashCommand: engineText !== text,
+      slashCommand,
+      historyNote: !!historyNote,
     });
     try {
-      await s.adapter?.prompt(engineText, attachments, effort);
+      await s.adapter?.prompt(engineText, engineAttachments, effort);
       // Clear the one-shot seed only after a successful dispatch: when the
       // adapter throws (rpc closed / disposed / busy), the message never
       // reached the engine and the seed must survive for the retry.
@@ -536,6 +910,19 @@ export class SessionManager {
     await this.ensureRuntime(s).catch(() => undefined);
   }
 
+  /** 会话是否仍存在（含重启后懒恢复的「已持久化待唤醒」状态）。 */
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
+  /** 会话是否正在接收/执行消息 — cron 任务在对话里继续时跳过忙会话，
+   *  避免并发插话打断正在进行的回合。 */
+  isSessionBusy(sessionId: string): boolean {
+    const s = this.sessions.get(sessionId);
+    if (!s) return false;
+    return s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting';
+  }
+
   /**
    * Sidechat: fork an existing session into an independent branch.
    * Preferred path is the engine's native session/fork; kimi CLI 0.29.1
@@ -564,6 +951,17 @@ export class SessionManager {
     const native = !claudeForkAny && src.adapter?.fork ? await src.adapter.fork() : null;
     const id = randomUUID();
     const history = this.getMessages(sessionId);
+    // 降级重放（无原生 fork）：种子序列化前转写历史图片 —— 纯文本通道里
+    // 图片只能以文字描述带过去；转写成功的登记 textedImages，分支会话首个
+    // prompt 的历史补注自动跳过（种子文本已含描述，不重复注入）。
+    const useSeed = !(native || claudeForkAny);
+    const seedImages = useSeed
+      ? await this.transcribeHistoryImagesFor(id, src.meta.engine, this.visionModelId(src.meta.engine, src.meta.modelId), history)
+      : undefined;
+    if (seedImages?.size) {
+      const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
+      if (ok.length) this.textedImages.set(id, new Set(ok));
+    }
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread, which leaked
       // archived/unread/raceId/capabilities/kimiChannel onto the branch).
@@ -584,7 +982,7 @@ export class SessionManager {
       sidechat: opts?.sidechat || undefined, // 临时分支：不入侧栏，只活在 SideChatPanel
       chained: undefined, // 分支不折叠父会话（区别于 forkToEngine）
       // 原生分叉（native 或 claudeFork）无需重放种子；否则注入历史。
-      contextSeed: native || claudeForkAny ? undefined : serializeHistory(history),
+      contextSeed: useSeed ? serializeHistory(history, seedImages) : undefined,
       forkSeedCount: history.length, // 面板隐藏这段继承历史，仅显示分支内新问答
       status: 'closed', // revived lazily on first prompt
       createdAt: Date.now(),
@@ -615,6 +1013,13 @@ export class SessionManager {
     const src = this.require(sessionId);
     const history = this.getMessages(sessionId);
     const engineChanged = engine !== src.meta.engine;
+    // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults）：
+    // 切引擎时换用目标引擎配置的默认模型/思考深度，否则 modelId 硬置空串
+    // 会让 OpencodeAdapter 启动兑底回退到目录首项/免费模型（如 Phi-4-Mini），
+    // 设置里配的每引擎默认模型/思考深度在切换后的会话里全部丢失。
+    const defaults = this.settings.get().engineDefaults?.[engine];
+    const defaultsModel = defaults?.modelId ?? '';
+    const defaultsEffort = defaults?.effort || undefined;
     // 空白会话（一条消息都没有）：原地换引擎 — 无历史可保、无上下文可迁，
     // fork 只会留下一个毫无意义的空祖先（侧栏 ⎇ 噪音）；等价于新会话页
     // 重选引擎：不产生分支链、不写切换分割线；contextSeed（多根工作区提示）
@@ -627,13 +1032,27 @@ export class SessionManager {
       // channel tag belongs to the kimi engine only -- clear it when switching
       // away (buildAdapter re-stamps it if the session ever switches back).
       if (engine !== 'kimi') src.meta.kimiChannel = undefined;
-      if (engineChanged) src.meta.modelId = '';
+      if (engineChanged) {
+        src.meta.modelId = defaultsModel;
+        // 旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）→ 换用目标
+        // 引擎配置默认（未配置则清除，回落目标引擎默认解析链）。
+        src.meta.effort = defaultsEffort;
+      }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
       this.touch(src.meta);
       log.info('session', 'empty session engine switched in place', { sessionId, engine });
       return src.meta;
     }
     const id = randomUUID();
+    // 目标引擎 + 目标模型（切引擎用目标默认模型；同引擎续聊沿用当前模型）
+    // 判定是否命中视觉配置 —— 命中则把历史图片转写为文字描述注入种子，
+    // 让纯文本目标模型能看到历史里的图；转写成功的登记 textedImages。
+    const targetModelId = engineChanged ? defaultsModel : src.meta.modelId;
+    const seedImages = await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
+    if (seedImages.size) {
+      const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
+      if (ok.length) this.textedImages.set(id, new Set(ok));
+    }
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
@@ -646,9 +1065,12 @@ export class SessionManager {
       title: src.meta.title.replace(/^[⑂⇄] /, ''), // 视觉连续：沿用原标题，不加分支前缀
       parentId: src.meta.id,
       chained: true, // 侧栏把父会话折叠进本分支（同一条对话只显示最新叶子）
-      contextSeed: serializeHistory(history),
+      contextSeed: serializeHistory(history, seedImages),
       // 切到不同引擎时重置模型（否则沿用上一个引擎的模型名）；空串 = 目标引擎用其默认。
-      modelId: engineChanged ? '' : src.meta.modelId,
+      modelId: engineChanged ? defaultsModel : src.meta.modelId,
+      // effort 同 modelId：切引擎时丢弃旧引擎档，改接目标引擎配置默认
+      //（未配置则清除，回落目标引擎默认解析链）。
+      effort: engineChanged ? defaultsEffort : src.meta.effort,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
       planMode: src.meta.planMode,
@@ -750,7 +1172,20 @@ export class SessionManager {
     //    统一换新会话 + contextSeed 重播，三引擎行为一致。
     await this.close(sessionId);
     s.meta.engineSessionId = undefined;
-    s.meta.contextSeed = truncated.length > 0 ? serializeHistory(truncated) : undefined;
+    // 重播种子里的历史图片同样转写（当前引擎+模型命中才转）—— 回退后
+    // 纯文本模型仍能读到被截断之前历史里的图；已转写成功的登记 textedImages。
+    const seedImages = truncated.length > 0
+      ? await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), truncated)
+      : undefined;
+    if (seedImages?.size) {
+      const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
+      if (ok.length) {
+        const set = this.textedImages.get(sessionId) ?? new Set<string>();
+        for (const p of ok) set.add(p);
+        this.textedImages.set(sessionId, set);
+      }
+    }
+    s.meta.contextSeed = truncated.length > 0 ? serializeHistory(truncated, seedImages) : undefined;
     this.persistMetas();
 
     return { text: target.text, attachments: target.attachments };
@@ -761,11 +1196,48 @@ export class SessionManager {
     const s = this.require(sessionId);
     if (!s.adapter?.steer) return false;
     const confirmable = !!s.adapter.steerConfirmable && !!messageId;
+    // 与 prompt 同一条自动转写链路：命中配置的图片附件先转写再注入。
+    // 与 prompt 同规的发送等待上限兜底（此前 steer 无 deadline，视觉端点
+    // 卡死时注入会挂到 fetch 超时×2 + 限流排队，数分钟无响应）+ 进度提示。
+    let sendText = text;
+    let sendAttachments = attachments;
+    if (this.visionTools && this.settings.get().vision.enabled && attachments?.length) {
+      const cfg = this.settings.get().vision;
+      const tracker = this.visionProgressTracker(sessionId);
+      const deadlineAt = Date.now() + effectiveVisionDeadlineMs(cfg);
+      try {
+        const vt = await this.withVisionDeadline(
+          sessionId,
+          deadlineAt,
+          transcribeForModel(
+            cfg,
+            s.meta.engine,
+            this.visionModelId(s.meta.engine, s.meta.modelId || ''),
+            text,
+            attachments,
+            this.visionTools,
+            tracker.track('current'),
+          ),
+          () => degradeOnDeadline(text, attachments, this.visionOnError(s.meta.engine)),
+        );
+        this.announceVisionOutcome(sessionId, vt);
+        sendText = vt.text;
+        sendAttachments = vt.attachments;
+        if (vt.transcribed) {
+          // 图片已转文本进引擎 → 登记 textedImages（历史补注不再重复处理）。
+          const set = this.textedImages.get(sessionId) ?? new Set<string>();
+          for (const p of attachments) set.add(p);
+          this.textedImages.set(sessionId, set);
+        }
+      } finally {
+        tracker.close();
+      }
+    }
     let ok = false;
     if (confirmable) {
       // 预登记：引擎的 userMessage item 通知可能早于 turn/steer 响应恢复
       // 到达（同一 JSONL chunk 内先于 await 恢复被处理），晚登记会错过确认。
-      this.trackPendingSteerEcho(sessionId, messageId!, text, attachments);
+      this.trackPendingSteerEcho(sessionId, messageId!, sendText, sendAttachments);
     }
     try {
       // 与普通提问同语义：注入前先拍「该提问发送前」的快照，作为回退还原点。
@@ -774,7 +1246,7 @@ export class SessionManager {
       if (messageId && s.meta.cwd) {
         await this.changes.markPrompt(sessionId, s.meta.cwd, messageId).catch(() => undefined);
       }
-      ok = await s.adapter.steer(text, attachments, messageId);
+      ok = await s.adapter.steer(sendText, sendAttachments, messageId);
     } finally {
       // 注入失败/被拒（含抛错）时清理孤儿快照标记，避免台账堆积。
       if (!ok && messageId) {
@@ -785,7 +1257,7 @@ export class SessionManager {
     if (!ok) return false;
     if (!confirmable) {
       // kimi 等无确认能力的引擎：接受即视为已注入，立即回显（原行为）。
-      this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments, messageId });
+      this.forward(sessionId, { type: 'user.echo', turnId: 0, text: sendText, attachments: sendAttachments, messageId });
     }
     return true;
   }
@@ -956,6 +1428,14 @@ export class SessionManager {
     this.forward(sessionId, { type: 'session.meta', patch: { archived, unread: s.meta.unread } });
   }
 
+  /** 固定/取消固定 — 只改展示态（侧栏「固定对话」置顶分组），不碰引擎进程。 */
+  setPinned(sessionId: string, pinned: boolean): void {
+    const s = this.require(sessionId);
+    s.meta.pinned = pinned;
+    this.touch(s.meta);
+    this.forward(sessionId, { type: 'session.meta', patch: { pinned } });
+  }
+
   /** Project → Workspace 升级：把同 cwd 的散装 Project 会话挂到工作区下。 */
   assignWorkspace(cwd: string, workspaceId: string): void {
     for (const s of this.sessions.values()) {
@@ -1005,16 +1485,27 @@ export class SessionManager {
   }
 
   async delete(sessionId: string): Promise<void> {
-    const engine = this.sessions.get(sessionId)?.meta.engine;
+    if (!this.sessions.has(sessionId)) return; // 防重复删除：不重入清理（避免误抹台账）
+    const deletedMeta = this.sessions.get(sessionId)!.meta;
+    const engine = deletedMeta.engine;
+    const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.sessions.delete(sessionId);
     this.goalActive.delete(sessionId);
     this.changes.clear(sessionId);
+    // 最后一个使用该 cwd 的会话被删 → 影子仓库整体销毁（其快照对象已无任何
+    // 台账引用，留着只是垃圾）。归档会话仍占引用（可还原、可回退）。
+    const deletedCwd = deletedMeta.cwd;
+    if (deletedCwd && ![...this.sessions.values()].some((x) => x.meta.cwd === deletedCwd)) {
+      void this.changes.destroyRoot(deletedCwd).catch(() => undefined);
+    }
     this.localListeners.delete(sessionId);
     this.turnText.delete(sessionId);
     this.turnOpen.delete(sessionId);
     this.turnIdBase.delete(sessionId);
     this.maxSessionTurnId.delete(sessionId);
+    this.historyImageCache.delete(sessionId);
+    this.textedImages.delete(sessionId);
     this.persistMetas();
     // 等该会话在途的异步写完成再删文件，否则写链后置的 rename 会把
     // 已删除的文件「复活」成孤儿（旧同步写不存在此窗口）。
@@ -1022,6 +1513,13 @@ export class SessionManager {
     if (pendingWrite) {
       this.messageWriteChains.delete(sessionId);
       await pendingWrite.catch(() => undefined);
+    }
+    // 用量沉淀：先把本会话 turn_end 用量行存入独立台账（不受会话删除
+    // 影响，usageStats 叠加台账 — 归档/删除统一保留已发生消耗），再删文件。
+    const rows = this.usageRows(sessionId, modelId);
+    this.usageRowCache.delete(sessionId);
+    if (rows.length > 0) {
+      await this.usageLedger.append(sessionId, engine, rows);
     }
     try {
       rmSync(this.messagesFile(sessionId), { force: true });
@@ -1031,7 +1529,81 @@ export class SessionManager {
     log.info('session', 'session deleted', { sessionId, engine });
   }
 
+  // ------------------------------------------------------- shadow-git 维护
+
+  /** 单飞句柄：启动延迟任务与设置页手动按钮共用，防并发重入。 */
+  private shadowMaintInFlight: Promise<ShadowMaintResult> | null = null;
+
+  shadowMaintenance(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
+    if (this.shadowMaintInFlight) return this.shadowMaintInFlight;
+    const p = this.runShadowMaintenance(mode).finally(() => {
+      this.shadowMaintInFlight = null;
+    });
+    this.shadowMaintInFlight = p;
+    return p;
+  }
+
+  /**
+   * shadow-git 维护：孤儿仓库 + 陈旧 tmp_pack 垃圾清扫（每次都做）；安全 gc
+   * 按模式触发（'gc' 强制 / 'startup' 距上次 >7 天；'clean' 不做）。活引用
+   * = 现存全部会话 meta 的 cwd（含归档/赛马角色会话；chat 模式 cwd='' 不算）。
+   */
+  private async runShadowMaintenance(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
+    const byRoot = new Map<string, string[]>();
+    for (const s of this.sessions.values()) {
+      const cwd = s.meta.cwd;
+      if (!cwd) continue;
+      const ids = byRoot.get(cwd) ?? [];
+      ids.push(s.meta.id);
+      byRoot.set(cwd, ids);
+    }
+    const clean = await this.changes.sweepShadow(new Set(byRoot.keys()));
+    let gc: ShadowGcResult | null = null;
+    const due = Date.now() - this.readShadowGcMarker() > SHADOW_GC_INTERVAL_MS;
+    if (mode === 'gc' || (mode === 'startup' && due)) {
+      gc = { repos: 0, beforeBytes: 0, afterBytes: 0 };
+      for (const [root, ids] of byRoot) {
+        const r = await this.changes.gcShadow(root, ids);
+        if (r) {
+          gc.repos++;
+          gc.beforeBytes += r.beforeBytes;
+          gc.afterBytes += r.afterBytes;
+        }
+      }
+      this.writeShadowGcMarker();
+      log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
+    }
+    return { clean, gc };
+  }
+
+  private shadowGcMarkerFile(): string {
+    return join(app.getPath('userData'), 'shadow-git', 'maintenance.json');
+  }
+
+  private readShadowGcMarker(): number {
+    try {
+      const j = JSON.parse(readFileSync(this.shadowGcMarkerFile(), 'utf8')) as { lastGc?: unknown };
+      return typeof j.lastGc === 'number' ? j.lastGc : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private writeShadowGcMarker(): void {
+    try {
+      mkdirSync(join(app.getPath('userData'), 'shadow-git'), { recursive: true });
+      writeFileSync(this.shadowGcMarkerFile(), JSON.stringify({ lastGc: Date.now() }), 'utf8');
+    } catch {
+      /* best effort */
+    }
+  }
+
   // -------------------------------------------------- message persistence
+
+  /** 会话工作目录（VisionService 等工具服务解析模型传来的相对路径用）。 */
+  cwdOf(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.meta.cwd || undefined;
+  }
 
   getMessages(sessionId: string): UnifiedMessage[] {
     try {
@@ -1142,11 +1714,35 @@ export class SessionManager {
 
   // -------------------------------------------------------- usage stats
 
+  /** 模型名归一（聚合 key）：claude 别名槽位（sonnet/opus/haiku/fable/default/custom）
+   *  解析为实际后端模型（读 ~/.claude/settings.json env，非别名原样返回）——不限引擎
+   *  （引擎切换/分叉后 claude 时期写入的行挂在当前引擎下）；全引擎统一去
+   *  `provider/modelID` 前缀（opencode/omp 的 slug 及 kimi 等透传上游名）；剥离方括号
+   *  后缀（上下文窗口/档位标记，如 `deepseek-v4-pro[1M]`、`minimax-m3[1m]`）；最终转小写
+   *  （`MiniMax-M3`/`minimax-m3` 合桶）。 */
+  private static normalizeModelName(model: string): string {
+    let name = model.trim();
+    if (!name) return '';
+    // claude 别名槽位（sonnet/opus/haiku/fable/default/custom）→ 实际后端模型。
+    // 不限引擎：引擎切换/分叉后，claude 时期写入的行挂在 codex/opencode 等当前
+    // 引擎下（usageRows 按会话当前引擎归一），别名解析须对全引擎生效。
+    // resolveClaudeActualModelId 对非别名原样返回，套用安全。
+    name = resolveClaudeActualModelId(name.toLowerCase());
+    // 去 provider 前缀（`deepseek/deepseek-v4-flash` → `deepseek-v4-flash`），全引擎生效。
+    const slash = name.indexOf('/');
+    if (slash >= 0 && slash < name.length - 1) name = name.slice(slash + 1);
+    // 剥掉 `[...]`（含内容）、收尾去空格并转小写；剥空则回落空串（= 引擎默认桶）。
+    name = name.replace(/\[[^\]]*\]/g, '').trim().toLowerCase();
+    return name;
+  }
+
   /** turn_end 抽取行缓存 — mtime 命中直接复用，避免每次查询重析全部消息文件。 */
   private readonly usageRowCache = new Map<string, { mtimeMs: number; rows: UsageRow[] }>();
 
   /** 聚合各会话消息文件里的 turn_end 用量（不含费用）：requests 口径为
    *  真实 API 调用次数（usage.apiCalls 累加，缺失时按 1 回合兜底）。
+   *  已删除会话的用量从独立台账叠加（删除时沉淀，见 delete/UsageLedger），
+   *  归档/删除统一保留已发生消耗。
    *  跨度 ≤24h 按小时桶（起点对齐），否则按本地日历天分桶，空桶补零。
    *  字符数估算行（usage.approx，kimi ACP 降级 / claude 兜底）不参与统计；
    *  kimi KAP 通道有 turn.step.completed 真实 usage，照常计入。 */
@@ -1180,37 +1776,65 @@ export class SessionManager {
     if (!hourly) bucketStarts.forEach((ts, i) => dayIndex.set(ts, i));
 
     const totals = { requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
+    // 按模型名聚合（跨引擎同名合并）：key = 模型名（空串 = 引擎默认）。
+    const byModelMap = new Map<string, ModelUsageRow>();
+    const accum = (r: UsageRow): void => {
+      if (r.ts < startTs || r.ts > endTs) return;
+      let idx: number;
+      if (hourly) {
+        idx = Math.min(buckets.length - 1, Math.floor((r.ts - startTs) / HOUR));
+      } else {
+        const d = new Date(r.ts);
+        d.setHours(0, 0, 0, 0);
+        const found = dayIndex.get(d.getTime());
+        if (found === undefined) return;
+        idx = found;
+      }
+      const b = buckets[idx];
+      if (!b) return;
+      b.requests += r.calls;
+      b.inputTokens += r.input;
+      b.outputTokens += r.output;
+      b.cachedTokens += r.cached;
+      totals.requests += r.calls;
+      totals.inputTokens += r.input;
+      totals.outputTokens += r.output;
+      totals.cachedTokens += r.cached;
+      const key = r.model || '';
+      let mb = byModelMap.get(key);
+      if (!mb) {
+        mb = { model: key, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+        byModelMap.set(key, mb);
+      }
+      mb.requests += r.calls;
+      mb.inputTokens += r.input;
+      mb.outputTokens += r.output;
+      mb.cachedTokens += r.cached;
+    };
+
+    // 活会话（含已归档）：消息文件 turn_end 行。
     for (const s of this.sessions.values()) {
       if (query.engine && s.meta.engine !== query.engine) continue;
-      for (const r of this.usageRows(s.meta.id)) {
-        if (r.ts < startTs || r.ts > endTs) continue;
-        let idx: number;
-        if (hourly) {
-          idx = Math.min(buckets.length - 1, Math.floor((r.ts - startTs) / HOUR));
-        } else {
-          const d = new Date(r.ts);
-          d.setHours(0, 0, 0, 0);
-          const found = dayIndex.get(d.getTime());
-          if (found === undefined) continue;
-          idx = found;
-        }
-        const b = buckets[idx];
-        if (!b) continue;
-        b.requests += r.calls;
-        b.inputTokens += r.input;
-        b.outputTokens += r.output;
-        b.cachedTokens += r.cached;
-        totals.requests += r.calls;
-        totals.inputTokens += r.input;
-        totals.outputTokens += r.output;
-        totals.cachedTokens += r.cached;
+      for (const r of this.usageRows(s.meta.id, s.meta.modelId)) accum(r);
+    }
+    // 已删除会话：用量台账叠加（删除时沉淀，不受会话删除影响）。
+    // 台账行是删除时刻冻结的模型名（可能归一规则上线前的旧名/别名），
+    // 读时重归一，与活会话同一口径合桶。
+    for (const e of this.usageLedger.entries()) {
+      if (this.sessions.has(e.sessionId)) continue; // 防御：同名会话复活不重复计
+      if (query.engine && e.engine !== query.engine) continue;
+      for (const r of e.rows) {
+        accum({ ...r, model: SessionManager.normalizeModelName(r.model) });
       }
     }
     totals.totalTokens = totals.inputTokens + totals.outputTokens;
-    return { bucketMs: hourly ? HOUR : DAY, buckets, totals };
+    const byModel = [...byModelMap.values()].sort(
+      (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
+    );
+    return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel };
   }
 
-  private usageRows(sessionId: string): UsageRow[] {
+  private usageRows(sessionId: string, fallbackModel?: string): UsageRow[] {
     const f = this.messagesFile(sessionId);
     let mtimeMs: number;
     try {
@@ -1232,6 +1856,10 @@ export class SessionManager {
         // 部分引擎（omp/antigravity）透传 API 原始值：inputTokens 不含缓存，
         // cachedInputTokens 单列；归一成 codex 语义（input 含缓存、cached 为子集）。
         const input = cached > rawInput ? rawInput + cached : rawInput;
+        // 模型名：优先回合实际后端模型（claude 的 init.model 快照），回退选择器
+        // 快照/会话 meta；归一 = claude 别名解析 + 全引擎去 provider 前缀 +
+        // 剥方括号 + 转小写（见 normalizeModelName），两者皆空 = 引擎默认。
+        const model = SessionManager.normalizeModelName(m.resolvedModel || m.modelId || fallbackModel || '');
         return [
           {
             ts: m.createdAt,
@@ -1239,6 +1867,7 @@ export class SessionManager {
             input,
             output: m.usage?.outputTokens ?? 0,
             cached,
+            model,
           },
         ];
       });
@@ -1263,8 +1892,9 @@ export class SessionManager {
     const results = await Promise.allSettled([...this.sessions.values()].map((s) => s.adapter?.dispose()));
     const failed = results.filter((r) => r.status === 'rejected');
     if (failed.length) log.warn('session', 'disposeAll: some engines failed to dispose', { failed: failed.length });
-    // 等消息链与 sessions.json 全部写盘完成，避免退出丢尾部数据。
+    // 等消息链、用量台账与 sessions.json 全部写盘完成，避免退出丢尾部数据。
     await Promise.allSettled([...this.messageWriteChains.values()]);
+    await this.usageLedger.flush();
     await this.persistMetasNow();
   }
 
@@ -1272,15 +1902,27 @@ export class SessionManager {
 
   private async buildAdapter(meta: SessionMeta, resumeSessionId?: string): Promise<EngineAdapter> {
     const settings = this.settings.get();
+    // 引擎级系统提示词（设置-引擎-新会话默认）：claude/omp 走 --append-system-prompt、
+    // codex 合并进 developer_instructions；kimi/opencode 无真注入面 → 已随 create()
+    // 拼进 contextSeed（buildInitialContextSeed），这里不重复。读当前 settings 而非
+    // 建会快照 — 会话懒唤醒/重启时新设置自然生效。
+    const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     // browser use 工具服务：flag + provider 双门（flag 关掉后新会话即不注册 MCP）。
     const browserTools = settings.browserUse ? this.browserTools : undefined;
     // computer use 工具服务：同双门；与 browser 独立/可同时开启，引擎侧并列注入。
     const computerTools = settings.computerUse ? this.computerTools : undefined;
-    // ACP（kimi/omp）mcpServers：两个 provider 输出并列 concat；全空保持
+    // 视觉 MCP 工具服务：三门（settings.vision.enabled + 引擎在 targets 名单 +
+    // provider）—— 引擎不在用户配置的名单里，既不挂载 MCP 也不自动转写。
+    const visionTools =
+      settings.vision.enabled && settings.vision.targets.some((t) => t.engine === meta.engine)
+        ? this.visionTools
+        : undefined;
+    // ACP（kimi/omp）mcpServers：各 provider 输出并列 concat；全空保持
     // undefined（等于注入前行为，适配器对 undefined/[] 语义可能不同）。
     const acpMcpServers = [
       ...(browserTools?.acpMcpServers(meta.id) ?? []),
       ...(computerTools?.acpMcpServers(meta.id) ?? []),
+      ...(visionTools?.acpMcpServers(meta.id) ?? []),
     ];
     // 统一扩展管理：MCP 注册表按引擎启用位投影（settings.mcpManager flag 关闭
     // 即回到注入前行为）；注册表源与内置 browser/computer 源在投影层 concat。
@@ -1334,9 +1976,8 @@ export class SessionManager {
           // KAP 通道暂无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
           browserTools?.logDegraded('kimi');
           computerTools?.logDegraded('kimi');
+          visionTools?.logDegraded('kimi');
           this.logRegistryDegraded('kimi', mcpEntries);
-          // 降级对用户可见化：仅真有工具被降级时推一条会话内系统提示（赛马会话不推）。
-          if (browserTools || computerTools) this.notifyMcpDegraded(meta, 'kimi-kap');
           return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
         } catch (err) {
           // KAP 起不来（未安装/版本不支持 web 子命令/端口被占且探测失败）
@@ -1349,7 +1990,7 @@ export class SessionManager {
       meta.kimiChannel = 'acp';
       const kimiMcp: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'kimi')];
       // ACP 通道真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
-      this.seedMcpToolHint(meta, browserTools, computerTools);
+      this.seedMcpToolHint(meta, browserTools, computerTools, visionTools);
       return new KimiAdapter({ ...kimiOpts, mcpServers: kimiMcp.length ? kimiMcp : undefined }, sink);
     }
     if (meta.engine === 'codex') {
@@ -1377,8 +2018,23 @@ export class SessionManager {
       // 直连未显式选模型时加载 ~/.codex/config.toml 的默认 model —
       // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
       const directModelId = meta.modelId || codexCfg.model || '';
-      // codexConfigArgs 真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
-      this.seedMcpToolHint(meta, browserTools, computerTools);
+      // codexConfigArgs 真实注入 browser/computer MCP → 会话 system prompt 注入
+      // 工具使用提示（-c developer_instructions=，AGENTS.md 独立通道不受影响）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      // MCP 注入面（browser/computer/注册表）存在时追加 catalog 补丁：codex 0.146+
+      // 默认 tool_search 延迟发现 MCP 工具，三方代理/模型链路不兼容；
+      // supports_search_tool=false 让 core 改走 Direct 前置暴露（见 directExposureCatalog）。
+      const mcpOverrideArgs = [
+        ...(browserTools?.codexConfigArgs(meta.id) ?? []),
+        ...(computerTools?.codexConfigArgs(meta.id) ?? []),
+        ...(visionTools?.codexConfigArgs(meta.id) ?? []),
+        // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
+        ...this.registryCodexArgsSafe(mcpEntries),
+      ];
       return new CodexAdapter(
         {
           cwd: meta.cwd,
@@ -1391,10 +2047,9 @@ export class SessionManager {
           unattended: !!meta.raceId,
           configOverrideArgs: [
             ...overrideArgs,
-            ...(browserTools?.codexConfigArgs(meta.id) ?? []),
-            ...(computerTools?.codexConfigArgs(meta.id) ?? []),
-            // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
-            ...this.registryCodexArgsSafe(mcpEntries),
+            ...mcpOverrideArgs,
+            ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
+            ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPrompt(engineSysPrompt, toolHint) ?? ''),
           ],
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
           // OS 沙盒会硬拦写的引擎）。
@@ -1414,8 +2069,7 @@ export class SessionManager {
       // 政策不改写）→ 浏览器/桌面工具对该引擎降级关闭。
       browserTools?.logDegraded('opencode');
       computerTools?.logDegraded('opencode');
-      // 降级对用户可见化：仅真有工具被降级时推一条会话内系统提示（赛马会话不推）。
-      if (browserTools || computerTools) this.notifyMcpDegraded(meta, 'opencode');
+      visionTools?.logDegraded('opencode');
       return new OpencodeAdapter(
         {
           cwd: meta.cwd,
@@ -1442,8 +2096,13 @@ export class SessionManager {
       // 每会话一个 `omp acp` 子进程（ACP，同 kimi 基建）。approval 与
       // 精细思考档走 spawn flag（probe-omp-findings §3）；模型/凭据完全
       // 委托 omp 自身（~/.omp），无协议路由。
-      // ACP 通道真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
-      this.seedMcpToolHint(meta, browserTools, computerTools);
+      // ACP 通道真实注入 browser/computer MCP → 会话 system prompt 注入
+      // 工具使用提示（omp acp --append-system-prompt，进程级即会话级）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
       return new OmpAdapter(
         {
           cwd: meta.cwd,
@@ -1457,6 +2116,7 @@ export class SessionManager {
           // 其余根目录走 omp 原生 multi-root（spawn 级 --add-dir）。
           extraDirs: extraRoots,
           mcpServers: ompMcpServers.length ? ompMcpServers : undefined,
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
@@ -1468,8 +2128,7 @@ export class SessionManager {
       // agy 无已知 MCP 配置面（文档未捕获）→ 浏览器/桌面工具降级关闭。
       browserTools?.logDegraded('antigravity');
       computerTools?.logDegraded('antigravity');
-      // 降级对用户可见化：仅真有工具被降级时推一条会话内系统提示（赛马会话不推）。
-      if (browserTools || computerTools) this.notifyMcpDegraded(meta, 'antigravity');
+      visionTools?.logDegraded('antigravity');
       // 账号切换由 agyAccounts 覆写 keyring 完成，本适配器无需感知——
       // 下一个 prompt 进程自然以新账号启动（实时读 keyring）。
       return new AntigravityAdapter(
@@ -1494,10 +2153,15 @@ export class SessionManager {
       // 子进程（双向 stream-json）。模型/凭据完全委托 claude 自身
       // （OAuth token / ANTHROPIC_API_KEY），无协议路由。多根工作区的其余
       // 根目录经 --add-dir 放行（首个根是进程 cwd）。
-      // claudeMergedMcpConfigPath 真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
-      this.seedMcpToolHint(meta, browserTools, computerTools);
+      // claudeMergedMcpConfigPath 真实注入 browser/computer MCP → 会话 system
+      // prompt 注入工具使用提示（--append-system-prompt，追加不覆盖默认 system）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
       // 物化合并 mcp 配置（path + server 名列表；名列表只作 'engine spawned' 日志字段）。
-      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, mcpEntries);
+      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, visionTools, mcpEntries);
       return new ClaudeAdapter(
         {
           cwd: meta.cwd,
@@ -1516,6 +2180,7 @@ export class SessionManager {
           // （--mcp-config 只收一个文件；按会话物化，sessionId 烘进文件名防共享覆写）。
           mcpConfigPath: claudeMcp.path,
           mcpServerNames: claudeMcp.serverNames,
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
           // 自定义启动命令/路径（空 = 自动探测）— 支持完整路径或 PATH 命令名（如 cc）。
           cliEntry: settings.claudeCliPath || undefined,
           // 回合活性看门狗分钟数（0 = 关）——读当前 settings，新会话/懒唤醒自然生效。
@@ -1530,6 +2195,7 @@ export class SessionManager {
   /** claude --mcp-config 只收一个文件：N 源 key 级合并后按会话物化 ——
    *  ① 用户 claudeMcpConfig 遗留文件（只读保留，不自动迁移/下线）；
    *  ② browser/computer 内置工具服务（各自文件已含 ① 的合并结果，深比较去重）；
+   *  ②' 视觉 MCP 内置工具服务（同 browser/computer 机制）；
    *  ③ MCP 注册表 claude 启用项（settings.mcpServers，mcpManager flag 门控）。
    *  同名 server 命名空间前缀防冲突（mergeMcpServerMaps：先源优先，后源改名
    *  origin__name 并记 warn）。三源全空 = 原样透传用户配置路径（注入前行为）。
@@ -1540,19 +2206,26 @@ export class SessionManager {
     sessionId: string,
     browserTools: BrowserToolProvider | undefined,
     computerTools: ComputerToolProvider | undefined,
+    visionTools: VisionToolProvider | undefined,
     mcpEntries: McpServerEntry[],
   ): { path: string | undefined; serverNames: string[] | undefined } {
     const legacyPath = this.settings.get().claudeMcpConfig || undefined;
     const registryServers = registryClaudeServers(mcpEntries);
     const haveRegistry = Object.keys(registryServers).length > 0;
-    if (!browserTools && !computerTools && !haveRegistry) return { path: legacyPath, serverNames: undefined };
+    if (!browserTools && !computerTools && !visionTools && !haveRegistry) {
+      return { path: legacyPath, serverNames: undefined };
+    }
     const sources: Array<{ origin: string; servers: Record<string, unknown> }> = [];
     // 无内置 provider 时 ① 需显式读入（有 provider 时其文件已含 ①，去重即可）。
-    if (!browserTools && !computerTools && legacyPath) {
+    if (!browserTools && !computerTools && !visionTools && legacyPath) {
       const legacy = readMcpServersFile(legacyPath, sessionId);
       if (legacy) sources.push({ origin: 'user', servers: legacy });
     }
-    for (const [origin, provider] of [['browser', browserTools], ['computer', computerTools]] as const) {
+    for (const [origin, provider] of [
+      ['browser', browserTools],
+      ['computer', computerTools],
+      ['vision', visionTools],
+    ] as const) {
       if (!provider) continue;
       try {
         const file = provider.claudeMcpConfigPath(sessionId);
@@ -1603,26 +2276,23 @@ export class SessionManager {
     }
   }
 
-  /** 无 MCP 注入面的降级对用户可见化：除 logDegraded 留痕外，往该会话消息流
-   *  推一条系统提示（system.notice 事件 → 渲染层折叠为 kind:'system' 消息）。
-   *  赛马角色会话（meta.raceId）无人值守不推（噪音）；同一会话同引擎只推一次。 */
-  private notifyMcpDegraded(meta: SessionMeta, channel: McpDegradedChannel): void {
-    if (meta.raceId) return;
-    const key = `${meta.id}:${meta.engine}`;
-    if (this.mcpDegradeNotified.has(key)) return;
-    this.mcpDegradeNotified.add(key);
-    this.onEngineEvent(meta.id, { type: 'system.notice', turnId: -1, text: mcpDegradedNotice(channel) });
-  }
-
-  /** 注入成功会话的一次性工具使用提示：仅新会话（无消息历史）追加进
-   *  contextSeed；已有 seed（fork/undo 历史重放、多根工作区提示）用 \n\n 拼接不覆盖。
+  /** 注入成功会话的一次性工具使用提示：仅 kimi ACP 使用（0.34.0 无 system
+   *  prompt 注入面 —— newSession 不读 system_prompt，profile 无配置通道），
+   *  走 contextSeed 拼接兜底；claude/omp/codex 改走 system prompt 注入
+   *  （mcpToolHints，见各自 buildAdapter 分支）。仅新会话（无消息历史）
+   *  追加；已有 seed（fork/undo 历史重放、多根工作区提示）用 \n\n 拼接不覆盖。
    *  meta 变更由 startRuntimeInner 随后的 persistMetas 随车落盘。 */
   private seedMcpToolHint(
     meta: SessionMeta,
     browserTools: BrowserToolProvider | undefined,
     computerTools: ComputerToolProvider | undefined,
+    visionTools: VisionToolProvider | undefined,
   ): void {
-    const hint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
+    const hint = mcpInjectedToolHint({
+      browser: !!browserTools,
+      computer: !!computerTools,
+      vision: !!visionTools,
+    });
     if (!hint) return;
     if (this.getMessages(meta.id).length > 0) return;
     meta.contextSeed = meta.contextSeed ? `${meta.contextSeed}\n\n${hint}` : hint;
@@ -1665,8 +2335,9 @@ export class SessionManager {
           s.adapter = undefined;
         }
         // 仅真正开跑才刷 updatedAt — 预热/唤醒的状态过渡不该改变
-        // 侧栏排序（与 renderer 侧同规则）。
-        if (event.status === 'running') s.meta.updatedAt = Date.now();
+        // 侧栏排序（与 renderer 侧同规则）。子分支开跑同样沿祖先链冒泡，
+        // 父会话作为侧栏锚点行要跟着上浮。
+        if (event.status === 'running') this.bumpChain(s.meta);
         // 持久化运行态：崩溃/重启后 loadPersistedMetas 才能据此识别
         // 「上次仍在执行/待回答」并标记未读（否则中断的任务无痕）。
         this.persistMetas();
@@ -1695,7 +2366,10 @@ export class SessionManager {
         s.meta.planMode = event.planMode === true;
       } else if (event.type === 'turn.ended') {
         s.meta.unread = true;
-        s.meta.updatedAt = Date.now(); // 真实活动 — 回合完成刷新排序时间
+        // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 会被
+        // 已读/改名/链冒泡等刷新，表达不了完成顺序）。
+        s.meta.completedAt = Date.now();
+        this.bumpChain(s.meta); // 真实活动 — 回合完成刷新排序时间（含祖先链冒泡）
         this.persistMetas();
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
         // 串行化进 scanSettle 链：changesDigest（赛马审计）会等它落地再取摘要。
@@ -1705,6 +2379,8 @@ export class SessionManager {
             .then(() => this.changes.scanTurnEnd(s.meta.id, s.meta.cwd))
             .catch((err) => log.warn('session', 'turn-end change scan failed', { sessionId: s.meta.id }, err)),
         );
+        // 桌面控制 write 占用随回合结束释放：防干扰穿透不跨回合悬挂（TTL/审批暂停语义不变）。
+        this.computerTools?.releaseOwnerForSession?.(s.meta.id);
       } else if (event.type === 'turn.started') {
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);
@@ -1754,21 +2430,21 @@ export class SessionManager {
     this.forward(sessionId, event);
   }
 
-  /** Goal 完成桌面通知（仅窗口失焦时）— 调用方已判过「曾活跃」。 */
+  /** Goal 完成通知（聚焦与否都入中心；OS toast 由中心判失焦）— 调用方已判过「曾活跃」。 */
   private notifyGoalComplete(meta: SessionMeta, objective: string): void {
     const prefs = this.settings.get().notifications;
-    if (!prefs.taskComplete || BrowserWindow.getFocusedWindow()) return;
+    if (!prefs.taskComplete) return;
     notifyWithSession({
       title: L(`Goal 执行完成：${meta.title}`, `Goal completed: ${meta.title}`),
       body: objective.slice(0, 100),
       sessionId: meta.id,
+      kind: 'goal',
     });
   }
 
-  /** System notifications per user preference; only when the window is unfocused. */
+  /** 事件通知：先落库通知中心（永不丢），OS toast 仅失焦时由中心补弹。 */
   private maybeNotify(meta: SessionMeta, event: EngineEvent): void {
     const prefs = this.settings.get().notifications;
-    if (BrowserWindow.getFocusedWindow()) return;
     if (event.type === 'turn.ended' && prefs.taskComplete && !meta.title.startsWith('⏰')) {
       // 只在真正正常完成时提醒 — 出错/手动停止的回合不算「任务完成」，
       // 否则关了报错通知的用户还会收到伪装成完成的弹窗。引擎自发回合
@@ -1784,18 +2460,21 @@ export class SessionManager {
         title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
         body: L('点击查看结果', 'Click to view the result'),
         sessionId: meta.id,
+        kind: 'taskComplete',
       });
     } else if (event.type === 'permission.request' && prefs.question) {
       notifyWithSession({
         title: L(`需要你的确认：${meta.title}`, `Needs your confirmation: ${meta.title}`),
         body: event.title,
         sessionId: meta.id,
+        kind: 'question',
       });
     } else if (event.type === 'error' && prefs.error) {
       notifyWithSession({
         title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
         body: event.message.slice(0, 120),
         sessionId: meta.id,
+        kind: 'error',
       });
     }
   }
@@ -1945,8 +2624,20 @@ export class SessionManager {
     return s;
   }
 
+  /** 沿祖先链刷新 updatedAt（不落盘 — 调用方负责持久化）。
+   *  fork / 切引擎 chained 子会话的活动要把整条链的排序时间一并刷新：
+   *  侧栏以根锚点行定序、子行永远缩进在父下方 —— 父会话不跟着动，子分支
+   *  里发了新任务也排不到前面。渲染层 chatStore.bumpSessionChain 同规则镜像。 */
+  private bumpChain(meta: SessionMeta): void {
+    const now = Date.now();
+    for (let cur: SessionMeta | undefined = meta; cur; ) {
+      cur.updatedAt = now;
+      cur = cur.parentId ? this.sessions.get(cur.parentId)?.meta : undefined;
+    }
+  }
+
   private touch(meta: SessionMeta): void {
-    meta.updatedAt = Date.now();
+    this.bumpChain(meta);
     this.persistMetas();
   }
 
@@ -2003,7 +2694,14 @@ export class SessionManager {
         const wasActive =
           meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting';
         this.sessions.set(meta.id, {
-          meta: { ...meta, status: 'closed', unread: meta.unread || wasActive },
+          // 重启前仍活跃的会话 = 被打断：置 closed + 未读 + interrupted 标记，
+          // 总控台/侧栏据此展示「被打断」；用户续跑（prompt）时清除。
+          meta: {
+            ...meta,
+            status: 'closed',
+            unread: meta.unread || wasActive,
+            interrupted: wasActive ? { at: meta.updatedAt || Date.now() } : meta.interrupted,
+          },
           adapter: undefined,
         });
       }
@@ -2083,156 +2781,10 @@ function mergeSplitSegments(messages: UnifiedMessage[]): UnifiedMessage[] {
 
 // ------------------------------------------------------------ history seed
 //
-// 跨引擎切换 / fork 降级 / 回退重播的上下文种子。目标：在纯文本通道里
-// 最大化保真 —— 覆盖全部消息类型（工具轨迹/计划/权限决策/错误），分层
-// 压缩（最近回合全保真含工具输出预览、更早回合瘦身、再超预算才整轮省略
-// 并留提问摘要），取代旧版“只留 user/text + 尾部 12k 硬截断”的重度有损序列化。
-// thinking/turn_end 不入种子：内部推理跨模型重放易被模仿且性价比极低，
-// 统计行无信息量 —— 与 oh-my-pi 跨 provider 丢弃 thinking 的取舍一致。
-
-const SEED_MAX_CHARS = 40_000; // 总预算（≈ 1–2 万 token，六引擎窗口均 ≥128k）
-const SEED_RECENT_TURNS = 6; // 最近 N 轮全保真（含工具输出/补丁预览）
-const SEED_FULL_TEXT_CAP = 6_000; // 全保真轮次单条正文上限
-const SEED_TOOL_OUT_CAP = 700; // 工具输出/补丁预览上限（仅全保真轮次）
-const SEED_OLD_TEXT_CAP = 500; // 压缩轮次正文截断
-
-function clip(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max)}…（截断 ${s.length - max} 字）` : s;
-}
-
-function optionName(options: PermissionOptionView[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
-}
-
-/** 单条消息 → transcript 片段；null = 不入种子。lastPlanId：只保留最终计划快照。 */
-function seedLine(m: UnifiedMessage, full: boolean, lastPlanId: string | undefined): string | null {
-  switch (m.kind) {
-    case 'user': {
-      const extras: string[] = [];
-      if (m.attachments?.length) extras.push(`附件: ${m.attachments.join(', ')}`);
-      if (m.selections?.length)
-        extras.push(
-          `引用: ${m.selections
-            .map((s) => ('termId' in s ? `${s.cwd}（终端 ${s.text.split('\n').length} 行）` : `${s.path}#L${s.startLine}-${s.endLine}`))
-            .join(', ')}`,
-        );
-      return `【用户】${clip(m.text, full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}${extras.length ? `\n（${extras.join('；')}）` : ''}`;
-    }
-    case 'text':
-      return `【助手】${clip(m.text, full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}`;
-    case 'tool_call': {
-      if (m.toolKind === 'think') return null; // 思考类工具对续接无信息量
-      const marks: string[] = [];
-      if (m.locations?.length) marks.push(`@ ${m.locations.join(', ')}`);
-      if (m.content?.changeKind) marks.push({ add: '新增文件', modify: '修改文件', delete: '删除文件' }[m.content.changeKind]);
-      if (m.content?.additions !== undefined || m.content?.deletions !== undefined)
-        marks.push(`+${m.content?.additions ?? 0}/-${m.content?.deletions ?? 0}`);
-      if (m.content?.matches !== undefined) marks.push(`${m.content.matches} 处命中`);
-      if (m.content?.exitCode !== undefined && m.content.exitCode !== 0) marks.push(`exit ${m.content.exitCode}`);
-      if (m.status === 'failed') marks.push('失败');
-      else if (m.status === 'canceled') marks.push('被中断');
-      let line = `· [${m.toolName ?? m.toolKind}] ${m.title}${marks.length ? `（${marks.join('，')}）` : ''}`;
-      if (full) {
-        // 补丁优于输出预览（编辑类工具的 patch 信息密度更高）。
-        const out = m.content?.patch ?? m.content?.text;
-        if (out?.trim()) line += `\n  ↳ ${clip(out.trim(), SEED_TOOL_OUT_CAP).replace(/\n/g, '\n    ')}`;
-      }
-      return line;
-    }
-    case 'plan': {
-      if (m.id !== lastPlanId) return null; // 中间态计划被后续快照取代
-      const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-      return `【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`;
-    }
-    case 'permission':
-      return `【权限】${m.title} → ${optionName(m.options, m.answeredOptionId)}`;
-    case 'ask_user':
-      return `【AI 提问】${clip(m.question, SEED_OLD_TEXT_CAP)} → 用户回答: ${m.answeredNote ?? optionName(m.options, m.answeredOptionId)}`;
-    case 'error':
-      return `【错误】${clip(m.message, 300)}`;
-    case 'system':
-      return `【系统】${clip(m.text, 300)}`;
-    default:
-      return null; // thinking / turn_end
-  }
-}
-
-/** Maximal-fidelity transcript used as engine-switch / fallback-fork / undo context. */
-function serializeHistory(messages: UnifiedMessage[]): string {
-  // 按用户提问切轮：一轮 = 一条 user 消息到下一条 user 之前（首轮前的引导消息自成一组）。
-  const turns: UnifiedMessage[][] = [];
-  let cur: UnifiedMessage[] = [];
-  for (const m of messages) {
-    if (m.kind === 'user' && cur.length) {
-      turns.push(cur);
-      cur = [];
-    }
-    cur.push(m);
-  }
-  if (cur.length) turns.push(cur);
-
-  const lastPlanId = [...messages].reverse().find((m) => m.kind === 'plan')?.id;
-
-  // 会话概览：全程改动过的文件清单 —— 即使早期轮次被省略，这条关键线索也不丢。
-  const edited = new Set<string>();
-  for (const m of messages) {
-    if (m.kind !== 'tool_call') continue;
-    const editish = m.content?.changeKind !== undefined || m.content?.additions !== undefined || m.toolKind === 'edit';
-    if (editish) for (const loc of m.locations ?? []) edited.add(loc);
-  }
-
-  const renderTurn = (turn: UnifiedMessage[], full: boolean): string =>
-    turn
-      .map((m) => seedLine(m, full, lastPlanId))
-      .filter((l): l is string => l !== null)
-      .join('\n');
-
-  const recentStart = Math.max(0, turns.length - SEED_RECENT_TURNS);
-  let dropped = 0;
-  const assemble = (): string => {
-    const parts: string[] = [];
-    if (dropped > 0) {
-      // 被省略轮次不默默蒸发 —— 留提问摘要行，新引擎至少知道聊过什么。
-      const qs = turns
-        .slice(0, dropped)
-        .map((t) => t.find((m) => m.kind === 'user'))
-        .filter((m): m is Extract<UnifiedMessage, { kind: 'user' }> => !!m)
-        .map((m) => clip(m.text.replace(/\s+/g, ' '), 60));
-      parts.push(`…（最早 ${dropped} 轮已省略，其间用户问过：${qs.join(' / ') || '（无提问记录）'}）`);
-    }
-    for (let i = dropped; i < turns.length; i++) {
-      const body = renderTurn(turns[i]!, i >= recentStart);
-      if (body) parts.push(body);
-    }
-    return parts.join('\n\n');
-  };
-
-  let transcript = assemble();
-  // 超预算：从最早轮次起整轮省略（最近 SEED_RECENT_TURNS 轮保底不丢）。
-  while (transcript.length > SEED_MAX_CHARS && dropped < recentStart) {
-    dropped++;
-    transcript = assemble();
-  }
-  if (transcript.length > SEED_MAX_CHARS) {
-    // 保底轮次仍超预算（单轮超长工具输出等极端情形）— 尾部硬截断兑底。
-    transcript = `…（更早内容已截断）\n${transcript.slice(-SEED_MAX_CHARS)}`;
-  }
-
-  const overview = edited.size
-    ? `本会话此前已改动的文件（磁盘上即当前状态）：\n${[...edited].slice(0, 40).join('\n')}\n\n`
-    : '';
-
-  return [
-    '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
-    '<history>',
-    overview + transcript,
-    '</history>',
-    '历史中的工具调用与文件改动都已真实执行完毕，请勿重复执行；磁盘文件以当前实际内容为准。',
-    '请基于以上上下文回答用户接下来的消息。',
-  ].join('\n');
-}
+// 跨引擎切换 / fork 降级 / 回退重播的上下文种子序列化已抽到 historySeed.ts
+// （纯函数，可单测）；本文件只保留会话侧接线：转写历史图片（transcribe
+// HistoryImages）→ serializeHistory 注入描述 → 写入 contextSeed。
+// 接线点：forkToEngine（引擎切换）、fork（降级重放）、undoRevert（回退重播）。
 
 // ----------------------------------------------------- claude file-level fork
 

@@ -19,6 +19,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 
 type TuneRole = RacerRole | 'judge';
 
@@ -57,7 +58,9 @@ export default function RoleTuneDialog(): JSX.Element | null {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, race?.id]);
 
-  if (!open || !race || !drafts) return null;
+  const { mounted, stage } = useOverlayTransition(open && !!race && !!drafts, MODAL_DURATION);
+
+  if (!mounted || !race || !drafts) return null;
 
   const patch = (role: TuneRole, p: Partial<RoleDraft>): void =>
     setDrafts((prev) => (prev?.[role] ? { ...prev, [role]: { ...prev[role]!, ...p } } : prev));
@@ -90,10 +93,10 @@ export default function RoleTuneDialog(): JSX.Element | null {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={closeTune}>
+    <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={closeTune}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-[620px] rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+        className={`w-[620px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="mb-1 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('raceTuneDialogTitle')}</span>

@@ -13,8 +13,10 @@
 
 import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { cp, readdir } from 'node:fs/promises';
+import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 
+import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } from '@shared/ipc';
 import { log } from '../log/logger';
 
 /** 指针文件绝对路径（随运行形态切换，保证 dev/打包各自独立）。 */
@@ -102,4 +104,115 @@ export function setDataDir(path: string): DataDirResult {
   }
   const current = app.getPath('userData');
   return { current, pending, applied: pending === current };
+}
+
+// ------------------------------------------------------------- migration
+
+/** 迁移时跳过的 userData 顶级条目：Chromium 缓存/锁文件/崩溃转储等纯易失物，
+ *  新目录让 Chromium 自建；站点存储（Local Storage / IndexedDB / Cookies…）
+ *  可能承载渲染层持久化状态，照样复制（活库拷贝最坏是略旧，可接受）。 */
+const MIGRATE_SKIP = new Set([
+  'Cache',
+  'Code Cache',
+  'GPUCache',
+  'DawnGraphiteCache',
+  'DawnWebGPUCache',
+  'ShaderCache',
+  'blob_storage',
+  'Shared Dictionary',
+  'Crashpad',
+  'VideoDecodeStats',
+  'SingletonLock',
+  'SingletonCookie',
+  'SingletonSocket',
+  'lockfile',
+]);
+
+/** 预览迁移目标（供渲染层弹窗展示路径与非空警告）。path '' = 默认目录。 */
+export async function inspectDataDir(path: string): Promise<DataDirInspect> {
+  const target = normalize(path.trim() || defaultDataDir());
+  const current = app.getPath('userData');
+  let nonEmpty = false;
+  try {
+    nonEmpty = (await readdir(target)).length > 0;
+  } catch {
+    /* 目标不存在 → 空 */
+  }
+  return { target, isCurrent: target === current, nonEmpty };
+}
+
+/** 进度推送节流间隔（ms）——大目录复制期间 cp filter 逐条回调，
+ *  不节流会把 IPC 通道刷爆。 */
+const PROGRESS_THROTTLE_MS = 120;
+
+/** 把当前 userData 全量复制到新目录并写入指针（'' = 迁回默认目录）。
+ *  复制完成后才写指针——失败/中断则维持原目录，目标目录可能留有半成品，
+ *  重试会覆盖同名文件收敛。旧目录内容保留不删（用户确认无误后手动清理）。
+ *  onProgress 可选：条目级边界必发，条目内部按 PROGRESS_THROTTLE_MS 节流。 */
+export async function migrateDataDir(
+  path: string,
+  onProgress?: (p: DataDirMigrateProgress) => void,
+): Promise<DataDirMigrateResult> {
+  const started = Date.now();
+  const target = normalize(path.trim() || defaultDataDir());
+  if (path.trim() && !isAbsolute(path.trim())) {
+    throw new Error(`data dir must be an absolute path: ${path}`);
+  }
+  const current = app.getPath('userData');
+  if (target === current) {
+    throw new Error(`data dir migration target is the current directory: ${target}`);
+  }
+  // 嵌套拒绝：current↔target 互为祖先会让 cp 自我递归/覆盖源。
+  const rel = relative(current, target);
+  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+    throw new Error('data dir migration target must not be inside the current directory');
+  }
+  const relBack = relative(target, current);
+  if (relBack && !relBack.startsWith('..') && !isAbsolute(relBack)) {
+    throw new Error('data dir migration target must not contain the current directory');
+  }
+
+  mkdirSync(target, { recursive: true });
+  const entries = await readdir(current, { withFileTypes: true });
+  let copied = 0;
+  let skipped = 0;
+  let items = 0;
+  let lastEmit = 0;
+  const emit = (name: string, force = false): void => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (!force && now - lastEmit < PROGRESS_THROTTLE_MS) return;
+    lastEmit = now;
+    try {
+      onProgress({ current: name, items, entries: copied, totalEntries: entries.length });
+    } catch {
+      /* 进度回调异常不阻断复制 */
+    }
+  };
+  for (const e of entries) {
+    if (MIGRATE_SKIP.has(e.name)) {
+      skipped += 1;
+      continue;
+    }
+    emit(e.name, true);
+    // preserveTimestamps：vision 缓存按 path+size+mtime 指纹去重，
+    // 保留 mtime 避免迁移后整库重转写（白烧 API）。
+    await cp(join(current, e.name), join(target, e.name), {
+      recursive: true,
+      force: true,
+      preserveTimestamps: true,
+      // filter 逐条经过（目录+文件）：计数并节流推送，大目录期间证明活性。
+      filter: () => {
+        items += 1;
+        emit(e.name);
+        return true;
+      },
+    });
+    copied += 1;
+    emit(e.name, true);
+  }
+  setDataDir(path);
+  const result: DataDirMigrateResult = { target, entries: copied, skipped, durationMs: Date.now() - started };
+  log.info('settings', 'data dir migrated', { target, entries: copied, skipped, durationMs: result.durationMs });
+  return result;
 }

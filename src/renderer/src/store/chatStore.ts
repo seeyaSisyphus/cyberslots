@@ -27,6 +27,7 @@ import type {
   OpencodeCatalog,
   OmpCatalog,
   PermissionMode,
+  QueuedMessage,
   SessionMeta,
   SlashCommandInfo,
   UnifiedMessage,
@@ -47,6 +48,7 @@ import {
 } from '@shared/agyPolicy';
 import { isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
+import { collapsePlanDocsPerTurn } from '../planDoc';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
 
@@ -58,17 +60,8 @@ export interface SidebarFilter {
 
 export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false };
 
-/** A message waiting to be sent once the running turn finishes. */
-export interface QueuedMessage {
-  id: string;
-  text: string;
-  attachments?: string[];
-  /** 随消息排队的选区引用（发送时与正文一起序列化）。 */
-  selections?: ChatSelection[];
-  /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
-   *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
-  steering?: boolean;
-}
+// 排队消息类型已上移到 @shared/types（preload/main IPC 共用），此处 re-export 保持旧 import 兼容。
+export type { QueuedMessage };
 
 export interface SessionUiState {
   messages: UnifiedMessage[];
@@ -88,6 +81,16 @@ export interface SessionUiState {
   hydrated?: boolean;
 }
 
+/** 运行中切换设置时，弹出生效说明浮窗的对象类型。 */
+export type SettingEffectItem = 'model' | 'effort' | 'permission';
+
+export interface SettingEffectNotice {
+  /** 每次切换自增，驱动 Toast 重置 5s 计时。 */
+  id: number;
+  engine: EngineId | undefined;
+  item: SettingEffectItem;
+}
+
 interface ChatState {
   sessions: SessionMeta[];
   ui: Record<string, SessionUiState>;
@@ -100,6 +103,15 @@ interface ChatState {
   settingsOpen: boolean;
   swarmBoost: boolean;
   cronOpen: boolean;
+  /** 「从对话菜单进入新建绑定任务」时记录的会话 id；关闭面板后清空。 */
+  cronAttachSessionId: string | null;
+  /** 「查看本会话定时任务」的列表过滤：非空则定时任务面板只显示该会话的任务；关闭面板后清空。 */
+  cronListSessionId: string | null;
+  /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
+  cronEditTask: CronTask | null;
+  /** fork / 切引擎产生新分支时「定时任务迁不迁移」确认框（null=不显示；
+   *  from=源对话，to=新分支对话，count=源对话绑定任务数）。 */
+  cronMigrate: { from: string; to: string; count: number } | null;
   /** 「已归档会话」查看入口（模态）。 */
   archivedOpen: boolean;
   /** 用量统计视图（全屏覆盖层）。 */
@@ -115,6 +127,8 @@ interface ChatState {
   goals: Record<string, GoalInfo | undefined>;
   /** Per-session reasoning-effort override (codex only). */
   efforts: Record<string, string>;
+  /** 运行中切换 模型/思考深度/权限 的生效说明浮窗（ephemeral，null=不显示）。 */
+  settingEffectNotice: SettingEffectNotice | null;
   /** Per-session outbox: messages waiting for the current turn to finish. */
   queues: Record<string, QueuedMessage[]>;
   /** 输入框里待发送的选区卡片（文件/终端；按会话隔离；发送后清空）。 */
@@ -122,6 +136,13 @@ interface ChatState {
   /** prompt 在途标记（含引擎启动期的等待投递）— 启动中允许直接发送，
    *  主进程汇合等就绪后投递；此标记让后续消息走排队、底部指示器不空窗。 */
   sending: Record<string, boolean>;
+  /** 主进程侧 prompt 投递在途（session.dispatching 事件驱动，瞬态不落盘）——
+   *  cron/赛马/回退重放等非渲染层来源的 prompt 没有 sending 标记，收到消息到
+   *  下发引擎之间隔着引擎启动/视觉转写；此标记让这些来源同样显示「执行中」。 */
+  dispatching: Record<string, boolean>;
+  /** 视觉转写进行中状态（主进程 vision.progress 事件驱动，瞬态不落盘）——
+   *  消息流末尾据此显示「正在转写图片 done/total」而非干巴巴的 Working…。 */
+  visionProgress: Record<string, { done: number; total: number; startedAt: number } | undefined>;
   /** 中止请求在途标记 — 点击停止后到引擎确认中断期间，按钮显示进行中态。 */
   cancelling: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
@@ -132,6 +153,9 @@ interface ChatState {
   draftAttachments: Record<string, DraftAttachment[]>;
   /** 侧边栏折叠态（localStorage 持久）。 */
   sidebarCollapsed: boolean;
+  /** 侧栏定位请求（nonce 驱动 Sidebar 侧 effect）：通知跳转等导航场景要求
+   *  侧栏展开目标所在分组/嵌套祖先并滚动到该行。 */
+  sidebarReveal: { sessionId: string; nonce: number } | null;
   /** 会话 → 右侧 dock 的打开状态与当前 tab（纯内存；切会话保留，重启不保留）。 */
   rightPanels: Record<string, RightPanelState | undefined>;
   /** 主会话 → 右侧 sidechat 分支会话 id 列表（支持多个分支 tab）。 */
@@ -214,6 +238,8 @@ interface ChatState {
   addTerminal(sessionId: string, cwd: string): string;
   removeTerminal(sessionId: string, termId: string): void;
   toggleSidebar(): void;
+  /** 请求侧栏定位到指定会话（展开所在分组/分页/嵌套祖先并滚动到该行）。 */
+  requestSidebarReveal(sessionId: string): void;
   /** 更新某会话右侧 dock 状态（只写补丁，保留未提及字段）。 */
   setRightPanel(sessionId: string, patch: Partial<RightPanelState>): void;
   setPlanPreview(sessionId: string, messageId: string | undefined): void;
@@ -270,6 +296,9 @@ interface ChatState {
   setMode(mode: PermissionMode): Promise<void>;
   /** 计划模式独立开关 — 与权限档正交；生效值由主进程返回后回写 meta/ui。 */
   setPlanMode(active: boolean): Promise<void>;
+  /** 弹出「运行中切换设置」生效说明浮窗（非空即渲染，5s 自消 + 可手动关闭）。 */
+  raiseSettingEffectNotice(engine: EngineId | undefined, item: SettingEffectItem): void;
+  dismissSettingEffectNotice(): void;
   answerPermission(requestId: string, optionId?: string): Promise<void>;
   /** 看板卡面直批：对任意会话应答 permission/ask_user，不必先切入会话
    *  （sessionAnswerPermission IPC 本就按 sessionId 寻址）。 */
@@ -296,6 +325,8 @@ interface ChatState {
   /** 原生 swarm 开关（仅 capabilities.swarm 会话；其余引擎用 swarmBoost 前缀）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
   renameSession(id: string, title: string): Promise<void>;
+  /** 固定/取消固定：置顶到侧栏「固定对话」分组（纯展示态）。 */
+  pinSession(id: string, pinned: boolean): Promise<void>;
   /** 归档/还原：仅影响侧栏展示，数据与引擎会话全保留（区别于删除）。 */
   archiveSession(id: string, archived: boolean): Promise<void>;
   deleteSession(id: string): Promise<void>;
@@ -303,6 +334,18 @@ interface ChatState {
   saveCron(task: CronTask): Promise<void>;
   deleteCron(id: string): Promise<void>;
   runCronNow(id: string): Promise<void>;
+  /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
+  openCronForSession(sessionId: string): void;
+  /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表（无任务也弹窗，空态告知）。 */
+  openCronListForSession(sessionId: string): void;
+  /** 从面板编辑态进入：打开定时任务面板并载入该任务（编辑态）。 */
+  openCronEdit(task: CronTask): void;
+  /** 打开「定时任务迁移」确认框（源会话无绑定任务时静默不弹）。 */
+  openCronMigrate(from: string, to: string): void;
+  /** 关闭迁移确认框（默认「不迁移」= 仅关闭）。 */
+  closeCronMigrate(): void;
+  /** 迁移确认框动作：copy=复制一份到新会话；move=改绑到新会话。 */
+  migrateCron(mode: 'copy' | 'move'): Promise<void>;
 }
 
 /** 右侧内嵌终端 tab（渲染进程侧台账；PTY 由主进程按 id 管理）。 */
@@ -322,6 +365,8 @@ export interface DraftAttachment {
   path: string;
   name: string;
   isImage: boolean;
+  /** 文件夹引用（影响胶囊图标：文件夹 vs `</>`）。 */
+  dir?: boolean;
   preview?: string;
 }
 
@@ -391,6 +436,24 @@ let activateUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let opencodeCatalogLoading = false;
+
+/** 会话类 IPC 的兜底超时：主进程卡口偶发无回应时，不再让 UI 永久停留在 creating。
+ *  超时按各自 catch 路径复位 creating 并提示用户重试（不吞正常错误）。
+ *  正常 IPC 返回后逻辑与原实现一致；错误照常上抛给 UI 提示。 */
+const SESSION_IPC_TIMEOUT_MS = 60_000;
+async function withIpcTimeout<T>(p: Promise<T>, label: string, ms: number = SESSION_IPC_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label}执行超时，请重试`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 /** loadOmpCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let ompCatalogLoading = false;
@@ -474,6 +537,32 @@ function flushAllPersist(get: () => ChatState): void {
   for (const id of [...persistTimers.keys()]) persistNow(get, id);
 }
 
+// ---------------------------------------------------------------- outbox
+
+/** 排队队列落盘防抖（ms）— 变更频率低，短窗口足够，关闭时还有兜底 flush。 */
+const OUTBOX_DEBOUNCE = 300;
+let outboxTimer: ReturnType<typeof setTimeout> | undefined;
+
+function flushOutboxPersist(get: () => ChatState): void {
+  if (outboxTimer) {
+    clearTimeout(outboxTimer);
+    outboxTimer = undefined;
+  }
+  const outbox = get().queues;
+  void window.cyberslots
+    .outboxSave(outbox)
+    .catch((err) => rlog.error('chat', 'outbox save failed', { sessions: Object.keys(outbox).length }, err));
+}
+
+/** 队列增删改后触发防抖落盘（重启恢复的唯一持久化通道）。 */
+function scheduleOutboxPersist(get: () => ChatState): void {
+  if (outboxTimer) return;
+  outboxTimer = setTimeout(() => {
+    outboxTimer = undefined;
+    flushOutboxPersist(get);
+  }, OUTBOX_DEBOUNCE);
+}
+
 /** 会话级思考深度落盘串行链（快速连点/快捷键循环时保证最终选择最后落盘）。 */
 const effortWriteChains = new Map<string, Promise<void>>();
 
@@ -506,6 +595,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   settingsOpen: false,
   swarmBoost: false,
   cronOpen: false,
+  cronAttachSessionId: null,
+  cronListSessionId: null,
+  cronEditTask: null,
+  cronMigrate: null,
   archivedOpen: false,
   usageOpen: false,
   dashboardOpen: true,
@@ -514,14 +607,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   filter: DEFAULT_FILTER,
   goals: {},
   efforts: {},
+  settingEffectNotice: null,
   queues: {},
   selections: {},
   sending: {},
+  dispatching: {},
+  visionProgress: {},
   cancelling: {},
   composerDrafts: {},
   drafts: {},
   draftAttachments: {},
   sidebarCollapsed: localStorage.getItem('cs.sidebarCollapsed') === '1',
+  sidebarReveal: null,
   rightPanels: {},
   sidechats: {},
   terminals: {},
@@ -543,8 +640,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   openerAvailability: null,
   agySwitchFor: null,
   compatAudit: null,
-  browser: { status: 'off', actions: [] },
-  computer: { status: 'off', locked: false, actions: [] },
+  browser: { status: 'off', actions: [], acting: false },
+  computer: { status: 'off', locked: false, actions: [], acting: false },
 
   /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
   async loadOpencodeCatalog(force) {
@@ -560,13 +657,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  /** 懒加载 omp 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
+  /** 懒加载 omp 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。
+   *  若 catalog 不含当前 active session 的引擎 provider（如 codebuddy 引擎但
+   *  catalog 里没有 codebuddy 模型 — 典型场景：fast --no-extensions 回退
+   *  路径），自动 force=true 重拉 full 路径，确保运行时扩展模型可见。 */
   async loadOmpCatalog(force) {
     if (!force && (get().ompCatalog || ompCatalogLoading)) return;
     ompCatalogLoading = true;
     try {
       const catalog = await window.cyberslots.ompCatalogGet(force);
       set({ ompCatalog: catalog });
+      // 自愈：catalog 里缺运行时扩展 → 强制重试一次 full 路径（不阻塞 UI）
+      const activeEngine = (get().sessions ?? []).find((s) => s.id === get().activeSessionId)?.engine;
+      if (activeEngine === 'omp') {
+        const knownRuntime = new Set(['codebuddy']);
+        const seenProviders = new Set(catalog.models.map((m) => (m.provider || '').toLowerCase()));
+        const missing = [...knownRuntime].filter((p) => !seenProviders.has(p));
+        if (missing.length > 0 && !force) {
+          ompCatalogLoading = false;
+          void get().loadOmpCatalog(true);
+          return;
+        }
+      }
     } catch (err) {
       set({ ompCatalog: { models: [], error: err instanceof Error ? err.message : String(err) } });
     } finally {
@@ -624,10 +736,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async init() {
     let sessions: Awaited<ReturnType<typeof window.cyberslots.sessionList>>;
     let settings: Awaited<ReturnType<typeof window.cyberslots.settingsGet>>;
+    let outbox: Record<string, QueuedMessage[]> = {};
     try {
-      [sessions, settings] = await Promise.all([
+      [sessions, settings, outbox] = await Promise.all([
         window.cyberslots.sessionList(),
         window.cyberslots.settingsGet(),
+        window.cyberslots.outboxLoad(),
       ]);
     } catch (err) {
       rlog.error('app', 'store init failed (sessionList/settingsGet)', undefined, err);
@@ -637,7 +751,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 否则重启后 picker 会回落到引擎默认档（codex 线程档不跨进程保留）。
     const restoredEfforts: Record<string, string> = {};
     for (const m of sessions) if (m.effort) restoredEfforts[m.id] = m.effort;
-    set({ sessions, settings, efforts: restoredEfforts });
+    // 恢复排队队列（outbox）：清 steering —— 引擎进程已随上次运行退出，
+    // 不会再有 user.echo 回显，留着会让条目永久卡「引导中」无法自动派发。
+    const restoredQueues: Record<string, QueuedMessage[]> = {};
+    for (const [sid, items] of Object.entries(outbox)) {
+      if (items?.length) restoredQueues[sid] = items.map((q) => ({ ...q, steering: false }));
+    }
+    set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
     rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
     // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
     // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
@@ -683,7 +803,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       void window.cyberslots.computerGetState().then((state) => set({ computer: state })).catch(() => undefined);
     }
     // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
-    window.addEventListener('beforeunload', () => flushAllPersist(get));
+    window.addEventListener('beforeunload', () => {
+      flushAllPersist(get);
+      flushOutboxPersist(get);
+    });
   },
 
   async saveSettings(patch) {
@@ -757,7 +880,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>> | undefined;
     try {
       const engineDef = get().settings?.engineDefaults?.[req.engine];
-      meta = await window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req).catch((err) => {
+      meta = await withIpcTimeout(window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req), '创建会话').catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
@@ -831,18 +954,36 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return;
       }
     }
-    // 关掉可能挡在主视图上的覆盖层（设置/用量/归档/定时任务/看板）。
+    // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/看板/
+    // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
     set({ settingsOpen: false, usageOpen: false, archivedOpen: false, cronOpen: false, dashboardOpen: false });
+    get().closeAgySwitch();
+    useRaceStore.getState().closeSetup();
+    useRaceStore.getState().closeTune();
     // 赛马角色会话在侧栏隐藏，点击通知应定位到所属赛马页而不是隐藏对话。
     if (meta.raceId) {
       const race = useRaceStore.getState().races[meta.raceId];
-      if (race?.parentSessionId) get().selectSession(race.parentSessionId);
-      if (race) useRaceStore.getState().openRace(meta.raceId);
+      if (race) {
+        if (race.parentSessionId) {
+          get().selectSession(race.parentSessionId, { restoreRace: false });
+          get().requestSidebarReveal(race.parentSessionId);
+        }
+        useRaceStore.getState().openRace(meta.raceId);
+      } else {
+        // 赛马快照缺失（如启动早期 raceList 尚未回包）：兜底进会话本体，
+        // 不静默吞掉这次点击。（角色会话不入侧栏，无需 reveal。）
+        rlog.warn('chat', 'notification activate: race snapshot missing, fallback to session', { sessionId, raceId: meta.raceId });
+        get().selectSession(sessionId, { restoreRace: false });
+      }
       return;
     }
     // 已归档会话先从归档还原，保证侧栏可见、返回可点。
     if (meta.archived) await get().archiveSession(sessionId, false);
-    get().selectSession(sessionId);
+    // 通知点击的意图是「看这条对话」：显式不恢复该会话停驻的赛马页，
+    // 否则会被带到赛马全屏视图而不是对话。
+    get().selectSession(sessionId, { restoreRace: false });
+    // 侧栏同步定位：展开所在分组并滚动到该行（sidechat 分支不入侧栏，跳过）。
+    if (!meta.sidechat) get().requestSidebarReveal(sessionId);
   },
 
   /** 会话级思考深度：内存态（EffortPicker/下发解析）与持久化（sessions.json）
@@ -865,14 +1006,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (prev !== next || prevMetaEffort !== next) persistSessionEffort(sessionId, next);
   },
 
+  raiseSettingEffectNotice(engine, item) {
+    set((s) => ({ settingEffectNotice: { id: (s.settingEffectNotice?.id ?? 0) + 1, engine, item } }));
+  },
+  dismissSettingEffectNotice() {
+    set({ settingEffectNotice: null });
+  },
+
   /** Lazy-hydrate persisted history the first time a session is rendered. */
   hydrateSession(id) {
     if (get().ui[id]?.hydrated) return;
     const meta = get().sessions.find((m) => m.id === id);
     void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
-      const messages = persisted.map((m) =>
-        (m.kind === 'text' || m.kind === 'thinking') && m.streaming ? { ...m, streaming: false } : m,
-      );
+      // 会话当前没在跑（进程已死/应用重启过）→ 持久化的进行态工具卡永远等不到
+      // 终态事件（claude 异步子代理卡跨回合在跑是常态，进程一死即陪葬），
+      // 水合时归一为 canceled，避免历史里永远转圈。live 消息按 id 合并优先，
+      // 恢复中的真实运行不会被这里误收。
+      const alive = meta?.status === 'running' || meta?.status === 'starting' || meta?.status === 'awaiting';
+      const messages = persisted.map((m) => {
+        if ((m.kind === 'text' || m.kind === 'thinking') && m.streaming) return { ...m, streaming: false };
+        if (!alive && m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) {
+          return { ...m, status: 'canceled' as const };
+        }
+        return m;
+      });
       // 旧会话迁移：sessions.json 尚无 effort 字段时，用最后一条回合盖章回填
       // 已选档并落盘（此前 per-session effort 只存在内存，重启即丢）。仅限
       // 非分支主会话 —— 分支继承的历史 stamp 属于父会话/旧引擎，不算分支自己选的。
@@ -911,13 +1068,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async forkSession(id) {
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === id)?.engine ?? null });
     try {
-      const meta = await window.cyberslots.sessionFork(id);
+      const meta = await withIpcTimeout(window.cyberslots.sessionFork(id), '创建分支');
       set((s) => ({
         sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
         efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
       }));
       get().selectSession(meta.id);
+      // 原对话存在绑定定时任务 → 弹迁移确认框（默认不迁移，20 秒自动关闭）。
+      get().openCronMigrate(id, meta.id);
     } finally {
       set({ creating: false, creatingEngine: null });
     }
@@ -931,7 +1090,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ creating: true, creatingEngine: get().sessions.find((s) => s.id === parentId)?.engine ?? null });
     try {
       const parent = get().sessions.find((s) => s.id === parentId);
-      const meta = await window.cyberslots.sessionFork(parentId, { sidechat: true });
+      const meta = await withIpcTimeout(window.cyberslots.sessionFork(parentId, { sidechat: true }), '打开侧边对话');
       const usePlan = parent?.engine === 'codex';
       if (usePlan) {
         await window.cyberslots.sessionSetPlanMode(meta.id, true);
@@ -985,6 +1144,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const next = !get().sidebarCollapsed;
     localStorage.setItem('cs.sidebarCollapsed', next ? '1' : '0');
     set({ sidebarCollapsed: next });
+  },
+
+  requestSidebarReveal(sessionId) {
+    set((s) => ({ sidebarReveal: { sessionId, nonce: (s.sidebarReveal?.nonce ?? 0) + 1 } }));
   },
 
   setRightPanel(sessionId, patch) {
@@ -1070,7 +1233,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     set({ creating: true, creatingEngine: engine });
     try {
-      const meta = await window.cyberslots.sessionForkEngine(id, engine);
+      const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine), '切换引擎');
       const inPlace = meta.id === id;
       set((s) => {
         // 输入框草稿（正文/附件/图片）随切换带到新会话：原地换引擎同 id
@@ -1090,10 +1253,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       });
       // 引擎切换后旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）
-      // → 清除新会话的 override，走新引擎默认解析链（原地换引擎时旧档会
-      //  残留在这个 id 上，不清会跨引擎错误沿用）。
-      if (get().efforts[meta.id] || meta.effort) get().setSessionEffort(meta.id, null);
+      // → 新会话 override 清除，走新引擎默认解析链（原地换引擎时旧档会
+      //  残留在这个 id 上，不清会跨引擎错误沿用）。opencode 目录无默认档
+      //  字段，设置里配的默认思考深度（engineDefaults.effort，同
+      //  createSession/openSidechat）显式注入为 override，否则切引擎后只会
+      //  显示「跟随默认」而非配置的档位。
+      const engineDef = get().settings?.engineDefaults?.[engine];
+      if (engineDef?.effort) get().setSessionEffort(meta.id, engineDef.effort);
+      else       if (get().efforts[meta.id] || meta.effort) get().setSessionEffort(meta.id, null);
       get().selectSession(meta.id);
+      // 切引擎若产生新分支（有历史）→ 和 fork 一样弹定时任务迁移确认框；
+      // 原地换引擎（同 id）任务自动跟随，不弹。
+      if (!inPlace) get().openCronMigrate(id, meta.id);
     } finally {
       set({ creating: false, creatingEngine: null });
     }
@@ -1432,6 +1603,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     try {
       await window.cyberslots.sessionSetModel(activeSessionId, modelId);
+      // 引擎确认后立刻同步上下文窗口大小——乐观更新只改了选择器文字，
+      // 圆圈占比不该等到下个回合 usage.update 才刷新。
+      syncUsageContextWindow(get, set, activeSessionId, modelId);
     } catch (err) {
       // 失败回滚 — 仅当当前仍等于本次目标时回滚，避免快速连点 A→B 时
       // A 的失败把 B 的成功回滚掉。
@@ -1581,10 +1755,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   enqueueTo(sessionId, text, attachments, selections) {
     const item: QueuedMessage = { id: crypto.randomUUID(), text, attachments, selections: selections?.length ? selections : undefined };
     set((s) => ({ queues: { ...s.queues, [sessionId]: [...(s.queues[sessionId] ?? []), item] } }));
+    scheduleOutboxPersist(get);
   },
 
   removeQueued(sessionId, id) {
     set((s) => ({ queues: { ...s.queues, [sessionId]: (s.queues[sessionId] ?? []).filter((q) => q.id !== id) } }));
+    scheduleOutboxPersist(get);
   },
 
   moveQueued(sessionId, from, to) {
@@ -1595,6 +1771,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       list.splice(to, 0, item!);
       return { queues: { ...s.queues, [sessionId]: list } };
     });
+    scheduleOutboxPersist(get);
   },
 
   /** Steer: codex injects into the running turn; when not steerable the
@@ -1637,6 +1814,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           [sessionId]: (s.queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering: true } : q)),
         },
       }));
+      scheduleOutboxPersist(get);
       return 'steering';
     }
     // 无原生 steer 或当前回合不可注入（review/compact）: fall back to queue
@@ -1741,6 +1919,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, title } : m)) }));
   },
 
+  async pinSession(id, pinned) {
+    await window.cyberslots.sessionSetPinned(id, pinned);
+    set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, pinned } : m)) }));
+  },
+
   async archiveSession(id, archived) {
     // 拦截兜底：进行中的会话 / 名下有进行中赛马的宿主不可归档
     // （UI 入口已禁用/跳过，这里防未来新入口绕过；还原不拦）。
@@ -1782,6 +1965,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rightPanels: { ...s.rightPanels, [id]: undefined },
       goals: { ...s.goals, [id]: undefined },
       efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
+      queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
       sidechats: Object.fromEntries(
@@ -1790,6 +1974,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
     }));
     persistPlanDismissed(get().planDismissed);
+    scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
     persistLastRun.delete(id);
     pendingGoalDone.delete(id);
@@ -1824,6 +2009,50 @@ export const useChatStore = create<ChatState>((set, get) => ({
     setTimeout(() => {
       void window.cyberslots.sessionList().then((sessions) => set({ sessions }));
     }, 1200);
+  },
+
+  /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
+  openCronForSession(sessionId) {
+    set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
+  },
+
+  /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */
+  openCronListForSession(sessionId) {
+    set({ cronListSessionId: sessionId, cronAttachSessionId: null, cronEditTask: null, cronOpen: true });
+  },
+
+  /** 从面板进入：打开定时任务面板并载入该任务（编辑态）。 */
+  openCronEdit(task) {
+    set({ cronEditTask: task, cronListSessionId: null, cronOpen: true });
+  },
+
+  /** 打开「定时任务迁移」确认框：源会话无绑定任务时不打扰。 */
+  openCronMigrate(from, to) {
+    const count = get().cronTasks.filter((x) => x.sessionId === from).length;
+    if (count > 0) set({ cronMigrate: { from, to, count } });
+  },
+
+  /** 默认「不迁移」：仅关闭确认框（任务保持绑定原会话）。 */
+  closeCronMigrate() {
+    set({ cronMigrate: null });
+  },
+
+  /** 迁移：copy=复制一份到新会话（注意双份触发）；move=改绑到新会话（始终一份）。 */
+  async migrateCron(mode) {
+    const { from, to } = get().cronMigrate ?? {};
+    if (!from || !to) return;
+    try {
+      for (const task of [...get().cronTasks].filter((x) => x.sessionId === from)) {
+        // copy 置空 id 让主进程生成新 id 并另建附件副本；move 同 id 原地改绑。
+        const next =
+          mode === 'copy'
+            ? { ...task, id: '', sessionId: to, lastRunAt: undefined, lastResult: undefined }
+            : { ...task, sessionId: to };
+        await get().saveCron(next);
+      }
+    } finally {
+      set({ cronMigrate: null });
+    }
   },
 }));
 
@@ -2142,6 +2371,66 @@ function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => Ses
   set((s) => ({ ui: { ...s.ui, [sessionId]: fn(s.ui[sessionId] ?? emptyUi()) } }));
 }
 
+/** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
+ *  窗口时返回 undefined（保持原值，等引擎 usage 回推）。 */
+export function contextWindowForModel(
+  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog'>,
+  engine: EngineId | undefined,
+  modelId: string,
+): number | undefined {
+  if (!modelId || !engine) return undefined;
+  switch (engine) {
+    case 'kimi':
+      return snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize;
+    case 'omp':
+      return snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
+    case 'opencode':
+      return snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
+    default:
+      // codex/antigravity/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
+      return snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow;
+  }
+}
+
+/** 提示用的紧凑 token 数（≥1000 显示 k，与 Composer 的 fmtTokens 同风格）。 */
+function fmtTokensK(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, '')}k` : String(n);
+}
+
+/** 模型切换后立即把 ContextRing/ContextBar 的窗口大小同步到新模型。引擎侧
+ *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp/claude 的
+ *  setModel 都不发 usage），期间圆圈占比会停留在旧模型窗口——短→长切换的
+ *  体感就是「没更新」。目录已知新窗口且 usage 已存在时更新 size（used 是真实
+ *  已用 token，不受切换影响）；目录未知则保持原值，等引擎下个回合回推。
+ *  notify=true（默认）时，若切换后 used 超过新窗口，插一条系统提示把风险
+ *  显性化——自动降切路径（tryContextFallback）已有自己的公告，传 false 避免重复。 */
+export function syncUsageContextWindow(
+  get: GetFn,
+  set: SetFn,
+  sessionId: string,
+  modelId: string,
+  opts?: { notify?: boolean },
+): void {
+  const s = get();
+  const usage = s.ui[sessionId]?.usage;
+  if (!usage || usage.size <= 0) return;
+  const meta = s.sessions.find((m) => m.id === sessionId);
+  if (!meta) return;
+  const size = contextWindowForModel(s, meta.engine, modelId);
+  if (!size || size <= 0 || size === usage.size) return;
+  mutateUi(set, sessionId, (ui) => (ui.usage ? { ...ui, usage: { ...ui.usage, size } } : ui));
+  // 长→短切换且已超出新窗口：切完立即提示，别等用户发送时才在弹窗里发现。
+  if ((opts?.notify ?? true) && usage.used > size) {
+    const lang = get().settings?.language ?? 'zh';
+    announceSystem(
+      sessionId,
+      lang === 'zh'
+        ? `⚠ 当前上下文占用 ${fmtTokensK(usage.used)} 已超过新模型窗口 ${fmtTokensK(size)}，继续使用可能报错，建议先压缩。`
+        : `⚠ Current context (${fmtTokensK(usage.used)}) exceeds the new model window (${fmtTokensK(size)}) — compact before continuing.`,
+    );
+  }
+}
+
 /** 默认标题哨兵：主进程按当前语言建会话（新会话 / New chat），两种都视为未命名。 */
 function isDefaultTitle(title: string | undefined): boolean {
   return title === '新会话' || title === 'New chat';
@@ -2187,6 +2476,24 @@ function formatGoalDuration(seconds: number, lang: 'zh' | 'en'): string {
   return m > 0 ? (rest > 0 ? `${m}m ${rest}s` : `${m}m`) : `${s}s`;
 }
 
+/** 子分支（fork / 切引擎 chained）活动时把整条祖先链的 updatedAt 一并刷新 —
+ *  与主进程 SessionManager.bumpChain 同规则：侧栏以根锚点行定序、子行永远
+ *  缩进在父下方，父不跟着动，分支里发了新任务也排不到前面。导出供单测。 */
+export function bumpSessionChain(sessions: SessionMeta[], sessionId: string): SessionMeta[] {
+  const now = Date.now();
+  const byId = new Map(sessions.map((m) => [m.id, m]));
+  const ids = new Set<string>();
+  for (
+    let cur = byId.get(sessionId);
+    cur && !ids.has(cur.id);
+    cur = cur.parentId ? byId.get(cur.parentId) : undefined
+  ) {
+    ids.add(cur.id);
+  }
+  if (ids.size === 0) return sessions;
+  return sessions.map((m) => (ids.has(m.id) ? { ...m, updatedAt: now } : m));
+}
+
 function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
@@ -2194,13 +2501,12 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     case 'session.status': {
       // 仅真正开跑才刷新 updatedAt — 预热/唤醒的 starting→idle 过渡
       // 不该把会话顶到侧栏顶部（曾致快速连点会话时列表顺序乱跳）。
-      set((s) => ({
-        sessions: s.sessions.map((m) =>
-          m.id === sessionId
-            ? { ...m, status: event.status, updatedAt: event.status === 'running' ? Date.now() : m.updatedAt }
-            : m,
-        ),
-      }));
+      // 开跑即活动：整条祖先链（fork/切引擎 chained 分支的父会话）一并
+      // 上浮 —— 侧栏以根锚点行定序。主进程侧同规则。
+      set((s) => {
+        const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
+        return { sessions: event.status === 'running' ? bumpSessionChain(base, sessionId) : base };
+      });
       // 引擎回到非运行态 → 收敛仍标「进行中」的待办为 pending：模型常在
       // 收尾时忘记再推一次 plan 更新，不收敛的话第一项会永远停在 loading
       // （与重启恢复的 reconcilePersistedMessages 同语义；没人在跑 = 不存在
@@ -2246,6 +2552,31 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       }));
       schedulePersist(get, sessionId);
       return;
+    case 'vision.progress':
+      // 视觉转写进度（瞬态）：active 期间流末尾显示转写指示；startedAt 在
+      // 首个 active 事件锚定，后续 tick 复用（否则已等秒数每帧归零）。
+      set((s) => {
+        if (!event.active) {
+          if (!s.visionProgress[sessionId]) return {};
+          const next = { ...s.visionProgress };
+          delete next[sessionId];
+          return { visionProgress: next };
+        }
+        const startedAt = s.visionProgress[sessionId]?.startedAt ?? Date.now();
+        return { visionProgress: { ...s.visionProgress, [sessionId]: { done: event.done, total: event.total, startedAt } } };
+      });
+      return;
+    case 'session.dispatching':
+      // 主进程侧 prompt 投递在途（cron/赛马等非渲染层来源）——与 sending 同语义、
+      // 不同来源；据此把会话显示为「执行中」（侧栏/总控台/输入框/流尾指示）。
+      set((s) => {
+        if (event.active === !!s.dispatching[sessionId]) return {};
+        const next = { ...s.dispatching };
+        if (event.active) next[sessionId] = true;
+        else delete next[sessionId];
+        return { dispatching: next };
+      });
+      return;
     case 'models.update':
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
@@ -2254,6 +2585,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       set((s) => ({
         sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: event.current } : m)),
       }));
+      // 引擎回推当前模型（显式切换 / 满窗自动降切 / 恢复会话）→ 同步窗口大小。
+      syncUsageContextWindow(get, set, sessionId, event.current);
       return;
     case 'modes.update':
       mutateUi(set, sessionId, (ui) => ({
@@ -2357,9 +2690,13 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // renderer immediately clears it for the session being viewed.
       const active = get().activeSessionId === sessionId;
       if (active) void window.cyberslots.sessionMarkRead(sessionId);
+      // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不沿
+      // 祖先链冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
+      const completedAt = Date.now();
       set((s) => ({
-        sessions: s.sessions.map((m) =>
-          m.id === sessionId ? { ...m, unread: !active, updatedAt: Date.now() } : m,
+        sessions: bumpSessionChain(
+          s.sessions.map((m) => (m.id === sessionId ? { ...m, unread: !active, completedAt } : m)),
+          sessionId,
         ),
       }));
       const turnMeta = get().sessions.find((m) => m.id === sessionId);
@@ -2377,12 +2714,22 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         ompThinking: get().ui[sessionId]?.thinking,
       });
       const turnEffort = turnEffortResolved && turnEffortResolved.explicit ? turnEffortResolved.value : undefined;
+      // 回合是否确被中断终止（用户点过停止 / 引擎主动取消 / 报错 / 引擎侧任何
+      // 非正常收尾 stopReason）—— 仅此时把未终态工具卡标「取消」；正常收尾
+      // （end_turn / 引擎自发 background）不误标（omp 异步子代理已完成且结果
+      // 由 wait/read 结果卡取回时，父 task 卡收敛为「完成」而非 Canceled）。
+      // 黑名单口径：除 end_turn/background 外一律视为中断 —— 覆盖 antigravity
+      // 的 failed/usageLimited/blocked、opencode 的 cancelled/error 等值域。
+      const turnAborted =
+        stopRequested.has(sessionId) ||
+        (event.stopReason !== 'end_turn' && event.stopReason !== 'background');
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
         messages: foldMessage(ui.messages, event, {
           engine: turnMeta?.engine,
           modelId: turnMeta?.modelId,
           effort: turnEffort,
+          aborted: turnAborted,
         }),
       }));
       // 暂存的 Goal 完成公告在回合收尾后补插 — 排在最终输出之后。
@@ -2473,13 +2820,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 压缩前旧值，重触=死循环。
       if (event.stopReason === 'background') {
         if (!event.backgroundKind || userStopped) return;
-        const bgQueue = [...(get().queues[sessionId] ?? [])];
-        const nextIdx = bgQueue.findIndex((q) => !q.steering);
-        if (nextIdx >= 0) {
-          const [next] = bgQueue.splice(nextIdx, 1);
-          set((s) => ({ queues: { ...s.queues, [sessionId]: bgQueue } }));
-          setTimeout(() => void get().sendPromptTo(sessionId, next!.text, next!.attachments, undefined, next!.selections), 500);
-        }
+        dispatchNextQueued(get, set, sessionId);
         return;
       }
       // 自动派发等待队列的下一条（稍作延迟，让引擎回到 idle）。
@@ -2487,11 +2828,45 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       if (userStopped) return; // 排队消息保留在队列里，由用户自行删除或下次回合后再续发
       const nextIdx = queue.findIndex((q) => !q.steering);
       if (nextIdx >= 0 && event.stopReason !== 'error') {
-        // 跳过仍标 steering 的项：它已注入引擎、等确认回显移除，不能再当
-        // 普通排队消息派发（否则同一消息会被发两次）。
-        const [next] = queue.splice(nextIdx, 1);
-        set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
-        setTimeout(() => void get().sendPromptTo(sessionId, next!.text, next!.attachments, undefined, next!.selections), 500);
+        // 满窗 + 有排队：直接派发会把超窗上下文打给引擎（codex 等会直接
+        // 报 context 超长）。先热切降切（同步）；仍满或未降切 → 发起压缩，
+        // 压缩回合（background）结束后由上面的 background 分支自动补发排队
+        // 消息（codex/kimi/omp/claude 的 compact 回合都带 backgroundKind）。
+        const ratio = get().settings?.autoCompactRatio ?? 0;
+        const u = get().ui[sessionId]?.usage;
+        if (ratio > 0 && u && u.size > 0 && u.used / u.size >= ratio / 100) {
+          const isRaceRole = !!get().sessions.find((m) => m.id === sessionId)?.raceId;
+          // 冷却：上次触发后 usage 未见下降（omp 等不回推 usage 的通道）时
+          // 跳过接下来 3 个回合，防连环压缩；下降即解除（与无队列路径同规则）。
+          const guard = autoCompactGuard.get(sessionId);
+          let guarded = false;
+          if (guard) {
+            if (u.used < guard.baselineUsed * 0.9) autoCompactGuard.delete(sessionId);
+            else if (guard.skipTurns-- > 0) guarded = true;
+            else autoCompactGuard.delete(sessionId);
+          }
+          if (!isRaceRole && !guarded) {
+            const switched = tryContextFallback(get, set, sessionId, u);
+            // 降切后新窗口是否已装下当前占用；装不下才需要压缩。
+            const after = get().ui[sessionId]?.usage;
+            const windowOk = !!after && after.size > 0 && after.used / after.size < 1;
+            if (!(switched && windowOk)) {
+              autoCompactGuard.set(sessionId, { baselineUsed: u.used, skipTurns: 3 });
+              const lang = get().settings?.language ?? 'zh';
+              void window.cyberslots.sessionCompact(sessionId).catch(() => {
+                // 压缩失败显性化：队列保留，用户可手动压缩后重试，避免静默卡死。
+                announceSystem(
+                  sessionId,
+                  lang === 'zh'
+                    ? '⚠ 上下文已满且自动压缩失败，排队消息未发送，请手动压缩后重试。'
+                    : '⚠ Context is full and auto-compaction failed — queued message was not sent. Compact manually and retry.',
+                );
+              });
+              return; // 队列保留；压缩 background 回合结束后自动补发
+            }
+          }
+        }
+        dispatchNextQueued(get, set, sessionId);
       } else if (event.stopReason !== 'error') {
         // 自动压缩：无排队且占用达阈值 → 在回合边界（现在）触发一次；
         // 仅回合结束处判定，绝不打断进行中的回合（0=关闭）。
@@ -2547,6 +2922,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       return;
     }
     default:
+      let demotedPlanIds: string[] = [];
       mutateUi(set, sessionId, (ui) => {
         let messages = foldMessage(ui.messages, event);
         // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。
@@ -2555,11 +2931,28 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         if (event.type === 'text.delta' && ui.modes.planMode) {
           const last = messages[messages.length - 1];
           if (last && last.kind === 'text' && !last.planDoc && looksLikePlanDoc(last.text)) {
-            messages = [...messages.slice(0, -1), { ...last, planDoc: true }];
+            // 同回合只保留最新一张计划文档卡：模型常先写草案、经工具调用后
+            // 再写正式方案，两段「像文档」文本会各生成一张 💡 Plan 卡
+            // （实测一英一中并存）。旧草案降级为普通正文，只留最新一份。
+            const promoted = [...messages.slice(0, -1), { ...last, planDoc: true }];
+            const collapsed = collapsePlanDocsPerTurn(promoted, event.turnId);
+            messages = collapsed.messages;
+            demotedPlanIds = collapsed.demotedIds;
           }
         }
         return { ...ui, messages };
       });
+      // 右侧预览正指向被降级的旧草案 → 自动切到本回合最新计划文档卡。
+      if (event.type === 'text.delta' && demotedPlanIds.length && get().planPreview[sessionId] && demotedPlanIds.includes(get().planPreview[sessionId]!)) {
+        const msgs = get().ui[sessionId]?.messages ?? [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i]!;
+          if (m.kind === 'text' && m.planDoc && m.turnId === event.turnId) {
+            get().setPlanPreview(sessionId, m.id);
+            break;
+          }
+        }
+      }
       schedulePersist(get, sessionId);
       // 计划评审到达即开右侧 md 预览 — 读计划无需先答复审批卡（配合「稍后决定」）。
       if (event.type === 'permission.request' && event.planReview && event.body) {
@@ -2583,6 +2976,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
               [sessionId]: queue.filter((item) => item.id !== event.messageId),
             },
           }));
+          scheduleOutboxPersist(get);
         }
       }
       // 「正在做什么」一行摘要 — 看板卡片实时显示（需在折叠之后取值）。
@@ -2696,6 +3090,10 @@ function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used
   set((s) => ({
     sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId: fallback } : m)),
   }));
+  // 热切降切同样是换模型 —— 同步窗口大小，让 ContextRing 立即按新窗口显示
+  // 占比（不必等引擎 models.update / 下个回合 usage.update）。
+  // 不传 notify：降切公告已说明占用百分比，避免重复提示。
+  syncUsageContextWindow(get, set, sessionId, fallback, { notify: false });
   const lang = get().settings?.language ?? 'zh';
   const pct = Math.round((u.used / u.size) * 100);
   announceSystem(
@@ -2705,6 +3103,17 @@ function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used
       : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`,
   );
   return true;
+}
+
+/** 派发队列下一条（跳过 steering 项）。调用方需保证会话已回到 idle。 */
+function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
+  const queue = [...(get().queues[sessionId] ?? [])];
+  const idx = queue.findIndex((q) => !q.steering);
+  if (idx < 0) return;
+  const [next] = queue.splice(idx, 1);
+  set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
+  scheduleOutboxPersist(get);
+  setTimeout(() => void get().sendPromptTo(sessionId, next!.text, next!.attachments, undefined, next!.selections), 500);
 }
 
 /** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */
@@ -2733,10 +3142,19 @@ function endStreaming(messages: UnifiedMessage[]): UnifiedMessage[] {
 /** Pure fold of one message-affecting event into the message list. */
 // stamp：回合结束时刻的引擎/模型快照 —— 盖进 turn_end 统计行，
 // 回答信息 tooltip 据此显示该回答真实的产生者（中途换引擎/模型不串）。
+/** 任务型工具卡（toolName='task' / toolKind='task' / 卡内携带进度流）：
+ *  异步派发类工具 —— 引擎正常收尾时主循环已拿到 spawn 回执、真实结果
+ *  经 wait/read 结果卡呈现，父卡按「完成」收敛，不误标取消。覆盖 omp
+ *  （toolName='task'）、kimi KAP / codex 子代理（toolName='subagent'
+ *  但 toolKind='task' / content.progress）等（口径与 MessageItem.isTaskTool 一致）。 */
+function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
+  return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
+}
+
 function foldMessage(
   messages: UnifiedMessage[],
   event: EngineEvent,
-  stamp?: { engine?: EngineId; modelId?: string; effort?: string },
+  stamp?: { engine?: EngineId; modelId?: string; effort?: string; aborted?: boolean },
 ): UnifiedMessage[] {
   const now = Date.now();
   switch (event.type) {
@@ -2956,10 +3374,20 @@ function foldMessage(
           if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
           return { ...m, streaming: false };
         }
-        // 回合结束时仍未完成的工具调用标记取消 — 避免 Exploring 组/
-        // 编辑卡片永远停在进行态（停止/报错后的残留）。
+        // 兜底收敛：回合结束仍未收到终态的工具调用 —— 仅当回合确为中断终止
+        // （stamp.aborted：用户停止/引擎取消/报错）才标「取消」，避免永远排
+        // 进行态；正常收尾时的残留进行态 = 引擎异步后台仍在跑/派发已完成
+        // （omp 分离子代理、kimi 后台工具等）—— 此前无条件翻 canceled 会把
+        // 已完成取回结果的 omp 异步子代理父卡误标「Canceled」。正常收尾：
+        // task 类卡收敛为「完成」（派发即视为 done，真实结果由后续 wait/read
+        // 结果卡呈现），其余保持原状态等引擎终态。
         if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
-          return { ...m, status: 'canceled' as const };
+          if (stamp?.aborted) return { ...m, status: 'canceled' as const };
+          // claude 豁免：其子代理（Task/Agent）卡生命周期完全由引擎事件驱动 ——
+          // 异步 Agent 跨回合在跑是常态（主回合 result 不扣留），真实终态走
+          // task_notification 收卡；此处按「派发即完成」收敛会把仍在跑的卡误标 Done。
+          if (isTaskLikeToolCall(m) && stamp?.engine !== 'claude') return { ...m, status: 'completed' as const };
+          return m;
         }
         // 回合结束时仍未应答的授权/提问已无意义 — 标记取消，
         // 避免停止后弹层残留（e2e 实测）。
@@ -2983,6 +3411,7 @@ function foldMessage(
           apiDurationMs: event.apiDurationMs,
           engine: stamp?.engine,
           modelId: stamp?.modelId,
+          resolvedModel: event.resolvedModel,
           createdAt: now,
         },
       ];

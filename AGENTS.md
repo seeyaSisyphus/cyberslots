@@ -2,8 +2,10 @@
 
 CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端（codex / kimi / opencode / omp）。
 主进程 `src/main`，渲染层 `src/renderer/src`（React + Tailwind + zustand），共享类型 `src/shared`。
-`src/main/browser/` 是 browser use 工具服务层（受管 Chrome + playwright-core CDP + MCP server 喂给各引擎，`settings.browserUse` 全局开关默认关；工具含 navigate/click/type/scroll/eval + snapshot/find/fill_form，uid 回指，read/navigate/write 分级审批）。`src/main/computer/` 是 computer use 工具服务层（C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（csc.exe 首跑编译）+ SendInput 输入注入 + desktopCapturer 截屏，`settings.computerUse` 全局开关默认关，Windows-only；锁屏下 write 工具拒绝）。同目录 `FocusGuard.ts` 是主窗防干扰守卫：write 占用期间主窗鼠标穿透（ComputerService 经 onOwnerActive/onOwnerReleased/onApprovalWait/focusGuardState 委托透出，index.ts 接线；逃生键 Ctrl+Alt+C 用主进程 globalShortcut 临时恢复交互 60s，审批等待自动暂停穿透），`settings.computerUseFocusGuard` 开关默认开；渲染层在占用期禁用图片灯箱点击放大作冗余防护，横幅复用 computerEvent 通道状态。敏感目录权限控制表：`settings.fsGuard` 规则 + `src/shared/fsGuard.ts` 纯函数匹配器，面板写文件（fsService.writeFileChecked）已接入闸口。
-`src/main/extension/` 是统一扩展管理子系统（skill / MCP）：注册表存 settings.json（`settings.mcpServers / skills` + `mcpManager / skillManager` flag，SSOT；`src/shared/extensionRegistry.ts` 运行时校验，非法条目丢弃计数不阻塞启动）；MCP 按会话投影（`mcpProjection.ts`：codex `-c mcp_servers.*` 走 smol-toml 序列化、长度上限显式报错 / kimi ACP / claude 合并 JSON 临时文件，同名 server 加 `origin__` 命名空间前缀；永不改写引擎 live 配置，opencode/antigravity/kimi-KAP 降级不报错）；托管 skill 在 `userData/skills/<name>/`，`skillProjector.ts` 单点投影引擎目录（symlink 优先 copy 回退、只增不覆盖、origin 自证 + projections 清单清理、copy 漂移检测一键重投影；omp 目标待实测暂不开放）。日志 scope `extension` / `extension.mcp`，只记 id/计数/耗时/成败摘要。设置页 UI：`src/renderer/src/components/SettingsExtensions.tsx`。
+`src/main/browser/` 是 browser use 工具服务层（受管 Chrome + playwright-core CDP + MCP server 喂给各引擎，`settings.browserUse` 全局开关默认关；工具含 navigate/click/type/scroll/eval + snapshot/find/fill_form，uid 回指，read/navigate/write 分级审批）。`src/main/computer/` 是 computer use 工具服务层（C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（csc.exe 首跑编译）+ SendInput 输入注入 + desktopCapturer 截屏，`settings.computerUse` 全局开关默认关，Windows-only；锁屏下 write 工具拒绝）。write 占用随回合结束释放（releaseOwnerForSession，SessionManager turn.ended 接线）；渲染层在占用期禁用图片灯箱点击放大作防自扰保护。（原 FocusGuard 主窗鼠标穿透机制已按用户决策整体移除，勿恢复。）敏感目录权限控制表：`settings.fsGuard` 规则 + `src/shared/fsGuard.ts` 纯函数匹配器，面板写文件（fsService.writeFileChecked）已接入闸口。`src/main/notify/` 是系统通知层：`src/main/notify/ToastRegistrar.ts` 每次启动幂等注册带 AUMID 的开始菜单快捷方式（C# 侧车 `resources/notify-sidecar/ToastRegistrar.cs`，csc.exe 首发编译，同 computer-sidecar 模式）——早期 OS toast 方案遗留，当前通知走自绘悬浮窗不经 OS toast，该注册保留无害。`src/main/notify/NotificationCenter.ts` 是应用内通知中心单例（永不丢兜底通道）：taskComplete/question/error/goal/cron 事件无论如何都落库 `userData/notifications.json`（上限 200 条）+ 全量推送渲染层（`IPC.notificationCenterPush`），未读角标经铃铛查看（`src/renderer/src/components/NotificationCenterButton.tsx`）；失焦时弹自绘品牌悬浮窗（`NotifyPopupWindow` + `resources/notify-popup/`，非 OS toast；`focusedAtCreate` 控制——聚焦期由渲染层 `NotificationBanner.tsx` 浮出气泡）。悬浮窗整卡可点、悬停暂停自动消失（页面侧 4.5s、鼠标移出 1.5s 后关；主进程 30s 定时仅作页面卡死兜底）；点击经 `session:activate` 定位会话（主窗引用由 `initNotificationCenter(settings, () => mainWindow)` 注入，不靠 getAllWindows 顺序猜；渲染层 `activateSessionFromNotification` 关全部覆盖层与模态、`restoreRace:false` 不恢复停驻的赛马页、赛马角色会话快照缺失时兜底进会话本体）。侧栏定位信号 `chatStore.sidebarReveal`（`requestSidebarReveal` 触发，nonce 驱动）：退出搜索面板、展开目标所在顶层分组/嵌套分支祖先、「显示更多」分页放大、滚动到该行；sidechat 分支与赛马角色会话不入侧栏跳过，被筛选器滤掉的静默放弃。当前由通知定位与总控台打开对话（卡片点击/Enter/cron 最近会话钮）消费；`selectSession` 本体不内嵌，新导航入口需显式调用。统一出口 `src/main/notify.ts` 的 `notifyWithSession(opts)` 带 `kind`，先落库再判失焦弹悬浮窗；定时任务失败通知带执行会话 sessionId（还没建出会话就失败的除外）。
+`src/main/extension/` 是统一扩展管理子系统（skill / MCP）：注册表存 settings.json（`settings.mcpServers / skills` + `mcpManager / skillManager` flag，SSOT；`src/shared/extensionRegistry.ts` 运行时校验，非法条目丢弃计数不阻塞启动）；MCP 按会话投影（`mcpProjection.ts`：codex `-c mcp_servers.*` 走 smol-toml 序列化、长度上限显式报错 / kimi ACP / claude 合并 JSON 临时文件，同名 server 加 `origin__` 命名空间前缀；永不改写引擎 live 配置，opencode/antigravity/kimi-KAP 降级不报错）；codex 另有 Deferred 暴露补丁：确有 MCP 注入时 `src/main/engine/codex/directExposureCatalog.ts` 把用户 model_catalog_json 全部模型 supports_search_tool 显式置 false 写副本到 userData，`-c model_catalog_json=` 覆盖注入（codex 0.146+ 的 tool_search 延迟发现 + namespace 调用约定与三方代理/模型不兼容，Direct 前置暴露绕开；代理 `resources/ai-server/codex-server.js` 同步做 tool_search→function 降级与 mcp__ 扁平名↔namespace 回程拆分兜底）；托管 skill 在 `userData/skills/<name>/`，`skillProjector.ts` 单点投影引擎目录（symlink 优先 copy 回退、只增不覆盖、origin 自证 + projections 清单清理、copy 漂移检测一键重投影；omp 目标待实测暂不开放）。日志 scope `extension` / `extension.mcp`，只记 id/计数/耗时/成败摘要。设置页 UI：`src/renderer/src/components/SettingsExtensions.tsx`。
+视觉 MCP（Vision Bridge，`src/main/vision/` + `src/main/engine/visionBridge.ts` + `src/main/engine/historySeed.ts`，设置 `settings.vision`，文档 `docs/vision-mcp.md`）：给纯文本模型补眼睛 —— 命中「引擎+模型名单」的新消息图片自动转写为文本注入（prompt/steer/command/skill 共用）；引擎切换/fork/回退的种子序列化（historySeed.ts，可单测）与模型切换/续接场景批量转写**历史**图片描述（转写成功登记 textedImages 防重复，VisionService 按 path+size+mtime 指纹缓存防重复 API 消耗）；转写失败在历史重建场景永远降级不阻塞；发送等待上限（`effectiveVisionDeadlineMs = max(deadlineMs, 2×timeoutMs)`，默认 90s）超限按 `degradeOnDeadline` 降级 = **移除图片 + 正文附注**（绝不把原图塞给命中名单的纯文本模型，block 策略阻止发送），转写进度经 `vision.progress` 事件 + 降级/失败 system 公告对用户可见（`SessionManager.announceVisionOutcome`）；主进程来源 prompt（cron/赛马/回退重放）经 `session.dispatching` 事件挂载「执行中」状态（渲染层 `chatStore.dispatching`，与 sending 同语义不同来源，busy 判定全量接入；投递期刻意不给中止钮）。精确属性走「感知/测量分离」：`sample_color`（color.ts，读原始字节像素级取色、零 API 零幻觉）、`measure`（measure.ts，视觉模型出 bbox JSON → 主进程算距离/对齐/尺寸，`origin=screen` 供 computer click 联动）、`compare`（多图同请求对比）+ 问题感知转写（visionQuery.ts 检测颜色/距离/对齐/布局关键词改写转写指令，`settings.vision.queryConditioned` 默认开）——颜色像素级精确、距离/对齐 bbox 级近似，视觉模型不给 bbox 时降级纯描述绝不猜。claude 别名槽位（sonnet/haiku）经 `resolveClaudeActualModelId` 解析为 `ANTHROPIC_DEFAULT_*_MODEL` 实际模型名后再进名单匹配（否则别名永远命中不了纯文本 deepseek）。
+影子 git（变更回退底座，`src/main/engine/shadowGit.ts` + `changeTracker.ts`）：影子仓库按 sha1(cwd) 组织、同 root 多会话共享；`SessionManager.delete` 在最后一个同 cwd 会话删除时整仓销毁（destroyRoot，归档会话仍占引用）；启动后 20s 延迟维护（`SessionManager.shadowMaintenance` 单飞，startup/clean/gc 三模式）= 孤儿仓库 + 陈旧 tmp_pack 残骸清扫（sweepShadow）+ 到期（7 天，`shadow-git/maintenance.json` 节流）安全 gc。**gc 红线：必须先把台账引用的 tree hash 落成 `refs/shadow/<hash>` 再 `gc --prune=now`**——快照对象对 git 本不可达，裸 prune 会把活会话的回退能力一起删掉（refs 每次全量重建为当前台账投影，已删会话旧快照随之清除；index 引用的当前工作树对象天然存活）。设置-存储页「存储占用」卡（`src/main/storage/storageUsage.ts` 分类字节统计带缓存 + `storage:usage-get / storage:shadow-clean / storage:shadow-gc` IPC）展示各类别磁盘占用 + 手动清理/压缩入口。数据目录切换（`src/main/config/dataDir.ts` 指针文件机制）支持迁移：选目录后弹确认框可选「迁移数据并重启」（`migrateDataDir` 全量复制 userData、`MIGRATE_SKIP` 跳过 Chromium 缓存/锁文件等纯易失顶级条目、`preserveTimestamps` 保 vision 指纹缓存、current↔target 嵌套拒绝、复制完成才写指针、旧目录保留不删；`data-dir:inspect / data-dir:migrate / app:relaunch` IPC）或「仅切换」写指针；迁移进度经 `data-dir:migrate-progress` 节流推送（cp filter 逐条计数 + 条目边界），中断安全 = 指针复制完成后才写，断在半途重试同名覆盖收敛。验证探针 `scripts/probe-shadow-maint.mjs`（esbuild + stub 跑真实代码）。
 
 ## 常用命令
 
@@ -11,6 +13,12 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 类型检查（改完代码必跑）：`npm run typecheck`（= node + web 双配置）
 - 构建 / 打包：`npm run build` / `npm run dist`
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
+
+## 文档编写时机（用户决策，强制）
+
+- **禁止在开发任务完成后自动写文档 / 自动更新文档**：除非用户本次任务明确要求，否则不要顺手补 `docs/`、`docs/features/`、`feature_list.md` 等说明文档。
+- 文档由用户自己选择时机编写；用户会切换到便宜的模型专门写文档，执行开发任务的贵模型不负责写文档。
+- 开发回合结束时不要额外产出文档改动。
 
 ## 快捷键体系约定
 
@@ -80,6 +88,9 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 ```
 需要表达「进行中 / 等待 / 加载」？
 │
+├─ 是会话/任务状态徽章（执行中 / 等待操作 / 被打断 / 已完成…）
+│   └─→ 查「会话状态图标统一映射」表（执行中=BrandSpinner，纯状态=静态圆点）
+│
 ├─ 容器宽 ≥300px 且高 ≥60px（面板级 / 整页占位）
 │   └─→ BrandHero size={48~96}（Lv2）
 │
@@ -91,6 +102,26 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
     └─→ BrandMark（Lv0，无动效）
 ```
 
+### 会话状态图标统一映射（SSOT）
+
+「会话/任务当前处于什么状态」的**状态徽章 / 状态指示**，与「操作进行中」的 loading 是两件事：
+loading 按上方决策树选型；状态指示必须按下表，**全应用同一表达**（同一状态不得一处 spinner 一处圆点）。
+
+| 状态 | 图标 | 写法 |
+|---|---|---|
+| running / starting（执行中 / 启动中，含发送在途瞬态 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
+| awaiting（等待操作） | 黄问号呼吸 | `<CircleHelp size={13~14} className="animate-pulse text-warn" />` |
+| interrupted（被打断） | 琥珀静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-warn" />` |
+| error（出错） | 红点或红叹号 | `bg-err` 圆点 / `<CircleAlert className="text-err" />` |
+| idle / closed | 绿点 / 灰点 | `bg-ok` / `bg-ink-faint` |
+| unread（未读） | 金色小圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-accent" />` |
+
+规则：
+
+- 新增或修改任何会话状态展示（侧栏、总控台、计划面板、通知等），必须同步 `src/renderer/src/components/Sidebar.tsx` 的 `RowIndicator` 与 `src/renderer/src/components/mission/SessionCard.tsx` 两处既有实现，禁止同一状态在不同位置长得不一样。
+- 「执行中 / 启动中」是进行中语义，一律用 BrandSpinner（Lv1），**不**归入状态呼吸灯例外；只有纯存在状态（interrupted / error / idle / closed / unread）才用静态圆点。
+- 状态徽章行内 BrandSpinner 推荐 12–13px（侧栏 13 / 总控台 12），保持 11–18px 红线内；行内需配状态文字时保持 `gap-1` 混排。
+
 ### 硬性规则
 
 - 禁止 `lucide Loader2` / `animate-spin` / `animate-pulse` 表达 loading；禁止无动效的纯文字「加载中…」——文字可保留，但必须搭配 BrandSpinner 或 BrandHero。
@@ -98,7 +129,8 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 面板横幅类等待（宽 ≥300px、高 ≥60px）必须用 `BrandHero`，不要塞 15px 以下的 BrandSpinner（三星过小会退化成「三个灰点」，无品牌辨识度）。
 - 暂停/停止态用 `<BrandSpinner spinning={false} />` 定格，不要让动画误导「仍在运行」。
 - 品牌动画不加 `prefers-reduced-motion` 降级——loading 是运行状态语义而非装饰（历史决策，勿「规范化」回来）。
-- **例外（不属于 loading，不受本规范约束）**：状态呼吸灯（会话状态点、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示）。
+- 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
+- **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中 / 启动中」是进行中语义，必须用 BrandSpinner，不适用本例外。
 
 ### SVG 动效技术红线（改 brand.tsx 时）
 
@@ -106,6 +138,116 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 定位平移必须放外层 `<g transform="translate(…)">`，动画类只挂内层元素——CSS 动画的 transform 会整体覆盖元素自身的 SVG transform 属性，同层会让图形飞回原点。
 
 > 本节与 `.qoder/rules/brand-loading.md` 内容一致（后者供 Qoder 自动注入）。修改任意一份时必须同步另一份。
+
+
+## 页面过渡动画规范（强制）
+
+所有页面级视图切换（全屏覆盖层弹出/收起、模态弹窗开合）必须有优雅的进/出场动画过渡，禁止硬切（瞬间出现/消失）。
+
+### 基础设施
+
+- **`useOverlayTransition(open, duration?)`** — `src/renderer/src/hooks/useOverlayTransition.ts`：页面过渡状态机 hook。接管「关闭时保持渲染播离场动画」的生命周期，返回 `{ mounted, stage }`（`stage: 'entering' | 'visible' | 'leaving'`）。所有覆盖层/弹窗组件必须使用此 hook 而非直接 `if (!open) return null`。**内部状态翻转必须用 `useLayoutEffect`（勿改回 `useEffect`）**——见下方硬性规则「useLayoutEffect 红线」。
+- **`useMenuAnimation(open)`** — `src/renderer/src/hooks/useMenuAnimation.ts`：下拉浮层/悬浮小窗开合状态机，返回 `{ menuOpen, leaving }`（`leaving` 期间挂 `pointer-events-none`）。默认时长 `MENU_SWAP_MS=160ms`（与 pop-in/out CSS 同步）。**同样必须用 `useLayoutEffect`**。
+- **CSS 动画类** — `src/renderer/src/styles/index.css`：
+  - 全屏覆盖层：`overlay-slide-in` / `overlay-slide-out`（右侧滑入 + 淡入，280ms）
+  - 模态弹窗本体：`modal-scale-in` / `modal-scale-out`（中心缩放 + 轻浮，200ms）
+  - 模态弹窗遮罩：`overlay-fade-in` / `overlay-fade-out`（纯淡入淡出，200ms）
+  - 侧栏分组折叠/展开：`group-collapse` + `.expanded`（CSS grid-template-rows 0fr↔1fr，200ms）
+  - 主视图淡入：`view-enter`（淡入 + 轻微上浮，220ms）
+  - 下拉弹出菜单：`pop-in` / `pop-out`（缩放弹入弹出，160ms，配合 `useMenuAnimation`）
+  - RightDock tab 条开合：`tab-in` / `tab-out`（右滑入/滑出，160ms）
+  - RightDock 内容面板切换：`panel-in`（右侧滑入 + 淡入，220ms）
+
+### 用法模式
+
+#### 全屏覆盖层（设置页、用量统计等 `absolute inset-0 z-30` 的页面）
+
+```tsx
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+
+const { mounted, stage } = useOverlayTransition(open);
+if (!mounted) return null;
+
+return (
+  <div className={`absolute inset-0 z-30 … ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
+    …
+  </div>
+);
+```
+
+#### 模态弹窗（定时任务、归档会话、赛马配置等 `fixed inset-0 z-40` + 居中卡片）
+
+```tsx
+import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+
+const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+if (!mounted) return null;
+
+return (
+  <div className={`fixed inset-0 z-40 … bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <div className={`… rounded-2xl bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+      …
+    </div>
+  </div>
+);
+```
+
+#### 侧栏分组折叠/展开（Workspaces / Projects / Chats 等分组）
+
+```tsx
+import { CollapsibleGroup } from './CollapsibleGroup';
+
+<GroupHeader collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
+<CollapsibleGroup expanded={!collapsed}>
+  {/* 分组内容 */}
+</CollapsibleGroup>
+```
+
+`CollapsibleGroup` 利用 CSS `grid-template-rows: 0fr↔1fr` 实现高度平滑动画，内容高度任意变化均可自适应。首次渲染 expanded=true 时跳过动画（避免页面加载时全部分组一起滑出）。
+
+#### 主视图切换（NewSessionView / MissionControl / ChatView / RaceView）
+
+主内容区域视图切换（条件渲染 unmount/remount）时，外层 div 加 `view-enter` 类即可获得淡入 + 轻微上浮动画：
+
+```tsx
+return <div className="view-enter flex h-full ...">…</div>;
+```
+
+#### 下拉弹出菜单（输入框 + 号 / 模型选择 / 思考深度 / 权限选择）
+
+使用 `useMenuAnimation(open)` 管理离场动画生命周期，`pop-in` / `pop-out` CSS 类控制弹入弹出，`overlay-in` / `overlay-out` 控制遮罩淡入淡出：
+
+```tsx
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
+
+const [open, setOpen] = useState(false);
+const { menuOpen, leaving } = useMenuAnimation(open);
+
+{menuOpen && (
+  <>
+    <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />
+    <div className={`… ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>…</div>
+  </>
+)}
+```
+
+#### RightDock tab 条与内容面板（右侧辅助面板开合 / 切换）
+
+- **tab 条开合**：`DockTab` 始终挂 `tab-in`（新增 tab 滑入）；关闭走延迟卸载——先把 tab id 记入 `closingTabs` 集合播 `tab-out`（160ms），动画结束后才真正调 `onCloseTab`，两处卸载时机与 CSS 时长同步（RightDock 内 `requestCloseTab` 已封装，新增 tab 关闭必须走它）。
+- **内容面板切换**：条件渲染的面板（SideChat / PlanDoc / Browser / Computer / pending）根元素挂 `panel-in`，随挂载播放滑入动画；终端面板用 `hidden` 保活缓冲，可见时挂 `panel-in`（display:none→flex 会重新触发 animation，每次唤起都重播）；WorkspacePanel 内部文件↔变更切换用 `key={tab}` + `panel-in` wrapper 重播。
+- **RightDock 下拉**（「全部标签页」列表 / "+" 菜单）：同 `useMenuAnimation` + `pop-in`/`pop-out` 模式。
+
+### 硬性规则
+
+- **禁止硬切**：新增任何全屏覆盖层或模态弹窗时，必须使用 `useOverlayTransition` + 对应 CSS 动画类。直接 `if (!open) return null` 无过渡的写法会被 review 打回。
+- **时长同步**：CSS keyframes 时长必须与 hook 的 `OVERLAY_DURATION`（280ms）/ `MODAL_DURATION`（200ms）保持一致。修改任一处时必须同步另一处。
+- **离场期 pointer-events**：离场动画期间 CSS 类已自带 `pointer-events: none`（`overlay-slide-out` / `modal-scale-out` / `overlay-fade-out`），不要重复添加。
+- **缓动曲线**：全屏滑入用 `cubic-bezier(0.32, 0.72, 0, 1)`（与侧栏滑动同曲线），模态弹入用同一曲线，弹出用 `ease-in`。不要用 `linear` 或 `ease`。
+- **useLayoutEffect 红线**：`useOverlayTransition` / `useMenuAnimation` 的状态翻转**必须保持 `useLayoutEffect`（勿改回 `useEffect`）**——`useEffect` 在浏览器绘制后才跑，open→false 时派生值（`menuOpen=open||leaving` / `mounted=open||stage==='leaving'`）会先变 false 把浮层**硬切卸载一帧**、effect 再置 leaving 重挂载播离场动画——表现为「闪一下 + 离场动画根本没播」（pop-out/slide-out 每次都是先硬切消失再重挂载）。`useLayoutEffect` 绘制前同步跑、二次渲染合并进同一帧。改回 `useEffect` 会重新引入此 bug（实测踩坑）。
+- **动画只用 transform/opacity + will-change**：keyframe 动画类已统一挂 `will-change: transform, opacity`（合成层动画开始前绑定，防首帧掉帧）；新增动画**只用这两个 compositor 可处理属性**（不触发 layout/paint），禁止动画 layout 属性（margin/top/width/height 等；侧栏折叠的 `grid-template-rows` 是唯一例外，见下条）；动画类只在动画期间挂载（结束后卸载/移除 class），不常驻占 GPU 显存。
+- **group-collapse 禁 opacity（侧栏分组折叠）**：`.group-collapse` 容器**禁止加 opacity 过渡**——侧栏频繁重渲染（会话状态变更等 store 更新）时 `opacity 0→1` 过渡会被样式重算意外重播、分组内容闪烁；`grid-template-rows: 0fr` + 内层 `overflow:hidden` 已足够隐藏折叠内容。内层 `.group-collapse-inner` 已挂 `contain: layout style` 隔离 grid 过渡的重排范围，勿移除。
+- **大小窗串行衔接**：`fixed z-50` 浮层与 `z-30` 覆盖层同屏时，浮层层级更高会叠在覆盖层之上——浮层收起与覆盖层开启动画必须**串行**（先播完浮层收起再开覆盖层，延迟 = 浮层收起动画时长）；悬浮触发的浮层在「覆盖层已打开、或正等串行开覆盖层的窗口期」内不得弹出（守卫在 show 的延迟回调里查覆盖层 open 状态 + 等待定时器，按同类实现`show()`/`openBig()` 的 `bigTimer` 模式）。
+- **已应用的组件**：SettingsView / UsageView（全屏覆盖层）、ScheduledView / ArchivedView / RaceSetup / RoleTuneDialog（模态弹窗）、Sidebar 四大分组 + WorkspaceGroup / ProjectGroup（折叠展开）、NewSessionView / MissionControl / ChatView / RaceView（主视图淡入）、Composer 全部弹出菜单（pop-in/pop-out）、RightDock tab 条 + 内容面板 + 下拉（tab-in/tab-out/panel-in/pop-in）、用量悬浮小窗（pop-in/pop-out + 大小窗串行）已全部接入。新增同类组件必须遵循。
 
 ## 行内混排对齐规范（强制）
 
@@ -117,5 +259,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 4. **禁止用 `leading-none` 修混字号对齐**——em 盒居中 ≠ 基线对齐，sans/mono ascent 比例不同，实测反而更糟（-1.5px → -1.75px）。
 5. svg 直子的图标按钮一律 `flex items-center justify-center`（inline 按钮里 svg 按基线排版会偏高 ~2px）。
 6. 输入框胶囊（`.oc-file-chip`）：外对齐 `vertical-align: text-top`（不能用 baseline——首 flex 项有无基线三种胶囊各不相同）；内部小字（`</>`、行号）`line-height: 1`。
-7. 聊天正文行内代码胶囊（`.md-body :not(pre) > code`）：居中三层校准 = `inline-block + line-height:1` 收行盒 + 上薄下厚 padding（0.2em/0.4em）+ `vertical-align: 0.2em` 上抬至 CJK/拉丁视心中点（拉丁墨迹心-CJK 视心 ≈0）。**禁止加 `overflow:hidden`/`text-overflow`**——overflow 非 visible 的 inline-block 基线退化为盒底边，胶囊整体飞天 ~11px。实测脚本 `scripts/_mdchip-align-test.mjs`（png 参数出放大图）。
+7. 聊天正文行内代码胶囊（`.md-body :not(pre) > code`）：居中校准 = `inline-block + line-height:1` 收行盒 + 上下对称 padding（0.3em；旧版上薄下厚 0.2em/0.4em 实测过度补偿，墨迹心偏高 ~1–1.2px）+ `vertical-align: 0.10em` 上抬至 CJK/拉丁视心中点（0.2em 时 CJK 偏高 1.9px、拉丁偏高 0.6~0.9px；0.10em 后 CJK 收敛 ≈0、拉丁偏低 ≤1.3px——CJK 为用户主感知路径，优先收敛）+ 回退栈插 DengXian（等线墨迹心天然低 ~0.5px，拉丁/CJK 同收敛 ±0.5px 内；非 Windows 无等线落回 monospace 原行为）。**禁止加 `overflow:hidden`/`text-overflow`**——overflow 非 visible 的 inline-block 基线退化为盒底边，胶囊整体飞天 ~11px；超长胶囊用 `max-width:100%` 盒内换行兜底。完整实测推理见 index.css 该规则上方注释。
 8. BrandSpinner 全实例相位已由 `animationstart` 监听把 `startTime` 钉零全局同步——不要在实例上用 `Date.now()` 之类重算 `animation-delay`（重渲染会重定时导致漂移）。
+9. **行内胶囊与正文语种混排的纵向对齐（强制）**：胶囊（`.md-body code` / `.file-chip` / `.oc-file-chip` / 任何新增行内胶囊）插入正文中与 CJK/拉丁文字混排时，胶囊墨迹质心相对邻居文字的纵向偏差收敛到 ±1px 内是**设计契约**——任何「魔法贴里文字偏高/偏低」的反馈都属本契约被打破，需以「按语种微调 vertical-align / transform」收口而非修邻居文字：① 行内代码胶囊 `.md-body code` 走 `rehypeCodeContext` 注入 `code-latin-ctx` 区分上下文 = CJK 邻居保持 `vertical-align: 0.10em`，**纯拉丁上下文降至 0.06em**（实测 0.10em 英文偏差 −1.2px、0.06em 收敛 −0.2px——详见 index.css ⑤ 号注释与 2026-08-13 复测）；② FileChip（AI 正文可点文件 chip，`align-baseline` 锚定 = 图标 border box 底边）：15px/1.7 真实正文实测**锚定本身即居中（≈+0.1px），不做任何下移**——曾因 13px 孤立测试页失真误判「偏高 −0.8/−1.9px」加过基础 1px + latin 2px 下移，真实环境反而偏低 +2.1px（用户实拍），已全部撤除；仅 `.md-body button.code-latin-ctx` 保留下移 1px（拉丁视心天然低 ~1px，15px 实测中英文质心差 0.96px，收敛 ≤0.21px）；组件内文字 span 同样**禁止 translate-y-px**（同属 13px 失真校正，真实环境 +1.1px 偏低）；③ `.oc-file-chip`（输入框 + 用户气泡共用，`text-top` 盒几何对齐）实测无明显语种偏差，**不要画蛇添足加 transform 上移补偿**——曾误判偏下加 `translateY(-2px)` 导致真实输入框里偏高，已回滚；④ 新增行内胶囊**必须在真实环境实测**（墨迹质心差 ≤1px）才能认为对齐合格：真实编译产物 CSS（`npm run build` 后 `out/renderer/assets/*.css`）+ 完整复刻组件真实 DOM/类名 + 真实字号上下文（`.md-body` = 15px/1.7，`text-ui` = 13px/20px）——**孤立手写测试页两次失真**（13px 页面测 oc-file-chip 误判偏下、测 FileChip 误判偏高，方向均与真实环境相反），实测基建 `scripts/chip15-probe.cjs` + `chip15-test.html`（Electron 离屏截屏按 probe rect 分离墨迹算质心，ToolLine 另有 `scripts/_align-probe.cjs`）；⑤ 改动任何胶囊对齐值前先看 `index.css` 注释链（已含实测推导），不要凭直觉调 padding/margin；⑥ 工具明细行（ToolLine，`items-baseline` + 图标 `self-center`）同理——`self-center` 对齐的是行盒几何中心（= em 盒中心），12px 拉丁文字墨迹质心比它低 ~1.5px（Segoe UI 度量，Electron 离屏截屏实测图标偏高 1.46px），故 spinner/刻度条/chevron 三个图标槽统一 `translate-y-[1.5px]` 收口（修复后残差 ≤0.75px；三槽同位移，active→done 切换不跳），实测脚本 `scripts/_align-probe.cjs` + `_align-probe.html`（Electron 截屏按颜色分离墨迹算质心）。总控台定时任务行（CronRow，MissionControl.tsx）同法实测收口：行 `items-baseline` + 全部文本 `leading-[19px]`（行内容高 = 19px 图标按钮）+ cron chip / 按钮组 `self-center`；mono 的 `*` 字形天然上浮 2.7px（相对 eta 文字质心），拆成 `inline-block translate-y-[1.5px]` 后与同行数字质心残差 0.1px；lucide Power 图标弧线底部墨迹重、质心偏下 1.03px，svg `-translate-y-[1px]` 收敛到 0.03px（Search/Play 图标在 baseline 配方下本就 ≤0.31px，**不要**套 ToolLine 的图标统一下移）；实测脚本 `scripts/_cron-align.cjs` + `_cron-align.html`。
+10. 上文 6/7/9 条背后的共性原则——**box 几何 / baseline / vertical-align 数值三种对齐方式会因中英文墨迹视心高度不同产生不同方向的偏差**：盒几何对齐（text-top）对齐到 em 盒顶，与语种无关；baseline 锚定胶囊位置固定、视觉偏差全由邻居文字视心差异承担（胶囊内 mono 文字自身视心低 + 基线衰退会偏移）；vertical-align 数值（N em）相对基线抬高 N em 同样受基线位置影响。**选哪种对齐 + 需不需要数学校准 = 取决于胶囊是否与外语种混排**——纯中文环境三类等价；中英混排必须按第 9 条实测校准。

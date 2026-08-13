@@ -96,6 +96,11 @@ export interface SessionMeta {
   status: SessionStatus;
   createdAt: number;
   updatedAt: number;
+  /** 最近一个回合的完成时刻（turn.ended 盖章）— 总控台「最近完成」列
+   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作
+   *  及祖先链冒泡刷新，不能表达「完成顺序」；缺省（旧数据/从未跑完）
+   *  回落 updatedAt。 */
+  completedAt?: number;
   pinned: boolean;
   /** Set when this session was forked off another one. */
   parentId?: string;
@@ -140,6 +145,10 @@ export interface SessionMeta {
    *  acp（stdio，窄面兜底）。会话粒度一选定终身 — 两侧引擎代际
    *  不同（v1/v2），跨通道 resume 不保证成功。 */
   kimiChannel?: 'kap' | 'acp';
+  /** 上次运行被打断（重启前仍 running/awaiting/starting 的会话）。
+   *  由 loadPersistedMetas 打标，prompt() 续跑时清除；
+   *  `at` = 打断时刻，UI 用它展示「进行到哪一步」的相对时间。 */
+  interrupted?: { at: number };
 }
 
 // ---------------------------------------------------------- message model
@@ -207,6 +216,19 @@ export interface TerminalSelection {
 
 /** 输入框/历史气泡里可挂载的选区引用：文件选区或终端选区。 */
 export type ChatSelection = CodeSelection | TerminalSelection;
+
+/** 排队待发送的消息（渲染层 outbox）：回合结束后自动补发；
+ *  经 userData/outbox.json 持久化，应用重启不丢失。 */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  attachments?: string[];
+  /** 随消息排队的选区引用（发送时与正文一起序列化）。 */
+  selections?: ChatSelection[];
+  /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
+   *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
+  steering?: boolean;
+}
 
 /** One rendered item in the conversation stream. */
 export type UnifiedMessage =
@@ -311,6 +333,10 @@ export type UnifiedMessage =
        *  无此字段，UI 回退显示会话当前值。 */
       engine?: EngineId;
       modelId?: string;
+      /** 引擎解析出的后端实际模型全名（claude 用 init.model：代理场景下是
+       *  minimax/kimi 等上游名，官方则是具体型号）。聚合按模型名时优先用它
+       *  —— 否则 claude 的 'sonnet' 别名会一直落成别名而非真实模型。 */
+      resolvedModel?: string;
       /** 思考深度（回合发送时的生效档）快照 —— 回答信息 tooltip 用；旧消息
        *  无此字段，UI 回退重算会话当前生效档。 */
       effort?: string;
@@ -378,8 +404,21 @@ export interface BrowserActionRecord {
 
 export type BrowserServiceStatus = 'off' | 'starting' | 'running' | 'error';
 
+/** browser use 宿主模式：managed = 受管 Chrome（独立 profile，隔离）；
+ *  everyday = 日常浏览器（附加正在运行的 Chrome/Edge，或以真实 profile 启动，
+ *  共享登录态与已开标签页）。 */
+export type BrowserUseMode = 'managed' | 'everyday';
+
+/** 桌面萌宠显示模式（settings.pet）：
+ *  overlay = 覆盖模式：置顶，可盖在其他程序之上（默认，保持现有行为）；
+ *  desktop = 桌面模式：不置顶，只出现在桌面、被打开的程序自然遮挡；
+ *  off = 关闭萌宠（不创建、不显示）。 */
+export type PetMode = 'overlay' | 'desktop' | 'off';
+
 /** 渲染层「浏览器」面板状态快照（browserGetState 返回 / browserEvent 全量推送）。 */
 export interface BrowserPanelState {
+  /** 当前宿主模式（面板据此提示「日常浏览器」语义）。 */
+  mode?: BrowserUseMode;
   /** 最近活动的页面所属会话（pageTitle/pageUrl/screenshot 均来自该会话的标签页；
    *  面板 actions 按会话过滤，页面信息可能来自其他会话 —— 渲染层据此打标签）。 */
   focusSessionId?: string;
@@ -389,6 +428,8 @@ export interface BrowserPanelState {
   /** 最近一张截图（压缩 jpeg data URL）；无 = 尚未截图。 */
   screenshot?: string;
   actions: BrowserActionRecord[];
+  /** 工具正在执行中（边缘发光提示用）：execute 进入 true、结束回 false。 */
+  acting?: boolean;
   error?: string;
 }
 
@@ -444,10 +485,9 @@ export interface ComputerPanelState {
   /** 最近一张屏幕截图（压缩 jpeg data URL）；无 = 尚未截图。 */
   screenshot?: string;
   actions: ComputerActionRecord[];
+  /** 工具正在执行中（边缘发光提示用）：execute 进入 true、结束回 false。 */
+  acting?: boolean;
   error?: string;
-  /** 主窗防干扰守卫快照（index.ts 接线 FocusGuard 后恒在）：active = 穿透中；
-   *  suspendedUntil = 手动 suspend 截止（期间 active=false）。 */
-  focusGuard?: { active: boolean; suspendedUntil?: number };
 }
 
 /** 敏感目录权限控制表规则。pattern 支持绝对路径前缀与 `*`/`**` glob
@@ -498,6 +538,18 @@ export interface UsageBucket {
   cachedTokens: number;
 }
 
+/** 单个模型名的聚合用量（跨引擎合并：不同引擎同名模型归到同一行）。 */
+export interface ModelUsageRow {
+  /** 模型名（turn_end 快照 modelId；空串 = 引擎默认模型）。 */
+  model: string;
+  requests: number;
+  /** 上行 token 总量（含缓存命中子集，语义同 UsageInfo.inputTokens）。 */
+  inputTokens: number;
+  outputTokens: number;
+  /** 命中 provider 缓存的上行子集。 */
+  cachedTokens: number;
+}
+
 export interface UsageStatsResult {
   bucketMs: number;
   buckets: UsageBucket[];
@@ -508,6 +560,8 @@ export interface UsageStatsResult {
     cachedTokens: number;
     totalTokens: number;
   };
+  /** 按模型名聚合（跨引擎同名合并，按总 token 降序）。 */
+  byModel: ModelUsageRow[];
 }
 
 // -------------------------------------------------------- provider quota
@@ -565,6 +619,15 @@ export type EngineEvent =
   /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
    *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
   | { type: 'system.notice'; turnId: number; text: string }
+  /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
+   *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
+   *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。 */
+  | { type: 'vision.progress'; active: boolean; done: number; total: number }
+  /** 主进程侧 prompt 投递在途（cron/赛马/回退重放等非渲染层来源）——收到消息到
+   *  真正下发引擎之间可能隔着引擎启动与视觉转写（数十秒），期间渲染层据此把
+   *  会话显示为「执行中」（与发送在途 sending 同语义但来源在主进程；两个来源
+   *  独立置位/清除，互不干扰）。 */
+  | { type: 'session.dispatching'; active: boolean }
   | { type: 'text.delta'; turnId: number; text: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
   | {
@@ -622,6 +685,9 @@ export type EngineEvent =
       usage?: UsageInfo;
       durationMs?: number;
       apiDurationMs?: number;
+      /** 引擎解析出的后端实际模型全名（claude 用 init.model）；用于 turn_end
+       *  快照，让按模型聚合落到真实模型名而非 'sonnet' 别名。 */
+      resolvedModel?: string;
       /** 引擎自发回合（stopReason='background'）中、仍属用户可见回答的那些
        *  （如 goal 续跑）标为 true：渲染层依旧不派发队列/不触压缩（保护不变），
        *  但依然生成 turn_end 统计行（复制回答 + token）。compaction 等不置。 */
@@ -712,9 +778,60 @@ export interface McpServerEntry {
    *  只读展示、不参与注册表投影计算（投影仍由 BrowserService/ComputerService
    *  原链路产生），browserUse/computerUse flag 是其启停的唯一事实源。
    *  持久化里的 builtin 条目不信任（migrate 剔除；读取时按 flag 现合成）。 */
-  builtin?: 'browser' | 'computer';
+  builtin?: 'browser' | 'computer' | 'vision';
   /** 工具级黑名单（字段先行；Phase 3 与工具清单缓存一起生效）。 */
   disabledTools?: string[];
+}
+
+/** 视觉 MCP 引擎目标：引擎 + 模型名单（支持 `*` 通配；空名单 = 该引擎全部模型）。
+ *  全按用户配置执行：勾选引擎 = 挂载 cyberslots-vision MCP + 允许自动转写；
+ *  模型名单 = 自动转写白名单（MCP server 注入是引擎级，无法按模型区分）。 */
+export interface VisionTarget {
+  engine: EngineId;
+  /** 模型 slug 或通配模式（如 deepseek-v4-*）；空数组 = 该引擎全部模型自动转写。 */
+  models: string[];
+  /** 转写失败策略：note = 图片退化为路径附注并提示（不污染会话）；
+   *  block = 阻止该条消息发送（用户明确失败必须可见）。 */
+  onError: 'note' | 'block';
+}
+
+/** 视觉 MCP（Vision Bridge）配置 —— 全按用户配置执行，不做模型能力自动猜测。 */
+export interface VisionSettings {
+  /** 总开关（默认关）：开 = 按 targets 挂载 MCP + 命中模型自动转写。 */
+  enabled: boolean;
+  /** OpenAI 兼容视觉端点（默认空 —— 必填，不写死任何厂商；自动补 /v1）。 */
+  baseUrl: string;
+  /** 视觉模型 API key（明文存本机 settings.json；留空回退环境变量 VISION_API_KEY）。 */
+  apiKey: string;
+  /** 视觉模型名（默认空 —— 必填，不写死任何厂商）。 */
+  model: string;
+  /** 图片转写提示词模板（发给视觉模型的指令）。 */
+  prompt: string;
+  /** 单次转写超时 ms（默认 30000）。 */
+  timeoutMs: number;
+  /** 会话级转写总超时 ms（默认 45000）：visionTask + historyNoteTask 共享截止线，
+   *  超限后降级发送（多模态模型保留原图，文本模型保留原文），不阻塞用户。 */
+  deadlineMs: number;
+  /** 图片最长边压缩上限 px（默认 2048，超出先等比压缩再转写）。 */
+  maxSide: number;
+  /** 单次转写最大输出 token（默认 1024，范围 256–4096）。 */
+  maxTokens: number;
+  /** 全局并发转写上限（跨会话共享的信号量；默认 2，范围 1–8）。 */
+  maxConcurrent: number;
+  /** 问题感知转写（默认开）：检测用户文本里的视觉属性关键词（颜色/距离/
+   *  对齐/布局/位置/尺寸），命中时改写转写 prompt 让它针对性输出量化描述。 */
+  queryConditioned: boolean;
+  /** 引擎目标表（自动转写按引擎 + 模型命中执行）。 */
+  targets: VisionTarget[];
+}
+
+/** 设置页「测试连接」结果：用内置 1x1 图片真实走一遍端点/key/模型。 */
+export interface VisionTestResult {
+  ok: boolean;
+  /** 成功/失败耗时 ms。 */
+  ms?: number;
+  /** 失败原因（不包含密钥）。 */
+  error?: string;
 }
 
 /** skill 投影目标：引擎目录 + generic 跨引擎便捷项（~/.agents/skills，
@@ -828,6 +945,9 @@ export interface CodexConfigSnapshot {
   providers: CodexConfigProvider[];
   /** model_catalog_json 里声明的模型目录（存在且可解析时）。 */
   catalogModels?: CodexCatalogModel[];
+  /** config.toml 的 model_catalog_json 原始引用（相对路径相对 home 解析；
+   *  directExposureCatalog 补丁用）。 */
+  catalogRef?: string;
   error?: string;
 }
 
@@ -1104,6 +1224,25 @@ export interface NotificationSettings {
   error: boolean;
 }
 
+/** 通知事件类别（NotificationSettings 开关逐项控制 + 通知中心/悬浮窗共用） */
+export type NotificationKind = 'taskComplete' | 'question' | 'error' | 'goal' | 'cron';
+
+/** 应用内通知中心条目（永不丢兜底通道）：事件无论如何落库
+ *  notifications.json 并推送渲染层；失焦时另弹自绘悬浮窗（非 OS toast） */
+export interface NotificationCenterItem {
+  id: string;
+  /** 关联会话 id（点击通知定位到该会话/执行现场用） */
+  sessionId?: string;
+  kind: NotificationKind;
+  title: string;
+  body: string;
+  createdAt: number;
+  read: boolean;
+  /** 创建时主窗是否聚焦：聚焦期由渲染层 NotificationBanner 浮出气泡，
+   *  失焦才弹自绘悬浮窗 */
+  focusedAtCreate: boolean;
+}
+
 /** 赛马单角色默认（设置页配置，发起面板预填）：modelId/effort 空串 =
  *  跟随引擎默认模型 / 最大思考档。 */
 export interface RaceRoleDefaultSetting {
@@ -1121,6 +1260,26 @@ export interface RaceSettings {
   /** designate 模式下的默认采纳策略（发令面板预填）。 */
   defaultDesignateStrategy?: RaceAdoptStrategy;
   roles: Record<string, RaceRoleDefaultSetting>;
+  /** [P1-1.3] Worktree 隔离赛跑（默认关）：开启且任务目录是 git 仓库时，选手/执行者
+   *  各在独立 git worktree 写盘，评审/审计后可对胜者分支做合并预览与合入主线；
+   *  非 git / git 不可用 / 关闭 → 双形态降级为现状（共用 cwd）。 */
+  worktreeIsolation: boolean;
+  /** [P1-1.4] Diff 评审闭环（默认关）：DiffView 增行级留言 gutter，审计/修复阶段可
+   *  把留言汇总为一条结构化 prompt 回灌 Builder 阶段触发修复重跑。 */
+  diffReview: boolean;
+  /** [P3-3.1] Race Report 赛马总结报告（默认关）：对完赛赛马一键生成可归档 Markdown。 */
+  raceReport: boolean;
+  /** [P3-3.2] Race Snapshot + Replay（默认关）：阶段边界拍 shadowGit 快照 = 回滚点，
+   *  支持拖动回放与任一点开窗续接；磁盘 7 天滚动清理。 */
+  snapshotReplay: boolean;
+  /** [P3-3.3] Unified Diff Arena 并列棋盘（默认关）：多选手对同一文件产出 unified diff
+   *  并排对照（worktree 模式下取各选手分支改动；否则从产物提取文件级 diff 提示）。 */
+  diffArena: boolean;
+  /** [P3-3.4] 角色库 / 策略模板（默认关）：RoleTuneDialog 演进为可保存、可复用的角色
+   *  策略模板（独立配置引擎/模型），一次配置多次发令。 */
+  roleLibrary: boolean;
+  /** [P3-3.5] 失败续跑可视化时间线（默认关）：把 interrupted 中断恢复做成时间线。 */
+  resumeTimeline: boolean;
 }
 
 export type AppLanguage = 'zh' | 'en';
@@ -1161,6 +1320,10 @@ export interface AppSettings {
   themeMode: ThemeMode;
   language: AppLanguage;
   defaultPermissionMode: PermissionMode;
+  /** 新建会话的初始计划模式开关（true = Plan，false = Agent）—— 与
+   *  SessionMeta.planMode 同构，随会话落盘。antigravity 无真 plan（适配器
+   *  仅记账），后续移除该引擎，此处不做特判。 */
+  defaultPlanMode: boolean;
   sendKey: 'enter' | 'ctrl-enter';
   /** 上下文占用达该百分比时，在回合边界自动压缩；0 = 关闭。默认 90。 */
   autoCompactRatio: number;
@@ -1222,12 +1385,22 @@ export interface AppSettings {
   /** Browser use 全局开关（默认关）：受管 Chrome（独立 user-data-dir）+
    *  浏览器工具以 MCP server 形式喂给各引擎；UI 入口按此开关显隐。 */
   browserUse: boolean;
+  /** browser use 宿主模式（默认受管）：everyday = 复用日常浏览器
+   *  （附加正在运行的 Chrome/Edge，或以其真实 profile 启动）。 */
+  browserUseMode: BrowserUseMode;
   /** Computer use 全局开关（默认关）：UIA 侧车 + SendInput 桌面操作 +
    *  桌面工具以 MCP server 形式喂给各引擎；写动作逐次审批、锁屏拒绝由该模块自带。 */
   computerUse: boolean;
-  /** 控制期间主窗防干扰（默认开）：桌面控制占用期间主窗鼠标穿透，防 agent 的
-   *  click/type 误触本窗；审批等待或 Ctrl+Alt+C 可临时恢复交互。 */
-  computerUseFocusGuard: boolean;
+  /** 桌面萌宠显示模式（overlay 置顶覆盖 / desktop 仅桌面 / off 关闭）。 */
+  pet: PetMode;
+  /** 萌宠窗上次拖动/吸附的位置（绝对屏幕坐标；undefined = 用默认右下角）。 */
+  petPos?: { x: number; y: number };
+  /** 视觉 MCP（Vision Bridge）：给纯文本模型提供图片转写能力。启用后：
+   *  勾选引擎的会话发图片附件时自动先经视觉模型（默认 MiniMax-M3）转写为
+   *  文字描述再发给引擎；同时把 cyberslots-vision MCP server 注入勾选引擎
+   *  供模型主动看图。baseUrl/apiKey 显式用户配置；apiKey 明文存本机
+   *  settings.json（留空回退环境变量 MINIMAX_API_KEY）。全按用户配置执行。 */
+  vision: VisionSettings;
   /** navigate 域名白名单（小写主机名，支持 `*.example.com` 后缀匹配）：
    *  名单内导航按当前 PermissionMode 放行，名单外强制审批。 */
   browserNavWhitelist: string[];
@@ -1250,12 +1423,46 @@ export interface AppSettings {
   /** skill 管理器 feature flag（默认开）：关闭 = 不执行投影/清理写操作，
    *  已存在的投影保持原状（回滚路径：开 flag 后一键清理）。 */
   skillManager: boolean;
+  /** [P1-1.1] Quick Open 全局检索（默认关）：Ctrl/Cmd+P 弹层，fuse.js 模糊匹配
+   *  会话标题/文件名/agent 名/命令；索引超限时 100ms 防抖 + 后台预建。关 flag 即回退现有面板。 */
+  quickOpen: boolean;
+  /** Quick Open 检索索引上限（会话/条目数）；超过该值索引后台预建 + 100ms 防抖。 */
+  quickOpenIndexLimit: number;
+  /** [P1-1.2] AI Vault 会话历史库 + 续跑（默认关）：后台 lazy 扫描 codex/claude/kimi/
+   *  opencode 会话 jsonl → 本地索引，新增历史会话可检索命中并可一键续接；
+   *  启动不被扫描阻塞；索引可增量重建；模块独立、关闭即退化。 */
+  aiVault: boolean;
+  /** [P2-2.1] Budget Guard 成本预算熔断（默认关）：赛事/Mission 级 USD 上限，超阈值热切
+   *  降档（强制 plan），估算 ±20% 标注；可关闭，不影响未设限会话。 */
+  budgetGuard: boolean;
+  /** [P2-2.2] CyberSlots CLI 最小集（默认关）：`race start` / `session new` / `mission list` /
+   *  `cron run` 等最小子命令经收件箱驱动主程序；GUI 行为不变，CLI 为可选入口整体可关。 */
+  cliEnabled: boolean;
+  /** [P2-2.3] 外部触发 external-job-mappers（默认关）：webhook / 文件 watch / 自定义 HTTP
+   *  触发已配置赛马/Mission；严格鉴权、默认 dry-run，关闭即断网降级。 */
+  externalTriggers: boolean;
+  /** [P2-2.4] 通知聚合 / 未读中心（默认关）：任务类通知 + 完成/提问聚合页，点击定位会话；
+   *  可关闭聚合只保留桌面通知。 */
+  notifyCenter: boolean;
+  /** [P2-2.5] Agent 状态感知 / AI 合成标题增强（默认关）：引擎不可实时感知时展示稳定状态
+   *  摘要与工作指示（各引擎薄封装）；不改变引擎侧行为。 */
+  agentStatus: boolean;
+  /** [P4-4.1] 终端滚动历史落盘（轻量，默认关）：xterm 滚动缓冲增量落盘 userData，重开还原；
+   *  WebGL / daemon 常驻 PTY 属大架构改造，不随此开关推进。 */
+  terminalScrollback: boolean;
+  /** 程序日志保留时长（天）：早于该时长的 main-/renderer- 分片在启动与
+   *  设置变更时自动清理，避免占用过多磁盘空间。默认 14，范围 1–365。 */
+  logRetentionDays: number;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */
 export interface EngineDefaults {
   modelId?: string;
   effort?: string;
+  /** 引擎级系统提示词（追加语义；claude/omp 走 --append-system-prompt、
+   *  codex 合并进 developer_instructions；kimi/opencode 无真注入面 → 降级
+   *  首条用户消息拼接，恢复会话不重复）。 */
+  systemPrompt?: string;
 }
 
 // ------------------------------------------------------------ cron tasks
@@ -1263,12 +1470,42 @@ export interface EngineDefaults {
 export interface CronTask {
   id: string;
   name: string;
-  /** Standard 5-field cron: `min hour day-of-month month day-of-week`. */
+  /** Standard 5-field cron: `min hour day-of-month month day-of-week`.
+   *  Legacy single-schedule field — new tasks use `crons` (crons[0] mirror). */
   cron: string;
+  /**
+   * 该任务的全部触发点（每个都是 5 段 cron，任一时间点命中即触发一次；
+   * 创建/编辑时经可视化面板产出）。空时回落单个 `cron`（旧任务兼容）。
+   */
+  crons?: string[];
   prompt: string;
   engine: EngineId;
   /** Working directory ('' = headless chat session in a scratch dir). */
   cwd: string;
+  /** 会话默认模型（'' = 跟随引擎默认模型）；可覆盖每引擎默认。 */
+  modelId?: string;
+  /** 会话思考深度（跟随该任务选定的引擎+模型思考档位；undefined = 跟随引擎当前档）。 */
+  effort?: string;
+  /** 绑定命名工作区（多根目录）；与 cwd 互斥，创建时按工作区首根解析。 */
+  workspaceId?: string;
+  /** 触发时随 prompt 附带的附件（绝对路径，含图片等；保存时已复制到
+   *   userData/cron-attachments/<taskId>/ 下的持久副本）。 */
+  attachments?: string[];
+  /**
+   * 绑定到的对话会话（会话内定时任务）。设置后触发时在「该对话」里继续
+   * prompt，沿用该会话的引擎/模型/思考/工作目录（而非任务自身字段），
+   * 上下文延续；无该字段 = 独立任务，每次新建无头会话。
+   */
+  sessionId?: string;
+  /**
+   * 一次性任务：到该时刻（毫秒时间戳）触发一次后按 onceAfter 处理，与
+   * crons 互斥 —— 设置后 cron/crons 存空串/空数组。已到期且 enabled 的
+   * 任务在 tick 时立即补触发（应用关闭错过时刻的兜底）；绑定会话忙碌时
+   * 顺延重试、不消耗；手动「立即运行」不消耗计划。
+   */
+  onceAt?: number;
+  /** 一次性任务触发后的去向：disable=自动停用保留记录（默认）；delete=自动删除。 */
+  onceAfter?: 'disable' | 'delete';
   enabled: boolean;
   createdAt: number;
   lastRunAt?: number;

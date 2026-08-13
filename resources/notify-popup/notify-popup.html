@@ -1,0 +1,213 @@
+<!doctype html>
+<!-- 通知弹窗：失焦时替代 OS toast 的品牌化悬浮窗（自包含，不经渲染层构建）。 -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  /* 浅色（默认） */
+  :root {
+    --bg-panel: #f9f6ea;
+    --bg-hover: #f4f0e1;
+    --ink: #37352f;
+    --ink-soft: #6f6c64;
+    --ink-faint: #9b978c;
+    --line: #e9e4d3;
+    --accent: #96721f;
+    --ok: #3a8f5f;
+    --err: #c5493f;
+  }
+  /* 暗色 */
+  [data-mode='dark'] {
+    --bg-panel: #242220;
+    --bg-hover: #2c2a27;
+    --ink: #cecdc3;
+    --ink-soft: #a8a49b;
+    --ink-faint: #84817a;
+    --line: #34312e;
+    --accent: #96721f;
+    --ok: #66a06b;
+    --err: #d14d41;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  body { padding: 8px; /* 阴影溢出空间 */ }
+  .card {
+    position: relative;
+    width: 360px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: var(--bg-panel);
+    box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -4px rgba(0,0,0,0.1);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    animation: banner-in .3s ease-out;
+    cursor: pointer; /* 整卡可点跳转，品牌头/色条不留死区 */
+  }
+  @keyframes banner-in {
+    from { opacity: 0; transform: translateY(8px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  /* 品牌标识头 */
+  .header {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    padding: 8px 12px;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+  }
+  .header svg { flex-shrink: 0; align-self: center; color: var(--accent); }
+  .header span {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    line-height: 27px;
+    color: var(--ink-faint);
+  }
+  /* 内容行 */
+  .content { display: flex; min-width: 0; flex: 1; }
+  .kind-bar { width: 4px; flex-shrink: 0; }
+  .kind-bar[data-kind="taskComplete"] { background: var(--ok); }
+  .kind-bar[data-kind="question"],
+  .kind-bar[data-kind="goal"]     { background: var(--accent); }
+  .kind-bar[data-kind="error"]    { background: var(--err); }
+  .kind-bar[data-kind="cron"]     { background: var(--ink-faint); }
+  .body-area {
+    flex: 1;
+    padding: 14px 16px;
+    min-width: 0;
+  }
+  .title {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 20px;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .subtitle {
+    font-size: 13px;
+    line-height: 20px;
+    color: var(--ink-soft);
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* 关闭按钮 */
+  .close-btn {
+    position: absolute;
+    right: 8px;
+    top: 8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--ink-faint);
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    padding: 0;
+  }
+  .close-btn:hover { background: var(--bg-hover); color: var(--ink); }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <!-- 品牌标识头 -->
+  <div class="header">
+    <!-- BrandMark 16px 形态（size<20, detailed=false, stroke=1.7）-->
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <rect x="5.42" y="6.52" width="10.36" height="11.56" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.7"/>
+      <rect x="7.4" y="8.3" width="6.4" height="3" rx="0.75" fill="none" stroke="currentColor" stroke-width="1.326"/>
+      <line x1="16.2" y1="12.3" x2="18.8" y2="12.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+      <line x1="18.8" y1="12.3" x2="18.8" y2="7.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+      <circle cx="18.8" cy="6.5" r="1.2" fill="currentColor" stroke="none"/>
+    </svg>
+    <span>CyberSlots</span>
+  </div>
+  <!-- 内容行：色条 + 文字 -->
+  <div class="content">
+    <div class="kind-bar" id="kindBar"></div>
+    <div class="body-area" id="bodyArea">
+      <div class="title" id="titleEl"></div>
+      <div class="subtitle" id="bodyEl"></div>
+    </div>
+  </div>
+  <!-- 关闭按钮 -->
+  <button class="close-btn" id="closeBtn">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+    </svg>
+  </button>
+</div>
+<script>
+  var AUTO_DISMISS_MS = 4500;  // 无交互时的自动消失时间
+  var LEAVE_DISMISS_MS = 1500; // 悬停暂停后鼠标移出的消失延迟
+  var timer = 0;
+  var hovering = false;
+  var titleEl = document.getElementById('titleEl');
+  var bodyEl = document.getElementById('bodyEl');
+  var kindBar = document.getElementById('kindBar');
+  var card = document.getElementById('card');
+
+  function dismiss() {
+    clearTimeout(timer);
+    if (window.notifyPopupAPI) window.notifyPopupAPI.dismiss();
+  }
+
+  document.getElementById('closeBtn').addEventListener('click', function (e) {
+    e.stopPropagation();
+    dismiss();
+  });
+
+  // 整卡可点定位会话（品牌头/色条不再是死区）；关闭按钮已 stopPropagation。
+  card.addEventListener('click', function () {
+    clearTimeout(timer);
+    if (window.notifyPopupAPI) window.notifyPopupAPI.pick();
+  });
+
+  // 悬停暂停自动消失（对齐原生 toast 行为），移出后短延迟再关；
+  // 同时消除「自动关闭与点击撞车导致点击被静默吞掉」的边界竞态。
+  card.addEventListener('mouseenter', function () {
+    hovering = true;
+    clearTimeout(timer);
+  });
+  card.addEventListener('mouseleave', function () {
+    hovering = false;
+    clearTimeout(timer);
+    timer = setTimeout(dismiss, LEAVE_DISMISS_MS);
+  });
+
+  if (window.notifyPopupAPI) {
+    window.notifyPopupAPI.onShow(function (data) {
+      // 主题
+      document.documentElement.dataset.mode = data.theme || 'light';
+      // 内容
+      titleEl.textContent = data.title || '';
+      bodyEl.textContent = data.body || '';
+      bodyEl.style.display = data.body ? '' : 'none';
+      // 语义色条
+      kindBar.dataset.kind = data.kind || 'cron';
+      // 重播入场动画
+      card.style.animation = 'none';
+      void card.offsetHeight; // reflow
+      card.style.animation = '';
+      // 自动消失（悬停中不重新计时，由 mouseleave 接管）
+      if (!hovering) {
+        clearTimeout(timer);
+        timer = setTimeout(dismiss, AUTO_DISMISS_MS);
+      }
+    });
+  }
+</script>
+</body>
+</html>

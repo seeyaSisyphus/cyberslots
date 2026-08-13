@@ -18,7 +18,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { basename, extname } from 'node:path';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, extname, join } from 'node:path';
 
 import WebSocket from 'ws';
 
@@ -45,6 +47,15 @@ type Json = Record<string, unknown>;
 
 const WS_RECONNECT_MIN_MS = 1_000;
 const WS_RECONNECT_MAX_MS = 10_000;
+
+/** kap-server（kimi web）的 JSON body 上限 = fastify 默认 bodyLimit 1MiB
+ *（服务端未自定义，超限被 50001 Request body is too large 整回合拒收）。
+ *  内联 base64 图片 + 正文共享该配额 —— 预留 ~12% 给信封/thinking/块语法。 */
+const KAP_INLINE_BUDGET = 900 * 1024;
+/** 单个内容块 JSON 语法开销（键名/引号/逗号）的保守估计。 */
+const BLOCK_OVERHEAD = 160;
+/** 超长正文落盘目录的保留期（文件名内嵌时间戳,清扫不依赖 stat）。 */
+const PAYLOAD_RETENTION_MS = 7 * 24 * 3600 * 1000;
 
 /** 已知且刻意不渲染的 KAP 事件 — 不进兼容审计（不是协议漂移）。 */
 const KNOWN_IGNORED_EVENTS = new Set([
@@ -723,6 +734,9 @@ export class KimiKapAdapter implements EngineAdapter {
   // -------------------------------------------------- approvals/questions
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
+    // surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
+    this.turnWatchdog.resume();
     if (this.pendingApprovals.has(requestId)) {
       this.pendingApprovals.delete(requestId);
       const body: Json =
@@ -832,6 +846,7 @@ export class KimiKapAdapter implements EngineAdapter {
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
   }
 
   private async pullQuestions(): Promise<void> {
@@ -878,6 +893,7 @@ export class KimiKapAdapter implements EngineAdapter {
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
   }
 
   // ------------------------------------------------------------ WS stream
@@ -1523,34 +1539,65 @@ export class KimiKapAdapter implements EngineAdapter {
     if (goal) this.emitGoal(goal);
   }
 
-  /** 附件装配：图片内联 base64（KAP image 块）；其余文件经 POST /files
-   *  真上传拿 file_id 进模型附件通道；上传/读取失败退化为路径附注
+  /** 附件装配：图片默认内联 base64（KAP image 块）；会撑破
+   *  KAP_INLINE_BUDGET（kap-server fastify 默认 1MiB JSON body 上限，超限
+   *  50001 整回合拒收）的图片改走 POST /files 真上传 + {kind:'file', file_id}
+   *  引用 —— 服务端 resolvePromptMediaFiles 对 file 引用与内联 base64 走同一条
+   *  compressImageForModel 管线（同模型限额、同原件留存），模型收到的像素完全
+   *  一致、零精度损失，而 multipart 通道上限 50MB 远高于 1MiB。其余文件同样经
+   *  POST /files 上传进模型附件通道；上传/读取失败退化为路径附注
    *（kimi 文件工具接受绝对路径，兜底不丢信息）。 */
   private async buildContent(text: string, attachments?: string[]): Promise<Json[]> {
     const blocks: Json[] = [];
     const notes: string[] = [];
+    const bodyText = await this.spillOversizedText(text);
+    let remaining = KAP_INLINE_BUDGET - Buffer.byteLength(bodyText, 'utf8') - BLOCK_OVERHEAD;
     for (const path of attachments ?? []) {
       const mime = inlineImageMime(path);
       if (mime) {
+        let bytes: Buffer | undefined;
         try {
-          blocks.push({
-            type: 'image',
-            source: { kind: 'base64', media_type: mime, data: readFileSync(path).toString('base64') },
-          });
-          continue;
+          bytes = readFileSync(path);
         } catch {
           /* 读失败 → 退化路径附注 */
+        }
+        if (bytes) {
+          const inlineCost = Math.ceil((bytes.length * 4) / 3) + BLOCK_OVERHEAD;
+          if (inlineCost <= remaining) {
+            blocks.push({
+              type: 'image',
+              source: { kind: 'base64', media_type: mime, data: bytes.toString('base64') },
+            });
+            remaining -= inlineCost;
+            continue;
+          }
+          // 大图不占 JSON body 配额：上传后按 file_id 引用（见函数头注释）。
+          try {
+            const meta = await this.uploadFile(path);
+            const block: Json = { type: 'image', source: { kind: 'file', file_id: meta.id } };
+            blocks.push(block);
+            remaining -= JSON.stringify(block).length;
+            log.debug('engine.kimi', 'image over KAP inline budget — sent as uploaded file ref', {
+              kb: Math.ceil(bytes.length / 1024),
+              name: basename(path),
+            });
+            continue;
+          } catch (err) {
+            compatAudit.record('kimi', 'rejected-method', 'kap files upload', errorMessage(err));
+          }
         }
       } else {
         try {
           const meta = await this.uploadFile(path);
-          blocks.push({
+          const block: Json = {
             type: 'file',
             file_id: meta.id,
             name: meta.name,
             media_type: meta.media_type,
             size: meta.size,
-          });
+          };
+          blocks.push(block);
+          remaining -= JSON.stringify(block).length;
           continue;
         } catch (err) {
           compatAudit.record('kimi', 'rejected-method', 'kap files upload', errorMessage(err));
@@ -1558,11 +1605,51 @@ export class KimiKapAdapter implements EngineAdapter {
       }
       notes.push(`[附件] ${path}`);
     }
-    const fullText = notes.length ? `${text}\n\n${notes.join('\n')}` : text;
-    // ???????kimi ACP Internal error / codex ?? 400 ?????
-    // KAP content ? min(1)????/????????????????????
+    const fullText = notes.length ? `${bodyText}\n\n${notes.join('\n')}` : bodyText;
+    // 空文本也要保留 text 块 —— KAP content 有 min(1) 校验；纯附件消息没有
+    // text 块曾被 kimi ACP / codex 侧拒收（Internal error / 400），不省这一块。
     if (fullText.trim() || blocks.length === 0) blocks.unshift({ type: 'text', text: fullText });
     return blocks;
+  }
+
+  /** 正文本身超配额（粘贴大段日志等）：整体落盘临时文件、正文换成读取指引 ——
+   *  kimi 读文件工具支持绝对路径 + 分页（FS_READ_MAX_BYTES 10MB/页），信息零损失；
+   *  直接硬发只会被 50001 整回合拒收。写盘失败按原文发，让服务端错误如实暴露。 */
+  private async spillOversizedText(text: string): Promise<string> {
+    const bytes = Buffer.byteLength(text, 'utf8');
+    if (bytes <= KAP_INLINE_BUDGET - BLOCK_OVERHEAD) return text;
+    let file: string;
+    try {
+      const dir = join(tmpdir(), 'cyberslots-kap-payloads');
+      await mkdir(dir, { recursive: true });
+      this.sweepPayloadDir(dir);
+      file = join(dir, `prompt-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
+      await writeFile(file, text, 'utf8');
+    } catch {
+      // 写盘失败按原文发，让服务端错误如实暴露。
+      return text;
+    }
+    const kb = Math.ceil(bytes / 1024);
+    log.info('engine.kimi', 'prompt text over KAP inline budget — spilled to file', { kb, path: file });
+    return L(
+      `【完整消息已写入本地文件】本条消息约 ${kb}KB，超出 kimi 单条消息上限。请先用读取文件工具完整阅读 ${file}（内容较长时务必分页读完），再严格按其中的要求执行。`,
+      `[Full message written to a local file] This message (~${kb}KB) exceeds kimi's per-message limit. Read ${file} in full with the file-read tool first (page through to the end), then follow its instructions.`,
+    );
+  }
+
+  private payloadSwept = false;
+
+  /** payload 临时目录过期清扫（每实例一次，fire-and-forget；文件名内嵌时间戳）。 */
+  private sweepPayloadDir(dir: string): void {
+    if (this.payloadSwept) return;
+    this.payloadSwept = true;
+    const cutoff = Date.now() - PAYLOAD_RETENTION_MS;
+    void (async () => {
+      for (const name of await readdir(dir).catch(() => [] as string[])) {
+        const ts = Number(/^prompt-(\d+)-/.exec(name)?.[1]);
+        if (ts && ts < cutoff) await rm(join(dir, name), { force: true }).catch(() => undefined);
+      }
+    })().catch(() => undefined);
   }
 
   /** multipart 上传（字段名 file，@fastify/multipart 单文件）→ FileMeta

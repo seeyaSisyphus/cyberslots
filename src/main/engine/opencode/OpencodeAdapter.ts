@@ -35,6 +35,7 @@ import { log } from '../../log/logger';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
+import { opencodeFetch, opencodeFetchWithTimeout } from './opencodeHttp';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 
 type Json = Record<string, unknown>;
@@ -97,9 +98,8 @@ function permissionOptions(): PermissionOptionView[] {
 }
 
 /** 已知且刻意不渲染的 SSE 事件/part 类型 — 不进兼容审计。 */
-const KNOWN_IGNORED_SSE = new Set(['session.status', 'session.diff', 'session.updated', 'message.part.removed', 'message.removed']);
+const KNOWN_IGNORED_SSE = new Set(['session.status', 'session.diff', 'session.updated', 'message.part.removed', 'message.removed', 'message.part.delta']);
 const KNOWN_IGNORED_PARTS = new Set(['step-start', 'snapshot', 'patch', 'file']);
-
 export class OpencodeAdapter implements EngineAdapter {
   private sessionID = '';
   private turnId = 0;
@@ -117,6 +117,10 @@ export class OpencodeAdapter implements EngineAdapter {
   /** 活性看门狗：回合内连续 N 分钟零会话 SSE 事件判僵死（abort 唤回→重启共享 server）。 */
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
+  /** 用户主动点停止 → cancel() 置 true，finishTurn 据此区分 cancelled vs error
+   *  （opencode abort 后 SSE 流报 error → idle，仅看 turnHadError 无法分辨
+   *  「引擎自身报错」与「用户主动中止后引擎报错」）。 */
+  private cancelRequested = false;
   private turnStartedAt = 0;
   /** partID → 已下发字符数（part.updated 全量快照 → 自算增量）。 */
   private readonly partSent = new Map<string, number>();
@@ -168,6 +172,28 @@ export class OpencodeAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     this.emit({ type: 'session.status', status: 'starting' });
+    // 启动链路含多个 await 长阻塞阶段（host.ensure / providers catalog 拉取 /
+    // 首次建会话），且 UI 在 start() resolve 前停在「启动中」。若某一环挂起，
+    // 由外层 deadline 兜底：超时杀掉进程，避免僵尸 serve 毒害后续会话。
+    return withDeadline(
+      this.startInner(),
+      OPENCODE_START_DEADLINE_MS,
+      () => {
+        // 杀掉僵尸 serve（否则端口/会话状态残留会毒害后续会话）；下次
+        // startInner 的 host.ensure() 会重新 spawn。
+        this.host.stop();
+        return new Error(
+          L(
+            `opencode 启动超时（${OPENCODE_START_DEADLINE_MS / 1000}s），已重启服务，请重试`,
+            `opencode startup timed out (${OPENCODE_START_DEADLINE_MS / 1000}s), server restarted - please retry`,
+          ),
+        );
+      },
+    );
+  }
+
+  /** start() 阻塞启动主线（交由外层 deadline 兜底超时）。 */
+  private async startInner(): Promise<{ engineSessionId: string }> {
     await this.host.ensure();
     this.hostExitUnsub = this.host.onExit(() => {
       if (this.disposed) return;
@@ -175,7 +201,7 @@ export class OpencodeAdapter implements EngineAdapter {
         // 回合进行中服务器停机 = 真错误：报错 + 结束等待防队列卡死。
         this.emit({ type: 'error', source: 'engine', message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)') });
         this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
-        this.finishTurn('error');
+        this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
       } else {
         // 空闲时停机（如强制刷新模型目录重启 serve）= 懒唤醒态，
         // 非错误 —— 下次 prompt 的 ensureLive 自动重连续接。
@@ -263,8 +289,8 @@ export class OpencodeAdapter implements EngineAdapter {
     const { fileParts, pathNotes } = this.buildAttachmentParts(attachments);
     let full = text;
     if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
-    // ? text part ???????????????????????????
-    // ???????? part ??????????????????????
+    // text part 作为首个 part 无条件补齐：无附件时也至少保留一个 text part，
+    // 引擎按首个 text part 作答（parts 为空会导致请求没有任何可执行内容）。
     const parts: Json[] = [...fileParts];
     if (full.trim() || parts.length === 0) parts.unshift({ type: 'text', text: full });
 
@@ -380,6 +406,7 @@ export class OpencodeAdapter implements EngineAdapter {
   private async runTurn(path: string, body: Json): Promise<void> {
     const turnId = ++this.turnId;
     this.turnHadError = false;
+    this.cancelRequested = false;
     this.splitter.reset();
     this.turnTokens = undefined;
     this.turnCost = 0;
@@ -396,13 +423,11 @@ export class OpencodeAdapter implements EngineAdapter {
       void this.api(path, { method: 'POST', body: JSON.stringify(body) })
         .then((res) => {
           if (!res.ok) {
-            this.emit({ type: 'error', turnId, source: 'engine', message: L(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`) });
-            this.finishTurn('error');
+            this.reportTurnChannelFailure(turnId, 'engine', L(`发送失败 (HTTP ${res.status})`, `Send failed (HTTP ${res.status})`));
           }
         })
         .catch((err) => {
-          this.emit({ type: 'error', turnId, source: 'client', message: `${L('发送失败', 'Send failed')}: ${errMsg(err)}` });
-          this.finishTurn('error');
+          this.reportTurnChannelFailure(turnId, 'client', `${L('发送失败', 'Send failed')}: ${errMsg(err)}`);
         });
       await done;
     } finally {
@@ -412,8 +437,22 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
-  /** 看门狗火灾 = server 连续 min 分钟无本会话 SSE 事件。abort 是裸 fetch
-   *（无超时，server 僵死时自身会挂）→ fire-and-forget；宽限未收尾重启共享 serve。 */
+  /** POST message 通道失败：回合成败由 SSE session.idle 单独决定，POST 通道只是
+   *  错误通道（文件头注释）。这里不提前报错/收尾 —— 历史实证（08-12 日志 78/78 报错
+   *  session 全部「prompt turn completed」，无一真中断）：长回合末尾 opencode server
+   *  的静默收尾期（~16s，只发无 sessionID 的心跳，hub 在 dispatch 丢弃、不刷新
+   *  session 活性）被旧「SSE 静默 10s」活性判定误判成真断连，把已成功回合误报
+   *  「发送失败」。真失败/僵死/崩溃由 session.error / turnWatchdog / host.onExit
+   *  三路独立兜底（各自都会 finishTurn 收尾），无需此处提前收尾。仅留 debug 日志。 */
+  private reportTurnChannelFailure(turnId: number, source: 'engine' | 'client', message: string): void {
+    log.debug('engine.opencode', 'message POST channel failed — ignored (SSE owns turn end)', {
+      turnId, sessionId: this.sessionID, source, message,
+    });
+  }
+
+  /** 看门狗火灾 = server 连续 min 分钟无本会话 SSE 事件。abort 走 opencodeFetch
+   *（headersTimeout/bodyTimeout=0，server 僵死不响应时自身会挂起）→ fire-and-forget
+   *（不 await 不阻塞主流程）；宽限未收尾重启共享 serve。 */
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnDone) return;
     log.warn('engine.opencode', 'turn watchdog fired — no SSE activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
@@ -423,7 +462,9 @@ export class OpencodeAdapter implements EngineAdapter {
       source: 'client',
       message: L(`opencode 回合无响应（${min} 分钟无活动），已中止`, `opencode turn unresponsive (no activity for ${min} min) — aborted`),
     });
-    void this.cancel().catch(() => undefined);
+    // 看门狗中止 ≠ 用户主动停止：直接 abort 不设 cancelRequested，
+    // 赛马编排器可对此类瞬时错误自动重试。
+    void this.sendAbort().catch(() => undefined);
   }
 
   /** 重启共享 serve 进程：host 懒重启 + 会话服务端持久化（ensureLive 原 id
@@ -436,12 +477,21 @@ export class OpencodeAdapter implements EngineAdapter {
 
   async cancel(): Promise<void> {
     if (!this.sessionID) return;
+    // 标记用户主动中止：finishTurn 据此发 'cancelled' 而非 'error'，
+    // 赛马编排器不对 cancelled 自动重试。
+    this.cancelRequested = true;
     // 挂起权限先拒掉：abort 停回合后若还挂着 permission，服务端可能继续等
     // 应答（曾现「停止没反应」）。reject 让引擎立刻收掉当前等待。
     // 不传 optionId：服务端收到 reject，UI 侧按「已取消」收卡。
     for (const requestId of [...this.pendingPermissions]) this.answerPermission(requestId);
     // 提问卡同理（answerPermission(undefined) → 整单 POST reject 收尾）。
     for (const requestId of [...this.questionSteps.keys()]) this.answerPermission(requestId);
+    await this.sendAbort();
+  }
+
+  /** 裸 abort：只发 HTTP 请求，不设 cancelRequested（看门狗/内部重用）。 */
+  private async sendAbort(): Promise<void> {
+    if (!this.sessionID) return;
     await this.api(`/session/${this.sessionID}/abort`, { method: 'POST', body: '{}' });
   }
 
@@ -470,6 +520,9 @@ export class OpencodeAdapter implements EngineAdapter {
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
+    // surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
+    this.turnWatchdog.resume();
     // question.asked 子问题卡 → 提问流记账（选项 label 或 note 原文）。
     const step = this.questionSteps.get(requestId);
     if (step) {
@@ -543,6 +596,7 @@ export class OpencodeAdapter implements EngineAdapter {
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
   }
 
   /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单 POST reject（工具
@@ -693,7 +747,9 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       case 'session.idle':
         // 回合结束的唯一 resolve 信号（探针实测 error → idle 顺序）。
-        this.finishTurn(this.turnHadError ? 'error' : 'end_turn');
+        // cancelRequested = 用户主动中止：统一报 cancelled（即使 abort 途中
+        // 引擎报了 error 事件），赛马编排器据此不自动重试。
+        this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
         return;
       case 'session.compacted': {
         // 压缩完成（手动 summarize 或引擎 overflow 自动压缩，实测 1.18.9 均推送）：
@@ -753,6 +809,7 @@ export class OpencodeAdapter implements EngineAdapter {
           options: permissionOptions(),
         });
         this.emit({ type: 'session.status', status: 'awaiting' });
+        this.turnWatchdog.pause();
         return;
       }
       case 'question.asked': {
@@ -999,15 +1056,21 @@ export class OpencodeAdapter implements EngineAdapter {
   }
 
   private async api(path: string, init?: { method?: string; body?: string }): Promise<{ ok: boolean; status: number; json: unknown }> {
-    const res = await fetch(`${this.host.url}${path}`, {
-      method: init?.method ?? 'GET',
-      body: init?.body,
-      headers: {
-        Accept: 'application/json',
-        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-        ...this.host.headers(this.opts.cwd),
+    // 控制类短请求统一加超时（建会话 / 恢复验证 / 命令清单等）：server 失联挂起
+    // 时不再让 UI 永久转圈；回合长连接（message / command / SSE）不受此限。
+    const res = await opencodeFetchWithTimeout(
+      `${this.host.url}${path}`,
+      {
+        method: init?.method ?? 'GET',
+        body: init?.body,
+        headers: {
+          Accept: 'application/json',
+          ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+          ...this.host.headers(this.opts.cwd),
+        },
       },
-    });
+      OPENCODE_CONTROL_TIMEOUT_MS,
+    );
     let json: unknown;
     try {
       json = await res.json();
@@ -1019,6 +1082,26 @@ export class OpencodeAdapter implements EngineAdapter {
 }
 
 // ------------------------------------------------------------------ utils
+
+const OPENCODE_START_DEADLINE_MS = 45_000;
+const OPENCODE_CONTROL_TIMEOUT_MS = 15_000;
+
+/** 给 Promise 加硬性 deadline：超时执行 onTimeout 生成错误并拒绝，防止调用方永久挂起。 */
+function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(onTimeout()), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
 
 function mapToolKind(tool: string): string {
   const t = tool.toLowerCase();
@@ -1089,5 +1172,16 @@ function firstString(...vals: unknown[]): string | undefined {
 }
 
 function errMsg(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  if (!(err instanceof Error)) return String(err);
+  // undici 网络层错误只报 "fetch failed"，真实原因（ECONNRESET / socket hang up /
+  // 超时等）藏在 err.cause —— 逐层展开让日志可诊断。
+  const parts: string[] = [];
+  let cur: unknown = err;
+  const seen = new Set<unknown>();
+  while (cur instanceof Error && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur.message) parts.push(cur.message);
+    cur = cur.cause;
+  }
+  return parts.join(' ← ') || err.message;
 }

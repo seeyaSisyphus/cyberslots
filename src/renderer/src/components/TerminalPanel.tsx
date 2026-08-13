@@ -10,12 +10,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
 import { MessageSquarePlus } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { TerminalLinkProvider } from './terminalLinks';
 
 /** 选区浮动按钮的定位快照（相对根容器）。 */
 interface SelBtnState {
@@ -132,8 +132,9 @@ export default function TerminalPanel({
     // URL 可点击：hover 下划线高亮 + 点击经 window.open → 主进程
     // setWindowOpenHandler 拦截 → shell.openExternal 交系统浏览器。
     // 只放行 http/https，与主进程外链规则一致。
-    term.loadAddon(
-      new WebLinksAddon((_e, uri) => {
+    // 支持视觉折行与硬换行断行的 URL（见 terminalLinks.ts）
+    term.registerLinkProvider(
+      new TerminalLinkProvider(term, (_e, uri) => {
         if (/^https?:\/\//i.test(uri)) window.open(uri, '_blank', 'noopener');
       }),
     );
@@ -203,8 +204,21 @@ export default function TerminalPanel({
       if (!text) return;
       void navigator.clipboard.writeText(text).catch(() => undefined);
     };
+    const pasteClipboard = (): void => {
+      void navigator.clipboard.readText().then((text) => {
+        if (text) term.paste(text);
+      }).catch(() => undefined);
+    };
     term.attachCustomKeyEventHandler((e) => {
-      const isC = e.key.toLowerCase() === 'c';
+      if (e.type !== 'keydown') return true;
+      const key = e.key.toLowerCase();
+      // Ctrl+Shift+V → 粘贴（对称 Ctrl+Shift+C 复制）。
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && key === 'v') {
+        pasteClipboard();
+        return false;
+      }
+      // Ctrl+C / Ctrl+Shift+C → 复制（有选区时拦截，无选区放行 ^C 给 shell）。
+      const isC = key === 'c';
       if (!e.ctrlKey || e.altKey || e.metaKey || !isC) return true;
       if (e.shiftKey) {
         if (term.hasSelection()) copySelection();
@@ -216,6 +230,20 @@ export default function TerminalPanel({
       }
       return true; // 无选区时放行 ^C 给 shell
     });
+
+    // 右键粘贴：与 Windows Terminal / VS Code 终端行为一致 ——
+    // 有选区时右键复制并清选区，无选区时右键粘贴剪贴板。
+    const onContextMenu = (e: MouseEvent): void => {
+      e.preventDefault();
+      if (term.hasSelection()) {
+        copySelection();
+        term.clearSelection();
+      } else {
+        pasteClipboard();
+      }
+    };
+    const termEl = term.element;
+    termEl?.addEventListener('contextmenu', onContextMenu);
 
     // 后端 PTY：确保存在（cwd = 该 tab 选定目录）+ 订阅输出流（仅本 tab id）。
     void window.cyberslots.terminalCreate(termId, cwd);
@@ -255,6 +283,7 @@ export default function TerminalPanel({
       offResize.dispose();
       offData();
       inputDisp.dispose();
+      termEl?.removeEventListener('contextmenu', onContextMenu);
       termRef.current = null;
       term.dispose();
       // 后端 shell 保留（不 dispose）—— 关 tab 时由 store.removeTerminal 收尾。
@@ -280,7 +309,9 @@ export default function TerminalPanel({
   };
 
   return (
-    <div ref={rootRef} className={`${hidden ? 'hidden' : 'flex'} relative min-h-0 shrink-0 flex-col bg-bg-input`} style={{ width }}>
+    // hidden↔visible 切换时 panel-in 重播：每次唤起终端 tab 都有滑入动画
+    // （display:none→flex 会重新触发 animation）。
+    <div ref={rootRef} className={`${hidden ? 'hidden' : 'panel-in flex'} relative min-h-0 shrink-0 flex-col bg-bg-input`} style={{ width }}>
       {/* xterm 挂载点：内边距留一点，背景由主题变量驱动 */}
       <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden px-2 py-1.5" />
       {selBtn && (

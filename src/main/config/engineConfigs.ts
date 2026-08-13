@@ -192,7 +192,10 @@ export function readCodexConfig(): CodexConfigSnapshot {
     snap.reasoningEffort = str(doc.model_reasoning_effort);
     snap.activeProvider = str(doc.model_provider);
     const catalogRef = str(doc.model_catalog_json);
-    if (catalogRef) snap.catalogModels = readCodexCatalog(home, catalogRef);
+    if (catalogRef) {
+      snap.catalogRef = catalogRef;
+      snap.catalogModels = readCodexCatalog(home, catalogRef);
+    }
     const providers = (doc.model_providers ?? {}) as Record<string, Json>;
     for (const [id, p] of Object.entries(providers)) {
       const envKey = str(p.env_key);

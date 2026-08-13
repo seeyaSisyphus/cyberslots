@@ -3,7 +3,7 @@
  * then Chat (no workspace) or Work (bound to a project folder).
  */
 
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FolderGit2, FolderOpen, MessageCircle, Layers } from 'lucide-react';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
@@ -14,6 +14,27 @@ import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from 
 import { BrandHero, BrandSpinner } from './brand';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
+
+/** Derive unique project directories from sessions (same logic as sidebar groupSessions). */
+function useProjects(): Array<{ cwd: string; name: string }> {
+  const sessions = useChatStore((s) => s.sessions);
+  const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
+  return useMemo(() => {
+    const wsIds = new Set(workspaces.map((w) => w.id));
+    const seen = new Set<string>();
+    const latest = new Map<string, number>();
+    for (const s of sessions) {
+      if (s.raceId || s.sidechat) continue;
+      if (s.chatMode !== 'work') continue;
+      if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
+      seen.add(s.cwd);
+      latest.set(s.cwd, Math.max(latest.get(s.cwd) ?? 0, s.updatedAt));
+    }
+    return [...seen]
+      .map((cwd) => ({ cwd, name: cwd.split(/[\\/]/).pop() ?? cwd }))
+      .sort((a, b) => (latest.get(b.cwd) ?? 0) - (latest.get(a.cwd) ?? 0));
+  }, [sessions, workspaces]);
+}
 
 export default function NewSessionView(): JSX.Element {
   const t = useT();
@@ -59,12 +80,13 @@ export default function NewSessionView(): JSX.Element {
     if (folder) await start(folder);
   };
 
+  const projects = useProjects();
+
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-6 px-8">
-      <div className="flex flex-col items-center gap-2">
-        {/* 品牌主视觉：拉霸仪式循环 —— 拉一把，开新局 */}
-        <BrandHero size={72} />
-        <h1 className="text-xl font-semibold">{t('newSessionTitle')}</h1>
+    <div className="view-enter flex h-full flex-col items-center justify-center gap-4 px-8">
+      <div className="flex flex-col items-center gap-1">
+        <BrandHero size={56} />
+        <h1 className="text-lg font-semibold">{t('newSessionTitle')}</h1>
         <p className="text-ui text-ink-soft">{t('newSessionHint')}</p>
       </div>
 
@@ -104,54 +126,76 @@ export default function NewSessionView(): JSX.Element {
         })}
       </div>
 
-      <div className="flex gap-4">
+      <div className="flex gap-3">
         <button
           disabled={creating}
           onClick={() => void start('')}
-          className="flex w-48 flex-col items-center gap-3 rounded-xl border border-line bg-bg-input px-5 py-7 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+          className="flex w-40 flex-col items-center gap-2 rounded-xl border border-line bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
         >
-          <MessageCircle size={22} className="text-accent" />
+          <MessageCircle size={20} className="text-accent" />
           <div className="text-sm font-medium">Chat</div>
-          <div className="text-center text-[12px] leading-5 text-ink-soft">{t('chatCardHint')}</div>
+          <div className="text-center text-[11px] leading-4 text-ink-soft">{t('chatCardHint')}</div>
         </button>
         <button
           disabled={creating}
           onClick={() => void pickFolder()}
-          className="flex w-48 flex-col items-center gap-3 rounded-xl border border-line bg-bg-input px-5 py-7 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+          className="flex w-40 flex-col items-center gap-2 rounded-xl border border-line bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
         >
-          <FolderOpen size={22} className="text-accent" />
+          <FolderOpen size={20} className="text-accent" />
           <div className="text-sm font-medium">Project</div>
-          <div className="text-center text-[12px] leading-5 text-ink-soft">{t('workCardHint')}</div>
+          <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workCardHint')}</div>
         </button>
         <button
           disabled={creating}
-          onClick={() => setWsDialogOpen(true)}
-          className="flex w-48 flex-col items-center gap-3 rounded-xl border border-line bg-bg-input px-5 py-7 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+          onClick={() => void setWsDialogOpen(true)}
+          className="flex w-40 flex-col items-center gap-2 rounded-xl border border-line bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
         >
-          <Layers size={22} className="text-accent" />
+          <Layers size={20} className="text-accent" />
           <div className="text-sm font-medium">Workspace</div>
-          <div className="text-center text-[12px] leading-5 text-ink-soft">{t('workspaceCardHint')}</div>
+          <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workspaceCardHint')}</div>
         </button>
       </div>
 
-      {workspaces.length > 0 && (
-        <div className="flex w-[440px] flex-col gap-1.5">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Workspaces</div>
-          {workspaces.map((w) => (
-            <button
-              key={w.id}
-              disabled={creating}
-              title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
-              onClick={() => void start('', w.id)}
-              className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-input px-4 py-2.5 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50"
-            >
-              <FolderGit2 size={15} className="shrink-0 text-accent" />
-              <span className="min-w-0 flex-1 truncate text-ui font-medium">{w.name}</span>
-              {/* 当前选中引擎无原生多根且工作区是多目录 → 事前提醒伪 workspace */}
-              {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
-              <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
-            </button>
-          ))}
+      {/* ---- PROJECTS 九宫格紧凑小块 + WORKSPACES 合并展示 ---- */}
+      {(projects.length > 0 || workspaces.length > 0) && (
+        <div className="flex w-full max-w-[520px] flex-col gap-3">
+          {projects.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{t('projects')}</div>
+              <div className="grid grid-cols-4 gap-1.5">
+                {projects.map((p) => (
+                  <button
+                    key={p.cwd}
+                    disabled={creating}
+                    title={p.cwd}
+                    onClick={() => void start(p.cwd)}
+                    className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50"
+                  >
+                    {p.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {workspaces.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Workspaces</div>
+              {workspaces.map((w) => (
+                <button
+                  key={w.id}
+                  disabled={creating}
+                  title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
+                  onClick={() => void start('', w.id)}
+                  className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50"
+                >
+                  <FolderGit2 size={14} className="shrink-0 text-accent" />
+                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                  {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
+                  <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

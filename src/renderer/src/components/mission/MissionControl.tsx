@@ -10,6 +10,7 @@ import {
   AlarmClock,
   CircleCheck,
   Inbox,
+  Info,
   LayoutDashboard,
   OctagonX,
   Play,
@@ -25,9 +26,10 @@ import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { raceStageKey, useT } from '../../i18n';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
+import { collapseChainedAncestors } from './collapseChains';
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
-import { fmtEta, nextRunAt } from './cronNext';
+import { fmtEta, nextRunAtAny } from './cronNext';
 import { useEscClose } from '../../hooks/useEscClose';
 
 type ChipId = 'all' | 'projects' | 'chats' | string;
@@ -46,10 +48,38 @@ const DONE_HYDRATE_CAP = 12;
 // 会把 useSyncExternalStore 打进无限循环（同 Sidebar 白屏根因）。
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
+/**
+ * 进行中泳道的稳定排序：只有「新成员」置顶，已在列内的会话保持相对顺序不动。
+ * 并行会话每回合开始的 updatedAt 抖动不再让列内卡片反复换位（滚动阅读不受惊扰）。
+ * 新成员（首次进入本列 / 离开后重新进入）按 updatedAt 降序排在最前，老成员沿用上一次顺序。
+ * 纯函数，prev 取自组件 ref，导出供单测。
+ */
+export function stableRunningOrder(prev: SessionMeta[], next: SessionMeta[]): SessionMeta[] {
+  const nextIds = new Set(next.map((s) => s.id));
+  const kept = prev.filter((s) => nextIds.has(s.id));
+  const keptIds = new Set(kept.map((s) => s.id));
+  const fresh = next
+    .filter((s) => !keptIds.has(s.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...fresh, ...kept];
+}
+
+/**
+ * 最近完成列排序键：按「完成时刻」降序（刚完成的在队首）。
+ * 不能用 updatedAt —— 它会被已读/改名/切模型等展示态操作和祖先链冒泡
+ * 刷新，早完成的会话可能因此被顶到刚完成的之上。completedAt 缺省
+ *（旧数据 / 从未跑完回合）回落 updatedAt。导出供单测。
+ */
+export function byCompletionDesc(a: SessionMeta, b: SessionMeta): number {
+  return (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt);
+}
+
 export default function MissionControl(): JSX.Element {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
   const sending = useChatStore((s) => s.sending);
+  // 主进程侧投递在途（cron/赛马等来源无 sending）——同样归入「进行中」泳道。
+  const dispatching = useChatStore((s) => s.dispatching);
   const cancelling = useChatStore((s) => s.cancelling);
   const lastActivity = useChatStore((s) => s.lastActivity);
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
@@ -63,7 +93,16 @@ export default function MissionControl(): JSX.Element {
 
   // ------------------------------------------------------------ grouping
 
-  const visible = useMemo(() => sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat), [sessions]);
+  // 切引擎 chained 分支“接管”父会话：沿 parentId 链折叠，只显示链上最新叶子。
+  // 否则父子同标题会在看板平铺两张卡，且子分支活动冒泡父 updatedAt，
+  // 让早已完成的父卡顶到「已完成」列顶部、显示「刚刚」。
+  const visible = useMemo(
+    () =>
+      collapseChainedAncestors(
+        sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat),
+      ),
+    [sessions],
+  );
 
   // 宿主对话已归档的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
   const archivedIds = useMemo(() => new Set(sessions.filter((s) => s.archived).map((s) => s.id)), [sessions]);
@@ -86,20 +125,30 @@ export default function MissionControl(): JSX.Element {
     );
   }, [chipFiltered, query, lastActivity]);
 
+  // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
+  // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
+  const runningOrderRef = useRef<SessionMeta[]>([]);
+
   const columns = useMemo(() => {
     const running: SessionMeta[] = [];
     const inbox: SessionMeta[] = [];
+    const interrupted: SessionMeta[] = [];
     const done: SessionMeta[] = [];
     for (const s of filtered) {
       if (s.status === 'awaiting' || s.status === 'error') inbox.push(s);
-      else if (s.status === 'running' || s.status === 'starting' || sending[s.id]) running.push(s);
+      else if (s.interrupted) interrupted.push(s);
+      else if (s.status === 'running' || s.status === 'starting' || sending[s.id] || dispatching[s.id]) running.push(s);
       else done.push(s);
     }
     const byUpdated = (a: SessionMeta, b: SessionMeta): number => b.updatedAt - a.updatedAt;
-    running.sort(byUpdated);
+    // 进行中列走稳定排序（持 ref 快照）；最近完成列按完成时刻（completedAt），
+    // 其余列仍按 updatedAt 降序。
+    runningOrderRef.current = stableRunningOrder(runningOrderRef.current, running);
+    running.splice(0, running.length, ...runningOrderRef.current);
     inbox.sort(byUpdated);
-    done.sort(byUpdated);
-    return { running, inbox, done: done.slice(0, 30) };
+    interrupted.sort(byUpdated);
+    done.sort(byCompletionDesc);
+    return { running, inbox, interrupted, done: done.slice(0, 30) };
   }, [filtered, sending]);
   // 任一 running 会话的中止请求在途 → 全部停止按钮进入进行中态。
   const stopAllBusy = useMemo(
@@ -130,6 +179,7 @@ export default function MissionControl(): JSX.Element {
     const list: FlatItem[] = [];
     for (const s of columns.running) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     for (const g of decisionRaces) list.push({ key: `r:${g.id}`, kind: 'race', id: g.id });
+    for (const s of columns.interrupted) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     for (const s of columns.inbox) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     for (const s of columns.done) list.push({ key: `s:${s.id}`, kind: 'session', id: s.id });
     return list;
@@ -156,7 +206,12 @@ export default function MissionControl(): JSX.Element {
       } else if (e.key === 'Enter' && idx >= 0) {
         const item = flat[idx]!;
         if (item.kind === 'race') useRaceStore.getState().openRace(item.id);
-        else useChatStore.getState().selectSession(item.id);
+        else {
+          // 键盘流打开对话同为导航：侧栏同步定位。
+          const cs = useChatStore.getState();
+          cs.selectSession(item.id);
+          cs.requestSidebarReveal(item.id);
+        }
       } else if (e.key === 'a' && idx >= 0) {
         const item = flat[idx]!;
         if (item.kind === 'race') {
@@ -179,7 +234,7 @@ export default function MissionControl(): JSX.Element {
   if (visible.length === 0 && liveRaces.length === 0) return <EmptyHero />;
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="view-enter flex h-full flex-col overflow-hidden">
       {/* 头部：标题 + 键盘提示 + 搜索 — h-12 与会话头部/新会话行同高，
           内容中线同落 y=64（40 标题条 + 24） */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
@@ -262,13 +317,21 @@ export default function MissionControl(): JSX.Element {
         <BoardColumn
           icon={<Inbox size={13} className="text-warn" />}
           title={t('mcColInbox')}
-          count={columns.inbox.length + decisionRaces.length}
-          highlight={columns.inbox.length + decisionRaces.length > 0}
+          count={columns.inbox.length + columns.interrupted.length + decisionRaces.length}
+          highlight={columns.inbox.length + columns.interrupted.length + decisionRaces.length > 0}
           empty={t('mcEmptyInbox')}
         >
           {decisionRaces.map((g) => (
             <RaceDecisionCard key={g.id} race={g} selected={selectedKey === `r:${g.id}`} />
           ))}
+          {columns.interrupted.length > 0 && (
+            <div className="flex flex-col gap-2">
+              {columns.interrupted.map((s) => (
+                <SessionCard key={s.id} meta={s} column="interrupted" selected={selectedKey === `s:${s.id}`} hydrate />
+              ))}
+              {columns.inbox.length > 0 && <div className="border-t border-line/70" />}
+            </div>
+          )}
           {columns.inbox.map((s) => (
             <SessionCard key={s.id} meta={s} column="inbox" selected={selectedKey === `s:${s.id}`} hydrate />
           ))}
@@ -368,7 +431,7 @@ function BoardColumn({
 }): JSX.Element {
   return (
     <div className="flex min-h-0 flex-col rounded-2xl bg-bg-canvas/60 p-2">
-      <div className="flex shrink-0 items-center gap-1.5 px-2 py-1.5">
+      <div className="flex shrink-0 items-center gap-2 pl-[14px] pr-2 py-1.5">
         {icon}
         <span className="text-[12px] font-semibold text-ink-soft">{title}</span>
         <span
@@ -477,6 +540,18 @@ function RaceDecisionCard({ race, selected }: { race: RaceGroup; selected: boole
 
 // ------------------------------------------------------------ cron strip
 
+/** 总控台 cron 条只展示临近执行窗口内的任务；暂停 / 更远的任务去「定时任务」管理面板。 */
+const CRON_STRIP_WINDOW_MS = 5 * 3600_000;
+
+/** 任务的下次触发时刻：一次性任务看 onceAt（已过期的 enabled 任务 tick 即补触发，同样算临近），
+ *  周期任务扫 cron 表取最近命中；暂停 / 畸形表达式 → null。 */
+function cronNextAt(task: CronTask, now: number): number | null {
+  if (!task.enabled) return null;
+  if (task.onceAt != null) return task.onceAt;
+  const crons = task.crons?.length ? task.crons : [task.cron];
+  return nextRunAtAny(crons, now);
+}
+
 function CronStrip(): JSX.Element | null {
   const t = useT();
   const tasks = useChatStore((s) => s.cronTasks);
@@ -488,6 +563,14 @@ function CronStrip(): JSX.Element | null {
     return () => clearInterval(timer);
   }, []);
 
+  const visible = useMemo(
+    () =>
+      tasks
+        .map((task) => ({ task, next: cronNextAt(task, now) }))
+        .filter((r): r is { task: CronTask; next: number } => r.next != null && r.next - now <= CRON_STRIP_WINDOW_MS),
+    [tasks, now],
+  );
+
   if (tasks.length === 0) return null;
 
   return (
@@ -495,42 +578,75 @@ function CronStrip(): JSX.Element | null {
       <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-ink-soft">
         <AlarmClock size={12} className="text-info" />
         {t('scheduled')}
+        {/* 窗口过滤说明：native title 悬浮提示（与全应用按钮提示同一通道） */}
+        <span className="inline-flex cursor-help self-center text-ink-faint" title={t('mcCronWindowHint')}>
+          <Info size={11} />
+        </span>
+        {visible.length === 0 && <span className="font-normal text-ink-faint">{t('mcCronEmptyWindow')}</span>}
       </div>
-      <div className="flex flex-col gap-1">
-        {tasks.map((task) => (
-          <CronRow key={task.id} task={task} now={now} />
-        ))}
-      </div>
+      {visible.length > 0 && (
+        <div className="flex flex-col gap-1">
+          {visible.map(({ task, next }) => (
+            <CronRow key={task.id} task={task} next={next} now={now} />
+          ))}
+        </div>
+      )}
     </div>
   );
 }
 
-function CronRow({ task, now }: { task: CronTask; now: number }): JSX.Element {
+// 只接已过滤的行：task 必 enabled 且 next 非空（CronStrip 的 visible 不变量）。
+function CronRow({ task, next, now }: { task: CronTask; next: number; now: number }): JSX.Element {
   const t = useT();
-  const next = useMemo(() => (task.enabled ? nextRunAt(task.cron, now) : null), [task.enabled, task.cron, now]);
+  const crons = task.crons?.length ? task.crons : [task.cron];
   const [running, setRunning] = useState(false);
 
   return (
-    <div className="group flex items-center gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
-      <span className={`min-w-0 flex-1 truncate text-[12px] ${task.enabled ? 'text-ink' : 'text-ink-faint'}`}>
+    // 行内混排对齐（离屏墨迹实测 scripts/_cron-align.cjs）：items-baseline + 文本
+    // leading-[19px]（行内容高 = 19px 图标按钮），chip / 按钮组 self-center；
+    // mono 的 * 字形天然上浮 ~2.7px，inline-block + translate-y-[1.5px] 后与数字质心齐平（残差 0.1px）；
+    // Power 图标弧线底部墨迹偏重、质心偏下 ~1px，svg -translate-y-[1px] 收敛到 0.03px。
+    <div className="group flex items-baseline gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
+      <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink">
         {task.name}
       </span>
-      <code className="shrink-0 rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint">{task.cron}</code>
-      {task.enabled && next != null && (
-        <span className="shrink-0 text-[11px] tabular-nums text-ink-soft" title={new Date(next).toLocaleString()}>
-          {t('mcCronNext')} {fmtEta(next, now)}
-        </span>
-      )}
+      <code
+        className="shrink-0 self-center rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint"
+        title={task.onceAt != null ? new Date(task.onceAt).toLocaleString() : crons.join(' | ')}
+      >
+        {task.onceAt != null
+          ? t('mcCronOnce')
+          : crons.length > 1
+            ? `${crons.length}×`
+            : (crons[0] ?? task.cron).split(/(\*)/).map((seg, i) =>
+                seg === '*' ? (
+                  <span key={i} className="inline-block translate-y-[1.5px]">
+                    *
+                  </span>
+                ) : (
+                  seg
+                ),
+              )}
+      </code>
+      <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-soft" title={new Date(next).toLocaleString()}>
+        {/* 一次性任务已到期未触发（tick 间隙/补触发窗口）显示「即将触发」而非 0m */}
+        {t('mcCronNext')} {task.onceAt != null && next <= now ? t('cronOnceDue') : fmtEta(next, now)}
+      </span>
       {task.lastResult && (
-        <span className={`shrink-0 text-[11px] ${task.lastResult === 'ok' ? 'text-ok' : 'text-err'}`}>
+        <span className={`shrink-0 text-[11px] leading-[19px] ${task.lastResult === 'ok' ? 'text-ok' : 'text-err'}`}>
           {task.lastResult === 'ok' ? '✓' : '✗'}
         </span>
       )}
-      <span className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100">
+      <span className="flex shrink-0 items-center gap-0.5 self-center opacity-0 transition group-hover:opacity-100">
         {task.lastSessionId && (
           <button
             title={t('mcCronLastSession')}
-            onClick={() => useChatStore.getState().selectSession(task.lastSessionId!)}
+            onClick={() => {
+              // 打开定时任务最近会话 = 导航：侧栏同步定位。
+              const cs = useChatStore.getState();
+              cs.selectSession(task.lastSessionId!);
+              cs.requestSidebarReveal(task.lastSessionId!);
+            }}
             className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
           >
             <Search size={11} />
@@ -552,11 +668,11 @@ function CronRow({ task, now }: { task: CronTask; now: number }): JSX.Element {
           {running ? <BrandSpinner size={11} /> : <Play size={11} />}
         </button>
         <button
-          title={task.enabled ? t('mcCronPause') : t('mcCronResume')}
-          onClick={() => void useChatStore.getState().saveCron({ ...task, enabled: !task.enabled })}
-          className={`rounded-md p-1 transition hover:bg-bg-active ${task.enabled ? 'text-ok hover:text-warn' : 'text-ink-faint hover:text-ok'}`}
+          title={t('mcCronPause')}
+          onClick={() => void useChatStore.getState().saveCron({ ...task, enabled: false })}
+          className="rounded-md p-1 transition hover:bg-bg-active text-ok hover:text-warn"
         >
-          <Power size={11} />
+          <Power size={11} className="-translate-y-[1px]" />
         </button>
       </span>
     </div>

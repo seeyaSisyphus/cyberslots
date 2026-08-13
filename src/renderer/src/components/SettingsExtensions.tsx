@@ -333,7 +333,14 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
     return () => clearTimeout(timer);
   }, [deleteArmed]);
   const engines = MCP_ENGINE_IDS.filter((id) => entry.engines[id] === true);
-  const builtinFlag = entry.builtin === 'browser' ? settings.browserUse : entry.builtin === 'computer' ? settings.computerUse : null;
+  const builtinFlag =
+    entry.builtin === 'browser'
+      ? settings.browserUse
+      : entry.builtin === 'computer'
+        ? settings.computerUse
+        : entry.builtin === 'vision'
+          ? settings.vision.enabled
+          : null;
   return (
     <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-4 py-2.5">
       <span className="font-mono text-ui">{entry.name}</span>
@@ -346,7 +353,18 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
       <span className="text-[10.5px] text-ink-faint">{t('extNewSession')}</span>
       {builtinFlag !== null ? (
         <span className="self-center">
-          <Toggle checked={builtinFlag} onChange={(v) => commit(entry.builtin === 'browser' ? { browserUse: v } : { computerUse: v })} />
+          <Toggle
+            checked={builtinFlag}
+            onChange={(v) =>
+              commit(
+                entry.builtin === 'browser'
+                  ? { browserUse: v }
+                  : entry.builtin === 'computer'
+                    ? { computerUse: v }
+                    : { vision: { ...settings.vision, enabled: v } },
+              )
+            }
+          />
         </span>
       ) : (
         <>
