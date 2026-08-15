@@ -93,3 +93,17 @@ export function listUrls(root: string): WebUrlPoolEntry[] {
   if (!root) return [];
   return [...(load()[root] ?? [])].sort((a, b) => b.lastSeen - a.lastSeen);
 }
+
+/** 删除一条历史 URL（地址栏下拉悬浮删除按钮）；返回删除后的列表。 */
+export function removeUrl(root: string, url: string): WebUrlPoolEntry[] {
+  const data = load();
+  const list = data[root];
+  if (list) {
+    const i = list.findIndex((e) => e.url === url);
+    if (i >= 0) {
+      list.splice(i, 1);
+      persist();
+    }
+  }
+  return listUrls(root);
+}

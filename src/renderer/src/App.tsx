@@ -19,8 +19,8 @@ import CronMigrateDialog from './components/CronMigrateDialog';
 import ArchivedView from './components/ArchivedView';
 import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import TrustDialog from './components/TrustDialog';
-import WebSendConfirmDialog from './components/WebSendConfirmDialog';
 import WebPasswordSaveDialog from './components/WebPasswordSaveDialog';
+import WebSendConfirmDialog from './components/WebSendConfirmDialog';
 import WebAcceptCompareDialog from './components/WebAcceptCompareDialog';
 import WebExternalAnnotateDialog from './components/WebExternalAnnotateDialog';
 import RaceView from './components/race/RaceView';
@@ -82,6 +82,11 @@ export default function App(): JSX.Element {
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const dashboardOpen = useChatStore((s) => s.dashboardOpen);
   const activeRaceId = useRaceStore((s) => s.activeRaceId);
+  // 内置浏览器弹出为独立窗口时，视口内气泡无法挂在主窗面板上，回退到主窗右上角。
+  const passwordAskPopped = useChatStore((s) => {
+    const id = s.activeSessionId;
+    return !!id && !!s.webViews[id]?.popped;
+  });
   const themeMode = useChatStore((s) => s.settings?.themeMode);
   const mode = useResolvedMode(themeMode ?? 'light');
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
@@ -295,8 +300,8 @@ export default function App(): JSX.Element {
       <RaceSetup />
       <AntigravityAccountDialog />
       <TrustDialog />
+      {passwordAskPopped && <WebPasswordSaveDialog anchor="global" />}
       <WebSendConfirmDialog />
-      <WebPasswordSaveDialog />
       <WebAcceptCompareDialog />
       <WebExternalAnnotateDialog />
       <ControlGlow />

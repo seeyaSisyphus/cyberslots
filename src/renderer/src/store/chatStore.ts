@@ -32,6 +32,7 @@ import type {
   SlashCommandInfo,
   ToolCallStatus,
   UnifiedMessage,
+  WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
 import type { SessionCreateRequest, OpenerAvailability } from '@shared/ipc';
@@ -312,6 +313,7 @@ interface ChatState {
     attachments?: string[],
     enginePrefix?: string,
     selections?: ChatSelection[],
+    webDebugCard?: WebDebugCard,
   ): Promise<void>;
   /** 赛马结果汇报：向宿主对话发一条特殊 user 消息（UI 渲染为卡片），
    *  同时把完整赛马结果（最终方案 + 执行结果）发给引擎，使 AI 上下文
@@ -1333,7 +1335,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   toggleSidebar() {
     const next = !get().sidebarCollapsed;
     localStorage.setItem('cs.sidebarCollapsed', next ? '1' : '0');
-    set({ sidebarCollapsed: next });
+    // 网页调试模式期间用户手动切侧栏：把最新选择记为退出时恢复目标，
+    // 否则退出调试模式会把侧栏弹回进入前的旧状态，覆盖用户手动操作。
+    set({ sidebarCollapsed: next, ...(get().dockFocus ? { dockFocusSidebar: next } : {}) });
   },
 
   toggleDockFocus() {
@@ -1648,7 +1652,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections);
   },
 
-  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections) {
+  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard) {
     const { swarmBoost, efforts } = get();
     // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
     // 才点的停止残留标记，误伤下个正常回合的队列派发。
@@ -1679,6 +1683,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       text: typedText,
       attachments,
       selections: selections?.length ? selections : undefined,
+      webDebugCard,
       createdAt: Date.now(),
     };
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));

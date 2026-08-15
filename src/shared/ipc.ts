@@ -185,6 +185,8 @@ export const IPC = {
   webGetState: 'web:get-state',
   webSetViewport: 'web:set-viewport',
   webOpenDevtools: 'web:open-devtools',
+  webSetDevtoolsMode: 'web:set-devtools-mode',
+  webDevtoolsModeMenu: 'web:devtools-mode-menu',
   webAnnotate: 'web:annotate',
   webAnnotateProbe: 'web:annotate-probe',
   webRecapture: 'web:recapture',
@@ -197,11 +199,16 @@ export const IPC = {
   webSyncSessions: 'web:sync-sessions',
   webUrlSeen: 'web:url-seen',
   webUrlPool: 'web:url-pool',
+  webUrlRemove: 'web:url-remove',
   webUrlProbe: 'web:url-probe',
   webThemeSync: 'web:theme-sync',
   // 调试抽屉（console/network 捕获、localStorage、DOM 拾取）
   webDebugSnapshot: 'web:debug-snapshot',
   webDebugWatch: 'web:debug-watch',
+  /** 弹出窗 chrome 工具条：请求主窗渲染层开/关调试抽屉（经 webShortcut 转发）。 */
+  webDebugDrawerToggle: 'web:debug-drawer-toggle',
+  /** 弹出窗 chrome 工具条：请求主窗渲染层执行「一键反馈报错」。 */
+  webErrorReportSend: 'web:error-report-send',
   webLocalStorage: 'web:local-storage',
   webDomPick: 'web:dom-pick',
   // 外部窗口批注（来源 2 无 CDP 降级形态，V1.5）：枚举系统窗口 + 整窗原分辨率截图
@@ -812,6 +819,10 @@ export interface CyberSlotsApi {
   webGetState(sessionId: string): Promise<WebViewState>;
   webSetViewport(sessionId: string, preset: WebViewportPreset): Promise<void>;
   webOpenDevtools(sessionId: string): Promise<void>;
+  /** DevTools 停靠位置（bottom / right / detach；left Electron 不支持）。 */
+  webSetDevtoolsMode(sessionId: string, mode: 'bottom' | 'right' | 'detach'): Promise<void>;
+  /** 弹出 DevTools 位置选择菜单（原生 Menu，避免被 WCV airspace 遮挡）。 */
+  webDevtoolsModeMenu(sessionId: string): Promise<void>;
   /** 批注模式开关（CDP 注入层激活/退出）。 */
   webAnnotate(sessionId: string, active: boolean): Promise<void>;
   /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */
@@ -836,14 +847,20 @@ export interface CyberSlotsApi {
   /** URL 池写入（终端链接/手动打开；主进程剥离 query/hash 后落盘）。 */
   webUrlSeen(root: string, url: string): Promise<void>;
   webUrlPool(root: string): Promise<WebUrlPoolEntry[]>;
+  /** 删除地址栏历史 URL（悬浮删除按钮）；返回删除后的列表。 */
+  webUrlRemove(root: string, url: string): Promise<WebUrlPoolEntry[]>;
   /** 探活：dev server 是否仍在（~1.5s 超时；失败 = 标灰提示）。 */
   webUrlProbe(url: string): Promise<boolean>;
   /** 主题背景色同步（view 加载前/导航中空白区跟随主题）。 */
   webThemeSync(mode: 'light' | 'dark'): Promise<void>;
   /** 调试抽屉：console/network 全量缓冲快照。 */
   webDebugSnapshot(sessionId: string): Promise<WebDebugSnapshot>;
-  /** 调试增量推送开关（开 = 新增条目 300ms 节流推 webDebugEvent）。 */
-  webDebugWatch(sessionId: string, on: boolean): Promise<void>;
+  /** 调试增量推送开关（开 = 新增条目 300ms 节流推 webDebugEvent；preserve 见 F12 preserve log）。 */
+  webDebugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void>;
+  /** 弹出窗工具条：请求主窗开/关调试抽屉。 */
+  webDebugDrawerToggle(sessionId: string): Promise<void>;
+  /** 弹出窗工具条：请求主窗发送一键反馈报错。 */
+  webErrorReportSend(sessionId: string): Promise<void>;
   /** 当前页 localStorage 快照（value 已截 8KB；非 http 页/异常返回 null）。 */
   webLocalStorage(sessionId: string): Promise<{ entries: [string, string][] } | null>;
   /** DOM 拾取：页面内点选元素返回 selector/组件定位/outerHTML；取消/超时返回 null。 */
@@ -865,7 +882,7 @@ export interface CyberSlotsApi {
   /** 订阅保存确认请求（捕获到新密码且需用户决策时主进程推送）。 */
   onWebPasswordSaveAsk(listener: (ask: WebPasswordSaveAsk) => void): () => void;
   /** 订阅调试数据增量推送（debugWatch 开启期间；network 按 id 合并）。 */
-  onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[] }) => void): () => void;
+  onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[]; reset?: boolean }) => void): () => void;
   /** 订阅视图状态推送（main → renderer，按 sessionId 分桶全量）。 */
   onWebEvent(listener: (state: WebViewState) => void): () => void;
   /** 订阅批注提交（注入层点选 + 指令输入完成，含裁剪图附件路径）。 */

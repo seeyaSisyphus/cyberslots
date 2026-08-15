@@ -284,6 +284,21 @@ export interface QueuedMessage {
   cronTaskName?: string;
 }
 
+/** 内置浏览器调试数据外发在对话区的「魔法贴」元数据。
+ *  完整 raw 报告仍在 msg.text（发给 agent 的上下文），UI 用本卡摘要展示，
+ *  原文折叠在卡内；不影响引擎/持久化语义。 */
+export interface WebDebugCard {
+  kind: 'console' | 'network' | 'storage' | 'mixed';
+  /** 用户附加提示词（为空 = 直接发调试报告）。 */
+  prompt?: string;
+  /** 来源页面 URL。 */
+  url: string;
+  /** 发送条数。 */
+  n: number;
+  /** 卡内摘要行（最多 3 条，由发送方生成）。 */
+  summary?: string[];
+}
+
 /** One rendered item in the conversation stream. */
 export type UnifiedMessage =
   | {
@@ -299,6 +314,8 @@ export type UnifiedMessage =
       steer?: boolean;
       /** 该条提问是作为 Goal 发送的（气泡下方标注 Sent as goal）。 */
       sentAsGoal?: boolean;
+      /** 内置浏览器调试数据魔法贴（raw 报告在 text；UI 摘要展示）。 */
+      webDebugCard?: WebDebugCard;
       /** 赛马结果汇报：UI 渲染为可折叠卡片（最终方案 + 执行结果），
        *  text 字段含完整汇报文本（发给引擎作 AI 上下文，使后续提问能基于赛马结果回答）。 */
       raceResult?: {

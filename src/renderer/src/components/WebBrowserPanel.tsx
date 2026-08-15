@@ -4,7 +4,8 @@
  *
  * 渲染层只负责 chrome（地址栏/导航钮/视口档位/批注清单）与一个占位 div；
  * 真实页面是主进程 WebContentsView，叠在本窗口内容之上（airspace，附录 E/P1）。
- * 布局同步通道：占位 div ResizeObserver → rAF 节流 → webSetBounds(rect)；
+ * 布局同步通道：占位 div 逐帧 diff（RO + window resize + 布局态变更唤起，
+ * 收敛即停）→ webSetBounds(rect)——纯位移（侧栏滑动/窗口平移）也能跟上；
  * 任何 HTML overlay 打开（设置/弹窗/下拉）→ webSetBounds(null) 隐藏 view。
  */
 
@@ -18,6 +19,7 @@ import {
 import type { SessionMeta } from '@shared/types';
 import type { WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
 import WebDebugDrawer from './WebDebugDrawer';
+import WebPasswordSaveDialog from './WebPasswordSaveDialog';
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
@@ -28,6 +30,36 @@ import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 
 /** 视口档位选择器展示项（id 对齐 shared WEB_VIEWPORT_PRESETS）。 */
+/** 祖先 overflow clip/hidden/auto 裁剪后的实际可见矩形。
+ *  DockReveal 在窄轨道上可能裁掉固定宽面板的左缘；只报 getBoundingClientRect
+ *  会把原生 WCV 摆到被裁掉、实际不可见的区域上（对话区被网页盖住）。 */
+function visibleRectOf(el: HTMLElement): { x: number; y: number; width: number; height: number } {
+  let r = el.getBoundingClientRect();
+  let node: HTMLElement | null = el.parentElement;
+  while (node) {
+    const cs = getComputedStyle(node);
+    if (cs.overflowX !== 'visible' || cs.overflowY !== 'visible') {
+      const c = node.getBoundingClientRect();
+      const left = Math.max(r.left, c.left);
+      const top = Math.max(r.top, c.top);
+      const right = Math.min(r.right, c.right);
+      const bottom = Math.min(r.bottom, c.bottom);
+      r = {
+        x: left,
+        y: top,
+        width: Math.max(0, right - left),
+        height: Math.max(0, bottom - top),
+        left,
+        top,
+        right,
+        bottom,
+      } as DOMRect;
+    }
+    node = node.parentElement;
+  }
+  return { x: r.left, y: r.top, width: r.width, height: r.height };
+}
+
 const VIEWPORT_OPTIONS: { id: WebViewportPreset; label: string }[] = [
   { id: 'adaptive', label: 'Adaptive' },
   { id: '1280', label: '1280' },
@@ -48,6 +80,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const sendWebErrorReport = useChatStore((s) => s.sendWebErrorReport);
   const dockFocus = useChatStore((s) => s.dockFocus);
   const toggleDockFocus = useChatStore((s) => s.toggleDockFocus);
+  // 布局同步通道的唤起源之一：侧栏收展是 300ms 纯位移动画（ResizeObserver 接不住），
+  // 仅作 effect 依赖触发重跑，组件体内不直接消费。
+  const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   // airspace：任何 HTML overlay 打开时 view 必须隐藏（附录 E/P1：WCV 恒在 HTML 之上）。
   // 注意：dashboardOpen 不算 overlay——它是主视图兜底标记（selectSession 不清，
   // 有 activeSessionId 时仪表盘根本不渲染），计入会导致 view 永远隐藏。
@@ -81,6 +116,12 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const tabs = view?.tabs ?? [];
   const activeTabId = view?.activeTabId ?? '';
   const tabLimit = useChatStore((s) => s.settings?.browser.tabLimit ?? 8);
+  // 抽屉关闭时也把 preserve-log 偏好同步给主进程（主帧导航按它决定是否清缓冲）。
+  useEffect(() => {
+    if (drawerOpen || !hasView) return;
+    const keep = localStorage.getItem('cs.webDebugPreserve') === '1';
+    void window.cyberslots.webDebugWatch(sessionId, false, keep).catch(() => undefined);
+  }, [sessionId, hasView, drawerOpen, activeTabId]);
   // console + 网络错误合计（任一 > 0 即可一键反馈给 agent）。
   const errTotal = (view?.consoleErrorCount ?? 0) + (view?.netErrorCount ?? 0);
   // 崩溃/卡死/加载错误/证书错误 → HTML 占位顶替（此时 view 已归零隐藏）。
@@ -100,26 +141,41 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       return;
     }
     let raf = 0;
-    const report = (): void => {
+    let lastKey = '';
+    let calm = 0;
+    // 逐帧 diff 上报：ResizeObserver 只接得住尺寸变化，纯位移（侧栏 300ms 滑动、
+    // 窗口 resize 时面板平移）接不住。唤起后逐帧比对 rect，变了就报并继续跟；
+    // 连续 24 帧无变化视为收敛即停，等下次唤起（RO / window resize / effect 重跑）。
+    const frame = (): void => {
       raf = 0;
-      const r = el.getBoundingClientRect();
+      // 可见矩形而非布局矩形：被 DockReveal/主区 overflow-clip 裁掉的部分不算。
+      const r = visibleRectOf(el);
       // 左缘内缩 4px：dock 左缘的 col-resize 把手（w-1）恒在原生 view 之下（airspace），
       // 让出这条细缝后「网页」tab 激活时把手全高可拖；view 背景透明，细缝不可见。
-      const rect = { x: r.x + 4, y: r.y, width: r.width - 4, height: r.height };
-      rlog.debug('web.panel', 'report bounds', { sessionId, x: rect.x, y: rect.y, w: rect.width, h: rect.height });
-      void window.cyberslots
-        .webSetBounds(sessionId, rect)
-        .catch(() => undefined);
+      const rect = { x: r.x + 4, y: r.y, width: Math.max(0, r.width - 4), height: r.height };
+      const k = `${rect.x}|${rect.y}|${rect.width}|${rect.height}`;
+      if (k !== lastKey) {
+        lastKey = k;
+        calm = 0;
+        rlog.debug('web.panel', 'report bounds', { sessionId, x: rect.x, y: rect.y, w: rect.width, h: rect.height });
+        void window.cyberslots.webSetBounds(sessionId, rect).catch(() => undefined);
+        raf = requestAnimationFrame(frame);
+      } else if (calm < 24) {
+        calm += 1;
+        raf = requestAnimationFrame(frame);
+      }
     };
-    const schedule = (): void => { if (!raf) raf = requestAnimationFrame(report); };
-    const ro = new ResizeObserver(schedule);
+    const wake = (): void => { if (!raf) { calm = 0; raf = requestAnimationFrame(frame); } };
+    const ro = new ResizeObserver(wake);
     ro.observe(el);
-    schedule();
+    window.addEventListener('resize', wake);
+    wake();
     return () => {
       ro.disconnect();
+      window.removeEventListener('resize', wake);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [sessionId, hasView, hidden, popped]);
+  }, [sessionId, hasView, hidden, popped, sidebarCollapsed]);
 
   // 卸载/切走：确保 view 归零（单可见不变量由主进程兜底，这里主动报 null 更干净）。
   useEffect(() => () => {
@@ -135,7 +191,16 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     seenShortcut.current = webShortcut.nonce;
     if (webShortcut.key === 'addressbar') addrRef.current?.focus();
     else if (webShortcut.key === 'settings') useChatStore.setState({ settingsOpen: true });
-  }, [webShortcut, sessionId]);
+    else if (webShortcut.key === 'debugdrawer') {
+      // 弹出态：调试抽屉在嵌入面板里，先从弹出窗回嵌再开抽屉，避免在用户看不到的主窗里空开。
+      if (useChatStore.getState().webViews[sessionId]?.popped) {
+        void window.cyberslots.webPopToggle(sessionId).catch(() => undefined);
+        setDrawerOpen(true);
+      } else {
+        setDrawerOpen((v) => !v);
+      }
+    } else if (webShortcut.key === 'weberrorreport') void sendWebErrorReport(sessionId);
+  }, [webShortcut, sessionId, sendWebErrorReport]);
 
   // ---------- 地址栏 ----------
   const openUrl = useCallback((raw: string): void => {
@@ -150,6 +215,15 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const loadPool = useCallback((): void => {
     if (!meta.cwd) return;
     void window.cyberslots.webUrlPool(meta.cwd).then(setPool).catch(() => undefined);
+  }, [meta.cwd]);
+
+  /** 地址栏历史 URL 悬浮删除：主进程落盘后直接回填返回列表。 */
+  const removePoolUrl = useCallback((url: string): void => {
+    if (!meta.cwd) return;
+    void window.cyberslots
+      .webUrlRemove(meta.cwd, url)
+      .then(setPool)
+      .catch(() => undefined);
   }, [meta.cwd]);
 
   // 无 view 时的空态也拉一次 URL 池（dev server 链接一键打开）。
@@ -177,7 +251,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const openAcceptCompare = useWebAcceptStore((s) => s.openCompare);
 
   return (
-    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width }}>
+    // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
+    // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
+    // 未裁剪宽，主进程会把原生 WCV 摆到对话区上方（网页/panel 看似 z-index 不同）。
+    <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel/60" style={{ width }}>
       {/* tab 条（V1.5 §4 多 tab；弹出态不显示——popup 只承载弹出时的活动 tab） */}
       {hasView && !popped && (
         <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-1">
@@ -277,13 +354,22 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           {addrFocused && pool.length > 0 && (
             <div className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-md border border-line bg-bg-input py-1 shadow-lg">
               {pool.slice(0, 12).map((p) => (
-                <button
-                  key={p.url}
-                  className="block w-full truncate px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                  onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
-                >
-                  {p.url}
-                </button>
+                <div key={p.url} className="group/pool relative">
+                  <button
+                    className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
+                  >
+                    {p.url}
+                  </button>
+                  {/* 悬浮右侧删除：onMouseDown 先于地址栏 blur 执行，避免下拉先关掉点不到 */}
+                  <button
+                    className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
+                    title={t('webUrlRemove')}
+                    onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url); }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
               ))}
             </div>
           )}
@@ -332,14 +418,15 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-err" />
           )}
         </button>
-        {/* 网页调试模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
+        {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
         <button
-          className={`rounded p-1 transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+          className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
           disabled={!hasView}
-          title={dockFocus ? t('dockFocusOff') : t('dockFocusOn')}
+          title={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}
           onClick={toggleDockFocus}
         >
           {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
+          <span className="shrink-0">{dockFocus ? t('dockFocusOff') : t('dockFocusOn')}</span>
         </button>
         <button
           className={`rounded p-1 transition disabled:opacity-40 ${popped ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
@@ -486,7 +573,12 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </button>
         </div>
       ) : (
-        <div ref={boxRef} className="min-h-0 flex-1" />
+        // boxRef 必须挂在真正撑满剩余高度的 flex item 上：若外层是普通 block，
+        // 内层 div 的 flex-1 不生效，高度会塌成 0（内嵌态网页不可见）。
+        <div ref={boxRef} className="relative min-h-0 flex-1">
+          {/* 密码保存气泡锚定在页面视口内（airspace 下弹层期间 view 会被隐藏） */}
+          <WebPasswordSaveDialog />
+        </div>
       )}
 
       {/* 调试抽屉（Console/网络/Storage + DOM 拾取；插入后占位 div 自动收缩，ResizeObserver 重报 bounds） */}

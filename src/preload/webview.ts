@@ -21,8 +21,14 @@
 
 import { ipcRenderer } from 'electron';
 
-import { IPC } from '@shared/ipc';
 import type { WebPasswordCapture } from '@shared/webBrowser';
+
+// 沙箱 preload 不能 require 构建产物里的相对 chunk（Electron 沙箱 require 仅放行
+// electron 与少数内置模块）。因此这里不 import @shared/ipc（会与主窗 preload
+// 抽公共 chunk），直接内联两个通道名；必须与 src/shared/ipc.ts 的
+// webPasswordCapture / webPasswordFill 保持一致。
+const IPC_WEB_PASSWORD_CAPTURE = 'web:password-capture';
+const IPC_WEB_PASSWORD_FILL = 'web:password-fill';
 
 // ---- 最小 DOM 面（input/form/普通元素并集，只列用到的成员） ----
 
@@ -78,7 +84,7 @@ const pageOrigin = ((): string => {
 
 /** 容器内的密码框列表（input.type 动态判定，不只看静态 attribute）。 */
 function passwordFieldsIn(container: CsContainer): CsEl[] {
-  return container.querySelectorAll('input').filter((i) => i.type === 'password');
+  return Array.from(container.querySelectorAll('input')).filter((i) => i.type === 'password');
 }
 
 const USERNAME_SELECTOR =
@@ -86,7 +92,7 @@ const USERNAME_SELECTOR =
 
 /** 同容器内用户名：取密码框之前（文档序）最近一个有值的候选；可为空（匿名密码也存）。 */
 function usernameOf(container: CsContainer, pw: CsEl): string {
-  const list = container.querySelectorAll(USERNAME_SELECTOR).filter((i) => i !== pw);
+  const list = Array.from(container.querySelectorAll(USERNAME_SELECTOR)).filter((i) => i !== pw);
   const preceding = list.filter((i) => pw.compareDocumentPosition(i) & Node.DOCUMENT_POSITION_PRECEDING);
   const hit = preceding.find((i) => i.value?.trim())
     ?? preceding[preceding.length - 1]
@@ -116,7 +122,7 @@ function report(pw: CsEl, container: CsContainer): void {
   if (sig === lastSent.sig && Date.now() - lastSent.at < 30_000) return;
   lastSent = { sig, at: Date.now() };
   const payload: WebPasswordCapture = { origin: pageOrigin, username, password };
-  ipcRenderer.send(IPC.webPasswordCapture, payload);
+  ipcRenderer.send(IPC_WEB_PASSWORD_CAPTURE, payload);
 }
 
 /** 容器内有非空密码框则采集上报。 */
@@ -170,14 +176,14 @@ function setNativeValue(input: CsEl, value: string): void {
 async function tryFill(): Promise<boolean> {
   const pw = passwordFieldsIn(document).find((i) => !filledPw.has(i) && !i.value && i.getClientRects().length > 0);
   if (!pw) return false;
-  const cred = (await ipcRenderer.invoke(IPC.webPasswordFill, { origin: pageOrigin })) as
+  const cred = (await ipcRenderer.invoke(IPC_WEB_PASSWORD_FILL, { origin: pageOrigin })) as
     { username: string; password: string } | null;
   if (!cred || !cred.password) return true; // 无凭据/功能关闭/safeStorage 不可用：本页不再重试
   filledPw.add(pw);
   const container = containerFor(pw);
   // 用户名密码成对填：仅当凭据带用户名且页面用户名框为空
   if (cred.username) {
-    const user = container.querySelectorAll(USERNAME_SELECTOR).find((i) => i !== pw && !i.value);
+    const user = Array.from(container.querySelectorAll(USERNAME_SELECTOR)).find((i) => i !== pw && !i.value);
     if (user) setNativeValue(user, cred.username);
   }
   setNativeValue(pw, cred.password);

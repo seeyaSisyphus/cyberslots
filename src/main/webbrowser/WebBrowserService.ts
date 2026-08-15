@@ -12,7 +12,7 @@
  * IPC 注册在文件底部 registerWebBrowserIpc（由 main/ipc.ts 调用）。
  */
 import {
-  BrowserWindow, ipcMain, net, screen, session, shell,
+  BrowserWindow, ipcMain, Menu, net, screen, session, shell,
   WebContentsView,
 } from 'electron';
 import { createHash } from 'node:crypto';
@@ -28,9 +28,10 @@ import type {
 import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { L } from '../i18n';
 import { chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
-import { listUrls as poolListUrls, noteUrl as poolNoteUrl } from './urlPool';
+import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { builtinTargetId } from '../browser/builtinCdpBridge';
 import { WebPasswordStore } from './passwordStore';
@@ -63,6 +64,8 @@ interface WebTab {
   netMime: Map<string, string>;
   /** 调试抽屉增量推送开关（渲染层打开抽屉时置真；切 tab 跟随到新的活动 tab） */
   debugWatch: boolean;
+  /** F12 preserve log：true = 导航不清 console/network 缓冲；false = 主帧导航时清空。 */
+  debugPreserve: boolean;
   /** 调试事件增量待发缓冲（300ms 节流 flush 成 webDebugEvent） */
   debugPending: { console: WebConsoleEntry[]; network: WebNetworkEntry[] };
   debugFlushTimer: ReturnType<typeof setTimeout> | null;
@@ -274,10 +277,9 @@ export class WebBrowserService {
     view.setBackgroundColor('#00000000');
     view.setBounds(OFF);
     this.wireWebContents(g, tab, view);
-    // 调试捕获（console 全级别 + CDP Network）：建 view 即 best-effort 挂 debugger
-    // （ensureDebugger 内含 Network.enable），失败静默——调试抽屉显示空。
-    // 与批注共用同一 tab.dbg，批注的懒挂路径幂等复用，既有链路不变。
-    void this.ensureDebugger(g, tab).catch(() => { /* best-effort */ });
+    // Network 捕获 best-effort：不阻塞 loadURL，先挂 debugger/Network.enable；
+    // 打开调试抽屉时 debugWatch 还会兜底补发 Network.enable。
+    void this.ensureDebugger(g, tab).catch(() => undefined);
     return view;
   }
 
@@ -305,7 +307,8 @@ export class WebBrowserService {
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, consoleErrors: [], netErrors: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
-      debugWatch: false, debugPending: { console: [], network: [] }, debugFlushTimer: null,
+      debugWatch: false, debugPreserve: false,
+      debugPending: { console: [], network: [] }, debugFlushTimer: null,
       domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, mainFrameId: null, isoContextId: null,
@@ -521,6 +524,21 @@ export class WebBrowserService {
       if (tab.id === g.activeTabId) this.applyViewport(g);
       if (tab.annotating) void this.rearmAnnotation(g, tab);
     });
+    wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
+      if (!isMainFrame) return;
+      if (!tab.debugPreserve) {
+        // F12 preserve log 未开：新导航开始即清空旧页数据；之后到达的 document/子资源
+        // 都属于新页面，避免在 did-navigate 清空把新页首个 document 请求一起抹掉。
+        tab.consoleLog = [];
+        tab.netLog = [];
+        tab.netMime.clear();
+        tab.debugPending = { console: [], network: [] };
+        if (tab.debugWatch) {
+          // 抽屉开着时主动推 reset，渲染层立即清空，不必等下次快照。
+          this.send(IPC.webDebugEvent, { sessionId: id, console: [], network: [], reset: true });
+        }
+      }
+    });
     wc.on('did-navigate', syncNav);
     wc.on('did-navigate-in-page', syncNav);
     wc.on('page-title-updated', (_e, title) => { tab.title = title; this.pushState(g); });
@@ -559,6 +577,12 @@ export class WebBrowserService {
       tab.errorText = error;
       tab.certError = { host, fingerprint: certificate.fingerprint };
       this.pushState(g);
+    });
+
+    // preload 加载失败（沙箱下 require 相对 chunk、语法错误等）通常不会出现在
+    // console-message 里；显式落主进程日志，否则密码管理器这类静默失效无从排查。
+    wc.on('preload-error', (_e, preloadPath, error) => {
+      log.error('web.preload', 'preload failed', { sessionId: id, preloadPath }, error);
     });
 
     wc.on('console-message', (_e, level, message, line, sourceId) => {
@@ -914,10 +938,43 @@ export class WebBrowserService {
     if (!wc) return;
     if (wc.isDevToolsOpened()) { wc.closeDevTools(); tab.devtoolsOpen = false; }
     else {
-      wc.openDevTools({ mode: this.cfg().devtoolsMode === 'detach' ? 'detach' : 'right' });
+      wc.openDevTools({ mode: this.cfg().devtoolsMode });
       tab.devtoolsOpen = true;
     }
     this.pushState(g);
+  }
+
+  /** Chrome 式 DevTools 位置选择：底部 / 右侧 / 独立窗口。
+   *  模式写回 settings（后续打开沿用），若当前已打开则关掉按新模式重开。 */
+  setDevtoolsMode(sessionId: string, mode: WebBrowserSettings['devtoolsMode']): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    if (mode !== 'detach' && mode !== 'bottom' && mode !== 'right') return;
+    if (this.cfg().devtoolsMode !== mode) {
+      this.settings.set({ browser: { ...this.cfg(), devtoolsMode: mode } });
+    }
+    const tab = this.activeTab(g);
+    const wc = tab.view?.webContents;
+    if (wc?.isDevToolsOpened()) {
+      wc.closeDevTools();
+      wc.openDevTools({ mode });
+      tab.devtoolsOpen = true;
+    }
+    this.pushState(g);
+  }
+
+  /** 弹出窗工具条「DevTools 位置」按钮：原生 Menu.popup，避免被 WCV airspace 盖住。 */
+  devtoolsModeMenu(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const modes: WebBrowserSettings['devtoolsMode'][] = ['bottom', 'right', 'detach'];
+    const menu = Menu.buildFromTemplate(modes.map((mode) => ({
+      label: mode === 'bottom' ? L('底部停靠', 'Dock to bottom') : mode === 'right' ? L('右侧停靠', 'Dock to right') : L('独立窗口', 'Detached window'),
+      type: 'radio' as const,
+      checked: this.cfg().devtoolsMode === mode,
+      click: () => this.setDevtoolsMode(sessionId, mode),
+    })));
+    menu.popup({ window: g.popup && !g.popup.isDestroyed() ? g.popup : this.win ?? undefined });
   }
 
   // ---------- 证书 / 数据清理 ----------
@@ -988,6 +1045,10 @@ export class WebBrowserService {
 
   urlPool(root: string): { url: string; lastSeen: number }[] {
     return poolListUrls(root);
+  }
+
+  urlRemove(root: string, url: string): { url: string; lastSeen: number }[] {
+    return poolRemoveUrl(root, url);
   }
 
   async urlProbe(url: string): Promise<boolean> {
@@ -1226,6 +1287,17 @@ export class WebBrowserService {
     const p = params as { requestId?: string };
     const e = tab.netLog.find((x) => x.id === p.requestId);
     if (!e || !p.requestId) return;
+    // CDP 的 requestWillBeSent 未必带 postData：非 GET 请求在此兜底补拉一次。
+    if (!e.postData && e.method !== 'GET') {
+      try {
+        const pd = await tab.dbg?.sendCommand('Network.getRequestPostData', { requestId: p.requestId }) as
+          { postData?: string } | undefined;
+        if (typeof pd?.postData === 'string') {
+          e.postData = pd.postData.slice(0, 8192);
+          this.debugPush(g, tab, 'network', { ...e });
+        }
+      } catch { /* 请求体已不可取 */ }
+    }
     const mime = tab.netMime.get(p.requestId) ?? '';
     tab.netMime.delete(p.requestId);
     // 只给 XHR/Fetch/Document 取 body，且只留文本类 mimeType（json/text/html/xml/javascript）
@@ -1279,22 +1351,48 @@ export class WebBrowserService {
     this.send(IPC.webDebugEvent, { sessionId: g.sessionId, console: pending.console, network: pending.network });
   }
 
-  /** 调试抽屉：活动 tab console/network 全量缓冲快照。 */
-  debugSnapshot(sessionId: string): WebDebugSnapshot {
+  /** 弹出窗工具条：请求主窗渲染层开/关调试抽屉（经 webShortcut 镜像转发）。 */
+  debugDrawerToggle(sessionId: string): void {
+    this.send(IPC.webShortcut, { sessionId, key: 'debugdrawer' });
+  }
+
+  /** 弹出窗工具条：请求主窗渲染层执行「一键反馈报错」。 */
+  errorReportSend(sessionId: string): void {
+    this.send(IPC.webShortcut, { sessionId, key: 'weberrorreport' });
+  }
+
+  /** 调试抽屉：活动 tab console/network 全量缓冲快照。先确保 debugger/Network 域已挂，
+   *  避免「面板打开但 Network.enable 从未生效」导致 network 一直为空。 */
+  async debugSnapshot(sessionId: string): Promise<WebDebugSnapshot> {
     const g = this.groups.get(sessionId);
     if (!g) return { console: [], network: [] };
     const tab = this.activeTab(g);
+    try {
+      if (tab.view && !tab.dead) await this.ensureDebugger(g, tab);
+    } catch {
+      /* debugger 不可用：返回已捕获缓冲（可能为空） */
+    }
     return { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) };
   }
 
   /** 调试增量推送开关（关时清待发，防重开抽屉补发旧账）。作用于活动 tab；
    *  心愿记 group.debugWatchWanted，切 tab 时跟随迁移。 */
-  debugWatch(sessionId: string, on: boolean): void {
+  async debugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void> {
     const g = this.groups.get(sessionId);
     if (!g) return;
     g.debugWatchWanted = on;
     const tab = this.activeTab(g);
+    if (typeof preserve === 'boolean') tab.debugPreserve = preserve;
     tab.debugWatch = on;
+    if (on) {
+      // 打开抽屉时兜底重挂/补发 Network.enable（初次创建 view 时可能尚在异步竞态中）。
+      try {
+        if (tab.view && !tab.dead) {
+          await this.ensureDebugger(g, tab);
+          await tab.dbg?.sendCommand('Network.enable');
+        }
+      } catch { /* 采集保持 best-effort，失败不阻塞 UI */ }
+    }
     if (!on) {
       tab.debugPending = { console: [], network: [] };
       if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
@@ -1680,6 +1778,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webSetViewport, (_e, a: { sessionId: string; preset: WebViewportPreset }) =>
     service.setViewport(a.sessionId, a.preset));
   ipcMain.handle(IPC.webOpenDevtools, (_e, a: { sessionId: string }) => service.toggleDevtools(a.sessionId));
+  ipcMain.handle(IPC.webSetDevtoolsMode, (_e, a: { sessionId: string; mode: WebBrowserSettings['devtoolsMode'] }) => service.setDevtoolsMode(a.sessionId, a.mode));
+  ipcMain.handle(IPC.webDevtoolsModeMenu, (_e, a: { sessionId: string }) => service.devtoolsModeMenu(a.sessionId));
   ipcMain.handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
     service.annotate(a.sessionId, a.active));
   ipcMain.handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string }) =>
@@ -1696,11 +1796,14 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webSyncSessions, (_e, a: { sessions: WebSessionInfo[] }) => service.syncSessions(a.sessions));
   ipcMain.handle(IPC.webUrlSeen, (_e, a: { root: string; url: string }) => service.noteUrl(a.root, a.url));
   ipcMain.handle(IPC.webUrlPool, (_e, a: { root: string }) => service.urlPool(a.root));
+  ipcMain.handle(IPC.webUrlRemove, (_e, a: { root: string; url: string }) => service.urlRemove(a.root, a.url));
   ipcMain.handle(IPC.webUrlProbe, (_e, a: { url: string }) => service.urlProbe(a.url));
   // 主题同步：view 背景已透明（叠加在渲染层占位上），当前无需主进程动作；预留契约。
   ipcMain.handle(IPC.webThemeSync, () => undefined);
   ipcMain.handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));
-  ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean }) => service.debugWatch(a.sessionId, a.on));
+  ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean; preserve?: boolean }) => service.debugWatch(a.sessionId, a.on, a.preserve));
+  ipcMain.handle(IPC.webDebugDrawerToggle, (_e, a: { sessionId: string }) => service.debugDrawerToggle(a.sessionId));
+  ipcMain.handle(IPC.webErrorReportSend, (_e, a: { sessionId: string }) => service.errorReportSend(a.sessionId));
   ipcMain.handle(IPC.webLocalStorage, (_e, a: { sessionId: string }) => service.localStorageEntries(a.sessionId));
   ipcMain.handle(IPC.webDomPick, (_e, a: { sessionId: string }) => service.domPick(a.sessionId));
   // 密码管理器（V2）。capture/fill 是 web view preload 专用通道：校验上报方 frame

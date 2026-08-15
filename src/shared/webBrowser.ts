@@ -237,7 +237,7 @@ export interface WebDomPickResult { selector: string; componentPath?: string; co
 /** view 内白名单快捷键触发（main → renderer；地址栏聚焦/查找条等渲染层 UI 动作）。 */
 export interface WebShortcutEvent {
   sessionId: string;
-  key: 'addressbar' | 'settings';
+  key: 'addressbar' | 'settings' | 'debugdrawer' | 'weberrorreport';
 }
 
 /** URL 池条目（按工程 root 分组持久化；query/hash 已剥离）。 */

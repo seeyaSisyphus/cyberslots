@@ -30,6 +30,8 @@ import {
   Image as ImageFileIcon,
   ClipboardCheck,
   Copy,
+  Database,
+  Globe,
   Info,
   Download,
   Lightbulb,
@@ -44,7 +46,7 @@ import {
 } from 'lucide-react';
 
 import { ENGINE_LABELS } from '@shared/types';
-import type { PlanEntry, ToolCallContent, UnifiedMessage } from '@shared/types';
+import type { PlanEntry, ToolCallContent, UnifiedMessage, WebDebugCard } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
@@ -382,6 +384,52 @@ export async function buildQuestionCopyHtml(
   return `<div data-cyberslots-copy="1"${selsAttr}>${imgTags.join('')}${body}</div>`;
 }
 
+/** 内置浏览器调试数据「魔法贴」：对话区只展示摘要卡，完整 raw 报告折叠在卡内。
+ *  发给 agent 的上下文仍是 msg.text 全文，这里不影响引擎语义。 */
+function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user' }> }): JSX.Element {
+  const t = useT();
+  const card: WebDebugCard = msg.webDebugCard!;
+  const icon = card.kind === 'console'
+    ? <TerminalSquare size={14} />
+    : card.kind === 'network'
+      ? <Globe size={14} />
+      : card.kind === 'mixed'
+        ? <Braces size={14} />
+        : <Database size={14} />;
+  const kindLabel = card.kind === 'console'
+    ? t('dbgConsole')
+    : card.kind === 'network'
+      ? t('dbgNetwork')
+      : card.kind === 'mixed'
+        ? t('dbgMixed')
+        : t('dbgStorage');
+  return (
+    <div className="mb-2 rounded-xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm">
+      <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
+        <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-line bg-bg-input text-ink-soft">{icon}</span>
+        <span>{t('dbgMagicTitle', { kind: kindLabel, n: card.n })}</span>
+      </div>
+      <div className="mt-1.5 truncate font-mono text-[11px] text-ink-faint" title={card.url}>{card.url}</div>
+      {card.prompt && <div className="mt-1.5 text-[12px] leading-5 text-ink-soft">{card.prompt}</div>}
+      {card.summary && card.summary.length > 0 && (
+        <div className="mt-1.5 space-y-0.5 border-t border-line pt-1.5">
+          {card.summary.map((line, i) => (
+            <div key={i} className="truncate font-mono text-[11px] text-ink-soft" title={line}>{line}</div>
+          ))}
+        </div>
+      )}
+      <details className="mt-1.5">
+        <summary className="cursor-pointer select-none text-[11px] text-ink-faint transition hover:text-ink">
+          {t('dbgRaw')}
+        </summary>
+        <pre className="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-bg p-2 font-mono text-[10.5px] leading-4 text-ink-soft">
+          {msg.text}
+        </pre>
+      </details>
+    </div>
+  );
+}
+
 /** 用户提问气泡 + hover 回退入口（Claude Code 的 Undo changes up to
  *  this point 同款）：确认弹窗列出将被一并撤销的文件变更；确认后
  *  还原文件、截断消息，并把提问回填输入框。另附 hover 复制提问按钮。 */
@@ -454,7 +502,11 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
         <div className="whitespace-pre-wrap rounded-2xl bg-bg-active px-4 py-2.5 text-body">
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
+          {/* 调试数据魔法贴：摘要卡 + 折叠原文；普通提问仍走原正文渲染 */}
+          {msg.webDebugCard && <WebDebugMagicCard msg={msg} />}
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览） */}
+          {!msg.webDebugCard && (
+            <>
           <div className="relative">
             <div
               ref={textRef}
@@ -475,6 +527,8 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
               {textExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
               {textExpanded ? t('collapse') : t('expand')}
             </button>
+          )}
+            </>
           )}
         </div>
         {msg.sentAsGoal && (

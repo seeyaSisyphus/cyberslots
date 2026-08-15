@@ -21,6 +21,7 @@ const KIND_LABEL: Record<WebSendKind, MsgKey> = {
   dom: 'webGateKindDom',
   errorReport: 'webGateKindErrorReport',
   extShots: 'webGateKindExtShots',
+  mixed: 'webGateKindMixed',
 };
 
 export default function WebSendConfirmDialog(): JSX.Element | null {

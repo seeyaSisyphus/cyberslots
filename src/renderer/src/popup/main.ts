@@ -21,6 +21,10 @@ const I18N = {
     pin: '窗口置顶',
     unpin: '取消置顶',
     addrPlaceholder: '输入网址，回车访问',
+    devtools: 'DevTools',
+    devtoolsMode: 'DevTools 位置（底部 / 右侧 / 独立窗口）',
+    debug: '调试数据（Console/Network）',
+    reportError: '发送报错给 Agent',
   },
   en: {
     back: 'Back',
@@ -31,6 +35,10 @@ const I18N = {
     pin: 'Always on top',
     unpin: 'Disable always on top',
     addrPlaceholder: 'Enter a URL and press Enter',
+    devtools: 'DevTools',
+    devtoolsMode: 'DevTools placement (bottom / right / detached)',
+    debug: 'Debug data (Console/Network)',
+    reportError: 'Report errors to Agent',
   },
 } as const;
 const t = I18N[lang];
@@ -48,6 +56,10 @@ const btnBack = el<HTMLButtonElement>('btn-back');
 const btnForward = el<HTMLButtonElement>('btn-forward');
 const btnReload = el<HTMLButtonElement>('btn-reload');
 const btnAnnotate = el<HTMLButtonElement>('btn-annotate');
+const btnDevtools = el<HTMLButtonElement>('btn-devtools');
+const btnDevtoolsMode = el<HTMLButtonElement>('btn-devtools-mode');
+const btnDebug = el<HTMLButtonElement>('btn-debug');
+const btnError = el<HTMLButtonElement>('btn-error');
 const btnPin = el<HTMLButtonElement>('btn-pin');
 const btnDock = el<HTMLButtonElement>('btn-dock');
 const addr = el<HTMLInputElement>('addr');
@@ -56,6 +68,10 @@ btnBack.title = t.back;
 btnForward.title = t.forward;
 btnReload.title = t.reload;
 btnAnnotate.title = t.annotate;
+btnDevtools.title = t.devtools;
+btnDevtoolsMode.title = t.devtoolsMode;
+btnDebug.title = t.debug;
+btnError.title = t.reportError;
 btnPin.title = t.pin;
 btnDock.title = t.dock;
 addr.placeholder = t.addrPlaceholder;
@@ -77,6 +93,10 @@ btnBack.addEventListener('click', () => void window.cyberslots.webGoBack(session
 btnForward.addEventListener('click', () => void window.cyberslots.webGoForward(sessionId));
 btnReload.addEventListener('click', () => void window.cyberslots.webReload(sessionId, false));
 btnAnnotate.addEventListener('click', () => void window.cyberslots.webAnnotate(sessionId, !annotating));
+btnDevtools.addEventListener('click', () => void window.cyberslots.webOpenDevtools(sessionId));
+btnDevtoolsMode.addEventListener('click', () => void window.cyberslots.webDevtoolsModeMenu(sessionId));
+btnDebug.addEventListener('click', () => void window.cyberslots.webDebugDrawerToggle(sessionId));
+btnError.addEventListener('click', () => void window.cyberslots.webErrorReportSend(sessionId));
 // 置顶 pin（V1.5）：状态存主进程 BrowserWindow 实例（isAlwaysOnTop），默认关、关窗即丢；
 // 激活换 PinOff 图标 + .active 底色，沿用工具条既有按钮风格
 const PIN_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>';
