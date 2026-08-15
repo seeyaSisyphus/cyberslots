@@ -760,8 +760,9 @@ export interface CyberSlotsApi {
   skillReproject(id: string, target?: SkillTargetId): Promise<SkillOpResult>;
   /** 清理全部投影：按 projections 清单逐一 origin 校验后删除；幂等可重建。 */
   skillCleanupAll(): Promise<{ ok: boolean; removed: number; error?: string }>;
-  /** 面板内嵌终端：确保会话 shell 存在（cwd = 会话目录）。 */
-  terminalCreate(id: string, cwd: string): Promise<void>;
+  /** 面板内嵌终端：确保会话 shell 存在（cwd = 会话目录）；
+   *  返回回放缓存（原始输出截尾），供重建 xterm 滚动历史。 */
+  terminalCreate(id: string, cwd: string): Promise<string>;
   /** renderer 键入 → shell stdin。 */
   terminalInput(id: string, data: string): Promise<void>;
   /** 终端尺寸变化（xterm fit → PTY resize）。 */

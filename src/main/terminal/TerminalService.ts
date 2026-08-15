@@ -16,9 +16,16 @@ import type { IPty } from '@lydell/node-pty';
 import { IPC } from '@shared/ipc';
 import { log } from '../log/logger';
 
+/** 每个会话保留的原始输出回放缓存上限（字符数）。
+ *  renderer 重挂载（HMR / 切会话 / 刷新）时 xterm 缓冲清零，而后端 PTY 保活，
+ *  新 xterm 只能靠回放重建滚动历史；容量对齐前端 scrollback=50000 行典型体量。 */
+const REPLAY_CAP = 4_000_000;
+
 interface TermSession {
   proc: IPty;
   cwd: string;
+  /** 原始 ANSI 输出流的截尾缓存，create 时原样返回给新 xterm 重放解析。 */
+  replay: string;
 }
 
 /** 交互式 shell 可执行名（真 PTY 下无需附加 stdin 命令参数）。 */
@@ -35,10 +42,11 @@ export class TerminalService {
     this.target = target;
   }
 
-  /** 确保会话终端存在（幂等）；cwd 变化或进程已死则重建。 */
-  create(id: string, cwd: string): void {
+  /** 确保会话终端存在（幂等）；cwd 变化或进程已死则重建。
+   *  返回回放缓存（原始输出截尾），供新挂载的 xterm 重建滚动历史。 */
+  create(id: string, cwd: string): string {
     const existing = this.sessions.get(id);
-    if (existing && existing.cwd === cwd) return;
+    if (existing && existing.cwd === cwd) return existing.replay;
     if (existing) this.dispose(id);
 
     const command = shellCommand();
@@ -57,15 +65,20 @@ export class TerminalService {
       throw err;
     }
 
-    proc.onData((d) => this.emit(id, d));
+    proc.onData((d) => {
+      const s = this.sessions.get(id);
+      if (s?.proc === proc) s.replay = (s.replay + d).slice(-REPLAY_CAP);
+      this.emit(id, d);
+    });
     proc.onExit(({ exitCode }) => {
       this.emit(id, `\r\n\x1b[90m[shell exited: ${exitCode}]\x1b[0m\r\n`);
       log.info('terminal', 'shell exited', { id, exitCode });
       if (this.sessions.get(id)?.proc === proc) this.sessions.delete(id);
     });
 
-    this.sessions.set(id, { proc, cwd });
+    this.sessions.set(id, { proc, cwd, replay: '' });
     log.info('terminal', 'shell created', { id, cwd, command });
+    return '';
   }
 
   /** renderer 键入 → PTY。 */

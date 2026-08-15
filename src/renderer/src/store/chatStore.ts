@@ -237,7 +237,8 @@ interface ChatState {
   /** view 内白名单快捷键（nonce 驱动 WebBrowserPanel 消费：地址栏聚焦/查找条/Esc）。 */
   webShortcut: (WebShortcutEvent & { nonce: number }) | null;
   /** 打开内置浏览器面板并（可选）导航；视图惰性创建。 */
-  webOpenInPanel(sessionId: string, url?: string): void;
+  /** expand = Ctrl+Shift+点击终端链接：打开内置浏览器并同时进入放大模式。 */
+  webOpenInPanel(sessionId: string, url?: string, expand?: boolean): void;
   /** 从批注清单移除一条。 */
   removeWebAnnotation(sessionId: string, annotationId: string): void;
   /** 编辑清单中一条批注的指令文本。 */
@@ -1364,8 +1365,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   // ---------------------------------------------------------- 内置浏览器
 
-  webOpenInPanel(sessionId, url) {
+  webOpenInPanel(sessionId, url, expand) {
     get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
+    if (expand && !get().dockFocus) get().toggleDockFocus();
     void window.cyberslots.webOpen(sessionId, url).catch(() => undefined);
   },
 

@@ -132,15 +132,20 @@ export default function TerminalPanel({
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    // URL 可点击：hover 下划线高亮；普通点击经 window.open → 主进程
-    // setWindowOpenHandler 拦截 → shell.openExternal 交系统浏览器；
-    // Alt+点击 → 内置浏览器面板打开（§10：终端 URL 直达 dock）。
+    // URL 可点击：hover 下划线高亮。
+    // - 普通点击 / Ctrl+点击：window.open → 主进程拦截 → 系统浏览器；
+    // - Alt+点击：内置浏览器面板打开；
+    // - Ctrl+Shift+点击：内置浏览器打开，并同时进入「放大」模式（dockFocus）。
     // 只放行 http/https，与主进程外链规则一致。
     // 支持视觉折行与硬换行断行的 URL（见 terminalLinks.ts）
     term.registerLinkProvider(
       new TerminalLinkProvider(term, (e, uri) => {
         if (!/^https?:\/\//i.test(uri)) return;
-        if (e.altKey) {
+        if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+          useChatStore.getState().webOpenInPanel(sessionId, uri, true);
+          return;
+        }
+        if (e.altKey && !e.ctrlKey && !e.metaKey) {
           useChatStore.getState().webOpenInPanel(sessionId, uri);
           return;
         }
@@ -254,10 +259,23 @@ export default function TerminalPanel({
     const termEl = term.element;
     termEl?.addEventListener('contextmenu', onContextMenu);
 
-    // 后端 PTY：确保存在（cwd = 该 tab 选定目录）+ 订阅输出流（仅本 tab id）。
-    void window.cyberslots.terminalCreate(termId, cwd);
+    // 后端 PTY：先订阅输出流再 create —— create 返回回放缓存（原始输出截尾），
+    // HMR/切会话重挂载时 xterm 缓冲清零、靠它重建滚动历史；订阅在前的窗口期内
+    // 到达的新输出先压入 pending，回放写完再按序补写，避免新旧顺序颠倒。
+    let alive = true;
+    let replayed = false;
+    const pending: string[] = [];
     const offData = window.cyberslots.onTerminalData((payload) => {
-      if (payload.id === termId) term.write(payload.data);
+      if (payload.id !== termId) return;
+      if (replayed) term.write(payload.data);
+      else pending.push(payload.data);
+    });
+    void window.cyberslots.terminalCreate(termId, cwd).then((replay) => {
+      if (!alive) return;
+      if (replay) term.write(replay);
+      for (const d of pending) term.write(d);
+      pending.length = 0;
+      replayed = true;
     });
     const inputDisp = term.onData((data) => void window.cyberslots.terminalInput(termId, data));
 
@@ -285,6 +303,7 @@ export default function TerminalPanel({
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-mode'] });
 
     return () => {
+      alive = false;
       ro.disconnect();
       mo.disconnect();
       offSel.dispose();
