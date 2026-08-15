@@ -217,6 +217,7 @@ const api: CyberSlotsApi = {
   webThemeSync: (mode) => ipcRenderer.invoke(IPC.webThemeSync, { mode }),
   webDebugSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webDebugSnapshot, { sessionId }),
   webDebugWatch: (sessionId, on, preserve) => ipcRenderer.invoke(IPC.webDebugWatch, { sessionId, on, preserve }),
+  webDebugClear: (sessionId) => ipcRenderer.invoke(IPC.webDebugClear, { sessionId }),
   webDebugDrawerToggle: (sessionId) => ipcRenderer.invoke(IPC.webDebugDrawerToggle, { sessionId }),
   webErrorReportSend: (sessionId) => ipcRenderer.invoke(IPC.webErrorReportSend, { sessionId }),
   webLocalStorage: (sessionId) => ipcRenderer.invoke(IPC.webLocalStorage, { sessionId }),

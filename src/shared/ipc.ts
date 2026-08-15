@@ -205,6 +205,7 @@ export const IPC = {
   // 调试抽屉（console/network 捕获、localStorage、DOM 拾取）
   webDebugSnapshot: 'web:debug-snapshot',
   webDebugWatch: 'web:debug-watch',
+  webDebugClear: 'web:debug-clear',
   /** 弹出窗 chrome 工具条：请求主窗渲染层开/关调试抽屉（经 webShortcut 转发）。 */
   webDebugDrawerToggle: 'web:debug-drawer-toggle',
   /** 弹出窗 chrome 工具条：请求主窗渲染层执行「一键反馈报错」。 */
@@ -857,6 +858,8 @@ export interface CyberSlotsApi {
   webDebugSnapshot(sessionId: string): Promise<WebDebugSnapshot>;
   /** 调试增量推送开关（开 = 新增条目 300ms 节流推 webDebugEvent；preserve 见 F12 preserve log）。 */
   webDebugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void>;
+  /** 清空当前活动 tab 的 console/network 缓冲（F12 清空按钮；不影响其他 tab）。 */
+  webDebugClear(sessionId: string): Promise<void>;
   /** 弹出窗工具条：请求主窗开/关调试抽屉。 */
   webDebugDrawerToggle(sessionId: string): Promise<void>;
   /** 弹出窗工具条：请求主窗发送一键反馈报错。 */

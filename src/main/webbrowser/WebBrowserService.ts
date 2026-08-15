@@ -1351,6 +1351,20 @@ export class WebBrowserService {
     this.send(IPC.webDebugEvent, { sessionId: g.sessionId, console: pending.console, network: pending.network });
   }
 
+  /** F12 清空按钮：只清当前会话活动 tab 的 console/network 缓冲；其他 tab 不动。 */
+  debugClear(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    tab.consoleLog = [];
+    tab.netLog = [];
+    tab.netMime.clear();
+    tab.debugPending = { console: [], network: [] };
+    if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
+    // 抽屉开着时主动推 reset，渲染层同步清空。
+    this.send(IPC.webDebugEvent, { sessionId, console: [], network: [], reset: true });
+  }
+
   /** 弹出窗工具条：请求主窗渲染层开/关调试抽屉（经 webShortcut 镜像转发）。 */
   debugDrawerToggle(sessionId: string): void {
     this.send(IPC.webShortcut, { sessionId, key: 'debugdrawer' });
@@ -1803,6 +1817,7 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));
   ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean; preserve?: boolean }) => service.debugWatch(a.sessionId, a.on, a.preserve));
   ipcMain.handle(IPC.webDebugDrawerToggle, (_e, a: { sessionId: string }) => service.debugDrawerToggle(a.sessionId));
+  ipcMain.handle(IPC.webDebugClear, (_e, a: { sessionId: string }) => service.debugClear(a.sessionId));
   ipcMain.handle(IPC.webErrorReportSend, (_e, a: { sessionId: string }) => service.errorReportSend(a.sessionId));
   ipcMain.handle(IPC.webLocalStorage, (_e, a: { sessionId: string }) => service.localStorageEntries(a.sessionId));
   ipcMain.handle(IPC.webDomPick, (_e, a: { sessionId: string }) => service.domPick(a.sessionId));

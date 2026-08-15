@@ -10,7 +10,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
-import { CheckSquare, ChevronLeft, Crosshair, RotateCw, Send, Square, X } from 'lucide-react';
+import { CheckSquare, ChevronLeft, Crosshair, RotateCw, Send, Square, Trash2, X } from 'lucide-react';
 
 import type { WebConsoleEntry, WebDomPickResult, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
@@ -314,6 +314,17 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     void window.cyberslots.webDebugWatch(sessionId, true, next).catch(() => undefined);
   }, [sessionId]);
 
+  const hasDebugData = consoleEntries.length > 0 || networkEntries.length > 0;
+
+  /** 清空当前 tab 的调试数据：主进程清活动 tab 缓冲，reset 事件会同步本地状态。 */
+  const clearDebug = useCallback((): void => {
+    setConsoleEntries([]);
+    setNetworkEntries([]);
+    setSelected(new Set());
+    setNetDetailId(null);
+    void window.cyberslots.webDebugClear(sessionId).catch(() => undefined);
+  }, [sessionId]);
+
   const toggleSel = useCallback((key: string): void => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -474,6 +485,14 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           className="min-w-0 flex-1 rounded-md border border-line bg-bg px-1.5 py-0.5 text-[11px] text-ink outline-none focus:border-accent"
           onChange={(e) => setSearch(e.target.value)}
         />
+        <button
+          className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+          title={t('dbgClearHint')}
+          disabled={!hasDebugData}
+          onClick={clearDebug}
+        >
+          <Trash2 size={12} />
+        </button>
         {tab !== 'storage' && (
           <button
             className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
