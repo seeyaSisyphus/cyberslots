@@ -47,7 +47,7 @@ import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransit
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
-import { dataUrlToBlob, escapeAttr } from '../chipMarkers';
+import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
 import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
@@ -220,16 +220,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   }, []);
 
   // 回退后把被移除的提问回填输入框（nonce 驱动，消费即清）。
+  // 回填用 msg.text 里的 `name(path)` 标记原位解析（与气泡渲染同一套
+  // splitChipMarkers），不能 strip 后把文件胶囊插到当前光标/末尾 ——
+  // 那会把「胶囊在正文前」的消息还原成「正文在前、胶囊在后」。
   const undoDraft = useChatStore((s) => s.composerDrafts[sessionId]);
   useEffect(() => {
     if (!undoDraft) return;
-    const cleanText = undoDraft.attachments?.length
-      ? stripChipRefs(undoDraft.text, undoDraft.attachments)
-      : undoDraft.text;
-    setText(cleanText);
-    if (undoDraft.attachments?.length) {
-      restorePaths(undoDraft.attachments);
-    }
+    restoreMessage(undoDraft.text, undoDraft.attachments);
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
   }, [undoDraft, sessionId]);
@@ -597,8 +594,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   /** 回填路径列表（回退/队列编辑）：图片进缩略图附件，非图片插行内胶囊。
+   *  insertChips=false 时只同步附件状态/图片预览，行内文件胶囊改由
+   *  setSegments 按原位置重建（避免「先插胶囊、再被 value 回填 effect
+   *  统一追加到正文末尾」的顺序失真）。
    *  silent —— 状态由调用方同步，不触发 emit（避免正文被回写清掉）。 */
-  const restorePaths = (paths: string[]): void => {
+  const restorePaths = (paths: string[], insertChips = true): void => {
     if (!paths.length) return;
     setAttachments((prev) => {
       const known = new Set(prev.map((a) => a.path));
@@ -611,8 +611,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         }));
       return fresh.length ? [...prev, ...fresh] : prev;
     });
-    for (const p of paths) {
-      if (!IMAGE_RE.test(p)) chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
+    if (insertChips) {
+      for (const p of paths) {
+        if (!IMAGE_RE.test(p)) chipRef.current?.insertFileChip(p.split(/[\\/]/).pop() ?? p, p, undefined, true);
+      }
     }
     // 异步加载图片预览：回退/队列回填时只有磁盘路径，需读盘转 data URL
     // 才能让缩略图显示实际内容（否则 ImageThumb 退化为空白图标占位）。
@@ -624,6 +626,31 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           prev.map((a) => (a.path === p && !a.preview ? { ...a, preview: dataUrl } : a)),
         );
       });
+    }
+  };
+
+  /** 按消息全文原位回填输入框（回退/队列编辑共用）：
+   *  - 有已知附件路径时，用 splitChipMarkers 把 `name(path)` 标记切回
+   *    segment，再交给 ChipInput.setSegments 按原顺序重建 DOM；
+   *  - 无标记（旧格式/纯文本）退回 strip + 追加胶囊的兼容路径；
+   *  - 队列项携带的选区引用先注册进 store（skipSelInsert 防止自动插入
+   *    重复胶囊 —— setSegments 已按标记位置重建选区胶囊）。 */
+  const restoreMessage = (text: string, attachments?: string[], selections?: ChatSelection[]): void => {
+    const parts =
+      attachments?.length || selections?.length
+        ? splitChipMarkers(text, attachments, selections, t)
+        : null;
+    if (selections?.length) {
+      skipSelInsert.current = true;
+      for (const sel of selections) useChatStore.getState().addSelection(sessionId, sel);
+    }
+    if (parts && chipRef.current) {
+      restorePaths(attachments ?? [], false);
+      chipRef.current.setSegments(parts);
+    } else {
+      const cleanText = attachments?.length ? stripChipRefs(text, attachments) : text;
+      setText(cleanText);
+      restorePaths(attachments ?? []);
     }
   };
 
@@ -777,16 +804,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             chipRef.current?.focus();
           }}
           onEditItem={(item) => {
-            const cleanText = item.attachments?.length
-              ? stripChipRefs(item.text, item.attachments)
-              : item.text;
-            setText(cleanText);
-            if (item.attachments?.length) restorePaths(item.attachments);
-            // 队列项携带的选区引用一并回填 store（文本里已含胶囊标记，
-            if (item.selections?.length) {
-              skipSelInsert.current = true;
-              for (const sel of item.selections) useChatStore.getState().addSelection(sessionId, sel);
-            }
+            restoreMessage(item.text, item.attachments, item.selections);
             useChatStore.getState().removeQueued(sessionId, item.id);
             chipRef.current?.focus();
           }}

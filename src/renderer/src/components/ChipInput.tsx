@@ -11,8 +11,9 @@
  *   同步进 attachments —— 发送/排队/草稿/回退都以附件列表为准，避免
  *   chip 被序列化跳过而丢失。
  * - chip 只由 insertSelectionChip / insertFileChip 以命令式插入，绝不从
- *   字符串反解析回 chip —— value 外部变更（清空 / 回填队列消息）只作纯
- *   文本渲染，并把当前存活的文件胶囊重新插回末尾（不丢失文件引用）。
+ *   字符串反解析回 chip —— value 外部变更（清空 / 普通回填）只作纯文本
+ *   渲染，并把当前存活的文件胶囊重新插回末尾（不丢失文件引用）；回退/
+ *   队列编辑这类需要还原发送前位置的场景走 setSegments 原位重建。
  * - onCopy 拦截：按选区片段序列化为 `名(路径)` 写入剪贴板 text/plain；
  *   同时附带 text/html 副本（胶囊节点带 data-chip 数据集），粘贴回输入框
  *   时据此把胶囊结构化还原（纯文本里「正文与文件名」无边界，无法可靠回解）。
@@ -24,7 +25,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import type { ChatSelection } from '@shared/types';
 
-import { dataUrlToBlob } from '../chipMarkers';
+import { dataUrlToBlob, type ChipSegment } from '../chipMarkers';
 
 export interface ChipInputHandle {
   focus(): void;
@@ -33,6 +34,10 @@ export interface ChipInputHandle {
   /** 在当前光标处插入文件/文件夹引用胶囊（显示文件名，序列化为 `名(路径)`）。
    *  silent=true 时不触发 emit（恢复草稿/回退时用，父组件已同步 attachments）。 */
   insertFileChip(name: string, path: string, dir?: boolean, silent?: boolean): void;
+  /** 按「魔法贴标记切分」结果整体还原输入框内容（回退/队列编辑回填用）：
+   *  文本与胶囊按 segment 顺序重建，文件/选区胶囊位置与发送前一致；
+   *  完成后 emit 一次，父组件的 value / attachments / selections 同步为还原态。 */
+  setSegments(segments: ChipSegment[]): void;
   /** 整体替换为纯文本并把光标移到末尾（斜线命令菜单插入触发词）。 */
   setPlainText(v: string): void;
   /** 在插入点插入纯文本（打字即聚焦路由用）：先聚焦，字符落到当前/最后光标处。 */
@@ -100,6 +105,40 @@ export function isFullSelection(el: HTMLElement, sel: Selection): boolean {
   const norm = (s: string): string => s.replace(/ /g, ' ').trim();
   const full = norm(el.textContent ?? '');
   return !!full && norm(sel.toString()) === full;
+}
+
+/** 创建文件/文件夹引用胶囊（与 insertFileChip 同款 DOM 契约）。 */
+function createFileChipElement(name: string, path: string, dir?: boolean): HTMLElement {
+  const chip = document.createElement('span');
+  chip.dataset.chip = '1';
+  chip.dataset.filepath = path;
+  chip.dataset.name = name;
+  chip.dataset.path = path;
+  if (dir) chip.dataset.dir = '1';
+  chip.contentEditable = 'false';
+  chip.className = 'oc-file-chip';
+  chip.title = path;
+  chip.textContent = name;
+  return chip;
+}
+
+/** 创建选区引用胶囊（与 insertSelectionChip 同款 DOM 契约）。 */
+function createSelectionChipElement(id: string, name: string, rangeLabel: string, path: string): HTMLElement {
+  const chip = document.createElement('span');
+  chip.dataset.chip = '1';
+  chip.dataset.name = `${name}${rangeLabel}`;
+  chip.dataset.path = path;
+  chip.dataset.selid = id;
+  chip.contentEditable = 'false';
+  chip.className = 'oc-file-chip oc-sel-chip';
+  chip.title = `${path} ${rangeLabel}`;
+  const nameEl = document.createElement('span');
+  nameEl.textContent = name;
+  const rangeEl = document.createElement('span');
+  rangeEl.className = 'oc-sel-range';
+  rangeEl.textContent = rangeLabel;
+  chip.append(nameEl, rangeEl);
+  return chip;
 }
 
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
@@ -224,39 +263,53 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   useImperativeHandle(ref, () => ({
     focus: () => elRef.current?.focus(),
     insertSelectionChip: ({ id, fileName, rangeLabel, path }) => {
-      const chip = document.createElement('span');
-      chip.dataset.chip = '1';
-      // 序列化为 `名#L起-止(路径)` — 复用文件胶囊的 serialize 分支。
-      chip.dataset.name = `${fileName}${rangeLabel}`;
-      chip.dataset.path = path;
-      chip.dataset.selid = id;
-      chip.contentEditable = 'false';
-      chip.className = 'oc-file-chip oc-sel-chip';
-      chip.title = `${path} ${rangeLabel}`;
-      const nameEl = document.createElement('span');
-      nameEl.textContent = fileName;
-      const rangeEl = document.createElement('span');
-      rangeEl.className = 'oc-sel-range';
-      rangeEl.textContent = rangeLabel;
-      chip.append(nameEl, rangeEl);
-      insertChipNode(chip);
+      insertChipNode(createSelectionChipElement(id, fileName, rangeLabel, path));
     },
     insertFileChip: (name, path, dir, silent) => {
       const el = elRef.current;
       if (!el) return;
       // 同路径只插一个（附件列表按路径去重，避免发送重复引用）。
       if (Array.from(el.querySelectorAll<HTMLElement>('[data-filepath]')).some((n) => n.dataset.path === path)) return;
-      const chip = document.createElement('span');
-      chip.dataset.chip = '1';
-      chip.dataset.filepath = path;
-      chip.dataset.name = name;
-      chip.dataset.path = path;
-      if (dir) chip.dataset.dir = '1';
-      chip.contentEditable = 'false';
-      chip.className = 'oc-file-chip';
-      chip.title = path;
-      chip.textContent = name;
-      insertChipNode(chip, silent);
+      insertChipNode(createFileChipElement(name, path, dir), silent);
+    },
+    /** 整体按 segment 顺序还原。splitChipMarkers 的 text 段里保留了
+     *  胶囊后的第一个空格（insertChipNode 插入的 nbsp 序列化产物），
+     *  这里把它还原为 nbsp —— 既保住 `chip nbsp 正文` 的原始 DOM 结构，
+     *  也让 `serialize(el, true)` 与回填文本逐字节一致（末尾 trim 除外的
+     *  场景）。末尾胶囊补一个 nbsp，与手动插入后的待输入状态一致。 */
+    setSegments: (segments) => {
+      const el = elRef.current;
+      if (!el) return;
+      const parts = segments.map((seg) => (seg.type === 'text' ? { ...seg } : seg));
+      el.textContent = '';
+      for (let i = 0; i < parts.length; i += 1) {
+        const seg = parts[i]!;
+        if (seg.type === 'text') {
+          if (seg.text) el.appendChild(document.createTextNode(seg.text));
+          continue;
+        }
+        const chip =
+          seg.type === 'file'
+            ? createFileChipElement(seg.name, seg.path)
+            : createSelectionChipElement(seg.id, seg.name, seg.rangeLabel, seg.path);
+        el.appendChild(chip);
+        const next = parts[i + 1];
+        if (next?.type === 'text' && next.text && (next.text[0] === ' ' || next.text[0] === '\u00A0')) {
+          el.appendChild(document.createTextNode('\u00A0'));
+          next.text = next.text.slice(1);
+        } else if (i === parts.length - 1) {
+          el.appendChild(document.createTextNode('\u00A0'));
+        }
+      }
+      el.focus();
+      const sel = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      lastRange.current = range.cloneRange();
+      emit();
     },
     setPlainText: (v) => {
       const el = elRef.current;
