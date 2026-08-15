@@ -3,6 +3,10 @@
 
 export type Row = { t: 'ctx' | 'add' | 'del'; text: string; oldN?: number; newN?: number };
 
+/** foldRows 的输出段：hunk = 改动块（含上下 context 行）；gap = 折叠的未改动区
+ *  （rows 保留原文，UI 展开时直接渲染，无需重算）。 */
+export type DiffSegment = { t: 'hunk' | 'gap'; rows: Row[] };
+
 /** 超过该行数降级：LCS 是 O(n·m)，大文件逐行回溯会卡 UI。 */
 export const DIFF_MAX_LINES = 3000;
 
@@ -56,6 +60,40 @@ export function buildRows(before: string | null, after: string | null): Row[] {
   while (i < n) rows.push({ t: 'del', text: a[i]!, oldN: ++i });
   while (j < m) rows.push({ t: 'add', text: b[j]!, newN: ++j });
   return rows;
+}
+
+/**
+ * 未改动折叠（对照 codex「N unmodified lines」）：每个改动块带上下 context 行
+ * 上下文，间隔 ≤ 2*context 的相邻块合并为一个 hunk；更长的未改动区折叠为 gap
+ * 段（UI 渲染为可展开灰条）。无改动行时整文件作为单个 hunk 返回（不折叠）。
+ * 纯函数 O(n)，折叠后 DOM 行数只随改动规模增长，大文件不再整文件平铺。
+ */
+export function foldRows(rows: Row[], context = 3): DiffSegment[] {
+  const changes: number[] = [];
+  for (let i = 0; i < rows.length; i++) if (rows[i]!.t !== 'ctx') changes.push(i);
+  if (changes.length === 0) return rows.length > 0 ? [{ t: 'hunk', rows }] : [];
+  const segments: DiffSegment[] = [];
+  let i = Math.max(0, changes[0]! - context);
+  if (i > 0) segments.push({ t: 'gap', rows: rows.slice(0, i) });
+  let k = 0;
+  while (k < changes.length) {
+    let end = Math.min(rows.length, changes[k]! + context + 1);
+    k++;
+    // 与下一改动块之间的 ctx 行 ≤ 2*context：展开也不过全显示，直接并入同 hunk。
+    while (k < changes.length && changes[k]! - changes[k - 1]! - 1 <= 2 * context) {
+      end = Math.min(rows.length, changes[k]! + context + 1);
+      k++;
+    }
+    segments.push({ t: 'hunk', rows: rows.slice(i, end) });
+    i = end;
+    if (k < changes.length) {
+      const gapEnd = changes[k]! - context;
+      segments.push({ t: 'gap', rows: rows.slice(i, gapEnd) });
+      i = gapEnd;
+    }
+  }
+  if (i < rows.length) segments.push({ t: 'gap', rows: rows.slice(i) });
+  return segments;
 }
 
 /** 编辑器行标记：add = 纯新增行（绿），mod = 修改块内的新行（琥珀，

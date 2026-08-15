@@ -14,6 +14,7 @@ import type { WebContents } from 'electron';
 
 import type { EngineEvent, EngineEventEnvelope, EngineId, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, SessionMeta, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { normalizeTurnUsage } from '@shared/usageSummary';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, ShadowGcResult, ShadowMaintResult, UndoPreview } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -54,6 +55,7 @@ import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryCla
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
 import { buildInitialContextSeed, mergeSystemPrompt } from './systemPromptSeed';
 import { collectImagePaths, degradeOnDeadline, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
+import { inlineImageMime } from './attachments';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
 import { serializeHistory } from './historySeed';
 
@@ -135,6 +137,11 @@ export class SessionManager {
   private readonly turnIdBase = new Map<string, number>();
   /** 本进程已发出的最大会话全局回合号（重映射时同步推进，供续号取底）。 */
   private readonly maxSessionTurnId = new Map<string, number>();
+  /** 完成语义延迟登记：turn.ended 时 backgroundPending=true（引擎后台任务
+   *  存活或待接续）的会话未「消停」——不盖 completedAt、不发完成通知，等
+   *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
+   *  alive/pending 双归零且无活跃回合）。随会话删除清理。 */
+  private readonly deferredCompletion = new Set<string>();
   /** codex 等「steer 可确认」引擎的待回显登记：RPC 已接受、引擎尚未真正
    *  消费（drain pending input）的 steer。确认或超时后补发 user.echo。 */
   private readonly pendingSteerEcho = new Map<string, Map<string, { text: string; attachments?: string[]; timer: ReturnType<typeof setTimeout> }>>();
@@ -302,29 +309,78 @@ export class SessionManager {
 
   /** 视觉转写进度跟踪器：当条消息图片与历史补注图片两批合计，经
    *  vision.progress 事件推给渲染层做状态提示（用户知情）。close() 幂等；
-   *  关闭后忽略迟到 tick（deadline 降级后后台转写仍可能陆续完成）。 */
+   *  关闭后忽略迟到 tick（deadline 降级后后台转写仍可能陆续完成）。
+   *  delta(batchId) 是流式转写文本通道：上报第 N 张图已累计的完整快照，
+   *  150ms 节流（前沿 + 尾沿），图序跨批全局化（batch 基值 = 先登记各批
+   *  total 之和）；文本正文只进瞬态事件，不落盘不进日志。 */
   private visionProgressTracker(sessionId: string): {
     track: (batchId: string) => (done: number, total: number) => void;
+    delta: (batchId: string) => (imageIndex: number, text: string) => void;
     close: () => void;
   } {
     const batches = new Map<string, { done: number; total: number }>();
     let open = false;
     let closed = false;
+    let lastDeltaFlush = 0;
+    let pendingDelta: { imageIndex: number; text: string } | null = null;
+    let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+    const aggregate = (): { done: number; total: number } => {
+      let d = 0;
+      let t = 0;
+      for (const b of batches.values()) {
+        d += b.done;
+        t += b.total;
+      }
+      return { done: d, total: t };
+    };
+    const batchBase = (batchId: string): number => {
+      let base = 0;
+      for (const [id, b] of batches) {
+        if (id === batchId) break;
+        base += b.total;
+      }
+      return base;
+    };
+    const flushDelta = (): void => {
+      deltaTimer = undefined;
+      if (closed || !open || !pendingDelta) {
+        pendingDelta = null;
+        return;
+      }
+      const { done, total } = aggregate();
+      this.forward(sessionId, {
+        type: 'vision.progress',
+        active: true,
+        done,
+        total,
+        imageIndex: pendingDelta.imageIndex,
+        text: pendingDelta.text,
+      });
+      pendingDelta = null;
+      lastDeltaFlush = Date.now();
+    };
     return {
       track: (batchId) => (done, total) => {
         if (closed || total <= 0) return;
         batches.set(batchId, { done, total });
         open = true;
-        let d = 0;
-        let t = 0;
-        for (const b of batches.values()) {
-          d += b.done;
-          t += b.total;
-        }
-        this.forward(sessionId, { type: 'vision.progress', active: true, done: d, total: t });
+        const agg = aggregate();
+        this.forward(sessionId, { type: 'vision.progress', active: true, done: agg.done, total: agg.total });
+      },
+      delta: (batchId) => (imageIndex, text) => {
+        if (closed || !open || !text) return;
+        pendingDelta = { imageIndex: batchBase(batchId) + imageIndex, text };
+        const elapsed = Date.now() - lastDeltaFlush;
+        if (elapsed >= 150) flushDelta();
+        else if (!deltaTimer) deltaTimer = setTimeout(flushDelta, 150 - elapsed);
       },
       close: () => {
         closed = true;
+        if (deltaTimer) {
+          clearTimeout(deltaTimer);
+          deltaTimer = undefined;
+        }
+        pendingDelta = null;
         if (open) this.forward(sessionId, { type: 'vision.progress', active: false, done: 0, total: 0 });
       },
     };
@@ -367,6 +423,7 @@ export class SessionManager {
     modelId: string,
     history: UnifiedMessage[],
     onProgress?: (done: number, total: number) => void,
+    onDelta?: (imageIndex: number, accumulated: string) => void,
   ): Promise<Map<string, HistoryImageOutcome>> {
     const cfg = this.settings.get().vision;
     if (!cfg.enabled || !this.visionTools) return new Map();
@@ -380,7 +437,7 @@ export class SessionManager {
     // 会话缓存命中直接复用；未命中的才转写（含本次新出现的路径）。
     const missing = paths.filter((p) => !cache!.has(p));
     if (missing.length) {
-      const fresh = await transcribeHistoryImages(cfg, engine, modelId, missing, this.visionTools, onProgress);
+      const fresh = await transcribeHistoryImages(cfg, engine, modelId, missing, this.visionTools, onProgress, onDelta);
       for (const [p, o] of fresh) cache.set(p, o);
     }
     const out = new Map<string, HistoryImageOutcome>();
@@ -405,6 +462,7 @@ export class SessionManager {
     sessionId: string,
     excludePaths?: readonly string[],
     onProgress?: (done: number, total: number) => void,
+    onDelta?: (imageIndex: number, accumulated: string) => void,
   ): Promise<string | undefined> {
     const s = this.sessions.get(sessionId);
     if (!s) return undefined;
@@ -414,7 +472,7 @@ export class SessionManager {
     const excludeSet = excludePaths?.length ? new Set(excludePaths) : undefined;
     const paths = collectImagePaths(history).filter((p) => !this.textedImages.get(sessionId)?.has(p) && !excludeSet?.has(p));
     if (!paths.length) return undefined;
-    const descs = await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), history, onProgress);
+    const descs = await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), history, onProgress, onDelta);
     const blocks: string[] = [];
     const done: string[] = [];
     for (const p of paths) {
@@ -584,7 +642,7 @@ export class SessionManager {
     const tracker = this.visionProgressTracker(sessionId);
     const transcribeAttachments = async (baseText: string): Promise<VisionTranscribeResult | null> => {
       if (!this.visionTools || !visionCfg().enabled || !attachments?.length) return null;
-      const vt = await transcribeForModel(visionCfg(), s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), baseText, attachments, this.visionTools, tracker.track('current'));
+      const vt = await transcribeForModel(visionCfg(), s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), baseText, attachments, this.visionTools, tracker.track('current'), tracker.delta('current'));
       // 转写成功（图片已转为文本进引擎）→ 登记 textedImages，历史补注不再重复处理。
       if (vt.transcribed) {
         const set = this.textedImages.get(sessionId) ?? new Set<string>();
@@ -622,7 +680,7 @@ export class SessionManager {
               degradeOnDeadline(route.args, attachments, this.visionOnError(s.meta.engine)),
             ),
             this.visionTools && visionCfg().enabled
-              ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history')), () => undefined)
+              ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history')), () => undefined)
               : undefined,
           ]);
           this.announceVisionOutcome(sessionId, tx);
@@ -647,7 +705,7 @@ export class SessionManager {
                 degradeOnDeadline(route.args ?? '', attachments, this.visionOnError(s.meta.engine)),
               ),
               this.visionTools && visionCfg().enabled
-                ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history')), () => undefined)
+                ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history')), () => undefined)
                 : undefined,
             ]);
             this.announceVisionOutcome(sessionId, tx);
@@ -685,10 +743,11 @@ export class SessionManager {
             attachments,
             this.visionTools,
             tracker.track('current'),
+            tracker.delta('current'),
           )
         : undefined;
     const historyNoteTask = this.visionTools && visionCfg().enabled
-      ? this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'))
+      ? this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history'))
       : Promise.resolve(undefined);
     // 引擎启动失败会从 await runtime 提前抛出，此后两个后台转写 promise 不再
     // 被 await —— 预挂 catch 防 unhandled rejection（正常路径的 race 不受影响）。
@@ -1217,6 +1276,7 @@ export class SessionManager {
             attachments,
             this.visionTools,
             tracker.track('current'),
+            tracker.delta('current'),
           ),
           () => degradeOnDeadline(text, attachments, this.visionOnError(s.meta.engine)),
         );
@@ -1318,12 +1378,46 @@ export class SessionManager {
   }
 
   /** Engine-native goal (codex thread/goal 或 kimi KAP goal_objective)。
-   *  Throws for adapters without a goal API（UI 已按能力快照隐藏入口）。 */
-  async setGoal(sessionId: string, objective: string): Promise<void> {
+   *  Throws for adapters without a goal API（UI 已按能力快照隐藏入口）。
+   *  goal API 只有 objective 文本、无附件载体：命中视觉名单的图片先转写为
+   *  文字注入（与 prompt 通道同策略/同发送上限）；剩余附件（未命中名单的
+   *  图片 + 非图片文件）退化为路径附注，goal 续跑回合可读路径
+   * （view_image 类工具）——此前渲染层静默丢弃附件，图片发不出去。 */
+  async setGoal(sessionId: string, objective: string, attachments?: string[]): Promise<void> {
     const s = this.require(sessionId);
     await this.ensureRuntime(s);
     if (!s.adapter?.setGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
-    await s.adapter.setGoal(objective);
+    let text = objective;
+    let rest = attachments;
+    if (this.visionTools && this.settings.get().vision.enabled && attachments?.length) {
+      const cfg = this.settings.get().vision;
+      const tracker = this.visionProgressTracker(sessionId);
+      try {
+        // 截止线在引擎就绪后起算（同 prompt 通道：spawn/握手不吃 deadline）。
+        const deadlineAt = Date.now() + effectiveVisionDeadlineMs(cfg);
+        const vt = await this.withVisionDeadline(
+          sessionId,
+          deadlineAt,
+          transcribeForModel(cfg, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), objective, attachments, this.visionTools, tracker.track('current'), tracker.delta('current')),
+          () => degradeOnDeadline(objective, attachments, this.visionOnError(s.meta.engine)),
+        );
+        this.announceVisionOutcome(sessionId, vt);
+        // 转写成功 → 登记 textedImages，历史补注不再重复处理（同 prompt 通道）。
+        if (vt.transcribed) {
+          const set = this.textedImages.get(sessionId) ?? new Set<string>();
+          for (const p of attachments) set.add(p);
+          this.textedImages.set(sessionId, set);
+        }
+        text = vt.text;
+        rest = vt.attachments;
+      } finally {
+        tracker.close();
+      }
+    }
+    if (rest?.length) {
+      text = [text, ...rest.map((p) => (inlineImageMime(p) ? `[图片] ${p}` : `[附件] ${p}`))].filter(Boolean).join('\n');
+    }
+    await s.adapter.setGoal(text);
   }
 
   async controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {
@@ -1402,6 +1496,12 @@ export class SessionManager {
   /** Push a user-message echo to the renderer for prompts sent from main (cron/race). */
   announceUser(sessionId: string, text: string, attachments?: string[]): void {
     this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments });
+  }
+
+  /** 定时任务在绑定会话忙碌时改为插入渲染层排队队列（与用户手打排队同一
+   *  FIFO，回合结束自动出队发送；渲染层 outbox 落盘，应用重启不丢）。 */
+  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): void {
+    this.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
   }
 
   rename(sessionId: string, title: string): void {
@@ -1504,6 +1604,7 @@ export class SessionManager {
     this.turnOpen.delete(sessionId);
     this.turnIdBase.delete(sessionId);
     this.maxSessionTurnId.delete(sessionId);
+    this.deferredCompletion.delete(sessionId);
     this.historyImageCache.delete(sessionId);
     this.textedImages.delete(sessionId);
     this.persistMetas();
@@ -1847,15 +1948,19 @@ export class SessionManager {
     let rows: UsageRow[] = [];
     try {
       const raw = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
+      // 工具调用消息按 turnId 计数 —— 存量 omp 行无逐调用信号时
+      // normalizeTurnUsage 用 1 + 工具调用数回填 calls（与运行时估算同口径）。
+      const toolCallsByTurn = new Map<number, number>();
+      for (const m of raw) {
+        if (m.kind !== 'tool_call') continue;
+        toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
+      }
       rows = raw.flatMap((m) => {
         if (m.kind !== 'turn_end') return [];
-        // 字符数估算行（approx，kimi ACP 降级 / claude 兜底）不入统计。
-        if (m.usage?.approx) return [];
-        const rawInput = m.usage?.inputTokens ?? 0;
-        const cached = m.usage?.cachedInputTokens ?? 0;
-        // 部分引擎（omp/antigravity）透传 API 原始值：inputTokens 不含缓存，
-        // cachedInputTokens 单列；归一成 codex 语义（input 含缓存、cached 为子集）。
-        const input = cached > rawInput ? rawInput + cached : rawInput;
+        // 归一口径（approx 剔除 / omp·antigravity 原始语义修正 / calls 兜底）
+        // 收敛在 src/shared/usageSummary.ts —— 会话顶栏累计同口径 SSOT。
+        const u = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
+        if (!u) return [];
         // 模型名：优先回合实际后端模型（claude 的 init.model 快照），回退选择器
         // 快照/会话 meta；归一 = claude 别名解析 + 全引擎去 provider 前缀 +
         // 剥方括号 + 转小写（见 normalizeModelName），两者皆空 = 引擎默认。
@@ -1863,10 +1968,10 @@ export class SessionManager {
         return [
           {
             ts: m.createdAt,
-            calls: Math.max(1, m.usage?.apiCalls ?? 1),
-            input,
-            output: m.usage?.outputTokens ?? 0,
-            cached,
+            calls: u.calls,
+            input: u.input,
+            output: u.output,
+            cached: u.cached,
             model,
           },
         ];
@@ -2366,9 +2471,31 @@ export class SessionManager {
         s.meta.planMode = event.planMode === true;
       } else if (event.type === 'turn.ended') {
         s.meta.unread = true;
-        // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 会被
-        // 已读/改名/链冒泡等刷新，表达不了完成顺序）。
-        s.meta.completedAt = Date.now();
+        if (event.backgroundPending === true) {
+          // 回合收尾时后台工作未完结（存活或待接续）→ 会话未「消停」：完成
+          // 盖章与报喜延迟到 drain 统一实现（路径 A 见下方 else、路径 B 见
+          // background.status 分支）；未读/冒泡/扫尾/写占用释放照常。
+          this.deferredCompletion.add(s.meta.id);
+          log.info('session', 'turn ended with background pending; completion deferred', { sessionId: s.meta.id });
+        } else {
+          // drain 路径 A：曾挂起的会话迎来无挂起回合收尾 = 已消停，清延迟
+          // 标记；盖章与通知不另加文案 —— 正常路径本身就是报喜。
+          if (this.deferredCompletion.delete(s.meta.id)) {
+            log.info('session', 'deferred completion realized on plain turn end', { sessionId: s.meta.id });
+            // 收尾的是引擎自发回合（stopReason='background'）时，maybeNotify 的
+            // 既有排除会把报喜吞掉，而此刻正是挂起链 drain 的实现点 ——
+            // backgroundKind 有值（task/goal-idle/compact，引擎不再自起）时在
+            // 此直接补报喜；未置 = goal 活跃续跑（引擎还会自起），安静收敛，
+            // goal 有独立的完成通知。
+            const prefs = this.settings.get().notifications;
+            if (event.stopReason === 'background' && event.backgroundKind && prefs.taskComplete && !s.meta.title.startsWith('⏰')) {
+              this.notifyTaskComplete(s.meta);
+            }
+          }
+          // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 会被
+          // 已读/改名/链冒泡等刷新，表达不了完成顺序）。
+          s.meta.completedAt = Date.now();
+        }
         this.bumpChain(s.meta); // 真实活动 — 回合完成刷新排序时间（含祖先链冒泡）
         this.persistMetas();
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
@@ -2384,6 +2511,26 @@ export class SessionManager {
       } else if (event.type === 'turn.started') {
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);
+      } else if (event.type === 'background.status') {
+        // drain 路径 B（无回合 drain）：alive/pending 双归零且当前无活跃回合
+        // （turnOpen 由 trackTurnText 按 turn.started/ended 维护，可复用）时，
+        // 把挂起期间延迟的完成语义统一实现 —— 补盖章 + 复用任务完成通知报喜。
+        // reset（引擎重启计数自愈）不触发：延迟标记随下个无挂起回合收尾
+        // （路径 A）自然收敛。delete 放条件最后：回合进行中归零不清标记，
+        // 留给该回合收尾走路径 A。
+        if (
+          event.change !== 'reset' &&
+          event.alive === 0 &&
+          event.pending === 0 &&
+          !this.turnOpen.has(sessionId) &&
+          this.deferredCompletion.delete(sessionId)
+        ) {
+          log.info('session', 'background drained; deferred completion realized', { sessionId, change: event.change });
+          s.meta.completedAt = Date.now();
+          this.persistMetas();
+          const prefs = this.settings.get().notifications;
+          if (prefs.taskComplete && !s.meta.title.startsWith('⏰')) this.notifyTaskComplete(s.meta);
+        }
       } else if (event.type === 'goal.update') {
         // 跟踪活跃 goal：① 完成桌面通知仅发给「本会话真实经历过进行中」的
         // goal（resume 快照重放引擎 DB 里的 complete 残留行不重复通知）；
@@ -2442,6 +2589,17 @@ export class SessionManager {
     });
   }
 
+  /** 「任务完成」通知统一出口：turn.ended 正常路径与后台 drain（路径 B）
+   *  共用 —— 先落库通知中心（永不丢），失焦弹窗由中心判定。 */
+  private notifyTaskComplete(meta: SessionMeta): void {
+    notifyWithSession({
+      title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
+      body: L('点击查看结果', 'Click to view the result'),
+      sessionId: meta.id,
+      kind: 'taskComplete',
+    });
+  }
+
   /** 事件通知：先落库通知中心（永不丢），OS toast 仅失焦时由中心补弹。 */
   private maybeNotify(meta: SessionMeta, event: EngineEvent): void {
     const prefs = this.settings.get().notifications;
@@ -2456,12 +2614,11 @@ export class SessionManager {
         event.stopReason === 'background'
       )
         return;
-      notifyWithSession({
-        title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
-        body: L('点击查看结果', 'Click to view the result'),
-        sessionId: meta.id,
-        kind: 'taskComplete',
-      });
+      // 后台挂起（backgroundPending）的回合未「消停」：报喜延迟到 drain
+      // 统一实现 —— 路径 A 由后续无挂起回合收尾走本路径，路径 B 见
+      // background.status 分支。
+      if (event.backgroundPending === true) return;
+      this.notifyTaskComplete(meta);
     } else if (event.type === 'permission.request' && prefs.question) {
       notifyWithSession({
         title: L(`需要你的确认：${meta.title}`, `Needs your confirmation: ${meta.title}`),

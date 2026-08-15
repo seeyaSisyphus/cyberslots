@@ -115,6 +115,8 @@ export class ChangeTracker {
   private readonly loaded = new Set<string>();
   private readonly pendingTurns = new Map<string, PendingTurn>();
   private readonly dir = join(app.getPath('userData'), 'changes');
+  /** isGitInvisible 的按目录缓存（目录 → 该级是否存在 .git 条目；实例级，不持久化）。 */
+  private readonly gitInvisibleCache = new Map<string, boolean>();
 
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   async onTurnStart(sessionId: string, root: string): Promise<void> {
@@ -208,23 +210,41 @@ export class ChangeTracker {
     if (dirty) this.persist(sessionId);
   }
 
-  /** 本会话 AI 编辑过、且与基线有差异的文件清单（已接受文件也保留展示）。 */
+  /** 本会话 AI 编辑过、且与基线有差异的文件清单（已接受文件也保留展示）。
+   *  引擎事件直报但影子 git 不可见的文件（嵌套 git 仓库/会话目录之外，diffStat
+   *  永远不含它们）仍输出，tracked=false 标记 —— 无行数统计、不可回退。 */
   async list(sessionId: string, root: string): Promise<SessionChangeEntry[]> {
     this.ensureLoaded(sessionId);
     const s = this.state(sessionId);
-    if (!s.baselineHash || (s.touched.size === 0 && s.accepted.size === 0)) return [];
-    const stat = await this.shadow.diffStat(root, s.baselineHash);
+    if (s.touched.size === 0 && s.accepted.size === 0) return [];
+    // 基线缺失（影子 git 整体失败/尚未拍到）= diffStat 恒为空，git 不可见条目照常输出。
+    const stat = s.baselineHash ? await this.shadow.diffStat(root, s.baselineHash) : new Map<string, DiffEntry>();
     const out: SessionChangeEntry[] = [];
     for (const abs of s.touched.keys()) {
       const rel = normRel(root, abs);
       const st = stat.get(rel);
-      if (!st) continue; // 无差异（已回退 / 与基线一致）
+      if (!st) {
+        // 无差异（已回退 / 与基线一致）—— 但引擎直报且影子 git 不可见的文件
+        // 永远落在这个分支，仍要进清单（否则面板对本对话的改动完全失明）。
+        if (this.isGitInvisible(root, abs)) {
+          out.push({ path: abs, name: basename(abs), adds: 0, dels: 0, status: 'modified', tracked: false, sessions: this.sessionCount(root, abs) });
+        }
+        continue;
+      }
       if (this.isForeign(s, sessionId, rel)) continue; // 历史错挂的别会话文件
       out.push({ path: abs, name: basename(abs), adds: st.adds, dels: st.dels, status: st.status, sessions: this.sessionCount(root, abs) });
     }
     for (const acc of s.accepted.values()) {
       if (s.touched.has(acc.path)) continue; // 再次被编辑后以待接受状态优先
-      out.push({ path: acc.path, name: acc.name, adds: acc.adds, dels: acc.dels, status: 'accepted', sessions: this.sessionCount(root, acc.path) });
+      out.push({
+        path: acc.path,
+        name: acc.name,
+        adds: acc.adds,
+        dels: acc.dels,
+        status: 'accepted',
+        sessions: this.sessionCount(root, acc.path),
+        ...(this.isGitInvisible(root, acc.path) ? { tracked: false } : {}),
+      });
     }
     return out;
   }
@@ -259,6 +279,12 @@ export class ChangeTracker {
     const safety = await this.shadow.snapshot(root);
     if (safety) s.lastUndoSafety = { hash: safety, ts: Date.now() };
     for (const abs of targets) {
+      // 影子 git 不可见（嵌套仓库/会话目录之外）的文件硬跳过：revertFile 会把它
+      // 当「快照里没有的新建文件」误删 —— 不进 reverted 也不进 conflicts。
+      if (this.isGitInvisible(root, abs)) {
+        log.info('changes', 'revert skipped: git-invisible path', { sessionId, path: abs });
+        continue;
+      }
       const rel = normRel(root, abs);
       const shared = this.sessionCount(root, abs) > 1;
       const turns = s.turns.filter((t) => t.files.includes(rel));
@@ -389,7 +415,14 @@ export class ChangeTracker {
       // 已接受 = 确认保留 —— 摘掉此前的回合归因，避免下次回退把已接受的
       // 旧回合再撤销一遍（此后再被编辑会产生新的回合记录）。
       this.dropTurnFiles(s, rel);
-      if (!st) continue; // 已回退/与基线一致，不生成已接受记录
+      if (!st) {
+        // 影子 git 不可见（嵌套仓库/目录外）：接受仍要留痕为已接受，
+        // 否则条目凭空消失、用户无法确认「这条改动已知晓」。
+        if (this.isGitInvisible(root, abs)) {
+          s.accepted.set(abs, { path: abs, name: basename(abs), status: 'modified', adds: 0, dels: 0, ts: Date.now() });
+        }
+        continue; // 已回退/与基线一致，不生成已接受记录
+      }
       s.accepted.set(abs, { path: abs, name: basename(abs), status: st.status, adds: st.adds, dels: st.dels, ts: Date.now() });
     }
     this.persist(sessionId);
@@ -501,6 +534,27 @@ export class ChangeTracker {
   private isForeign(s: SessionState, sessionId: string, rel: string): boolean {
     if (s.turns.some((t) => t.files.includes(rel))) return false;
     return this.claimedByOther(sessionId, rel, 0);
+  }
+
+  /** 引擎直报但影子 git 不可见判定：路径位于嵌套 git 仓库内（`git add -A` 只记
+   *  gitlink 不下钻，diffStat 永远不含其内文件）或会话目录之外 —— 从 dirname(abs)
+   *  逐级向上走到 root（**不含 root 本身**：root 自己的 .git 与影子仓库互不干扰，
+   *  算进去会把正常文件全部误判），任一级存在 .git 条目（目录或文件，子模块/
+   *  worktree 是文件）即 true。结果按目录缓存（实例级，不持久化）。 */
+  private isGitInvisible(root: string, abs: string): boolean {
+    const rootKey = dirKey(root);
+    let dir = dirname(abs);
+    for (;;) {
+      const key = dirKey(dir);
+      if (key === rootKey) return false; // 到 root（不含）：停止
+      const cached = this.gitInvisibleCache.get(key);
+      const hit = cached ?? existsSync(join(dir, '.git'));
+      if (cached === undefined) this.gitInvisibleCache.set(key, hit);
+      if (hit) return true;
+      const parent = dirname(dir);
+      if (parent === dir) return false; // 文件系统根（路径在 root 之外的情况）
+      dir = parent;
+    }
   }
 
   /** 该文件是否已被其他会话认领（进行中回合的事件直报 / 时间窗内已落账的
@@ -683,6 +737,13 @@ export class ChangeTracker {
  *  本身先归一两边分隔符）——不规范化在 Windows 上会静默 miss。 */
 function normRel(root: string, abs: string): string {
   return relative(root, abs).split('\\').join('/');
+}
+
+/** 目录比较键：分隔符统一 + 小写化（Windows 大小写不敏感）——touched 里
+ *  引擎上报的路径与 root 可能分隔符/盘符大小写不一，直接字符串比较会让
+ *  isGitInvisible 的 root 终止条件静默失效。 */
+function dirKey(p: string): string {
+  return p.split('/').join('\\').toLowerCase();
 }
 
 function safeRead(path: string): string | null {

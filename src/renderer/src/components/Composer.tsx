@@ -7,6 +7,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowUp,
   ChevronDown,
@@ -42,6 +43,7 @@ import { useT, type MsgKey } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
@@ -56,6 +58,9 @@ import { modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from './planVisibility';
+import ChangesBar from './ChangesBar';
+import { resolveVisibleChanges } from './changesVisibility';
+import { useChangedFiles } from './workspace/WorkspacePanel';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_SELECTIONS: ChatSelection[] = [];
@@ -196,6 +201,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 引擎启动中：不再拦发送 — 主进程 prompt 会等启动完成后自动投递
   //（ws-b 同款体验：输入永不禁用，首条消息后台补投）。
   const starting = meta?.status === 'starting';
+  // 回合收尾但引擎后台任务仍存活/待接续：不拦输入，占位提示后台在跑。
+  const bg = ui?.bgPending;
+  const bgRunning = !inFlight && !starting && !!bg && bg.alive + bg.pending > 0;
   const isPlan = ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
@@ -280,12 +288,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     if (!fullText && attachments.length === 0 && selections.length === 0) return;
     // Goal 模式：发送 = 把输入作为 objective 提交（codex thread/goal/set），
     // 与 codex `/goal <objective>` 的提交语义一致，不产出普通对话回合。
+    // 附件（图片/文件）随 objective 一起上送 —— 主进程侧转写或路径附注
+    // （goal API 无附件载体）；此前静默丢弃，图片发不出去。
     if (goalMode) {
       if (!fullText) return;
+      const paths = attachments.length ? attachments.map((a) => a.path) : undefined;
       setText('');
+      for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
+      setAttachments([]);
       setGoalMode(false);
       chipRef.current?.setPlainText('');
-      void useChatStore.getState().setGoal(fullText);
+      void useChatStore.getState().setGoal(fullText, paths);
       chipRef.current?.focus();
       return;
     }
@@ -827,7 +840,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               for (const sel of sels) useChatStore.getState().addSelection(sessionId, sel);
             }}
             onFullCopyCut={onFullCopyCut}
-            placeholder={goalMode ? t('goalPlaceholder') : starting && !inFlight ? t('inputStarting') : inFlight ? t('inputBusy') : sendKey === 'ctrl-enter' ? t('inputPlaceholderCtrl') : t('inputPlaceholder')}
+            placeholder={goalMode ? t('goalPlaceholder') : starting && !inFlight ? t('inputStarting') : inFlight ? t('inputBusy') : bgRunning ? t('inputBgRunning') : sendKey === 'ctrl-enter' ? t('inputPlaceholderCtrl') : t('inputPlaceholder')}
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
           />
 
@@ -998,11 +1011,17 @@ function TopRails({
     const running = meta?.status === 'running' || meta?.status === 'awaiting';
     return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]) !== null;
   });
-  if (!hasQueue && !hasGoal && !hasPlan) return null;
+  // 与 ChangesBar 共用同一可见性判定（数据同右侧面板的 useChangedFiles，
+  // 编辑/回合结束自动重取；nonce 用 0 — 手动刷新由右侧面板持有）。
+  const { entries: changeEntries } = useChangedFiles(sessionId, 0);
+  const changesDismissed = useChatStore((s) => s.dismissedChanges[sessionId]);
+  const visibleChanges = resolveVisibleChanges(changeEntries, changesDismissed);
+  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges) return null;
   return (
     <div className="mx-4 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel/70">
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} />
       <PlanWidget sessionId={sessionId} />
+      {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
   );
@@ -1055,7 +1074,7 @@ function QueuePanel({
       <button
         key={bump}
         onClick={() => setOpen(!open)}
-        className="queue-bump flex w-full items-center gap-2 px-3 py-1.5 text-[12px] transition hover:bg-bg-hover"
+        className="queue-bump flex w-full items-center gap-2 px-3 py-1.5 text-[12px] transition"
       >
         <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
         <span className="min-w-0 flex-1 truncate text-left font-medium text-ink">
@@ -1066,7 +1085,8 @@ function QueuePanel({
         )}
       </button>
       {open && (
-        <div className="pb-1">
+        // px-3 由容器统一承担：行内容左缘对齐标题行 chevron 左缘（与 PlanWidget 同手法），行自身不再垫 px-2。
+        <div className="px-3 pb-1">
           {queue.map((item, i) => (
             <div
               key={item.id}
@@ -1077,12 +1097,23 @@ function QueuePanel({
                 if (dragFrom.current !== null && dragFrom.current !== i) moveQueued(sessionId, dragFrom.current, i);
                 dragFrom.current = null;
               }}
-              className="queue-row-in group flex items-baseline gap-1.5 px-2 py-1"
+              className="queue-row-in group flex items-baseline gap-1.5 py-1 transition hover:bg-bg-hover"
             >
               <GripVertical size={13} className="shrink-0 cursor-grab self-center text-ink-faint/60 group-hover:text-ink-faint" />
               <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-ink" title={item.text}>
                 {item.text}
               </span>
+              {item.source === 'cron' && (
+                // 定时任务角标：会话忙碌时由主进程插入的排队消息，与用户手打
+                // 排队区分；hover 提示任务名与「本轮结束后自动发送」。
+                <span
+                  title={t('queueCronTitle', { name: item.cronTaskName ?? t('queueCronBadge') })}
+                  className="flex shrink-0 items-center gap-1 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
+                >
+                  <Clock size={10} />
+                  <span className="max-w-[140px] truncate">{item.cronTaskName ?? t('queueCronBadge')}</span>
+                </span>
+              )}
               {item.selections && item.selections.length > 0 && (
                 <span
                   title={item.selections.map((s) => s.fileName).join(', ')}
@@ -1142,7 +1173,7 @@ function QueuePanel({
             </div>
           ))}
           {steerNotice && (
-            <div className="px-3 pb-1 text-[11px] text-warn">
+            <div className="pb-1 text-[11px] text-warn">
               {t(
                 steerNotice.kind === 'moved'
                   ? 'queueSteerMoved'
@@ -1281,9 +1312,10 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
   const ui = useChatStore((s) => s.ui[sessionId]);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const setMode = useChatStore((s) => s.setMode);
-  const busy = useChatStore((s) => {
+  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
+  const effectBusy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || st === 'starting' || !!s.sending[sessionId];
+    return st === 'running' || st === 'awaiting';
   });
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
@@ -1317,7 +1349,7 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
                   if (disabled) return;
                   setOpen(false);
                   // 运行中切换权限 → 弹出生效说明（选当前档不算切换，不弹）
-                  if (busy && m !== current) {
+                  if (effectBusy && m !== current) {
                     useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'permission');
                   }
                   void setMode(m);
@@ -1460,9 +1492,10 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
-  const busy = useChatStore((s) => {
+  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
+  const effectBusy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || st === 'starting' || !!s.sending[sessionId];
+    return st === 'running' || st === 'awaiting';
   });
   const setModel = useChatStore((s) => s.setModel);
   const catalog = useChatStore((s) => s.codexCatalog);
@@ -1561,7 +1594,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
 
   const pick = (id: string): void => {
     // 运行中切换模型 → 弹出生效说明（选当前模型不算切换，不弹）
-    if (busy && id !== activeId) {
+    if (effectBusy && id !== activeId) {
       useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model');
     }
     void setModel(id);
@@ -1694,9 +1727,10 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
-  const busy = useChatStore((s) => {
+  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
+  const effectBusy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || st === 'starting' || !!s.sending[sessionId];
+    return st === 'running' || st === 'awaiting';
   });
   const btnRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -1754,7 +1788,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const notifyEffortIfBusy = (changed: boolean): void => {
     if (!changed || effortNotified.current) return;
     effortNotified.current = true;
-    if (busy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
+    if (effectBusy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
   };
 
   if (isKimi) {
@@ -2147,6 +2181,12 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
   const goal = useChatStore((s) => s.goals[sessionId]);
   const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
   const controlGoal = useChatStore((s) => s.controlGoal);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项。
+  const busy = useChatStore((s) => {
+    const m = s.sessions.find((x) => x.id === sessionId);
+    return m?.status === 'running' || m?.status === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
+  });
   const [, tick] = useState(0);
   // 引擎只在结算点（回合边界/goal 工具调用）推 timeUsedSeconds，两次
   // 推送间本地外推秒针，否则计时长时间冻结再跳变；shownRef 单调保护。
@@ -2224,11 +2264,95 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
         <IconBtn title={t('goalEdit')} onClick={() => onEdit(goal.objective)}>
           <Pencil size={11} />
         </IconBtn>
-        <IconBtn title={t('goalDelete')} onClick={() => void controlGoal('clear')}>
+        <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
           <Trash2 size={11} />
         </IconBtn>
       </div>
+      <GoalDeleteDialog
+        open={deleteOpen}
+        sessionId={sessionId}
+        objective={goal.objective}
+        busy={busy}
+        onClose={() => setDeleteOpen(false)}
+      />
     </div>
+  );
+}
+
+/** 清除 Goal 确认弹窗 —— 清除不可逆（objective 与用量计数丢失），且「清除
+ *  ≠ 停止任务」：引擎只是回合结束后不再自动续跑，当前回合照常跑完；执行中
+ *  额外给「同时停止当前回合」选项（默认勾选，先停回合再清 goal，复用停止
+ *  按钮的 cancelSession —— 它内部会先暂停 goal 防引擎中断后自动续跑）。 */
+function GoalDeleteDialog({
+  open,
+  sessionId,
+  objective,
+  busy,
+  onClose,
+}: {
+  open: boolean;
+  sessionId: string;
+  objective: string;
+  busy: boolean;
+  onClose: () => void;
+}): JSX.Element | null {
+  const t = useT();
+  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+  const [alsoStop, setAlsoStop] = useState(true);
+  const [pending, setPending] = useState(false);
+  useEscClose(open, onClose);
+  if (!mounted) return null;
+
+  const confirm = (): void => {
+    if (pending) return;
+    setPending(true);
+    void (async () => {
+      const s = useChatStore.getState();
+      // 停止只看真实可停状态（回合在跑）；勾选时回合可能刚好已结束 → 重查。
+      const m = s.sessions.find((x) => x.id === sessionId);
+      const stillBusy = m?.status === 'running' || m?.status === 'awaiting' || !!s.sending[sessionId];
+      // 先停回合再清 goal：反过来先清的话 cancel 内部暂停 goal 会扑空报警告。
+      // 两个 action 内部各自捕获并公告错误，不抛出。
+      if (alsoStop && stillBusy) await s.cancelSession(sessionId);
+      await s.controlGoal('clear');
+      setPending(false);
+      onClose();
+    })();
+  };
+
+  return createPortal(
+    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+        <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
+          <Target size={15} className="text-accent" />
+          {t('goalDeleteTitle')}
+        </div>
+        <div className="mb-3 truncate rounded-lg bg-bg-panel px-3 py-2 text-[12px] text-ink-soft" title={objective}>
+          {objective}
+        </div>
+        <p className="mb-4 text-ui leading-6 text-ink-soft">{t('goalDeleteBody')}</p>
+        {busy && (
+          <label className="mb-4 flex items-center gap-2 text-ui text-ink-soft">
+            <input type="checkbox" checked={alsoStop} onChange={(e) => setAlsoStop(e.target.checked)} />
+            {t('goalDeleteStopAlso')}
+          </label>
+        )}
+        <div className="flex justify-end gap-2">
+          <button onClick={onClose} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
+            {t('cancel')}
+          </button>
+          <button
+            onClick={confirm}
+            disabled={pending}
+            className="flex items-center gap-1.5 rounded-lg bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+          >
+            {pending && <BrandSpinner size={12} />}
+            {t('goalDeleteConfirm')}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -2337,7 +2461,8 @@ function ExpandDialog({
 }): JSX.Element {
   const t = useT();
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={onClose}>
+    /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
       <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>

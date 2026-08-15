@@ -162,25 +162,22 @@ export class CronService {
     // 本次执行实际使用的会话（失败通知点击要能定位到出错现场）；
     // 仅在「还没建出会话就失败」时保持 undefined（此时只能聚焦窗口）。
     let runSessionId: string | undefined;
-    /** 一次性任务是否已真正消耗（发起 prompt 即算，失败也消耗；会话忙碌顺延不算）。 */
+    /** 一次性任务是否已真正消耗（发起 prompt / 插入排队即算，失败也消耗）。 */
     let fired = false;
-    /** 一次性任务因绑定会话忙碌顺延：本轮回合不算运行、不落盘、不消耗。 */
-    let postponed = false;
     try {
-      // 会话内定时任务：跳过仍在忙碌的对话（不插话、不算失败），否则直接
-      // 在该会话里继续 prompt，沿用其引擎/模型/思考/目录，上下文延续。
+      // 会话内定时任务：对话仍在忙碌时插入其排队队列（回合结束自动出队），
+      // 空闲时直接在该会话里继续 prompt，沿用其引擎/模型/思考/目录，上下文延续。
       if (task.sessionId) {
         if (this.sessions.hasSession(task.sessionId)) {
           if (this.sessions.isSessionBusy(task.sessionId)) {
-            // 一次性任务：不插话也不消耗 —— 顺延到下个 tick 再试（已到期会持续重试）。
-            if (task.onceAt != null) {
-              postponed = true;
-              log.info('cron', 'once task postponed (session busy)', { taskId: task.id, sessionId: task.sessionId });
-              return;
-            }
-            log.info('cron', 'task skipped (session busy)', { taskId: task.id, sessionId: task.sessionId });
+            // 会话忙碌不再跳过/顺延：插入该会话的排队队列（与用户手打排队
+            // 同一 FIFO），当前回合结束后自动出队作为新一轮发送。队列经渲染层
+            // outbox 落盘（重启不丢），一次性任务入队即算消耗（fired=true →
+            // finally 里按 onceAfter 停用/删除；手动试跑不消耗）。
+            this.sessions.enqueueCron(task.sessionId, task.prompt, task.attachments, task.name);
+            fired = true;
             task.lastRunAt = Date.now();
-            this.persist();
+            log.info('cron', 'task queued (session busy)', { taskId: task.id, name: task.name, sessionId: task.sessionId });
             return;
           }
           runSessionId = task.sessionId;
@@ -222,7 +219,6 @@ export class CronService {
       }
     } finally {
       this.running.delete(task.id);
-      if (postponed) return; // 顺延：状态未变，不算运行不落盘
       task.lastRunAt = Date.now();
       // 一次性任务触发一次即终结：按配置自动删除（连带清托管附件副本）
       // 或自动停用留档；手动试跑（manual）不消耗。

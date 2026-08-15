@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Box, ChevronRight, Database, Eye, EyeOff, FileLock2, FolderInput, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Plug, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, Wand2, X } from 'lucide-react';
+import { ArrowLeft, Bell, Box, ChevronRight, Database, Eye, EyeOff, FileLock2, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Plug, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, Wand2, X } from 'lucide-react';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
@@ -25,10 +25,11 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { VisionSection } from './SettingsVision';
+import { WebBrowserSection } from './SettingsWebBrowser';
 
 type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'tool-pet' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-vision' | 'tool-mcp' | 'tool-skills' | 'tool-title';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-mcp' | 'tool-skills' | 'tool-title';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -50,6 +51,7 @@ const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }
 /** 工具分组子页 — 浏览器 / 桌面控制、视觉、MCP、技能、标题生成（原 ToolsPane + 通用页移入）。 */
 const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; hintKey: MsgKey }> = [
   { id: 'tool-browser', key: 'settingsToolBrowser', icon: <Monitor size={15} />, hintKey: 'settingsToolBrowserHint' },
+  { id: 'tool-webbrowser', key: 'settingsToolWebBrowser', icon: <Globe size={15} />, hintKey: 'settingsToolWebBrowserHint' },
   { id: 'tool-vision', key: 'settingsToolVision', icon: <Eye size={15} />, hintKey: 'settingsToolVisionHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
@@ -286,6 +288,20 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           onChange={(themeMode) => commit({ themeMode: themeMode as AppSettings['themeMode'] })}
         />
       </Section>
+      {/* 关闭时行为（Windows 专属）：非 Windows 不渲染，主进程也不生效。 */}
+      {navigator.userAgent.includes('Windows') && (
+        <Section title={t('closeBehavior')}>
+          <Segmented
+            value={settings.closeBehavior ?? 'tray'}
+            options={[
+              { id: 'tray', label: t('closeToTray') },
+              { id: 'quit', label: t('closeQuit') },
+            ]}
+            onChange={(closeBehavior) => commit({ closeBehavior: closeBehavior as AppSettings['closeBehavior'] })}
+          />
+          <p className="text-[11px] leading-5 text-ink-faint">{t('closeBehaviorHint')}</p>
+        </Section>
+      )}
       <Section title={t('sendKey')}>
         <Segmented
           value={settings.sendKey}
@@ -403,6 +419,8 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
   switch (tool) {
     case 'tool-browser':
       return <BrowserDesktopSection settings={settings} commit={commit} />;
+    case 'tool-webbrowser':
+      return <WebBrowserSection settings={settings} commit={commit} />;
     case 'tool-vision':
       return <VisionSection settings={settings} commit={commit} />;
     case 'tool-mcp':
@@ -444,13 +462,17 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseModeHint')}</div>
             <select
-              value={settings.browserUseMode === 'everyday' ? 'everyday' : 'managed'}
-              onChange={(e) => commit({ browserUseMode: e.target.value === 'everyday' ? 'everyday' : 'managed' })}
+              value={settings.browserUseMode === 'everyday' ? 'everyday' : settings.browserUseMode === 'builtin' ? 'builtin' : 'managed'}
+              onChange={(e) => commit({ browserUseMode: e.target.value === 'everyday' ? 'everyday' : e.target.value === 'builtin' ? 'builtin' : 'managed' })}
               className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="managed">{t('browserUseModeManaged')}</option>
               <option value="everyday">{t('browserUseModeEveryday')}</option>
+              <option value="builtin">{t('browserUseModeBuiltin')}</option>
             </select>
+            {settings.browserUseMode === 'builtin' && (
+              <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeBuiltinHint')}</p>
+            )}
             {settings.browserUseMode === 'everyday' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
             )}

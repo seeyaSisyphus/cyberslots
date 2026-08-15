@@ -29,6 +29,11 @@ export class RaceManager implements RaceSessionHost {
   private readonly orchestrator: RaceOrchestrator;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
   private readonly preCheckedRaces = new Set<string>();
+  /** 后台挂起的角色会话：turn.ended 时 backgroundPending=true（引擎后台任务
+   *  存活或待接续）即会话未「消停」——该角色回合暂缓结算、不推进阶段，
+   *  等无挂起回合收尾（典型为后台结果接续回合的 stopReason='background'
+   *  结束）视为真正收尾。随订阅注销/赛马收官/会话删除清理。 */
+  private readonly awaitingBgDrain = new Set<string>();
 
   constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
     this.orchestrator = new RaceOrchestrator(this, this.loadPersisted());
@@ -212,7 +217,10 @@ export class RaceManager implements RaceSessionHost {
    *  正常收束后自发续跑出真正产物），故不能拿第一个 turn.ended 当
    *  交卷：收束后等一段静默期，期间引擎又开新回合就继续等；真安静
    *  了才交卷（此时 transcript 才是最终产物）。异常收束（error/
-   *  cancelled/interrupted）不等静默，立即上报。
+   *  cancelled/interrupted）不等静默，立即上报。后台挂起（turn.ended
+   *  带 backgroundPending=true）的回合未「消停」：不算交卷、记
+   *  awaitingBgDrain 等 drain，无挂起回合收尾（典型为后台结果接续
+   *  回合）才按真正收尾结算。
    *  附带记账：逐内部回合累计 usage，交卷时一并上报（供赛马阶段
    *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。 */
   onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean) => void): () => void {
@@ -235,13 +243,42 @@ export class RaceManager implements RaceSessionHost {
         settle = undefined;
         return;
       }
+      if (event.type === 'background.status') {
+        // KAP pendingCont 30s 超时兜底清零（接续回合始终未自起）→ 挂起的角色
+        // 回合不能无限等：按 drain 处理进入静默交卷，产物以现有 transcript 为准。
+        if (event.change === 'timeout' && event.alive === 0 && event.pending === 0 && this.awaitingBgDrain.delete(sessionId)) {
+          log.info('race', 'background drain timed out; settling withheld role turn', { sessionId });
+          if (settle) clearTimeout(settle);
+          settle = setTimeout(() => cb('end_turn', acc), settleMs);
+        }
+        return;
+      }
       if (event.type !== 'turn.ended') return;
       fold(event.usage);
       const reason = event.stopReason;
       if (reason === 'error' || reason === 'cancelled' || reason === 'interrupted') {
         if (settle) clearTimeout(settle);
+        this.awaitingBgDrain.delete(sessionId); // 异常收束是回合终态，挂起标记随之失效
         cb(reason, acc, event.quotaExhausted);
         return;
+      }
+      // 后台挂起门：回合收尾时引擎侧仍有未完结后台工作（存活或待接续）
+      // → 会话未「消停」，不算交卷、不推进阶段，按会话记 awaitingBgDrain
+      // 等 drain。usage 已在上面照常累计（挂起回合的 token 也真实烧掉了）。
+      if (event.backgroundPending === true) {
+        if (settle) clearTimeout(settle);
+        settle = undefined;
+        if (!this.awaitingBgDrain.has(sessionId)) {
+          this.awaitingBgDrain.add(sessionId);
+          log.info('race', 'role turn withheld pending background drain', { sessionId, stopReason: reason });
+        }
+        return;
+      }
+      // 曾挂起的会话迎来无挂起回合收尾（典型 = 后台任务结果接续回合的
+      // stopReason='background' 结束）→ 该角色回合的真正收尾：清标记，
+      // 走下方正常交卷路径。
+      if (this.awaitingBgDrain.delete(sessionId)) {
+        log.info('race', 'background drained; settling withheld role turn', { sessionId, stopReason: reason });
       }
       // 正常/background 收束：静默 settleMs 后才算交卷（background 收束同样
       // 可能是最终产物所在回合 —— 不再一律忽略）。
@@ -250,11 +287,23 @@ export class RaceManager implements RaceSessionHost {
     });
     return () => {
       if (settle) clearTimeout(settle);
+      this.awaitingBgDrain.delete(sessionId); // 订阅注销（交卷/被剔除唤醒等）顺带清挂起标记
       off();
     };
   }
 
+  /** 会话删除时清掉其后台挂起标记（由 ipc.ts 的 sessionDelete 处理器
+   *  接线调用，与 cron.deleteBySession 同级联模式）；未接线的删除路径
+   *  下标记也惰性失效 —— 已删会话不再产生任何回合事件，残留标记不
+   *  影响判定。 */
+  onSessionDeleted(sessionId: string): void {
+    this.awaitingBgDrain.delete(sessionId);
+  }
+
   emit(raceId: string, event: RaceEvent): void {
+    // 赛马收官（完成/取消/人工放行统一发 race.done）：清掉本场角色会话
+    // 可能残留的后台挂起标记。
+    if (event.type === 'race.done') this.clearAwaitingBgDrain(raceId);
     const envelope: RaceEventEnvelope = { raceId, event, ts: Date.now() };
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.raceEvent, envelope);
@@ -270,6 +319,17 @@ export class RaceManager implements RaceSessionHost {
   }
 
   // ---------------------------------------------------------------- private
+
+  /** 赛马收官清理：删掉本场全部角色会话残留的后台挂起标记。 */
+  private clearAwaitingBgDrain(raceId: string): void {
+    const sessions = this.orchestrator.get(raceId)?.sessions;
+    if (!sessions) return;
+    let cleared = 0;
+    for (const sid of Object.values(sessions)) {
+      if (sid && this.awaitingBgDrain.delete(sid)) cleared += 1;
+    }
+    if (cleared) log.info('race', 'cleared background-drain marks on race finish', { raceId, cleared });
+  }
 
   private get storeFile(): string {
     return join(app.getPath('userData'), 'races.json');

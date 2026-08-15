@@ -699,7 +699,8 @@ function SkillConflictDialog({ conflict, onClose, onResolved }: {
   const targetLabel = conflict.target === 'generic' ? t('skillSourceGeneric') : ENGINE_LABELS[conflict.target as EngineId];
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={() => void choose('cancel')}>
+    /* 冲突弹层带重命名输入：点击空白处不关闭（防误触丢失输入的新名字并取消安装） */
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
       <div onClick={(e) => e.stopPropagation()} className="w-[460px] rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-1 flex items-baseline gap-2">
           <TriangleAlert size={14} className="self-center text-warn" />

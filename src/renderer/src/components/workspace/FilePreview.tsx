@@ -22,6 +22,7 @@ import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, FolderGit2, Folder
 import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
+import { FileLabel } from '../changedFilePath';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -91,6 +92,8 @@ function computeStickyChain(doc: Text, firstVisible: number, max = 3): Array<{ l
 interface Props {
   path: string;
   root: string;
+  /** 多根 workspace：header 目录前缀补 root 名（与 ChangesList 同口径）。 */
+  showRootName?: boolean;
   /** 所属会话 —— 「添加到对话」把选区卡片投递到该会话的输入框。 */
   sessionId: string;
   /** 变化时重新读盘刷新（AI 编辑/回退后实时同步）。 */
@@ -669,7 +672,7 @@ function buildLineMarkers(
   return { deco: deco.finish(), markers: markers.finish() };
 }
 
-export default function FilePreview({ path, root, sessionId, reloadKey, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, onClose }: Props): JSX.Element {
   const t = useT();
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -686,8 +689,8 @@ export default function FilePreview({ path, root, sessionId, reloadKey, onClose 
   const [stat, setStat] = useState({ line: 1, col: 1, selLen: 0 });
   /** 非 null = 编辑中未保存，但 AI 已改磁盘 — 存磁盘新内容供冲突提示。 */
   const [conflict, setConflict] = useState<string | null>(null);
-  /** 关闭前未保存确认弹窗。 */
-  const [closeAsk, setCloseAsk] = useState(false);
+  /** 未保存确认弹窗：'close' = 关文件 / 'exit' = 退出编辑，null = 不弹。 */
+  const [unsavedAsk, setUnsavedAsk] = useState<'close' | 'exit' | null>(null);
   /** 图片文件的 data URL（非 null 即图片预览态）。 */
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   /** 二进制文件标记（含读不出 data URL 的图片）— 只给提示，不预览不编辑。 */
@@ -860,6 +863,15 @@ export default function FilePreview({ path, root, sessionId, reloadKey, onClose 
     }
   }, [truncated, path]);
 
+  /** 退出编辑回查看态；有未保存改动先弹确认（保存并退出 / 放弃修改 / 取消）。 */
+  const exitEdit = useCallback((): void => {
+    if (!dirty) {
+      setMode(isMd ? 'preview' : 'source');
+      return;
+    }
+    setUnsavedAsk('exit');
+  }, [dirty, isMd]);
+
   /** 自动换行（Alt+Z）：走 Compartment 显式 reconfig，不进 editExtensions
    *  依赖——整套扩展重建会抖掉折叠状态。 */
   const [wrap, setWrap] = useState(false);
@@ -1012,8 +1024,9 @@ export default function FilePreview({ path, root, sessionId, reloadKey, onClose 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-2 pb-1 pt-2">
-        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-soft" title={path}>
-          {fileName}
+        {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
+        <span className="min-w-0 flex-1 font-mono text-[11.5px] text-ink-soft">
+          <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
         </span>
         {gitBase?.status && (
           <span className={`shrink-0 rounded px-1.5 py-[1px] font-mono text-[10px] font-bold ${GIT_BADGE_CLS[gitBase.status] ?? 'text-ink-faint'}`}>
@@ -1043,10 +1056,13 @@ export default function FilePreview({ path, root, sessionId, reloadKey, onClose 
               >
                 {saving ? <BrandSpinner size={13} /> : <Save size={13} />}
               </IconBtn>
+              <IconBtn title={t('fpExitEdit')} onClick={exitEdit}>
+                <Eye size={13} />
+              </IconBtn>
             </>
           ))}
         <OpenInMenu path={path} />
-        <IconBtn title={t('close')} onClick={() => (dirty ? setCloseAsk(true) : onClose())}>
+        <IconBtn title={t('close')} onClick={() => (dirty ? setUnsavedAsk('close') : onClose())}>
           <X size={13} />
         </IconBtn>
       </div>
@@ -1134,19 +1150,31 @@ export default function FilePreview({ path, root, sessionId, reloadKey, onClose 
         {showDiffOverview && <DiffOverview lineDiff={lineDiff} total={totalLines} onJump={jumpToLine} />}
       </div>
 
-      <UnsavedCloseDialog
-        open={closeAsk}
+      <UnsavedChangesDialog
+        variant={unsavedAsk ?? 'close'}
+        open={unsavedAsk !== null}
         fileName={fileName}
         saving={saving}
-        onCancel={() => setCloseAsk(false)}
+        onCancel={() => setUnsavedAsk(null)}
         onDiscard={() => {
-          setCloseAsk(false);
-          onClose();
+          const v = unsavedAsk;
+          setUnsavedAsk(null);
+          if (v === 'close') {
+            onClose();
+          } else {
+            setDraft(text ?? ''); // 放弃修改：草稿回滚到已存内容
+            setMode(isMd ? 'preview' : 'source');
+          }
         }}
-        onSaveClose={() => {
+        onSaveConfirm={() => {
+          const v = unsavedAsk;
           void save().then((ok) => {
-            if (ok) onClose();
-            else setCloseAsk(false); // 保存失败：关弹窗露出编辑器顶部的错误条，草稿保留
+            if (!ok) {
+              setUnsavedAsk(null); // 保存失败：关弹窗露出编辑器顶部的错误条，草稿保留
+              return;
+            }
+            if (v === 'close') onClose();
+            else setUnsavedAsk(null); // exit：save 成功已自行切回查看态
           });
         }}
       />
@@ -1529,22 +1557,25 @@ function EditorStatusBar({
   );
 }
 
-/** 关闭前未保存确认弹窗：保存并关闭 / 直接关闭（丢弃草稿）/ 取消。
+/** 未保存确认弹窗：保存并{关闭|退出编辑} / {直接关闭|放弃修改} / 取消。
+ *  variant 区分「关文件」与「退出编辑」两个场景，仅文案与确认后的动作不同。
  *  保存中禁用所有按钮，防重复点击；保存失败不关文件（错误条已在编辑器顶部展示）。 */
-function UnsavedCloseDialog({
+function UnsavedChangesDialog({
+  variant,
   open,
   fileName,
   saving,
   onCancel,
   onDiscard,
-  onSaveClose,
+  onSaveConfirm,
 }: {
+  variant: 'close' | 'exit';
   open: boolean;
   fileName: string;
   saving: boolean;
   onCancel: () => void;
   onDiscard: () => void;
-  onSaveClose: () => void;
+  onSaveConfirm: () => void;
 }): JSX.Element | null {
   const t = useT();
   useEscClose(open, onCancel);
@@ -1561,21 +1592,23 @@ function UnsavedCloseDialog({
         className={`w-[320px] rounded-2xl border border-line bg-bg px-5 pb-4 pt-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="text-sm font-semibold">{t('fpUnsavedTitle')}</div>
-        <div className="mt-2 text-[12px] leading-5 text-ink-soft">{t('fpUnsavedHint', { name: fileName })}</div>
+        <div className="mt-2 text-[12px] leading-5 text-ink-soft">
+          {t(variant === 'close' ? 'fpUnsavedHint' : 'fpUnsavedExitHint', { name: fileName })}
+        </div>
         <div className="mt-4 flex items-center justify-end gap-2">
           <button onClick={onCancel} disabled={saving} className="rounded-lg px-3 py-1.5 text-ui text-ink-soft hover:bg-bg-hover disabled:opacity-40">
             {t('cancel')}
           </button>
           <button onClick={onDiscard} disabled={saving} className="rounded-lg px-3 py-1.5 text-ui text-err hover:bg-err/10 disabled:opacity-40">
-            {t('fpDiscardClose')}
+            {t(variant === 'close' ? 'fpDiscardClose' : 'fpDiscardExit')}
           </button>
           <button
-            onClick={onSaveClose}
+            onClick={onSaveConfirm}
             disabled={saving}
             className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
           >
             {saving && <BrandSpinner size={12} />}
-            {saving ? t('fpSaving') : t('fpSaveClose')}
+            {saving ? t('fpSaving') : t(variant === 'close' ? 'fpSaveClose' : 'fpSaveExit')}
           </button>
         </div>
       </div>

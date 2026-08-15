@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Check, RotateCcw } from 'lucide-react';
+import { Check, Info, RotateCcw } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
@@ -18,6 +18,8 @@ import FileTree, { ownerRoot } from './FileTree';
 import FilePreview from './FilePreview';
 import DiffView from './DiffView';
 import { BrandHero } from '../brand';
+import { FileLabel } from '../changedFilePath';
+import { changeStatCh, DiffStat } from '../changeStats';
 
 interface Props {
   sessionId: string;
@@ -117,11 +119,13 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
                 path={openDiff.path}
                 nonce={changesNonce}
                 canRevert={!openDiff.accepted}
+                root={ownerRoot(openDiff.path, roots)}
+                showRootName={roots.length > 1}
                 onClose={() => setOpenDiff(null)}
                 onRevert={() => doRevert(openDiff.path, false, () => setOpenDiff(null))}
               />
             ) : (
-              <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} onClose={() => setOpenFile(null)} />
+              <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} onClose={() => setOpenFile(null)} />
             )}
           </aside>
           {/* 预览与树之间的拖拽把手 — 控制文件树宽度 */}
@@ -155,6 +159,7 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
               changes={changes}
               loading={changesLoading}
               sessionId={sessionId}
+              roots={roots}
               conflicts={revertConflicts}
               onRevert={(path) => doRevert(path)}
               onDismissConflicts={() => setRevertConflicts([])}
@@ -238,6 +243,7 @@ function ChangesList({
   changes,
   loading,
   sessionId,
+  roots,
   conflicts,
   onRevert,
   onDismissConflicts,
@@ -247,6 +253,8 @@ function ChangesList({
   changes: SessionChangeEntry[];
   loading: boolean;
   sessionId: string;
+  /** workspace 全部根目录（行内目录前缀按归属根取相对路径）。 */
+  roots: string[];
   /** 上次回退被跳过的文件（与其他会话改动交织，主进程未动盘）。 */
   conflicts: string[];
   /** 会话级精准回退（只撤销本会话的改动）；path 省略 = 全部。 */
@@ -279,6 +287,9 @@ function ChangesList({
   const acceptedCount = changes.length - pendingCount;
   const totalAdds = changes.reduce((n, c) => n + c.adds, 0);
   const totalDels = changes.reduce((n, c) => n + c.dels, 0);
+  // 统计列宽：合计 + 全部 tracked 行一起取最长「+N」「−N」（与 ChangesBar 同口径；
+  // tracked:false 行无统计，不参与）。
+  const statCh = changeStatCh([...changes.filter((c) => c.tracked !== false), { adds: totalAdds, dels: totalDels }]);
   const accept = (path?: string): void => void window.cyberslots.sessionChangesAccept(sessionId, path).then(onRefresh);
 
   return (
@@ -292,8 +303,7 @@ function ChangesList({
             <span className="ml-1.5 text-ok">· {t('wsAcceptedCount', { n: acceptedCount })}</span>
           )}
         </span>
-        <span className="font-mono text-[11px] text-ok">+{totalAdds}</span>
-        <span className="font-mono text-[11px] text-err">-{totalDels}</span>
+        <DiffStat adds={totalAdds} dels={totalDels} ch={statCh} />
         {pendingCount > 0 && (
           <div className="ml-auto flex items-center gap-1">
             <button
@@ -325,49 +335,68 @@ function ChangesList({
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-y-auto py-1">
-        {changes.map((c) => (
-          <div key={c.path} className="group flex items-baseline gap-2 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
-            <button onClick={() => onOpen(c.path, c.status === 'accepted')} title={c.path} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
-              <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
-              <span className="min-w-0 flex-1 truncate">{c.name}</span>
-              {c.status === 'accepted' && (
-                <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-              )}
-              {c.sessions > 1 && (
-                <span
-                  title={t('wsMultiSessionTitle', { n: c.sessions })}
-                  className="shrink-0 self-center rounded bg-warn/15 px-1 text-[10px] text-warn"
-                >
-                  {t('wsSessionsBadge', { n: c.sessions })}
+        {changes.map((c) => {
+          // 影子 git 不可见（嵌套 git 仓库/会话目录之外）：无行数统计、不提供
+          // diff 与回退 —— 行点击禁用，只留接受与说明图标。
+          const untracked = c.tracked === false;
+          return (
+            <div key={c.path} className="group flex items-baseline gap-2 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
+              {untracked ? (
+                <span title={c.path} className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
+                  <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
+                  <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} />
+                  {c.status === 'accepted' && (
+                    <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                  )}
+                  <span title={t('wsUntrackedFileTitle')} className="shrink-0 self-center text-ink-faint">
+                    <Info size={12} />
+                  </span>
                 </span>
+              ) : (
+                <button onClick={() => onOpen(c.path, c.status === 'accepted')} title={c.path} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
+                  <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
+                  <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} />
+                  {c.status === 'accepted' && (
+                    <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                  )}
+                  {c.sessions > 1 && (
+                    <span
+                      title={t('wsMultiSessionTitle', { n: c.sessions })}
+                      className="shrink-0 self-center rounded bg-warn/15 px-1 text-[10px] text-warn"
+                    >
+                      {t('wsSessionsBadge', { n: c.sessions })}
+                    </span>
+                  )}
+                  <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
+                </button>
               )}
-              <span className="relative -top-px font-mono text-[11px] text-ok">+{c.adds}</span>
-              <span className="font-mono text-[11px] text-err">-{c.dels}</span>
-            </button>
-            {c.status === 'accepted' ? (
-              <span title={t('wsAcceptedFile')} className="shrink-0 self-center text-ok">
-                <Check size={13} />
-              </span>
-            ) : (
-              <>
-                <button
-                  title={t('wsAcceptFile')}
-                  onClick={() => accept(c.path)}
-                  className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ok group-hover:opacity-100"
-                >
+              {c.status === 'accepted' ? (
+                <span title={t('wsAcceptedFile')} className="shrink-0 self-center text-ok">
                   <Check size={13} />
-                </button>
-                <button
-                  title={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}
-                  onClick={() => onRevert(c.path)}
-                  className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
-                >
-                  <RotateCcw size={13} />
-                </button>
-              </>
-            )}
-          </div>
-        ))}
+                </span>
+              ) : (
+                <>
+                  <button
+                    title={t('wsAcceptFile')}
+                    onClick={() => accept(c.path)}
+                    className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ok group-hover:opacity-100"
+                  >
+                    <Check size={13} />
+                  </button>
+                  {!untracked && (
+                    <button
+                      title={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}
+                      onClick={() => onRevert(c.path)}
+                      className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
+                    >
+                      <RotateCcw size={13} />
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

@@ -143,6 +143,12 @@ export default function PlanDocPanel({
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
+  // plan tab 预览的是 planPreview 指向的消息（SSOT）— 读出一次性实施标记。
+  const previewMsgId = useChatStore((s) => s.planPreview[sessionId]);
+  const implemented = useChatStore((s) => {
+    const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
+    return m?.kind === 'text' && m.planImplemented === true;
+  });
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -320,6 +326,8 @@ export default function PlanDocPanel({
   };
 
   const implement = (): void => {
+    // 一次性按钮：先落标记（面板与卡片按钮随即隐藏并随消息持久化）。
+    if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
     onClose();
     void setPlanMode(false);
     setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
@@ -456,25 +464,29 @@ export default function PlanDocPanel({
         </div>
       )}
 
-      {/* ── Footer ── */}
-      <div className="flex shrink-0 flex-col gap-2 p-2.5">
-        {annotations.length > 0 && (
-          <button
-            onClick={reviewWithAnnotations}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20"
-          >
-            <RefreshCw size={13} /> {t('planReviewAnnotations')}
-          </button>
-        )}
-        <button
-          onClick={implement}
-          disabled={busy}
-          title={busy ? t('running') : undefined}
-          className="flex w-full items-center justify-center gap-2 rounded-lg bg-accent py-2 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <Play size={13} /> {t('planImplement')}
-        </button>
-      </div>
+      {/* ── Footer ──（实施按钮为一次性：planImplemented 后不再渲染） */}
+      {(annotations.length > 0 || !implemented) && (
+        <div className="flex shrink-0 flex-col gap-2 p-2.5">
+          {annotations.length > 0 && (
+            <button
+              onClick={reviewWithAnnotations}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20"
+            >
+              <RefreshCw size={13} /> {t('planReviewAnnotations')}
+            </button>
+          )}
+          {!implemented && (
+            <button
+              onClick={implement}
+              disabled={busy}
+              title={busy ? t('running') : undefined}
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-line py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Play size={13} /> {t('planImplement')}
+            </button>
+          )}
+        </div>
+      )}
     </aside>
   );
 }

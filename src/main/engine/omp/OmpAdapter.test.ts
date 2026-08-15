@@ -14,12 +14,17 @@ type Json = Record<string, unknown>;
 
 /** 私有面访问（仅测试）：ACP 事件入口、prompt 态与两轴内部件。 */
 type AdapterInternals = {
+  client: unknown;
   promptActive: boolean;
   turnId: number;
   sessionId: string;
+  bgAlive: number;
+  lastUsage: { used: number; size: number } | undefined;
   onSessionUpdate(n: { update: Json }): void;
   applyMode(modeId: 'plan' | 'default'): Promise<void>;
   respawnForApproval(): Promise<void>;
+  closeBackgroundTurn(): void;
+  resetBackgroundSniff(): void;
 };
 
 function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: EngineEvent[] } {
@@ -254,6 +259,196 @@ describe('OmpAdapter system prompt 注入（--append-system-prompt）', () => {
     const withSpawn = adapter as unknown as { buildSpawnArgs(): string[] };
     const args = withSpawn.buildSpawnArgs();
     expect(args).not.toContain('--append-system-prompt');
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 后台作业账本回归锚点（降级嗅探 + 接续收账，omp 17.1.8 exe 内嵌源码实证）——
+ * ① tool_call_update.rawOutput.details.async.state='running' → bgAlive+1 并广播
+ *   started（按 toolCallId 去重，进度回执重复携带不重复计）；
+ * ② 收账双起点（自发接续回合开启 / prompt 回合起点）= 完成信号或兜底：清零并广播
+ *   timeout 快照（不开 pendingCont；不用 terminated —— 收账时接续回合往往已在跑，
+ *   渲染层 terminated 公告文案会对不上）；
+ * ③ 全部 turn.ended 发射点带 backgroundPending 快照；④ 引擎（重）启动归零广播 reset。
+ */
+describe('OmpAdapter 后台作业账本', () => {
+  const bgEvents = (events: EngineEvent[]) => events.filter((e) => e.type === 'background.status');
+  /** 引擎侧后台化派发回执（bash autoBackground / task 异步 spawn 共用形态）。 */
+  const dispatchUpdate = (toolCallId: string, state = 'running'): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'completed',
+      rawOutput: {
+        content: [{ type: 'text', text: 'Backgrounded as job j1; result will be delivered automatically.' }],
+        details: { async: { state, jobId: 'j1', type: 'bash' } },
+      },
+    },
+  });
+
+  it('details.async.state=running → started 广播；同 toolCallId 进度回执去重', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg1'));
+    as.onSessionUpdate(dispatchUpdate('tc-bg1')); // 进度/终态回执重复携带 details.async
+    as.onSessionUpdate(dispatchUpdate('tc-bg2'));
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0 });
+    expect(bg[1]).toMatchObject({ change: 'started', alive: 2, pending: 0 });
+    expect(as.bgAlive).toBe(2);
+    await adapter.dispose();
+  });
+
+  it('state 非 running（completed）/ 无 details → 不广播', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg3', 'completed'));
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bg4', status: 'completed', rawOutput: { content: [] } },
+    });
+    expect(bgEvents(events)).toHaveLength(0);
+    expect(as.bgAlive).toBe(0);
+    await adapter.dispose();
+  });
+
+  it('自发接续回合开启 = 收账：turn.started 后广播 timeout，收尾 turn.ended 带 backgroundPending:false', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg5'));
+    expect(as.bgAlive).toBe(1);
+    // 无活跃 prompt 时内容事件到达 → 自发接续回合（后台结果注入）。
+    as.promptActive = false;
+    as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台结果' } } });
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[1]).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+    expect(as.bgAlive).toBe(0);
+    // 时序：收账快照（timeout）在接续回合 turn.started 之后发射（drain 路径 A 留给回合收尾）。
+    const startedIdx = events.findIndex((e) => e.type === 'turn.started');
+    const settledIdx = events.findIndex((e) => e.type === 'background.status' && e.change === 'timeout');
+    expect(startedIdx).toBeGreaterThan(-1);
+    expect(settledIdx).toBeGreaterThan(startedIdx);
+    as.closeBackgroundTurn();
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end).toMatchObject({ stopReason: 'background', backgroundKind: 'task', backgroundPending: false });
+    await adapter.dispose();
+  });
+
+  it('无账可收的自发回合不收账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.promptActive = false;
+    as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '普通注入' } } });
+    expect(bgEvents(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('自发回合期间嗅探到新派发 → 收尾 turn.ended 带 backgroundPending:true', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.promptActive = false;
+    // tool_call_update 是 contentish：先开接续回合（无账可收），再嗅探到新派发。
+    as.onSessionUpdate(dispatchUpdate('tc-bg6'));
+    expect(as.bgAlive).toBe(1);
+    expect(bgEvents(events)).toHaveLength(1); // 只有 started，无收账快照
+    as.closeBackgroundTurn();
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end).toMatchObject({ stopReason: 'background', backgroundPending: true });
+    await adapter.dispose();
+  });
+
+  it('prompt 回合起点收账（注入折进活跃回合的兜底）：timeout 快照排在 turn.started 后、收尾不挂起', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = { prompt: async () => ({ stopReason: 'end_turn' }) };
+    as.onSessionUpdate(dispatchUpdate('tc-bg8'));
+    expect(as.bgAlive).toBe(1);
+    events.length = 0;
+    await adapter.prompt('继续');
+    const startedIdx = events.findIndex((e) => e.type === 'turn.started');
+    const settledIdx = events.findIndex((e) => e.type === 'background.status' && e.change === 'timeout');
+    expect(startedIdx).toBeGreaterThan(-1);
+    expect(settledIdx).toBeGreaterThan(startedIdx); // 收账在 turn.started 后（drain 路径 B 不命中，留给路径 A）
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end).toMatchObject({ stopReason: 'end_turn', backgroundPending: false });
+    await adapter.dispose();
+  });
+
+  it('resetBackgroundSniff 归零并广播 reset（引擎（重）启动自愈点）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg7'));
+    as.resetBackgroundSniff();
+    expect(as.bgAlive).toBe(0);
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 回合请求次数估算回归锚点 —— omp ACP 面无逐 API 调用信号，统计侧原先对
+ * 每个回合兜底计 1 次（agent 回合内数十次工具循环全部丢失）。适配器按
+ * 1 + 回合内去重工具调用数估算 apiCalls 并标 apiCallsEstimated：
+ * ① 同 toolCallId 的 tool_call / tool_call_update 去重；② res.usage 与
+ * usage_update 快照两分支都合并估算值；③ 跨回合重置不串账。
+ */
+describe('OmpAdapter 回合请求次数估算', () => {
+  it('res.usage 分支合并 apiCalls = 1 + 去重工具调用数并标 estimated', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', status: 'in_progress', rawInput: {} } });
+        as.onSessionUpdate({ update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed', rawInput: {} } });
+        as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-2', status: 'in_progress', rawInput: {} } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 } };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end?.usage).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 20,
+      apiCalls: 3,
+      apiCallsEstimated: true,
+    });
+    await adapter.dispose();
+  });
+
+  it('无 res.usage 走 usage_update 快照分支仍带估算值', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 50, size: 200 };
+    as.client = { prompt: async () => ({ stopReason: 'end_turn' }) };
+    events.length = 0;
+    await adapter.prompt('继续');
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end?.usage).toMatchObject({
+      contextUsed: 50,
+      contextMax: 200,
+      apiCalls: 1,
+      apiCallsEstimated: true,
+    });
+    await adapter.dispose();
+  });
+
+  it('跨回合重置：新回合不继承上一回合的工具调用账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    let first = true;
+    as.client = {
+      prompt: async () => {
+        if (first) {
+          first = false;
+          as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-x', status: 'in_progress', rawInput: {} } });
+          return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 1, totalTokens: 11 } };
+        }
+        return { stopReason: 'end_turn', usage: { inputTokens: 2, outputTokens: 1, totalTokens: 3 } };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('第一问');
+    const firstEnd = events.find((e) => e.type === 'turn.ended');
+    expect(firstEnd?.usage).toMatchObject({ apiCalls: 2, apiCallsEstimated: true });
+    events.length = 0;
+    await adapter.prompt('第二问');
+    const secondEnd = events.find((e) => e.type === 'turn.ended');
+    expect(secondEnd?.usage).toMatchObject({ apiCalls: 1, apiCallsEstimated: true });
     await adapter.dispose();
   });
 });

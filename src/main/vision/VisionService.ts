@@ -48,6 +48,7 @@ import {
   sizeOf,
 } from './measure';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
+import { readChatCompletionStream } from './stream';
 
 /** 测试连接用内置 1x1 PNG（透明像素）：不依赖用户文件，验证端点/key/模型。 */
 const TEST_IMAGE_DATA_URL =
@@ -294,7 +295,7 @@ export class VisionService {
       const prefix =
         `（这是原图中位于 x=${region.x}%~${Math.min(100, region.x + region.w)}%、` +
         `y=${region.y}%~${Math.min(100, region.y + region.h)}% 区域的局部转述。只描述本区域内容，坐标/布局相对于本区域自身。）\n`;
-      const out = await this.transcribeOnce(base, key, cfg, 'image/png', block.toPNG().toString('base64'), prefix + effectivePrompt, `${label}#region`);
+      const out = await this.transcribeOnce(base, key, cfg, 'image/png', block.toPNG().toString('base64'), prefix + effectivePrompt, `${label}#region`, opts?.onDelta);
       log.info('vision', 'image region transcribed', { label, region: `${region.x},${region.y},${region.w},${region.h}`, ms: Date.now() - t0 });
       return out;
     }
@@ -302,7 +303,7 @@ export class VisionService {
     // 分块 map-reduce：模拟视觉塔按 patch 感知 —— 大图先等比切块、逐块独立转述（定位标注），再顺序汇总。
     const grid = blockGrid(size.width, size.height, BLOCK_MAX_SIDE);
     if (!grid) {
-      return this.transcribeOnce(base, key, cfg, outMime, payload, effectivePrompt, label);
+      return this.transcribeOnce(base, key, cfg, outMime, payload, effectivePrompt, label, opts?.onDelta);
     }
     const { cols, rows } = grid;
     const bw = size.width / cols;
@@ -326,9 +327,25 @@ export class VisionService {
     }
     // 分块并发转述：单块失败不拖垮整图（降级标注缺失块）；全部失败才整图抛错，
     // 令上游 visionBridge 的 note/block 失败策略照常生效。
+    // 流式预览：各块快照按块序拼接上报（块间换行），用户看到的是整图累计文本。
+    const blockAcc = blocks.map(() => '');
     const settled = await Promise.allSettled(
       blocks.map((b, i) =>
-        this.transcribeOnce(base, key, cfg, 'image/png', img.crop(b.rect).toPNG().toString('base64'), b.text, `${label}#${i + 1}/${blocks.length}`),
+        this.transcribeOnce(
+          base,
+          key,
+          cfg,
+          'image/png',
+          img.crop(b.rect).toPNG().toString('base64'),
+          b.text,
+          `${label}#${i + 1}/${blocks.length}`,
+          opts?.onDelta
+            ? (acc) => {
+                blockAcc[i] = acc;
+                opts.onDelta!(blockAcc.filter(Boolean).join('\n'));
+              }
+            : undefined,
+        ),
       ),
     );
     const failedIdx: number[] = [];
@@ -358,13 +375,21 @@ export class VisionService {
   }
 
   /** 单次 chat/completions 请求内核：OpenAI 兼容 + 重试 1 次 + 全局并发限流。
-   *  单图（transcribeOnce）与多图（describeImages）共用。 */
+   *  单图（transcribeOnce）与多图（describeImages）共用。
+   *  传了 onDelta 时按 SSE 流式请求（stream:true），逐条增量经 onDelta 上报
+   *  「该次 attempt 已累计的完整快照」（重试时新 attempt 从空重新累积，调用方
+   *  无需感知）；端点忽略 stream 返回普通 JSON 时自动回退非流式解析。
+   *  超时用竞速兜底而非单纯 abort：实测（2026-08-14 三次线上实例）端点假死
+   *  （连接建立后永不吐字节 / 流中途静止）时 undici 的 abort 打不断挂起的
+   *  fetch/body 读取——不 reject、无日志，直到发送等待上限兜底降级。
+   *  Promise.race 保证超时必然 reject + 记 warn + 走重试；abort 仅作资源清理。 */
   private doFetch(
     base: string,
     key: string,
     cfg: VisionSettings,
     body: { model: string; max_tokens: number; temperature: number; messages: unknown[] },
     label: string,
+    onDelta?: (accumulated: string) => void,
   ): Promise<string> {
     const url = `${base}/chat/completions`;
     return this.limiter.run(async () => {
@@ -372,25 +397,51 @@ export class VisionService {
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) await sleep(300);
         const t0 = Date.now();
-        // AbortSignal.timeout() 在 Electron 内置 fetch（undici）里
-        // TCP 半开场景不可靠（连接建立后服务端无响应时 signal 不触发）。
-        // 改用手动 AbortController + setTimeout，行为确定。
         const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(new DOMException('vision fetch timed out', 'TimeoutError')), cfg.timeoutMs);
+        // 单个计时器覆盖整个 attempt（响应头 + body 读取合计 ≤ timeoutMs）。
+        let fireTimeout!: () => void;
+        const timeoutP = new Promise<never>((_, reject) => {
+          fireTimeout = () => {
+            const err = new DOMException('vision fetch timed out', 'TimeoutError');
+            try {
+              ctrl.abort(err);
+            } catch {
+              /* abort 清理失败不影响竞速结果 */
+            }
+            reject(err);
+          };
+        });
+        const timer = setTimeout(fireTimeout, cfg.timeoutMs);
+        // race 输家（迟到的 fetch/读流 settle）由 race 已挂的 handler 消费，
+        // 不产生 unhandled rejection；timeoutP 同理（每次 race 都挂 handler）。
+        const race = <T>(p: Promise<T>): Promise<T> => Promise.race([p, timeoutP]);
         try {
-          const res = await fetch(url, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
-            body: JSON.stringify(body),
-            signal: ctrl.signal,
-          });
-          clearTimeout(timer);
-          const text = await res.text();
+          const res = await race(
+            fetch(url, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+              body: JSON.stringify(onDelta ? { ...body, stream: true } : body),
+              signal: ctrl.signal,
+            }),
+          );
           if (!res.ok) {
+            void res.text().catch(() => undefined); // 排空连接（不 await，防挂起）
             lastErr = new Error(`视觉模型 HTTP ${res.status}${res.status === 401 ? '（API key 无效）' : ''}`);
             log.warn('vision', 'vision api error', { label, status: res.status, ms: Date.now() - t0 });
             continue;
           }
+          const ct = res.headers.get('content-type') ?? '';
+          if (onDelta && res.body && ct.includes('text/event-stream')) {
+            const content = await race(readChatCompletionStream(res.body, onDelta));
+            if (content.trim()) {
+              log.info('vision', 'image transcribed', { label, ms: Date.now() - t0, chars: content.trim().length });
+              return content.trim();
+            }
+            lastErr = new Error('视觉模型返回空描述');
+            continue;
+          }
+          // 非流式回退（端点不支持/未请求流式）。
+          const text = await race(res.text());
           let json: unknown;
           try {
             json = JSON.parse(text);
@@ -410,16 +461,18 @@ export class VisionService {
           }
           lastErr = new Error('视觉模型返回空描述');
         } catch (err) {
-          clearTimeout(timer);
           lastErr = err;
           log.warn('vision', 'vision call failed', { label, attempt, ms: Date.now() - t0 });
+        } finally {
+          clearTimeout(timer);
         }
       }
       throw new Error(`图片转写失败：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
     });
   }
 
-  /** 单块（或整图）的一次转写请求：构造单图 body 后走 doFetch 内核。 */
+  /** 单块（或整图）的一次转写请求：构造单图 body 后走 doFetch 内核。
+   *  onDelta 透传给 doFetch 启用流式（收该块已累计快照）。 */
   private transcribeOnce(
     base: string,
     key: string,
@@ -428,6 +481,7 @@ export class VisionService {
     data: string,
     prompt: string,
     label: string,
+    onDelta?: (accumulated: string) => void,
   ): Promise<string> {
     return this.doFetch(base, key, cfg, {
       model: cfg.model,
@@ -442,7 +496,7 @@ export class VisionService {
           ],
         },
       ],
-    }, label);
+    }, label, onDelta);
   }
 
   /** 超预算图片先等比压缩（Electron nativeImage，转 JPEG q80），保证

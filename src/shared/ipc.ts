@@ -38,6 +38,7 @@ import type {
   WindowAppearance,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
+import type { WebAnnotationEvent, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
   // renderer → main (invoke/handle)
@@ -169,6 +170,57 @@ export const IPC = {
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
   browserStop: 'browser:stop',
+  // 内置浏览器（WebContentsView dock + 页面批注；与受管浏览器独立域）
+  webOpen: 'web:open',
+  webClose: 'web:close',
+  webNavigate: 'web:navigate',
+  webTabNew: 'web:tab-new',
+  webTabClose: 'web:tab-close',
+  webTabActivate: 'web:tab-activate',
+  webTabFreeze: 'web:tab-freeze',
+  webGoBack: 'web:go-back',
+  webGoForward: 'web:go-forward',
+  webReload: 'web:reload',
+  webSetBounds: 'web:set-bounds',
+  webGetState: 'web:get-state',
+  webSetViewport: 'web:set-viewport',
+  webOpenDevtools: 'web:open-devtools',
+  webAnnotate: 'web:annotate',
+  webAnnotateProbe: 'web:annotate-probe',
+  webRecapture: 'web:recapture',
+  webErrorReport: 'web:error-report',
+  webPopToggle: 'web:pop-toggle',
+  webPopupPin: 'web:popup-pin',
+  webTrustCert: 'web:trust-cert',
+  webClearData: 'web:clear-data',
+  webClearAllData: 'web:clear-all-data',
+  webSyncSessions: 'web:sync-sessions',
+  webUrlSeen: 'web:url-seen',
+  webUrlPool: 'web:url-pool',
+  webUrlProbe: 'web:url-probe',
+  webThemeSync: 'web:theme-sync',
+  // 调试抽屉（console/network 捕获、localStorage、DOM 拾取）
+  webDebugSnapshot: 'web:debug-snapshot',
+  webDebugWatch: 'web:debug-watch',
+  webLocalStorage: 'web:local-storage',
+  webDomPick: 'web:dom-pick',
+  // 外部窗口批注（来源 2 无 CDP 降级形态，V1.5）：枚举系统窗口 + 整窗原分辨率截图
+  webExternalList: 'web:external-list',
+  webExternalCapture: 'web:external-capture',
+  // 密码管理器（V2）：capture/fill 是 web view preload 专用通道（不经渲染层 API 暴露 fill）；
+  // save-ask 主 → 渲染推送确认，save-answer 渲染层答复；list/delete/clear/blacklist-remove 设置页管理。
+  webPasswordCapture: 'web:password-capture',
+  webPasswordFill: 'web:password-fill',
+  webPasswordSaveAsk: 'web:password-save-ask',
+  webPasswordSaveAnswer: 'web:password-save-answer',
+  webPasswordList: 'web:password-list',
+  webPasswordDelete: 'web:password-delete',
+  webPasswordClear: 'web:password-clear',
+  webPasswordBlacklistRemove: 'web:password-blacklist-remove',
+  webEvent: 'web:event',
+  webAnnotation: 'web:annotation',
+  webShortcut: 'web:shortcut',
+  webDebugEvent: 'web:debug-event',
   // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
   computerGetState: 'computer:get-state',
   computerEnsure: 'computer:ensure',
@@ -457,6 +509,9 @@ export interface SessionChangeEntry {
   status: 'modified' | 'added' | 'deleted' | 'accepted';
   /** 当前有多少个会话在跟踪该文件（>1 = 多会话共编，回退会影响彼此）。 */
   sessions: number;
+  /** 省略 = true；false = 引擎事件直报但影子 git 不可见（嵌套 git 仓库/会话目录
+   *  之外）：无行数统计、不提供 diff 与回退。 */
+  tracked?: boolean;
 }
 
 /** 单个变更文件的编辑前/后内容（null = 不存在），供 before/after diff 视图。 */
@@ -571,8 +626,8 @@ export interface CyberSlotsApi {
   sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[] }>;
   /** Steer the in-flight turn; resolves false when not steerable. */
   sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
-  /** Engine-native goal (codex thread/goal). */
-  sessionGoalSet(sessionId: string, objective: string): Promise<void>;
+  /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
+  sessionGoalSet(sessionId: string, objective: string, attachments?: string[]): Promise<void>;
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;
@@ -733,6 +788,89 @@ export interface CyberSlotsApi {
   computerStop(): Promise<void>;
   /** 订阅受管桌面状态全量推送（main → renderer）。 */
   onComputerEvent(listener: (state: ComputerPanelState) => void): () => void;
+  // --- 内置浏览器（WebContentsView dock + 页面批注；按 sessionId 分桶） ---
+  /** 确保会话视图存在并（可选）导航；视图惰性创建，LRU 上限内常驻。 */
+  webOpen(sessionId: string, url?: string): Promise<void>;
+  /** 销毁会话视图（render 进程立即释放）。 */
+  webClose(sessionId: string): Promise<void>;
+  webNavigate(sessionId: string, url: string): Promise<void>;
+  /** 新建 tab 并激活（url 缺省 = 空白 tab 等地址栏输入；受 tabLimit 上限约束）。 */
+  webTabNew(sessionId: string, url?: string): Promise<void>;
+  /** 关闭指定 tab（关活动 tab 先切相邻；最后一个 = 视图回 off）。 */
+  webTabClose(sessionId: string, tabId: string): Promise<void>;
+  /** 激活 tab（冻结 tab 惰性重建 view 并加载记录 URL）。 */
+  webTabActivate(sessionId: string, tabId: string): Promise<void>;
+  /** 冻结/解冻 tab（冻结 = 销毁 view 保留条目记 url/title；解冻 = 激活重建）。 */
+  webTabFreeze(sessionId: string, tabId: string, frozen: boolean): Promise<void>;
+  webGoBack(sessionId: string): Promise<void>;
+  webGoForward(sessionId: string): Promise<void>;
+  /** hard = reloadIgnoringCache（Service Worker 陈旧缓存的解药）。 */
+  webReload(sessionId: string, hard?: boolean): Promise<void>;
+  /** 布局同步通道：占位 div 的 rect（DIP，主窗客户区坐标系）；null = 隐藏（overlay 打开/切会话）。 */
+  webSetBounds(sessionId: string, rect: { x: number; y: number; width: number; height: number } | null): Promise<void>;
+  webGetState(sessionId: string): Promise<WebViewState>;
+  webSetViewport(sessionId: string, preset: WebViewportPreset): Promise<void>;
+  webOpenDevtools(sessionId: string): Promise<void>;
+  /** 批注模式开关（CDP 注入层激活/退出）。 */
+  webAnnotate(sessionId: string, active: boolean): Promise<void>;
+  /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */
+  webAnnotateProbe(sessionId: string, selector: string): Promise<boolean>;
+  /** 验收闭环「复验」（§5.6）：活动 tab 重裁当前元素/区域图（external 禁 JS 退化为原 box 纯截图）。 */
+  webRecapture(req: WebRecaptureRequest): Promise<WebRecaptureResult>;
+  /** 一键反馈报错：当前页面上下文 + console/网络错误缓冲快照（无视图返回 null）。 */
+  webErrorReport(sessionId: string): Promise<WebErrorReport | null>;
+  /** 弹出/回嵌切换（V1b）；title = 弹出窗口标题（对话名 + cwd，渲染层拼好传入）。 */
+  webPopToggle(sessionId: string, title?: string): Promise<void>;
+  /** 弹出窗置顶 pin 切换（V1.5；内存态存 BrowserWindow 实例，默认关、关窗即丢）。返回切换后的置顶态。 */
+  webPopupPin(sessionId: string): Promise<boolean>;
+  /** 证书错误页「信任此站点」：host+fingerprint 写入白名单并重载。 */
+  webTrustCert(sessionId: string): Promise<void>;
+  /** 清理本工程 partition 数据（keepCookies=true 保留登录态）。 */
+  webClearData(sessionId: string, keepCookies: boolean): Promise<void>;
+  /** 清理全部内置浏览器 partition 数据（设置页入口；roots/sessionIds 由渲染层按会话列表
+   *  上送，主进程按命名规则复原 partition——含没有存活视图的存量分区）。 */
+  webClearAllData(req: { roots: string[]; sessionIds: string[]; keepCookies: boolean }): Promise<void>;
+  /** 会话列表对账：销毁已删除/归档会话的视图（渲染层 sessions 变化时调用）。 */
+  webSyncSessions(list: WebSessionInfo[]): Promise<void>;
+  /** URL 池写入（终端链接/手动打开；主进程剥离 query/hash 后落盘）。 */
+  webUrlSeen(root: string, url: string): Promise<void>;
+  webUrlPool(root: string): Promise<WebUrlPoolEntry[]>;
+  /** 探活：dev server 是否仍在（~1.5s 超时；失败 = 标灰提示）。 */
+  webUrlProbe(url: string): Promise<boolean>;
+  /** 主题背景色同步（view 加载前/导航中空白区跟随主题）。 */
+  webThemeSync(mode: 'light' | 'dark'): Promise<void>;
+  /** 调试抽屉：console/network 全量缓冲快照。 */
+  webDebugSnapshot(sessionId: string): Promise<WebDebugSnapshot>;
+  /** 调试增量推送开关（开 = 新增条目 300ms 节流推 webDebugEvent）。 */
+  webDebugWatch(sessionId: string, on: boolean): Promise<void>;
+  /** 当前页 localStorage 快照（value 已截 8KB；非 http 页/异常返回 null）。 */
+  webLocalStorage(sessionId: string): Promise<{ entries: [string, string][] } | null>;
+  /** DOM 拾取：页面内点选元素返回 selector/组件定位/outerHTML；取消/超时返回 null。 */
+  webDomPick(sessionId: string): Promise<WebDomPickResult | null>;
+  // --- 外部窗口批注（来源 2 无 CDP 降级形态，V1.5；desktopCapturer 枚举 + 整窗截图） ---
+  /** 枚举可批注外部窗口（已排除 CyberSlots 自身与无标题窗口；带小缩略图）。 */
+  webExternalList(): Promise<WebExternalWindow[]>;
+  /** 选定窗口整窗原分辨率截图（PNG 落盘附件目录 + dataUrl；窗口最小化/已关闭返回 null）。 */
+  webExternalCapture(id: string): Promise<WebExternalCapture | null>;
+  // --- 密码管理器（V2；渲染层只见 origin/username，密码本体不出主进程） ---
+  /** 密码库快照：已存凭据（不含密码）+ 黑名单 + safeStorage 可用标志。 */
+  webPasswordList(): Promise<WebPasswordSnapshot>;
+  webPasswordDelete(id: string): Promise<WebPasswordSnapshot>;
+  webPasswordClear(): Promise<WebPasswordSnapshot>;
+  /** 从「永不保存」黑名单移除 origin（恢复保存提示）。 */
+  webPasswordBlacklistRemove(origin: string): Promise<WebPasswordSnapshot>;
+  /** 「保存密码？」确认框答复。 */
+  webPasswordSaveAnswer(requestId: string, decision: WebPasswordSaveDecision): Promise<void>;
+  /** 订阅保存确认请求（捕获到新密码且需用户决策时主进程推送）。 */
+  onWebPasswordSaveAsk(listener: (ask: WebPasswordSaveAsk) => void): () => void;
+  /** 订阅调试数据增量推送（debugWatch 开启期间；network 按 id 合并）。 */
+  onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[] }) => void): () => void;
+  /** 订阅视图状态推送（main → renderer，按 sessionId 分桶全量）。 */
+  onWebEvent(listener: (state: WebViewState) => void): () => void;
+  /** 订阅批注提交（注入层点选 + 指令输入完成，含裁剪图附件路径）。 */
+  onWebAnnotation(listener: (e: WebAnnotationEvent) => void): () => void;
+  /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */
+  onWebShortcut(listener: (e: WebShortcutEvent) => void): () => void;
   /** 引擎事件订阅：主进程 16ms 合批后一次可能送来单条或数组。 */
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */

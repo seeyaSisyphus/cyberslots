@@ -3,7 +3,7 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, globalShortcut, powerMonitor, shell } from 'electron';
+import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { existsSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -27,6 +27,7 @@ import { SkillService } from './extension/skillService';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter } from './notify/NotificationCenter';
 import { PetWindow } from './pet/PetWindow';
+import { WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
@@ -49,6 +50,16 @@ if (isDev) {
 // 已被锁定到默认 userData）。
 resolveUserDataDir();
 
+// 内置浏览器 NTLM/Kerberos 静默 SSO 白名单（方案 §6.5）：Chromium 命令行
+// 开关，必须在 app ready 前追加；改动后需重启生效（设置页已注明）。
+try {
+  const ntlmWl = new SettingsStore().get().browser.ntlmWhitelist.trim();
+  if (ntlmWl) {
+    app.commandLine.appendSwitch('auth-server-whitelist', ntlmWl);
+    app.commandLine.appendSwitch('auth-negotiate-delegate-whitelist', ntlmWl);
+  }
+} catch { /* 设置不可读时跳过（首启等场景） */ }
+
 let mainWindow: BrowserWindow | undefined;
 let sessions: SessionManager | undefined;
 let cron: CronService | undefined;
@@ -58,18 +69,28 @@ let kapHost: KapServerHost | undefined;
 let terminal: TerminalService | undefined;
 let race: RaceManager | undefined;
 let browser: BrowserService | undefined;
+let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
 let vision: VisionService | undefined;
 let pet: PetWindow | undefined;
+let tray: Tray | undefined;
+let settingsStore: SettingsStore | undefined;
+/** 真实退出路径标记：before-quit 一旦触发（托盘退出 / 系统关机 / quit 模式
+ *  关窗）即置位，窗口 close 不再走「缩到托盘」拦截。 */
+let quitting = false;
+
+/** 品牌图标路径（任务栏/Alt+Tab/托盘）：打包后随 extraResources 落在
+ *  resources/icon.png，dev 直接读仓库 resources 目录。 */
+function appIconPath(): string {
+  return app.isPackaged
+    ? join(process.resourcesPath, 'icon.png')
+    : join(app.getAppPath(), 'resources', 'icon.png');
+}
 
 function createWindow(appSettings: AppSettings): void {
   const appearance: WindowAppearance = { mode: resolveMode(appSettings.themeMode) };
   const chrome = chromeFor(appearance);
-  // 品牌图标（任务栏/Alt+Tab）：免安装包不跑 rcedit，靠运行时 icon 选项生效；
-  // 打包后随 extraResources 落在 resources/icon.png，dev 直接读仓库 resources 目录。
-  const iconPath = app.isPackaged
-    ? join(process.resourcesPath, 'icon.png')
-    : join(app.getAppPath(), 'resources', 'icon.png');
+  const iconPath = appIconPath();
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -85,7 +106,7 @@ function createWindow(appSettings: AppSettings): void {
     titleBarStyle: 'hidden',
     titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT },
     webPreferences: {
-      preload: join(import.meta.dirname, '../preload/index.mjs'),
+      preload: join(import.meta.dirname, '../preload/index.cjs'),
       // 首帧主题：把建窗时已解析的明暗传下去，preload 在页面脚本执行前
       // 同步挂 <html data-mode>，避免首帧按 :root 浅色兜底绘制后二次切换。
       additionalArguments: [`--cs-theme=${appearance.mode}`],
@@ -100,6 +121,16 @@ function createWindow(appSettings: AppSettings): void {
   mainWindow.once('ready-to-show', () => mainWindow?.show());
   log.info('app.window', 'main window created', { mode: appearance.mode, isDev });
 
+  // 关闭行为（Windows，默认缩到托盘）：拦截 close 转 hide，进程与任务常驻
+  // 后台，由托盘图标恢复/退出；设置为「直接关闭」或真实退出路径时不拦截。
+  mainWindow.on('close', (event) => {
+    if (!quitting && process.platform === 'win32' && settingsStore?.get().closeBehavior === 'tray') {
+      event.preventDefault();
+      mainWindow?.hide();
+      log.info('app.window', 'window close intercepted, hide to tray');
+    }
+  });
+
   // External links open in the default browser, never in-app.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
@@ -112,11 +143,40 @@ function createWindow(appSettings: AppSettings): void {
   browser?.attach(mainWindow.webContents);
   computer?.attach(mainWindow.webContents);
   compatAudit.attach(mainWindow.webContents);
+  webBrowser?.attach(mainWindow);
 
   if (isDev) {
     void mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL!);
   } else {
     void mainWindow.loadFile(join(import.meta.dirname, '../renderer/index.html'));
+  }
+}
+
+/** 系统托盘（Windows 专属）：窗口缩到托盘后由托盘图标恢复/退出。
+ *  创建失败只留痕不阻断 —— 缩托盘功能降级为「隐藏后只能靠再次启动唤起」。 */
+function ensureTray(): void {
+  if (process.platform !== 'win32' || tray) return;
+  try {
+    const icon = nativeImage.createFromPath(appIconPath()).resize({ width: 16, height: 16 });
+    tray = new Tray(icon);
+    tray.setToolTip('CyberSlots');
+    const showWindow = (): void => {
+      if (!mainWindow) return;
+      if (!mainWindow.isVisible()) mainWindow.show();
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    };
+    tray.on('click', showWindow);
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: L('显示主窗口', 'Show CyberSlots'), click: showWindow },
+        { type: 'separator' },
+        { label: L('退出', 'Quit'), click: () => app.quit() },
+      ]),
+    );
+    log.info('app.tray', 'tray created');
+  } catch (err) {
+    log.warn('app.tray', 'tray creation failed', undefined, err);
   }
 }
 
@@ -181,6 +241,8 @@ if (isDev) {
 function startApp(): void {
   app.on('second-instance', () => {
     if (mainWindow) {
+      // 缩到托盘后主窗已隐藏：二次启动先把窗口唤回再聚焦。
+      if (!mainWindow.isVisible()) mainWindow.show();
       if (mainWindow.isMinimized()) mainWindow.restore();
       mainWindow.focus();
     }
@@ -199,6 +261,7 @@ function startApp(): void {
     // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
     void ensureToastShortcut();
     const settings = new SettingsStore();
+    settingsStore = settings;
     // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置
     // 再清一轮（用户设 <14 天时把更早的分片一并删掉）。
     setLogRetentionDays(settings.get().logRetentionDays);
@@ -216,7 +279,9 @@ function startApp(): void {
     sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost);
     cron = new CronService(sessions, settings);
     race = new RaceManager(sessions, settings);
-    browser = new BrowserService(settings);
+    webBrowser = new WebBrowserService(settings);
+    // builtin 宿主依赖内置浏览器内核（构造顺序：webBrowser 先于 browser 建好）。
+    browser = new BrowserService(settings, webBrowser);
     computer = new ComputerService(settings);
     vision = new VisionService(settings);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
@@ -246,12 +311,12 @@ function startApp(): void {
       }
       return false;
     });
-    // 会话信息解析器：两个服务共用同一解析逻辑（审批卡外发知悉 + 免审批档判定用）。
-    const sessionInfoResolver = (sessionId: string): { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean } | undefined => {
+    // 会话信息解析器：两个服务共用同一解析逻辑（审批卡外发知悉 + 免审批档判定用；root 供 builtin 宿主建组定 partition）。
+    const sessionInfoResolver = (sessionId: string): { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean; root?: string } | undefined => {
       const meta = sessions?.list().find((s) => s.id === sessionId);
-      return meta ? { engine: meta.engine, permissionMode: meta.permissionMode, planMode: meta.planMode } : undefined;
+      return meta ? { engine: meta.engine, permissionMode: meta.permissionMode, planMode: meta.planMode, root: sessions?.cwdOf(sessionId) ?? '' } : undefined;
     };
-    browser.bindSessionResolver(sessionInfoResolver);
+    browser.bindSessionResolver(sessionInfoResolver); // builtin 组 partition 需要 root（cwdOf）
     computer.bindSessionResolver(sessionInfoResolver);
     // 锁屏状态：powerMonitor 事件维护布尔（默认 false），锁屏下 computer 写
     // 动作直接拒绝（SendInput 在 Winlogon 安全桌面下静默丢失）。
@@ -269,8 +334,10 @@ function startApp(): void {
     void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
     cron.start();
     pet = new PetWindow(() => mainWindow, settings);
-    registerIpc(sessions, settings, cron, opencodeHost, terminal, race, browser, computer, vision, skillService, pet);
+    registerIpc(sessions, settings, cron, opencodeHost, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
     createWindow(settings.get());
+    // 系统托盘（Windows）：缩到托盘后的恢复/退出入口。
+    ensureTray();
     // shadow-git 启动维护（延迟 20s 避开启动竞争）：孤儿仓库/陈旧 tmp 垃圾
     // 清扫 + 到期（>7 天）安全 gc；失败只留痕不阻断。
     setTimeout(() => {
@@ -300,6 +367,7 @@ function startApp(): void {
   // 尽快退出（新旧重叠越短越好），dispose 尽力而为、不阻塑退出。
   let cleanedUp = false;
   app.on('before-quit', (event) => {
+    quitting = true;
     log.info('app.shutdown', 'before-quit: disposing services', { cleanedUp, isDev });
     cron?.stop();
     proxy?.stop();
@@ -309,6 +377,7 @@ function startApp(): void {
     // 受管 Chrome/桌面侧车同步树杀（prod 路径还会在下方 await 链里再停一次，幂等）。
     void browser?.stop();
     void computer?.stop();
+    webBrowser?.dispose();
     if (cleanedUp || !sessions) return;
     cleanedUp = true;
     if (isDev) {

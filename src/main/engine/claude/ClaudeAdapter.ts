@@ -28,9 +28,14 @@
  *
  *   后台 Agent（工具名 Agent，2.1.220 实测 scripts/probe-claude-subagents.mjs）：
  *   tool_use 后 CLI 立即回一条占位 tool_result（"Async agent launched..."），
- *   主回合 result 照常到达不扣留；agent 运行期内部事件以
- *   parent_tool_use_id 转发进来（本适配器只投父卡进度行、不进主时间线），
- *   完成时 task_notification 带 summary，随后 CLI 自起注入回合播报结果。
+ *   主回合 result 照常到达（CLI 不扣留）——但仍有后台 Agent 在跑时本适配器
+ *   **挂起回合收尾**（不发 turn.ended、保持 running、result 用量累积）：subagent
+ *   没执行完不算一轮结束。agent 运行期内部事件以 parent_tool_use_id 转发进来
+ *  （只投父卡进度行、不进主时间线）；完成时 task_notification 带 summary 收卡，
+ *   随后 CLI 自起注入回合播报（其 init 发生在挂起回合内，不另起回合），最后一个
+ *   result（或异常静默的兜底定时器）才真正收尾，统计行为全程总账。
+ *   注入回合独立建模（idle init → background/task 回合）仅作安全网：回合因
+ *   error/cancel 提前收尾后，迟到的 agent 完成播报仍有自己的时间线段。
  *
  *   上行（stdin NDJSON）：
  *     user message        → {type:'user', message:{role,content:[...]}}
@@ -50,6 +55,8 @@ import type {
   PlanEntry,
   ToolCallContent,
   UsageInfo,
+  WorkflowAgentState,
+  WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
@@ -66,6 +73,15 @@ const INIT_TIMEOUT_MS = 30_000;
 const TURN_WATCHDOG_DEFAULT_MIN = 30;
 /** 看门狗火灾后的 interrupt 宽限：唤得回 result 正常收尾，唤不回杀进程树。 */
 const WATCHDOG_KILL_GRACE_MS = 15_000;
+
+/** 最后一个后台 Agent 收卡后，注入回合未跟随的兜底收回合窗口（静默判定）。 */
+const AGENT_SETTLE_FALLBACK_MS = 15_000;
+
+/** 待接续结果的兜底保鲜期：后台任务终态（task_notification）后 CLI 应自起注入
+ *  回合认领（pendingCont 随之消费）；超时无人认领（结果注入丢失/CLI 未自起）
+ *  则清零并广播 timeout —— 防 pending 泄漏让会话永远等不到 drain
+ * （对齐 KimiKapAdapter 的 BG_PENDING_TIMEOUT_MS）。 */
+const BG_PENDING_TIMEOUT_MS = 30_000;
 
 /** 权限档（纯审批轴）→ Claude Code CLI --permission-mode：
  *   default→default（逐次审批）、auto→acceptEdits（自动接受编辑，仍走
@@ -214,6 +230,15 @@ export class ClaudeAdapter implements EngineAdapter {
    *  （status=completed/failed/stopped + summary 全文），随后 CLI 自起注入回合汇报。 */
   private readonly asyncTaskIds = new Set<string>();
   private readonly taskIdToToolUse = new Map<string, string>();
+  /** 动态工作流（Workflow 工具）卡：tool_use_id → 聚合视图。 */
+  private readonly workflowViews = new Map<string, WorkflowRunView>();
+  /** 后台工作流任务：task_id → tool_use_id。 */
+  private readonly workflowTaskIdToToolUse = new Map<string, string>();
+  /** tool_use_id → task_id（收尾/清理用）。 */
+  private readonly workflowToolUseToTaskId = new Map<string, string>();
+  /** 最近一次 task_started 的 workflow tool_use_id。
+   *  workflow_agent 快照未携带 task_id（2.1.220 实测），v1 用它归属当前活动工作流。 */
+  private activeWorkflowToolUseId: string | undefined;
   /** 注入回合（后台子代理完成通知驱动的引擎自发迷你回合）进行中：空闲期收到的
    *  system/init 即其开始（init 只随回合到达，启动/重连无 prompt 不会自发 init
    *  —— scripts/_probe-init-timing.mjs 实测）。建模为独立 background 回合：正文
@@ -221,6 +246,29 @@ export class ClaudeAdapter implements EngineAdapter {
   private injectedTurnActive = false;
   /** 注入回合收尾的兑现链（prompt() 串行化等待用，防 stream-json stdin 交错污染）。 */
   private injectedTurnDone: (() => void) | undefined;
+  /** 回合挂起（后台 Agent 仍在跑）期间到达的 result 用量/耗时累积 —— 真正收尾时
+   *  合并进唯一的 turn_end 统计行（主线程派发 + 各注入回合播报的总账）。 */
+  private heldUsage: { input: number; output: number; cached: number; apiCalls: number } | undefined;
+  private heldDurationMs = 0;
+  /** 主回合 result 已到但后台 Agent 仍在跑 = 回合挂起中（等 task_notification
+   *  + 注入回合播报完毕才真正 turn.ended）。 */
+  private turnHeld = false;
+  /** 最后一条协议事件时刻（agentSettleTimer 的静默判定用）。 */
+  private lastActivityAt = 0;
+  /** 最后一个后台 Agent 收卡后注入回合未跟随（异常静默）的兜底收回合定时器。 */
+  private agentSettleTimer: NodeJS.Timeout | undefined;
+  /** 引擎后台任务挂起账本（精确链路：tool_use 嗅探 started + task_notification
+   *  terminated + 注入回合消费 pending）：bgAlive=存活任务数，pendingCont=已完成
+   *  但结果接续回合尚未开始的任务数 —— 事件契约与「消停」延迟语义见 types.ts 的
+   *  background.status / turn.ended.backgroundPending。 */
+  private bgAlive = 0;
+  private pendingCont = 0;
+  /** pendingCont 的兜底定时器（见 BG_PENDING_TIMEOUT_MS）。 */
+  private pendingTimer: NodeJS.Timeout | undefined;
+  /** 已计数的后台启动 tool_use_id（Bash/Agent 的 run_in_background 嗅探去重）。 */
+  private readonly bgSniffedToolUses = new Set<string>();
+  /** 已计数任务的展示标题（tool_use_id → title）— terminated 快照带 title 用。 */
+  private readonly bgTaskTitles = new Map<string, string>();
   /** 同步子代理收卡去抖：tool_result 已到、但 forward 转发的 text 可能仍在异步
    *  flush —— 延迟一个 flush 窗口再标 completed（text 到达去抖重置），避免
    *  「子代理刚创建就 Done、text 还在流」。多并发子代理各自一槽（早先单槽实现
@@ -293,6 +341,9 @@ export class ClaudeAdapter implements EngineAdapter {
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     }) as ChildProcessWithoutNullStreams;
     this.child = child;
+    // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
+    // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
+    this.resetBackgroundLedger();
     log.info('engine.claude', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -445,8 +496,20 @@ export class ClaudeAdapter implements EngineAdapter {
     this.subagentCards.clear();
     this.asyncTaskIds.clear();
     this.taskIdToToolUse.clear();
+    this.cancelOpenWorkflowCards();
     for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
     this.pendingClose.clear();
+    if (this.agentSettleTimer) clearTimeout(this.agentSettleTimer);
+    this.agentSettleTimer = undefined;
+    // 后台挂起账本清账（不广播 —— 会话已销毁，无需自愈渲染层）。
+    this.clearPendingTimer();
+    this.bgAlive = 0;
+    this.pendingCont = 0;
+    this.bgSniffedToolUses.clear();
+    this.bgTaskTitles.clear();
+    this.heldUsage = undefined;
+    this.heldDurationMs = 0;
+    this.turnHeld = false;
     this.injectedTurnActive = false;
     if (this.injectedTurnDone) {
       this.injectedTurnDone();
@@ -703,11 +766,15 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     // 协议活性：任何成功解析的事件都重置回合看门狗（含 control_response 回执）。
+    this.lastActivityAt = Date.now();
     this.armTurnWatchdog();
     const type = String(ev.type ?? '');
     switch (type) {
       case 'system':
         this.handleSystem(ev);
+        return;
+      case 'workflow_agent':
+        this.handleWorkflowAgent(ev);
         return;
       case 'stream_event':
         this.handleStreamEvent(ev.event as Record<string, unknown> | undefined, str(ev.parent_tool_use_id) || undefined);
@@ -743,6 +810,10 @@ export class ClaudeAdapter implements EngineAdapter {
       // 真实回合（turnId>0，排掉极个别版本可能的启动 init）的 init = 注入回合开始。
       if (!this.promptActive && !this.internalCommandDone && !this.injectedTurnActive && this.turnId > 0) {
         this.beginInjectedTurn();
+      } else if (this.turnHeld) {
+        // 挂起回合内的 init = 注入接续回合开始（其播报合并进主回合收尾、不另起
+        // 回合 —— 见文件头「注入回合」段）：同样认领一个待接续结果（pending 消费）。
+        this.settleBackgroundOnContinuation();
       }
       // 会话已实例化：后续重 spawn（进程死后重起）改走 --resume，
       // 否则再传同一 --session-id 会报「会话已存在」。
@@ -759,13 +830,17 @@ export class ClaudeAdapter implements EngineAdapter {
       //   team-onboarding → 交互式引导；__ 前缀 → CLI 内部命令（如 __remote-workflow）。
       // clear/model/compact/effort 等 headless 实测有效，保留。
       const TUI_ONLY = new Set(['color', 'theme', 'config', 'heapdump', 'team-onboarding']);
-      const cmds = (Array.isArray(ev.slash_commands) ? (ev.slash_commands as unknown[]) : [])
+      const cmds = [
+        ...(Array.isArray(ev.slash_commands) ? (ev.slash_commands as unknown[]) : []),
+        ...(Array.isArray(ev.skills) ? (ev.skills as unknown[]) : []),
+      ]
         .map((c) => String(c))
         .filter((n) => !TUI_ONLY.has(n) && !n.startsWith('__'));
-      if (cmds.length) {
+      const unique = [...new Set(cmds)];
+      if (unique.length) {
         this.emit({
           type: 'commands.update',
-          commands: cmds.map((name) => ({ name })),
+          commands: unique.map((name) => ({ name })),
         });
       }
       // 注：不用 init.model 覆写 this.modelId — init.model 是引擎解析出的
@@ -825,6 +900,13 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     if (subtype === 'task_started') {
+      // 动态工作流（Workflow 工具）：是独立后台任务，不挂起主回合；
+      // 普通后台 Agent 沿用旧 asyncTaskIds 挂起语义。
+      const workflowName = str(ev.workflow_name);
+      if ((workflowName != null && workflowName !== '') || str(ev.task_type) === 'local_workflow') {
+        this.handleWorkflowTaskStarted(ev);
+        return;
+      }
       // 后台异步子代理登记：tool_use_id ↔ task_id 映射。其 tool_result 是立即返回的
       // 「Async agent launched」派发回执（不是完成），真实完成走 task_notification。
       const toolUseId = str(ev.tool_use_id);
@@ -833,11 +915,19 @@ export class ClaudeAdapter implements EngineAdapter {
       if (toolUseId && taskId) this.taskIdToToolUse.set(taskId, toolUseId);
       return;
     }
+    if (subtype === 'task_progress') {
+      this.handleWorkflowTaskProgress(ev);
+      return;
+    }
     if (subtype === 'task_notification') {
+      if (this.isWorkflowTask(ev)) {
+        this.handleWorkflowTaskNotification(ev);
+        return;
+      }
       this.handleTaskNotification(ev);
       return;
     }
-    // task_progress / task_updated / background_tasks_changed：进度已由
+    // task_updated / background_tasks_changed：进度已由
     // parent_tool_use_id 转发事件覆盖（更细），这些快照类事件无增量价值，忽略。
     // system/status / thinking_tokens / notification 等 — 无 UI 影响。
   }
@@ -872,6 +962,9 @@ export class ClaudeAdapter implements EngineAdapter {
    *  同时挡住发送框与 prompt()（防 stream-json stdin 交错污染进行中的回合）。 */
   private beginInjectedTurn(): void {
     this.injectedTurnActive = true;
+    // 注入回合开始 = 接续回合到达：认领一个待接续结果（pending −1 护 0）；
+    // 无 pending 可领时把 bgAlive 清零收账 —— 注入回合本身就是完成信号。
+    this.settleBackgroundOnContinuation();
     const turnId = ++this.turnId;
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
@@ -884,25 +977,348 @@ export class ClaudeAdapter implements EngineAdapter {
     const taskId = str(ev.task_id);
     const toolUseId = str(ev.tool_use_id) ?? (taskId ? this.taskIdToToolUse.get(taskId) : undefined);
     if (!toolUseId) return;
-    const card = this.subagentCards.get(toolUseId);
-    if (!card) return; // 已收卡 / 非本会话时间线的卡 —— 忽略
-    if (card.pending) clearTimeout(card.pending);
-    const pc = this.pendingClose.get(toolUseId);
-    if (pc) {
-      clearTimeout(pc.timer);
-      this.pendingClose.delete(toolUseId);
-    }
-    this.subagentCards.delete(toolUseId);
+    // 先清异步登记（即使卡片已不在）—— 否则挂起的回合会永远等一个不会再来的终态。
     this.asyncTaskIds.delete(toolUseId);
-    const status = str(ev.status);
-    const summary = str(ev.summary) ?? (card.textBuf.trim() || undefined);
+    if (taskId) this.taskIdToToolUse.delete(taskId);
+    // 终态 = terminated 语义入账（bgAlive −1 护 0、pendingCont +1、广播快照）。
+    this.onTaskTerminated(toolUseId);
+    const card = this.subagentCards.get(toolUseId);
+    if (card) {
+      if (card.pending) clearTimeout(card.pending);
+      const pc = this.pendingClose.get(toolUseId);
+      if (pc) {
+        clearTimeout(pc.timer);
+        this.pendingClose.delete(toolUseId);
+      }
+      this.subagentCards.delete(toolUseId);
+      const status = str(ev.status);
+      const summary = str(ev.summary) ?? (card.textBuf.trim() || undefined);
+      this.emit({
+        type: 'tool.upsert',
+        turnId: this.turnId,
+        toolCallId: toolUseId,
+        status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
+        content: summary ? { text: summary.slice(0, 4000) } : undefined,
+      });
+    }
+    // 最后一个后台 Agent 收卡：注入回合的 init 通常百毫秒内跟随（实测）；若异常
+    // 静默（CLI 未播报）则兜底收回合，防挂起的回合永久转圈。仅挂起态（主 result
+    // 已到）才 arm —— 主回合仍在跑时的静默是长工具调用，绝不能兜底收尾。
+    if (this.asyncTaskIds.size === 0 && this.turnHeld) this.armAgentSettleFallback();
+  }
+
+  /** task_notification 是否属于动态工作流（Workflow 工具）。 */
+  private isWorkflowTask(ev: Record<string, unknown>): boolean {
+    const taskId = str(ev.task_id);
+    const toolUseId = str(ev.tool_use_id);
+    return (
+      (!!taskId && this.workflowTaskIdToToolUse.has(taskId)) ||
+      (!!toolUseId && this.workflowToolUseToTaskId.has(toolUseId))
+    );
+  }
+
+  /** system/task_started（local_workflow）→ 关联后台工作流并开/刷 WorkflowCard。 */
+  private handleWorkflowTaskStarted(ev: Record<string, unknown>): void {
+    const taskId = str(ev.task_id);
+    const toolUseId = str(ev.tool_use_id);
+    if (!taskId || !toolUseId) return;
+    this.workflowTaskIdToToolUse.set(taskId, toolUseId);
+    this.workflowToolUseToTaskId.set(toolUseId, taskId);
+    // workflow_agent 快照不携带 task_id（2.1.220 实测），用最近活动工作流归属。
+    this.activeWorkflowToolUseId = toolUseId;
+    const view = this.ensureWorkflowView(
+      toolUseId,
+      str(ev.workflow_name) || 'workflow',
+      str(ev.description),
+    );
+    view.taskId = taskId;
+    view.status = 'in_progress';
+    this.emitWorkflow(toolUseId);
+  }
+
+  /** system/task_progress → 聚合后台工作流 token/工具/耗时。 */
+  private handleWorkflowTaskProgress(ev: Record<string, unknown>): void {
+    const taskId = str(ev.task_id);
+    const toolUseId = taskId ? this.workflowTaskIdToToolUse.get(taskId) : undefined;
+    if (!toolUseId) return;
+    const view = this.workflowViews.get(toolUseId);
+    if (!view) return;
+    const usage = (ev.usage ?? {}) as Record<string, unknown>;
+    const totalTokens = num(usage.total_tokens) ?? 0;
+    const toolUses = num(usage.tool_uses) ?? 0;
+    const durationMs = num(usage.duration_ms) ?? 0;
+    if (totalTokens > 0 || toolUses > 0 || durationMs > 0) {
+      view.usage = { totalTokens, toolUses, durationMs };
+    }
+    this.emitWorkflow(toolUseId);
+  }
+
+  /** 顶层 workflow_agent 事件 → upsert 一个子代理成员并刷新卡。 */
+  private handleWorkflowAgent(ev: Record<string, unknown>): void {
+    const toolUseId =
+      this.activeWorkflowToolUseId ??
+      (this.workflowViews.size === 1 ? (this.workflowViews.keys().next().value as string | undefined) : undefined);
+    if (!toolUseId) return;
+    const view = this.workflowViews.get(toolUseId);
+    if (!view) return;
+    const agentId = str(ev.agentId) ?? str(ev.agent_id);
+    if (!agentId) return;
+    const phaseIndex = num(ev.phaseIndex);
+    const phaseTitle = str(ev.phaseTitle);
+    const label = str(ev.label) || agentId;
+    let phase = phaseTitle
+      ? view.phases.find((p) => p.title === phaseTitle)
+      : phaseIndex != null
+        ? view.phases[phaseIndex]
+        : undefined;
+    if (!phase) {
+      phase = {
+        title: phaseTitle || `Phase ${phaseIndex != null ? phaseIndex : view.phases.length + 1}`,
+        agents: [],
+      };
+      view.phases.push(phase);
+    }
+    let agent = phase.agents.find((a) => a.id === agentId);
+    const patch: WorkflowRunView['phases'][number]['agents'][number] = {
+      id: agentId,
+      label,
+      phaseIndex,
+      phaseTitle: phaseTitle || undefined,
+      state: mapWorkflowAgentState(str(ev.state)),
+      model: str(ev.model) || undefined,
+      attempt: num(ev.attempt),
+      lastToolName: str(ev.lastToolName) || undefined,
+      lastToolSummary: str(ev.lastToolSummary) || undefined,
+      promptPreview: str(ev.promptPreview) || undefined,
+      resultPreview: str(ev.resultPreview) || undefined,
+      tokens: num(ev.tokens),
+      toolCalls: num(ev.toolCalls),
+      durationMs: num(ev.durationMs),
+    };
+    if (agent) Object.assign(agent, patch);
+    else phase.agents.push(patch);
+    this.recountWorkflow(view);
+    this.emitWorkflow(toolUseId);
+  }
+
+  /** system/task_notification（workflow）→ WorkflowCard 终态收尾。 */
+  private handleWorkflowTaskNotification(ev: Record<string, unknown>): void {
+    const taskId = str(ev.task_id);
+    const toolUseId =
+      str(ev.tool_use_id) ||
+      (taskId ? this.workflowTaskIdToToolUse.get(taskId) : undefined) ||
+      this.activeWorkflowToolUseId;
+    if (!toolUseId) return;
+    const view = this.workflowViews.get(toolUseId);
+    if (!view) return;
+    const statusRaw = str(ev.status);
+    view.status = statusRaw === 'completed' ? 'completed' : statusRaw === 'failed' ? 'failed' : 'canceled';
+    view.summary = str(ev.summary) || view.summary;
+    if (view.status === 'failed') view.error = view.summary || view.error || 'workflow failed';
+    this.emitWorkflow(toolUseId);
+    this.cleanupWorkflow(toolUseId);
+  }
+
+  private ensureWorkflowView(toolUseId: string, name: string, description?: string): WorkflowRunView {
+    let view = this.workflowViews.get(toolUseId);
+    if (!view) {
+      view = {
+        taskId: undefined,
+        name: name || 'workflow',
+        description,
+        status: 'in_progress',
+        phases: [],
+        agentsTotal: 0,
+        agentsDone: 0,
+      };
+      this.workflowViews.set(toolUseId, view);
+    }
+    if (name && !view.name) view.name = name;
+    if (description && !view.description) view.description = description;
+    return view;
+  }
+
+  private emitWorkflow(toolUseId: string): void {
+    const view = this.workflowViews.get(toolUseId);
+    if (!view) return;
     this.emit({
       type: 'tool.upsert',
       turnId: this.turnId,
       toolCallId: toolUseId,
-      status: status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : 'canceled',
-      content: summary ? { text: summary.slice(0, 4000) } : undefined,
+      title: view.name,
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      status: view.status,
+      content: { workflow: cloneWorkflowView(view) },
     });
+  }
+
+  private recountWorkflow(view: WorkflowRunView): void {
+    view.agentsTotal = view.phases.reduce((n, p) => n + p.agents.length, 0);
+    view.agentsDone = view.phases.reduce(
+      (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
+      0,
+    );
+  }
+
+  private cleanupWorkflow(toolUseId: string): void {
+    const taskId = this.workflowToolUseToTaskId.get(toolUseId);
+    if (taskId) this.workflowTaskIdToToolUse.delete(taskId);
+    this.workflowToolUseToTaskId.delete(toolUseId);
+    if (this.activeWorkflowToolUseId === toolUseId) this.activeWorkflowToolUseId = undefined;
+    this.workflowViews.delete(toolUseId);
+  }
+
+  /** 全部后台 Agent 收卡后的兜底收回合：静默满窗才真正收尾；注入回合活动
+   *  中（事件持续到达）则重排等待其 result 正常收尾。 */
+  private armAgentSettleFallback(): void {
+    if (this.agentSettleTimer) clearTimeout(this.agentSettleTimer);
+    this.agentSettleTimer = setTimeout(() => {
+      this.agentSettleTimer = undefined;
+      if (!this.turnHeld || !this.promptActive || this.asyncTaskIds.size > 0) return;
+      if (Date.now() - this.lastActivityAt < AGENT_SETTLE_FALLBACK_MS) {
+        this.armAgentSettleFallback();
+        return;
+      }
+      log.warn('engine.claude', 'background agents settled but no injected turn followed — finishing turn', {
+        turnId: this.turnId,
+      });
+      const merged = this.mergeHeldUsage(undefined, undefined);
+      this.finishTurn('end_turn', undefined, merged.usage ?? this.lastUsage, merged.durationMs);
+    }, AGENT_SETTLE_FALLBACK_MS);
+    this.agentSettleTimer.unref?.();
+  }
+
+  /** 挂起期 result 的用量/耗时累积（真正收尾时 mergeHeldUsage 合并成一行统计）。 */
+  private accumulateHeldResult(usage: UsageInfo, durationMs: number | undefined): void {
+    const h = (this.heldUsage ??= { input: 0, output: 0, cached: 0, apiCalls: 0 });
+    h.input += usage.inputTokens ?? 0;
+    h.output += usage.outputTokens ?? 0;
+    h.cached += usage.cachedInputTokens ?? 0;
+    h.apiCalls += usage.apiCalls ?? 0;
+    this.heldDurationMs += durationMs ?? 0;
+  }
+
+  /** 合并挂起期累积用量进本次收尾 result（并清零累积槽）。 */
+  private mergeHeldUsage(usage: UsageInfo | undefined, durationMs: number | undefined): { usage: UsageInfo | undefined; durationMs: number | undefined } {
+    const h = this.heldUsage;
+    const d = this.heldDurationMs;
+    this.heldUsage = undefined;
+    this.heldDurationMs = 0;
+    if (!h && !d) return { usage, durationMs };
+    const input = (usage?.inputTokens ?? 0) + (h?.input ?? 0);
+    const output = (usage?.outputTokens ?? 0) + (h?.output ?? 0);
+    const cached = (usage?.cachedInputTokens ?? 0) + (h?.cached ?? 0);
+    const apiCalls = (usage?.apiCalls ?? 0) + (h?.apiCalls ?? 0);
+    const merged: UsageInfo | undefined =
+      input + output > 0
+        ? {
+            apiCalls: apiCalls || undefined,
+            inputTokens: input || undefined,
+            outputTokens: output,
+            cachedInputTokens: cached || undefined,
+            totalTokens: input + output,
+          }
+        : usage;
+    const totalDuration = (durationMs ?? 0) + d;
+    return { usage: merged, durationMs: totalDuration > 0 ? totalDuration : undefined };
+  }
+
+  // -------------------------------------------------- 后台任务挂起账本
+  // tool_use 嗅探 started + task_notification terminated + 注入回合消费 pending；
+  // 「消停」判定与完成语义延迟的契约见 types.ts background.status / turn.ended.backgroundPending。
+
+  /** 后台任务启动嗅探（started 支路）：主线程 Bash / Agent（Task）工具入参
+   *  run_in_background===true → bgAlive+1 并广播快照。协议事实以本机包源为准
+   * （2.1.220 sdk-tools.d.ts：BashInput/AgentInput 均有 run_in_background）。
+   *  AgentInput 文档称「缺省即后台」——省略该参的隐式异步派发刻意不计：误计
+   *  同步执行会永久泄漏 bgAlive（同步收卡走 tool_result，永无 task_notification），
+   *  其终态走 onTaskTerminated 的幽灵补偿（pendingCont 照 +1），语义仍闭合。
+   *  按 toolUseId 去重（防御同一 tool_use 块重复到达）。 */
+  private sniffBackgroundToolUse(id: string, name: string, input: Record<string, unknown>, title: string): void {
+    if (input.run_in_background !== true) return;
+    if (!/^bash$/i.test(name) && !isSubagentTool(name)) return;
+    if (this.bgSniffedToolUses.has(id)) return;
+    this.bgSniffedToolUses.add(id);
+    this.bgTaskTitles.set(id, title);
+    this.bgAlive += 1;
+    this.emitBackgroundStatus('started', title);
+    log.info('engine.claude', 'background task start sniffed from tool args', { alive: this.bgAlive, toolUseId: id });
+  }
+
+  /** 后台任务终态（task_notification = terminated 支路）：bgAlive>0 则 −1（已为 0
+   *  不减 —— 隐式后台派发/嵌套子代理的任务未嗅探到 started，照减会变负，事件本身
+   *  就是「有任务存在过」的证据），pendingCont 恰好 +1。计数每次变化广播快照。 */
+  private onTaskTerminated(toolUseId: string): void {
+    if (this.bgAlive > 0) this.bgAlive -= 1;
+    this.bumpPendingCont();
+    const title = this.bgTaskTitles.get(toolUseId);
+    this.bgTaskTitles.delete(toolUseId);
+    this.emitBackgroundStatus('terminated', title);
+  }
+
+  /** 注入/接续回合开始 = 认领一个待接续结果（pendingCont −1 护 0）；无可领时把
+   *  bgAlive 清零收账 —— CLI 只在后台任务有终局后才自起注入回合，其到来本身就
+   *  是完成信号（顺带收掉嗅探漏计/多任务残账）。两个调用点：空闲 init 起的独立
+   *  注入回合（beginInjectedTurn）与挂起回合内的 init（合并播报，不另起回合）。 */
+  private settleBackgroundOnContinuation(): void {
+    if (this.pendingCont > 0) {
+      this.pendingCont -= 1;
+      if (this.pendingCont === 0) this.clearPendingTimer();
+      return;
+    }
+    if (this.bgAlive > 0) {
+      const cleared = this.bgAlive;
+      this.bgAlive = 0;
+      this.emitBackgroundStatus('terminated');
+      log.info('engine.claude', 'background ledger settled by injected turn', { cleared });
+    }
+  }
+
+  /** pendingCont +1 并（重）启动兜底定时器 —— 结果注入回合理应尽快自起认领。 */
+  private bumpPendingCont(): void {
+    this.pendingCont += 1;
+    this.clearPendingTimer();
+    this.pendingTimer = setTimeout(() => {
+      this.pendingTimer = undefined;
+      if (this.pendingCont <= 0) return;
+      const pending = this.pendingCont;
+      this.pendingCont = 0;
+      log.warn('engine.claude', 'background continuation never started — pending count reset', { sessionId: this.sessionId, pending });
+      this.emitBackgroundStatus('timeout');
+    }, BG_PENDING_TIMEOUT_MS);
+    this.pendingTimer.unref?.();
+  }
+
+  /** 引擎（重）spawn = 新事件代际：账本归零并广播 reset 自愈渲染层。 */
+  private resetBackgroundLedger(): void {
+    const had = this.bgAlive > 0 || this.pendingCont > 0;
+    this.bgAlive = 0;
+    this.pendingCont = 0;
+    this.clearPendingTimer();
+    this.bgSniffedToolUses.clear();
+    this.bgTaskTitles.clear();
+    this.emitBackgroundStatus('reset');
+    if (had) log.info('engine.claude', 'background ledger reset on engine spawn', { alive: 0, pending: 0 });
+  }
+
+  /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
+  private hasBackgroundPending(): boolean {
+    return this.bgAlive > 0 || this.pendingCont > 0;
+  }
+
+  private emitBackgroundStatus(
+    change: Extract<EngineEvent, { type: 'background.status' }>['change'],
+    title?: string,
+  ): void {
+    this.emit({ type: 'background.status', change, alive: this.bgAlive, pending: this.pendingCont, title });
+  }
+
+  private clearPendingTimer(): void {
+    if (this.pendingTimer) {
+      clearTimeout(this.pendingTimer);
+      this.pendingTimer = undefined;
+    }
   }
 
   /** 进程退出时收敛仍开着的子代理卡（后台代理随引擎进程陪葬，永无终态事件）。 */
@@ -916,6 +1332,18 @@ export class ClaudeAdapter implements EngineAdapter {
     this.pendingClose.clear();
     this.asyncTaskIds.clear();
     this.taskIdToToolUse.clear();
+  }
+
+  /** 进程退出/会话关闭时把未收尾的 WorkflowCard 收为 canceled。 */
+  private cancelOpenWorkflowCards(): void {
+    for (const [id, view] of this.workflowViews) {
+      view.status = 'canceled';
+      this.emitWorkflow(id);
+    }
+    this.workflowViews.clear();
+    this.workflowTaskIdToToolUse.clear();
+    this.workflowToolUseToTaskId.clear();
+    this.activeWorkflowToolUseId = undefined;
   }
 
   /** init.mcp_servers = [{name,status}]（scripts/probe-claude-features.mjs 实测）：
@@ -1004,7 +1432,8 @@ export class ClaudeAdapter implements EngineAdapter {
           const text = String(block.text ?? '');
           if (text) this.pushSubagentLine(subagentId, text, false, 'text');
         }
-        // plan 模式下的最终文本 = 计划文档，由 stopReason 驱动的 UI 处理。
+        // plan 模式的计划不经正文：写计划文件后由 ExitPlanMode 呈现，宿主侧
+        // 注入 input.plan → emitToolUse 投 plan.update；最终文本只是普通回复。
         return;
       } else if (btype === 'thinking') {
         // 子代理 thinking 块（同一 flag 转发 "text and thinking blocks"）——
@@ -1050,6 +1479,13 @@ export class ClaudeAdapter implements EngineAdapter {
       this.handleTaskToolUse(id, name, input, turnId);
       return;
     }
+    // 动态工作流（Workflow 工具）：开一张聚合卡；真实运行生命周期由
+    // task_started / task_progress / workflow_agent / task_notification 驱动。
+    if (!subagentId && isWorkflowTool(name)) {
+      this.ensureWorkflowView(id, str(input.name) || 'Workflow', str(input.description));
+      this.emitWorkflow(id);
+      return;
+    }
     const baseTitle = subject ?? name;
     // 子代理（Task/Agent）转发的内部工具调用：只投父卡进度行，不进主时间线 ——
     // 主正文流式输出途中每个转发工具卡都会 endStreaming 劈开段落、且回合结束后
@@ -1059,6 +1495,8 @@ export class ClaudeAdapter implements EngineAdapter {
       this.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool');
       return;
     }
+    // 后台任务启动嗅探（Bash/Agent 入参 run_in_background===true → started 入账）。
+    this.sniffBackgroundToolUse(id, name, input, baseTitle);
     this.toolCallSeen.add(id);
     // 主线程 Task/Agent 工具 = 子代理：登记卡片（后续 parent_tool_use_id 转发
     // 事件聚到这张卡）。注意 2.1.220 线网上工具名可能是 Agent 或 Task（取决于
@@ -1152,8 +1590,29 @@ export class ClaudeAdapter implements EngineAdapter {
       else this.pendingTaskCreates.delete(id);
       return;
     }
+    // Workflow 工具的 tool_result 只是“已启动/被拒”回执；成功启动后真实终态走
+    // task_notification。被拒/失败时立即把 WorkflowCard 收为 failed。
+    if (this.workflowViews.has(id)) {
+      if (isError) {
+        const view = this.workflowViews.get(id)!;
+        view.status = 'failed';
+        view.error = content || view.error || 'workflow rejected';
+        this.emitWorkflow(id);
+        this.cleanupWorkflow(id);
+      }
+      return;
+    }
     // 子代理内部工具的转发结果：其工具调用只投了父卡进度行、主时间线无卡，跳过。
     if (subagentId) return;
+    // 嗅探过 started 的后台调用被拒/派发失败（is_error 的即时 tool_result = 后台
+    // 任务从未起跑：拒绝无 task_started）：回滚启动计数，否则 bgAlive 泄漏、后续
+    // 每个 turn.ended 都背着 backgroundPending（完成语义被永久延迟）。
+    if (isError && this.bgSniffedToolUses.delete(id)) {
+      this.bgTaskTitles.delete(id);
+      if (this.bgAlive > 0) this.bgAlive -= 1;
+      this.emitBackgroundStatus('terminated');
+      log.info('engine.claude', 'sniffed background launch rejected/failed — start rolled back', { alive: this.bgAlive, toolUseId: id });
+    }
     // 子代理（Task/Agent）卡收结果。
     const subCard = this.subagentCards.get(id);
     if (subCard) {
@@ -1516,10 +1975,18 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     this.lastUsage = usage;
     const durationMs = num(ev.duration_ms);
-    // 注：claude 的 result 一律走 finishTurn —— 不再按 stop_reason（tool_deferred/
-    // tool_use）提前 return。2.1.220 实测：后台子代理在跑时主线程 result 照常到达
-    // 且回合即收尾（CLI 不扣留 result）；子代理后续完成经 task_notification 收卡 +
-    // 注入回合（background）汇报，不阻塞本回合收尾。
+    // 后台异步 Agent 仍在跑：回合不判终 —— 2.1.220 实测主线程 result 在 Agent 运行
+    // 期照常到达（CLI 不扣留），但此刻收尾会让「等 subagent 汇总」的回合提前出现
+    // 统计行/会话置闲。挂起（不发 turn.ended、保持 running），用量累积进 heldUsage；
+    // 等全部 task_notification 收卡 + 注入回合播报完毕（或兜底定时器），最后一个
+    // result 才真正收尾，统计行是整个等待过程的总账。
+    if (!isError && this.promptActive && this.asyncTaskIds.size > 0) {
+      this.turnHeld = true;
+      this.accumulateHeldResult(usage, durationMs);
+      return;
+    }
+    // 注：claude 的 result 一律走 finishTurn —— 不按 stop_reason（tool_deferred/
+    // tool_use）提前 return（防死锁）。
     const stopReason = isError
       ? subtype === 'error_during_execution'
         ? 'interrupted'
@@ -1527,7 +1994,8 @@ export class ClaudeAdapter implements EngineAdapter {
       : this.compactPromptActive || this.injectedTurnActive
         ? 'background'
         : 'end_turn';
-    this.finishTurn(stopReason, undefined, usage, durationMs);
+    const merged = this.mergeHeldUsage(usage, durationMs);
+    this.finishTurn(stopReason, undefined, merged.usage, merged.durationMs);
   }
 
   /** （重）武装回合活性看门狗：清零重排；无进行中回合（含注入回合）、等待用户输入中或超时为 0 则不排。 */
@@ -1600,6 +2068,13 @@ export class ClaudeAdapter implements EngineAdapter {
       clearTimeout(this.watchdogKillTimer);
       this.watchdogKillTimer = undefined;
     }
+    if (this.agentSettleTimer) {
+      clearTimeout(this.agentSettleTimer);
+      this.agentSettleTimer = undefined;
+    }
+    this.heldUsage = undefined;
+    this.heldDurationMs = 0;
+    this.turnHeld = false;
     // 无进行中回合（含注入回合）—— 已被 dispose/cancel 兑现过，勿重复收尾。
     if (!this.promptActive && !this.turnDone && !this.injectedTurnActive) return;
     const injected = this.injectedTurnActive;
@@ -1616,6 +2091,8 @@ export class ClaudeAdapter implements EngineAdapter {
       // 注入回合的主线程汇报（子代理结论汇总）是用户可见回答 —— 出统计行
       // （对齐 goal 续跑口径），否则正文没有复制/token 行。
       showStats: injected ? true : undefined,
+      // 「消停」快照：仍有未完结后台工作（存活/已完成待接续）→ 完成语义延迟到 drain。
+      backgroundPending: this.hasBackgroundPending(),
       usage: finalUsage,
       durationMs: durationMs ?? (startedAt ? Date.now() - startedAt : undefined),
       resolvedModel: this.resolvedModel,
@@ -1667,6 +2144,33 @@ function mapToolKind(name: string): string {
  *  翻译；init 工具表里的 canonical 名是 Task，旧源码里 Agent 为正名 Task 为别名）。 */
 function isSubagentTool(name: string): boolean {
   return /^(task|agent)$/i.test(name);
+}
+
+/** 动态工作流工具判定（Claude Code 2.1.220 内置 Workflow 工具）。 */
+function isWorkflowTool(name: string): boolean {
+  return name === 'Workflow' || name === 'workflow';
+}
+
+/** workflow_agent.state（done/progress/…）→ 统一成员状态。 */
+function mapWorkflowAgentState(state: string | undefined): WorkflowAgentState {
+  if (!state) return 'queued';
+  const s = state.toLowerCase();
+  if (s === 'done' || s === 'completed') return 'done';
+  if (s === 'failed' || s === 'error') return 'failed';
+  if (s === 'cancelled' || s === 'canceled' || s === 'stopped') return 'cancelled';
+  if (s === 'progress' || s === 'running' || s === 'active') return 'running';
+  return 'queued';
+}
+
+/** 深度复制 WorkflowRunView，避免渲染层与适配器共享可变对象。 */
+function cloneWorkflowView(view: WorkflowRunView): WorkflowRunView {
+  return {
+    ...view,
+    phases: view.phases.map((p) => ({
+      ...p,
+      agents: p.agents.map((a) => ({ ...a })),
+    })),
+  };
 }
 
 /** 从工具参数提取展示主体（命令行 / 文件路径 / 查询词）。 */

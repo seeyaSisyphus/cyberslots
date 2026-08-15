@@ -16,3 +16,17 @@ export interface BrowserHostLike {
   /** 关停：受管宿主杀 Chrome；日常宿主只断开（绝不 kill 用户浏览器）。 */
   stop(): void;
 }
+
+/**
+ * 内置浏览器宿主的附加能力（mode='builtin'）：BrowserService 的会话页解析
+ * 经 ensureAgentTab 让「调用方会话的活动 tab」就位并拿到桥 targetId（随后经
+ * playwright 页面级 CDP 会话的 Target.getTargetInfo 比对出对应 Page）。
+ */
+export interface BuiltinBrowserHostLike extends BrowserHostLike {
+  /** 无 view/tab 时建组；返回 null = 建不了（tab 上限等）。 */
+  ensureAgentTab(sessionId: string, root: string): Promise<{ targetId: string } | null>;
+}
+
+export function isBuiltinHost(host: BrowserHostLike): host is BuiltinBrowserHostLike {
+  return host.mode === 'builtin';
+}

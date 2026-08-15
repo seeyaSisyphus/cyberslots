@@ -1,6 +1,6 @@
 /**
  * SessionCard — 总控制台看板卡片。一张卡 = 一个会话的完整驾驶舱：
- * 状态徽章、「正在做什么」实时行、plan 进度环、上下文水位条、费用角标、
+ * 状态徽章、「正在做什么」实时行、plan 进度条、上下文占用环、费用角标、
  * Goal 预算条、permission/ask_user 卡面直批、错误一键重试、steer 迷你
  * 输入、停止/标记已读。所有操作都不必切入会话（IPC 本就按 sessionId 寻址）。
  */
@@ -124,6 +124,7 @@ function planProgress(messages: UnifiedMessage[] | undefined): { done: number; t
 const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
   starting: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
   running: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
+  bgRunning: { dot: 'bg-accent', text: 'text-accent' },
   awaiting: { dot: 'bg-warn animate-pulse', text: 'text-warn' },
   interrupted: { dot: 'bg-warn', text: 'text-warn' },
   error: { dot: 'bg-err', text: 'text-err' },
@@ -133,13 +134,29 @@ const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
 
 // -------------------------------------------------------------- sub-bits
 
-/** plan 进度环：14px SVG 圆环 + n/m 文本。 */
-function PlanRing({ done, total }: { done: number; total: number }): JSX.Element {
+/** 任务进度条：4px 细条 + n/m 标签，完成时变绿。 */
+function PlanBar({ done, total }: { done: number; total: number }): JSX.Element {
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const color = done >= total ? 'bg-ok' : 'bg-accent';
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-1.5" title={`todo ${done}/${total}`}>
+      <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
+        <span className={`block h-full rounded-full ${color} transition-[width] duration-500`} style={{ width: `${pct}%` }} />
+      </span>
+      <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{done}/{total}</span>
+    </span>
+  );
+}
+
+/** 上下文占用环：14px SVG 圆环，悬浮显示百分比。 */
+function ContextRing({ used, size }: { used: number; size: number }): JSX.Element | null {
+  if (!size) return null;
+  const pct = Math.min(1, used / size);
   const r = 5.5;
   const c = 2 * Math.PI * r;
-  const ratio = total > 0 ? done / total : 0;
+  const color = pct >= 0.9 ? 'var(--err)' : pct >= 0.7 ? 'var(--warn)' : 'var(--ink-faint)';
   return (
-    <span className="flex items-center gap-1 text-[11px] tabular-nums text-ink-soft" title={`todo ${done}/${total}`}>
+    <span className="shrink-0" title={`Context ${Math.round(pct * 100)}%`}>
       <svg width={14} height={14} viewBox="0 0 14 14" className="-rotate-90">
         <circle cx="7" cy="7" r={r} fill="none" stroke="var(--line)" strokeWidth="2" />
         <circle
@@ -147,29 +164,13 @@ function PlanRing({ done, total }: { done: number; total: number }): JSX.Element
           cy="7"
           r={r}
           fill="none"
-          stroke={ratio >= 1 ? 'var(--ok)' : 'var(--accent)'}
+          stroke={color}
           strokeWidth="2"
           strokeLinecap="round"
-          strokeDasharray={`${c * ratio} ${c}`}
+          strokeDasharray={`${c * pct} ${c}`}
           className="transition-[stroke-dasharray] duration-500"
         />
       </svg>
-      {done}/{total}
-    </span>
-  );
-}
-
-/** 上下文水位条：4px 细条，占用越高越警示。 */
-function ContextBar({ used, size }: { used: number; size: number }): JSX.Element | null {
-  if (!size) return null;
-  const pct = Math.min(100, Math.round((used / size) * 100));
-  const color = pct >= 90 ? 'bg-err' : pct >= 70 ? 'bg-warn' : 'bg-ok';
-  return (
-    <span className="flex min-w-0 flex-1 items-center gap-1.5" title={`Context ${pct}%`}>
-      <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
-        <span className={`block h-full rounded-full ${color} transition-[width] duration-500`} style={{ width: `${pct}%` }} />
-      </span>
-      <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{pct}%</span>
     </span>
   );
 }
@@ -237,7 +238,12 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   // mainDispatching 覆盖 cron/赛马等主进程来源（无 sending 标记）。
   const mainDispatching = useChatStore((s) => !!s.dispatching[meta.id]);
   const dispatching = (sending || mainDispatching) && (meta.status === 'idle' || meta.status === 'closed');
-  const style = STATUS_STYLE[meta.interrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
+  // 后台任务挂起（回合收尾后仍有后台任务存活/待接续）：徽章按「进行中」展示，
+  // 与侧栏 RowIndicator 同表达；显示优先级同侧栏（盖过 interrupted/unread）。
+  const bg = ui?.bgPending;
+  const bgRunning = meta.status !== 'running' && meta.status !== 'starting' && meta.status !== 'awaiting' &&
+    meta.status !== 'error' && !dispatching && !!bg && bg.alive + bg.pending > 0;
+  const style = STATUS_STYLE[bgRunning ? 'bgRunning' : meta.interrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
   const live = meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting' || dispatching;
   // 状态图标源：进行中（含发送在途的「启动中」）用品牌三星动效；等待操作用黄问号。
   const busyUi = meta.status === 'running' || meta.status === 'starting' || dispatching;
@@ -270,17 +276,19 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     }
   };
 
-  const statusLabel = meta.interrupted
-    ? t('interrupted')
-    : meta.status === 'running' || meta.status === 'starting'
-      ? t('running')
-      : dispatching
-        ? t('startingEngine')
-      : meta.status === 'awaiting'
-        ? t('awaiting')
-        : meta.status === 'error'
-          ? t('failed')
-          : t('statusDone');
+  const statusLabel = bgRunning
+    ? t('statusBgRunning')
+    : meta.interrupted
+      ? t('interrupted')
+      : meta.status === 'running' || meta.status === 'starting'
+        ? t('running')
+        : dispatching
+          ? t('startingEngine')
+        : meta.status === 'awaiting'
+          ? t('awaiting')
+          : meta.status === 'error'
+            ? t('failed')
+            : t('statusDone');
 
   return (
     <div
@@ -301,9 +309,11 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
         {meta.unread && !meta.interrupted && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title={t('unreadOnly')} />}
         <span className={`flex shrink-0 items-center gap-1 text-[11px] ${style.text}`}>
-          {/* 状态图标与左侧会话列表保持一致：执行中=品牌三星动效，等待操作=黄问号，
-              其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
-          {!meta.interrupted && meta.status === 'awaiting' ? (
+          {/* 状态图标与左侧会话列表保持一致：执行中/后台挂起=品牌三星动效，
+              等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
+          {bgRunning ? (
+            <BrandSpinner size={12} className="shrink-0" />
+          ) : !meta.interrupted && meta.status === 'awaiting' ? (
             <CircleHelp size={13} className="shrink-0 animate-pulse" />
           ) : !meta.interrupted && busyUi ? (
             <BrandSpinner size={12} className="shrink-0" />
@@ -343,11 +353,11 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         <div className="mt-1.5 truncate text-[12px] text-ink-soft">{(activity ?? step)!}</div>
       )}
 
-      {/* 指标行：plan 环 · 上下文水位 · 排队数 · 费用 */}
+      {/* 指标行：上下文占用环 · 任务进度条（主角）· 排队数 · 费用 */}
       {(plan || ui?.usage || queueLen > 0) && (
-        <div className="mt-2 flex items-center gap-3">
-          {plan && <PlanRing done={plan.done} total={plan.total} />}
-          {ui?.usage && ui.usage.size > 0 ? <ContextBar used={ui.usage.used} size={ui.usage.size} /> : <span className="flex-1" />}
+        <div className="mt-2 flex items-center gap-2">
+          {ui?.usage && ui.usage.size > 0 && <ContextRing used={ui.usage.used} size={ui.usage.size} />}
+          {plan && <PlanBar done={plan.done} total={plan.total} />}
           {queueLen > 0 && (
             <span className="shrink-0 rounded bg-bg-hover px-1 text-[10.5px] tabular-nums text-ink-faint" title={t('mcQueueBadge')}>
               +{queueLen}

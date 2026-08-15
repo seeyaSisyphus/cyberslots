@@ -60,8 +60,9 @@ import type {
 import type { SettingsStore } from '../config/settings';
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { log } from '../log/logger';
+import type { WebBrowserService } from '../webbrowser/WebBrowserService';
 import { createBrowserHost } from './hostFactory';
-import type { BrowserHostLike } from './hostTypes';
+import { isBuiltinHost, type BrowserHostLike } from './hostTypes';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
 import {
   BUDGET,
@@ -115,8 +116,9 @@ interface PendingApproval {
   memKey?: string;
 }
 
-/** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。 */
-type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean } | undefined;
+/** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。
+ *  root = 会话工程根（builtin 模式建内置浏览器组时定 partition 用）。 */
+type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean; root?: string } | undefined;
 
 /**
  * 会话标签页桶（sessionId → PageRef）：每会话独立的页面句柄 + 页面信息 +
@@ -209,8 +211,12 @@ export class BrowserService {
   private readonly grants = new GrantMemory();
   private sessionInfo: SessionInfoResolver | undefined;
 
-  constructor(private readonly settings: SettingsStore) {
-    this.host = createBrowserHost(settings);
+  constructor(
+    private readonly settings: SettingsStore,
+    /** builtin 模式的宿主依赖（内置浏览器内核）；装配层注入，缺省时 builtin 不可用。 */
+    private readonly webBrowser?: WebBrowserService,
+  ) {
+    this.host = createBrowserHost(settings, webBrowser);
     // Chrome 进程退出（用户手关窗口/崩溃）→ 状态同步 off + 会话桶清场；
     // 下一次工具调用由 execute() 的 ensure 自动重拉，无需用户手动点开关。
     this.host.setExitHook(() => this.onChromeGone());
@@ -262,13 +268,13 @@ export class BrowserService {
 
   // ------------------------------------------------------------ 生命周期
 
-  /** 设置切换（受管 ↔ 日常）后的宿主换血：停旧宿主、换新实现并清空旧连接
+  /** 设置切换（受管 ↔ 日常 ↔ 内置）后的宿主换血：停旧宿主、换新实现并清空旧连接
    *  的会话桶；下次工具调用经 ensure 自动重启。 */
   private syncHost(): void {
     const mode = this.settings.get().browserUseMode ?? 'managed';
     if ((this.host.mode ?? 'managed') === mode) return;
     this.host.stop();
-    this.host = createBrowserHost(this.settings);
+    this.host = createBrowserHost(this.settings, this.webBrowser);
     this.pwBrowser = undefined;
     this.clearManagedBuckets();
     log.info('browser', 'host mode switched', { mode });
@@ -468,6 +474,9 @@ export class BrowserService {
       const next = this.repointAppPage(sessionId, ref);
       if (next) return Promise.resolve(next);
     }
+    // 内置浏览器模式：页面语义 = 「本会话内置浏览器的活动 tab」，不走下方的
+    // 受管认领/newPage 路径（那会抢到别的会话的 tab 或经 Target.createTarget 报错）。
+    if (isBuiltinHost(this.host)) return this.builtinSessionPage(sessionId, ref);
     if (!ref.creating) {
       ref.creating = (async () => {
         const claimed = new Set<Page>();
@@ -493,6 +502,74 @@ export class BrowserService {
       });
     }
     return ref.creating;
+  }
+
+  /**
+   * 内置浏览器模式的会话页解析：工具固定操作「本会话内置浏览器的活动 tab」——
+   * 用户能在右侧面板实时看着 agent 操作（V2 核心体验）。
+   * - 无 view/tab：经宿主 ensureAgentTab 建组（navigate 等首个工具调用触发）；
+   * - 映射：桥 targetId = builtin-wc-<webContentsId>。playwright 不公包 Page 的
+   *   targetId，这里经页面级 CDP 会话的 Target.getTargetInfo 逐个比对（桥应答
+   *   该命令），这是唯一可靠的 Page ↔ tab 映射通道；
+   * - 多 tab 不实现 agent 切 tab：用户切走活动 tab 时桥发 detachedFromTarget
+   *   （page close → onPageGone 清桶），下次调用重解析到新活动 tab；
+   * - ownsPage 恒 false（红线）：内置 tab 是用户资产，回收/换页一律不关
+   *   （桥侧 Target.closeTarget 也恒拒，双保险）。
+   */
+  private builtinSessionPage(sessionId: string, ref: PageRef): Promise<Page> {
+    if (!ref.creating) {
+      ref.creating = (async () => {
+        const host = this.host;
+        if (!isBuiltinHost(host)) throw new Error('宿主非内置浏览器模式');
+        const root = this.sessionInfo?.(sessionId)?.root ?? '';
+        const ensured = await host.ensureAgentTab(sessionId, root);
+        if (!ensured) throw new Error('内置浏览器没有可用标签页（建组失败）');
+        // 等桥把目标广播给 playwright（attachedToTarget → CRPage 初始化是异步的）
+        const deadline = Date.now() + APP_ATTACH_WAIT_MS;
+        for (;;) {
+          const page = await this.findBuiltinPage(ensured.targetId);
+          if (page) {
+            const onGone = () => this.onPageGone(sessionId, ref, page);
+            page.on('close', onGone);
+            page.on('crash', onGone);
+            ref.offPage = () => {
+              page.off?.('close', onGone);
+              page.off?.('crash', onGone);
+            };
+            ref.page = page;
+            ref.origin = 'browser';
+            ref.ownsPage = false;
+            return page;
+          }
+          if (Date.now() > deadline) throw new Error('内置浏览器标签页接入超时（CDP 桥未暴露该目标）');
+          await sleep(APP_ATTACH_POLL_MS);
+        }
+      })().finally(() => {
+        ref.creating = undefined;
+      });
+    }
+    return ref.creating;
+  }
+
+  /** 在 playwright 默认上下文中找桥 targetId 对应的 Page（逐页 Target.getTargetInfo
+   *  比对；已被其他会话桶认领的页跳过 —— 一个 tab 同一时刻只服务一个会话）。 */
+  private async findBuiltinPage(targetId: string): Promise<Page | undefined> {
+    const claimed = new Set<Page>();
+    for (const r of this.pages.values()) if (r.page) claimed.add(r.page);
+    for (const p of this.context().pages()) {
+      if (p.isClosed() || claimed.has(p)) continue;
+      let cdp: CDPSession | undefined;
+      try {
+        cdp = await this.context().newCDPSession(p);
+        const info = (await cdp.send('Target.getTargetInfo')) as { targetInfo?: { targetId?: string } };
+        if (info.targetInfo?.targetId === targetId) return p;
+      } catch {
+        /* 页面正在关闭/桥目标切换的竞态：跳过该候选 */
+      } finally {
+        await cdp?.detach().catch(() => undefined);
+      }
+    }
+    return undefined;
   }
 
   /** app 页入桶（attach 全量入桶与 context 'page' 事件自动入桶共用）：挂
@@ -1049,6 +1126,21 @@ export class BrowserService {
         return textResult(await this.maybeAppendSnapshot(ref, page, truncate(text, BUDGET.evalResultMaxChars), args));
       }
       case 'list_pages': {
+        // 内置浏览器模式：只列本会话的活动 tab（别的会话的 tab 不归本 agent 动，
+        // 也不在工具面暴露 —— 与「只动活动 tab」的控制范围一致）。
+        if (isBuiltinHost(this.host)) {
+          const list: Array<Record<string, unknown>> = [
+            {
+              index: 0,
+              url: page.url(),
+              title: await page.title().catch(() => ''),
+              active: true,
+              owned: false,
+              origin: 'builtin',
+            },
+          ];
+          return textResult(JSON.stringify(list, null, 2));
+        }
         const pages = this.context().pages();
         const titles = await Promise.all(pages.map((p) => p.title().catch(() => '')));
         const list: Array<Record<string, unknown>> = pages.map((p, i) => ({
@@ -1092,6 +1184,11 @@ export class BrowserService {
     }
     const ref = this.refFor(sessionId);
     if (ref.origin === 'app') return textResult('桌面应用接管会话不支持切换页面', true);
+    // 内置浏览器模式不实现 agent 切 tab（设计决策：控制范围只到活动 tab；
+    // 切 tab 是用户动作，桥经目标消失/出现让下次调用自动跟随）。
+    if (isBuiltinHost(this.host)) {
+      return textResult('内置浏览器模式不支持 select_page：工具固定操作该会话内置浏览器的活动标签页', true);
+    }
     if (ref.creating) await ref.creating.catch(() => undefined);
 
     const candidates = this.context().pages().filter((p) => !p.isClosed());

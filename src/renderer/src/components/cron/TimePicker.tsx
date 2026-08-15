@@ -11,8 +11,8 @@ import { useT } from '../../i18n';
 
 const two = (n: number): string => String(n).padStart(2, '0');
 
-function Column({ current, onSet }: { current: number; onSet: (n: number) => void }): JSX.Element {
-  const values = Array.from({ length: 60 }, (_, i) => i);
+function Column({ current, count, onSet }: { current: number; count: number; onSet: (n: number) => void }): JSX.Element {
+  const values = Array.from({ length: count }, (_, i) => i);
   const listRef = useRef<HTMLDivElement>(null);
   const selRef = useRef<HTMLButtonElement>(null);
   // 打开时把选中项滚进面板中部。
@@ -77,9 +77,9 @@ export function TimePanel({
       <div className="fixed inset-0 z-10" onClick={onClose} />
       <div className="absolute bottom-10 left-0 z-20 rounded-xl border border-line bg-bg-panel shadow-lg">
         <div className="flex items-center gap-1 p-2">
-          <Column current={h} onSet={setH} />
+          <Column current={h} count={24} onSet={setH} />
           <span className="self-center px-0.5 pb-9 font-mono text-[13px] text-ink-soft">:</span>
-          <Column current={m} onSet={setM} />
+          <Column current={m} count={60} onSet={setM} />
         </div>
         <div className="flex items-center justify-between border-t border-line px-2.5 py-1.5">
           <span className="font-mono text-[12px] tabular-nums text-ink">{two(h)}:{two(m)}</span>

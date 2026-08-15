@@ -23,6 +23,9 @@ export interface DescribeImageOptions {
   prompt?: string;
   /** 只转述图中局部区域（相对百分比 0–100，所见即所得）。 */
   region?: { x: number; y: number; w: number; h: number };
+  /** 流式增量回调：视觉模型每产出一段文本即上报「该图已累计的完整快照」
+   *  （非增量片；分块图按块序拼接各块快照）。缺省 = 非流式一次性返回。 */
+  onDelta?: (accumulated: string) => void;
 }
 
 /** 转写服务最小契约（VisionService 实现；测试用 fake 注入）。 */
@@ -90,6 +93,7 @@ export async function transcribeForModel(
   attachments: string[] | undefined,
   svc: ImageDescriber,
   onProgress?: (done: number, total: number) => void,
+  onDelta?: (imageIndex: number, accumulated: string) => void,
 ): Promise<VisionTranscribeResult> {
   const untouched: VisionTranscribeResult = { text, attachments, transcribed: false, failed: 0 };
   if (!isVisionTarget(cfg, engine, modelId)) return untouched;
@@ -113,9 +117,14 @@ export async function transcribeForModel(
   // 逐图完成回报进度（会话状态提示用；计数只增，与完成顺序无关）。
   let doneCount = 0;
   const outcomes = await Promise.all(
-    imgs.map(async (img): Promise<ImageOutcome> => {
+    imgs.map(async (img, idx): Promise<ImageOutcome> => {
       try {
-        const desc = await svc.describeImagePath(img.path, prompt ? { prompt } : undefined);
+        const opts: DescribeImageOptions = {
+          ...(prompt ? { prompt } : {}),
+          // 流式预览：上报图序（0 基）+ 该图累计快照，渲染层滚动展示（用户知情）。
+          ...(onDelta ? { onDelta: (acc: string) => onDelta(idx, acc) } : {}),
+        };
+        const desc = await svc.describeImagePath(img.path, Object.keys(opts).length ? opts : undefined);
         return { name: img.name, ok: true, text: desc };
       } catch (err) {
         return {
@@ -215,6 +224,7 @@ export async function transcribeHistoryImages(
   paths: string[],
   svc: ImageDescriber,
   onProgress?: (done: number, total: number) => void,
+  onDelta?: (imageIndex: number, accumulated: string) => void,
 ): Promise<Map<string, HistoryImageOutcome>> {
   const out = new Map<string, HistoryImageOutcome>();
   if (!isVisionTarget(cfg, engine, modelId)) return out;
@@ -222,9 +232,12 @@ export async function transcribeHistoryImages(
   if (unique.length) onProgress?.(0, unique.length);
   let doneCount = 0;
   const settled = await Promise.all(
-    unique.map(async (path): Promise<[string, HistoryImageOutcome]> => {
+    unique.map(async (path, idx): Promise<[string, HistoryImageOutcome]> => {
       try {
-        const desc = await svc.describeImagePath(path);
+        const desc = await svc.describeImagePath(
+          path,
+          onDelta ? { onDelta: (acc: string) => onDelta(idx, acc) } : undefined,
+        );
         return [path, { ok: true, text: desc }];
       } catch (err) {
         return [

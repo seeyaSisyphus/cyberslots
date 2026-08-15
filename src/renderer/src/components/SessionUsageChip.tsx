@@ -1,0 +1,163 @@
+/**
+ * SessionUsageChip — 会话顶栏的累计 token 用量入口：
+ * 紧凑 chip 常驻显示总消耗（开奖滚动数字），hover 或回合完成时弹出明细卡
+ * （请求次数 / 上行总 / 实际上行 / 下行 / 缓存率 + 引擎支持度说明）。
+ * 数据纯渲染层派生：求和当前会话消息里的 turn_end 行 —— fork / 切引擎会把
+ * 完整历史复制进新会话消息文件，累计天然含切换前历史；归一口径与全局用量
+ * 统计同 SSOT（@shared/usageSummary，approx 行不入统计、omp/antigravity
+ * 原始语义修正）。引擎不上报（kimi ACP）时数字位显示 — 并文字说明。
+ */
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+
+import { EMPTY_SESSION_USAGE, summarizeMessages } from '@shared/usageSummary';
+import { useChatStore } from '../store/chatStore';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useT } from '../i18n';
+import { fmtInt, fmtShort } from './UsageQuota';
+import { RollingNumber } from './RollingNumber';
+
+/** 回合完成后明细卡自动停留时长（ms）。 */
+const AUTO_POP_MS = 3000;
+
+export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Element | null {
+  const t = useT();
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const messages = useChatStore((s) => s.ui[sessionId]?.messages);
+  const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated);
+  const summary = useMemo(
+    () => (messages ? summarizeMessages(messages) : EMPTY_SESSION_USAGE),
+    [messages],
+  );
+
+  const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
+  const chipRef = useRef<HTMLButtonElement>(null);
+  const hovering = useRef(false);
+  const openTimer = useRef(0);
+  const closeTimer = useRef(0);
+  const prevRef = useRef<{ sid: string; turns: number } | null>(null);
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(openTimer.current);
+      window.clearTimeout(closeTimer.current);
+    },
+    [],
+  );
+
+  const scheduleClose = (ms: number): void => {
+    window.clearTimeout(closeTimer.current);
+    closeTimer.current = window.setTimeout(() => {
+      if (!hovering.current) setOpen(false);
+    }, ms);
+  };
+
+  // 回合完成（turns +1）→ 明细卡自动弹出，停留 AUTO_POP_MS 后收回（hover 保持）。
+  // 守卫：悬浮中 / z-30 覆盖层开着（大小窗串行规则）/ 窗口失焦 不弹；
+  // 水合完成前的中间态与切换会话的首帧只记录基线，不误弹。
+  useEffect(() => {
+    if (!hydrated) return;
+    const prev = prevRef.current;
+    prevRef.current = { sid: sessionId, turns: summary.turns };
+    if (!prev || prev.sid !== sessionId || summary.turns <= prev.turns) return;
+    if (hovering.current) return;
+    const st = useChatStore.getState();
+    if (st.usageOpen || st.settingsOpen || st.archivedOpen || st.cronOpen) return;
+    if (!document.hasFocus()) return;
+    setOpen(true);
+    scheduleClose(AUTO_POP_MS);
+  }, [summary, sessionId, hydrated]);
+
+  const onEnter = (): void => {
+    hovering.current = true;
+    window.clearTimeout(closeTimer.current);
+    window.clearTimeout(openTimer.current);
+    openTimer.current = window.setTimeout(() => setOpen(true), 180);
+  };
+  const onLeave = (): void => {
+    hovering.current = false;
+    window.clearTimeout(openTimer.current);
+    scheduleClose(160);
+  };
+
+  if (summary.turns === 0) return null;
+
+  const noData = summary.countableTurns === 0;
+  const total = summary.input + summary.output;
+  const fresh = summary.input - summary.cached;
+  const cacheRate =
+    !noData && summary.input > 0 ? `${((summary.cached / summary.input) * 100).toFixed(1)}%` : '—';
+  // fixed 锚定 chip 下方右对齐；必须 portal 到 body —— 主视图根 view-enter 的
+  // will-change: transform 会使 fixed 相对主视图而非视口（页面过渡规范红线）。
+  const rect = menuOpen ? chipRef.current?.getBoundingClientRect() : undefined;
+
+  const row = (label: string, value: string): JSX.Element => (
+    <div className="flex items-center justify-between text-[11.5px] leading-6">
+      <span className="text-ink-faint">{label}</span>
+      <span className="font-medium tabular-nums text-ink">
+        <RollingNumber key={sessionId} text={value} />
+      </span>
+    </div>
+  );
+
+  return (
+    <span className="flex shrink-0 items-center" onMouseEnter={onEnter} onMouseLeave={onLeave}>
+      <button
+        ref={chipRef}
+        title={t('sessUsageTitle')}
+        className="flex items-center gap-1 rounded-md bg-bg-panel px-2 py-[3px] text-[11px] leading-[1.2] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      >
+        <span>↑↓</span>
+        {noData ? (
+          <span className="font-mono">—</span>
+        ) : (
+          <RollingNumber key={sessionId} text={fmtShort(total, lang)} />
+        )}
+      </button>
+      {menuOpen &&
+        rect &&
+        createPortal(
+          <div
+            className={`fixed z-50 w-60 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+            style={{ top: rect.bottom + 6, right: window.innerWidth - rect.right }}
+            onMouseEnter={onEnter}
+            onMouseLeave={onLeave}
+          >
+            <div className="mb-2 text-[11px] font-semibold text-ink">{t('sessUsageTitle')}</div>
+            {row(t('sessUsageRequests'), noData ? '—' : fmtInt(summary.calls))}
+            {row(`↑ ${t('usageColInput')}`, noData ? '—' : fmtShort(summary.input, lang))}
+            {row(t('usageColFreshInput'), noData ? '—' : fmtShort(fresh, lang))}
+            {row(`↓ ${t('usageColOutput')}`, noData ? '—' : fmtShort(summary.output, lang))}
+            {row(t('usageColCacheRate'), cacheRate)}
+            {noData ? (
+              <div className="mt-2 border-t border-line pt-2 text-[10.5px] leading-4 text-ink-faint">
+                {t('sessUsageNoData')}
+              </div>
+            ) : (
+              <>
+                {summary.turns > summary.countableTurns && (
+                  <div className="mt-2 border-t border-line pt-2 text-[10.5px] leading-4 text-ink-faint">
+                    {t('sessUsagePartial', { n: summary.turns - summary.countableTurns })}
+                  </div>
+                )}
+                {summary.fallbackCallsTurns > 0 && (
+                  <div
+                    className={`text-[10.5px] leading-4 text-ink-faint ${
+                      summary.turns > summary.countableTurns
+                        ? 'mt-1'
+                        : 'mt-2 border-t border-line pt-2'
+                    }`}
+                  >
+                    {t('sessUsageCallsFallback')}
+                  </div>
+                )}
+              </>
+            )}
+          </div>,
+          document.body,
+        )}
+    </span>
+  );
+}

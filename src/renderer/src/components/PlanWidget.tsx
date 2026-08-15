@@ -34,7 +34,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
       <div className="flex items-center py-1.5 pr-1.5">
         <button
           onClick={() => setOpen(!open)}
-          className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition hover:bg-bg-hover"
+          className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition"
         >
           <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
           <span className="shrink-0 font-medium text-ink">{t('todoLabel')}</span>
@@ -56,7 +56,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
       {open && (
         <ul className="max-h-44 space-y-1 overflow-y-auto px-3 pb-2 pt-0.5">
           {plan.entries.map((e, i) => (
-            <li key={i} className="flex items-start gap-2 text-ui">
+            <li key={i} className="flex items-start gap-2 text-ui transition hover:bg-bg-hover">
               <span className="mt-0.5 shrink-0">
                 {e.status === 'completed' ? (
                   <Check size={13} className="text-ok" />

@@ -242,7 +242,8 @@ export default function RaceSetup(): JSX.Element | null {
   };
 
   return (
-    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={closeSetup}>
+    /* 编辑类弹窗：点击空白处不关闭（防误触丢失填了一半的发令配置） */
+    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[86vh] w-[720px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}

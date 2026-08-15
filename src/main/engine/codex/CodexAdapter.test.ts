@@ -20,6 +20,7 @@ type AdapterInternals = {
   turnDone?: () => void;
   onNotification(method: string, params: Json): void;
   onServerRequest(method: string, params: Json): Promise<unknown>;
+  resetBackgroundLedger(): void;
 };
 
 function makeAdapter(): { adapter: CodexAdapter; as: AdapterInternals; events: EngineEvent[] } {
@@ -309,6 +310,99 @@ describe('CodexAdapter request_user_input 提问流', () => {
     const { adapter, as, events } = makeAdapter();
     await expect(as.onServerRequest('item/tool/requestUserInput', { questions: [] })).resolves.toEqual({ answers: {} });
     expect(permRequests(events)).toHaveLength(0);
+    void adapter.dispose();
+  });
+});
+
+
+const bgEvents = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
+
+describe('CodexAdapter 后台子代理挂起账本（降级收账）', () => {
+  const spawnItem = (id: string, receivers: string[], status = 'inProgress') => ({
+    type: 'collabAgentToolCall',
+    id,
+    tool: 'spawn_agent',
+    status,
+    receiverThreadIds: receivers,
+  });
+
+  it('spawn_agent 每个接收线程计一次启动并广播 started；item 双到按 id 去重', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1', 'sub-2']) });
+    // 同一 item 的 completed 通知双到（状态翻转）——不得重复计数。
+    as.onNotification('item/completed', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1', 'sub-2'], 'completed') });
+    expect(bgEvents(events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['started', 2, 0],
+    ]);
+    void adapter.dispose();
+  });
+
+  it('SubAgentActivity(started) 是第二条嗅探路径（路径作标题），与 spawn item 共用去重', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/audit_x' },
+    });
+    // spawn item 随后到达（同一子代理线程）—— 去重不再计。
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1']) });
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(1);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: 'audit_x' });
+    void adapter.dispose();
+  });
+
+  it('prompt 回合收尾带 backgroundPending 快照（活子代理在跑 = true）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => {};
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1']) });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 't1', status: 'completed' } });
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end).toBeTruthy();
+    expect((end as { backgroundPending?: boolean }).backgroundPending).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('自发接续回合起跑收账：清零广播 timeout（次序在 turn.started 后），收尾 backgroundPending=false', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 主回合 spawn 子代理后结束（子代理仍跑）—— 收尾挂起。
+    as.turnDone = () => {};
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1']) });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 't1', status: 'completed' } });
+    as.turnDone = undefined;
+    // 引擎自起接续回合（子代理完成通知投递）—— 起跑即收账。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'bg-1' } });
+    const turnStartedIdx = events.findIndex((e) => e.type === 'turn.started');
+    const settleIdx = events.findIndex((e) => e.type === 'background.status' && e.change === 'timeout');
+    expect(turnStartedIdx).toBeGreaterThanOrEqual(0);
+    expect(settleIdx).toBeGreaterThan(turnStartedIdx);
+    const bg = bgEvents(events);
+    expect(bg[bg.length - 1]).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+    // 接续回合收尾：结果已被本回合消费，不再挂起。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'bg-1', status: 'completed' } });
+    const ends = events.filter((e) => e.type === 'turn.ended');
+    expect(ends).toHaveLength(2);
+    expect(ends[0]).toMatchObject({ backgroundPending: true });
+    expect(ends[1]).toMatchObject({ stopReason: 'background', backgroundPending: false });
+    void adapter.dispose();
+  });
+
+  it('无挂账时新回合起跑不发 background.status；reset 归零并清空去重集', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 无挂账：自发回合起跑静默（收账幂等）。
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'bg-1' } });
+    expect(bgEvents(events)).toHaveLength(0);
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'bg-1', status: 'completed' } });
+    // 挂账后（重）启动 reset：归零 + 广播 reset + 去重集清空（新事件代际同 id 可重计）。
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't2', item: spawnItem('c2', ['sub-1']) });
+    as.resetBackgroundLedger();
+    let bg = bgEvents(events);
+    expect(bg[bg.length - 1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't3', item: spawnItem('c3', ['sub-1']) });
+    bg = bgEvents(events);
+    expect(bg[bg.length - 1]).toMatchObject({ change: 'started', alive: 1, pending: 0 });
     void adapter.dispose();
   });
 });

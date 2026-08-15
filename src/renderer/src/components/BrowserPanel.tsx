@@ -131,6 +131,14 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
         </div>
       )}
 
+      {/* 内置浏览器模式提示：agent 操作的是右侧面板的活动 tab（同排版规范） */}
+      {state.status === 'running' && state.mode === 'builtin' && (
+        <div className="flex shrink-0 items-baseline gap-1.5 px-3 pt-1 text-[11px] text-ink-faint">
+          <Info size={11} className="shrink-0 self-center" />
+          <span>{t('browserPanelBuiltin')}</span>
+        </div>
+      )}
+
       {/* 他会话提示：页面信息/截图来自其他会话的标签页时打标签（小字不抢主视觉；
           行内混排规范：items-baseline + 图标 self-center） */}
       {focusOtherName && (

@@ -1,0 +1,102 @@
+/**
+ * 内置浏览器宿主（browserUseMode='builtin'，V2「agent 操作内置浏览器」）——
+ * BrowserHostLike 的第三种实现：不起进程、不连外部 Chrome，而是把
+ * WebBrowserService 各会话活动 tab 的 webContents.debugger 经 BuiltinCdpBridge
+ * 桥成 127.0.0.1 CDP 端点；BrowserService/playwright 工具面整层复用。
+ *
+ * 与另两种宿主的语义差异：
+ * - ensure() 秒回（只起本地 ws/http 服务，无 Chrome 启动成本）；
+ * - 无独立进程 → 永不自发退出（setExitHook 保留接口但不触发；app quit 由
+ *   WebBrowserService.dispose 一并收）；
+ * - 「页面」不是新建标签，而是**调用方会话内置浏览器的活动 tab**（用户在右侧
+ *   面板实时看着 agent 操作是核心体验）：ensureAgentTab 负责无 view 时建组、
+ *   tab 冻结/崩溃时就地恢复；多 tab 只动活动 tab（切 tab 是用户动作，bridge
+ *   经目标消失/出现事件让 BrowserService 下次调用重解析）。
+ *
+ * 安全边界：桥只监听 127.0.0.1；agent 工具调用仍全走 BrowserService 的 policy
+ * 三档闸口（read 放行 / navigate 白名单 / write 审批）——宿主替换不改变审批语义。
+ */
+
+import type { BrowserUseMode } from '@shared/types';
+
+import { log } from '../log/logger';
+import type { WebBrowserService } from '../webbrowser/WebBrowserService';
+import { BuiltinCdpBridge, type BuiltinBridgeBackend } from './builtinCdpBridge';
+import type { BuiltinBrowserHostLike } from './hostTypes';
+
+export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
+  readonly mode: BrowserUseMode = 'builtin';
+  private bridge: BuiltinCdpBridge | undefined;
+  private ensuring: Promise<number> | undefined;
+
+  /** webBrowser 缺省 = 装配层未接线（理论不可达；ensure 时报清晰错误而非静默回落）。 */
+  constructor(private readonly webBrowser: WebBrowserService | undefined) {}
+
+  get running(): boolean {
+    return this.bridge !== undefined;
+  }
+
+  setExitHook(_fn: () => void): void {
+    // 无进程可退出：钩子不注册（接口契约要求提供，语义上空实现）。
+  }
+
+  /** 懒启动 + 并发去重：桥监听 127.0.0.1 随机端口并订阅内置浏览器目标集变化。 */
+  ensure(): Promise<number> {
+    if (this.bridge) return Promise.resolve(this.bridge.listeningPort);
+    if (!this.ensuring) {
+      this.ensuring = (async () => {
+        const webBrowser = this.webBrowser;
+        if (!webBrowser) throw new Error('内置浏览器宿主未接线（WebBrowserService 缺失），无法使用 builtin 模式');
+        const bridge = new BuiltinCdpBridge(new WebBridgeBackend(webBrowser));
+        const port = await bridge.start();
+        webBrowser.setAgentTargetsListener(() => bridge.notifyTargetsChanged());
+        this.bridge = bridge;
+        log.info('browser', 'builtin cdp bridge ready', { port });
+        return port;
+      })().finally(() => {
+        this.ensuring = undefined;
+      });
+    }
+    return this.ensuring;
+  }
+
+  /** 关停（幂等）：断 ws（playwright disconnected → BrowserService 清场）+ 摘目标监听。 */
+  stop(): void {
+    const bridge = this.bridge;
+    this.bridge = undefined;
+    this.webBrowser?.setAgentTargetsListener(null);
+    if (bridge) void bridge.stop();
+  }
+
+  /** 调用方会话的活动 tab 就位（无 view → 建组；冻结/崩溃 → 恢复），返回桥 targetId。 */
+  async ensureAgentTab(sessionId: string, root: string): Promise<{ targetId: string } | null> {
+    if (!this.webBrowser) return null;
+    const tab = this.webBrowser.agentEnsureActiveTab(sessionId, root);
+    if (!tab) return null;
+    // 目标出现/变化经 setAgentTargetsListener → notifyTargetsChanged 广播给 playwright；
+    // 这里主动捅一次，消除「建组早于 listener 注册」的时序盲区（notify 本身幂等）。
+    this.bridge?.notifyTargetsChanged();
+    return { targetId: tab.targetId };
+  }
+}
+
+/** BuiltinCdpBridge 的生产后端：薄转发到 WebBrowserService 的 agent* 方法组。 */
+class WebBridgeBackend implements BuiltinBridgeBackend {
+  constructor(private readonly webBrowser: WebBrowserService) {}
+
+  listTargets() {
+    return this.webBrowser.agentListTargets();
+  }
+
+  sendCdp(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> {
+    return this.webBrowser.agentCdpSend(webContentsId, method, params);
+  }
+
+  onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void {
+    return this.webBrowser.agentCdpOn(webContentsId, cb);
+  }
+
+  captureJpeg(webContentsId: number, quality: number): Promise<string> {
+    return this.webBrowser.agentCaptureJpeg(webContentsId, quality);
+  }
+}

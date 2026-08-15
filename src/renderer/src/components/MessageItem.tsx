@@ -28,6 +28,7 @@ import {
   Play,
   Settings2,
   Image as ImageFileIcon,
+  ClipboardCheck,
   Copy,
   Info,
   Download,
@@ -58,7 +59,15 @@ import MdPre from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { effortLabel, modelDisplayLabel } from './race/modelCatalogs';
 
-function MessageItem({ msg, sessionId }: { msg: UnifiedMessage; sessionId: string }): JSX.Element | null {
+function MessageItem({
+  msg,
+  sessionId,
+  conclusionText,
+}: {
+  msg: UnifiedMessage;
+  sessionId: string;
+  conclusionText?: string;
+}): JSX.Element | null {
   switch (msg.kind) {
     case 'user':
       // 赛马结果汇报：渲染为可折叠卡片，而非普通用户气泡。
@@ -110,7 +119,7 @@ function MessageItem({ msg, sessionId }: { msg: UnifiedMessage; sessionId: strin
       );
 
     case 'turn_end':
-      return <TurnStats msg={msg} sessionId={sessionId} />;
+      return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} />;
 
     case 'system':
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
@@ -134,7 +143,8 @@ function MessageItem({ msg, sessionId }: { msg: UnifiedMessage; sessionId: strin
  *  MessageItem 直接跳过重渲染（热路径 P1，配合 foldMessage 尾替换）。 */
 const MessageItemMemo = memo(
   MessageItem,
-  (prev, next) => prev.msg === next.msg && prev.sessionId === next.sessionId,
+  (prev, next) =>
+    prev.msg === next.msg && prev.sessionId === next.sessionId && prev.conclusionText === next.conclusionText,
 );
 export default MessageItemMemo;
 
@@ -511,7 +521,15 @@ const USER_TEXT_CLAMP_PX = 255;
 /** 回合结束统计行（取代分隔线）：↑上行（缓存比例） · ↓下行 · tts · 用时。
  *  复制按钮是纯图标，在统计行行首常驻显示。
  *  字符数估算（approx，kimi ACP 降级）不展示 token 数，只留用时。 */
-function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'turn_end' }>; sessionId: string }): JSX.Element | null {
+function TurnStats({
+  msg,
+  sessionId,
+  conclusionText,
+}: {
+  msg: Extract<UnifiedMessage, { kind: 'turn_end' }>;
+  sessionId: string;
+  conclusionText: string;
+}): JSX.Element | null {
   const t = useT();
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
   const sessionModelId = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.modelId);
@@ -526,6 +544,7 @@ function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 't
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const [copied, setCopied] = useState(false);
+  const [conclusionCopied, setConclusionCopied] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const u = msg.usage;
   const parts: string[] = [];
@@ -596,6 +615,14 @@ function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 't
     });
   };
 
+  const copyConclusion = (): void => {
+    if (!conclusionText) return;
+    void navigator.clipboard.writeText(conclusionText).then(() => {
+      setConclusionCopied(true);
+      setTimeout(() => setConclusionCopied(false), 1500);
+    });
+  };
+
   return (
     <div
       title={statsTitle}
@@ -609,6 +636,15 @@ function TurnStats({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 't
       >
         {copied ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
       </button>
+      {conclusionText && (
+        <button
+          onClick={copyConclusion}
+          title={conclusionCopied ? t('copied') : t('copyConclusion')}
+          className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
+        >
+          {conclusionCopied ? <Check size={10} className="text-ok" /> : <ClipboardCheck size={10} />}
+        </button>
+      )}
       {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
       <span
         className="relative flex items-center"
@@ -692,19 +728,22 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   };
 
   const implement = (): void => {
+    // 一次性按钮：先落标记（按钮随即隐藏并随消息持久化），再退 plan 发实施指令。
+    useChatStore.getState().markPlanImplemented(sessionId, msg.id);
     void setPlanMode(false);
     setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
   };
 
   // 「按此计划实施」按钮本体：完整卡片态放进卡片内部底部；预览收起态（单行小条）放进小条内。
-  const implementButton = !msg.streaming && !isRaceRole && (
+  // 描边胶囊低调样式（对齐 PermissionSheet 次级按钮），不用明黄 accent 实心；planImplemented 后永久隐藏。
+  const implementButton = !msg.streaming && !isRaceRole && !msg.planImplemented && (
     <button
       onClick={implement}
       disabled={busy}
       title={busy ? t('running') : undefined}
-      className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-ui font-medium text-white shadow-sm transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+      className="inline-flex items-center gap-1.5 rounded-full border border-line px-3.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
     >
-      <Play size={13} />
+      <Play size={12} />
       {t('planImplement')}
     </button>
   );
@@ -1065,10 +1104,16 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
 /** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
+  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
   if (isTaskTool(msg)) return <TaskCard msg={msg} />;
   if (msg.toolKind === 'edit') return <EditCard msg={msg} sessionId={sessionId} />;
   if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
   return <ToolLine msg={msg} />;
+}
+
+/** 动态工作流（Claude Code Workflow）工具判定。 */
+function isWorkflowTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
+  return msg.toolKind === 'workflow' || (msg.toolName ?? '').toLowerCase() === 'workflow';
 }
 
 /** 子代理（task）工具判定：原始工具名为 task，或 toolKind='task'（claude 的
@@ -1234,6 +1279,164 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
       <ToolImages images={c?.images} />
     </div>
   );
+}
+
+/** Claude Code Workflow / 动态工作流聚合卡：
+ *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
+function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(true);
+  const [agentOpen, setAgentOpen] = useState<Record<string, boolean>>({});
+  const wf = msg.content?.workflow;
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const phases = wf?.phases ?? [];
+  const agentsTotal = wf?.agentsTotal ?? phases.reduce((n, p) => n + p.agents.length, 0);
+  const agentsDone = wf?.agentsDone ?? phases.reduce(
+    (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
+    0,
+  );
+  const usage = wf?.usage;
+  const statusText = active
+    ? t('workflowRunning')
+    : msg.status === 'failed'
+      ? t('workflowFailed')
+      : msg.status === 'canceled'
+        ? t('workflowCanceled')
+        : t('workflowDone');
+
+  return (
+    <div
+      className={`overflow-hidden rounded-lg border transition ${
+        active ? 'border-accent/35' : msg.status === 'failed' ? 'border-err/30' : 'border-line'
+      }`}
+    >
+      <button
+        onClick={() => setOpen(!open)}
+        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} hover:bg-bg-hover`}
+      >
+        <Braces
+          size={13}
+          className={`shrink-0 self-center ${active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}`}
+        />
+        <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('workflowTask')}</span>
+        <span className="shrink-0 text-[11px] text-ink-faint">
+          {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })} ·{' '}
+          {t('workflowPhases', { n: phases.length })}
+        </span>
+        {active ? (
+          <span className="shimmer-text shrink-0 text-[11.5px] font-medium">{statusText}</span>
+        ) : (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">{statusText}</span>
+        )}
+        {open ? (
+          <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+        ) : (
+          <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
+        )}
+      </button>
+
+      {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
+        <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel/40 px-3 py-1.5 font-mono text-[11px] text-ink-faint">
+          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtInt(usage.totalTokens) })}</span>}
+          {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
+          {usage.durationMs > 0 && <span>{fmtDuration(usage.durationMs)}</span>}
+        </div>
+      )}
+
+      <Collapsible open={open}>
+        <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel/60 px-3 py-2">
+          {phases.length === 0 && (
+            <div className="py-1 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
+          )}
+          {phases.map((phase) => (
+            <div key={phase.title} className="mb-2 last:mb-0">
+              <div className="flex items-center gap-2 py-1 text-[11.5px] font-medium text-ink-soft">
+                <ChevronRight size={11} className="text-ink-faint" />
+                <span className="min-w-0 flex-1 truncate">{phase.title}</span>
+                <span className="shrink-0 text-[10.5px] text-ink-faint">
+                  {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
+                  {phase.agents.length}
+                </span>
+              </div>
+              {phase.agents.map((agent) => (
+                <div key={agent.id} className="ml-3 border-l border-line pl-3">
+                  <button
+                    onClick={() => setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }))}
+                    className="flex w-full items-center gap-2 py-1 text-left text-[11.5px] hover:bg-bg-hover"
+                  >
+                    <span className="shrink-0 self-center">
+                      {agent.state === 'running' ? (
+                        <BrandSpinner size={11} className="text-accent" />
+                      ) : agent.state === 'done' ? (
+                        <CircleCheck size={11} className="text-ink-faint" />
+                      ) : agent.state === 'failed' ? (
+                        <CircleAlert size={11} className="text-err" />
+                      ) : (
+                        <Circle size={9} className="text-ink-faint" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-ink">{agent.label}</span>
+                    {agent.model && (
+                      <span className="shrink-0 max-w-[140px] truncate text-[10px] text-ink-faint">{agent.model}</span>
+                    )}
+                    {agent.lastToolSummary && (
+                      <span className="hidden min-w-0 max-w-[220px] truncate font-mono text-[10.5px] text-ink-faint md:inline">
+                        {agent.lastToolSummary}
+                      </span>
+                    )}
+                    {agent.tokens != null && (
+                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
+                        {t('workflowTokens', { n: fmtInt(agent.tokens) })}
+                      </span>
+                    )}
+                    {agent.durationMs != null && (
+                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
+                        {fmtAgentDuration(agent.durationMs)}
+                      </span>
+                    )}
+                    {(agent.promptPreview || agent.resultPreview) && (
+                      <ChevronRight
+                        size={10}
+                        className={`shrink-0 self-center text-ink-faint transition-transform ${agentOpen[agent.id] ? 'rotate-90' : ''}`}
+                      />
+                    )}
+                  </button>
+                  {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
+                    <div className="ml-4 mb-1 space-y-1">
+                      {agent.promptPreview && (
+                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10.5px] leading-4 text-ink-faint">
+                          {t('workflowShowPrompt')}: {agent.promptPreview}
+                        </pre>
+                      )}
+                      {agent.resultPreview && (
+                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10.5px] leading-4 text-ink-faint">
+                          {t('workflowShowResult')}: {agent.resultPreview}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+          {wf?.summary && (
+            <pre className="mt-1 whitespace-pre-wrap border-t border-line pt-2 font-mono text-[11.5px] leading-5 text-ink-soft">
+              {wf.summary}
+            </pre>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+function fmtInt(n: number | undefined): string {
+  return n == null ? '' : new Intl.NumberFormat().format(n);
+}
+
+function fmtAgentDuration(ms: number | undefined): string {
+  if (ms == null) return '';
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms)}ms`;
 }
 
 /** 工具输出图片（generate_image / inspect_image）：卡内缩略图，

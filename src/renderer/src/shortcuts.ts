@@ -15,6 +15,7 @@
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from './store/chatStore';
 import { useRaceStore } from './store/raceStore';
+import { useWebSendGateStore } from './store/webSendGateStore';
 import { applyFilter } from './components/Sidebar';
 
 // ------------------------------------------------------------ 守卫 predicate
@@ -139,6 +140,7 @@ const anyOverlayOpen = (): boolean => {
     c.archivedOpen ||
     c.sidebarSearchOpen ||
     !!c.agySwitchFor ||
+    !!useWebSendGateStore.getState().pending ||
     r.setupOpen ||
     r.tuneOpen
   );
@@ -185,6 +187,19 @@ export function installGlobalShortcuts(): () => void {
       if (!busy) return;
       e.preventDefault();
       void s.cancel();
+      return;
+    }
+
+    // Ctrl+Shift+A：内置浏览器批注开关（当前会话「网页」tab 打开且页面支持时）。
+    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'a') {
+      const s = useChatStore.getState();
+      const id = s.activeSessionId;
+      if (!id) return;
+      if (s.rightPanels[id]?.activeTab !== 'web') return;
+      const view = s.webViews[id];
+      if (!view?.annotateSupported) return;
+      e.preventDefault();
+      void window.cyberslots.webAnnotate(id, !view.annotating).catch(() => undefined);
       return;
     }
 

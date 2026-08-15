@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="dark">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="/src/styles/index.css" />
+  <style>body { background: var(--bg); padding: 24px; }</style>
+</head>
+<body>
+  <!-- 忠实复刻 FilePreview.tsx NumberedSource 当前结构：
+       行16 普通行 / 行17 折叠头行(gutter 有 ChevronDown 按钮) / 行18 折叠占位行 -->
+  <div id="root-el" class="relative flex font-mono text-[12px] leading-5" style="width: 560px">
+    <div class="select-none py-2 text-right text-ink-faint/70">
+      <div class="group relative px-2">
+        <span class="flex items-center justify-end leading-5">
+          <span class="tabular-nums" id="n16">16</span>
+          <span class="flex w-3.5 shrink-0 items-center justify-center"></span>
+        </span>
+      </div>
+      <div class="group relative px-2">
+        <span class="flex items-center justify-end leading-5">
+          <span class="tabular-nums" id="n17">17</span>
+          <span class="flex w-3.5 shrink-0 items-center justify-center">
+            <button id="foldbtn"
+              class="flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink">
+              <svg id="chev" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+          </span>
+        </span>
+      </div>
+      <div class="group relative px-2">
+        <button id="gfold"
+          class="flex w-full items-center justify-end leading-5 text-ink-faint transition hover:text-ink">
+          <span class="text-ink-faint/70 tabular-nums" id="n18">18</span>
+          <span class="flex w-3.5 shrink-0 items-center justify-center">
+            <svg id="chev2" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none"
+              stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+          </span>
+        </button>
+      </div>
+    </div>
+    <div class="hljs min-w-0 flex-1 overflow-x-auto bg-transparent px-3 py-2">
+      <div class="whitespace-pre" id="c16">},</div>
+      <div class="whitespace-pre" id="c17"><span style="color:#c5493f">"dependencies"</span>: {</div>
+      <button id="cfold"
+        class="flex h-5 items-center gap-1 pr-2 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+        <svg id="chev3" xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" fill="none"
+          stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0">
+          <path d="m9 18 6-6-6-6" />
+        </svg>
+        <span id="cfoldtext">⋯ 12</span>
+      </button>
+    </div>
+  </div>
+</body>
+</html>

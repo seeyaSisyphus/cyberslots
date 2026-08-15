@@ -19,6 +19,10 @@ import CronMigrateDialog from './components/CronMigrateDialog';
 import ArchivedView from './components/ArchivedView';
 import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import TrustDialog from './components/TrustDialog';
+import WebSendConfirmDialog from './components/WebSendConfirmDialog';
+import WebPasswordSaveDialog from './components/WebPasswordSaveDialog';
+import WebAcceptCompareDialog from './components/WebAcceptCompareDialog';
+import WebExternalAnnotateDialog from './components/WebExternalAnnotateDialog';
 import RaceView from './components/race/RaceView';
 import RaceSetup from './components/race/RaceSetup';
 import MissionControl from './components/mission/MissionControl';
@@ -176,7 +180,18 @@ export default function App(): JSX.Element {
   useEffect(() => {
     if (!themeMode) return;
     void window.cyberslots.themeSync({ mode });
+    // 内置浏览器 view 背景等主题联动（当前为预留契约，附录 E/P2）。
+    void window.cyberslots.webThemeSync(mode).catch(() => undefined);
   }, [themeMode, mode]);
+
+  // 内置浏览器会话对账：删除/归档/root 变更的会话 → 主进程销毁对应 view（§5.4）。
+  const sessions = useChatStore((s) => s.sessions);
+  useEffect(() => {
+    if (!sessions?.length) return;
+    void window.cyberslots
+      .webSyncSessions(sessions.map((s) => ({ id: s.id, root: s.cwd ?? '', archived: !!s.archived })))
+      .catch(() => undefined);
+  }, [sessions]);
 
   // 折叠态：悬停左缘热区 → 浮出侧栏；移开延迟收起；常驻展开走标题栏固定按钮。
   const peekEnter = (): void => {
@@ -280,6 +295,10 @@ export default function App(): JSX.Element {
       <RaceSetup />
       <AntigravityAccountDialog />
       <TrustDialog />
+      <WebSendConfirmDialog />
+      <WebPasswordSaveDialog />
+      <WebAcceptCompareDialog />
+      <WebExternalAnnotateDialog />
       <ControlGlow />
       <NotificationBanner />
       <SettingEffectToast />

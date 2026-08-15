@@ -35,6 +35,7 @@ import type {
 } from '@shared/types';
 import type { SessionCreateRequest, OpenerAvailability } from '@shared/ipc';
 import { isRaceActive, type RaceRole } from '@shared/race';
+import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import {
   agyWindowThreshold,
   blockedEmailsOf,
@@ -48,9 +49,12 @@ import {
 } from '@shared/agyPolicy';
 import { isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
-import { collapsePlanDocsPerTurn } from '../planDoc';
+import { collapsePlanDocsPerTurn, planStreamsAsText } from '../planDoc';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
+import { gateWebSend, scanTextSensitive } from './webSendGateStore';
+import { useWebAcceptStore } from './webAcceptStore';
+import { useWebPasswordStore } from './webPasswordStore';
 
 export interface SidebarFilter {
   sort: 'updated' | 'created';
@@ -73,6 +77,11 @@ export interface SessionUiState {
   swarm?: boolean;
   /** omp ACP 推送的 thinking 配置选项值域（off/auto + 精细档）。 */
   thinking?: { current: string; available: string[] };
+  /** 引擎后台任务计数快照（background.status 事件）：alive=存活后台任务数，
+   *  pending=已完成但接续回合尚未开始的任务数。alive+pending>0 且无活跃回合
+   *  即「后台运行中」派生态，组件按需读取。易失运行态，不落盘（persistNow
+   *  只落 messages；引擎重启发 change:'reset' 自愈，会话删除随 ui 条目清理）。 */
+  bgPending?: { alive: number; pending: number };
   /** Timestamp of the latest engine event — drives the heartbeat indicator. */
   lastActivityAt?: number;
   /** 持久化历史已加载。不能拿「ui 条目存在」当依据 — 任意 main 侧
@@ -141,8 +150,10 @@ interface ChatState {
    *  下发引擎之间隔着引擎启动/视觉转写；此标记让这些来源同样显示「执行中」。 */
   dispatching: Record<string, boolean>;
   /** 视觉转写进行中状态（主进程 vision.progress 事件驱动，瞬态不落盘）——
-   *  消息流末尾据此显示「正在转写图片 done/total」而非干巴巴的 Working…。 */
-  visionProgress: Record<string, { done: number; total: number; startedAt: number } | undefined>;
+   *  消息流末尾据此显示「正在转写图片 done/total」而非干巴巴的 Working…。
+   *  text/imageIndex：视觉模型流式输出的实时快照（第 imageIndex 张图已累计
+   *  的完整文本，0 基），消息流末尾滚动预览（用户知情）。 */
+  visionProgress: Record<string, { done: number; total: number; startedAt: number; imageIndex?: number; text?: string } | undefined>;
   /** 中止请求在途标记 — 点击停止后到引擎确认中断期间，按钮显示进行中态。 */
   cancelling: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
@@ -153,6 +164,11 @@ interface ChatState {
   draftAttachments: Record<string, DraftAttachment[]>;
   /** 侧边栏折叠态（localStorage 持久）。 */
   sidebarCollapsed: boolean;
+  /** 网页调试模式：收窄对话区、扩大右侧 dock（收起侧栏 + 面板宽度拉满，纯内存）。
+   *  面板宽度的记忆/恢复在 RightDock 侧（宽度状态局部于组件 + localStorage）。 */
+  dockFocus: boolean;
+  /** 进入网页调试模式前的侧栏折叠态（退出时按此恢复；null = 不在该模式）。 */
+  dockFocusSidebar: boolean | null;
   /** 侧栏定位请求（nonce 驱动 Sidebar 侧 effect）：通知跳转等导航场景要求
    *  侧栏展开目标所在分组/嵌套祖先并滚动到该行。 */
   sidebarReveal: { sessionId: string; nonce: number } | null;
@@ -168,6 +184,8 @@ interface ChatState {
   snoozedDecisions: Record<string, string[]>;
   /** 会话 → 被手动关闭的待办签名（仅条目内容快照）；内容真正更新后自动恢复显示。localStorage 持久。 */
   planDismissed: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的变更栏签名（清单内容快照）；清单真正更新后自动恢复显示。localStorage 持久。 */
+  dismissedChanges: Record<string, string | undefined>;
   /** 会话 → 待右侧打开的文件预览（AI 正文文件 chip 点击；nonce 驱动重复点击）。
    *  ChatView 只负责开 files tab（不清除），WorkspacePanel 消费后清除。 */
   pendingFilePreview: Record<string, { path: string; nonce: number } | undefined>;
@@ -212,6 +230,26 @@ interface ChatState {
   browser: BrowserPanelState;
   /** 受管桌面（computer use）全局面板状态 — 主进程 computerEvent 全量推送。 */
   computer: ComputerPanelState;
+  /** 内置浏览器：会话 → 视图状态（主进程 webEvent 全量推送，按 sessionId 分桶）。 */
+  webViews: Record<string, WebViewState | undefined>;
+  /** 内置浏览器：会话 → 待发送批注清单（纯内存 — 重启/切会话不保留）。 */
+  webAnnotations: Record<string, WebAnnotation[] | undefined>;
+  /** view 内白名单快捷键（nonce 驱动 WebBrowserPanel 消费：地址栏聚焦/查找条/Esc）。 */
+  webShortcut: (WebShortcutEvent & { nonce: number }) | null;
+  /** 打开内置浏览器面板并（可选）导航；视图惰性创建。 */
+  webOpenInPanel(sessionId: string, url?: string): void;
+  /** 从批注清单移除一条。 */
+  removeWebAnnotation(sessionId: string, annotationId: string): void;
+  /** 编辑清单中一条批注的指令文本。 */
+  updateWebAnnotation(sessionId: string, annotationId: string, instruction: string): void;
+  /** 合并发送批注清单：逐条探活（失效降级纯文本+图）→ 组模板 → 走现有发送管线 → 清空清单。 */
+  sendWebAnnotations(sessionId: string): Promise<void>;
+  /** 外部窗口截图批注（来源 2 无 CDP 降级形态）：过脱敏闸 → 组模板 → 走现有发送管线（不进验收闭环）。返回 false = 闸上取消。 */
+  sendExternalAnnotation(sessionId: string, payload: WebExternalAnnotationPayload): Promise<boolean>;
+  /** 一键反馈报错：取 console/网络错误快照 → 组模板 → 走现有发送管线（无错误时不动）。 */
+  sendWebErrorReport(sessionId: string): Promise<void>;
+  /** 批注提交事件入口（send = 立即发送；collect = 入清单）。 */
+  onWebAnnotationEvent(evt: WebAnnotationEvent): void;
   init(): Promise<void>;
   saveSettings(patch: Partial<AppSettings>): Promise<void>;
   /** 主进程直写 settings 后的重拉（skill 管理操作等不经过 saveSettings 的写路径）。 */
@@ -238,6 +276,8 @@ interface ChatState {
   addTerminal(sessionId: string, cwd: string): string;
   removeTerminal(sessionId: string, termId: string): void;
   toggleSidebar(): void;
+  /** 网页调试模式开关：进入时收起侧栏（记住原折叠态），退出时按记忆恢复。 */
+  toggleDockFocus(): void;
   /** 请求侧栏定位到指定会话（展开所在分组/分页/嵌套祖先并滚动到该行）。 */
   requestSidebarReveal(sessionId: string): void;
   /** 更新某会话右侧 dock 状态（只写补丁，保留未提及字段）。 */
@@ -249,6 +289,8 @@ interface ChatState {
   resumeDecisions(sessionId: string): void;
   /** 手动关闭输入框上方的待办条（记录当前 plan 签名；待办内容变化后自动恢复显示）。 */
   dismissPlan(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的变更栏（记录当前清单签名；清单内容变化后自动恢复显示）。 */
+  dismissChanges(sessionId: string, signature: string): void;
   /** AI 正文文件 chip 点击 → 右侧 files tab 打开该文件预览（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestFilePreview(sessionId: string, rawPath: string): void;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
@@ -305,6 +347,8 @@ interface ChatState {
   answerPermissionTo(sessionId: string, requestId: string, optionId?: string | string[]): Promise<void>;
   /** 提问卡自定义回答留档（Other: …）— 只在对应 ask_user 消息上补字段，不增删消息。 */
   noteAskUserAnswer(sessionId: string, requestId: string, note: string): void;
+  /** planDoc 卡「按此计划实施」一次性落标：点过后按钮永久隐藏（随消息持久化）。 */
+  markPlanImplemented(sessionId: string, messageId: string): void;
   /** 回到总控制台看板（关闭赛马全屏/会话视图）。 */
   openDashboard(): void;
   /** 看板「标记已读」：不切入会话地清除未读点。 */
@@ -315,12 +359,19 @@ interface ChatState {
    *  空闲/出错会话直接作为新提问发送。 */
   steerLive(sessionId: string, text: string): Promise<'steered' | 'queued' | 'sent'>;
   enqueue(text: string, attachments?: string[], selections?: ChatSelection[]): void;
-  /** Enqueue into a specific session（PermissionSheet 补充说明用）。 */
-  enqueueTo(sessionId: string, text: string, attachments?: string[], selections?: ChatSelection[]): void;
+  /** Enqueue into a specific session（PermissionSheet 补充说明 / 定时任务忙碌插入用）。
+   *  extra.source='cron' 时队列项带 ⏰ 定时任务角标。 */
+  enqueueTo(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    selections?: ChatSelection[],
+    extra?: Pick<QueuedMessage, 'source' | 'cronTaskName'>,
+  ): void;
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;
   steerQueued(sessionId: string, id: string): Promise<'steering' | 'moved' | 'head' | 'sent' | 'none'>;
-  setGoal(objective: string): Promise<void>;
+  setGoal(objective: string, attachments?: string[]): Promise<void>;
   controlGoal(action: GoalControlAction): Promise<void>;
   /** 原生 swarm 开关（仅 capabilities.swarm 会话；其余引擎用 swarmBoost 前缀）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
@@ -428,10 +479,41 @@ function persistPlanDismissed(value: Record<string, string | undefined>): void {
   }
 }
 
+/** 手动关闭变更栏的 localStorage 键（按会话 id 键控，重启保留）。 */
+const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
+
+function readChangesDismissed(): Record<string, string | undefined> {
+  try {
+    const raw = localStorage.getItem(CHANGES_DISMISS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, string | undefined> = {};
+    for (const [k, val] of Object.entries(parsed)) {
+      if (typeof val === 'string') out[k] = val;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistChangesDismissed(value: Record<string, string | undefined>): void {
+  try {
+    localStorage.setItem(CHANGES_DISMISS_KEY, JSON.stringify(value));
+  } catch {
+    // 存储不可用时静默降级 — 仅本次运行内生效。
+  }
+}
+
 let unsubscribe: (() => void) | undefined;
 let unsubscribeCompat: (() => void) | undefined;
 let browserUnsubscribe: (() => void) | undefined;
 let computerUnsubscribe: (() => void) | undefined;
+let webEventUnsubscribe: (() => void) | undefined;
+let webAnnotationUnsubscribe: (() => void) | undefined;
+let webShortcutUnsubscribe: (() => void) | undefined;
+let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
@@ -585,6 +667,88 @@ function resolvePanelPath(cwd: string, rawPath: string): string {
   return `${cwd.replace(/[\\/]+$/, '')}${sep}${rel}`;
 }
 
+/**
+ * 批注消息模板（方案 §5.5）：header 恒英文（agent 面向），归属标注跟随界面语言。
+ * external 站点整体改为「见批注」语义 — 禁止 agent 修改该站（它也改不了）。
+ */
+function buildWebAnnotationMessage(items: WebAnnotation[], zh: boolean): string {
+  const ownershipTag = (a: WebAnnotation): string => {
+    if (a.ownership === 'local') return zh ? '（工程本地）' : ' (project-local)';
+    if (a.ownership === 'env') return zh ? '（工程环境 — 用户在该环境观察到问题）' : ' (project environment — issue observed there)';
+    return '';
+  };
+  const allExternal = items.every((a) => a.ownership === 'external');
+  const header = allExternal
+    ? items.length > 1
+      ? `Reference annotations (${items.length}) — do NOT modify these sites`
+      : 'Reference annotation — do NOT modify this site'
+    : items.length > 1
+      ? `Browser annotations (${items.length}) — apply these changes`
+      : 'Browser annotation — apply this change';
+  const blocks = items.map((a, i) => {
+    const L: string[] = [];
+    if (items.length > 1) L.push(`## ${i + 1}`);
+    L.push(`Request: ${a.instruction}`);
+    if (a.selector) L.push(`Target: ${a.selector}`);
+    if (a.componentPath) L.push(`Component: ${a.componentPath}`);
+    if (a.componentSource) L.push(`Source: ${a.componentSource}`);
+    L.push(`Page: ${a.title || a.url} — ${a.url}${ownershipTag(a)}`);
+    L.push(`Viewport: ${a.viewport.width}×${a.viewport.height} @${a.viewport.dpr}x; Scroll: ${a.scroll.x},${a.scroll.y}`);
+    if (a.selector || a.region) L.push(`Box: ${Math.round(a.box.x)},${Math.round(a.box.y)} ${Math.round(a.box.width)}×${Math.round(a.box.height)} (CSS px)`);
+    if (a.elementText) L.push(`Text: ${a.elementText}`);
+    if (a.styleSummary) L.push(`Style: ${a.styleSummary}`);
+    if (a.frameStale) L.push(zh ? '⚠ 批注采集期间页面发生过热更新，元素信息可能与当前页面不符。' : '⚠ Page hot-reloaded while annotating; element info may not match the current page.');
+    if (a.consoleErrors?.length) L.push(`Console errors:\n${a.consoleErrors.map((e) => `  - ${e}`).join('\n')}`);
+    return L.join('\n');
+  });
+  return [header, '', ...blocks].join('\n\n');
+}
+
+/** 一键反馈报错消息模板：header 恒英文（agent 面向），归属标注跟随界面语言。 */
+function buildWebErrorReportMessage(rep: WebErrorReport, zh: boolean): string {
+  const tag = rep.ownership === 'local'
+    ? (zh ? '（工程本地）' : ' (project-local)')
+    : rep.ownership === 'env'
+      ? (zh ? '（工程环境）' : ' (project environment)')
+      : '';
+  const L: string[] = ['Browser error report — investigate and fix', ''];
+  L.push(`Page: ${rep.title || rep.url} — ${rep.url}${tag}`);
+  L.push(`Viewport: ${rep.viewport.width}×${rep.viewport.height}`);
+  if (rep.consoleErrors.length) {
+    L.push('', `Console errors (latest ${rep.consoleErrors.length}):`, ...rep.consoleErrors.map((e) => `  - ${e}`));
+  }
+  if (rep.netErrors.length) {
+    L.push('', `Network errors (latest ${rep.netErrors.length}):`, ...rep.netErrors.map((e) => `  - ${e}`));
+  }
+  return L.join('\n');
+}
+
+/**
+ * 外部窗口批注消息模板（来源 2 无 CDP 降级形态，V1.5）：header 恒英文
+ * （agent 面向），降级说明跟随界面语言。没有 DOM/selector —— 坐标为整窗
+ * 截图像素，消息里明说；整窗截图作末位附件（全局上下文）。
+ */
+function buildExternalAnnotationMessage(payload: WebExternalAnnotationPayload, zh: boolean): string {
+  const n = payload.items.length;
+  const header = n > 1
+    ? `External window annotations (${n}) — apply these changes`
+    : 'External window annotation — apply this change';
+  const L: string[] = [header, ''];
+  L.push(`Window: ${payload.windowTitle}`);
+  L.push(zh
+    ? `说明: 外部浏览器截图批注（无 CDP 降级形态）—— 无 DOM/selector 信息，坐标为整窗截图像素（${payload.width}×${payload.height}）。`
+    : `Note: external window screenshot annotations (degraded capture, no CDP) — no DOM/selector info; coordinates are pixels of the ${payload.width}×${payload.height} full-window screenshot.`);
+  payload.items.forEach((it, i) => {
+    L.push('', `## ${i + 1}`);
+    L.push(`Request: ${it.instruction}`);
+    // 相对位置描述：框中心在整窗截图上的百分比（与缩放/分辨率无关的粗定位）
+    const cx = Math.round(((it.box.x + it.box.width / 2) / payload.width) * 100);
+    const cy = Math.round(((it.box.y + it.box.height / 2) / payload.height) * 100);
+    L.push(`Region: ${Math.round(it.box.x)},${Math.round(it.box.y)} ${Math.round(it.box.width)}×${Math.round(it.box.height)} px (≈${cx}% across, ${cy}% down)`);
+  });
+  return L.join('\n');
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   sessions: [],
   ui: {},
@@ -618,6 +782,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   drafts: {},
   draftAttachments: {},
   sidebarCollapsed: localStorage.getItem('cs.sidebarCollapsed') === '1',
+  dockFocus: false,
+  dockFocusSidebar: null,
   sidebarReveal: null,
   rightPanels: {},
   sidechats: {},
@@ -625,6 +791,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   planPreview: {},
   snoozedDecisions: {},
   planDismissed: readPlanDismissed(),
+  dismissedChanges: readChangesDismissed(),
   pendingFilePreview: {},
   pendingChangePreview: {},
   searchHighlight: null,
@@ -642,6 +809,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   compatAudit: null,
   browser: { status: 'off', actions: [], acting: false },
   computer: { status: 'off', locked: false, actions: [], acting: false },
+  webViews: {},
+  webAnnotations: {},
+  webShortcut: null,
 
   /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
   async loadOpencodeCatalog(force) {
@@ -802,6 +972,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (settings.computerUse) {
       void window.cyberslots.computerGetState().then((state) => set({ computer: state })).catch(() => undefined);
     }
+    // 内置浏览器：视图状态分桶推送 + 批注提交 + view 内白名单快捷键。
+    webEventUnsubscribe?.();
+    webEventUnsubscribe = window.cyberslots.onWebEvent((state) => {
+      set((s) => ({ webViews: { ...s.webViews, [state.sessionId]: state } }));
+    });
+    webAnnotationUnsubscribe?.();
+    webAnnotationUnsubscribe = window.cyberslots.onWebAnnotation((evt) => {
+      get().onWebAnnotationEvent(evt);
+    });
+    webShortcutUnsubscribe?.();
+    webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
+      set({ webShortcut: { ...e, nonce: Date.now() } });
+    });
+    // 密码管理器（V2）：主进程「保存密码？」确认推送 → webPasswordStore 确认闸。
+    webPasswordAskUnsubscribe?.();
+    webPasswordAskUnsubscribe = window.cyberslots.onWebPasswordSaveAsk((ask) => {
+      useWebPasswordStore.getState().setPending(ask);
+    });
     // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
     window.addEventListener('beforeunload', () => {
       flushAllPersist(get);
@@ -1146,6 +1334,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ sidebarCollapsed: next });
   },
 
+  toggleDockFocus() {
+    // 只写内存态，不碰 localStorage 的侧栏持久偏好 —— 中途崩溃/强退不会把
+    // 调试模式的临时收起固化成用户偏好；用户期间手动动过侧栏也以记忆为准。
+    if (get().dockFocus) {
+      const prev = get().dockFocusSidebar;
+      set({ dockFocus: false, dockFocusSidebar: null, ...(prev === null ? {} : { sidebarCollapsed: prev }) });
+    } else {
+      set({ dockFocus: true, dockFocusSidebar: get().sidebarCollapsed, sidebarCollapsed: true });
+    }
+  },
+
   requestSidebarReveal(sessionId) {
     set((s) => ({ sidebarReveal: { sessionId, nonce: (s.sidebarReveal?.nonce ?? 0) + 1 } }));
   },
@@ -1161,6 +1360,156 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   setPlanPreview(sessionId, messageId) {
     set((s) => ({ planPreview: { ...s.planPreview, [sessionId]: messageId } }));
+  },
+
+  // ---------------------------------------------------------- 内置浏览器
+
+  webOpenInPanel(sessionId, url) {
+    get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
+    void window.cyberslots.webOpen(sessionId, url).catch(() => undefined);
+  },
+
+  removeWebAnnotation(sessionId, annotationId) {
+    set((s) => ({
+      webAnnotations: {
+        ...s.webAnnotations,
+        [sessionId]: (s.webAnnotations[sessionId] ?? []).filter((a) => a.id !== annotationId),
+      },
+    }));
+  },
+
+  updateWebAnnotation(sessionId, annotationId, instruction) {
+    set((s) => ({
+      webAnnotations: {
+        ...s.webAnnotations,
+        [sessionId]: (s.webAnnotations[sessionId] ?? []).map((a) =>
+          a.id === annotationId ? { ...a, instruction } : a),
+      },
+    }));
+  },
+
+  onWebAnnotationEvent(evt) {
+    const { sessionId, action, annotation } = evt;
+    if (action === 'collect') {
+      set((s) => ({
+        webAnnotations: {
+          ...s.webAnnotations,
+          [sessionId]: [...(s.webAnnotations[sessionId] ?? []), annotation],
+        },
+      }));
+      return;
+    }
+    // send：单条立即走现有发送管线（元素裁剪图作为附件）。工程环境/外部站点
+    // 先过脱敏确认闸（V1.5：envAnnotateConfirm 开启时；批注为截图+文字，
+    // 无 key 可扫，确认框走「截图可能含敏感信息」文案）。
+    void gateWebSend({
+      kind: 'annotations',
+      n: 1,
+      n2: annotation.attachmentPath ? 1 : 0,
+      url: annotation.url,
+      ownership: annotation.ownership,
+      confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+    }).then((ok) => {
+      if (!ok) return;
+      // 验收闭环（§5.6）：批次快照登记（待锚定），回合结束台账有改动才转待验收。
+      useWebAcceptStore.getState().recordAnnotations(sessionId, [annotation]);
+      const text = buildWebAnnotationMessage([annotation], get().settings?.language !== 'en');
+      void get()
+        .sendPromptTo(sessionId, text, annotation.attachmentPath ? [annotation.attachmentPath] : undefined)
+        .catch(() => undefined);
+    });
+  },
+
+  async sendWebAnnotations(sessionId) {
+    const items = get().webAnnotations[sessionId] ?? [];
+    if (!items.length) return;
+    // 清单里混入工程环境/外部站点批注时先过脱敏确认闸（取消则清单原样保留）。
+    const envItem = items.find((a) => a.ownership !== 'local');
+    if (envItem) {
+      const ok = await gateWebSend({
+        kind: 'annotations',
+        n: items.length,
+        n2: items.filter((a) => a.attachmentPath).length,
+        url: envItem.url,
+        ownership: envItem.ownership,
+        confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+      });
+      if (!ok) return;
+    }
+    // 逐条探活：selector 在 live DOM 不再命中 → 该条降级（文本标注失效，裁剪图仍附上）。
+    const probed = await Promise.all(
+      items.map(async (a) => {
+        if (!a.selector) return { a, alive: false };
+        try {
+          return { a, alive: await window.cyberslots.webAnnotateProbe(sessionId, a.selector) };
+        } catch {
+          return { a, alive: false };
+        }
+      }),
+    );
+    // STALE 降级只对有 selector 的条目标记（未附带定位信息的条目无 selector，谈不上探活）
+    const lines = probed.map(({ a, alive }) => (alive || !a.selector ? a : { ...a, selector: `${a.selector}  ⚠ STALE (element not found on current page)` }));
+    const text = buildWebAnnotationMessage(lines, get().settings?.language !== 'en');
+    const attachments = items.map((a) => a.attachmentPath).filter((p): p is string => !!p);
+    // 立即清空清单：sendPromptTo 的 Promise 要等回合结束才 resolve，await 它再清
+    // 会让清单在引擎输出期间一直挂着（实测：直到中止输出才消失）。
+    set((s) => ({ webAnnotations: { ...s.webAnnotations, [sessionId]: [] } }));
+    // 验收闭环（§5.6）：批次快照取原始条目（不带 STALE 降级标注，复验仍按原 selector 重定位）。
+    useWebAcceptStore.getState().recordAnnotations(sessionId, items);
+    void get()
+      .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
+      .catch(() => undefined);
+  },
+
+  async sendExternalAnnotation(sessionId, payload) {
+    if (!payload.items.length) return false;
+    // 外部窗口截图一律按 external 过脱敏闸（V1.5 降级形态；截图无 key 可扫，走截图文案）。
+    const ok = await gateWebSend({
+      kind: 'extShots',
+      n: payload.items.length,
+      n2: payload.items.length + 1,
+      url: payload.windowTitle,
+      ownership: 'external',
+      confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+    });
+    // 闸上取消：返回 false 让编辑浮层保留框与指令（对齐清单合并发送「取消则保留」语义）
+    if (!ok) return false;
+    const text = buildExternalAnnotationMessage(payload, get().settings?.language !== 'en');
+    // 附件序：各框裁剪图在前，整窗截图殿后（agent 先看局部再看全局）。
+    const attachments = [...payload.items.map((i) => i.attachmentPath), payload.fullShotPath];
+    // 不进验收闭环：§5.6 复验依赖内置浏览器视图按 selector/box 重裁，
+    // 任意外部窗口无法重截，登记了只会得到无法复验的待验收卡（刻意跳过 record）。
+    void get()
+      .sendPromptTo(sessionId, text, attachments)
+      .catch(() => undefined);
+    return true;
+  },
+
+  async sendWebErrorReport(sessionId) {
+    let rep: WebErrorReport | null = null;
+    try {
+      rep = await window.cyberslots.webErrorReport(sessionId);
+    } catch {
+      return;
+    }
+    if (!rep || (!rep.consoleErrors.length && !rep.netErrors.length)) return;
+    // 工程环境先过脱敏确认闸：报错串里的 key=value 形态扫一遍敏感 key。
+    const ok = await gateWebSend({
+      kind: 'errorReport',
+      n: rep.consoleErrors.length,
+      n2: rep.netErrors.length,
+      url: rep.url,
+      ownership: rep.ownership,
+      confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+      hits: scanTextSensitive([...rep.consoleErrors, ...rep.netErrors]),
+    });
+    if (!ok) return;
+    // 验收闭环（§5.6）：报错反馈同属批注类批次（无图条目，只参与回合归因/待验收转换）。
+    useWebAcceptStore.getState().recordErrorReport(sessionId, rep);
+    const text = buildWebErrorReportMessage(rep, get().settings?.language !== 'en');
+    void get()
+      .sendPromptTo(sessionId, text)
+      .catch(() => undefined);
   },
 
   snoozeDecision(sessionId, requestId) {
@@ -1184,6 +1533,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const next = { ...get().planDismissed, [sessionId]: signature };
     persistPlanDismissed(next);
     set({ planDismissed: next });
+  },
+
+  dismissChanges(sessionId, signature) {
+    const next = { ...get().dismissedChanges, [sessionId]: signature };
+    persistChangesDismissed(next);
+    set({ dismissedChanges: next });
   },
 
   requestFilePreview(sessionId, rawPath) {
@@ -1702,6 +2057,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     schedulePersist(get, sessionId);
   },
 
+  markPlanImplemented(sessionId, messageId) {
+    mutateUi(set, sessionId, (ui) => ({
+      ...ui,
+      messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
+    }));
+    schedulePersist(get, sessionId);
+  },
+
   openDashboard() {
     const raceStore = useRaceStore.getState();
     const prevSessionId = get().activeSessionId;
@@ -1752,8 +2115,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     get().enqueueTo(activeSessionId, text, attachments, selections);
   },
 
-  enqueueTo(sessionId, text, attachments, selections) {
-    const item: QueuedMessage = { id: crypto.randomUUID(), text, attachments, selections: selections?.length ? selections : undefined };
+  enqueueTo(sessionId, text, attachments, selections, extra) {
+    const item: QueuedMessage = {
+      id: crypto.randomUUID(),
+      text,
+      attachments,
+      selections: selections?.length ? selections : undefined,
+      source: extra?.source,
+      cronTaskName: extra?.cronTaskName,
+    };
     set((s) => ({ queues: { ...s.queues, [sessionId]: [...(s.queues[sessionId] ?? []), item] } }));
     scheduleOutboxPersist(get);
   },
@@ -1829,7 +2199,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   /** Engine-native goal (codex only — UI hides the control for kimi). */
-  async setGoal(objective) {
+  async setGoal(objective, attachments) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
     // 提问入气泡并标注「Sent as goal」（engine 的 thread/goal 不产出用户消息）。
@@ -1838,6 +2208,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       id: crypto.randomUUID(),
       turnId: -1,
       text: objective,
+      attachments,
       createdAt: Date.now(),
       sentAsGoal: true,
     };
@@ -1865,7 +2236,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       autoTitleSession(get, set, activeSessionId, objective, objective.slice(0, 24) || session.title);
     }
     try {
-      await window.cyberslots.sessionGoalSet(activeSessionId, objective);
+      await window.cyberslots.sessionGoalSet(activeSessionId, objective, attachments);
     } catch (err) {
       // 失败回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注），
       // 并把错误显性化到消息流。
@@ -1968,12 +2339,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
+      dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
       sidechats: Object.fromEntries(
         Object.entries(s.sidechats).map(([k, v]) => [k, k === id ? undefined : v?.filter((x) => x !== id)]),
       ),
       draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
     }));
     persistPlanDismissed(get().planDismissed);
+    persistChangesDismissed(get().dismissedChanges);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
     persistLastRun.delete(id);
@@ -2552,9 +2925,31 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       }));
       schedulePersist(get, sessionId);
       return;
+    case 'background.status': {
+      // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
+      // 每次变化都推，引擎重启的 reset 快照顺带自愈渲染层残留）。
+      mutateUi(set, sessionId, (ui) => ({ ...ui, bgPending: { alive: event.alive, pending: event.pending } }));
+      // 后台任务完成且本会话仍有活跃回合 → 公告结果将自动接续（无活跃回合
+      // 时接续回合即刻自起，任务完成通知等完成语义由主进程 drain 统一发）。
+      if (event.change === 'terminated') {
+        const status = get().sessions.find((m) => m.id === sessionId)?.status;
+        if (status === 'running' || status === 'starting') {
+          const lang = get().settings?.language ?? 'zh';
+          announceSystem(
+            sessionId,
+            lang === 'zh'
+              ? '后台任务已完成，结果将在本轮结束后自动接续。'
+              : 'Background task finished; its result will continue in a follow-up turn.',
+          );
+        }
+      }
+      return;
+    }
     case 'vision.progress':
       // 视觉转写进度（瞬态）：active 期间流末尾显示转写指示；startedAt 在
-      // 首个 active 事件锚定，后续 tick 复用（否则已等秒数每帧归零）。
+      // 首个 active 事件锚定，后续 tick 复用（否则已用时秒数每帧归零）。
+      // text/imageIndex 只随流式增量事件到来（track 计数帧不携带），未到
+      // 的帧沿用上一份快照。
       set((s) => {
         if (!event.active) {
           if (!s.visionProgress[sessionId]) return {};
@@ -2562,9 +2957,26 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
           delete next[sessionId];
           return { visionProgress: next };
         }
-        const startedAt = s.visionProgress[sessionId]?.startedAt ?? Date.now();
-        return { visionProgress: { ...s.visionProgress, [sessionId]: { done: event.done, total: event.total, startedAt } } };
+        const prev = s.visionProgress[sessionId];
+        const startedAt = prev?.startedAt ?? Date.now();
+        return {
+          visionProgress: {
+            ...s.visionProgress,
+            [sessionId]: {
+              done: event.done,
+              total: event.total,
+              startedAt,
+              imageIndex: event.imageIndex ?? prev?.imageIndex,
+              text: event.text ?? prev?.text,
+            },
+          },
+        };
       });
+      return;
+    case 'cron.enqueue':
+      // 定时任务在绑定会话忙碌时插入排队队列（主进程转发）—— 与用户手打
+      // 排队同一 FIFO，回合结束自动出队；source:'cron' 供队列项显示 ⏰ 角标。
+      get().enqueueTo(sessionId, event.text, event.attachments, undefined, { source: 'cron', cronTaskName: event.taskName });
       return;
     case 'session.dispatching':
       // 主进程侧 prompt 投递在途（cron/赛马等非渲染层来源）——与 sending 同语义、
@@ -2679,6 +3091,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     case 'turn.ended': {
       // 回合边界清掉活动摘要缓存与待发节流，下个回合重新扫描。
       clearActivityThrottle(sessionId);
+      // 验收闭环（§5.6）：归因回合结束 → 结算锚定到本回合的批次（台账有改动转待验收）。
+      useWebAcceptStore.getState().settleTurn(sessionId, event.turnId);
       // 步骤5：任何 turn.ended 到达即取消该会话未触发的重试定时器（双保险之取消）。
       clearCancelling(set, sessionId);
       const pendingAgyRetry = agyAutoRetryTimers.get(sessionId);
@@ -2817,15 +3231,20 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 紧接着自起下一轮）；backgroundKind 有值（compact / goal-idle）= 引擎
       // 不会再自起 —— 期间排队的消息照常补发，否则滞留到下个回合（且用户再发
       // 新消息会直接插队，顺序倒置）；但仍不触自动压缩：compact 后 usage 多是
-      // 压缩前旧值，重触=死循环。
+      // 压缩前旧值，重触=死循环。backgroundPending 为真（后台任务仍存活或
+      // 结果待接续）则引擎还会自起「接续回合」，补发留给它的收尾。
       if (event.stopReason === 'background') {
         if (!event.backgroundKind || userStopped) return;
-        dispatchNextQueued(get, set, sessionId);
+        if (event.backgroundPending !== true) dispatchNextQueued(get, set, sessionId);
         return;
       }
       // 自动派发等待队列的下一条（稍作延迟，让引擎回到 idle）。
       const queue = [...(get().queues[sessionId] ?? [])];
       if (userStopped) return; // 排队消息保留在队列里，由用户自行删除或下次回合后再续发
+      // 引擎后台任务挂起（普通 stopReason 也可能带 backgroundPending）——
+      // 视同上方自发回合分支扣留：不派发队列（接续回合收尾后再正常补发）、
+      // 不触自动压缩/热切降切（完成语义延迟到 drain 统一实现）。
+      if (event.backgroundPending === true) return;
       const nextIdx = queue.findIndex((q) => !q.steering);
       if (nextIdx >= 0 && event.stopReason !== 'error') {
         // 满窗 + 有排队：直接派发会把超窗上下文打给引擎（codex 等会直接
@@ -2922,13 +3341,28 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       return;
     }
     default:
+      // 验收闭环（§5.6）：携带新用户消息的回合开始（乐观气泡待回填，与
+      // foldMessage 的回合号回填同判定）→ 锚定最早一个待锚定批次（FIFO）。
+      if (event.type === 'turn.started') {
+        const msgs = get().ui[sessionId]?.messages ?? [];
+        const last = msgs[msgs.length - 1];
+        useWebAcceptStore.getState().anchorTurn(sessionId, event.turnId, !!last && last.kind === 'user' && last.turnId === -1);
+      }
       let demotedPlanIds: string[] = [];
       mutateUi(set, sessionId, (ui) => {
         let messages = foldMessage(ui.messages, event);
         // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。
         // 仅对"像文档"的文本生效：模型偶尔把工具调用 JSON 当正文吐
         // （e2e 实测），那类内容不该包成计划卡。
-        if (event.type === 'text.delta' && ui.modes.planMode) {
+        // 引擎限定（planStreamsAsText）：kimi/claude/opencode/omp 的计划走
+        // 专属通道（计划文件 + 评审/审批，或 ExitPlanMode 入参 → plan.update），
+        // 正文流只是普通回复，提升会把回复摘要误判成计划卡（实测 kimi：
+        // 回复卡 + 评审卡双 Plan 同屏）；仅 codex 等计划即正文流的引擎提升。
+        if (
+          event.type === 'text.delta' &&
+          ui.modes.planMode &&
+          planStreamsAsText(get().sessions.find((m) => m.id === sessionId)?.engine)
+        ) {
           const last = messages[messages.length - 1];
           if (last && last.kind === 'text' && !last.planDoc && looksLikePlanDoc(last.text)) {
             // 同回合只保留最新一张计划文档卡：模型常先写草案、经工具调用后
@@ -3322,9 +3756,12 @@ function foldMessage(
         event.planReview && event.body && !base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.body)
           ? [{ kind: 'text', id: crypto.randomUUID(), turnId: event.turnId, text: event.body, streaming: false, planDoc: true, createdAt: now }]
           : [];
+      // 评审卡是正式方案，落地即把同回合旧 planDoc（流式回复提升的草案卡 /
+      // 上一版评审稿）降级为普通正文 —— 否则两条出卡通道各留一张 💡 Plan
+      // 并存（实测 kimi 计划模式：回复摘要卡 + ExitPlanMode 评审卡双卡同屏）。
+      const withPlan = planDoc.length ? collapsePlanDocsPerTurn([...base, ...planDoc], event.turnId).messages : base;
       return [
-        ...base,
-        ...planDoc,
+        ...withPlan,
         event.isQuestion
           ? {
               kind: 'ask_user',

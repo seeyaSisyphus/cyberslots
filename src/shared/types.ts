@@ -9,6 +9,7 @@
  */
 
 import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
+import type { WebBrowserSettings } from './webBrowser';
 
 // ---------------------------------------------------------------- engines
 
@@ -176,8 +177,56 @@ export interface ToolCallContent {
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
    *  其他引擎的子代理走同一审批通道，不置此标，TaskCard 不显该标。 */
   autoApproved?: boolean;
+  /** Claude Code Workflow / 动态工作流聚合视图。 */
+  workflow?: WorkflowRunView;
   /** 工具输出图片（generate_image / inspect_image）：data URI 或文件路径。 */
   images?: string[];
+}
+
+/** Claude Code Workflow 的一个子代理成员状态。 */
+export type WorkflowAgentState = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+
+/** Claude Code Workflow 的一个子代理成员（来自 `workflow_agent` 快照）。 */
+export interface WorkflowAgentView {
+  id: string;
+  label: string;
+  phaseIndex?: number;
+  phaseTitle?: string;
+  state: WorkflowAgentState;
+  model?: string;
+  attempt?: number;
+  lastToolName?: string;
+  lastToolSummary?: string;
+  promptPreview?: string;
+  resultPreview?: string;
+  tokens?: number;
+  toolCalls?: number;
+  durationMs?: number;
+}
+
+/** WorkflowCard 的一个阶段分组。 */
+export interface WorkflowPhaseView {
+  title: string;
+  agents: WorkflowAgentView[];
+}
+
+/** Claude Code Workflow 的后台运行聚合视图（toolKind='workflow' 卡）。 */
+export interface WorkflowRunView {
+  /** 后台任务 id（task_started 后才有）。 */
+  taskId?: string;
+  name: string;
+  description?: string;
+  status: ToolCallStatus;
+  phases: WorkflowPhaseView[];
+  agentsTotal: number;
+  agentsDone: number;
+  usage?: {
+    totalTokens: number;
+    toolUses: number;
+    durationMs: number;
+  };
+  summary?: string;
+  error?: string;
 }
 
 /**
@@ -228,6 +277,11 @@ export interface QueuedMessage {
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;
+  /** 来源标记：'cron' = 定时任务在会话忙碌时插入（队列项显示 ⏰ 角标，
+   *  与用户手打排队的消息区分）；缺省 = 用户手打。 */
+  source?: 'cron';
+  /** source='cron' 时的任务名（角标 chip / tooltip 展示）。 */
+  cronTaskName?: string;
 }
 
 /** One rendered item in the conversation stream. */
@@ -259,7 +313,17 @@ export type UnifiedMessage =
         repairRound: number;
       };
     }
-  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean }
+  | {
+      kind: 'text';
+      id: string;
+      turnId: number;
+      text: string;
+      streaming: boolean;
+      createdAt: number;
+      planDoc?: boolean;
+      /** planDoc 卡的「按此计划实施」已点过 — 一次性按钮，点击后永久隐藏（随消息持久化）。 */
+      planImplemented?: boolean;
+    }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
       kind: 'tool_call';
@@ -406,8 +470,9 @@ export type BrowserServiceStatus = 'off' | 'starting' | 'running' | 'error';
 
 /** browser use 宿主模式：managed = 受管 Chrome（独立 profile，隔离）；
  *  everyday = 日常浏览器（附加正在运行的 Chrome/Edge，或以真实 profile 启动，
- *  共享登录态与已开标签页）。 */
-export type BrowserUseMode = 'managed' | 'everyday';
+ *  共享登录态与已开标签页）；builtin = 内置浏览器（agent 操作调用方会话内置
+ *  浏览器的活动标签页，CDP 桥平移，用户可实时观看）。 */
+export type BrowserUseMode = 'managed' | 'everyday' | 'builtin';
 
 /** 桌面萌宠显示模式（settings.pet）：
  *  overlay = 覆盖模式：置顶，可盖在其他程序之上（默认，保持现有行为）；
@@ -510,6 +575,9 @@ export interface UsageInfo {
   /** 本回合内实际发生的 API 调用次数（工具循环逐次计数）。缺省 = 引擎
    *  无逐调用信号（omp / 老数据），统计侧按 1 回合兜底。 */
   apiCalls?: number;
+  /** true = apiCalls 是工具循环估算值（omp ACP 无逐 API 调用信号，按
+   *  1 + 回合内去重工具调用数估算），统计侧照常计入但标 estimatedCalls。 */
+  apiCallsEstimated?: boolean;
   contextUsed?: number;
   contextMax?: number;
   /** 字符数估算值（kimi ACP 不推 usage 时的兜底），UI 带 ~ 标注。 */
@@ -621,13 +689,19 @@ export type EngineEvent =
   | { type: 'system.notice'; turnId: number; text: string }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
-   *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。 */
-  | { type: 'vision.progress'; active: boolean; done: number; total: number }
+   *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
+   *  text/imageIndex：流式转写时视觉模型输出的实时快照（第 imageIndex 张图
+   *  已累计的完整文本，0 基），渲染层滚动预览（用户知情）；节流推送。 */
+  | { type: 'vision.progress'; active: boolean; done: number; total: number; imageIndex?: number; text?: string }
   /** 主进程侧 prompt 投递在途（cron/赛马/回退重放等非渲染层来源）——收到消息到
    *  真正下发引擎之间可能隔着引擎启动与视觉转写（数十秒），期间渲染层据此把
    *  会话显示为「执行中」（与发送在途 sending 同语义但来源在主进程；两个来源
    *  独立置位/清除，互不干扰）。 */
   | { type: 'session.dispatching'; active: boolean }
+  /** 定时任务在绑定会话忙碌时插入排队队列（主进程 → 渲染层指令）——
+   *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
+   *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
+  | { type: 'cron.enqueue'; text: string; attachments?: string[]; taskName?: string }
   | { type: 'text.delta'; turnId: number; text: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
   | {
@@ -678,6 +752,12 @@ export type EngineEvent =
   | { type: 'swarm.update'; active: boolean }
   /** Engine-side goal state changed (null = cleared/none). */
   | { type: 'goal.update'; goal: GoalInfo | null }
+  /** 引擎后台任务计数快照（kimi KAP 精确事件 / kimi ACP 嗅探降级）：计数每次
+   *  变化时推送，渲染层据此显示「后台运行中」派生态、主进程据此实现被延迟的
+   *  完成语义。change = 本次变化来源（started/terminated=任务生命周期，
+   *  timeout=待接续超时兜底清零，reset=引擎启动归零自愈）；alive = 存活后台
+   *  任务数，pending = 已完成但结果接续回合尚未开始的任务数。 */
+  | { type: 'background.status'; change: 'started' | 'terminated' | 'timeout' | 'reset'; alive: number; pending: number; title?: string }
   | {
       type: 'turn.ended';
       turnId: number;
@@ -698,6 +778,12 @@ export type EngineEvent =
        *  'task' = 引擎一次性自发工作（异步任务结果注入），同样没有下一轮；
        *  未置 = 引擎会自起下一轮（goal 活跃续跑），保持不派发。 */
       backgroundKind?: 'compact' | 'goal-idle' | 'task';
+      /** 回合收尾时引擎侧仍有未完结的后台工作（后台任务存活、或已完成但
+       *  结果接续回合尚未开始）——true = 本会话未「消停」：主进程据此延迟
+       *  完成语义（任务完成通知 / completedAt 盖章，drain 时统一实现），
+       *  渲染层据此扣留排队消息与自动压缩，赛马编排器据此不推进阶段。
+       *  缺省 = 无后台挂起（未实现的引擎保持现状行为）。 */
+      backgroundPending?: boolean;
       /** 本回合的失败已坐实为额度耗尽（引擎在发 turn.ended 前完成核实，
        *  不再靠事后异步补报）——赛马编排器据此不盲目自动重试（重试必
        *  再撞同一账号），把复活交给切号后的补跑；普通会话的
@@ -1319,6 +1405,9 @@ export interface AppSettings {
   /** 明暗模式：浅色 / 深色 / 跟随系统。 */
   themeMode: ThemeMode;
   language: AppLanguage;
+  /** 点击窗口关闭按钮时的行为（Windows）：'tray' = 缩到系统托盘（默认）/
+   *  'quit' = 直接退出。非 Windows 平台不生效（保持直接关闭）。 */
+  closeBehavior: 'quit' | 'tray';
   defaultPermissionMode: PermissionMode;
   /** 新建会话的初始计划模式开关（true = Plan，false = Agent）—— 与
    *  SessionMeta.planMode 同构，随会话落盘。antigravity 无真 plan（适配器
@@ -1404,6 +1493,8 @@ export interface AppSettings {
   /** navigate 域名白名单（小写主机名，支持 `*.example.com` 后缀匹配）：
    *  名单内导航按当前 PermissionMode 放行，名单外强制审批。 */
   browserNavWhitelist: string[];
+  /** 内置浏览器（WebContentsView dock + 页面批注）设置组（§11 设置页「浏览器」分类）。 */
+  browser: WebBrowserSettings;
   /** 敏感目录权限控制表：命中规则的编辑/删除按 effect 处理（deny 直接拒绝 /
    *  approve 强制人工审批）。作用于面板写文件、computer use 文件/Shell 工具
    *  与引擎审批请求中可解析出目标路径的编辑/删除。 */
@@ -1501,7 +1592,7 @@ export interface CronTask {
    * 一次性任务：到该时刻（毫秒时间戳）触发一次后按 onceAfter 处理，与
    * crons 互斥 —— 设置后 cron/crons 存空串/空数组。已到期且 enabled 的
    * 任务在 tick 时立即补触发（应用关闭错过时刻的兜底）；绑定会话忙碌时
-   * 顺延重试、不消耗；手动「立即运行」不消耗计划。
+   * 插入其排队队列（入队即消耗，回合结束自动出队发送）；手动「立即运行」不消耗计划。
    */
   onceAt?: number;
   /** 一次性任务触发后的去向：disable=自动停用保留记录（默认）；delete=自动删除。 */

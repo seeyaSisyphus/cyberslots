@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { collapsePlanDocsPerTurn } from './planDoc';
+import { collapsePlanDocsPerTurn, planStreamsAsText } from './planDoc';
 
 let seq = 0;
 function textMsg(turnId: number, text: string, planDoc = false): UnifiedMessage {
@@ -59,5 +59,20 @@ describe('collapsePlanDocsPerTurn', () => {
     const { messages, demotedIds } = collapsePlanDocsPerTurn([a, b, c], 1);
     expect(demotedIds).toEqual([a.id, b.id]);
     expect(messages.filter((m) => m.kind === 'text' && m.planDoc)).toHaveLength(1);
+  });
+});
+
+describe('planStreamsAsText', () => {
+  it('kimi / claude / opencode / omp 有专属计划通道（计划文件+评审或工具入参），正文流不做 planDoc 提升', () => {
+    expect(planStreamsAsText('kimi')).toBe(false);
+    expect(planStreamsAsText('claude')).toBe(false);
+    expect(planStreamsAsText('opencode')).toBe(false);
+    expect(planStreamsAsText('omp')).toBe(false);
+  });
+
+  it('codex（read-only 沙盒合成 plan 模式）计划即正文流，仍需提升', () => {
+    expect(planStreamsAsText('codex')).toBe(true);
+    expect(planStreamsAsText('antigravity')).toBe(true); // 未核查，保持原行为
+    expect(planStreamsAsText(undefined)).toBe(true);
   });
 });

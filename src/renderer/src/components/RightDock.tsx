@@ -12,10 +12,12 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, SquareTerminal, X } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useT } from '../i18n';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import WorkspacePanel, { useChangedFiles, type ChangedFilesResult, type PanelTab } from './workspace/WorkspacePanel';
@@ -24,6 +26,7 @@ import TerminalPanel from './TerminalPanel';
 import PlanDocPanel from './PlanDocPanel';
 import BrowserPanel from './BrowserPanel';
 import ComputerPanel from './ComputerPanel';
+import WebBrowserPanel from './WebBrowserPanel';
 import { BrandHero, BrandSpinner } from './brand';
 
 /** tab id 约定：固定 tab 用字面量；动态 tab 用 `term:<id>` / `side:<会话id>`。 */
@@ -36,7 +39,8 @@ export const SIDE_PENDING = `${SIDE_PREFIX}pending`;
  *  共用同一份宽度——切换 tab 宽度不跳变；左缘把手拖拽调整后所有 tab 同步生效。 */
 const PANEL_LS_KEY = 'cs.panelWidth';
 const PANEL_MIN = 200;
-const PANEL_MAX = 800;
+/** 存储/迁移校验上限（硬顶）；拖拽钳制走 clampPanelWidth —— 随窗口宽动态收紧。 */
+const PANEL_MAX = 2000;
 const PANEL_DEF = 480;
 const readPanelWidth = (): number => {
   const saved = Number(localStorage.getItem(PANEL_LS_KEY));
@@ -47,6 +51,11 @@ const readPanelWidth = (): number => {
     .filter((v) => Number.isFinite(v) && v >= PANEL_MIN && v <= PANEL_MAX);
   return legacy.length ? Math.max(...legacy) : PANEL_DEF;
 };
+
+/** 面板宽度动态钳制：下限 PANEL_MIN；上限取存储上限与「窗口宽 - 420」的较小值
+ *  —— 给中间对话区留 340 保底宽 + rail/边距，窄窗口不把对话列挤没。 */
+const clampPanelWidth = (w: number): number =>
+  Math.max(PANEL_MIN, Math.min(PANEL_MAX, window.innerWidth - 420, w));
 
 /** 预览面板（文件预览 / diff 对照）宽度配置 — 与树宽独立管理。 */
 const PREVIEW_LS_KEY = 'cs.previewWidth';
@@ -144,9 +153,14 @@ export default function RightDock({
     for (const timer of closingTimers.current.values()) clearTimeout(timer);
     closingTimers.current.clear();
   }, []);
-  // 下拉锚点：按钮 ref + fixed 定位 —— absolute 会被 DockReveal 的
-  // overflow 裁剪链切掉（窄窗口下 dock 盒子比菜单窄，菜单只剩右半截，
-  // 实测踩坑）；fixed 的包含块是视口，不受祖先 overflow 影响。
+  // 下拉锚点：按钮 ref + fixed 定位 + portal 到 body ——
+  // ① absolute 会被 DockReveal 的 overflow 裁剪链切掉（窄窗口下 dock 盒子
+  //    比菜单窄，菜单只剩右半截，实测踩坑）；fixed 的包含块本是视口，不受
+  //    祖先 overflow 影响；
+  // ② 但 ChatView 根常驻 view-enter 类（will-change: transform），fixed
+  //    包含块退化为该视图根而非视口，按视口坐标定位的菜单会整体偏移
+  //    （实测：菜单飘到按钮左下方，偏移量 = 侧栏宽 + 标题栏高）——portal
+  //    到 body 后祖先链干净，fixed 重新以视口为包含块（同 DotMenu 模式）。
   const menuBtnRef = useRef<HTMLButtonElement>(null);
   const listBtnRef = useRef<HTMLButtonElement>(null);
   const dropAt = (btn: HTMLElement | null): React.CSSProperties => {
@@ -159,6 +173,8 @@ export default function RightDock({
   const { entries: changes, loading: changesLoading } = useChangedFiles(sessionId, changesNonce);
   // tab 徽标只统计待接受文件；已接受文件保留在面板内展示，不再增加待办角标。
   const pendingChanges = changes.filter((c) => c.status !== 'accepted').length;
+  // 验收闭环引导标记（§5.6：批注批次转待验收时 changes tab 出计数，不强制自动切 tab）。
+  const acceptPending = useWebAcceptStore((s) => (s.batches[sessionId] ?? []).filter((b) => b.pending).length);
 
   const isPanelTab = activeTab === 'files' || activeTab === 'changes';
 
@@ -171,12 +187,35 @@ export default function RightDock({
   const handlePreviewOpen = useCallback((open: boolean) => setWsHasPreview(open), []);
   const drag = useRef<{ target: 'panel' | 'preview'; startX: number; startW: number } | null>(null);
 
+  // 网页调试模式（chatStore.dockFocus）：进入时记住当前面板宽度并拉到「窗口宽 - 420」，
+  // 退出时按记忆恢复；localStorage 里的用户宽度全程不动。激活期间窗口 resize 顺带重算。
+  const dockFocus = useChatStore((s) => s.dockFocus);
+  const dockFocusWidth = useRef<number | null>(null);
+  useEffect(() => {
+    if (!dockFocus) {
+      if (dockFocusWidth.current !== null) {
+        setPanelWidth(dockFocusWidth.current);
+        dockFocusWidth.current = null;
+      }
+      return;
+    }
+    const applyFocusWidth = (): void =>
+      setPanelWidth((w) => {
+        // 仅首次进入时记忆（updater 可能被双调，守卫幂等）
+        if (dockFocusWidth.current === null) dockFocusWidth.current = w;
+        return clampPanelWidth(window.innerWidth - 420);
+      });
+    applyFocusWidth();
+    window.addEventListener('resize', applyFocusWidth);
+    return () => window.removeEventListener('resize', applyFocusWidth);
+  }, [dockFocus]);
+
   // tab 描述集中生成（顺序 = 展示顺序）。
   const tabs: TabDesc[] = [];
   if (isWork) {
     tabs.push(
       { id: 'files', icon: <FolderTree size={13} />, label: t('tabFiles') },
-      { id: 'changes', icon: <FileDiff size={13} />, label: pendingChanges > 0 ? `${t('tabChanges')} ${pendingChanges}` : t('tabChanges') },
+      { id: 'changes', icon: <FileDiff size={13} />, label: `${t('tabChanges')}${pendingChanges > 0 ? ` ${pendingChanges}` : ''}${acceptPending > 0 ? ` · ${t('webAcceptBadge', { n: acceptPending })}` : ''}` },
     );
   }
   for (const tm of terms) {
@@ -197,8 +236,11 @@ export default function RightDock({
   if (planText !== undefined) {
     tabs.push({ id: 'plan', icon: <NotebookText size={13} />, label: t('planDocTitle'), closable: true });
   }
+  // AI 工具组：内置浏览器（网页）置首，受管浏览器 / 电脑按开关显隐。
+  // （与 ChatView 的 allTabs 顺序一致 — activeTab 回退/邻居选择共用这份顺序。）
+  tabs.push({ id: 'web', icon: <Globe size={13} />, label: t('tabWeb') });
   if (browserUse) {
-    tabs.push({ id: 'browser', icon: <Globe size={13} />, label: t('tabBrowser') });
+    tabs.push({ id: 'browser', icon: <Bot size={13} />, label: t('tabBrowser') });
   }
   if (computerUse) {
     tabs.push({ id: 'computer', icon: <Monitor size={13} />, label: t('tabComputer') });
@@ -267,7 +309,7 @@ export default function RightDock({
             const w = Math.min(PREVIEW_MAX, Math.max(PREVIEW_MIN, d.startW + (d.startX - e.clientX)));
             setPreviewWidth(w);
           } else {
-            const w = Math.min(PANEL_MAX, Math.max(PANEL_MIN, d.startW + (d.startX - e.clientX)));
+            const w = clampPanelWidth(d.startW + (d.startX - e.clientX));
             setPanelWidth(w);
           }
         }}
@@ -321,10 +363,11 @@ export default function RightDock({
               >
                 <ChevronDown size={14} />
               </button>
-              {listShown && (
-                <>
-                  <div className={`fixed inset-0 z-10 ${listLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setListOpen(false)} />
-                  <div style={dropAt(listBtnRef.current)} className={`z-20 max-h-80 min-w-44 overflow-y-auto rounded-lg border border-line bg-bg-input py-1 shadow-lg ${listLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+              {listShown &&
+                createPortal(
+                  <>
+                    <div className={`fixed inset-0 z-10 ${listLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setListOpen(false)} />
+                    <div style={dropAt(listBtnRef.current)} className={`z-20 max-h-80 min-w-44 overflow-y-auto rounded-lg border border-line bg-bg-input py-1 shadow-lg ${listLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
                     {tabs.map((tb) => (
                       <div
                         key={tb.id}
@@ -352,9 +395,10 @@ export default function RightDock({
                         )}
                       </div>
                     ))}
-                  </div>
-                </>
-              )}
+                    </div>
+                  </>,
+                  document.body,
+                )}
             </div>
           )}
 
@@ -368,10 +412,11 @@ export default function RightDock({
             >
               <Plus size={14} />
             </button>
-            {menuShown && (
-              <>
-                <div className={`fixed inset-0 z-10 ${menuLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setMenuOpen(false)} />
-                <div style={dropAt(menuBtnRef.current)} className={`z-20 min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${menuLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            {menuShown &&
+              createPortal(
+                <>
+                  <div className={`fixed inset-0 z-10 ${menuLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setMenuOpen(false)} />
+                  <div style={dropAt(menuBtnRef.current)} className={`z-20 min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${menuLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
                   {termFolders.map((f, i) => (
                     <button
                       key={f}
@@ -405,7 +450,8 @@ export default function RightDock({
                     {t('dockNewSidechat')}
                   </button>
                 </div>
-              </>
+              </>,
+              document.body,
             )}
           </div>
         </div>
@@ -425,7 +471,7 @@ export default function RightDock({
             changesNonce={changesNonce}
             onRefreshChanges={() => setChangesNonce((n) => n + 1)}
             onTreeWidthChange={(w) => {
-              const clamped = Math.min(PANEL_MAX, Math.max(PANEL_MIN, w));
+              const clamped = clampPanelWidth(w);
               setPanelWidth(clamped);
               localStorage.setItem(PANEL_LS_KEY, String(clamped));
             }}
@@ -449,6 +495,7 @@ export default function RightDock({
           <PlanDocPanel sessionId={sessionId} text={planText} width={panelWidth} onClose={() => onCloseTab('plan')} />
         )}
         {activeTab === 'browser' && browserUse && <BrowserPanel width={panelWidth} />}
+        {activeTab === 'web' && <WebBrowserPanel sessionId={sessionId} meta={meta} width={panelWidth} />}
         {activeTab === 'computer' && computerUse && <ComputerPanel width={panelWidth} />}
       </div>
     </div>

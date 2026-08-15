@@ -8,6 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CyberSlotsApi, DataDirMigrateProgress } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem } from '@shared/types';
+import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际明暗（light/dark），经
@@ -72,7 +73,7 @@ const api: CyberSlotsApi = {
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
   sessionSteer: (sessionId, text, attachments, messageId) =>
     ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId),
-  sessionGoalSet: (sessionId, objective) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective),
+  sessionGoalSet: (sessionId, objective, attachments) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
   sessionMarkRead: (sessionId) => ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
@@ -181,6 +182,73 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, state: ComputerPanelState): void => listener(state);
     ipcRenderer.on(IPC.computerEvent, wrapped);
     return () => ipcRenderer.removeListener(IPC.computerEvent, wrapped);
+  },
+  // --- 内置浏览器（WebContentsView dock + 页面批注） ---
+  webOpen: (sessionId, url) => ipcRenderer.invoke(IPC.webOpen, { sessionId, url }),
+  webClose: (sessionId) => ipcRenderer.invoke(IPC.webClose, { sessionId }),
+  webNavigate: (sessionId, url) => ipcRenderer.invoke(IPC.webNavigate, { sessionId, url }),
+  webTabNew: (sessionId, url) => ipcRenderer.invoke(IPC.webTabNew, { sessionId, url }),
+  webTabClose: (sessionId, tabId) => ipcRenderer.invoke(IPC.webTabClose, { sessionId, tabId }),
+  webTabActivate: (sessionId, tabId) => ipcRenderer.invoke(IPC.webTabActivate, { sessionId, tabId }),
+  webTabFreeze: (sessionId, tabId, frozen) => ipcRenderer.invoke(IPC.webTabFreeze, { sessionId, tabId, frozen }),
+  webGoBack: (sessionId) => ipcRenderer.invoke(IPC.webGoBack, { sessionId }),
+  webGoForward: (sessionId) => ipcRenderer.invoke(IPC.webGoForward, { sessionId }),
+  webReload: (sessionId, hard) => ipcRenderer.invoke(IPC.webReload, { sessionId, hard }),
+  webSetBounds: (sessionId, rect) => ipcRenderer.invoke(IPC.webSetBounds, { sessionId, rect }),
+  webGetState: (sessionId) => ipcRenderer.invoke(IPC.webGetState, { sessionId }),
+  webSetViewport: (sessionId, preset) => ipcRenderer.invoke(IPC.webSetViewport, { sessionId, preset }),
+  webOpenDevtools: (sessionId) => ipcRenderer.invoke(IPC.webOpenDevtools, { sessionId }),
+  webAnnotate: (sessionId, active) => ipcRenderer.invoke(IPC.webAnnotate, { sessionId, active }),
+  webAnnotateProbe: (sessionId, selector) => ipcRenderer.invoke(IPC.webAnnotateProbe, { sessionId, selector }),
+  webRecapture: (req) => ipcRenderer.invoke(IPC.webRecapture, req),
+  webErrorReport: (sessionId) => ipcRenderer.invoke(IPC.webErrorReport, { sessionId }),
+  webPopToggle: (sessionId, title) => ipcRenderer.invoke(IPC.webPopToggle, { sessionId, title }),
+  webPopupPin: (sessionId) => ipcRenderer.invoke(IPC.webPopupPin, { sessionId }),
+  webTrustCert: (sessionId) => ipcRenderer.invoke(IPC.webTrustCert, { sessionId }),
+  webClearData: (sessionId, keepCookies) => ipcRenderer.invoke(IPC.webClearData, { sessionId, keepCookies }),
+  webClearAllData: (req) => ipcRenderer.invoke(IPC.webClearAllData, req),
+  webSyncSessions: (list) => ipcRenderer.invoke(IPC.webSyncSessions, { sessions: list }),
+  webUrlSeen: (root, url) => ipcRenderer.invoke(IPC.webUrlSeen, { root, url }),
+  webUrlPool: (root) => ipcRenderer.invoke(IPC.webUrlPool, { root }),
+  webUrlProbe: (url) => ipcRenderer.invoke(IPC.webUrlProbe, { url }),
+  webThemeSync: (mode) => ipcRenderer.invoke(IPC.webThemeSync, { mode }),
+  webDebugSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webDebugSnapshot, { sessionId }),
+  webDebugWatch: (sessionId, on) => ipcRenderer.invoke(IPC.webDebugWatch, { sessionId, on }),
+  webLocalStorage: (sessionId) => ipcRenderer.invoke(IPC.webLocalStorage, { sessionId }),
+  webDomPick: (sessionId) => ipcRenderer.invoke(IPC.webDomPick, { sessionId }),
+  // --- 外部窗口批注（来源 2 无 CDP 降级形态，V1.5） ---
+  webExternalList: () => ipcRenderer.invoke(IPC.webExternalList),
+  webExternalCapture: (id) => ipcRenderer.invoke(IPC.webExternalCapture, { id }),
+  // --- 密码管理器（V2）：渲染层只见 origin/username；fill 通道不暴露（web view preload 专用） ---
+  webPasswordList: () => ipcRenderer.invoke(IPC.webPasswordList),
+  webPasswordDelete: (id) => ipcRenderer.invoke(IPC.webPasswordDelete, { id }),
+  webPasswordClear: () => ipcRenderer.invoke(IPC.webPasswordClear),
+  webPasswordBlacklistRemove: (origin) => ipcRenderer.invoke(IPC.webPasswordBlacklistRemove, { origin }),
+  webPasswordSaveAnswer: (requestId, decision) => ipcRenderer.invoke(IPC.webPasswordSaveAnswer, { requestId, decision }),
+  onWebPasswordSaveAsk: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, ask: WebPasswordSaveAsk): void => listener(ask);
+    ipcRenderer.on(IPC.webPasswordSaveAsk, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webPasswordSaveAsk, wrapped);
+  },
+  onWebDebugEvent: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[] }): void => listener(evt);
+    ipcRenderer.on(IPC.webDebugEvent, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webDebugEvent, wrapped);
+  },
+  onWebEvent: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, state: WebViewState): void => listener(state);
+    ipcRenderer.on(IPC.webEvent, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webEvent, wrapped);
+  },
+  onWebAnnotation: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: WebAnnotationEvent): void => listener(evt);
+    ipcRenderer.on(IPC.webAnnotation, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webAnnotation, wrapped);
+  },
+  onWebShortcut: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: WebShortcutEvent): void => listener(evt);
+    ipcRenderer.on(IPC.webShortcut, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webShortcut, wrapped);
   },
   compatAuditGet: () => ipcRenderer.invoke(IPC.compatAuditGet),
   onCompatAudit: (listener) => {

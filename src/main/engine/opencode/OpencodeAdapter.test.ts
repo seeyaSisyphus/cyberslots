@@ -234,3 +234,219 @@ describe('OpencodeAdapter POST message 通道失败：纯静默（SSE 拥有回�
     await adapter.dispose();
   });
 });
+
+describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const bgEvents = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
+  const turnEnded = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+  const assistantMsg = (id: string, extra?: Json) => ({
+    type: 'message.updated',
+    properties: { info: { id, role: 'assistant', ...extra } },
+  });
+  /** task 工具 part（后台标记在 state.metadata，1.18.9 包源实证形态）。 */
+  const bgTaskPart = (over?: { callID?: string; status?: string }) => ({
+    id: `p-${over?.callID ?? 'c1'}`,
+    messageID: 'm1',
+    type: 'tool',
+    tool: 'task',
+    callID: over?.callID ?? 'c1',
+    state: {
+      status: over?.status ?? 'completed',
+      title: '调研方案',
+      input: { description: '调研方案', prompt: '…', background: true },
+      metadata: { background: true, jobId: `job-${over?.callID ?? 'c1'}` },
+      output: '<task id="job-c1" state="running">…</task>',
+    },
+  });
+  /** 后台结果注入的 synthetic user 文本 part（injectBackgroundResult 实证格式）。 */
+  const injectPart = (id: string, text?: string) => ({
+    id,
+    messageID: 'm2',
+    type: 'text',
+    synthetic: true,
+    text:
+      text ??
+      '<task id="job-c1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n<task_result>done</task_result>\n</task>',
+  });
+
+  it('task 工具 metadata.background=true → started 广播（含标题）；同 callID 重复快照去重', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart({ status: 'running' }) } });
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(1);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: '调研方案' });
+    await adapter.dispose();
+  });
+
+  it('仅 input.background=true（无 metadata 标记 = 实验门拦截报错路径）→ 不计数', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p1', messageID: 'm1', type: 'tool', tool: 'task', callID: 'c1',
+          state: {
+            status: 'error',
+            error: 'Background subagents require OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS',
+            input: { description: 'x', background: true },
+          },
+        },
+      },
+    });
+    expect(bgEvents(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('回合内启动后台子代理 → turn.ended 带 backgroundPending=true（完成语义延迟）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    const ends = turnEnded(events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
+    await adapter.dispose();
+  });
+
+  it('接续回合全链路：busy 开络 → synthetic 注入收账 terminated → idle 收尾 background/task 无挂起', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 回合 1：启动后台子代理，收尾挂起。
+    const run1 = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run1;
+    // 接续回合：busy 开络（turnId 2）→ 注入收账 → 正文流入包络 → idle 收尾。
+    as.onSse({ type: 'session.status', properties: { status: { type: 'busy' } } });
+    expect(events.some((e) => e.type === 'turn.started' && e.turnId === 2)).toBe(true);
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm2', role: 'user' } } });
+    as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p2') } });
+    as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p2') } }); // 重复快照只收账一次
+    as.onSse(assistantMsg('m3'));
+    as.onSse({ type: 'message.part.updated', properties: { part: { id: 'p3', messageID: 'm3', type: 'text', text: '结果已收到' } } });
+    as.onSse({ type: 'session.idle', properties: {} });
+    const bg = bgEvents(events);
+    expect(bg.map((e) => e.change)).toEqual(['started', 'terminated']);
+    expect(bg[1]).toMatchObject({ alive: 0, pending: 0, title: '调研方案' });
+    const ends = turnEnded(events);
+    expect(ends).toHaveLength(2);
+    expect(ends[1]).toMatchObject({ stopReason: 'background', backgroundKind: 'task', backgroundPending: false, turnId: 2 });
+    // 接续回合正文挂在包络回合号下；user 注入回声不外显。
+    expect(events.some((e) => e.type === 'text.delta' && e.turnId === 2 && e.text === '结果已收到')).toBe(true);
+    expect(events.filter((e) => e.type === 'text.delta')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('注入丢失（会话忙时被 server 丢弃）→ 下一回合起跑兜底收账：timeout 广播排在 turn.started 之后', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const run1 = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run1;
+    // 回合 2：无注入到达，起跑即兜底归零。
+    const run2 = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'go' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    const bg = bgEvents(events);
+    expect(bg.map((e) => e.change)).toEqual(['started', 'timeout']);
+    expect(bg[1]).toMatchObject({ alive: 0, pending: 0 });
+    const startedIdx = events.findIndex((e) => e.type === 'turn.started' && e.turnId === 2);
+    const timeoutIdx = events.findIndex((e) => e.type === 'background.status' && e.change === 'timeout');
+    expect(timeoutIdx).toBeGreaterThan(startedIdx);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run2;
+    expect(turnEnded(events)[1]).toMatchObject({ stopReason: 'end_turn', backgroundPending: false });
+    await adapter.dispose();
+  });
+
+  it('压缩自发回合：busy 开络 + compaction 消息 → status idle 收尾 background/compact（收尾双通道）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse({ type: 'session.status', properties: { status: { type: 'busy' } } });
+    as.onSse(assistantMsg('m1', { mode: 'compaction' }));
+    // 压缩不走 prompt 循环，可能只发 status idle 不发 session.idle。
+    as.onSse({ type: 'session.status', properties: { status: { type: 'idle' } } });
+    const ends = turnEnded(events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'compact', backgroundPending: false });
+    // 收尾后状态条回 idle
+    expect(events.filter((e) => e.type === 'session.status' && e.status === 'idle').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('账本已零时注入到达（如曾被兜底清零）→ 不再广播，但回合仍标 background/task', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse({ type: 'session.status', properties: { status: { type: 'busy' } } });
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm2', role: 'user' } } });
+    as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p2') } });
+    as.onSse({ type: 'session.idle', properties: {} });
+    expect(bgEvents(events)).toHaveLength(0);
+    expect(turnEnded(events)[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'task', backgroundPending: false });
+    await adapter.dispose();
+  });
+
+  /** start() 可驱动桩：建会话 + 命令清单走 fetch stub，host/hub 全内存。 */
+  function makeStartable(exitRef: { fn?: () => void }) {
+    const events: EngineEvent[] = [];
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      const json = path === '/session' ? { id: 's1' } : [];
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(json) });
+    });
+    const host = {
+      url: 'http://127.0.0.1:9',
+      headers: () => ({}),
+      gen: 0,
+      ensure: () => Promise.resolve('http://127.0.0.1:9'),
+      getCatalog: () => Promise.resolve({ models: [], defaults: {} }),
+      onExit: (fn: () => void) => {
+        exitRef.fn = fn;
+        return () => undefined;
+      },
+      stop: () => undefined,
+    } as never;
+    const hub = { subscribe: () => () => undefined } as never;
+    const adapter = new OpencodeAdapter({ cwd: '.' }, host, hub, (e) => events.push(e));
+    return { adapter, as: adapter as unknown as AdapterInternals, events };
+  }
+
+  it('（重）启动归零：start() 广播 background.status reset 自愈渲染层', async () => {
+    const { adapter, events } = makeStartable({});
+    const p = adapter.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await p;
+    expect(bgEvents(events)[0]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('server 进程退出且账本有存活任务 → 归零并广播 reset', async () => {
+    const exitRef: { fn?: () => void } = {};
+    const { adapter, as, events } = makeStartable(exitRef);
+    const p = adapter.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await p;
+    as.onSse(assistantMsg('m1')); // 无 prompt 在途 → 自发回合包络
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    as.onSse({ type: 'session.idle', properties: {} }); // 包络收尾，backgroundPending=true
+    expect(turnEnded(events)[0]).toMatchObject({ backgroundPending: true });
+    exitRef.fn!();
+    const bg = bgEvents(events);
+    expect(bg.map((e) => e.change)).toEqual(['reset', 'started', 'reset']);
+    expect(bg[2]).toMatchObject({ alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+});

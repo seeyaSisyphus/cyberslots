@@ -125,17 +125,26 @@ export default function TerminalPanel({
       fontSize: 13,
       cursorBlink: true,
       theme: readTheme(),
-      scrollback: 5000,
+      // 回滚行数上限：xterm 无「无限」模式，超限行会被丢弃（往上滚不到真正的
+      // 开头）。内存代价 ≈ 行数 × 列数 × 8B（BufferLine 按整列宽分配），
+      // dock 终端较窄（~50-120 列），5 万行约 20-48MB/实例，可接受。
+      scrollback: 50000,
     });
     const fit = new FitAddon();
     term.loadAddon(fit);
-    // URL 可点击：hover 下划线高亮 + 点击经 window.open → 主进程
-    // setWindowOpenHandler 拦截 → shell.openExternal 交系统浏览器。
+    // URL 可点击：hover 下划线高亮；普通点击经 window.open → 主进程
+    // setWindowOpenHandler 拦截 → shell.openExternal 交系统浏览器；
+    // Alt+点击 → 内置浏览器面板打开（§10：终端 URL 直达 dock）。
     // 只放行 http/https，与主进程外链规则一致。
     // 支持视觉折行与硬换行断行的 URL（见 terminalLinks.ts）
     term.registerLinkProvider(
-      new TerminalLinkProvider(term, (_e, uri) => {
-        if (/^https?:\/\//i.test(uri)) window.open(uri, '_blank', 'noopener');
+      new TerminalLinkProvider(term, (e, uri) => {
+        if (!/^https?:\/\//i.test(uri)) return;
+        if (e.altKey) {
+          useChatStore.getState().webOpenInPanel(sessionId, uri);
+          return;
+        }
+        window.open(uri, '_blank', 'noopener');
       }),
     );
     term.open(host);

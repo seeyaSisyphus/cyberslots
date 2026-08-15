@@ -82,16 +82,22 @@ const KNOWN_IGNORED_EVENTS = new Set([
   'plugin_command.activated',
   'hook.result',
   'cron.fired',
+  // task.*/background.task.* 是同一后台任务生命周期的 v2 原生/v1 别名两种拼写
+  //（kap-server 对 v1 消费者同时广播）——账本只计 background.task.*（见
+  // onBackgroundTask），v2 原生拼写留在这里忽略，防双计。
   'task.started',
   'task.terminated',
-  'background.task.started',
-  'background.task.terminated',
   'warning',
 ]);
 
 /** 子代理卡进度行节流间隔 — assistant.delta 频率很高，逐条转发会刷爆
  *  IPC/渲染；尾条在子代理终态事件时强制冲刷，不丢最后一行。 */
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
+
+/** 待接续结果的兜底保鲜期：后台任务 terminated 后引擎应自起接续回合认领
+ *（pendingCont 随之消费）；超时无人认领（结果注入丢失/引擎本就不会自起）
+ *  则清零并广播 timeout —— 防 pending 泄漏让会话永远等不到 drain。 */
+const BG_PENDING_TIMEOUT_MS = 30_000;
 
 interface SubagentView {
   toolCallId: string;
@@ -181,6 +187,13 @@ export class KimiKapAdapter implements EngineAdapter {
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
   private compactTurn: number | undefined;
+  /** 引擎后台任务挂起账本（background.task.* 精确链路）：bgAlive=存活任务数，
+   *  pendingCont=已完成但结果接续回合尚未开始的任务数 —— 事件契约与「消停」
+   *  延迟语义见 types.ts 的 background.status / turn.ended.backgroundPending。 */
+  private bgAlive = 0;
+  private pendingCont = 0;
+  /** pendingCont 的兜底定时器（见 BG_PENDING_TIMEOUT_MS）。 */
+  private pendingTimer: NodeJS.Timeout | undefined;
 
   private stats: TurnStats = { input: 0, output: 0, cached: 0, calls: 0 };
   private lastCtx: { used: number; size: number } | undefined;
@@ -208,6 +221,12 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly questionSteps = new Map<string, { flow: QuestionFlow; idx: number }>();
   /** 已投射为计划面板的 TodoList 工具调用 id — 其 tool.result 不再出卡。 */
   private readonly planToolCalls = new Set<string>();
+  /** 主 agent 在途的 Agent/AgentSwarm 工具调用 id —— 子代理卡归并判定用。
+   *  前台、非 swarm 成员的 spawned 携 parentToolCallId 直指发起它的工具调用
+   *  （kimi-code 协议 SubagentSpawnedEvent.parentToolCallId，时序上
+   *  tool.call.started → spawned → completed → tool.result），其进度/终态
+   *  直接挂进那张工具卡，不再另开 subagent:<id> 重复卡。tool.result 到达即注销。 */
+  private readonly agentToolCalls = new Set<string>();
 
   constructor(
     private readonly opts: KimiKapAdapterOptions,
@@ -312,10 +331,12 @@ export class KimiKapAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.clearPendingTimer();
     for (const view of this.subagents.values()) {
       if (view.pending) clearTimeout(view.pending);
     }
     this.subagents.clear();
+    this.agentToolCalls.clear();
     if (this.active) {
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       void this.api('POST', `/sessions/${this.sessionId}/prompts/${this.active.promptId}:abort`, {}).catch(
@@ -402,10 +423,11 @@ export class KimiKapAdapter implements EngineAdapter {
         stopReason: mapStopReason(reason),
         usage,
         durationMs: Date.now() - started,
+        backgroundPending: this.hasBackgroundPending(),
       });
     } catch (err) {
       this.emit({ type: 'error', turnId: localTurn, source: classifyError(err), message: errorMessage(err) });
-      this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error' });
+      this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
     } finally {
       clearInterval(watchdog);
       this.turnWatchdog.disarm();
@@ -641,10 +663,11 @@ export class KimiKapAdapter implements EngineAdapter {
           contextMax: this.lastCtx?.size || undefined,
         },
         durationMs: Date.now() - started,
+        backgroundPending: this.hasBackgroundPending(),
       });
     } catch (err) {
       this.emit({ type: 'error', turnId: localTurn, source: classifyError(err), message: errorMessage(err) });
-      this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error' });
+      this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
     } finally {
       this.active = undefined;
       if (!this.disposed && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
@@ -919,6 +942,10 @@ export class KimiKapAdapter implements EngineAdapter {
         // makes every session cold again -- the recovery must not stay
         // exhausted from a previous generation).
         this.subscribeRetries = 0;
+        // （重）连握手完成 = 新事件代际：挂起账本归零并广播 reset 自愈渲染层
+        //（断线窗口的 started/terminated 可能已丢；后续事件会重建账本，
+        //  无对应 started 的 terminated 走下溢补偿路径照计 pending）。
+        this.resetBackgroundLedger();
         if (!settled) {
           settled = true;
           resolve();
@@ -940,6 +967,8 @@ export class KimiKapAdapter implements EngineAdapter {
       ws.on('close', () => {
         if (this.ws !== ws) return;
         this.ws = undefined;
+        // 断连期间不再跑 pending 兜底计时 —— 重连握手会归零重建账本。
+        this.clearPendingTimer();
         if (!this.disposed) {
           log.warn('engine.kimi', 'kap ws closed, scheduling reconnect', { sessionId: this.sessionId, backoffMs: this.wsBackoff });
           this.scheduleReconnect();
@@ -1054,6 +1083,12 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private onEvent(type: string, p: Json): void {
+    // 后台任务挂起计数是会话级账本（子代理发起的后台任务也计入）—— 先于
+    // 子代理流路由与 fromMain 门控处理。
+    if (type === 'background.task.started' || type === 'background.task.terminated') {
+      this.onBackgroundTask(type, p);
+      return;
+    }
     // 主 agent id 取首个回合的 agentId；子代理的流（agentId 在 subagents
     // 表里）路由到并行任务卡的进度行，其余非主 agent 事件不混入主流。
     const agentId = p.agentId == null ? undefined : String(p.agentId);
@@ -1085,6 +1120,9 @@ export class KimiKapAdapter implements EngineAdapter {
         }
         if (this.bgTurn || this.compactTurn !== undefined) return;
         // 引擎自发回合（goal continuation / cron / 注入）：补全生命周期。
+        // 开始即认领一个待接续的后台结果（护 0 —— goal 续跑等同族回合与后台
+        // 任务无关时也照路过，减到 0 为止，接受这种近似）。
+        this.consumePendingCont();
         this.bgTurn = { engineTurnId: Number(p.turnId ?? -1), localTurn: ++this.turnId };
         this.stats = { input: 0, output: 0, cached: 0, calls: 0 };
         this.emit({ type: 'turn.started', turnId: this.bgTurn.localTurn });
@@ -1125,6 +1163,7 @@ export class KimiKapAdapter implements EngineAdapter {
               contextMax: this.lastCtx?.size || undefined,
             },
             durationMs: p.durationMs == null ? undefined : Number(p.durationMs),
+            backgroundPending: this.hasBackgroundPending(),
           });
           if (!this.active) this.emit({ type: 'session.status', status: 'idle' });
         }
@@ -1162,10 +1201,14 @@ export class KimiKapAdapter implements EngineAdapter {
           return;
         }
         const view = displayView(display);
+        const toolCallId = String(p.toolCallId ?? '');
+        // Agent/AgentSwarm 调用登记在途表 —— spawned 携 parentToolCallId 到达时
+        // 据此把子代理活动归并进这张卡（详见 onSubagentLifecycle）。
+        if (display?.kind === 'agent_call' && toolCallId) this.agentToolCalls.add(toolCallId);
         this.emit({
           type: 'tool.upsert',
           turnId,
-          toolCallId: String(p.toolCallId ?? ''),
+          toolCallId,
           title: view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description)),
           toolName: p.name == null ? undefined : String(p.name),
           toolKind: view.toolKind,
@@ -1193,6 +1236,7 @@ export class KimiKapAdapter implements EngineAdapter {
         const toolCallId = String(p.toolCallId ?? '');
         // TodoList 已投射为计划面板 — 结果不出孤儿工具卡。
         if (this.planToolCalls.delete(toolCallId)) return;
+        this.agentToolCalls.delete(toolCallId);
         this.emit({
           type: 'tool.upsert',
           turnId,
@@ -1241,6 +1285,9 @@ export class KimiKapAdapter implements EngineAdapter {
       }
       case 'compaction.started': {
         if (this.compactTurn === undefined && !this.active && !this.bgTurn) {
+          // compact 与 goal 续跑同属自发回合族（stopReason='background' 收尾）——
+          // 同样认领一个待接续结果（护 0，见 turn.started 分支注释）。
+          this.consumePendingCont();
           this.compactTurn = ++this.turnId;
           this.emit({ type: 'turn.started', turnId: this.compactTurn });
           this.emit({ type: 'session.status', status: 'running' });
@@ -1270,7 +1317,7 @@ export class KimiKapAdapter implements EngineAdapter {
             toolKind: 'other',
             status: 'completed',
           });
-          this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact' });
+          this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
         } else if (this.active) {
@@ -1302,7 +1349,7 @@ export class KimiKapAdapter implements EngineAdapter {
             toolKind: 'other',
             status: 'completed',
           });
-          this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact' });
+          this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
         } else if (type === 'compaction.blocked') {
@@ -1364,9 +1411,12 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   // -------------------------------------------------- subagent 可视化
-  // swarm/task 并行子代理 → 每人一张任务卡（TUI 网格的桌面等价物）：
   // spawned 开卡，自身流（assistant/thinking/工具）节流成卡内进度行，
   // completed/failed 收卡带结果摘要。复用 omp 子代理的 progress 卡机制。
+  // 卡的锚点分两类：前台单个 Agent 调用派生的子代理归并进父工具卡（一个
+  // 子代理一张卡，标题从「子代理 explore」升级为「explore · 任务描述」）；
+  // swarm 成员 / 后台 / 嵌套子代理各开独立的 subagent:<id> 任务卡（TUI
+  // 网格的桌面等价物）。归并判定详见 spawned 分支注释。
 
   private onSubagentLifecycle(type: string, p: Json): void {
     const id = String(p.subagentId ?? '');
@@ -1377,7 +1427,18 @@ export class KimiKapAdapter implements EngineAdapter {
       const name = String(p.subagentName ?? L('子代理', 'subagent'));
       const desc = p.description == null ? '' : String(p.description);
       const title = `${idx == null ? '' : `#${String(idx + 1).padStart(2, '0')} `}${name}${desc ? ` · ${desc}` : ''}`;
-      const view: SubagentView = { toolCallId: `subagent:${id}`, title, buf: '', lastEmit: 0 };
+      // 归并：前台、非 swarm 成员的子代理与发起它的 Agent 工具卡是同一件事
+      // （spawned 携 parentToolCallId 直指父调用，时序上必在 tool.result 之前）。
+      // 锚到父工具卡后，这条 upsert 只升级标题（子代理 explore → explore · 任务
+      // 描述），进度行、终态摘要、tool.result 全文此后都落在同一张卡上。
+      // 保持独立卡的情形：后台子代理（tool.result 先行返回 task 回执，子代理仍
+      // 长跑，收编会让已完结的卡复活）、swarm 成员（N 子代理共享同一
+      // parentToolCallId，需各自一卡）、嵌套子代理（父调用在另一子代理内部，
+      // 主时间线无此卡）、旧引擎（spawned 无 parentToolCallId）。
+      const parentTc = String(p.parentToolCallId ?? '');
+      const adopt =
+        idx == null && p.runInBackground !== true && parentTc !== '' && this.agentToolCalls.has(parentTc);
+      const view: SubagentView = { toolCallId: adopt ? parentTc : `subagent:${id}`, title, buf: '', lastEmit: 0 };
       this.subagents.set(id, view);
       this.emit({
         type: 'tool.upsert',
@@ -1480,6 +1541,76 @@ export class KimiKapAdapter implements EngineAdapter {
       emitNow();
     } else if (!view.pending) {
       view.pending = setTimeout(emitNow, SUBAGENT_PROGRESS_THROTTLE_MS - elapsed);
+    }
+  }
+
+  // -------------------------------------------------- 后台任务挂起账本
+  // background.task.*（KAP 精确链路）→ bgAlive/pendingCont 计数；「消停」判定
+  // 与完成语义延迟的契约见 types.ts background.status / turn.ended.backgroundPending。
+
+  /** started → alive+1；terminated → alive−1（已为 0 则不减 —— 引擎重启遗留的
+   *  幽灵任务等 terminated 没有对应 started，照减会变负，事件本身就是「有任务
+   *  存在过」的证据），两种路径 pendingCont 都恰好 +1。计数每次变化广播快照。 */
+  private onBackgroundTask(type: string, p: Json): void {
+    if (type === 'background.task.started') {
+      this.bgAlive += 1;
+      this.emitBackgroundStatus('started');
+      return;
+    }
+    if (this.bgAlive > 0) this.bgAlive -= 1;
+    this.bumpPendingCont();
+    // 载荷 { info: TaskInfo }（kimi-code taskInfoSchema 核实）——description 作标题。
+    const info = (p.info ?? {}) as Json;
+    this.emitBackgroundStatus('terminated', info.description == null ? undefined : String(info.description));
+  }
+
+  /** pendingCont +1 并（重）启动兜底定时器 —— 结果接续回合理应尽快自起认领。 */
+  private bumpPendingCont(): void {
+    this.pendingCont += 1;
+    this.clearPendingTimer();
+    this.pendingTimer = setTimeout(() => {
+      this.pendingTimer = undefined;
+      if (this.pendingCont <= 0) return;
+      const pending = this.pendingCont;
+      this.pendingCont = 0;
+      log.warn('engine.kimi', 'background continuation never started — pending count reset', { sessionId: this.sessionId, pending });
+      this.emitBackgroundStatus('timeout');
+    }, BG_PENDING_TIMEOUT_MS);
+    this.pendingTimer.unref?.();
+  }
+
+  /** 引擎自发回合开始 = 认领一个待接续结果（护 0：goal 续跑/compact 同族
+   *  回合与后台任务无关时也照路过，减到 0 为止 —— 接受这种近似）。 */
+  private consumePendingCont(): void {
+    if (this.pendingCont <= 0) return;
+    this.pendingCont -= 1;
+    if (this.pendingCont === 0) this.clearPendingTimer();
+  }
+
+  /** 引擎（重）连握手完成 = 新事件代际：账本归零并广播 reset 自愈渲染层。 */
+  private resetBackgroundLedger(): void {
+    this.bgAlive = 0;
+    this.pendingCont = 0;
+    this.clearPendingTimer();
+    this.emitBackgroundStatus('reset');
+  }
+
+  /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
+  private hasBackgroundPending(): boolean {
+    return this.bgAlive > 0 || this.pendingCont > 0;
+  }
+
+  private emitBackgroundStatus(
+    change: Extract<EngineEvent, { type: 'background.status' }>['change'],
+    title?: string,
+  ): void {
+    this.emit({ type: 'background.status', change, alive: this.bgAlive, pending: this.pendingCont, title });
+  }
+
+  private clearPendingTimer(): void {
+    if (this.pendingTimer) {
+      clearTimeout(this.pendingTimer);
+      this.pendingTimer = undefined;
     }
   }
 

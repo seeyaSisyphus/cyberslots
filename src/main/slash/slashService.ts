@@ -43,10 +43,11 @@
  * 同名同类去重：项目级优先于全局（覆盖语义）；多级项目目录近 cwd 者优先。
  */
 
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
+import { app } from 'electron';
 
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
@@ -59,6 +60,63 @@ const SKIP_DESCEND = new Set(['references', 'scripts', 'assets', 'node_modules']
 const MAX_DEPTH = 2;
 /** 项目级目录链级数上限（git 根 → cwd 通常 1-3 级，防御过深嵌套拖慢扫描）。 */
 const MAX_PROJECT_LEVELS = 6;
+
+/** Claude Code 内置斜杠能力缓存（来自真实 init.slash_commands / commands.update），
+ *  避免把引擎内置项写死在代码里。首次需要 Claude 会话 init 后生成。 */
+let claudeBuiltinFallback: SlashItem[] = [];
+
+function claudeBuiltinCachePath(): string {
+  return join(app.getPath('userData'), 'claude-slash-cache.json');
+}
+
+function loadClaudeBuiltinCache(): SlashItem[] {
+  try {
+    const raw = readFileSync(claudeBuiltinCachePath(), 'utf8');
+    const arr: unknown = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr.filter(
+      (x): x is SlashItem =>
+        !!x &&
+        typeof (x as SlashItem).name === 'string' &&
+        typeof (x as SlashItem).description === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveClaudeBuiltinCache(items: SlashItem[]): void {
+  try {
+    const p = claudeBuiltinCachePath();
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify(items, null, 2), 'utf8');
+  } catch {
+    // 缓存失败不阻断斜杠菜单；下次 init 会再尝试。
+  }
+}
+
+/** 从引擎推送的 Claude 命令里提取“本地扫描找不到”的内置项，并落盘缓存。 */
+function cacheClaudeBuiltins(all: SlashItem[], pushed: SlashCommandInfo[]): void {
+  const local = new Set(all.map((i) => i.name.toLowerCase()));
+  const builtins: SlashItem[] = [];
+  for (const c of pushed) {
+    const name = (c.name ?? '').trim();
+    if (!name) continue;
+    const bare = name.replace(/^skill:/i, '');
+    if (local.has(name.toLowerCase()) || local.has(bare.toLowerCase())) continue;
+    builtins.push({
+      name,
+      description: c.description ?? c.hint ?? '',
+      kind: 'builtin',
+      scope: 'global',
+      engine: 'claude',
+      path: '',
+    });
+  }
+  if (!builtins.length) return;
+  claudeBuiltinFallback = builtins;
+  saveClaudeBuiltinCache(builtins);
+}
 
 interface Root {
   dir: string;
@@ -182,6 +240,18 @@ export async function listSlashItems(
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(item);
+  }
+  // Claude 内置斜杠能力的动态 fallback：真实 init 推送后缓存，
+  // 本地扫描项或引擎推送同名项优先。
+  if (engine === 'claude') {
+    if (pushed?.length) cacheClaudeBuiltins(all, pushed);
+    if (!claudeBuiltinFallback.length) claudeBuiltinFallback = loadClaudeBuiltinCache();
+    const shownNames = new Set(out.map((i) => i.name.toLowerCase()));
+    for (const item of claudeBuiltinFallback) {
+      if (shownNames.has(item.name.toLowerCase())) continue;
+      shownNames.add(item.name.toLowerCase());
+      out.push(item);
+    }
   }
   // 引擎推送的命令：用全生态扫描索引回贴来源后并入（未命中保留 builtin）。
   if (pushed?.length) appendEnrichedPushed(out, all, pushed, engine);

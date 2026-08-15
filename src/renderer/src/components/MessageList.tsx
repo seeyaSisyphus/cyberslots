@@ -11,7 +11,7 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
@@ -19,6 +19,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
 import { BrandSpinner } from './brand';
+import { buildTurnConclusions } from './turnConclusion';
 
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
@@ -198,12 +199,17 @@ export default function MessageList({
   // 转写期发送在途/steer 期流仍活动，两种场景都要能看到转写进度。
   const vision = useChatStore((s) => s.visionProgress[sessionId]);
   const items = foldFinishedTurns(buildStream(messages), messages);
+  const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   return (
     <>
       {items.map((it) =>
         it.type === 'msg' ? (
           <div key={it.msg.id} data-msg-id={it.msg.id}>
-            <MessageItem msg={it.msg} sessionId={sessionId} />
+            <MessageItem
+              msg={it.msg}
+              sessionId={sessionId}
+              conclusionText={it.msg.kind === 'turn_end' ? (turnConclusions.get(it.msg.id) ?? '') : undefined}
+            />
           </div>
         ) : it.type === 'tools' ? (
           <div key={it.id} data-msg-id={it.entries[0]!.id}>
@@ -215,7 +221,7 @@ export default function MessageList({
           </div>
         ),
       )}
-      {vision && <VisionIndicator done={vision.done} total={vision.total} startedAt={vision.startedAt} />}
+      {vision && <VisionIndicator done={vision.done} total={vision.total} startedAt={vision.startedAt} imageIndex={vision.imageIndex} text={vision.text} />}
       {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !hasVisibleActivity(messages) && <ActivityIndicator />}
     </>
   );
@@ -547,22 +553,41 @@ function ActivityIndicator(): JSX.Element {
 }
 
 /** 视觉转写进行态指示（用户知情）：主进程 vision.progress 事件驱动，
- *  显示逐图进度与已等时长；转写发生在引擎开跑前（prompt 在途）或
+ *  显示逐图进度与已用时（视觉模型响应耗时）；转写发生在引擎开跑前（prompt 在途）或
  *  steer 注入前，此前整段窗口只有一句 "Working…"，大图转写 30s+ 时
- *  用户无从得知在等什么。秒数本地 1s 自增（startedAt 由 store 锚定）。 */
-function VisionIndicator({ done, total, startedAt }: { done: number; total: number; startedAt: number }): JSX.Element {
+ *  用户无从得知在等什么。秒数本地 1s 自增（startedAt 由 store 锚定）。
+ *  text = 视觉模型流式输出的实时快照：指示行下方滚动预览、自动贴底；
+ *  多图并发时显示最近产出增量的那张图（imageIndex 0 基，多图时标注图序）。 */
+function VisionIndicator({ done, total, startedAt, imageIndex, text }: { done: number; total: number; startedAt: number; imageIndex?: number; text?: string }): JSX.Element {
   const t = useT();
   const [, setTick] = useState(0);
+  const streamRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const timer = setInterval(() => setTick((n) => n + 1), 1000);
     return () => clearInterval(timer);
   }, []);
+  // 流式预览自动贴底跟随最新输出。
+  useEffect(() => {
+    const el = streamRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [text]);
   const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
   return (
-    <div className="flex items-baseline gap-1.5 text-ui">
-      {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ shimmer 文案 */}
-      <BrandSpinner size={14} className="self-center" />
-      <span className="shimmer-text font-medium">{t('visionTranscribing', { done, total, sec })}</span>
+    <div className="flex flex-col gap-1">
+      <div className="flex items-baseline gap-1.5 text-ui">
+        {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ shimmer 文案 */}
+        <BrandSpinner size={14} className="self-center" />
+        <span className="shimmer-text font-medium">{t('visionTranscribing', { done, total, sec })}</span>
+      </div>
+      {text ? (
+        <div
+          ref={streamRef}
+          className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-bg-panel px-2 py-1.5 font-mono text-[11px] leading-[1.5] text-ink-soft"
+        >
+          {imageIndex !== undefined && total > 1 ? `【图片 ${imageIndex + 1}】` : ''}
+          {text}
+        </div>
+      ) : null}
     </div>
   );
 }

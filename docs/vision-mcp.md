@@ -53,7 +53,7 @@
      与长达 10 分钟的回合重试）。
 5. **过程状态提示（用户知情）**：转写开始/逐图完成经 `vision.progress`
    事件推渲染层（瞬态、不进消息流），消息流末尾显示
-   「正在转写图片 done/total（视觉模型，已等 Ns）…」（BrandSpinner + shimmer，
+   「正在转写图片 done/total（视觉模型响应中，已用时 Ns）…」（BrandSpinner + shimmer，
    替代此前整段窗口只有一句 "Working…"）；prompt/steer/斜杠命令/技能全链路
    覆盖（当条消息图片与历史补注图片两批合计计数）。deadline 降级与部分失败
    额外落一条**会话内 system 公告**（用户气泡仍显示原图，不公告用户无从得知

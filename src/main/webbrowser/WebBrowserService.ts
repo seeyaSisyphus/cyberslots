@@ -1,0 +1,1733 @@
+/**
+ * WebBrowserService — 内置浏览器内核（V1.5 多 tab）。
+ *
+ * 对应方案 §4/§8 各节。核心不变量：
+ *  - 每个 sessionId 一个 WebGroup（视图组），组内 WebTab 各持一个 WebContentsView
+ *  - 一个时刻只挂载活动 tab 的 view（主窗 dock 或 popup）；后台 tab 保留 WCV 实例
+ *    但不挂载（backgroundThrottling 限流）；冻结 tab 的 view 已销毁，激活时惰性重建
+ *  - 可见 view 有界、隐藏 view 恒 {0,0,0,0}（dock 内隐藏 = setBounds 归零，不 removeChildView）
+ *  - 任何渲染层 overlay 打开 → 渲染层报 null bounds → 全部归零（airspace，附录 E/P1 实测）
+ *
+ * 生命周期：createWindow 后 attach(win)；app quit 前 dispose()。
+ * IPC 注册在文件底部 registerWebBrowserIpc（由 main/ipc.ts 调用）。
+ */
+import {
+  BrowserWindow, ipcMain, net, screen, session, shell,
+  WebContentsView,
+} from 'electron';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { IPC } from '../../shared/ipc';
+import type {
+  WebAnnotation, WebAnnotationEvent, WebBrowserSettings, WebConsoleEntry, WebDebugSnapshot,
+  WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
+  WebShortcutEvent, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
+} from '../../shared/webBrowser';
+import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
+import type { SettingsStore } from '../config/settings';
+import { log } from '../log/logger';
+import { chromeFor, resolveMode } from '../windowTheme';
+import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
+import { listUrls as poolListUrls, noteUrl as poolNoteUrl } from './urlPool';
+import { ANNOTATION_LAYER_SRC } from './annotationLayer';
+import { builtinTargetId } from '../browser/builtinCdpBridge';
+import { WebPasswordStore } from './passwordStore';
+
+/** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
+ *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
+interface WebTab {
+  id: string;
+  view: WebContentsView | null;
+  frozen: boolean;
+  status: WebViewState['status'];
+  url: string;
+  title: string;
+  errorCode?: number;
+  errorText?: string;
+  certError?: WebTrustedCert;
+  ownership: WebUrlOwnership;
+  annotating: boolean;
+  /** 内存态 console error 环形缓冲（最多 20 条） */
+  consoleErrors: string[];
+  /** 内存态网络错误环形缓冲（最多 20 条；4xx/5xx/连接失败，URL 已剥 query/hash） */
+  netErrors: string[];
+  /** 全级别 console 环形缓冲（最多 300 条，text 截 1KB；调试抽屉数据源） */
+  consoleLog: WebConsoleEntry[];
+  /** console 条目 id 自增器 */
+  consoleSeq: number;
+  /** CDP Network 捕获环形缓冲（最多 100 条；调试抽屉数据源） */
+  netLog: WebNetworkEntry[];
+  /** requestId → mimeType（responseReceived 暂存，loadingFinished 判文本类后删除） */
+  netMime: Map<string, string>;
+  /** 调试抽屉增量推送开关（渲染层打开抽屉时置真；切 tab 跟随到新的活动 tab） */
+  debugWatch: boolean;
+  /** 调试事件增量待发缓冲（300ms 节流 flush 成 webDebugEvent） */
+  debugPending: { console: WebConsoleEntry[]; network: WebNetworkEntry[] };
+  debugFlushTimer: ReturnType<typeof setTimeout> | null;
+  /** DOM 拾取挂起中的 promise（webDomPick；注入层回包/取消/超时/销毁时兑现） */
+  domPickPending: { resolve: (r: WebDomPickResult | null) => void } | null;
+  domPickTimer: ReturnType<typeof setTimeout> | null;
+  dead: boolean;
+  devtoolsOpen: boolean;
+  /** 最近激活时刻（组内 LRU 自动冻结的受害序；永不冻活动 tab） */
+  lastActiveAt: number;
+  /* CDP 批注管线 */
+  dbg: Electron.Debugger | null;
+  mainFrameId: string | null;
+  isoContextId: number | null;
+}
+
+/** 会话级视图组：一组 tab + 挂载/弹出/布局状态。一个时刻只挂载活动 tab 的 view。 */
+interface WebGroup {
+  sessionId: string;
+  root: string;
+  partition: string;
+  tabs: WebTab[];
+  activeTabId: string;
+  /** tab id 自增器 */
+  tabSeq: number;
+  /** dock 区最近上报的布局矩形（切 tab/冻结重建时重放给新挂载的 view） */
+  dockRect: Electron.Rectangle | null;
+  /** 活动 view 当前可见（dockRect 非空且未弹出） */
+  visible: boolean;
+  narrowViewport: boolean;
+  viewportPreset: WebViewportPreset;
+  /** 调试抽屉开关心愿（切 tab 时把 debugWatch 迁移到新活动 tab） */
+  debugWatchWanted: boolean;
+  /** V1b 弹出态：活动 tab 的 view 迁挂在 popup BrowserWindow 上（dock bounds 同步暂停）。
+   *  多 tab × popup 语义 V1.5 不碰（§4）：popup 只承载弹出时的活动 tab。 */
+  popped: boolean;
+  popup: BrowserWindow | null;
+}
+
+const OFF = { x: 0, y: 0, width: 0, height: 0 };
+/** 弹出窗自绘工具条（chrome bar）高度（DIP）：view 铺在工具条以下区域。 */
+const POPUP_CHROME_H = 36;
+
+export class WebBrowserService {
+  private win: BrowserWindow | null = null;
+  private groups = new Map<string, WebGroup>();
+  /** agent CDP 桥的目标集变化回调（BuiltinBrowserHost 注册；null = 桥未启动）。 */
+  private agentTargetsNotify: (() => void) | null = null;
+  /** agent CDP 事件订阅（webContentsId → 回调集；桥每页面会话一条，扇出转发）。 */
+  private readonly agentCdpSubs = new Map<number, Set<(method: string, params: unknown) => void>>();
+  /** 密码管理器（V2）：捕获/填充/确认闸全在里面；send 复用主窗推送，开关跟 settings 走。 */
+  readonly passwords = new WebPasswordStore({
+    send: (channel, payload) => this.send(channel, payload),
+    enabled: () => this.cfg().passwordManager,
+  });
+
+  constructor(private settings: SettingsStore) {}
+
+  attach(win: BrowserWindow): void { this.win = win; }
+
+  private send(channel: string, payload: unknown): void {
+    if (this.win && !this.win.isDestroyed()) this.win.webContents.send(channel, payload);
+  }
+
+  private cfg(): WebBrowserSettings { return this.settings.get().browser; }
+
+  // ---------- partition / session ----------
+
+  /** 工程级 partition 名（persist:browser-<sha1(root) 前 16 位>）；空 root 归 global 桶。 */
+  private projectPartition(root: string): string {
+    const h = createHash('sha1').update(root || 'global').digest('hex').slice(0, 16);
+    return `persist:browser-${h}`;
+  }
+
+  private partitionFor(sessionId: string, root: string): string {
+    if (this.cfg().partitionScope === 'session') return `persist:browser-s-${sessionId}`;
+    return this.projectPartition(root);
+  }
+
+  private sessionFor(partition: string): Electron.Session {
+    const ses = session.fromPartition(partition);
+    const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean };
+    if (!anyS.__csPermBound) {
+      anyS.__csPermBound = true;
+      ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+      ses.setPermissionCheckHandler(() => false);
+      ses.setDevicePermissionHandler(() => false);
+    }
+    if (!anyS.__csNetBound) {
+      anyS.__csNetBound = true;
+      // 网络错误捕获：partition 级挂一次，按 webContentsId 路由到对应 tab。
+      // 只进内存环形缓冲（一键反馈给 agent 用），不落盘不进日志。
+      const record = (webContentsId: number | undefined, entry: string): void => {
+        if (!webContentsId) return;
+        for (const g of this.groups.values()) {
+          const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === webContentsId);
+          if (!tab) continue;
+          if (tab.netErrors[tab.netErrors.length - 1] === entry) return; // 连续重试去重
+          tab.netErrors.push(entry);
+          if (tab.netErrors.length > 20) tab.netErrors.shift();
+          this.pushState(g);
+          return;
+        }
+      };
+      const fmt = (method: string, url: string, why: string): string | null => {
+        const m = url.match(/^(https?:\/\/[^/?#]+)([^?#]*)/);
+        if (!m) return null; // 只记 http(s)；ws/data 等跳过
+        return `${method} ${m[1]}${m[2] || '/'} — ${why}`.slice(0, 500);
+      };
+      ses.webRequest.onErrorOccurred((d) => {
+        if (d.error === 'net::ERR_ABORTED') return; // 主动取消/导航覆盖，非错误
+        const entry = fmt(d.method, d.url, d.error);
+        if (entry) record(d.webContentsId, entry);
+      });
+      ses.webRequest.onCompleted((d) => {
+        if (d.statusCode < 400) return;
+        const entry = fmt(d.method, d.url, String(d.statusCode));
+        if (entry) record(d.webContentsId, entry);
+      });
+    }
+    return ses;
+  }
+
+  // ---------- 状态推送 ----------
+
+  /** 活动 tab（不变量：组存活期间 tabs 恒非空——最后一个 tab 关闭 = 组销毁）。 */
+  private activeTab(g: WebGroup): WebTab {
+    const tab = g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0];
+    if (!tab) throw new Error('web group without tabs');
+    return tab;
+  }
+
+  /** 全量状态 = 活动 tab 的同名状态 + 组内 tab 摘要列表（rail 数据源）。 */
+  private buildState(g: WebGroup): WebViewState {
+    const tab = this.activeTab(g);
+    const nav = tab.view?.webContents.navigationHistory;
+    return {
+      sessionId: g.sessionId,
+      status: tab.status,
+      url: tab.url,
+      title: tab.title,
+      canBack: nav?.canGoBack() ?? false,
+      canForward: nav?.canGoForward() ?? false,
+      errorCode: tab.errorCode,
+      errorText: tab.errorText,
+      certError: tab.certError,
+      annotating: tab.annotating,
+      consoleErrorCount: tab.consoleErrors.length,
+      netErrorCount: tab.netErrors.length,
+      narrowViewport: g.narrowViewport,
+      viewportPreset: g.viewportPreset,
+      visible: g.visible,
+      popped: g.popped,
+      ownership: tab.ownership,
+      annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
+      devtoolsOpen: tab.devtoolsOpen,
+      tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen })),
+      activeTabId: g.activeTabId,
+    };
+  }
+
+  private pushState(g: WebGroup): void {
+    const state = this.buildState(g);
+    this.send(IPC.webEvent, state);
+    // 弹出态：chrome 工具条页订阅同一份状态（地址栏/导航钮/批注钮同步）
+    if (g.popup && !g.popup.isDestroyed()) g.popup.webContents.send(IPC.webEvent, state);
+    this.agentTargetsNotify?.(); // agent CDP 桥：活动 tab 集/标题/URL 可能已变（桥侧 diff，廉价幂等）
+  }
+
+  private pushOff(sessionId: string): void {
+    this.send(IPC.webEvent, { ...WEB_VIEW_OFF, sessionId });
+    this.agentTargetsNotify?.(); // 组销毁 → 桥侧摘目标
+  }
+
+  // ---------- group / tab 生命周期 ----------
+
+  private createGroup(sessionId: string, url: string, root: string): WebGroup {
+    const partition = this.partitionFor(sessionId, root);
+    const g: WebGroup = {
+      sessionId, root, partition,
+      tabs: [], activeTabId: '', tabSeq: 0,
+      dockRect: null, visible: false, narrowViewport: false,
+      viewportPreset: this.cfg().viewportDefault,
+      debugWatchWanted: false, popped: false, popup: null,
+    };
+    this.groups.set(sessionId, g);
+    this.newTab(g, url);
+    log.info('web.view', 'group created', { sessionId, partition, url });
+    return g;
+  }
+
+  /** 建 tab 的 WebContentsView（出生即隐藏，等挂载 + 渲染层报 bounds）。 */
+  private buildView(g: WebGroup, tab: WebTab): WebContentsView {
+    const view = new WebContentsView({
+      webPreferences: {
+        session: this.sessionFor(g.partition),
+        sandbox: true,
+        contextIsolation: true,
+        nodeIntegration: false,
+        spellcheck: false,
+        backgroundThrottling: true,
+        // 密码管理器（V2）独立 preload 通道：只做表单字段捕获/填充，不读页面内容。
+        // external 站点同样生效（企业 SSO 多在 external）——与批注的「external
+        // 收紧」（仅框选截图）不冲突：那是内容采集，本通道只碰 input 值。
+        // 沙箱渲染进程不支持 ESM preload，故用 CJS 产物（electron.vite.config 双格式输出）。
+        preload: join(import.meta.dirname, '../preload/webview.cjs'),
+      },
+    });
+    view.setBackgroundColor('#00000000');
+    view.setBounds(OFF);
+    this.wireWebContents(g, tab, view);
+    // 调试捕获（console 全级别 + CDP Network）：建 view 即 best-effort 挂 debugger
+    // （ensureDebugger 内含 Network.enable），失败静默——调试抽屉显示空。
+    // 与批注共用同一 tab.dbg，批注的懒挂路径幂等复用，既有链路不变。
+    void this.ensureDebugger(g, tab).catch(() => { /* best-effort */ });
+    return view;
+  }
+
+  /** 指定 tab 加载 URL（面板导航 / 新 tab 首载 / 冻结重建 / window.open 回退共用）。 */
+  private loadTabUrl(g: WebGroup, tab: WebTab, rawUrl: string): void {
+    const target = normalizeNavUrl(rawUrl);
+    if (!target || !tab.view || tab.dead) return;
+    tab.status = 'loading';
+    tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
+    this.pushState(g);
+    log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target });
+    void tab.view.webContents.loadURL(target).catch((err: unknown) => {
+      log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target }, err);
+    });
+  }
+
+  /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
+  private newTab(g: WebGroup, url: string): WebTab | null {
+    if (g.tabs.length >= (this.cfg().tabLimit || 8)) {
+      log.warn('web.tab', 'tab limit reached', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
+      return null;
+    }
+    const tab: WebTab = {
+      id: `tab-${++g.tabSeq}`, view: null, frozen: false,
+      status: 'ready', url: '', title: '', ownership: 'external',
+      annotating: false, consoleErrors: [], netErrors: [],
+      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
+      debugWatch: false, debugPending: { console: [], network: [] }, debugFlushTimer: null,
+      domPickPending: null, domPickTimer: null,
+      dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
+      dbg: null, mainFrameId: null, isoContextId: null,
+    };
+    g.tabs.push(tab);
+    tab.view = this.buildView(g, tab);
+    log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url });
+    this.activateTab(g.sessionId, tab.id); // 内含挂载 / enforceTabLru / pushState
+    if (url) this.loadTabUrl(g, tab, url);
+    return tab;
+  }
+
+  /**
+   * 激活 tab：旧 view removeChildView → 新 view addChildView 并重放 dockRect/popup fit
+   * （§4 多 tab：一个时刻只挂载活动 tab 的 view）。冻结 tab 先惰性重建 view 并加载
+   * 记录的 url。切出 tab 的批注模式直接取消（最简单语义），debugWatch 跟随新 tab。
+   */
+  activateTab(sessionId: string, tabId: string): void {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab) return;
+    if (tab.id === g.activeTabId && !tab.frozen) return;
+    const prev = this.activeTab(g);
+    if (prev && prev.id !== tab.id) {
+      if (prev.annotating) {
+        prev.annotating = false;
+        void this.evalInLayer(g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setActive(false)').catch(() => undefined);
+      }
+      this.resolveDomPick(prev, null); // 挂起中的 DOM 拾取随切 tab 兑现 null
+      prev.debugWatch = false;
+      prev.debugPending = { console: [], network: [] };
+      if (prev.debugFlushTimer) { clearTimeout(prev.debugFlushTimer); prev.debugFlushTimer = null; }
+      this.unmountTab(g, prev);
+    }
+    g.activeTabId = tab.id;
+    tab.lastActiveAt = Date.now();
+    if (tab.frozen) {
+      // 冻结重建：view 已销毁，惰性重建并加载记录的 url（§4 后台 tab 冻结恢复）
+      tab.frozen = false;
+      tab.status = 'ready';
+      tab.view = this.buildView(g, tab);
+      this.mountTab(g, tab);
+      if (tab.url) this.loadTabUrl(g, tab, tab.url);
+    } else {
+      this.mountTab(g, tab);
+    }
+    tab.debugWatch = g.debugWatchWanted;
+    this.enforceTabLru(g);
+    this.pushState(g);
+    log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
+  }
+
+  /** 切到相邻 tab（冻结/关闭活动 tab 前用）：优先右侧，其次左侧。 */
+  private activateNeighbor(g: WebGroup, tab: WebTab): void {
+    const i = g.tabs.findIndex((t) => t.id === tab.id);
+    const next = g.tabs[i + 1] ?? g.tabs[i - 1];
+    if (next) this.activateTab(g.sessionId, next.id);
+  }
+
+  /** 新建 tab（webTabNew；url 缺省 = 空白 tab 等地址栏输入）。 */
+  tabNew(sessionId: string, url?: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    this.newTab(g, url ?? '');
+  }
+
+  /** 关闭 tab（webTabClose）：关活动 tab 先切相邻；最后一个 = 视图回 off（等同原 destroyView 效果）。 */
+  tabClose(sessionId: string, tabId: string): void {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab) return;
+    if (g.tabs.length <= 1) { this.close(sessionId); return; }
+    if (tab.id === g.activeTabId) this.activateNeighbor(g, tab);
+    this.destroyView(g, tab);
+    g.tabs = g.tabs.filter((t) => t.id !== tabId);
+    this.pushState(g);
+    log.info('web.tab', 'tab closed', { sessionId, tabId });
+  }
+
+  /** 冻结/解冻 tab（webTabFreeze）：冻结 = 销毁 view 保留 tab（记 url/title），激活时惰性重建；
+   *  解冻 = 激活（走惰性重建路径）。冻结活动 tab 先切相邻 tab；单 tab 拒绝（≈ 关闭视图）。 */
+  setTabFrozen(sessionId: string, tabId: string, frozen: boolean): void {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab) return;
+    if (!frozen) { this.activateTab(sessionId, tabId); return; }
+    if (tab.frozen) return;
+    if (tab.id === g.activeTabId) {
+      if (g.tabs.length < 2) return;
+      this.activateNeighbor(g, tab);
+    }
+    this.freezeTab(g, tab);
+    this.pushState(g);
+  }
+
+  /** 销毁 view 保留 tab 条目（url/title 留作 rail 展示与重建加载）。永不冻活动 tab。 */
+  private freezeTab(g: WebGroup, tab: WebTab): void {
+    if (tab.id === g.activeTabId || tab.frozen) return;
+    tab.annotating = false;
+    tab.devtoolsOpen = false;
+    tab.dead = false;
+    this.destroyView(g, tab);
+    tab.frozen = true;
+    log.info('web.tab', 'tab frozen', { sessionId: g.sessionId, tabId: tab.id });
+  }
+
+  /** 组内 LRU（§4 资源纪律）：存活（非冻结）view 数 ≤ viewLruLimit，
+   *  超出自动冻结最久未活动的后台 tab（永不冻活动 tab）。 */
+  private enforceTabLru(g: WebGroup): void {
+    const limit = this.cfg().viewLruLimit || 3;
+    for (;;) {
+      const alive = g.tabs.filter((t) => !t.frozen);
+      if (alive.length <= limit) return;
+      const victim = alive
+        .filter((t) => t.id !== g.activeTabId)
+        .sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
+      if (!victim) return;
+      this.freezeTab(g, victim);
+    }
+  }
+
+  /** 挂载 tab 的 view 到当前宿主（主窗 dock 或 popup）并重放布局。 */
+  private mountTab(g: WebGroup, tab: WebTab): void {
+    const view = tab.view;
+    if (!view) return;
+    if (g.popped && g.popup && !g.popup.isDestroyed()) {
+      g.popup.contentView.addChildView(view);
+      this.fitPopup(g); // P3 实证①：迁移后必须立即 setBounds
+    } else if (this.win && !this.win.isDestroyed()) {
+      this.win.contentView.addChildView(view);
+      view.setBounds(g.dockRect ?? OFF);
+      g.visible = g.dockRect !== null;
+    } else {
+      g.visible = false;
+    }
+    view.webContents.setBackgroundThrottling(false);
+    this.applyViewport(g);
+  }
+
+  /** 卸载 tab 的 view（WCV 实例保留不挂载，backgroundThrottling 限流）。 */
+  private unmountTab(g: WebGroup, tab: WebTab): void {
+    const view = tab.view;
+    if (!view) return;
+    try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
+    try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
+    view.webContents.setBackgroundThrottling(true);
+  }
+
+  /** 销毁 tab 的 view（冻结/关 tab/崩溃重建/组销毁共用）：
+   *  CDP detach、定时器清、挂起拾取兑现 null、摘挂载、关 webContents。 */
+  private destroyView(g: WebGroup, tab: WebTab): void {
+    const wcId = tab.view?.webContents.id;
+    try { if (tab.dbg?.isAttached()) tab.dbg.detach(); } catch { /* noop */ }
+    tab.dbg = null; tab.mainFrameId = null; tab.isoContextId = null;
+    if (wcId !== undefined) this.agentCdpSubs.delete(wcId); // 桥的页面会话订阅随 view 销毁
+    if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
+    tab.debugPending = { console: [], network: [] };
+    this.resolveDomPick(tab, null); // 挂起中的 DOM 拾取随视图销毁兑现 null
+    const view = tab.view;
+    tab.view = null;
+    if (!view) return;
+    try { view.webContents.close(); } catch { /* noop */ }
+    try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
+    try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
+  }
+
+  /** 崩溃/unresponsive 后原地重建：销毁 view 重开，保留 URL（活动 tab 重挂载）。 */
+  private recreateTab(g: WebGroup, tab: WebTab): void {
+    const url = tab.url;
+    const wasActive = tab.id === g.activeTabId;
+    this.destroyView(g, tab);
+    tab.status = 'ready';
+    tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
+    tab.annotating = false;
+    tab.dead = false;
+    tab.devtoolsOpen = false;
+    tab.frozen = false;
+    tab.view = this.buildView(g, tab);
+    if (wasActive) {
+      this.mountTab(g, tab);
+      tab.debugWatch = g.debugWatchWanted;
+    }
+    if (url) this.loadTabUrl(g, tab, url);
+    this.pushState(g);
+    log.info('web.view', 'tab recreated after crash', { sessionId: g.sessionId, tabId: tab.id, url });
+  }
+
+  private wireWebContents(g: WebGroup, tab: WebTab, view: WebContentsView): void {
+    const wc = view.webContents;
+    const id = g.sessionId;
+
+    const syncNav = (): void => {
+      tab.url = wc.getURL();
+      tab.title = wc.getTitle();
+      const prevOwnership = tab.ownership;
+      tab.ownership = classifyWebUrl(tab.url, g.root, this.cfg().ownershipRules);
+      this.pushState(g);
+      // 外部站点注入收紧（V1.5 二档）：归属翻转时给常驻注入层重发模式标志（regionOnly），
+      // 不整页重载；跨文档导航的上下文重建由 did-stop-loading 的 rearmAnnotation 兜底。
+      if (tab.annotating && tab.ownership !== prevOwnership) this.pushAnnotateMode(g, tab);
+      if (tab.url) poolNoteUrl(g.root, tab.url);
+    };
+
+    wc.on('did-start-loading', () => {
+      tab.status = 'loading';
+      tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
+      this.pushState(g);
+    });
+    wc.on('did-stop-loading', () => {
+      if (tab.status === 'loading') tab.status = 'ready';
+      syncNav();
+      // 首载前被 applyViewport 红线守卫跳过的设备模拟，此处补应用（仅活动 tab 有效）
+      if (tab.id === g.activeTabId) this.applyViewport(g);
+      if (tab.annotating) void this.rearmAnnotation(g, tab);
+    });
+    wc.on('did-navigate', syncNav);
+    wc.on('did-navigate-in-page', syncNav);
+    wc.on('page-title-updated', (_e, title) => { tab.title = title; this.pushState(g); });
+    wc.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
+      if (!isMainFrame || code === -3) return; // -3 = ERR_ABORTED（用户主动停/跳转覆盖）
+      log.warn('web.nav', 'did-fail-load', { sessionId: id, code, desc });
+      tab.status = 'error';
+      tab.errorCode = code;
+      tab.errorText = desc;
+      this.pushState(g);
+    });
+    wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: wc.getURL() }));
+
+    wc.on('render-process-gone', (_e, details) => {
+      tab.dead = true;
+      tab.annotating = false;
+      tab.status = 'crashed';
+      tab.errorText = `render-process-gone: ${details.reason}`;
+      this.pushState(g);
+    });
+    wc.on('unresponsive', () => { tab.status = 'unresponsive'; this.pushState(g); });
+    wc.on('responsive', () => {
+      if (tab.status === 'unresponsive') { tab.status = 'ready'; this.pushState(g); }
+    });
+
+    // 证书错误：host+fingerprint pin 命中才放行；否则展示证书错误占位（§6.4）
+    wc.on('certificate-error', (event, url, error, certificate, callback, isMainFrame) => {
+      event.preventDefault();
+      const host = safeHost(url);
+      const trusted = this.cfg().trustedCerts ?? [];
+      const hit = trusted.find((t) => t.host === host && t.fingerprint === certificate.fingerprint);
+      if (hit) { callback(true); return; }
+      callback(false);
+      if (!isMainFrame) return;
+      tab.status = 'error';
+      tab.errorText = error;
+      tab.certError = { host, fingerprint: certificate.fingerprint };
+      this.pushState(g);
+    });
+
+    wc.on('console-message', (_e, level, message, line, sourceId) => {
+      // 全级别进调试抽屉缓冲（level 数字映射 0→log,1→info,2→warn,3→error，其余归 debug），
+      // 不按 ownership 区分（SIT/PRD 等外站调试是主场景）；发给 agent 前渲染层有确认闸。
+      const entry: WebConsoleEntry = {
+        id: ++tab.consoleSeq,
+        level: (['log', 'info', 'warn', 'error'] as const)[level] ?? 'debug',
+        text: String(message).slice(0, 1024),
+        source: sourceId ? `${sourceId}:${line}` : undefined,
+        ts: Date.now(),
+      };
+      tab.consoleLog.push(entry);
+      if (tab.consoleLog.length > 300) tab.consoleLog.shift();
+      this.debugPush(g, tab, 'console', entry);
+      if (level !== 3) return; // 以下保持原 error 级缓冲逻辑不变
+      tab.consoleErrors.push(`${message} (${sourceId}:${line})`.slice(0, 500));
+      if (tab.consoleErrors.length > 20) tab.consoleErrors.shift();
+      this.pushState(g);
+    });
+
+    // window.open / target=_blank 三分类（§8.1）：SSO 小窗放行 / 同源新 tab / 外部 → 系统浏览器
+    wc.setWindowOpenHandler(({ url, features }) => {
+      const target = normalizeNavUrl(url);
+      const looksSso = /auth|sso|login|oauth|saml|cas/i.test(url) && /width=\d{2,4},height=\d{2,4}/i.test(features);
+      if (looksSso) {
+        return {
+          action: 'allow' as const,
+          overrideBrowserWindowOptions: {
+            width: 520, height: 720, autoHideMenuBar: true,
+            // SSO 小窗同样是登录密码高发场景：挂同一个密码 preload（沙箱 + CJS 产物）
+            webPreferences: {
+              session: this.sessionFor(g.partition), sandbox: true, contextIsolation: true,
+              preload: join(import.meta.dirname, '../preload/webview.cjs'),
+            },
+          },
+        };
+      }
+      const classified = target ? classifyWebUrl(target, g.root, this.cfg().ownershipRules) : 'external';
+      if (target && sameOrigin(wc.getURL(), target)) {
+        // 同源 → 内置浏览器新 tab（§8.1 多 tab ready）；超限（tabLimit）回退当前 tab 导航
+        if (!this.newTab(g, target)) this.loadTabUrl(g, tab, target);
+        return { action: 'deny' as const };
+      }
+      if (classified === 'local') {
+        // 跨源的工程本地 URL（如另一 dev server 端口）：维持当前 tab 导航
+        if (target) this.loadTabUrl(g, tab, target);
+        return { action: 'deny' as const };
+      }
+      void shell.openExternal(url);
+      return { action: 'deny' as const };
+    });
+
+    // 键盘白名单（§8.2）：view 获焦时渲染层快捷键全失效，主进程 before-input-event 拦
+    wc.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      const mod = input.control || input.meta;
+      const key = input.key.toLowerCase();
+      if (mod) log.debug('web.key', 'mod keydown', { sessionId: id, key, shift: !!input.shift });
+      const emit = (k: WebShortcutEvent['key']): void => {
+        this.send(IPC.webShortcut, { sessionId: id, key: k });
+      };
+      if (mod && input.shift && key === 'i') { event.preventDefault(); this.toggleDevtools(id); return; }
+      if (mod && input.shift && key === 'a') { event.preventDefault(); void this.annotate(id, !tab.annotating); return; }
+      if (mod && key === 'l') { event.preventDefault(); emit('addressbar'); return; }
+      if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
+    });
+  }
+
+  // ---------- 公开操作 ----------
+
+  getState(sessionId: string): WebViewState {
+    const g = this.groups.get(sessionId);
+    return g ? this.buildState(g) : { ...WEB_VIEW_OFF, sessionId };
+  }
+
+  noteUrl(root: string, url: string): void { poolNoteUrl(root, url); }
+
+  async open(sessionId: string, url: string, root: string): Promise<void> {
+    const existing = this.groups.get(sessionId);
+    if (existing) {
+      if (url) this.navigate(sessionId, url);
+      this.pushState(existing);
+      return;
+    }
+    this.createGroup(sessionId, url, root);
+    this.evictLru(sessionId);
+  }
+
+  /** 地址栏导航 = 活动 tab 导航。 */
+  navigate(sessionId: string, url: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    if (tab.dead || tab.frozen) return;
+    this.loadTabUrl(g, tab, url);
+  }
+
+  goBack(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (g) this.activeTab(g).view?.webContents.navigationHistory.goBack();
+  }
+
+  goForward(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (g) this.activeTab(g).view?.webContents.navigationHistory.goForward();
+  }
+
+  reload(sessionId: string, hard: boolean): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    if (tab.dead) { this.recreateTab(g, tab); return; }
+    const wc = tab.view?.webContents;
+    if (!wc) return;
+    if (hard) void wc.session.clearCache().finally(() => wc.reloadIgnoringCache());
+    else wc.reload();
+  }
+
+  close(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    this.destroyGroup(g);
+    this.pushOff(sessionId);
+  }
+
+  private destroyGroup(g: WebGroup): void {
+    // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
+    try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
+    for (const tab of g.tabs) this.destroyView(g, tab);
+    g.tabs = [];
+    this.groups.delete(g.sessionId);
+  }
+
+  /** LRU：常驻组数超限销毁最久未用的（Map 插入序 ≈ 使用序，touch 时 bump 到尾部） */
+  private evictLru(keepSessionId: string): void {
+    const limit = this.cfg().viewLruLimit || 3;
+    for (const [id, g] of [...this.groups]) {
+      if (this.groups.size <= limit) break;
+      if (id === keepSessionId) continue;
+      this.destroyGroup(g);
+      this.pushOff(id);
+    }
+  }
+
+  /** 会话切换 bump LRU 使用序（Map 尾部 = 最近用）。 */
+  touch(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    this.groups.delete(sessionId);
+    this.groups.set(sessionId, g);
+  }
+
+  // ---------- bounds / 可见性（airspace §3.2） ----------
+
+  setBounds(sessionId: string, rect: Electron.Rectangle | null): void {
+    const g = this.groups.get(sessionId);
+    if (!g) {
+      log.warn('web.bounds', 'setBounds for unknown session (no view)', { sessionId });
+      return;
+    }
+    if (g.popped) return; // 弹出中：view 挂在 popup 窗口，dock 布局同步不适用
+    // 单可见不变量：给某会话设界 → 其余全部归零
+    for (const other of this.groups.values()) {
+      if (other.sessionId !== sessionId && other.visible) {
+        this.activeTab(other).view?.setBounds(OFF);
+        other.visible = false;
+      }
+    }
+    const tab = this.activeTab(g);
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      g.dockRect = null;
+      tab.view?.setBounds(OFF);
+      if (g.visible) log.debug('web.bounds', 'view hidden', { sessionId });
+      g.visible = false;
+      return;
+    }
+    const r = {
+      x: Math.round(rect.x), y: Math.round(rect.y),
+      width: Math.round(rect.width), height: Math.round(rect.height),
+    };
+    g.dockRect = r;
+    tab.view?.setBounds(r);
+    g.visible = true;
+    log.debug('web.bounds', 'setBounds', { sessionId, ...r });
+    const narrow = r.width < WEB_NARROW_VIEWPORT_PX;
+    if (narrow !== g.narrowViewport) { g.narrowViewport = narrow; this.pushState(g); }
+    this.applyViewport(g);
+  }
+
+  hideAll(): void {
+    for (const g of this.groups.values()) {
+      if (g.visible) { this.activeTab(g).view?.setBounds(OFF); g.visible = false; }
+    }
+  }
+
+  // ---------- 弹出模式（V1b §3.3）：活动 tab 的 WCV 在主窗 dock 与独立窗口间迁移 ----------
+
+  private popupSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  popToggle(sessionId: string, title?: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g || this.activeTab(g).dead) return;
+    if (g.popped) this.popIn(g);
+    else this.popOut(g, title);
+  }
+
+  /** 弹出窗置顶 pin（V1.5 §3.3）：状态存 BrowserWindow 实例（isAlwaysOnTop），默认关、
+   *  随 popup 关闭即丢、不落 settings。返回切换后的置顶态（无视图/未弹出恒 false）。 */
+  popupPin(sessionId: string): boolean {
+    const popup = this.groups.get(sessionId)?.popup;
+    if (!popup || popup.isDestroyed()) return false;
+    const next = !popup.isAlwaysOnTop();
+    popup.setAlwaysOnTop(next);
+    log.info('web.pop', 'always-on-top toggled', { sessionId, on: next });
+    return next;
+  }
+
+  /** popup 内 view 铺满工具条以下区域（顶部 36px 留给自绘 chrome 条）。 */
+  private fitPopup(g: WebGroup): void {
+    const popup = g.popup;
+    const view = this.activeTab(g)?.view;
+    if (!popup || popup.isDestroyed() || !view) return;
+    const b = popup.getContentBounds();
+    view.setBounds({ x: 0, y: POPUP_CHROME_H, width: b.width, height: Math.max(0, b.height - POPUP_CHROME_H) });
+  }
+
+  private popOut(g: WebGroup, title?: string): void {
+    const tab = this.activeTab(g);
+    const view = tab.view;
+    if (g.popped || !view || !this.win || this.win.isDestroyed()) return;
+    // 位置记忆 + 屏幕外校验（§3.3：外接显示器拔掉后不可见 → 回默认尺寸系统摆放）
+    const saved = this.cfg().popupBounds;
+    const clamped = saved ? clampRectToScreen(saved) : null;
+    // chrome 工具条页参数：语言/主题取设置快照（chrome 页内置小字典，不走渲染层 i18n）
+    const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
+    const mode = resolveMode(this.settings.get().themeMode);
+    const popup = new BrowserWindow({
+      ...(clamped ?? { width: 1120, height: 800 }),
+      autoHideMenuBar: true,
+      backgroundColor: chromeFor({ mode }).bg,
+      title: title?.trim() || tab.title || 'CyberSlots Browser',
+      show: false,
+      webPreferences: {
+        // 与主窗同款 preload / 隔离配置：chrome 页直接用 window.cyberslots.* 既有 API
+        preload: join(import.meta.dirname, '../preload/index.cjs'),
+        sandbox: false,
+        contextIsolation: true,
+        nodeIntegration: false,
+      },
+    });
+    this.win.contentView.removeChildView(view);
+    // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时
+    // 有概率连带 view 不再出新帧（弹窗全黑）。故先摘出待命，等 chrome 页 did-finish-load
+    // 后再挂入 + show；800ms 兜底直接挂（宁可冒黑屏险也不永隐）。
+    const fit = (): void => this.fitPopup(g);
+    g.popped = true;
+    g.popup = popup;
+    g.visible = false;
+    const query: Record<string, string> = { sessionId: g.sessionId, lang, theme: mode };
+    if (process.env.ELECTRON_RENDERER_URL) {
+      void popup.loadURL(`${process.env.ELECTRON_RENDERER_URL}/popup.html?${new URLSearchParams(query).toString()}`);
+    } else {
+      void popup.loadFile(join(import.meta.dirname, '../renderer/popup.html'), { query });
+    }
+    let attached = false;
+    const attachAndShow = (): void => {
+      if (attached || popup.isDestroyed()) return;
+      attached = true;
+      // 兜底窗口内若已切 tab（本 view 被卸载），挂载权归 mountTab，这里只负责 show
+      if (this.activeTab(g)?.view === view) {
+        try { popup.contentView.addChildView(view); } catch { /* noop */ }
+        fit(); // P3 实证①：迁移后 bounds 冻结在旧值，必须立即 setBounds 填满新宿主
+      }
+      popup.show();
+    };
+    popup.webContents.once('did-finish-load', attachAndShow);
+    setTimeout(attachAndShow, 800);
+    popup.on('resize', () => { fit(); this.savePopupBounds(popup); });
+    popup.on('move', () => this.savePopupBounds(popup));
+    // 用户点 X 关 popup = 回嵌 dock（不销毁页面）；destroy() 不触发 close（destroyGroup 路径）
+    popup.on('close', () => this.popIn(g, true));
+    popup.on('closed', () => { if (g.popup === popup) g.popup = null; });
+    this.pushState(g);
+    log.info('web.pop', 'popped out', { sessionId: g.sessionId });
+  }
+
+  /** 回嵌：view 迁回主窗归零待命，渲染层占位 div 复位后重新上报 bounds（closing=true = 由 popup 的 close 事件触发，窗口自身正在关闭无需再毁）。 */
+  private popIn(g: WebGroup, closing = false): void {
+    if (!g.popped) return;
+    const popup = g.popup;
+    const view = this.activeTab(g).view;
+    g.popped = false;
+    g.popup = null;
+    if (view) {
+      try { if (popup && !popup.isDestroyed()) popup.contentView.removeChildView(view); } catch { /* noop */ }
+      if (this.win && !this.win.isDestroyed()) this.win.contentView.addChildView(view);
+      view.setBounds(OFF);
+    }
+    g.visible = false;
+    if (popup && !popup.isDestroyed() && !closing) popup.destroy();
+    this.pushState(g);
+    log.info('web.pop', 'docked back', { sessionId: g.sessionId });
+  }
+
+  /** 位置记忆：拖拽/缩放后 600ms 防抖落盘（§3.3 settings.browser.popupBounds）。 */
+  private savePopupBounds(popup: BrowserWindow): void {
+    if (this.popupSaveTimer) clearTimeout(this.popupSaveTimer);
+    this.popupSaveTimer = setTimeout(() => {
+      this.popupSaveTimer = null;
+      if (popup.isDestroyed() || popup.isMinimized()) return;
+      this.settings.set({ browser: { ...this.cfg(), popupBounds: popup.getNormalBounds() } });
+    }, 600);
+  }
+
+  // ---------- 视口档位（§8.3；组级设置，作用于活动 tab 的 view） ----------
+
+  setViewport(sessionId: string, preset: WebViewportPreset): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    g.viewportPreset = preset;
+    this.pushState(g);
+    this.applyViewport(g);
+  }
+
+  private applyViewport(g: WebGroup): void {
+    const view = this.activeTab(g)?.view;
+    if (!view) return;
+    // 原生崩溃红线（P13 实证，Electron 33 / Windows）：页面从未提交过文档时
+    // enable/disableDeviceEmulation 直接崩主进程。首载前跳过，did-stop-loading 补应用。
+    if (!view.webContents.getURL()) return;
+    const spec = WEB_VIEWPORT_PRESETS.find((p) => p.id === g.viewportPreset);
+    if (!spec) { view.webContents.disableDeviceEmulation(); return; }
+    const b = view.getBounds();
+    if (b.width === 0 || b.height === 0) return; // 隐藏时不设，等下次 setBounds
+    view.webContents.enableDeviceEmulation({
+      screenPosition: spec.mobile ? 'mobile' : 'desktop',
+      screenSize: { width: spec.width, height: spec.height },
+      viewSize: { width: Math.min(b.width, spec.width), height: Math.min(b.height, spec.height) },
+      deviceScaleFactor: spec.deviceScaleFactor,
+      viewPosition: { x: 0, y: 0 },
+      scale: 1,
+    });
+  }
+
+  // ---------- DevTools / 查找 ----------
+
+  toggleDevtools(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    const wc = tab.view?.webContents;
+    if (!wc) return;
+    if (wc.isDevToolsOpened()) { wc.closeDevTools(); tab.devtoolsOpen = false; }
+    else {
+      wc.openDevTools({ mode: this.cfg().devtoolsMode === 'detach' ? 'detach' : 'right' });
+      tab.devtoolsOpen = true;
+    }
+    this.pushState(g);
+  }
+
+  // ---------- 证书 / 数据清理 ----------
+
+  /** 「信任此站点」：当前 certError 的 host+fingerprint 写入白名单并硬重载 */
+  trustCert(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    if (!tab.certError) return;
+    const list = [...(this.cfg().trustedCerts ?? []), tab.certError];
+    this.settings.set({ browser: { ...this.cfg(), trustedCerts: list } });
+    tab.certError = undefined;
+    tab.status = 'loading';
+    this.pushState(g);
+    tab.view?.webContents.reloadIgnoringCache();
+  }
+
+  async clearData(sessionId: string, keepCookies: boolean, rootFallback: string): Promise<void> {
+    const g = this.groups.get(sessionId);
+    await this.clearPartitionData(g ? g.partition : this.partitionFor(sessionId, rootFallback), keepCookies);
+  }
+
+  /** 单 partition 清数据：缓存 + 代码缓存全清；keepCookies=true 时保留 cookies（登录态）。 */
+  private async clearPartitionData(partition: string, keepCookies: boolean): Promise<void> {
+    const ses = this.sessionFor(partition);
+    await ses.clearCache();
+    await ses.clearCodeCaches({});
+    if (!keepCookies) {
+      await ses.clearStorageData();
+    } else {
+      await ses.clearStorageData({
+        storages: ['filesystem', 'indexdb', 'localstorage', 'serviceworkers', 'cachestorage', 'websql'],
+      });
+    }
+  }
+
+  /** 设置页「清理全部」（V1.5 §9）：现存视图的 partition + 渲染层按会话列表上送的
+   *  roots/sessionIds 复原出的 partition 全清（两种 scope 命名都覆盖；磁盘上从未
+   *  落盘的分区跳过——fromPartition 不会为空会话建目录，不制造垃圾目录）。 */
+  async clearAllData(roots: string[], sessionIds: string[], keepCookies: boolean): Promise<void> {
+    const partitions = new Set<string>();
+    for (const g of this.groups.values()) partitions.add(g.partition);
+    for (const root of roots) partitions.add(this.projectPartition(root));
+    for (const id of sessionIds) partitions.add(`persist:browser-s-${id}`);
+    let cleared = 0;
+    for (const p of partitions) {
+      const storagePath = this.sessionFor(p).getStoragePath();
+      if (storagePath && !existsSync(storagePath)) continue; // 无落盘数据可清
+      await this.clearPartitionData(p, keepCookies);
+      cleared += 1;
+    }
+    log.info('web.data', 'clearAllData done', { partitions: cleared, keepCookies });
+  }
+
+  // ---------- 会话清单对账（§4：删除/归档/root 变更即整组销毁） ----------
+
+  syncSessions(alive: WebSessionInfo[]): void {
+    const map = new Map(alive.map((s) => [s.id, s]));
+    for (const [id, g] of [...this.groups]) {
+      const meta = map.get(id);
+      if (!meta || meta.archived || meta.root !== g.root) {
+        this.destroyGroup(g);
+        this.pushOff(id);
+      }
+    }
+  }
+
+  urlPool(root: string): { url: string; lastSeen: number }[] {
+    return poolListUrls(root);
+  }
+
+  async urlProbe(url: string): Promise<boolean> {
+    try {
+      const res = await net.fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(1500) });
+      return res.status < 500;
+    } catch { return false; }
+  }
+
+  /** 一键反馈报错：活动 tab 页面上下文 + console/网络错误缓冲快照（渲染层组装消息）。 */
+  errorReport(sessionId: string): WebErrorReport | null {
+    const g = this.groups.get(sessionId);
+    if (!g) return null;
+    const tab = this.activeTab(g);
+    if (tab.dead || !tab.view) return null;
+    const b = tab.view.getBounds();
+    return {
+      url: tab.url,
+      title: tab.title,
+      ownership: tab.ownership,
+      viewport: { width: b.width, height: b.height },
+      consoleErrors: [...tab.consoleErrors],
+      netErrors: [...tab.netErrors],
+    };
+  }
+
+  // ---------- 批注（§5） ----------
+
+  private async ensureDebugger(g: WebGroup, tab: WebTab): Promise<Electron.Debugger> {
+    if (tab.dbg?.isAttached()) return tab.dbg;
+    const view = tab.view;
+    if (!view) throw new Error('tab view destroyed');
+    const dbg = view.webContents.debugger;
+    if (!dbg.isAttached()) dbg.attach('1.3');
+    await dbg.sendCommand('Page.enable');
+    await dbg.sendCommand('Runtime.enable');
+    // Network 捕获（调试抽屉）：与批注共用同一 debugger；失败静默，不影响批注链路。
+    try { await dbg.sendCommand('Network.enable'); } catch { /* noop */ }
+    const tree = await dbg.sendCommand('Page.getFrameTree') as { frameTree: { frame: { id: string } } };
+    tab.mainFrameId = tree.frameTree.frame.id;
+    await dbg.sendCommand('Runtime.addBinding', { name: '__cyberAnnotateSend', executionContextName: 'cyber-annotate' });
+    await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
+      source: ANNOTATION_LAYER_SRC,
+      worldName: 'cyber-annotate',
+    });
+    tab.dbg = dbg;
+    dbg.on('message', (_e, method, params) => this.onDebuggerMessage(g, tab, method, params as Record<string, unknown>));
+    dbg.on('detach', () => { tab.dbg = null; tab.isoContextId = null; });
+    return dbg;
+  }
+
+  private onDebuggerMessage(g: WebGroup, tab: WebTab, method: string, params: Record<string, unknown>): void {
+    // agent CDP 桥扇出先行：桥的页面会话订阅按 webContentsId 路由，全量事件透传
+    // （agent 通道的闸口在 BrowserService policy 层，与下方调试抽屉采集互不干扰）。
+    const wcId = tab.view?.webContents.id;
+    if (wcId !== undefined) {
+      const subs = this.agentCdpSubs.get(wcId);
+      if (subs) for (const cb of subs) cb(method, params);
+    }
+    if (method === 'Runtime.executionContextCreated') {
+      const ctx = params.context as { id: number; name?: string; auxData?: { frameId?: string } };
+      if (ctx.name === 'cyber-annotate' && tab.mainFrameId && ctx.auxData?.frameId === tab.mainFrameId) {
+        tab.isoContextId = ctx.id;
+      }
+      return;
+    }
+    if (method === 'Runtime.executionContextsCleared') { tab.isoContextId = null; return; }
+    if (method === 'Page.frameNavigated') {
+      const frame = (params as { frame?: { id?: string; parentId?: string } }).frame;
+      if (frame && !frame.parentId) {
+        tab.mainFrameId = frame.id ?? tab.mainFrameId;
+        tab.isoContextId = null; // 等 executionContextCreated 重建
+      }
+      return;
+    }
+    if (method === 'Runtime.bindingCalled') {
+      const p = params as { name?: string; payload?: string };
+      if (p.name === '__cyberAnnotateSend' && typeof p.payload === 'string') {
+        void this.onLayerMessage(g, tab, p.payload);
+      }
+      return;
+    }
+    // 调试抽屉 Network 捕获（条目只进内存缓冲，不落日志），不按 ownership 区分。
+    if (method === 'Network.requestWillBeSent') { this.onNetRequest(g, tab, params); return; }
+    if (method === 'Network.responseReceived') { this.onNetResponse(g, tab, params); return; }
+    if (method === 'Network.loadingFinished') { void this.onNetFinished(g, tab, params); return; }
+    if (method === 'Network.loadingFailed') { this.onNetFailed(g, tab, params); return; }
+  }
+
+  // ---------- agent CDP 桥后端（V2「agent 操作内置浏览器」，browserUseMode='builtin'） ----------
+  //
+  // 安全红线（prompt-injection 威胁评估落点）：本组方法是 agent 触达「持有用户
+  // 企业登录态」页面的唯一通道 —— 只提供协议转发/事件订阅/截图原语，自身不做
+  // 内容脱敏；工具返回值的脱敏纪律在 BrowserService/snapshot.ts（password value
+  // 剥离、AX 属性白名单、上下文预算截断）。本组任何方法的返回值/事件都不得携带
+  // cookie、localStorage、密码字段内容（passwordStore 的凭据永不进 CDP 面）。
+
+  /** 桥注册/摘除目标集变化回调（BuiltinBrowserHost ensure/stop 时调用）。 */
+  setAgentTargetsListener(fn: (() => void) | null): void {
+    this.agentTargetsNotify = fn;
+  }
+
+  /** 当前暴露给 agent 的 CDP 目标集：每会话活动 tab 各一（view 存活才暴露）。 */
+  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string }> {
+    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string }> = [];
+    for (const g of this.groups.values()) {
+      const tab = g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0];
+      const wc = tab?.view?.webContents;
+      if (!tab || !wc || wc.isDestroyed()) continue;
+      out.push({ targetId: builtinTargetId(wc.id), sessionId: g.sessionId, webContentsId: wc.id, url: tab.url, title: tab.title });
+    }
+    return out;
+  }
+
+  /** agent 目标 tab 就位：无组 → 按 root 建组（空白 tab，不导航）；活动 tab 冻结 →
+   *  惰性重建；崩溃 → 原地重建。返回 null = 建不了（理论上只剩建组即首个 tab，无上限问题）。 */
+  agentEnsureActiveTab(sessionId: string, root: string): { targetId: string; webContentsId: number } | null {
+    let g = this.groups.get(sessionId);
+    if (!g) g = this.createGroup(sessionId, '', root);
+    let tab = this.activeTab(g);
+    if (tab.frozen) {
+      this.activateTab(sessionId, tab.id); // 内含惰性重建 + 挂载
+      tab = this.activeTab(g);
+    }
+    if (tab.dead) this.recreateTab(g, tab);
+    const wc = tab.view?.webContents;
+    if (!wc || wc.isDestroyed()) return null;
+    return { targetId: builtinTargetId(wc.id), webContentsId: wc.id };
+  }
+
+  /** 桥命令转发：目标 tab 的共享 debugger 通道（与批注/调试捕获同一条 tab.dbg）。 */
+  async agentCdpSend(webContentsId: number, method: string, params: Record<string, unknown>): Promise<unknown> {
+    const hit = this.findTabByWc(webContentsId);
+    if (!hit) throw new Error('目标标签页不存在或已切换（活动 tab 已变更）');
+    const dbg = await this.ensureDebugger(hit.g, hit.tab);
+    return dbg.sendCommand(method, params);
+  }
+
+  /** 桥事件订阅：按 webContentsId 挂到该 tab 的 debugger 事件扇出；返回摘订阅函数。 */
+  agentCdpOn(webContentsId: number, cb: (method: string, params: unknown) => void): () => void {
+    let set = this.agentCdpSubs.get(webContentsId);
+    if (!set) {
+      set = new Set();
+      this.agentCdpSubs.set(webContentsId, set);
+    }
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+      if (!set.size) this.agentCdpSubs.delete(webContentsId);
+    };
+  }
+
+  /** 桥截图原语：整视口 JPEG（base64）。CDP Page.captureScreenshot 在 WCV 上挂起
+   *  不回包（探针 p12 实测），故桥层统一拦截改走本方法；视图隐藏（bounds 归零 =
+   *  后台会话/overlay 打开）时抛错快速失败 —— 0×0 视口截不出有效帧。 */
+  async agentCaptureJpeg(webContentsId: number, quality: number): Promise<string> {
+    const hit = this.findTabByWc(webContentsId);
+    const view = hit?.tab.view;
+    if (!hit || !view) throw new Error('目标标签页不存在或已销毁');
+    const b = view.getBounds();
+    if (b.width <= 0 || b.height <= 0) throw new Error('内置浏览器视图当前不可见，无法截图');
+    const img = await view.webContents.capturePage();
+    if (img.isEmpty()) throw new Error('截图为空');
+    // capturePage 输出设备像素（2x 屏 = 2x 图），重采样回 CSS 尺寸对齐 CDP 语义（同 cropElement）
+    const size = img.getSize();
+    const dsf = size.width / b.width;
+    const out = dsf > 1.01 ? img.resize({ width: b.width, height: Math.round(size.height / dsf), quality: 'good' }) : img;
+    return out.toJPEG(Math.max(0, Math.min(100, Math.round(quality)))).toString('base64');
+  }
+
+  /** webContentsId → (group, tab) 反查（桥路由键 → 内部结构）。 */
+  private findTabByWc(webContentsId: number): { g: WebGroup; tab: WebTab } | null {
+    for (const g of this.groups.values()) {
+      for (const tab of g.tabs) {
+        const wc = tab.view?.webContents;
+        if (wc && !wc.isDestroyed() && wc.id === webContentsId) return { g, tab };
+      }
+    }
+    return null;
+  }
+
+  // ---------- 调试捕获（console/network 缓冲 + 增量推送 + localStorage + DOM 拾取） ----------
+
+  private onNetRequest(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as {
+      requestId?: string;
+      type?: string;
+      request?: { method?: string; url?: string; headers?: Record<string, string>; postData?: string };
+    };
+    if (!p.requestId || !p.request?.url) return;
+    const existing = tab.netLog.find((e) => e.id === p.requestId);
+    if (existing) {
+      // redirectResponse 场景：同 requestId 续发新一跳，更新原条目请求侧信息
+      existing.method = p.request.method ?? existing.method;
+      existing.url = p.request.url;
+      if (p.type) existing.type = p.type;
+      existing.reqHeaders = p.request.headers ?? {};
+      if (typeof p.request.postData === 'string') existing.postData = p.request.postData.slice(0, 8192);
+      existing.ts = Date.now();
+      this.debugPush(g, tab, 'network', { ...existing });
+      return;
+    }
+    const entry: WebNetworkEntry = {
+      id: p.requestId,
+      method: p.request.method ?? 'GET',
+      url: p.request.url,
+      type: p.type ?? '',
+      reqHeaders: p.request.headers ?? {},
+      postData: typeof p.request.postData === 'string' ? p.request.postData.slice(0, 8192) : undefined,
+      ts: Date.now(),
+    };
+    tab.netLog.push(entry);
+    if (tab.netLog.length > 100) {
+      const evicted = tab.netLog.shift();
+      if (evicted) tab.netMime.delete(evicted.id);
+    }
+    this.debugPush(g, tab, 'network', { ...entry });
+  }
+
+  private onNetResponse(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as {
+      requestId?: string;
+      type?: string;
+      response?: { status?: number; headers?: Record<string, string>; mimeType?: string };
+    };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.response) return;
+    e.status = p.response.status;
+    e.resHeaders = p.response.headers;
+    if (p.type) e.type = p.type;
+    if (p.requestId && typeof p.response.mimeType === 'string') tab.netMime.set(p.requestId, p.response.mimeType);
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  private async onNetFinished(g: WebGroup, tab: WebTab, params: Record<string, unknown>): Promise<void> {
+    const p = params as { requestId?: string };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    const mime = tab.netMime.get(p.requestId) ?? '';
+    tab.netMime.delete(p.requestId);
+    // 只给 XHR/Fetch/Document 取 body，且只留文本类 mimeType（json/text/html/xml/javascript）
+    if (e.type !== 'XHR' && e.type !== 'Fetch' && e.type !== 'Document') return;
+    if (!/(json|text|html|xml|javascript)/i.test(mime)) return;
+    try {
+      const res = await tab.dbg?.sendCommand('Network.getResponseBody', { requestId: p.requestId }) as
+        { body?: string; base64Encoded?: boolean } | undefined;
+      if (typeof res?.body !== 'string') return;
+      const text = res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body;
+      e.body = text.slice(0, 65536);
+      e.bodyTruncated = text.length > 65536;
+      this.debugPush(g, tab, 'network', { ...e });
+    } catch { /* body 已不可取（缓存淘汰/导航）静默 */ }
+  }
+
+  private onNetFailed(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string; errorText?: string };
+    if (p.errorText === 'net::ERR_ABORTED') return; // 主动取消/导航覆盖，非错误
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    tab.netMime.delete(p.requestId);
+    e.error = p.errorText ?? 'failed';
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  /** 增量推送：debugWatch 开时条目进待发缓冲，300ms 节流 flush 给主窗（network 同 id 合并）。 */
+  private debugPush(g: WebGroup, tab: WebTab, kind: 'console' | 'network', entry: WebConsoleEntry | WebNetworkEntry): void {
+    if (!tab.debugWatch) return;
+    if (kind === 'network') {
+      const buf = tab.debugPending.network;
+      const i = buf.findIndex((e) => e.id === (entry as WebNetworkEntry).id);
+      if (i >= 0) buf[i] = entry as WebNetworkEntry;
+      else buf.push(entry as WebNetworkEntry);
+    } else {
+      tab.debugPending.console.push(entry as WebConsoleEntry);
+    }
+    if (!tab.debugFlushTimer) {
+      tab.debugFlushTimer = setTimeout(() => {
+        tab.debugFlushTimer = null;
+        this.flushDebug(g, tab);
+      }, 300);
+    }
+  }
+
+  private flushDebug(g: WebGroup, tab: WebTab): void {
+    const pending = tab.debugPending;
+    if (!pending.console.length && !pending.network.length) return;
+    tab.debugPending = { console: [], network: [] };
+    if (this.groups.get(g.sessionId) !== g) return; // 组已销毁
+    this.send(IPC.webDebugEvent, { sessionId: g.sessionId, console: pending.console, network: pending.network });
+  }
+
+  /** 调试抽屉：活动 tab console/network 全量缓冲快照。 */
+  debugSnapshot(sessionId: string): WebDebugSnapshot {
+    const g = this.groups.get(sessionId);
+    if (!g) return { console: [], network: [] };
+    const tab = this.activeTab(g);
+    return { console: [...tab.consoleLog], network: tab.netLog.map((e) => ({ ...e })) };
+  }
+
+  /** 调试增量推送开关（关时清待发，防重开抽屉补发旧账）。作用于活动 tab；
+   *  心愿记 group.debugWatchWanted，切 tab 时跟随迁移。 */
+  debugWatch(sessionId: string, on: boolean): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    g.debugWatchWanted = on;
+    const tab = this.activeTab(g);
+    tab.debugWatch = on;
+    if (!on) {
+      tab.debugPending = { console: [], network: [] };
+      if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
+    }
+  }
+
+  /** 活动 tab 当前页 localStorage 快照（value 截 8KB；非 http 页/异常返回 null）。 */
+  async localStorageEntries(sessionId: string): Promise<{ entries: [string, string][] } | null> {
+    const g = this.groups.get(sessionId);
+    if (!g) return null;
+    const tab = this.activeTab(g);
+    if (tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
+    try {
+      const raw = await tab.view.webContents.executeJavaScript('JSON.stringify(Object.entries(localStorage))', true);
+      if (typeof raw !== 'string') return null;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return null;
+      const entries = parsed.map((p) => [String(p[0]), String(p[1]).slice(0, 8192)] as [string, string]);
+      log.info('web.debug', 'localStorage snapshot', { sessionId, count: entries.length });
+      return { entries };
+    } catch { return null; }
+  }
+
+  /** DOM 拾取：确保注入层在 → isolated world 里 startDomPick()；挂起等回包，5 分钟超时。
+   *  外部站点收紧：拒绝（不对外站页面注入拾取探针）。 */
+  async domPick(sessionId: string): Promise<WebDomPickResult | null> {
+    const g = this.groups.get(sessionId);
+    if (!g) return null;
+    const tab = this.activeTab(g);
+    if (tab.dead || tab.ownership === 'external' || !this.buildState(g).annotateSupported) return null;
+    this.resolveDomPick(tab, null); // 上一次未完成的拾取先取消
+    try {
+      await this.ensureLayerWorld(g, tab);
+      const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
+      const theme = resolveMode(this.settings.get().themeMode);
+      const started = await this.evalInLayer(
+        g, tab,
+        `window.__cyberAnnotate && typeof window.__cyberAnnotate.startDomPick === 'function'`
+        + ` ? (window.__cyberAnnotate.startDomPick(${JSON.stringify({ lang, theme })}), true) : false`,
+      );
+      if (started !== true) return null;
+    } catch (err) {
+      log.warn('web.dompick', 'start failed', { sessionId }, err);
+      return null;
+    }
+    log.info('web.dompick', 'pick started', { sessionId });
+    return new Promise<WebDomPickResult | null>((resolve) => {
+      tab.domPickPending = { resolve };
+      tab.domPickTimer = setTimeout(() => {
+        log.warn('web.dompick', 'pick timeout', { sessionId });
+        this.resolveDomPick(tab, null);
+      }, 5 * 60 * 1000);
+    });
+  }
+
+  /** 兑现挂起中的 DOM 拾取（回包/取消/超时/切 tab/视图销毁共用）。 */
+  private resolveDomPick(tab: WebTab, r: WebDomPickResult | null): void {
+    if (tab.domPickTimer) { clearTimeout(tab.domPickTimer); tab.domPickTimer = null; }
+    const p = tab.domPickPending;
+    tab.domPickPending = null;
+    p?.resolve(r);
+  }
+
+  private async evalInLayer(g: WebGroup, tab: WebTab, expression: string): Promise<unknown> {
+    const dbg = await this.ensureDebugger(g, tab);
+    if (!tab.isoContextId) await new Promise((r) => setTimeout(r, 150)); // 老文档 context 可能未建好
+    const call = async (contextId?: number): Promise<unknown> => {
+      const res = await dbg.sendCommand('Runtime.evaluate', {
+        expression, contextId, returnByValue: true, awaitPromise: true,
+      }) as { result?: { value?: unknown }; exceptionDetails?: unknown };
+      if (res.exceptionDetails) throw new Error('layer eval failed');
+      return res.result?.value;
+    };
+    if (tab.isoContextId) return call(tab.isoContextId);
+    return call(undefined); // 主世界兜底（注入层缺席时功能降级可用）
+  }
+
+  /**
+   * 确保当前文档的批注隔离世界已建好（批注 / DOM 拾取共用链路）：
+   * 懒挂 debugger → 无隔离世界时 Page.createIsolatedWorld + 注入 ANNOTATION_LAYER_SRC
+   * + binding 按 id 补注册。
+   */
+  private async ensureLayerWorld(g: WebGroup, tab: WebTab): Promise<void> {
+    const dbg = await this.ensureDebugger(g, tab);
+    if (tab.isoContextId || !tab.mainFrameId) return;
+    const { executionContextId } = await dbg.sendCommand('Page.createIsolatedWorld', {
+      frameId: tab.mainFrameId, worldName: 'cyber-annotate', grantUniveralAccess: true,
+    }) as { executionContextId: number };
+    tab.isoContextId = executionContextId;
+    // 名字匹配的 addBinding 不保证补发给「之后手工创建」的世界（提交会无声
+    // 丢失，实测踩坑）——按 id 显式补注册；若名字注册其实已生效则报重复，忽略。
+    try {
+      await dbg.sendCommand('Runtime.addBinding', { name: '__cyberAnnotateSend', executionContextId });
+    } catch { /* binding 已存在 */ }
+    await dbg.sendCommand('Runtime.evaluate', { expression: ANNOTATION_LAYER_SRC, contextId: executionContextId });
+  }
+
+  /** 批注模式开关（活动 tab）。失败（注入层缺席/页面不支持）= 状态不变。 */
+  async annotate(sessionId: string, active: boolean): Promise<void> {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    if (tab.dead || !this.buildState(g).annotateSupported) return;
+    if (active === tab.annotating) return;
+    try {
+      // addScriptToEvaluateOnNewDocument 只对新文档生效——若 debugger 是页面加载后
+      // 才挂的，当前文档没有注入层也没有隔离世界，需为当前文档显式建世界并注入，
+      // 否则 window.__cyberAnnotate 永远 undefined、开关静默无效（实测踩坑）。
+      await this.ensureLayerWorld(g, tab);
+      const ok = await this.evalInLayer(
+        g, tab,
+        `window.__cyberAnnotate ? window.__cyberAnnotate.setActive(${active}, ${JSON.stringify(this.annotateOpts(tab))}) : false`,
+      );
+      if (ok !== true) {
+        log.warn('web.annotate', 'layer activation rejected', { sessionId, active });
+        return;
+      }
+      tab.annotating = active;
+      this.pushState(g);
+    } catch (err) {
+      log.warn('web.annotate', 'activate failed', { sessionId, active }, err);
+    }
+  }
+
+  /** 注入层激活 opts（语言/主题/主按钮 + regionOnly 收紧标志），annotate/rearm/模式重发共用。 */
+  private annotateOpts(tab: WebTab): { lang: string; primary: WebBrowserSettings['annotateDefaultAction']; theme: string; regionOnly: boolean } {
+    return {
+      lang: this.settings.get().language === 'en' ? 'en' : 'zh',
+      primary: this.cfg().annotateDefaultAction,
+      theme: resolveMode(this.settings.get().themeMode),
+      regionOnly: tab.ownership === 'external', // 外部站点收紧：仅自由框选截图批注
+    };
+  }
+
+  /** 归属翻转时给常驻注入层重发模式标志（regionOnly 切换，不整页重载）。
+   *  仅对同文档（in-page 导航）生效：跨文档导航时隔离世界尚未建好，evaluate 落空，
+   *  由 did-stop-loading 的 rearmAnnotation 以新 opts 兜底。 */
+  private pushAnnotateMode(g: WebGroup, tab: WebTab): void {
+    void this.evalInLayer(
+      g, tab,
+      `window.__cyberAnnotate && window.__cyberAnnotate.setActive(true, ${JSON.stringify(this.annotateOpts(tab))})`,
+    ).catch(() => { /* 隔离世界未建好：rearmAnnotation 兜底 */ });
+  }
+
+  /** 导航/HMR 全量刷新后重挂（§5.4：注入层跨导航存活，但上下文重建需重激活） */
+  private async rearmAnnotation(g: WebGroup, tab: WebTab): Promise<void> {
+    const wasOn = tab.annotating;
+    tab.annotating = false;
+    if (!wasOn) return;
+    try {
+      const ok = await this.evalInLayer(
+        g, tab,
+        `window.__cyberAnnotate ? window.__cyberAnnotate.setActive(true, ${JSON.stringify(this.annotateOpts(tab))}) : false`,
+      );
+      tab.annotating = ok === true;
+    } catch { tab.annotating = false; }
+    this.pushState(g);
+  }
+
+  /**
+   * 框架源码定位路径归一化（注入层透传原始值）：统一斜杠、剥 dev 工具协议前缀
+   * （webpack-internal:///、webpack://<ns>、file:// 等），绝对路径位于工程根之
+   * 下（大小写不敏感）则转工程相对；尾部 :行(:列) 原样保留。
+   */
+  private normalizeSourcePath(raw: string, root: string): string {
+    let p = String(raw ?? '').trim().replace(/\\/g, '/');
+    if (!p) return '';
+    p = p.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/, ''); // 协议前缀（webpack-internal:///、webpack://<ns> 等）
+    p = p.replace(/^\/+(?=[a-zA-Z]:\/)/, ''); // file:///D:/ 形式的多余前导斜杠
+    const r = String(root ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
+    if (r && p.toLowerCase().startsWith(r.toLowerCase() + '/')) p = p.slice(r.length + 1);
+    p = p.replace(/^\/+(?=\.\/)/, '').replace(/^(\.\/)+/, ''); // webpack 残留的 /./ 或 ./ 前缀
+    return p;
+  }
+
+  private async onLayerMessage(g: WebGroup, tab: WebTab, payload: string): Promise<void> {
+    let data: Record<string, unknown>;
+    try { data = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
+    log.info('web.annotate', 'layer message', { sessionId: g.sessionId, type: String(data.type ?? '?') });
+    if (data.type === 'exit') {
+      tab.annotating = false;
+      this.pushState(g);
+      return;
+    }
+    // DOM 拾取回包：componentSource 在此统一归一化；取消/兜底都兑现挂起的 promise
+    if (data.type === 'dom-pick') {
+      // 注入层字段平铺在消息顶层；info/payload 键是防御旧版负载的兜底
+      const info = (data.info ?? data.payload ?? data) as Record<string, unknown>;
+      this.resolveDomPick(tab, {
+        selector: String(info.selector ?? ''),
+        componentPath: typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
+        componentSource: typeof info.componentSource === 'string' && info.componentSource
+          ? this.normalizeSourcePath(info.componentSource, g.root) : undefined,
+        html: String(info.html ?? ''),
+        truncated: info.truncated === true,
+      });
+      return;
+    }
+    if (data.type === 'dom-pick-cancel') {
+      this.resolveDomPick(tab, null);
+      return;
+    }
+    if (data.type !== 'submit') return;
+    const info = (data.info ?? {}) as Record<string, unknown>;
+    const action = data.action === 'collect' ? 'collect' : 'send';
+    // 「附带定位信息」勾选（缺省 true：旧版注入层无此字段时行为不变）；
+    // 不勾 = 只发指令+截图+页面上下文，selector/组件/样式等解析信息全部剥掉。
+    const withDom = data.includeDomInfo !== false;
+    const ann: WebAnnotation = {
+      id: `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      url: tab.url,
+      title: tab.title,
+      ownership: tab.ownership,
+      selector: withDom ? String(info.selector ?? '') : '',
+      componentPath: withDom && typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
+      // 框架源码定位单独成字段（不再 join 进 componentPath），路径在此统一归一化
+      componentSource: withDom && typeof info.componentSource === 'string' && info.componentSource
+        ? this.normalizeSourcePath(info.componentSource, g.root) : undefined,
+      elementText: withDom && typeof info.elementText === 'string' ? info.elementText : undefined,
+      box: (info.box as WebAnnotation['box']) ?? { x: 0, y: 0, width: 0, height: 0 },
+      styleSummary: withDom && typeof info.styleSummary === 'string' ? info.styleSummary : undefined,
+      viewport: (info.viewport as WebAnnotation['viewport']) ?? { width: 0, height: 0, dpr: 1 },
+      scroll: (info.scroll as WebAnnotation['scroll']) ?? { x: 0, y: 0 },
+      instruction: String(data.instruction ?? ''),
+      // 外部站点收紧：不附带 console 缓冲（注入层 regionOnly 下已隐藏该勾选，此处双保险）
+      consoleErrors: data.includeConsoleErrors === true && tab.ownership !== 'external' ? [...tab.consoleErrors] : undefined,
+      region: info.region === true ? true : undefined,
+      frameStale: typeof data.frameHash === 'string' && data.frameHash !== data.enableHash,
+      createdAt: Date.now(),
+    };
+    // 元素裁剪图（§5.4：box ±16px，region 框选批注用 0 = 用户框的就是精确区域；
+    // 附录 E/P4 实测 capturePage 输出恒乘 DSF → 重采样回 1x）
+    try {
+      const crop = await this.cropElement(tab, ann.box, ann.region === true ? 0 : 16);
+      if (crop) { ann.attachmentPath = crop.path; ann.thumbDataUrl = crop.dataUrl; }
+    } catch { /* 截图失败不阻塞批注 */ }
+    const evt: WebAnnotationEvent = { sessionId: g.sessionId, action, annotation: ann };
+    this.send(IPC.webAnnotation, evt);
+    if (action === 'collect' && tab.annotating) {
+      // 回拨序号徽章：清单计数由渲染层维护，这里只闪一个确认点
+      void this.evalInLayer(g, tab, `window.__cyberAnnotate && window.__cyberAnnotate.flashBadge(1, ${JSON.stringify(ann.box)})`).catch(() => undefined);
+    }
+    if (action === 'send') {
+      tab.annotating = false;
+      this.pushState(g);
+    }
+  }
+
+  private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string } | null> {
+    const view = tab.view;
+    if (!view) return null;
+    const b = view.getBounds();
+    if (b.width === 0 || b.height === 0) return null;
+    const clip = {
+      x: Math.max(0, Math.round(box.x - pad)),
+      y: Math.max(0, Math.round(box.y - pad)),
+      width: Math.min(b.width, Math.round(box.width + pad * 2)),
+      height: Math.min(b.height, Math.round(box.height + pad * 2)),
+    };
+    if (clip.width <= 0 || clip.height <= 0) return null;
+    const img = await view.webContents.capturePage(clip);
+    if (img.isEmpty()) return null;
+    const dsf = img.getSize().width / clip.width; // 实测缩放（displayScaleFactor）
+    const out = dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-ann-'));
+    const p = join(dir, `ann-${Date.now()}.png`);
+    writeFileSync(p, out.toPNG());
+    return { path: p, dataUrl: out.toDataURL() };
+  }
+
+  /** 清单发送前逐条探活（§5.4：selector 在 live DOM 是否仍命中） */
+  async annotateProbe(sessionId: string, selector: string): Promise<boolean> {
+    const g = this.groups.get(sessionId);
+    if (!g) return false;
+    const tab = this.activeTab(g);
+    if (tab.dead) return false;
+    try {
+      return (await this.evalInLayer(g, tab, `!!document.querySelector(${JSON.stringify(selector)})`)) === true;
+    } catch { return false; }
+  }
+
+  /**
+   * 验收闭环「复验」重裁（§5.6）：对该会话活动 tab 重截当前元素/区域图。
+   * 元素批注（有 selector）→ 重定位 getBoundingClientRect（元素可能已移动）按新
+   * rect 裁剪；region 框选 → 原 box + scroll 换算当前视口位置；external 站点禁
+   * 执行 JS（与调试收紧同规）→ 一律退化为原 box 纯截图。full = 整视口截图兜底。
+   */
+  async recapture(sessionId: string, req: WebRecaptureRequest): Promise<WebRecaptureResult> {
+    const g = this.groups.get(sessionId);
+    if (!g) return { ok: false, reason: 'no-view' };
+    const tab = this.activeTab(g);
+    if (tab.dead || !tab.view) return { ok: false, reason: 'no-view' };
+    const done = (crop: { path: string; dataUrl: string } | null): WebRecaptureResult =>
+      crop ? { ok: true, attachmentPath: crop.path, dataUrl: crop.dataUrl } : { ok: false, reason: 'error' };
+    try {
+      if (req.full) {
+        const b = tab.view.getBounds();
+        if (b.width === 0 || b.height === 0) return { ok: false, reason: 'no-view' };
+        return done(await this.cropElement(tab, { x: 0, y: 0, width: b.width, height: b.height }, 0));
+      }
+      if (!req.box) return { ok: false, reason: 'error' };
+      const pad = req.region === true ? 0 : 16; // 与批注时刻同口径（§5.4：region 不留边）
+      if (tab.ownership !== 'external') {
+        if (req.selector) {
+          // 选择器失效/非 CSS 形态（文本锚点/shadow path）→ stale，UI 给整页截图兜底
+          let rect: unknown = null;
+          try {
+            rect = await this.evalInLayer(
+              g, tab,
+              `(function(){const el=document.querySelector(${JSON.stringify(req.selector)});if(!el)return null;`
+              + 'const r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};})()',
+            );
+          } catch { rect = null; }
+          if (!rect) return { ok: false, reason: 'stale' };
+          return done(await this.cropElement(tab, rect as WebAnnotation['box'], pad));
+        }
+        if (req.region === true && req.scroll) {
+          // 文档坐标 = 原视口坐标 + 原滚动；当前视口坐标 = 文档坐标 - 当前滚动。
+          // 读取当前滚动失败则退化为原 box 直裁。
+          const cur = await this.evalInLayer(g, tab, '({x: window.scrollX, y: window.scrollY})').catch(() => null);
+          if (cur && typeof cur === 'object') {
+            const s = cur as { x: number; y: number };
+            return done(await this.cropElement(tab, {
+              x: req.box.x + req.scroll.x - s.x,
+              y: req.box.y + req.scroll.y - s.y,
+              width: req.box.width,
+              height: req.box.height,
+            }, 0));
+          }
+        }
+      }
+      return done(await this.cropElement(tab, req.box, pad));
+    } catch {
+      return { ok: false, reason: 'error' };
+    }
+  }
+
+  dispose(): void {
+    this.passwords.dispose();
+    for (const g of [...this.groups.values()]) this.destroyGroup(g);
+    this.groups.clear();
+  }
+}
+
+function safeHost(url: string): string {
+  try { return new URL(url).hostname; } catch { return ''; }
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
+}
+
+/** 弹出位置屏幕外校验（§3.3）：与任一显示器 workArea 交集 ≥100×100 才算可见，否则 null（回默认摆放）。 */
+function clampRectToScreen(b: { x: number; y: number; width: number; height: number }): Electron.Rectangle | null {
+  const visible = screen.getAllDisplays().some((d) => {
+    const w = d.workArea;
+    const ox = Math.max(0, Math.min(b.x + b.width, w.x + w.width) - Math.max(b.x, w.x));
+    const oy = Math.max(0, Math.min(b.y + b.height, w.y + w.height) - Math.max(b.y, w.y));
+    return ox >= 100 && oy >= 100;
+  });
+  return visible ? { x: b.x, y: b.y, width: b.width, height: b.height } : null;
+}
+
+/** IPC 注册（main/ipc.ts 在 registerIpc 内调用；cwdOf 来自 SessionManager）。 */
+export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: string) => string): void {
+  ipcMain.handle(IPC.webOpen, (_e, a: { sessionId: string; url?: string }) =>
+    service.open(a.sessionId, a.url ?? '', cwdOf(a.sessionId) ?? ''));
+  ipcMain.handle(IPC.webClose, (_e, a: { sessionId: string }) => service.close(a.sessionId));
+  ipcMain.handle(IPC.webNavigate, (_e, a: { sessionId: string; url: string }) => service.navigate(a.sessionId, a.url));
+  ipcMain.handle(IPC.webTabNew, (_e, a: { sessionId: string; url?: string }) => service.tabNew(a.sessionId, a.url));
+  ipcMain.handle(IPC.webTabClose, (_e, a: { sessionId: string; tabId: string }) => service.tabClose(a.sessionId, a.tabId));
+  ipcMain.handle(IPC.webTabActivate, (_e, a: { sessionId: string; tabId: string }) => service.activateTab(a.sessionId, a.tabId));
+  ipcMain.handle(IPC.webTabFreeze, (_e, a: { sessionId: string; tabId: string; frozen: boolean }) =>
+    service.setTabFrozen(a.sessionId, a.tabId, a.frozen === true));
+  ipcMain.handle(IPC.webGoBack, (_e, a: { sessionId: string }) => service.goBack(a.sessionId));
+  ipcMain.handle(IPC.webGoForward, (_e, a: { sessionId: string }) => service.goForward(a.sessionId));
+  ipcMain.handle(IPC.webReload, (_e, a: { sessionId: string; hard?: boolean }) => service.reload(a.sessionId, a.hard === true));
+  ipcMain.handle(IPC.webSetBounds, (_e, a: { sessionId: string; rect: Electron.Rectangle | null }) => {
+    if (a.rect) service.touch(a.sessionId);
+    service.setBounds(a.sessionId, a.rect);
+  });
+  ipcMain.handle(IPC.webGetState, (_e, a: { sessionId: string }) => service.getState(a.sessionId));
+  ipcMain.handle(IPC.webSetViewport, (_e, a: { sessionId: string; preset: WebViewportPreset }) =>
+    service.setViewport(a.sessionId, a.preset));
+  ipcMain.handle(IPC.webOpenDevtools, (_e, a: { sessionId: string }) => service.toggleDevtools(a.sessionId));
+  ipcMain.handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
+    service.annotate(a.sessionId, a.active));
+  ipcMain.handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string }) =>
+    service.annotateProbe(a.sessionId, a.selector));
+  ipcMain.handle(IPC.webRecapture, (_e, a: WebRecaptureRequest) => service.recapture(a.sessionId, a));
+  ipcMain.handle(IPC.webErrorReport, (_e, a: { sessionId: string }) => service.errorReport(a.sessionId));
+  ipcMain.handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) => service.popToggle(a.sessionId, a.title));
+  ipcMain.handle(IPC.webPopupPin, (_e, a: { sessionId: string }) => service.popupPin(a.sessionId));
+  ipcMain.handle(IPC.webTrustCert, (_e, a: { sessionId: string }) => service.trustCert(a.sessionId));
+  ipcMain.handle(IPC.webClearData, (_e, a: { sessionId: string; keepCookies: boolean }) =>
+    service.clearData(a.sessionId, a.keepCookies, cwdOf(a.sessionId) ?? ''));
+  ipcMain.handle(IPC.webClearAllData, (_e, a: { roots: string[]; sessionIds: string[]; keepCookies: boolean }) =>
+    service.clearAllData(a.roots ?? [], a.sessionIds ?? [], a.keepCookies === true));
+  ipcMain.handle(IPC.webSyncSessions, (_e, a: { sessions: WebSessionInfo[] }) => service.syncSessions(a.sessions));
+  ipcMain.handle(IPC.webUrlSeen, (_e, a: { root: string; url: string }) => service.noteUrl(a.root, a.url));
+  ipcMain.handle(IPC.webUrlPool, (_e, a: { root: string }) => service.urlPool(a.root));
+  ipcMain.handle(IPC.webUrlProbe, (_e, a: { url: string }) => service.urlProbe(a.url));
+  // 主题同步：view 背景已透明（叠加在渲染层占位上），当前无需主进程动作；预留契约。
+  ipcMain.handle(IPC.webThemeSync, () => undefined);
+  ipcMain.handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));
+  ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean }) => service.debugWatch(a.sessionId, a.on));
+  ipcMain.handle(IPC.webLocalStorage, (_e, a: { sessionId: string }) => service.localStorageEntries(a.sessionId));
+  ipcMain.handle(IPC.webDomPick, (_e, a: { sessionId: string }) => service.domPick(a.sessionId));
+  // 密码管理器（V2）。capture/fill 是 web view preload 专用通道：校验上报方 frame
+  // 的 origin 与声明一致——防页面脚本伪造他站捕获、或套取他站凭据（fill 回传明文）。
+  ipcMain.on(IPC.webPasswordCapture, (e, a: WebPasswordCapture) => {
+    if (!a || frameOriginOf(e) !== a.origin) return;
+    service.passwords.capture(a);
+  });
+  ipcMain.handle(IPC.webPasswordFill, (e, a: { origin: string }) => {
+    if (!a || frameOriginOf(e) !== a.origin) return null;
+    return service.passwords.fill(a.origin);
+  });
+  // 设置页管理与确认框答复（主窗渲染层；渲染层只见 origin/username，不见密码）。
+  ipcMain.handle(IPC.webPasswordSaveAnswer, (_e, a: { requestId: string; decision: WebPasswordSaveDecision }) =>
+    service.passwords.answer(a.requestId, a.decision));
+  ipcMain.handle(IPC.webPasswordList, () => service.passwords.snapshot());
+  ipcMain.handle(IPC.webPasswordDelete, (_e, a: { id: string }) => service.passwords.remove(a.id));
+  ipcMain.handle(IPC.webPasswordClear, () => service.passwords.clearAll());
+  ipcMain.handle(IPC.webPasswordBlacklistRemove, (_e, a: { origin: string }) =>
+    service.passwords.blacklistRemove(a.origin));
+}
+
+/** IPC 上报方 frame 的 origin（capture/fill 防伪造用；解析失败 = ''，匹配不上任何 http origin）。 */
+function frameOriginOf(e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): string {
+  try {
+    return new URL(e.senderFrame?.url ?? '').origin;
+  } catch {
+    return '';
+  }
+}

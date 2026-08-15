@@ -10,6 +10,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AppSettings, ContextFallbackRule, EngineDefaults, EngineId, VisionTarget } from '@shared/types';
+import type { WebBrowserSettings } from '@shared/webBrowser';
+import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
@@ -151,9 +153,61 @@ function sanitizeVision(raw: unknown): AppSettings['vision'] {
   };
 }
 
+/** 内置浏览器设置组消毒：逐字段校验，非法回退默认（tabLimit/viewLruLimit 见 §11 高级组）。 */
+function sanitizeBrowserSettings(raw: unknown): WebBrowserSettings {
+  const d = DEFAULTS.browser;
+  if (!raw || typeof raw !== 'object') return { ...d };
+  const s = raw as Partial<WebBrowserSettings>;
+  const clampInt = (v: unknown, min: number, max: number, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fallback;
+  return {
+    urlOpenPreference:
+      s.urlOpenPreference === 'internal' || s.urlOpenPreference === 'ask' ? s.urlOpenPreference : d.urlOpenPreference,
+    partitionScope: s.partitionScope === 'session' ? 'session' : d.partitionScope,
+    ownershipRules: Array.isArray(s.ownershipRules)
+      ? s.ownershipRules
+          .filter((r): r is WebBrowserSettings['ownershipRules'][number] => !!r && typeof r.pattern === 'string' && !!r.pattern.trim() && (r.kind === 'local' || r.kind === 'env'))
+          .map((r) => ({ pattern: r.pattern.trim().toLowerCase(), kind: r.kind }))
+      : d.ownershipRules,
+    trustedCerts: Array.isArray(s.trustedCerts)
+      ? s.trustedCerts.filter(
+          (c): c is WebBrowserSettings['trustedCerts'][number] => !!c && typeof c.host === 'string' && !!c.host && typeof c.fingerprint === 'string' && !!c.fingerprint,
+        )
+      : d.trustedCerts,
+    tabLimit: clampInt(s.tabLimit, 1, 20, d.tabLimit),
+    viewLruLimit: clampInt(s.viewLruLimit, 1, 20, d.viewLruLimit),
+    viewportDefault:
+      s.viewportDefault === 'adaptive' || WEB_VIEWPORT_PRESETS.some((p) => p.id === s.viewportDefault)
+        ? (s.viewportDefault as WebBrowserSettings['viewportDefault'])
+        : d.viewportDefault,
+    devtoolsMode: s.devtoolsMode === 'bottom' || s.devtoolsMode === 'right' ? s.devtoolsMode : d.devtoolsMode,
+    annotateDefaultAction: s.annotateDefaultAction === 'collect' ? 'collect' : d.annotateDefaultAction,
+    envAnnotateConfirm: typeof s.envAnnotateConfirm === 'boolean' ? s.envAnnotateConfirm : d.envAnnotateConfirm,
+    passwordManager: typeof s.passwordManager === 'boolean' ? s.passwordManager : d.passwordManager,
+    ntlmWhitelist: typeof s.ntlmWhitelist === 'string' ? s.ntlmWhitelist : d.ntlmWhitelist,
+    popupBounds:
+      s.popupBounds &&
+      typeof s.popupBounds === 'object' &&
+      Number.isFinite(s.popupBounds.x) &&
+      Number.isFinite(s.popupBounds.y) &&
+      Number.isFinite(s.popupBounds.width) &&
+      Number.isFinite(s.popupBounds.height) &&
+      s.popupBounds.width >= 200 &&
+      s.popupBounds.height >= 150
+        ? {
+            x: Math.round(s.popupBounds.x),
+            y: Math.round(s.popupBounds.y),
+            width: Math.round(s.popupBounds.width),
+            height: Math.round(s.popupBounds.height),
+          }
+        : null,
+  };
+}
+
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
   language: 'zh',
+  closeBehavior: 'tray',
   defaultPermissionMode: 'default',
   defaultPlanMode: false,
   sendKey: 'enter',
@@ -180,6 +234,21 @@ const DEFAULTS: AppSettings = {
   pet: 'overlay',
   vision: defaultVisionSettings(),
   browserNavWhitelist: [],
+  browser: {
+    urlOpenPreference: 'ask',
+    partitionScope: 'project',
+    ownershipRules: [],
+    trustedCerts: [],
+    tabLimit: 8,
+    viewLruLimit: 3,
+    viewportDefault: 'adaptive',
+    devtoolsMode: 'detach',
+    annotateDefaultAction: 'send',
+    envAnnotateConfirm: true,
+    ntlmWhitelist: '',
+    passwordManager: true,
+    popupBounds: null,
+  },
   fsGuard: [],
   mcpServers: [],
   skills: [],
@@ -247,6 +316,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
   return {
     themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
     language: s.language ?? DEFAULTS.language,
+    closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
     // 旧值 'plan'（单枚举时代）归一为 default —— plan 已拆为会话级独立开关。
     defaultPermissionMode:
       (s.defaultPermissionMode as string) === 'plan'
@@ -293,7 +363,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     kimiPreferKap: typeof s.kimiPreferKap === 'boolean' ? s.kimiPreferKap : DEFAULTS.kimiPreferKap,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
     browserUse: typeof s.browserUse === 'boolean' ? s.browserUse : DEFAULTS.browserUse,
-    browserUseMode: s.browserUseMode === 'everyday' ? 'everyday' : DEFAULTS.browserUseMode,
+    browserUseMode: s.browserUseMode === 'everyday' ? 'everyday' : s.browserUseMode === 'builtin' ? 'builtin' : DEFAULTS.browserUseMode,
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
@@ -301,6 +371,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     browserNavWhitelist: Array.isArray(s.browserNavWhitelist)
       ? s.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
       : [],
+    browser: sanitizeBrowserSettings(s.browser),
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
     mcpServers: sanitizeMcpServers(s.mcpServers),
     skills: sanitizeSkills(s.skills),
@@ -370,6 +441,7 @@ export class SettingsStore {
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
     if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
+    if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;

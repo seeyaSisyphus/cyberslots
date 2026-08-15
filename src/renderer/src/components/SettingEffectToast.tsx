@@ -15,8 +15,8 @@ import { useChatStore, type SettingEffectItem } from '../store/chatStore';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandMark } from './brand';
 
-/** ????????????? 5 ??? */
-const SETTING_EFFECT_MS = 5000;
+/** 运行中切换设置提示停留 10 秒。 */
+const SETTING_EFFECT_MS = 10000;
 
 /** ?????? i18n ???????????? */
 const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {

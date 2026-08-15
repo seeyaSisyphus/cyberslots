@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN" data-mode="dark">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="/src/renderer/src/styles/index.css" />
+  <style>body { background: var(--bg); padding: 24px; }</style>
+</head>
+<body>
+  <div id="root-el" class="relative flex font-mono text-[12px] leading-5" style="width: 560px">
+    <div class="select-none py-2 text-right text-ink-faint/70">
+      <div class="group relative px-2">
+        <span class="flex items-center justify-end leading-5">
+          <span class="tabular-nums" id="n16">16</span>
+          <span class="flex w-3.5 shrink-0 items-center justify-center"></span>
+        </span>
+      </div>
+      <div class="group relative px-2">
+        <span class="flex items-center justify-end leading-5">
+          <span class="tabular-nums" id="n17">17</span>
+          <span class="flex w-3.5 shrink-0 items-center justify-center">
+            <button id="foldbtn"
+              class="flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink">
+              <svg id="chev" xmlns="http://www.w3.org/2000/svg" width="11" height="11" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+          </span>
+        </span>
+      </div>
+      <div class="group relative px-2">
+        <span class="flex items-center justify-end leading-5">
+          <span class="tabular-nums" id="n18">18</span>
+          <span class="flex w-3.5 shrink-0 items-center justify-center"></span>
+        </span>
+      </div>
+    </div>
+    <div class="hljs min-w-0 flex-1 overflow-x-auto bg-transparent px-3 py-2">
+      <div class="whitespace-pre" id="c16">},</div>
+      <div class="whitespace-pre" id="c17"><span style="color:#c5493f">"dependencies"</span>: {</div>
+      <div class="whitespace-pre" id="c18">"react": "^19.0.0"</div>
+    </div>
+  </div>
+</body>
+</html>

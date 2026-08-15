@@ -1131,6 +1131,8 @@ function RowIndicator({ meta, raceHint, dispatching }: {
   dispatching?: boolean;
 }): JSX.Element {
   const t = useT();
+  // 引擎后台任务计数快照（回合收尾后仍存活/待接续的后台任务）。
+  const bgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
   // 发送在途（引擎尚未回 starting/running）按「启动中」展示品牌三星动效。
   if (dispatching) return <BrandSpinner size={15} className="shrink-0 text-[var(--brand-star)]" />;
   switch (meta.status) {
@@ -1152,6 +1154,14 @@ function RowIndicator({ meta, raceHint, dispatching }: {
       if (raceHint === 'running')
         return (
           <span title={t('raceRunningTitle')} className="flex shrink-0 items-center">
+            <BrandSpinner size={15} className="text-[var(--brand-star)]" />
+          </span>
+        );
+      // 后台任务运行中（回合已收尾）：进行中语义用品牌三星，
+      // 与总控台 SessionCard 徽章同表达。
+      if (bgPending && bgPending.alive + bgPending.pending > 0)
+        return (
+          <span title={t('statusBgRunning')} className="flex shrink-0 items-center">
             <BrandSpinner size={15} className="text-[var(--brand-star)]" />
           </span>
         );

@@ -110,6 +110,15 @@ export class KimiAdapter implements EngineAdapter {
   private readonly splitter = new ThinkSplitter();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly stderrTail: string[] = [];
+  /** ACP 降级嗅探的后台任务存活计数。ACP 协议面无 background.task 生命周期
+   *  事件，也观测不到「无 prompt 在途时的自发接续回合」（acp-adapter 只在
+   *  prompt() 内订阅会话事件；引擎侧后台任务完成后的接续回合由 agent loop
+   *  自跑、对客户端完全不可见——kimi CLI 0.31.x dist 源码实证），故
+   *  terminated 无法倒推，bgAlive 只增不减，靠引擎重启 reset 自愈渲染层。 */
+  private bgAlive = 0;
+  /** 已计数的 toolCallId：tool_call 与 lazy-create 升级路径的
+   *  tool_call_update 都可能带 rawInput，去重防一次启动计两回。 */
+  private readonly bgSniffedToolCalls = new Set<string>();
 
   constructor(
     private readonly opts: KimiAdapterOptions,
@@ -128,6 +137,9 @@ export class KimiAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     this.emit({ type: 'session.status', status: 'starting' });
+    // （重）启动即归零并广播 — ACP 通道 bgAlive 无法倒推 terminated，
+    // 重启是唯一的自愈点，渲染层据此清掉可能残留的后台派生态。
+    this.resetBackgroundSniff();
     const spec = resolveKimiCli(['acp'], this.opts.cliEntry);
     const child = spawn(spec.command, spec.args, {
       cwd: this.opts.cwd,
@@ -292,6 +304,11 @@ export class KimiAdapter implements EngineAdapter {
     this.turnWatchdog.arm();
     this.turnOutputChars = 0;
     this.emit({ type: 'turn.started', turnId });
+    // ACP 收账：新回合起跑即对 bgAlive 归零（引擎串行保证此前后台结果已被
+    // 不可见的接续回合消费；仍活着的任务也只能放弃跟踪——永久挂起会把完成
+    // 通知抑制到死，比提前报喜更糟）。刻意在 turn.started 之后发射：主进程
+    // drain 路径 B 判「无活跃回合」不命中，延迟语义留到本回合收尾走路径 A。
+    this.settleBackgroundSniffOnTurnStart();
     this.emit({ type: 'session.status', status: 'running' });
     const started = Date.now();
     try {
@@ -332,10 +349,12 @@ export class KimiAdapter implements EngineAdapter {
         backgroundKind: compactTurn ? 'compact' : undefined,
         usage,
         durationMs: Date.now() - started,
+        // ACP 降级快照：只有 started 嗅探，pendingCont 恒 0（见 bgAlive 注释）。
+        backgroundPending: this.bgAlive > 0,
       });
     } catch (err) {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
-      this.emit({ type: 'turn.ended', turnId, stopReason: 'error' });
+      this.emit({ type: 'turn.ended', turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
     } finally {
       this.turnWatchdog.disarm();
       this.promptActive = false;
@@ -530,6 +549,8 @@ export class KimiAdapter implements EngineAdapter {
       }
       case 'tool_call':
       case 'tool_call_update': {
+        // 后台任务降级嗅探（rawInput 可见 run_in_background 入参）。
+        this.sniffBackgroundToolCall(u);
         // TodoList 识别（rawInput.todos 入参 / v1 描述标题如 "Updating todo
         // list"）→ 补 toolName：渲染层按 'todo' 隐藏工具卡，避免与 acp-adapter
         // 额外投射的 'plan' 面板双显（acp-adapter 对 TodoList 两张都发）。
@@ -643,6 +664,47 @@ export class KimiAdapter implements EngineAdapter {
   }
 
   // -------------------------------------------------------------- helpers
+
+  /** ACP 降级：Bash/Agent 等工具入参 rawInput.run_in_background === true
+   *  → 记一次后台任务启动并广播计数快照。ACP wire 上 rawInput 有两条到
+   *  达路径——tool_call（tool.call.started 直投）与 tool_call_update
+   *  （流式参数先行 lazy-create 后的升级补投，acp-adapter 0.31.x 源码
+   *  toolCallStartedUpgradeToSessionUpdate）——两处都嗅、按 toolCallId
+   *  去重；普通 tool_call_update（progress/result）无 rawInput 天然跳过。
+   *  反方向（任务完成/终止）协议面无事件可达，见 bgAlive 注释。 */
+  private sniffBackgroundToolCall(u: Record<string, unknown> & { sessionUpdate: string }): void {
+    const rawInput = u.rawInput as Record<string, unknown> | undefined;
+    if (rawInput?.run_in_background !== true) return;
+    const toolCallId = String(u.toolCallId ?? '');
+    if (this.bgSniffedToolCalls.has(toolCallId)) return;
+    this.bgSniffedToolCalls.add(toolCallId);
+    this.bgAlive += 1;
+    const title = u.title == null ? undefined : String(u.title);
+    this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
+    log.info('engine.kimi', 'background task start sniffed from tool args (acp degraded)', { alive: this.bgAlive, toolCallId });
+  }
+
+  /** 引擎（重）启动归零 + 广播 reset — ACP 通道唯一的计数自愈点。 */
+  private resetBackgroundSniff(): void {
+    this.bgAlive = 0;
+    this.bgSniffedToolCalls.clear();
+    this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
+    log.info('engine.kimi', 'background sniff counters reset', { alive: 0, pending: 0 });
+  }
+
+  /** ACP 收账：协议面观测不到 terminated/接续回合（见 bgAlive 注释），
+   *  无限挂起会把完成通知永久抑制（比提前报喜更糟）——引擎串行保证新
+   *  回合起跑时，此前的后台结果已被不可见的接续回合消费（或仍在跑也
+   *  只能放弃跟踪），故在新回合起点把 bgAlive 归零并广播兜底快照。
+   *  调用点刻意排在 turn.started 之后：主进程 drain 路径 B 的「无活跃
+   *  回合」判定不命中，被延迟的完成语义留到本回合收尾走路径 A 实现。 */
+  private settleBackgroundSniffOnTurnStart(): void {
+    if (this.bgAlive === 0) return;
+    const cleared = this.bgAlive;
+    this.bgAlive = 0;
+    this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
+    log.info('engine.kimi', 'background sniff settled at turn start (acp degraded)', { cleared });
+  }
 
   private applyConfigOptions(raw: unknown): void {
     if (!Array.isArray(raw)) return;

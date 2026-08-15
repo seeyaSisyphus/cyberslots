@@ -571,7 +571,8 @@ function CronStrip(): JSX.Element | null {
     [tasks, now],
   );
 
-  if (tasks.length === 0) return null;
+  // 5 小时内无临近任务 → 整卡不显示（卡片只承载「临近执行窗口」的信息，空窗口无需占位）。
+  if (visible.length === 0) return null;
 
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-3 py-2">
@@ -582,15 +583,12 @@ function CronStrip(): JSX.Element | null {
         <span className="inline-flex cursor-help self-center text-ink-faint" title={t('mcCronWindowHint')}>
           <Info size={11} />
         </span>
-        {visible.length === 0 && <span className="font-normal text-ink-faint">{t('mcCronEmptyWindow')}</span>}
       </div>
-      {visible.length > 0 && (
-        <div className="flex flex-col gap-1">
-          {visible.map(({ task, next }) => (
-            <CronRow key={task.id} task={task} next={next} now={now} />
-          ))}
-        </div>
-      )}
+      <div className="flex flex-col gap-1">
+        {visible.map(({ task, next }) => (
+          <CronRow key={task.id} task={task} next={next} now={now} />
+        ))}
+      </div>
     </div>
   );
 }

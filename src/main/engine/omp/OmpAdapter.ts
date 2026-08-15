@@ -192,9 +192,25 @@ export class OmpAdapter implements EngineAdapter {
   private resumeSessionId: string | undefined;
   private lastUsage: { used: number; size: number } | undefined;
   private turnOutputChars = 0;
+  /** 本回合去重工具调用 id 集：omp ACP 面无逐 API 调用信号，请求次数按
+   *  1 + 去重工具调用数估算（子代理内部循环漏计与同响应多工具调用超计
+   *  大体抵消，幅度级准确）；仅 prompt 主回合收账（background/error 回合
+   *  本就不产 turn_end 统计行）。 */
+  private readonly turnToolCallIds = new Set<string>();
   /** 后台自发回合（异步 task/jobs 结果注入）进行中标记 + 静默收尾计时器。 */
   private backgroundTurnId = 0;
   private backgroundTimer: NodeJS.Timeout | undefined;
+  /** 后台作业存活计数（降级嗅探）。omp 工具入参无 run_in_background 形态
+   * （bash={command,timeout}、task={agent,task}/{context,tasks[]}，17.1.8 exe
+   *  内嵌源码实证），后台化是引擎侧决策（bash.autoBackground / async.enabled /
+   *  /tan），派发回执 = 工具结果 details.async={state,jobId,type:'bash'|'task'}，
+   *  ACP mapper 把整个结果放进 tool_call_update.rawOutput（SDK zod schema 声明
+   *  rawOutput 透传）。完成无独立协议事件，唯一可观测信号是结果注入的自发接续
+   *  回合 —— ensureBackgroundTurn 开新回合时收账，不开 pendingCont（降级模式
+   *  同 KimiAdapter）。 */
+  private bgAlive = 0;
+  /** 已计数的 toolCallId：进度回执重复携带 details.async，去重防一次派发计多回。 */
+  private readonly bgSniffedToolCalls = new Set<string>();
   /** 最近一次 config_option_update 里的模型值域 — setModel 乐观回发用。 */
   private modelValues: string[] = [];
   /** ACP initialize 声明的图片 prompt 能力（promptCapabilities.image）。
@@ -239,6 +255,9 @@ export class OmpAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     this.emit({ type: 'session.status', status: 'starting' });
+    // （重）启动归零并广播 — 后台账本只在内存，respawn/重启后引擎侧作业状态
+    // 不可知，渲染层据此清掉可能残留的后台派生态（自愈点同 kimi ACP）。
+    this.resetBackgroundSniff();
     const spec = resolveOmpCli(this.buildSpawnArgs(), this.opts.cliPath);
 
     const child = spawn(spec.command, spec.args, {
@@ -416,11 +435,16 @@ export class OmpAdapter implements EngineAdapter {
     // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
     const turnId = ++this.turnId;
+    this.turnToolCallIds.clear();
     this.splitter.reset();
     this.promptActive = true;
     this.turnWatchdog.arm();
     this.turnOutputChars = 0;
     this.emit({ type: 'turn.started', turnId });
+    // 收账点②：注入若恰落在上一活跃回合内被折进主回合（不开自发回合），
+    // bg-turn 路径收不到账 —— 新回合起点兜底清零（同 kimi ACP；刻意排在
+    // turn.started 之后，理由见 settleBackgroundSniff 注释）。
+    this.settleBackgroundSniff('turn-start');
     this.emit({ type: 'session.status', status: 'running' });
     const started = Date.now();
     try {
@@ -449,6 +473,10 @@ export class OmpAdapter implements EngineAdapter {
       }
       // 优先级：prompt 响应的真实 usage（实测 17.1.8 带 inputTokens/
       // outputTokens/totalTokens/cachedReadTokens）> usage_update 快照 > 估算。
+      // 请求次数：ACP 面无逐调用信号，按 1 + 去重工具调用数估算并显式
+      // 标 estimated（apiCallsEstimated）——真实调用只会更多（task 子代理
+      // 内部循环、纯思考重试不产工具事件），估算保证幅度级正确。
+      const turnApiCalls = Math.max(1, 1 + this.turnToolCallIds.size);
       const resUsage = (res as { usage?: Record<string, unknown> }).usage;
       const usage: UsageInfo = resUsage
         ? {
@@ -458,9 +486,16 @@ export class OmpAdapter implements EngineAdapter {
             cachedInputTokens: numOrU(resUsage.cachedReadTokens),
             contextUsed: this.lastUsage?.used,
             contextMax: this.lastUsage?.size || undefined,
+            apiCalls: turnApiCalls,
+            apiCallsEstimated: true,
           }
         : this.lastUsage
-          ? { contextUsed: this.lastUsage.used, contextMax: this.lastUsage.size || undefined }
+          ? {
+              contextUsed: this.lastUsage.used,
+              contextMax: this.lastUsage.size || undefined,
+              apiCalls: turnApiCalls,
+              apiCallsEstimated: true,
+            }
           : { outputTokens: estimateTokens(this.turnOutputChars), approx: true };
       this.emit({
         type: 'turn.ended',
@@ -469,10 +504,12 @@ export class OmpAdapter implements EngineAdapter {
         backgroundKind: compactTurn ? 'compact' : undefined,
         usage,
         durationMs: Date.now() - started,
+        // 降级快照：只有 started 嗅探，完成收账在自发接续回合开启时（pendingCont 恒 0）。
+        backgroundPending: this.bgAlive > 0,
       });
     } catch (err) {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
-      this.emit({ type: 'turn.ended', turnId, stopReason: 'error' });
+      this.emit({ type: 'turn.ended', turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
     } finally {
       this.turnWatchdog.disarm();
       this.promptActive = false;
@@ -709,6 +746,10 @@ export class OmpAdapter implements EngineAdapter {
       }
       case 'tool_call':
       case 'tool_call_update': {
+        // 后台作业派发嗅探（rawOutput.details.async 可见引擎侧后台化决策）。
+        this.sniffBackgroundDispatch(u);
+        const toolCallId = String(u.toolCallId ?? '');
+        if (toolCallId) this.turnToolCallIds.add(toolCallId);
         let toolName = extractToolName(u);
         const content = mapToolContent(u);
         // task 子代理在 omp 下强制 yolo（headless 不受主会话审批约束）——
@@ -745,7 +786,7 @@ export class OmpAdapter implements EngineAdapter {
         this.emit({
           type: 'tool.upsert',
           turnId,
-          toolCallId: String(u.toolCallId ?? ''),
+          toolCallId,
           title,
           toolKind: u.kind == null ? undefined : String(u.kind),
           toolName,
@@ -818,6 +859,11 @@ export class OmpAdapter implements EngineAdapter {
     if (!this.backgroundTurnId) {
       this.backgroundTurnId = ++this.turnId;
       this.emit({ type: 'turn.started', turnId: this.backgroundTurnId });
+      // 接续到达收账：结果注入的自发回合是 omp 侧主要的后台完成信号，开新
+      // 回合即清零 bgAlive。刻意排在 turn.started 之后：drain「无活跃回合」
+      // 判定不命中，被延迟的完成语义留到本回合收尾统一实现（时序理由同
+      // kimi ACP 收账）。
+      this.settleBackgroundSniff('bg-turn');
     }
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     this.backgroundTimer = setTimeout(() => this.closeBackgroundTurn(), BACKGROUND_QUIET_MS);
@@ -831,7 +877,49 @@ export class OmpAdapter implements EngineAdapter {
     // stopReason='background'：赛马 onTurnEnded 过滤、通知抑制均据此对齐 codex。
     // backgroundKind='task'：一次性自发工作、没有「下一轮」→ 渲染层补发排队消息。
     //（若紧接的 prompt() 已在开新回合，补发的消息会因 busy 重入队，无副作用。）
-    this.emit({ type: 'turn.ended', turnId, stopReason: 'background', backgroundKind: 'task' });
+    this.emit({ type: 'turn.ended', turnId, stopReason: 'background', backgroundKind: 'task', backgroundPending: this.bgAlive > 0 });
+  }
+
+  /** 后台派发嗅探（omp 17.1.8 exe 内嵌源码实证）：工具结果
+   *  details.async={state,jobId,type:'bash'|'task'} 是引擎侧后台化（bash
+   *  autoBackground / task 异步 spawn）的派发回执，ACP mapper 把整个结果放进
+   *  tool_call_update.rawOutput（SDK zod schema 声明 rawOutput 透传）——
+   *  state:'running' 即后台作业在跑，记一次启动并广播计数快照。进度回执重复
+   *  携带同一 details，按 toolCallId 去重；批量 task 一次派发 N 个作业只计 1
+   * （降级账本从简，与 kimi 嗅探同粒度）。反方向（完成）协议面无独立事件，
+   *  见 bgAlive 注释。 */
+  private sniffBackgroundDispatch(u: Record<string, unknown> & { sessionUpdate: string }): void {
+    const rawOut = u.rawOutput as { details?: { async?: { state?: unknown } } } | undefined;
+    if (rawOut?.details?.async?.state !== 'running') return;
+    const toolCallId = String(u.toolCallId ?? '');
+    if (this.bgSniffedToolCalls.has(toolCallId)) return;
+    this.bgSniffedToolCalls.add(toolCallId);
+    this.bgAlive += 1;
+    const title = u.title == null ? undefined : String(u.title);
+    this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
+    log.info('engine.omp', 'background job dispatch sniffed from tool result details', { alive: this.bgAlive, toolCallId });
+  }
+
+  /** 收账：bgAlive 清零并广播 timeout 兜底快照。omp 无独立 terminated 事件
+   * （不开 pendingCont —— 降级模式同 KimiAdapter），两个收账点：① 自发接续
+   *  回合开启（'bg-turn'，结果注入到达）；② prompt 回合起点（'turn-start'，
+   *  注入恰落在上一活跃回合内被折进主回合时兜底，防账本永久挂起把完成通知
+   *  抑制到死）。快照刻意不用 'terminated'：收账时刻接续回合往往已在跑，
+   *  渲染层「结果将在本轮结束后自动接续」的 terminated 公告文案会对不上。 */
+  private settleBackgroundSniff(reason: 'bg-turn' | 'turn-start'): void {
+    if (this.bgAlive === 0) return;
+    const cleared = this.bgAlive;
+    this.bgAlive = 0;
+    this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
+    log.info('engine.omp', 'background ledger settled', { cleared, reason });
+  }
+
+  /** 引擎（重）启动归零 + 广播 reset — 账本自愈点（同 kimi ACP）。 */
+  private resetBackgroundSniff(): void {
+    this.bgAlive = 0;
+    this.bgSniffedToolCalls.clear();
+    this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
+    log.info('engine.omp', 'background sniff counters reset', { alive: 0, pending: 0 });
   }
 
   private onRequestPermission(p: RequestPermissionRequest): Promise<RequestPermissionResponse> {

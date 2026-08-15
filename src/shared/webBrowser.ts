@@ -1,0 +1,346 @@
+/**
+ * webBrowser — 内置浏览器（WebContentsView dock + 页面批注）共享类型与常量。
+ * 与受管浏览器（browser use，agent 自动化）完全独立：本模块服务
+ * 「用户验证页面 + 指哪改哪批注反馈」闭环。方案见 docs/内置浏览器与页面批注方案.md。
+ *
+ * 隐私红线：浏览历史 / URL / 页面内容 / 截图不进遥测、不进日志；
+ * 功能性落盘（URL 池 / partition）允许，但 URL 一律剥离 query/hash。
+ */
+
+/** 视口预设档位。adaptive = 跟随 dock 容器宽度（默认，不做设备模拟）。 */
+export type WebViewportPreset = 'adaptive' | '1280' | '1440' | 'iphone14' | 'ipad';
+
+export interface WebViewportPresetDef {
+  id: Exclude<WebViewportPreset, 'adaptive'>;
+  width: number;
+  height: number;
+  deviceScaleFactor: number;
+  mobile: boolean;
+}
+
+/** 固定档位预设（§8.3）；顺序 = 面板选择器展示顺序。 */
+export const WEB_VIEWPORT_PRESETS: readonly WebViewportPresetDef[] = [
+  { id: '1280', width: 1280, height: 800, deviceScaleFactor: 1, mobile: false },
+  { id: '1440', width: 1440, height: 900, deviceScaleFactor: 1, mobile: false },
+  { id: 'iphone14', width: 390, height: 844, deviceScaleFactor: 3, mobile: true },
+  { id: 'ipad', width: 820, height: 1180, deviceScaleFactor: 2, mobile: true },
+];
+
+/** 窄视口阈值：dock 宽度低于此值时页面呈移动布局，面板提示防「假 bug」批注。 */
+export const WEB_NARROW_VIEWPORT_PX = 768;
+
+/** URL 归属三态（§6）：工程本地 / 工程环境 / 外部站点。 */
+export type WebUrlOwnership = 'local' | 'env' | 'external';
+
+/** 归属规则表条目（用户声明；pattern 匹配主机名，支持 `*.` 前缀后缀匹配）。 */
+export interface WebOwnershipRule {
+  pattern: string;
+  kind: 'local' | 'env';
+}
+
+/** 证书白名单条目：host + 证书 SPKI/指纹（证书变更后需重新确认）。 */
+export interface WebTrustedCert {
+  host: string;
+  fingerprint: string;
+}
+
+/** 设置页「浏览器」分组（settings.browser；§11）。 */
+export interface WebBrowserSettings {
+  /** 终端 URL 默认打开方式。 */
+  urlOpenPreference: 'internal' | 'external' | 'ask';
+  /** 登录态共享粒度：工程级共享 / 会话级隔离（切换 = 新 partition 从空开始）。 */
+  partitionScope: 'project' | 'session';
+  /** 归属规则表（pattern → 工程环境/工程本地）。 */
+  ownershipRules: WebOwnershipRule[];
+  /** 证书白名单（host + fingerprint；入口 = 证书错误页「信任此站点」按钮）。 */
+  trustedCerts: WebTrustedCert[];
+  /** tab 上限（默认 8；每组 tab 数上限，超限禁用新建）。 */
+  tabLimit: number;
+  /** 常驻视图 LRU 上限（默认 3 = 当前 + 最近 2）；同时约束每组存活（非冻结）view 数，超出自动冻结最久未活动的后台 tab。 */
+  viewLruLimit: number;
+  /** 默认视口档位。 */
+  viewportDefault: WebViewportPreset;
+  /** DevTools 默认模式。 */
+  devtoolsMode: 'detach' | 'bottom' | 'right';
+  /** 批注输入卡的默认主按钮（发送 / 加入清单）。 */
+  annotateDefaultAction: 'send' | 'collect';
+  /** 工程环境 URL 批注发送前确认（脱敏提示）。 */
+  envAnnotateConfirm: boolean;
+  /** 密码管理器（V2）：记住页面输入的密码，再次访问自动带出；safeStorage 加密落盘。 */
+  passwordManager: boolean;
+  /** NTLM/Kerberos 静默 SSO 域名白名单（逗号分隔；app ready 前生效 = 改后需重启）。 */
+  ntlmWhitelist: string;
+  /** 弹出窗口位置记忆（V1b；null = 从未弹出过，用默认尺寸由系统摆放）。 */
+  popupBounds: { x: number; y: number; width: number; height: number } | null;
+}
+
+/** tab rail 展示用的单 tab 摘要（WebViewState.tabs 元素；§4 多 tab）。 */
+export interface WebTabInfo {
+  id: string;
+  title: string;
+  url: string;
+  /** 已冻结（view 已销毁释放内存，激活时惰性重建并加载 url）。 */
+  frozen: boolean;
+}
+
+/** 内置浏览器视图状态（main → renderer 全量推送，按 sessionId 分桶）。 */
+export interface WebViewState {
+  sessionId: string;
+  status: 'off' | 'loading' | 'ready' | 'error' | 'crashed' | 'unresponsive';
+  url: string;
+  title: string;
+  canBack: boolean;
+  canForward: boolean;
+  /** did-fail-load 错误（status==='error' 时有值）。 */
+  errorCode?: number;
+  errorText?: string;
+  /** 证书错误（ERR_CERT_*）：信任按钮的 host + fingerprint 来源。 */
+  certError?: WebTrustedCert;
+  /** 批注模式激活中。 */
+  annotating: boolean;
+  /** error 级 console 输出计数（明细留主进程内存，批注勾选时附带）。 */
+  consoleErrorCount: number;
+  /** 网络错误计数（4xx/5xx/连接失败；明细留主进程内存，一键反馈时附带）。 */
+  netErrorCount: number;
+  /** 容器宽度 < 768px（页面呈移动布局提示）。 */
+  narrowViewport: boolean;
+  viewportPreset: WebViewportPreset;
+  /** 当前挂载/可见中（false = 视图存活但已隐藏）。 */
+  visible: boolean;
+  /** 已弹出到独立窗口（V1b：view 迁挂到 popup BrowserWindow，主窗面板显示占位）。 */
+  popped: boolean;
+  /** 当前 URL 归属（§6；批注消息标注/外部站守卫用）。 */
+  ownership: WebUrlOwnership;
+  /** 当前页面支持批注（http/https 且非崩溃）。 */
+  annotateSupported: boolean;
+  /** DevTools 已打开。 */
+  devtoolsOpen: boolean;
+  /** 组内 tab 列表（§4 多 tab；创建序；顶部字段恒等于活动 tab 的同名状态）。 */
+  tabs: WebTabInfo[];
+  /** 当前活动 tab id（tabs 非空时必有对应项）。 */
+  activeTabId: string;
+}
+
+export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
+  status: 'off',
+  url: '',
+  title: '',
+  canBack: false,
+  canForward: false,
+  annotating: false,
+  consoleErrorCount: 0,
+  netErrorCount: 0,
+  narrowViewport: false,
+  viewportPreset: 'adaptive',
+  visible: false,
+  popped: false,
+  ownership: 'external',
+  annotateSupported: false,
+  devtoolsOpen: false,
+  tabs: [],
+  activeTabId: '',
+};
+
+/** 单条页面批注（点选元素 + 用户指令 + 裁剪图附件）。 */
+export interface WebAnnotation {
+  id: string;
+  /** 采集时刻页面 URL 与标题。 */
+  url: string;
+  title: string;
+  ownership: WebUrlOwnership;
+  /** selector 降级链最优解。 */
+  selector: string;
+  /** 框架组件树路径（React/Vue，dev 可得时），如 "LoginForm > Button"。 */
+  componentPath?: string;
+  /** 框架源码定位（dev 构建可得：data-v-inspector / SFC __file / JSX _debugSource；主进程已归一化），如 "src/views/LoginForm.vue:88"。 */
+  componentSource?: string;
+  /** 元素可见文本截断。 */
+  elementText?: string;
+  /** 元素盒（CSS px，视口坐标系）。 */
+  box: { x: number; y: number; width: number; height: number };
+  /** 关键计算样式子集一行（display/font/color/padding…）。 */
+  styleSummary?: string;
+  viewport: { width: number; height: number; dpr: number };
+  scroll: { x: number; y: number };
+  /** 用户指令（改成什么）。 */
+  instruction: string;
+  /** 元素裁剪图（1x PNG）落盘后的附件绝对路径。 */
+  attachmentPath?: string;
+  /** 清单缩略图（data URL；元素裁剪图尺寸小，随事件携带省去读盘 IPC）。 */
+  thumbDataUrl?: string;
+  /** 用户勾选附带的最近 error 级 console 输出。 */
+  consoleErrors?: string[];
+  /** 自由框选截图批注（用户框的就是精确区域，裁剪不留边、无元素定位信息）。 */
+  region?: boolean;
+  /** 帧指纹不匹配（批注期间页面被 HMR 改过）—— UI 打 ⚠ 标记。 */
+  frameStale: boolean;
+  createdAt: number;
+}
+
+/** main → renderer：批注提交事件（注入层 binding → 主进程补全后推送）。 */
+export interface WebAnnotationEvent {
+  sessionId: string;
+  /** send = 立即进发送队列；collect = 加入批注清单。 */
+  action: 'send' | 'collect';
+  annotation: WebAnnotation;
+}
+
+/** 验收闭环「复验」重裁请求（§5.6：同 selector/区域重截当前元素图，与批注原图并排对比）。 */
+export interface WebRecaptureRequest {
+  sessionId: string;
+  /** 元素批注：在活动 tab 重定位该 selector 后按新 rect 裁剪；缺省/空 = 按 box 换算。 */
+  selector?: string;
+  /** 自由框选批注（无 selector）：box + scroll 换算当前视口位置重裁。 */
+  region?: boolean;
+  /** 批注时刻元素盒（CSS px，视口坐标系）。 */
+  box?: WebAnnotation['box'];
+  /** 批注时刻页面滚动位置（region 换算用）。 */
+  scroll?: WebAnnotation['scroll'];
+  /** 整视口截图兜底（selector 失效时 UI 提供的降级对比）。 */
+  full?: boolean;
+}
+
+/** 复验重裁结果（回传方式与批注裁剪一致：落盘路径 + data URL）。 */
+export interface WebRecaptureResult {
+  ok: boolean;
+  /** stale = selector 在当前页面未命中；noView = 视图不在/零尺寸；error = 截图失败。 */
+  reason?: 'stale' | 'no-view' | 'error';
+  attachmentPath?: string;
+  dataUrl?: string;
+}
+
+/** 一键反馈报错的载荷（主进程内存缓冲快照；URL 已剥 query/hash）。 */
+export interface WebErrorReport {
+  url: string;
+  title: string;
+  ownership: WebUrlOwnership;
+  /** view 当前 DIP 尺寸（近似视口，供响应式问题定位）。 */
+  viewport: { width: number; height: number };
+  consoleErrors: string[];
+  netErrors: string[];
+}
+
+// ---------- 调试抽屉（console/network 捕获 + DOM 拾取；仅内存缓冲，不落盘不进日志） ----------
+
+/** 单条 console 输出（全级别捕获；text 截 1KB）。 */
+export interface WebConsoleEntry { id: number; level: 'log' | 'info' | 'warn' | 'error' | 'debug'; text: string; source?: string; ts: number }
+
+/** 单条网络请求（CDP Network 域；postData 截 8KB、body 截 64KB）。 */
+export interface WebNetworkEntry { id: string; method: string; url: string; type: string; status?: number; error?: string; reqHeaders: Record<string, string>; postData?: string; resHeaders?: Record<string, string>; body?: string; bodyTruncated?: boolean; ts: number }
+
+/** 调试数据全量快照（webDebugSnapshot 返回）。 */
+export interface WebDebugSnapshot { console: WebConsoleEntry[]; network: WebNetworkEntry[] }
+
+/** DOM 拾取结果（注入层点选元素；componentSource 主进程已归一化）。 */
+export interface WebDomPickResult { selector: string; componentPath?: string; componentSource?: string; html: string; truncated: boolean }
+
+/** view 内白名单快捷键触发（main → renderer；地址栏聚焦/查找条等渲染层 UI 动作）。 */
+export interface WebShortcutEvent {
+  sessionId: string;
+  key: 'addressbar' | 'settings';
+}
+
+/** URL 池条目（按工程 root 分组持久化；query/hash 已剥离）。 */
+export interface WebUrlPoolEntry {
+  url: string;
+  lastSeen: number;
+  /** 探活结果（webUrlProbe 填充；undefined = 未探测）。 */
+  alive?: boolean;
+}
+
+/** 归属规则表 / 证书白名单之外的运行时会话信息（webSyncSessions 负载）。 */
+export interface WebSessionInfo {
+  id: string;
+  /** 会话工程根（chat 模式为 ''）。 */
+  root: string;
+  archived: boolean;
+}
+
+// ---------- 来源 2：外部窗口批注（V1.5 无 CDP 降级形态：整窗截图 + 手动画框） ----------
+// 对系统里任意浏览器窗口（日常 Chrome 等，无 CDP）做批注：desktopCapturer 整窗
+// 截图 → 渲染层在截图上拖框 + 写指令 → 合并一条 user 消息。没有 DOM/selector
+// 信息（刻意降级，消息里明说）；坐标一律截图像素系，渲染层按显示缩放换算。
+
+/** 可批注外部窗口摘要（desktopCapturer 枚举；选择浮层展示用）。 */
+export interface WebExternalWindow {
+  /** 窗口源 id（Windows 上 = HWND 十进制串；desktopCapturer 源 id 与 EnumWindows HWND 同源）。 */
+  id: string;
+  /** 窗口标题。 */
+  name: string;
+  /** 所属进程名（PS EnumWindows 通道提供；desktopCapturer 兜底通道无）。 */
+  app?: string;
+  /** 最小化中（截不到图；UI 提示还原后重试）。 */
+  minimized?: boolean;
+  /** 选择浮层缩略图（小尺寸 data URL；desktopCapturer 无该源时缺省，UI 给占位）。 */
+  thumbDataUrl?: string;
+}
+
+/** 外部窗口整窗截图结果（原分辨率 PNG 已落盘附件目录 + dataUrl 供编辑浮层展示/裁剪）。 */
+export interface WebExternalCapture {
+  /** 采集时刻窗口标题（消息 Window 行用）。 */
+  windowTitle: string;
+  /** 整窗截图落盘路径（发送时作末位附件，给 agent 全局上下文）。 */
+  attachmentPath: string;
+  /** 原分辨率 PNG data URL（编辑浮层展示 + canvas 裁剪的图源）。 */
+  dataUrl: string;
+  /** 截图像素宽/高（框坐标系上限 + 消息 Screenshot 行）。 */
+  width: number;
+  height: number;
+}
+
+/** 外部窗口批注单条（一个框 + 指令 + 裁剪图附件路径；box 为截图像素坐标）。 */
+export interface WebExternalAnnotationItem {
+  instruction: string;
+  box: { x: number; y: number; width: number; height: number };
+  attachmentPath: string;
+}
+
+/** 外部窗口批注发送载荷（渲染层裁剪落盘后交 chatStore 组装消息）。 */
+export interface WebExternalAnnotationPayload {
+  windowTitle: string;
+  width: number;
+  height: number;
+  /** 整窗截图落盘路径（末位附件）。 */
+  fullShotPath: string;
+  items: WebExternalAnnotationItem[];
+}
+
+// ---------- 密码管理器（V2） ----------
+// 安全红线：密码明文只在 ① 页面 preload 上报 IPC ② 主进程确认后加密前
+// ③ 自动填充回传 三处短暂存在；永不进日志、永不进调试捕获/批注附件、
+// 永不经任何 agent 消息通道。渲染层只见 origin/username，不见密码本体。
+
+/** 已存凭据条目（渲染层展示用——永不含密码本体）。 */
+export interface WebPasswordEntry {
+  id: string;
+  origin: string;
+  username: string;
+  /** 上次使用（保存/填充刷新）时刻。 */
+  lastUsed: number;
+  useCount: number;
+}
+
+/** 密码库快照（webPasswordList 返回）。available=false = safeStorage 不可用，整功能禁用。 */
+export interface WebPasswordSnapshot {
+  available: boolean;
+  entries: WebPasswordEntry[];
+  /** 「永不保存此站」黑名单（origin 级）。 */
+  blacklist: string[];
+}
+
+/** web view preload 捕获上报（webPasswordCapture；含明文密码，仅此一跳存在）。 */
+export interface WebPasswordCapture {
+  origin: string;
+  username: string;
+  password: string;
+}
+
+/** 保存确认请求（main → renderer 事件；永不含密码）。 */
+export interface WebPasswordSaveAsk {
+  requestId: string;
+  origin: string;
+  username: string;
+}
+
+/** 渲染层答复（webPasswordSaveAnswer）：保存 / 永不保存此站（进黑名单）/ 取消。 */
+export type WebPasswordSaveDecision = 'save' | 'never' | 'cancel';

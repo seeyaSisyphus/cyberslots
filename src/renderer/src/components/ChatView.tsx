@@ -10,6 +10,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArrowDown,
+  Bot,
   CalendarClock,
   CalendarPlus,
   FileDiff,
@@ -41,6 +42,7 @@ import { RaceHorse } from './RaceHorse';
 import OpenInRail from './OpenInRail';
 import TurnRail from './TurnRail';
 import DotMenu from './DotMenu';
+import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
 
@@ -175,6 +177,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     ...sidechatIds.map((id) => `${SIDE_PREFIX}${id}`),
     ...(sidechatOpening ? [SIDE_PENDING] : []), // fork 进行中的占位 tab
     ...(planText !== undefined ? ['plan'] : []),
+    'web', // 内置浏览器：所有会话可用，固定 tab 与 AI 工具组首位（与 RightDock 一致）
     ...(browserUse ? ['browser'] : []),
     ...(computerUse ? ['computer'] : []),
   ];
@@ -333,8 +336,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     if (meta) await addSidechatTab();
   };
 
+  // 右侧图标 rail 按钮分区（顺序 = 从上到下）：
+  // ① 面板控制（开合 dock）② 工作区（文件/变更）③ 开发环境（终端/外部打开）
+  // ④ 会话分支（sidechat）⑤ AI 工具（内置浏览器 → 受管浏览器 → 桌面控制）。
+  // 分区之间用 RailSeparator 细线；条件组缺席时分隔线随组一起消失，不留悬挂线。
   const railButtons = (
     <>
+      {/* ① 面板控制 */}
       <RailButton
         title={panelOpen ? t('collapseRail') : t('expandRail')}
         active={panelOpen}
@@ -342,6 +350,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       >
         {panelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
       </RailButton>
+      <RailSeparator />
+
+      {/* ② 工作区：文件 / 变更 */}
       {isWork && (
         <>
           <RailButton
@@ -358,7 +369,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           >
             <FileDiff size={16} />
           </RailButton>
-          <div className="my-1 h-px w-5 bg-line" />
+        </>
+      )}
+      {isWork && <RailSeparator />}
+
+      {/* ③ 开发环境：内嵌终端 / 外部程序打开 */}
+      {isWork && (
+        <>
           <TermRailButton
             title={t('railTerminal')}
             active={panelOpen && activeTab.startsWith(TERM_PREFIX)}
@@ -370,6 +387,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           <OpenInRail folders={openFolders} />
         </>
       )}
+      {isWork && <RailSeparator />}
+
+      {/* ④ 会话分支：sidechat（所有会话可用） */}
       {meta && (
         <RailButton
           title={t('railBranch')}
@@ -381,13 +401,23 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           {sidechatOpening ? <BrandSpinner size={16} className="text-accent" /> : <MessagesSquare size={16} />}
         </RailButton>
       )}
+      {meta && <RailSeparator />}
+
+      {/* ⑤ AI 工具：内置浏览器（网页）提到组首，随后按开关展示受管浏览器 / 桌面控制 */}
+      <RailButton
+        title={t('railWeb')}
+        active={panelOpen && activeTab === 'web'}
+        onClick={() => openTab('web')}
+      >
+        <Globe size={16} />
+      </RailButton>
       {browserUse && (
         <RailButton
           title={t('railBrowser')}
           active={panelOpen && activeTab === 'browser'}
           onClick={() => openTab('browser')}
         >
-          <Globe size={16} />
+          <Bot size={16} />
         </RailButton>
       )}
       {computerUse && (
@@ -493,6 +523,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             <span className="truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">{meta.cwd}</span>
           )}
           <div className="flex-1" />
+          <SessionUsageChip sessionId={sessionId} />
           <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching} awaiting={meta?.status === 'awaiting'} />
         </header>
 
@@ -623,7 +654,7 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
   if (awaiting) {
     return (
       <div className="flex items-center gap-1.5" title={t('hbAwaitingPerm')}>
-        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-warn" />
+        <span className="h-1.5 w-1.5 translate-y-px animate-pulse rounded-full bg-warn" />
         <span className="text-[11px] text-warn">{t('hbAwaitingPerm')}</span>
       </div>
     );
@@ -644,7 +675,7 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
 
   return (
     <div className="flex items-center gap-1.5" title={t('chatIdleSince', { s: idleSec })}>
-      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+      <span className={`h-1.5 w-1.5 translate-y-px rounded-full ${dot}`} />
       <span className={`text-[11px] tabular-nums ${tone}`}>{label}</span>
     </div>
   );
@@ -695,6 +726,11 @@ function DockReveal({ open, children }: { open: boolean; children: React.ReactNo
       <div className="flex min-w-0 justify-end overflow-clip">{children}</div>
     </div>
   );
+}
+
+/** 右侧图标 rail 的分组分隔线（分区之间的细横线）。 */
+function RailSeparator(): JSX.Element {
+  return <div aria-hidden="true" className="my-1 h-px w-5 bg-line" />;
 }
 
 function RailButton({

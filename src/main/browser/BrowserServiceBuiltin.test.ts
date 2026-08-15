@@ -1,0 +1,256 @@
+/**
+ * BrowserService 内置浏览器模式单测（browserUseMode='builtin'，V2）：
+ * - 会话页解析 = 「调用方会话内置浏览器的活动 tab」：经宿主 ensureAgentTab 建组
+ *   （无 view 自动建），再经页面级 CDP 会话 Target.getTargetInfo 比对出 playwright
+ *   Page（别的会话的 tab 绝不认领）；
+ * - 内置 tab 是用户资产：releaseSession 一律不关（ownsPage 恒 false）；
+ * - select_page 拒绝（控制范围只到活动 tab）；list_pages 只列本会话 tab；
+ * - policy 三档闸口与受管模式同约束：白名单外 navigate 强制审批（approve 通道），
+ *   白名单内直通。
+ * electron / playwright-core / hostFactory / logger 全部 mock，page 层用轻量 fake。
+ */
+
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-builtin-test-')) },
+}));
+
+vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
+
+const ensureAgentTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetId: string } | null>>();
+const hostStop = vi.fn();
+vi.mock('./hostFactory', () => ({
+  createBrowserHost: vi.fn(() => ({
+    mode: 'builtin',
+    running: true,
+    setExitHook: vi.fn(),
+    ensure: async () => 0,
+    stop: hostStop,
+    ensureAgentTab,
+  })),
+}));
+
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { BrowserService } from './BrowserService';
+
+type Send = ReturnType<typeof vi.fn>;
+
+interface ToolResultWire {
+  content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
+  isError?: boolean;
+}
+
+class FakePage {
+  closed = false;
+  readonly gotoCalls: string[] = [];
+  closeCalls = 0;
+  private readonly handlers = new Map<string, () => void>();
+
+  constructor(
+    readonly targetId: string,
+    readonly currentUrl: string,
+  ) {}
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+  url(): string {
+    return this.currentUrl;
+  }
+  async title(): Promise<string> {
+    return `${this.targetId}-title`;
+  }
+  on(ev: string, cb: () => void): void {
+    this.handlers.set(ev, cb);
+  }
+  off(): void {}
+  async goto(url: string): Promise<void> {
+    this.gotoCalls.push(url);
+  }
+  async setViewportSize(): Promise<void> {}
+  async screenshot(): Promise<Buffer> {
+    return Buffer.from('jpeg-bytes');
+  }
+  async evaluate(): Promise<unknown> {
+    return undefined;
+  }
+  waitForNavigation(): Promise<never> {
+    return new Promise(() => {});
+  }
+  readonly mouse = { wheel: async (): Promise<void> => {} };
+  async click(): Promise<void> {}
+  async fill(): Promise<void> {}
+  async $eval(): Promise<null> {
+    return null;
+  }
+  async close(): Promise<void> {
+    this.closeCalls++;
+    this.closed = true;
+    this.handlers.get('close')?.();
+  }
+}
+
+interface Harness {
+  svc: BrowserService;
+  send: Send;
+  pages: FakePage[];
+  ctx: { pages: () => FakePage[]; newPage: Send; newCDPSession: (p: FakePage) => Promise<unknown> };
+}
+
+/** 页面级 CDP 会话 fake：Target.getTargetInfo 回读该页的桥 targetId（映射唯一通道）。 */
+function fakeCdpFor(page: FakePage): { send: (m: string) => Promise<unknown>; detach: () => Promise<void> } {
+  return {
+    send: async (m: string) => (m === 'Target.getTargetInfo' ? { targetInfo: { targetId: page.targetId } } : {}),
+    detach: async () => {},
+  };
+}
+
+function harness(): Harness {
+  const store = { get: () => ({ browserUse: true, browserNavWhitelist: [], claudeMcpConfig: '' }) };
+  const svc = new BrowserService(store as never, undefined);
+  (svc as unknown as { status: string }).status = 'running';
+  const pages: FakePage[] = [];
+  const ctx = {
+    pages: () => pages.filter((p) => !p.closed),
+    newPage: vi.fn(async () => {
+      throw new Error('builtin 模式绝不应 newPage（Target.createTarget 桥层恒拒）');
+    }),
+    newCDPSession: async (p: FakePage) => fakeCdpFor(p),
+  };
+  (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+    isConnected: () => true,
+    contexts: () => [ctx],
+    close: async () => {},
+  };
+  const send = vi.fn();
+  svc.attach({ send, isDestroyed: () => false } as never);
+  // yolo 免审批档直通：页面解析/映射用例不挂审批（闸口本身由独立用例覆盖）
+  svc.bindSessionResolver(((id: string) => ({ engine: 'kimi', permissionMode: 'yolo', root: `D:/root/${id}` })) as never);
+  return { svc, send, pages, ctx };
+}
+
+function textOf(result: ToolResultWire): string {
+  const c = result.content[0];
+  return c && c.type === 'text' ? c.text : '';
+}
+
+/** 已发出的 permission.request 的 requestId 列表（按发送顺序）。 */
+function approvalIds(send: Send): string[] {
+  return send.mock.calls
+    .map((c) => (c[1] as { event?: { type?: string; requestId?: string } })?.event)
+    .filter((e) => e?.type === 'permission.request')
+    .map((e) => e!.requestId!);
+}
+
+describe('内置浏览器模式（browserUseMode=builtin）', () => {
+  it('getState 携带 builtin 模式（面板提示用）', () => {
+    const { svc } = harness();
+    expect(svc.getState().mode).toBe('builtin');
+  });
+
+  it('navigate：无 view 经 ensureAgentTab 建组（带会话 root），工具落在该 tab 对应页面上', async () => {
+    const { svc, pages } = harness();
+    // 桥把「s1 的活动 tab」暴露为 playwright 页面（ensureAgentTab 后出现）
+    ensureAgentTab.mockImplementation(async (sessionId: string) => {
+      const p = new FakePage(`builtin-wc-${sessionId}`, 'about:blank');
+      pages.push(p);
+      return { targetId: p.targetId };
+    });
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    expect(ensureAgentTab).toHaveBeenCalledWith('s1', 'D:/root/s1');
+    const page = pages.find((p) => p.targetId === 'builtin-wc-s1')!;
+    expect(page.gotoCalls).toEqual(['https://a.example/']);
+  });
+
+  it('映射只认桥 targetId：别的会话的 tab 摆在一起也绝不认领；两会话各动各的', async () => {
+    const { svc, pages } = harness();
+    ensureAgentTab.mockImplementation(async (sessionId: string) => ({ targetId: `builtin-wc-${sessionId}` }));
+    // 两个会话的内置 tab 都已暴露（模拟另一会话先有工具活动）
+    pages.push(new FakePage('builtin-wc-s1', 'about:blank'), new FakePage('builtin-wc-s2', 'about:blank'));
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://one.example/' });
+    await svc.execute('s2', 'navigate_page', { url: 'https://two.example/' });
+
+    const p1 = pages.find((p) => p.targetId === 'builtin-wc-s1')!;
+    const p2 = pages.find((p) => p.targetId === 'builtin-wc-s2')!;
+    expect(p1.gotoCalls).toEqual(['https://one.example/']);
+    expect(p2.gotoCalls).toEqual(['https://two.example/']);
+  });
+
+  it('内置 tab 是用户资产：releaseSession 不关页面（ownsPage 恒 false）', async () => {
+    const { svc, pages } = harness();
+    ensureAgentTab.mockImplementation(async (sessionId: string) => ({ targetId: `builtin-wc-${sessionId}` }));
+    pages.push(new FakePage('builtin-wc-s1', 'about:blank'));
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    await svc.releaseSession('s1');
+    expect(pages[0]!.closed).toBe(false);
+    expect(pages[0]!.closeCalls).toBe(0);
+  });
+
+  it('select_page 拒绝（控制范围只到活动 tab）；list_pages 只列本会话 tab', async () => {
+    const { svc, pages } = harness();
+    ensureAgentTab.mockImplementation(async (sessionId: string) => ({ targetId: `builtin-wc-${sessionId}` }));
+    pages.push(new FakePage('builtin-wc-s1', 'about:blank'), new FakePage('builtin-wc-s2', 'about:blank'));
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+
+    const sel = await svc.execute('s1', 'select_page', { index: 0 });
+    expect(sel.isError).toBe(true);
+    expect(textOf(sel)).toContain('内置浏览器模式不支持 select_page');
+
+    const list = textOf(await svc.execute('s1', 'list_pages', {}));
+    expect(list).toContain('builtin-wc-s1');
+    expect(list).toContain('"origin": "builtin"');
+    expect(list).not.toContain('builtin-wc-s2');
+  });
+
+  it('policy 闸口照旧：白名单外 navigate 强制审批，批准后放行；白名单内直通', async () => {
+    const store = { get: () => ({ browserUse: true, browserNavWhitelist: ['ok.example'], claudeMcpConfig: '' }) };
+    const svc = new BrowserService(store as never, undefined);
+    (svc as unknown as { status: string }).status = 'running';
+    const pages: FakePage[] = [];
+    (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+      isConnected: () => true,
+      contexts: () => [
+        {
+          pages: () => pages.filter((p) => !p.closed),
+          newPage: vi.fn(),
+          newCDPSession: async (p: FakePage) => fakeCdpFor(p),
+        },
+      ],
+      close: async () => {},
+    };
+    const send = vi.fn();
+    svc.attach({ send, isDestroyed: () => false } as never);
+    svc.bindSessionResolver(((id: string) => ({ engine: 'kimi', root: '' })) as never);
+    ensureAgentTab.mockImplementation(async (sessionId: string) => {
+      const p = new FakePage(`builtin-wc-${sessionId}`, 'about:blank');
+      pages.push(p);
+      return { targetId: p.targetId };
+    });
+
+    // 白名单外 → 审批卡发出；批准后导航执行
+    const pending = svc.execute('s1', 'navigate_page', { url: 'https://evil.example/' });
+    await vi.waitFor(() => expect(approvalIds(send)).toHaveLength(1));
+    svc.answerPermission(approvalIds(send)[0]!, 'allow');
+    const res = await pending;
+    expect(res.isError).toBeUndefined();
+    expect(pages[0]!.gotoCalls).toContain('https://evil.example/');
+
+    // 白名单内 → 无审批直通
+    const before = approvalIds(send).length;
+    await svc.execute('s1', 'navigate_page', { url: 'https://ok.example/' });
+    expect(approvalIds(send)).toHaveLength(before);
+    expect(pages[0]!.gotoCalls).toContain('https://ok.example/');
+  });
+});

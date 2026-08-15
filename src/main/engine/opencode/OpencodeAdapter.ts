@@ -9,6 +9,14 @@
  * - permission 应答 = POST /session/{id}/permissions/{permissionID}
  *   body {response: once|always|reject}；
  * - 模型逐条 prompt 在 body 里带（providerID/modelID 拆自复合 slug）。
+ *
+ * 后台任务（1.18.9 包源实证，非探针）：task 工具支持 background:true
+ *（实验门 OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS，默认关；本客户端
+ * spawn 不设置，用户全局 env 可开）—— 工具立即返回 <task state="running">
+ * 输出，子代理 job 在 server 进程内续跑，完成时引擎以 synthetic user 消息
+ * 注入结果并自起接续回合（TaskTool.injectBackgroundResult → Session.prompt；
+ * 会话忙时注入被 s.ignore 丢弃）。协议面无任务生命周期 SSE 事件，账本走
+ * 降级收账链路（见下方「后台任务挂起账本」一节）。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -151,6 +159,19 @@ export class OpencodeAdapter implements EngineAdapter {
    *  命中改走原生命令端点。服务端按原始名精确匹配 — 必须回贴清单名，
    *  用户手输大小写不同才不至于假命中后 Command not found。 */
   private serverCommands = new Map<string, string>();
+  /** 后台子代理存活计数（降级收账链路，对齐 KimiAdapter ACP 模式）。
+   *  启动 = task 工具 part 的 state.metadata.background === true 嗅探（实验门
+   *  之后引擎才写该标记，到达即真实启动）；完成 = 接续回合 synthetic part
+   *  收账 + 新回合起跑兜底清零（注入在会话忙时会被丢弃，证据可能永不到达）。
+   *  无 pendingCont：完成与接续是同一信号，拆不出第二本账。 */
+  private bgAlive = 0;
+  /** 已计数的 toolCallId / 已收账的注入 partID（part.updated 多次快照去重）。 */
+  private readonly bgSniffedCalls = new Set<string>();
+  private readonly bgInjectSniffed = new Set<string>();
+  /** 自发回合包络（openSpontaneousTurn 合成）标记 + 细分：task=后台结果
+   *  接续回合，compact=压缩回合 —— 供 turn.ended 的 backgroundKind。 */
+  private spontaneous = false;
+  private envelopeKind: 'task' | 'compact' | undefined;
 
   constructor(
     private readonly opts: OpencodeAdapterOptions,
@@ -194,9 +215,14 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** start() 阻塞启动主线（交由外层 deadline 兜底超时）。 */
   private async startInner(): Promise<{ engineSessionId: string }> {
+    // （重）启动即归零并广播 —— 渲染层据此清掉可能残留的后台派生态。
+    this.resetBackgroundLedger();
     await this.host.ensure();
     this.hostExitUnsub = this.host.onExit(() => {
       if (this.disposed) return;
+      // server 进程更替 = 后台 job 全灭（job 是 server 进程内 fiber，注入
+      // fiber 与之同生死）—— 账本归零自愈，残留挂起随下回合收尾收敛。
+      if (this.bgAlive > 0) this.resetBackgroundLedger();
       if (this.turnDone) {
         // 回合进行中服务器停机 = 真错误：报错 + 结束等待防队列卡死。
         this.emit({ type: 'error', source: 'engine', message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)') });
@@ -404,6 +430,8 @@ export class OpencodeAdapter implements EngineAdapter {
   /** 共享回合生命周期：HTTP 响应会阻塞到回合完成，但只作错误通道 ——
    *  resolve 一律以 SSE session.idle 为准（防时序卡死队列）。 */
   private async runTurn(path: string, body: Json): Promise<void> {
+    // 残留的自发回合包络先收掉（其收尾事件丢失的异常路径），防与正常回合串线。
+    if (this.spontaneous) this.closeSpontaneousTurn();
     const turnId = ++this.turnId;
     this.turnHadError = false;
     this.cancelRequested = false;
@@ -414,6 +442,8 @@ export class OpencodeAdapter implements EngineAdapter {
     this.turnStartedAt = Date.now();
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
+    // 后台账本兜底收账，刻意排在 turn.started 之后（见方法注释）。
+    this.settleBackgroundOnTurnStart();
 
     try {
       const done = new Promise<void>((resolve) => {
@@ -721,9 +751,17 @@ export class OpencodeAdapter implements EngineAdapter {
         if (!info) return;
         const mid = String(info.id ?? '');
         const role = String(info.role ?? '');
+        // 无 prompt 在途时出现新 assistant 消息 = 引擎自发回合（后台任务结果
+        // 注入的接续回合；session.status busy 未达时的兜底开络触发）。已知
+        // mid 的尾随更新（idle 后的 token 刷新等）不开络。
+        if (role === 'assistant' && mid && !this.turnDone && !this.messageRoles.has(mid)) {
+          this.openSpontaneousTurn();
+        }
         if (mid) this.rememberMsg(this.messageRoles, mid, role);
         const msgMode = String(info.mode ?? '');
         if (mid && msgMode) this.rememberMsg(this.messageModes, mid, msgMode);
+        // 压缩消息标自发回合细分（task 优先：注入与压缩不同回合）。
+        if (msgMode === 'compaction' && this.spontaneous && !this.envelopeKind) this.envelopeKind = 'compact';
         // compaction 摘要消息不计入回合 token 统计：其 input ≈ 压缩前全量上下文，
         // 记入会让回合统计与 ContextRing 在压缩刚结束时瞬显满窗（实测 1.18.9）。
         if (role === 'assistant' && msgMode !== 'compaction') {
@@ -749,6 +787,11 @@ export class OpencodeAdapter implements EngineAdapter {
         // 回合结束的唯一 resolve 信号（探针实测 error → idle 顺序）。
         // cancelRequested = 用户主动中止：统一报 cancelled（即使 abort 途中
         // 引擎报了 error 事件），赛马编排器据此不自动重试。
+        // 自发回合（后台结果接续 / 压缩）走包络收尾。
+        if (this.spontaneous) {
+          this.closeSpontaneousTurn();
+          return;
+        }
         this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
         return;
       case 'session.compacted': {
@@ -766,12 +809,17 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'session.status': {
-        // compact 等无回合包络的引擎工作也反映到状态条；正常回合的 running/idle
-        // 由 runTurn/finishTurn 自管（turnDone 在 = 回合中，不覆盖）。
-        if (!this.turnDone) {
-          const t = String(((props.status as Json | undefined) ?? {}).type ?? '');
-          if (t === 'busy') this.emit({ type: 'session.status', status: 'running' });
-          else if (t === 'idle') this.emit({ type: 'session.status', status: 'idle' });
+        // compact / 后台结果注入等无 prompt 在途的引擎工作：busy 即合成自发
+        // 回合包络（openSpontaneousTurn 幂等）；正常回合的 running/idle 由
+        // runTurn/finishTurn 自管（turnDone 在 = 回合中，不覆盖）。
+        const t = String(((props.status as Json | undefined) ?? {}).type ?? '');
+        if (t === 'busy') {
+          this.openSpontaneousTurn();
+        } else if (t === 'idle') {
+          // 自发回合的收尾双通道之一：压缩等不走 prompt 循环的工作可能只发
+          // status idle 不发 session.idle —— 任一先到即收（后到幂等）。
+          if (this.spontaneous) this.closeSpontaneousTurn();
+          else if (!this.turnDone) this.emit({ type: 'session.status', status: 'idle' });
         }
         return;
       }
@@ -870,6 +918,9 @@ export class OpencodeAdapter implements EngineAdapter {
   /** part 全量快照 → 增量事件。用户消息的 part 回声按 role 过滤。 */
   private onPart(part: Json | undefined): void {
     if (!part) return;
+    // 后台任务结果注入的收账嗅探先于 role 过滤：synthetic user 文本 part
+    // 是「任务完成」在协议面的唯一可达信号（无任务生命周期 SSE 事件）。
+    if (part.type === 'text' && part.synthetic === true) this.settleBackgroundOnTaskInject(part);
     const mid = String(part.messageID ?? '');
     const role = this.messageRoles.get(mid);
     if (role !== 'assistant') return; // user echo 或 role 未知（实测 message.updated 先于 part）
@@ -912,6 +963,8 @@ export class OpencodeAdapter implements EngineAdapter {
         const state = (part.state ?? {}) as Json;
         const input = (state.input ?? {}) as Json;
         const meta = (state.metadata ?? {}) as Json;
+        // 后台子代理启动嗅探（metadata.background 到达 = 真实启动）。
+        this.sniffBackgroundTask(part, state, input, meta);
         const tool = String(part.tool ?? 'tool');
         const status = String(state.status ?? 'pending');
         // 运行中 shell 把实时输出推在 metadata.output；完成后才有 state.output。
@@ -958,10 +1011,12 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
-  private finishTurn(stopReason: string): void {
+  private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     const done = this.turnDone;
     if (!done) return;
     this.turnDone = undefined;
+    this.spontaneous = false;
+    this.envelopeKind = undefined;
     for (const p of this.splitter.flush()) {
       this.emit({ type: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }
@@ -992,10 +1047,112 @@ export class OpencodeAdapter implements EngineAdapter {
       type: 'turn.ended',
       turnId: this.turnId,
       stopReason,
+      backgroundKind,
+      // 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 注入丢失待兜底收账）。
+      backgroundPending: this.bgAlive > 0,
       usage,
       durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
     });
     done();
+  }
+
+  // -------------------------------------------------- 后台任务挂起账本
+  // 降级收账链路（对齐 KimiAdapter ACP 模式；实证依据见文件头与 bgAlive
+  // 注释）：启动嗅探 → bgAlive+1；完成靠接续回合收账 / 新回合起跑兜底。
+  // 「消停」判定与完成语义延迟的契约见 types.ts background.status /
+  // turn.ended.backgroundPending。
+
+  /** 启动嗅探：task 工具 part 的 state.metadata.background === true →
+   *  bgAlive+1 并广播。该标记由引擎在实验门（OPENCODE_EXPERIMENTAL_
+   *  BACKGROUND_SUBAGENTS）之后写入 —— 未开门时工具报错返回、无此标记，
+   *  故到达即真实启动（input.background 只是入参意图，不能凭它计数）。
+   *  callID 去重防 part.updated 多次快照重复计。 */
+  private sniffBackgroundTask(part: Json, state: Json, input: Json, meta: Json): void {
+    if (meta.background !== true) return;
+    const toolCallId = String(part.callID ?? part.id ?? '');
+    if (this.bgSniffedCalls.has(toolCallId)) return;
+    this.bgSniffedCalls.add(toolCallId);
+    this.bgAlive += 1;
+    const title = firstString(state.title, input.description);
+    this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
+    log.info('engine.opencode', 'background subagent start sniffed from task tool metadata', { alive: this.bgAlive, toolCallId });
+  }
+
+  /** 完成收账：接续回合的 synthetic user 文本 part（<task id=… state=…> +
+   *  <summary>Background task completed/failed: 描述</summary> —— 包源实证
+   *  TaskTool.injectBackgroundResult 的注入格式）→ bgAlive−1（护 0：账本
+   *  已被 reset/兜底清零时照路过）并广播 terminated 快照。part.updated
+   *  多次快照按 partID 去重。 */
+  private settleBackgroundOnTaskInject(part: Json): void {
+    const text = String(part.text ?? '');
+    if (!/^<task id="[^"]+" state="[^"]+">/.test(text)) return;
+    const partID = String(part.id ?? '');
+    if (partID && this.bgInjectSniffed.has(partID)) return;
+    if (partID) this.bgInjectSniffed.add(partID);
+    // 当前/即将到来的自发回合 = 后台结果接续回合（kind 细分供渲染层补发队列）。
+    this.envelopeKind = 'task';
+    if (this.bgAlive <= 0) return;
+    this.bgAlive -= 1;
+    const title = /<summary>Background task (?:completed|failed): ([^<]*)<\/summary>/.exec(text)?.[1];
+    this.emit({ type: 'background.status', change: 'terminated', alive: this.bgAlive, pending: 0, title });
+    log.info('engine.opencode', 'background subagent result injected; ledger settled', { alive: this.bgAlive });
+  }
+
+  /** 新回合起跑 = 兜底收账点：结果注入在会话忙时会被 server 丢弃
+   * （injectBackgroundResult 的 prompt 遇 busy 走 s.ignore，包源实证），
+   *  完成证据可能永不到达 —— 无限挂起会把完成语义抑制到死（比提前报喜
+   *  更糟），故归零并广播 timeout 快照（对齐 KimiAdapter ACP 收账）。
+   *  刻意排在 turn.started 之后发射：drain 路径 B 的「无活跃回合」判定
+   *  不命中，延迟语义留到本回合收尾走路径 A。 */
+  private settleBackgroundOnTurnStart(): void {
+    if (this.bgAlive === 0) return;
+    const cleared = this.bgAlive;
+    this.bgAlive = 0;
+    this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
+    log.info('engine.opencode', 'background ledger settled at turn start (completion injection may have been dropped)', { cleared });
+  }
+
+  /** 引擎（重）启动 / server 进程更替 = 后台 job 全灭（job 是 server 进程内
+   *  fiber，注入 fiber 与之同生死）—— 账本归零并广播 reset 自愈渲染层。 */
+  private resetBackgroundLedger(): void {
+    this.bgAlive = 0;
+    this.bgSniffedCalls.clear();
+    this.bgInjectSniffed.clear();
+    this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
+    log.info('engine.opencode', 'background ledger reset', { alive: 0, pending: 0 });
+  }
+
+  /** 引擎自发回合（无 prompt 在途）：后台任务结果注入的接续回合 / 手动或
+   *  overflow 自动压缩 —— 协议面无 turn 边界事件，按「session.status busy /
+   *  新 assistant 消息」合成 turn 包络，session.idle 或 status idle 收尾
+   * （finishTurn 复用，对齐 codex/omp 的自发回合建模）。幂等：回合包络
+   *  在（turnDone）即不重开。 */
+  private openSpontaneousTurn(): void {
+    if (this.turnDone || this.disposed) return;
+    this.turnHadError = false;
+    this.cancelRequested = false;
+    this.splitter.reset();
+    this.turnTokens = undefined;
+    this.turnCost = 0;
+    this.turnApiCalls = 0;
+    this.turnStartedAt = Date.now();
+    this.spontaneous = true;
+    const turnId = ++this.turnId;
+    this.emit({ type: 'turn.started', turnId });
+    this.emit({ type: 'session.status', status: 'running' });
+    this.turnWatchdog.arm();
+    // finishTurn 的收尾回调 = runTurn finally 的等价物（回收看门狗）。
+    this.turnDone = () => this.turnWatchdog.disarm();
+  }
+
+  /** 自发回合收尾：stopReason='background' + 细分 kind（渲染层据此补发
+   *  排队消息、不触自动压缩，见 types.ts backgroundKind）。未知的自发工作
+   *  按 'task' 计（opencode 无 goal 续跑概念，自发回合都是一次性工作）。 */
+  private closeSpontaneousTurn(): void {
+    const kind = this.envelopeKind ?? 'task';
+    const reason = this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'background';
+    this.finishTurn(reason, reason === 'background' ? kind : undefined);
+    if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
   }
 
   // -------------------------------------------------------------- helpers

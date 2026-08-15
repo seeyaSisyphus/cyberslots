@@ -8,7 +8,7 @@
  * 不经真实 server：internals cast 桩掉 api（直记 POST 体），直调私有
  * syncModeFromEngine 驱动回声（同 OmpAdapter.test.ts 风格）。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
@@ -212,5 +212,307 @@ describe('KimiKapAdapter buildContent 配额制（50001 修复）', () => {
     expect(created).toHaveLength(1);
     expect(readFile(join(payloadDir, created[0]!), 'utf8')).toBe(text);
     rmSync(join(payloadDir, created[0]!), { force: true });
+  });
+});
+
+
+// ---------------------------------------------------------------- 子代理卡归并
+
+/**
+ * 子代理卡归并（parentToolCallId）回归锚点 —— 前台、非 swarm 成员的子代理与
+ * 发起它的 Agent 工具卡是同一件事（spawned 携 parentToolCallId，时序
+ * tool.call.started → spawned → completed → tool.result）：① spawned 只把父卡
+ * 标题升级为「name · 描述」，不开 subagent:<id> 重复卡；② 进度行/终态摘要/
+ * tool.result 全文落同一张卡；③ 后台、swarm 成员、嵌套、旧引擎（无
+ * parentToolCallId）保持独立卡。直调私有 onEvent 驱动（同上文 internals 风格）。
+ */
+type EventInternals = AdapterInternals & {
+  onEvent(type: string, p: Json): void;
+};
+
+function makeEventAdapter(): { adapter: KimiKapAdapter; as: EventInternals; events: EngineEvent[] } {
+  const { adapter, events } = makeAdapter();
+  return { adapter, as: adapter as unknown as EventInternals, events };
+}
+
+const upserts = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+
+const agentCallDisplay = { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' };
+
+describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
+  it('前台 Agent：spawned 升级父卡标题，终态摘要与 tool.result 全文落同一张卡', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-1', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-1',
+      subagentName: 'explore',
+      description: '调查 deepseek-harness 功能',
+      parentToolCallId: 'tc-1',
+      runInBackground: false,
+    });
+    as.onEvent('assistant.delta', { agentId: 'sa-1', delta: '正在读源码…' });
+    as.onEvent('subagent.completed', { subagentId: 'sa-1', resultSummary: '摘要' });
+    as.onEvent('tool.result', { toolCallId: 'tc-1', output: '完整报告' });
+
+    const ups = upserts(events);
+    // 全程一张卡：没有任何 subagent:<id> 卡片。
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-1')).toBe(false);
+    const card = ups.filter((e) => e.toolCallId === 'tc-1');
+    // spawned 的标题升级 upsert。
+    expect(card.some((e) => e.title === 'explore · 调查 deepseek-harness 功能')).toBe(true);
+    // 子代理进度行锚进父卡。
+    expect(card.some((e) => e.content?.progress?.line === '正在读源码…')).toBe(true);
+    // 终态：先摘要、后 tool.result 全文，同一卡 id。
+    expect(card.filter((e) => e.status === 'completed').map((e) => e.content?.text)).toEqual(['摘要', '完整报告']);
+    await adapter.dispose();
+  });
+
+  it('并行两个 Agent（截图场景）：各自归并，恰两张卡各自带描述标题', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-1', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('tool.call.started', { toolCallId: 'tc-2', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-1',
+      subagentName: 'explore',
+      description: '调查 deepseek-harness 功能',
+      parentToolCallId: 'tc-1',
+      runInBackground: false,
+    });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-2',
+      subagentName: 'explore',
+      description: '调查 cyberslots 引擎架构',
+      parentToolCallId: 'tc-2',
+      runInBackground: false,
+    });
+    as.onEvent('subagent.completed', { subagentId: 'sa-1', resultSummary: '报告一' });
+    as.onEvent('tool.result', { toolCallId: 'tc-1', output: '报告一' });
+
+    const ups = upserts(events);
+    const taskCardIds = new Set(ups.filter((e) => e.toolKind === 'task').map((e) => e.toolCallId));
+    expect([...taskCardIds].sort()).toEqual(['tc-1', 'tc-2']);
+    expect(ups.some((e) => e.toolCallId === 'tc-1' && e.title === 'explore · 调查 deepseek-harness 功能')).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'tc-2' && e.title === 'explore · 调查 cyberslots 引擎架构')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('后台子代理不归并：tool.result 回执卡与独立进度卡并存', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-bg',
+      name: 'Agent',
+      display: { ...agentCallDisplay, background: true },
+    });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-bg',
+      subagentName: 'explore',
+      description: '后台调查',
+      parentToolCallId: 'tc-bg',
+      runInBackground: true,
+    });
+    as.onEvent('tool.result', { toolCallId: 'tc-bg', output: '后台任务已启动（task-1）' });
+
+    const ups = upserts(events);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-bg' && e.title === 'explore · 后台调查')).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'tc-bg' && e.content?.text === '后台任务已启动（task-1）')).toBe(true);
+    // 后台进度不锚进已完结的回执卡。
+    expect(ups.every((e) => e.toolCallId !== 'tc-bg' || e.title !== 'explore · 后台调查')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('swarm 成员不归并：N 子代理共享 parentToolCallId，各自独立卡', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-swarm',
+      name: 'AgentSwarm',
+      display: { kind: 'agent_call', agent_name: 'swarm (2 subagents)', prompt: '并行调查' },
+    });
+    for (const i of [0, 1]) {
+      as.onEvent('subagent.spawned', {
+        subagentId: `sa-${i}`,
+        subagentName: 'explore',
+        description: `并行调查 #${i + 1} (explore)`,
+        parentToolCallId: 'tc-swarm',
+        swarmIndex: i,
+        runInBackground: false,
+      });
+    }
+    const ups = upserts(events);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-0' && e.title?.startsWith('#01 '))).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-1' && e.title?.startsWith('#02 '))).toBe(true);
+    // 父卡不被成员事件改写（聚合结果由 swarm 的 tool.result 承载）。
+    expect(ups.filter((e) => e.toolCallId === 'tc-swarm')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('嵌套 / 旧引擎（parentToolCallId 缺失或不命中）保持独立卡', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    // 旧引擎：无 parentToolCallId。
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-old',
+      subagentName: 'explore',
+      description: '旧引擎',
+      runInBackground: false,
+    });
+    // 嵌套：parentToolCallId 指向另一子代理内部的调用（主时间线无此卡）。
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-nested',
+      subagentName: 'explore',
+      description: '嵌套',
+      parentToolCallId: 'tc-inside-parent',
+      runInBackground: false,
+    });
+    const ups = upserts(events);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-old')).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-nested')).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'tc-inside-parent')).toBe(false);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- 后台任务挂起账本
+
+/**
+ * 后台任务挂起账本（background.task.* 精确链路）回归锚点 —— ① started/terminated
+ * 计数与 background.status 快照发射（terminated 带 info.description 作 title）；
+ * ② terminated 下溢补偿（alive 已为 0 不减、不变负，pending 照加）；③ turn.ended
+ * 各发射点带 backgroundPending 快照；④ 引擎自发回合（bgTurn / compact 同族）开始
+ * 消费 pendingCont（护 0）；⑤ 30s 无人认领兜底清零 + timeout 事件（fake timers）；
+ * ⑥ （重）连握手归零广播 reset。直调私有 onEvent 驱动（同上文 internals 风格）。
+ */
+type BgInternals = EventInternals & {
+  resetBackgroundLedger(): void;
+};
+
+function makeBgAdapter(): { adapter: KimiKapAdapter; as: BgInternals; events: EngineEvent[] } {
+  const { adapter, events } = makeAdapter();
+  return { adapter, as: adapter as unknown as BgInternals, events };
+}
+
+const bgStatuses = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
+
+const turnEnds = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+
+/** KAP 载荷 { info: TaskInfo }（kimi-code taskInfoSchema 核实字段名）。 */
+const taskInfo = { taskId: 't-1', description: '跑测试', status: 'running', kind: 'process', startedAt: 1, endedAt: null };
+
+describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () => {
+  it('started/terminated：计数快照随每次变化发射，terminated 带任务 title', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.onEvent('background.task.started', { info: { ...taskInfo, taskId: 't-2' } });
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    const seq = bgStatuses(events);
+    expect(seq.map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['started', 2, 0],
+      ['terminated', 1, 1],
+    ]);
+    expect(seq[2]?.title).toBe('跑测试');
+    await adapter.dispose();
+  });
+
+  it('terminated 下溢补偿：alive 已为 0 不减（不变负），pending 照加', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    // 无对应 started 的 terminated（引擎重启遗留幽灵任务）。
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    const seq = bgStatuses(events);
+    expect(seq.map((e) => [e.change, e.alive, e.pending])).toEqual([['terminated', 0, 1]]);
+    await adapter.dispose();
+  });
+
+  it('存活任务未完结时自发回合 turn.ended 的 backgroundPending 为 true', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    // 引擎自发回合（无 active/bgTurn）：主回合结束但后台任务仍存活。
+    as.onEvent('turn.started', { turnId: 11 });
+    as.onEvent('turn.ended', { turnId: 11, reason: 'completed' });
+    const ends = turnEnds(events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.stopReason).toBe('background');
+    expect(ends[0]?.backgroundPending).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('无后台活动时自发回合 turn.ended 的 backgroundPending 为 false', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('turn.started', { turnId: 12 });
+    as.onEvent('turn.ended', { turnId: 12, reason: 'completed' });
+    expect(turnEnds(events)[0]?.backgroundPending).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('引擎自发回合开始消费 pendingCont（护 0），接续后 turn.ended 不再挂起', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    // alive=0 / pending=1 → 自发回合（结果接续）开始即认领。
+    as.onEvent('turn.started', { turnId: 21 });
+    as.onEvent('turn.ended', { turnId: 21, reason: 'completed' });
+    expect(turnEnds(events)[0]?.backgroundPending).toBe(false);
+    // 再自起一回合：pending 已为 0，护 0 不变负 —— 之后新 terminated 计 1 即为证。
+    as.onEvent('turn.started', { turnId: 22 });
+    as.onEvent('turn.ended', { turnId: 22, reason: 'completed' });
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, taskId: 't-9', status: 'completed', endedAt: 3 } });
+    expect(bgStatuses(events).at(-1)?.pending).toBe(1);
+    await adapter.dispose();
+  });
+
+  it('compact 合成回合同属自发族：开始即消费 pendingCont，收尾不再挂起', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    as.onEvent('compaction.started', {});
+    as.onEvent('compaction.completed', { result: { tokensBefore: 1000, tokensAfter: 500 } });
+    const ends = turnEnds(events);
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.backgroundKind).toBe('compact');
+    expect(ends[0]?.backgroundPending).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('pendingCont 30s 无人认领 → 清零 + log + timeout 事件（幂等）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeBgAdapter();
+      as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+      expect(bgStatuses(events).at(-1)?.pending).toBe(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      const seq = bgStatuses(events);
+      expect(seq.at(-1)).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+      // 已清零：继续推进不再重复发射。
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(bgStatuses(events)).toHaveLength(2);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('30s 内被认领（pending 归 0）→ 兜底定时器到点不动作', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeBgAdapter();
+      as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+      as.onEvent('turn.started', { turnId: 31 }); // 自发回合认领，pending 1→0，定时器拆除
+      as.onEvent('turn.ended', { turnId: 31, reason: 'completed' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      // 只有 terminated 那一次快照，没有 timeout。
+      expect(bgStatuses(events).map((e) => e.change)).toEqual(['terminated']);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('（重）连握手归零账本并广播 reset 自愈', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    as.resetBackgroundLedger();
+    const seq = bgStatuses(events);
+    expect(seq.at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
   });
 });

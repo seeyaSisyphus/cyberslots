@@ -134,6 +134,48 @@ describe('transcribeForModel', () => {
     expect(seen[seen.length - 1]).toEqual([2, 2]);
     expect(seen).toHaveLength(3);
   });
+
+  it('onDelta：流式增量按图序透传（收该图累计快照），未传时不影响转写', async () => {
+    const dirs = Array.from({ length: 2 }, () => mkdtempSync(join(tmpdir(), 'vision-bridge-')));
+    const paths = dirs.map((d, i) => join(d, `p${i}.png`));
+    paths.forEach((p) => writeFileSync(p, Buffer.from('png', 'utf8')));
+    const streaming: ImageDescriber = {
+      async describeImagePath(path, opts) {
+        const name = path.split(/[\\/]/).pop()!;
+        opts?.onDelta?.(`${name}-1`);
+        opts?.onDelta?.(`${name}-12`);
+        return `done-${name}`;
+      },
+    };
+    const seen: Array<[number, string]> = [];
+    const res = await transcribeForModel(
+      cfg({ enabled: true }),
+      'codex',
+      'deepseek-v4-flash',
+      '看图',
+      paths,
+      streaming,
+      undefined,
+      (idx, acc) => seen.push([idx, acc]),
+    );
+    expect(res.transcribed).toBe(true);
+    // 两图各自上报累计快照，图序与 attachments 顺序一致
+    expect(seen).toContainEqual([0, 'p0.png-1']);
+    expect(seen).toContainEqual([0, 'p0.png-12']);
+    expect(seen).toContainEqual([1, 'p1.png-1']);
+    expect(seen).toContainEqual([1, 'p1.png-12']);
+    expect(seen).toHaveLength(4);
+    // 不传 onDelta：opts 也不带 onDelta 字段
+    let sawOpts: unknown = 'unset';
+    const probe: ImageDescriber = {
+      async describeImagePath(_path, opts) {
+        sawOpts = opts;
+        return 'x';
+      },
+    };
+    await transcribeForModel(cfg({ enabled: true }), 'codex', 'deepseek-v4-flash', '看图', [paths[0]!], probe);
+    expect(sawOpts).toBeUndefined();
+  });
 });
 
 describe('degradeOnDeadline', () => {

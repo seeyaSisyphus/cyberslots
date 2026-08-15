@@ -22,6 +22,8 @@ import type { CronService } from './cron/CronService';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import type { TerminalService } from './terminal/TerminalService';
 import type { RaceManager } from './race/RaceManager';
+import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
+import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
 import { inspectDataDir, migrateDataDir, setDataDir } from './config/dataDir';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
@@ -91,7 +93,13 @@ export function registerIpc(
   vision: VisionService,
   skillService: SkillService,
   pet?: PetWindow,
+  webBrowser?: WebBrowserService,
 ): void {
+  // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
+  if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
+  // 外部窗口批注（来源 2 无 CDP 降级形态）：desktopCapturer 枚举 + 整窗截图，无服务依赖。
+  registerExternalCaptureIpc();
+
   // 渲染进程日志批量落盘（send/on，无应答）；日志目录查询与打开。
   ipcMain.on(IPC.logWrite, (_e, entries: Parameters<typeof writeRendererLogs>[0]) => writeRendererLogs(entries));
   handle(IPC.logsDir, () => logDir());
@@ -131,6 +139,8 @@ export function registerIpc(
   handle(IPC.sessionDelete, (_e, sessionId: string) => {
     // 删除对话时级联清理其绑定的定时任务，避免孤儿任务向已删会话里发。
     cron.deleteBySession(sessionId);
+    // 级联清掉赛马侧可能残留的后台挂起标记（同 cron 级联模式）。
+    race.onSessionDeleted(sessionId);
     return sessions.delete(sessionId);
   });
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
@@ -164,8 +174,8 @@ export function registerIpc(
   handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string) =>
     sessions.steer(sessionId, text, attachments, messageId),
   );
-  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string) =>
-    sessions.setGoal(sessionId, objective),
+  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[]) =>
+    sessions.setGoal(sessionId, objective, attachments),
   );
   handle(IPC.sessionGoalControl, (_e, sessionId: string, action: GoalControlAction) =>
     sessions.controlGoal(sessionId, action),

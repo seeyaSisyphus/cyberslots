@@ -4,7 +4,27 @@
  * stays happy (components-only exports rule).
  */
 
-import type { UnifiedMessage } from '@shared/types';
+import type { EngineId, UnifiedMessage } from '@shared/types';
+
+/**
+ * 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
+ *
+ * 逐引擎核查过上游源码（2026-08）：kimi / claude / opencode / omp 的 plan
+ * 模式都有专属计划通道，计划从不以正文流出，正文流只是普通（探索/沟通）
+ * 回复 —— 提升会把回复摘要误判成计划卡（实测 kimi：回复卡 + 评审卡双
+ * 「Plan」同屏）。
+ *  - kimi：计划写计划文件，ExitPlanMode 经 plan_review 审批呈现（agent-core-v2）；
+ *  - claude：计划写 ~/.claude/plans/*.md，ExitPlanMode 模型入参不带计划，
+ *    宿主侧注入 input.plan → 本端投 plan.update；
+ *  - opencode：计划写 .opencode/plans/*.md，plan_exit 空参审批只引用文件路径；
+ *  - omp：计划写 local://*-plan.md，xd://propose 提交（仅 slug），审批不携计划。
+ * codex 是唯一例外：本端没接它的原生协作 Plan 模式（<proposed_plan> → 专属
+ * plan item），而是用 read-only 沙盒合成 plan 模式 —— 该形态下「计划」确实
+ * 就是正文流，仍需提升。antigravity 未核查，保持原行为。
+ */
+export function planStreamsAsText(engine: EngineId | undefined): boolean {
+  return engine !== 'kimi' && engine !== 'claude' && engine !== 'opencode' && engine !== 'omp';
+}
 
 export function extractPlanTitle(text: string): string | undefined {
   const m = text.match(/^#+\s+(.+)$/m);

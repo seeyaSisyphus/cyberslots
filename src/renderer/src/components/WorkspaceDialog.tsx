@@ -70,8 +70,9 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
   };
 
   // Portal 到 body — 侧栏外层带 transform（折叠动画），会把 fixed 定位困在侧栏内
+  // 编辑类弹窗：点击空白处不关闭（防误触丢失填了一半的名称/文件夹）
   return createPortal(
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={onClose}>
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
       <div
         onClick={(e) => e.stopPropagation()}
         className="flex w-[520px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl"

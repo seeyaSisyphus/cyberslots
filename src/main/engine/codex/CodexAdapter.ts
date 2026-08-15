@@ -229,6 +229,21 @@ export class CodexAdapter implements EngineAdapter {
    *  background）时并入该行统计后清零（对齐 kimi KAP 子代理 stats 并入口径）。 */
   private pendingSubagentUsage: UsageBreakdown | undefined;
   private pendingSubagentApiCalls = 0;
+  /** 后台子代理挂起账本（降级收账模式）：codex 的后台任务形态 = collab v2
+   *  spawn_agent 异步子代理 —— 回合内 spawn 立即返回，父回合结束后子代理
+   *  仍跑；子代理达 final status 时引擎向父线程投递完成通知消息，父线程
+   *  空闲则自起接续回合消费（0.146.0 包源 wait_agent/followup_task 工具
+   *  描述实证）。terminated（SubAgentActivity completed / 子线程
+   *  turn/completed）与父线程接续回合的先后次序协议面不可考（完成通知可能
+   *  就在接续回合内投递；子线程 turn/completed 每回合一次、非 final
+   *  status），拿不准故不开 pendingCont：只记 bgAlive，新回合起跑收账清零
+   *  （见 settleBackgroundLedgerOnTurnStart）。unified exec 的 background
+   *  terminals 不入账：协议面无退出推送，结果靠模型回合内 write_stdin
+   *  轮询，无「完成自起接续回合」形态。 */
+  private bgAlive = 0;
+  /** 已计数的子代理线程 id —— spawn item 的 receiverThreadIds 与
+   *  SubAgentActivity(started) 两条到达路径都嗅，按 id 去重防计两回。 */
+  private readonly bgCountedAgents = new Set<string>();
 
   constructor(
     private readonly opts: CodexAdapterOptions,
@@ -248,6 +263,9 @@ export class CodexAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     this.emit({ type: 'session.status', status: 'starting' });
+    // （重）启动即归零并广播 — 降级账本观测不到 terminated，重启是唯一的
+    // 自愈点，渲染层据此清掉可能残留的后台派生态。
+    this.resetBackgroundLedger();
     // 路由覆盖是 root 级 `-c` 参数，必须排在 app-server 子命令之前。
     const spec = resolveCodexCli(
       // features.default_mode_request_user_input：放开 Default 模式下的
@@ -297,7 +315,7 @@ export class CodexAdapter implements EngineAdapter {
         this.child = undefined;
         log.warn('engine.codex', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
         if (this.turnDone) {
-          this.emit({ type: 'turn.ended', turnId: this.turnId, stopReason: 'error' });
+          this.emit({ type: 'turn.ended', turnId: this.turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
           this.turnDone();
         }
         this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
@@ -316,7 +334,7 @@ export class CodexAdapter implements EngineAdapter {
       });
       // 进行中回合随进程死亡终结：补发收尾（此前 runTurn 的 await done 永久悬挂）。
       if (this.turnDone) {
-        this.emit({ type: 'turn.ended', turnId: this.turnId, stopReason: 'error' });
+        this.emit({ type: 'turn.ended', turnId: this.turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
         this.turnDone();
       }
       this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
@@ -467,6 +485,11 @@ export class CodexAdapter implements EngineAdapter {
     this.busyKeys.clear();
     this.turnStartedAt = Date.now();
     this.emit({ type: 'turn.started', turnId });
+    // 收账：新回合起跑即对 bgAlive 清零（引擎串行保证此前后台结果已被接续
+    // 回合消费；仍活着的也只能放弃跟踪 —— 永久挂起会把完成通知抑制到死）。
+    // 刻意在 turn.started 之后：drain 路径 B「无活跃回合」不命中，延迟语义
+    // 留到本回合收尾走路径 A（对齐 kimi ACP settle 调用点次序）。
+    this.settleBackgroundLedgerOnTurnStart();
     this.emit({ type: 'session.status', status: 'running' });
 
     const policies = resolvePolicies(this.mode, this.plan);
@@ -490,7 +513,7 @@ export class CodexAdapter implements EngineAdapter {
       await done; // resolved by turn/completed
     } catch (err) {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
-      this.emit({ type: 'turn.ended', turnId, stopReason: 'error' });
+      this.emit({ type: 'turn.ended', turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
     } finally {
       this.turnWatchdog.disarm();
       this.turnDone = undefined;
@@ -783,6 +806,9 @@ export class CodexAdapter implements EngineAdapter {
           this.bgUsageBaseline = this.latestTotalUsage;
           this.bgApiCalls = 0;
           this.emit({ type: 'turn.started', turnId: this.backgroundLocalTurnId });
+          // 自发回合（goal 续跑 / compact / 后台子代理结果接续）起跑同样收账
+          // —— 子代理完成通知的投递回合正是从这里起跑，次序同 runTurn。
+          this.settleBackgroundLedgerOnTurnStart();
           this.emit({ type: 'session.status', status: 'running' });
         }
         return;
@@ -917,6 +943,8 @@ export class CodexAdapter implements EngineAdapter {
           usage: this.mergeSubagentUsage(usage),
           durationMs: this.turnDurationMs(turn),
           apiDurationMs,
+          // 降级快照：只有启动嗅探，pendingCont 恒 0（见 bgAlive 注释）。
+          backgroundPending: this.bgAlive > 0,
         });
         this.turnDone?.();
         return;
@@ -1154,9 +1182,46 @@ export class CodexAdapter implements EngineAdapter {
       showStats: isCompact ? undefined : true,
       usage: this.mergeSubagentUsage(usage),
       durationMs: this.turnDurationMs(turn),
+      // 降级快照：只有启动嗅探，pendingCont 恒 0（见 bgAlive 注释）。
+      backgroundPending: this.bgAlive > 0,
     });
     // prompt 回合在飞（排队消息撞进续跑）时不发 idle —— 那回合自己收尾。
     if (!this.turnDone && !this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+  }
+
+  // -------------------------------------------------- 后台子代理挂起账本
+  // spawn_agent 异步子代理 → bgAlive 计数（降级收账模式，缘由见字段注释）；
+  // 「消停」判定与完成语义延迟的契约见 types.ts background.status /
+  // turn.ended.backgroundPending。pending 恒 0（不开 pendingCont）。
+
+  /** 启动嗅探（按子代理线程 id 去重）：spawn item 的每个接收线程与
+   *  SubAgentActivity(started) 各是一条到达路径，计数每次变化广播快照。 */
+  private countBackgroundAgent(agentThread: string, title?: string): void {
+    if (!agentThread || this.bgCountedAgents.has(agentThread)) return;
+    this.bgCountedAgents.add(agentThread);
+    this.bgAlive += 1;
+    this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
+    log.info('engine.codex', 'background subagent start sniffed (degraded)', { alive: this.bgAlive, agentThreadId: agentThread });
+  }
+
+  /** 收账：terminated 与接续回合的先后次序协议面不可考（见 bgAlive 注释），
+   *  无限挂起会把完成通知永久抑制（比提前报喜更糟）——引擎串行保证新回合
+   *  起跑时此前的后台结果已被接续回合消费（仍活着的也只能放弃跟踪），故在
+   *  新回合（prompt / 自发）起点把 bgAlive 清零并广播兜底快照。 */
+  private settleBackgroundLedgerOnTurnStart(): void {
+    if (this.bgAlive === 0) return;
+    const cleared = this.bgAlive;
+    this.bgAlive = 0;
+    this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
+    log.info('engine.codex', 'background subagent ledger settled at turn start (degraded)', { cleared });
+  }
+
+  /** 引擎（重）启动归零 + 广播 reset — 降级账本唯一的计数自愈点。 */
+  private resetBackgroundLedger(): void {
+    this.bgAlive = 0;
+    this.bgCountedAgents.clear();
+    this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
+    log.info('engine.codex', 'background subagent ledger reset', { alive: 0, pending: 0 });
   }
 
   /** Map codex ThreadItem lifecycle into tool.upsert / message events. */
@@ -1228,7 +1293,12 @@ export class CodexAdapter implements EngineAdapter {
         // 标题）—— 卡片即 spawn 的可视化，不再落通用的 "Agent spawn_agent" 行。
         if (tool === 'spawn_agent') {
           const receivers = Array.isArray(item.receiverThreadIds) ? (item.receiverThreadIds as unknown[]) : [];
-          for (const r of receivers) this.subagentCard(String(r));
+          // 每个接收线程 = 一个异步后台子代理：开卡 + 挂起账本计数（去重
+          // 在 countBackgroundAgent 内，item/started 与 completed 双到无害）。
+          for (const r of receivers) {
+            this.subagentCard(String(r));
+            this.countBackgroundAgent(String(r));
+          }
           return;
         }
         this.emit({
@@ -1251,6 +1321,9 @@ export class CodexAdapter implements EngineAdapter {
         if (kind === 'started') {
           const card = this.subagentCard(agentThread);
           const path = String(item.agentPath ?? '');
+          // 第二条启动嗅探路径（spawn item 的 receiverThreadIds 为空时兜底），
+          // 与 spawn 分支共用按 id 去重；路径作标题（先有路径后到也无所谓）。
+          this.countBackgroundAgent(agentThread, path ? agentDisplayName(path) : undefined);
           if (path && card.path !== path) {
             card.path = path;
             this.emit({ type: 'tool.upsert', turnId, toolCallId: card.toolCallId, title: agentDisplayName(path) });

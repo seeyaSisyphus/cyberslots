@@ -6,7 +6,7 @@
  * ④ 同步 Task 的 tool_result 收卡带摘要（异步 Agent 生命周期见下方专节）。
  * 不经真实子进程：直调私有 handleLine 驱动事件流。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { ClaudeAdapter, effectiveClaudeMode } from './ClaudeAdapter';
@@ -136,12 +136,13 @@ describe('ClaudeAdapter 子代理（Task）聚卡', () => {
  * 异步后台 Agent（2.1.220 实测 scripts/probe-claude-subagents.mjs）单测。协议事实：
  * 模型发出的子代理工具名是 Agent（init 工具表 canonical 名 Task，两者都认）；
  * tool_use 后 CLI 立即回一条「Async agent launched successfully」派发回执
- * tool_result（非完成），主回合 result 照常到达不扣留；agent 完成时
- * system/task_notification 带 summary 收卡，随后 CLI 自起注入回合（空闲期 init
- * 为其开始信号）播报结果。回归锚点 —— ① Agent 名识别 + 标题取 description；
- * ② 派发回执不收卡（多 subagent「一发出就 Done」事故锚点）；③ result 到达即
- * 收尾、卡保持 in_progress；④ task_notification 才真正收卡；⑤ 注入回合独立
- * turn（background/task/showStats）；⑥ prompt 在注入回合期间串行等待。
+ * tool_result（非完成）；主回合 result 照常到达（CLI 不扣留）——但仍有后台
+ * Agent 在跑时适配器挂起回合收尾（不判终、保持 running、用量累积），等全部
+ * system/task_notification 收卡 + 注入回合播报的末次 result 才真正 turn.ended。
+ * 回归锚点 —— ① Agent 名识别 + 标题取 description；② 派发回执不收卡（多
+ * subagent「一发出就 Done」事故锚点）；③ result 到达时 Agent 在跑 → 挂起不判终
+ * （「没执行完就出统计行/会话置闲」事故锚点）；④ task_notification 收卡；
+ * ⑤ 挂起期多个 result 的 usage 合并成一行总账；⑥ 注入回合未跟随的静默兜底。
  * 直调 handleLine 驱动；手动 arm 回合进行态（不经 prompt() 的真实 spawn）。
  */
 type TurnInternals = AdapterInternals & {
@@ -177,7 +178,7 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     await adapter.dispose();
   });
 
-  it('全生命周期：派发回执不收卡 → result 照常收尾 → task_notification 收卡', async () => {
+  it('全生命周期：派发回执不收卡 → result 挂起不判终 → 通知收卡 → 末次 result 才收尾（usage 总账）', async () => {
     const { adapter, as, events } = makeAdapter();
     const t = adapter as unknown as TurnInternals;
     armTurn(t);
@@ -187,15 +188,84 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-1', content: 'Async agent launched successfully. Task ID: t-1 …' }] } }));
     expect(upserts(events).some((e) => e.toolCallId === 'agent-1' && e.status === 'completed')).toBe(false);
     expect(upserts(events).some((e) => e.toolCallId === 'agent-1' && String(e.content?.progress?.line ?? '').includes('后台运行'))).toBe(true);
-    // 主回合 result 照常到达不扣留 —— 回合即收尾，卡保持 in_progress。
-    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 100, output_tokens: 50 } }));
-    expect(turnEnded(events)).toHaveLength(1);
-    expect(t.promptActive).toBe(false);
+    // 主回合 result 到达但 Agent 仍在跑 —— 回合挂起：不发 turn.ended、不置 idle
+    //（subagent 没执行完不算一轮结束：统计行/侧栏「执行中」都等真正终点）。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 100, output_tokens: 50 }, duration_ms: 1000 }));
+    expect(turnEnded(events)).toHaveLength(0);
+    expect(t.promptActive).toBe(true);
     expect(upserts(events).some((e) => e.toolCallId === 'agent-1' && e.status === 'completed')).toBe(false);
-    // agent 完成：task_notification 带 summary —— 此刻才收卡。
+    // agent 完成：task_notification 带 summary —— 收卡，但回合仍挂起（等注入播报）。
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '探索报告全文' }));
     const close = upserts(events).find((e) => e.toolCallId === 'agent-1' && e.status === 'completed');
     expect(close?.content?.text).toContain('探索报告全文');
+    expect(turnEnded(events)).toHaveLength(0);
+    // 注入回合播报：init 在挂起回合内到达（promptActive）→ 不另起回合。
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(0);
+    // 末次 result 才真正收尾，统计行是全程总账（主派发 100/50 + 注入播报 10/5）。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 }, duration_ms: 500 }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.stopReason).toBe('end_turn');
+    expect(t.promptActive).toBe(false);
+    expect(ended[0]!.usage?.inputTokens).toBe(110);
+    expect(ended[0]!.usage?.outputTokens).toBe(55);
+    expect(ended[0]!.durationMs).toBe(1500);
+    await adapter.dispose();
+  });
+
+  it('兜底：最后一个 Agent 收卡后注入回合未跟随（静默满窗）→ 强制收尾', async () => {
+    vi.useFakeTimers();
+    try {
+      const events: EngineEvent[] = [];
+      const adapter = new ClaudeAdapter({ cwd: '.', turnTimeoutMin: 0 }, (e) => events.push(e));
+      const as = adapter as unknown as AdapterInternals;
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-9', name: 'Agent', input: { description: '探索' } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-9', tool_use_id: 'agent-9' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-9', content: 'Async agent launched successfully.' }] } }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 100, output_tokens: 50 } }));
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      // 最后一个 Agent 收卡 → arm 兜底；注入回合始终不来（静默 15s）→ 强制收尾。
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-9', tool_use_id: 'agent-9', status: 'completed', summary: '报告' }));
+      expect(turnEnded(events)).toHaveLength(0);
+      vi.advanceTimersByTime(16_000);
+      const ended = turnEnded(events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.stopReason).toBe('end_turn');
+      expect(ended[0]!.usage?.inputTokens).toBe(100);
+      expect(t.promptActive).toBe(false);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('多个 Agent 陆续完成：每个注入回合 result 都继续挂起，全部收卡后才收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    for (const [i, id] of ['agent-a', 'agent-b'].entries()) {
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Agent', input: { description: `任务${i}` } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: `t-${i}`, tool_use_id: id }));
+    }
+    // 主 result：两个 Agent 在跑 → 挂起。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(0);
+    // agent-a 完成 → 注入回合 result：agent-b 仍在跑 → 继续挂起。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-0', tool_use_id: 'agent-a', status: 'completed', summary: 'A 报告' }));
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(0);
+    expect(t.promptActive).toBe(true);
+    // agent-b 完成 → 注入回合 result：全部收卡 → 真正收尾。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-b', status: 'completed', summary: 'B 报告' }));
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.usage?.inputTokens).toBe(30);
+    expect(t.promptActive).toBe(false);
     await adapter.dispose();
   });
 
@@ -679,5 +749,311 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
     // lastApiInputTokens 仍被回灌 —— 下一回合 result handler 拿到 contextWindow 后会带这个 used 出去。
     expect(as.lastApiInputTokens).toBe(4_500);
     void adapter;
+  });
+});
+
+// ---------------------------------------------------------------- 动态工作流（Workflow 工具）
+
+/**
+ * Claude Code 2.1.220 实测：`Workflow` 工具调用后会启动 `local_workflow` 后台任务；
+ * 主回合 result 不扣留（与后台 Agent 不同），完成通知走 system/task_notification；
+ * 子代理成员由顶层 `workflow_agent` 事件推送。
+ */
+describe('ClaudeAdapter 动态工作流（Workflow）', () => {
+  it('Workflow tool_use 打开 toolKind=workflow 聚合卡', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-1',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: 'Deep research harness', args: '研究一个问题' },
+        }],
+      },
+    }));
+    const open = upserts(events).find((e) => e.toolCallId === 'wf-1');
+    expect(open?.toolKind).toBe('workflow');
+    expect(open?.title).toBe('deep-research');
+    expect(open?.status).toBe('in_progress');
+    expect(open?.content?.workflow?.name).toBe('deep-research');
+    await adapter.dispose();
+  });
+
+  it('全生命周期：task_started + workflow_agent 聚合、主回合不被挂起、task_notification 收卡', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-2',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: '调研', args: '问题' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wf-task-2',
+      tool_use_id: 'wf-2',
+      task_type: 'local_workflow',
+      workflow_name: 'deep-research',
+      description: '调研',
+    }));
+    // 派发回执：成功启动，WorkflowCard 保持 in_progress。
+    as.handleLine(line({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'wf-2', content: 'Workflow launched' }] },
+    }));
+    expect(upserts(events).some((e) => e.toolCallId === 'wf-2' && e.status === 'completed')).toBe(false);
+
+    // 两个子代理成员分别落在不同 phase。
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 0,
+      label: 'scope',
+      phaseIndex: 0,
+      phaseTitle: 'Scope',
+      agentId: 'a-1',
+      state: 'done',
+      model: 'MiniMax-M3',
+      tokens: 100,
+      toolCalls: 2,
+      durationMs: 8000,
+      resultPreview: '{"angles":[]}',
+    }));
+    as.handleLine(line({
+      type: 'workflow_agent',
+      index: 1,
+      label: 'search:官方',
+      phaseIndex: 1,
+      phaseTitle: 'Search',
+      agentId: 'a-2',
+      state: 'progress',
+      model: 'MiniMax-M3',
+      lastToolName: 'WebSearch',
+      lastToolSummary: '3 results',
+      tokens: 50,
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_progress',
+      task_id: 'wf-task-2',
+      usage: { total_tokens: 150, tool_uses: 3, duration_ms: 8000 },
+    }));
+
+    const latest = upserts(events).filter((e) => e.toolCallId === 'wf-2').at(-1);
+    expect(latest?.content?.workflow?.phases.map((p) => p.title)).toEqual(['Scope', 'Search']);
+    expect(latest?.content?.workflow?.agentsTotal).toBe(2);
+    expect(latest?.content?.workflow?.agentsDone).toBe(1);
+    expect(latest?.content?.workflow?.usage?.totalTokens).toBe(150);
+    expect(latest?.content?.workflow?.phases[1]?.agents[0]?.state).toBe('running');
+
+    // 关键差异：后台 Workflow 不挂起主回合 —— result 立即正常 turn.ended。
+    as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      usage: { input_tokens: 10, output_tokens: 5 },
+    }));
+    expect(turnEnded(events)).toHaveLength(1);
+    expect(t.promptActive).toBe(false);
+
+    // 后台完成通知收卡。
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_notification',
+      task_id: 'wf-task-2',
+      tool_use_id: 'wf-2',
+      status: 'completed',
+      summary: '调研报告全文',
+    }));
+    const close = upserts(events).find((e) => e.toolCallId === 'wf-2' && e.status === 'completed');
+    expect(close?.content?.workflow?.summary).toBe('调研报告全文');
+    await adapter.dispose();
+  });
+
+  it('Workflow tool_result 被拒/失败时立即收为 failed', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-3',
+          name: 'Workflow',
+          input: { name: 'deep-research', description: '调研' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'user',
+      message: {
+        content: [{
+          type: 'tool_result',
+          tool_use_id: 'wf-3',
+          content: 'Review dynamic workflow before running',
+          is_error: true,
+        }],
+      },
+    }));
+    const close = upserts(events).find((e) => e.toolCallId === 'wf-3' && e.status === 'failed');
+    expect(close?.content?.workflow?.error).toContain('Review dynamic workflow');
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- 后台任务挂起账本
+
+/**
+ * 后台任务挂起账本（background.status / turn.ended.backgroundPending 契约）单测。
+ * 精确链路：tool_use 嗅探 run_in_background===true 记 started（Bash/Agent，包源
+ * sdk-tools.d.ts 核实入参）；task_notification 终态记 terminated（bgAlive−1 护 0、
+ * pendingCont+1）；注入回合（空闲 init 独立回合 / 挂起回合内 init 合并播报）消费
+ * pending。回归锚点 —— ① 嗅探去重与标题；② 收卡→pending；③ 注入回合消费后
+ * turn.ended 不背挂起（drain 点）；④ error 提前收尾→迟到注入回合收账；⑤ pending
+ * 30s 超时兜底（与 15s 兜底收回合定时器并存）；⑥ 拒绝/派发失败回滚 started 防泄漏；
+ * ⑦ （重）spawn 归零 reset 自愈。
+ */
+const bgStatus = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
+
+describe('ClaudeAdapter 后台任务挂起账本', () => {
+  it('tool_use 嗅探：Bash/Agent 的 run_in_background===true 记 started（去重 + 标题）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', prompt: '看', run_in_background: true } }] } }));
+    // 同一 tool_use 重复到达不重计；无后台参数的前台调用不计。
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-2', name: 'Bash', input: { command: 'ls' } }] } }));
+    const bg = bgStatus(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: 'npm test' });
+    expect(bg[1]).toMatchObject({ change: 'started', alive: 2, pending: 0, title: '探索' });
+    await adapter.dispose();
+  });
+
+  it('挂起链路：收卡记 terminated(pending+1)，挂起回合内 init 消费，末次 result 收尾不背挂起', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-1', content: 'Async agent launched successfully. Task ID: t-1' }] } }));
+    // 主 result 到达但 Agent 仍在跑 → 挂起不判终。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(0);
+    // 收卡 = terminated：alive 1→0，pending 0→1（快照带嗅探时的标题）。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '报告' }));
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1, title: '探索' });
+    // 挂起回合内的 init = 注入接续回合开始（合并播报）：消费 pending，不另起回合。
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(0);
+    // 末次 result 收尾：backgroundPending=false —— 完成语义不再延迟。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.backgroundPending).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('error 提前收尾带挂起快照；迟到注入回合消费 pending 后以 background/task 收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
+    // 回合 error 收尾（不挂起）：bgAlive=1 → turn.ended 背 backgroundPending。
+    as.handleLine(line({ type: 'result', subtype: 'error', is_error: true, usage: {} }));
+    const e1 = turnEnded(events);
+    expect(e1).toHaveLength(1);
+    expect(e1[0]!.stopReason).toBe('error');
+    expect(e1[0]!.backgroundPending).toBe(true);
+    // 迟到收卡 = terminated：pending 1。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '报告' }));
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+    // 空闲 init = 注入回合开始：消费 pending（护 0）。
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
+    expect(t.injectedTurnActive).toBe(true);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    const e2 = turnEnded(events);
+    expect(e2).toHaveLength(2);
+    expect(e2[1]!.backgroundKind).toBe('task');
+    expect(e2[1]!.backgroundPending).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('注入回合无 pending 可领时清零 bgAlive 收账（漏计/残账自愈）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    // 嗅探到后台 Bash 启动，但 task_started/通知丢失（假设）：bgAlive 残 1。
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm run dev', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(turnEnded(events)[0]!.backgroundPending).toBe(true);
+    // 空闲 init = 注入回合：无 pending → 清零收账 + 广播 terminated(0,0)。
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 0 });
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(turnEnded(events)[1]!.backgroundPending).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('pending 30s 无人认领：超时清零并广播 timeout 快照（与 15s 兜底收回合并存）', async () => {
+    vi.useFakeTimers();
+    try {
+      const events: EngineEvent[] = [];
+      const adapter = new ClaudeAdapter({ cwd: '.', turnTimeoutMin: 0 }, (e) => events.push(e));
+      const as = adapter as unknown as AdapterInternals;
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      // 收卡 → pending 1（同时 arm 15s 兜底收回合）。
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '报告' }));
+      expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+      // 注入回合始终不来：15s 兜底强制收尾，turn.ended 仍背 backgroundPending。
+      vi.advanceTimersByTime(16_000);
+      const ended = turnEnded(events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.backgroundPending).toBe(true);
+      // 累计 30s+：pending 超时清零 + 广播 timeout（两定时器互不冲突）。
+      vi.advanceTimersByTime(15_000);
+      expect(bgStatus(events).at(-1)).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('嗅探后被拒/派发失败（is_error tool_result）：回滚 started，bgAlive 不泄漏', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
+    expect(bgStatus(events)).toHaveLength(1);
+    // 用户拒绝 → is_error 即时回执（后台任务从未起跑）：回滚启动计数。
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: 'User rejected', is_error: true }] } }));
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 0 });
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect(turnEnded(events)[0]!.backgroundPending).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('（重）spawn 归零：resetBackgroundLedger 清账并广播 reset', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
+    expect(bgStatus(events)).toHaveLength(1);
+    (adapter as unknown as { resetBackgroundLedger(): void }).resetBackgroundLedger();
+    const bg = bgStatus(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
   });
 });

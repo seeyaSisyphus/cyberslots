@@ -226,9 +226,17 @@ input[type='number']::-webkit-inner-spin-button {
   content: '</>';
   font-family: Iosevka, 'Cascadia Code', Consolas, monospace;
   font-size: 10px;
-  /* lh1：10px 小字继承 1.5 行高时行盒虽居中、字形墨迹却相对 12.5px
-     文件名下沉 ~2px（实测）；lh1 让 em 盒居中，与文件名的字形中心重合。 */
+  /* 纵向对齐（2026-08-14 实测，scripts/oc-chip-probe.cjs，dpr=1 真实编译产物）：
+     lh1 让 10px 小字行盒=em 盒、flex 居中后各 em 盒同心；但 em 盒同心 ≠ 墨迹
+     同心——Consolas </> 与数字徽标的字形墨迹心高于 em 盒心（+0.3/+0.85px），
+     而 12.5px 纯小写文件名（app-ui/main.ts，Noto Sans SC x 高带）墨迹心低于
+     盒心 ~0.9px，两两差 1.2~1.9px 破 1px 契约（用户实拍「app-ui 偏低」）。
+     故 ::before 与 .oc-sel-range 一并 translateY(1px) 向文件名收敛：两两差
+     ≤0.75px，整簇相对盒心仅低 ~0.6px（亚像素行，不可辨）。文件夹图标（11px
+     盒几何居中）随动后与名字墨迹心差 0.1px，优于不动的 0.9px。
+     （lh1 仍保留：10px 继承 1.5 行高会让字形相对行盒再下沉 ~2px。） */
   line-height: 1;
+  transform: translateY(1px);
   opacity: 0.7;
 }
 
@@ -250,6 +258,7 @@ input[type='number']::-webkit-inner-spin-button {
   font-family: Iosevka, 'Cascadia Code', Consolas, monospace;
   font-size: 10px;
   line-height: 1; /* 同 ::before — 小字 lh1.5 会让字形相对文件名下沉 */
+  transform: translateY(1px); /* 同 ::before（见其上实测注释）— 墨迹心高于文件名，+1px 收敛 */
   color: var(--accent);
   opacity: 0.9;
 }
@@ -393,17 +402,27 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* ⑥ FileChip（AI 正文 + 用户气泡的可点文件 chip）纵向对齐：button 是
    inline-flex + align-baseline，容器基线退化为图标（首 flex 项，无基线）的
-   border box 底边——15px/1.7 正文环境实测此锚定本身即居中（CJK 邻居墨迹
-   质心偏差 ≈+0.1px），**不做任何下移**。
+   border box 底边——15px/1.7 正文环境实测此锚定本身即几何居中（CJK 邻居
+   墨迹质心偏差 ≈+0.1px，纯小写路径串 −0.03px）。
    ⚠️ 失真警示：13px 孤立测试页曾测出「原始偏高 −0.8/−1.9px」并据此加过
    基础 1px + latin 2px 下移，真实 15px 环境方向整个反了（实测反而偏低
    +2.1px，用户实拍确认）——FileChip 对齐只允许在「真实编译 CSS + 真实
    组件 DOM + 15px md-body」环境下实测定值。
-   唯一保留的补偿：纯拉丁上下文（rehypeCodeContext 注入 code-latin-ctx，
-   MdCode 透传到 button）下移 1px——拉丁视心（x-height 带）天然比 CJK
-   视心低 ~1px（15px 实测中英文文字质心差 0.96px），下移后收敛 ≈0。
-   transform 只移墨迹不动布局锚点；用户气泡无 md-body，不命中此规则，
-   气泡邻居语种任意，走默认居中锚定。 */
+   感知微调：质心居中后人眼对「纯小写拉丁串 x-height 带 vs CJK 中间带」
+   仍有亚像素级偏高感知（用户实拍裁决「还要再低一点」）——基础下移 1px。
+   为什么不是 0.5px：dpr=1 下无稳定中间档——transform 0.5px 被光栅化
+   吸附成整 1px；relative top 0.5px 更糟（按各行 y 坐标小数部分随机
+   吸附 0 或 1px，行级不一致）。0 与 1px 之间只有这两档可选，0px 已被
+   用户实拍判为偏高，故取 1px（纯小写路径场景质心 +0.93~+0.99 贴 ±1px
+   契约上限，混合字形 +0.49~+1.10）。 */
+.file-chip {
+  transform: translateY(1px);
+}
+
+/* 纯拉丁上下文（rehypeCodeContext 注入 code-latin-ctx，MdCode 透传到
+   button）——同值 1px 覆盖 .file-chip（勿加成 2px：latin 场景只需
+   补拉丁视心天然低 ~1px 的差额，实测 −0.21px 已收敛）；
+   transform 只移墨迹不动布局锚点；用户气泡无 md-body，不命中此规则。 */
 .md-body button.code-latin-ctx {
   transform: translateY(1px);
 }
