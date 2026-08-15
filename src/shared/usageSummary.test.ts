@@ -77,3 +77,133 @@ describe('summarizeMessages', () => {
     expect(s.fallbackCallsTurns).toBe(1);
   });
 });
+
+describe('summarizeMessages 耗时/性能口径', () => {
+  const at = (turnId: number, second: number): UnifiedMessage =>
+    ({
+      kind: 'text',
+      id: `t-${turnId}-${second}`,
+      turnId,
+      text: 'x',
+      streaming: false,
+      createdAt: 1_700_000_000_000 + turnId * 60_000 + second * 1000,
+    }) as UnifiedMessage;
+  const user = (turnId: number, second: number): UnifiedMessage =>
+    ({
+      kind: 'user',
+      id: `u-${turnId}`,
+      turnId,
+      text: 'q',
+      createdAt: 1_700_000_000_000 + turnId * 60_000 + second * 1000,
+    }) as UnifiedMessage;
+  const tool = (turnId: number, durationMs: number): UnifiedMessage =>
+    ({
+      kind: 'tool_call',
+      id: `tc-${turnId}-${durationMs}`,
+      turnId,
+      toolCallId: `tcid-${turnId}-${durationMs}`,
+      title: 'tool',
+      toolKind: 'other',
+      status: 'completed',
+      durationMs,
+      createdAt: 1_700_000_000_000 + turnId * 60_000,
+    }) as UnifiedMessage;
+  const end = (turnId: number, usage: UsageInfo, durationMs?: number, apiDurationMs?: number): UnifiedMessage =>
+    ({
+      kind: 'turn_end',
+      id: `te-${turnId}`,
+      turnId,
+      stopReason: 'end_turn',
+      usage,
+      durationMs,
+      apiDurationMs,
+      createdAt: 1_700_000_000_000 + turnId * 60_000 + 60_000,
+    }) as UnifiedMessage;
+
+  it('纯文本回合：墙钟即 LLM，tok/s 按输出/LLM 计算', () => {
+    const s = summarizeMessages([user(1, 0), at(1, 5), end(1, { inputTokens: 10, outputTokens: 100 }, 50_000)]);
+    expect(s.llmMs).toBe(50_000);
+    expect(s.toolMs).toBe(0);
+    expect(s.tokensPerSec).toBe(2);
+    expect(s.firstTokenAvgMs).toBe(5_000);
+  });
+
+  it('工具卡耗时：LLM = 墙钟 − 工具耗时；tok/s 不把工具时间当分母', () => {
+    const s = summarizeMessages([
+      user(1, 0),
+      at(1, 2),
+      tool(1, 10_000),
+      tool(1, 5_000),
+      end(1, { inputTokens: 10, outputTokens: 90 }, 60_000),
+    ]);
+    expect(s.toolMs).toBe(15_000);
+    expect(s.llmMs).toBe(45_000);
+    expect(s.tokensPerSec).toBe(2);
+    expect(s.firstTokenAvgMs).toBe(2_000);
+  });
+
+  it('有 apiDuration 时工具耗时按墙钟反推（并行工具不重复累计）', () => {
+    const toolNoDuration = { ...tool(1, 0), durationMs: undefined };
+    const s = summarizeMessages([
+      toolNoDuration,
+      end(1, { inputTokens: 10, outputTokens: 100 }, 100_000, 40_000),
+    ]);
+    expect(s.llmMs).toBe(40_000);
+    expect(s.toolMs).toBe(60_000);
+
+    const parallel = summarizeMessages([
+      tool(1, 30_000),
+      tool(1, 30_000),
+      end(1, { inputTokens: 10, outputTokens: 100 }, 60_000, 40_000),
+    ]);
+    expect(parallel.toolMs).toBe(20_000);
+  });
+
+  it('老数据有工具调用但无 apiDuration/工具耗时 → 不把整段墙钟误算成 LLM', () => {
+    const toolNoDuration = { ...tool(1, 0), durationMs: undefined };
+    const s = summarizeMessages([toolNoDuration, end(1, { inputTokens: 10, outputTokens: 20 }, 80_000)]);
+    expect(s.llmMs).toBe(0);
+    expect(s.toolMs).toBe(0);
+    expect(s.tokensPerSec).toBeUndefined();
+  });
+
+  it('同一回合只有部分工具卡有耗时时，不把未知工具时间算进 LLM', () => {
+    const toolNoDuration = { ...tool(1, 0), id: 'tc-unknown', toolCallId: 'tcid-unknown', durationMs: undefined };
+    const s = summarizeMessages([
+      tool(1, 10_000),
+      toolNoDuration,
+      end(1, { inputTokens: 10, outputTokens: 20 }, 80_000),
+    ]);
+    expect(s.toolMs).toBe(10_000);
+    expect(s.llmMs).toBe(0);
+  });
+
+  it('首 token 平均跨多回合，取每回合最早可见输出', () => {
+    const s = summarizeMessages([
+      user(1, 0),
+      at(1, 3),
+      at(1, 9),
+      end(1, { inputTokens: 10, outputTokens: 10 }, 30_000),
+      user(2, 0),
+      at(2, 7),
+      end(2, { inputTokens: 10, outputTokens: 10 }, 40_000),
+    ]);
+    expect(s.firstTokenAvgMs).toBe(5_000);
+  });
+
+  it('无工具绑定的审批等待从 LLM 中扣除', () => {
+    const ask = {
+      kind: 'ask_user',
+      id: 'q1',
+      turnId: 1,
+      requestId: 'r1',
+      question: '?',
+      options: [],
+      createdAt: 1_700_000_000_000 + 2_000,
+      resolvedAt: 1_700_000_000_000 + 22_000,
+    } as UnifiedMessage;
+    const s = summarizeMessages([user(1, 0), at(1, 1), ask, at(1, 23), end(1, { inputTokens: 10, outputTokens: 10 }, 50_000)]);
+    expect(s.llmMs).toBe(30_000);
+    expect(s.firstTokenAvgMs).toBe(1_000);
+  });
+});

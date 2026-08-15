@@ -65,6 +65,21 @@ export interface SessionUsageSummary {
   input: number;
   output: number;
   cached: number;
+  /** 可统计的回合墙钟合计（仅 durationMs 有值的行）。 */
+  durationMs: number;
+  /** LLM/API 纯模型耗时合计。优先 apiDurationMs；缺失时按
+   *  墙钟 − 工具耗时 − 无工具绑定的审批等待折算；老数据既无
+   *  apiDuration 也无工具耗时且回合内有工具调用时，该回合两栏都
+   *  不折算（避免把工具时间误算成 LLM 时间）。 */
+  llmMs: number;
+  /** 工具调用耗时合计。优先工具卡 durationMs；仅 apiDuration 可用时按
+   *  墙钟 − LLM 反推。 */
+  toolMs: number;
+  /** 首 token 平均耗时（ms）。仅统计同时有回合起点与首个文本/思考输出的
+   *  可计 token 回合；缺省 = 无样本。 */
+  firstTokenAvgMs?: number;
+  /** 下行 token / LLM 秒（纯模型耗时口径，与回合统计行一致）。 */
+  tokensPerSec?: number;
 }
 
 export const EMPTY_SESSION_USAGE: SessionUsageSummary = {
@@ -75,16 +90,48 @@ export const EMPTY_SESSION_USAGE: SessionUsageSummary = {
   input: 0,
   output: 0,
   cached: 0,
+  durationMs: 0,
+  llmMs: 0,
+  toolMs: 0,
 };
 
 export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsageSummary {
   const s: SessionUsageSummary = { ...EMPTY_SESSION_USAGE };
   // 工具调用消息按 turnId 计数（tool.upsert 语义 = 每 toolCallId 一条消息）。
   const toolCallsByTurn = new Map<number, number>();
+  /** 工具卡实测耗时（chatStore 在终态 status 到达时定格）。 */
+  const toolMsByTurn = new Map<number, number>();
+  /** 回合内已定格耗时的工具卡数（全部工具卡都有值时才能可靠扣减）。 */
+  const toolDurationKnownByTurn = new Map<number, number>();
+  /** 回合起点：取本回合最早一条用户消息（steer 补充消息不顶掉原始提问）。 */
+  const promptAtByTurn = new Map<number, number>();
+  /** 首个可见模型输出（文本/思考，取最早一条）。 */
+  const firstOutputAtByTurn = new Map<number, number>();
+  /** 无工具绑定的审批/提问等待（不重复扣工具卡已包含的等待）。 */
+  const standaloneWaitByTurn = new Map<number, number>();
   for (const m of msgs) {
-    if (m.kind !== 'tool_call') continue;
-    toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
+    if (m.kind === 'tool_call') {
+      toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
+      if (m.durationMs !== undefined) {
+        toolMsByTurn.set(m.turnId, (toolMsByTurn.get(m.turnId) ?? 0) + Math.max(0, m.durationMs));
+        toolDurationKnownByTurn.set(m.turnId, (toolDurationKnownByTurn.get(m.turnId) ?? 0) + 1);
+      }
+    } else if (m.kind === 'user') {
+      const prev = promptAtByTurn.get(m.turnId);
+      if (prev === undefined || m.createdAt < prev) promptAtByTurn.set(m.turnId, m.createdAt);
+    } else if (m.kind === 'text' || m.kind === 'thinking') {
+      const prev = firstOutputAtByTurn.get(m.turnId);
+      if (prev === undefined || m.createdAt < prev) firstOutputAtByTurn.set(m.turnId, m.createdAt);
+    } else if (m.kind === 'permission' || m.kind === 'ask_user') {
+      if (!m.resolvedAt || m.resolvedAt <= m.createdAt) continue;
+      if (m.kind === 'permission' && m.toolCallId) continue; // 已含在该工具卡耗时内
+      const wait = m.resolvedAt - m.createdAt;
+      standaloneWaitByTurn.set(m.turnId, (standaloneWaitByTurn.get(m.turnId) ?? 0) + wait);
+    }
   }
+
+  let firstTokenSum = 0;
+  let firstTokenTurns = 0;
   for (const m of msgs) {
     if (m.kind !== 'turn_end') continue;
     s.turns += 1;
@@ -98,6 +145,45 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
     s.input += row.input;
     s.output += row.output;
     s.cached += row.cached;
+
+    // ---- 耗时口径：优先引擎/工具卡实测，老数据只在能可靠拆分时折算 ----
+    const turnId = m.turnId;
+    const wallMs = m.durationMs ?? 0;
+    const waitMs = standaloneWaitByTurn.get(turnId) ?? 0;
+    const explicitToolMs = toolMsByTurn.get(turnId) ?? 0;
+    const toolCallCount = toolCallsByTurn.get(turnId) ?? 0;
+    const hasToolCalls = toolCallCount > 0;
+    const allToolDurationsKnown = hasToolCalls && toolDurationKnownByTurn.get(turnId) === toolCallCount;
+    let llmMs = m.apiDurationMs ?? 0;
+    let toolMs = explicitToolMs;
+    if (wallMs > 0) {
+      s.durationMs += wallMs;
+      if (llmMs > 0) {
+        // apiDuration 是「墙钟 − 工具/审批区间并集」：反推的工具时间
+        // 不会因并行工具被重复累计，优先于工具卡逐卡求和。
+        if (hasToolCalls) toolMs = Math.max(0, wallMs - llmMs);
+      } else if (!hasToolCalls || allToolDurationsKnown) {
+        // 新数据有工具卡耗时可扣（工具卡耗已含工具审批等待）；
+        // 纯文本/纯提问回合没有工具区间，墙钟扣独立提问等待后即 LLM。
+        const subtractWait = hasToolCalls ? 0 : waitMs;
+        llmMs = Math.max(0, wallMs - explicitToolMs - subtractWait);
+      }
+      // 有工具调用但既无 apiDuration 也无工具卡耗时（历史行）→ 无法拆分，跳过。
+      // 无墙钟的行仍可计入引擎已给的单侧值（apiDuration / 工具卡耗时）。
+    }
+    s.llmMs += Math.max(0, llmMs);
+    s.toolMs += Math.max(0, toolMs);
+
+    // ---- 首 token 平均：回合起点 → 首个文本/思考块 ----
+    const outputAt = firstOutputAtByTurn.get(turnId);
+    const promptAt = promptAtByTurn.get(turnId);
+    const startAt = promptAt ?? (wallMs > 0 ? m.createdAt - wallMs : undefined);
+    if (startAt !== undefined && outputAt !== undefined && outputAt >= startAt) {
+      firstTokenSum += outputAt - startAt;
+      firstTokenTurns += 1;
+    }
   }
+  if (firstTokenTurns > 0) s.firstTokenAvgMs = firstTokenSum / firstTokenTurns;
+  if (s.llmMs > 0 && s.output > 0) s.tokensPerSec = s.output / (s.llmMs / 1000);
   return s;
 }

@@ -30,6 +30,7 @@ import type {
   QueuedMessage,
   SessionMeta,
   SlashCommandInfo,
+  ToolCallStatus,
   UnifiedMessage,
   WorkspaceInfo,
 } from '@shared/types';
@@ -3587,6 +3588,10 @@ function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
 }
 
+function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'canceled';
+}
+
 function foldMessage(
   messages: UnifiedMessage[],
   event: EngineEvent,
@@ -3677,6 +3682,10 @@ function foldMessage(
       if (idx >= 0) {
         const prev = messages[idx]!;
         if (prev.kind !== 'tool_call') return messages;
+        // 首个终态 status 到达时定格工具执行耗时（会话用量「工具调用」栏）。
+        const durationMs =
+          prev.durationMs ??
+          (isTerminalToolStatus(event.status) ? Math.max(0, now - prev.createdAt) : undefined);
         const merged: UnifiedMessage = {
           ...prev,
           title: event.title ?? prev.title,
@@ -3685,6 +3694,7 @@ function foldMessage(
           status: event.status ?? prev.status,
           content: event.content ?? prev.content,
           locations: event.locations ?? prev.locations,
+          durationMs,
         };
         const next = [...messages];
         next[idx] = merged;
@@ -3705,6 +3715,7 @@ function foldMessage(
           status: event.status ?? 'pending',
           content: event.content,
           locations: event.locations,
+          durationMs: isTerminalToolStatus(event.status) ? 0 : undefined,
           createdAt: now,
         },
       ];
@@ -3745,6 +3756,7 @@ function foldMessage(
             answeredOptionId: undefined,
             answeredOptionIds: undefined,
             answeredNote: undefined,
+            resolvedAt: undefined,
             createdAt: now,
           };
           return next;
@@ -3801,10 +3813,15 @@ function foldMessage(
         // 多选作答：留 id 集；首项落 answeredOptionId 作未答哨兵。
         if (Array.isArray(event.optionId)) {
           return m.kind === 'ask_user'
-            ? { ...m, answeredOptionIds: event.optionId, answeredOptionId: event.optionId[0] ?? '__cancelled__' }
+            ? {
+                ...m,
+                answeredOptionIds: event.optionId,
+                answeredOptionId: event.optionId[0] ?? '__cancelled__',
+                resolvedAt: now,
+              }
             : m;
         }
-        return { ...m, answeredOptionId: event.optionId ?? '__cancelled__' };
+        return { ...m, answeredOptionId: event.optionId ?? '__cancelled__', resolvedAt: now };
       });
 
     case 'turn.ended': {
@@ -3821,11 +3838,14 @@ function foldMessage(
         // task 类卡收敛为「完成」（派发即视为 done，真实结果由后续 wait/read
         // 结果卡呈现），其余保持原状态等引擎终态。
         if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
-          if (stamp?.aborted) return { ...m, status: 'canceled' as const };
+          const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
+          if (stamp?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
           // claude 豁免：其子代理（Task/Agent）卡生命周期完全由引擎事件驱动 ——
           // 异步 Agent 跨回合在跑是常态（主回合 result 不扣留），真实终态走
           // task_notification 收卡；此处按「派发即完成」收敛会把仍在跑的卡误标 Done。
-          if (isTaskLikeToolCall(m) && stamp?.engine !== 'claude') return { ...m, status: 'completed' as const };
+          if (isTaskLikeToolCall(m) && stamp?.engine !== 'claude') {
+            return { ...m, status: 'completed' as const, durationMs: elapsed };
+          }
           return m;
         }
         // 回合结束时仍未应答的授权/提问已无意义 — 标记取消，

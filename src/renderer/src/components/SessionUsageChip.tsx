@@ -1,7 +1,8 @@
 /**
  * SessionUsageChip — 会话顶栏的累计 token 用量入口：
  * 紧凑 chip 常驻显示总消耗（开奖滚动数字），hover 或回合完成时弹出明细卡
- * （请求次数 / 上行总 / 实际上行 / 下行 / 缓存率 + 引擎支持度说明）。
+ * （请求次数 / 上行总 / 实际上行 / 下行 / 缓存率 + LLM/工具耗时 +
+ * 首 token 平均 / tok/s + 引擎支持度说明）。
  * 数据纯渲染层派生：求和当前会话消息里的 turn_end 行 —— fork / 切引擎会把
  * 完整历史复制进新会话消息文件，累计天然含切换前历史；归一口径与全局用量
  * 统计同 SSOT（@shared/usageSummary，approx 行不入统计、omp/antigravity
@@ -20,6 +21,31 @@ import { RollingNumber } from './RollingNumber';
 
 /** 回合完成后明细卡自动停留时长（ms）。 */
 const AUTO_POP_MS = 3000;
+
+/** 性能行的紧凑时长：1m43s / 43s（与 Claude Code 用量展示同形）。 */
+function fmtDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  const s = ms / 1000;
+  if (s < 60) {
+    const v = Math.round(s * 10) / 10;
+    return `${Number.isInteger(v) ? String(v) : v.toFixed(1)}s`;
+  }
+  let m = Math.floor(s / 60);
+  let sec = Math.round(s % 60);
+  if (sec === 60) {
+    m += 1;
+    sec = 0;
+  }
+  return `${m}m${sec}s`;
+}
+
+/** 首 token 平均延迟：<60s 一位小数（整秒去掉 .0），更长走紧凑时分。 */
+function fmtSecondsCompact(ms: number): string {
+  if (ms >= 60_000) return fmtDurationCompact(ms);
+  const s = ms / 1000;
+  const v = Math.round(s * 10) / 10;
+  return `${Number.isInteger(v) ? String(v) : v.toFixed(1)}s`;
+}
 
 export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
@@ -89,6 +115,10 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const fresh = summary.input - summary.cached;
   const cacheRate =
     !noData && summary.input > 0 ? `${((summary.cached / summary.input) * 100).toFixed(1)}%` : '—';
+  const hasTiming = summary.llmMs > 0 || summary.toolMs > 0;
+  const firstTokenAvg = summary.firstTokenAvgMs != null ? fmtSecondsCompact(summary.firstTokenAvgMs) : '—';
+  const tokensPerSec = summary.tokensPerSec != null ? `${Math.round(summary.tokensPerSec)} tok/s` : null;
+  const hasLatency = summary.firstTokenAvgMs != null || tokensPerSec != null;
   // fixed 锚定 chip 下方右对齐；必须 portal 到 body —— 主视图根 view-enter 的
   // will-change: transform 会使 fixed 相对主视图而非视口（页面过渡规范红线）。
   const rect = menuOpen ? chipRef.current?.getBoundingClientRect() : undefined;
@@ -120,7 +150,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
         rect &&
         createPortal(
           <div
-            className={`fixed z-50 w-60 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+            className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
             style={{ top: rect.bottom + 6, right: window.innerWidth - rect.right }}
             onMouseEnter={onEnter}
             onMouseLeave={onLeave}
@@ -137,6 +167,30 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
               </div>
             ) : (
               <>
+                {(hasTiming || hasLatency) && (
+                  <div className="mt-2 border-t border-line pt-2 text-[11.5px] leading-5 text-ink">
+                    {hasTiming && (
+                      <div>
+                        <span className="font-medium">LLM</span>{' '}
+                        <span className="font-medium tabular-nums">{fmtDurationCompact(summary.llmMs)}</span>
+                        <span className="text-ink-faint"> · {t('sessUsageToolTime')} </span>
+                        <span className="font-medium tabular-nums">{fmtDurationCompact(summary.toolMs)}</span>
+                      </div>
+                    )}
+                    {hasLatency && (
+                      <div className={hasTiming ? 'mt-0.5' : ''}>
+                        <span className="text-ink-faint">{t('sessUsageFirstTokenAvg')}</span>{' '}
+                        <span className="font-medium tabular-nums">{firstTokenAvg}</span>
+                        {tokensPerSec && (
+                          <>
+                            <span className="text-ink-faint"> · </span>
+                            <span className="font-medium tabular-nums">{tokensPerSec}</span>
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {summary.turns > summary.countableTurns && (
                   <div className="mt-2 border-t border-line pt-2 text-[10.5px] leading-4 text-ink-faint">
                     {t('sessUsagePartial', { n: summary.turns - summary.countableTurns })}

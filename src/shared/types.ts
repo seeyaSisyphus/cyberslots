@@ -337,6 +337,9 @@ export type UnifiedMessage =
       status: ToolCallStatus;
       content?: ToolCallContent;
       locations?: string[];
+      /** 工具执行耗时（首个 upsert → 终态 status；由渲染层定格）。
+       *  并发工具按各卡分别计时，会话聚合相加（与 Claude Code 展示口径一致）。 */
+      durationMs?: number;
       createdAt: number;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
@@ -359,6 +362,8 @@ export type UnifiedMessage =
       computerAction?: ComputerActionPreview;
       /** Filled once answered — UI locks the card. */
       answeredOptionId?: string;
+      /** 审批作答时刻（会话用量里的独立审批等待计时用）。 */
+      resolvedAt?: number;
       createdAt: number;
     }
   | {
@@ -380,6 +385,8 @@ export type UnifiedMessage =
       canBack?: boolean;
       /** 用户在提问卡输入框里的自定义回答原文（Other: …），仅增不改。 */
       answeredNote?: string;
+      /** 提问作答时刻（会话用量里的独立提问等待计时用）。 */
+      resolvedAt?: number;
       createdAt: number;
     }
   | { kind: 'error'; id: string; turnId: number; message: string; createdAt: number }
