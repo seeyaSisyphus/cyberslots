@@ -75,6 +75,8 @@ import {
 } from './policy';
 
 const APPROVAL_TIMEOUT_MS = 120_000;
+/** tree 结果短缓存窗口：同状态连续 tree 免重复遍历（write 动作前立即失效）。 */
+const TREE_CACHE_TTL_MS = 150;
 const ACTION_HISTORY_MAX = 100;
 const CALL_BODY_MAX = 64 * 1024;
 /** CDP 接管轮询参数：启动后首等 500ms 首试，失败每 500ms 重试，总预算 10s。 */
@@ -127,6 +129,10 @@ export class ComputerService {
   private lockResolver: (() => boolean) | undefined;
   /** 写后自动验证：上一次写动作后的屏幕亮度采样（仅存内存最后一帧，stop 清空）。 */
   private lastVerifySample: Uint8Array | undefined;
+  /** UIA 树短 TTL 缓存：模型常在同一状态连续调用 tree，避免重复全桌面遍历。 */
+  private lastTreeText: string | undefined;
+  private lastTreeIncludeShell: boolean | undefined;
+  private lastTreeAt = 0;
 
   /** CDP 接管委托（launch cdp:true 时调用，返回注入 browser 工具集的成败；
    *  由 index.ts 启动时接线 BrowserService 侧；未接线则降级提示，不影响启动）。 */
@@ -214,11 +220,20 @@ export class ComputerService {
   }
 
   /** 释放 write 占用（幂等）。 */
+  private invalidateTreeCache(): void {
+    this.lastTreeText = undefined;
+    this.lastTreeIncludeShell = undefined;
+    this.lastTreeAt = 0;
+  }
+
   private releaseOwner(reason: string): void {
     if (!this.ownerSessionId) return;
     log.info('computer', '电脑控制占用释放', { sessionId: this.ownerSessionId, reason });
     this.ownerSessionId = undefined;
     this.ownerLastActionAt = 0;
+    // 占用释放即丢弃上一帧采样：跨会话/长时间间隔后的首帧只存不比对，
+    // 避免拿旧屏幕对比产生「变化 N%」的误导。
+    this.lastVerifySample = undefined;
   }
 
   /**
@@ -308,6 +323,7 @@ export class ComputerService {
     this.grants.clear();
     this.releaseOwner('服务停止');
     this.lastVerifySample = undefined;
+    this.invalidateTreeCache();
     await new Promise<void>((r) => (this.http ? this.http.close(() => r()) : r()));
     this.http = undefined;
     this.httpPort = 0;
@@ -545,6 +561,7 @@ export class ComputerService {
         this.acquireOwner(sessionId);
       }
 
+      if (def.tier === 'write') this.invalidateTreeCache();
       const result = await this.run(def, args, sessionId);
       ok = !result.isError;
       if (!ok) error = result.content[0]?.type === 'text' ? result.content[0].text : '执行失败';
@@ -573,8 +590,21 @@ export class ComputerService {
         return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
       }
       case 'tree': {
-        const tree = (await this.host.call('get_tree', args.includeShell === true ? { includeShell: true } : {})) as string;
-        return textResult(truncate(tree ?? '', BUDGET.treeMaxChars));
+        const includeShell = args.includeShell === true;
+        const now = Date.now();
+        // 150ms TTL 仅省「同状态连续 tree」；任何 write 都会先失效（见 execute）。
+        if (
+          this.lastTreeText !== undefined &&
+          this.lastTreeIncludeShell === includeShell &&
+          now - this.lastTreeAt < TREE_CACHE_TTL_MS
+        ) {
+          return textResult(this.lastTreeText);
+        }
+        const tree = (await this.host.call('get_tree', includeShell ? { includeShell: true } : {})) as string;
+        this.lastTreeText = truncate(tree ?? '', BUDGET.treeMaxChars);
+        this.lastTreeIncludeShell = includeShell;
+        this.lastTreeAt = now;
+        return textResult(this.lastTreeText);
       }
       case 'list_windows': {
         const result = (await this.host.call('list_windows', {})) as {
