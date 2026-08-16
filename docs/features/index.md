@@ -1,7 +1,7 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
 > 本目录是原 `feature_list.md` 按章节 / 功能模块拆分后的**导航总览**（as-built 版）：记录已定决策、已实现功能、关键实测结论、代码地图、遗留项与后续路线。
-> 最后更新：2026-08-16（视觉转写投递期中止 + 历史图片转写可控跳过；自动化输入安全门；回退/队列回填魔法贴原位还原；提问级回退执行锁；批量归档执行反馈与结果汇总；文档附件能力判定与本地文本提取；跨引擎 Swarm 完善）· 代码仓库 `d:\demo\cyberslots`
+> 最后更新：2026-08-16（diff 行批注 + 一键发回 agent；内置浏览器 Design Mode；视觉转写投递期中止 + 历史图片转写可控跳过；自动化输入安全门；回退/队列回填魔法贴原位还原；提问级回退执行锁；批量归档执行反馈与结果汇总；文档附件能力判定与本地文本提取；跨引擎 Swarm 完善）· 代码仓库 `d:\demo\cyberslots`
 > 🆕 **2026-08-16 追加（视觉转写投递期中止 + 历史图片转写可控跳过 —— 输入框中止真正停掉在途转写；本轮图片优先，历史图片可单独跳过，功能设计补齐/交互收口）**：用户提请「各个引擎在视觉转写中点击输入框中止没停」「对话历史很多图片时我只想转写本轮图片」。根因：视觉转写发生在 SessionManager 投递阶段（消息未真正交给引擎），旧中止只调 adapter.cancel()，没有中断转写，且转写完成后仍继续 adapter.prompt；历史补注又与本轮图片并行全量转写。落地：① 投递期取消——prompt/steer 在投递期间注册 AbortController，中止时 abort 所有在途投递，并在引擎启动/斜杠路由/视觉转写每个等待点检查；已交引擎前取消直接返回，不再发引擎，也避免 claude/opencode 等空窗取消账污染下一轮；② 全链路 AbortSignal——visionBridge / VisionService / Limiter 支持 signal，排队、建连、读流都能中断；③ 转写顺序收口——先转写本轮图片，本轮全部完成后再开始“本条之前提问里的历史图片”；④ 状态与跳过——vision.progress 拆出 current/history 两批进度，MessageList 显示“正在转写本次图片 x/y” → “本次图片已转写完成，正在转写本条之前提问里的历史图片 x/y”，历史阶段出现「跳过历史转写」按钮，只跳过之前消息里的历史图片，不影响本轮已完成的转写，prompt 照常发送。详见 [04-36-vision-mcp.md](04-features/04-36-vision-mcp.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
 > 🆕 **2026-08-16 追加（自动化输入安全门 —— 用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答，功能设计补齐，详见 §4.39）**：定时任务、赛马、Antigravity 自动切号“继续”、赛马结果回流等程序代发路径此前没有统一闸门，若会话正停在权限审批/ask-user 弹窗上，自动 prompt 可能替用户作答；若回合正在运行，也可能并发打断。现新增 `src/main/engine/automatedPromptGuard.ts` 纯函数安全门：`PromptOrigin = 'user' | 'auto'`，`SessionManager.prompt` 在发送前和真正写入引擎前双重校验，`running/awaiting` 对 `auto` 来源抛 `AUTOMATED_PROMPT_BLOCKED`；Cron/Race/渲染层自动续跑/赛马结果回流全部标记 `auto`；渲染层自动消息被拦时撤回乐观气泡并转队列，赛马不自动重试，IPC 日志不落 prompt 正文。详见 [04-39-automated-delivery-guard.md](04-features/04-39-automated-delivery-guard.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
 > 🆕 **2026-08-16 追加（回退/队列回填魔法贴原位还原 —— 从「strip 标记 + 末尾重插」升级为「splitChipMarkers + setSegments 按原顺序重建」，功能设计遗漏收口）**：用户提请「发出去后回退到输入框，魔法贴跑到文字后面去了，位置没有完全还原」。根因不是纯代码 bug：回退/队列回填此前只保证「不丢胶囊」，设计上没有要求「胶囊位置与发送前一致」——实现先 `stripChipRefs` 再 `restorePaths` 往当前光标/末尾插胶囊，随后受控 value 回填 effect 又统一追加到末尾，导致「胶囊在正文前」的消息回退后变「正文在前、胶囊在后」。本次把「忠实还原提问内容」设计补完整：新增 `ChipInput.setSegments`，按 `splitChipMarkers` 切出的文本/文件/选区 segment 顺序重建 DOM（胶囊后 nbsp 分隔符一并还原）；Composer `restoreMessage` 统一回退与队列编辑路径，`restorePaths(..., false)` 只同步附件/图片预览；`stripChipRefs` 降级为旧格式兜底。详见 [04-04-composer.md](04-features/04-04-composer.md)、[04-05-send-queue-steer.md](04-features/04-05-send-queue-steer.md)、[04-19-undo-to-prompt.md](04-features/04-19-undo-to-prompt.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
@@ -104,7 +104,7 @@
 | 一、项目速览 | [01-overview.md](01-overview.md) | 目标、引擎、模型、主题、分发形态、Git |
 | 二、总体决策 | [02-decisions.md](02-decisions.md) | 已定决策（勿再讨论） |
 | 三、架构 | [03-architecture.md](03-architecture.md) | as-built 架构：渲染层 / 主进程 / 引擎链路 / 数据目录 |
-| 四、已实现功能清单 | [04-features/](04-features/) | 39 个功能模块，每个模块一个文件（见下表） |
+| 四、已实现功能清单 | [04-features/](04-features/) | 40 个功能模块，每个模块一个文件（见下表） |
 | 五、关键实测结论 | [05-findings.md](05-findings.md) | 新对话必读的坑 |
 | 六、代码地图 | [06-code-map.md](06-code-map.md) | 源码目录与关键文件定位 |
 | 七、执行纪律 | [07-rules.md](07-rules.md) | 用户规矩，必须遵守 |
@@ -112,7 +112,7 @@
 | 九、后续路线 | [09-roadmap.md](09-roadmap.md) | 未做功能，按优先级（P1 / P2 / 阶段 5） |
 | 十、验证方式 | [10-verification.md](10-verification.md) | 运行验证统一规范 |
 
-## 功能模块（第四章，39 个）
+## 功能模块（第四章，40 个）
 
 | 模块 | 文件 |
 |---|---|
@@ -155,3 +155,4 @@
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-features/04-37-page-transitions.md) |
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-features/04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-features/04-39-automated-delivery-guard.md) |
+| 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode） | [04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) |
