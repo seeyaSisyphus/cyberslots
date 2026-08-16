@@ -174,6 +174,26 @@ describe('敏感目标豁免（password/支付字段不吃记忆与直通）', (
   });
 });
 
+describe('uid 敏感目标（password/支付字段）', () => {
+  it('uid 命中最近快照的敏感集合 → yolo 也不直通，仍逐次审批', async () => {
+    const { svc, send } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    (svc as unknown as { refFor: (id: string) => { sensitiveUids: Set<number> } }).refFor('s1').sensitiveUids.add(7);
+
+    const p1 = svc.execute('s1', 'fill', { uid: 7, value: 'x' });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.browserAction?.sensitive).toBe(true);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    expect((await p1).isError).toBeUndefined();
+
+    // 已写入 allow_session 记忆，但敏感 uid 仍不吃记忆
+    const p2 = svc.execute('s1', 'fill', { uid: 7, value: 'y' });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await p2).isError).toBeUndefined();
+  });
+});
+
 describe('免审批档直通（auto/yolo）', () => {
   it('yolo：write 与白名单外 navigate 免审批直接执行', async () => {
     const { svc, send } = harness();
