@@ -26,6 +26,7 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
+import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
 import { UsageLedger, type UsageRow } from '../usage/usageLedger';
@@ -2939,6 +2940,11 @@ export class SessionManager {
         this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId);
         return;
       } else if (event.type === 'tool.upsert') {
+        // 回合内出现可能写文件的工具 → 才允许回合末把无 fileChange 事件的
+        // 树间 diff 归因给本会话（纯浏览器/搜索/任务清单回合不抢并发改动）。
+        if (mayMutateWorkspaceFiles(event)) {
+          this.changes.noteFileCapable(s.meta.id);
+        }
         // 文件编辑事件 → 标记本会话编辑过该文件（供变更面板过滤）。
         const kind = event.toolKind ?? '';
         const editish =
