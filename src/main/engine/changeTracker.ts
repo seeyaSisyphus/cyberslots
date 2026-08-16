@@ -11,8 +11,8 @@
  *   - 回退默认**只撤销本会话的改动**（见下）；force/无归因兜底时才整文件恢复
  *     到基线 = `git checkout <baselineHash> -- <file>`（新建文件则删除）；
  *   - diff = 快照里的内容 vs 当前磁盘。
- * 只持久化 { baselineHash, touched{}, accepted{}, marks[], turns[], lastUndoSafety? }
- * （轻量，非全文）；跨重启仍可回退。
+ * 只持久化 { baselineHash, touched{}, accepted{}, marks[], turns[], lastUndoSafety?,
+ * fallbackEligible? }（轻量，非全文）；跨重启仍可回退。
  *
  * 会话级精准回退（按 patch part 思路，但归因到回合）：
  * 每个回合开始/结束各拍一张快照存入 turns[]（before/after tree hash + 归属
