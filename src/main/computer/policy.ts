@@ -373,8 +373,20 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
               : '(无目标)';
       return `激活窗口 ${target}`;
     }
+    case 'wait':
+      return `等待 ${typeof args.seconds === 'number' ? args.seconds : 1}s`;
+    case 'wait_for_window': {
+      const target =
+        typeof args.title === 'string' && args.title
+          ? `标题 ${truncate(args.title, 60)}`
+          : typeof args.pid === 'number'
+            ? `pid ${args.pid}`
+            : '(无目标)';
+      return `等待窗口 ${target}`;
+    }
     case 'launch': {
       const target =
+
         typeof args.path === 'string' && args.path.trim()
           ? args.path
           : typeof args.name === 'string' && args.name.trim()

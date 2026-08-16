@@ -657,8 +657,34 @@ export class ComputerService {
         const receipt = await this.host.call('hotkey', { keys });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
+      case 'wait': {
+        const seconds = typeof args.seconds === 'number' && Number.isFinite(args.seconds) ? args.seconds : 1;
+        await cdpSleep(Math.max(0, Math.min(Math.round(seconds * 1000), 15_000)));
+        return textResult(`已等待 ${seconds}s`);
+      }
+      case 'wait_for_window': {
+        const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim().toLowerCase() : '';
+        const pid = typeof args.pid === 'number' ? args.pid : undefined;
+        if (!title && pid === undefined) return textResult('wait_for_window 需要 title 或 pid 参数', true);
+        const timeoutMs = clampTimeoutMs(args.timeoutMs);
+        const deadline = Date.now() + timeoutMs;
+        for (;;) {
+          const result = (await this.host.call('list_windows', {})) as {
+            windows?: Array<{ title?: string; pid?: number }>;
+          } | undefined;
+          const matched = (result?.windows ?? []).find(
+            (w) => (pid !== undefined && w.pid === pid) || (title !== '' && (w.title ?? '').toLowerCase().includes(title)),
+          );
+          if (matched) return textResult(`已等到窗口：${truncate(matched.title ?? '', BUDGET.confirmMaxChars)}`);
+          if (Date.now() >= deadline) {
+            return textResult(`等待窗口超时（${timeoutMs}ms）`, true);
+          }
+          await cdpSleep(250);
+        }
+      }
       case 'launch':
         return this.runLaunch(args, sessionId);
+
       default:
         return textResult(`未实现的工具：${def.name}`, true);
     }
@@ -965,6 +991,12 @@ function clickParams(args: Record<string, unknown>): Record<string, unknown> {
 
 function num(v: unknown, dflt: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : dflt;
+}
+
+/** wait_for_window 超时预算：500ms–20s。 */
+function clampTimeoutMs(v: unknown): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 10_000;
+  return Math.max(500, Math.min(n, 20_000));
 }
 
 function readBody(req: import('node:http').IncomingMessage, max: number): Promise<string> {

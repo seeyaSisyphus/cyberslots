@@ -3,7 +3,11 @@ import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const userData = vi.hoisted(() => `/tmp/cs-change-tracker-${process.pid}-${Date.now()}`);
+const userData = vi.hoisted(() => {
+  const base = process.env.TEMP || process.env.TMP || '.';
+  const sep = process.platform === 'win32' ? '\\' : '/';
+  return `${base}${sep}cs-change-tracker-${process.pid}-${Date.now()}`;
+});
 
 vi.mock('electron', () => ({
   app: { getPath: () => userData },
