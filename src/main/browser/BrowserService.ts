@@ -1125,7 +1125,7 @@ export class BrowserService {
         const uid = typeof args.uid === 'number' ? args.uid : undefined;
         const selector = String(args.selector ?? '');
         if (uid === undefined && !selector) return textResult('click 需要 uid 或 selector 参数', true);
-        const tabsBefore = new Set(this.context().pages());
+        const tabsBefore = ref.origin === 'app' ? new Set<Page>() : new Set(this.context().pages());
         if (uid !== undefined) {
           const err = await this.clickByUid(ref, page, uid);
           if (err) return textResult(err, true);
@@ -1272,7 +1272,7 @@ export class BrowserService {
         }
       }
       case 'click_at': {
-        const tabsBefore = new Set(this.context().pages());
+        const tabsBefore = ref.origin === 'app' ? new Set<Page>() : new Set(this.context().pages());
         await page.mouse.click(numArg(args.x, 0), numArg(args.y, 0));
         await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const base = `已点击坐标 (${args.x},${args.y})` + this.followNewTab(sessionId, ref, tabsBefore);

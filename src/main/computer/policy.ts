@@ -172,6 +172,30 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     },
   },
   {
+    name: 'wait',
+    tier: 'read',
+    description:
+      'Wait for a short time before the next action. Use after launching an app or after a write action when the UI needs time to settle; avoid polling with repeated screenshots/tree calls.',
+    inputSchema: {
+      type: 'object',
+      properties: { seconds: { type: 'number', description: 'Seconds to wait (default 1, max 15).' } },
+    },
+  },
+  {
+    name: 'wait_for_window',
+    tier: 'read',
+    description:
+      'Wait until a visible top-level window matching title substring or pid appears. Polls the window list internally; returns as soon as matched or times out.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Window title substring (case-insensitive).' },
+        pid: { type: 'number', description: 'Owning process id.' },
+        timeoutMs: { type: 'number', description: 'Maximum wait in milliseconds (default 10000, max 20000).' },
+      },
+    },
+  },
+  {
     name: 'launch',
     tier: 'write',
     description:
