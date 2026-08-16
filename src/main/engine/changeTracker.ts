@@ -5,6 +5,9 @@
  * 每会话在**首个回合开始（AI 尚未动手）**拍一张影子快照（tree hash）作基线
  * —— 含用户未提交手改，race-free。之后：
  *   - 变更清单 = 该会话 touched 的文件 ∩「自基线以来有差异」的文件；
+ *   - 无 fileChange 事件的树间 diff（shell 写文件）只在本回合出现过「可能写
+ *     文件」的工具时才会归因给本会话（SessionManager → noteFileCapable）；
+ *     纯读回合（浏览器/搜索/任务清单）不认领窗口内的并发改动；
  *   - 回退默认**只撤销本会话的改动**（见下）；force/无归因兜底时才整文件恢复
  *     到基线 = `git checkout <baselineHash> -- <file>`（新建文件则删除）；
  *   - diff = 快照里的内容 vs 当前磁盘。
@@ -58,6 +61,10 @@ interface SessionState {
   turns: TurnRecord[];
   /** 反悔快照（undoRevert/revert 动手前的全 tree hash，单槽覆盖）——误确认手动恢复用。 */
   lastUndoSafety?: { hash: string; ts: number };
+  /** 最近/当前回合是否出现过可能写工作区文件的工具。仅 true 时才允许
+   *  把无编辑事件的树间 diff 归因给本会话；旧台账缺省 undefined 按 true
+   *  兼容（不改变历史数据语义）。 */
+  fallbackEligible?: boolean;
 }
 
 interface PromptMark {
@@ -96,6 +103,9 @@ interface PendingTurn {
   hash: string;
   ts: number;
   files: Set<string>;
+  /** 本回合是否出现过可能写文件的工具（execute/edit/task/写类 MCP）。
+   *  false 的纯读回合不把窗口内并发 diff 归因给本会话。 */
+  allowUnattributed: boolean;
 }
 
 /** diffStat 的单条变更（相对 posix 路径 → 增删/类型）。 */
@@ -121,12 +131,36 @@ export class ChangeTracker {
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   async onTurnStart(sessionId: string, root: string): Promise<void> {
     this.ensureLoaded(sessionId);
-    const hash = await this.shadow.snapshot(root);
-    if (!hash) return;
-    this.pendingTurns.set(sessionId, { hash, ts: Date.now(), files: new Set() });
     const s = this.state(sessionId);
-    if (s.baselineHash) return; // 已有基线（本会话已拍过）
-    s.baselineHash = hash;
+    let dirty = false;
+    // 每回合默认关闭无事件归因：本回合必须真的出现过写文件能力工具才会再打开。
+    if (s.fallbackEligible !== false) {
+      s.fallbackEligible = false;
+      dirty = true;
+    }
+    const hash = await this.shadow.snapshot(root);
+    if (!hash) {
+      if (dirty) this.persist(sessionId);
+      return;
+    }
+    this.pendingTurns.set(sessionId, { hash, ts: Date.now(), files: new Set(), allowUnattributed: false });
+    if (!s.baselineHash) {
+      s.baselineHash = hash;
+      dirty = true;
+    }
+    if (dirty) this.persist(sessionId);
+  }
+
+  /** 本回合出现了可能写工作区文件的工具（execute/edit/task/写类 MCP）。
+   *  只有这时 scanTurnEnd 才允许把「没有 fileChange 事件」的树间 diff 归因
+   *  给本会话 —— 纯浏览器/搜索/任务清单回合不会抢并发改动。 */
+  noteFileCapable(sessionId: string): void {
+    this.ensureLoaded(sessionId);
+    const pending = this.pendingTurns.get(sessionId);
+    if (pending) pending.allowUnattributed = true;
+    const s = this.state(sessionId);
+    if (s.fallbackEligible === true) return;
+    s.fallbackEligible = true;
     this.persist(sessionId);
   }
 
@@ -153,6 +187,8 @@ export class ChangeTracker {
     /** 本回合窗口内归属到本会话的文件；null = 无回合数据（走基线扫描兜底）。 */
     let attributed: Set<string> | null = null;
     const pending = this.pendingTurns.get(sessionId);
+    // 无回合数据（重启丢失 pending）时用持久化的最近回合资格兜底；旧台账无字段 = true。
+    const allowUnattributed = pending ? pending.allowUnattributed : s.fallbackEligible !== false;
     if (pending) {
       this.pendingTurns.delete(sessionId);
       const after = await this.shadow.snapshot(root);
@@ -163,6 +199,7 @@ export class ChangeTracker {
           const changed = await this.shadow.diffNames(root, pending.hash, after);
           const mine = changed.filter((rel) => {
             if (pending.files.has(rel)) return true; // 事件直报：铁证归自己
+            if (!allowUnattributed) return false; // 纯只读回合：并发 diff 不归本会话
             return !this.claimedByOther(sessionId, rel, pending.ts); // 无事件 shell 改动：无人认领才归自己
           });
           for (const rel of mine) attributed.add(rel);
@@ -193,7 +230,7 @@ export class ChangeTracker {
           dirty = true;
         }
       }
-    } else {
+    } else if (allowUnattributed) {
       // ② 基线扫描兜底（无回合归因数据）：其他会话已认领的文件不抢。
       for (const [rel, st] of stat) {
         const abs = join(root, rel);
@@ -638,6 +675,7 @@ export class ChangeTracker {
         marks?: unknown;
         turns?: unknown;
         lastUndoSafety?: unknown;
+        fallbackEligible?: unknown;
       };
       // touched 双格式：旧 = string 数组（无编辑时刻 → ts=0 恒有效，undo 过滤
       // 退化为纯路径交集）；新 = { path: ts }。只读旧、不丢旧、不阻断。
@@ -698,6 +736,7 @@ export class ChangeTracker {
           marks,
           turns,
           lastUndoSafety,
+          fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
         });
       }
     } catch (err) {
@@ -709,7 +748,7 @@ export class ChangeTracker {
   private persist(sessionId: string): void {
     try {
       const s = this.sessions.get(sessionId);
-      if (!s || (!s.baselineHash && s.touched.size === 0 && s.accepted.size === 0 && s.marks.length === 0 && s.turns.length === 0)) {
+      if (!s || (!s.baselineHash && s.touched.size === 0 && s.accepted.size === 0 && s.marks.length === 0 && s.turns.length === 0 && s.fallbackEligible !== true)) {
         rmSync(this.file(sessionId), { force: true });
         return;
       }
@@ -723,6 +762,7 @@ export class ChangeTracker {
           marks: s.marks,
           turns: s.turns,
           lastUndoSafety: s.lastUndoSafety,
+          fallbackEligible: s.fallbackEligible,
         }),
         'utf8',
       );
