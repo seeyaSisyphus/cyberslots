@@ -11,6 +11,7 @@ cyberslots/
 │  ├ config/settings.ts    SettingsStore（safeStorage、迁移、dev seed .dev/secrets.json）
 │  ├ config/ConfigWriter.ts kimi-home + codex-home 的 config.toml 生成
 │  ├ engine/EngineAdapter.ts 引擎接口（prompt/cancel/setModel/setMode/fork?/compact?/steer?）
+│  ├ engine/automatedPromptGuard.ts 自动化输入安全门（user/auto 分流，running/awaiting 拦截 auto 发送，§4.39）
 │  ├ engine/SessionManager.ts 会话中枢（fork/forkToEngine/steer/compact/markRead/通知/contextSeed）
 │  ├ engine/changeTracker.ts + shadowGit.ts 变更台账与影子 git 快照（接受·回退 + 逐提问 marks 还原点，§4.19）
 │  ├ engine/compatAudit.ts 引擎兼容性审计单例（降级点记账：指纹聚合计数+JSONL样本+节流推送，§4.21）

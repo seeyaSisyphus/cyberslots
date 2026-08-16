@@ -1674,7 +1674,7 @@ export class BrowserService {
     let objectId: string | undefined;
     try {
       objectId = await this.resolveUidObject(ref, cdp, uid);
-      await cdp.send('Runtime.callFunctionOn', {
+      const res = await cdp.send('Runtime.callFunctionOn', {
         objectId,
         arguments: [{ value }],
         functionDeclaration: `function(v){
@@ -1716,7 +1716,10 @@ export class BrowserService {
           setTextLike();
           return { ok: true };
         }`,
-      });
+      }) as { result?: { value?: { ok?: boolean; reason?: string } } };
+      if (res.result?.value?.ok === false) {
+        return `uid=${uid} 填值失败：${res.result.value.reason ?? '不支持的控件'}`;
+      }
       return undefined;
 
     } catch {
