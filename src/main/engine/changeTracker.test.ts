@@ -4,8 +4,9 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
 const userData = vi.hoisted(() => {
-  const base = process.env.TEMP || process.env.TMP || '.';
   const sep = process.platform === 'win32' ? '\\' : '/';
+  const raw = process.env.TEMP || process.env.TMP || process.cwd();
+  const base = /^([A-Za-z]:[\\/]|\\|\/)/.test(raw) ? raw : `${process.cwd()}${sep}${raw}`;
   return `${base}${sep}cs-change-tracker-${process.pid}-${Date.now()}`;
 });
 

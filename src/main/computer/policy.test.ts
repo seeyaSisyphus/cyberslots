@@ -21,7 +21,7 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('十一个原语齐备且每个都带 tier', () => {
+  it('十三个原语齐备且每个都带 tier', () => {
     const names = COMPUTER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'activate',
@@ -35,12 +35,14 @@ describe('工具清单与分级元数据', () => {
       'scroll',
       'tree',
       'type',
+      'wait',
+      'wait_for_window',
     ]);
     for (const t of COMPUTER_TOOLS) expect(['read', 'write']).toContain(t.tier);
   });
 
   it('分级符合方案：screenshot/tree/list_windows=read，其余=write（activate 与 click 同级）', () => {
-    for (const n of ['screenshot', 'tree', 'list_windows']) expect(toolDef(n)!.tier).toBe('read');
+    for (const n of ['screenshot', 'tree', 'list_windows', 'wait', 'wait_for_window']) expect(toolDef(n)!.tier).toBe('read');
     for (const n of ['activate', 'click', 'double_click', 'right_click', 'type', 'scroll', 'hotkey', 'launch']) {
       expect(toolDef(n)!.tier).toBe('write');
     }
