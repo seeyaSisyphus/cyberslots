@@ -1,7 +1,9 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
 > 本目录是原 `feature_list.md` 按章节 / 功能模块拆分后的**导航总览**（as-built 版）：记录已定决策、已实现功能、关键实测结论、代码地图、遗留项与后续路线。
-> 最后更新：2026-08-16（diff 行批注 + 一键发回 agent；内置浏览器 Design Mode；视觉转写投递期中止 + 历史图片转写可控跳过；自动化输入安全门；回退/队列回填魔法贴原位还原；提问级回退执行锁；批量归档执行反馈与结果汇总；文档附件能力判定与本地文本提取；跨引擎 Swarm 完善）· 代码仓库 `d:\demo\cyberslots`
+> 最后更新：2026-08-16（Windows 双形态打包；桌面壳层与聊天 UX：窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试连接 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接解析；diff 行批注 + 一键发回 agent；内置浏览器 Design Mode；视觉转写投递期中止 + 历史图片转写可控跳过；自动化输入安全门；回退/队列回填魔法贴原位还原；提问级回退执行锁；批量归档执行反馈与结果汇总；文档附件能力判定与本地文本提取；跨引擎 Swarm 完善）· 代码仓库 `d:\demo\cyberslots`
+> 🆕 **2026-08-16 追加（桌面壳层与聊天 UX —— 窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试连接 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接解析，详见 §4.41）**：本轮以「cyberslots 原生重写」补齐一批高频基础设施与聊天 UX，未复制上游源码、未新增依赖。① **窗口记位**：`src/main/windowState.ts` 持久化 normal bounds 到 `settings.windowBounds`，300ms 防抖，多显示器相交校验，最大化/最小化/全屏不覆盖。② **全局缩放**：主进程拦截 `Ctrl/Cmd +/-/0`，75%–150%（步进 10%）全窗口同步并持久化 `settings.zoomFactor`；设置 → 通用新增缩放控件。③ **开机自启**：打包版 Windows/macOS 登录项开关（`settings.openAtLogin`，dev 禁用）。④ **托盘增强**：新建会话、最近 5 会话、运行中会话计数 +「停止全部会话」、重启/退出；`SessionManager.onMetasChanged` 驱动菜单随元数据刷新。⑤ **会话导出 Markdown**：ChatView 标题 ⋯ 菜单 → 主进程保存对话框 → 完整 transcript（用户/AI/工具/审批/计划/思考/错误摘要）。⑥ **MCP 测试连接 + 工具清单**：设置页每行「测试连接」，`initialize → tools/list` 最小 JSON-RPC，支持 stdio/HTTP/SSE/streamableHttp；成功缓存 tools，失败记录状态与可读错误。⑦ **@ 文件补全**：ChipInput 光标级 `@query` 检测 + AtFileMenu，work 会话列出工作区文件/文件夹，支持路径深入，文件候选替换为行内胶囊。⑧ **代码块折叠 + diff 着色**：MdPre 超过 4 行折叠；`diff` 代码块 `+/-/@@` 行级着色。⑨ **本地文件链接解析**：支持 `path:12` / `path:12:8` / `path#L1-L10` / `file:///C:/` / UNC / POSIX；工作区命中右侧面板打开并滚动到行号。详见 [04-41-desktop-shell-chat-ux.md](04-features/04-41-desktop-shell-chat-ux.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
+> 🆕 **2026-08-16 追加（Windows 构建产物双形态 —— NSIS 安装包 + 免安装硬盘版 zip，构建逻辑跨平台收口，详见 §4.13）**：`npm run dist` 现在一次输出两种 Windows x64 产物：`CyberSlots-<version>-win-x64-setup.exe`（引导式 NSIS 安装包，可选安装目录/当前用户或所有用户，开始菜单与桌面快捷方式，中英双语安装器）与 `CyberSlots-<version>-win-x64-portable.zip`（免安装绿色版，解压即用）。新增 `dist:installer` / `dist:portable` / `dist:win` / `pack:dir` 细分命令；统一构建入口 `scripts/dist.mjs` 跨平台调用 electron-vite + electron-builder，自动带 electron/electron-builder 镜像环境变量，并优先使用本地 `node_modules/electron/dist/electron.exe` 打包，省去 115MB Electron zip 下载。数据目录默认 `%APPDATA%\CyberSlots`，也可通过 exe 同级 `data-path.json` 指针自定义/迁移；安装版与免安装版共用该机制。详见 [04-13-packaging.md](04-features/04-13-packaging.md)。
 > 🆕 **2026-08-16 追加（内置浏览器调试/登录/深度批注/布局完善 —— 调试抽屉、URL 池、密码气泡、放大布局、弹出页、下载权限、iframe/shadow/micro-app 深度定位，详见 [04-40](04-features/04-40-builtin-browser-panel.md) 与 [04-10](04-features/04-10-settings.md)）**：本对话集中补齐内置浏览器能力：调试抽屉支持清空当前 tab、逐条勾选/全选、跨 console/network/storage 合并发送、发送前提示词、Network 类型过滤（CSS/JS/WS/SSE）、完整 WS/SSE 数据、JSON 展开折叠、面板拖高与 preserve log；URL 池支持悬浮删除和按会话分组；密码保存气泡锚定页面视口；放大模式侧栏挤压/恢复宽度/动画；弹出/回嵌面板自动收起展开、弹出窗按钮顺序对齐、DevTools 位置原生菜单；Ctrl+F 页内查找；下载与网页权限策略；Open Shadow DOM 与跨域 iframe 深度定位、micro-app 上下文；mTLS/OAuth 回退。
 > 🆕 **2026-08-16 追加（diff 行批注 + 一键发回 agent —— 变更面板行级评审闭环，详见 §4.7）**：变更 diff 支持在任意行添加评审批注（行号旁 `+` 入口 + 文件级批注），批注卡显示行号/文件级、未发送/已发送，可删除；按会话 + 文件路径 localStorage 持久化。头部「发送未发送批注」把批注组装成 `File / Line / Comment` prompt 发回当前会话——空闲直接发送，忙碌自动进 FIFO 队列；发送成功标 `sentAt`，已发送可一键清除；变更清单行显示 `💬N` 徽标。详见 [04-07-dock-panels.md](04-features/04-07-dock-panels.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
 > 🆕 **2026-08-16 追加（内置浏览器 DOM 拾取升级为 Design Mode —— 元素截图 + computed styles + 确认卡发送，详见 §4.40）**：调试抽屉「拾取元素」从只取 outerHTML 升级为完整设计反馈：注入层上报 selector / 组件路径 / 元素文本 / 关键 computed styles / 元素盒；主进程按元素盒精确裁剪 1x PNG；拾取后弹确认卡展示截图 + 目标 / 组件 / 源码 / 关键样式，可填修改意图；确认发送时截图落盘为附件，HTML + computed styles + 意图组装 prompt 走现有发送管线。详见 [04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
@@ -115,7 +117,7 @@
 | 九、后续路线 | [09-roadmap.md](09-roadmap.md) | 未做功能，按优先级（P1 / P2 / 阶段 5） |
 | 十、验证方式 | [10-verification.md](10-verification.md) | 运行验证统一规范 |
 
-## 功能模块（第四章，40 个）
+## 功能模块（第四章，41 个）
 
 | 模块 | 文件 |
 |---|---|
@@ -131,7 +133,7 @@
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-features/04-10-settings.md) |
 | 4.11 主题与窗口 | [04-11-theme-window.md](04-features/04-11-theme-window.md) |
 | 4.12 引擎层 | [04-12-engine-layer.md](04-features/04-12-engine-layer.md) |
-| 4.13 打包 | [04-13-packaging.md](04-features/04-13-packaging.md) |
+| 4.13 打包与分发（NSIS 安装包 + 免安装 zip，跨平台构建脚本 `dist.mjs`） | [04-13-packaging.md](04-features/04-13-packaging.md) |
 | 4.14 opencode 引擎（第三引擎，HTTP + SSE） | [04-14-opencode.md](04-features/04-14-opencode.md) |
 | 4.15 回合导航刻度条（TurnRail） | [04-15-turn-rail.md](04-features/04-15-turn-rail.md) |
 | 4.16 用量统计与供应商套餐余量（含按模型聚合 + 模型名归一） | [04-16-usage-stats.md](04-features/04-16-usage-stats.md) |
@@ -159,3 +161,4 @@
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-features/04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-features/04-39-automated-delivery-guard.md) |
 | 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode） | [04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) |
+| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接解析） | [04-41-desktop-shell-chat-ux.md](04-features/04-41-desktop-shell-chat-ux.md) |

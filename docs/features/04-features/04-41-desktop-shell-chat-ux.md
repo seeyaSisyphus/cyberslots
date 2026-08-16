@@ -1,0 +1,70 @@
+# 4.41 桌面壳层与聊天 UX（cyberslots 原生实现）
+
+> 2026-08-16 补充成文：本模块记录一轮桌面壳层与聊天 UX 的工程化补齐。全部功能按 cyberslots 现有架构原生实现，未新增第三方依赖。
+
+## 一、窗口记位 / 缩放 / 开机自启
+
+- **窗口记位（`src/main/windowState.ts`）**：主窗口 normal bounds 300ms 防抖写入 `settings.windowBounds`；启动时恢复并做多显示器相交校验（拔掉外接屏后自动回退主显示器 80%×90% workArea）；最大化 / 最小化 / 全屏不覆盖正常尺寸；关闭时同步 flush 最后一次尺寸。
+- **全局缩放（同文件）**：`Ctrl/Cmd + / - / 0` 由主进程 `before-input-event` 拦截，范围 75%–150%（步进 10%），所有 BrowserWindow 统一生效并持久化到 `settings.zoomFactor`；设置 → 通用新增缩放控件（- / 百分比 / + / 恢复 100%）。
+- **开机自启（`settings.openAtLogin`）**：仅打包后的 Windows / macOS 写系统登录项；dev 模式 `supported=false`，设置页开关禁用并提示。IPC：`app:login-item-get / app:login-item-set`。
+
+## 二、托盘增强（`src/main/index.ts`）
+
+- 托盘菜单新增：显示主窗口、新建会话、最近 5 个会话（点击经 `session:activate` 路由回会话）、运行中会话计数与「停止全部会话」、重启应用、退出。
+- `SessionManager.onMetasChanged`：会话元数据防抖落盘完成后触发，托盘菜单随创建 / 改名 / 归档 / 运行态变化自动刷新。
+- 托盘「新建会话」经 `app:new-chat` 事件驱动渲染层：关闭赛马视图与总控台，回到新建会话页。
+
+## 三、会话导出 Markdown（`src/main/engine/sessionExport.ts`）
+
+- ChatView 标题「⋯」菜单新增「导出为 Markdown」；主进程弹保存对话框并写盘。
+- 导出内容：标题、会话 id、引擎、工作目录 / chat 模式、导出时间，以及用户 / AI / 思考 / 计划 / 工具 / 审批提问 / 错误 / 系统消息的完整可读摘要；工具只带文本摘要，不落原始 payload。
+- 取消 / 失败均结构化返回，成功在会话内显示目标路径。
+- IPC：`session:export`；测试：`src/main/engine/sessionExport.test.ts`。
+
+## 四、MCP 测试连接 + 工具清单（`src/main/extension/mcpTest.ts`）
+
+- 设置 → 工具 → MCP 服务器，每行新增「测试连接」按钮；内置 browser / computer 行只读不测。
+- 测试流程为最小 JSON-RPC：`initialize → notifications/initialized → tools/list`，不调用任何工具；支持 stdio、HTTP、SSE、streamable HTTP。
+- 成功：缓存 `tools`（name / description / inputSchema，最多 200 条）到注册表条目；失败：记录 `lastTestStatus / lastTestError / lastTestAt`，错误只保留可读信息（不含 env 值）。
+- UI 显示连接状态 chip、工具数量与可展开工具列表；导入 / 编辑 / 删除仍走原 CRUD。
+- 测试：`src/main/extension/mcpTest.test.ts`。
+
+## 五、@ 文件补全（`src/renderer/src/components/AtFileMenu.tsx`）
+
+- 触发：work 会话输入框内光标前存在未闭合 `@query`；候选来自当前工作区目录（多根 workspace 合并查询）。
+- 查询含 `/` 时进入子目录（`@src/co…`），名字前缀优先、子串次之，目录排在文件前，最多 20 条。
+- 键盘：↑↓ 选择、Enter/Tab 确认、Esc 关闭；目录候选回填 `@dir/` 继续深入，文件候选替换为现有行内文件胶囊（进入 attachments 同一条发送链路）。
+- 实现：`ChipInput.atMentionQuery / completeAtMentionText / completeAtMentionFile`（基于 DOM Selection 的光标上下文，不依赖 textarea 全串假设）。
+
+## 六、代码块折叠 + diff 着色（`src/renderer/src/components/MdCodeBlock.tsx`）
+
+- 超过 4 行的围栏代码默认折叠到 4 行高度，头部与底部均有展开/折叠按钮，底部显示剩余行数。
+- `diff` 代码块按 `+ / - / @@` 行级着色（新增 / 删除 / hunk），复制仍取 `pre.textContent` 原文。
+- CSS 位于 `src/renderer/src/styles/index.css` 的 `.md-code-block` 区域。
+
+## 七、本地文件链接解析增强（`src/renderer/src/components/MdLink.tsx`）
+
+- 支持 `path:12`、`path:12:8`、`path#L10-L20`、`file:///C:/...`、Windows 盘符 / UNC / POSIX 根。
+- 工作区内命中 → `requestFilePreview(sessionId, path, line)`，右侧面板打开文件并滚动到行号（`FilePreview.initialLine`，只消费一次）；工作区外绝对路径 → 资源管理器定位。
+- 无法识别为文件的非 http 链接一律 preventDefault，杜绝相对 href 误导航。
+- 测试：`src/renderer/src/components/MdLink.test.ts`。
+
+## 实现文件索引
+
+| 功能 | 文件 |
+|---|---|
+| 窗口记位 / 缩放 / 开机自启 | `src/main/windowState.ts`、`src/main/ipc.ts`、`src/main/index.ts`、`src/shared/types.ts`、`src/shared/ipc.ts`、`src/preload/index.ts`、`src/renderer/src/components/SettingsView.tsx` |
+| 托盘增强 | `src/main/index.ts`、`src/main/engine/SessionManager.ts`、`src/renderer/src/App.tsx`、`src/shared/ipc.ts`、`src/preload/index.ts` |
+| 会话导出 | `src/main/engine/sessionExport.ts`、`src/main/ipc.ts`、`src/renderer/src/components/ChatView.tsx` |
+| MCP 测试 + 工具清单 | `src/main/extension/mcpTest.ts`、`src/main/ipc.ts`、`src/shared/extensionRegistry.ts`、`src/shared/types.ts`、`src/renderer/src/components/SettingsExtensions.tsx` |
+| @ 文件补全 | `src/renderer/src/components/AtFileMenu.tsx`、`src/renderer/src/components/ChipInput.tsx`、`src/renderer/src/components/Composer.tsx` |
+| 代码块折叠 + diff 着色 | `src/renderer/src/components/MdCodeBlock.tsx`、`src/renderer/src/styles/index.css` |
+| 本地文件链接解析 | `src/renderer/src/components/MdLink.tsx`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/workspace/WorkspacePanel.tsx`、`src/renderer/src/components/workspace/FilePreview.tsx` |
+
+## 验证
+
+- `npm run typecheck`：node + web 双配置通过。
+- `npm run build`：electron-vite 生产构建通过。
+- 定向单测：`src/main/extension/mcpTest.test.ts`、`src/main/engine/sessionExport.test.ts`、`src/renderer/src/components/MdLink.test.ts`、`src/renderer/src/chipMarkers.test.ts` 全部通过。
+
+> [← 返回总览](../index.md)
