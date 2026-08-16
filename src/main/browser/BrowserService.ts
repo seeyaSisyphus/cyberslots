@@ -1083,6 +1083,28 @@ export class BrowserService {
         const text = await this.buildSnapshot(ref, page, args);
         return textResult(text);
       }
+      case 'extract_content': {
+        const selector = typeof args.selector === 'string' && args.selector.trim() ? args.selector.trim() : '';
+        const maxChars = clampChars(args.maxChars, BUDGET.extractMaxChars);
+        try {
+          const text = await page.evaluate(
+            `([selector]) => {
+              const root = selector ? document.querySelector(selector) : document.body;
+              if (!root) return null;
+              const clone = root.cloneNode(true);
+              for (const el of clone.querySelectorAll('script,style,noscript,svg,path')) el.remove();
+              return (clone.innerText || clone.textContent || '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+            }`,
+            [selector],
+          );
+          if (typeof text !== 'string') return textResult('extract_content：未找到目标内容', true);
+          if (!text) return textResult('extract_content：目标区域没有可见文本');
+          return textResult(truncate(text, maxChars));
+        } catch (err) {
+          return textResult(`extract_content 失败：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+      }
+
       case 'find': {
         const query = String(args.query ?? '');
         if (!query) return textResult('find 需要 query 参数', true);
@@ -2126,6 +2148,12 @@ function numArg(v: unknown, dflt: number): number {
 function clampWaitMs(v: unknown): number {
   const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 10_000;
   return Math.max(500, Math.min(n, TOOL_TIMEOUT_MS));
+}
+
+/** extract_content 字符预算：夹在 500 与上限之间。 */
+function clampChars(v: unknown, max: number): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : max;
+  return Math.max(500, Math.min(n, max));
 }
 
 
