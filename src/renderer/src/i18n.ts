@@ -225,6 +225,8 @@ const zh = {
   browserUseModeBuiltinHint:
     'agent 直接操作该会话内置浏览器的活动标签页（持有你的登录态）：你能在右侧面板实时看着它操作；' +
     '无内置浏览器视图时首个导航动作会自动创建。navigate 白名单与写动作审批照旧生效。',
+  browserUseWarmStartLabel: '会话创建时预热受管 Chrome',
+  browserUseWarmStartHint: '后台提前启动浏览器，首个浏览器工具免等 Chrome 启动（约省 1–3 秒）；关闭则完全按需启动',
   browserPanelEveryday: '日常浏览器（复用你的登录态与标签页；停止服务不会关闭它）',
   browserPanelBuiltin: '内置浏览器模式：agent 操作的是右侧面板里该会话的活动标签页',
   browserNavWhitelist: 'navigate 域名白名单',
@@ -1814,6 +1816,8 @@ const en: Record<MsgKey, string> = {
   browserUseModeBuiltinHint:
     'The agent drives the active tab of this session\'s builtin browser (which holds your login state) — you can watch it ' +
     'live in the right panel; a view is auto-created on the first navigate if none exists. The navigate whitelist and write-action approvals still apply.',
+  browserUseWarmStartLabel: 'Warm up managed Chrome on session creation',
+  browserUseWarmStartHint: 'Pre-launch Chrome in the background so the first browser tool skips Chrome startup (about 1-3s saved); turn off for fully on-demand startup',
   browserPanelEveryday: 'Everyday browser (reusing your login state and tabs; stopping the service never closes it)',
   browserPanelBuiltin: 'Builtin browser mode: the agent drives the active tab of this session in the right panel',
   browserNavWhitelist: 'navigate domain whitelist',

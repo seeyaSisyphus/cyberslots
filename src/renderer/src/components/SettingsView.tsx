@@ -538,6 +538,13 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
             )}
           </div>
+          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+            <div>
+              <div className="text-ui font-medium">{t('browserUseWarmStartLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseWarmStartHint')}</div>
+            </div>
+            <Toggle checked={settings.browserUseWarmStart} onChange={(v) => commit({ browserUseWarmStart: v })} />
+          </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>

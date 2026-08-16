@@ -21,7 +21,7 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('二十一个原语齐备且每个都带 tier', () => {
+  it('二十二个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'click',
@@ -45,6 +45,7 @@ describe('工具清单与分级元数据', () => {
       'select_page',
       'snapshot',
       'take_screenshot',
+      'upload_file',
       'wait_for',
     ]);
     for (const t of BROWSER_TOOLS) expect(['read', 'navigate', 'write']).toContain(t.tier);
@@ -60,7 +61,7 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('hover')!.tier).toBe('read');
     expect(toolDef('wait_for')!.tier).toBe('read');
     expect(toolDef('extract_content')!.tier).toBe('read');
-    for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key']) {
+    for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key', 'upload_file']) {
       expect(toolDef(n)!.tier).toBe('write');
     }
   });

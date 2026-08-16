@@ -90,6 +90,8 @@ export interface BrowserToolProvider {
   codexConfigArgs(sessionId: string): string[];
   /** 无 MCP 接线面的引擎（opencode / antigravity / kimi-KAP）降级记录。 */
   logDegraded(engine: EngineId): void;
+  /** 会话创建时后台预热（仅 browser 实现；引擎 spawn 期间并行拉 Chrome）。 */
+  prewarm?(): void;
   /** 会话关闭时按会话回收资源（browser 标签页 / computer 占用 / 授权记忆）。幂等。 */
   releaseSession?(sessionId: string): Promise<void>;
   /** 回合结束释放 write 占用（仅 computer 实现；占用者是该会话才动，保留授权记忆）。 */
@@ -2490,6 +2492,7 @@ export class SessionManager {
       const kimiMcp: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'kimi')];
       // ACP 通道真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
       this.seedMcpToolHint(meta, browserTools, computerTools, visionTools);
+      browserTools?.prewarm?.();
       return new KimiAdapter({ ...kimiOpts, mcpServers: kimiMcp.length ? kimiMcp : undefined }, sink);
     }
     if (meta.engine === 'codex') {
@@ -2535,6 +2538,7 @@ export class SessionManager {
         // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
         ...this.registryCodexArgsSafe(mcpEntries),
       ];
+      browserTools?.prewarm?.();
       return new CodexAdapter(
         {
           cwd: meta.cwd,
@@ -2604,6 +2608,7 @@ export class SessionManager {
         computer: !!computerTools,
         vision: !!visionTools,
       });
+      browserTools?.prewarm?.();
       return new OmpAdapter(
         {
           cwd: meta.cwd,
@@ -2663,6 +2668,7 @@ export class SessionManager {
       });
       // 物化合并 mcp 配置（path + server 名列表；名列表只作 'engine spawned' 日志字段）。
       const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, visionTools, mcpEntries);
+      browserTools?.prewarm?.();
       return new ClaudeAdapter(
         {
           cwd: meta.cwd,

@@ -914,7 +914,7 @@ export class VisionService {
       let line = `${i + 1}. ${el.label}：bbox [${el.px.x},${el.px.y},${el.px.width},${el.px.height}]，中心 (${Math.round(el.center.x)},${Math.round(el.center.y)})，尺寸 ${el.px.width}×${el.px.height}（宽 ${(s.wPct * 100).toFixed(1)}% 高 ${(s.hPct * 100).toFixed(1)}%）`;
       if (screenScale) {
         const sc = mapCenterToScreen(el.center, screenScale);
-        line += `，屏幕坐标 (${sc.x},${sc.y})`;
+        line += `，屏幕坐标 (${sc.x},${sc.y})（computer click 请传 space:"screen"）`;
       }
       lines.push(line);
     });

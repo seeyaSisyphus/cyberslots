@@ -41,7 +41,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { createServer, type Server } from 'node:http';
 import { join } from 'node:path';
 
-import { app, type WebContents } from 'electron';
+import { app, nativeImage, type WebContents } from 'electron';
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 
@@ -91,6 +91,8 @@ const APPROVAL_TIMEOUT_MS = 120_000;
 const ACTION_HISTORY_MAX = 100;
 const CALL_BODY_MAX = 64 * 1024;
 const TOOL_TIMEOUT_MS = 30_000;
+/** 审批卡复用最近截图的窗口（连续 write 免重复截屏）。 */
+const PREVIEW_SCREENSHOT_REUSE_MS = 2_500;
 
 /** CDP 接管：等待应用窗口出现的上限/轮询间隔（窗口未就绪时应用可能仍在加载）。 */
 const APP_ATTACH_WAIT_MS = 5_000;
@@ -142,6 +144,10 @@ interface PageRef {
   pageUrl: string | undefined;
   pageTitle: string | undefined;
   screenshot: string | undefined;
+  /** 最近一次截图写入时间（审批卡复用与面板新鲜度判定）。 */
+  screenshotAt: number;
+  /** 最近一次截图像素尺寸 → 页面 CSS 视口尺寸（click_at/hover 坐标反算）。 */
+  shotScale?: { shotW: number; shotH: number; cssW: number; cssH: number };
   /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
   cdp?: CDPSession;
   /** 缓存 CDP 会话绑定的页面（防换页后误用旧会话）。 */
@@ -455,6 +461,9 @@ export class BrowserService {
     ref.creating = undefined;
     ref.pageUrl = undefined;
     ref.pageTitle = undefined;
+    ref.screenshot = undefined;
+    ref.screenshotAt = 0;
+    ref.shotScale = undefined;
     ref.origin = undefined;
     ref.ownsPage = false;
     ref.offPage = undefined;
@@ -498,6 +507,7 @@ export class BrowserService {
         pageUrl: undefined,
         pageTitle: undefined,
         screenshot: undefined,
+        screenshotAt: 0,
         origin: undefined,
         ownsPage: false,
         appLabel: undefined,
@@ -647,6 +657,9 @@ export class BrowserService {
     if (!next) return undefined;
     void this.dropPageCdp(ref);
     ref.page = next;
+    ref.screenshot = undefined;
+    ref.screenshotAt = 0;
+    ref.shotScale = undefined;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
@@ -913,6 +926,15 @@ export class BrowserService {
     // spec 创建可能早于 ensure()（引擎会话建档即注册 MCP）——物化必须随取随做。
     this.materializeMcpScript();
     return join(this.mcpDir(), 'server.mjs');
+  }
+
+  /** 会话创建时预热（managed + browserUseWarmStart 才生效）：在引擎
+   *  spawn/握手的同时后台拉起受管 Chrome，首个浏览器工具免等 Chrome 启动。 */
+  prewarm(): void {
+    if (!this.settings.get().browserUse || !this.settings.get().browserUseWarmStart) return;
+    if ((this.settings.get().browserUseMode ?? 'managed') !== 'managed') return;
+    if (this.status === 'running' || this.status === 'starting') return;
+    void this.ensure().catch((err) => log.warn('browser', 'prewarm chrome failed', {}, err));
   }
 
   /** 预热 MCP 出口（app 启动时调用，flag 开才生效）：只拉 HTTP 监听 +
@@ -1225,6 +1247,7 @@ export class BrowserService {
         return textResult(truncate(`已刷新 ${page.url()}（${ref.pageTitle ?? ''}）`, BUDGET.confirmMaxChars));
       }
       case 'new_page': {
+        if (isBuiltinHost(this.host)) return textResult('内置浏览器模式不支持 new_page：标签页由用户在内置浏览器面板管理', true);
         if (ref.creating) await ref.creating.catch(() => undefined);
         if (ref.page && !ref.page.isClosed() && ref.ownsPage) await ref.page.close().catch(() => undefined);
         const np = await this.context().newPage();
@@ -1242,6 +1265,7 @@ export class BrowserService {
         return textResult(truncate(`已新建标签页（${np.url()}；请 list_pages 确认 index）`, BUDGET.confirmMaxChars));
       }
       case 'close_page': {
+        if (isBuiltinHost(this.host)) return textResult('内置浏览器模式不支持 close_page：标签页是用户资产', true);
         const index = args.index;
         if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) {
           return textResult('close_page 需要非负整数 index 参数（来自 list_pages）', true);
@@ -1273,7 +1297,8 @@ export class BrowserService {
       }
       case 'click_at': {
         const tabsBefore = ref.origin === 'app' ? new Set<Page>() : new Set(this.context().pages());
-        await page.mouse.click(numArg(args.x, 0), numArg(args.y, 0));
+        const point = this.pointerCoords(ref, args);
+        await page.mouse.click(point.x, point.y);
         await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const base = `已点击坐标 (${args.x},${args.y})` + this.followNewTab(sessionId, ref, tabsBefore);
         return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
@@ -1289,10 +1314,21 @@ export class BrowserService {
         } else if (selector) {
           await page.hover(selector, { timeout: 10_000 });
         } else {
-          await page.mouse.move(numArg(args.x, 0), numArg(args.y, 0));
+          const point = this.pointerCoords(ref, args);
+          await page.mouse.move(point.x, point.y);
         }
         return textResult('已悬停');
       }
+      case 'upload_file': {
+        const selector = String(args.selector ?? '');
+        const path = String(args.path ?? '');
+        if (!selector || !path) return textResult('upload_file 需要 selector 和 path 参数', true);
+        await page.setInputFiles(selector, path, { timeout: 10_000 });
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
+        const base = `已上传文件（${path.length} 字符路径）到 ${selector}`;
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
+      }
+
       case 'press_key': {
         const keys = String(args.keys ?? '');
         if (!keys) return textResult('press_key 需要 keys 参数', true);
@@ -1316,7 +1352,17 @@ export class BrowserService {
         const data = await this.captureJpeg(ref, page);
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
         ref.screenshot = `data:image/jpeg;base64,${data}`;
-        return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
+        ref.screenshotAt = Date.now();
+        const sc = ref.shotScale;
+        const note = sc
+          ? `[screenshot] 截图像素 ${sc.shotW}x${sc.shotH}，页面 CSS 视口 ${sc.cssW}x${sc.cssH}。click_at/hover 的 x/y 默认按本图坐标（自动换算为 CSS 坐标）；若使用 CSS 视口坐标请传 space:"css"。`
+          : '[screenshot] 已捕获当前页面视口';
+        return {
+          content: [
+            { type: 'image', data, mimeType: 'image/jpeg' },
+            { type: 'text', text: note },
+          ],
+        };
       }
       case 'evaluate_script': {
         const script = String(args.script ?? '');
@@ -1410,6 +1456,9 @@ export class BrowserService {
     ref.page = target;
     ref.origin = 'browser';
     ref.ownsPage = false; // 用户原有标签：会话回收不关
+    ref.screenshot = undefined;
+    ref.screenshotAt = 0;
+    ref.shotScale = undefined;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
@@ -1436,6 +1485,9 @@ export class BrowserService {
     ref.page = page;
     ref.origin = 'browser';
     ref.ownsPage = ownsPage;
+    ref.screenshot = undefined;
+    ref.screenshotAt = 0;
+    ref.shotScale = undefined;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
@@ -1458,6 +1510,15 @@ export class BrowserService {
     return `；检测到新标签页并已切换（${truncate(fresh.url(), 80)}）`;
   }
 
+
+  /** 页面坐标归一：默认把「最近截图像素坐标」换算回 CSS 视口；space='css' 原样。 */
+  private pointerCoords(ref: PageRef, args: Record<string, unknown>): { x: number; y: number } {
+    const x = numArg(args.x, 0);
+    const y = numArg(args.y, 0);
+    if (args.space === 'css' || !ref.shotScale) return { x, y };
+    const sc = ref.shotScale;
+    return { x: (x * sc.cssW) / sc.shotW, y: (y * sc.cssH) / sc.shotH };
+  }
 
   /** uid 元素当前视口矩形（scrollIntoView 后读取）；失效返回 undefined。 */
   private async rectByUid(
@@ -1910,8 +1971,17 @@ export class BrowserService {
     try {
       const ref = this.refFor(sessionId);
       const page = await this.sessionPage(sessionId, ref);
-      const data = await this.captureJpeg(ref, page);
-      if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
+      // 同一页面 2.5s 内已有截图则直接复用：连续写动作的审批卡不必每次现截。
+      if (ref.screenshot && ref.screenshotAt > 0 && Date.now() - ref.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS) {
+        preview.previewImage = ref.screenshot;
+      } else {
+        const data = await this.captureJpeg(ref, page);
+        if (data) {
+          ref.screenshot = `data:image/jpeg;base64,${data}`;
+          ref.screenshotAt = Date.now();
+          preview.previewImage = ref.screenshot;
+        }
+      }
     } catch {
       /* 截图失败不阻塞审批 */
     }
@@ -1995,6 +2065,23 @@ export class BrowserService {
     if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
       log.warn('browser', 'screenshot exceeds budget, dropped', { chars: b64.length });
       return undefined;
+    }
+    // 记录截图像素 → CSS 视口映射：高 DPI 下两者不等，click_at/hover 需要反算。
+    try {
+      const shot = nativeImage.createFromBuffer(buf).getSize();
+      if (shot.width > 0 && shot.height > 0) {
+        let vp = page.viewportSize();
+        if (!vp || !vp.width || !vp.height) {
+          const inner = (await page.evaluate('window.innerWidth + "," + window.innerHeight').catch(() => '')) as string;
+          const parts = inner.split(',').map(Number);
+          if (parts.length === 2 && parts[0]! > 0 && parts[1]! > 0) vp = { width: parts[0]!, height: parts[1]! };
+        }
+        if (vp?.width && vp.height) {
+          ref.shotScale = { shotW: shot.width, shotH: shot.height, cssW: vp.width, cssH: vp.height };
+        }
+      }
+    } catch {
+      /* 映射失败只影响坐标反算，不阻塞截图 */
     }
     return b64;
   }

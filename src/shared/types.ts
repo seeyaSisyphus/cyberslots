@@ -1617,6 +1617,9 @@ export interface AppSettings {
   /** browser use 宿主模式（默认受管）：everyday = 复用日常浏览器
    *  （附加正在运行的 Chrome/Edge，或以其真实 profile 启动）。 */
   browserUseMode: BrowserUseMode;
+  /** 会话创建时后台预热受管 Chrome（默认开）：首个浏览器工具调用免等
+   *  Chrome 启动（通常省 1–3s）。everyday/builtin 模式不适用。 */
+  browserUseWarmStart: boolean;
   /** Computer use 全局开关（默认关）：UIA 侧车 + SendInput 桌面操作 +
    *  桌面工具以 MCP server 形式喂给各引擎；写动作逐次审批、锁屏拒绝由该模块自带。 */
   computerUse: boolean;

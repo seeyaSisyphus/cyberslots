@@ -77,6 +77,8 @@ import {
 const APPROVAL_TIMEOUT_MS = 120_000;
 /** tree 结果短缓存窗口：同状态连续 tree 免重复遍历（write 动作前立即失效）。 */
 const TREE_CACHE_TTL_MS = 150;
+/** 审批卡复用最近截屏的窗口。 */
+const PREVIEW_SCREENSHOT_REUSE_MS = 1_500;
 const ACTION_HISTORY_MAX = 100;
 const CALL_BODY_MAX = 64 * 1024;
 /** CDP 接管轮询参数：启动后首等 500ms 首试，失败每 500ms 重试，总预算 10s。 */
@@ -110,6 +112,10 @@ export class ComputerService {
   private error: string | undefined;
 
   private screenshot: string | undefined;
+  /** 最近一次截图写入时间（审批卡复用判定）。 */
+  private screenshotAt = 0;
+  /** 最近一次截图的坐标映射：真实主屏尺寸 → 发给模型的压缩图尺寸。 */
+  private lastShotScale: { screenW: number; screenH: number; shotW: number; shotH: number } | undefined;
   private actions: ComputerActionRecord[] = [];
   private seq = 0;
   /** 进行中工具执行计数（跨会话并发）：>0 时 acting=true，边缘发光提示。 */
@@ -587,7 +593,16 @@ export class ComputerService {
         const data = await this.captureScreenJpeg();
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
         this.screenshot = `data:image/jpeg;base64,${data}`;
-        return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
+        const sc = this.lastShotScale;
+        const note = sc
+          ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}。后续 click/type/scroll 的 x/y 默认按本图坐标（自动换算回真实桌面）；若使用桌面物理坐标请传 space:"screen"。`
+          : '[screenshot] 已捕获主屏截图';
+        return {
+          content: [
+            { type: 'image', data, mimeType: 'image/jpeg' },
+            { type: 'text', text: note },
+          ],
+        };
       }
       case 'tree': {
         const includeShell = args.includeShell === true;
@@ -639,16 +654,29 @@ export class ComputerService {
       case 'click':
       case 'double_click':
       case 'right_click': {
-        const receipt = await this.host.call(def.name, clickParams(args));
+        const target = clickParams(args);
+        if (!target.id) {
+          const p = this.pointerCoords(args);
+          target.x = p.x;
+          target.y = p.y;
+        }
+        const receipt = await this.host.call(def.name, target);
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
       case 'type': {
         if (typeof args.text !== 'string') return textResult('type 需要 text 参数', true);
-        const receipt = await this.host.call('type', { ...clickParams(args), text: args.text });
+        const target = clickParams(args);
+        if (!target.id) {
+          const p = this.pointerCoords(args);
+          target.x = p.x;
+          target.y = p.y;
+        }
+        const receipt = await this.host.call('type', { ...target, text: args.text });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
       case 'scroll': {
-        const receipt = await this.host.call('scroll', { x: num(args.x, 0), y: num(args.y, 0), delta: num(args.delta, 0) });
+        const p = this.pointerCoords(args);
+        const receipt = await this.host.call('scroll', { x: p.x, y: p.y, delta: num(args.delta, 0) });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
       case 'hotkey': {
@@ -854,8 +882,13 @@ export class ComputerService {
     if (typeof args.y === 'number') preview.y = args.y;
 
     try {
-      const data = await this.captureScreenJpeg();
-      if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
+      // 连续 write 的审批卡复用 1.5s 内的现成截屏，省一次全屏抓帧。
+      if (this.screenshot && this.screenshotAt > 0 && Date.now() - this.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS) {
+        preview.previewImage = this.screenshot;
+      } else {
+        const data = await this.captureScreenJpeg();
+        if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
+      }
     } catch {
       /* 截图失败不阻塞审批 */
     }
@@ -892,7 +925,26 @@ export class ComputerService {
       log.warn('computer', 'screenshot exceeds budget, dropped', { chars: b64.length });
       return undefined;
     }
+    this.screenshotAt = Date.now();
+    const primary = screen.getPrimaryDisplay();
+    const shot = thumbnail.getSize();
+    this.lastShotScale = {
+      screenW: primary.size.width,
+      screenH: primary.size.height,
+      shotW: shot.width,
+      shotH: shot.height,
+    };
     return b64;
+  }
+
+  /** 点击/输入/滚动坐标归一：默认把模型给的「最近截图坐标」等比换算回
+   *  真实桌面；space='screen' 表示模型给的就是桌面物理坐标，原样使用。 */
+  private pointerCoords(args: Record<string, unknown>): { x: number; y: number } {
+    const x = num(args.x, 0);
+    const y = num(args.y, 0);
+    if (args.space === 'screen' || !this.lastShotScale) return { x, y };
+    const sc = this.lastShotScale;
+    return { x: (x * sc.screenW) / sc.shotW, y: (y * sc.screenH) / sc.shotH };
   }
 
   /** 写后验证取帧：主屏缩略图 → toBitmap 原始像素 → 固定网格亮度采样。 */

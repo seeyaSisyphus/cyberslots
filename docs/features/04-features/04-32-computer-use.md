@@ -38,3 +38,25 @@
 - 统一出口：引擎经 stdio MCP server（零依赖脚本物化到 userData/computer-mcp/server.mjs）→ loopback HTTP（Bearer token）回 ComputerService 执行。
 - 审计 scope `computer`：只记动作摘要（动作类型/坐标或元素 id/耗时/成功否），截图、控件树正文、输入文本内容绝不落盘。
 - 回滚：全部集中在 `src/main/computer/` + sidecar，`settings.computerUse=false` 时 ensure 直接抛错、引擎侧不注册 MCP，零侵入。
+
+## 2026-08-17 提速 / 可靠性 / 成功率补齐（本对话落地）
+
+### 执行提速
+- **UIA tree 短缓存**：`ComputerService.run('tree')` 同 includeShell 参数 150ms 内直接复用上次结果（`TREE_CACHE_TTL_MS=150`）；任何 write 动作执行前 `invalidateTreeCache()`，保证点击/输入后的树是新鲜的。
+- **launch 超时放宽**：`ComputerHost.call` 对 `launch` 使用独立 15s 超时（旧动作通用 3s），慢盘/冷启动的应用不再误报超时。
+- **审批卡截图复用**：`buildPreview` 复用 1.5s 内的最近桌面截图（`screenshotAt`），连续写动作审批不再每次全屏抓帧。
+- **等待工具**：新增 read 级 `wait`（0–15s）与 `wait_for_window`（按标题子串/pid 内部轮询 `list_windows`，500ms–20s），替代模型反复 screenshot/tree 轮询，减少回合与 token。
+
+### 可靠性
+- **侧车崩溃自愈**：`ComputerHost.setExitHook` 在侧车意外退出/启动失败时回调 `ComputerService.onHostGone()`——释放 write 占用、清空 screen diff 采样、状态归 error 并推面板；`execute()` 入口双保险检查 `host.running`，发现 status 仍为 running 但进程已死时也触发 `onHostGone`，随后走 `ensure()` 自动重拉。测试覆盖「host 已死 → execute 自愈」与「exit 钩子释放占用/状态归 error」。
+- **MCP 转发超时**：computer stdio MCP 脚本 `fetch` 加 180s 超时（审批 120s + 工具/侧车余量），避免主进程挂起时引擎侧无限等待。
+- **会话临时文件清理**：`ComputerService.releaseSession` 删除 `computer-mcp/claude-mcp-<sessionId>.json`。
+- **screen diff 采样复位**：`releaseOwner` 释放占用时清空 `lastVerifySample`——跨会话或长时间间隔后的首帧只存不比对，避免拿旧屏幕样本误报「屏幕像素变化 N%」。
+
+### 成功率 / grounding（工具面 13 个）
+- 新增 read 级：`wait` / `wait_for_window`（见上）。
+- **截图坐标自动映射**：`captureScreenJpeg` 记录 `主屏尺寸 ↔ 压缩图尺寸`（`lastShotScale`）；`click/double_click/right_click/type/scroll` 的 x/y 默认按「最近截图坐标」自动换算回真实桌面像素，`space:"screen"` 表示模型给的就是桌面物理坐标（如 `vision.measure origin:"screen"` 的输出）。
+- `screenshot` 工具返回图片 + 尺寸说明文本：「主屏 WxH → 已缩放为 w×h；后续坐标默认按本图坐标自动换算，桌面物理坐标请传 space:"screen"」。
+- `vision.measure` 的 `origin:"screen"` 屏幕坐标输出同步提示「computer click 请传 space:"screen"」，与 computer 侧 space 契约对齐。
+
+> [← 返回总览](../index.md)

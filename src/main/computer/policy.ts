@@ -52,8 +52,13 @@ export interface ComputerToolDef {
 
 const TARGET_PROPS: Record<string, unknown> = {
   id: { type: 'number', description: 'Element id from tree (preferred over coordinates).' },
-  x: { type: 'number', description: 'Screen X coordinate (used when id is not given).' },
-  y: { type: 'number', description: 'Screen Y coordinate (used when id is not given).' },
+  x: { type: 'number', description: 'X coordinate. Default space: coordinates of the latest screenshot (auto-scaled back to the real desktop).' },
+  y: { type: 'number', description: 'Y coordinate. Default space: coordinates of the latest screenshot (auto-scaled back to the real desktop).' },
+  space: {
+    type: 'string',
+    enum: ['shot', 'screen'],
+    description: "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'screen' = real desktop pixels (e.g. vision measure screen output).",
+  },
 };
 
 export const COMPUTER_TOOLS: ComputerToolDef[] = [
@@ -149,8 +154,13 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        x: { type: 'number', description: 'Screen X coordinate.' },
-        y: { type: 'number', description: 'Screen Y coordinate.' },
+        x: { type: 'number', description: 'X coordinate (same shot/screen space rules as click).' },
+        y: { type: 'number', description: 'Y coordinate (same shot/screen space rules as click).' },
+        space: {
+          type: 'string',
+          enum: ['shot', 'screen'],
+          description: "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'screen' = real desktop pixels.",
+        },
         delta: { type: 'number', description: 'Wheel delta (120 per notch; positive = up, negative = down).' },
       },
       required: ['x', 'y', 'delta'],

@@ -253,8 +253,13 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        x: { type: 'number', description: 'X coordinate in the page viewport.' },
-        y: { type: 'number', description: 'Y coordinate in the page viewport.' },
+        x: { type: 'number', description: 'X coordinate. Default space: latest screenshot pixels (auto-scaled back to CSS viewport).' },
+        y: { type: 'number', description: 'Y coordinate. Default space: latest screenshot pixels (auto-scaled back to CSS viewport).' },
+        space: {
+          type: 'string',
+          enum: ['shot', 'css'],
+          description: "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'css' = page CSS/viewport pixels.",
+        },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
       required: ['x', 'y'],
@@ -271,9 +276,28 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       properties: {
         uid: UID_PROP,
         selector: { type: 'string', description: 'CSS selector of the element to hover.' },
-        x: { type: 'number', description: 'X coordinate in the page viewport.' },
-        y: { type: 'number', description: 'Y coordinate in the page viewport.' },
+        x: { type: 'number', description: 'X coordinate (same shot/css space rules as click_at).' },
+        y: { type: 'number', description: 'Y coordinate (same shot/css space rules as click_at).' },
+        space: {
+          type: 'string',
+          enum: ['shot', 'css'],
+          description: "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'css' = page CSS/viewport pixels.",
+        },
       },
+    },
+  },
+  {
+    name: 'upload_file',
+    tier: 'write',
+    description: 'Upload a local file into a file input located by CSS selector.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'CSS selector of the file input.' },
+        path: { type: 'string', description: 'Absolute local path of the file to upload.' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
+      },
+      required: ['selector', 'path'],
     },
   },
   {
@@ -421,7 +445,13 @@ export function validateArgs(def: BrowserToolDef, args: Record<string, unknown>)
       return undefined;
     }
     case 'press_key':
-    case 'scroll_to_text': {
+    case 'scroll_to_text':
+    case 'upload_file': {
+      if (def.name === 'upload_file') {
+        if (typeof args.selector !== 'string' || !args.selector) return 'upload_file 需要 selector 参数';
+        if (typeof args.path !== 'string' || !args.path) return 'upload_file 需要 path 参数';
+        return undefined;
+      }
       const key = def.name === 'press_key' ? 'keys' : 'text';
       if (typeof args[key] !== 'string' || !String(args[key]).length) return def.name + ' 需要 ' + key + ' 参数';
       return undefined;
@@ -619,6 +649,8 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
       return `悬停 ${target}`;
     case 'press_key':
       return `按键 ${typeof args.keys === 'string' ? args.keys : '(无按键)'}`;
+    case 'upload_file':
+      return `上传文件 ${typeof args.path === 'string' ? args.path : '(无路径)'} → ${formatTarget(args)}`;
     case 'scroll_to_text': {
       const len = typeof args.text === 'string' ? args.text.length : 0;
       return `滚动到文本（${len} 字符）`;
