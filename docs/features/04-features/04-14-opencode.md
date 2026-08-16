@@ -1,5 +1,6 @@
 # 4.14 opencode 引擎（第三引擎，HTTP + SSE）
 - **接入形态**：全部 opencode 会话共享一个懒启动单例 `opencode serve`（opencode 官方设计即单实例按请求 `x-opencode-directory` 头路由多目录）；不连接外部已运行实例
+- **Swarm 软引导（2026-08-16）**：⚡ 开关对 opencode 走 swarmBoost 提示词，发送时明确引导模型使用 `task` 工具并行委派——可并行子任务在一条消息里发多个 task 调用，独立长任务用 `background=true` 异步执行；每个子代理 prompt 自包含（子代理看不到当前对话）。触发后由 opencode 自身 task 工具执行，adapter 不做额外协议改面。
 - **OpencodeServerHost**：主进程自选空闲端口显式传入（不用 `--port 0` 的 4096 优先语义，避免与用户自跑的 opencode 抢端口）；每次启动随机生成 `OPENCODE_SERVER_PASSWORD` 注入 env，全部请求带 Basic 鉴权头（serve 不设密码时 127.0.0.1 无鉴权，本机任意进程可驱动）；stdout 就绪行解析 + `/global/health` 双确认；进程退出走「error 态 + 下次操作懒重启」（不做周期健康守护）；PID 入 orphanSweep
 - **OpencodeEventHub**：每 directory 一条上游 SSE `/event`，按事件 properties.sessionID 分发到各 adapter；断线 250ms 退避重连 + 20s stall 看门狗；引用计数归零关连接
 - **崩溃恢复**：opencode 会话服务端持久化，engineSessionId 重启后续接；手杀 server → 会话报错 → 再发消息 ensureLive 自动重启续接；空闲时停机（如强制刷新重启 serve）只转 closed 懒唤醒态不报红错；回合中停机才报错并结束等待防队列卡死

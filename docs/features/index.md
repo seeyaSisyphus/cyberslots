@@ -1,7 +1,9 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
 > 本目录是原 `feature_list.md` 按章节 / 功能模块拆分后的**导航总览**（as-built 版）：记录已定决策、已实现功能、关键实测结论、代码地图、遗留项与后续路线。
-> 最后更新：2026-08-14（绑定对话定时任务表单「触发计划」归属收口 —— 会话绑定任务表单明确保留「触发计划」字段，修复此前 CronBuilder 被误放 !bound 分支致绑定态无法配置触发时间）· 代码仓库 `d:\demo\cyberslots`
+> 🆕 **2026-08-16 追加（文档附件能力判定与本地文本提取 —— 引擎固定能力 ∩ 模型能力 + 用户配置 + 失败负缓存，功能设计补齐，详见 §4.38）**：用户提请「怎么才能让模型识别 pdf、word、excel」「如果引擎和 LLM 支持原生附件，本地提取是否画蛇添足」。结论：传输靠引擎、理解靠 LLM；只有两者都支持才原生发送，任一端缺失就本地提取。落地：① `EngineAdapter.nativeDocumentExtensions` 声明引擎固定原生文档能力（Kimi KAP 全文档、opencode 仅 PDF，其余引擎无原生文档 part）；② `EngineAdapter.modelDocumentExtensions` 自动识别模型能力（opencode 读 catalog attachment/input，codex 读 model_catalog input_modalities，KAP 无元数据默认信任原生）；③ `settings.documentAttachments` 用户配置（Kimi KAP / opencode PDF 通道默认 auto/native/extract + 模型级 * 通配覆盖）；④ `documentFailureCache` 失败负缓存（`userData/document-native-failures.json`，7 天过期）；⑤ 强制提取时从附件列表移除原二进制并附路径，避免把不支持的文档原样塞给引擎。详见 [04-38-document-attachments.md](04-features/04-38-document-attachments.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
+> 最后更新：2026-08-16（文档附件能力判定与本地文本提取；跨引擎 Swarm 完善）· 代码仓库 `d:\demo\cyberslots`
+> 🆕 **2026-08-16 追加（跨引擎 Swarm 完善 —— Codex multi-agent 版本识别 + 各引擎真实工具面软引导，功能设计补齐）**：⚡Swarm 除 kimi KAP 原生 `swarm_mode` 外，其余引擎此前统一注入 Kimi 的 `AgentSwarm` 提示词，与 Codex/Claude/OMP/Opencode 实际工具面不对齐。现按引擎分叉：**Codex** 新增 `features.multi_agent_v2` / `agents.enabled` / 会话粘性 / 模型目录 `multi_agent_version` 的解析（`src/shared/codexMultiAgent.ts`），提示词按 v2/v1/off 三套，CodexAdapter 从 v1/v2 专有协作工具回填实际版本到 `SessionMeta.codexMultiAgentVersion`；**Claude** 用 `Agent` 并行多 tool_use；**OMP** 用 `task` 批量 `{context,tasks[]}`；**Opencode** 用 `task` 多调用/background；kimi ACP 与 Antigravity 维持 `AgentSwarm`；Codex 多代理关闭时 Composer ⚡ 禁用。详见 [04-04-composer.md](04-features/04-04-composer.md)、[04-12-engine-layer.md](04-features/04-12-engine-layer.md)、[04-26-kimi-kap.md](04-features/04-26-kimi-kap.md)、[04-17-omp.md](04-features/04-17-omp.md)、[04-14-opencode.md](04-features/04-14-opencode.md) 与 [00-changelog.md](00-changelog.md) 同日条目。
 > 2026-08-14 追加（绑定对话定时任务表单「触发计划」归属收口 —— 会话绑定任务表单明确保留「触发计划」字段（名称 + 绑定信息卡 + 触发计划 + Prompt·附件，触发计划不随四段锁定隐藏），修复此前 CronBuilder 被误放 !bound 分支致绑定态无法配置触发时间，功能设计表述补强，详见 [04-09-cron.md](04-features/04-09-cron.md) 与 [00-changelog.md](00-changelog.md) 同日条目）
 > 2026-08-14 追加（回合看门狗「等用户」暂停期 feed 空转收口 —— 迟到的协议事件不再重启倒计时，用户迟迟不答绝不判僵死，功能设计遗漏收口，详见 [04-12-engine-layer.md](04-features/04-12-engine-layer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）：2026-08-13「等待用户输入 pause() 停表」复核揪出反手洞——pause 只清了定时器，等用户期间任何一条迟到协议事件（usage 回声/状态更新/WS 信封）经 `feed()` 仍会把 N 分钟倒计时重新排上，用户久不回答照样判僵死强杀回合。现共享类 `TurnWatchdog` 新增 `paused` 旗标：`pause()` 置位后 `feed()` **空转不再重排**（`arm()`/`disarm()` 复位），`resume()` 解除挂起从零重排；claude 内联（`watchdogPaused`）同步。等用户期间绝不计超时，直到用户应答。
 > 2026-08-13 追加（主进程来源 prompt 的「执行中」状态挂载，用户知情设计补齐，详见 [04-36-vision-mcp.md](04-features/04-36-vision-mcp.md) 与 [00-changelog.md](00-changelog.md) 同日条目）：定时任务触发后 20 多秒无任何状态变化（cron/赛马等主进程来源 prompt 没有渲染层 `sending` 标记，转写/引擎启动期间状态机全程 idle）。新增 `session.dispatching` 事件（SessionManager.prompt 包装器入口置位、出口清除、并发引用计数）→ `chatStore.dispatching` → 侧栏/总控台/心跳/流尾指示/Composer 排队与按钮（空输入只读 BrandSpinner，刻意不给中止钮——投递期无回合可停）全量接入；Esc 中止刻意不接。与 `vision.progress` 转写进度叠加后，定时任务带图触发全程可见。
@@ -97,7 +99,7 @@
 | 一、项目速览 | [01-overview.md](01-overview.md) | 目标、引擎、模型、主题、分发形态、Git |
 | 二、总体决策 | [02-decisions.md](02-decisions.md) | 已定决策（勿再讨论） |
 | 三、架构 | [03-architecture.md](03-architecture.md) | as-built 架构：渲染层 / 主进程 / 引擎链路 / 数据目录 |
-| 四、已实现功能清单 | [04-features/](04-features/) | 37 个功能模块，每个模块一个文件（见下表） |
+| 四、已实现功能清单 | [04-features/](04-features/) | 38 个功能模块，每个模块一个文件（见下表） |
 | 五、关键实测结论 | [05-findings.md](05-findings.md) | 新对话必读的坑 |
 | 六、代码地图 | [06-code-map.md](06-code-map.md) | 源码目录与关键文件定位 |
 | 七、执行纪律 | [07-rules.md](07-rules.md) | 用户规矩，必须遵守 |
@@ -105,7 +107,7 @@
 | 九、后续路线 | [09-roadmap.md](09-roadmap.md) | 未做功能，按优先级（P1 / P2 / 阶段 5） |
 | 十、验证方式 | [10-verification.md](10-verification.md) | 运行验证统一规范 |
 
-## 功能模块（第四章，37 个）
+## 功能模块（第四章，38 个）
 
 | 模块 | 文件 |
 |---|---|
@@ -146,3 +148,4 @@
 | 4.35 全局会话搜索（跨会话检索标题 + 消息内容，Ctrl+F 跳转高亮） | [04-35-session-search.md](04-features/04-35-session-search.md) |
 | 4.36 视觉 MCP 精确属性处理（感知/测量分离：sample_color / measure / compare + query-conditioned + claude 别名解析） | [04-36-vision-mcp.md](04-features/04-36-vision-mcp.md) |
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-features/04-37-page-transitions.md) |
+| 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-features/04-38-document-attachments.md) |
