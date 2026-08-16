@@ -21,6 +21,10 @@ vi.mock('electron', () => ({
 vi.mock('./ComputerHost', () => ({
   ComputerHost: class {
     running = true;
+    exitHook: (() => void) | undefined;
+    setExitHook(fn: () => void): void {
+      this.exitHook = fn;
+    }
     async ensure(): Promise<void> {}
     async call(): Promise<string> {
       return 'ok';
@@ -545,6 +549,39 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('侧车退出自愈（computer use 可靠性）', () => {
+  it('status 仍为 running 但 host 已死 → 当场归 error 并调 ensure 重拉', async () => {
+    const { svc } = harness();
+    const ensureCalls: number[] = [];
+    (svc as unknown as { ensure: unknown }).ensure = vi.fn(async () => {
+      ensureCalls.push(1);
+      (svc as unknown as { status: string }).status = 'running';
+      (svc as unknown as { host: { running: boolean } }).host.running = true;
+      return svc.getState();
+    });
+    (svc as unknown as { host: { running: boolean } }).host.running = false;
+
+    const res = await svc.execute('s1', 'list_windows', {});
+    expect(res.isError).toBeUndefined();
+    expect(ensureCalls.length).toBe(1);
+    expect(svc.getState().status).toBe('running');
+  });
+
+  it('侧车 exit 钩子：释放占用、状态归 error、面板即时推送', async () => {
+    const { svc, send } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    // 先造一个占用者（内部字段直设，不真跑 write）
+    (svc as unknown as { ownerSessionId: string }).ownerSessionId = 's1';
+    send.mockClear();
+    (svc as unknown as { host: { exitHook?: () => void } }).host.exitHook?.();
+    const st = svc.getState();
+    expect(st.status).toBe('error');
+    expect((st as { error?: string }).error).toContain('自动重启');
+    expect((svc as unknown as { ownerSessionId?: string }).ownerSessionId).toBeUndefined();
+    expect(send.mock.calls.length).toBeGreaterThan(0);
   });
 });
 
