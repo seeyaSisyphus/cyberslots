@@ -1,6 +1,6 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 39 个功能模块已按模块拆分为独立文件：
+本章 40 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -43,6 +43,7 @@
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-37-page-transitions.md) |
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-39-automated-delivery-guard.md) |
+| 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode） | [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) |
 
 > [← 返回总览](../index.md)
 

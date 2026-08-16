@@ -1125,6 +1125,7 @@ export class BrowserService {
         const uid = typeof args.uid === 'number' ? args.uid : undefined;
         const selector = String(args.selector ?? '');
         if (uid === undefined && !selector) return textResult('click 需要 uid 或 selector 参数', true);
+        const tabsBefore = new Set(this.context().pages());
         if (uid !== undefined) {
           const err = await this.clickByUid(ref, page, uid);
           if (err) return textResult(err, true);
@@ -1132,7 +1133,9 @@ export class BrowserService {
           await page.click(selector, { timeout: 10_000 });
         }
         await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
-        const base = uid !== undefined ? `已点击 uid=${uid}` : `已点击 ${selector}`;
+        const base =
+          (uid !== undefined ? `已点击 uid=${uid}` : `已点击 ${selector}`) +
+          this.followNewTab(sessionId, ref, tabsBefore);
         return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
       case 'fill': {
@@ -1269,11 +1272,13 @@ export class BrowserService {
         }
       }
       case 'click_at': {
+        const tabsBefore = new Set(this.context().pages());
         await page.mouse.click(numArg(args.x, 0), numArg(args.y, 0));
         await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
-        const base = `已点击坐标 (${args.x},${args.y})`;
+        const base = `已点击坐标 (${args.x},${args.y})` + this.followNewTab(sessionId, ref, tabsBefore);
         return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
+
       case 'hover': {
         const uid = typeof args.uid === 'number' ? args.uid : undefined;
         const selector = typeof args.selector === 'string' && args.selector ? args.selector : undefined;
@@ -1438,6 +1443,21 @@ export class BrowserService {
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
   }
+
+  /** 点击后检测 target=_blank / window.open 产生的新标签并自动切换（managed
+   *  mode 下新页归本服务，release 时关闭；everyday 下只接管不关闭）。 */
+  private followNewTab(sessionId: string, ref: PageRef, before: Set<Page>): string {
+    if (ref.origin === 'app' || isBuiltinHost(this.host)) return '';
+    const fresh = this.context()
+      .pages()
+      .find((p) => !p.isClosed() && !before.has(p));
+    if (!fresh) return '';
+    this.bindRefPage(sessionId, ref, fresh, this.host.mode === 'managed');
+    void this.refreshPageInfo(ref, fresh);
+    log.info('browser', 'new tab auto-followed after click', { sessionId, url: fresh.url() });
+    return `；检测到新标签页并已切换（${truncate(fresh.url(), 80)}）`;
+  }
+
 
   /** uid 元素当前视口矩形（scrollIntoView 后读取）；失效返回 undefined。 */
   private async rectByUid(

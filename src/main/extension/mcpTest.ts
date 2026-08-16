@@ -30,12 +30,20 @@ function truncate(text: string, max = 200): string {
 
 /** 服务端 tools/list 响应可能包在 {tools:...} 或 {result:{tools:...}} 里。 */
 export function extractTools(payload: unknown): McpToolInfo[] {
-  const list = Array.isArray(payload)
-    ? payload
-    : payload && typeof payload === 'object'
-      ? ((payload as Record<string, unknown>).tools ?? (payload as Record<string, unknown>).result as unknown)
+  let list: unknown[] | undefined;
+  if (Array.isArray(payload)) {
+    list = payload;
+  } else if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    const result = obj.result;
+    const resultObj = result && typeof result === 'object' && !Array.isArray(result)
+      ? (result as Record<string, unknown>)
       : undefined;
-  if (!Array.isArray(list)) return [];
+    if (Array.isArray(obj.tools)) list = obj.tools;
+    else if (resultObj && Array.isArray(resultObj.tools)) list = resultObj.tools;
+    else if (Array.isArray(result)) list = result;
+  }
+  if (!list) return [];
   const out: McpToolInfo[] = [];
   for (const raw of list) {
     if (!raw || typeof raw !== 'object') continue;
