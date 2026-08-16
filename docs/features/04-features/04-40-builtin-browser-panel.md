@@ -13,3 +13,25 @@
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
 
 > [← 返回总览](../index.md)
+
+## 本对话新增 / 完善的内置浏览器能力（2026-08-16）
+
+- **调试抽屉**：
+  - 清空按钮（Chrome 同款圆圈斜线图标），只清当前 tab 的 console/network；
+  - Console/Network/Storage 均可逐条勾选、跨 tab 保留、全选，可合并成一份报告发送；
+  - 发送前弹提示词输入框，提示词与调试数据一起发给 agent；
+  - Network 支持 Document / CSS / JS / XHR+Fetch / WebSocket / SSE / 其他过滤；
+  - WebSocket 帧与 SSE 事件完整保存（总量 2MB，超限丢旧保新）；
+  - XHR/Fetch 即使 mime 缺失也尝试读 response body，responseReceived 早到会建 stub；
+  - Payload / Response 的 JSON 对象支持展开/折叠树；
+  - 面板顶部可拖动调整高度并记忆；preserve log 可跨导航保留；
+  - console error/warn 使用低饱和底色 + 左缘色条 + 级别徽标。
+- **地址栏 URL 池**：悬浮删除历史项；按「本会话历史 → 同工程其他会话」分组展示。
+- **密码保存气泡**：锚定在页面视口右上角（Chrome 样式），不再全局居中。
+- **放大模式**：展开侧栏后右侧 panel 实际收缩，退出恢复原宽度；panel 宽度变化带 200ms 过渡。
+- **弹出/回嵌**：弹出时右侧面板自动收起，回嵌后自动展开；弹出窗按钮顺序与内嵌工具栏对齐；弹出窗新增 DevTools 位置菜单（底部/右侧/独立）。
+- **页内查找**：view 聚焦时 `Ctrl+F` 走主进程拦截，显示页内查找条（输入即查、Enter 下一个、Esc 关闭）。
+- **对话区布局**：消息滚动容器禁用横向滚动条，内容列 `min-w-0` 防止被 panel 推挤出横滚。
+- **下载 / 上传 / 权限 API**：下载默认到 `Downloads/CyberSlots` 并防同名覆盖；上传走 Chromium 原生文件选择器；网页权限在设置中可配置 allow/ask/deny（位置、通知、摄像头/麦克风、指针锁定、全屏、打开外部应用）。
+- **深度定位**：Open Shadow DOM 生成 shadow host 链；iframe（含跨域）通过 CDP frame owner / box model 计算顶层坐标并生成 frame path；探活和复验按 frame/shadow 路径逐层进入；micro-app 宿主自动附带 `MicroApp: name(url)`。
+- **企业与安全**：mTLS 唯一客户端证书自动选择；OAuth 拒绝 Electron UA 时提示用系统浏览器打开；内置浏览器权限默认按 settings.browser.permissions 处理。
