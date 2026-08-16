@@ -20,10 +20,19 @@ describe('mayMutateWorkspaceFiles', () => {
     ]) {
       expect(mayMutateWorkspaceFiles({ toolKind: 'other', toolName, title: toolName }), toolName).toBe(false);
     }
+    // 实测浏览器脚本工具标题虽含「执行」二字，也只是页面内脚本，不算工作区写文件。
+    expect(
+      mayMutateWorkspaceFiles({
+        toolKind: 'other',
+        toolName: 'mcp__cyberslots-browser__evaluate_script',
+        title: '执行脚本（22 字符）',
+      }),
+    ).toBe(false);
   });
 
   it('shell/execute/edit/子代理工具开启无事件归因', () => {
     expect(mayMutateWorkspaceFiles({ toolKind: 'execute', toolName: 'Bash' })).toBe(true);
+    expect(mayMutateWorkspaceFiles({ toolKind: 'shell', toolName: undefined })).toBe(true);
     expect(mayMutateWorkspaceFiles({ toolKind: undefined, toolName: 'mcp__shell__bash' })).toBe(true);
     expect(mayMutateWorkspaceFiles({ toolKind: 'edit', toolName: 'Edit' })).toBe(true);
     expect(mayMutateWorkspaceFiles({ toolKind: 'task', toolName: 'Task' })).toBe(true);

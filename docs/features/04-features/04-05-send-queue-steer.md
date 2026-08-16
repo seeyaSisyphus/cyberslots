@@ -6,7 +6,7 @@
   - 普通排队行**不再常显「等待中」**（面板标题「等待发送 N」已表达排队语义，2026-08-12 去除冗余常驻标识）；点击行内 steer 后该行短暂显示品牌星芒 +「引导中…」（`queueItemSteering`，accent 色，期间该行 steer 按钮禁用防连点）——注入成功（codex/KAP）行保持「引导中」直到引擎真正消费（`user.echo` 回显，`QueuedMessage.steering` 标记）才移出队列；降级/失败则行恢复普通排队态并出底部提示条
   - 新行入队时从上方滑入淡入（queue-row-in 180ms，仅挂载时播放；拖拽排序/重渲染不重播）
   - 拖拽把手排序
-  - 编辑（回填输入框并移出队列）
+  - 编辑（回填输入框并移出队列）——与提问级回退同源的原位还原：文件/选区胶囊按 `splitChipMarkers` segment 顺序重建，不因受控 value 回填被追加到正文末尾（2026-08-16 位置保真收口，详见 §4.4）
   - 删除
   - steer 能力矩阵（2026-08-12 源码核对 + 实测）：
     - codex：原生 `turn/steer` 注入运行中回合 —— 协议参数为 `expectedTurnId`（2026-08-12 修复此前误发 `turnId` 被服务端拒绝、原生引导从未生效的协议字段 bug），支持附件注入（图片 localImage / 其余路径附注）+ `client_user_message_id` 回显确认（`pendingSteerIds` 锚点防回显错过）

@@ -4,7 +4,7 @@ import type { EngineEvent } from '@shared/types';
 export type ToolUpsertEvent = Extract<EngineEvent, { type: 'tool.upsert' }>;
 
 /** 统一定义的「会写文件/可能间接写文件」的 toolKind。 */
-const MUTATING_KINDS = new Set(['edit', 'write', 'delete', 'move', 'execute', 'task']);
+const MUTATING_KINDS = new Set(['edit', 'write', 'delete', 'move', 'execute', 'shell', 'bash', 'command', 'task']);
 
 /** 与 SessionManager 的 editish 判定同口径：适配器可能不给 toolKind，只给标题。 */
 const EDITISH_TITLE_RE = /^(?:writing|editing|creating|deleting|moving|修改|创建|删除|写入)/i;
