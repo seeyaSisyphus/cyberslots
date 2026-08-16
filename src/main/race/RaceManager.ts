@@ -19,6 +19,7 @@ import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
+import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
@@ -160,6 +161,10 @@ export class RaceManager implements RaceSessionHost {
   }
 
   prompt(sessionId: string, text: string, effort?: string, attachments?: string[]): Promise<void> {
+    // 安全门预检：角色会话停在审批/提问或仍在跑时，禁止再注入下一阶段
+    // prompt —— 先回显后拒绝会把未送达指令留成气泡。
+    const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
+    if (blocked) throw automatedPromptBlockedError(blocked, sessionId);
     // 编排器直发的 prompt 在会话历史里回显为用户气泡（仅预览截断，
     // 完整内容照常发给引擎），否则重启后打开角色会话只见独白。
     const echo =
@@ -175,7 +180,7 @@ export class RaceManager implements RaceSessionHost {
       // 重试标记不重复展示附件缩略图（上一条气泡里已有）。
       isRetry ? undefined : attachments,
     );
-    return this.sessions.prompt(sessionId, text, attachments, effort);
+    return this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
   }
 
   /** 赛马开局账号预检（步骤4）：首个 prompt 发出前对全部 agy 席位统一检查

@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
 import type { BrowserService } from './browser/BrowserService';
@@ -17,6 +18,8 @@ import type { VisionService } from './vision/VisionService';
 import type { SkillService } from './extension/skillService';
 import type { PetWindow } from './pet/PetWindow';
 import { importEngineMcpConfig } from './extension/mcpImport';
+import { testMcpServer } from './extension/mcpTest';
+import { exportSessionToMarkdown } from './engine/sessionExport';
 import type { SettingsStore } from './config/settings';
 import type { CronService } from './cron/CronService';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
@@ -31,6 +34,7 @@ import { fetchOmpCatalog } from './engine/omp/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
+import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
 import { detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, listTree, openIn, readFilePreview, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
@@ -113,9 +117,10 @@ export function registerIpc(
   handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
   handle(IPC.sessionList, () => sessions.list());
   handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) =>
-    sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId),
+    sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin),
   );
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
+  handle(IPC.sessionVisionSkipHistory, (_e, sessionId: string) => sessions.skipHistoryVision(sessionId));
   handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
@@ -145,6 +150,11 @@ export function registerIpc(
   });
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
   handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));
+  handle(IPC.sessionExport, async (e, sessionId: string) => {
+    const meta = sessions.list().find((m) => m.id === sessionId);
+    if (!meta) throw new Error('Session not found');
+    return exportSessionToMarkdown(BrowserWindow.fromWebContents(e.sender) ?? undefined, meta, sessions.getMessages(sessionId));
+  });
   handle(IPC.sessionMessagesSave, (_e, sessionId: string, messages: UnifiedMessage[]) =>
     sessions.saveMessages(sessionId, messages),
   );
@@ -203,6 +213,8 @@ export function registerIpc(
     const next = settings.set(patch);
     setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
     pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）
+    if (patch.openAtLogin !== undefined) setLoginItemEnabled(next.openAtLogin === true);
+    if (patch.zoomFactor !== undefined) setZoomFactor(next.zoomFactor ?? 1, settings);
     // 日志保留时长变更 → 立即按新阈值清一轮过期分片（启动时那轮按旧值清过）。
     if (patch.logRetentionDays !== undefined) {
       setLogRetentionDays(next.logRetentionDays);
@@ -227,6 +239,10 @@ export function registerIpc(
     app.relaunch();
     app.exit(0);
   });
+  handle(IPC.appLoginItemGet, () => loginItemStatus());
+  handle(IPC.appLoginItemSet, (_e, enabled: boolean) => setLoginItemEnabled(!!enabled));
+  handle(IPC.appZoomGet, () => clampZoom(settings.get().zoomFactor));
+  handle(IPC.appZoomSet, (_e, factor: number) => setZoomFactor(factor, settings));
   // 存储占用：分类统计带缓存；清理/压缩后失效缓存，前端重扫拿新值。
   handle(IPC.storageUsageGet, (_e, force?: boolean) => scanStorageUsage(!!force));
   handle(IPC.storageShadowClean, async () => {
@@ -349,6 +365,23 @@ export function registerIpc(
   // 统一扩展管理（skill / MCP 注册表）：丢弃计数 / 引擎配置只读导入 / skill CRUD+投影。
   handle(IPC.extensionRegistryDropped, () => settings.registryDropped());
   handle(IPC.mcpImportEngine, (_e, engine: 'codex' | 'claude') => importEngineMcpConfig(engine));
+  handle(IPC.mcpTest, async (_e, entry) => {
+    const result = await testMcpServer(entry);
+    const next = settings.get().mcpServers.map((e) =>
+      e.id === entry.id
+        ? {
+            ...e,
+            lastTestStatus: result.status,
+            lastTestAt: Date.now(),
+            ...(result.ok
+              ? { tools: result.tools, lastTestError: undefined }
+              : { lastTestError: result.error }),
+          }
+        : e,
+    );
+    settings.set({ mcpServers: next });
+    return result;
+  });
   handle(IPC.skillState, () => skillService.state());
   handle(IPC.skillDiscovered, () => skillService.discovered());
   handle(IPC.skillInstall, async (e, path?: string) => {

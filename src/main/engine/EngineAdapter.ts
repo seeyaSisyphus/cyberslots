@@ -62,6 +62,20 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    */
   steerConfirmable?: boolean;
   /**
+   * 适配器协议层能作为「原生文档附件」发送的扩展名（小写、含点）。
+   * 注意：这只表示客户端/引擎通道能把该文件打包发送，不代表后端 LLM
+   * 一定理解该类型；模型层能力需要另行声明。在集合里的文档不做事先
+   * 本地文本提取，其余文档扩展名由 SessionManager 预先提取文本注入。
+   * 省略 = 全部提取。
+   */
+  nativeDocumentExtensions?: ReadonlySet<string>;
+  /**
+   * 当前模型的文档输入能力自动识别结果（小写扩展名集合）。返回 undefined =
+   * 没有可靠元数据；返回空集合 = 元数据明确表示不支持文档输入。
+   * 只描述 LLM 能力层，最终能否原生发送仍由 nativeDocumentExtensions 决定。
+   */
+  modelDocumentExtensions?(): ReadonlySet<string> | undefined;
+  /**
    * Engine-native goal surface (codex thread/goal/*). Engines without a
    * client-side goal API omit these and the UI hides the goal controls.
    */

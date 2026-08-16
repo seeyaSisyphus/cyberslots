@@ -47,6 +47,7 @@ import SearchPanel from './SearchPanel';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { rlog } from '../log/logger';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
@@ -61,6 +62,85 @@ const SWAP_MS = 200;
 function archiveBlocked(meta: SessionMeta): boolean {
   if (meta.status === 'running' || meta.status === 'starting') return true;
   return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceActive(g));
+}
+
+interface ArchiveAllResult {
+  archived: number;
+  skipped: number;
+  failed: number;
+}
+
+/** 批量归档的共享执行状态（Workspace / Project 组共用）：
+ *  执行期 busy=true（菜单项 BrandSpinner +「归档中」并禁用）；
+ *  完成后返回 {archived, skipped, failed} 供菜单 footer 展示汇总。 */
+function useArchiveAll(collect: () => SessionMeta[]): {
+  busy: boolean;
+  result: ArchiveAllResult | null;
+  run: () => Promise<void>;
+  reset: () => void;
+} {
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<ArchiveAllResult | null>(null);
+  const running = useRef(false);
+
+  const run = async (): Promise<void> => {
+    if (running.current) return;
+    running.current = true;
+    setBusy(true);
+    setResult(null);
+    try {
+      // 执行前快照：先按作用域过滤，再剔除进行中/名下有进行中赛马的会话。
+      // 归档过程中状态可能又变忙，chatStore.archiveSession 的动作层兜底会
+      // 静默 return——这里以归档后 meta.archived 是否落定为准确计数依据。
+      const candidates = collect();
+      const eligible = candidates.filter((s) => !archiveBlocked(s));
+      const blockedSkipped = candidates.length - eligible.length;
+      let archived = 0;
+      let lateSkipped = 0;
+      let failed = 0;
+      for (const s of eligible) {
+        try {
+          await useChatStore.getState().archiveSession(s.id, true);
+          if (useChatStore.getState().sessions.some((m) => m.id === s.id && m.archived)) archived += 1;
+          else lateSkipped += 1;
+        } catch (err) {
+          failed += 1;
+          rlog.error('chat', 'batch archive session failed', { sessionId: s.id }, err);
+        }
+      }
+      setResult({ archived, skipped: blockedSkipped + lateSkipped, failed });
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
+  };
+
+  const reset = (): void => setResult(null);
+
+  return { busy, result, run, reset };
+}
+
+/** 批量归档结果汇总行（DotMenu footer）：成功/跳过/失败三种计数一目了然。 */
+function ArchiveAllSummary({ result }: { result: ArchiveAllResult }): JSX.Element {
+  const t = useT();
+  const failed = result.failed > 0;
+  const text =
+    result.failed > 0 && result.skipped > 0
+      ? t('archiveAllDoneFull', { n: result.archived, m: result.skipped, f: result.failed })
+      : result.failed > 0
+        ? t('archiveAllDoneFailed', { n: result.archived, f: result.failed })
+        : result.skipped > 0
+          ? t('archiveAllDoneSkipped', { n: result.archived, m: result.skipped })
+          : t('archiveAllDone', { n: result.archived });
+  return (
+    <div
+      role="status"
+      className={`flex items-center gap-2 px-3 py-1.5 text-ui ${failed ? 'text-err' : 'text-ink-soft'}`}
+    >
+      {failed ? <CircleAlert size={13} className="shrink-0 text-err" /> : <Check size={13} className="shrink-0 text-ok" />}
+      <span className="min-w-0 truncate" title={text}>{text}</span>
+    </div>
+  );
 }
 
 /** 滚动区边缘渐隐 — 按滚动位置返回 mask 类名：某方向还有内容才淡出，
@@ -718,13 +798,15 @@ function WorkspaceGroup({
   const t = useT();
   const removeWorkspace = useChatStore((s) => s.removeWorkspace);
   const createSession = useChatStore((s) => s.createSession);
-  const archiveSession = useChatStore((s) => s.archiveSession);
   // 组内还有对话时禁止移除（查全量列表，不受侧栏筛选器影响；已归档的不算）。
   const hasSessions = useChatStore((s) => s.sessions.some((x) => x.workspaceId === workspace.id && !x.archived));
   const [expanded, setExpanded] = useState(true);
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
   const [menuOpen, setMenuOpen] = useState(false);
   const revealHandled = useRef(0);
+  const archiveAll = useArchiveAll(() =>
+    useChatStore.getState().sessions.filter((x) => x.workspaceId === workspace.id && !x.archived),
+  );
   // 定位请求：目标在本组则展开分组；落在「显示更多」分页切片外的把切片放大到包含它。
   useEffect(() => {
     if (!reveal || reveal.nonce === revealHandled.current) return;
@@ -734,15 +816,6 @@ function WorkspaceGroup({
     setExpanded(true);
     setVisibleCount((c) => Math.max(c, idx + 1));
   }, [reveal, sessions, allSessions]);
-
-  /** 归档本工作区全部未归档会话（取全量列表，不受侧栏筛选影响；
-   *  进行中的跳过）。 */
-  const archiveAll = async (): Promise<void> => {
-    const list = useChatStore
-      .getState()
-      .sessions.filter((x) => x.workspaceId === workspace.id && !x.archived && !archiveBlocked(x));
-    for (const s of list) await archiveSession(s.id, true);
-  };
 
   return (
     <div>
@@ -758,15 +831,19 @@ function WorkspaceGroup({
           <span className="shrink-0 text-[10px] text-ink-faint">×{workspace.folders.length}</span>
         </button>
         <DotMenu
-          onOpenChange={setMenuOpen}
+          onOpenChange={(open) => {
+            setMenuOpen(open);
+            if (open) archiveAll.reset();
+          }}
           items={[
             { icon: <Pencil size={13} />, label: t('manageWorkspace'), onClick: onEdit },
             {
-              icon: <Archive size={13} />,
-              label: t('archiveAllChats'),
+              icon: archiveAll.busy ? <BrandSpinner size={13} /> : <Archive size={13} />,
+              label: archiveAll.busy ? t('archiveAllBusy') : t('archiveAllChats'),
               confirmLabel: t('confirmArchive'),
-              disabled: !hasSessions,
-              onClick: () => void archiveAll(),
+              disabled: archiveAll.busy || !hasSessions,
+              title: archiveAll.busy ? t('archiveAllBusy') : undefined,
+              onClick: () => void archiveAll.run(),
             },
             {
               icon: <Trash2 size={13} />,
@@ -779,6 +856,7 @@ function WorkspaceGroup({
           ]}
           footer={(close) => (
             <>
+              {archiveAll.result && <ArchiveAllSummary result={archiveAll.result} />}
               <div className="px-3 pb-0.5 pt-1 text-[10.5px] tracking-wide text-ink-faint">{t('railOpenIn')}</div>
               <OpenInList folders={workspace.folders} onPick={close} />
             </>
@@ -846,7 +924,6 @@ function ProjectGroup({
   const t = useT();
   const convertProjectToWorkspace = useChatStore((s) => s.convertProjectToWorkspace);
   const createSession = useChatStore((s) => s.createSession);
-  const archiveSession = useChatStore((s) => s.archiveSession);
   const deleteSession = useChatStore((s) => s.deleteSession);
   // 组内是否还有未归档会话（取全量列表，不受侧栏筛选器影响）。谓词与
   // groupSessions 的项目分组规则一致：无 workspaceId 或其 workspaceId
@@ -861,6 +938,17 @@ function ProjectGroup({
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
   const [menuOpen, setMenuOpen] = useState(false);
   const revealHandled = useRef(0);
+  const archiveAll = useArchiveAll(() => {
+    const { sessions, settings } = useChatStore.getState();
+    const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
+    return sessions.filter(
+      (x) =>
+        !x.archived &&
+        x.cwd === cwd &&
+        x.chatMode === 'work' &&
+        (!x.workspaceId || !wsIds.has(x.workspaceId)),
+    );
+  });
   // 定位请求：目标在本组则展开分组；落在「显示更多」分页切片外的把切片放大到包含它。
   useEffect(() => {
     if (!reveal || reveal.nonce === revealHandled.current) return;
@@ -870,22 +958,6 @@ function ProjectGroup({
     setExpanded(true);
     setVisibleCount((c) => Math.max(c, idx + 1));
   }, [reveal, sessions, allSessions]);
-
-  /** 归档本项目全部未归档会话 — 谓词与 groupSessions 的分组规则一致，
-   *  取全量列表避免遭侧栏筛选器遮蔽；进行中的跳过。 */
-  const archiveAll = async (): Promise<void> => {
-    const { sessions, settings } = useChatStore.getState();
-    const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
-    const list = sessions.filter(
-      (x) =>
-        !x.archived &&
-        x.cwd === cwd &&
-        x.chatMode === 'work' &&
-        (!x.workspaceId || !wsIds.has(x.workspaceId)) &&
-        !archiveBlocked(x),
-    );
-    for (const s of list) await archiveSession(s.id, true);
-  };
 
   /** 从侧栏移除空项目：删除该 cwd 下全部已归档会话（项目按 cwd 派生，
    *  归档会话清空后项目自然消失）。组内还有未归档对话时禁用——先归档。
@@ -920,16 +992,20 @@ function ProjectGroup({
           <span className="min-w-0 truncate font-medium">{name}</span>
         </button>
         <DotMenu
-          onOpenChange={setMenuOpen}
+          onOpenChange={(open) => {
+            setMenuOpen(open);
+            if (open) archiveAll.reset();
+          }}
           items={[
             {
               icon: <FolderPlus size={13} />, label: t('convertToWorkspace'), onClick: () => void convert() },
             {
-              icon: <Archive size={13} />,
-              label: t('archiveAllChats'),
+              icon: archiveAll.busy ? <BrandSpinner size={13} /> : <Archive size={13} />,
+              label: archiveAll.busy ? t('archiveAllBusy') : t('archiveAllChats'),
               confirmLabel: t('confirmArchive'),
-              disabled: !hasLiveSessions,
-              onClick: () => void archiveAll(),
+              disabled: archiveAll.busy || !hasLiveSessions,
+              title: archiveAll.busy ? t('archiveAllBusy') : undefined,
+              onClick: () => void archiveAll.run(),
             },
             {
               icon: <Trash2 size={13} />,
@@ -943,6 +1019,7 @@ function ProjectGroup({
           ]}
           footer={(close) => (
             <>
+              {archiveAll.result && <ArchiveAllSummary result={archiveAll.result} />}
               <div className="px-3 pb-0.5 pt-1 text-[10.5px] tracking-wide text-ink-faint">{t('railOpenIn')}</div>
               <OpenInList folders={[cwd]} onPick={close} />
             </>

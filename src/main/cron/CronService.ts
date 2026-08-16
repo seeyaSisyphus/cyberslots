@@ -183,7 +183,7 @@ export class CronService {
           runSessionId = task.sessionId;
           fired = true;
           this.sessions.announceUser(task.sessionId, task.prompt, task.attachments);
-          await this.sessions.prompt(task.sessionId, task.prompt, task.attachments, task.effort || undefined);
+          await this.sessions.prompt(task.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
           task.lastSessionId = task.sessionId;
           task.lastResult = 'ok';
           log.info('cron', 'task completed in session', { taskId: task.id, name: task.name, sessionId: task.sessionId, ms: Date.now() - startTs });
@@ -207,7 +207,7 @@ export class CronService {
       fired = true;
       // Echo the prompt so the session transcript shows what was asked.
       this.sessions.announceUser(meta.id, task.prompt, task.attachments);
-      await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined);
+      await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
       task.lastResult = 'ok';
       log.info('cron', 'task completed', { taskId: task.id, name: task.name, sessionId: meta.id, ms: Date.now() - startTs });
       this.notifySuccess(task, meta.id);

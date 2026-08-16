@@ -303,6 +303,53 @@ describe('transcribeForModel · 并发与问题感知', () => {
   });
 });
 
+describe('transcribeForModel · 取消', () => {
+  it('signal 已中止：立即 reject 且不调用 describer', async () => {
+    const png = pngPath();
+    const ctrl = new AbortController();
+    ctrl.abort();
+    let calls = 0;
+    const svc: ImageDescriber = {
+      async describeImagePath() {
+        calls++;
+        return 'desc';
+      },
+    };
+    await expect(
+      transcribeForModel(cfg({ enabled: true }), 'codex', 'deepseek-v4-flash', '看图', [png], svc, undefined, undefined, ctrl.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(calls).toBe(0);
+  });
+
+  it('signal 透传给 describer；describer 吞掉中止后桥层仍按取消收尾', async () => {
+    const png = pngPath();
+    const ctrl = new AbortController();
+    let received: AbortSignal | undefined;
+    const svc: ImageDescriber = {
+      async describeImagePath(_path, opts) {
+        received = opts?.signal;
+        // 模拟不响应 abort 的旧实现：忽略 signal 正常返回。
+        await new Promise((r) => setTimeout(r, 10));
+        return 'desc';
+      },
+    };
+    const p = transcribeForModel(
+      cfg({ enabled: true }),
+      'codex',
+      'deepseek-v4-flash',
+      '看图',
+      [png],
+      svc,
+      undefined,
+      undefined,
+      ctrl.signal,
+    );
+    ctrl.abort();
+    await expect(p).rejects.toMatchObject({ name: 'AbortError' });
+    expect(received).toBe(ctrl.signal);
+  });
+});
+
 // ------------------------------------------------------------ 历史图片收集
 
 function userMsg(attachments: string[] | undefined, text = 'hi'): UnifiedMessage {

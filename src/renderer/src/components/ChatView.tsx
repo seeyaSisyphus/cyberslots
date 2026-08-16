@@ -14,6 +14,7 @@ import {
   CalendarClock,
   CalendarPlus,
   FileDiff,
+  FileDown,
   FolderTree,
   Globe,
   GitFork,
@@ -28,7 +29,7 @@ import {
   SquareTerminal,
 } from 'lucide-react';
 
-import { useChatStore } from '../store/chatStore';
+import { announceSystem, useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { isRaceActive } from '@shared/race';
 import { useT } from '../i18n';
@@ -503,6 +504,23 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   onClick: () => void useChatStore.getState().archiveSession(sessionId, true),
                 },
                 {
+                  icon: <FileDown size={13} />,
+                  label: t('exportChat'),
+                  onClick: () => {
+                    void window.cyberslots
+                      .sessionExport(sessionId)
+                      .then((r) => {
+                        const text = r.canceled
+                          ? null
+                          : r.error
+                            ? t('exportFailed', { msg: r.error })
+                            : t('exportSuccess', { path: r.path ?? '' });
+                        if (text) announceSystem(sessionId, text);
+                      })
+                      .catch((err) => announceSystem(sessionId, t('exportFailed', { msg: err instanceof Error ? err.message : String(err) })));
+                  },
+                },
+                {
                   icon: <CalendarPlus size={13} />,
                   label: t('cronStripAdd'),
                   onClick: () => useChatStore.getState().openCronForSession(sessionId),
@@ -533,8 +551,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         {/* 消息滚动区 — relative 供刻度条测量锚点；左缘叠加 codex 同款回合导航刻度 */}
         <div className="relative min-h-0 flex-1">
           {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动 */}
-          <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-y-auto outline-none">
-            <div ref={contentRef} className="mx-auto flex min-h-full max-w-3xl flex-col gap-4 px-6 py-6">
+          <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-x-hidden overflow-y-auto outline-none">
+            <div ref={contentRef} className="mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col gap-4 px-6 py-6">
               {messages.length === 0 && (
                 <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
                   {/* 大场面拉霸仪式：启动中=等开奖；空会话=拉一把开聊 */}

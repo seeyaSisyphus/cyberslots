@@ -23,6 +23,8 @@ export interface WebAcceptItem {
   id: string;
   /** 元素 selector（region 框选 / 报错反馈为 ''）。 */
   selector: string;
+  framePath?: string[];
+  shadowPath?: string[];
   region: boolean;
   box?: WebAnnotation['box'];
   scroll?: WebAnnotation['scroll'];
@@ -107,6 +109,8 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
       items: items.map((a) => ({
         id: a.id,
         selector: a.selector,
+        framePath: a.framePath,
+        shadowPath: a.shadowPath,
         region: a.region === true,
         box: a.box,
         scroll: a.scroll,
@@ -207,6 +211,8 @@ export const useWebAcceptStore = create<WebAcceptStore>((set, get) => ({
     void window.cyberslots.webRecapture({
       sessionId,
       selector: item.selector || undefined,
+      framePath: item.framePath,
+      shadowPath: item.shadowPath,
       region: item.region,
       box: item.box,
       scroll: item.scroll ?? { x: 0, y: 0 },

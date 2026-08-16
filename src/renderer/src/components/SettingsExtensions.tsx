@@ -11,7 +11,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Download, FileJson, FolderInput, Import, Pencil, Plus, RefreshCw, Trash2, TriangleAlert, X } from 'lucide-react';
+import { Check, Download, FileJson, FolderInput, Import, Pencil, Plus, RefreshCw, Trash2, TriangleAlert, Wrench, X } from 'lucide-react';
 
 import type { AppSettings, EngineId, ManagedSkillEntry, McpEngineId, McpServerEntry, McpTransport, SkillTargetId } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
@@ -316,8 +316,8 @@ function JsonImportPanel({ existingNames, onImport, onClose }: {
   );
 }
 
-/** 注册表行：名称 + transport 徽标 + 引擎徽标（+ 内置 chip）；内置行只读、开关绑
- *  browserUse/computerUse；用户行有编辑/删除。 */
+/** 注册表行：名称 + transport 徽标 + 引擎徽标 + 测试连接 + 工具清单。
+ *  内置行只读、开关绑 browserUse/computerUse；用户行有测试/编辑/删除。 */
 function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
   entry: McpServerEntry;
   settings: AppSettings;
@@ -327,6 +327,8 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
 }): JSX.Element {
   const t = useT();
   const [deleteArmed, setDeleteArmed] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
   useEffect(() => {
     if (!deleteArmed) return;
     const timer = setTimeout(() => setDeleteArmed(false), 3000);
@@ -341,44 +343,116 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
         : entry.builtin === 'vision'
           ? settings.vision.enabled
           : null;
+  const status = entry.lastTestStatus;
+  const statusCls =
+    status === 'connected'
+      ? 'bg-ok/15 text-ok'
+      : status === 'testing'
+        ? 'bg-info/15 text-info'
+        : status === 'error' || status === 'timeout' || status === 'disconnected'
+          ? 'bg-warn/15 text-warn'
+          : '';
+  const statusLabel =
+    status === 'connected'
+      ? t('mcpStatusConnected')
+      : status === 'testing'
+        ? t('mcpTesting')
+        : status === 'timeout'
+          ? t('mcpStatusTimeout')
+          : status === 'disconnected'
+            ? t('mcpStatusDisconnected')
+            : status === 'error'
+              ? t('mcpStatusError')
+              : null;
+  const test = async (): Promise<void> => {
+    if (testing) return;
+    setTesting(true);
+    try {
+      await window.cyberslots.mcpTest(entry);
+      await useChatStore.getState().refreshSettings();
+      setToolsOpen(true);
+    } catch (err) {
+      rlog.error('ui.error', 'mcpTest failed', { name: entry.name }, err);
+    } finally {
+      setTesting(false);
+    }
+  };
+  const tools = entry.tools ?? [];
   return (
-    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 px-4 py-2.5">
-      <span className="font-mono text-ui">{entry.name}</span>
-      <span className="self-center rounded bg-bg-active px-1.5 py-px font-mono text-[10px] text-ink-faint">{entry.transport.type}</span>
-      {engines.map((id) => (
-        <span key={id} className={CHIP_CLS}>{ENGINE_LABELS[id]}</span>
-      ))}
-      {entry.builtin && <span className="self-center rounded bg-accent/15 px-1.5 py-px text-[10px] text-accent">{t('mcpBuiltinChip')}</span>}
-      <span className="flex-1" />
-      <span className="text-[10.5px] text-ink-faint">{t('extNewSession')}</span>
-      {builtinFlag !== null ? (
-        <span className="self-center">
-          <Toggle
-            checked={builtinFlag}
-            onChange={(v) =>
-              commit(
-                entry.builtin === 'browser'
-                  ? { browserUse: v }
-                  : entry.builtin === 'computer'
-                    ? { computerUse: v }
-                    : { vision: { ...settings.vision, enabled: v } },
-              )
-            }
-          />
-        </span>
-      ) : (
-        <>
-          <button title={t('extEdit')} onClick={onEdit} className={ICON_BTN_CLS}>
-            <Pencil size={13} />
-          </button>
+    <div className="px-4 py-2.5">
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <span className="font-mono text-ui">{entry.name}</span>
+        <span className="self-center rounded bg-bg-active px-1.5 py-px font-mono text-[10px] text-ink-faint">{entry.transport.type}</span>
+        {engines.map((id) => (
+          <span key={id} className={CHIP_CLS}>{ENGINE_LABELS[id]}</span>
+        ))}
+        {entry.builtin && <span className="self-center rounded bg-accent/15 px-1.5 py-px text-[10px] text-accent">{t('mcpBuiltinChip')}</span>}
+        <span className="flex-1" />
+        {statusLabel && (
+          <span title={entry.lastTestError} className={'self-center rounded px-1.5 py-px text-[10px] ' + statusCls}>{statusLabel}</span>
+        )}
+        {tools.length > 0 && (
           <button
-            title={deleteArmed ? t('confirmDelete') : t('remove')}
-            onClick={() => (deleteArmed ? onDelete() : setDeleteArmed(true))}
-            className={`${ICON_BTN_CLS} ${deleteArmed ? 'bg-warn/15 text-warn hover:bg-warn/25 hover:text-warn' : ''}`}
+            title={t('mcpTools')}
+            onClick={() => setToolsOpen((v) => !v)}
+            className="flex items-center gap-1 self-center rounded px-1.5 py-px text-[10px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
-            <Trash2 size={13} />
+            <Wrench size={11} /> {tools.length} {t('mcpTools')}
           </button>
-        </>
+        )}
+        <span className="text-[10.5px] text-ink-faint">{t('extNewSession')}</span>
+        {builtinFlag !== null ? (
+          <span className="self-center">
+            <Toggle
+              checked={builtinFlag}
+              onChange={(v) =>
+                commit(
+                  entry.builtin === 'browser'
+                    ? { browserUse: v }
+                    : entry.builtin === 'computer'
+                      ? { computerUse: v }
+                      : { vision: { ...settings.vision, enabled: v } },
+                )
+              }
+            />
+          </span>
+        ) : (
+          <>
+            <button
+              title={testing ? t('mcpTesting') : t('mcpTest')}
+              disabled={testing || entry.builtin === 'vision'}
+              onClick={() => void test()}
+              className={ICON_BTN_CLS}
+            >
+              {testing ? <BrandSpinner size={13} className="self-center" /> : <RefreshCw size={13} className="self-center" />}
+            </button>
+            <button title={t('extEdit')} onClick={onEdit} className={ICON_BTN_CLS}>
+              <Pencil size={13} />
+            </button>
+            <button
+              title={deleteArmed ? t('confirmDelete') : t('remove')}
+              onClick={() => (deleteArmed ? onDelete() : setDeleteArmed(true))}
+              className={`${ICON_BTN_CLS} ${deleteArmed ? 'bg-warn/15 text-warn hover:bg-warn/25 hover:text-warn' : ''}`}
+            >
+              <Trash2 size={13} />
+            </button>
+          </>
+        )}
+      </div>
+      {toolsOpen && tools.length > 0 && (
+        <div className="ml-1 mt-2 space-y-1.5 border-l border-line pl-3">
+          {tools.map((tool) => (
+            <div key={tool.name} className="flex items-baseline gap-2">
+              <span className="shrink-0 font-mono text-[11.5px] leading-[18px] text-ink">{tool.name}</span>
+              <span className="min-w-0 flex-1 truncate text-[11px] leading-[18px] text-ink-faint" title={tool.description ?? t('mcpToolNoDesc')}>
+                {tool.description ?? t('mcpToolNoDesc')}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {toolsOpen && tools.length === 0 && status === 'connected' && (
+        <div className="ml-1 mt-2 border-l border-line pl-3 text-[11px] leading-[18px] text-ink-faint">{t('mcpToolsEmpty')}</div>
       )}
     </div>
   );

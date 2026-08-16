@@ -26,6 +26,8 @@ const SCOPE = 'computer.host';
 const SOURCE_FILE = 'DesktopSidecar.cs';
 const TREE_TIMEOUT_MS = 5_000;
 const ACTION_TIMEOUT_MS = 3_000;
+/** launch 可能要等目标进程创建窗口，单独放宽（实测慢盘/冷启动可超 3s）。 */
+const LAUNCH_TIMEOUT_MS = 15_000;
 const READY_TIMEOUT_MS = 30_000; // 含首次 csc 编译时间
 const COMPILE_TIMEOUT_MS = 60_000;
 
@@ -49,9 +51,15 @@ export class ComputerHost {
   private seq = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private stdoutBuf = '';
+  /** 侧车意外退出/启动失败钩子（ComputerService 注入：状态归 error，下次调用自动重拉）。 */
+  private exitHook: (() => void) | undefined;
 
   get running(): boolean {
     return !!this.child && !this.crashed;
+  }
+
+  setExitHook(fn: () => void): void {
+    this.exitHook = fn;
   }
 
   /** 懒启动 + 并发去重（ensure 语义同 BrowserHost.ensure）。 */
@@ -91,6 +99,7 @@ export class ComputerHost {
         this.crashed = true;
       }
       this.rejectAll(new Error(`桌面侧车已退出（code=${code ?? '?'}）${stderrTail ? `：${stderrTail.slice(-300)}` : ''}`));
+      this.exitHook?.();
     });
     child.once('error', (err) => {
       log.error(SCOPE, 'sidecar spawn failed', { exe }, err);
@@ -99,6 +108,7 @@ export class ComputerHost {
         this.crashed = true;
       }
       this.rejectAll(err);
+      this.exitHook?.();
     });
 
     // 就绪探测：get_screen_size 是最轻的无副作用方法。
@@ -121,7 +131,7 @@ export class ComputerHost {
     const child = this.child;
     if (!child || this.crashed) return Promise.reject(new Error('桌面侧车未运行'));
     const id = ++this.seq;
-    const timeout = timeoutMs ?? (method === 'get_tree' ? TREE_TIMEOUT_MS : ACTION_TIMEOUT_MS);
+    const timeout = timeoutMs ?? (method === 'get_tree' ? TREE_TIMEOUT_MS : method === 'launch' ? LAUNCH_TIMEOUT_MS : ACTION_TIMEOUT_MS);
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);

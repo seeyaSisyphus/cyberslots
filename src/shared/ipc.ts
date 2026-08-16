@@ -23,6 +23,7 @@ import type {
   OmpCatalog,
   OmpQuota,
   PermissionMode,
+  PromptOrigin,
   ProviderQuotaInfo,
   QueuedMessage,
   SessionMeta,
@@ -30,6 +31,7 @@ import type {
   UnifiedMessage,
   ManagedSkillEntry,
   McpServerEntry,
+  McpTestResult,
   NotificationCenterItem,
   SkillTargetId,
   UsageStatsQuery,
@@ -46,6 +48,8 @@ export const IPC = {
   sessionList: 'session:list',
   sessionPrompt: 'session:prompt',
   sessionCancel: 'session:cancel',
+  /** 仅跳过历史图片转写（本次附件转写与后续 prompt 投递继续）。 */
+  sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
   sessionSetEffort: 'session:set-effort',
@@ -57,6 +61,7 @@ export const IPC = {
   sessionDelete: 'session:delete',
   sessionMessagesGet: 'session:messages-get',
   sessionSearch: 'session:search',
+  sessionExport: 'session:export',
   sessionMessagesSave: 'session:messages-save',
   sessionFork: 'session:fork',
   sessionForkEngine: 'session:fork-engine',
@@ -88,6 +93,14 @@ export const IPC = {
   dataDirMigrateProgress: 'data-dir:migrate-progress',
   /** 迁移完成后的整 app 重启（relaunch + exit）。 */
   appRelaunch: 'app:relaunch',
+  /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
+  appNewChat: 'app:new-chat',
+  /** 开机自启状态（打包版 Windows/macOS 才支持）。 */
+  appLoginItemGet: 'app:login-item-get',
+  appLoginItemSet: 'app:login-item-set',
+  /** 全局界面缩放（Ctrl/Cmd +/-/0）。 */
+  appZoomGet: 'app:zoom-get',
+  appZoomSet: 'app:zoom-set',
   storageUsageGet: 'storage:usage-get',
   storageShadowClean: 'storage:shadow-clean',
   storageShadowGc: 'storage:shadow-gc',
@@ -132,6 +145,7 @@ export const IPC = {
   // 统一扩展管理（skill / MCP 注册表；settings.mcpManager/skillManager 开关）
   extensionRegistryDropped: 'extension:registry-dropped',
   mcpImportEngine: 'extension:mcp-import-engine',
+  mcpTest: 'extension:mcp-test',
   skillState: 'extension:skill-state',
   skillDiscovered: 'extension:skill-discovered',
   skillInstall: 'extension:skill-install',
@@ -206,6 +220,8 @@ export const IPC = {
   webDebugSnapshot: 'web:debug-snapshot',
   webDebugWatch: 'web:debug-watch',
   webDebugClear: 'web:debug-clear',
+  webFindInPage: 'web:find-in-page',
+  webStopFind: 'web:stop-find',
   /** 弹出窗 chrome 工具条：请求主窗渲染层开/关调试抽屉（经 webShortcut 转发）。 */
   webDebugDrawerToggle: 'web:debug-drawer-toggle',
   /** 弹出窗 chrome 工具条：请求主窗渲染层执行「一键反馈报错」。 */
@@ -287,9 +303,20 @@ export interface SessionPromptRequest {
   effort?: string;
   /** 对应的用户消息 id — 发送前拍逐提问快照（回退还原点）。 */
   userMessageId?: string;
+  /** user = 用户界面主动发送；auto = 定时/赛马/自动续跑等程序代发。
+   *  auto 在会话 running/awaiting 时会被主进程投递安全门拦截。 */
+  origin?: PromptOrigin;
 }
 
 /** 渲染进程经 IPC 转发给主进程落盘的单条日志（与主进程 JSONL 行同构）。 */
+/** 开机自启状态（IPC 返回）。 */
+export interface LoginItemStatus {
+  supported: boolean;
+  enabled: boolean;
+  isPackaged: boolean;
+  platform: string;
+}
+
 /** 数据目录设置结果（IPC 返回）。 */
 export interface DataDirResult {
   /** 本次启动实际生效的数据目录（重启前不会变）。 */
@@ -557,6 +584,13 @@ export interface SessionSearchRequest {
 }
 
 /** 单条搜索命中（标题匹配 or 消息内容匹配）。 */
+export interface SessionExportResult {
+  canceled: boolean;
+  path?: string;
+  bytes?: number;
+  error?: string;
+}
+
 export interface SearchHit {
   sessionId: string;
   /** 命中的消息 id（标题匹配时为空）。 */
@@ -600,6 +634,8 @@ export interface CyberSlotsApi {
   sessionList(): Promise<SessionMeta[]>;
   sessionPrompt(req: SessionPromptRequest): Promise<void>;
   sessionCancel(sessionId: string): Promise<CancelSessionResult>;
+  /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
+  sessionVisionSkipHistory(sessionId: string): Promise<void>;
   /** 预热：选中会话时立即唤醒引擎进程（恢复态不再懒启动）。 */
   sessionWarmUp(sessionId: string): Promise<void>;
   sessionSetModel(sessionId: string, modelId: string): Promise<void>;
@@ -616,6 +652,8 @@ export interface CyberSlotsApi {
   sessionMessagesSave(sessionId: string, messages: UnifiedMessage[]): Promise<void>;
   /** 全局搜索：跨会话搜索标题和消息内容。 */
   sessionSearch(req: SessionSearchRequest): Promise<SearchHit[]>;
+  /** 导出单个会话为 Markdown（主进程弹保存对话框）。 */
+  sessionExport(sessionId: string): Promise<SessionExportResult>;
   sessionFork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
   sessionForkEngine(sessionId: string, engine: EngineId): Promise<SessionMeta>;
   sessionCompact(sessionId: string): Promise<void>;
@@ -663,6 +701,16 @@ export interface CyberSlotsApi {
   dataDirMigrate(path: string): Promise<DataDirMigrateResult>;
   /** 迁移完成后整 app 重启（relaunch + exit）。 */
   appRelaunch(): Promise<void>;
+  /** 订阅托盘「新建会话」动作。 */
+  onAppNewChat(listener: () => void): () => void;
+  /** 开机自启状态查询（打包版 Windows/macOS 才支持）。 */
+  appLoginItemGet(): Promise<LoginItemStatus>;
+  /** 设置开机自启；返回设置后的状态。 */
+  appLoginItemSet(enabled: boolean): Promise<LoginItemStatus>;
+  /** 当前全局缩放（0.75–1.5，1 = 100%）。 */
+  appZoomGet(): Promise<number>;
+  /** 设置全局缩放并广播到所有窗口。 */
+  appZoomSet(factor: number): Promise<number>;
   /** 订阅数据目录迁移进度推送；返回退订函数。 */
   onDataDirMigrateProgress(listener: (p: DataDirMigrateProgress) => void): () => void;
   /** 数据目录分类占用统计（主进程带缓存；force = 重新扫描）。 */
@@ -748,6 +796,8 @@ export interface CyberSlotsApi {
   /** 从引擎配置只读导入 MCP server（codex ~/.codex/config.toml / claude
    *  ~/.claude.json）；解析失败条目跳过计数，源文件永不写回。 */
   mcpImportEngine(engine: 'codex' | 'claude'): Promise<McpImportResult>;
+  /** 测试 MCP 服务器连通性（initialize + tools/list），并把结果写回注册表条目。 */
+  mcpTest(entry: McpServerEntry): Promise<McpTestResult>;
   /** 托管 skill 列表 + 运行态（copy 投影漂移 / 托管目录缺失）。 */
   skillState(): Promise<SkillStateItem[]>;
   /** 发现 skill：引擎目录扫描结果中未托管的项（只读展示，可接管）。 */
@@ -827,7 +877,7 @@ export interface CyberSlotsApi {
   /** 批注模式开关（CDP 注入层激活/退出）。 */
   webAnnotate(sessionId: string, active: boolean): Promise<void>;
   /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */
-  webAnnotateProbe(sessionId: string, selector: string): Promise<boolean>;
+  webAnnotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean>;
   /** 验收闭环「复验」（§5.6）：活动 tab 重裁当前元素/区域图（external 禁 JS 退化为原 box 纯截图）。 */
   webRecapture(req: WebRecaptureRequest): Promise<WebRecaptureResult>;
   /** 一键反馈报错：当前页面上下文 + console/网络错误缓冲快照（无视图返回 null）。 */
@@ -846,7 +896,7 @@ export interface CyberSlotsApi {
   /** 会话列表对账：销毁已删除/归档会话的视图（渲染层 sessions 变化时调用）。 */
   webSyncSessions(list: WebSessionInfo[]): Promise<void>;
   /** URL 池写入（终端链接/手动打开；主进程剥离 query/hash 后落盘）。 */
-  webUrlSeen(root: string, url: string): Promise<void>;
+  webUrlSeen(root: string, url: string, sessionId?: string): Promise<void>;
   webUrlPool(root: string): Promise<WebUrlPoolEntry[]>;
   /** 删除地址栏历史 URL（悬浮删除按钮）；返回删除后的列表。 */
   webUrlRemove(root: string, url: string): Promise<WebUrlPoolEntry[]>;
@@ -864,6 +914,9 @@ export interface CyberSlotsApi {
   webDebugDrawerToggle(sessionId: string): Promise<void>;
   /** 弹出窗工具条：请求主窗发送一键反馈报错。 */
   webErrorReportSend(sessionId: string): Promise<void>;
+  /** 页内查找（Ctrl+F 白名单）。 */
+  webFindInPage(sessionId: string, text: string, findNext?: boolean): Promise<void>;
+  webStopFind(sessionId: string): Promise<void>;
   /** 当前页 localStorage 快照（value 已截 8KB；非 http 页/异常返回 null）。 */
   webLocalStorage(sessionId: string): Promise<{ entries: [string, string][] } | null>;
   /** DOM 拾取：页面内点选元素返回 selector/组件定位/outerHTML；取消/超时返回 null。 */

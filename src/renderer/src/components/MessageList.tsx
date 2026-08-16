@@ -221,7 +221,20 @@ export default function MessageList({
           </div>
         ),
       )}
-      {vision && <VisionIndicator done={vision.done} total={vision.total} startedAt={vision.startedAt} imageIndex={vision.imageIndex} text={vision.text} />}
+      {vision && (
+        <VisionIndicator
+          sessionId={sessionId}
+          done={vision.done}
+          total={vision.total}
+          startedAt={vision.startedAt}
+          currentDone={vision.currentDone}
+          currentTotal={vision.currentTotal}
+          historyDone={vision.historyDone}
+          historyTotal={vision.historyTotal}
+          imageIndex={vision.imageIndex}
+          text={vision.text}
+        />
+      )}
       {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !hasVisibleActivity(messages) && <ActivityIndicator />}
     </>
   );
@@ -552,14 +565,38 @@ function ActivityIndicator(): JSX.Element {
   );
 }
 
-/** 视觉转写进行态指示（用户知情）：主进程 vision.progress 事件驱动，
- *  显示逐图进度与已用时（视觉模型响应耗时）；转写发生在引擎开跑前（prompt 在途）或
- *  steer 注入前，此前整段窗口只有一句 "Working…"，大图转写 30s+ 时
- *  用户无从得知在等什么。秒数本地 1s 自增（startedAt 由 store 锚定）。
+/** 视觉转写进行态指示（用户知情）：主进程 vision.progress 事件驱动。
+ *  本次附件与历史补注两批分开显示：本次批进行时先报本次进度；本次批完成后
+ *  若历史批仍在转写，切换为「本次图片已转写完成，正在转写历史图片…」，并给
+ *  出「跳过历史转写」按钮 —— 用户常常只需要本轮图片，历史图片转写可随时关掉。
  *  text = 视觉模型流式输出的实时快照：指示行下方滚动预览、自动贴底；
  *  多图并发时显示最近产出增量的那张图（imageIndex 0 基，多图时标注图序）。 */
-function VisionIndicator({ done, total, startedAt, imageIndex, text }: { done: number; total: number; startedAt: number; imageIndex?: number; text?: string }): JSX.Element {
+function VisionIndicator({
+  sessionId,
+  done,
+  total,
+  startedAt,
+  currentDone,
+  currentTotal,
+  historyDone,
+  historyTotal,
+  imageIndex,
+  text,
+}: {
+  sessionId: string;
+  done: number;
+  total: number;
+  startedAt: number;
+  currentDone?: number;
+  currentTotal?: number;
+  historyDone?: number;
+  historyTotal?: number;
+  imageIndex?: number;
+  text?: string;
+}): JSX.Element {
   const t = useT();
+  const skipHistoryVision = useChatStore((s) => s.skipHistoryVision);
+  const [skipping, setSkipping] = useState(false);
   const [, setTick] = useState(0);
   const streamRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -572,12 +609,51 @@ function VisionIndicator({ done, total, startedAt, imageIndex, text }: { done: n
     if (el) el.scrollTop = el.scrollHeight;
   }, [text]);
   const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+  const curDone = currentDone ?? 0;
+  const curTotal = currentTotal ?? 0;
+  const histDone = historyDone ?? 0;
+  const histTotal = historyTotal ?? 0;
+  const currentActive = curTotal > 0 && curDone < curTotal;
+  const historyActive = histTotal > 0 && histDone < histTotal;
+  // 按钮只在本轮图片全部完成后出现：它跳过的是「本条消息之前」的历史图片，
+  // 本轮图片此时已转写完成，不在跳过范围内。
+  const showSkipHistory = historyActive && !currentActive;
+  let labelKey: 'visionTranscribing' | 'visionTranscribingCurrent' | 'visionCurrentDoneHistory' | 'visionTranscribingHistory' | 'visionTranscribedSending' =
+    'visionTranscribing';
+  let labelDone = done;
+  let labelTotal = total;
+  if (currentActive) {
+    labelKey = 'visionTranscribingCurrent';
+    labelDone = curDone;
+    labelTotal = curTotal;
+  } else if (historyActive) {
+    labelKey = curTotal > 0 ? 'visionCurrentDoneHistory' : 'visionTranscribingHistory';
+    labelDone = histDone;
+    labelTotal = histTotal;
+  } else if (total > 0 && done >= total) {
+    labelKey = 'visionTranscribedSending';
+  }
+  const onSkipHistory = (): void => {
+    if (skipping || !historyActive) return;
+    setSkipping(true);
+    void skipHistoryVision(sessionId).finally(() => setSkipping(false));
+  };
   return (
     <div className="flex flex-col gap-1">
-      <div className="flex items-baseline gap-1.5 text-ui">
+      <div className="flex items-center gap-1.5 text-ui">
         {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ shimmer 文案 */}
-        <BrandSpinner size={14} className="self-center" />
-        <span className="shimmer-text font-medium">{t('visionTranscribing', { done, total, sec })}</span>
+        <BrandSpinner size={14} className="self-center shrink-0" />
+        <span className="shimmer-text font-medium">{t(labelKey, { done: labelDone, total: labelTotal, sec })}</span>
+        {showSkipHistory ? (
+          <button
+            onClick={onSkipHistory}
+            disabled={skipping}
+            title={t('visionSkipHistoryTitle')}
+            className="shrink-0 rounded-md border border-line bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-60"
+          >
+            {skipping ? t('visionSkippingHistory') : t('visionSkipHistory')}
+          </button>
+        ) : null}
       </div>
       {text ? (
         <div

@@ -5,7 +5,7 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
@@ -49,6 +49,7 @@ const api: CyberSlotsApi = {
   sessionList: () => ipcRenderer.invoke(IPC.sessionList),
   sessionPrompt: (req) => ipcRenderer.invoke(IPC.sessionPrompt, req),
   sessionCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionCancel, sessionId),
+  sessionVisionSkipHistory: (sessionId) => ipcRenderer.invoke(IPC.sessionVisionSkipHistory, sessionId),
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
   sessionSetEffort: (sessionId, effort) => ipcRenderer.invoke(IPC.sessionSetEffort, sessionId, effort),
@@ -62,6 +63,7 @@ const api: CyberSlotsApi = {
   sessionMessagesSave: (sessionId, messages) =>
     ipcRenderer.invoke(IPC.sessionMessagesSave, sessionId, messages),
   sessionSearch: (req) => ipcRenderer.invoke(IPC.sessionSearch, req),
+  sessionExport: (sessionId) => ipcRenderer.invoke(IPC.sessionExport, sessionId),
   sessionFork: (sessionId, opts) => ipcRenderer.invoke(IPC.sessionFork, sessionId, opts),
   sessionForkEngine: (sessionId, engine) => ipcRenderer.invoke(IPC.sessionForkEngine, sessionId, engine),
   sessionCompact: (sessionId) => ipcRenderer.invoke(IPC.sessionCompact, sessionId),
@@ -89,6 +91,15 @@ const api: CyberSlotsApi = {
   dataDirInspect: (path) => ipcRenderer.invoke(IPC.dataDirInspect, path),
   dataDirMigrate: (path) => ipcRenderer.invoke(IPC.dataDirMigrate, path),
   appRelaunch: () => ipcRenderer.invoke(IPC.appRelaunch),
+  onAppNewChat: (listener) => {
+    const wrapped = (): void => listener();
+    ipcRenderer.on(IPC.appNewChat, wrapped);
+    return () => ipcRenderer.removeListener(IPC.appNewChat, wrapped);
+  },
+  appLoginItemGet: () => ipcRenderer.invoke(IPC.appLoginItemGet) as Promise<LoginItemStatus>,
+  appLoginItemSet: (enabled) => ipcRenderer.invoke(IPC.appLoginItemSet, enabled) as Promise<LoginItemStatus>,
+  appZoomGet: () => ipcRenderer.invoke(IPC.appZoomGet),
+  appZoomSet: (factor) => ipcRenderer.invoke(IPC.appZoomSet, factor),
   onDataDirMigrateProgress: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, p: DataDirMigrateProgress): void => listener(p);
     ipcRenderer.on(IPC.dataDirMigrateProgress, wrapped);
@@ -135,6 +146,7 @@ const api: CyberSlotsApi = {
   slashList: (req) => ipcRenderer.invoke(IPC.slashList, req),
   extensionRegistryDropped: () => ipcRenderer.invoke(IPC.extensionRegistryDropped),
   mcpImportEngine: (engine) => ipcRenderer.invoke(IPC.mcpImportEngine, engine),
+  mcpTest: (entry) => ipcRenderer.invoke(IPC.mcpTest, entry),
   skillState: () => ipcRenderer.invoke(IPC.skillState),
   skillDiscovered: () => ipcRenderer.invoke(IPC.skillDiscovered),
   skillInstall: (path) => ipcRenderer.invoke(IPC.skillInstall, path),
@@ -201,7 +213,7 @@ const api: CyberSlotsApi = {
   webSetDevtoolsMode: (sessionId, mode) => ipcRenderer.invoke(IPC.webSetDevtoolsMode, { sessionId, mode }),
   webDevtoolsModeMenu: (sessionId) => ipcRenderer.invoke(IPC.webDevtoolsModeMenu, { sessionId }),
   webAnnotate: (sessionId, active) => ipcRenderer.invoke(IPC.webAnnotate, { sessionId, active }),
-  webAnnotateProbe: (sessionId, selector) => ipcRenderer.invoke(IPC.webAnnotateProbe, { sessionId, selector }),
+  webAnnotateProbe: (sessionId, selector, framePath, shadowPath) => ipcRenderer.invoke(IPC.webAnnotateProbe, { sessionId, selector, framePath, shadowPath }),
   webRecapture: (req) => ipcRenderer.invoke(IPC.webRecapture, req),
   webErrorReport: (sessionId) => ipcRenderer.invoke(IPC.webErrorReport, { sessionId }),
   webPopToggle: (sessionId, title) => ipcRenderer.invoke(IPC.webPopToggle, { sessionId, title }),
@@ -210,7 +222,7 @@ const api: CyberSlotsApi = {
   webClearData: (sessionId, keepCookies) => ipcRenderer.invoke(IPC.webClearData, { sessionId, keepCookies }),
   webClearAllData: (req) => ipcRenderer.invoke(IPC.webClearAllData, req),
   webSyncSessions: (list) => ipcRenderer.invoke(IPC.webSyncSessions, { sessions: list }),
-  webUrlSeen: (root, url) => ipcRenderer.invoke(IPC.webUrlSeen, { root, url }),
+  webUrlSeen: (root, url, sessionId) => ipcRenderer.invoke(IPC.webUrlSeen, { root, url, sessionId }),
   webUrlPool: (root) => ipcRenderer.invoke(IPC.webUrlPool, { root }),
   webUrlRemove: (root, url) => ipcRenderer.invoke(IPC.webUrlRemove, { root, url }),
   webUrlProbe: (url) => ipcRenderer.invoke(IPC.webUrlProbe, { url }),
@@ -220,6 +232,8 @@ const api: CyberSlotsApi = {
   webDebugClear: (sessionId) => ipcRenderer.invoke(IPC.webDebugClear, { sessionId }),
   webDebugDrawerToggle: (sessionId) => ipcRenderer.invoke(IPC.webDebugDrawerToggle, { sessionId }),
   webErrorReportSend: (sessionId) => ipcRenderer.invoke(IPC.webErrorReportSend, { sessionId }),
+  webFindInPage: (sessionId, text, findNext) => ipcRenderer.invoke(IPC.webFindInPage, { sessionId, text, findNext }),
+  webStopFind: (sessionId) => ipcRenderer.invoke(IPC.webStopFind, { sessionId }),
   webLocalStorage: (sessionId) => ipcRenderer.invoke(IPC.webLocalStorage, { sessionId }),
   webDomPick: (sessionId) => ipcRenderer.invoke(IPC.webDomPick, { sessionId }),
   // --- 外部窗口批注（来源 2 无 CDP 降级形态，V1.5） ---

@@ -96,11 +96,13 @@ const TOOL_TIMEOUT_MS = 30_000;
 const APP_ATTACH_WAIT_MS = 5_000;
 const APP_ATTACH_POLL_MS = 250;
 
-/** 写动作后等待策略：导航监听窗口 → domcontentloaded 封顶 → DOM 静默。禁用 networkidle。 */
-const NAV_WATCH_MS = 100;
+/** 写动作后等待策略：导航监听窗口 → domcontentloaded 封顶 → DOM 静默。禁用 networkidle。
+ *  快速路径（默认）只做导航监听窗口，不跑 DOM 静默轮询 —— 页面是否稳定由模型
+ *  下一次 snapshot/screenshot 的真实状态决定，动作回执先返回（提速主要来源）。 */
+const NAV_WATCH_MS = 80;
 const NAV_LOAD_CAP_MS = 10_000;
-const DOM_QUIET_MS = 100;
-const DOM_QUIET_CAP_MS = 3_000;
+const DOM_QUIET_MS = 80;
+const DOM_QUIET_CAP_MS = 1_200;
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -127,6 +129,12 @@ type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permission
  * origin='app'（CDP 接管）时桶内持有多页（appPages）：ref.page 始终是「活动页」
  * —— 面板截图/页面状态与全部工具动作都作用于它；活动页被关时落位桶内剩余页。
  */
+/** DOM 信息缓存项：backendNodeId → 所属 frame loaderId + 是否 password 输入。 */
+interface DomInfoEntry {
+  loaderId?: string;
+  password: boolean;
+}
+
 interface PageRef {
   page: Page | undefined;
   /** 惰性创建去重：并发首个调用共享同一次 newPage()（防重复开页）。 */
@@ -134,6 +142,17 @@ interface PageRef {
   pageUrl: string | undefined;
   pageTitle: string | undefined;
   screenshot: string | undefined;
+  /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
+  cdp?: CDPSession;
+  /** 缓存 CDP 会话绑定的页面（防换页后误用旧会话）。 */
+  cdpForPage?: Page;
+  /** backendNodeId → loaderId/password 的 DOM 信息缓存（loader 集不变时跨快照复用，
+   *  避免每轮 snapshot 都整树 DOM.getDocument；SPA 新节点出现时自动补采）。 */
+  domInfo?: Map<number, DomInfoEntry>;
+  /** domInfo 对应的 loaderId 签名（frame 树变化 = 签名变化 = 缓存失效）。 */
+  domInfoLoaders?: string;
+  /** 最近快照中判定为敏感（password/支付）的 uid 集合，审批豁免判定用。 */
+  readonly sensitiveUids: Set<number>;
   /** 页面来源：'browser' = 受管 Chrome 标签页（默认）；'app' = CDP 接管的桌面应用窗口。 */
   origin: 'browser' | 'app' | undefined;
   /** 当前页面是否由本服务新建（true = 会话回收时关掉；false = 用户原有
@@ -346,6 +365,7 @@ export class BrowserService {
       appRef.offPage();
       await appRef.browser.close().catch(() => undefined);
     }
+    await Promise.all([...this.pages.values()].map((ref) => this.dropPageCdp(ref)));
     this.pages.clear();
     this.focusSessionId = undefined;
     // 在途执行段随浏览器关闭自然失败收尾；链尾自愈清理有恒等守卫，直接清场无残留。
@@ -403,6 +423,12 @@ export class BrowserService {
       appRef.offPage();
       await appRef.browser.close().catch(() => undefined);
     }
+    // 3c) claude --mcp-config 按会话物化文件随会话一并清理（重复开合不堆积）。
+    try {
+      rmSync(join(this.mcpDir(), `claude-mcp-${sessionId}.json`), { force: true });
+    } catch {
+      /* 忽略 */
+    }
     if (this.focusSessionId === sessionId) this.focusSessionId = undefined;
     // 4) 串行锁残留：等在途执行段收尾后清链尾（无在途即无操作）。
     const tail = this.locks.get(sessionId);
@@ -424,6 +450,7 @@ export class BrowserService {
   /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。 */
   private resetRef(ref: PageRef): void {
     ref.offPage?.();
+    void this.dropPageCdp(ref);
     ref.page = undefined;
     ref.creating = undefined;
     ref.pageUrl = undefined;
@@ -436,6 +463,29 @@ export class BrowserService {
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
+    ref.domInfo = undefined;
+    ref.domInfoLoaders = undefined;
+    ref.sensitiveUids.clear();
+  }
+
+  /** 页面级 CDP 会话缓存（单页复用，换页/清桶/断连时 detach）：
+   *  快照的 3 条 CDP 命令、uid 回指、离屏截图都走它，省掉每轮
+   *  newCDPSession + detach 的双向握手。 */
+  private async getPageCdp(ref: PageRef, page: Page): Promise<CDPSession> {
+    if (ref.cdp && ref.cdpForPage === page) return ref.cdp;
+    await this.dropPageCdp(ref);
+    const cdp = await page.context().newCDPSession(page);
+    ref.cdp = cdp;
+    ref.cdpForPage = page;
+    return cdp;
+  }
+
+  /** detach 并失效缓存会话（幂等；detach 失败不阻断后续新建）。 */
+  private async dropPageCdp(ref: PageRef): Promise<void> {
+    const cdp = ref.cdp;
+    ref.cdp = undefined;
+    ref.cdpForPage = undefined;
+    if (cdp) await cdp.detach().catch(() => undefined);
   }
 
   /** 取/建会话桶（只建数据结构不开页；page 由 sessionPage 惰性创建）。 */
@@ -455,6 +505,7 @@ export class BrowserService {
         uidRegistry: new UidRegistry(),
         snapPage: undefined,
         lastSnapshotText: undefined,
+        sensitiveUids: new Set(),
       };
       this.pages.set(sessionId, ref);
     }
@@ -594,10 +645,14 @@ export class BrowserService {
     if (ref.page && !ref.page.isClosed() && ref.appPages.has(ref.page)) return ref.page;
     const next = [...ref.appPages].find((p) => !p.isClosed());
     if (!next) return undefined;
+    void this.dropPageCdp(ref);
     ref.page = next;
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
+    ref.domInfo = undefined;
+    ref.domInfoLoaders = undefined;
+    ref.sensitiveUids.clear();
     ref.pageUrl = next.url();
     ref.pageTitle = undefined;
     void this.refreshPageInfo(ref, next).then(() => {
@@ -716,6 +771,7 @@ export class BrowserService {
     const ref = this.refFor(req.sessionId);
     // 与在途的受管标签页创建串行化，避免桶内页面被晚到的 newPage 覆写。
     if (ref.creating) await ref.creating.catch(() => undefined);
+    await this.dropPageCdp(ref);
     const main = bucketPages[0]!;
     ref.page = main;
     ref.origin = 'app';
@@ -765,10 +821,13 @@ export class BrowserService {
   /** 受管 Chrome 断连/重连时的桶清场：只清受管页面桶 —— CDP 接管的 app 页面
    *  走独立连接，不受受管 Chrome 生命周期影响；焦点桶被清时焦点让位。 */
   private clearManagedBuckets(): void {
+    const drops: Promise<void>[] = [];
     for (const [sid, ref] of this.pages) {
       if (ref.origin === 'app') continue;
+      drops.push(this.dropPageCdp(ref));
       this.pages.delete(sid);
     }
+    void Promise.all(drops);
     if (this.focusSessionId !== undefined && !this.pages.has(this.focusSessionId)) this.focusSessionId = undefined;
   }
 
@@ -1050,7 +1109,7 @@ export class BrowserService {
         } else {
           await page.click(selector, { timeout: 10_000 });
         }
-        await this.waitAfterAction(ref, page);
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const base = uid !== undefined ? `已点击 uid=${uid}` : `已点击 ${selector}`;
         return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
@@ -1063,9 +1122,10 @@ export class BrowserService {
           const err = await this.fillByUid(ref, page, uid, value);
           if (err) return textResult(err, true);
         } else {
-          await page.fill(selector, value, { timeout: 10_000 });
+          const err = await this.fillBySelector(page, selector, value);
+          if (err) return textResult(err, true);
         }
-        await this.waitAfterAction(ref, page);
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const base = `已输入 ${uid !== undefined ? `uid=${uid}` : selector}（${value.length} 字符）`;
         return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
@@ -1086,7 +1146,11 @@ export class BrowserService {
             }
           } else if (selector) {
             try {
-              await page.fill(selector, value, { timeout: 10_000 });
+              const err = await this.fillBySelector(page, selector, value);
+              if (err) {
+                failures.push(err);
+                continue;
+              }
             } catch (err) {
               failures.push(`${selector}：${err instanceof Error ? err.message : String(err)}`);
               continue;
@@ -1097,7 +1161,7 @@ export class BrowserService {
           }
           filled++;
         }
-        await this.waitAfterAction(ref, page);
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const base =
           `已批量填写 ${filled}/${fields.length} 个字段` +
           (failures.length ? `；失败 ${failures.length} 个（首个：${truncate(failures[0] ?? '', 120)}）` : '');
@@ -1108,12 +1172,121 @@ export class BrowserService {
         const dx = args.direction === 'left' ? -amount : args.direction === 'right' ? amount : 0;
         const dy = args.direction === 'up' ? -amount : args.direction === 'down' || !args.direction ? amount : 0;
         await page.mouse.wheel(dx, dy);
-        await this.waitAfterAction(ref, page);
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const base = `已滚动 ${String(args.direction ?? 'down')} ${amount}px`;
         return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
       }
+      case 'go_back': {
+        try {
+          await page.goBack({ waitUntil: 'domcontentloaded', timeout });
+        } catch (err) {
+          return textResult(`后退失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        await this.refreshPageInfo(ref, page);
+        return textResult(truncate(`已后退到 ${page.url()}（${ref.pageTitle ?? ''}）`, BUDGET.confirmMaxChars));
+      }
+      case 'go_forward': {
+        try {
+          await page.goForward({ waitUntil: 'domcontentloaded', timeout });
+        } catch (err) {
+          return textResult(`前进失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        await this.refreshPageInfo(ref, page);
+        return textResult(truncate(`已前进到 ${page.url()}（${ref.pageTitle ?? ''}）`, BUDGET.confirmMaxChars));
+      }
+      case 'reload': {
+        await page.reload({ waitUntil: 'domcontentloaded', timeout });
+        await this.refreshPageInfo(ref, page);
+        return textResult(truncate(`已刷新 ${page.url()}（${ref.pageTitle ?? ''}）`, BUDGET.confirmMaxChars));
+      }
+      case 'new_page': {
+        if (ref.creating) await ref.creating.catch(() => undefined);
+        if (ref.page && !ref.page.isClosed() && ref.ownsPage) await ref.page.close().catch(() => undefined);
+        const np = await this.context().newPage();
+        if (this.host.mode !== 'everyday') await np.setViewportSize(BUDGET.viewport).catch(() => undefined);
+        this.bindRefPage(sessionId, ref, np, true);
+        const url = typeof args.url === 'string' && args.url.trim() ? args.url.trim() : '';
+        if (url) {
+          if (!/^https?:\/\//i.test(url)) {
+            await np.close().catch(() => undefined);
+            return textResult('new_page 的 url 仅允许 http(s)', true);
+          }
+          await np.goto(url, { waitUntil: 'domcontentloaded', timeout });
+        }
+        await this.refreshPageInfo(ref, np);
+        return textResult(truncate(`已新建标签页（${np.url()}；请 list_pages 确认 index）`, BUDGET.confirmMaxChars));
+      }
+      case 'close_page': {
+        const index = args.index;
+        if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) {
+          return textResult('close_page 需要非负整数 index 参数（来自 list_pages）', true);
+        }
+        const candidates = this.context().pages().filter((p) => !p.isClosed());
+        if (candidates.length <= 1) return textResult('最后一个标签页不能关闭', true);
+        const targetPage = candidates[index];
+        if (!targetPage) return textResult(`index=${index} 超出范围（当前 ${candidates.length} 个页面）`, true);
+        const title = (await targetPage.title().catch(() => '')) || targetPage.url();
+        const wasActive = targetPage === page;
+        await targetPage.close();
+        if (wasActive) this.resetRef(ref);
+        return textResult(truncate(`已关闭标签页 index=${index}（${title}）`, BUDGET.confirmMaxChars));
+      }
+      case 'wait_for': {
+        const timeoutMs = clampWaitMs(args.timeoutMs);
+        try {
+          if (typeof args.selector === 'string' && args.selector) {
+            await page.waitForSelector(args.selector, { state: 'visible', timeout: timeoutMs });
+            return textResult(`已等到选择器可见：${truncate(args.selector, BUDGET.confirmMaxChars)}`);
+          }
+          const text = String(args.text ?? '');
+          // tsconfig.node 无 DOM lib：evaluate/waitForFunction 的页面侧函数走字符串。
+          await page.waitForFunction('(t) => document.body && document.body.innerText.includes(t)', text, { timeout: timeoutMs });
+          return textResult(`已等到页面出现文本（${text.length} 字符）`);
+        } catch (err) {
+          return textResult(`等待超时/失败：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+      }
+      case 'click_at': {
+        await page.mouse.click(numArg(args.x, 0), numArg(args.y, 0));
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
+        const base = `已点击坐标 (${args.x},${args.y})`;
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
+      }
+      case 'hover': {
+        const uid = typeof args.uid === 'number' ? args.uid : undefined;
+        const selector = typeof args.selector === 'string' && args.selector ? args.selector : undefined;
+        if (uid !== undefined) {
+          const rect = await this.rectByUid(ref, page, uid);
+          if (!rect) return textResult(`uid=${uid} 元素已失效，请重新调用 snapshot`, true);
+          await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
+        } else if (selector) {
+          await page.hover(selector, { timeout: 10_000 });
+        } else {
+          await page.mouse.move(numArg(args.x, 0), numArg(args.y, 0));
+        }
+        return textResult('已悬停');
+      }
+      case 'press_key': {
+        const keys = String(args.keys ?? '');
+        if (!keys) return textResult('press_key 需要 keys 参数', true);
+        await page.keyboard.press(keys);
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
+        return textResult(truncate(`已按键 ${keys}`, BUDGET.confirmMaxChars));
+      }
+      case 'scroll_to_text': {
+        const text = String(args.text ?? '');
+        try {
+          await page.getByText(text, { exact: false }).first().scrollIntoViewIfNeeded({ timeout: 10_000 });
+        } catch (err) {
+          return textResult(`未找到文本：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
+        const base = `已滚动到文本（${text.length} 字符）`;
+        return textResult(await this.maybeAppendSnapshot(ref, page, base, args));
+      }
+
       case 'take_screenshot': {
-        const data = await this.captureJpeg(page);
+        const data = await this.captureJpeg(ref, page);
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
         ref.screenshot = `data:image/jpeg;base64,${data}`;
         return { content: [{ type: 'image', data, mimeType: 'image/jpeg' }] };
@@ -1121,7 +1294,7 @@ export class BrowserService {
       case 'evaluate_script': {
         const script = String(args.script ?? '');
         const value: unknown = await page.evaluate(script);
-        await this.waitAfterAction(ref, page);
+        await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
         return textResult(await this.maybeAppendSnapshot(ref, page, truncate(text, BUDGET.evalResultMaxChars), args));
       }
@@ -1206,25 +1379,86 @@ export class BrowserService {
       target.off?.('close', onGone);
       target.off?.('crash', onGone);
     };
+    void this.dropPageCdp(ref);
     ref.page = target;
     ref.origin = 'browser';
     ref.ownsPage = false; // 用户原有标签：会话回收不关
     ref.uidRegistry.clear();
     ref.snapPage = undefined;
     ref.lastSnapshotText = undefined;
+    ref.domInfo = undefined;
+    ref.domInfoLoaders = undefined;
+    ref.sensitiveUids.clear();
     await this.refreshPageInfo(ref, target);
     const title = (await target.title().catch(() => '')) || target.url();
     return textResult(truncate(`已切换到标签页 index=${index}（${title}）`, BUDGET.confirmMaxChars));
   }
 
+  /** 把页面绑定为会话活动页（new_page 等新建/切换路径共用）：摘旧监听、失效
+   *  旧 CDP 会话与 uid/敏感缓存；不负责关闭旧页（调用方按 ownsPage 决定）。 */
+  private bindRefPage(sessionId: string, ref: PageRef, page: Page, ownsPage: boolean): void {
+    ref.offPage?.();
+    void this.dropPageCdp(ref);
+    const onGone = () => this.onPageGone(sessionId, ref, page);
+    page.on('close', onGone);
+    page.on('crash', onGone);
+    ref.offPage = () => {
+      page.off?.('close', onGone);
+      page.off?.('crash', onGone);
+    };
+    ref.page = page;
+    ref.origin = 'browser';
+    ref.ownsPage = ownsPage;
+    ref.uidRegistry.clear();
+    ref.snapPage = undefined;
+    ref.lastSnapshotText = undefined;
+    ref.domInfo = undefined;
+    ref.domInfoLoaders = undefined;
+    ref.sensitiveUids.clear();
+  }
+
+  /** uid 元素当前视口矩形（scrollIntoView 后读取）；失效返回 undefined。 */
+  private async rectByUid(
+    ref: PageRef,
+    page: Page,
+    uid: number,
+  ): Promise<{ x: number; y: number; width: number; height: number } | undefined> {
+    const cdp = await this.getPageCdp(ref, page);
+    let objectId: string | undefined;
+    try {
+      objectId = await this.resolveUidObject(ref, cdp, uid);
+      const res = (await cdp.send('Runtime.callFunctionOn', {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function(){
+          this.scrollIntoView({block:'center',inline:'center'});
+          const r = this.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        }`,
+      })) as { result?: { value?: { x?: number; y?: number; width?: number; height?: number } } };
+      const v = res.result?.value;
+      if (v && typeof v.x === 'number' && typeof v.y === 'number') {
+        return { x: v.x, y: v.y, width: v.width ?? 0, height: v.height ?? 0 };
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    } finally {
+      if (objectId) await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+    }
+  }
+
+
   // ------------------------------------------------------------ 写后等待策略
 
   /**
-   * 写动作后的统一等待：100ms 窗口监听是否触发导航 → 有则等 domcontentloaded
-   * （封顶 10s）→ 再等 DOM 稳定（MutationObserver 静默 100ms，上限 3s）。
-   * 明确禁用 networkidle（长连接/轮询页面永不收敛）。
+   * 写动作后的统一等待。明确禁用 networkidle（长连接/轮询页面永不收敛）。
+   * - 导航窗口恒有（80ms 内触发导航则等 domcontentloaded，封顶 10s）；
+   * - settle=true（调用方需要立刻回灌快照）才跑 DOM 静默轮询；
+   * - settle=false（默认）直接返回，页面标题异步刷新 —— 动作回执不再被
+   *   最长 1.2s 的稳定等待拖住，下一步快照/截图读到什么就是什么。
    */
-  private async waitAfterAction(ref: PageRef, page: Page): Promise<void> {
+  private async waitAfterAction(ref: PageRef, page: Page, sessionId: string, settle: boolean): Promise<void> {
     try {
       const nav = page
         .waitForNavigation({ waitUntil: 'domcontentloaded', timeout: NAV_LOAD_CAP_MS })
@@ -1234,6 +1468,10 @@ export class BrowserService {
       if (triggered) await nav;
     } catch {
       /* 页面在动作中关闭等，不阻塞回执 */
+    }
+    if (!settle) {
+      this.refreshPageInfoAsync(ref, page, sessionId);
+      return;
     }
     try {
       // tsconfig.node 无 DOM lib：evaluate 走字符串形式，quietMs 为常量注入。
@@ -1270,60 +1508,80 @@ export class BrowserService {
     if (ref.snapPage !== page) {
       ref.uidRegistry.clear();
       ref.lastSnapshotText = undefined;
+      ref.domInfo = undefined;
+      ref.domInfoLoaders = undefined;
+      ref.sensitiveUids.clear();
     }
     ref.snapPage = page;
     // page.context() 而非 this.context()：app 页面归属独立 CDP 连接的上下文，
-    // 受管 Chrome 的 context 给不了它的 CDPSession。
-    const cdp = await page.context().newCDPSession(page);
-    try {
-      const [axRes, docRes, frameRes] = (await Promise.all([
-        cdp.send('Accessibility.getFullAXTree'),
-        cdp.send('DOM.getDocument', { depth: -1, pierce: true }),
-        cdp.send('Page.getFrameTree'),
-      ])) as [{ nodes: AxNodeWire[] }, { root: DomNodeWire }, { frameTree: FrameTreeWire }];
-      const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
-      const domInfo = new Map<number, { loaderId?: string; password: boolean }>();
+    // 受管 Chrome 的 context 给不了它的 CDPSession。CDP 会话缓存复用，
+    // 不再每轮快照都 newCDPSession + detach。
+    const cdp = await this.getPageCdp(ref, page);
+    const [axRes, frameRes] = (await Promise.all([
+      cdp.send('Accessibility.getFullAXTree'),
+      cdp.send('Page.getFrameTree'),
+    ])) as [{ nodes: AxNodeWire[] }, { frameTree: FrameTreeWire }];
+
+    const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
+    const signature = loaderSignature(loaderByFrame);
+    // DOM 信息缓存：loader 集未变时直接复用上一轮的 backendNodeId→loaderId/
+    // password 映射，省掉大页面每轮 DOM.getDocument{pierce:true} 的全树遍历。
+    // AX 树出现缓存里没有的 backendNodeId（SPA 动态插节点）时补采一次全量 DOM。
+    const cacheHit =
+      ref.domInfo !== undefined &&
+      ref.domInfoLoaders === signature &&
+      !axRes.nodes.some((n) => n.backendDOMNodeId !== undefined && !ref.domInfo!.has(n.backendDOMNodeId));
+    let domInfo: Map<number, DomInfoEntry>;
+    if (cacheHit) {
+      domInfo = ref.domInfo!;
+    } else {
+      const docRes = (await cdp.send('DOM.getDocument', { depth: -1, pierce: true })) as { root: DomNodeWire };
+      domInfo = new Map<number, DomInfoEntry>();
       collectDomInfo(docRes.root, frameRes.frameTree.frame.loaderId, loaderByFrame, domInfo);
-
-      const byId = new Map(axRes.nodes.map((n) => [n.nodeId, n]));
-      const isChild = new Set<string>();
-      for (const n of axRes.nodes) for (const c of n.childIds ?? []) isChild.add(c);
-      const roots = axRes.nodes.filter((n) => !isChild.has(n.nodeId)).flatMap((n) => this.axToSnap(n, byId, domInfo));
-
-      // uid 全量分配 + 清理消失节点（渲染裁剪不影响稳定性）。
-      const seen = new Set<string>();
-      const assignAll = (nodes: SnapNode[]): void => {
-        for (const n of nodes) {
-          if (n.key) seen.add(n.key);
-          assignAll(n.children);
-        }
-      };
-      assignAll(roots);
-      for (const key of seen) ref.uidRegistry.getOrAssign(key);
-      ref.uidRegistry.prune(seen);
-
-      const rendered = renderSnapshot(roots, ref.uidRegistry, {
-        depth: typeof args.depth === 'number' ? args.depth : undefined,
-        targetUid: typeof args.target === 'number' ? args.target : undefined,
-        interestingOnly: args.interestingOnly !== false,
-        maxChars: BUDGET.snapshotMaxChars,
-        valueMaxChars: BUDGET.snapshotValueMaxChars,
-      });
-      await this.refreshPageInfo(ref, page);
-      const header = `# url: ${ref.pageUrl ?? page.url()}\n# title: ${ref.pageTitle ?? ''}`;
-      const text = `${header}\n${rendered.text}`;
-      ref.lastSnapshotText = text;
-      return text;
-    } finally {
-      await cdp.detach().catch(() => undefined);
+      ref.domInfo = domInfo;
+      ref.domInfoLoaders = signature;
     }
+
+    const byId = new Map(axRes.nodes.map((n) => [n.nodeId, n]));
+    const isChild = new Set<string>();
+    for (const n of axRes.nodes) for (const c of n.childIds ?? []) isChild.add(c);
+    const roots = axRes.nodes.filter((n) => !isChild.has(n.nodeId)).flatMap((n) => this.axToSnap(n, byId, domInfo));
+
+    // uid 全量分配 + 清理消失节点（渲染裁剪不影响稳定性）；敏感 uid 集合同轮重建。
+    const seen = new Set<string>();
+    ref.sensitiveUids.clear();
+    const assignAll = (nodes: SnapNode[]): void => {
+      for (const n of nodes) {
+        if (n.key) {
+          seen.add(n.key);
+          const uid = ref.uidRegistry.getOrAssign(n.key);
+          if (n.sensitive) ref.sensitiveUids.add(uid);
+        }
+        assignAll(n.children);
+      }
+    };
+    assignAll(roots);
+    ref.uidRegistry.prune(seen);
+
+    const rendered = renderSnapshot(roots, ref.uidRegistry, {
+      depth: typeof args.depth === 'number' ? args.depth : undefined,
+      targetUid: typeof args.target === 'number' ? args.target : undefined,
+      interestingOnly: args.interestingOnly !== false,
+      maxChars: BUDGET.snapshotMaxChars,
+      valueMaxChars: BUDGET.snapshotValueMaxChars,
+    });
+    await this.refreshPageInfo(ref, page);
+    const header = `# url: ${ref.pageUrl ?? page.url()}\n# title: ${ref.pageTitle ?? ''}`;
+    const text = `${header}\n${rendered.text}`;
+    ref.lastSnapshotText = text;
+    return text;
   }
 
   /** AX 节点 → SnapNode（ignored 节点跳过、子节点提升；password value 剥离）。 */
   private axToSnap(
     node: AxNodeWire,
     byId: Map<string, AxNodeWire>,
-    domInfo: Map<number, { loaderId?: string; password: boolean }>,
+    domInfo: Map<number, DomInfoEntry>,
   ): SnapNode[] {
     const children = (node.childIds ?? [])
       .map((id) => byId.get(id))
@@ -1341,7 +1599,8 @@ export class BrowserService {
       if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') attrs[k] = v;
     }
     const rawValue = node.value?.value;
-    const value = isPasswordField(info?.password ? 'password' : undefined, props.protected)
+    const sensitive = isPasswordField(info?.password ? 'password' : undefined, props.protected);
+    const value = sensitive
       ? undefined
       : rawValue === undefined || rawValue === null
         ? undefined
@@ -1352,6 +1611,7 @@ export class BrowserService {
         role: axValueText(node.role),
         name: axValueText(node.name),
         value,
+        sensitive,
         attrs,
         children,
       },
@@ -1370,7 +1630,7 @@ export class BrowserService {
 
   /** uid 点击（scrollIntoView + el.click()）；失效返回引导文案，成功返回 undefined。 */
   private async clickByUid(ref: PageRef, page: Page, uid: number): Promise<string | undefined> {
-    const cdp = await page.context().newCDPSession(page);
+    const cdp = await this.getPageCdp(ref, page);
     let objectId: string | undefined;
     try {
       objectId = await this.resolveUidObject(ref, cdp, uid);
@@ -1383,13 +1643,12 @@ export class BrowserService {
       return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
     } finally {
       if (objectId) await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
-      await cdp.detach().catch(() => undefined);
     }
   }
 
   /** uid 填值（原生 setter + input/change 事件，兼容受控组件）；语义同 clickByUid。 */
   private async fillByUid(ref: PageRef, page: Page, uid: number, value: string): Promise<string | undefined> {
-    const cdp = await page.context().newCDPSession(page);
+    const cdp = await this.getPageCdp(ref, page);
     let objectId: string | undefined;
     try {
       objectId = await this.resolveUidObject(ref, cdp, uid);
@@ -1399,31 +1658,101 @@ export class BrowserService {
         functionDeclaration: `function(v){
           const el = this;
           el.scrollIntoView({block:'center',inline:'center'});
-          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-            el.focus();
-            const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-            const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-            setter.call(el, v);
+          const tag = el.tagName ? el.tagName.toLowerCase() : '';
+          const type = el.getAttribute ? (el.getAttribute('type') || '').toLowerCase() : '';
+          const setTextLike = () => {
+            if (tag === 'input' || tag === 'textarea') {
+              el.focus();
+              const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+              setter.call(el, v);
+            } else if (el.isContentEditable) {
+              el.focus();
+              el.textContent = v;
+            } else if ('value' in el) {
+              el.value = v;
+            }
             el.dispatchEvent(new Event('input', {bubbles: true}));
             el.dispatchEvent(new Event('change', {bubbles: true}));
-          } else if (el.isContentEditable) {
-            el.focus();
-            el.textContent = v;
-            el.dispatchEvent(new Event('input', {bubbles: true}));
-          } else if ('value' in el) {
+          };
+          if (tag === 'select') {
+            const before = el.value;
             el.value = v;
-            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return { ok: true, before, after: el.value };
           }
+          if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+            const checked = v === true || v === 'true' || v === 'checked' || v === '1' || v === 1;
+            el.checked = !!checked;
+            el.dispatchEvent(new Event('input', {bubbles: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return { ok: true, checked: el.checked };
+          }
+          if (tag === 'input' && type === 'file') {
+            return { ok: false, reason: 'file input requires upload_file tool' };
+          }
+          setTextLike();
+          return { ok: true };
         }`,
       });
       return undefined;
+
     } catch {
       return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
     } finally {
       if (objectId) await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
-      await cdp.detach().catch(() => undefined);
     }
   }
+
+  /** selector 填值/勾选/下拉（fill 与 fill_form 共用）：支持 input/textarea/
+   *  contenteditable、select、checkbox/radio；file input 给明确引导。 */
+  private async fillBySelector(page: Page, selector: string, value: string): Promise<string | undefined> {
+    try {
+      const outcome = await page.$eval(
+        selector,
+        (el: any, v: string) => {
+          const tag = el.tagName ? el.tagName.toLowerCase() : '';
+          const type = el.getAttribute ? (el.getAttribute('type') || '').toLowerCase() : '';
+          const setTextLike = () => {
+            if (tag === 'input' || tag === 'textarea') {
+              el.focus();
+              el.value = v;
+            } else if (el.isContentEditable) {
+              el.focus();
+              el.textContent = v;
+            } else if ('value' in el) {
+              el.value = v;
+            }
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          };
+          if (tag === 'select') {
+            el.value = v;
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: true, applied: el.value === v };
+          }
+          if (tag === 'input' && (type === 'checkbox' || type === 'radio')) {
+            const checked = v === 'true' || v === 'checked' || v === '1';
+            el.checked = checked;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return { ok: true, applied: el.checked === checked };
+          }
+          if (tag === 'input' && type === 'file') {
+            return { ok: false, reason: 'file input requires upload_file tool' };
+          }
+          setTextLike();
+          return { ok: true };
+        },
+        value,
+      );
+      if (outcome && outcome.ok === false) return `${selector}：${String(outcome.reason ?? '不支持的控件')}`;
+      return undefined;
+    } catch (err) {
+      return `${selector}：${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
 
   /** includeSnapshot=true 时在动作回执后附新快照（默认 false，不回灌）。 */
   private async maybeAppendSnapshot(ref: PageRef, page: Page, base: string, args: Record<string, unknown>): Promise<string> {
@@ -1534,8 +1863,9 @@ export class BrowserService {
     if (await this.probeActionSensitive(sessionId, def, args)) preview.sensitive = true;
 
     try {
-      const page = await this.sessionPage(sessionId, this.refFor(sessionId));
-      const data = await this.captureJpeg(page);
+      const ref = this.refFor(sessionId);
+      const page = await this.sessionPage(sessionId, ref);
+      const data = await this.captureJpeg(ref, page);
       if (data) preview.previewImage = `data:image/jpeg;base64,${data}`;
     } catch {
       /* 截图失败不阻塞审批 */
@@ -1550,15 +1880,18 @@ export class BrowserService {
   }
 
   /** fill/fill_form 敏感目标探测（password/支付字段）：直通豁免判定与审批卡
-   *  高亮共用同一份逻辑；uid 定位的字段无 selector 可探，维持现状不算敏感。 */
+   *  高亮共用同一份逻辑。uid 走最近快照重建的 sensitiveUids 集合（零 CDP 开销），
+   *  selector 走元素属性快照。 */
   private async probeActionSensitive(sessionId: string, def: BrowserToolDef, args: Record<string, unknown>): Promise<boolean> {
-    if (def.name === 'fill' && typeof args.selector === 'string') {
-      if (await this.probeSensitive(sessionId, args.selector)) return true;
+    const ref = this.refFor(sessionId);
+    if (def.name === 'fill') {
+      if (typeof args.uid === 'number' && ref.sensitiveUids.has(args.uid)) return true;
+      if (typeof args.selector === 'string' && (await this.probeSensitive(sessionId, args.selector))) return true;
     }
     if (def.name === 'fill_form' && Array.isArray(args.fields)) {
       for (const field of args.fields as Array<Record<string, unknown>>) {
-        if (typeof field?.selector !== 'string' || !field.selector) continue;
-        if (await this.probeSensitive(sessionId, field.selector)) return true;
+        if (typeof field?.uid === 'number' && ref.sensitiveUids.has(field.uid)) return true;
+        if (typeof field?.selector === 'string' && field.selector && (await this.probeSensitive(sessionId, field.selector))) return true;
       }
     }
     return false;
@@ -1596,17 +1929,17 @@ export class BrowserService {
    *  正常路径成功即切回（窗口恢复后回归等字体/关动画的高质量路径）。 */
   private screenshotPreferOffscreen = false;
 
-  private async captureJpeg(page: Page): Promise<string | undefined> {
+  private async captureJpeg(ref: PageRef, page: Page): Promise<string | undefined> {
     let buf: Buffer | undefined;
     if (this.screenshotPreferOffscreen) {
-      buf = await this.captureJpegOffscreen(page).catch(() => undefined);
+      buf = await this.captureJpegOffscreen(ref, page).catch(() => undefined);
     }
     if (!buf) {
       try {
         buf = await page.screenshot({ type: 'jpeg', quality: BUDGET.screenshotQuality, timeout: 8_000, animations: 'disabled' });
         this.screenshotPreferOffscreen = false;
       } catch (primaryErr) {
-        const fallback = await this.captureJpegOffscreen(page).catch(() => undefined);
+        const fallback = await this.captureJpegOffscreen(ref, page).catch(() => undefined);
         if (!fallback) throw primaryErr;
         if (!this.screenshotPreferOffscreen) log.info('browser', 'screenshot recovered via offscreen CDP fallback');
         this.screenshotPreferOffscreen = true;
@@ -1623,21 +1956,19 @@ export class BrowserService {
 
   /** 离屏截图兜底（captureJpeg 专用）：`fromSurface:false` 让 Chromium 离屏渲染
    *  出帧，窗口最小化/被遮挡也能截图；6s 自超时（CDP send 本身无超时参数）。 */
-  private async captureJpegOffscreen(page: Page): Promise<Buffer | undefined> {
-    const session = await page.context().newCDPSession(page);
+  private async captureJpegOffscreen(ref: PageRef, page: Page): Promise<Buffer | undefined> {
+    const session = await this.getPageCdp(ref, page);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      let timer: ReturnType<typeof setTimeout> | undefined;
       const res = await Promise.race([
         session.send('Page.captureScreenshot', { format: 'jpeg', quality: BUDGET.screenshotQuality, fromSurface: false }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('offscreen screenshot timed out')), 6_000);
         }),
-      ]).finally(() => {
-        if (timer !== undefined) clearTimeout(timer);
-      });
+      ]);
       return Buffer.from(res.data, 'base64');
     } finally {
-      await session.detach().catch(() => undefined);
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -1645,6 +1976,18 @@ export class BrowserService {
   private async refreshPageInfo(ref: PageRef, page: Page): Promise<void> {
     ref.pageUrl = page.url();
     ref.pageTitle = await page.title().catch(() => '');
+  }
+
+  /** 快速路径只同步 URL，标题异步补（title() 是一次 CDP 往返，动作回执不等它）。 */
+  private refreshPageInfoAsync(ref: PageRef, page: Page, sessionId: string): void {
+    ref.pageUrl = page.url();
+    void page
+      .title()
+      .then((title) => {
+        ref.pageTitle = title;
+        if (this.pages.get(sessionId) === ref && ref.page === page && this.focusSessionId === sessionId) this.pushState();
+      })
+      .catch(() => undefined);
   }
 
   // ------------------------------------------------------------ 审计
@@ -1723,6 +2066,14 @@ function collectFrameLoaders(tree: FrameTreeWire, out = new Map<string, string>(
   return out;
 }
 
+/** frame 树 loader 签名：frameId+loaderId 全量排序拼串 —— iframe 加载/主帧导航都会变。 */
+function loaderSignature(loaders: Map<string, string>): string {
+  return [...loaders.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([frameId, loaderId]) => frameId + ":" + loaderId)
+    .join("|");
+}
+
 /** 走 pierce 后的 DOM 树：backendNodeId → loaderId（文档节点携带 frameId，
  *  子节点继承；根 #document 在新版 Chrome 下可能缺 frameId —— 调用侧传入
  *  主帧 loaderId 兜底）与 password 标记（input type=password 的 value 必须剥离）。 */
@@ -1730,7 +2081,7 @@ function collectDomInfo(
   node: DomNodeWire,
   inheritedLoader: string | undefined,
   loaderByFrame: Map<string, string>,
-  out: Map<number, { loaderId?: string; password: boolean }>,
+  out: Map<number, DomInfoEntry>,
 ): void {
   let loader = inheritedLoader;
   if (node.nodeName === '#document' && node.frameId && loaderByFrame.has(node.frameId)) {
@@ -1765,6 +2116,18 @@ function isBlankPage(page: Page): boolean {
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
+
+/** 坐标参数归一：非有限数回落 0（validateArgs 已拦硬错，这里是防御）。 */
+function numArg(v: unknown, dflt: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : dflt;
+}
+
+/** wait_for 超时预算：夹在 500ms 与 TOOL_TIMEOUT_MS 之间。 */
+function clampWaitMs(v: unknown): number {
+  const n = typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : 10_000;
+  return Math.max(500, Math.min(n, TOOL_TIMEOUT_MS));
+}
+
 
 /** TOML basic string（codex -c 覆盖值用）：转义反斜杠与双引号。 */
 function readBody(req: import('node:http').IncomingMessage, max: number): Promise<string> {

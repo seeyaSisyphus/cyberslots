@@ -12,6 +12,8 @@ import type {
   McpEngineFlags,
   McpEngineId,
   McpServerEntry,
+  McpTestResult,
+  McpToolInfo,
   McpTransport,
   SkillEngineFlags,
   SkillProjectionRecord,
@@ -117,12 +119,51 @@ export function validateMcpEntry(raw: unknown): McpServerEntry | null {
     if (!Array.isArray(raw.disabledTools)) return null;
     disabledTools = raw.disabledTools.filter((x): x is string => typeof x === 'string' && !!x);
   }
+  const lastTestStatus =
+    raw.lastTestStatus === 'connected' ||
+    raw.lastTestStatus === 'error' ||
+    raw.lastTestStatus === 'disconnected' ||
+    raw.lastTestStatus === 'timeout' ||
+    raw.lastTestStatus === 'testing'
+      ? (raw.lastTestStatus as McpTestResult['status'] | 'testing')
+      : undefined;
+  const lastTestError =
+    typeof raw.lastTestError === 'string' && raw.lastTestError.trim()
+      ? raw.lastTestError.slice(0, 500)
+      : undefined;
+  const lastTestAt =
+    typeof raw.lastTestAt === 'number' && Number.isFinite(raw.lastTestAt) ? raw.lastTestAt : undefined;
+  const tools = Array.isArray(raw.tools)
+    ? (raw.tools as unknown[])
+        .filter(
+          (x): x is McpToolInfo =>
+            !!x &&
+            typeof x === 'object' &&
+            typeof (x as McpToolInfo).name === 'string' &&
+            !!((x as McpToolInfo).name as string).trim(),
+        )
+        .slice(0, 200)
+        .map((x) => {
+          const tool = x as McpToolInfo;
+          return {
+            name: tool.name.trim(),
+            ...(typeof tool.description === 'string' && tool.description.trim()
+              ? { description: tool.description.slice(0, 1000) }
+              : {}),
+            ...(tool.inputSchema !== undefined ? { inputSchema: tool.inputSchema } : {}),
+          };
+        })
+    : undefined;
   return {
     id: raw.id,
     name: raw.name,
     transport: t,
     engines: mcpEngines(raw.engines),
     ...(disabledTools?.length ? { disabledTools } : {}),
+    ...(lastTestStatus ? { lastTestStatus } : {}),
+    ...(lastTestError ? { lastTestError } : {}),
+    ...(lastTestAt !== undefined ? { lastTestAt } : {}),
+    ...(tools && tools.length ? { tools } : {}),
   };
 }
 

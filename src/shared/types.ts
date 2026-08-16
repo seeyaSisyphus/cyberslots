@@ -15,6 +15,9 @@ import type { WebBrowserSettings } from './webBrowser';
 
 export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude';
 
+/** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
+export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
+
 /** 引擎展示名 — renderer 徽标与主进程系统公告共用（单一真源，勿在别处再定义）。 */
 export const ENGINE_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
@@ -50,6 +53,14 @@ export type SessionStatus =
   | 'awaiting' // blocked on permission / ask-user answer
   | 'error'
   | 'closed';
+
+/** 消息来源：user = 用户在界面主动发送；auto = 定时/赛马/自动续跑等程序代发。
+ *  自动来源在会话 running/awaiting 时会被主进程安全门拦截，避免并发打断或
+ *  在审批弹窗上替用户回车。 */
+export type PromptOrigin = 'user' | 'auto';
+
+/** 自动发送被安全门拦截的错误哨兵（嵌在 Error.message 里，主/渲染层据此识别）。 */
+export const AUTOMATED_PROMPT_BLOCKED = 'AUTOMATED_PROMPT_BLOCKED';
 
 export interface ModelInfo {
   /** Alias used to select the model (config.toml alias / catalog id). */
@@ -142,6 +153,10 @@ export interface SessionMeta {
   forkPendingFromId?: string;
   /** 能力快照（启动过一次后才有）；缺省时 UI 按引擎 id 兼容兑底。 */
   capabilities?: SessionCapabilities;
+  /** Codex 会话实际/预测生效的 multi-agent 版本（v2/v1/off）。
+   *  首条 prompt 前由渲染层按 config+model 预测；CodexAdapter 观察到
+   *  v1/v2 专有协作工具后回填实际值，供后续回合与重启后粘性使用。 */
+  codexMultiAgentVersion?: CodexMultiAgentVersion;
   /** kimi 会话实际走的通道：kap（kimi web REST+WS，全能力）/
    *  acp（stdio，窄面兜底）。会话粒度一选定终身 — 两侧引擎代际
    *  不同（v1/v2），跨通道 resume 不保证成功。 */
@@ -277,11 +292,26 @@ export interface QueuedMessage {
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
    *  期间不参与自动派发、按钮禁用，避免同一消息被二次发送。 */
   steering?: boolean;
-  /** 来源标记：'cron' = 定时任务在会话忙碌时插入（队列项显示 ⏰ 角标，
-   *  与用户手打排队的消息区分）；缺省 = 用户手打。 */
-  source?: 'cron';
+  /** 来源标记：'cron' = 定时任务在会话忙碌时插入（队列项显示 ⏰ 角标）；
+   *  'auto' = 程序代发的自动续跑等被安全门转入排队；缺省 = 用户手打。 */
+  source?: 'cron' | 'auto';
   /** source='cron' 时的任务名（角标 chip / tooltip 展示）。 */
   cronTaskName?: string;
+}
+
+/** AI diff 行批注（变更面板 / DiffView 内添加，可一键发回 agent）。
+ *  按 sessionId 分组存于渲染层 chatStore 并 localStorage 持久化。 */
+export interface DiffComment {
+  id: string;
+  /** 所属变更文件的路径（与 SessionChangeEntry.path 同口径）。 */
+  path: string;
+  /** 批注锚定的新文件行号（1-based；0 = 文件级批注）。 */
+  line: number;
+  /** 批注正文。 */
+  body: string;
+  createdAt: number;
+  /** 已作为 prompt 发给 agent 的时刻；缺省 = 未发送。 */
+  sentAt?: number;
 }
 
 /** 内置浏览器调试数据外发在对话区的「魔法贴」元数据。
@@ -714,9 +744,23 @@ export type EngineEvent =
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
+   *  currentDone/currentTotal、historyDone/historyTotal 为两批各自进度：
+   *  渲染层据此区分「正在转写本次图片」与
+   *  「本次已完成，正在转写历史图片」，并在历史批进行时提供跳过按钮。
    *  text/imageIndex：流式转写时视觉模型输出的实时快照（第 imageIndex 张图
    *  已累计的完整文本，0 基），渲染层滚动预览（用户知情）；节流推送。 */
-  | { type: 'vision.progress'; active: boolean; done: number; total: number; imageIndex?: number; text?: string }
+  | {
+      type: 'vision.progress';
+      active: boolean;
+      done: number;
+      total: number;
+      currentDone?: number;
+      currentTotal?: number;
+      historyDone?: number;
+      historyTotal?: number;
+      imageIndex?: number;
+      text?: string;
+    }
   /** 主进程侧 prompt 投递在途（cron/赛马/回退重放等非渲染层来源）——收到消息到
    *  真正下发引擎之间可能隔着引擎启动与视觉转写（数十秒），期间渲染层据此把
    *  会话显示为「执行中」（与发送在途 sending 同语义但来源在主进程；两个来源
@@ -877,6 +921,34 @@ export type McpTransport =
 export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
+/** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
+ *  inputSchema 原样保留（引擎注入与设置页展示共用）。 */
+export interface McpToolInfo {
+  name: string;
+  description?: string;
+  inputSchema?: unknown;
+}
+
+/** MCP 连接测试结果（主进程直连 stdio/HTTP，不依赖任何引擎会话）。 */
+export interface McpTestResult {
+  ok: boolean;
+  status: 'connected' | 'error' | 'disconnected' | 'timeout';
+  /** 失败/超时的人类可读原因（不包含密钥与 env 值）。 */
+  error?: string;
+  /** 成功时 tools/list 的工具清单；失败为空数组。 */
+  tools: McpToolInfo[];
+  /** 测试耗时 ms。 */
+  ms: number;
+}
+
+/** 主窗口尺寸/位置记忆（normal bounds；最大化/最小化不覆盖）。 */
+export interface WindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+}
+
 /** MCP 服务器注册表条目（settings.mcpServers）。连接规范与启用态分离：
  *  transport 是连接参数，engines 是「对哪些引擎启用」，启停不丢配置。 */
 export interface McpServerEntry {
@@ -891,6 +963,14 @@ export interface McpServerEntry {
   builtin?: 'browser' | 'computer' | 'vision';
   /** 工具级黑名单（字段先行；Phase 3 与工具清单缓存一起生效）。 */
   disabledTools?: string[];
+  /** 最近一次连接测试状态（设置页测试按钮维护）。 */
+  lastTestStatus?: McpTestResult['status'] | 'testing';
+  /** 最近一次失败原因（人类可读，不含密钥/env 值）。 */
+  lastTestError?: string;
+  /** 最近一次测试完成时间（ms）。 */
+  lastTestAt?: number;
+  /** 最近一次成功测试缓存到的工具清单。 */
+  tools?: McpToolInfo[];
 }
 
 /** 视觉 MCP 引擎目标：引擎 + 模型名单（支持 `*` 通配；空名单 = 该引擎全部模型）。
@@ -906,6 +986,33 @@ export interface VisionTarget {
 }
 
 /** 视觉 MCP（Vision Bridge）配置 —— 全按用户配置执行，不做模型能力自动猜测。 */
+/** 文档附件处理模式：auto = 按引擎/模型能力自动判定；native = 强制走引擎
+ *  原生附件通道；extract = 强制客户端本地提取文本后发送。 */
+export type DocumentAttachmentMode = 'auto' | 'native' | 'extract';
+
+/** 模型级文档附件覆盖：优先于自动识别与引擎通道默认值。 */
+export interface DocumentModelOverride {
+  engine: EngineId;
+  /** 模型 slug 或通配模式（如 kimi-k3* / provider/model-*）。 */
+  modelPattern: string;
+  /** native = 强制不提取；extract = 强制本地提取。 */
+  mode: 'native' | 'extract';
+  /** 可选限定扩展名（小写、含点，如 ['.pdf','.docx']）；空 = 该引擎全部原生文档类型。 */
+  extensions?: string[];
+}
+
+/** 文档附件处理配置。只有引擎协议层有原生文档通道的组合才需要这些开关：
+ *  Kimi KAP（全部 Office/PDF 上传）与 opencode（PDF file part）。其余引擎
+ *  当前只能发送路径，模型能力再强也会走本地文本提取。 */
+export interface DocumentAttachmentSettings {
+  /** Kimi KAP 通道默认策略（无模型级能力元数据，auto = 信任 KAP 原生上传）。 */
+  kimiKap: DocumentAttachmentMode;
+  /** opencode PDF 默认策略（auto = 有 catalog 能力元数据就自动判定，缺省信任原生）。 */
+  opencodePdf: DocumentAttachmentMode;
+  /** 模型级覆盖（按 engine + modelPattern 匹配，优先于上面两个默认值）。 */
+  overrides: DocumentModelOverride[];
+}
+
 export interface VisionSettings {
   /** 总开关（默认关）：开 = 按 targets 挂载 MCP + 命中模型自动转写。 */
   enabled: boolean;
@@ -1055,6 +1162,12 @@ export interface CodexConfigSnapshot {
   providers: CodexConfigProvider[];
   /** model_catalog_json 里声明的模型目录（存在且可解析时）。 */
   catalogModels?: CodexCatalogModel[];
+  /** config.toml [features] multi_agent_v2（缺省 false；true = 全局强制 v2）。 */
+  multiAgentV2?: boolean;
+  /** config.toml [features] multi_agent（Collab，v1 工具面；缺省 true）。 */
+  multiAgent?: boolean;
+  /** config.toml [agents] enabled（缺省 true；false = 多代理整体关闭）。 */
+  agentsEnabled?: boolean;
   /** config.toml 的 model_catalog_json 原始引用（相对路径相对 home 解析；
    *  directExposureCatalog 补丁用）。 */
   catalogRef?: string;
@@ -1072,6 +1185,9 @@ export interface CodexCatalogModel {
   /** 支持的思考深度档位（按 catalog 声明顺序）。 */
   efforts?: string[];
   defaultEffort?: string;
+  /** 模型目录声明的新会话 multi-agent 版本：v2/v1/off（catalog 原值
+   *  v1/v2/disabled 归一化后存储）。 */
+  multiAgentVersion?: CodexMultiAgentVersion;
 }
 
 /** opencode `GET /config/providers` 归一化后的单个模型条目。
@@ -1508,6 +1624,8 @@ export interface AppSettings {
   pet: PetMode;
   /** 萌宠窗上次拖动/吸附的位置（绝对屏幕坐标；undefined = 用默认右下角）。 */
   petPos?: { x: number; y: number };
+  /** 文档附件处理策略（能力判定 + 用户覆盖 + 失败负缓存）。 */
+  documentAttachments: DocumentAttachmentSettings;
   /** 视觉 MCP（Vision Bridge）：给纯文本模型提供图片转写能力。启用后：
    *  勾选引擎的会话发图片附件时自动先经视觉模型（默认 MiniMax-M3）转写为
    *  文字描述再发给引擎；同时把 cyberslots-vision MCP server 注入勾选引擎
@@ -1568,6 +1686,12 @@ export interface AppSettings {
   /** 程序日志保留时长（天）：早于该时长的 main-/renderer- 分片在启动与
    *  设置变更时自动清理，避免占用过多磁盘空间。默认 14，范围 1–365。 */
   logRetentionDays: number;
+  /** 主窗口上次正常尺寸/位置（undefined = 首启用默认）。 */
+  windowBounds?: WindowBounds;
+  /** 全局界面缩放（Ctrl/Cmd +/-/0 调整；undefined = 100%）。 */
+  zoomFactor?: number;
+  /** 开机自启（仅打包后的 Windows/macOS 生效）。 */
+  openAtLogin?: boolean;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */

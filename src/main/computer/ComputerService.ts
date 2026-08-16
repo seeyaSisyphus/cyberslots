@@ -137,7 +137,21 @@ export class ComputerService {
     sessionId: string;
   }) => Promise<{ ok: true } | { ok: false; error: string }>;
 
-  constructor(private readonly settings: SettingsStore) {}
+  constructor(private readonly settings: SettingsStore) {
+    // 侧车意外退出（非 stop() 主动关停）→ 状态归 error、释放桌面占用；
+    // 下一次 execute() 会走 ensure() 自动重拉。
+    this.host.setExitHook?.(() => this.onHostGone());
+  }
+
+  /** 侧车意外退出钩子：与 BrowserService.onChromeGone 同语义。 */
+  private onHostGone(): void {
+    log.warn('computer', 'desktop sidecar exited; will auto-relaunch on next call', {});
+    this.releaseOwner('侧车退出');
+    this.lastVerifySample = undefined;
+    if (this.status === 'running') this.status = 'error';
+    this.error = '桌面侧车已退出，下一次调用将自动重启';
+    this.pushState();
+  }
 
   attach(target: WebContents): void {
     this.target = target;
@@ -216,6 +230,11 @@ export class ComputerService {
     if (!sessionId) return;
     if (this.ownerSessionId === sessionId) this.releaseOwner('会话关闭');
     this.grants.deleteSession(sessionId);
+    try {
+      rmSync(join(this.mcpDir(), `claude-mcp-${sessionId}.json`), { force: true });
+    } catch {
+      /* 忽略 */
+    }
     this.pushState();
   }
 
@@ -468,6 +487,9 @@ export class ComputerService {
     let error: string | undefined;
     let acting = false;
     try {
+      // 双保险（同 BrowserService.execute 的 CDP 活性检查）：status 还挂着
+      // running 但侧车进程已死（钩子竞态/漏投）时，这里也能当场自愈。
+      if (this.status === 'running' && !this.host.running) this.onHostGone();
       if (this.status !== 'running') await this.ensure();
       if (this.status !== 'running') {
         error = `受管桌面未就绪：${this.error ?? this.status}`;

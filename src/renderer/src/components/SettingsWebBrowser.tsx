@@ -12,7 +12,7 @@ import { useEffect, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 
 import type { AppSettings } from '@shared/types';
-import type { WebBrowserSettings, WebOwnershipRule, WebPasswordSnapshot, WebViewportPreset } from '@shared/webBrowser';
+import type { WebBrowserSettings, WebOwnershipRule, WebPasswordSnapshot, WebPermission, WebPermissionPolicy, WebViewportPreset } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -30,6 +30,16 @@ const MONO_INPUT_CLS =
 const SELECT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none';
 const ROW_DEL_CLS =
   'flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-err';
+
+/** 权限设置行（§7.4）：常见浏览器权限的 allow/deny/ask 三态。 */
+const PERMISSION_ROWS: { id: WebPermission; labelKey: 'webPermGeolocation' | 'webPermNotifications' | 'webPermMedia' | 'webPermPointerLock' | 'webPermFullscreen' | 'webPermOpenExternal' }[] = [
+  { id: 'geolocation', labelKey: 'webPermGeolocation' },
+  { id: 'notifications', labelKey: 'webPermNotifications' },
+  { id: 'media', labelKey: 'webPermMedia' },
+  { id: 'pointerLock', labelKey: 'webPermPointerLock' },
+  { id: 'fullscreen', labelKey: 'webPermFullscreen' },
+  { id: 'openExternal', labelKey: 'webPermOpenExternal' },
+];
 
 /** 1–20 数字输入：草稿态 blur/Enter 提交，非法输入回退当前值（同 engineTurnTimeout 模式）。 */
 function LimitField({ label, value, onCommit }: { label: string; value: number; onCommit: (n: number) => void }): JSX.Element {
@@ -127,6 +137,27 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
               ]}
               onChange={(v) => patch({ urlOpenPreference: v as WebBrowserSettings['urlOpenPreference'] })}
             />
+          </div>
+        </div>
+
+        <div className="mt-3 rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('webSecPermissions')}</div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSecPermissionsHint')}</div>
+          <div className="mt-2 space-y-2">
+            {PERMISSION_ROWS.map((row) => (
+              <div key={row.id} className="flex items-center justify-between gap-3">
+                <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft">{t(row.labelKey)}</span>
+                <Segmented
+                  value={browser.permissions?.[row.id] ?? 'ask'}
+                  options={[
+                    { id: 'allow', label: t('webPermAllow') },
+                    { id: 'ask', label: t('webPermAsk') },
+                    { id: 'deny', label: t('webPermDeny') },
+                  ]}
+                  onChange={(v) => patch({ permissions: { ...(browser.permissions ?? {}), [row.id]: v as WebPermissionPolicy } })}
+                />
+              </div>
+            ))}
           </div>
         </div>
       </Section>

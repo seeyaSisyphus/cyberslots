@@ -8,6 +8,7 @@ import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
 
+import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -17,6 +18,7 @@ import type {
   CompatAuditSnapshot,
   ContextFallbackRule,
   CronTask,
+  DiffComment,
   KimiConfigModel,
   EngineConfigsSnapshot,
   EngineEvent,
@@ -27,6 +29,7 @@ import type {
   OpencodeCatalog,
   OmpCatalog,
   PermissionMode,
+  PromptOrigin,
   QueuedMessage,
   SessionMeta,
   SlashCommandInfo,
@@ -36,6 +39,8 @@ import type {
   WorkspaceInfo,
 } from '@shared/types';
 import type { SessionCreateRequest, OpenerAvailability } from '@shared/ipc';
+import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
+import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import {
@@ -155,7 +160,21 @@ interface ChatState {
    *  消息流末尾据此显示「正在转写图片 done/total」而非干巴巴的 Working…。
    *  text/imageIndex：视觉模型流式输出的实时快照（第 imageIndex 张图已累计
    *  的完整文本，0 基），消息流末尾滚动预览（用户知情）。 */
-  visionProgress: Record<string, { done: number; total: number; startedAt: number; imageIndex?: number; text?: string } | undefined>;
+  visionProgress: Record<
+    string,
+    | {
+        done: number;
+        total: number;
+        startedAt: number;
+        currentDone?: number;
+        currentTotal?: number;
+        historyDone?: number;
+        historyTotal?: number;
+        imageIndex?: number;
+        text?: string;
+      }
+    | undefined
+  >;
   /** 中止请求在途标记 — 点击停止后到引擎确认中断期间，按钮显示进行中态。 */
   cancelling: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
@@ -188,9 +207,11 @@ interface ChatState {
   planDismissed: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的变更栏签名（清单内容快照）；清单真正更新后自动恢复显示。localStorage 持久。 */
   dismissedChanges: Record<string, string | undefined>;
+  /** 会话 → diff 行批注（评审意见 + 是否已发回 agent）。localStorage 持久。 */
+  diffComments: Record<string, DiffComment[]>;
   /** 会话 → 待右侧打开的文件预览（AI 正文文件 chip 点击；nonce 驱动重复点击）。
    *  ChatView 只负责开 files tab（不清除），WorkspacePanel 消费后清除。 */
-  pendingFilePreview: Record<string, { path: string; nonce: number } | undefined>;
+  pendingFilePreview: Record<string, { path: string; nonce: number; line?: number } | undefined>;
   /** 会话 → 待右侧变更面板打开的 diff（编辑工具卡点击；nonce 驱动重复点击）。
    *  ChatView 只负责开 changes tab（不清除），WorkspacePanel 消费后清除。 */
   pendingChangePreview: Record<string, { path: string; nonce: number } | undefined>;
@@ -203,6 +224,14 @@ interface ChatState {
   codexCatalog: CodexCatalogModel[];
   /** ~/.codex/config.toml 的 model_reasoning_effort（codex 全局默认档）。 */
   codexDefaultEffort?: string;
+  /** ~/.codex/config.toml 的默认 model（swarm 版本预测 fallback 用）。 */
+  codexDefaultModel?: string;
+  /** codex [features] multi_agent_v2（config 级 v2 强开）。 */
+  codexMultiAgentV2?: boolean;
+  /** codex [features] multi_agent（Collab，v1 工具面）。 */
+  codexMultiAgentCollab?: boolean;
+  /** codex [agents] enabled（false = 多代理整体关闭）。 */
+  codexAgentsEnabled?: boolean;
   /** kimi config.toml 模型条目（含思考档位元数据；思考深度选择器用）。 */
   kimiModels: KimiConfigModel[];
   /** claude 自定义模型别名显示名（~/.claude settings env 推导；模型选择器用）。 */
@@ -294,8 +323,16 @@ interface ChatState {
   dismissPlan(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的变更栏（记录当前清单签名；清单内容变化后自动恢复显示）。 */
   dismissChanges(sessionId: string, signature: string): void;
+  /** 在变更 diff 的某行添加批注（line=0 表示文件级）。 */
+  addDiffComment(sessionId: string, path: string, line: number, body: string): void;
+  /** 删除单条 diff 批注。 */
+  deleteDiffComment(sessionId: string, id: string): void;
+  /** 批注成功进入发送管线/队列后标记为已发送。 */
+  markDiffCommentsSent(sessionId: string, ids: string[]): void;
+  /** 清除某文件已发送的批注（保留未发送批注）。 */
+  clearSentDiffComments(sessionId: string, path: string): void;
   /** AI 正文文件 chip 点击 → 右侧 files tab 打开该文件预览（仅 work 会话；相对路径按 cwd 拼绝对）。 */
-  requestFilePreview(sessionId: string, rawPath: string): void;
+  requestFilePreview(sessionId: string, rawPath: string, line?: number): void;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string): void;
   forkToEngine(id: string, engine: SessionMeta['engine']): Promise<void>;
@@ -314,6 +351,7 @@ interface ChatState {
     enginePrefix?: string,
     selections?: ChatSelection[],
     webDebugCard?: WebDebugCard,
+    origin?: PromptOrigin,
   ): Promise<void>;
   /** 赛马结果汇报：向宿主对话发一条特殊 user 消息（UI 渲染为卡片），
    *  同时把完整赛马结果（最终方案 + 执行结果）发给引擎，使 AI 上下文
@@ -336,6 +374,8 @@ interface ChatState {
   clearSelections(sessionId: string): void;
   cancel(): Promise<void>;
   cancelSession(sessionId: string): Promise<void>;
+  /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
+  skipHistoryVision(sessionId: string): Promise<void>;
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
   setModel(modelId: string): Promise<void>;
@@ -505,6 +545,49 @@ function readChangesDismissed(): Record<string, string | undefined> {
 function persistChangesDismissed(value: Record<string, string | undefined>): void {
   try {
     localStorage.setItem(CHANGES_DISMISS_KEY, JSON.stringify(value));
+  } catch {
+    // 存储不可用时静默降级 — 仅本次运行内生效。
+  }
+}
+
+/** diff 行批注的 localStorage 键（按会话 id 键控；localStorage 大小有上限，
+ *  仅保留 JSON 文本，长会话手动清理已发送批注即可）。 */
+const DIFF_COMMENTS_KEY = 'cs.diffComments.v1';
+
+function readDiffComments(): Record<string, DiffComment[]> {
+  try {
+    const raw = localStorage.getItem(DIFF_COMMENTS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, DiffComment[]> = {};
+    for (const [sessionId, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      const comments: DiffComment[] = [];
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue;
+        const c = item as Record<string, unknown>;
+        if (typeof c.id !== 'string' || typeof c.path !== 'string' || typeof c.line !== 'number' || typeof c.body !== 'string') continue;
+        comments.push({
+          id: c.id,
+          path: c.path,
+          line: c.line,
+          body: c.body,
+          createdAt: typeof c.createdAt === 'number' ? c.createdAt : Date.now(),
+          sentAt: typeof c.sentAt === 'number' ? c.sentAt : undefined,
+        });
+      }
+      out[sessionId] = comments;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function persistDiffComments(value: Record<string, DiffComment[]>): void {
+  try {
+    localStorage.setItem(DIFF_COMMENTS_KEY, JSON.stringify(value));
   } catch {
     // 存储不可用时静默降级 — 仅本次运行内生效。
   }
@@ -695,7 +778,10 @@ function buildWebAnnotationMessage(items: WebAnnotation[], zh: boolean): string 
     L.push(`Request: ${a.instruction}`);
     if (a.selector) L.push(`Target: ${a.selector}`);
     if (a.componentPath) L.push(`Component: ${a.componentPath}`);
+    if (a.framePath?.length) L.push(`Frame: ${a.framePath.join(' > ')}`);
+    if (a.shadowPath?.length) L.push(`Shadow: ${a.shadowPath.join(' > ')}`);
     if (a.componentSource) L.push(`Source: ${a.componentSource}`);
+    if (a.microApp?.name || a.microApp?.url) L.push(`MicroApp: ${a.microApp.name} (${a.microApp.url})`);
     L.push(`Page: ${a.title || a.url} — ${a.url}${ownershipTag(a)}`);
     L.push(`Viewport: ${a.viewport.width}×${a.viewport.height} @${a.viewport.dpr}x; Scroll: ${a.scroll.x},${a.scroll.y}`);
     if (a.selector || a.region) L.push(`Box: ${Math.round(a.box.x)},${Math.round(a.box.y)} ${Math.round(a.box.width)}×${Math.round(a.box.height)} (CSS px)`);
@@ -796,6 +882,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   snoozedDecisions: {},
   planDismissed: readPlanDismissed(),
   dismissedChanges: readChangesDismissed(),
+  diffComments: readDiffComments(),
   pendingFilePreview: {},
   pendingChangePreview: {},
   searchHighlight: null,
@@ -803,6 +890,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   sidebarSearchOpen: false,
   codexCatalog: [],
   codexDefaultEffort: undefined,
+  codexDefaultModel: undefined,
+  codexMultiAgentV2: undefined,
+  codexMultiAgentCollab: undefined,
+  codexAgentsEnabled: undefined,
   kimiModels: [],
   claudeModelLabels: null,
   opencodeCatalog: null,
@@ -866,6 +957,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({
         codexCatalog: snap.codex.catalogModels ?? [],
         codexDefaultEffort: snap.codex.reasoningEffort,
+        codexDefaultModel: snap.codex.model,
+        codexMultiAgentV2: snap.codex.multiAgentV2,
+        codexMultiAgentCollab: snap.codex.multiAgent,
+        codexAgentsEnabled: snap.codex.agentsEnabled,
         kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
         claudeModelLabels: snap.claude.modelLabels ?? null,
         // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
@@ -979,7 +1074,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 内置浏览器：视图状态分桶推送 + 批注提交 + view 内白名单快捷键。
     webEventUnsubscribe?.();
     webEventUnsubscribe = window.cyberslots.onWebEvent((state) => {
-      set((s) => ({ webViews: { ...s.webViews, [state.sessionId]: state } }));
+      set((s) => {
+        const prev = s.webViews[state.sessionId];
+        const panel = s.rightPanels[state.sessionId];
+        let rightPanels = s.rightPanels;
+        // 弹出/回嵌联动右侧面板：弹出时收起，回嵌后重新展开（仅 web tab）。
+        if (panel?.activeTab === 'web' && prev?.popped !== state.popped) {
+          if (state.popped && panel.open) {
+            rightPanels = { ...rightPanels, [state.sessionId]: { ...panel, open: false } };
+          } else if (!state.popped && !panel.open && state.status !== 'off') {
+            rightPanels = { ...rightPanels, [state.sessionId]: { ...panel, open: true } };
+          }
+        }
+        return { webViews: { ...s.webViews, [state.sessionId]: state }, rightPanels };
+      });
     });
     webAnnotationUnsubscribe?.();
     webAnnotationUnsubscribe = window.cyberslots.onWebAnnotation((evt) => {
@@ -1448,7 +1556,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       items.map(async (a) => {
         if (!a.selector) return { a, alive: false };
         try {
-          return { a, alive: await window.cyberslots.webAnnotateProbe(sessionId, a.selector) };
+          return { a, alive: await window.cyberslots.webAnnotateProbe(sessionId, a.selector, a.framePath, a.shadowPath) };
         } catch {
           return { a, alive: false };
         }
@@ -1548,7 +1656,53 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ dismissedChanges: next });
   },
 
-  requestFilePreview(sessionId, rawPath) {
+  addDiffComment(sessionId, path, line, body) {
+    const text = body.trim();
+    if (!text) return;
+    const comment: DiffComment = {
+      id: crypto.randomUUID(),
+      path,
+      line: Math.max(0, Math.round(line)),
+      body: text,
+      createdAt: Date.now(),
+    };
+    const next: Record<string, DiffComment[]> = {
+      ...get().diffComments,
+      [sessionId]: [...(get().diffComments[sessionId] ?? []), comment],
+    };
+    persistDiffComments(next);
+    set({ diffComments: next });
+  },
+
+  deleteDiffComment(sessionId, id) {
+    const next: Record<string, DiffComment[]> = {
+      ...get().diffComments,
+      [sessionId]: (get().diffComments[sessionId] ?? []).filter((c) => c.id !== id),
+    };
+    persistDiffComments(next);
+    set({ diffComments: next });
+  },
+
+  markDiffCommentsSent(sessionId, ids) {
+    const idSet = new Set(ids);
+    const next: Record<string, DiffComment[]> = {
+      ...get().diffComments,
+      [sessionId]: (get().diffComments[sessionId] ?? []).map((c) => (idSet.has(c.id) && !c.sentAt ? { ...c, sentAt: Date.now() } : c)),
+    };
+    persistDiffComments(next);
+    set({ diffComments: next });
+  },
+
+  clearSentDiffComments(sessionId, path) {
+    const next: Record<string, DiffComment[]> = {
+      ...get().diffComments,
+      [sessionId]: (get().diffComments[sessionId] ?? []).filter((c) => c.path !== path || !c.sentAt),
+    };
+    persistDiffComments(next);
+    set({ diffComments: next });
+  },
+
+  requestFilePreview(sessionId, rawPath, line) {
     const meta = get().sessions.find((m) => m.id === sessionId);
     // 非 work 会话没有文件面板 — chip 仅作展示，点击无动作。
     if (!meta || meta.chatMode !== 'work') return;
@@ -1561,7 +1715,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           rlog.info('chat', 'file preview skipped: path not found in workspace', { sessionId, rawPath });
           return;
         }
-        set((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: { path, nonce: Date.now() } } }));
+        set((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: { path, nonce: Date.now(), ...(line ? { line } : {}) } } }));
       })
       .catch((err) => rlog.error('chat', 'fsResolve ipc failed', { sessionId }, err));
   },
@@ -1652,7 +1806,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections);
   },
 
-  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard) {
+  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user') {
     const { swarmBoost, efforts } = get();
     // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
     // 才点的停止残留标记，误伤下个正常回合的队列派发。
@@ -1664,18 +1818,42 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // enginePrefix（如 sidechat 只读指令）优先于 swarm 前缀，且不入气泡。
     // 原生 swarm 会话（kimi KAP）不叠加提示词前缀 — swarm_mode 由引擎
     // 强制，再拼引导语只会污染提问。
-    const nativeSwarm = !!get().sessions.find((m) => m.id === sessionId)?.capabilities?.swarm;
-    const sessionEngine = get().sessions.find((m) => m.id === sessionId)?.engine;
-    // codex multi-agent v2：协作工具是 collab spawn_agent / send_message，
-    // 引导语用它的语义，别拿 kimi 的 AgentSwarm 工具名误导模型。
-    const swarmPrefix = sessionEngine === 'codex'
-      ? `请优先使用 spawn_agent 并行委派子代理拆解与执行以下任务（可并行的子任务尽量拆给多个子代理同时做，再用 wait 汇总结果）：\n${text}`
-      : `请优先使用 AgentSwarm 并行子代理拆解与执行以下任务（可并行的子任务尽量委派给子代理）：\n${text}`;
+    const sessionMeta = get().sessions.find((m) => m.id === sessionId);
+    const nativeSwarm = !!sessionMeta?.capabilities?.swarm;
+    const sessionEngine = sessionMeta?.engine;
+    // codex：先按 config feature/agents、会话粘性、当前模型目录解析出实际
+    // 生效的 multi-agent 版本（v2/v1/off），再选择对应的协作工具提示词。
+    // 其余引擎走各自真实工具面（claude=Agent、omp=task batch、opencode=task），
+    // kimi KAP 原生 swarm 不叠加提示词；antigravity 保持冻结前行为。
+    const codexMultiAgentVersion = sessionEngine === 'codex'
+      ? resolveCodexMultiAgentVersion({
+          config: {
+            multiAgentV2: get().codexMultiAgentV2,
+            multiAgent: get().codexMultiAgentCollab,
+            agentsEnabled: get().codexAgentsEnabled,
+          },
+          modelId: sessionMeta?.modelId || get().ui[sessionId]?.models?.current || get().codexDefaultModel || '',
+          catalogModels: get().codexCatalog,
+          sessionVersion: sessionMeta?.codexMultiAgentVersion,
+        })
+      : 'v1';
+    const swarmPrompt = sessionEngine ? buildSwarmPrompt(sessionEngine, text, codexMultiAgentVersion) : text;
     const finalText = enginePrefix
       ? `${enginePrefix}\n\n${text}`
       : swarmBoost && !nativeSwarm
-        ? swarmPrefix
+        ? swarmPrompt
         : text;
+    // 自动化来源先过渲染层安全门：running/awaiting 时不直接投递，转排队等
+    // 回合/审批结束后再发（避免先插乐观气泡又被主进程安全门撤回）。starting
+    // 不拦截 —— 主进程 prompt 会等启动完成后投递，这里排队反而会滞留到
+    // 下个 turn.ended。
+    if (origin === 'auto') {
+      const status = get().sessions.find((m) => m.id === sessionId)?.status;
+      if (status === 'running' || status === 'awaiting') {
+        get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
+        return;
+      }
+    }
     const userMsg: UnifiedMessage = {
       kind: 'user',
       id: crypto.randomUUID(),
@@ -1734,6 +1912,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         attachments,
         effort: effectiveEffort && effectiveEffort.explicit ? effectiveEffort.value : undefined,
         userMessageId: userMsg.id,
+        origin,
       }).catch((err) => {
         // workspaceTrust 卡口兜底（历史会话懒唤醒触发）：撤回乐观气泡，
         // 弹信任框，确认信任后整体重发本条（避免重复消息）。
@@ -1745,9 +1924,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
             useTrustStore.getState().requestTrust({
               engine: m.engine,
               cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections),
+              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, undefined, origin),
             });
           }
+          return;
+        }
+        // 主进程安全门复验拦截（转写/启动期间会话变忙）：撤回乐观气泡，
+        // 转入同一 FIFO 队列，等空闲后自动补发 —— 自动消息不丢也不硬闯。
+        if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED) && origin === 'auto') {
+          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
+          schedulePersist(get, sessionId);
+          get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
           return;
         }
         // superseded（agy 并发总闸拒绝）由调用方按场景静默吞（catchAutoResume），
@@ -1763,6 +1950,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async sendRaceResult(sessionId, result) {
+    // 赛马结果回流属于程序代发：宿主会话忙碌/等审批时不硬闯，抛哨兵
+    // 错误让 raceStore 走既有降级公告（不留下「未发送的结果卡」）。
+    const hostStatus = get().sessions.find((m) => m.id === sessionId)?.status;
+    if (hostStatus === 'running' || hostStatus === 'awaiting') {
+      throw new Error(`${AUTOMATED_PROMPT_BLOCKED}:${hostStatus}`);
+    }
     const lang = (get().settings?.language ?? 'zh') as 'zh' | 'en';
     const auditSummary = result.auditPassed
       ? (lang === 'zh' ? '审计通过' : 'Audit passed')
@@ -1815,7 +2008,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         sessionId,
         text: engineText,
         userMessageId: userMsg.id,
+        origin: 'auto',
       }).catch((err) => {
+        // 主进程复验仍被安全门拦截：撤回未送达的结果卡，再交给调用方降级公告。
+        if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED)) {
+          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
+          schedulePersist(get, sessionId);
+        }
         rlog.error('chat', 'sendRaceResult prompt failed', { sessionId, raceId: result.raceId }, err);
         throw err;
       });
@@ -1842,7 +2041,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (continueSessionId) {
       const meta = get().sessions.find((m) => m.id === continueSessionId);
       if (meta?.raceId) void window.cyberslots.raceResume(meta.raceId);
-      else void get().sendPromptTo(continueSessionId, '继续').catch(catchAutoResume(continueSessionId, 'manual-switch'));
+      else void get().sendPromptTo(continueSessionId, '继续', undefined, undefined, undefined, undefined, 'auto').catch(catchAutoResume(continueSessionId, 'manual-switch'));
     }
     return res;
   },
@@ -1929,6 +2128,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
           );
           clearCancelling(set, sessionId);
         }, 15_000),
+      );
+    }
+  },
+
+  async skipHistoryVision(sessionId) {
+    try {
+      await window.cyberslots.sessionVisionSkipHistory(sessionId);
+    } catch (err) {
+      // 跳过请求失败要显性化；历史批若还在跑，按钮仍可再次点击。
+      const emsg = err instanceof Error ? err.message : String(err);
+      announceSystem(
+        sessionId,
+        (get().settings?.language ?? 'zh') === 'zh'
+          ? `⚠ 跳过历史图片转写失败：${emsg}`
+          : `⚠ Failed to skip history image transcription: ${emsg}`,
       );
     }
   },
@@ -2348,6 +2562,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
+      diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
       sidechats: Object.fromEntries(
         Object.entries(s.sidechats).map(([k, v]) => [k, k === id ? undefined : v?.filter((x) => x !== id)]),
       ),
@@ -2355,6 +2570,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }));
     persistPlanDismissed(get().planDismissed);
     persistChangesDismissed(get().dismissedChanges);
+    persistDiffComments(get().diffComments);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
     persistLastRun.delete(id);
@@ -2537,6 +2753,8 @@ function catchAutoResume(sessionId: string, where: string): (e: unknown) => void
   return (e) => {
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes('superseded')) return;
+    // 安全门拦截已在 sendPromptTo 内撤回气泡并转队列，不是失败。
+    if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) return;
     rlog.warn('chat', `agy auto-resume rejected (${where})`, { sessionId, err: msg });
   };
 }
@@ -2680,7 +2898,7 @@ async function autoSwitchAgy(get: GetFn, sessionId: string, reason: 'exhausted' 
             ? `🔀 额度耗尽，已自动切换账号：${from} → ${target.email}，正在继续任务…`
             : `🔀 Quota exhausted — switched account automatically: ${from} → ${target.email}, resuming the task…`,
         );
-        void get().sendPromptTo(sessionId, '继续').catch(catchAutoResume(sessionId, 'auto-switch'));
+        void get().sendPromptTo(sessionId, '继续', undefined, undefined, undefined, undefined, 'auto').catch(catchAutoResume(sessionId, 'auto-switch'));
       }
     } else if (!meta.raceId) {
       // 主动预切：赛马靠编排器下一回合自然用新号，不插播公告；普通会话公告一条。
@@ -2973,6 +3191,10 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
             [sessionId]: {
               done: event.done,
               total: event.total,
+              currentDone: event.currentDone ?? prev?.currentDone,
+              currentTotal: event.currentTotal ?? prev?.currentTotal,
+              historyDone: event.historyDone ?? prev?.historyDone,
+              historyTotal: event.historyTotal ?? prev?.historyTotal,
               startedAt,
               imageIndex: event.imageIndex ?? prev?.imageIndex,
               text: event.text ?? prev?.text,
@@ -3214,7 +3436,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
             if (errMsg) agyRetryRecoveryMark.set(sessionId, errMsg.id);
             // adapter 并发总闸可能拒掉这次「继续」（superseded）；静默吞掉 ——
             // 原回合的正当路径（切号/补跑）会接回，不丢任务。
-            void get().sendPromptTo(sessionId, '继续').catch(catchAutoResume(sessionId, 'non-quota-retry'));
+            void get().sendPromptTo(sessionId, '继续', undefined, undefined, undefined, undefined, 'auto').catch(catchAutoResume(sessionId, 'non-quota-retry'));
           }, 1500 + Math.floor(Math.random() * 1000));
           agyAutoRetryTimers.set(sessionId, timer);
         }
@@ -3555,7 +3777,19 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
   const [next] = queue.splice(idx, 1);
   set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
   scheduleOutboxPersist(get);
-  setTimeout(() => void get().sendPromptTo(sessionId, next!.text, next!.attachments, undefined, next!.selections), 500);
+  setTimeout(
+    () =>
+      void get().sendPromptTo(
+        sessionId,
+        next!.text,
+        next!.attachments,
+        undefined,
+        next!.selections,
+        undefined,
+        next!.source === 'cron' || next!.source === 'auto' ? 'auto' : 'user',
+      ),
+    500,
+  );
 }
 
 /** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */

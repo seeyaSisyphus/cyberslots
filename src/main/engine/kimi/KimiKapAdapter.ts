@@ -155,6 +155,9 @@ interface ActivePrompt {
 }
 
 export class KimiKapAdapter implements EngineAdapter {
+  /** KAP 协议层：非图片附件统一走 POST /files 上传 + {type:'file'} 原生
+   *  附件块，PDF/Word/Excel 由服务端/模型决定如何消费，客户端不再重复抽文本。 */
+  readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);
   private server: KapServerInfo | undefined;
   private ws: WebSocket | undefined;
   private sessionId = '';
@@ -1871,6 +1874,10 @@ function guessMime(path: string): string {
       '.json': 'application/json',
       '.csv': 'text/csv',
       '.pdf': 'application/pdf',
+      '.doc': 'application/msword',
+      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.xls': 'application/vnd.ms-excel',
+      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       '.html': 'text/html',
       '.xml': 'application/xml',
     }[ext] ??

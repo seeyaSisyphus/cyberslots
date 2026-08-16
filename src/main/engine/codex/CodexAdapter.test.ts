@@ -56,6 +56,41 @@ describe('CodexAdapter 子代理事件分流', () => {
     void adapter.dispose();
   });
 
+  it('v2 专有协作工具回填实际 multi-agent 版本（send_message → v2）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c1', tool: 'send_message', status: 'inProgress', receiverThreadIds: [] },
+    });
+    const patch = events.find((e) => e.type === 'session.meta' && e.patch.codexMultiAgentVersion === 'v2');
+    expect(patch).toBeTruthy();
+    void adapter.dispose();
+  });
+
+  it('v1 专有协作工具回填实际 multi-agent 版本（close_agent → v1）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c1', tool: 'close_agent', status: 'inProgress', receiverThreadIds: [] },
+    });
+    const patch = events.find((e) => e.type === 'session.meta' && e.patch.codexMultiAgentVersion === 'v1');
+    expect(patch).toBeTruthy();
+    void adapter.dispose();
+  });
+
+  it('spawn_agent 两版共用，不参与 multi-agent 版本回填', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c1', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-9'] },
+    });
+    expect(events.some((e) => e.type === 'session.meta' && e.patch.codexMultiAgentVersion)).toBe(false);
+    void adapter.dispose();
+  });
+
   it('spawn_agent collab item 直接开卡，不落通用 "Agent spawn_agent" 行', () => {
     const { adapter, as, events } = makeAdapter();
     as.onNotification('item/started', {

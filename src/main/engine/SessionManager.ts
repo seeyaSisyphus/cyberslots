@@ -54,8 +54,12 @@ import { routeSlashPrompt } from '../slash/slashService';
 import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs } from '../extension/mcpProjection';
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
 import { buildInitialContextSeed, mergeSystemPrompt } from './systemPromptSeed';
-import { collectImagePaths, degradeOnDeadline, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
+import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from './automatedPromptGuard';
+import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
+import { documentExtension, enrichTextWithDocuments } from './documents';
+import { resolveNativeDocumentExtensions } from './documentPolicy';
+import { documentFailureCache } from './documentFailureCache';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
 import { serializeHistory } from './historySeed';
 
@@ -112,6 +116,8 @@ export class SessionManager {
   private readonly changes = new ChangeTracker();
   /** 内部事件订阅（赛马编排器观察 turn.ended 等，与 renderer 转发并行）。 */
   private readonly localListeners = new Map<string, Set<(event: EngineEvent) => void>>();
+  /** 会话元数据变更监听（托盘菜单刷新等低频主进程观察者）。 */
+  private readonly metaListeners = new Set<() => void>();
   /** 主进程侧「当前回合助手正文」缓冲（供赛马角色产物交接；renderer
    *  持久化有防抖延迟，主进程不能依赖磁盘文件的即时性）。 */
   private readonly turnText = new Map<string, string>();
@@ -283,15 +289,47 @@ export class SessionManager {
     return this.settings.get().vision.targets.find((t) => t.engine === engine)?.onError ?? 'note';
   }
 
+  /** 文档附件处理计划：nativeExtensions = 可直接走引擎原生通道的扩展名；
+   *  forcedExtractExtensions = 引擎本可原生发送、但被用户配置/模型能力/
+   *  失败负缓存判定为本地提取的扩展名 —— 这类附件提取后必须从附件列表
+   *  移除，避免一边抽文本一边又把不支持的二进制原样塞给引擎。 */
+  private documentPlan(s: LiveSession): {
+    nativeExtensions: Set<string>;
+    forcedExtractExtensions: Set<string>;
+  } {
+    const engineNative = s.adapter?.nativeDocumentExtensions;
+    if (!engineNative?.size) return { nativeExtensions: new Set(), forcedExtractExtensions: new Set() };
+    const nativeExtensions = resolveNativeDocumentExtensions({
+      engine: s.meta.engine,
+      modelId: s.meta.modelId || '',
+      kimiChannel: s.meta.kimiChannel,
+      engineNativeExtensions: engineNative,
+      modelDocumentExtensions: s.adapter?.modelDocumentExtensions?.(),
+      settings: this.settings.get().documentAttachments,
+    });
+    const forcedExtractExtensions = new Set([...engineNative].filter((ext) => !nativeExtensions.has(ext)));
+    return { nativeExtensions, forcedExtractExtensions };
+  }
+
+  /** 过滤掉「本可原生发送、但策略判定改本地提取」的文档附件。 */
+  private withoutForcedExtractedDocuments(
+    attachments: string[] | undefined,
+    forcedExtractExtensions: ReadonlySet<string>,
+  ): string[] | undefined {
+    const rest = (attachments ?? []).filter((p) => !forcedExtractExtensions.has(documentExtension(p)));
+    return rest.length ? rest : undefined;
+  }
+
   /** 视觉转写发送等待上限兜底：超限解析为 fallback()（惰性 —— 降级文案/策略
    *  在触发时才计算；fallback 抛错（block 策略）转为 rejection 向上传播）。
    *  始终 race（不提前 return fallback）：p 已完成时立即取 p 的结果；
    *  ms<=0 时 setTimeout(0) 只给 p 一个微任务窗口，p 仍 pending 才降级。 */
-  private withVisionDeadline<T>(sessionId: string, deadlineAt: number, p: Promise<T>, fallback: () => T): Promise<T> {
+  private withVisionDeadline<T>(sessionId: string, deadlineAt: number, p: Promise<T>, fallback: () => T, signal?: AbortSignal): Promise<T> {
     const ms = Math.max(0, deadlineAt - Date.now());
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const task = signal ? this.abortable(signal, p) : p;
     return Promise.race([
-      p,
+      task,
       new Promise<T>((resolve, reject) => {
         timer = setTimeout(() => {
           log.warn('vision', 'vision transcription deadline exceeded, degrading', { sessionId });
@@ -307,6 +345,27 @@ export class SessionManager {
     });
   }
 
+  /** 历史图片补注等待：用户点「跳过历史转写」只中止历史批，返回 undefined
+   *  让 prompt 继续投递；总停止（promptSignal）或真实失败仍向上抛。 */
+  private async withHistoryVisionDeadline(
+    sessionId: string,
+    deadlineAt: number,
+    p: Promise<string | undefined>,
+    promptSignal: AbortSignal,
+    historySignal: AbortSignal,
+    historySkipSignal: AbortSignal,
+  ): Promise<string | undefined> {
+    try {
+      return await this.withVisionDeadline(sessionId, deadlineAt, p, () => undefined, historySignal);
+    } catch (err) {
+      if (historySkipSignal.aborted && !promptSignal.aborted) {
+        log.info('vision', 'history image transcription skipped by user', { sessionId });
+        return undefined;
+      }
+      throw err;
+    }
+  }
+
   /** 视觉转写进度跟踪器：当条消息图片与历史补注图片两批合计，经
    *  vision.progress 事件推给渲染层做状态提示（用户知情）。close() 幂等；
    *  关闭后忽略迟到 tick（deadline 降级后后台转写仍可能陆续完成）。
@@ -316,22 +375,43 @@ export class SessionManager {
   private visionProgressTracker(sessionId: string): {
     track: (batchId: string) => (done: number, total: number) => void;
     delta: (batchId: string) => (imageIndex: number, text: string) => void;
+    skip: (batchId: string) => void;
     close: () => void;
   } {
     const batches = new Map<string, { done: number; total: number }>();
+    const skipped = new Set<string>();
     let open = false;
     let closed = false;
     let lastDeltaFlush = 0;
     let pendingDelta: { imageIndex: number; text: string } | null = null;
     let deltaTimer: ReturnType<typeof setTimeout> | undefined;
-    const aggregate = (): { done: number; total: number } => {
-      let d = 0;
-      let t = 0;
-      for (const b of batches.values()) {
-        d += b.done;
-        t += b.total;
-      }
-      return { done: d, total: t };
+    const snapshot = (): {
+      done: number;
+      total: number;
+      currentDone: number;
+      currentTotal: number;
+      historyDone: number;
+      historyTotal: number;
+    } => {
+      const cur = batches.get('current');
+      const hist = batches.get('history');
+      return {
+        done: (cur?.done ?? 0) + (hist?.done ?? 0),
+        total: (cur?.total ?? 0) + (hist?.total ?? 0),
+        currentDone: cur?.done ?? 0,
+        currentTotal: cur?.total ?? 0,
+        historyDone: hist?.done ?? 0,
+        historyTotal: hist?.total ?? 0,
+      };
+    };
+    const forwardProgress = (extra?: { imageIndex?: number; text?: string }): void => {
+      if (closed || !open) return;
+      this.forward(sessionId, {
+        type: 'vision.progress',
+        active: true,
+        ...snapshot(),
+        ...(extra ?? {}),
+      });
     };
     const batchBase = (batchId: string): number => {
       let base = 0;
@@ -343,36 +423,43 @@ export class SessionManager {
     };
     const flushDelta = (): void => {
       deltaTimer = undefined;
-      if (closed || !open || !pendingDelta) {
-        pendingDelta = null;
-        return;
-      }
-      const { done, total } = aggregate();
-      this.forward(sessionId, {
-        type: 'vision.progress',
-        active: true,
-        done,
-        total,
-        imageIndex: pendingDelta.imageIndex,
-        text: pendingDelta.text,
-      });
+      if (!pendingDelta) return;
+      const extra = pendingDelta;
       pendingDelta = null;
+      if (closed || !open) return;
       lastDeltaFlush = Date.now();
+      forwardProgress({ imageIndex: extra.imageIndex, text: extra.text });
     };
     return {
       track: (batchId) => (done, total) => {
-        if (closed || total <= 0) return;
+        if (closed || total <= 0 || skipped.has(batchId)) return;
         batches.set(batchId, { done, total });
         open = true;
-        const agg = aggregate();
-        this.forward(sessionId, { type: 'vision.progress', active: true, done: agg.done, total: agg.total });
+        forwardProgress();
       },
       delta: (batchId) => (imageIndex, text) => {
-        if (closed || !open || !text) return;
+        if (closed || !open || !text || skipped.has(batchId)) return;
         pendingDelta = { imageIndex: batchBase(batchId) + imageIndex, text };
         const elapsed = Date.now() - lastDeltaFlush;
         if (elapsed >= 150) flushDelta();
         else if (!deltaTimer) deltaTimer = setTimeout(flushDelta, 150 - elapsed);
+      },
+      skip: (batchId) => {
+        if (closed) return;
+        skipped.add(batchId);
+        const had = batches.delete(batchId);
+        if (!had) return;
+        if (batches.size === 0) {
+          open = false;
+          pendingDelta = null;
+          if (deltaTimer) {
+            clearTimeout(deltaTimer);
+            deltaTimer = undefined;
+          }
+          this.forward(sessionId, { type: 'vision.progress', active: false, done: 0, total: 0 });
+          return;
+        }
+        forwardProgress();
       },
       close: () => {
         closed = true;
@@ -424,6 +511,7 @@ export class SessionManager {
     history: UnifiedMessage[],
     onProgress?: (done: number, total: number) => void,
     onDelta?: (imageIndex: number, accumulated: string) => void,
+    signal?: AbortSignal,
   ): Promise<Map<string, HistoryImageOutcome>> {
     const cfg = this.settings.get().vision;
     if (!cfg.enabled || !this.visionTools) return new Map();
@@ -437,7 +525,7 @@ export class SessionManager {
     // 会话缓存命中直接复用；未命中的才转写（含本次新出现的路径）。
     const missing = paths.filter((p) => !cache!.has(p));
     if (missing.length) {
-      const fresh = await transcribeHistoryImages(cfg, engine, modelId, missing, this.visionTools, onProgress, onDelta);
+      const fresh = await transcribeHistoryImages(cfg, engine, modelId, missing, this.visionTools, onProgress, onDelta, signal);
       for (const [p, o] of fresh) cache.set(p, o);
     }
     const out = new Map<string, HistoryImageOutcome>();
@@ -463,6 +551,7 @@ export class SessionManager {
     excludePaths?: readonly string[],
     onProgress?: (done: number, total: number) => void,
     onDelta?: (imageIndex: number, accumulated: string) => void,
+    signal?: AbortSignal,
   ): Promise<string | undefined> {
     const s = this.sessions.get(sessionId);
     if (!s) return undefined;
@@ -472,7 +561,7 @@ export class SessionManager {
     const excludeSet = excludePaths?.length ? new Set(excludePaths) : undefined;
     const paths = collectImagePaths(history).filter((p) => !this.textedImages.get(sessionId)?.has(p) && !excludeSet?.has(p));
     if (!paths.length) return undefined;
-    const descs = await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), history, onProgress, onDelta);
+    const descs = await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), history, onProgress, onDelta, signal);
     const blocks: string[] = [];
     const done: string[] = [];
     for (const p of paths) {
@@ -580,6 +669,19 @@ export class SessionManager {
    *  0↔1 跳变时才推事件，防并发路数互相提前清除。 */
   private readonly dispatchingCount = new Map<string, number>();
 
+  /** 尚未真正交到引擎的投递取消控制器（sessionId → controllers）。
+   *  prompt 的视觉转写/引擎启动/斜杠路由展开、steer 的视觉转写都属于
+   *  「投递在途」——用户点输入框中止时这些阶段没有引擎回合可 interrupt
+   * （或 interrupt 波及不到转写本身），必须由本表直接叫停；
+   *  一旦内容已发给 adapter（markPromptDispatched / steer 出口）即摘除，
+   *  交回 adapter.cancel 的回合中断路径。 */
+  private readonly pendingDispatchAborts = new Map<string, Set<AbortController>>();
+
+  /** 历史图片补注的独立取消控制器（sessionId → controllers）。
+   *  与 prompt 总停止分离：用户可只跳过历史图片转写，本次附件转写与
+   *  后续 prompt 投递照常继续。 */
+  private readonly historyVisionSkips = new Map<string, Set<AbortController>>();
+
   private dispatchingBegin(sessionId: string): void {
     const n = (this.dispatchingCount.get(sessionId) ?? 0) + 1;
     this.dispatchingCount.set(sessionId, n);
@@ -596,21 +698,147 @@ export class SessionManager {
     }
   }
 
+  private trackPendingDispatchAbort(sessionId: string, ctrl: AbortController): void {
+    let set = this.pendingDispatchAborts.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.pendingDispatchAborts.set(sessionId, set);
+    }
+    set.add(ctrl);
+  }
+
+  private untrackPendingDispatchAbort(sessionId: string, ctrl: AbortController): void {
+    const set = this.pendingDispatchAborts.get(sessionId);
+    if (!set) return;
+    set.delete(ctrl);
+    if (set.size === 0) this.pendingDispatchAborts.delete(sessionId);
+  }
+
+  /** 叫停该会话所有「尚未交到引擎」的投递（prompt/steer 的转写期）；
+   *  返回是否确有在途投递。 */
+  private abortPendingDispatches(sessionId: string): boolean {
+    const set = this.pendingDispatchAborts.get(sessionId);
+    if (!set?.size) return false;
+    log.info('session', 'aborting pending dispatch(es)', { sessionId, count: set.size });
+    for (const ctrl of set) ctrl.abort();
+    return true;
+  }
+
+  private trackHistoryVisionSkip(sessionId: string, ctrl: AbortController): void {
+    let set = this.historyVisionSkips.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.historyVisionSkips.set(sessionId, set);
+    }
+    set.add(ctrl);
+  }
+
+  private untrackHistoryVisionSkip(sessionId: string, ctrl: AbortController): void {
+    const set = this.historyVisionSkips.get(sessionId);
+    if (!set) return;
+    set.delete(ctrl);
+    if (set.size === 0) this.historyVisionSkips.delete(sessionId);
+  }
+
+  /** 仅跳过历史图片转写：本次附件转写继续，prompt 照常投递。
+   *  无在途历史转写时静默幂等（按钮只会在有历史批时出现）。 */
+  async skipHistoryVision(sessionId: string): Promise<void> {
+    const set = this.historyVisionSkips.get(sessionId);
+    if (!set?.size) return;
+    log.info('vision', 'history image transcription skip requested', { sessionId, count: set.size });
+    for (const ctrl of set) ctrl.abort();
+  }
+
+  /** 等待一个可中止的 promise：signal 一旦触发立即 reject，调用方据
+   *  signal.aborted 识别为「用户停止」而非引擎/网络错误。 */
+  private abortable<T>(signal: AbortSignal, p: Promise<T>): Promise<T> {
+    if (signal.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = (): void => {
+        reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void p.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
   /** 投递在途事件包装：cron/赛马/回退重放等主进程来源的 prompt 没有渲染层
    *  sending 标记 —— 收到消息到真正下发引擎之间隔着引擎启动与视觉转写
    *（数十秒），期间会话状态一片死寂（用户实测「还以为没触发 agent」）。
    *  进入即置位、任何出口（成功下发/报错/提前 return）清除。 */
-  async prompt(sessionId: string, text: string, attachments?: string[], effort?: string, userMessageId?: string): Promise<void> {
+  async prompt(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    effort?: string,
+    userMessageId?: string,
+    origin: PromptOrigin = 'user',
+  ): Promise<void> {
+    const ctrl = new AbortController();
+    this.trackPendingDispatchAbort(sessionId, ctrl);
+    const historySkip = new AbortController();
+    this.trackHistoryVisionSkip(sessionId, historySkip);
     this.dispatchingBegin(sessionId);
+    let dispatched = false;
+    const markDispatched = (): void => {
+      // 已交到引擎：后续「停止」走各 adapter 的回合中断，不再 abort 本信号；
+      // 否则 cancel() 会误把下一次 prompt 或正常收尾当成投递期取消吞掉。
+      dispatched = true;
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    };
     try {
-      await this.promptInner(sessionId, text, attachments, effort, userMessageId);
+      await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, historySkip.signal);
+    } catch (err) {
+      // 投递期被用户中止 = 预期取消：不再把 rejection 抛给渲染层记 error。
+      if (ctrl.signal.aborted && !dispatched) {
+        log.info('session', 'prompt dispatch cancelled before reaching engine', { sessionId });
+        return;
+      }
+      throw err;
     } finally {
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+      this.untrackHistoryVisionSkip(sessionId, historySkip);
       this.dispatchingEnd(sessionId);
     }
   }
 
-  private async promptInner(sessionId: string, text: string, attachments?: string[], effort?: string, userMessageId?: string): Promise<void> {
+  /** 自动发送门：running/awaiting 拒绝，并记录结构化日志（不落消息正文）。 */
+  private guardAutomatedPrompt(s: LiveSession, origin: PromptOrigin): void {
+    try {
+      assertAutomatedPromptAllowed(s.meta.status, origin);
+    } catch (err) {
+      log.info('session', 'automated prompt blocked by delivery guard', {
+        sessionId: s.meta.id,
+        status: s.meta.status,
+      });
+      throw err;
+    }
+  }
+
+  private async promptInner(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    effort: string | undefined,
+    userMessageId: string | undefined,
+    origin: PromptOrigin,
+    signal: AbortSignal,
+    markDispatched: () => void,
+    historySkipSignal: AbortSignal,
+  ): Promise<void> {
+    throwIfAborted(signal);
+    const historySignal = AbortSignal.any([signal, historySkipSignal]);
     const s = this.require(sessionId);
+    this.guardAutomatedPrompt(s, origin);
     // 用户一发消息就算续跑：被打断标记即清，跨 slash/正常分支都走这里。
     if (s.meta.interrupted) {
       s.meta.interrupted = undefined;
@@ -624,11 +852,12 @@ export class SessionManager {
       : undefined;
     // 并行启动引擎 + 斜杠路由解析（command/skill 分支仍等引擎就绪后执行）；
     // 图片转写随后与引擎启动并行 —— 带图首条消息不再「先等引擎再等转写」。
-    const runtime = this.ensureRuntime(s);
+    // 两个等待都可在投递期被停止键打断（无需等 spawn/握手或路由解析完成）。
+    const runtime = this.abortable(signal, this.ensureRuntime(s));
     const routePromise = text.startsWith('/')
       ? routeSlashPrompt(s.meta.cwd, s.meta.engine, text).catch(() => null)
       : Promise.resolve(null);
-    const route = await routePromise;
+    const route = await this.abortable(signal, routePromise);
     // Fallback-fork branches carry the parent history as a one-shot prefix.
     let engineText = text;
     let seedAttached = false;
@@ -640,9 +869,32 @@ export class SessionManager {
     // 转写进度跟踪（vision.progress 事件 → 渲染层「正在转写图片」状态提示）；
     // 当条消息与历史补注两批合计；各分支出口必须 tracker.close()（finally 兜底）。
     const tracker = this.visionProgressTracker(sessionId);
+    // 用户点「跳过历史转写」→ 立即从进度事件里摘除历史批，界面停止显示
+    // 历史转写与跳过按钮；迟到 tick 由 tracker.skipped 兜底忽略。
+    const skipHistoryProgress = (): void => tracker.skip('history');
+    if (historySkipSignal.aborted) skipHistoryProgress();
+    else historySkipSignal.addEventListener('abort', skipHistoryProgress, { once: true });
     const transcribeAttachments = async (baseText: string): Promise<VisionTranscribeResult | null> => {
-      if (!this.visionTools || !visionCfg().enabled || !attachments?.length) return null;
-      const vt = await transcribeForModel(visionCfg(), s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), baseText, attachments, this.visionTools, tracker.track('current'), tracker.delta('current'));
+      if (!attachments?.length) return null;
+      // 引擎原生支持哪些文档扩展名，要等 adapter 建出来才知道（KAP/ACP 同属
+      // kimi 引擎但能力不同）。这里与 runtime 汇合后再取能力快照：原生能直接
+      // 收的文档不重复抽文本，其余 PDF/Word/Excel 再做本地提取 + 图片视觉转写。
+      const plan = await this.abortable(
+        signal,
+        runtime.then(() => this.documentPlan(s)),
+      );
+      const doc = await enrichTextWithDocuments(
+        baseText,
+        attachments,
+        signal,
+        plan.nativeExtensions,
+        plan.forcedExtractExtensions,
+      );
+      const remaining = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
+      if (!this.visionTools || !visionCfg().enabled) {
+        return { text: doc.text, attachments: remaining, transcribed: false, failed: 0 };
+      }
+      const vt = await transcribeForModel(visionCfg(), s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), doc.text, remaining, this.visionTools, tracker.track('current'), tracker.delta('current'), signal);
       // 转写成功（图片已转为文本进引擎）→ 登记 textedImages，历史补注不再重复处理。
       if (vt.transcribed) {
         const set = this.textedImages.get(sessionId) ?? new Set<string>();
@@ -669,23 +921,37 @@ export class SessionManager {
       //（opencode 命令/技能走原生端点；codex 技能原生注入；
       //  codex/antigravity 展开模板/技能文本）。
       if (route.type === 'command' && s.adapter?.command) {
-        await runtime;
-        await marking;
-        const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
         // 斜杠命令带图同样走转写：描述并入 arguments 文本、图片从附件移除
         // （纯文本模型收到原图 part 读不了；命令端点无独立图片通道）。
         try {
-          const [tx, historyNote] = await Promise.all([
-            this.withVisionDeadline(sessionId, deadlineAt, transcribeAttachments(route.args), () =>
-              degradeOnDeadline(route.args, attachments, this.visionOnError(s.meta.engine)),
-            ),
-            this.visionTools && visionCfg().enabled
-              ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history')), () => undefined)
-              : undefined,
-          ]);
+          await runtime;
+          await this.abortable(signal, marking ?? Promise.resolve());
+          throwIfAborted(signal);
+          const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
+          // 先本轮、后历史：命令带图的转写顺序与普通 prompt 一致，
+          // 「跳过历史转写」只会在本轮图片完成后出现。
+          const fallbackAttachments = this.withoutForcedExtractedDocuments(
+            attachments,
+            this.documentPlan(s).forcedExtractExtensions,
+          );
+          const tx = await this.withVisionDeadline(
+            sessionId,
+            deadlineAt,
+            transcribeAttachments(route.args),
+            () => degradeOnDeadline(route.args, fallbackAttachments, this.visionOnError(s.meta.engine)),
+            signal,
+          );
+          if (tx?.degraded) tracker.skip('current'); // 降级=本轮已收尾，进入历史阶段
+          throwIfAborted(signal);
+          const historyNote = this.visionTools && visionCfg().enabled
+            ? await this.withHistoryVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history'), historySignal), signal, historySignal, historySkipSignal)
+            : undefined;
+          throwIfAborted(signal);
           this.announceVisionOutcome(sessionId, tx);
           const argsText = [historyNote, tx?.text ?? route.args].filter(Boolean).join('\n\n');
-          await s.adapter.command(route.name, argsText, tx?.attachments ?? attachments, route.path, route.skill);
+          this.guardAutomatedPrompt(s, origin);
+          markDispatched();
+          await s.adapter.command(route.name, argsText, tx ? tx.attachments : attachments, route.path, route.skill);
           this.touch(s.meta);
           return;
         } finally {
@@ -694,22 +960,35 @@ export class SessionManager {
       }
       if (route.type === 'skill') {
         if (s.adapter?.promptSkill) {
-          await runtime;
-          await marking;
-          const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
           // promptSkill 无附件参数：转写描述并入 args 文本（技能模板
           // 展开进 $ARGUMENTS 前保证模型读到图片内容）。
           try {
-            const [tx, historyNote] = await Promise.all([
-              this.withVisionDeadline(sessionId, deadlineAt, transcribeAttachments(route.args ?? ''), () =>
-                degradeOnDeadline(route.args ?? '', attachments, this.visionOnError(s.meta.engine)),
-              ),
-              this.visionTools && visionCfg().enabled
-                ? this.withVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history')), () => undefined)
-                : undefined,
-            ]);
+            await runtime;
+            await this.abortable(signal, marking ?? Promise.resolve());
+            throwIfAborted(signal);
+            const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
+            // 先本轮、后历史：技能带图的转写顺序与普通 prompt 一致。
+            const fallbackAttachments = this.withoutForcedExtractedDocuments(
+              attachments,
+              this.documentPlan(s).forcedExtractExtensions,
+            );
+            const tx = await this.withVisionDeadline(
+              sessionId,
+              deadlineAt,
+              transcribeAttachments(route.args ?? ''),
+              () => degradeOnDeadline(route.args ?? '', fallbackAttachments, this.visionOnError(s.meta.engine)),
+              signal,
+            );
+            if (tx?.degraded) tracker.skip('current'); // 降级=本轮已收尾，进入历史阶段
+            throwIfAborted(signal);
+            const historyNote = this.visionTools && visionCfg().enabled
+              ? await this.withHistoryVisionDeadline(sessionId, deadlineAt, this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history'), historySignal), signal, historySignal, historySkipSignal)
+              : undefined;
+            throwIfAborted(signal);
             this.announceVisionOutcome(sessionId, tx);
             const argsText = [historyNote, tx?.text ?? route.args ?? ''].filter(Boolean).join('\n\n');
+            this.guardAutomatedPrompt(s, origin);
+            markDispatched();
             await s.adapter.promptSkill(route.name, route.path, argsText);
             this.touch(s.meta);
             return;
@@ -729,42 +1008,40 @@ export class SessionManager {
         slashCommand = true;
       }
     }
-    // 视觉 MCP 自动转写：命中用户配置（引擎 + 模型名单）且带图片附件时，
-    // 先把图片交给视觉模型转写为文字描述，再发给引擎 —— 纯文本模型不吃
-    // 图片块（会拒/污染会话），描述注入消息文本、图片路径从附件移除。
-    // 转写任务与引擎启动并行；历史图片补注（模型切换/续接场景）同批并行。
-    const visionTask =
-      this.visionTools && visionCfg().enabled && attachments?.length
-        ? transcribeForModel(
-            visionCfg(),
-            s.meta.engine,
-            this.visionModelId(s.meta.engine, s.meta.modelId || ''),
-            engineText,
-            attachments,
-            this.visionTools,
-            tracker.track('current'),
-            tracker.delta('current'),
-          )
-        : undefined;
-    const historyNoteTask = this.visionTools && visionCfg().enabled
-      ? this.buildHistoryImageNote(sessionId, attachments, tracker.track('history'), tracker.delta('history'))
-      : Promise.resolve(undefined);
-    // 引擎启动失败会从 await runtime 提前抛出，此后两个后台转写 promise 不再
+    // 附件预处理：先做本地文档文本提取（PDF/Word/Excel），命中视觉配置时再
+    // 把图片交给视觉模型转写为文字描述。文档提取不依赖任何后端能力，所有
+    // 引擎/模型都能因此读到文档文字；图片描述注入消息文本、图片路径从附件
+    // 移除（纯文本模型不吃图片块，会拒/污染会话）。
+    // 预处理任务与引擎启动并行；历史图片补注（模型切换/续接场景）同批并行。
+    const visionTask = attachments?.length ? transcribeAttachments(engineText) : undefined;
+    // 引擎启动失败会从 await runtime 提前抛出，此后后台转写 promise 不再
     // 被 await —— 预挂 catch 防 unhandled rejection（正常路径的 race 不受影响）。
     visionTask?.catch(() => undefined);
-    historyNoteTask.catch(() => undefined);
     let engineAttachments = attachments;
     let visionTranscribed = false;
     let historyNote: string | undefined;
     try {
       await runtime;
-      await marking;
+      await this.abortable(signal, marking ?? Promise.resolve());
+      throwIfAborted(signal);
       const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
       this.touch(s.meta);
       if (visionTask) {
-        const vt = await this.withVisionDeadline(sessionId, deadlineAt, visionTask, () =>
-          degradeOnDeadline(engineText, attachments, this.visionOnError(s.meta.engine)),
+        // attachments 非空时 transcribeAttachments 必然返回结果（null 仅用于
+        // 无附件分支；此处 if 已保证 visionTask 存在）。
+        const fallbackAttachments = this.withoutForcedExtractedDocuments(
+          attachments,
+          this.documentPlan(s).forcedExtractExtensions,
         );
+        const vt = (await this.withVisionDeadline(
+          sessionId,
+          deadlineAt,
+          visionTask,
+          () => degradeOnDeadline(engineText, fallbackAttachments, this.visionOnError(s.meta.engine)),
+          signal,
+        ))!;
+        if (vt.degraded) tracker.skip('current'); // 降级=本轮已收尾，进入历史阶段
+        throwIfAborted(signal);
         engineText = vt.text;
         engineAttachments = vt.attachments;
         visionTranscribed = vt.transcribed;
@@ -778,9 +1055,19 @@ export class SessionManager {
       // 历史图片补注前缀（模型切换/续接场景）：模型侧历史无法改写，把未以
       // 文本进过引擎的历史图片转写为描述，随本条消息注入，让纯文本模型
       // 能读到历史图片内容（如截图里的任务图）。
-      historyNote = historyNoteTask
-        ? await this.withVisionDeadline(sessionId, deadlineAt, historyNoteTask, () => undefined)
-        : undefined;
+      // 顺序固定：本轮图片全部转写完成后才开始历史批 ——「跳过历史转写」
+      // 只可能出现在本轮完成之后，不会误伤本轮图片。
+      if (this.visionTools && visionCfg().enabled) {
+        const historyTask = this.buildHistoryImageNote(
+          sessionId,
+          attachments,
+          tracker.track('history'),
+          tracker.delta('history'),
+          historySignal,
+        );
+        historyNote = await this.withHistoryVisionDeadline(sessionId, deadlineAt, historyTask, signal, historySignal, historySkipSignal);
+      }
+      throwIfAborted(signal);
       if (historyNote) engineText = `${historyNote}\n\n${engineText}`;
     } finally {
       tracker.close();
@@ -801,6 +1088,10 @@ export class SessionManager {
       historyNote: !!historyNote,
     });
     try {
+      // 写入引擎前的最后一次安全门复验：视觉转写/引擎启动可能耗时数十秒，
+      // 期间会话可能已进入 running/awaiting；自动发送必须按最新状态拒绝。
+      this.guardAutomatedPrompt(s, origin);
+      markDispatched();
       await s.adapter?.prompt(engineText, engineAttachments, effort);
       // Clear the one-shot seed only after a successful dispatch: when the
       // adapter throws (rpc closed / disposed / busy), the message never
@@ -811,6 +1102,16 @@ export class SessionManager {
       }
       log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
     } catch (err) {
+      // 原生文档发送失败的自动纠偏：错误明确指向「不支持该文档类型」时记负缓存，
+      // 下次同一 engine+model+extension 直接改本地提取。
+      if (engineAttachments?.length) {
+        documentFailureCache.rememberFromError(
+          s.meta.engine,
+          s.meta.modelId || 'engine-default',
+          engineAttachments,
+          err,
+        );
+      }
       log.error('session', 'prompt turn failed', { sessionId, ms: Date.now() - promptStart }, err);
       throw err;
     }
@@ -933,11 +1234,17 @@ export class SessionManager {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.require(sessionId);
     let goalPauseFailed = false;
+    // 投递期点停止：先把还在视觉转写/引擎启动/斜杠路由展开里的 prompt
+    // 或还在转写图片的 steer 叫停。此时尚无引擎回合（prompt）时，
+    // adapter.cancel 只会空跑甚至给下一回合留一个「空窗期取消」账
+    // （claude 等），所以有在途投递且无活跃回合时消费掉本次停止即可。
+    const pendingAborted = this.abortPendingDispatches(sessionId);
+    const activeTurn = s.meta.status === 'running' || s.meta.status === 'awaiting';
     // 官方 codex 客户端行为（TUI pause_active_goal_for_interrupt）：中断时
     // 有活跃 goal 一并暂停 —— 否则 codex 回合中断后 idle 会立刻自动重启
     // goal 续跑，「停止」看起来无效。（kimi 引擎中断会自己 pauseOnInterrupt，
     // 多发一次 pause 无害且幂等。）
-    if (this.goalActive.get(sessionId) && s.adapter?.controlGoal) {
+    if (activeTurn && this.goalActive.get(sessionId) && s.adapter?.controlGoal) {
       // pause 失败/超时都不能拖住停止 —— 引擎卡死时停止按钮必须照样可用，
       // 3s 上限后照常 interrupt（暂停失败的最坏结果是续跑再起，再点一次即可）。
       let pauseRejected = false;
@@ -956,7 +1263,11 @@ export class SessionManager {
       // reject 由 pauseRejected 捕获，同样不能静默。
       goalPauseFailed = pauseRejected || settled === 'timeout';
     }
-    await s.adapter?.cancel();
+    if (activeTurn || !pendingAborted) {
+      await s.adapter?.cancel();
+    } else {
+      log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
+    }
     return { goalPauseFailed: goalPauseFailed || undefined };
   }
 
@@ -980,6 +1291,12 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return false;
     return s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting';
+  }
+
+  /** 自动发送会被安全门拦截的当前状态（running/awaiting；否则 null）。
+   *  供赛马等主进程编排方在回显/提示前预检，避免先回显后被 prompt 拒绝。 */
+  automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null {
+    return automatedPromptBlockingStatus(this.sessions.get(sessionId)?.meta.status);
   }
 
   /**
@@ -1252,6 +1569,35 @@ export class SessionManager {
 
   /** Steer the running turn; false = not supported / not steerable (re-queue). */
   async steer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    const ctrl = new AbortController();
+    this.trackPendingDispatchAbort(sessionId, ctrl);
+    let dispatched = false;
+    const markDispatched = (): void => {
+      // 已交到 adapter.steer：后续停止走 adapter.cancel 的回合中断。
+      dispatched = true;
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    };
+    try {
+      return await this.steerInner(sessionId, text, attachments, messageId, ctrl.signal, markDispatched);
+    } catch (err) {
+      // 视觉转写期被中止 = 用户停止：按不可注入返回 false，渲染层把该条
+      // steer 留在队列/改为排队，不把 AbortError 当引擎故障上报。
+      if (ctrl.signal.aborted && !dispatched) return false;
+      throw err;
+    } finally {
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    }
+  }
+
+  private async steerInner(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    messageId: string | undefined,
+    signal: AbortSignal,
+    markDispatched: () => void,
+  ): Promise<boolean> {
+    throwIfAborted(signal);
     const s = this.require(sessionId);
     if (!s.adapter?.steer) return false;
     const confirmable = !!s.adapter.steerConfirmable && !!messageId;
@@ -1260,7 +1606,18 @@ export class SessionManager {
     // 卡死时注入会挂到 fetch 超时×2 + 限流排队，数分钟无响应）+ 进度提示。
     let sendText = text;
     let sendAttachments = attachments;
-    if (this.visionTools && this.settings.get().vision.enabled && attachments?.length) {
+    // 与 prompt 同一顺序：先本地提取文档文本（跳过引擎原生可收的扩展名），
+    // 再做图片视觉转写。
+    if (attachments?.length) {
+      const plan = this.documentPlan(s);
+      const doc = await this.abortable(
+        signal,
+        enrichTextWithDocuments(text, attachments, signal, plan.nativeExtensions, plan.forcedExtractExtensions),
+      );
+      sendText = doc.text;
+      sendAttachments = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
+    }
+    if (this.visionTools && this.settings.get().vision.enabled && sendAttachments?.length) {
       const cfg = this.settings.get().vision;
       const tracker = this.visionProgressTracker(sessionId);
       const deadlineAt = Date.now() + effectiveVisionDeadlineMs(cfg);
@@ -1272,21 +1629,25 @@ export class SessionManager {
             cfg,
             s.meta.engine,
             this.visionModelId(s.meta.engine, s.meta.modelId || ''),
-            text,
-            attachments,
+            sendText,
+            sendAttachments,
             this.visionTools,
             tracker.track('current'),
             tracker.delta('current'),
+            signal,
           ),
-          () => degradeOnDeadline(text, attachments, this.visionOnError(s.meta.engine)),
+          () => degradeOnDeadline(sendText, sendAttachments, this.visionOnError(s.meta.engine)),
+          signal,
         );
+        throwIfAborted(signal);
         this.announceVisionOutcome(sessionId, vt);
         sendText = vt.text;
         sendAttachments = vt.attachments;
         if (vt.transcribed) {
           // 图片已转文本进引擎 → 登记 textedImages（历史补注不再重复处理）。
           const set = this.textedImages.get(sessionId) ?? new Set<string>();
-          for (const p of attachments) set.add(p);
+          for (const p of attachments ?? []) set.add(p);
+          for (const p of sendAttachments ?? []) set.add(p);
           this.textedImages.set(sessionId, set);
         }
       } finally {
@@ -1294,6 +1655,7 @@ export class SessionManager {
       }
     }
     let ok = false;
+    throwIfAborted(signal);
     if (confirmable) {
       // 预登记：引擎的 userMessage item 通知可能早于 turn/steer 响应恢复
       // 到达（同一 JSONL chunk 内先于 await 恢复被处理），晚登记会错过确认。
@@ -1304,8 +1666,13 @@ export class SessionManager {
       // 快照失败（引擎正在写盘/影子 git 不可用）不影响注入，undo 自动降级为
       // 「无快照」消息级回退——最坏情况与旧行为一致，不会更糟。
       if (messageId && s.meta.cwd) {
-        await this.changes.markPrompt(sessionId, s.meta.cwd, messageId).catch(() => undefined);
+        await this.abortable(
+          signal,
+          this.changes.markPrompt(sessionId, s.meta.cwd, messageId).catch(() => undefined),
+        );
       }
+      throwIfAborted(signal);
+      markDispatched();
       ok = await s.adapter.steer(sendText, sendAttachments, messageId);
     } finally {
       // 注入失败/被拒（含抛错）时清理孤儿快照标记，避免台账堆积。
@@ -1389,7 +1756,22 @@ export class SessionManager {
     if (!s.adapter?.setGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
     let text = objective;
     let rest = attachments;
-    if (this.visionTools && this.settings.get().vision.enabled && attachments?.length) {
+    // goal 通道同样先做本地文档文本提取（跳过引擎原生可收的扩展名）；
+    // 无附件/无文档时零开销透传。
+    if (attachments?.length) {
+      const plan = this.documentPlan(s);
+      text = (
+        await enrichTextWithDocuments(
+          objective,
+          attachments,
+          undefined,
+          plan.nativeExtensions,
+          plan.forcedExtractExtensions,
+        )
+      ).text;
+      rest = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
+    }
+    if (this.visionTools && this.settings.get().vision.enabled && rest?.length) {
       const cfg = this.settings.get().vision;
       const tracker = this.visionProgressTracker(sessionId);
       try {
@@ -1398,14 +1780,15 @@ export class SessionManager {
         const vt = await this.withVisionDeadline(
           sessionId,
           deadlineAt,
-          transcribeForModel(cfg, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), objective, attachments, this.visionTools, tracker.track('current'), tracker.delta('current')),
-          () => degradeOnDeadline(objective, attachments, this.visionOnError(s.meta.engine)),
+          transcribeForModel(cfg, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), text, rest, this.visionTools, tracker.track('current'), tracker.delta('current')),
+          () => degradeOnDeadline(text, rest, this.visionOnError(s.meta.engine)),
         );
         this.announceVisionOutcome(sessionId, vt);
         // 转写成功 → 登记 textedImages，历史补注不再重复处理（同 prompt 通道）。
         if (vt.transcribed) {
           const set = this.textedImages.get(sessionId) ?? new Set<string>();
-          for (const p of attachments) set.add(p);
+          for (const p of attachments ?? []) set.add(p);
+          for (const p of rest ?? []) set.add(p);
           this.textedImages.set(sessionId, set);
         }
         text = vt.text;
@@ -1567,6 +1950,8 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     this.clearPendingSteerEcho(sessionId);
+    // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
+    this.abortPendingDispatches(sessionId);
     const hadAdapter = !!s.adapter;
     // Detach BEFORE dispose: an in-flight startRuntime checks this reference
     // after adapter.start() resolves and self-destructs instead of writing
@@ -1579,6 +1964,12 @@ export class SessionManager {
     // write 独占；fire-and-forget（两边实现幂等且不 reject），delete() 经 close 覆盖。
     void this.browserTools?.releaseSession?.(sessionId)?.catch(() => undefined);
     void this.computerTools?.releaseSession?.(sessionId)?.catch(() => undefined);
+    // 该会话物化的 claude --mcp-config 已无引用，随会话清理（防长期堆积）。
+    try {
+      rmSync(join(app.getPath('userData'), 'claude-mcp', `claude-mcp-${sessionId}.json`), { force: true });
+    } catch {
+      /* 忽略 */
+    }
     s.meta.status = 'closed';
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
     this.touch(s.meta);
@@ -1607,6 +1998,8 @@ export class SessionManager {
     this.deferredCompletion.delete(sessionId);
     this.historyImageCache.delete(sessionId);
     this.textedImages.delete(sessionId);
+    this.pendingDispatchAborts.delete(sessionId);
+    this.historyVisionSkips.delete(sessionId);
     this.persistMetas();
     // 等该会话在途的异步写完成再删文件，否则写链后置的 rename 会把
     // 已删除的文件「复活」成孤儿（旧同步写不存在此窗口）。
@@ -2123,6 +2516,7 @@ export class SessionManager {
       // 直连未显式选模型时加载 ~/.codex/config.toml 的默认 model —
       // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
       const directModelId = meta.modelId || codexCfg.model || '';
+      const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === directModelId)?.inputModalities;
       // codexConfigArgs 真实注入 browser/computer MCP → 会话 system prompt 注入
       // 工具使用提示（-c developer_instructions=，AGENTS.md 独立通道不受影响）。
       const toolHint = mcpInjectedToolHint({
@@ -2161,6 +2555,7 @@ export class SessionManager {
           extraWritableRoots: extraRoots,
           modelProvider: settings.routing.codex ? 'cyberslots' : undefined,
           availableModels,
+          modelInputModalities: codexModelInputModalities,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
@@ -2657,6 +3052,22 @@ export class SessionManager {
     this.target.send(IPC.engineEvent, batch);
   }
 
+  /** 会话元数据变更监听（返回取消函数）；persistMetas 完成时触发。 */
+  onMetasChanged(listener: () => void): () => void {
+    this.metaListeners.add(listener);
+    return () => this.metaListeners.delete(listener);
+  }
+
+  private emitMetasChanged(): void {
+    for (const listener of [...this.metaListeners]) {
+      try {
+        listener();
+      } catch {
+        /* 单个监听器异常隔离 */
+      }
+    }
+  }
+
   /** 内部订阅某会话的引擎事件（返回取消函数）；赛马编排器据此观察
    *  turn.ended 推进阶段，与 renderer 事件转发互不影响。 */
   subscribe(sessionId: string, cb: (event: EngineEvent) => void): () => void {
@@ -2831,6 +3242,7 @@ export class SessionManager {
     };
     const next = this.metaWriteChain.then(run, run);
     this.metaWriteChain = next;
+    next.finally(() => this.emitMetasChanged()).catch(() => {});
     return next;
   }
 

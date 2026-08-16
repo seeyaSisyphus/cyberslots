@@ -22,8 +22,11 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
     "phase0": "node scripts/phase0-verify.mjs",
-    "pack:dir": "set \"NO_PROXY=*\"&& electron-vite build && electron-builder --dir",
-    "dist": "set \"NO_PROXY=*\"&& electron-vite build && electron-builder"
+    "pack:dir": "node scripts/dist.mjs --dir",
+    "dist": "node scripts/dist.mjs",
+    "dist:win": "node scripts/dist.mjs",
+    "dist:installer": "node scripts/dist.mjs --installer",
+    "dist:portable": "node scripts/dist.mjs --portable"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "0.23.0",
@@ -41,10 +44,13 @@
     "fuse.js": "7.1.0",
     "highlight.js": "11.11.1",
     "lucide-react": "0.468.0",
+    "mammoth": "1.12.1",
+    "pdfjs-dist": "5.4.296",
     "playwright-core": "1.62.1",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-markdown": "9.0.1",
+    "read-excel-file": "9.3.10",
     "remark-gfm": "4.0.0",
     "smol-toml": "1.3.1",
     "tailwind-merge": "2.5.5",

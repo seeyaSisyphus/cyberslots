@@ -34,9 +34,10 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { SlashItem } from '@shared/ipc';
+import type { FsNode, SlashItem } from '@shared/ipc';
 import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
+import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey } from '../i18n';
@@ -52,6 +53,7 @@ import { RaceHorse } from './RaceHorse';
 import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
+import AtFileMenu from './AtFileMenu';
 import { isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
@@ -471,6 +473,66 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const slashQuery = !goalMode && /^\/[^\s]*$/.test(text) ? text.slice(1) : null;
   const slashOpen = slashQuery !== null && slashDismissed !== text;
 
+  // ------------------------------------------------------------ @ 文件补全
+  // 触发来自 ChipInput 光标上下文（而非 text 全串）：仅 work 会话 + 光标前
+  // 未闭合 @query 时打开；候选 = 工作区目录（query 含路径时进入对应子目录）。
+  const [atQuery, setAtQuery] = useState<string | null>(null);
+  const [atItems, setAtItems] = useState<FsNode[]>([]);
+  const [atActive, setAtActive] = useState(0);
+  const [atLoading, setAtLoading] = useState(false);
+  const settings = useChatStore((s) => s.settings);
+  const workspace = meta?.workspaceId ? settings?.workspaces.find((w) => w.id === meta.workspaceId) : undefined;
+  const atRoots = meta?.chatMode === 'work' ? (workspace?.folders.length ? workspace.folders : meta?.cwd ? [meta.cwd] : []) : [];
+  const atOpen = !slashOpen && !goalMode && atQuery !== null && atRoots.length > 0;
+
+  // text/选区变化后重读光标上下文（ChipInput 的 onChange 同步回调里选区仍有效）。
+  useEffect(() => {
+    setAtQuery(chipRef.current?.atMentionQuery()?.query ?? null);
+  }, [text, goalMode, sessionId]);
+
+  // 查询变化 → 从根/子目录拉一页候选。名字前缀优先、子串次之；目录排在文件前。
+  useEffect(() => {
+    if (!atOpen || atQuery === null) {
+      setAtItems([]);
+      setAtLoading(false);
+      return;
+    }
+    let live = true;
+    setAtLoading(true);
+    const q = atQuery.replace(/\\/g, '/');
+    const sep = q.lastIndexOf('/');
+    const dirPart = sep >= 0 ? q.slice(0, sep) : '';
+    const namePart = sep >= 0 ? q.slice(sep + 1) : q;
+    const lower = namePart.toLowerCase();
+    void Promise.all(
+      atRoots.map((root) => window.cyberslots.fsTree(root, dirPart).catch(() => [] as FsNode[])),
+    )
+      .then((groups) => {
+        if (!live) return;
+        const seen = new Set<string>();
+        const nodes: FsNode[] = [];
+        for (const group of groups) {
+          for (const node of group) {
+            if (seen.has(node.path)) continue;
+            const name = node.name.toLowerCase();
+            if (lower && !name.startsWith(lower) && !name.includes(lower)) continue;
+            seen.add(node.path);
+            nodes.push(node);
+          }
+        }
+        const rank = (node: FsNode): number => (node.name.toLowerCase().startsWith(lower) ? 0 : 1);
+        nodes.sort((a, b) => (a.dir === b.dir ? rank(a) - rank(b) || a.name.localeCompare(b.name) : a.dir ? -1 : 1));
+        if (live) setAtItems(nodes.slice(0, 20));
+      })
+      .catch(() => live && setAtItems([]))
+      .finally(() => live && setAtLoading(false));
+    return () => {
+      live = false;
+    };
+  }, [atOpen, atQuery, atRoots.join('\n')]);
+
+  useEffect(() => setAtActive(0), [atQuery]);
+
   // 每次唤起都重新扫描（目录扫描很轻；用户可能刚装了新 skill/command），
   // 并带上引擎推送命令交主进程合并、回贴来源后回传完整候选池。
   useEffect(() => {
@@ -520,6 +582,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     setSlashDismissed(null);
   };
 
+  /** @ 候选：目录 → 原样写回 @dir/ 继续深入；文件 → 替换为文件胶囊。 */
+  const acceptAt = (node: FsNode): void => {
+    if (node.dir) {
+      chipRef.current?.completeAtMentionText(`@${node.name}/`);
+    } else {
+      chipRef.current?.completeAtMentionFile(node.name, node.path);
+    }
+  };
+
+  const atActiveClamped = atItems.length ? Math.min(atActive, atItems.length - 1) : 0;
+
   // 新选区到达 → 行内胶囊插到输入框光标处（而非顶部卡片行），光标落在
   // 胶囊之后可直接提问。切会话只刷新名单不插入；队列编辑回填的选区
   // 文本里已有标记，用 skip 标志跳过插胶囊（只回填 store 快照）。
@@ -557,6 +630,26 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
     // Shift+Tab 由上面的 window 监听统一处理（避免双重触发）。
+    // @ 文件菜单优先于斜线菜单（两者不会同时打开）。
+    if (atOpen && !e.nativeEvent.isComposing) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const n = atItems.length;
+        if (n > 0) setAtActive((i) => (i + (e.key === 'ArrowDown' ? 1 : n - 1)) % n);
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === 'Tab') && atItems.length > 0) {
+        e.preventDefault();
+        acceptAt(atItems[atActiveClamped]!);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setAtQuery(null);
+        return;
+      }
+    }
     // 斜线菜单打开时优先接管导航/确认/关闭键（IME 组合中不拦截，让输入法先用键）。
     if (slashOpen && !e.nativeEvent.isComposing) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -817,6 +910,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           }}
           className="relative rounded-2xl border border-line bg-bg-input shadow-sm"
         >
+          {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发）*/}
+          {atOpen && (
+            <AtFileMenu
+              query={atQuery ?? ''}
+              items={atItems}
+              active={atActiveClamped}
+              loading={atLoading}
+              onActiveChange={setAtActive}
+              onPick={acceptAt}
+            />
+          )}
           {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起）*/}
           {slashOpen && (
             <SlashMenu
@@ -1408,16 +1512,37 @@ function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element {
     (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.swarm,
   );
   const nativeOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
-  const on = nativeCapable ? nativeOn : swarmBoost;
+  // codex agents/multi_agent 全关时没有 spawn_agent 工具面，软引导会诱导模型
+  // 调用不存在的工具 —— 直接禁用开关，而不是发一条必然落空的提示词。
+  const codexOff = useChatStore((s) => {
+    const m = s.sessions.find((x) => x.id === sessionId);
+    if (m?.engine !== 'codex') return false;
+    return resolveCodexMultiAgentVersion({
+      config: {
+        multiAgentV2: s.codexMultiAgentV2,
+        multiAgent: s.codexMultiAgentCollab,
+        agentsEnabled: s.codexAgentsEnabled,
+      },
+      modelId: m.modelId || s.ui[sessionId]?.models?.current || s.codexDefaultModel || '',
+      catalogModels: s.codexCatalog,
+      sessionVersion: m.codexMultiAgentVersion,
+    }) === 'off';
+  });
+  const disabled = codexOff;
+  const on = disabled ? false : nativeCapable ? nativeOn : swarmBoost;
   const toggle = (): void => {
+    if (disabled) return;
     if (nativeCapable) void useChatStore.getState().setSwarm(sessionId, !nativeOn);
     else useChatStore.setState({ swarmBoost: !swarmBoost });
   };
   return (
     <button
-      title={`${on ? t('swarmOn') : t('swarmOff')}${nativeCapable ? t('swarmNativeTag') : ''}`}
+      title={disabled ? t('swarmCodexOff') : `${on ? t('swarmOn') : t('swarmOff')}${nativeCapable ? t('swarmNativeTag') : ''}`}
       onClick={toggle}
-      className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${on ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+      disabled={disabled}
+      className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${disabled
+        ? 'cursor-not-allowed text-ink-faint opacity-50'
+        : on ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
         }`}
     >
       <Zap size={13} fill={on ? 'currentColor' : 'none'} />

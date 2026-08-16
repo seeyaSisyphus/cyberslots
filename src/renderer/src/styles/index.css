@@ -461,6 +461,27 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 10px 12px;
 }
 
+.md-code-block pre code > .md-diff-add {
+  display: inline;
+  white-space: pre-wrap;
+  color: #30a46c;
+  background: rgba(48, 164, 108, 0.12);
+}
+
+.md-code-block pre code > .md-diff-del {
+  display: inline;
+  white-space: pre-wrap;
+  color: #e5484d;
+  background: rgba(229, 72, 77, 0.12);
+}
+
+.md-code-block pre code > .md-diff-hunk {
+  display: inline;
+  white-space: pre-wrap;
+  color: #6c7b95;
+  background: rgba(108, 123, 149, 0.12);
+}
+
 .md-body blockquote {
   border-left: 3px solid var(--line);
   padding-left: 0.9em;

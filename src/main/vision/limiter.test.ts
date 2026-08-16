@@ -84,4 +84,45 @@ describe('Limiter', () => {
     });
     expect(ran).toBe(2);
   });
+
+  it('signal 已中止：立即 reject，任务不执行', async () => {
+    const limiter = new Limiter(2);
+    const ctrl = new AbortController();
+    ctrl.abort();
+    let ran = false;
+    await expect(
+      limiter.run(async () => {
+        ran = true;
+      }, ctrl.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ran).toBe(false);
+  });
+
+  it('排队任务在 signal 中止时移出队列：不执行、不占并发槽', async () => {
+    const limiter = new Limiter(1);
+    let releaseFirst!: () => void;
+    const first = limiter.run(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseFirst = resolve;
+        }),
+    );
+    const ctrl = new AbortController();
+    let secondRan = false;
+    const second = limiter.run(async () => {
+      secondRan = true;
+    }, ctrl.signal);
+    ctrl.abort();
+    await expect(second).rejects.toMatchObject({ name: 'AbortError' });
+
+    let thirdRan = false;
+    const third = limiter.run(async () => {
+      thirdRan = true;
+    });
+    releaseFirst();
+    await first;
+    await third;
+    expect(secondRan).toBe(false);
+    expect(thirdRan).toBe(true);
+  });
 });

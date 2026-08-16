@@ -45,11 +45,18 @@ async function callTool(name, args) {
   } catch {
     return { content: [{ type: 'text', text: 'CyberSlots 受管浏览器未就绪（endpoint.json 缺失），请稍后重试' }], isError: true };
   }
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TOKEN },
-    body: JSON.stringify({ sessionId: SESSION_ID, name, args: args || {} }),
-  });
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + TOKEN },
+      body: JSON.stringify({ sessionId: SESSION_ID, name, args: args || {} }),
+      // 主进程最坏路径 = 审批 120s + 工具 30s；留 30s 余量，防引擎侧无限挂起。
+      signal: AbortSignal.timeout(180000),
+    });
+  } catch (err) {
+    return { content: [{ type: 'text', text: 'CyberSlots browser tool call timed out: ' + (err && err.message || String(err)) }], isError: true };
+  }
   const text = await res.text();
   let payload;
   try { payload = JSON.parse(text); } catch { payload = { content: [{ type: 'text', text }] }; }

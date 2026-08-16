@@ -15,6 +15,7 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { EngineId, PermissionMode, UsageInfo } from '@shared/types';
 import type {
   RaceAdoptStrategy,
@@ -1088,6 +1089,9 @@ export class RaceOrchestrator {
         const msg = err instanceof Error ? err.message : String(err);
         // 用户主动中止/打断/被主动唤醒（剔除或重跑规划）不自动重试。
         if (msg.includes('cancelled') || msg.includes('interrupted') || msg.includes('superseded')) throw err;
+        // 自动化输入安全门拦截（等待审批/仍在运行）不是瞬时故障：
+        // 重试只会再次被拦，直接上报，由用户处理审批后手动重跑阶段。
+        if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) throw err;
         // 额度耗尽不盲目重试：重发必撞同一没额度账号（2026-08 实测 1.5s 内
         // 重发即再失败）。把复活交给渲染层切号后的 retryRacer 精确补跑。
         if (this.quotaErr(err)) throw err;

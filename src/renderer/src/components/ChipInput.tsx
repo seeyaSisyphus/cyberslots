@@ -42,6 +42,13 @@ export interface ChipInputHandle {
   setPlainText(v: string): void;
   /** 在插入点插入纯文本（打字即聚焦路由用）：先聚焦，字符落到当前/最后光标处。 */
   insertTextAtCaret(s: string): void;
+  /** @ 补全上下文：当前光标所在文本节点里，距光标最近的未闭合 @query；
+   *  query 不含 @（可为空串）。无选区/无文本节点/光标前无 @ 返回 null。 */
+  atMentionQuery(): { query: string } | null;
+  /** 把光标前的 @query 整体替换为纯文本（目录候选用于继续深入路径）。 */
+  completeAtMentionText(replacement: string): boolean;
+  /** 把光标前的 @query 替换为文件/文件夹引用胶囊（文件候选）。 */
+  completeAtMentionFile(name: string, path: string, dir?: boolean): boolean;
   /** 含胶囊的完整序列化文本（chip → `名(路径)`）——发送时取此值作 msg.text，
    *  供 UserBubble 按 `name(path)` 解析回行内 chip 渲染。 */
   getSerializedText(): string;
@@ -323,6 +330,73 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       sel?.removeAllRanges();
       sel?.addRange(range);
       emit();
+    },
+    atMentionQuery: () => {
+      const el = elRef.current;
+      const sel = window.getSelection();
+      if (!el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return null;
+      const node = sel.anchorNode;
+      if (!node || node.nodeType !== Node.TEXT_NODE) return null;
+      const data = node.textContent ?? '';
+      const offset = Math.min(sel.anchorOffset, data.length);
+      const at = data.lastIndexOf('@', offset - 1);
+      if (at < 0) return null;
+      const query = data.slice(at + 1, offset);
+      if (/[\s]/.test(query)) return null;
+      return { query };
+    },
+    completeAtMentionText: (replacement) => {
+      const el = elRef.current;
+      const sel = window.getSelection();
+      if (!el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
+      const node = sel.anchorNode;
+      if (!node || node.nodeType !== Node.TEXT_NODE) return false;
+      const data = node.textContent ?? '';
+      const offset = Math.min(sel.anchorOffset, data.length);
+      const at = data.lastIndexOf('@', offset - 1);
+      if (at < 0) return false;
+      const query = data.slice(at + 1, offset);
+      if (/[\s]/.test(query)) return false;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, offset);
+      range.deleteContents();
+      const inserted = document.createTextNode(replacement);
+      range.insertNode(inserted);
+      range.setStartAfter(inserted);
+      range.collapse(true);
+      el.focus();
+      const nextSel = window.getSelection();
+      nextSel?.removeAllRanges();
+      nextSel?.addRange(range);
+      lastRange.current = range.cloneRange();
+      emit();
+      return true;
+    },
+    completeAtMentionFile: (name, path, dir) => {
+      const el = elRef.current;
+      const sel = window.getSelection();
+      if (!el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
+      const node = sel.anchorNode;
+      if (!node || node.nodeType !== Node.TEXT_NODE) return false;
+      const data = node.textContent ?? '';
+      const offset = Math.min(sel.anchorOffset, data.length);
+      const at = data.lastIndexOf('@', offset - 1);
+      if (at < 0) return false;
+      const query = data.slice(at + 1, offset);
+      if (/[\s]/.test(query)) return false;
+      const range = document.createRange();
+      range.setStart(node, at);
+      range.setEnd(node, offset);
+      range.deleteContents();
+      range.collapse(true);
+      el.focus();
+      const nextSel = window.getSelection();
+      nextSel?.removeAllRanges();
+      nextSel?.addRange(range);
+      lastRange.current = range.cloneRange();
+      insertChipNode(createFileChipElement(name, path, dir));
+      return true;
     },
     insertTextAtCaret: (s) => {
       const el = elRef.current;

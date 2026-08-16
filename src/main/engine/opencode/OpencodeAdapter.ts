@@ -109,6 +109,21 @@ function permissionOptions(): PermissionOptionView[] {
 const KNOWN_IGNORED_SSE = new Set(['session.status', 'session.diff', 'session.updated', 'message.part.removed', 'message.removed', 'message.part.delta']);
 const KNOWN_IGNORED_PARTS = new Set(['step-start', 'snapshot', 'patch', 'file']);
 export class OpencodeAdapter implements EngineAdapter {
+  /** opencode parts 只有 PDF 有原生文档 file part（application/pdf）；
+   *  Word/Excel 当前会退化成路径附注，仍由客户端本地抽文本兜底。 */
+  readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf']);
+  /** catalog 能力元数据：attachment=false 或输入模态明确排除文件/PDF 时，
+   *  返回空集合（模型明确不支持）；否则返回可发送的 {'.pdf'}。 */
+  modelDocumentExtensions(): ReadonlySet<string> | undefined {
+    const entry = this.entryOf(this.modelId);
+    if (!entry) return undefined;
+    if (entry.attachment === false) return new Set();
+    const input = (entry.inputModalities ?? []).map((v) => v.toLowerCase());
+    if (entry.attachment === true || input.some((v) => ['pdf', 'document', 'file', 'attachment'].includes(v))) {
+      return new Set(['.pdf']);
+    }
+    return undefined;
+  }
   private sessionID = '';
   private turnId = 0;
   private disposed = false;

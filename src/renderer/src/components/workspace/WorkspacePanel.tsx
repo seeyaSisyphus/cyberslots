@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, Info, RotateCcw } from 'lucide-react';
 
-import type { UnifiedMessage } from '@shared/types';
+import type { DiffComment, UnifiedMessage } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
@@ -48,6 +48,7 @@ export type PanelTab = 'files' | 'changes';
 
 export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previewWidth, changes, changesLoading, changesNonce, onRefreshChanges, onTreeWidthChange, onPreviewOpen }: Props): JSX.Element {
   const [openFile, setOpenFile] = useState<string | null>(null);
+  const [openFileLine, setOpenFileLine] = useState<number | undefined>(undefined);
   // external = 编辑工具卡点击打开的 diff：文件可能尚未进变更清单（拉取延迟），
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
   const [openDiff, setOpenDiff] = useState<{ path: string; external: boolean; accepted?: boolean } | null>(null);
@@ -66,6 +67,7 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
     if (!pendingPreview) return;
     setOpenDiff(null);
     setOpenFile(pendingPreview.path);
+    setOpenFileLine(pendingPreview.line);
     useChatStore.setState((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: undefined } }));
   }, [pendingPreview, sessionId]);
 
@@ -125,7 +127,7 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
                 onRevert={() => doRevert(openDiff.path, false, () => setOpenDiff(null))}
               />
             ) : (
-              <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} onClose={() => setOpenFile(null)} />
+              <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFileLine} onClose={() => setOpenFile(null)} />
             )}
           </aside>
           {/* 预览与树之间的拖拽把手 — 控制文件树宽度 */}
@@ -232,6 +234,9 @@ function isEditish(toolKind: string, title: string): boolean {
   return /^(writ(e|ing)|edit(ing)?|creat(e|ing)|delet(e|ing)|mov(e|ing)|修改|创建|删除|写入)/i.test(title);
 }
 
+/** zustand selector 稳定空数组。 */
+const NO_WORKSPACE_COMMENTS: DiffComment[] = [];
+
 const STATUS_BADGE: Record<SessionChangeEntry['status'], { label: string; cls: string }> = {
   modified: { label: 'M', cls: 'text-warn' },
   added: { label: 'A', cls: 'text-ok' },
@@ -266,6 +271,8 @@ function ChangesList({
   const t = useT();
   // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销）。
   const [confirmAll, setConfirmAll] = useState(false);
+  // 批注只做计数徽标（行内批注在 DiffView 内查看/编辑）。
+  const diffComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_WORKSPACE_COMMENTS);
   useEffect(() => {
     if (!confirmAll) return;
     const timer = setTimeout(() => setConfirmAll(false), 3000);
@@ -356,6 +363,11 @@ function ChangesList({
                 <button onClick={() => onOpen(c.path, c.status === 'accepted')} title={c.path} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
                   <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
                   <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} />
+                  {diffComments.some((cm) => cm.path === c.path) && (
+                    <span title={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })} className="shrink-0 self-center rounded bg-accent/10 px-1 text-[10px] text-accent">
+                      💬{diffComments.filter((cm) => cm.path === c.path).length}
+                    </span>
+                  )}
                   {c.status === 'accepted' && (
                     <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
                   )}

@@ -9,11 +9,11 @@
  * 任何 HTML overlay 打开（设置/弹窗/下拉）→ webSetBounds(null) 隐藏 view。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
   ArrowLeft, ArrowRight, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
-  Plus, RotateCw, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Trash2, X,
+  Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Trash2, X,
 } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
@@ -106,6 +106,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingAnn, setEditingAnn] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  // 页内查找（Ctrl+F 白名单）：输入即查，Esc/关闭按钮清空高亮。
+  const [findOpen, setFindOpen] = useState(false);
+  const [findText, setFindText] = useState('');
+  const findRef = useRef<HTMLInputElement>(null);
   const addrRef = useRef<HTMLInputElement>(null);
   const boxRef = useRef<HTMLDivElement>(null);
 
@@ -200,6 +204,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         setDrawerOpen((v) => !v);
       }
     } else if (webShortcut.key === 'weberrorreport') void sendWebErrorReport(sessionId);
+    else if (webShortcut.key === 'find') {
+      setFindOpen(true);
+      setTimeout(() => findRef.current?.focus(), 0);
+    }
   }, [webShortcut, sessionId, sendWebErrorReport]);
 
   // ---------- 地址栏 ----------
@@ -216,6 +224,14 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     if (!meta.cwd) return;
     void window.cyberslots.webUrlPool(meta.cwd).then(setPool).catch(() => undefined);
   }, [meta.cwd]);
+
+  // 地址栏下拉分组：本会话历史优先，其余同工程历史跟在后面（§10 三组语义的工程实现）。
+  const groupedPool = useMemo(() => {
+    const current = pool.filter((e) => e.sessionId === sessionId);
+    const others = pool.filter((e) => e.sessionId !== sessionId);
+    const total = [...current, ...others].slice(0, 12);
+    return { total, otherStart: current.length };
+  }, [pool, sessionId]);
 
   /** 地址栏历史 URL 悬浮删除：主进程落盘后直接回填返回列表。 */
   const removePoolUrl = useCallback((url: string): void => {
@@ -245,6 +261,8 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
 
   const annotating = view?.annotating ?? false;
   const canAnnotate = !!view?.annotateSupported && !meta.raceId;
+  // §7.5 OAuth 回退：部分登录服务会拒绝 Electron UA。命中已知登录域时给外部打开入口。
+  const oauthFallback = !!view && !popped && /accounts\.google\.com|github\.com\/login|login\.microsoftonline\.com|appleid\.apple\.com/i.test(view.url ?? '');
   // 待验收批次（§5.6：归因回合台账有改动的批次；pending=false 的待锚定/在途批次不展示）。
   const pendingBatches = (acceptBatches ?? []).filter((b) => b.pending);
   const removeAcceptBatch = useWebAcceptStore((s) => s.removeBatch);
@@ -254,7 +272,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
     // 未裁剪宽，主进程会把原生 WCV 摆到对话区上方（网页/panel 看似 z-index 不同）。
-    <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel/60" style={{ width }}>
+    <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel/60 transition-[width] duration-200 ease-out" style={{ width }}>
       {/* tab 条（V1.5 §4 多 tab；弹出态不显示——popup 只承载弹出时的活动 tab） */}
       {hasView && !popped && (
         <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-1">
@@ -353,22 +371,29 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           {/* URL 池下拉（dev server 链接；airspace：打开期间 view 已隐藏） */}
           {addrFocused && pool.length > 0 && (
             <div className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-md border border-line bg-bg-input py-1 shadow-lg">
-              {pool.slice(0, 12).map((p) => (
-                <div key={p.url} className="group/pool relative">
-                  <button
-                    className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                    onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
-                  >
-                    {p.url}
-                  </button>
-                  {/* 悬浮右侧删除：onMouseDown 先于地址栏 blur 执行，避免下拉先关掉点不到 */}
-                  <button
-                    className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
-                    title={t('webUrlRemove')}
-                    onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url); }}
-                  >
-                    <X size={12} />
-                  </button>
+              {groupedPool.total.map((p, i) => (
+                <div key={p.url}>
+                  {i === groupedPool.otherStart && i > 0 && (
+                    <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
+                      {t('webUrlOtherSessions')}
+                    </div>
+                  )}
+                  <div className="group/pool relative">
+                    <button
+                      className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
+                    >
+                      {p.url}
+                    </button>
+                    {/* 悬浮右侧删除：onMouseDown 先于地址栏 blur 执行，避免下拉先关掉点不到 */}
+                    <button
+                      className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
+                      title={t('webUrlRemove')}
+                      onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url); }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -420,13 +445,12 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         </button>
         {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
         <button
-          className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+          className={`rounded p-1 transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
           disabled={!hasView}
           title={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}
           onClick={toggleDockFocus}
         >
           {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
-          <span className="shrink-0">{dockFocus ? t('dockFocusOff') : t('dockFocusOn')}</span>
         </button>
         <button
           className={`rounded p-1 transition disabled:opacity-40 ${popped ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
@@ -501,6 +525,58 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           )}
         </div>
       </div>
+
+      {/* OAuth 回退提示：页面被 Electron UA 拒绝时，一键改系统浏览器完成登录 */}
+      {oauthFallback && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-warn/10 px-3 py-1.5">
+          <span className="min-w-0 flex-1 truncate text-[11.5px] leading-4 text-warn">{t('webOauthFallback')}</span>
+          <button
+            className="shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-0.5 text-[11px] text-warn transition hover:bg-warn/20"
+            onClick={() => { if (view?.url) window.open(view.url, '_blank', 'noopener'); }}
+          >
+            {t('webOpenExternal')}
+          </button>
+        </div>
+      )}
+
+      {/* 页内查找条（Ctrl+F 白名单；输入即查，Enter 下一个，Esc 关闭并清除高亮） */}
+      {findOpen && hasView && (
+        <div className="flex shrink-0 items-center gap-1 border-b border-line bg-bg-input px-2 py-1">
+          <Search size={12} className="shrink-0 text-ink-faint" />
+          <input
+            ref={findRef}
+            value={findText}
+            placeholder={t('webFindPlaceholder')}
+            spellCheck={false}
+            className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
+            onChange={(e) => {
+              const text = e.target.value;
+              setFindText(text);
+              void window.cyberslots.webFindInPage(sessionId, text).catch(() => undefined);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                void window.cyberslots.webFindInPage(sessionId, findText, true).catch(() => undefined);
+              } else if (e.key === 'Escape') {
+                setFindOpen(false);
+                setFindText('');
+                void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
+              }
+            }}
+          />
+          <button
+            className="rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            title={t('close')}
+            onClick={() => {
+              setFindOpen(false);
+              setFindText('');
+              void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
+            }}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
 
       {/* 窄视口提示（§8.4：dock 宽度 <768px 页面呈移动布局，防「假 bug」批注） */}
       {view?.narrowViewport && !blocking && (

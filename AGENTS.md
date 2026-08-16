@@ -14,6 +14,13 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 - 构建 / 打包：`npm run build` / `npm run dist`
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
 
+## Antigravity 引擎冻结（强制）
+
+- Antigravity 引擎后续不再保留，进入冻结期：**从现在起不要修改、重构、迁移或“顺手优化”任何 antigravity 功能**。
+- 冻结范围包括但不限于：`src/main/engine/antigravity/` 全部文件、`resolveAntigravity`、`agyAccounts`、`src/shared/agyPolicy.ts`、设置/IPC/渲染层里所有 `engine === 'antigravity'` 分支、antigravity 相关文案与测试。
+- 新功能（包括 swarm 及相关改造）一律不覆盖 antigravity；antigravity 行为保持现状作为兼容底线。
+- 除非 antigravity 导致全应用构建、启动或类型检查直接失败，否则不做任何修复；即使做兼容处理，也只做最小必要改动且不得改变其现有行为。
+
 ## 文档编写时机（用户决策，强制）
 
 - **禁止在开发任务完成后自动写文档 / 自动更新文档**：除非用户本次任务明确要求，否则不要顺手补 `docs/`、`docs/features/`、`feature_list.md` 等说明文档。

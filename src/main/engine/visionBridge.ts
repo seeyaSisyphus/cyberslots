@@ -26,6 +26,16 @@ export interface DescribeImageOptions {
   /** 流式增量回调：视觉模型每产出一段文本即上报「该图已累计的完整快照」
    *  （非增量片；分块图按块序拼接各块快照）。缺省 = 非流式一次性返回。 */
   onDelta?: (accumulated: string) => void;
+  /** 用户中止信号：VisionService 在排队/建连/读流各阶段响应，
+   *  尽早切断在途视觉转写（fetch 收到 abort 即 reject）。 */
+  signal?: AbortSignal;
+}
+
+/** 若信号已中止则抛出其 reason（缺省 AbortError）。纯函数，供转写桥与
+ *  SessionManager 共用同一套取消语义。 */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
 }
 
 /** 转写服务最小契约（VisionService 实现；测试用 fake 注入）。 */
@@ -94,8 +104,10 @@ export async function transcribeForModel(
   svc: ImageDescriber,
   onProgress?: (done: number, total: number) => void,
   onDelta?: (imageIndex: number, accumulated: string) => void,
+  signal?: AbortSignal,
 ): Promise<VisionTranscribeResult> {
   const untouched: VisionTranscribeResult = { text, attachments, transcribed: false, failed: 0 };
+  throwIfAborted(signal);
   if (!isVisionTarget(cfg, engine, modelId)) return untouched;
   const imgs: Array<{ path: string; name: string }> = [];
   const others: string[] = [];
@@ -123,6 +135,7 @@ export async function transcribeForModel(
           ...(prompt ? { prompt } : {}),
           // 流式预览：上报图序（0 基）+ 该图累计快照，渲染层滚动展示（用户知情）。
           ...(onDelta ? { onDelta: (acc: string) => onDelta(idx, acc) } : {}),
+          ...(signal ? { signal } : {}),
         };
         const desc = await svc.describeImagePath(img.path, Object.keys(opts).length ? opts : undefined);
         return { name: img.name, ok: true, text: desc };
@@ -138,6 +151,9 @@ export async function transcribeForModel(
       }
     }),
   );
+  // 取消优先：即使某个 fake/describer 吞掉 AbortError 后落为失败结果，
+  // 这里也把取消变成 rejection，让 SessionManager 不再继续投递引擎。
+  throwIfAborted(signal);
   const failed = outcomes.filter((o) => !o.ok).length;
   if (failed > 0 && target.onError === 'block') {
     const detail = outcomes
@@ -225,8 +241,10 @@ export async function transcribeHistoryImages(
   svc: ImageDescriber,
   onProgress?: (done: number, total: number) => void,
   onDelta?: (imageIndex: number, accumulated: string) => void,
+  signal?: AbortSignal,
 ): Promise<Map<string, HistoryImageOutcome>> {
   const out = new Map<string, HistoryImageOutcome>();
+  throwIfAborted(signal);
   if (!isVisionTarget(cfg, engine, modelId)) return out;
   const unique = [...new Set(paths)];
   if (unique.length) onProgress?.(0, unique.length);
@@ -234,10 +252,11 @@ export async function transcribeHistoryImages(
   const settled = await Promise.all(
     unique.map(async (path, idx): Promise<[string, HistoryImageOutcome]> => {
       try {
-        const desc = await svc.describeImagePath(
-          path,
-          onDelta ? { onDelta: (acc: string) => onDelta(idx, acc) } : undefined,
-        );
+        const opts: DescribeImageOptions = {
+          ...(onDelta ? { onDelta: (acc: string) => onDelta(idx, acc) } : {}),
+          ...(signal ? { signal } : {}),
+        };
+        const desc = await svc.describeImagePath(path, Object.keys(opts).length ? opts : undefined);
         return [path, { ok: true, text: desc }];
       } catch (err) {
         return [
@@ -250,6 +269,7 @@ export async function transcribeHistoryImages(
       }
     }),
   );
+  throwIfAborted(signal);
   for (const [path, outcome] of settled) out.set(path, outcome);
   return out;
 }

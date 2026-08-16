@@ -32,6 +32,13 @@ import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import { TITLEBAR_HEIGHT, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
+import {
+  applyZoom,
+  attachWindowBoundsPersistence,
+  attachZoomShortcuts,
+  boundsForBrowserWindow,
+  resolveInitialWindowBounds,
+} from './windowState';
 import type { AppSettings, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { IPC } from '@shared/ipc';
 
@@ -91,9 +98,9 @@ function createWindow(appSettings: AppSettings): void {
   const appearance: WindowAppearance = { mode: resolveMode(appSettings.themeMode) };
   const chrome = chromeFor(appearance);
   const iconPath = appIconPath();
+  const savedBounds = resolveInitialWindowBounds(appSettings.windowBounds);
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    ...boundsForBrowserWindow(savedBounds),
     minWidth: 960,
     minHeight: 600,
     title: L('赛博老虎机', 'CyberSlots'),
@@ -119,7 +126,15 @@ function createWindow(appSettings: AppSettings): void {
   applyWindowTheme(mainWindow, appearance);
   pet?.watch(mainWindow);
   mainWindow.once('ready-to-show', () => mainWindow?.show());
-  log.info('app.window', 'main window created', { mode: appearance.mode, isDev });
+  if (settingsStore && mainWindow) {
+    const win = mainWindow;
+    const store = settingsStore;
+    applyZoom(win, store);
+    win.webContents.on('did-finish-load', () => applyZoom(win, store));
+    attachWindowBoundsPersistence(win, store);
+    attachZoomShortcuts(win, store);
+  }
+  log.info('app.window', 'main window created', { mode: appearance.mode, isDev, savedBounds });
 
   // 关闭行为（Windows，默认缩到托盘）：拦截 close 转 hide，进程与任务常驻
   // 后台，由托盘图标恢复/退出；设置为「直接关闭」或真实退出路径时不拦截。
@@ -152,28 +167,90 @@ function createWindow(appSettings: AppSettings): void {
   }
 }
 
-/** 系统托盘（Windows 专属）：窗口缩到托盘后由托盘图标恢复/退出。
- *  创建失败只留痕不阻断 —— 缩托盘功能降级为「隐藏后只能靠再次启动唤起」。 */
+/** 系统托盘（Windows 专属）：缩到托盘后的恢复/退出入口，菜单随会话元数据刷新。 */
+function showMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow.isVisible()) mainWindow.show();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.focus();
+}
+
+function focusSession(sessionId: string): void {
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(IPC.sessionActivate, sessionId);
+  }
+}
+
+function trayNewChat(): void {
+  showMainWindow();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(IPC.appNewChat);
+  }
+}
+
+function stopRunningSessions(): void {
+  const running = (sessions?.list() ?? []).filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
+  for (const meta of running) {
+    void sessions?.cancel(meta.id);
+  }
+  refreshTrayMenu();
+}
+
+/** 托盘菜单 = 显示窗口 / 新建会话 / 最近会话 / 运行中任务 / 重启 / 退出。 */
+function refreshTrayMenu(): void {
+  if (!tray) return;
+  const all = sessions?.list() ?? [];
+  const recent = all
+    .filter((m) => !m.archived && !m.sidechat && !m.raceId)
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .slice(0, 5);
+  const running = all.filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
+  const recentItems: Electron.MenuItemConstructorOptions[] = recent.length
+    ? [
+        { type: 'separator' },
+        { label: L('最近会话', 'Recent chats'), enabled: false },
+        ...recent.map((m) => ({
+          label: m.title.length > 24 ? m.title.slice(0, 24) + '…' : m.title,
+          click: () => focusSession(m.id),
+        })),
+      ]
+    : [];
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: L('显示主窗口', 'Show CyberSlots'), click: showMainWindow },
+      { label: L('新建会话', 'New chat'), click: trayNewChat },
+      ...recentItems,
+      { type: 'separator' },
+      {
+        label: running.length > 0 ? L('运行中会话：' + running.length, 'Running sessions: ' + running.length) : L('运行中会话：0', 'Running sessions: 0'),
+        enabled: false,
+      },
+      { label: L('停止全部会话', 'Stop all sessions'), enabled: running.length > 0, click: stopRunningSessions },
+      { type: 'separator' },
+      {
+        label: L('重启应用', 'Restart'),
+        click: () => {
+          quitting = true;
+          app.relaunch();
+          app.exit(0);
+        },
+      },
+      { label: L('退出', 'Quit'), click: () => app.quit() },
+    ]),
+  );
+}
+
 function ensureTray(): void {
   if (process.platform !== 'win32' || tray) return;
   try {
     const icon = nativeImage.createFromPath(appIconPath()).resize({ width: 16, height: 16 });
     tray = new Tray(icon);
     tray.setToolTip('CyberSlots');
-    const showWindow = (): void => {
-      if (!mainWindow) return;
-      if (!mainWindow.isVisible()) mainWindow.show();
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    };
-    tray.on('click', showWindow);
-    tray.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: L('显示主窗口', 'Show CyberSlots'), click: showWindow },
-        { type: 'separator' },
-        { label: L('退出', 'Quit'), click: () => app.quit() },
-      ]),
-    );
+    tray.on('click', showMainWindow);
+    refreshTrayMenu();
+    // 会话创建/改名/归档/运行态变化都会经 persistMetas 触发刷新（防抖 200ms 已在 SessionManager 内）。
+    sessions?.onMetasChanged(() => refreshTrayMenu());
     log.info('app.tray', 'tray created');
   } catch (err) {
     log.warn('app.tray', 'tray creation failed', undefined, err);
@@ -280,6 +357,19 @@ function startApp(): void {
     cron = new CronService(sessions, settings);
     race = new RaceManager(sessions, settings);
     webBrowser = new WebBrowserService(settings);
+    // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
+    // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
+    app.on('select-client-certificate', (event, wc, url, list, callback) => {
+      if (!webBrowser?.ownsWebContents(wc.id)) { callback(); return; }
+      if (list.length === 1 && list[0]) {
+        event.preventDefault();
+        log.info('web.cert', 'mTLS client certificate auto-selected', { url, subject: list[0].subjectName });
+        callback(list[0]);
+      } else {
+        log.warn('web.cert', 'mTLS client certificate selection skipped', { url, count: list.length });
+        callback();
+      }
+    });
     // builtin 宿主依赖内置浏览器内核（构造顺序：webBrowser 先于 browser 建好）。
     browser = new BrowserService(settings, webBrowser);
     computer = new ComputerService(settings);

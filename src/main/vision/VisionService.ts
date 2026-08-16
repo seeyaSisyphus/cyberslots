@@ -295,7 +295,7 @@ export class VisionService {
       const prefix =
         `（这是原图中位于 x=${region.x}%~${Math.min(100, region.x + region.w)}%、` +
         `y=${region.y}%~${Math.min(100, region.y + region.h)}% 区域的局部转述。只描述本区域内容，坐标/布局相对于本区域自身。）\n`;
-      const out = await this.transcribeOnce(base, key, cfg, 'image/png', block.toPNG().toString('base64'), prefix + effectivePrompt, `${label}#region`, opts?.onDelta);
+      const out = await this.transcribeOnce(base, key, cfg, 'image/png', block.toPNG().toString('base64'), prefix + effectivePrompt, `${label}#region`, opts?.onDelta, opts?.signal);
       log.info('vision', 'image region transcribed', { label, region: `${region.x},${region.y},${region.w},${region.h}`, ms: Date.now() - t0 });
       return out;
     }
@@ -303,7 +303,7 @@ export class VisionService {
     // 分块 map-reduce：模拟视觉塔按 patch 感知 —— 大图先等比切块、逐块独立转述（定位标注），再顺序汇总。
     const grid = blockGrid(size.width, size.height, BLOCK_MAX_SIDE);
     if (!grid) {
-      return this.transcribeOnce(base, key, cfg, outMime, payload, effectivePrompt, label, opts?.onDelta);
+      return this.transcribeOnce(base, key, cfg, outMime, payload, effectivePrompt, label, opts?.onDelta, opts?.signal);
     }
     const { cols, rows } = grid;
     const bw = size.width / cols;
@@ -345,6 +345,7 @@ export class VisionService {
                 opts.onDelta!(blockAcc.filter(Boolean).join('\n'));
               }
             : undefined,
+          opts?.signal,
         ),
       ),
     );
@@ -390,14 +391,27 @@ export class VisionService {
     body: { model: string; max_tokens: number; temperature: number; messages: unknown[] },
     label: string,
     onDelta?: (accumulated: string) => void,
+    signal?: AbortSignal,
   ): Promise<string> {
     const url = `${base}/chat/completions`;
     return this.limiter.run(async () => {
+      // 已取消（含排队期间取消）不发起任何网络请求；任务自身的 AbortError
+      // 作为终止原因向上传播，调用方按取消收尾而非失败重试。
+      if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
       let lastErr: unknown;
       for (let attempt = 0; attempt < 2; attempt++) {
         if (attempt > 0) await sleep(300);
+        if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
         const t0 = Date.now();
         const ctrl = new AbortController();
+        const onExternalAbort = (): void => {
+          try {
+            ctrl.abort(signal?.reason);
+          } catch {
+            /* abort 清理失败不影响取消语义 */
+          }
+        };
+        if (signal) signal.addEventListener('abort', onExternalAbort, { once: true });
         // 单个计时器覆盖整个 attempt（响应头 + body 读取合计 ≤ timeoutMs）。
         let fireTimeout!: () => void;
         const timeoutP = new Promise<never>((_, reject) => {
@@ -415,13 +429,15 @@ export class VisionService {
         // race 输家（迟到的 fetch/读流 settle）由 race 已挂的 handler 消费，
         // 不产生 unhandled rejection；timeoutP 同理（每次 race 都挂 handler）。
         const race = <T>(p: Promise<T>): Promise<T> => Promise.race([p, timeoutP]);
+        // 外部取消与超时共用一个请求 signal —— 任一先到，fetch/body 读取立即断。
+        const requestSignal = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
         try {
           const res = await race(
             fetch(url, {
               method: 'POST',
               headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
               body: JSON.stringify(onDelta ? { ...body, stream: true } : body),
-              signal: ctrl.signal,
+              signal: requestSignal,
             }),
           );
           if (!res.ok) {
@@ -462,13 +478,16 @@ export class VisionService {
           lastErr = new Error('视觉模型返回空描述');
         } catch (err) {
           lastErr = err;
+          // 用户主动取消不按常规失败记 warn/重试 —— 直接抛出，立即收尾。
+          if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
           log.warn('vision', 'vision call failed', { label, attempt, ms: Date.now() - t0 });
         } finally {
           clearTimeout(timer);
+          if (signal) signal.removeEventListener('abort', onExternalAbort);
         }
       }
       throw new Error(`图片转写失败：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
-    });
+    }, signal);
   }
 
   /** 单块（或整图）的一次转写请求：构造单图 body 后走 doFetch 内核。
@@ -482,6 +501,7 @@ export class VisionService {
     prompt: string,
     label: string,
     onDelta?: (accumulated: string) => void,
+    signal?: AbortSignal,
   ): Promise<string> {
     return this.doFetch(base, key, cfg, {
       model: cfg.model,
@@ -496,7 +516,7 @@ export class VisionService {
           ],
         },
       ],
-    }, label, onDelta);
+    }, label, onDelta, signal);
   }
 
   /** 超预算图片先等比压缩（Electron nativeImage，转 JPEG q80），保证

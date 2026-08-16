@@ -12,16 +12,16 @@
  * IPC 注册在文件底部 registerWebBrowserIpc（由 main/ipc.ts 调用）。
  */
 import {
-  BrowserWindow, ipcMain, Menu, net, screen, session, shell,
+  app, BrowserWindow, dialog, ipcMain, Menu, net, screen, session, shell,
   WebContentsView,
 } from 'electron';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import type {
-  WebAnnotation, WebAnnotationEvent, WebBrowserSettings, WebConsoleEntry, WebDebugSnapshot,
+  WebAnnotation, WebAnnotationEvent, WebBrowserSettings, WebConsoleEntry, WebDebugSnapshot, WebPermission,
   WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
   WebShortcutEvent, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
 } from '../../shared/webBrowser';
@@ -80,6 +80,8 @@ interface WebTab {
   dbg: Electron.Debugger | null;
   mainFrameId: string | null;
   isoContextId: number | null;
+  /** frameId → cyber-annotate isolated world executionContextId（含 iframe）。 */
+  layerContexts: Map<string, number>;
 }
 
 /** 会话级视图组：一组 tab + 挂载/弹出/布局状态。一个时刻只挂载活动 tab 的 view。 */
@@ -106,8 +108,15 @@ interface WebGroup {
 }
 
 const OFF = { x: 0, y: 0, width: 0, height: 0 };
+/** WebSocket/SSE 单条目正文缓冲上限：完整保存最新数据，超限丢最旧。 */
+const STREAM_BODY_MAX = 2 * 1024 * 1024;
+/** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
+const DEBUGGER_BOUND = new WeakSet<Electron.Debugger>();
 /** 弹出窗自绘工具条（chrome bar）高度（DIP）：view 铺在工具条以下区域。 */
 const POPUP_CHROME_H = 36;
+
+/** Page.getFrameTree 平铺用 frame 节点。 */
+interface LayerFrameNode { id: string; parentId?: string; url?: string; children?: LayerFrameNode[] }
 
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
@@ -147,12 +156,60 @@ export class WebBrowserService {
 
   private sessionFor(partition: string): Electron.Session {
     const ses = session.fromPartition(partition);
-    const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean };
+    const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean; __csDownloadBound?: boolean };
     if (!anyS.__csPermBound) {
       anyS.__csPermBound = true;
-      ses.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-      ses.setPermissionCheckHandler(() => false);
-      ses.setDevicePermissionHandler(() => false);
+      // §7.4 权限 API：按 settings.browser.permissions 执行 allow/deny/ask。
+      // ask 走原生确认框（Chrome 同语义），不引入新的渲染层弹窗链路。
+      const policyOf = (perm: string): WebBrowserSettings['permissions'][WebPermission] =>
+        this.cfg().permissions[perm as WebPermission] ?? 'ask';
+      const confirm = (wc: Electron.WebContents, perm: WebPermission, cb: (ok: boolean) => void): void => {
+        const policy = policyOf(perm);
+        if (policy === 'allow') { cb(true); return; }
+        if (policy === 'deny') { cb(false); return; }
+        const win = BrowserWindow.fromWebContents(wc) ?? this.win ?? undefined;
+        const msg = perm === 'geolocation' ? L('此网页想要获取你的位置信息', 'This page wants to know your location')
+          : perm === 'notifications' ? L('此网页想要发送通知', 'This page wants to send notifications')
+          : perm === 'media' ? L('此网页想要使用摄像头/麦克风', 'This page wants to use camera/microphone')
+          : perm === 'pointerLock' ? L('此网页想要锁定鼠标指针', 'This page wants to lock the pointer')
+          : perm === 'fullscreen' ? L('此网页想要进入全屏', 'This page wants to enter fullscreen')
+          : L('此网页想要打开外部应用', 'This page wants to open an external application');
+        const opts = {
+          type: 'question' as const,
+          title: 'CyberSlots',
+          message: msg,
+          buttons: [L('允许', 'Allow'), L('拒绝', 'Deny')],
+          defaultId: 1,
+          cancelId: 1,
+          noLink: true,
+        };
+        void (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+          .then((r) => cb(r.response === 0))
+          .catch(() => cb(false));
+      };
+      ses.setPermissionRequestHandler((wc, perm, cb) => {
+        confirm(wc, perm as WebPermission, cb);
+      });
+      ses.setPermissionCheckHandler((_wc, perm) => policyOf(perm) !== 'deny');
+      ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
+    }
+    if (!anyS.__csDownloadBound) {
+      anyS.__csDownloadBound = true;
+      // 下载：统一落到 Downloads/CyberSlots；同名文件加时间戳，不覆盖已有文件。
+      ses.on('will-download', (_event, item) => {
+        const dir = join(app.getPath('downloads'), 'CyberSlots');
+        try { mkdirSync(dir, { recursive: true }); } catch { /* 目录不可写时让 Electron 走默认路径 */ }
+        const name = item.getFilename() || `download-${Date.now()}`;
+        let target = join(dir, name);
+        if (existsSync(target)) {
+          const dot = name.lastIndexOf('.');
+          const stem = dot > 0 ? name.slice(0, dot) : name;
+          const ext = dot > 0 ? name.slice(dot) : '';
+          target = join(dir, `${stem}-${Date.now().toString(36)}${ext}`);
+        }
+        item.setSavePath(target);
+        item.once('done', (_e, state) => log.info('web.download', 'download finished', { path: target, state }));
+      });
     }
     if (!anyS.__csNetBound) {
       anyS.__csNetBound = true;
@@ -312,6 +369,7 @@ export class WebBrowserService {
       domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, mainFrameId: null, isoContextId: null,
+      layerContexts: new Map(),
     };
     g.tabs.push(tab);
     tab.view = this.buildView(g, tab);
@@ -509,7 +567,7 @@ export class WebBrowserService {
       // 外部站点注入收紧（V1.5 二档）：归属翻转时给常驻注入层重发模式标志（regionOnly），
       // 不整页重载；跨文档导航的上下文重建由 did-stop-loading 的 rearmAnnotation 兜底。
       if (tab.annotating && tab.ownership !== prevOwnership) this.pushAnnotateMode(g, tab);
-      if (tab.url) poolNoteUrl(g.root, tab.url);
+      if (tab.url) poolNoteUrl(g.root, tab.url, id);
     };
 
     wc.on('did-start-loading', () => {
@@ -648,6 +706,7 @@ export class WebBrowserService {
       if (mod && input.shift && key === 'i') { event.preventDefault(); this.toggleDevtools(id); return; }
       if (mod && input.shift && key === 'a') { event.preventDefault(); void this.annotate(id, !tab.annotating); return; }
       if (mod && key === 'l') { event.preventDefault(); emit('addressbar'); return; }
+      if (mod && !input.shift && key === 'f') { event.preventDefault(); emit('find'); return; }
       if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
     });
   }
@@ -659,7 +718,7 @@ export class WebBrowserService {
     return g ? this.buildState(g) : { ...WEB_VIEW_OFF, sessionId };
   }
 
-  noteUrl(root: string, url: string): void { poolNoteUrl(root, url); }
+  noteUrl(root: string, url: string, sessionId?: string): void { poolNoteUrl(root, url, sessionId); }
 
   async open(sessionId: string, url: string, root: string): Promise<void> {
     const existing = this.groups.get(sessionId);
@@ -930,6 +989,25 @@ export class WebBrowserService {
 
   // ---------- DevTools / 查找 ----------
 
+  /** 页内查找（Ctrl+F）：view 聚焦时由主进程 before-input-event 拦下后调用。 */
+  findInPage(sessionId: string, text: string, findNext = false): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const wc = this.activeTab(g).view?.webContents;
+    if (!wc) return;
+    if (!text.trim()) {
+      wc.stopFindInPage('clearSelection');
+      return;
+    }
+    wc.findInPage(text, { forward: true, findNext });
+  }
+
+  stopFind(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    this.activeTab(g).view?.webContents.stopFindInPage('clearSelection');
+  }
+
   toggleDevtools(sessionId: string): void {
     const g = this.groups.get(sessionId);
     if (!g) return;
@@ -1083,8 +1161,18 @@ export class WebBrowserService {
     if (!view) throw new Error('tab view destroyed');
     const dbg = view.webContents.debugger;
     if (!dbg.isAttached()) dbg.attach('1.3');
+    tab.dbg = dbg;
+    // 先绑 message 监听器再发 Network.enable：否则并发 loadURL 时，
+    // responseReceived 等事件会早于监听器注册而丢失（表现为只有请求没有状态码）。
+    if (!DEBUGGER_BOUND.has(dbg)) {
+      DEBUGGER_BOUND.add(dbg);
+      dbg.on('message', (_e, method, params) => this.onDebuggerMessage(g, tab, method, params as Record<string, unknown>));
+      dbg.on('detach', () => { tab.dbg = null; tab.isoContextId = null; tab.layerContexts.clear(); });
+    }
     await dbg.sendCommand('Page.enable');
     await dbg.sendCommand('Runtime.enable');
+    // iframe 深度穿透需要 DOM.getFrameOwner/getBoxModel/describeNode。
+    await dbg.sendCommand('DOM.enable');
     // Network 捕获（调试抽屉）：与批注共用同一 debugger；失败静默，不影响批注链路。
     try { await dbg.sendCommand('Network.enable'); } catch { /* noop */ }
     const tree = await dbg.sendCommand('Page.getFrameTree') as { frameTree: { frame: { id: string } } };
@@ -1094,9 +1182,6 @@ export class WebBrowserService {
       source: ANNOTATION_LAYER_SRC,
       worldName: 'cyber-annotate',
     });
-    tab.dbg = dbg;
-    dbg.on('message', (_e, method, params) => this.onDebuggerMessage(g, tab, method, params as Record<string, unknown>));
-    dbg.on('detach', () => { tab.dbg = null; tab.isoContextId = null; });
     return dbg;
   }
 
@@ -1110,14 +1195,20 @@ export class WebBrowserService {
     }
     if (method === 'Runtime.executionContextCreated') {
       const ctx = params.context as { id: number; name?: string; auxData?: { frameId?: string } };
-      if (ctx.name === 'cyber-annotate' && tab.mainFrameId && ctx.auxData?.frameId === tab.mainFrameId) {
-        tab.isoContextId = ctx.id;
+      if (ctx.name === 'cyber-annotate' && ctx.auxData?.frameId) {
+        tab.layerContexts.set(ctx.auxData.frameId, ctx.id);
+        if (tab.mainFrameId && ctx.auxData.frameId === tab.mainFrameId) tab.isoContextId = ctx.id;
       }
       return;
     }
-    if (method === 'Runtime.executionContextsCleared') { tab.isoContextId = null; return; }
+    if (method === 'Runtime.executionContextsCleared') {
+      tab.isoContextId = null;
+      tab.layerContexts.clear();
+      return;
+    }
     if (method === 'Page.frameNavigated') {
       const frame = (params as { frame?: { id?: string; parentId?: string } }).frame;
+      if (frame) tab.layerContexts.delete(frame.id ?? '');
       if (frame && !frame.parentId) {
         tab.mainFrameId = frame.id ?? tab.mainFrameId;
         tab.isoContextId = null; // 等 executionContextCreated 重建
@@ -1125,9 +1216,9 @@ export class WebBrowserService {
       return;
     }
     if (method === 'Runtime.bindingCalled') {
-      const p = params as { name?: string; payload?: string };
+      const p = params as { name?: string; payload?: string; executionContextId?: number };
       if (p.name === '__cyberAnnotateSend' && typeof p.payload === 'string') {
-        void this.onLayerMessage(g, tab, p.payload);
+        void this.onLayerMessage(g, tab, p.payload, p.executionContextId);
       }
       return;
     }
@@ -1136,6 +1227,14 @@ export class WebBrowserService {
     if (method === 'Network.responseReceived') { this.onNetResponse(g, tab, params); return; }
     if (method === 'Network.loadingFinished') { void this.onNetFinished(g, tab, params); return; }
     if (method === 'Network.loadingFailed') { this.onNetFailed(g, tab, params); return; }
+    // WebSocket：不会走普通 request/response 生命周期，单独建条目并摘要握手与帧。
+    if (method === 'Network.webSocketCreated') { this.onNetWebSocketCreated(g, tab, params); return; }
+    if (method === 'Network.webSocketWillSendHandshakeRequest') { this.onNetWebSocketHandshakeRequest(g, tab, params); return; }
+    if (method === 'Network.webSocketHandshakeResponseReceived') { this.onNetWebSocketHandshakeResponse(g, tab, params); return; }
+    if (method === 'Network.webSocketFrameSent') { this.onNetWebSocketFrame(g, tab, params, 'sent'); return; }
+    if (method === 'Network.webSocketFrameReceived') { this.onNetWebSocketFrame(g, tab, params, 'received'); return; }
+    // SSE：普通请求条目之外，把流式 event 摘要追加到 body。
+    if (method === 'Network.eventSourceMessageReceived') { this.onNetEventSourceMessage(g, tab, params); return; }
   }
 
   // ---------- agent CDP 桥后端（V2「agent 操作内置浏览器」，browserUseMode='builtin'） ----------
@@ -1219,6 +1318,16 @@ export class WebBrowserService {
     return out.toJPEG(Math.max(0, Math.min(100, Math.round(quality)))).toString('base64');
   }
 
+  /** 该 webContents 是否属于内置浏览器（mTLS/证书等 app 级事件过滤用）。 */
+  ownsWebContents(webContentsId: number): boolean {
+    for (const g of this.groups.values()) {
+      for (const tab of g.tabs) {
+        if (tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.id === webContentsId) return true;
+      }
+    }
+    return false;
+  }
+
   /** webContentsId → (group, tab) 反查（桥路由键 → 内部结构）。 */
   private findTabByWc(webContentsId: number): { g: WebGroup; tab: WebTab } | null {
     for (const g of this.groups.values()) {
@@ -1236,17 +1345,22 @@ export class WebBrowserService {
     const p = params as {
       requestId?: string;
       type?: string;
+      redirectResponse?: { status?: number; headers?: Record<string, string> };
       request?: { method?: string; url?: string; headers?: Record<string, string>; postData?: string };
     };
     if (!p.requestId || !p.request?.url) return;
     const existing = tab.netLog.find((e) => e.id === p.requestId);
     if (existing) {
-      // redirectResponse 场景：同 requestId 续发新一跳，更新原条目请求侧信息
+      // redirectResponse 场景：同 requestId 续发新一跳，更新原条目请求侧信息；
+      // 同时把上一跳的状态/响应头记录下来（有的重定向不会再单独给 responseReceived）。
+      const redirect = p.redirectResponse as { status?: number; headers?: Record<string, string> } | undefined;
       existing.method = p.request.method ?? existing.method;
       existing.url = p.request.url;
       if (p.type) existing.type = p.type;
       existing.reqHeaders = p.request.headers ?? {};
       if (typeof p.request.postData === 'string') existing.postData = p.request.postData.slice(0, 8192);
+      if (redirect?.status !== undefined && existing.status === undefined) existing.status = redirect.status;
+      if (redirect?.headers) existing.resHeaders = { ...(existing.resHeaders ?? {}), ...redirect.headers };
       existing.ts = Date.now();
       this.debugPush(g, tab, 'network', { ...existing });
       return;
@@ -1272,12 +1386,32 @@ export class WebBrowserService {
     const p = params as {
       requestId?: string;
       type?: string;
-      response?: { status?: number; headers?: Record<string, string>; mimeType?: string };
+      response?: { url?: string; status?: number; headers?: Record<string, string>; mimeType?: string };
     };
-    const e = tab.netLog.find((x) => x.id === p.requestId);
-    if (!e || !p.response) return;
-    e.status = p.response.status;
-    e.resHeaders = p.response.headers;
+    if (!p.requestId || !p.response) return;
+    let e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e && p.response.url) {
+      // 兜底：极端时序下 responseReceived 先于 requestWillBeSent 被收到
+      // （或 request 事件漏采）——用响应侧信息建一条 stub，避免状态码/响应头永久缺失。
+      e = {
+        id: p.requestId,
+        method: '?',
+        url: p.response.url,
+        type: p.type ?? '',
+        status: p.response.status,
+        resHeaders: p.response.headers,
+        reqHeaders: {},
+        ts: Date.now(),
+      };
+      tab.netLog.push(e);
+      if (tab.netLog.length > 100) {
+        const evicted = tab.netLog.shift();
+        if (evicted) tab.netMime.delete(evicted.id);
+      }
+    }
+    if (!e) return;
+    if (p.response.status !== undefined) e.status = p.response.status;
+    if (p.response.headers) e.resHeaders = p.response.headers;
     if (p.type) e.type = p.type;
     if (p.requestId && typeof p.response.mimeType === 'string') tab.netMime.set(p.requestId, p.response.mimeType);
     this.debugPush(g, tab, 'network', { ...e });
@@ -1300,9 +1434,11 @@ export class WebBrowserService {
     }
     const mime = tab.netMime.get(p.requestId) ?? '';
     tab.netMime.delete(p.requestId);
-    // 只给 XHR/Fetch/Document 取 body，且只留文本类 mimeType（json/text/html/xml/javascript）
-    if (e.type !== 'XHR' && e.type !== 'Fetch' && e.type !== 'Document') return;
-    if (!/(json|text|html|xml|javascript)/i.test(mime)) return;
+    // XHR/Fetch/Document/CSS/JS 取 body；图片/字体/音视频等二进制不取。
+    if (!['XHR', 'Fetch', 'Document', 'Stylesheet', 'Script'].includes(e.type)) return;
+    // XHR/Fetch 即使 mime 缺失也尝试（responseReceived 漏采时仍可能拿到 body）；
+    // 其余类型仅文本类 mime 才拉，避免把图片/字体当文本存。
+    if (e.type !== 'XHR' && e.type !== 'Fetch' && !/(json|text|html|xml|javascript|css)/i.test(mime)) return;
     try {
       const res = await tab.dbg?.sendCommand('Network.getResponseBody', { requestId: p.requestId }) as
         { body?: string; base64Encoded?: boolean } | undefined;
@@ -1321,6 +1457,78 @@ export class WebBrowserService {
     if (!e || !p.requestId) return;
     tab.netMime.delete(p.requestId);
     e.error = p.errorText ?? 'failed';
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  // ---------- WebSocket / SSE 摘要捕获 ----------
+
+  private pushNetEntry(g: WebGroup, tab: WebTab, entry: WebNetworkEntry): void {
+    tab.netLog.push(entry);
+    if (tab.netLog.length > 100) {
+      const evicted = tab.netLog.shift();
+      if (evicted) tab.netMime.delete(evicted.id);
+    }
+    this.debugPush(g, tab, 'network', { ...entry });
+  }
+
+  /** WS 建连：创建 type=WebSocket 的条目；后续握手/帧事件按 requestId 更新。 */
+  private onNetWebSocketCreated(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string; url?: string };
+    if (!p.requestId || !p.url) return;
+    const entry: WebNetworkEntry = {
+      id: p.requestId,
+      method: 'WS',
+      url: p.url,
+      type: 'WebSocket',
+      reqHeaders: {},
+      ts: Date.now(),
+    };
+    this.pushNetEntry(g, tab, entry);
+  }
+
+  private onNetWebSocketHandshakeRequest(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string; request?: { headers?: Record<string, string> } };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    e.reqHeaders = p.request?.headers ?? {};
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  private onNetWebSocketHandshakeResponse(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string; response?: { status?: number; headers?: Record<string, string> } };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    e.status = p.response?.status;
+    e.resHeaders = p.response?.headers;
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  /** WS/SSE 完整正文追加：单帧/单事件不截断；总缓冲 2MB，超限丢最旧、保留最新。
+   *  Chrome 同样保留完整帧，只是有总量上限。 */
+  private appendStreamBody(e: WebNetworkEntry, line: string): void {
+    const full = `${e.body ?? ''}${line}\n`;
+    const start = Math.max(0, full.length - STREAM_BODY_MAX);
+    e.body = full.slice(start);
+    e.bodyTruncated = e.bodyTruncated || start > 0;
+  }
+
+  /** WS 帧：完整 payload + 方向/opcode/大小标记。 */
+  private onNetWebSocketFrame(g: WebGroup, tab: WebTab, params: Record<string, unknown>, dir: 'sent' | 'received'): void {
+    const p = params as { requestId?: string; response?: { opcode?: number; payloadData?: string } };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    const data = p.response?.payloadData ?? '';
+    this.appendStreamBody(e, `[${dir}] opcode=${p.response?.opcode ?? '?'} size=${data.length}B\n${data}`);
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  /** SSE 事件：完整 event + data。 */
+  private onNetEventSourceMessage(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string; eventName?: string; data?: string };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    const name = p.eventName || 'message';
+    this.appendStreamBody(e, `SSE ${name}\n${String(p.data ?? '')}`);
     this.debugPush(g, tab, 'network', { ...e });
   }
 
@@ -1582,7 +1790,93 @@ export class WebBrowserService {
     return p;
   }
 
-  private async onLayerMessage(g: WebGroup, tab: WebTab, payload: string): Promise<void> {
+  /** Page.getFrameTree → 平铺 frame 列表。 */
+  private async listLayerFrames(tab: WebTab): Promise<LayerFrameNode[]> {
+    const tree = await tab.dbg?.sendCommand('Page.getFrameTree') as
+      { frameTree?: { frame?: LayerFrameNode } } | undefined;
+    const out: LayerFrameNode[] = [];
+    const walk = (f?: LayerFrameNode): void => {
+      if (!f) return;
+      out.push(f);
+      for (const c of f.children ?? []) walk(c);
+    };
+    walk(tree?.frameTree?.frame);
+    return out;
+  }
+
+  /** 子 frame 在父文档中的 iframe 元素 selector + 内容盒。 */
+  private async layerFrameOwner(tab: WebTab, childFrameId: string): Promise<{ selector: string; box: { x: number; y: number; width: number; height: number } } | null> {
+    const dbg = tab.dbg;
+    if (!dbg) return null;
+    try {
+      const owner = await dbg.sendCommand('DOM.getFrameOwner', { frameId: childFrameId }) as { backendNodeId?: number };
+      if (!owner.backendNodeId) return null;
+      const resolved = await dbg.sendCommand('DOM.resolveNode', { backendNodeId: owner.backendNodeId }) as { object?: { objectId?: string } };
+      const objectId = resolved.object?.objectId;
+      if (!objectId) return null;
+      const sel = await dbg.sendCommand('Runtime.callFunctionOn', {
+        objectId,
+        returnByValue: true,
+        functionDeclaration: `function(){
+          const el = this;
+          const esc = (v) => (window.CSS && CSS.escape) ? CSS.escape(v) : v.replace(/[^a-zA-Z0-9_-]/g, (c) => '\\' + c);
+          if (el.id) return '#' + esc(el.id);
+          for (const attr of ['data-testid','data-cy','data-test']) {
+            const v = el.getAttribute && el.getAttribute(attr);
+            if (v) return '[' + attr + '="' + v.replace(/"/g, '\\"') + '"]';
+          }
+          const parts = [];
+          let cur = el;
+          for (let d = 0; cur && cur.nodeType === 1 && d < 6; d++) {
+            let part = cur.localName || cur.tagName.toLowerCase();
+            if (cur.id) { part += '#' + esc(cur.id); parts.unshift(part); break; }
+            const parent = cur.parentElement;
+            if (parent) {
+              const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+              if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
+            }
+            parts.unshift(part);
+            cur = cur.parentElement;
+          }
+          return parts.join(' > ');
+        }`,
+      }) as { result?: { value?: unknown } };
+      const box = await dbg.sendCommand('DOM.getBoxModel', { backendNodeId: owner.backendNodeId }) as
+        { model?: { content?: number[] } } | undefined;
+      const c = box?.model?.content;
+      if (!c || c.length < 8) return null;
+      return {
+        selector: typeof sel.result?.value === 'string' && sel.result.value ? sel.result.value : `iframe[data-frame="${childFrameId}"]`,
+        box: { x: c[0]!, y: c[1]!, width: c[2]! - c[0]!, height: c[7]! - c[1]! },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 目标 frame 的 root→leaf iframe selector 路径与累计偏移（CSS px，顶层视口坐标）。 */
+  private async layerFrameLocation(tab: WebTab, targetFrameId: string): Promise<{ path: string[]; offset: { x: number; y: number } }> {
+    const frames = await this.listLayerFrames(tab);
+    const byId = new Map(frames.map((f) => [f.id, f]));
+    const chain: LayerFrameNode[] = [];
+    let cur = byId.get(targetFrameId);
+    while (cur) {
+      chain.unshift(cur);
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+    const path: string[] = [];
+    const offset = { x: 0, y: 0 };
+    for (let i = 1; i < chain.length; i++) {
+      const owner = await this.layerFrameOwner(tab, chain[i]!.id);
+      if (!owner) return { path, offset };
+      path.push(owner.selector);
+      offset.x += owner.box.x;
+      offset.y += owner.box.y;
+    }
+    return { path, offset };
+  }
+
+  private async onLayerMessage(g: WebGroup, tab: WebTab, payload: string, executionContextId?: number): Promise<void> {
     let data: Record<string, unknown>;
     try { data = JSON.parse(payload) as Record<string, unknown>; } catch { return; }
     log.info('web.annotate', 'layer message', { sessionId: g.sessionId, type: String(data.type ?? '?') });
@@ -1591,18 +1885,31 @@ export class WebBrowserService {
       this.pushState(g);
       return;
     }
-    // DOM 拾取回包：componentSource 在此统一归一化；取消/兜底都兑现挂起的 promise
+    // DOM 拾取回包：componentSource 在此统一归一化，并补元素裁剪图；
+    // 取消/兜底都兑现挂起的 promise。
     if (data.type === 'dom-pick') {
       // 注入层字段平铺在消息顶层；info/payload 键是防御旧版负载的兜底
       const info = (data.info ?? data.payload ?? data) as Record<string, unknown>;
-      this.resolveDomPick(tab, {
+      const box = info.box && typeof info.box === 'object' ? info.box as WebAnnotation['box'] : undefined;
+      const result: WebDomPickResult = {
         selector: String(info.selector ?? ''),
         componentPath: typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
         componentSource: typeof info.componentSource === 'string' && info.componentSource
           ? this.normalizeSourcePath(info.componentSource, g.root) : undefined,
+        elementText: typeof info.elementText === 'string' && info.elementText ? info.elementText : undefined,
+        box: box && box.width > 0 && box.height > 0 ? box : undefined,
+        styleSummary: typeof info.styleSummary === 'string' && info.styleSummary ? info.styleSummary : undefined,
         html: String(info.html ?? ''),
         truncated: info.truncated === true,
-      });
+      };
+      if (result.box) {
+        try {
+          // DOM pick 要求精确元素截图（与 Orca design mode 同语义），0 padding。
+          const img = await this.captureElementCrop(tab, result.box, 0);
+          if (img) result.screenshotDataUrl = img.toDataURL();
+        } catch { /* 截图失败不阻塞拾取 */ }
+      }
+      this.resolveDomPick(tab, result);
       return;
     }
     if (data.type === 'dom-pick-cancel') {
@@ -1612,6 +1919,20 @@ export class WebBrowserService {
     if (data.type !== 'submit') return;
     const info = (data.info ?? {}) as Record<string, unknown>;
     const action = data.action === 'collect' ? 'collect' : 'send';
+    // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移。
+    let framePath: string[] | undefined;
+    let box = (info.box as WebAnnotation['box']) ?? { x: 0, y: 0, width: 0, height: 0 };
+    if (executionContextId !== undefined) {
+      const frameId = [...tab.layerContexts.entries()].find(([, ctx]) => ctx === executionContextId)?.[0];
+      if (frameId && frameId !== tab.mainFrameId) {
+        const loc = await this.layerFrameLocation(tab, frameId).catch(() => ({ path: [] as string[], offset: { x: 0, y: 0 } }));
+        if (loc.path.length) framePath = loc.path;
+        box = { ...box, x: box.x + loc.offset.x, y: box.y + loc.offset.y };
+      }
+    }
+    const shadowPath = Array.isArray(info.shadowPath)
+      ? (info.shadowPath as unknown[]).filter((x): x is string => typeof x === 'string')
+      : undefined;
     // 「附带定位信息」勾选（缺省 true：旧版注入层无此字段时行为不变）；
     // 不勾 = 只发指令+截图+页面上下文，selector/组件/样式等解析信息全部剥掉。
     const withDom = data.includeDomInfo !== false;
@@ -1621,12 +1942,20 @@ export class WebBrowserService {
       title: tab.title,
       ownership: tab.ownership,
       selector: withDom ? String(info.selector ?? '') : '',
+      framePath: withDom ? framePath : undefined,
+      shadowPath: withDom && shadowPath?.length ? shadowPath : undefined,
       componentPath: withDom && typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
+      microApp: withDom && info.microApp && typeof info.microApp === 'object'
+        ? {
+            name: String((info.microApp as Record<string, unknown>).name ?? ''),
+            url: String((info.microApp as Record<string, unknown>).url ?? ''),
+          }
+        : undefined,
       // 框架源码定位单独成字段（不再 join 进 componentPath），路径在此统一归一化
       componentSource: withDom && typeof info.componentSource === 'string' && info.componentSource
         ? this.normalizeSourcePath(info.componentSource, g.root) : undefined,
       elementText: withDom && typeof info.elementText === 'string' ? info.elementText : undefined,
-      box: (info.box as WebAnnotation['box']) ?? { x: 0, y: 0, width: 0, height: 0 },
+      box,
       styleSummary: withDom && typeof info.styleSummary === 'string' ? info.styleSummary : undefined,
       viewport: (info.viewport as WebAnnotation['viewport']) ?? { width: 0, height: 0, dpr: 1 },
       scroll: (info.scroll as WebAnnotation['scroll']) ?? { x: 0, y: 0 },
@@ -1655,7 +1984,9 @@ export class WebBrowserService {
     }
   }
 
-  private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string } | null> {
+  /** 元素/区域裁剪：capturePage(clip) 并按 DSF 归一化到 1x。
+   *  DOM pick 只需要 data URL 预览，批注需要同时落盘附件，故拆成两段。 */
+  private async captureElementCrop(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<Electron.NativeImage | null> {
     const view = tab.view;
     if (!view) return null;
     const b = view.getBounds();
@@ -1670,20 +2001,89 @@ export class WebBrowserService {
     const img = await view.webContents.capturePage(clip);
     if (img.isEmpty()) return null;
     const dsf = img.getSize().width / clip.width; // 实测缩放（displayScaleFactor）
-    const out = dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
+    return dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
+  }
+
+  private async cropElement(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<{ path: string; dataUrl: string } | null> {
+    const out = await this.captureElementCrop(tab, box, pad);
+    if (!out) return null;
     const dir = mkdtempSync(join(tmpdir(), 'cyberslots-ann-'));
     const p = join(dir, `ann-${Date.now()}.png`);
     writeFileSync(p, out.toPNG());
     return { path: p, dataUrl: out.toDataURL() };
   }
 
+  /** iframe + shadow 深度选择器：逐 frame 进入，最终在叶子文档里穿过 shadowRoot 查询并返回顶层坐标。 */
+  private async evalDeepRect(
+    tab: WebTab,
+    framePath: string[] | undefined,
+    shadowPath: string[] | undefined,
+    selector: string,
+  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    const dbg = tab.dbg;
+    if (!dbg || !tab.mainFrameId) return null;
+    let frameId = tab.mainFrameId;
+    let offset = { x: 0, y: 0 };
+    try {
+      for (const frameSel of framePath ?? []) {
+        const contextId = tab.layerContexts.get(frameId) ?? (frameId === tab.mainFrameId ? tab.isoContextId : undefined);
+        if (!contextId) return null;
+        const found = await dbg.sendCommand('Runtime.evaluate', {
+          expression: `document.querySelector(${JSON.stringify(frameSel)})`,
+          contextId,
+          returnByValue: false,
+        }) as { result?: { objectId?: string } };
+        const objectId = found.result?.objectId;
+        if (!objectId) return null;
+        const node = await dbg.sendCommand('DOM.requestNode', { objectId }) as { backendNodeId?: number };
+        if (!node.backendNodeId) return null;
+        const box = await dbg.sendCommand('DOM.getBoxModel', { backendNodeId: node.backendNodeId }) as
+          { model?: { content?: number[] } } | undefined;
+        const c = box?.model?.content;
+        if (c && c.length >= 8) {
+          offset = { x: offset.x + c[0]!, y: offset.y + c[1]! };
+        }
+        const desc = await dbg.sendCommand('DOM.describeNode', { backendNodeId: node.backendNodeId }) as { node?: { frameId?: string } };
+        if (!desc.node?.frameId) return null;
+        frameId = desc.node.frameId;
+      }
+      const leafContext = tab.layerContexts.get(frameId) ?? (frameId === tab.mainFrameId ? tab.isoContextId : undefined);
+      if (!leafContext) return null;
+      const expression = `(function(){
+        let root = document;
+        for (const s of ${JSON.stringify(shadowPath ?? [])}) {
+          const host = root.querySelector(s);
+          if (!host || !host.shadowRoot) return null;
+          root = host.shadowRoot;
+        }
+        const el = root.querySelector(${JSON.stringify(selector)});
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.x, y: r.y, width: r.width, height: r.height };
+      })()`;
+      const res = await dbg.sendCommand('Runtime.evaluate', {
+        expression,
+        contextId: leafContext,
+        returnByValue: true,
+      }) as { result?: { value?: { x: number; y: number; width: number; height: number } } };
+      const rect = res.result?.value;
+      if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+      return { ...rect, x: rect.x + offset.x, y: rect.y + offset.y };
+    } catch {
+      return null;
+    }
+  }
+
   /** 清单发送前逐条探活（§5.4：selector 在 live DOM 是否仍命中） */
-  async annotateProbe(sessionId: string, selector: string): Promise<boolean> {
+  async annotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean> {
     const g = this.groups.get(sessionId);
     if (!g) return false;
     const tab = this.activeTab(g);
     if (tab.dead) return false;
     try {
+      if (framePath?.length || shadowPath?.length) {
+        return (await this.evalDeepRect(tab, framePath, shadowPath, selector)) !== null;
+      }
       return (await this.evalInLayer(g, tab, `!!document.querySelector(${JSON.stringify(selector)})`)) === true;
     } catch { return false; }
   }
@@ -1711,17 +2111,22 @@ export class WebBrowserService {
       const pad = req.region === true ? 0 : 16; // 与批注时刻同口径（§5.4：region 不留边）
       if (tab.ownership !== 'external') {
         if (req.selector) {
-          // 选择器失效/非 CSS 形态（文本锚点/shadow path）→ stale，UI 给整页截图兜底
-          let rect: unknown = null;
+          // 选择器失效/非 CSS 形态 → stale，UI 给整页截图兜底；
+          // iframe/shadow 路径走 CDP 深度查询，rect 已换算到顶层视口坐标。
+          let rect: { x: number; y: number; width: number; height: number } | null = null;
           try {
-            rect = await this.evalInLayer(
-              g, tab,
-              `(function(){const el=document.querySelector(${JSON.stringify(req.selector)});if(!el)return null;`
-              + 'const r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};})()',
-            );
+            if (req.framePath?.length || req.shadowPath?.length) {
+              rect = await this.evalDeepRect(tab, req.framePath, req.shadowPath, req.selector);
+            } else {
+              rect = await this.evalInLayer(
+                g, tab,
+                `(function(){const el=document.querySelector(${JSON.stringify(req.selector)});if(!el)return null;`
+                + 'const r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};})()',
+              ) as { x: number; y: number; width: number; height: number } | null;
+            }
           } catch { rect = null; }
           if (!rect) return { ok: false, reason: 'stale' };
-          return done(await this.cropElement(tab, rect as WebAnnotation['box'], pad));
+          return done(await this.cropElement(tab, rect, pad));
         }
         if (req.region === true && req.scroll) {
           // 文档坐标 = 原视口坐标 + 原滚动；当前视口坐标 = 文档坐标 - 当前滚动。
@@ -1796,8 +2201,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webDevtoolsModeMenu, (_e, a: { sessionId: string }) => service.devtoolsModeMenu(a.sessionId));
   ipcMain.handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
     service.annotate(a.sessionId, a.active));
-  ipcMain.handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string }) =>
-    service.annotateProbe(a.sessionId, a.selector));
+  ipcMain.handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string; framePath?: string[]; shadowPath?: string[] }) =>
+    service.annotateProbe(a.sessionId, a.selector, a.framePath, a.shadowPath));
   ipcMain.handle(IPC.webRecapture, (_e, a: WebRecaptureRequest) => service.recapture(a.sessionId, a));
   ipcMain.handle(IPC.webErrorReport, (_e, a: { sessionId: string }) => service.errorReport(a.sessionId));
   ipcMain.handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) => service.popToggle(a.sessionId, a.title));
@@ -1808,7 +2213,7 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webClearAllData, (_e, a: { roots: string[]; sessionIds: string[]; keepCookies: boolean }) =>
     service.clearAllData(a.roots ?? [], a.sessionIds ?? [], a.keepCookies === true));
   ipcMain.handle(IPC.webSyncSessions, (_e, a: { sessions: WebSessionInfo[] }) => service.syncSessions(a.sessions));
-  ipcMain.handle(IPC.webUrlSeen, (_e, a: { root: string; url: string }) => service.noteUrl(a.root, a.url));
+  ipcMain.handle(IPC.webUrlSeen, (_e, a: { root: string; url: string; sessionId?: string }) => service.noteUrl(a.root, a.url, a.sessionId));
   ipcMain.handle(IPC.webUrlPool, (_e, a: { root: string }) => service.urlPool(a.root));
   ipcMain.handle(IPC.webUrlRemove, (_e, a: { root: string; url: string }) => service.urlRemove(a.root, a.url));
   ipcMain.handle(IPC.webUrlProbe, (_e, a: { url: string }) => service.urlProbe(a.url));
@@ -1818,6 +2223,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean; preserve?: boolean }) => service.debugWatch(a.sessionId, a.on, a.preserve));
   ipcMain.handle(IPC.webDebugDrawerToggle, (_e, a: { sessionId: string }) => service.debugDrawerToggle(a.sessionId));
   ipcMain.handle(IPC.webDebugClear, (_e, a: { sessionId: string }) => service.debugClear(a.sessionId));
+  ipcMain.handle(IPC.webFindInPage, (_e, a: { sessionId: string; text: string; findNext?: boolean }) => service.findInPage(a.sessionId, a.text, a.findNext === true));
+  ipcMain.handle(IPC.webStopFind, (_e, a: { sessionId: string }) => service.stopFind(a.sessionId));
   ipcMain.handle(IPC.webErrorReportSend, (_e, a: { sessionId: string }) => service.errorReportSend(a.sessionId));
   ipcMain.handle(IPC.webLocalStorage, (_e, a: { sessionId: string }) => service.localStorageEntries(a.sessionId));
   ipcMain.handle(IPC.webDomPick, (_e, a: { sessionId: string }) => service.domPick(a.sessionId));

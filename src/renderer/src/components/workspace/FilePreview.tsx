@@ -98,6 +98,8 @@ interface Props {
   sessionId: string;
   /** 变化时重新读盘刷新（AI 编辑/回退后实时同步）。 */
   reloadKey?: string;
+  /** 打开时滚动到的行号（AI 文件链接 path:line）；1-based，未提供不跳转。 */
+  initialLine?: number;
   onClose: () => void;
 }
 
@@ -672,7 +674,7 @@ function buildLineMarkers(
   return { deco: deco.finish(), markers: markers.finish() };
 }
 
-export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, onClose }: Props): JSX.Element {
   const t = useT();
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -967,6 +969,15 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     },
     [mode],
   );
+
+  /** initialLine 只消费一次：reload 同步不应再次把用户拉回旧行。 */
+  const initialLineHandledRef = useRef(false);
+  useEffect(() => {
+    if (!initialLine || text === null || initialLineHandledRef.current) return;
+    initialLineHandledRef.current = true;
+    const timer = setTimeout(() => jumpToLine(initialLine), 80);
+    return () => clearTimeout(timer);
+  }, [initialLine, text, jumpToLine]);
 
   const editExtensions = useMemo(
     () => [

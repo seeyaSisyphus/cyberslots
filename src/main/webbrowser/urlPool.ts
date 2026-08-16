@@ -71,7 +71,7 @@ export function stripUrlForPool(rawUrl: string): string | null {
 }
 
 /** 记录一条 URL（root 为 '' 时不入池 —— 无工程的 chat 会话不建池）。 */
-export function noteUrl(root: string, rawUrl: string): void {
+export function noteUrl(root: string, rawUrl: string, sessionId?: string): void {
   if (!root) return;
   const url = stripUrlForPool(rawUrl);
   if (!url) return;
@@ -80,8 +80,9 @@ export function noteUrl(root: string, rawUrl: string): void {
   const hit = list.find((e) => e.url === url);
   if (hit) {
     hit.lastSeen = Date.now();
+    if (sessionId) hit.sessionId = sessionId;
   } else {
-    list.unshift({ url, lastSeen: Date.now() });
+    list.unshift({ url, lastSeen: Date.now(), sessionId });
     if (list.length > POOL_CAP_PER_ROOT) list.length = POOL_CAP_PER_ROOT;
   }
   // 按 lastSeen 降序保持。

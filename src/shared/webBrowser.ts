@@ -44,6 +44,10 @@ export interface WebTrustedCert {
   fingerprint: string;
 }
 
+/** 内置浏览器网页权限（§7.4 权限 API；V1 支持常见浏览器权限的策略配置）。 */
+export type WebPermission = 'geolocation' | 'notifications' | 'media' | 'pointerLock' | 'fullscreen' | 'openExternal';
+export type WebPermissionPolicy = 'allow' | 'deny' | 'ask';
+
 /** 设置页「浏览器」分组（settings.browser；§11）。 */
 export interface WebBrowserSettings {
   /** 终端 URL 默认打开方式。 */
@@ -68,6 +72,8 @@ export interface WebBrowserSettings {
   envAnnotateConfirm: boolean;
   /** 密码管理器（V2）：记住页面输入的密码，再次访问自动带出；safeStorage 加密落盘。 */
   passwordManager: boolean;
+  /** 网页权限策略（allow = 直接放行；deny = 直接拒绝；ask = 弹系统确认）。 */
+  permissions: Partial<Record<WebPermission, WebPermissionPolicy>>;
   /** NTLM/Kerberos 静默 SSO 域名白名单（逗号分隔；app ready 前生效 = 改后需重启）。 */
   ntlmWhitelist: string;
   /** 弹出窗口位置记忆（V1b；null = 从未弹出过，用默认尺寸由系统摆放）。 */
@@ -150,10 +156,16 @@ export interface WebAnnotation {
   ownership: WebUrlOwnership;
   /** selector 降级链最优解。 */
   selector: string;
+  /** iframe 路径（根文档 → 叶子文档）；每段是父文档中的 iframe 元素 selector。 */
+  framePath?: string[];
+  /** 开放 shadow root 路径（外层 → 内层）；每段是 shadow host selector。 */
+  shadowPath?: string[];
   /** 框架组件树路径（React/Vue，dev 可得时），如 "LoginForm > Button"。 */
   componentPath?: string;
   /** 框架源码定位（dev 构建可得：data-v-inspector / SFC __file / JSX _debugSource；主进程已归一化），如 "src/views/LoginForm.vue:88"。 */
   componentSource?: string;
+  /** 京东 micro-app 子应用上下文（命中 <micro-app> 宿主时附带 name/url）。 */
+  microApp?: { name: string; url: string };
   /** 元素可见文本截断。 */
   elementText?: string;
   /** 元素盒（CSS px，视口坐标系）。 */
@@ -190,6 +202,10 @@ export interface WebRecaptureRequest {
   sessionId: string;
   /** 元素批注：在活动 tab 重定位该 selector 后按新 rect 裁剪；缺省/空 = 按 box 换算。 */
   selector?: string;
+  /** iframe 路径（与 WebAnnotation.framePath 同构）。 */
+  framePath?: string[];
+  /** shadow root 路径（与 WebAnnotation.shadowPath 同构）。 */
+  shadowPath?: string[];
   /** 自由框选批注（无 selector）：box + scroll 换算当前视口位置重裁。 */
   region?: boolean;
   /** 批注时刻元素盒（CSS px，视口坐标系）。 */
@@ -231,19 +247,36 @@ export interface WebNetworkEntry { id: string; method: string; url: string; type
 /** 调试数据全量快照（webDebugSnapshot 返回）。 */
 export interface WebDebugSnapshot { console: WebConsoleEntry[]; network: WebNetworkEntry[] }
 
-/** DOM 拾取结果（注入层点选元素；componentSource 主进程已归一化）。 */
-export interface WebDomPickResult { selector: string; componentPath?: string; componentSource?: string; html: string; truncated: boolean }
+/** DOM 拾取结果（注入层点选元素；componentSource 主进程已归一化）。
+ *  screenshotDataUrl = 元素裁剪图（1x PNG），样式摘要是注入层现取的关键 computed styles。 */
+export interface WebDomPickResult {
+  selector: string;
+  componentPath?: string;
+  componentSource?: string;
+  /** 元素可见文本截断（与批注 elementText 同口径）。 */
+  elementText?: string;
+  /** 元素盒（CSS px，视口坐标系）。 */
+  box?: { x: number; y: number; width: number; height: number };
+  /** 关键计算样式子集（display/font/color/padding…）。 */
+  styleSummary?: string;
+  /** 元素裁剪图 data URL（主进程 capturePage 后 DSF 归一化）。 */
+  screenshotDataUrl?: string;
+  html: string;
+  truncated: boolean;
+}
 
 /** view 内白名单快捷键触发（main → renderer；地址栏聚焦/查找条等渲染层 UI 动作）。 */
 export interface WebShortcutEvent {
   sessionId: string;
-  key: 'addressbar' | 'settings' | 'debugdrawer' | 'weberrorreport';
+  key: 'addressbar' | 'settings' | 'debugdrawer' | 'weberrorreport' | 'find';
 }
 
 /** URL 池条目（按工程 root 分组持久化；query/hash 已剥离）。 */
 export interface WebUrlPoolEntry {
   url: string;
   lastSeen: number;
+  /** 记录时的会话 id（地址栏下拉按「本会话历史 → 同工程其他会话」分组）。 */
+  sessionId?: string;
   /** 探活结果（webUrlProbe 填充；undefined = 未探测）。 */
   alive?: boolean;
 }

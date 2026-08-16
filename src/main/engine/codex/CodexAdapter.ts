@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   EngineEvent,
+  CodexMultiAgentVersion,
   GoalControlAction,
   GoalInfo,
   PermissionMode,
@@ -50,6 +51,11 @@ const KNOWN_IGNORED_ITEMS = new Set(['userMessage', 'agentMessage', 'reasoning']
 
 /** 子代理卡片进度行节流窗口（对齐 kimi KAP 子代理卡）。 */
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
+
+/** v1 专有协作工具：出现任意一个即可判定当前 thread 跑在 v1 工具面。 */
+const V1_ONLY_COLLAB_TOOLS = new Set(['send_input', 'resume_agent', 'close_agent']);
+/** v2 专有协作工具：出现任意一个即可判定当前 thread 跑在 v2 工具面。 */
+const V2_ONLY_COLLAB_TOOLS = new Set(['send_message', 'followup_task', 'list_agents', 'interrupt_agent']);
 
 /** codex multi-agent v2 子代理线程 → 任务卡视图状态。
  *  app-server 把子代理线程的通知复用到同一连接（v2 通知均带 threadId/turnId/
@@ -103,6 +109,8 @@ export interface CodexAdapterOptions {
   modelProvider?: string;
   /** Model aliases to surface in the model picker. */
   availableModels?: string[];
+  /** model_catalog_json 里当前模型的 input_modalities（自动识别文档输入能力）。 */
+  modelInputModalities?: string[];
 }
 
 /** request_user_input 提问流：一次 server request 可携 1-3 个子问题，
@@ -153,6 +161,18 @@ export class CodexAdapter implements EngineAdapter {
   /** steer 被 RPC 接受后，引擎会在真正消费该输入（drain pending input 并产出
    *  userMessage item）时异步确认 —— SessionManager 据此延迟 user.echo。 */
   readonly steerConfirmable = true;
+  /** codex model_catalog_json 的输入模态自动识别。当前 codex adapter 还没有
+   *  原生文档 part（nativeDocumentExtensions 未声明），所以本方法只供未来
+   *  扩展与策略模块统一使用；实际发送仍会走本地文本提取。 */
+  modelDocumentExtensions(): ReadonlySet<string> | undefined {
+    const modalities = this.opts.modelInputModalities;
+    if (!modalities) return undefined;
+    const lower = modalities.map((v) => v.toLowerCase());
+    if (lower.some((v) => ['pdf', 'document', 'file', 'attachment'].includes(v))) {
+      return new Set(['.pdf', '.docx', '.xlsx']);
+    }
+    return new Set();
+  }
 
   private child: ChildProcessWithoutNullStreams | undefined;
   private rpc: NdjsonRpc | undefined;
@@ -244,6 +264,9 @@ export class CodexAdapter implements EngineAdapter {
   /** 已计数的子代理线程 id —— spawn item 的 receiverThreadIds 与
    *  SubAgentActivity(started) 两条到达路径都嗅，按 id 去重防计两回。 */
   private readonly bgCountedAgents = new Set<string>();
+  /** 当前 thread 已判定的 multi-agent 版本（v1/v2 专有协作工具首次出现时
+   *  回填；spawn_agent/wait_agent 两版共用，不参与判定）。 */
+  private curMultiAgentVersion: CodexMultiAgentVersion | undefined;
 
   constructor(
     private readonly opts: CodexAdapterOptions,
@@ -1225,6 +1248,18 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   /** Map codex ThreadItem lifecycle into tool.upsert / message events. */
+  /** 用 v1/v2 专有协作工具名反推 thread 实际 multi-agent 版本。 */
+  private noteCollabTool(tool: string): void {
+    const t = tool.trim().toLowerCase();
+    let next: CodexMultiAgentVersion | undefined;
+    if (V1_ONLY_COLLAB_TOOLS.has(t)) next = 'v1';
+    else if (V2_ONLY_COLLAB_TOOLS.has(t)) next = 'v2';
+    if (!next || next === this.curMultiAgentVersion) return;
+    this.curMultiAgentVersion = next;
+    this.emit({ type: 'session.meta', patch: { codexMultiAgentVersion: next } });
+    log.info('engine.codex', 'multi-agent version inferred from collab tool', { tool: t, version: next });
+  }
+
   private onItem(item: Json | undefined, turnId: number): void {
     if (!item) return;
     const id = String(item.id ?? '');
@@ -1289,6 +1324,7 @@ export class CodexAdapter implements EngineAdapter {
       case 'collabToolCall':
       case 'collabAgentToolCall': {
         const tool = String(item.tool ?? '');
+        this.noteCollabTool(tool);
         // spawn：每个接收线程对应一张子代理任务卡（SubAgentActivity 随后补路径
         // 标题）—— 卡片即 spawn 的可视化，不再落通用的 "Agent spawn_agent" 行。
         if (tool === 'spawn_agent') {

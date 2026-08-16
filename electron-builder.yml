@@ -1,4 +1,5 @@
-# electron-builder — CyberSlots 免安装绿色版（zip 主推）
+# electron-builder — CyberSlots Windows 分发
+# 产物：NSIS 安装包（*-setup.exe）+ 免安装绿色版（*-portable.zip）。
 # 数据目录：默认 %APPDATA%\CyberSlots（见 src/main/config/dataDir.ts）
 appId: com.cyberslots.desktop
 productName: CyberSlots
@@ -36,15 +37,33 @@ extraResources:
     to: notify-popup
 
 win:
+  # 构建产物固定为两种：NSIS 安装包 exe + 免安装绿色版 zip。
   target:
+    - target: nsis
+      arch: [x64]
     - target: zip
       arch: [x64]
-  artifactName: ${productName}-${version}-win-${arch}.${ext}
+  artifactName: ${productName}-${version}-win-${arch}-portable.${ext}
   # exe 文件图标由 scripts/after-pack.cjs 写入（win.icon 供安装包/快捷方式使用）
   icon: resources/icon.ico
   # 不签名也不跑 rcedit，避免联网下载 winCodeSign；图标由 afterPack 钩子写入
   signAndEditExecutable: false
-# 免安装分发不签名；杀软误报属已知问题（代码签名列为后期项）
+
+nsis:
+  # 引导式安装：允许选目录/当前用户或所有用户，并生成开始菜单、桌面快捷方式。
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CyberSlots
+  uninstallDisplayName: CyberSlots ${version}
+  installerLanguages:
+    - zh_CN
+    - en_US
+  artifactName: ${productName}-${version}-win-${arch}-setup.${ext}
+# 当前分发不签名；杀软误报属已知问题（代码签名列为后期项）
 forceCodeSigning: false
 npmRebuild: false
 # 打包完成后用 resedit 离线写入品牌 exe 图标

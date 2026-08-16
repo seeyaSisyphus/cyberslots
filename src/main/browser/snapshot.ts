@@ -69,6 +69,8 @@ export interface SnapNode {
   name: string;
   /** 输入类元素的当前值；password 元素在采集侧一律剥离为 undefined。 */
   value?: string;
+  /** 采集侧判定的敏感输入（password/受保护字段）；用于审批豁免与卡片高亮。 */
+  sensitive?: boolean;
   /** AX 属性（渲染时再经 ATTR_WHITELIST 过滤）。 */
   attrs: Record<string, string | number | boolean>;
   children: SnapNode[];

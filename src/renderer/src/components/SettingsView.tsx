@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Box, ChevronRight, Database, Eye, EyeOff, FileLock2, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Plug, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, Wand2, X } from 'lucide-react';
+import { ArrowLeft, Bell, Box, ChevronRight, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Plug, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, Wand2, X } from 'lucide-react';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
@@ -25,11 +25,12 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { VisionSection } from './SettingsVision';
+import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 
 type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'tool-pet' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-mcp' | 'tool-skills' | 'tool-title';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -53,6 +54,7 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
   { id: 'tool-browser', key: 'settingsToolBrowser', icon: <Monitor size={15} />, hintKey: 'settingsToolBrowserHint' },
   { id: 'tool-webbrowser', key: 'settingsToolWebBrowser', icon: <Globe size={15} />, hintKey: 'settingsToolWebBrowserHint' },
   { id: 'tool-vision', key: 'settingsToolVision', icon: <Eye size={15} />, hintKey: 'settingsToolVisionHint' },
+  { id: 'tool-documents', key: 'settingsToolDocuments', icon: <FileText size={15} />, hintKey: 'settingsToolDocumentsHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
   { id: 'tool-title', key: 'settingsToolTitle', icon: <Sparkles size={15} />, hintKey: 'settingsToolTitleHint' },
@@ -254,6 +256,20 @@ interface PaneProps {
 
 function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
+  const [loginItem, setLoginItem] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void window.cyberslots
+      .appLoginItemGet()
+      .then((r) => {
+        if (alive) setLoginItem(r);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const zoom = settings.zoomFactor ?? 1;
   // 回合活性看门狗（分钟，全引擎）：连续无响应判僵死；0 = 关。非法/空输入回退默认 30。
   const timeoutMin = settings.engineTurnTimeoutMin ?? 30;
   const [timeoutDraft, setTimeoutDraft] = useState(String(timeoutMin));
@@ -302,6 +318,49 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           <p className="text-[11px] leading-5 text-ink-faint">{t('closeBehaviorHint')}</p>
         </Section>
       )}
+      <Section title={t('settingsOpenAtLogin')}>
+        <Toggle
+          checked={settings.openAtLogin === true && loginItem?.enabled === true}
+          disabled={!loginItem?.supported}
+          onChange={(v) => {
+            setLoginItem((prev) => (prev ? { ...prev, enabled: v } : prev));
+            commit({ openAtLogin: v });
+          }}
+        />
+        <p className="text-[11px] leading-5 text-ink-faint">{t('settingsOpenAtLoginHint')}</p>
+      </Section>
+      <Section title={t('settingsZoom')}>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => {
+              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom - 0.1) * 100) / 100));
+              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
+            }}
+            className="rounded-lg border border-line bg-bg-input px-3 py-1.5 text-ui transition hover:bg-bg-hover"
+          >
+            -
+          </button>
+          <span className="min-w-16 text-center font-mono text-ui tabular-nums">{Math.round(zoom * 100)}%</span>
+          <button
+            onClick={() => {
+              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom + 0.1) * 100) / 100));
+              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
+            }}
+            className="rounded-lg border border-line bg-bg-input px-3 py-1.5 text-ui transition hover:bg-bg-hover"
+          >
+            +
+          </button>
+          <button
+            onClick={() => {
+              void window.cyberslots.appZoomSet(1).then(() => useChatStore.getState().refreshSettings());
+            }}
+            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            {t('settingsZoomReset')}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsZoomHint', { pct: Math.round(zoom * 100) })}</p>
+      </Section>
       <Section title={t('sendKey')}>
         <Segmented
           value={settings.sendKey}
@@ -423,6 +482,8 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
       return <WebBrowserSection settings={settings} commit={commit} />;
     case 'tool-vision':
       return <VisionSection settings={settings} commit={commit} />;
+    case 'tool-documents':
+      return <DocumentsSection settings={settings} commit={commit} />;
     case 'tool-mcp':
       return <McpServersSection settings={settings} commit={commit} />;
     case 'tool-skills':

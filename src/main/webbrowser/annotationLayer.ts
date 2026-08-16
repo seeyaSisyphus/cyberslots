@@ -249,7 +249,7 @@ export const ANNOTATION_LAYER_SRC = `
 
   // ------------------------------------------------------------ 元素信息
   const STYLE_KEYS = ['display', 'position', 'font-size', 'font-weight', 'color', 'background-color', 'padding', 'margin', 'border-radius', 'gap', 'width', 'height'];
-  function elementInfo(el, closedShadow) {
+  function elementInfo(el, closedShadow, shadowPath) {
     const r = el.getBoundingClientRect();
     let styleSummary = '';
     try {
@@ -259,8 +259,21 @@ export const ANNOTATION_LAYER_SRC = `
     // 框架信息 Vue 优先（inspector/__file 定位比 React 精确），没有再试 React；
     // 都拿不到时只剩 selector 链路，行为与之前一致（非框架页面/生产构建）
     const fw = vuePath(el) || reactPath(el);
+    // 京东 micro-app：iframe 沙箱模式下子应用 DOM 实际挂载在 <micro-app> 宿主内，
+    // 对主文档可见；带上 name/url，agent 才知道元素属于哪个子应用。
+    let microApp;
+    try {
+      const host = el.closest && el.closest('micro-app');
+      if (host) {
+        microApp = {
+          name: host.getAttribute('name') || '',
+          url: host.getAttribute('url') || '',
+        };
+      }
+    } catch { /* 非元素/跨域宿主忽略 */ }
     return {
       selector: buildSelector(el),
+      microApp,
       componentPath: fw && fw.path,
       componentSource: fw && fw.source,
       elementText: ((el.innerText || el.textContent || '').trim() || '').slice(0, 80),
@@ -269,6 +282,7 @@ export const ANNOTATION_LAYER_SRC = `
       viewport: { width: innerWidth, height: innerHeight, dpr: devicePixelRatio },
       scroll: { x: scrollX, y: scrollY },
       closedShadow: !!closedShadow,
+      shadowPath: shadowPath && shadowPath.length ? shadowPath : undefined,
       inFrame: window !== window.top,
     };
   }
@@ -540,7 +554,17 @@ export const ANNOTATION_LAYER_SRC = `
     const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
     if (!first) return;
     const closedShadow = !!(e.target && e.target !== first); // 开放 shadow 穿透到内部；封闭 root 命中宿主
-    const info = elementInfo(first, closedShadow);
+    // 开放 shadow 路径：从 event.composedPath 里识别 host（host.shadowRoot 含前一节点）。
+    const hosts = [];
+    for (let i = 1; i < path.length; i++) {
+      const host = path[i];
+      if (host && host.nodeType === 1 && host.shadowRoot && path[i - 1] && host.shadowRoot.contains(path[i - 1])) {
+        const sel = buildSelector(host);
+        if (sel) hosts.push(sel);
+      }
+    }
+    const shadowPath = hosts.reverse(); // composedPath 内→外，存储为外→内
+    const info = elementInfo(first, closedShadow, shadowPath);
     if (closedShadow) info.closedShadowHost = buildSelector(first);
     showCard(info);
   }
@@ -643,8 +667,8 @@ export const ANNOTATION_LAYER_SRC = `
     const path = e.composedPath ? e.composedPath() : [];
     const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
     if (!first) return;
-    // 框架信息沿用点选的降级链：Vue 优先，没有再试 React
-    const fw = vuePath(first) || reactPath(first);
+    // 复用批注元素信息（Vue/React 框架链 + selector + 样式摘要 + 元素盒）
+    const info = elementInfo(first, false);
     let html = '';
     let truncated = false;
     try {
@@ -653,9 +677,12 @@ export const ANNOTATION_LAYER_SRC = `
     } catch { /* outerHTML 读取失败按空串上报 */ }
     send({
       type: 'dom-pick',
-      selector: buildSelector(first),
-      componentPath: fw && fw.path,
-      componentSource: fw && fw.source,
+      selector: info.selector,
+      componentPath: info.componentPath,
+      componentSource: info.componentSource,
+      elementText: info.elementText,
+      box: info.box,
+      styleSummary: info.styleSummary,
       html: html,
       truncated: truncated,
     });

@@ -10,15 +10,20 @@
  * tab + 打开预览，WorkspacePanel 消费信号后自动关掉本 diff）。
  */
 
-import { useEffect, useRef, useState } from 'react';
-import { ChevronRight, FileCode, RotateCcw, X } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { ChevronRight, FileCode, MessageSquarePlus, RotateCcw, Send, Trash2, X } from 'lucide-react';
 
 import type { SessionChangeDiff } from '@shared/ipc';
+import type { DiffComment } from '@shared/types';
+import { buildDiffCommentsPrompt, unsentDiffComments } from '@shared/diffComments';
 import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { buildRows, foldRows, type Row } from './diffRows';
+
+/** zustand selector 返回稳定空数组，避免每次渲染新引用触发订阅风暴。 */
+const NO_DIFF_COMMENTS: DiffComment[] = [];
 
 export default function DiffView({
   sessionId,
@@ -47,6 +52,19 @@ export default function DiffView({
   // 展开的 gap 段（按段下标记）；数据重取后重置回折叠态。
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  // diff 行批注：当前文件 + 当前会话；行内 composer 一次只开一行。
+  const allComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_DIFF_COMMENTS);
+  const fileComments = allComments.filter((c) => c.path === path);
+  const unsent = unsentDiffComments(fileComments).sort((a, b) => a.line - b.line || a.createdAt - b.createdAt);
+  const [commentLine, setCommentLine] = useState<number | null>(null);
+  const [commentDraft, setCommentDraft] = useState('');
+  const [sendingComments, setSendingComments] = useState(false);
+
+  // 切文件/重新打开后复位行内 composer。
+  useEffect(() => {
+    setCommentLine(null);
+    setCommentDraft('');
+  }, [path]);
 
   useEffect(() => {
     let alive = true;
@@ -67,6 +85,73 @@ export default function DiffView({
   const adds = rows?.reduce((n, r) => n + (r.t === 'add' ? 1 : 0), 0) ?? 0;
   const dels = rows?.reduce((n, r) => n + (r.t === 'del' ? 1 : 0), 0) ?? 0;
   const firstHunkIdx = segments?.findIndex((s) => s.t === 'hunk') ?? -1;
+
+  // 批注锚定的新文件行号集合；行号在当前 diff 中不存在（或 line=0）的批注
+  // 不隐藏，统一放文件头，避免用户评完丢失。
+  const presentLines = new Set<number>();
+  for (const r of rows ?? []) if (r.newN !== undefined) presentLines.add(r.newN);
+  const orphanComments = fileComments.filter((c) => c.line === 0 || !presentLines.has(c.line));
+  const sentCount = fileComments.length - unsent.length;
+
+  const submitComment = (line: number): void => {
+    const body = commentDraft.trim();
+    if (!body) return;
+    useChatStore.getState().addDiffComment(sessionId, path, line, body);
+    setCommentDraft('');
+    setCommentLine(null);
+  };
+
+  /** 一键发回 agent：空闲直接发送，忙碌进现有 FIFO 队列（重启不丢）。 */
+  const sendComments = async (): Promise<void> => {
+    if (!unsent.length || sendingComments) return;
+    setSendingComments(true);
+    try {
+      const prompt = buildDiffCommentsPrompt(path, unsent);
+      const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
+      const busy =
+        (!!meta &&
+          (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting')) ||
+        !!useChatStore.getState().sending[sessionId] ||
+        !!useChatStore.getState().dispatching[sessionId];
+      if (busy) {
+        useChatStore.getState().enqueueTo(sessionId, prompt);
+      } else {
+        try {
+          await useChatStore.getState().sendPromptTo(sessionId, prompt);
+        } catch {
+          // 发送失败不标 sentAt，用户可直接重试。
+          return;
+        }
+      }
+      useChatStore.getState().markDiffCommentsSent(sessionId, unsent.map((c) => c.id));
+    } finally {
+      setSendingComments(false);
+    }
+  };
+
+  const commentsForLine = (line: number): DiffComment[] => fileComments.filter((c) => c.line === line);
+
+  /** 渲染一段行 + 锚定批注 + 行内 composer（hunk 与展开后的 gap 共用）。 */
+  const renderRows = (list: Row[]): JSX.Element[] => list.map((r, ri) => {
+    const anchor = r.newN;
+    const lineComments = anchor === undefined ? [] : commentsForLine(anchor);
+    return (
+      <Fragment key={`${anchor ?? 'd'}-${ri}`}>
+        <DiffRow row={r} hasComments={lineComments.length > 0} addCommentTitle={t('diffCommentAdd')} onAddComment={anchor === undefined ? undefined : () => { setCommentLine(anchor); setCommentDraft(''); }} />
+        {lineComments.map((c) => (
+          <CommentCard key={c.id} comment={c} onDelete={() => useChatStore.getState().deleteDiffComment(sessionId, c.id)} />
+        ))}
+        {commentLine === anchor && (
+          <CommentComposer
+            value={commentDraft}
+            onChange={setCommentDraft}
+            onCancel={() => setCommentLine(null)}
+            onSubmit={() => submitComment(anchor!)}
+          />
+        )}
+      </Fragment>
+    );
+  });
 
   // 打开（或重取）后滚动定位到第一个改动块；展开/收起 gap 不触发（data 未变）。
   useEffect(() => {
@@ -91,6 +176,34 @@ export default function DiffView({
         </span>
         <span className="font-mono text-[11px] text-ok">+{adds}</span>
         <span className="font-mono text-[11px] text-err">-{dels}</span>
+        {/* 文件级批注（line=0）：对整份改动写总评 */}
+        <button
+          title={t('diffCommentAddFile')}
+          onClick={() => { setCommentLine(0); setCommentDraft(''); }}
+          className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+        >
+          <MessageSquarePlus size={13} />
+        </button>
+        {unsent.length > 0 && (
+          <button
+            title={t('diffCommentsSend')}
+            onClick={() => void sendComments()}
+            disabled={sendingComments}
+            className="flex items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
+          >
+            <Send size={11} />
+            {unsent.length}
+          </button>
+        )}
+        {sentCount > 0 && (
+          <button
+            title={t('diffCommentsClearSent')}
+            onClick={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
+            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+          >
+            <Trash2 size={12} />
+          </button>
+        )}
         {/* 查看完整文件：切文件 tab 预览（deleted 文件磁盘上不存在，无此入口） */}
         {data !== null && data.after !== null && (
           <button
@@ -121,44 +234,158 @@ export default function DiffView({
             <BrandHero size={48} />
             {t('loading')}
           </div>
-        ) : segments.length === 0 ? (
-          <div className="px-3 py-8 text-center text-ink-faint">{t('diffNoChange')}</div>
         ) : (
-          segments.map((seg, si) =>
-            seg.t === 'hunk' ? (
-              <div key={si} {...(si === firstHunkIdx ? { 'data-first-hunk': true } : {})}>
-                {seg.rows.map((r, ri) => (
-                  <DiffRow key={ri} row={r} />
+          <>
+            {/* 文件级批注 + 锚定行已消失的批注（不丢数据） */}
+            {(orphanComments.length > 0 || commentLine === 0) && (
+              <div className="border-b border-line/60 px-2 py-1.5">
+                {orphanComments.map((c) => (
+                  <CommentCard
+                    key={c.id}
+                    comment={c}
+                    stale={c.line !== 0}
+                    onDelete={() => useChatStore.getState().deleteDiffComment(sessionId, c.id)}
+                  />
                 ))}
+                {commentLine === 0 && (
+                  <CommentComposer
+                    value={commentDraft}
+                    onChange={setCommentDraft}
+                    onCancel={() => setCommentLine(null)}
+                    onSubmit={() => submitComment(0)}
+                  />
+                )}
               </div>
+            )}
+            {segments.length === 0 ? (
+              <div className="px-3 py-8 text-center text-ink-faint">{t('diffNoChange')}</div>
             ) : (
-              <div key={si}>
-                <button
-                  onClick={() => toggleGap(si)}
-                  className="flex w-full items-center gap-1 bg-bg-hover/50 px-2 py-0.5 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                >
-                  <ChevronRight size={11} className={`shrink-0 transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`} />
-                  {t('diffUnmodifiedLines', { n: seg.rows.length })}
-                </button>
-                {expanded.has(si) && seg.rows.map((r, ri) => <DiffRow key={ri} row={r} />)}
-              </div>
-            ),
-          )
+              segments.map((seg, si) =>
+                seg.t === 'hunk' ? (
+                  <div key={si} {...(si === firstHunkIdx ? { 'data-first-hunk': true } : {})}>
+                    {renderRows(seg.rows)}
+                  </div>
+                ) : (
+                  <div key={si}>
+                    <button
+                      onClick={() => toggleGap(si)}
+                      className="flex w-full items-center gap-1 bg-bg-hover/50 px-2 py-0.5 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                    >
+                      <ChevronRight size={11} className={`shrink-0 transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`} />
+                      {t('diffUnmodifiedLines', { n: seg.rows.length })}
+                    </button>
+                    {expanded.has(si) && renderRows(seg.rows)}
+                  </div>
+                ),
+              )
+            )}
+          </>
         )}
       </div>
     </div>
   );
 }
 
-function DiffRow({ row: r }: { row: Row }): JSX.Element {
+function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: Row; hasComments: boolean; onAddComment?: () => void; addCommentTitle: string }): JSX.Element {
   return (
-    <div className={`flex whitespace-pre-wrap px-2 ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
+    <div className={`group flex whitespace-pre-wrap px-2 ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
       <span className="w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
-      <span className="w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.newN ?? ''}</span>
+      <span className="flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
+        <span>{r.newN ?? ''}</span>
+        {onAddComment && (
+          <button
+            title={addCommentTitle}
+            onClick={onAddComment}
+            className={`shrink-0 rounded transition ${
+              hasComments
+                ? 'text-accent opacity-100'
+                : 'text-ink-faint opacity-0 hover:bg-bg-active hover:text-ink group-hover:opacity-100'
+            }`}
+          >
+            <MessageSquarePlus size={10} />
+          </button>
+        )}
+      </span>
       <span className={`w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
         {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
       </span>
       <span className="min-w-0 flex-1 break-all">{r.text || ' '}</span>
+    </div>
+  );
+}
+
+/** 行批注卡：左缘品牌金竖线，已发送标 sentAt，可单独删除。 */
+function CommentCard({ comment, onDelete, stale = false }: { comment: DiffComment; onDelete: () => void; stale?: boolean }): JSX.Element {
+  const t = useT();
+  return (
+    <div className="mb-1 ml-[92px] rounded-r-md border-l-2 border-accent/60 bg-bg-panel px-2 py-1 font-sans">
+      <div className="flex items-center gap-1.5 text-[10.5px] text-ink-faint">
+        <span className="font-mono">{comment.line > 0 ? `L${comment.line}` : t('diffCommentFileScope')}</span>
+        {comment.sentAt ? (
+          <span className="rounded bg-ok/10 px-1 text-ok">{t('diffCommentSent')}</span>
+        ) : (
+          <span className="rounded bg-warn/10 px-1 text-warn">{t('diffCommentUnsent')}</span>
+        )}
+        {stale && <span className="text-ink-faint/70">{t('diffCommentStale')}</span>}
+        <button
+          title={t('diffCommentDelete')}
+          onClick={onDelete}
+          className="ml-auto rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+        >
+          <Trash2 size={11} />
+        </button>
+      </div>
+      <div className="mt-0.5 whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft">{comment.body}</div>
+    </div>
+  );
+}
+
+/** 行内批注输入框：Enter 提交、Shift+Enter 换行、Esc 取消。 */
+function CommentComposer({
+  value,
+  onChange,
+  onCancel,
+  onSubmit,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  onCancel: () => void;
+  onSubmit: () => void;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <div className="mb-1 ml-[92px] rounded-md border border-line bg-bg-panel p-1.5 font-sans">
+      <textarea
+        autoFocus
+        value={value}
+        placeholder={t('diffCommentPlaceholder')}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            onCancel();
+          } else if (e.key === 'Enter' && !e.shiftKey) {
+            e.preventDefault();
+            onSubmit();
+          }
+        }}
+        className="min-h-12 w-full resize-y rounded-md border border-line bg-bg-input px-2 py-1 text-[11.5px] leading-relaxed text-ink outline-none focus:border-accent"
+      />
+      <div className="mt-1 flex justify-end gap-1.5">
+        <button
+          onClick={onCancel}
+          className="rounded-md px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+        >
+          {t('cancel')}
+        </button>
+        <button
+          onClick={onSubmit}
+          disabled={!value.trim()}
+          className="rounded-md bg-accent px-2.5 py-0.5 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+        >
+          {t('diffCommentSubmit')}
+        </button>
+      </div>
     </div>
   );
 }

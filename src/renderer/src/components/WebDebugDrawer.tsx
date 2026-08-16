@@ -8,9 +8,9 @@
  * 提升采集级别，关闭还原。隐私红线：条目内容只进 agent 消息，不落日志。
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { CheckSquare, ChevronLeft, Crosshair, RotateCw, Send, Square, Trash2, X } from 'lucide-react';
+import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, RotateCw, Send, Square, X } from 'lucide-react';
 
 import type { WebConsoleEntry, WebDomPickResult, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
@@ -21,10 +21,19 @@ import { useT } from '../i18n';
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
 const CONSOLE_CAP = 300;
 const NETWORK_CAP = 100;
+/** 调试抽屉高度（localStorage 记忆；顶部边条可拖动调整）。 */
+const DRAWER_H_KEY = 'cs.webDebugDrawerHeight';
+const DRAWER_H_MIN = 180;
+const DRAWER_H_DEF = 260;
+const readDrawerHeight = (): number => {
+  const saved = Number(localStorage.getItem(DRAWER_H_KEY));
+  if (Number.isFinite(saved) && saved >= DRAWER_H_MIN && saved <= 600) return saved;
+  return DRAWER_H_DEF;
+};
 
 type DbgTab = 'console' | 'network' | 'storage';
 type LevelFilter = 'all' | 'error' | 'warn' | 'log';
-type TypeFilter = 'all' | 'xhr' | 'doc' | 'other';
+type TypeFilter = 'all' | 'xhr' | 'doc' | 'css' | 'js' | 'ws' | 'sse' | 'other';
 
 const TABS: { id: DbgTab; labelKey: 'dbgConsole' | 'dbgNetwork' | 'dbgStorage' }[] = [
   { id: 'console', labelKey: 'dbgConsole' },
@@ -82,6 +91,68 @@ function prettyBody(body: string): string {
   }
 }
 
+/** 单个 JSON 节点：对象/数组可展开折叠；前三层默认展开，更深层收起。 */
+function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth: number }): JSX.Element {
+  const [open, setOpen] = useState(depth < 1);
+  const isObj = value !== null && typeof value === 'object' && !Array.isArray(value);
+  const isArr = Array.isArray(value);
+  if (isObj || isArr) {
+    const entries = isArr
+      ? (value as unknown[]).map((v, i) => [String(i), v] as const)
+      : Object.entries(value as Record<string, unknown>);
+    const summary = isArr ? `[…] ${entries.length} items` : `{…} ${entries.length} keys`;
+    return (
+      <div>
+        <button
+          className="inline-flex items-center gap-0.5 rounded px-0.5 text-left font-mono text-[11px] leading-5 text-ink-soft transition hover:bg-bg-hover"
+          onClick={() => setOpen((v) => !v)}
+        >
+          {open ? <ChevronDown size={10} className="shrink-0 text-ink-faint" /> : <ChevronRight size={10} className="shrink-0 text-ink-faint" />}
+          {name !== undefined && <span className="text-ink-soft">{name}:</span>}
+          <span className="text-ink-faint">{isArr ? '[' : '{'}</span>
+          {!open && <span className="ml-1 text-ink-faint">{summary}</span>}
+          {open && <span className="text-ink-faint">{isArr ? ']' : '}'}</span>}
+        </button>
+        {open && (
+          <div className="ml-3 border-l border-line/60 pl-2">
+            {entries.map(([k, v]) => (
+              <JsonNode key={k} name={k} value={v} depth={depth + 1} />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
+  const text = value === null
+    ? 'null'
+    : typeof value === 'string'
+      ? `"${value}"`
+      : String(value);
+  const color = value === null
+    ? 'text-ink-faint'
+    : typeof value === 'string'
+      ? 'text-ok'
+      : typeof value === 'number'
+        ? 'text-info'
+        : typeof value === 'boolean'
+          ? 'text-warn'
+          : 'text-ink-soft';
+  return (
+    <div className="font-mono text-[11px] leading-5">
+      {name !== undefined && <span className="text-ink-soft">{name}:</span>} <span className={color}>{text}</span>
+    </div>
+  );
+}
+
+/** JSON 正文渲染：合法 JSON 用可展开树；非 JSON 退回 pre 原文。 */
+function JsonBody({ text }: { text: string }): JSX.Element {
+  try {
+    return <JsonNode value={JSON.parse(text)} depth={0} />;
+  } catch {
+    return <pre className="whitespace-pre-wrap break-all text-ink-soft">{text}</pre>;
+  }
+}
+
 /** Network 条目段（agent 面向，恒英文）。 */
 function networkSection(rows: WebNetworkEntry[]): string[] {
   const L: string[] = [];
@@ -105,15 +176,35 @@ function buildNetworkMessage(rows: WebNetworkEntry[], page: { title: string; url
   return [`Browser network requests (${rows.length}) — investigate`, '', pageLine(page), ...networkSection(rows)].join('\n');
 }
 
-/** Console + Network 合并报告（跨 tab 勾选一起发送）。 */
-function buildMixedMessage(consoleRows: WebConsoleEntry[], networkRows: WebNetworkEntry[], page: { title: string; url: string }): string {
-  const L: string[] = [
-    `Browser debug data — console ${consoleRows.length} + network ${networkRows.length} — investigate`,
-    '',
-    pageLine(page),
-  ];
+/** Storage 段：key → value 对象 JSON fence（与单发 storage 同构）。 */
+function storageSection(rows: [string, string][]): string[] {
+  const obj: Record<string, unknown> = {};
+  for (const [k, v] of rows) {
+    try {
+      obj[k] = JSON.parse(v);
+    } catch {
+      obj[k] = v;
+    }
+  }
+  return ['## Storage', '```json', JSON.stringify(obj, null, 2), '```'];
+}
+
+/** Console / Network / Storage 任意组合合并报告（跨 tab 勾选一起发送）。 */
+function buildMixedMessage(
+  consoleRows: WebConsoleEntry[],
+  networkRows: WebNetworkEntry[],
+  storageRows: [string, string][],
+  page: { title: string; url: string },
+): string {
+  const counts = [
+    consoleRows.length ? `console ${consoleRows.length}` : '',
+    networkRows.length ? `network ${networkRows.length}` : '',
+    storageRows.length ? `storage ${storageRows.length}` : '',
+  ].filter(Boolean).join(' + ');
+  const L: string[] = [`Browser debug data — ${counts} — investigate`, '', pageLine(page)];
   if (consoleRows.length) L.push('', '## Console', ...consoleSection(consoleRows));
   if (networkRows.length) L.push('', '## Network', ...networkSection(networkRows));
+  if (storageRows.length) L.push('', ...storageSection(storageRows));
   return L.join('\n');
 }
 
@@ -149,16 +240,48 @@ function buildStorageMessage(rows: [string, string][], page: { title: string; ur
   return L.join('\n');
 }
 
-/** DOM 拾取报告模板：selector/组件定位 + ```html fence（截断时末尾注明）。 */
-function buildDomPickMessage(res: WebDomPickResult, page: { title: string; url: string }): string {
-  const L: string[] = ['Rendered DOM fragment — use for styling work', ''];
+/** DOM 拾取报告模板：selector/组件定位/样式摘要 + ```html fence（截断时末尾注明）。
+ *  instruction 为用户在设计模式确认卡里填的修改意图；截图经附件一并发送。 */
+function buildDomPickMessage(
+  res: WebDomPickResult,
+  page: { title: string; url: string },
+  instruction = '',
+  screenshotAttached: boolean | undefined = undefined,
+): string {
+  const L: string[] = [];
+  if (instruction.trim()) L.push(instruction.trim(), '');
+  const hasScreenshot = screenshotAttached ?? !!res.screenshotDataUrl;
+  L.push(
+    hasScreenshot
+      ? 'Rendered DOM fragment — use for styling work. A cropped screenshot of the element is attached.'
+      : 'Rendered DOM fragment — use for styling work. (No element screenshot available.)',
+    '',
+  );
   L.push(pageLine(page));
   L.push(`Target: ${res.selector}`);
+  if (res.elementText) L.push(`Text: ${res.elementText}`);
   if (res.componentPath) L.push(`Component: ${res.componentPath}`);
   if (res.componentSource) L.push(`Source: ${res.componentSource}`);
+  if (res.styleSummary) L.push('', 'Key computed styles:', res.styleSummary);
   L.push('', '```html', res.html, '```');
   if (res.truncated) L.push('(fragment truncated)');
   return L.join('\n');
+}
+
+/** data URL → 临时 PNG 附件路径（主进程落盘 userData/pasted）。 */
+async function dataUrlToAttachment(dataUrl: string): Promise<string | null> {
+  const m = /^data:image\/([a-zA-Z0-9]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
+  if (!m || !m[1] || !m[2]) return null;
+  const ext = (m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase()) || 'png';
+  const b64 = m[2].replace(/\s/g, '');
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return await window.cyberslots.attachmentSaveTemp(bytes, ext);
+  } catch {
+    return null;
+  }
 }
 
 /** Console 行色调：error/warn 用左缘色条 + 低饱和底色 + 级别徽标，避免纯红文字在深色下刺眼。 */
@@ -187,6 +310,18 @@ function consoleTone(level: WebConsoleEntry['level']): { row: string; badge: str
 /** 网络失败判定：连接失败（error）或 HTTP 4xx/5xx（着色/仅失败过滤/失败计数共用口径）。 */
 function isNetFail(e: WebNetworkEntry): boolean {
   return !!e.error || (e.status !== undefined && e.status >= 400);
+}
+
+/** Network 类型分桶（过滤下拉与 row 显示共用）。 */
+function netTypeBucket(e: WebNetworkEntry): Exclude<TypeFilter, 'all'> {
+  const t = e.type.toLowerCase();
+  if (t === 'xhr' || t === 'fetch') return 'xhr';
+  if (t === 'document') return 'doc';
+  if (t === 'stylesheet' || /(^|\/)css([?]|$)/i.test(e.url)) return 'css';
+  if (t === 'script' || /\.js([?]|$)/i.test(e.url)) return 'js';
+  if (t === 'websocket') return 'ws';
+  if (t === 'eventsource' || t === 'sse' || /text\/event-stream/i.test(e.url)) return 'sse';
+  return 'other';
 }
 
 /** Network 状态着色：失败 / 4xx+ 红，2xx 绿，其余灰。 */
@@ -221,14 +356,25 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [storageEntries, setStorageEntries] = useState<[string, string][] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [picking, setPicking] = useState(false);
+  /** DOM 拾取确认卡：截图 + DOM/样式摘要预览，确认后才发送。 */
+  const [pickResult, setPickResult] = useState<WebDomPickResult | null>(null);
+  const [pickDraft, setPickDraft] = useState('');
+  const [pickSending, setPickSending] = useState(false);
   // 发送前提示词：勾选 console/network 后点发送先开这个小输入框，确认后把提示词放报告前。
   const [composeOpen, setComposeOpen] = useState(false);
   const [promptDraft, setPromptDraft] = useState('');
   // F12 风格网络详情：点击请求行后，列表区切换为该请求的 Headers/Payload/Response。
   const [netDetailId, setNetDetailId] = useState<string | null>(null);
-  const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response'>('headers');
+  const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response' | 'stream'>('headers');
   // F12 preserve log：默认只保留当前页（主帧导航清空），勾选后保留到 tab 生命周期。
   const [preserve, setPreserve] = useState<boolean>(() => localStorage.getItem('cs.webDebugPreserve') === '1');
+  // 调试抽屉高度：顶部边条可上下拖动，localStorage 记忆。
+  const [drawerHeight, setDrawerHeight] = useState<number>(readDrawerHeight);
+  const drawerDrag = useRef<{ startY: number; startH: number } | null>(null);
+  const clampDrawerHeight = useCallback((h: number): number => {
+    const max = Math.min(600, Math.round(window.innerHeight * 0.7));
+    return Math.max(DRAWER_H_MIN, Math.min(max, Math.round(h)));
+  }, []);
 
   // 打开：提升采集 + 全量快照初始化 + 订阅增量（按 sessionId 过滤）；关闭：退订并还原采集。
   useEffect(() => {
@@ -285,10 +431,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   // Network 过滤：搜索（URL）+ 类型档（XHR+Fetch / Document / 其他）+ 仅失败。
   const filteredNetwork = useMemo(() => networkEntries.filter((e) => {
     if (q && !e.url.toLowerCase().includes(q)) return false;
-    const rt = e.type.toLowerCase();
-    if (type === 'xhr' && rt !== 'xhr' && rt !== 'fetch') return false;
-    if (type === 'doc' && rt !== 'document') return false;
-    if (type === 'other' && (rt === 'xhr' || rt === 'fetch' || rt === 'document')) return false;
+    if (type !== 'all' && netTypeBucket(e) !== type) return false;
     if (onlyFailed && !isNetFail(e)) return false;
     return true;
   }), [networkEntries, q, type, onlyFailed]);
@@ -334,20 +477,25 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     });
   }, []);
 
-  // 当前 tab 过滤后条数（发送按钮的 n）与其中勾选数（> 0 时发所选；Storage 无行选）。
+  // 当前 tab 过滤后条数（发送按钮的 n）与其中勾选数（> 0 时发所选）。
   const n = tab === 'console' ? filteredConsole.length : tab === 'network' ? filteredNetwork.length : filteredStorage.length;
-  // 勾选跨 tab 持久：切到 network 再回来，console 勾选仍在；可合并一起发送。
+  // 勾选跨 tab 持久：console/network/storage 均可各自勾选，切 tab 不丢，可合并一起发送。
   const selectedConsole = useMemo(() => consoleEntries.filter((e) => selected.has(`c:${e.id}`)), [consoleEntries, selected]);
   const selectedNetwork = useMemo(() => networkEntries.filter((e) => selected.has(`n:${e.id}`)), [networkEntries, selected]);
-  const selectedAnyCount = selectedConsole.length + selectedNetwork.length;
+  const selectedStorage = useMemo(
+    () => (storageEntries ?? []).filter(([k]) => selected.has(`s:${k}`)),
+    [storageEntries, selected],
+  );
+  const selectedAnyCount = selectedConsole.length + selectedNetwork.length + selectedStorage.length;
   const hasCrossSelection = selectedAnyCount > 0;
 
-  // 当前过滤结果的一键全选/取消全选（Storage 无行选，按钮仅 console/network 出现）。
+  // 当前过滤结果的一键全选/取消全选（console/network/storage 都有行选）。
   const filteredKeys = useMemo(() => {
     if (tab === 'console') return filteredConsole.map((e) => `c:${e.id}`);
     if (tab === 'network') return filteredNetwork.map((e) => `n:${e.id}`);
+    if (tab === 'storage') return filteredStorage.map(([k]) => `s:${k}`);
     return [];
-  }, [tab, filteredConsole, filteredNetwork]);
+  }, [tab, filteredConsole, filteredNetwork, filteredStorage]);
   const allFilteredSelected = filteredKeys.length > 0 && filteredKeys.every((k) => selected.has(k));
   const toggleSelectAll = useCallback((): void => {
     setSelected(allFilteredSelected ? new Set() : new Set(filteredKeys));
@@ -362,32 +510,33 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
 
   const doSend = useCallback((prompt: string): void => {
     const page = currentPage(sessionId);
-    // 有跨 tab 勾选：优先只发勾选项（console/network 可合并成一份报告）。
-    const cRows = hasCrossSelection ? selectedConsole : [];
-    const nRows = hasCrossSelection ? selectedNetwork : [];
-    const useCrossSelection = hasCrossSelection;
-    const storageRows = !useCrossSelection && tab === 'storage' ? filteredStorage : [];
-    const consoleRows = useCrossSelection
-      ? cRows
-      : tab === 'console'
-        ? filteredConsole
-        : [];
-    const networkRows = useCrossSelection
-      ? nRows
-      : tab === 'network'
-        ? filteredNetwork
-        : [];
+    // 有任意勾选：优先只发勾选项（console/network/storage 可任意组合成一份报告）；
+    // 无勾选：发送当前 tab 的过滤结果（保持原有整体发送语义）。
+    const useSelection = hasCrossSelection;
+    const consoleRows = useSelection ? selectedConsole : tab === 'console' ? filteredConsole : [];
+    const networkRows = useSelection ? selectedNetwork : tab === 'network' ? filteredNetwork : [];
+    const storageRows = useSelection ? selectedStorage : tab === 'storage' ? filteredStorage : [];
+    const kinds = [
+      consoleRows.length ? 'console' : '',
+      networkRows.length ? 'network' : '',
+      storageRows.length ? 'storage' : '',
+    ].filter(Boolean);
+    if (!kinds.length) return;
     let text: string;
     let kind: WebDebugCard['kind'];
     let sendCount: number;
     let hits: string[];
     let summary: string[];
-    if (useCrossSelection && consoleRows.length && networkRows.length) {
-      text = buildMixedMessage(consoleRows, networkRows, page);
+    if (kinds.length > 1) {
+      text = buildMixedMessage(consoleRows, networkRows, storageRows, page);
       kind = 'mixed';
-      sendCount = consoleRows.length + networkRows.length;
-      hits = [...new Set([...scanTextSensitive(consoleRows.map((e) => e.text)), ...scanNetworkSensitive(networkRows)])];
-      summary = [...consoleSummary(consoleRows), ...networkSummary(networkRows)].slice(0, 3);
+      sendCount = consoleRows.length + networkRows.length + storageRows.length;
+      hits = [...new Set([
+        ...scanTextSensitive(consoleRows.map((e) => e.text)),
+        ...scanNetworkSensitive(networkRows),
+        ...scanStorageSensitive(storageRows),
+      ])];
+      summary = [...consoleSummary(consoleRows), ...networkSummary(networkRows), ...storageSummary(storageRows)].slice(0, 3);
     } else if (consoleRows.length) {
       text = buildConsoleMessage(consoleRows, page);
       kind = 'console';
@@ -400,14 +549,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       sendCount = networkRows.length;
       hits = scanNetworkSensitive(networkRows);
       summary = networkSummary(networkRows);
-    } else if (storageRows.length) {
+    } else {
       text = buildStorageMessage(storageRows, page);
       kind = 'storage';
       sendCount = storageRows.length;
       hits = scanStorageSensitive(storageRows);
       summary = storageSummary(storageRows);
-    } else {
-      return;
     }
     const finalText = prompt.trim() ? `${prompt.trim()}\n\n${text}` : text;
     const card: WebDebugCard = {
@@ -432,9 +579,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       setSelected(new Set());
       setComposeOpen(false);
     });
-  }, [hasCrossSelection, selectedConsole, selectedNetwork, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership]);
+  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership]);
 
-  // DOM 拾取：主进程注入层进入点选模式，Promise resolve 出结果（取消为 null）即发送。
+  // DOM 拾取：主进程注入层进入点选模式；resolve 出结果后先弹确认卡（截图/DOM/样式），
+  // 用户补一句修改意图再发送（Design Mode 同款）。
   const onPickDom = useCallback((): void => {
     if (picking || external) return; // 外部站点收紧：拒绝（主进程同样守卫）
     setPicking(true);
@@ -442,27 +590,68 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       .webDomPick(sessionId)
       .then((res) => {
         if (!res) return;
-        const page = currentPage(sessionId);
-        // 工程环境同样过脱敏确认闸（DOM 片段无 key 可扫，走「页面数据可能含敏感信息」文案）。
-        void gateWebSend({
-          kind: 'dom',
-          n: 1,
-          url: page.url,
-          ownership: ownership ?? 'local',
-          confirmEnabled: useChatStore.getState().settings?.browser.envAnnotateConfirm !== false,
-        }).then((ok) => {
-          if (!ok) return;
-          void useChatStore.getState()
-            .sendPromptTo(sessionId, buildDomPickMessage(res, page))
-            .catch(() => undefined);
-        });
+        setPickDraft('');
+        setPickResult(res);
       })
       .catch(() => undefined)
       .finally(() => setPicking(false));
-  }, [picking, external, ownership, sessionId]);
+  }, [picking, external, sessionId]);
+
+  /** 确认卡发送：过脱敏闸 → 截图落盘附件 → 组 prompt → 现有发送管线。 */
+  const onPickSend = useCallback(async (): Promise<void> => {
+    const res = pickResult;
+    if (!res || pickSending) return;
+    setPickSending(true);
+    const page = currentPage(sessionId);
+    // 工程环境同样过脱敏确认闸（DOM 片段无 key 可扫，走「页面数据可能含敏感信息」文案）。
+    const ok = await gateWebSend({
+      kind: 'dom',
+      n: 1,
+      url: page.url,
+      ownership: ownership ?? 'local',
+      confirmEnabled: useChatStore.getState().settings?.browser.envAnnotateConfirm !== false,
+    }).catch(() => false);
+    if (!ok) {
+      setPickSending(false);
+      setPickResult(null);
+      return;
+    }
+    try {
+      const screenshotPath = res.screenshotDataUrl ? await dataUrlToAttachment(res.screenshotDataUrl) : null;
+      await useChatStore.getState()
+        .sendPromptTo(
+          sessionId,
+          buildDomPickMessage(res, page, pickDraft, !!screenshotPath),
+          screenshotPath ? [screenshotPath] : undefined,
+        )
+        .catch(() => undefined);
+    } finally {
+      setPickSending(false);
+    }
+    setPickResult(null);
+  }, [pickResult, pickDraft, pickSending, ownership, sessionId]);
 
   return (
-    <div className="relative flex h-[260px] shrink-0 flex-col border-t border-line">
+    <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: drawerHeight }}>
+      {/* 顶部拖动条：调整抽屉高度（Chrome DevTools drawer 同款交互） */}
+      <div
+        className="absolute -top-1 left-0 right-0 z-20 h-2 cursor-ns-resize"
+        title={t('dbgResizeHint')}
+        onPointerDown={(e) => {
+          e.preventDefault();
+          (e.target as HTMLElement).setPointerCapture(e.pointerId);
+          drawerDrag.current = { startY: e.clientY, startH: drawerHeight };
+        }}
+        onPointerMove={(e) => {
+          const d = drawerDrag.current;
+          if (!d) return;
+          const next = clampDrawerHeight(d.startH + (d.startY - e.clientY));
+          setDrawerHeight(next);
+          localStorage.setItem(DRAWER_H_KEY, String(next));
+        }}
+        onPointerUp={() => { drawerDrag.current = null; }}
+        onPointerCancel={() => { drawerDrag.current = null; }}
+      />
       {/* 头部行：tab pill + 搜索 + tab 专属过滤 + DOM 拾取 + 发送 */}
       <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
         {TABS.map((tb) => (
@@ -478,6 +667,14 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             )}
           </button>
         ))}
+        <button
+          className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+          title={t('dbgClearHint')}
+          disabled={!hasDebugData}
+          onClick={clearDebug}
+        >
+          <Ban size={12} />
+        </button>
         <input
           value={search}
           placeholder={t('dbgSearch')}
@@ -486,23 +683,13 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           onChange={(e) => setSearch(e.target.value)}
         />
         <button
-          className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-          title={t('dbgClearHint')}
-          disabled={!hasDebugData}
-          onClick={clearDebug}
+          className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          title={t('dbgSelectAll')}
+          onClick={toggleSelectAll}
         >
-          <Trash2 size={12} />
+          {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
+          {t('dbgSelectAll')}
         </button>
-        {tab !== 'storage' && (
-          <button
-            className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            title={t('dbgSelectAll')}
-            onClick={toggleSelectAll}
-          >
-            {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
-            {t('dbgSelectAll')}
-          </button>
-        )}
         <label className="flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] text-ink-soft" title={t('dbgPreserveHint')}>
           <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
           {t('dbgPreserve')}
@@ -529,6 +716,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               <option value="all">{t('dbgTypeAll')}</option>
               <option value="xhr">{t('dbgTypeXhr')}</option>
               <option value="doc">{t('dbgTypeDoc')}</option>
+              <option value="css">{t('dbgTypeCss')}</option>
+              <option value="js">{t('dbgTypeJs')}</option>
+              <option value="ws">{t('dbgTypeWs')}</option>
+              <option value="sse">{t('dbgTypeSse')}</option>
               <option value="other">{t('dbgTypeOther')}</option>
             </select>
             <label className="flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] text-ink-soft">
@@ -568,6 +759,70 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       {picking && (
         <div className="shrink-0 border-b border-line bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
           {t('dbgPicking')}
+        </div>
+      )}
+
+      {/* DOM 拾取确认卡（Design Mode）：截图 + 定位/样式摘要 + 修改意图 */}
+      {pickResult && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30" onClick={() => { if (!pickSending) setPickResult(null); }}>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[min(560px,calc(100%-24px))] w-[min(560px,calc(100%-24px))] flex-col gap-2 overflow-hidden rounded-xl border border-line bg-bg p-3 shadow-2xl"
+          >
+            <div className="shrink-0 text-[12.5px] font-semibold text-ink">{t('dbgPickDomTitle')}</div>
+            <div className="flex min-h-0 flex-1 gap-3 overflow-y-auto">
+              <div className="w-40 shrink-0 overflow-hidden rounded-lg border border-line bg-bg-panel">
+                {pickResult.screenshotDataUrl ? (
+                  <img src={pickResult.screenshotDataUrl} alt={t('fpPreview')} className="h-full w-full object-contain" />
+                ) : (
+                  <div className="flex h-full min-h-28 items-center justify-center text-[11px] text-ink-faint">{t('dbgNoData')}</div>
+                )}
+              </div>
+              <div className="min-w-0 flex-1 space-y-1.5 text-[11.5px] leading-relaxed text-ink-soft">
+                <div>
+                  <span className="font-medium text-ink-faint">{t('dbgPickDomTarget')}:</span>{' '}
+                  <code className="break-all font-mono text-[11px]">{pickResult.selector || '-'}</code>
+                </div>
+                {pickResult.elementText && <div className="line-clamp-2">{pickResult.elementText}</div>}
+                {pickResult.componentPath && <div className="line-clamp-2"><span className="text-ink-faint">{t('dbgPickDomComponent')}:</span> {pickResult.componentPath}</div>}
+                {pickResult.componentSource && <div className="line-clamp-2"><span className="text-ink-faint">{t('dbgPickDomSource')}:</span> {pickResult.componentSource}</div>}
+                {pickResult.styleSummary && (
+                  <div>
+                    <div className="font-medium text-ink-faint">{t('dbgPickDomStyles')}</div>
+                    <div className="mt-0.5 max-h-24 overflow-y-auto whitespace-pre-wrap break-all rounded-md bg-bg-input px-2 py-1 font-mono text-[10.5px]">
+                      {pickResult.styleSummary}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+            <textarea
+              autoFocus
+              value={pickDraft}
+              placeholder={t('dbgPickDomPlaceholder')}
+              onChange={(e) => setPickDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void onPickSend();
+              }}
+              className="h-20 shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
+            />
+            <div className="flex shrink-0 justify-end gap-2">
+              <button
+                onClick={() => setPickResult(null)}
+                disabled={pickSending}
+                className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                onClick={() => void onPickSend()}
+                disabled={pickSending}
+                className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+              >
+                {t('dbgPickDomSend')}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -627,13 +882,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-0.5">
-              {(['headers', 'payload', 'response'] as const).map((k) => (
+              {(netDetail.type === 'WebSocket' || netDetail.type === 'EventSource'
+                ? (['headers', 'stream'] as const)
+                : (['headers', 'payload', 'response'] as const)
+              ).map((k) => (
                 <button
                   key={k}
                   className={`rounded-full px-2 py-0.5 text-[11px] transition ${netDetailTab === k ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
                   onClick={() => setNetDetailTab(k)}
                 >
-                  {k === 'headers' ? t('dbgHeaders') : k === 'payload' ? t('dbgPayload') : t('dbgResponse')}
+                  {k === 'headers' ? t('dbgHeaders') : k === 'payload' ? t('dbgPayload') : k === 'stream' ? t('dbgStream') : t('dbgResponse')}
                 </button>
               ))}
             </div>
@@ -664,16 +922,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               )}
               {netDetailTab === 'payload' && (
                 netDetail.postData ? (
-                  <pre className="whitespace-pre-wrap break-all text-ink-soft">{prettyBody(netDetail.postData)}</pre>
+                  <JsonBody text={netDetail.postData} />
                 ) : (
                   <div className="text-ink-faint">{t('dbgNoData')}</div>
                 )
               )}
-              {netDetailTab === 'response' && (
+              {(netDetailTab === 'response' || netDetailTab === 'stream') && (
                 netDetail.body !== undefined ? (
                   <>
                     {netDetail.bodyTruncated && <div className="mb-1 text-warn">{t('dbgTruncated')}</div>}
-                    <pre className="whitespace-pre-wrap break-all text-ink-soft">{prettyBody(netDetail.body)}</pre>
+                    <JsonBody text={netDetail.body} />
                   </>
                 ) : (
                   <div className="text-ink-faint">{t('dbgNoData')}</div>
@@ -710,7 +968,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 />
                 <button
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-                  onClick={() => { setNetDetailId(e.id); setNetDetailTab('headers'); }}
+                  onClick={() => {
+                    setNetDetailId(e.id);
+                    setNetDetailTab(netTypeBucket(e) === 'ws' || netTypeBucket(e) === 'sse' ? 'stream' : 'headers');
+                  }}
                 >
                   <span className="shrink-0 rounded bg-bg-input px-1 font-mono text-[10px] text-ink-soft">{e.method}</span>
                   <span className={`shrink-0 font-mono text-[11px] ${statusClass(e)}`}>{e.error ? 'ERR' : (e.status ?? '…')}</span>
@@ -720,14 +981,18 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             );
           })
         ) : (
-          filteredStorage.map(([k, v]) => (
-            <div key={k} className="flex items-center gap-2 px-2 py-0.5 transition hover:bg-bg-hover">
-              <span className="w-2/5 shrink-0 truncate font-mono text-[11px] text-ink" title={k}>{k}</span>
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={v}>
-                {v.length > 200 ? `${v.slice(0, 200)}…` : v}
-              </span>
-            </div>
-          ))
+          filteredStorage.map(([k, v]) => {
+            const key = `s:${k}`;
+            return (
+              <label key={key} className="flex cursor-pointer items-center gap-2 px-2 py-0.5 transition hover:bg-bg-hover">
+                <input type="checkbox" checked={selected.has(key)} onChange={() => toggleSel(key)} />
+                <span className="w-2/5 shrink-0 truncate font-mono text-[11px] text-ink" title={k}>{k}</span>
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={v}>
+                  {v.length > 200 ? `${v.slice(0, 200)}…` : v}
+                </span>
+              </label>
+            );
+          })
         )}
       </div>
     </div>

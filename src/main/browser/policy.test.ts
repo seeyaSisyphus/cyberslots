@@ -21,20 +21,30 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('十一个原语齐备且每个都带 tier', () => {
+  it('二十个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'click',
+      'click_at',
+      'close_page',
       'evaluate_script',
       'fill',
       'fill_form',
       'find',
+      'go_back',
+      'go_forward',
+      'hover',
       'list_pages',
       'navigate_page',
+      'new_page',
+      'press_key',
+      'reload',
       'scroll_page',
+      'scroll_to_text',
       'select_page',
       'snapshot',
       'take_screenshot',
+      'wait_for',
     ]);
     for (const t of BROWSER_TOOLS) expect(['read', 'navigate', 'write']).toContain(t.tier);
   });
@@ -46,7 +56,9 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('list_pages')!.tier).toBe('read');
     expect(toolDef('select_page')!.tier).toBe('read');
     expect(toolDef('navigate_page')!.tier).toBe('navigate');
-    for (const n of ['click', 'fill', 'fill_form', 'scroll_page', 'evaluate_script']) {
+    expect(toolDef('hover')!.tier).toBe('read');
+    expect(toolDef('wait_for')!.tier).toBe('read');
+    for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key']) {
       expect(toolDef(n)!.tier).toBe('write');
     }
   });

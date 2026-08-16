@@ -42,6 +42,8 @@ const PANEL_MIN = 200;
 /** 存储/迁移校验上限（硬顶）；拖拽钳制走 clampPanelWidth —— 随窗口宽动态收紧。 */
 const PANEL_MAX = 2000;
 const PANEL_DEF = 480;
+/** 放大模式进入前宽度（模块级，跨 RightDock 卸载/重建仍能恢复）。 */
+let dockFocusRestoreWidth: number | null = null;
 const readPanelWidth = (): number => {
   const saved = Number(localStorage.getItem(PANEL_LS_KEY));
   if (Number.isFinite(saved) && saved >= PANEL_MIN && saved <= PANEL_MAX) return saved;
@@ -188,27 +190,32 @@ export default function RightDock({
   const drag = useRef<{ target: 'panel' | 'preview'; startX: number; startW: number } | null>(null);
 
   // 网页调试模式（chatStore.dockFocus）：进入时记住当前面板宽度并拉到「窗口宽 - 420」，
-  // 退出时按记忆恢复；localStorage 里的用户宽度全程不动。激活期间窗口 resize 顺带重算。
+  // 退出时按记忆恢复；localStorage 里的用户宽度全程不动。
+  // 放大期间用户手动展开侧栏时，必须把侧栏 256px 从可用宽度里扣掉：否则 panel 仍按
+  // 侧栏收起时的宽布局，DockReveal 只能裁边，面板看起来像被对话区盖住。
   const dockFocus = useChatStore((s) => s.dockFocus);
-  const dockFocusWidth = useRef<number | null>(null);
+  const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
+  const panelWidthRef = useRef(panelWidth);
+  panelWidthRef.current = panelWidth;
   useEffect(() => {
     if (!dockFocus) {
-      if (dockFocusWidth.current !== null) {
-        setPanelWidth(dockFocusWidth.current);
-        dockFocusWidth.current = null;
+      if (dockFocusRestoreWidth !== null) {
+        setPanelWidth(dockFocusRestoreWidth);
+        dockFocusRestoreWidth = null;
       }
       return;
     }
-    const applyFocusWidth = (): void =>
-      setPanelWidth((w) => {
-        // 仅首次进入时记忆（updater 可能被双调，守卫幂等）
-        if (dockFocusWidth.current === null) dockFocusWidth.current = w;
-        return clampPanelWidth(window.innerWidth - 420);
-      });
+    const applyFocusWidth = (): void => {
+      // 进入放大前只记一次原始宽度；侧栏展开/窗口 resize 都不得覆盖它。
+      if (dockFocusRestoreWidth === null) dockFocusRestoreWidth = panelWidthRef.current;
+      // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出 256。
+      const sidebar = sidebarCollapsed ? 0 : 256;
+      setPanelWidth(clampPanelWidth(window.innerWidth - 420 - sidebar));
+    };
     applyFocusWidth();
     window.addEventListener('resize', applyFocusWidth);
     return () => window.removeEventListener('resize', applyFocusWidth);
-  }, [dockFocus]);
+  }, [dockFocus, sidebarCollapsed]);
 
   // tab 描述集中生成（顺序 = 展示顺序）。
   const tabs: TabDesc[] = [];

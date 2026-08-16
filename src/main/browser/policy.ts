@@ -34,6 +34,8 @@ export const BUDGET = {
   snapshotValueMaxChars: 100,
   /** find 工具返回的字符上限（匹配行 ±3 行上下文的总量）。 */
   findResultMaxChars: 4_000,
+  /** extract_content（read 级正文抽取）返回的字符上限。 */
+  extractMaxChars: 20_000,
 } as const;
 
 export function truncate(text: string, max: number): string {
@@ -89,6 +91,20 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         depth: { type: 'number', description: 'Max rendered tree depth (indent levels).' },
         target: { type: 'number', description: 'uid of a subtree root; snapshot only that subtree.' },
         interestingOnly: { type: 'boolean', description: 'Omit non-informative container nodes (default true).' },
+      },
+    },
+  },
+  {
+    name: 'extract_content',
+    tier: 'read',
+    description:
+      'Extract visible text content of the current page or a CSS selector subtree as plain text. ' +
+      'Use for reading long articles/tables without requiring evaluate_script approval. Truncated at 20000 chars.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        selector: { type: 'string', description: 'Optional CSS selector; default extracts the whole body text.' },
+        maxChars: { type: 'number', description: 'Maximum characters to return (default 20000).' },
       },
     },
   },
@@ -177,6 +193,113 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     },
   },
   {
+    name: 'go_back',
+    tier: 'write',
+    description: 'Navigate back in the current page history.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'go_forward',
+    tier: 'write',
+    description: 'Navigate forward in the current page history.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'reload',
+    tier: 'write',
+    description: 'Reload the current page (waits for DOM content loaded).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'new_page',
+    tier: 'write',
+    description: 'Open a new managed-browser tab and make it the active page of this session. Optional url: load after creation.',
+    inputSchema: {
+      type: 'object',
+      properties: { url: { type: 'string', description: 'Optional absolute http(s) URL to load in the new tab.' } },
+    },
+  },
+  {
+    name: 'close_page',
+    tier: 'write',
+    description: 'Close a page by index from list_pages. The last open page cannot be closed.',
+    inputSchema: {
+      type: 'object',
+      properties: { index: { type: 'number', description: 'Page index from list_pages (0-based).' } },
+      required: ['index'],
+    },
+  },
+  {
+    name: 'wait_for',
+    tier: 'read',
+    description:
+      'Wait until the given text or CSS selector is visible on the current page. Use after clicks/navigation instead of repeatedly taking snapshots. ' +
+      'Either text or selector is required. Timeout defaults to 10000ms.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Case-sensitive substring to wait for in the page text.' },
+        selector: { type: 'string', description: 'CSS selector to wait for (visible state).' },
+        timeoutMs: { type: 'number', description: 'Maximum wait in milliseconds (default 10000).' },
+      },
+    },
+  },
+  {
+    name: 'click_at',
+    tier: 'write',
+    description:
+      'Click at page coordinates (CSS pixels, the coordinate space of take_screenshot). ' +
+      'PREFER uid from snapshot when available; use this for visual grounding or canvas/custom-drawn UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        x: { type: 'number', description: 'X coordinate in the page viewport.' },
+        y: { type: 'number', description: 'Y coordinate in the page viewport.' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
+      },
+      required: ['x', 'y'],
+    },
+  },
+  {
+    name: 'hover',
+    tier: 'read',
+    description:
+      'Hover the mouse over an element (uid/selector) or page coordinates without clicking. ' +
+      'Use to reveal menus/tooltips before snapshot or click.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        uid: UID_PROP,
+        selector: { type: 'string', description: 'CSS selector of the element to hover.' },
+        x: { type: 'number', description: 'X coordinate in the page viewport.' },
+        y: { type: 'number', description: 'Y coordinate in the page viewport.' },
+      },
+    },
+  },
+  {
+    name: 'press_key',
+    tier: 'write',
+    description: 'Press a key or key combination (e.g. Enter, Tab, Control+A, F5, ArrowDown).',
+    inputSchema: {
+      type: 'object',
+      properties: { keys: { type: 'string', description: 'Key or combination to press.' } },
+      required: ['keys'],
+    },
+  },
+  {
+    name: 'scroll_to_text',
+    tier: 'write',
+    description: 'Scroll the first element containing the given text into view.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        text: { type: 'string', description: 'Text to scroll to.' },
+        includeSnapshot: INCLUDE_SNAPSHOT_PROP,
+      },
+      required: ['text'],
+    },
+  },
+  {
     name: 'take_screenshot',
     tier: 'read',
     description: 'Capture a compressed JPEG screenshot of the current page (viewport-sized).',
@@ -246,6 +369,8 @@ export function validateArgs(def: BrowserToolDef, args: Record<string, unknown>)
       if (!query) return 'find 需要 query 参数';
       return undefined;
     }
+    case 'extract_content':
+      return undefined;
     case 'click': {
       const hasUid = typeof args.uid === 'number';
       const hasSelector = typeof args.selector === 'string' && args.selector.length > 0;
@@ -263,11 +388,42 @@ export function validateArgs(def: BrowserToolDef, args: Record<string, unknown>)
       if (!fields.length) return 'fill_form 需要非空 fields 数组';
       return undefined;
     }
-    case 'select_page': {
+    case 'select_page':
+    case 'close_page': {
       const index = args.index;
       if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) {
-        return 'select_page 需要非负整数 index 参数（来自 list_pages）';
+        return def.name + ' 需要非负整数 index 参数（来自 list_pages）';
       }
+      return undefined;
+    }
+    case 'new_page': {
+      const url = typeof args.url === 'string' ? args.url : '';
+      if (url && !/^https?:\/\//i.test(url)) return 'new_page 的 url 仅允许 http(s)';
+      return undefined;
+    }
+    case 'wait_for': {
+      const hasText = typeof args.text === 'string' && args.text.length > 0;
+      const hasSelector = typeof args.selector === 'string' && args.selector.length > 0;
+      if (!hasText && !hasSelector) return 'wait_for 需要 text 或 selector 参数';
+      return undefined;
+    }
+    case 'click_at': {
+      if (typeof args.x !== 'number' || !Number.isFinite(args.x) || typeof args.y !== 'number' || !Number.isFinite(args.y)) {
+        return 'click_at 需要有效的 x/y 坐标';
+      }
+      return undefined;
+    }
+    case 'hover': {
+      const hasUid = typeof args.uid === 'number';
+      const hasSelector = typeof args.selector === 'string' && args.selector.length > 0;
+      const hasCoord = typeof args.x === 'number' && typeof args.y === 'number';
+      if (!hasUid && !hasSelector && !hasCoord) return 'hover 需要 uid、selector 或 x/y 之一';
+      return undefined;
+    }
+    case 'press_key':
+    case 'scroll_to_text': {
+      const key = def.name === 'press_key' ? 'keys' : 'text';
+      if (typeof args[key] !== 'string' || !String(args[key]).length) return def.name + ' 需要 ' + key + ' 参数';
       return undefined;
     }
     default:
@@ -422,6 +578,10 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
       const len = typeof args.query === 'string' ? args.query.length : 0;
       return `查找${args.regex === true ? '正则' : '文本'}（${len} 字符）`;
     }
+    case 'extract_content':
+      return typeof args.selector === 'string' && args.selector
+        ? `抽取正文（selector ${truncate(args.selector, 120)}）`
+        : '抽取页面正文';
     case 'click':
       return `点击 ${target}`;
     case 'fill': {
@@ -439,6 +599,30 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
     }
     case 'scroll_page':
       return `滚动 ${String(args.direction ?? 'down')} ${typeof args.amount === 'number' ? args.amount : 600}px`;
+    case 'go_back':
+      return '后退';
+    case 'go_forward':
+      return '前进';
+    case 'reload':
+      return '刷新页面';
+    case 'new_page':
+      return typeof args.url === 'string' && args.url ? `新建标签页并导航 ${args.url}` : '新建标签页';
+    case 'close_page':
+      return `关闭标签页 index=${typeof args.index === 'number' ? args.index : '(无效)'}`;
+    case 'wait_for': {
+      const target = typeof args.selector === 'string' && args.selector ? args.selector : typeof args.text === 'string' ? `文本（${args.text.length} 字符）` : '(无目标)';
+      return `等待 ${target} 可见`;
+    }
+    case 'click_at':
+      return `坐标点击 (${typeof args.x === 'number' ? args.x : '?'},${typeof args.y === 'number' ? args.y : '?'})`;
+    case 'hover':
+      return `悬停 ${target}`;
+    case 'press_key':
+      return `按键 ${typeof args.keys === 'string' ? args.keys : '(无按键)'}`;
+    case 'scroll_to_text': {
+      const len = typeof args.text === 'string' ? args.text.length : 0;
+      return `滚动到文本（${len} 字符）`;
+    }
     case 'take_screenshot':
       return '截图（jpeg 压缩）';
     case 'evaluate_script': {

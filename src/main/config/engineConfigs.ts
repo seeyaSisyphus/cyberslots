@@ -20,6 +20,7 @@ import type {
   KimiConfigProvider,
   KimiConfigSnapshot,
 } from '@shared/types';
+import { normalizeCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { readOpencodeSnapshot } from '../engine/opencode/resolveOpencode';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -191,6 +192,9 @@ export function readCodexConfig(): CodexConfigSnapshot {
     snap.model = str(doc.model);
     snap.reasoningEffort = str(doc.model_reasoning_effort);
     snap.activeProvider = str(doc.model_provider);
+    snap.multiAgentV2 = featureFlag(doc, 'multi_agent_v2') ?? false;
+    snap.multiAgent = featureFlag(doc, 'multi_agent') ?? true;
+    snap.agentsEnabled = agentsFlag(doc) ?? true;
     const catalogRef = str(doc.model_catalog_json);
     if (catalogRef) {
       snap.catalogRef = catalogRef;
@@ -216,6 +220,29 @@ export function readCodexConfig(): CodexConfigSnapshot {
   return snap;
 }
 
+/** 读取 [features].<key>：兼容布尔（features.key=true）与表形态
+ *  （[features.key] enabled=true）两种 codex TOML 写法。 */
+function featureFlag(doc: Json, key: string): boolean | undefined {
+  const features = doc.features;
+  if (!features || typeof features !== 'object') return undefined;
+  const v = (features as Json)[key];
+  if (typeof v === 'boolean') return v;
+  if (v && typeof v === 'object' && typeof (v as Json).enabled === 'boolean') {
+    return (v as Json).enabled as boolean;
+  }
+  return undefined;
+}
+
+/** 读取 [agents].enabled（兼容 agents = false / [agents] enabled=false）。 */
+function agentsFlag(doc: Json): boolean | undefined {
+  const agents = doc.agents;
+  if (typeof agents === 'boolean') return agents;
+  if (agents && typeof agents === 'object' && typeof (agents as Json).enabled === 'boolean') {
+    return (agents as Json).enabled as boolean;
+  }
+  return undefined;
+}
+
 /** 解析 codex model_catalog_json（cc-switch 等工具生成）：目录里的 slug
  *  就是 codex `model` 参数值，附带上下文窗口/输入模态/思考深度档位。
  *  相对路径相对 CODEX_HOME 解析；解析失败返回 undefined（不阻断快照）。 */
@@ -232,6 +259,7 @@ function readCodexCatalog(home: string, ref: string): CodexCatalogModel[] | unde
       const levels = Array.isArray(m.supported_reasoning_levels)
         ? (m.supported_reasoning_levels as Json[]).map((l) => str(l.effort)).filter((e): e is string => !!e)
         : [];
+      const multiAgentVersion = normalizeCodexMultiAgentVersion(m.multi_agent_version);
       out.push({
         slug,
         displayName: str(m.display_name),
@@ -241,6 +269,7 @@ function readCodexCatalog(home: string, ref: string): CodexCatalogModel[] | unde
           : undefined,
         efforts: levels.length ? levels : undefined,
         defaultEffort: str(m.default_reasoning_level),
+        multiAgentVersion,
       });
     }
     return out.length ? out : undefined;

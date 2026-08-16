@@ -129,6 +129,18 @@ export default function App(): JSX.Element {
   // 数字键审批应答 / 打字即聚焦）统一走 shortcuts.ts；下方是既有 Ctrl 系。
   useEffect(() => installGlobalShortcuts(), []);
 
+  // 托盘「新建会话」与 Ctrl+N 同一行为：关闭赛马视图/总控台并回到新建会话页。
+  useEffect(() => {
+    const goNewSession = (): void => {
+      const raceStore = useRaceStore.getState();
+      const prevSessionId = useChatStore.getState().activeSessionId;
+      if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
+      raceStore.closeRace();
+      useChatStore.setState({ activeSessionId: null, dashboardOpen: false, sidebarSearchOpen: false });
+    };
+    return window.cyberslots.onAppNewChat(goNewSession);
+  }, []);
+
   // 全局快捷键（会话/看板/新建会话页均生效）：Ctrl+D 打开总控台、Ctrl+N
   // 新建会话、Ctrl+` 折叠/展开侧栏、Ctrl+, 打开设置。跳过终端焦点 ——
   // 终端里 Ctrl+D 是 shell EOF、Ctrl+N 是下一条历史命令，必须透传给 xterm。

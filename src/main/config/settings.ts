@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, ContextFallbackRule, EngineDefaults, EngineId, VisionTarget } from '@shared/types';
+import type { AppSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, VisionTarget, WindowBounds } from '@shared/types';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
@@ -89,6 +89,24 @@ function sanitizeSkills(raw: unknown): AppSettings['skills'] {
   return entries;
 }
 
+/** 主窗口 bounds 消毒：宽高有限且不小于最小值；x/y 可选有限数。 */
+function sanitizeWindowBounds(raw: unknown): WindowBounds | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const b = raw as Record<string, unknown>;
+  if (typeof b.width !== 'number' || !Number.isFinite(b.width) || b.width < 400) return undefined;
+  if (typeof b.height !== 'number' || !Number.isFinite(b.height) || b.height < 300) return undefined;
+  const out: WindowBounds = { width: Math.round(b.width), height: Math.round(b.height) };
+  if (typeof b.x === 'number' && Number.isFinite(b.x)) out.x = Math.round(b.x);
+  if (typeof b.y === 'number' && Number.isFinite(b.y)) out.y = Math.round(b.y);
+  return out;
+}
+
+/** 界面缩放消毒：0.75–1.5 之外回退 undefined（100%）。 */
+function sanitizeZoomFactor(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.max(0.75, Math.min(1.5, Math.round(raw * 100) / 100));
+}
+
 /** 萌宠窗位置消毒：需是有限数字对；非法回退 undefined（用默认右下角）。 */
 function sanitizePetPos(raw: unknown): { x: number; y: number } | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -153,6 +171,61 @@ function sanitizeVision(raw: unknown): AppSettings['vision'] {
   };
 }
 
+/** 文档附件策略消毒：非法字段回退默认；模型覆盖逐条校验，非法丢弃。 */
+function sanitizeDocumentAttachments(raw: unknown): DocumentAttachmentSettings {
+  const d = DEFAULTS.documentAttachments;
+  if (!raw || typeof raw !== 'object') return { ...d, overrides: [] };
+  const s = raw as Record<string, unknown>;
+  const mode = (v: unknown): DocumentAttachmentSettings['kimiKap'] =>
+    v === 'native' || v === 'extract' || v === 'auto' ? v : d.kimiKap;
+  const overrides: DocumentAttachmentSettings['overrides'] = [];
+  if (Array.isArray(s.overrides)) {
+    for (const item of s.overrides) {
+      if (!item || typeof item !== 'object') continue;
+      const o = item as Record<string, unknown>;
+      if (!ENGINE_IDS.includes(o.engine as EngineId)) continue;
+      if (typeof o.modelPattern !== 'string' || !o.modelPattern.trim()) continue;
+      if (o.mode !== 'native' && o.mode !== 'extract') continue;
+      const entry: DocumentAttachmentSettings['overrides'][number] = {
+        engine: o.engine as EngineId,
+        modelPattern: o.modelPattern.trim(),
+        mode: o.mode,
+      };
+      if (Array.isArray(o.extensions)) {
+        const exts = (o.extensions as unknown[])
+          .filter((x): x is string => typeof x === 'string' && !!x.trim())
+          .map((x) => {
+            const v = x.trim().toLowerCase();
+            return v.startsWith('.') ? v : `.${v}`;
+          });
+        if (exts.length) entry.extensions = [...new Set(exts)];
+      }
+      overrides.push(entry);
+    }
+  }
+  return {
+    kimiKap: mode(s.kimiKap),
+    opencodePdf: mode(s.opencodePdf),
+    overrides,
+  };
+}
+
+const WEB_PERMISSIONS = ['geolocation', 'notifications', 'media', 'pointerLock', 'fullscreen', 'openExternal'] as const;
+
+/** 网页权限策略消毒：只保留已知权限和 allow/deny/ask 三态，其余回默认。 */
+function sanitizeWebPermissions(
+  raw: unknown,
+  fallback: WebBrowserSettings['permissions'],
+): WebBrowserSettings['permissions'] {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const out: WebBrowserSettings['permissions'] = { ...fallback };
+  const r = raw as Record<string, unknown>;
+  for (const key of WEB_PERMISSIONS) {
+    if (r[key] === 'allow' || r[key] === 'deny' || r[key] === 'ask') out[key] = r[key];
+  }
+  return out;
+}
+
 /** 内置浏览器设置组消毒：逐字段校验，非法回退默认（tabLimit/viewLruLimit 见 §11 高级组）。 */
 function sanitizeBrowserSettings(raw: unknown): WebBrowserSettings {
   const d = DEFAULTS.browser;
@@ -184,6 +257,7 @@ function sanitizeBrowserSettings(raw: unknown): WebBrowserSettings {
     annotateDefaultAction: s.annotateDefaultAction === 'collect' ? 'collect' : d.annotateDefaultAction,
     envAnnotateConfirm: typeof s.envAnnotateConfirm === 'boolean' ? s.envAnnotateConfirm : d.envAnnotateConfirm,
     passwordManager: typeof s.passwordManager === 'boolean' ? s.passwordManager : d.passwordManager,
+    permissions: sanitizeWebPermissions(s.permissions, d.permissions),
     ntlmWhitelist: typeof s.ntlmWhitelist === 'string' ? s.ntlmWhitelist : d.ntlmWhitelist,
     popupBounds:
       s.popupBounds &&
@@ -233,6 +307,11 @@ const DEFAULTS: AppSettings = {
   computerUse: false,
   pet: 'overlay',
   vision: defaultVisionSettings(),
+  documentAttachments: {
+    kimiKap: 'auto',
+    opencodePdf: 'auto',
+    overrides: [],
+  },
   browserNavWhitelist: [],
   browser: {
     urlOpenPreference: 'ask',
@@ -247,6 +326,14 @@ const DEFAULTS: AppSettings = {
     envAnnotateConfirm: true,
     ntlmWhitelist: '',
     passwordManager: true,
+    permissions: {
+      geolocation: 'ask',
+      notifications: 'ask',
+      media: 'ask',
+      pointerLock: 'ask',
+      fullscreen: 'allow',
+      openExternal: 'ask',
+    },
     popupBounds: null,
   },
   fsGuard: [],
@@ -368,6 +455,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
     vision: sanitizeVision(s.vision),
+    documentAttachments: sanitizeDocumentAttachments(s.documentAttachments),
     browserNavWhitelist: Array.isArray(s.browserNavWhitelist)
       ? s.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
       : [],
@@ -406,6 +494,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     terminalScrollback:
       typeof s.terminalScrollback === 'boolean' ? s.terminalScrollback : DEFAULTS.terminalScrollback,
     logRetentionDays: retentionDays(s.logRetentionDays),
+    windowBounds: sanitizeWindowBounds(s.windowBounds),
+    zoomFactor: sanitizeZoomFactor(s.zoomFactor),
+    openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
     engineDefaults: sanitizeEngineDefaults(s.engineDefaults),
   };
 }
@@ -441,6 +532,7 @@ export class SettingsStore {
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
     if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
+    if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
     const next = { ...this.get(), ...clean };
     this.persist(next);
