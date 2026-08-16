@@ -35,6 +35,20 @@
 - **修复**：① `normalizeImagePath`（VisionService）——去首尾引号、`file://` URI 还原、**相对路径按会话 cwd 解析**（新增 `SessionManager.cwdOf` + `vision.setSessionCwdResolver` 接线，`view_image`/`sample_color`/`measure`/`compare` 四工具统一接入）；② `/call` 入口容忍 arguments 被双重编码为 JSON 字符串（能解则解）；③ 失败原因（摘要级）记入 `vision` scope warn 日志——**此前只记 tool/耗时**（日志缺口），无从排查；④ 模型侧错误文案带文件名 + 引导（绝对路径/相对路径解析规则/网页图片先下载），模型可自我纠正。
 - **验证**：typecheck 通过；omp 真实会话回归待下次使用观察（失败原因现已入日志，可精确诊断）。
 
+## 投递期中止与历史图片转写可控跳过（2026-08-16 追加）
+
+- **背景（用户反馈）**：①「各个引擎，在视觉转写中点击输入框的『中止』按钮，没有中止视觉转写，还在进行」；②「对话历史里已经有很多图片，我这次提问只是希望转写本次提问里发的图片，现在还会把所有历史图片都转写完」。根因：视觉转写发生在 SessionManager 投递阶段（消息还没真正交给引擎），旧中止只调 adapter.cancel()，没有中断转写；转写完成后仍会继续 adapter.prompt。历史补注则与本轮图片**并行**全量转写，无法只保留本轮。
+- **转写顺序（本次明确）**：**先转写本轮提问里的图片**，本轮全部完成后再开始“本条之前提问里的历史图片”。历史图片清单按会话消息从旧到新收集（同一条消息内按附件顺序）；转写请求并发执行、按原顺序落位，最终注入文本顺序仍是从前往后。
+- **状态与交互**：`vision.progress` 事件拆出 `currentDone/currentTotal` 与 `historyDone/historyTotal` 两批进度。MessageList 的 `VisionIndicator` 分阶段显示：
+  - 本轮转写中：`正在转写本次图片 x/y（视觉模型响应中，已用时 Ns）…`
+  - 本轮完成、进入历史阶段：`本次图片已转写完成，正在转写本条之前提问里的历史图片 x/y（已用时 Ns）…`
+  - 没有本轮图片、直接补历史：`正在转写本条之前提问里的历史图片 x/y…`
+  - 全部完成等待发送：`图片已转写完成，正在发送…`
+  - 「跳过历史转写」按钮**只在本轮图片全部完成后、历史阶段出现**；点击只中止本条之前提问里的历史图片转写，本轮已完成转写不受影响，prompt 照常发送。
+- **投递期取消**：`SessionManager.prompt` / `steer` 在投递期间注册 AbortController，`cancel()` 先 abort 所有在途投递；引擎启动、斜杠路由、视觉转写、历史补注每个等待点都检查取消信号；已交引擎前取消直接返回，不再调用 adapter.prompt。若投递期被中止且无活跃回合，不再空跑 adapter.cancel()，避免 claude/opencode 等留下“空窗期取消”标记误伤下一次正常发送。
+- **全链路 AbortSignal**：`visionBridge.transcribeForModel / transcribeHistoryImages` 透传 signal；`VisionService.doFetch` 用 `AbortSignal.any` 合并超时与用户取消，排队、建连、读流都能中断；`Limiter.run` 支持排队任务被 abort 时移出队列，不执行、不占并发槽。
+- **历史转写独立取消**：新增 IPC `session:vision-skip-history`，渲染层按钮调用 `SessionManager.skipHistoryVision(sessionId)`；历史批使用独立 AbortController，与 prompt 总停止分离——点「跳过历史转写」只中止历史批，本轮转写与后续投递继续。
+- **验证**：`typecheck:node` / `typecheck:web` / `npm run build` 通过；`visionBridge.test.ts` + `limiter.test.ts` 35 例通过（含 signal 中止、排队中止用例）。
 ## 验证与边界
 
 - 单测：`color.test.ts`（BGRA 字节序读取 / rgbToHex 往返 / 主色 ratio / 调色板降序+封顶 / 越界 null）、`measure.test.ts`（parseBboxJson 四种形态+0-1 检测+围栏剥离 / distance 重叠 null / alignment 居中·左·阈值·none / compressedSize 镜像 / imageToScreenScale 匹配）、`visionQuery.test.ts`（中英文命中 / 多类去重 / 永不抛错 / buildConditionedPrompt 命中含量化指令）、`resolveClaude.test.ts`（别名→实际模型 / 非别名原样）、`visionBridge.test.ts`（query-conditioned 命中注入用户问题 / queryConditioned=false 不带 opts / 无关键词走缓存）。
