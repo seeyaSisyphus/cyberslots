@@ -6,7 +6,7 @@
   - 无快照（旧会话历史 / cron 注入的提问）：降级提示「仅移除消息 + 回填」
   - 加载中 BrandSpinner；确认前 Esc/遮罩/× 可关闭；确认失败错误就地显示
   - **执行锁（2026-08-16，交互收口）**：确认后回退是「还原文件 → 截断消息 → 重置引擎」的连续事务，耗时可能较长；此前 busy 期间仍可取消/Esc/遮罩/×，弹窗消失但主进程继续执行，造成“已取消”的误判。现确认即进入**不可取消执行态**：按钮变「回退中…」+ 提示「正在回退文件与消息，此过程不可取消，完成后会自动关闭」；取消、×、遮罩、Esc 全部禁用/忽略；**成功自动关闭，失败留在弹窗内显示错误并解锁**可手动关闭
-- **快照机制（逐提问还原点，ChangeTracker `marks`）**：每次 prompt 发送前（AI 未动手，race-free）用 ShadowGit `add -A + write-tree` 拍一张 tree hash，按**用户消息 id** 记入台账（`userData/changes/<id>.json` 的 `marks[]`，100 条滚动淘汰，轻量非全文、**跨重启可用**）；快照与引擎启动并行，不拖慢首条消息投递；与 §4.7 的会话级基线（审查变更）相互独立；pure-chat（无 cwd）不拍快照恒走降级路径。IPC：`SessionPromptRequest.userMessageId` + `sessionUndoPreview` / `sessionUndo` 两通道
+- **快照机制（逐提问还原点，ChangeTracker `marks`）**：每次 prompt 发送前（AI 未动手，race-free）用 ShadowGit `add -A + write-tree` 拍一张 tree hash，按**用户消息 id** 记入台账（`userData/changes/<id>.json` 的 `marks[]`，100 条滚动淘汰，轻量非全文、**跨重启可用**）；快照与引擎启动并行，不拖慢首条消息投递；与 §4.7 的会话级基线（审查变更）相互独立；pure-chat（无 cwd）不拍快照恒走降级路径。IPC：`SessionPromptRequest.userMessageId` + `sessionUndoPreview` / `sessionUndo` 两通道。2026-08-17 起台账的「无事件归因」受资格门约束（见 §4.7）：纯只读会话不会把窗口内并发改动记入 `touched`，因此 `undoPreview` 的待回退清单也不会再冒出这类误挂文件
 - **确认后执行链（SessionManager.undoToMessage，运行中拒绝）**：
   1. 文件还原：回退集 = `diffStat(mark.hash)` ∩（touched ∪ accepted）——只还原本会话动过的文件（**已接受文件同样纳入**），用户手改 / 构建副作用 / 其他会话写入不被动；未归属差异数经 `preview.unattributed` 提示；对目标文件 `git checkout <mark.hash>`（不在快照 = 删除）；该时点及之后的 marks / turns 一并作废
   2. 消息截断：先把完整消息列表**全量备份**到 `userData/messages/<id>.undo-bak.json`（数据安全底线，保留最近一次），再截断到该提问之前落盘；renderer 侧同步截断 + `persistNow` 立即落盘（掐掉 400ms 防抖窗口内旧列表回写风险）
