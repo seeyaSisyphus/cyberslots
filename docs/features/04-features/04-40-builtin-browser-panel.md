@@ -27,6 +27,10 @@
   - 面板顶部可拖动调整高度并记忆；preserve log 可跨导航保留；
   - console error/warn 使用低饱和底色 + 左缘色条 + 级别徽标。
 - **地址栏 URL 池**：悬浮删除历史项；按「本会话历史 → 同工程其他会话」分组展示。
+- **Chrome/Edge 数据导入 + 书签条（2026-08-17 新增）**：内置浏览器补齐「用户浏览器资产」通道——设置页「工具 → 内置浏览器 → Chrome 数据导入」区块枚举本机 Chrome/Edge profiles（Default + Profile N，`listChromeProfiles` 按 `chromePaths` 的 `kind` 归类，`Local State` 读 profile 展示名），历史与书签可分别勾选导入（`importChromeData`：sql.js 只读解析 `History` SQLite（`parseChromeHistoryWith`，512MB 大小护栏 + 上限 500/300）与 `Bookmarks` JSON（`parseChromeBookmarks`，书签栏/其他书签/已同步三区 + 文件夹路径）；单项失败只进 errors 另一项照常；结果反馈导入条数）。
+  - **历史 → 地址栏建议第三分组**：导入条目持久化到 `userData/web-chrome-history.json`（`chromeHistoryStore.ts`，上限 300、按 url 去重保留最近 visitTime）；地址栏下拉分组 = 本会话历史 → 同工程其他会话 → **「从 Chrome 导入」**（与本地 URL 去重、最多 8 条），Chrome 导入项可单独删除（`webChromeHistoryRemove`）。**隐私红线同 urlPool**：只存 http(s) 且已剥离 query/hash 的 URL，绝不读密码/Cookie。
+  - **书签条（V1 极简）**：工具栏上方书签行——星标当前页（`webBookmarkAdd`/`Remove`，已收藏高亮、点星取消）+ 横向滚动书签条（点击打开、hover × 删除、`source=user/chrome` 徽标、Chrome 书签带文件夹路径悬浮提示）；持久化 `userData/web-bookmarks.json`（上限 1000，导入截断 500，同 URL 刷新标题保留原 source）。实现 = `src/main/webbrowser/chromeImport.ts` / `chromeHistoryStore.ts` / `bookmarks.ts` + IPC `webChromeProfiles/Import/History/HistoryRemove/BookmarkList/Add/Remove` + `WebBrowserPanel.tsx` + `SettingsWebBrowser.tsx`；测试 = `chromeImport.test.ts`。
+- **CDP 桥可靠性（2026-08-17）**：`builtinCdpBridge` 两处收口——① 响应（成功/错误）回显请求的 `sessionId`（真实 Chrome 对会话级请求的响应携带 sessionId，playwright 据其定位会话）；② `Target.setAutoAttach` 重放既有目标时并入 `known` 集合，避免下一次 `notifyTargetsChanged` 把它们当「新增」再次 broadcast —— playwright 对同一 targetId 重复 `attachedToTarget` 会断言断连。
 - **密码保存气泡**：锚定在页面视口右上角（Chrome 样式），不再全局居中。
 - **放大模式**：展开侧栏后右侧 panel 实际收缩，退出恢复原宽度；panel 宽度变化带 200ms 过渡。
 - **弹出/回嵌**：弹出时右侧面板自动收起，回嵌后自动展开；弹出窗按钮顺序与内嵌工具栏对齐；弹出窗新增 DevTools 位置菜单（底部/右侧/独立）。

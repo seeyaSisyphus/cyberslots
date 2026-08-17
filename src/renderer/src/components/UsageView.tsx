@@ -2,9 +2,11 @@
  * UsageView — 用量统计全屏覆盖层（侧栏左下角入口）。数据来自主进程对
  * messages/*.json 中 turn_end 统计行的聚合（usageStats IPC）+ 已删除会话
  * 的用量台账（usage-ledger.json，删除时沉淀、统计叠加——归档/删除统一
- * 保留已发生消耗）：只看上行/下行 token 与请求次数，不含任何费用口径。
+ * 保留已发生消耗）：上行/下行 token、请求次数与估算费用（官方
+ * pay-as-you-go 名义价折算，Token Plan 用户同样按此口径；费率表见
+ * src/main/usage/pricing.ts，DeepSeek 含高峰/错峰分段）。
  * 顶部支持按引擎筛选与时间范围选择（预设 + 日历自定义），下方为汇总
- * 卡片 + 自绘 SVG 趋势图。
+ * 卡片 + 按引擎/按模型聚合 + 自绘 SVG 趋势图。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -21,6 +23,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Coins,
   Gauge,
   LayoutGrid,
   RefreshCw,
@@ -28,14 +31,15 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { EngineId, ModelUsageRow, UsageBucket, UsageStatsResult } from '@shared/types';
+import type { EngineId, ModelUsageRow, OffpeakTimezone, UsageBucket, UsageStatsResult } from '@shared/types';
+import { windowToDisplay } from '@shared/offpeakWindow';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { useChatStore } from '../store/chatStore';
 import { BrandHero, BrandSpinner } from './brand';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { fmtInt, fmtShort, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
+import { fmtInt, fmtShort, fmtCost, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
 // 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy
@@ -131,6 +135,11 @@ export default function UsageView(): JSX.Element | null {
   const t = useT();
   const open = useChatStore((s) => s.usageOpen);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
+  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
+  // 费率覆盖/排除/汇率变化 → load 重新创建 → 已打开的用量页立即重算。
+  const userPricing = useChatStore((s) => s.settings?.userPricing);
+  const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
   const engines = useEngineOrder();
   const [engine, setEngine] = useState<EngineId | 'all'>('all');
   const [range, setRange] = useState<RangeSel>({ preset: 'today' });
@@ -154,7 +163,8 @@ export default function UsageView(): JSX.Element | null {
     } catch {
       // 保留上一次数据，静默失败（主进程异常时不至于白屏）
     }
-  }, [engine, range]);
+    // userPricing / pricingExcluded / cnyRate 仅作依赖键：值变化时重新计算。
+  }, [engine, range, userPricing, pricingExcluded, cnyRate]);
 
   // 打开期间 30s 自动刷新（today/liveEnd 的 end 会随查询时刻推进）。
   useEffect(() => {
@@ -238,10 +248,23 @@ export default function UsageView(): JSX.Element | null {
                   )}
                 </div>
               </div>
-              <div className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right">
-                <div className="text-[11px] text-ink-faint">{t('usageTotalRequests')}</div>
-                <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-ink">
-                  <Activity size={14} className="text-info" /> {fmtInt(totals?.requests ?? 0)}
+              <div className="flex gap-3">
+                <div
+                className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right"
+                title={totals?.costPartial ? t('usageCostPartial') : t('usageCostHint')}
+              >
+                  <div className="text-[11px] text-ink-faint">{t('usageCost')}</div>
+                  <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-accent">
+                    <Coins size={14} className="self-center" />
+                    {totals?.costPartial ? '≥ ' : ''}
+                    {fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right">
+                  <div className="text-[11px] text-ink-faint">{t('usageTotalRequests')}</div>
+                  <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-ink">
+                    <Activity size={14} className="text-info" /> {fmtInt(totals?.requests ?? 0)}
+                  </div>
                 </div>
               </div>
             </div>
@@ -357,9 +380,9 @@ function MiniStat({ icon, label, value, color }: { icon: React.ReactNode; label:
   );
 }
 
-/** 分模型聚合表 — 模型名 / 请求 / 上行总量 / 实际上行 / 下行 / 缓存率。
+/** 分模型聚合表 — 模型名 / 请求 / 上行总量 / 实际上行 / 下行 / 缓存率 / 估算费用。
  *  各列点击可排序（再次点击切换升降序），默认按请求次数降序。 */
-type ModelSortKey = 'model' | 'requests' | 'input' | 'fresh' | 'output' | 'cacheRate';
+type ModelSortKey = 'model' | 'requests' | 'input' | 'fresh' | 'output' | 'cacheRate' | 'cost';
 
 interface ModelSortState {
   key: ModelSortKey;
@@ -367,10 +390,12 @@ interface ModelSortState {
 }
 
 function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'en' }): JSX.Element {
+  const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
+  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const t = useT();
   // 默认按请求次数降序排列（请求最多的模型在最前）。
   const [sort, setSort] = useState<ModelSortState>({ key: 'requests', dir: 'desc' });
-  const grid = 'grid grid-cols-[minmax(0,1fr)_4.5rem_6rem_6rem_6rem_5rem] items-center gap-x-3';
+  const grid = 'grid grid-cols-[minmax(0,1fr)_4.5rem_6rem_6rem_6rem_5rem_5rem] items-center gap-x-3';
 
   const sorted = useMemo(() => {
     const pick = (mb: ModelUsageRow): number | string => {
@@ -387,6 +412,8 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
           return mb.outputTokens;
         case 'cacheRate':
           return mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
+        case 'cost':
+          return mb.costUsd;
       }
     };
     const dir = sort.dir === 'asc' ? 1 : -1;
@@ -432,6 +459,53 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
     );
   };
 
+  const fmtTipHour = (h: number): string => {
+    const hh = Math.floor(h) % 24;
+    return `${String(hh).padStart(2, '0')}:${h % 1 ? '30' : '00'}`;
+  };
+  const fmtNativeRate = (v: number, p: ModelUsageRow['pricing']): string => {
+    if (!p) return '—';
+    const cny = p.currency === 'cny';
+    return `${cny ? '¥' : '$'}${String(+(v.toFixed(cny ? 2 : 4)))}`;
+  };
+  /** 费用单元格悬浮提示：该模型实际命中的费率条目详情。 */
+  const pricingTooltip = (mb: ModelUsageRow): string => {
+    const p = mb.pricing;
+    if (!p) {
+      return mb.inputTokens + mb.outputTokens + mb.cachedTokens > 0
+        ? t('usageCostPartial')
+        : t('usageCostHint');
+    }
+    const lines = [
+      `${p.model} · ${p.currency === 'cny' ? 'CNY' : 'USD'} / 1M tokens`,
+      `${t('pricingColRateInput')} ${fmtNativeRate(p.input, p)} · ${t('pricingColRateOutput')} ${fmtNativeRate(p.output, p)} · ${t('pricingColRateCache')} ${fmtNativeRate(p.cacheRead, p)}`,
+    ];
+    if (p.contextTiers?.length) {
+      lines.push(t('pricingContextTiers'));
+      for (const tier of p.contextTiers) {
+        lines.push(
+          `≤ ${tier.max ?? '∞'} tokens · ${fmtNativeRate(tier.input, p)} / ${fmtNativeRate(tier.output, p)} / ${fmtNativeRate(tier.cacheRead, p)}`,
+        );
+      }
+    }
+    if (p.offpeak) {
+      lines.push(
+        `${t('pricingColOffpeak')} ${fmtNativeRate(p.offpeak.input, p)} / ${fmtNativeRate(p.offpeak.output, p)} / ${fmtNativeRate(p.offpeak.cacheRead, p)}`,
+      );
+      const tz: OffpeakTimezone = p.offpeak.timezone === 'beijing' ? 'beijing' : 'utc';
+      const label = tz === 'beijing' ? t('pricingTimezoneBeijing') : t('pricingTimezoneUtc');
+      lines.push(
+        `${t('pricingWindows')} (${label}): ${p.offpeak.windows
+          .map((w) => {
+            const d = windowToDisplay(w, tz);
+            return `${fmtTipHour(d.start)}–${fmtTipHour(d.end)}`;
+          })
+          .join('  ')}`,
+      );
+    }
+    return lines.join('\n');
+  };
+
   return (
     <div className="overflow-hidden rounded-xl border border-line">
       <div className={`${grid} border-b border-line bg-bg-input px-4 py-2 text-[11px]`}>
@@ -441,6 +515,7 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
         {head(t('usageColFreshInput'), 'fresh')}
         {head(t('usageColOutput'), 'output')}
         {head(t('usageColCacheRate'), 'cacheRate')}
+        {head(t('usageColCost'), 'cost')}
       </div>
       {sorted.map((mb) => {
         const fresh = Math.max(0, mb.inputTokens - mb.cachedTokens);
@@ -458,6 +533,9 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
             <span className="text-right text-ui tabular-nums text-ink-soft">{fmtShort(mb.outputTokens, lang)}</span>
             <span className="text-right text-ui font-medium tabular-nums text-ok">
               {pct.toFixed(pct >= 99.95 ? 0 : 1)}%
+            </span>
+            <span className="text-right text-ui font-medium tabular-nums text-accent" title={pricingTooltip(mb)}>
+              {fmtCost(mb.costUsd, currency, cnyRate)}
             </span>
           </div>
         );

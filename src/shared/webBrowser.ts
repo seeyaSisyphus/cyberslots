@@ -281,6 +281,60 @@ export interface WebUrlPoolEntry {
   alive?: boolean;
 }
 
+// ---------- Chrome 数据导入（书签 + 历史到地址栏建议） ----------
+// 只读 Chrome/Edge 本机 profile 的 Bookmarks JSON 与 History SQLite，
+// 一次性显式导入；cookies/密码绝不自动读取（安全边界见 chromeImport.ts）。
+
+/** 可导入的 Chrome/Edge profile（设置页下拉数据源）。 */
+export interface WebChromeProfile {
+  /** 稳定 id：`<browser>-<profileDir 相对名>`（Default / Profile 1 …）。 */
+  id: string;
+  browser: 'chrome' | 'edge';
+  /** 展示名：Chrome / Edge。 */
+  browserLabel: string;
+  /** profile 目录名（如 Default）。 */
+  profileName: string;
+  profileDir: string;
+  hasHistory: boolean;
+  hasBookmarks: boolean;
+}
+
+/** 从 Chrome History 导入的地址栏建议条目（query/hash 已剥离，与 URL 池同红线）。 */
+export interface WebChromeHistoryEntry {
+  url: string;
+  title: string;
+  visitCount: number;
+  /** 最近访问时间（ms epoch）。 */
+  lastVisitTime: number;
+  /** 导入时间（ms epoch）。 */
+  importedAt: number;
+}
+
+/** 内置浏览器书签。source = user（面板星标） / chrome（从 Chrome 导入）。 */
+export interface WebBookmark {
+  id: string;
+  url: string;
+  title: string;
+  source: 'user' | 'chrome';
+  /** Chrome 书签文件夹路径（如 bookmark_bar/Dev；用户书签为空）。 */
+  folder?: string;
+  createdAt: number;
+}
+
+export interface WebChromeImportRequest {
+  profileId: string;
+  /** 至少一项；历史与书签独立解析，单项失败不影响另一项。 */
+  kinds: Array<'history' | 'bookmarks'>;
+}
+
+export interface WebChromeImportResult {
+  ok: boolean;
+  profileName: string;
+  historyImported: number;
+  bookmarksImported: number;
+  errors: string[];
+}
+
 /** 归属规则表 / 证书白名单之外的运行时会话信息（webSyncSessions 负载）。 */
 export interface WebSessionInfo {
   id: string;

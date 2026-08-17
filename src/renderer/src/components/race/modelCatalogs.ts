@@ -101,15 +101,19 @@ export function modelDisplayLabel(
     lang: 'zh' | 'en';
   },
 ): string {
-  if (!id) return '';
-  if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang);
-  return (
-    ctx.codexCatalog?.find((c) => c.slug === id)?.displayName ??
-    (engine === 'omp' ? ctx.ompCatalog?.models.find((m) => m.slug === id)?.displayName : undefined) ??
-    ANTIGRAVITY_LABELS[id] ??
-    CLAUDE_LABELS[id] ??
-    id
-  );
+	if (!id) return '';
+	if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang);
+	const codexName = ctx.codexCatalog?.find((c) => c.slug === id)?.displayName;
+	if (codexName) return codexName;
+	if (engine === 'omp') {
+		const ompName = ctx.ompCatalog?.models.find((m) => m.slug === id)?.displayName;
+		if (ompName) return ompName;
+		// 目录缺条目（如扩展模型超时未拉全）→ 去掉 provider/ 前缀显示裸模型 id，
+		// 避免选择器里出现 codebuddy/glm-5.2 这种「假 provider」前缀。
+		const slash = id.indexOf('/');
+		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
+	}
+	return ANTIGRAVITY_LABELS[id] ?? CLAUDE_LABELS[id] ?? id;
 }
 
 /** omp 的 ACP 思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */

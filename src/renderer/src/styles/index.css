@@ -634,7 +634,8 @@ input[type='number']::-webkit-inner-spin-button {
 .tab-in, .tab-out,
 .pane-in, .pane-out,
 .queue-row-in,
-.race-stage-toast {
+.race-stage-toast,
+.tip-in, .tip-out {
   will-change: transform, opacity;
 }
 
@@ -1278,21 +1279,61 @@ input[type='number']::-webkit-inner-spin-button {
    用 inset box-shadow 画色条，不占布局宽度，不会挤动行号/代码。 */
 .cm-diff-gutter-add,
 .pv-diff-gutter-add {
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--ok) 90%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ok) 55%, transparent);
 }
 .cm-diff-gutter-mod,
 .pv-diff-gutter-mod {
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--warn) 90%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--warn) 55%, transparent);
 }
 .cm-diff-gutter-del,
 .pv-diff-gutter-del {
-  box-shadow: inset 3px 0 0 color-mix(in srgb, var(--err) 90%, transparent);
+  box-shadow: inset 2px 0 0 color-mix(in srgb, var(--err) 55%, transparent);
 }
-.cm-diff-line-add {
+.cm-diff-line-add,
+.pv-diff-line-add {
   background-color: color-mix(in srgb, var(--ok) 12%, transparent);
 }
-.cm-diff-line-mod {
+.cm-diff-line-mod,
+.pv-diff-line-mod {
   background-color: color-mix(in srgb, var(--warn) 12%, transparent);
+}
+
+/* ============ 缩进基准线（VS Code Indentation Guides） ============
+   编辑模式：CodeMirror cm-indent-guide 装饰，每级缩进画 1px 竖线。
+   预览模式：pv-indent-guide 同款样式。
+   颜色 = ink-faint 极低透明度（暗色 10% / 浅色 8%），不干扰阅读。 */
+.cm-indent-guide,
+.pv-indent-guide {
+  border-left: 1px solid color-mix(in srgb, var(--ink-faint) 18%, transparent);
+}
+/* 当前缩进层级活跃基准线（编辑模式光标所在块）—— 略亮以引导块归属 */
+.cm-indent-guide-active {
+  border-left-color: color-mix(in srgb, var(--ink-faint) 45%, transparent);
+}
+
+/* ============ 折叠箭头仅 hover 显示（VS Code 风格）============
+   默认隐藏，鼠标悬停行号列时淡入；已折叠块头始终显示展开箭头。
+   编辑模式：.cm-foldSlot 内的 .cm-foldMarker
+   预览模式：.pv-fold-btn */
+.cm-foldSlot .cm-foldMarker {
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.cm-gutterElement:hover .cm-foldSlot .cm-foldMarker,
+.cm-foldSlot .cm-foldMarker.cm-fold-folded {
+  opacity: 1;
+}
+.pv-fold-btn {
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.group:hover .pv-fold-btn {
+  opacity: 1;
+}
+
+/* ============ 当前行行号高亮（VS Code 风格）============ */
+.cm-lineNumbers .cm-activeLineGutter {
+  color: var(--ink);
 }
 
 /* ============ Search flash highlight ============
@@ -1331,4 +1372,26 @@ input[type='number']::-webkit-inner-spin-button {
       inset 0 0 30px 5px color-mix(in srgb, var(--brand-star) 55%, transparent),
       inset 0 0 72px 10px color-mix(in srgb, var(--brand-star) 28%, transparent);
   }
+}
+
+
+/* ============ Tooltip 弹出/收起（Tip 组件）============
+   弹出：opacity + scale(.96→1) + 微位移（方向由 CSS 变量 --tip-dx/--tip-dy 控制）；
+   收起反向。duration 100ms，极快——tooltip 不需要仪式感。 */
+.tip-in {
+  animation: tip-in 100ms ease-out;
+}
+
+.tip-out {
+  animation: tip-out 100ms ease-in forwards;
+}
+
+@keyframes tip-in {
+  from { opacity: 0; transform: scale(0.96) translate(var(--tip-dx, 0), var(--tip-dy, 0)); }
+  to   { opacity: 1; transform: scale(1) translate(0, 0); }
+}
+
+@keyframes tip-out {
+  from { opacity: 1; transform: scale(1) translate(0, 0); }
+  to   { opacity: 0; transform: scale(0.96) translate(var(--tip-dx, 0), var(--tip-dy, 0)); }
 }

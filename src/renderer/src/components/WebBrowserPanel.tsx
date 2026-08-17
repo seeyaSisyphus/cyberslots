@@ -12,12 +12,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
-  ArrowLeft, ArrowRight, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
-  Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Trash2, X,
+  ArrowLeft, ArrowRight, Bookmark, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
+  Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Star, Trash2, X,
 } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
-import type { WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
+import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
 import WebDebugDrawer from './WebDebugDrawer';
 import WebPasswordSaveDialog from './WebPasswordSaveDialog';
 import { useChatStore } from '../store/chatStore';
@@ -103,6 +103,8 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const [address, setAddress] = useState('');
   const [addrFocused, setAddrFocused] = useState(false);
   const [pool, setPool] = useState<WebUrlPoolEntry[]>([]);
+  const [chromeHistory, setChromeHistory] = useState<WebChromeHistoryEntry[]>([]);
+  const [bookmarks, setBookmarks] = useState<WebBookmark[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
   const [editingAnn, setEditingAnn] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -133,7 +135,24 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     view.status === 'crashed' || view.status === 'unresponsive' ||
     view.status === 'error'
   );
-  const hidden = overlayOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && pool.length > 0) || menuOpen;
+  /** 地址栏下拉分组：本会话历史 → 同工程其他会话 → Chrome 导入建议（与本地 URL 去重）。 */
+  const groupedPool = useMemo(() => {
+    const current = pool.filter((e) => e.sessionId === sessionId);
+    const others = pool.filter((e) => e.sessionId !== sessionId);
+    const seen = new Set(pool.map((e) => e.url));
+    const chrome = chromeHistory.filter((e) => !seen.has(e.url)).slice(0, 8);
+    const native = [...current, ...others].slice(0, 12);
+    return {
+      total: [
+        ...native.map((e) => ({ key: `native-${e.url}`, url: e.url, title: e.url, kind: 'native' as const })),
+        ...chrome.map((e) => ({ key: `chrome-${e.url}`, url: e.url, title: e.title || e.url, kind: 'chrome' as const })),
+      ],
+      otherStart: current.length,
+      chromeStart: native.length,
+    };
+  }, [pool, chromeHistory, sessionId]);
+
+  const hidden = overlayOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuOpen;
 
   // ---------- 布局同步通道 ----------
   useEffect(() => {
@@ -225,22 +244,55 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     void window.cyberslots.webUrlPool(meta.cwd).then(setPool).catch(() => undefined);
   }, [meta.cwd]);
 
-  // 地址栏下拉分组：本会话历史优先，其余同工程历史跟在后面（§10 三组语义的工程实现）。
-  const groupedPool = useMemo(() => {
-    const current = pool.filter((e) => e.sessionId === sessionId);
-    const others = pool.filter((e) => e.sessionId !== sessionId);
-    const total = [...current, ...others].slice(0, 12);
-    return { total, otherStart: current.length };
-  }, [pool, sessionId]);
+  const loadChromeHistory = useCallback((): void => {
+    void window.cyberslots.webChromeHistory().then(setChromeHistory).catch(() => undefined);
+  }, []);
 
-  /** 地址栏历史 URL 悬浮删除：主进程落盘后直接回填返回列表。 */
-  const removePoolUrl = useCallback((url: string): void => {
-    if (!meta.cwd) return;
-    void window.cyberslots
-      .webUrlRemove(meta.cwd, url)
-      .then(setPool)
-      .catch(() => undefined);
+  const loadBookmarks = useCallback((): void => {
+    void window.cyberslots.webBookmarkList().then(setBookmarks).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    loadChromeHistory();
+    loadBookmarks();
+  }, [loadChromeHistory, loadBookmarks]);
+
+  // 设置页里完成 Chrome 导入后回面板时刷新书签/建议（面板在 overlay 下保持挂载）。
+  useEffect(() => {
+    if (!overlayOpen) {
+      loadChromeHistory();
+      loadBookmarks();
+    }
+  }, [overlayOpen, loadChromeHistory, loadBookmarks]);
+
+  /** 地址栏历史 URL 悬浮删除：按来源调对应通道，主进程落盘后回填。 */
+  const removePoolUrl = useCallback((url: string, kind: 'native' | 'chrome'): void => {
+    if (kind === 'native') {
+      if (!meta.cwd) return;
+      void window.cyberslots
+        .webUrlRemove(meta.cwd, url)
+        .then(setPool)
+        .catch(() => undefined);
+    } else {
+      void window.cyberslots
+        .webChromeHistoryRemove(url)
+        .then(setChromeHistory)
+        .catch(() => undefined);
+    }
   }, [meta.cwd]);
+
+  /** 星标当前页：已收藏则取消，否则加入书签。 */
+  const toggleBookmark = useCallback((): void => {
+    const url = view?.url;
+    if (!url || !/^https?:/i.test(url)) return;
+    const existing = bookmarks.find((b) => b.url === url);
+    const req = existing
+      ? window.cyberslots.webBookmarkRemove(existing.id)
+      : window.cyberslots.webBookmarkAdd(url, view?.title || url);
+    void req.then(setBookmarks).catch(() => undefined);
+  }, [view?.url, view?.title, bookmarks]);
+
+  const isBookmarked = !!view?.url && bookmarks.some((b) => b.url === view.url);
 
   // 无 view 时的空态也拉一次 URL 池（dev server 链接一键打开）。
   useEffect(() => { if (!hasView) loadPool(); }, [hasView, loadPool]);
@@ -327,6 +379,45 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         </div>
       )}
 
+      {/* 书签条（V1 极简书签：星标当前页 + 横向滚动打开/删除；无 view 且无书签时隐藏） */}
+      {(hasView || bookmarks.length > 0) && (
+        <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-0.5">
+          <button
+            className={`shrink-0 rounded p-1 transition disabled:opacity-30 ${
+              isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+            }`}
+            disabled={!view?.url || !/^https?:/i.test(view.url)}
+            title={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}
+            onClick={toggleBookmark}
+          >
+            <Star size={12} />
+          </button>
+          {bookmarks.length === 0 ? (
+            <span className="px-1 text-[10.5px] text-ink-faint">{t('webBookmarkEmpty')}</span>
+          ) : (
+            bookmarks.map((b) => (
+              <div key={b.id} className="group/bm relative shrink-0">
+                <button
+                  className="flex max-w-40 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  title={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`}
+                  onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
+                >
+                  <Bookmark size={10} className="shrink-0 text-ink-faint" />
+                  <span className="truncate">{b.title}</span>
+                </button>
+                <button
+                  className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
+                  title={t('webBookmarkDelete')}
+                  onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
+                >
+                  <X size={9} />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
       {/* 工具行：导航钮 + 地址栏 */}
       <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
         <button
@@ -361,26 +452,32 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             spellCheck={false}
             className="w-full rounded-md border border-line bg-bg px-2 py-1 text-[12px] text-ink outline-none focus:border-accent"
             onChange={(e) => setAddress(e.target.value)}
-            onFocus={() => { setAddrFocused(true); loadPool(); }}
+            onFocus={() => { setAddrFocused(true); loadPool(); loadChromeHistory(); }}
             onBlur={() => setTimeout(() => setAddrFocused(false), 150)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') openUrl(address);
               if (e.key === 'Escape') { setAddrFocused(false); addrRef.current?.blur(); }
             }}
           />
-          {/* URL 池下拉（dev server 链接；airspace：打开期间 view 已隐藏） */}
-          {addrFocused && pool.length > 0 && (
+          {/* URL 池下拉（本会话 → 同工程其他会话 → Chrome 导入；airspace：打开期间 view 已隐藏） */}
+          {addrFocused && groupedPool.total.length > 0 && (
             <div className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-md border border-line bg-bg-input py-1 shadow-lg">
               {groupedPool.total.map((p, i) => (
-                <div key={p.url}>
+                <div key={p.key}>
                   {i === groupedPool.otherStart && i > 0 && (
                     <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
                       {t('webUrlOtherSessions')}
                     </div>
                   )}
+                  {i === groupedPool.chromeStart && i > 0 && (
+                    <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
+                      {t('webUrlFromChrome')}
+                    </div>
+                  )}
                   <div className="group/pool relative">
                     <button
                       className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      title={p.title !== p.url ? p.title : undefined}
                       onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
                     >
                       {p.url}
@@ -389,7 +486,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                     <button
                       className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
                       title={t('webUrlRemove')}
-                      onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url); }}
+                      onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url, p.kind); }}
                     >
                       <X size={12} />
                     </button>

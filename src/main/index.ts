@@ -24,6 +24,7 @@ import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
 import { VisionService } from './vision/VisionService';
 import { SkillService } from './extension/skillService';
+import { refreshModelPricing } from './usage/pricing';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter } from './notify/NotificationCenter';
 import { PetWindow } from './pet/PetWindow';
@@ -439,6 +440,10 @@ function startApp(): void {
           }
         })
         .catch((err) => log.warn('app.startup', 'shadow-git maintenance failed', undefined, err));
+      // 费率表刷新（延迟 20s 避开启动竞争，与 shadow 维护同批）：拉 models.dev
+      // 开放费率源补充/覆盖内置 USD 条目（国内 CNY 原价条目不受覆盖）；
+      // 7 天节流 + 网络不可达静默降级内置表，失败不阻塞。
+      void refreshModelPricing(join(app.getPath('userData'), 'model-pricing.json'));
     }, 20_000).unref();
     log.info('app.startup', 'app ready', { isDev, singleInstance: !isDev });
 

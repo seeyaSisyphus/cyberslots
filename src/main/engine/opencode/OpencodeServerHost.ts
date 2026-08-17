@@ -86,7 +86,7 @@ export class OpencodeServerHost {
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, OPENCODE_SERVER_PASSWORD: this.password },
+      env: { ...process.env, OPENCODE_SERVER_PASSWORD: this.password, OPENCODE_EXPERIMENTAL_PLAN_MODE: '1' },
     });
     this.child = child;
     this.stderrTail.length = 0;

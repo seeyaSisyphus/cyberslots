@@ -278,8 +278,22 @@ export interface TerminalSelection {
   text: string;
 }
 
-/** 输入框/历史气泡里可挂载的选区引用：文件选区或终端选区。 */
-export type ChatSelection = CodeSelection | TerminalSelection;
+/** 内置浏览器批注引用：从批注卡「发送到对话」进入输入框，发送后渲染为魔法贴。 */
+export interface AnnotationSelection {
+  id: string;
+  kind: 'annotation';
+  instruction: string;
+  selector?: string;
+  componentPath?: string;
+  componentSource?: string;
+  url: string;
+  box?: { x: number; y: number; width: number; height: number };
+  /** 元素裁剪图附件路径（有截图时随消息附件发送）。 */
+  attachmentPath?: string;
+}
+
+/** 输入框/历史气泡里可挂载的选区引用：文件选区、终端选区或浏览器批注。 */
+export type ChatSelection = CodeSelection | TerminalSelection | AnnotationSelection;
 
 /** 排队待发送的消息（渲染层 outbox）：回合结束后自动补发；
  *  经 userData/outbox.json 持久化，应用重启不丢失。 */
@@ -370,6 +384,9 @@ export type UnifiedMessage =
       planDoc?: boolean;
       /** planDoc 卡的「按此计划实施」已点过 — 一次性按钮，点击后永久隐藏（随消息持久化）。 */
       planImplemented?: boolean;
+      /** plan_exit question 的 requestId（opencode 实验计划模式）——「按此计划实施」
+       *  按钮据此答 Yes 触发 opencode 原生 plan→build 切换。 */
+      planExitRequestId?: string;
     }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -658,6 +675,8 @@ export interface UsageBucket {
   outputTokens: number;
   /** 命中 provider 缓存的上行子集。 */
   cachedTokens: number;
+  /** 估算费用（USD，官方 pay-as-you-go 名义价；未匹配费率的模型不计）。 */
+  costUsd: number;
 }
 
 /** 单个模型名的聚合用量（跨引擎合并：不同引擎同名模型归到同一行）。 */
@@ -670,6 +689,22 @@ export interface ModelUsageRow {
   outputTokens: number;
   /** 命中 provider 缓存的上行子集。 */
   cachedTokens: number;
+  /** 估算费用（USD，官方 pay-as-you-go 名义价）。 */
+  costUsd: number;
+  /** 费用计算实际命中的费率条目（按模型聚合行；用于悬浮展示费率详情。
+   *  未匹配费率 = undefined，此时该行费用未计入。 */
+  pricing?: PricingEntry;
+}
+
+/** 单个引擎的聚合用量（用量统计按引擎分类消耗）。 */
+export interface EngineUsageRow {
+  engine: EngineId;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  /** 估算费用（USD）。 */
+  costUsd: number;
 }
 
 export interface UsageStatsResult {
@@ -681,10 +716,101 @@ export interface UsageStatsResult {
     outputTokens: number;
     cachedTokens: number;
     totalTokens: number;
+    /** 估算费用合计（USD，官方 pay-as-you-go 名义价折算，含高峰/错峰分段）。 */
+    costUsd: number;
+    /** true = 范围内有实际 token 用量但未匹配到费率的模型（费用为下限）。 */
+    costPartial: boolean;
   };
   /** 按模型名聚合（跨引擎同名合并，按总 token 降序）。 */
   byModel: ModelUsageRow[];
+  /** 按引擎聚合（按总 token 降序；engine 筛选时只含该引擎）。 */
+  byEngine: EngineUsageRow[];
 }
+
+/** 单个会话的累计估算费用（会话顶栏「本对话累计用量」用）。
+ *  主进程按该会话消息文件里的全部 turn_end 行计算 —— fork / 切引擎会把
+ *  完整历史复制进新会话消息文件，因此历史费用随消息历史自然保留。 */
+export interface SessionUsageCost {
+  /** 累计估算费用（USD；CNY 原价条目已按 settings.cnyRate 折算）。 */
+  costUsd: number;
+  /** true = 历史里有实际 token 用量但未匹配到费率的模型（费用为下限）。 */
+  costPartial: boolean;
+}
+
+// -------------------------------------------------------- model pricing
+
+/** 费率币种：国际模型官网标价 USD；国内模型官网标价 CNY（人民币）。 */
+export type PricingCurrency = 'usd' | 'cny';
+
+/** 单档费率（数值单位由所在 PricingEntry.currency 决定；1M tokens）。 */
+export interface PricingTier {
+  input: number;
+  output: number;
+  /** 缓存命中价；未知 = 0（该部分不计费，估算略偏低）。 */
+  cacheRead: number;
+}
+
+/** 按上下文长度分档的费率（如 MiniMax-M3 ≤512K / 512K~1M 不同价）。
+ *  max = 上下文上限（tokens，含）；缺省 = 无上限。
+ *  多档按 max 升序排列，上一档 max 自动成为下一档下限。 */
+export interface PricingContextTier extends PricingTier {
+  max?: number;
+}
+
+/** 错峰时段窗口：UTC 小时 [start, end)；start > end = 跨午夜环绕（如 22→6）。 */
+export interface OffpeakWindow {
+  start: number;
+  end: number;
+}
+
+/** 错峰窗口的编辑/展示时区。数值存储恒为 UTC；timezone 仅决定设置页
+ *  编辑框与悬浮提示按哪个时区显示（beijing = 北京时间 UTC+8）。 */
+export type OffpeakTimezone = 'utc' | 'beijing';
+
+/** 单个模型的费率条目。数值按官方计价币种存储：国际模型 USD，
+ *  国内官网人民币模型 CNY（设置页原币展示/编辑，估算时统一折算 USD）。 */
+export interface PricingEntry extends PricingTier {
+  /** 匹配键：归一后模型名（小写、无 provider 前缀、无方括号后缀）。 */
+  model: string;
+  /** 本条目数值币种；缺省/undefined = usd（兼容旧 settings 与 models.dev 缓存）。 */
+  currency?: PricingCurrency;
+  /** 按上下文长度分档：请求 contextUsed 已知且命中某档时优先于本层基准价；
+   *  未知/未命中时回退本层基准三值。与基准同币种。 */
+  contextTiers?: PricingContextTier[];
+  /** 错峰档（多窗口单档）：当前 UTC 时刻命中任一窗口时用此价，
+   *  其余时间用本层基准价（本层三值 = 高峰价）。与基准同币种。
+   *  windows 数值恒为 UTC；timezone 仅影响编辑/展示时区。
+   *  模型同时有 contextTiers 与 offpeak 时，contextTiers 优先。 */
+  offpeak?: PricingTier & { windows: OffpeakWindow[]; timezone?: OffpeakTimezone };
+  /** 用户「忽略同步」指纹：与官方当前值指纹一致时不提示更新
+   *  （官方值再变 → 指纹不同 → 重新提示）。 */
+  ignoredSyncFp?: string;
+}
+
+/** 官方最新值（内置 ← 在线合成）：供设置页冲突提示 / 一键同步。
+ *  数值币种以 currency 为准（原币）。 */
+export interface PricingOfficial {
+  input: number;
+  output: number;
+  cacheRead: number;
+  contextTiers?: PricingContextTier[];
+  offpeak?: PricingTier & { windows: OffpeakWindow[]; timezone?: OffpeakTimezone };
+  /** 官方原币。 */
+  currency: PricingCurrency;
+  /** 该官方值的来源。 */
+  origin: 'builtin' | 'online';
+  /** 官方值指纹（与用户值/忽略指纹比对）。 */
+  fp: string;
+}
+
+/** 设置页费率表行：生效条目 + 来源标记（user > online > builtin）。
+ *  source=user 时附带官方最新值与用户值指纹，冲突时渲染层出黄标提示。 */
+export type PricingSourceEntry = PricingEntry & {
+  source: 'builtin' | 'online' | 'user';
+  official?: PricingOfficial;
+  /** 用户当前值指纹（仅 source=user；与 official.fp 不等 = 有差异）。 */
+  userFp?: string;
+};
 
 // -------------------------------------------------------- provider quota
 
@@ -784,6 +910,10 @@ export type EngineEvent =
       locations?: string[];
     }
   | { type: 'plan.update'; turnId: number; entries: PlanEntry[] }
+  /** plan_exit 拦截后投递的计划文档（opencode 实验计划模式）——渲染层据此
+   *  落 PlanDoc 正文卡；questionRequestId 供「按此计划实施」按钮回答 plan_exit
+   *  question（答 Yes → opencode 内部切 build agent + 注入实施 prompt）。 */
+  | { type: 'plan.document'; turnId: number; text: string; questionRequestId: string }
   | {
       type: 'permission.request';
       turnId: number;
@@ -1653,6 +1783,17 @@ export interface AppSettings {
   mcpServers: McpServerEntry[];
   /** 托管 skill 注册表（userData/skills/<name> + projections 投影清单）。 */
   skills: ManagedSkillEntry[];
+  /** 用户自定义模型费率覆盖（费用估算最高优先级来源，覆盖内置表与
+   *  models.dev 在线条目；设置页「费率」编辑，空 = 无覆盖）。
+   *  每条自带 currency 原币，未填 = usd。 */
+  userPricing: PricingEntry[];
+  /** 用户排除的内置/在线模型费率 key（设置页删除来源行）：被排除行不参与
+   *  费率表与费用估算；若同一模型存在用户自定义覆盖，则覆盖优先并复活。 */
+  pricingExcluded: string[];
+  /** 用量汇总显示币种（费率表本身按各行原币展示；汇总费用按此换算）。 */
+  displayCurrency: 'usd' | 'cny';
+  /** 人民币汇率：1 USD = N CNY（CNY 原币模型折算 USD 与汇总显示共用，默认 7.2）。 */
+  cnyRate: number;
   /** MCP 管理器 feature flag（默认开）：关闭 = 注册表条目不参与投影
    *  （browser/computer 内置链路与 claudeMcpConfig 遗留合并不受影响）。 */
   mcpManager: boolean;

@@ -7,6 +7,8 @@
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
+import { Tip } from './Tip';
+
 
 import type { AgyActiveQuota, OmpQuota, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -37,6 +39,18 @@ export function fmtShort(n: number, lang: 'zh' | 'en'): string {
   if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
   if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
   return fmtInt(n);
+}
+
+/** 估算费用格式：costUsd 汇总值按显示币种折算（CNY 显示时按汇率换算）。
+ *  USD: $1,234 / $12.34 / $0.05 / <$0.01；CNY: ¥8,856 / ¥88.56 / ¥0.36 / <¥0.07。 */
+export function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
+  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
+  const v = currency === 'cny' ? usd * rate : usd;
+  const sym = currency === 'cny' ? '¥' : '$';
+  const eps = currency === 'cny' ? 0.07 : 0.01; // 极小额阈值（CNY 按汇率放大）
+  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= eps) return `${sym}${v.toFixed(2)}`;
+  return `<${sym}${eps.toFixed(2)}`;
 }
 
 /** 重置倒计时（cc-switch 同款）：>24h 显示 Nd Nh，否则 Nh Nm / Nm。 */
@@ -180,7 +194,9 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
             {data.accounts.map((account, ai) => (
               <div key={account.email ?? ai} className="flex min-w-0 flex-col">
                 {account.email && (
-                  <div className="truncate text-ink-faint" title={account.email}>{account.email}</div>
+                  <Tip content={account.email} side="bottom">
+                    <div className="truncate text-ink-faint">{account.email}</div>
+                  </Tip>
                 )}
                 <div className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
                   {account.windows.map((w) => {
@@ -249,9 +265,11 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
             key={account.email ?? i}
             className={`flex flex-col rounded-xl border p-2.5 ${hasRemain ? 'border-accent/50 bg-accent/5' : 'border-line bg-bg-input'}`}
           >
-            <div className="mb-1.5 min-w-0 truncate text-[12px] font-semibold" title={account.email}>
-              {account.email ?? '—'}
-            </div>
+            <Tip content={account.email} side="bottom">
+              <div className="mb-1.5 min-w-0 truncate text-[12px] font-semibold">
+                {account.email ?? '—'}
+              </div>
+            </Tip>
             <div className="flex-1 rounded-lg bg-bg-panel/60 px-2.5 py-2">
               {account.windows.length > 0 ? (
                 <div className={`grid ${cols} gap-x-3 gap-y-2`}>
@@ -311,9 +329,11 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
     <div className={`flex items-center ${roomy ? 'gap-5 text-ui leading-7' : 'gap-2 text-[11.5px] leading-5'}`}>
       <span className={`shrink-0 font-medium text-ink-soft ${roomy ? 'w-24' : 'w-[68px]'}`}>{QUOTA_LABELS[q.provider]}</span>
       {!q.ok ? (
-        <span className="min-w-0 truncate text-ink-faint" title={q.error}>
-          {t('quotaFailed')}
-        </span>
+        <Tip content={q.error} side="bottom">
+          <span className="min-w-0 truncate text-ink-faint">
+            {t('quotaFailed')}
+          </span>
+        </Tip>
       ) : q.balances ? (
         <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
           {q.balances.map((b, bi) =>
@@ -396,14 +416,18 @@ export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boo
           容器起点 = 名列宽 + 行内 gap，与原 indent 缩进位置一致，额度行列对齐不变。 */}
       <div className="min-w-0 flex-1">
         {data.email ? (
-          <div className="truncate text-ink-faint" title={data.email}>
-            {data.email}
-          </div>
+          <Tip content={data.email} side="bottom">
+            <div className="truncate text-ink-faint">
+              {data.email}
+            </div>
+          </Tip>
         ) : null}
         {!data.ok ? (
-          <div className="truncate text-ink-faint" title={data.error}>
-            {t('quotaFailed')}
-          </div>
+          <Tip content={data.error} side="bottom">
+            <div className="truncate text-ink-faint">
+              {t('quotaFailed')}
+            </div>
+          </Tip>
         ) : data.groups.length > 0 ? (
           <div className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
             {data.groups.map((g) => {
@@ -457,6 +481,8 @@ export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boo
 export function UsageQuickButton(): JSX.Element {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
+  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const timer = useRef(0);
@@ -516,14 +542,15 @@ export function UsageQuickButton(): JSX.Element {
 
   return (
     <div className="relative" onMouseEnter={show} onMouseLeave={hide}>
-      <button
-        title={t('usageEntry')}
-        onClick={openBig}
-        className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-      >
-        {/* 圆形仪表盘 — 比折线图更能传达「用量/额度」语义 */}
-        <CircleGauge size={15} />
-      </button>
+      <Tip content={t('usageEntry')}>
+        <button
+          onClick={openBig}
+          className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+        >
+          {/* 圆形仪表盘 — 比折线图更能传达「用量/额度」语义 */}
+          <CircleGauge size={15} />
+        </button>
+      </Tip>
       {menuOpen && (
         /* fixed 锚在侧栏左下角上方 — 小窗比按钮宽得多，absolute right-0 对齐按钮
            会向左伸出窗口左缘被裁（实测）；锚定后完整落在侧栏区域内。
@@ -534,6 +561,10 @@ export function UsageQuickButton(): JSX.Element {
           <FlyRow label={t('usageTotalTokens')} value={totals ? fmtShort(totals.totalTokens, lang) : pending} />
           <FlyRow label={`↑ ${t('usageUp')}`} value={totals ? fmtShort(totals.inputTokens, lang) : pending} />
           <FlyRow label={`↓ ${t('usageDown')}`} value={totals ? fmtShort(totals.outputTokens, lang) : pending} />
+          <FlyRow
+            label={t('usageCost')}
+            value={totals ? `${totals.costPartial ? '≥ ' : ''}${fmtCost(totals.costUsd, currency, cnyRate)}` : pending}
+          />
           {quotas === undefined ? (
             <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-[11px] text-ink-faint">
               <BrandSpinner size={11} /> {t('quotaLoading')}

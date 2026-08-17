@@ -20,7 +20,8 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 
 import type {
@@ -170,6 +171,9 @@ export class OpencodeAdapter implements EngineAdapter {
   private readonly questionFlows = new Map<string, OcQuestionFlow>();
   /** 逐问出卡的步骤索引（`${uiId}#${idx}` → flow+idx）。 */
   private readonly questionSteps = new Map<string, { flow: OcQuestionFlow; idx: number }>();
+  /** plan_exit 拦截：挂起的 plan_exit question flow（不出卡、等用户「按此计划实施」触发 answer）。
+   *  渲染层通过 plan.document 事件拿 questionRequestId，回答时路由到此处的 flow。 */
+  private pendingPlanExit: { flow: OcQuestionFlow; requestId: string } | undefined;
   /** 服务端命令名拦截表（小写 → 清单原始名）：GET /command 拉取，prompt 时
    *  命中改走原生命令端点。服务端按原始名精确匹配 — 必须回贴清单名，
    *  用户手输大小写不同才不至于假命中后 Command not found。 */
@@ -314,6 +318,14 @@ export class OpencodeAdapter implements EngineAdapter {
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     await this.ensureLive();
+    // plan_exit question 挂起时，用户发任何消息 = 批准实施（等同点「按此计划实施」）。
+    // answer Yes → opencode plan_exit 内部切 build agent + 注入 synthetic "Execute the plan"
+    // → plan 回合自然收尾 → build 回合由 opencode 自发起跑。用户的消息文本不另发
+    //（synthetic message 已涵盖实施意图；若有附加指令，用户在 build 回合补发即可）。
+    if (this.pendingPlanExit) {
+      this.approvePendingPlanExit();
+      return;
+    }
     // 服务端已知命令拦截：server 不解析 message 文本里的斜杠（TUI 职责），
     // 命中清单即改走原生命令端点（命令名回贴清单原始名 — 服务端精确匹配）。
     // 带附件同样走端点：file parts 与 message 通道同一装配（CommandInput
@@ -560,6 +572,8 @@ export class OpencodeAdapter implements EngineAdapter {
   /** plan 轴独立开关：opencode 的 agent 逐消息携带（无服务端写路径），翻牌后
    *  下条 prompt 自然生效；权限档 this.mode 原样保留。 */
   async setPlanMode(active: boolean): Promise<void> {
+    // 手动退 plan 时清理挂起的 plan_exit question（对齐 prompt 入口的清理逻辑）。
+    if (!active) this.rejectPendingPlanExit();
     this.plan = active;
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
@@ -568,6 +582,15 @@ export class OpencodeAdapter implements EngineAdapter {
     // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
     // surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
     this.turnWatchdog.resume();
+
+    // ── plan_exit 拦截应答 ──────────────────────────────────────
+    // 渲染层「按此计划实施」→ requestId 匹配 pendingPlanExit → approve。
+    if (this.pendingPlanExit && this.pendingPlanExit.requestId === requestId) {
+      this.approvePendingPlanExit();
+      if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+      return;
+    }
+
     // question.asked 子问题卡 → 提问流记账（选项 label 或 note 原文）。
     const step = this.questionSteps.get(requestId);
     if (step) {
@@ -586,7 +609,9 @@ export class OpencodeAdapter implements EngineAdapter {
 
   // ------------------------------------------------------ question.asked
 
-  /** question.asked → 逐问出提问卡。结构不符时 reject + 留账（不卡死服务端等待）。 */
+  /** question.asked → 逐问出提问卡。结构不符时 reject + 留账（不卡死服务端等待）。
+   *  plan_exit question（header="Build Agent"）特殊处理：不出卡，读计划文件后
+   *  emit plan.document 事件，question 挂起等「按此计划实施」触发 answer。 */
   private surfaceQuestionFlow(serverId: string, props: Json): void {
     const raw = Array.isArray(props.questions) ? props.questions : [];
     const questions: OcQuestion[] = [];
@@ -611,6 +636,28 @@ export class OpencodeAdapter implements EngineAdapter {
     const tool = (props.tool ?? {}) as Json;
     const flow: OcQuestionFlow = { serverId, questions, answers: [], uiId: randomUUID(), toolCallId: firstString(tool.callID) };
     this.questionFlows.set(flow.uiId, flow);
+
+    // ── plan_exit 拦截 ──────────────────────────────────────────
+    // plan_exit question: 单问、header="Build Agent"、Yes/No 选项。
+    // 不出 permission.request 卡——读计划文件 → emit plan.document → question 挂起。
+    // 用户「按此计划实施」→ answerPermission 路由到 pendingPlanExit → answer Yes。
+    if (
+      this.plan &&
+      questions.length === 1 &&
+      questions[0]!.header === 'Build Agent' &&
+      questions[0]!.options.some((o) => o.label === 'Yes') &&
+      questions[0]!.options.some((o) => o.label === 'No')
+    ) {
+      const requestId = `${flow.uiId}#0`;
+      this.pendingPlanExit = { flow, requestId };
+      // 挂起 awaiting 态（与普通 question 一致）。
+      this.emit({ type: 'session.status', status: 'awaiting' });
+      this.turnWatchdog.pause();
+      // 异步读计划文件 → emit plan.document。
+      void this.emitPlanDocument(questions[0]!.question, requestId);
+      return;
+    }
+
     this.surfaceQuestionStep(flow, 0);
   }
 
@@ -642,6 +689,62 @@ export class OpencodeAdapter implements EngineAdapter {
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
     this.turnWatchdog.pause();
+  }
+
+  /** plan_exit 拦截后异步读计划文件 → emit plan.document。
+   *  计划路径从 question text 提取（`Plan at {relativePath} is complete`）+ cwd 拼接；
+   *  提取失败或读失败降级：补回普通 question 卡（不吞消息）。 */
+  private async emitPlanDocument(questionText: string, requestId: string): Promise<void> {
+    try {
+      // plan_exit question: "Plan at plans/1718000000-abc.md is complete. Would you like to..."
+      const m = /^Plan at (.+?) is complete\b/.exec(questionText);
+      if (!m) throw new Error('plan path not found in question text');
+      const planPath = join(this.opts.cwd, m[1]!);
+      const text = await readFile(planPath, 'utf8');
+      if (!text.trim()) throw new Error('plan file is empty');
+      this.emit({ type: 'plan.document', turnId: this.turnId, text, questionRequestId: requestId });
+    } catch (err) {
+      // 降级：清 pendingPlanExit，按普通 question 出卡。
+      log.warn('session', 'plan_exit document read failed, falling back to question card', {
+        cwd: this.opts.cwd,
+        err: err instanceof Error ? err.message : String(err),
+      });
+      const pe = this.pendingPlanExit;
+      this.pendingPlanExit = undefined;
+      if (pe) {
+        this.questionSteps.set(pe.requestId, { flow: pe.flow, idx: 0 });
+        this.surfaceQuestionStep(pe.flow, 0);
+      }
+    }
+  }
+
+  /** 清理挂起的 plan_exit question（用户发新消息/手动退 plan 时调用）：
+   *  reject 让 opencode plan_exit 工具收 RejectedError → 模型继续 plan 规划。 */
+  private rejectPendingPlanExit(): void {
+    const pe = this.pendingPlanExit;
+    if (!pe) return;
+    this.pendingPlanExit = undefined;
+    this.questionFlows.delete(pe.flow.uiId);
+    void this.api(`/question/${pe.flow.serverId}/reject`, { method: 'POST', body: '{}' }).catch(() => undefined);
+    this.turnWatchdog.resume();
+  }
+
+  /** 批准挂起的 plan_exit（用户发消息/点「按此计划实施」时调用）：
+   *  answer Yes → opencode plan_exit 内部切 build agent + 注入 synthetic
+   *  "Execute the plan" → plan 回合自然收尾 → build 回合自发起跑。 */
+  private approvePendingPlanExit(): void {
+    const pe = this.pendingPlanExit;
+    if (!pe) return;
+    this.pendingPlanExit = undefined;
+    pe.flow.answers[0] = ['Yes'];
+    this.questionFlows.delete(pe.flow.uiId);
+    void this.api(`/question/${pe.flow.serverId}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ answers: pe.flow.answers }),
+    }).catch(() => undefined);
+    this.plan = false;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: false });
+    this.turnWatchdog.resume();
   }
 
   /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单 POST reject（工具

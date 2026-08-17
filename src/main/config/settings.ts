@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, VisionTarget, WindowBounds } from '@shared/types';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
@@ -340,6 +340,10 @@ const DEFAULTS: AppSettings = {
   fsGuard: [],
   mcpServers: [],
   skills: [],
+  userPricing: [],
+  pricingExcluded: [],
+  displayCurrency: 'usd',
+  cnyRate: 7.2,
   mcpManager: true,
   skillManager: true,
   race: {
@@ -387,6 +391,82 @@ function timeoutMin(v: unknown): number | undefined {
 /** 日志保留天数消毒：1–365 取整，非法/越界回退默认 14。 */
 function retentionDays(v: unknown): number {
   return typeof v === 'number' && Number.isFinite(v) ? Math.max(1, Math.min(365, Math.round(v))) : DEFAULTS.logRetentionDays;
+}
+
+/** 排除费率 key 消毒：字符串 trim + 小写、去重、剔空。 */
+function sanitizePricingExcluded(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(
+    raw
+      .filter((x): x is string => typeof x === 'string')
+      .map((x) => x.trim().toLowerCase())
+      .filter((x) => !!x),
+  )];
+}
+
+/** 用户费率覆盖消毒：单档三值须为 ≥0 有限数，model 归一（trim + 小写）、
+ *  currency 只接受 usd/cny（缺省 = usd，不落字段以兼容旧数据）、
+ *  offpeak 可选同校验且须带至少一条合法窗口（UTC 0–24、start≠end，允许环绕）；
+ *  ignoredSyncFp（忽略同步指纹）字符串透传；剔非法条目、同名去重（保留最后一条）。 */
+function sanitizeUserPricing(raw: unknown): PricingEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const tier = (v: unknown): PricingTier | undefined => {
+    if (!v || typeof v !== 'object') return undefined;
+    const t = v as Record<string, unknown>;
+    return ['input', 'output', 'cacheRead'].every((k) => typeof t[k] === 'number' && Number.isFinite(t[k]) && (t[k] as number) >= 0)
+      ? { input: t.input as number, output: t.output as number, cacheRead: t.cacheRead as number }
+      : undefined;
+  };
+  const windows = (v: unknown): { start: number; end: number }[] | undefined => {
+    if (!Array.isArray(v) || v.length === 0) return undefined;
+    const out: { start: number; end: number }[] = [];
+    for (const w of v) {
+      if (!w || typeof w !== 'object') return undefined;
+      const { start, end } = w as Record<string, unknown>;
+      const ok = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 24;
+      if (!ok(start) || !ok(end) || start === end) return undefined;
+      out.push({ start, end });
+    }
+    return out;
+  };
+  const byKey = new Map<string, PricingEntry>();
+  for (const r of raw) {
+    if (!r || typeof r !== 'object') continue;
+    const e = r as Record<string, unknown>;
+    const model = typeof e.model === 'string' ? e.model.trim().toLowerCase() : '';
+    const base = tier(e);
+    if (!model || !base) continue;
+    const currency = (v: unknown): PricingCurrency | undefined => (v === 'usd' || v === 'cny' ? v : undefined);
+    const entry: PricingEntry = { model, ...base };
+    const cur = currency(e.currency);
+    if (cur === 'cny') entry.currency = cur;
+    // 按上下文长度分档：每档三值同 tier 校验；max 可选（缺省 = 无上限）。
+    if (Array.isArray(e.contextTiers) && e.contextTiers.length > 0) {
+      const parsed: PricingEntry['contextTiers'] = [];
+      for (const r of e.contextTiers) {
+        if (!r || typeof r !== 'object') continue;
+        const t = r as Record<string, unknown>;
+        const base2 = tier(t);
+        if (!base2) continue;
+        const max = typeof t.max === 'number' && Number.isFinite(t.max) && t.max >= 0 ? t.max : undefined;
+        parsed.push({ ...base2, ...(max !== undefined ? { max } : {}) });
+      }
+      if (parsed.length > 0) {
+        parsed.sort((a, b) => (a.max ?? Number.POSITIVE_INFINITY) - (b.max ?? Number.POSITIVE_INFINITY));
+        entry.contextTiers = parsed;
+      }
+    }
+    const op = tier(e.offpeak);
+    const ws = windows((e.offpeak as Record<string, unknown> | undefined)?.windows);
+    if (op && ws) {
+      entry.offpeak = { ...op, windows: ws };
+      const tz = (e.offpeak as Record<string, unknown> | undefined)?.timezone;
+      if (tz === 'utc' || tz === 'beijing') entry.offpeak.timezone = tz;
+    }
+    if (typeof e.ignoredSyncFp === 'string' && e.ignoredSyncFp) entry.ignoredSyncFp = e.ignoredSyncFp;
+    byKey.set(model, entry); // 同名后者覆盖前者
+  }
+  return [...byKey.values()];
 }
 
 /** Backfill fields added over time; silently drop the legacy provider
@@ -465,6 +545,10 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
     mcpServers: sanitizeMcpServers(s.mcpServers),
     skills: sanitizeSkills(s.skills),
+    userPricing: sanitizeUserPricing(s.userPricing),
+    pricingExcluded: sanitizePricingExcluded(s.pricingExcluded),
+    displayCurrency: s.displayCurrency === 'cny' ? 'cny' : 'usd',
+    cnyRate: typeof s.cnyRate === 'number' && Number.isFinite(s.cnyRate) && s.cnyRate > 0 ? s.cnyRate : DEFAULTS.cnyRate,
     mcpManager: typeof s.mcpManager === 'boolean' ? s.mcpManager : DEFAULTS.mcpManager,
     skillManager: typeof s.skillManager === 'boolean' ? s.skillManager : DEFAULTS.skillManager,
     race: {
@@ -533,6 +617,10 @@ export class SettingsStore {
     const clean: Partial<AppSettings> = { ...patch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
+    if (patch.userPricing !== undefined) clean.userPricing = sanitizeUserPricing(patch.userPricing);
+    if (patch.pricingExcluded !== undefined) clean.pricingExcluded = sanitizePricingExcluded(patch.pricingExcluded);
+    if (patch.displayCurrency !== undefined) clean.displayCurrency = patch.displayCurrency === 'cny' ? 'cny' : 'usd';
+    if (patch.cnyRate !== undefined && Number.isFinite(patch.cnyRate) && patch.cnyRate > 0) clean.cnyRate = patch.cnyRate;
     if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
     if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);

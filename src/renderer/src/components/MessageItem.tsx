@@ -50,6 +50,7 @@ import type { PlanEntry, ToolCallContent, UnifiedMessage, WebDebugCard } from '@
 import type { UndoPreview } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
+import { isAnnotationSelection } from '../selections';
 import type { ChatSelection } from '@shared/types';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
@@ -60,6 +61,7 @@ import MdLink, { looksLikeFilePath } from './MdLink';
 import MdPre from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { effortLabel, modelDisplayLabel } from './race/modelCatalogs';
+import { Tip } from './Tip';
 
 function MessageItem({
   msg,
@@ -185,9 +187,9 @@ function FileChip({
   const t = useT();
   const base = path.split(/[\\/]/).pop() ?? path;
   return (
+    <Tip content={`${path} — ${t('openFileInPanel')}`}>
     <button
       type="button"
-      title={`${path} — ${t('openFileInPanel')}`}
       onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
       className={`file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink ${className ?? ''}`}
     >
@@ -203,6 +205,7 @@ function FileChip({
           13px 测试页的失真结论，真实环境反而偏低 +1.1px——勿恢复。 */}
       <span className="truncate">{path}</span>
     </button>
+    </Tip>
   );
 }
 
@@ -248,11 +251,11 @@ function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string)
   }, [path]);
   if (failed) return <AttachmentFileChip path={path} />;
   return (
+    <Tip content={name}>
     <button
       type="button"
       onClick={() => src && onOpen(src)}
       disabled={!src}
-      title={name}
       className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-line bg-bg-panel transition hover:border-accent/50 disabled:cursor-default"
     >
       {src ? (
@@ -261,6 +264,7 @@ function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string)
         <BrandSpinner size={14} />
       )}
     </button>
+    </Tip>
   );
 }
 
@@ -269,15 +273,16 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
   const t = useT();
   const name = path.split(/[\\/]/).pop() ?? path;
   return (
+    <Tip content={`${path} — ${t('openInExplorer')}`}>
     <button
       type="button"
-      title={`${path} — ${t('openInExplorer')}`}
       onClick={() => void window.cyberslots.openIn('explorer', path)}
       className="inline-flex max-w-52 items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
     >
       <span className="inline-flex shrink-0 translate-y-px self-center"><FileTypeIcon name={name} size={12} /></span>
       <span className="truncate">{name}</span>
     </button>
+    </Tip>
   );
 }
 
@@ -329,14 +334,15 @@ function renderUserTextWithChips(
             return <FileChip key={`fc-${seg.path}-${i}`} path={seg.path} sessionId={sessionId} />;
           case 'sel':
             return (
+              <Tip content={`${seg.path} ${seg.rangeLabel}`}>
               <span
                 key={`sc-${seg.id}-${i}`}
                 className="oc-file-chip oc-sel-chip"
-                title={`${seg.path} ${seg.rangeLabel}`}
               >
                 <span>{seg.name}</span>
                 <span className="oc-sel-range">{seg.rangeLabel}</span>
               </span>
+              </Tip>
             );
         }
       })}
@@ -409,12 +415,12 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
         <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-line bg-bg-input text-ink-soft">{icon}</span>
         <span>{t('dbgMagicTitle', { kind: kindLabel, n: card.n })}</span>
       </div>
-      <div className="mt-1.5 truncate font-mono text-[11px] text-ink-faint" title={card.url}>{card.url}</div>
+      <Tip content={card.url} side="bottom"><div className="mt-1.5 truncate font-mono text-[11px] text-ink-faint">{card.url}</div></Tip>
       {card.prompt && <div className="mt-1.5 text-[12px] leading-5 text-ink-soft">{card.prompt}</div>}
       {card.summary && card.summary.length > 0 && (
         <div className="mt-1.5 space-y-0.5 border-t border-line pt-1.5">
           {card.summary.map((line, i) => (
-            <div key={i} className="truncate font-mono text-[11px] text-ink-soft" title={line}>{line}</div>
+            <Tip content={line} side="bottom"><div key={i} className="truncate font-mono text-[11px] text-ink-soft">{line}</div></Tip>
           ))}
         </div>
       )}
@@ -426,6 +432,24 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
           {msg.text}
         </pre>
       </details>
+    </div>
+  );
+}
+
+/** 浏览器批注魔法贴：从「发送到对话」进入输入框的批注引用，在对话区显示为摘要卡。 */
+function AnnotationSelectionCard({ sel }: { sel: Extract<ChatSelection, { kind: 'annotation' }> }): JSX.Element {
+  const t = useT();
+  return (
+    <div className="mb-2 flex items-start gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm">
+      <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-input text-[13px] leading-none">🔖</span>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-baseline gap-1 text-[12.5px] font-semibold leading-5 text-ink">
+          <span className="shrink-0">{t('dbgAnnotation')}</span>
+        </div>
+        <div className="mt-0.5 text-[12px] leading-5 text-ink-soft">{sel.instruction}</div>
+        {sel.selector && <div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint" title={sel.selector}>{sel.selector}</div>}
+        <div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint" title={sel.url}>{sel.url}</div>
+      </div>
     </div>
   );
 }
@@ -502,6 +526,10 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
         <div className="whitespace-pre-wrap rounded-2xl bg-bg-active px-4 py-2.5 text-body">
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
+          {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
+          {msg.selections?.filter(isAnnotationSelection).map((sel) => (
+            <AnnotationSelectionCard key={sel.id} sel={sel as Extract<ChatSelection, { kind: 'annotation' }>} />
+          ))}
           {/* 调试数据魔法贴：摘要卡 + 折叠原文；普通提问仍走原正文渲染 */}
           {msg.webDebugCard && <WebDebugMagicCard msg={msg} />}
           {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览） */}
@@ -541,21 +569,23 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       {/* 操作行常驻占位在气泡下方（hover 才显现，避免悬浮时布局跳动）：
           纯图标 + title 悬浮提示 — 复制提问 / 回退到此处。 */}
       <div className="mt-0.5 flex items-center gap-0.5 opacity-0 transition group-hover/user:opacity-100">
+        <Tip content={copied ? t('copied') : t('copyQuestion')}>
         <button
           onClick={copyQuestion}
-          title={copied ? t('copied') : t('copyQuestion')}
           className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
         </button>
+        </Tip>
         {canUndo && (
+          <Tip content={t('undoToHere')}>
           <button
             onClick={openUndo}
-            title={t('undoToHere')}
             className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <RotateCcw size={12} />
           </button>
+          </Tip>
         )}
       </div>
       {undoOpen && (
@@ -678,26 +708,28 @@ function TurnStats({
   };
 
   return (
+    <Tip content={statsTitle} side="bottom">
     <div
-      title={statsTitle}
       className="group/stats -my-1 flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums text-ink-faint"
     >
       {/* 复制本回合回答 — 行首常驻图标，与统计文字同一中线 */}
+      <Tip content={copied ? t('copied') : t('copyAnswer')}>
       <button
         onClick={copyAnswer}
-        title={copied ? t('copied') : t('copyAnswer')}
         className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
       >
         {copied ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
       </button>
+      </Tip>
       {conclusionText && (
+        <Tip content={conclusionCopied ? t('copied') : t('copyConclusion')}>
         <button
           onClick={copyConclusion}
-          title={conclusionCopied ? t('copied') : t('copyConclusion')}
           className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
         >
           {conclusionCopied ? <Check size={10} className="text-ok" /> : <ClipboardCheck size={10} />}
         </button>
+        </Tip>
       )}
       {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
       <span
@@ -748,6 +780,7 @@ function TurnStats({
         </span>
       ))}
     </div>
+    </Tip>
   );
 }
 
@@ -782,24 +815,31 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   };
 
   const implement = (): void => {
-    // 一次性按钮：先落标记（按钮随即隐藏并随消息持久化），再退 plan 发实施指令。
+    // 一次性按钮：先落标记（按钮随即隐藏并随消息持久化），再触发实施。
     useChatStore.getState().markPlanImplemented(sessionId, msg.id);
-    void setPlanMode(false);
-    setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
+    if (msg.planExitRequestId) {
+      // opencode plan_exit 原生通道：answer Yes → opencode 内部切 build agent + 注入实施 prompt。
+      void useChatStore.getState().answerPermissionTo(sessionId, msg.planExitRequestId, 'Yes');
+    } else {
+      // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 发实施指令。
+      void setPlanMode(false);
+      setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
+    }
   };
 
   // 「按此计划实施」按钮本体：完整卡片态放进卡片内部底部；预览收起态（单行小条）放进小条内。
   // 描边胶囊低调样式（对齐 PermissionSheet 次级按钮），不用明黄 accent 实心；planImplemented 后永久隐藏。
   const implementButton = !msg.streaming && !isRaceRole && !msg.planImplemented && (
+    <Tip content={t('running')} disabled={!busy}>
     <button
       onClick={implement}
       disabled={busy}
-      title={busy ? t('running') : undefined}
       className="inline-flex items-center gap-1.5 rounded-full border border-line px-3.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
     >
       <Play size={12} />
       {t('planImplement')}
     </button>
+    </Tip>
   );
 
   // 预览中 → 收起成单行小条（图二），右侧收缩图标关闭预览。

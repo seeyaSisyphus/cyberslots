@@ -37,6 +37,9 @@ logs/
 Thumbs.db
 *.swp
 
+# opencode CLI 运行时产物（serve 在 cwd 生成的会话/计划目录）
+.opencode/
+
 # ==== Test / coverage ====
 coverage/
 .nyc_output/

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, SessionMeta, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, ShadowGcResult, ShadowMaintResult, UndoPreview } from '@shared/ipc';
@@ -29,6 +29,7 @@ import { ChangeTracker } from './changeTracker';
 import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
+import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { UsageLedger, type UsageRow } from '../usage/usageLedger';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
@@ -1329,7 +1330,7 @@ export class SessionManager {
     const claudeForkAny = !!(claudeForkNewId || claudeForkPending);
     const native = !claudeForkAny && src.adapter?.fork ? await src.adapter.fork() : null;
     const id = randomUUID();
-    const history = this.getMessages(sessionId);
+    const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     // 降级重放（无原生 fork）：种子序列化前转写历史图片 —— 纯文本通道里
     // 图片只能以文字描述带过去；转写成功的登记 textedImages，分支会话首个
     // prompt 的历史补注自动跳过（种子文本已含描述，不重复注入）。
@@ -1390,7 +1391,7 @@ export class SessionManager {
    */
   async forkToEngine(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
     const src = this.require(sessionId);
-    const history = this.getMessages(sessionId);
+    const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     const engineChanged = engine !== src.meta.engine;
     // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults）：
     // 切引擎时换用目标引擎配置的默认模型/思考深度，否则 modelId 硬置空串
@@ -2233,10 +2234,31 @@ export class SessionManager {
     return name;
   }
 
-  /** turn_end 抽取行缓存 — mtime 命中直接复用，避免每次查询重析全部消息文件。 */
-  private readonly usageRowCache = new Map<string, { mtimeMs: number; rows: UsageRow[] }>();
+  /** turn_end 抽取行缓存 — mtime + fallback model 命中直接复用；模型名变化会
+   *  影响无快照旧行的归属，因此 fallback model 也参与缓存键。 */
+  private readonly usageRowCache = new Map<string, { mtimeMs: number; fallbackModel: string | undefined; rows: UsageRow[] }>();
 
-  /** 聚合各会话消息文件里的 turn_end 用量（不含费用）：requests 口径为
+  /** 单个会话累计估算费用（会话顶栏「本对话累计用量」）：
+   *  与该会话 usageRows 完全同口径；fork / 切引擎复制来的历史 turn_end 行
+   *  全部计入，因此切换引擎/分叉不会丢失历史费用。 */
+  sessionUsageCost(sessionId: string): SessionUsageCost {
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta) return { costUsd: 0, costPartial: false };
+    const cnyRate = this.settings.get().cnyRate;
+    const out: SessionUsageCost = { costUsd: 0, costPartial: false };
+    for (const r of this.usageRows(sessionId, meta.modelId)) {
+      if (r.input + r.output + r.cached <= 0) continue;
+      const entry = findPricing(r.model, pricingTable());
+      if (entry) {
+        out.costUsd += estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
+      } else {
+        out.costPartial = true;
+      }
+    }
+    return out;
+  }
+
+  /** 聚合各会话消息文件里的 turn_end 用量（含统一折算 USD 的费用估算）：requests 口径为
    *  真实 API 调用次数（usage.apiCalls 累加，缺失时按 1 回合兜底）。
    *  已删除会话的用量从独立台账叠加（删除时沉淀，见 delete/UsageLedger），
    *  归档/删除统一保留已发生消耗。
@@ -2267,15 +2289,20 @@ export class SessionManager {
       inputTokens: 0,
       outputTokens: 0,
       cachedTokens: 0,
+      costUsd: 0,
     }));
     // 天桶索引表：按本地午夜时刻反查（不用除法 — 避开 DST 时差）。
     const dayIndex = new Map<number, number>();
     if (!hourly) bucketStarts.forEach((ts, i) => dayIndex.set(ts, i));
 
-    const totals = { requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0 };
+    const totals = { requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0, costUsd: 0, costPartial: false };
+    // 人民币原价模型折算 USD 的汇率（与设置页/用量页共用；主进程即时读设置）。
+    const cnyRate = this.settings.get().cnyRate;
     // 按模型名聚合（跨引擎同名合并）：key = 模型名（空串 = 引擎默认）。
     const byModelMap = new Map<string, ModelUsageRow>();
-    const accum = (r: UsageRow): void => {
+    // 按引擎聚合（活会话行挂会话引擎，台账行自带引擎）。
+    const byEngineMap = new Map<EngineId, EngineUsageRow>();
+    const accum = (r: UsageRow, engine: EngineId): void => {
       if (r.ts < startTs || r.ts > endTs) return;
       let idx: number;
       if (hourly) {
@@ -2289,30 +2316,59 @@ export class SessionManager {
       }
       const b = buckets[idx];
       if (!b) return;
+      // 费用估算（官方 pay-as-you-go 名义价，统一折算 USD 汇总；
+      // deepseek 含高峰/错峰分段，CNY 原价条目按设置汇率折算）。
+      // 有实际用量但未匹配费率的行 → costPartial 标记（合计为下限）。
+      let cost = 0;
+      let pricing: PricingEntry | undefined;
+      if (r.input + r.output + r.cached > 0) {
+        const entry = findPricing(r.model, pricingTable());
+        if (entry) {
+          cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
+          pricing = entry;
+        } else {
+          totals.costPartial = true;
+        }
+      }
       b.requests += r.calls;
       b.inputTokens += r.input;
       b.outputTokens += r.output;
       b.cachedTokens += r.cached;
+      b.costUsd += cost;
       totals.requests += r.calls;
       totals.inputTokens += r.input;
       totals.outputTokens += r.output;
       totals.cachedTokens += r.cached;
+      totals.costUsd += cost;
       const key = r.model || '';
       let mb = byModelMap.get(key);
       if (!mb) {
-        mb = { model: key, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0 };
+        mb = { model: key, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
         byModelMap.set(key, mb);
       }
       mb.requests += r.calls;
       mb.inputTokens += r.input;
       mb.outputTokens += r.output;
       mb.cachedTokens += r.cached;
+      mb.costUsd += cost;
+      // 同模型聚合行挂实际命中的费率条目，供渲染层悬浮展示费率详情。
+      if (pricing && !mb.pricing) mb.pricing = pricing;
+      let eb = byEngineMap.get(engine);
+      if (!eb) {
+        eb = { engine, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
+        byEngineMap.set(engine, eb);
+      }
+      eb.requests += r.calls;
+      eb.inputTokens += r.input;
+      eb.outputTokens += r.output;
+      eb.cachedTokens += r.cached;
+      eb.costUsd += cost;
     };
 
     // 活会话（含已归档）：消息文件 turn_end 行。
     for (const s of this.sessions.values()) {
       if (query.engine && s.meta.engine !== query.engine) continue;
-      for (const r of this.usageRows(s.meta.id, s.meta.modelId)) accum(r);
+      for (const r of this.usageRows(s.meta.id, s.meta.modelId)) accum(r, s.meta.engine);
     }
     // 已删除会话：用量台账叠加（删除时沉淀，不受会话删除影响）。
     // 台账行是删除时刻冻结的模型名（可能归一规则上线前的旧名/别名），
@@ -2321,14 +2377,17 @@ export class SessionManager {
       if (this.sessions.has(e.sessionId)) continue; // 防御：同名会话复活不重复计
       if (query.engine && e.engine !== query.engine) continue;
       for (const r of e.rows) {
-        accum({ ...r, model: SessionManager.normalizeModelName(r.model) });
+        accum({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine);
       }
     }
     totals.totalTokens = totals.inputTokens + totals.outputTokens;
     const byModel = [...byModelMap.values()].sort(
       (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
     );
-    return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel };
+    const byEngine = [...byEngineMap.values()].sort(
+      (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
+    );
+    return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel, byEngine };
   }
 
   private usageRows(sessionId: string, fallbackModel?: string): UsageRow[] {
@@ -2340,7 +2399,7 @@ export class SessionManager {
       return [];
     }
     const hit = this.usageRowCache.get(sessionId);
-    if (hit && hit.mtimeMs === mtimeMs) return hit.rows;
+    if (hit && hit.mtimeMs === mtimeMs && hit.fallbackModel === fallbackModel) return hit.rows;
     let rows: UsageRow[] = [];
     try {
       const raw = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
@@ -2368,6 +2427,7 @@ export class SessionManager {
             input: u.input,
             output: u.output,
             cached: u.cached,
+            contextUsed: u.contextUsed,
             model,
           },
         ];
@@ -2375,7 +2435,7 @@ export class SessionManager {
     } catch {
       rows = [];
     }
-    this.usageRowCache.set(sessionId, { mtimeMs, rows });
+    this.usageRowCache.set(sessionId, { mtimeMs, fallbackModel, rows });
     return rows;
   }
 
@@ -3366,6 +3426,16 @@ function mergeSplitSegments(messages: UnifiedMessage[]): UnifiedMessage[] {
 // （纯函数，可单测）；本文件只保留会话侧接线：转写历史图片（transcribe
 // HistoryImages）→ serializeHistory 注入描述 → 写入 contextSeed。
 // 接线点：forkToEngine（引擎切换）、fork（降级重放）、undoRevert（回退重播）。
+
+/** fork / 切引擎复制历史前，给缺模型快照的旧 turn_end 行冻结复制时刻的模型：
+ *  否则这些行在分支会话里会回退到分支当前模型 —— 后续再切模型/引擎时，
+ *  旧历史费用会被错误归到新模型。新数据带 resolvedModel/modelId 快照，原样不动。 */
+function freezeTurnModelSnapshots(history: UnifiedMessage[], fallbackModel: string): UnifiedMessage[] {
+  if (!fallbackModel) return history;
+  return history.map((m) =>
+    m.kind === 'turn_end' && !m.resolvedModel && !m.modelId ? { ...m, modelId: fallbackModel } : m,
+  );
+}
 
 // ----------------------------------------------------- claude file-level fork
 

@@ -11,6 +11,8 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
+
+import { spawnProbe } from '../spawnProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -38,6 +40,8 @@ export function findAgyBinary(explicitPath?: string): string | undefined {
   return spec.shell ? undefined : spec.command;
 }
 
+// 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟。同步版保留给会话路径
+// 等现有调用，UI 快照走 probeVersionAsync（spawn 不阻塞主进程事件循环）。
 let cachedVersion: string | null | undefined; // undefined=未探测 null=失败
 let failedAt = 0; // 失败缓存 5 分钟（应用先启动、CLI 后安装，5 分钟内重新探测）
 const PROBE_FAIL_TTL = 300_000;
@@ -62,6 +66,28 @@ function probeVersion(explicitPath?: string): string | undefined {
   return cachedVersion ?? undefined;
 }
 
+let versionProbe: Promise<string | undefined> | undefined;
+function probeVersionAsync(explicitPath?: string): Promise<string | undefined> {
+  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
+  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
+  versionProbe ??= (async () => {
+    try {
+      const spec = resolveAgyCli(['--version'], explicitPath);
+      const res = await spawnProbe(spec, 8_000);
+      // 输出形如 `1.1.8`。
+      const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);
+      cachedVersion = m ? m[1] : null;
+    } catch {
+      cachedVersion = null;
+    }
+    if (cachedVersion === null) failedAt = Date.now();
+    return cachedVersion ?? undefined;
+  })().finally(() => {
+    versionProbe = undefined;
+  });
+  return versionProbe;
+}
+
 /** goal 模式(/goal 斜杠命令)可用性的版本门:print 模式的斜杠命令/技能
  *  展开是 1.1.9 加的(changelog:「slash-command and skill expansion to
  *  print mode」),更早版本 `-p "/goal …"` 会把命令当纯文本发送。
@@ -75,11 +101,10 @@ export function agySupportsGoalCommand(explicitPath?: string): boolean {
 }
 
 /** 静态只读快照（设置页展示用）：CLI 安装状态/版本 + keyring/账号池存在性。永不写入。 */
-export function readAntigravitySnapshot(explicitPath?: string): AntigravityConfigSnapshot {
+function buildAntigravitySnapshot(explicitPath: string | undefined, version: string | undefined): AntigravityConfigSnapshot {
   const snap: AntigravityConfigSnapshot = { installed: false };
   try {
     const spec = resolveAgyCli([], explicitPath);
-    const version = probeVersion(explicitPath);
     snap.installed = version !== undefined;
     snap.version = version;
     snap.cliPath = spec.shell ? undefined : spec.command;
@@ -91,6 +116,15 @@ export function readAntigravitySnapshot(explicitPath?: string): AntigravityConfi
     snap.error = err instanceof Error ? err.message : String(err);
   }
   return snap;
+}
+
+export function readAntigravitySnapshot(explicitPath?: string): AntigravityConfigSnapshot {
+  return buildAntigravitySnapshot(explicitPath, probeVersion(explicitPath));
+}
+
+/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程。 */
+export function readAntigravitySnapshotAsync(explicitPath?: string): Promise<AntigravityConfigSnapshot> {
+  return probeVersionAsync(explicitPath).then((version) => buildAntigravitySnapshot(explicitPath, version));
 }
 
 /** 拉取模型目录（`agy models`，两列文本）。失败/未认证返回空目录 + error。 */

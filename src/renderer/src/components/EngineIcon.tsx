@@ -6,6 +6,8 @@
  * themes adapt automatically.
  */
 
+import { Tip } from './Tip';
+
 import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
@@ -31,9 +33,11 @@ export function PseudoWorkspaceBadge({ engine }: { engine: EngineId }): JSX.Elem
   const hintKey = enginePseudoWsKey(engine);
   if (!hintKey) return null;
   return (
-    <span title={`${t('pseudoWsBadge')} — ${t(hintKey)}`} className="shrink-0 text-warn">
-      <TriangleAlert size={12} className="block" />
-    </span>
+    <Tip content={`${t('pseudoWsBadge')} — ${t(hintKey)}`}>
+      <span className="shrink-0 text-warn">
+        <TriangleAlert size={12} className="block" />
+      </span>
+    </Tip>
   );
 }
 
@@ -57,9 +61,9 @@ const ENGINE_PATHS: Record<Exclude<EngineId, 'antigravity'>, string> = {
   // 竖条字形天生光学面积小，故铺满视窗高度以对齐 codex/kimi 的视觉体量。
   opencode:
     'M5.5.5h13A1.5 1.5 0 0 1 20 2v20a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 22V2A1.5 1.5 0 0 1 5.5.5zM8 4.5v15h8v-15z',
-  // omp 品牌标识：⌥ Option 符号（omp.sh logo mark）。自绘实心笔画：
-  // 左上横线接斜线下行到右下横线 + 右上独立短横线，fill 绘制跟随 currentColor。
-  omp: 'M2 5h7.1l8.2 11H22v3h-6.2L7.6 8H2V5zm13 0h7v3h-7V5z',
+  // omp 品牌标识：π/TT 字形（oh-my-pi favicon mark，64×64 等比缩至 24×24）。
+  // 不随 currentColor，走粉→紫品牌对角渐变（与 omp.sh 视觉 identity 一致）。
+  omp: 'M5.25 6h13.5v3H15v12h-3V9h-2.25v8.25h-3V9h-1.5z',
   // claude 品牌标识：Anthropic 旭日放射星形（simple-icons: claude 完整路径）。
   // 不跟 currentColor，而是用品牌珊瑚橙 var(--claude-brand)（浅/深色各一档，
   // 见 index.css）— 与官方 mark 一致且两种主题下均有足够对比。
@@ -74,6 +78,13 @@ const AGY_STOPS: Array<[string, string]> = [
   ['0%', '#e8654f'],
   ['50%', '#34a853'],
   ['100%', '#4285f4'],
+];
+
+/** omp 品牌粉→紫对角渐变（源自 oh-my-pi favicon：#ed4abf → #9b4dff → #5ad8e6）。 */
+const OMP_STOPS: Array<[string, string]> = [
+  ['0%', '#ed4abf'],
+  ['55%', '#9b4dff'],
+  ['100%', '#5ad8e6'],
 ];
 
 /** opencode 品牌银色渐变（金属光泽）：上亮→中暗→下回光，不随主题变色。
@@ -107,6 +118,21 @@ export function EngineIcon({
           </linearGradient>
         </defs>
         <path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth="3" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题
+  if (engine === 'omp') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill={`url(#${gradId})`} aria-hidden="true" className={className}>
+        <defs>
+          <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="5.25" y1="6" x2="18.75" y2="21">
+            {OMP_STOPS.map(([offset, color]) => (
+              <stop key={offset} offset={offset} stopColor={color} />
+            ))}
+          </linearGradient>
+        </defs>
+        <path d={ENGINE_PATHS.omp} />
       </svg>
     );
   }

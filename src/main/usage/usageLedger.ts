@@ -26,6 +26,8 @@ export interface UsageRow {
   input: number;
   output: number;
   cached: number;
+  /** 请求上下文长度（tokens；用于按上下文分档计费）。缺省 = 引擎未上报。 */
+  contextUsed?: number;
   /** 模型名（turn_end 快照 modelId，回退会话 meta.modelId；空 = 引擎默认）。 */
   model: string;
 }

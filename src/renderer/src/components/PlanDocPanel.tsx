@@ -20,6 +20,7 @@ import { rehypeCodeContext } from '../rehypeCodeContext';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
+import { Tip } from './Tip';
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -145,9 +146,16 @@ export default function PlanDocPanel({
   });
   // plan tab 预览的是 planPreview 指向的消息（SSOT）— 读出一次性实施标记。
   const previewMsgId = useChatStore((s) => s.planPreview[sessionId]);
+  // 拆成两个原始值选择器：zustand 默认用 Object.is 比较 selector 结果，
+  // 返回对象字面量会在每次 getSnapshot 时都拿到新引用，React 18 的
+  // useSyncExternalStore 会判定 snapshot 一直变化并触发 Maximum update depth。
   const implemented = useChatStore((s) => {
     const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
     return m?.kind === 'text' && m.planImplemented === true;
+  });
+  const planExitRequestId = useChatStore((s) => {
+    const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
+    return m?.kind === 'text' ? m.planExitRequestId : undefined;
   });
   const [copied, setCopied] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -329,8 +337,14 @@ export default function PlanDocPanel({
     // 一次性按钮：先落标记（面板与卡片按钮随即隐藏并随消息持久化）。
     if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
     onClose();
-    void setPlanMode(false);
-    setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
+    if (planExitRequestId) {
+      // opencode plan_exit 原生通道：answer Yes → opencode 内部切 build agent + 注入实施 prompt。
+      void useChatStore.getState().answerPermissionTo(sessionId, planExitRequestId, 'Yes');
+    } else {
+      // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 发实施指令。
+      void setPlanMode(false);
+      setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
+    }
   };
 
   const reviewWithAnnotations = (): void => {
@@ -349,20 +363,26 @@ export default function PlanDocPanel({
       {/* ── Header ── */}
       <div className="flex shrink-0 items-center gap-2 px-3 pb-1.5 pt-2.5">
         <NotebookText size={14} className="shrink-0 text-accent" />
-        <span className="min-w-0 flex-1 truncate text-ui font-medium" title={title}>
+        <Tip content={title}>
+        <span className="min-w-0 flex-1 truncate text-ui font-medium">
           {title}
         </span>
+        </Tip>
         {annotations.length > 0 && (
           <span className="rounded-full bg-accent/15 px-1.5 py-px text-[10px] tabular-nums text-accent">
             {annotations.length}
           </span>
         )}
-        <button title={t('planCopy')} onClick={copy} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+        <Tip content={t('planCopy')}>
+        <button onClick={copy} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
           {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
         </button>
-        <button title={t('planDownload')} onClick={() => downloadMarkdown(title, text)} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+        </Tip>
+        <Tip content={t('planDownload')}>
+        <button onClick={() => downloadMarkdown(title, text)} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
           <Download size={13} />
         </button>
+        </Tip>
         <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
           <X size={14} />
         </button>
@@ -400,9 +420,9 @@ export default function PlanDocPanel({
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}
         {highlights.map((h, idx) => (
+            <Tip content={annotations.find((a) => a.id === h.id)?.comment}>
             <button
               key={`icon-${h.id}`}
-              title={annotations.find((a) => a.id === h.id)?.comment}
               className="absolute z-10 flex h-5 w-5 items-center justify-center rounded-full bg-accent text-[10px] font-bold leading-none text-white shadow transition hover:scale-110 hover:shadow-md"
               style={{ top: h.iconTop, right: h.iconRight }}
               onMouseUp={(e) => e.stopPropagation()}
@@ -410,6 +430,7 @@ export default function PlanDocPanel({
             >
               {idx + 1}
             </button>
+            </Tip>
           ))}
       </div>
 
@@ -437,13 +458,14 @@ export default function PlanDocPanel({
             />
             <div className="flex items-center gap-1.5">
               {popup.editingId && (
+                <Tip content={t('close')}>
                 <button
                   onClick={() => removeAnnotation(popup.editingId!)}
                   className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-warn"
-                  title={t('close')}
                 >
                   <Trash2 size={12} />
                 </button>
+                </Tip>
               )}
               <span className="flex-1" />
               <button
@@ -476,14 +498,15 @@ export default function PlanDocPanel({
             </button>
           )}
           {!implemented && (
+            <Tip content={busy ? t('running') : undefined}>
             <button
               onClick={implement}
               disabled={busy}
-              title={busy ? t('running') : undefined}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-line py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Play size={13} /> {t('planImplement')}
             </button>
+            </Tip>
           )}
         </div>
       )}

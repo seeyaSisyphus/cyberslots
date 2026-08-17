@@ -21,7 +21,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import type {
-  WebAnnotation, WebAnnotationEvent, WebBrowserSettings, WebConsoleEntry, WebDebugSnapshot, WebPermission,
+  WebAnnotation, WebAnnotationEvent, WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
+  WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebPermission,
   WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
   WebShortcutEvent, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
 } from '../../shared/webBrowser';
@@ -34,6 +35,9 @@ import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { builtinTargetId } from '../browser/builtinCdpBridge';
+import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
+import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
+import { removeChromeHistory } from './chromeHistoryStore';
 import { WebPasswordStore } from './passwordStore';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
@@ -1129,6 +1133,36 @@ export class WebBrowserService {
     return poolRemoveUrl(root, url);
   }
 
+  // ---------- Chrome 数据导入 / 内置浏览器书签（V1 极简书签条） ----------
+
+  chromeProfiles(): WebChromeProfile[] {
+    return listChromeProfiles();
+  }
+
+  importChrome(req: WebChromeImportRequest): Promise<WebChromeImportResult> {
+    return importChromeData(req);
+  }
+
+  chromeHistory(): WebChromeHistoryEntry[] {
+    return listChromeHistory();
+  }
+
+  chromeHistoryRemove(url: string): WebChromeHistoryEntry[] {
+    return removeChromeHistory(url);
+  }
+
+  bookmarks(): WebBookmark[] {
+    return bookmarkList();
+  }
+
+  bookmarkAdd(url: string, title: string): WebBookmark[] {
+    return addBookmark(url, title);
+  }
+
+  bookmarkRemove(id: string): WebBookmark[] {
+    return removeBookmark(id);
+  }
+
   async urlProbe(url: string): Promise<boolean> {
     try {
       const res = await net.fetch(url, { method: 'HEAD', signal: AbortSignal.timeout(1500) });
@@ -1918,7 +1952,7 @@ export class WebBrowserService {
     }
     if (data.type !== 'submit') return;
     const info = (data.info ?? {}) as Record<string, unknown>;
-    const action = data.action === 'collect' ? 'collect' : 'send';
+    const action = data.action === 'collect' ? 'collect' : data.action === 'tochat' ? 'tochat' : 'send';
     // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移。
     let framePath: string[] | undefined;
     let box = (info.box as WebAnnotation['box']) ?? { x: 0, y: 0, width: 0, height: 0 };
@@ -2217,6 +2251,14 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webUrlPool, (_e, a: { root: string }) => service.urlPool(a.root));
   ipcMain.handle(IPC.webUrlRemove, (_e, a: { root: string; url: string }) => service.urlRemove(a.root, a.url));
   ipcMain.handle(IPC.webUrlProbe, (_e, a: { url: string }) => service.urlProbe(a.url));
+  // Chrome 数据导入（历史 → 地址栏建议；书签 → 内置浏览器书签条）
+  ipcMain.handle(IPC.webChromeProfiles, () => service.chromeProfiles());
+  ipcMain.handle(IPC.webChromeImport, (_e, a: WebChromeImportRequest) => service.importChrome(a));
+  ipcMain.handle(IPC.webChromeHistory, () => service.chromeHistory());
+  ipcMain.handle(IPC.webChromeHistoryRemove, (_e, a: { url: string }) => service.chromeHistoryRemove(a.url));
+  ipcMain.handle(IPC.webBookmarkList, () => service.bookmarks());
+  ipcMain.handle(IPC.webBookmarkAdd, (_e, a: { url: string; title: string }) => service.bookmarkAdd(a.url, a.title));
+  ipcMain.handle(IPC.webBookmarkRemove, (_e, a: { id: string }) => service.bookmarkRemove(a.id));
   // 主题同步：view 背景已透明（叠加在渲染层占位上），当前无需主进程动作；预留契约。
   ipcMain.handle(IPC.webThemeSync, () => undefined);
   ipcMain.handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));

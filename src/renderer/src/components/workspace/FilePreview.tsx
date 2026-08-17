@@ -376,7 +376,7 @@ const CM_BASIC_SETUP = {
   lineNumbers: true,
   // fold 图标已合并进行号列（LineGutterMarker，见 FOLD_CLICK / foldedLinesField），不再有独立折叠列。
   foldGutter: false,
-  highlightActiveLineGutter: false,
+  highlightActiveLineGutter: true,
   highlightActiveLine: true,
   highlightSelectionMatches: true,
   autocompletion: true,
@@ -394,6 +394,50 @@ const countIndent = (s: string): number => {
   const m = /^\s*/.exec(s);
   return m ? m[0].length : 0;
 };
+
+/** 预览模式缩进基准线：给 HTML 行段的行首空白注入 guide span。
+ *  每 tabSize（2）个空格处插 `<span class="pv-indent-guide">` 包裹该位置的空格，
+ *  CSS 给该 span border-left 画竖线。仅操作行首连续空白，不影响 hljs token。
+ *  tabSize=2 与编辑模式默认值一致。 */
+const PV_TAB = 2;
+function injectIndentGuides(html: string, raw: string): string {
+  // 计算原始行首空白列数
+  let col = 0;
+  let i = 0;
+  while (i < raw.length && (raw[i] === ' ' || raw[i] === '\t')) {
+    col += raw[i] === '\t' ? PV_TAB - (col % PV_TAB) : 1;
+    i++;
+  }
+  if (i === raw.length || col < PV_TAB) return html; // 空行或缩进不足一级
+  // 在 HTML 中定位行首空白（跳过 HTML 标签）
+  let hi = 0;
+  let cc = 0;
+  const guides = Math.floor(col / PV_TAB);
+  let result = '';
+  let guidesDone = 0;
+  while (hi < html.length && cc < col) {
+    if (html[hi] === '<') {
+      // 跳过 HTML 标签
+      const end = html.indexOf('>', hi);
+      if (end < 0) break;
+      result += html.slice(hi, end + 1);
+      hi = end + 1;
+      continue;
+    }
+    const ch = html[hi]!;
+    const w = ch === '\t' ? PV_TAB - (cc % PV_TAB) : 1;
+    // 在每个 tab stop 边界处注入 guide
+    if (guidesDone < guides && cc + w > guidesDone * PV_TAB && cc <= guidesDone * PV_TAB) {
+      result += '<span class="pv-indent-guide">' + ch + '</span>';
+      guidesDone++;
+    } else {
+      result += ch;
+    }
+    cc += w;
+    hi++;
+  }
+  return result + html.slice(hi);
+}
 
 /** 只读预览的折叠点（1-based {start,end}，end 为隐藏范围的最后一行）：
  *  块起始行（`xxx {` / `(` / `[` / 冒号分块如 Python `def f():`）优先 → 可折叠顶层的
@@ -594,6 +638,62 @@ const SELECTION_LINE_HIGHLIGHT = ViewPlugin.fromClass(
   { decorations: (v) => v.decorations },
 );
 
+/** 缩进基准线（VS Code Indentation Guides）：每个缩进层级在行首画 1px 竖线。
+ *  扫描可见行首空白，每 tabSize（默认 2）个空格/1 个 tab 生成一个 mark 装饰。
+ *  仅在行首空白区域内画线，代码字符区不介入。 */
+const INDENT_GUIDES = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    constructor(view: EditorView) {
+      this.decorations = this.build(view);
+    }
+    update(vu: ViewUpdate) {
+      if (vu.docChanged || vu.viewportChanged) this.decorations = this.build(vu.view);
+    }
+    build(view: EditorView): DecorationSet {
+      const builder = new RangeSetBuilder<Decoration>();
+      const tabSize = view.state.tabSize;
+      for (const { from, to } of view.visibleRanges) {
+        let pos = from;
+        while (pos <= to) {
+          const line = view.state.doc.lineAt(pos);
+          const text = line.text;
+          // 计算行首空白列数（tab 按 tabSize 展开）
+          let col = 0;
+          let i = 0;
+          while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+            col += text[i] === '\t' ? tabSize - (col % tabSize) : 1;
+            i++;
+          }
+          // 非空行才画基准线（空行不画，与 VS Code 一致）
+          if (i < text.length && col >= tabSize) {
+            const guides = Math.floor(col / tabSize);
+            // 从行首逐级标记：每个 tab stop 对应一个字符宽 mark
+            let ci = 0;
+            let cc = 0;
+            for (let g = 0; g < guides && ci < i; g++) {
+              const guideStart = line.from + ci;
+              // 跳到下一个 tab stop
+              const target = (g + 1) * tabSize;
+              while (ci < i && cc < target) {
+                cc += text[ci] === '\t' ? tabSize - (cc % tabSize) : 1;
+                ci++;
+              }
+              // mark 宽 1 字符（只需要 border-left）
+              if (guideStart < line.from + ci) {
+                builder.add(guideStart, guideStart + 1, Decoration.mark({ class: 'cm-indent-guide' }));
+              }
+            }
+          }
+          pos = line.to + 1;
+        }
+      }
+      return builder.finish();
+    }
+  },
+  { decorations: (v) => v.decorations },
+);
+
 /** 跟踪当前已折叠的 header 行号集合（1-based）。foldEffect 增、unfoldEffect 删；
  *  docChanged 复位（保守，doc 变化后行号可能错位）。marker build 阶段读这个 field
  *  决定 fold 图标是 chevron-down 还是 chevron-right。 */
@@ -635,7 +735,7 @@ class LineGutterMarker extends GutterMarker {
     slot.className = 'cm-foldSlot';
     if (this.folded !== null) {
       const fold = document.createElement('span');
-      fold.className = 'cm-foldMarker';
+      fold.className = 'cm-foldMarker' + (this.folded ? ' cm-fold-folded' : '');
       fold.title = this.folded ? 'Unfold line' : 'Fold line';
       const path = this.folded ? 'm9 18 6-6-6-6' : 'm6 9 6 6 6-6';
       fold.innerHTML =
@@ -659,6 +759,8 @@ function buildLineMarkers(
   state: EditorState,
   d: LineDiff,
 ): { deco: DecorationSet; markers: RangeSet<GutterMarker> } {
+  const decoAdd = Decoration.line({ class: 'cm-diff-line-add' });
+  const decoMod = Decoration.line({ class: 'cm-diff-line-mod' });
   const deco = new RangeSetBuilder<Decoration>();
   const markers = new RangeSetBuilder<GutterMarker>();
   const folded = state.field(foldedLinesField);
@@ -667,6 +769,8 @@ function buildLineMarkers(
     const kind = d.rows.get(ln) ?? (d.dels.has(ln) ? 'del' : null);
     const diffClass =
       kind === 'add' ? 'cm-diff-gutter-add' : kind === 'mod' ? 'cm-diff-gutter-mod' : kind === 'del' ? 'cm-diff-gutter-del' : null;
+    if (kind === 'add') deco.add(line.from, line.from, decoAdd);
+    else if (kind === 'mod') deco.add(line.from, line.from, decoMod);
     const fold = foldable(state, line.from, line.to);
     const canFold = fold !== null && fold.from === line.from;
     markers.add(line.from, line.from, new LineGutterMarker(ln, diffClass, canFold ? folded.has(ln) : null));
@@ -986,6 +1090,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       FOLD_CLICK,
       vsFindSearch(),
       SELECTION_LINE_HIGHLIGHT,
+      INDENT_GUIDES,
       syntaxHighlighting(CM_HIGHLIGHT),
       highlightTrailingWhitespace(),
       keymap.of([
@@ -1034,7 +1139,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-1 px-2 pb-1 pt-2">
+      <div className="flex items-center gap-1 px-3 pb-1 pt-2">
         {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
         <span className="min-w-0 flex-1 font-mono text-[11.5px] text-ink-soft">
           <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
@@ -1387,7 +1492,7 @@ function NumberedSource({
                     <button
                       title={t('fpFoldRegion')}
                       onClick={() => toggleFold(r.n)}
-                      className="flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink"
+                      className="pv-fold-btn flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink"
                     >
                       <ChevronDown size={11} />
                     </button>
@@ -1399,28 +1504,29 @@ function NumberedSource({
         })}
       </div>
       <div ref={preRef} className="hljs min-w-0 flex-1 overflow-x-auto bg-transparent px-3 py-2">
-        {rows.map((r) =>
-          r.kind === 'fold' ? (
-            <button
-              key={`fc${r.n}`}
-              title={t('fpExpandRegion')}
-              onClick={() => toggleFold(r.n)}
-              className="flex h-5 items-center gap-1 pr-2 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <ChevronRight size={10} className="shrink-0" />
-              <span>⋯ {r.hidden}</span>
-            </button>
-          ) : highlighted.ok ? (
-            // min-h-5：空行的 HTML/文本为空串，div 无内容会塌成 0 高，
-            // 其下所有代码行相对行号列整体上移 20px/空行（折叠图标错位即此因）；
-            // 行号列每行恒 leading-5（20px），代码列每行必须同高。
-            <div key={r.n} className="min-h-5 whitespace-pre" dangerouslySetInnerHTML={{ __html: highlighted.rows[r.n - 1]! }} />
+        {rows.map((r) => {
+          if (r.kind === 'fold') {
+            return (
+              <button
+                key={`fc${r.n}`}
+                title={t('fpExpandRegion')}
+                onClick={() => toggleFold(r.n)}
+                className="flex h-5 items-center gap-1 pr-2 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ChevronRight size={10} className="shrink-0" />
+                <span>⋯ {r.hidden}</span>
+              </button>
+            );
+          }
+          const kind = lineDiff.rows.get(r.n) ?? (lineDiff.dels.has(r.n) ? 'del' : null);
+          const bgCls = kind === 'add' ? 'pv-diff-line-add' : kind === 'mod' ? 'pv-diff-line-mod' : '';
+          const raw = lines[r.n - 1]!;
+          return highlighted.ok ? (
+            <div key={r.n} className={`min-h-5 whitespace-pre ${bgCls}`} dangerouslySetInnerHTML={{ __html: injectIndentGuides(highlighted.rows[r.n - 1]!, raw) }} />
           ) : (
-            <div key={r.n} className="min-h-5 whitespace-pre">
-              {lines[r.n - 1]}
-            </div>
-          ),
-        )}
+            <div key={r.n} className={`min-h-5 whitespace-pre ${bgCls}`} dangerouslySetInnerHTML={{ __html: injectIndentGuides(raw, raw) }} />
+          );
+        })}
       </div>
       {selBtn && (
         <button
@@ -1515,7 +1621,7 @@ function DiffOverview({ lineDiff, total, onJump }: { lineDiff: LineDiff; total: 
   const KIND_LABEL = { add: t('fpDiffAdd'), mod: t('fpDiffMod'), del: t('fpDiffDel') } as const;
 
   return (
-    <div ref={ref} className="pointer-events-none absolute bottom-2 right-2 top-2 z-10 w-[6px]">
+    <div ref={ref} className="pointer-events-none absolute bottom-2 right-2 top-2 z-10 w-[3px]">
       {step > 0 &&
         marks.map((m, i) => {
           const h = Math.max(m.kind === 'del' ? 2 : 3, (m.to - m.from + 1) * step);
@@ -1525,7 +1631,7 @@ function DiffOverview({ lineDiff, total, onJump }: { lineDiff: LineDiff; total: 
               key={i}
               title={`${KIND_LABEL[m.kind]} · L${m.from}${m.to > m.from ? `-${m.to}` : ''}`}
               onClick={() => onJump(m.from)}
-              className={`pointer-events-auto absolute right-0 w-full cursor-pointer rounded-sm transition-opacity hover:opacity-75 ${
+              className={`pointer-events-auto absolute right-0 w-full cursor-pointer rounded-sm opacity-60 transition-opacity hover:opacity-100 ${
                 m.kind === 'add' ? 'bg-ok' : m.kind === 'mod' ? 'bg-warn' : 'bg-err'
               }`}
               style={{ top, height: h }}
@@ -1549,6 +1655,7 @@ function EditorStatusBar({
   /** 外层定位（如绝对定位浮底）需要追加的 class，base className 必须保留以维持 flex 布局。 */
   className?: string;
 }): JSX.Element {
+  const t = useT();
   const gitCls =
     gitBase?.status === 'M'
       ? 'text-warn'
@@ -1559,9 +1666,9 @@ function EditorStatusBar({
           : 'text-info';
   return (
     <div className={`flex items-center gap-3 border-t border-line bg-bg-panel/40 px-3 py-[3px] font-mono text-[10.5px] text-ink-faint ${className ?? ''}`}>
-      <span className="tabular-nums">行 {stat.line}，列 {stat.col}</span>
-      {stat.selLen > 0 && <span className="tabular-nums">已选 {stat.selLen} 字符</span>}
-      <span className="ml-auto">{ext ? ext.toUpperCase() : 'PLAIN TEXT'}</span>
+      <span className="tabular-nums">{t('fpLnCol', { ln: stat.line, col: stat.col })}</span>
+      {stat.selLen > 0 && <span className="tabular-nums">{t('fpSelected', { n: stat.selLen })}</span>}
+      <span className="ml-auto">{ext ? ext.toUpperCase() : t('fpPlainText')}</span>
       {gitBase?.status && <span className={`font-bold ${gitCls}`}>{gitBase.status}</span>}
       <span>UTF-8</span>
     </div>

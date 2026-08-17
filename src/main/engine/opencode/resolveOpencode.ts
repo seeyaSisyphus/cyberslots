@@ -8,6 +8,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
+
+import { spawnProbe } from '../spawnProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -47,8 +49,9 @@ export function opencodeInstalled(): boolean {
   return probeVersion() !== undefined;
 }
 
-// 版本探测走 spawnSync（bun 原生 exe，~百 ms 级），成功结果进程级缓存一次；
-// 失败缓存 5 分钟 — 短 TTL 会让选择器展开时的配置重读反复 spawn 未安装 CLI。
+// 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟 — 短 TTL 会让选择器
+// 展开时的配置重读反复 spawn 未安装 CLI。同步版保留给启动/会话等现有调用，
+// UI 快照走 probeVersionAsync（spawn 不阻塞主进程事件循环）。
 let cachedVersion: string | null | undefined; // undefined = 未探测；null = 探测失败
 let failedAt = 0; // 失败缓存 5 分钟（应用先启动、CLI 后安装，5 分钟内重新探测）
 const PROBE_FAIL_TTL = 300_000;
@@ -72,12 +75,32 @@ function probeVersion(): string | undefined {
   return cachedVersion ?? undefined;
 }
 
+let versionProbe: Promise<string | undefined> | undefined;
+function probeVersionAsync(): Promise<string | undefined> {
+  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
+  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
+  versionProbe ??= (async () => {
+    try {
+      const spec = resolveOpencodeCli(['--version']);
+      const res = await spawnProbe(spec, 5_000);
+      const v = res.stdout.trim();
+      cachedVersion = /^\d+\.\d+/.test(v) ? v : null;
+    } catch {
+      cachedVersion = null;
+    }
+    if (cachedVersion === null) failedAt = Date.now();
+    return cachedVersion ?? undefined;
+  })().finally(() => {
+    versionProbe = undefined;
+  });
+  return versionProbe;
+}
+
 /** 静态只读快照（不启动 server）：CLI 安装状态/版本/全局配置文件存在性。 */
-export function readOpencodeSnapshot(): OpencodeConfigSnapshot {
+function buildOpencodeSnapshot(version: string | undefined): OpencodeConfigSnapshot {
   const snap: OpencodeConfigSnapshot = { installed: false };
   try {
     const spec = resolveOpencodeCli([]);
-    const version = probeVersion();
     snap.installed = version !== undefined;
     snap.version = version;
     snap.cliPath = spec.shell ? undefined : spec.command;
@@ -99,4 +122,13 @@ export function readOpencodeSnapshot(): OpencodeConfigSnapshot {
     snap.error = err instanceof Error ? err.message : String(err);
   }
   return snap;
+}
+
+export function readOpencodeSnapshot(): OpencodeConfigSnapshot {
+  return buildOpencodeSnapshot(probeVersion());
+}
+
+/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程。 */
+export function readOpencodeSnapshotAsync(): Promise<OpencodeConfigSnapshot> {
+  return probeVersionAsync().then(buildOpencodeSnapshot);
 }

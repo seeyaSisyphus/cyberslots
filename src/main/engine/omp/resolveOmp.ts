@@ -10,6 +10,8 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
+
+import { spawnProbe } from '../spawnProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -78,8 +80,8 @@ export function ompSpawnEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-// 版本探测走 spawnSync（原生 exe，~百 ms 级），成功结果进程级缓存一次；
-// 失败缓存 5 分钟 — 短 TTL 会让选择器展开时的配置重读反复 spawn 未安装 CLI。
+// 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟。同步版保留给会话路径
+// 等现有调用，UI 快照走 probeVersionAsync（spawn 不阻塞主进程事件循环）。
 let cachedVersion: string | null | undefined; // undefined = 未探测；null = 探测失败
 let failedAt = 0; // 失败缓存 5 分钟（应用先启动、CLI 后安装，5 分钟内重新探测）
 const PROBE_FAIL_TTL = 300_000;
@@ -104,12 +106,33 @@ function probeVersion(explicitPath?: string): string | undefined {
   return cachedVersion ?? undefined;
 }
 
+let versionProbe: Promise<string | undefined> | undefined;
+function probeVersionAsync(explicitPath?: string): Promise<string | undefined> {
+  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
+  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
+  versionProbe ??= (async () => {
+    try {
+      const spec = resolveOmpCli(['--version'], explicitPath);
+      const res = await spawnProbe(spec, 8_000);
+      // 输出形如 `omp/17.1.8`（probe-omp-findings §1）。
+      const m = res.stdout.trim().match(/omp\/(\S+)/);
+      cachedVersion = m ? m[1] : null;
+    } catch {
+      cachedVersion = null;
+    }
+    if (cachedVersion === null) failedAt = Date.now();
+    return cachedVersion ?? undefined;
+  })().finally(() => {
+    versionProbe = undefined;
+  });
+  return versionProbe;
+}
+
 /** 静态只读快照（不进会话）：CLI 安装状态/版本/~/.omp 存在性。永不写入。 */
-export function readOmpSnapshot(explicitPath?: string): OmpConfigSnapshot {
+function buildOmpSnapshot(explicitPath: string | undefined, version: string | undefined): OmpConfigSnapshot {
   const snap: OmpConfigSnapshot = { installed: false };
   try {
     const spec = resolveOmpCli([], explicitPath);
-    const version = probeVersion(explicitPath);
     snap.installed = version !== undefined;
     snap.version = version;
     snap.cliPath = spec.shell ? undefined : spec.command;
@@ -122,6 +145,15 @@ export function readOmpSnapshot(explicitPath?: string): OmpConfigSnapshot {
   return snap;
 }
 
+export function readOmpSnapshot(explicitPath?: string): OmpConfigSnapshot {
+  return buildOmpSnapshot(explicitPath, probeVersion(explicitPath));
+}
+
+/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程。 */
+export function readOmpSnapshotAsync(explicitPath?: string): Promise<OmpConfigSnapshot> {
+  return probeVersionAsync(explicitPath).then((version) => buildOmpSnapshot(explicitPath, version));
+}
+
 /** 拉取模型目录（`omp models --json`）并归一化。无凭据时目录为空
  *  （probe-omp-findings §4）— 调用方用「引擎默认」兑底。兼容多种
  *  输出形态（数组 / {models} / {providers:{models}}），字段宽松解析。
@@ -132,6 +164,14 @@ export function readOmpSnapshot(explicitPath?: string): OmpConfigSnapshot {
  *  codebuddy 模型（与会话内 ACP 可用集对齐），先尝试带扩展的完整目录；
  *  超时（扩展要 spawn CLI 重新发现，首次可达 ~15s）则回退到
  *  `--no-extensions` 的静态快照，避免设置页长时间转圈。 */
+/** 已知运行时扩展 provider（`omp models --json` 带扩展才会出现；--no-extensions 快照没有）。 */
+const RUNTIME_PROVIDERS = ['codebuddy'];
+
+function hasRuntimeProviders(models: OmpModelEntry[]): boolean {
+	const seen = new Set(models.map((m) => (m.provider || '').toLowerCase()));
+	return RUNTIME_PROVIDERS.every((p) => seen.has(p));
+}
+
 export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 	return new Promise((resolve) => {
 		const runOnce = (args: string[], timeoutMs: number): Promise<{ models: OmpModelEntry[] } | { error: string }> =>
@@ -186,7 +226,13 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 
 		void (async () => {
 			// 1) 优先完整目录（含 codebuddy 扩展模型）。给足扩展发现时间。
-			const full = await runOnce(['models', '--json'], 40_000);
+			let full = await runOnce(['models', '--json'], 60_000);
+			// 超时部分解析可能只拿到静态 provider（codebuddy 扩展模型在扩展发现后
+			// 才流式输出，冷启动易被截断）→ 缺运行时 provider 时再给一次完整重试，
+			// 避免把缺扩展的目录当最终结果。
+			if ('models' in full && full.models.length > 0 && !hasRuntimeProviders(full.models)) {
+				full = await runOnce(['models', '--json'], 60_000);
+			}
 			if ('models' in full && full.models.length > 0) {
 				resolve({ models: full.models });
 				return;

@@ -13,6 +13,8 @@
  */
 
 import { spawnSync } from 'node:child_process';
+
+import { spawnProbe } from '../spawnProbe';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -121,10 +123,56 @@ function probeVersion(explicitEntry?: string): string | undefined {
   return cachedVersion ?? undefined;
 }
 
+let versionProbe: Promise<string | undefined> | undefined;
+function probeVersionAsync(explicitEntry?: string): Promise<string | undefined> {
+  const entryKey = explicitEntry?.trim() || '';
+  if (entryKey !== probedEntry) {
+    cachedVersion = undefined;
+    failedAt = 0;
+    probedEntry = entryKey;
+  }
+  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
+  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
+  versionProbe ??= (async () => {
+    try {
+      const spec = resolveClaudeCli(['--version'], explicitEntry);
+      const res = await spawnProbe(spec, 10_000);
+      // 输出形如 `2.1.220 (Claude Code)`。
+      const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);
+      cachedVersion = m ? m[1] : null;
+    } catch {
+      cachedVersion = null;
+    }
+    if (cachedVersion === null) failedAt = Date.now();
+    return cachedVersion ?? undefined;
+  })().finally(() => {
+    versionProbe = undefined;
+  });
+  return versionProbe;
+}
+
+type ClaudeAuthStatus = { loggedIn: boolean; authMethod: 'oauth' | 'apikey' | 'none' };
+
+function parseAuthStatus(out: string, status: number | null): ClaudeAuthStatus {
+  const text = out.trim();
+  // 尽力从输出里抠出 JSON 段（老版本可能夹带其它行）。
+  const jsonStart = text.indexOf('{');
+  if (jsonStart >= 0) {
+    const parsed = JSON.parse(text.slice(jsonStart)) as { loggedIn?: boolean; authMethod?: string };
+    if (parsed.loggedIn) {
+      const oauth = String(parsed.authMethod ?? '').toLowerCase().includes('oauth');
+      return { loggedIn: true, authMethod: oauth ? 'oauth' : 'apikey' };
+    }
+  }
+  // 无 JSON 但退出码 0 且输出含 logged in 字样 → 视为已登录（oauth）。
+  if (status === 0 && /logged\s*in|authenticated/i.test(text)) return { loggedIn: true, authMethod: 'oauth' };
+  return { loggedIn: false, authMethod: 'none' };
+}
+
 /** 探测登录/认证方式：优先看 ANTHROPIC_API_KEY 环境变量（apikey），
  *  否则调 `claude auth status`（返回 JSON {loggedIn, authMethod}）。
  *  auth 子命令是较新版本才有，解析失败一律回落 none（不阻塞）。 */
-function probeAuth(explicitEntry?: string): { loggedIn: boolean; authMethod: 'oauth' | 'apikey' | 'none' } {
+function probeAuth(explicitEntry?: string): ClaudeAuthStatus {
   if (process.env.ANTHROPIC_API_KEY) return { loggedIn: true, authMethod: 'apikey' };
   try {
     const spec = resolveClaudeCli(['auth', 'status'], explicitEntry);
@@ -135,18 +183,19 @@ function probeAuth(explicitEntry?: string): { loggedIn: boolean; authMethod: 'oa
       timeout: 10_000,
       env: claudeSpawnEnv(spec),
     });
-    const out = (res.stdout ?? '').trim();
-    // 尽力从输出里抠出 JSON 段（老版本可能夹带其它行）。
-    const jsonStart = out.indexOf('{');
-    if (jsonStart >= 0) {
-      const parsed = JSON.parse(out.slice(jsonStart)) as { loggedIn?: boolean; authMethod?: string };
-      if (parsed.loggedIn) {
-        const oauth = String(parsed.authMethod ?? '').toLowerCase().includes('oauth');
-        return { loggedIn: true, authMethod: oauth ? 'oauth' : 'apikey' };
-      }
-    }
-    // 无 JSON 但退出码 0 且输出含 logged in 字样 → 视为已登录（oauth）。
-    if (res.status === 0 && /logged\s*in|authenticated/i.test(out)) return { loggedIn: true, authMethod: 'oauth' };
+    return parseAuthStatus(res.stdout ?? '', res.status);
+  } catch {
+    /* auth 探测失败 — 回落 none */
+  }
+  return { loggedIn: false, authMethod: 'none' };
+}
+
+async function probeAuthAsync(explicitEntry?: string): Promise<ClaudeAuthStatus> {
+  if (process.env.ANTHROPIC_API_KEY) return { loggedIn: true, authMethod: 'apikey' };
+  try {
+    const spec = resolveClaudeCli(['auth', 'status'], explicitEntry);
+    const res = await spawnProbe(spec, 10_000);
+    return parseAuthStatus(res.stdout, res.status);
   } catch {
     /* auth 探测失败 — 回落 none */
   }
@@ -257,11 +306,14 @@ function readModelLabels(): Record<string, string> | undefined {
 }
 
 /** 静态只读快照（设置页展示用）：CLI 安装状态/版本 + 登录布尔态。永不写入。 */
-export function readClaudeSnapshot(explicitEntry?: string): ClaudeConfigSnapshot {
+function buildClaudeSnapshot(
+  explicitEntry: string | undefined,
+  version: string | undefined,
+  auth?: ClaudeAuthStatus,
+): ClaudeConfigSnapshot {
   const snap: ClaudeConfigSnapshot = { installed: false };
   try {
     const spec = resolveClaudeCli([], explicitEntry);
-    const version = probeVersion(explicitEntry);
     snap.installed = version !== undefined;
     snap.version = version;
     // cliPath 展示：Node 跑 cli.js → 脚本路径；非 shell 直跑 → 命令；
@@ -269,8 +321,7 @@ export function readClaudeSnapshot(explicitEntry?: string): ClaudeConfigSnapshot
     snap.cliPath =
       spec.command === process.execPath ? spec.args[0] : spec.shell ? explicitEntry?.trim() || spec.command : spec.command;
     snap.modelLabels = readModelLabels();
-    if (snap.installed) {
-      const auth = probeAuth(explicitEntry);
+    if (snap.installed && auth) {
       snap.loggedIn = auth.loggedIn;
       snap.authMethod = auth.authMethod;
     }
@@ -278,6 +329,19 @@ export function readClaudeSnapshot(explicitEntry?: string): ClaudeConfigSnapshot
     snap.error = err instanceof Error ? err.message : String(err);
   }
   return snap;
+}
+
+export function readClaudeSnapshot(explicitEntry?: string): ClaudeConfigSnapshot {
+  const version = probeVersion(explicitEntry);
+  const auth = version !== undefined ? probeAuth(explicitEntry) : undefined;
+  return buildClaudeSnapshot(explicitEntry, version, auth);
+}
+
+/** UI 快照版：版本 + auth 探测均走异步 spawn，不阻塞 Electron 主进程。 */
+export async function readClaudeSnapshotAsync(explicitEntry?: string): Promise<ClaudeConfigSnapshot> {
+  const version = await probeVersionAsync(explicitEntry);
+  const auth = version !== undefined ? await probeAuthAsync(explicitEntry) : undefined;
+  return buildClaudeSnapshot(explicitEntry, version, auth);
 }
 
 /** 测试/重探用：清版本缓存。 */

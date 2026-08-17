@@ -7,6 +7,8 @@
 
 import { parse as tomlParse, stringify as tomlStringify } from 'smol-toml';
 import { spawnSync } from 'node:child_process';
+
+import { spawnProbe } from '../engine/spawnProbe';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
@@ -21,12 +23,12 @@ import type {
   KimiConfigSnapshot,
 } from '@shared/types';
 import { normalizeCodexMultiAgentVersion } from '@shared/codexMultiAgent';
-import { readOpencodeSnapshot } from '../engine/opencode/resolveOpencode';
+import { readOpencodeSnapshotAsync } from '../engine/opencode/resolveOpencode';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { readOmpSnapshot } from '../engine/omp/resolveOmp';
-import { readAntigravitySnapshot } from '../engine/antigravity/resolveAntigravity';
-import { readClaudeSnapshot } from '../engine/claude/resolveClaude';
+import { readOmpSnapshotAsync } from '../engine/omp/resolveOmp';
+import { readAntigravitySnapshotAsync } from '../engine/antigravity/resolveAntigravity';
+import { readClaudeSnapshotAsync } from '../engine/claude/resolveClaude';
 import { detectKap } from '../engine/kimi/KapServerHost';
 import { codexSpawnEnv, resolveCodexCli } from '../engine/codex/resolveCodex';
 import { kimiSpawnEnv, resolveKimiCli } from '../engine/kimi/resolveKimi';
@@ -40,6 +42,7 @@ type Json = Record<string, unknown>;
 // 失败短 TTL（应用先启动、CLI 后安装无需重启即可检出）。
 
 const versionCache = new Map<string, { value?: string; failedAt?: number }>();
+const versionProbes = new Map<string, Promise<string | undefined>>();
 const VERSION_FAIL_TTL = 300_000;
 
 /** npm 全局包 package.json 的版本快路径；不存在/解不动返回 undefined。 */
@@ -87,6 +90,41 @@ function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
   return undefined;
 }
 
+/** UI 快照版版本探测：走异步 spawn，不阻塞 Electron 主进程。 */
+function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined> {
+  const cached = versionCache.get(key);
+  if (cached?.value) return Promise.resolve(cached.value);
+  if (cached?.failedAt && Date.now() - cached.failedAt < VERSION_FAIL_TTL) return Promise.resolve(undefined);
+  const inflight = versionProbes.get(key);
+  if (inflight) return inflight;
+  const probe = (async () => {
+    const pkg = key === 'codex' ? npmPkgVersion('@openai', 'codex') : npmPkgVersion('@moonshot-ai', 'kimi-code');
+    if (pkg) {
+      versionCache.set(key, { value: pkg });
+      return pkg;
+    }
+    try {
+      const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
+      const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv();
+      const res = await spawnProbe({ command: spec.command, args: spec.args, shell: spec.shell, env }, 10_000);
+      // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1` — 抠第一个版本号。
+      const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);
+      if (m) {
+        versionCache.set(key, { value: m[1] });
+        return m[1];
+      }
+    } catch {
+      /* 探测失败 — 落失败缓存 */
+    }
+    versionCache.set(key, { failedAt: Date.now() });
+    return undefined;
+  })().finally(() => {
+    versionProbes.delete(key);
+  });
+  versionProbes.set(key, probe);
+  return probe;
+}
+
 /** 读 TOML 并容忍 UTF-8 BOM（Windows 编辑器常见）。 */
 function parseTomlFile(path: string): Json {
   return tomlParse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) as Json;
@@ -102,11 +140,11 @@ export function codexHomeDir(): string {
 
 // ------------------------------------------------------------- snapshots
 
-export function readKimiConfig(): KimiConfigSnapshot {
+function readKimiConfigCore(version: string | undefined): KimiConfigSnapshot {
   const home = kimiHomeDir();
   const configPath = join(home, 'config.toml');
   const snap: KimiConfigSnapshot = { home, configPath, exists: existsSync(configPath), providers: [] };
-  snap.version = probeCliVersion('kimi');
+  snap.version = version;
   // KAP 通道静态探测（同步、不 spawn）— 设置页/启动日志展示用。
   snap.kap = detectKap(home);
   if (!snap.exists) return snap;
@@ -142,6 +180,15 @@ export function readKimiConfig(): KimiConfigSnapshot {
   return snap;
 }
 
+export function readKimiConfig(): KimiConfigSnapshot {
+  return readKimiConfigCore(probeCliVersion('kimi'));
+}
+
+/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程。 */
+export function readKimiConfigAsync(): Promise<KimiConfigSnapshot> {
+  return probeCliVersionAsync('kimi').then(readKimiConfigCore);
+}
+
 /** 合成 kimi 模型的思考档位面板值域，对齐 CLI 0.30 buildThinkingOption：
  *  值域 = support_efforts，非 always_thinking 模型前置 off 行；无 capabilities
  *  thinking 声明 = 不支持思考 → 无档位；overrides 子块优先（托管刷新仅保留
@@ -161,7 +208,7 @@ function kimiModelEfforts(m: Json): Pick<KimiConfigModel, 'efforts' | 'defaultEf
   return { efforts, defaultEffort };
 }
 
-export function readCodexConfig(): CodexConfigSnapshot {
+function readCodexConfigCore(version: string | undefined): CodexConfigSnapshot {
   const home = codexHomeDir();
   const configPath = join(home, 'config.toml');
   const snap: CodexConfigSnapshot = {
@@ -171,7 +218,7 @@ export function readCodexConfig(): CodexConfigSnapshot {
     authMode: 'none',
     providers: [],
   };
-  snap.version = probeCliVersion('codex');
+  snap.version = version;
   // auth.json（ChatGPT 登录 / API key）与 config.toml 相互独立。
   try {
     const authPath = join(home, 'auth.json');
@@ -218,6 +265,15 @@ export function readCodexConfig(): CodexConfigSnapshot {
     snap.error = L('配置解析失败', 'Config parse failed') + `: ${err instanceof Error ? err.message : String(err)}`;
   }
   return snap;
+}
+
+export function readCodexConfig(): CodexConfigSnapshot {
+  return readCodexConfigCore(probeCliVersion('codex'));
+}
+
+/** UI 快照版：版本探测走异步 spawn，不阻塞 Electron 主进程。 */
+export function readCodexConfigAsync(): Promise<CodexConfigSnapshot> {
+  return probeCliVersionAsync('codex').then(readCodexConfigCore);
 }
 
 /** 读取 [features].<key>：兼容布尔（features.key=true）与表形态
@@ -278,16 +334,24 @@ function readCodexCatalog(home: string, ref: string): CodexCatalogModel[] | unde
   }
 }
 
-export function readEngineConfigs(opts?: { claudeCliPath?: string }): EngineConfigsSnapshot {
-  const kimi = readKimiConfig();
-  const codex = readCodexConfig();
+/** 读全部引擎的只读快照。所有 CLI 版本/auth 探测均走异步 spawn，绝不
+ *  在 Electron 主进程事件循环里 spawnSync；设置页打开/选择器展开走此路径。 */
+export async function readEngineConfigs(opts?: { claudeCliPath?: string }): Promise<EngineConfigsSnapshot> {
+  const [kimi, codex, opencode, omp, antigravity, claude] = await Promise.all([
+    readKimiConfigAsync(),
+    readCodexConfigAsync(),
+    readOpencodeSnapshotAsync(),
+    readOmpSnapshotAsync(),
+    readAntigravitySnapshotAsync(),
+    readClaudeSnapshotAsync(opts?.claudeCliPath),
+  ]);
   return {
     kimi,
     codex,
-    opencode: readOpencodeSnapshot(),
-    omp: readOmpSnapshot(),
-    antigravity: readAntigravitySnapshot(),
-    claude: readClaudeSnapshot(opts?.claudeCliPath),
+    opencode,
+    omp,
+    antigravity,
+    claude,
     routeSupport: {
       kimi: kimiRouteSupport(kimi),
       codex: codexRouteSupport(codex, kimi),

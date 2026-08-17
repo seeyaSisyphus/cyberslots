@@ -7,10 +7,12 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Box, ChevronRight, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Plug, Plus, RefreshCw, Search, Settings2, ShieldCheck, Sparkles, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
+import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
@@ -22,13 +24,14 @@ import { BrandHero, BrandMark, BrandSpinner } from './brand';
 import { effortLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
 import { useEscClose } from '../hooks/useEscClose';
+import { createPortal } from 'react-dom';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { VisionSection } from './SettingsVision';
 import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 
-type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'tool-pet' | 'about';
+type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'tool-pet' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
 type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
@@ -45,6 +48,8 @@ const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }
   { id: 'shortcuts', key: 'settingsShortcuts', icon: <Keyboard size={15} /> },
   // 存储（数据目录 / 程序日志）— 日志落在数据目录 logs 子目录下，随数据目录迁移，成对收纳。
   { id: 'storage', key: 'settingsStorage', icon: <Database size={15} /> },
+  // 费率（费用估算的模型费率表：查看生效值 + 用户自定义覆盖）。
+  { id: 'pricing', key: 'settingsPricing', icon: <Coins size={15} /> },
   { id: 'tool-pet', key: 'settingsToolPet', icon: <PawPrint size={15} /> },
   { id: 'about', key: 'settingsAbout', icon: <Info size={15} /> },
 ];
@@ -126,13 +131,13 @@ export default function SettingsView(): JSX.Element | null {
   const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const isTool = (c: Category): c is ToolId => TOOL_CATEGORIES.some((x) => x.id === c);
   const navBtnCls = (active: boolean): string =>
-    `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+    `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
     }`;
 
   return (
     <div className={`absolute inset-0 z-30 flex bg-bg-canvas ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
-      {/* 分类导航 — 与画布同色融合 */}
-      <aside className="relative flex w-56 shrink-0 flex-col px-3 pb-4 pt-3">
+      {/* 分类导航 — 与画布同色融合；overflow-y-auto 应对菜单项超出视口 */}
+      <aside className="relative flex w-56 shrink-0 flex-col overflow-y-auto px-3 pb-3 pt-2.5">
         {/* 选中项滑动高亮胶囊 — 同新建会话选引擎：跟随导航项平移 */}
         {navPill && (
           <div
@@ -154,7 +159,7 @@ export default function SettingsView(): JSX.Element | null {
         <button
           onClick={() => setCategory('engines')}
           ref={(el) => { navRefs.current['engines'] = el; }}
-          className={`relative mb-0.5 mt-3 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${category === 'engines' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+          className={`relative mb-0.5 mt-2 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${category === 'engines' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
             }`}
         >
           <Box size={15} /> {t('settingsEngines')}
@@ -163,11 +168,11 @@ export default function SettingsView(): JSX.Element | null {
           const installed = availability?.[id] ?? true;
           const hasIssue = (compatByEngine?.[id]?.length ?? 0) > 0;
           return (
+            <Tip content={t('engineNotInstalledHint')} disabled={installed}>
             <button
               key={id}
               ref={(el) => { navRefs.current[id] = el; }}
               onClick={() => setCategory(id)}
-              title={installed ? undefined : t('engineNotInstalledHint')}
               // pl-[29px]：aside px-3(12) + 29 = 41px = 组标题「引擎」文字左缘
               // （px-1(4) + Box 图标 15 + gap-2.5(10)），子项图标与之同线
               className={`${navBtnCls(category === id)} pl-[29px] ${installed ? '' : 'opacity-55'}`}
@@ -180,31 +185,32 @@ export default function SettingsView(): JSX.Element | null {
                 <span className="shrink-0 rounded bg-warn/10 px-1 text-[10px] text-warn">{t('engineNotInstalled')}</span>
               )}
             </button>
+            </Tip>
           );
         })}
         {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
         <button
           onClick={() => setCategory('tools')}
           ref={(el) => { navRefs.current['tools'] = el; }}
-          className={`relative mb-0.5 mt-3 flex items-center gap-2.5 rounded-lg px-1 py-2 text-ui transition ${category === 'tools' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+          className={`relative mb-0.5 mt-2 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${category === 'tools' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
             }`}
         >
           <Monitor size={15} /> {t('settingsTools')}
         </button>
         {TOOL_CATEGORIES.map((c) => (
+          <Tip key={c.id} content={t(c.hintKey)}>
           <button
-            key={c.id}
             ref={(el) => { navRefs.current[c.id] = el; }}
             onClick={() => setCategory(c.id)}
-            title={t(c.hintKey)}
             // 与引擎子项同线：pl-[29px] = px-1(4) + 组标题图标 15 + gap-2.5(10)
             className={`${navBtnCls(category === c.id)} pl-[29px]`}
           >
             {c.icon}
             <span className="min-w-0 flex-1 truncate text-left">{t(c.key)}</span>
           </button>
+          </Tip>
         ))}
-        <div className="mt-3" />
+        <div className="mt-2" />
         {CATEGORIES.slice(2).map((c) => (
           <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
             {c.icon} {t(c.key)}
@@ -215,7 +221,7 @@ export default function SettingsView(): JSX.Element | null {
       {/* 内容区 — 与主界面同款左上大圆角浮层 */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[20px] bg-bg shadow-sm">
         <div className="flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-2xl px-8 py-8">
+          <div className="mx-auto max-w-4xl px-8 py-8">
             <h1 className="mb-6 text-xl font-semibold">
               {category === 'engines'
                 ? t('settingsEngines')
@@ -230,6 +236,7 @@ export default function SettingsView(): JSX.Element | null {
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
             {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
             {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
+            {category === 'pricing' && <PricingPane settings={settings} commit={commit} />}
             {category === 'tools' && <ToolsOverviewPane onOpenTool={setCategory} />}
             {isTool(category) && <ToolPane tool={category} settings={settings} commit={commit} />}
             {category === 'context' && <ContextPane settings={settings} commit={commit} />}
@@ -707,13 +714,14 @@ function ContextPane({ settings, commit }: PaneProps): JSX.Element {
                 onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))}
                 className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
               />
+              <Tip content={t('remove')}>
               <button
-                title={t('remove')}
                 onClick={() => setRules(rules.filter((_, j) => j !== i))}
                 className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <X size={13} />
               </button>
+              </Tip>
             </div>
           ))}
           <button
@@ -725,6 +733,865 @@ function ContextPane({ settings, commit }: PaneProps): JSX.Element {
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</p>
       </Section>
+    </div>
+  );
+}
+
+/** 费率管理：展示当前生效费率表（来源徽章 builtin/online/user）+ 用户自定义
+ *  覆盖编辑（settings.userPricing，最高优先级来源）。编辑/新增走行内草稿，
+ *  保存即 commit → 主进程 setUserPricing 同步生效；恢复默认 = 删对应覆盖。 */
+interface PricingEditDraft {
+  model: string;
+  /** 本条费率的原币（与错峰档一致）。 */
+  currency: PricingCurrency;
+  input: string;
+  output: string;
+  cacheRead: string;
+  /** 按上下文长度分档（max 为空 = 无上限；多档按 max 升序）。 */
+  contextTiers: Array<{ max: string; input: string; output: string; cacheRead: string }>;
+  offpeak: boolean;
+  opInput: string;
+  opOutput: string;
+  opCacheRead: string;
+  /** 错峰窗口草稿的编辑/展示时区（保存时统一换算回 UTC 存储）。 */
+  windowsTimezone: OffpeakTimezone;
+  /** 错峰时段窗口草稿（按 windowsTimezone 显示的小时字符串对）。 */
+  windows: Array<{ start: string; end: string }>;
+}
+
+/** 错峰预填默认（DeepSeek 官方窗口；仅编辑草稿初始值，用户可改）。 */
+const OFFPEAK_WINDOWS_PRESET = [
+  { start: '0', end: '1' },
+  { start: '4', end: '6' },
+  { start: '10', end: '24' },
+];
+
+/** UTC 小时显示：8 → `08:00`、8.5 → `08:30`。 */
+function fmtHour(h: number): string {
+  const hh = Math.floor(h) % 24;
+  return `${String(hh).padStart(2, '0')}:${h % 1 ? '30' : '00'}`;
+}
+
+/** 费率条目原币：缺省 = usd（兼容旧数据）。 */
+function pricingCurrencyOf(e: { currency?: PricingCurrency }): PricingCurrency {
+  return e.currency === 'cny' ? 'cny' : 'usd';
+}
+
+/** 原币费率数值：CNY 保留 2 位（官网人民币标价精度），USD 最多 4 位。 */
+function fmtPricingRate(v: number, c: PricingCurrency): string {
+  return `${c === 'cny' ? '¥' : '$'}${String(+(v.toFixed(c === 'cny' ? 2 : 4)))}`;
+}
+
+/** 错峰窗口编辑/展示时区：缺省 = utc（兼容旧数据）。 */
+function offpeakTimezoneOf(e: { offpeak?: { timezone?: OffpeakTimezone } }): OffpeakTimezone {
+  return e.offpeak?.timezone === 'beijing' ? 'beijing' : 'utc';
+}
+
+/** 按展示时区格式化窗口列表（存储值恒为 UTC）。 */
+function fmtPricingWindows(windows: readonly OffpeakWindow[], timezone: OffpeakTimezone): string {
+  return windows.map((w) => {
+    const d = windowToDisplay(w, timezone);
+    return `${fmtHour(d.start)}–${fmtHour(d.end)}`;
+  }).join('  ');
+}
+
+type PricingSortKey = 'model' | 'input' | 'output' | 'cacheRead' | 'offpeak' | 'source';
+
+/** 排序取值：币种不同的费率先按 cnyRate 折算成 USD 再比，避免 ¥10 > $9 这类误排。 */
+function pricingSortValue(e: PricingSourceEntry, key: PricingSortKey, cnyRate: number): number | string {
+  const usd = (v: number): number => (pricingCurrencyOf(e) === 'cny' ? v / cnyRate : v);
+  switch (key) {
+    case 'model':
+      return e.model;
+    case 'input':
+      return usd(e.input);
+    case 'output':
+      return usd(e.output);
+    case 'cacheRead':
+      return usd(e.cacheRead);
+    case 'offpeak':
+      return e.offpeak ? 1 : 0;
+    case 'source':
+      return e.source === 'user' ? 0 : e.source === 'online' ? 1 : 2;
+  }
+}
+
+function draftFromEntry(e: PricingSourceEntry): PricingEditDraft {
+  const currency: PricingCurrency = e.currency === 'cny' ? 'cny' : 'usd';
+  const timezone = offpeakTimezoneOf(e);
+  return {
+    model: e.model,
+    currency,
+    input: String(e.input),
+    output: String(e.output),
+    cacheRead: String(e.cacheRead),
+    contextTiers: (e.contextTiers ?? []).map((t) => ({
+      max: t.max === undefined ? '' : String(t.max),
+      input: String(t.input),
+      output: String(t.output),
+      cacheRead: String(t.cacheRead),
+    })),
+    offpeak: !!e.offpeak,
+    opInput: String(e.offpeak?.input ?? e.input / 2),
+    opOutput: String(e.offpeak?.output ?? e.output / 2),
+    opCacheRead: String(e.offpeak?.cacheRead ?? e.cacheRead / 2),
+    windowsTimezone: timezone,
+    windows: e.offpeak?.windows.length
+      ? e.offpeak.windows.map((w) => {
+          const d = windowToDisplay(w, timezone);
+          return { start: String(d.start), end: String(d.end) };
+        })
+      : OFFPEAK_WINDOWS_PRESET.map((w) => ({ ...w })),
+  };
+}
+
+function PricingPane({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  // 表内数值按各行官方原币展示/编辑（USD 模型 $、国内模型 ¥），
+  // 这里的 displayCurrency 只控制用量页汇总币种；cnyRate 同时用于主进程把
+  // CNY 原价条目折算成 USD 汇总。
+  const [table, setTable] = useState<PricingSourceEntry[] | null>(null);
+  const [query, setQuery] = useState('');
+  /** 正在编辑的行：模型 key；'__add__' = 新增行。 */
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draft, setDraft] = useState<PricingEditDraft | null>(null);
+  const [err, setErr] = useState('');
+  const userPricing = settings.userPricing ?? [];
+  const excluded = settings.pricingExcluded ?? [];
+
+  // 打开页/覆盖变更后重拉生效表（来源徽章与生效值随覆盖即时刷新）。
+  useEffect(() => {
+    let alive = true;
+    void window.cyberslots
+      .pricingTable()
+      .then((r) => {
+        if (alive) setTable(r);
+      })
+      .catch(() => {
+        if (alive) setTable([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [settings.userPricing, settings.pricingExcluded]);
+
+  const cnyRate = settings.cnyRate;
+  const filtered = useMemo(
+    () => (table ?? []).filter((e) => !query.trim() || e.model.includes(query.trim().toLowerCase())),
+    [table, query],
+  );
+  // 排序：默认模型名升序（与主进程返回顺序一致）；再次点击切换方向。
+  const [sort, setSort] = useState<{ key: PricingSortKey; dir: 'asc' | 'desc' }>({ key: 'model', dir: 'asc' });
+  const sorted = useMemo(() => {
+    const dir = sort.dir === 'asc' ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      const av = pricingSortValue(a, sort.key, cnyRate);
+      const bv = pricingSortValue(b, sort.key, cnyRate);
+      if (typeof av === 'string') {
+        return dir * av.localeCompare(bv as string, settings.language === 'zh' ? 'zh-Hans-CN' : 'en', { numeric: true, sensitivity: 'base' });
+      }
+      return dir * ((av as number) - (bv as number));
+    });
+  }, [filtered, sort, cnyRate, settings.language]);
+
+  const toggleSort = (key: PricingSortKey): void => {
+    setSort((prev) => {
+      if (prev.key === key) return { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' };
+      return { key, dir: key === 'model' || key === 'source' ? 'asc' : 'desc' };
+    });
+  };
+
+  const startEdit = (e: PricingSourceEntry): void => {
+    setErr('');
+    setEditing(e.model);
+    setDraft(draftFromEntry(e));
+  };
+  const startAdd = (): void => {
+    setErr('');
+    setEditing('__add__');
+    setDraft({
+      model: '', currency: 'usd', input: '', output: '', cacheRead: '0',
+      contextTiers: [],
+      offpeak: false, opInput: '', opOutput: '', opCacheRead: '',
+      windowsTimezone: 'utc',
+      windows: OFFPEAK_WINDOWS_PRESET.map((w) => ({ ...w })),
+    });
+  };
+  const cancelEdit = (): void => {
+    setErr('');
+    setEditing(null);
+    setDraft(null);
+  };
+
+  const saveDraft = (): void => {
+    if (!draft) return;
+    const num = (v: string): number | null => {
+      const n = Number(v);
+      return v.trim() !== '' && Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const model = draft.model.trim().toLowerCase();
+    if (editing === '__add__' && !model) {
+      setErr(t('pricingModelRequired'));
+      return;
+    }
+    const i = num(draft.input);
+    const o = num(draft.output);
+    const c = num(draft.cacheRead);
+    if (i === null || o === null || c === null) {
+      setErr(t('pricingInvalid'));
+      return;
+    }
+    const entry: PricingEntry = { model, currency: draft.currency, input: i, output: o, cacheRead: c };
+    if (draft.contextTiers.length > 0) {
+      const parsed: PricingEntry['contextTiers'] = [];
+      for (const tier of draft.contextTiers) {
+        const ti = num(tier.input);
+        const to = num(tier.output);
+        const tc = num(tier.cacheRead);
+        if (ti === null || to === null || tc === null) {
+          setErr(t('pricingInvalid'));
+          return;
+        }
+        const maxText = tier.max.trim();
+        let max: number | undefined;
+        if (maxText !== '') {
+          const maxNum = num(maxText);
+          if (maxNum === null) {
+            setErr(t('pricingInvalid'));
+            return;
+          }
+          max = maxNum;
+        }
+        parsed.push({
+          input: ti,
+          output: to,
+          cacheRead: tc,
+          ...(max !== undefined ? { max } : {}),
+        });
+      }
+      parsed.sort((a, b) => (a.max ?? Number.POSITIVE_INFINITY) - (b.max ?? Number.POSITIVE_INFINITY));
+      for (let k = 1; k < parsed.length; k += 1) {
+        if (parsed[k - 1]?.max === parsed[k]?.max) {
+          setErr(t('pricingInvalid'));
+          return;
+        }
+      }
+      entry.contextTiers = parsed;
+    }
+    if (draft.offpeak) {
+      const oi = num(draft.opInput);
+      const oo = num(draft.opOutput);
+      const oc = num(draft.opCacheRead);
+      if (oi === null || oo === null || oc === null) {
+        setErr(t('pricingInvalid'));
+        return;
+      }
+      // 窗口校验：至少一条，UTC 0–24，start ≠ end（允许跨午夜环绕）。
+      const hour = (v: string): number | null => {
+        const n = Number(v);
+        return v.trim() !== '' && Number.isFinite(n) && n >= 0 && n <= 24 ? n : null;
+      };
+      const ws: Array<{ start: number; end: number }> = [];
+      for (const w of draft.windows) {
+        const s = hour(w.start);
+        const e2 = hour(w.end);
+        if (s === null || e2 === null || s === e2) {
+          setErr(t('pricingInvalid'));
+          return;
+        }
+        const stored = windowToUtc({ start: s, end: e2 }, draft.windowsTimezone);
+        if (stored.start === stored.end) {
+          setErr(t('pricingInvalid'));
+          return;
+        }
+        ws.push(stored);
+      }
+      if (ws.length === 0) {
+        setErr(t('pricingInvalid'));
+        return;
+      }
+      entry.offpeak = { input: oi, output: oo, cacheRead: oc, windows: ws };
+      if (draft.windowsTimezone === 'beijing') entry.offpeak.timezone = 'beijing';
+    }
+    commit({
+      userPricing: [...userPricing.filter((e) => e.model !== model), entry],
+      // 同名用户覆盖优先于排除：新增/编辑后自动把该模型从排除列表复活。
+      pricingExcluded: excluded.filter((m) => m !== model),
+    });
+    cancelEdit();
+  };
+
+  // ---- 冲突提示（用户值 vs 官方最新值不一致；忽略后官方值再变才重现） ----
+  const [conflict, setConflict] = useState<{ entry: PricingSourceEntry; x: number; y: number } | null>(null);
+  useEscClose(conflict !== null, () => setConflict(null));
+  const hasConflict = (e: PricingSourceEntry): boolean =>
+    e.source === 'user' && !!e.official && e.userFp !== e.official.fp && e.ignoredSyncFp !== e.official.fp;
+  /** 同步官方值 = 删除用户覆盖（值即回落官方，来源徽章同步归位）。 */
+  const syncOfficial = (model: string): void => {
+    commit({ userPricing: userPricing.filter((u) => u.model !== model) });
+    setConflict(null);
+  };
+  /** 忽略 = 记录官方当前值指纹，官方值再变（指纹不同）前不再提示。 */
+  const ignoreOfficial = (model: string, fp: string): void => {
+    commit({ userPricing: userPricing.map((u) => (u.model === model ? { ...u, ignoredSyncFp: fp } : u)) });
+    setConflict(null);
+  };
+
+  const grid = 'grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem_6rem_4.5rem_4.5rem_6.5rem] items-center gap-x-2';
+  const inputCls = 'w-20 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent';
+  const tzLabel = (tz: OffpeakTimezone): string => (tz === 'beijing' ? t('pricingTimezoneBeijing') : t('pricingTimezoneUtc'));
+  const sortHead = (label: string, key: PricingSortKey, align: 'left' | 'center' | 'right' = 'right'): JSX.Element => {
+    const active = sort.key === key;
+    const Icon = active ? (sort.dir === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
+    // 右对齐/居中的表头：排序图标绝对定位到按钮右外侧，不参与布局 ——
+    // 隐藏时表头文字右边缘/中心与单元格数值严格对齐，不会出现“空了一截”。
+    const iconCls =
+      align === 'left'
+        ? `shrink-0 self-center transition-opacity ${active ? 'text-accent' : 'opacity-0 group-hover:opacity-100'}`
+        : `absolute -right-3.5 top-1/2 -translate-y-1/2 transition-opacity ${active ? 'text-accent' : 'opacity-0 group-hover:opacity-100'}`;
+    return (
+      <Tip content={label} side="bottom">
+      <button
+        type="button"
+        onClick={() => toggleSort(key)}
+        className={`group relative flex cursor-pointer items-baseline transition ${
+          align === 'right' ? 'justify-end' : align === 'center' ? 'justify-center' : ''
+        } ${active ? 'font-medium text-ink' : 'text-ink-faint hover:text-ink'}`}
+      >
+        <span>{label}</span>
+        <Icon size={11} className={iconCls} />
+      </button>
+      </Tip>
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      <Section title={t('settingsPricing')}>
+        {/* 汇总币种切换：只影响用量页费用合计；下面表格按各行原币展示/编辑。 */}
+        <div className="mb-3 flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] text-ink-faint">{t('pricingCurrency')}</span>
+            <div className="flex rounded-lg border border-line bg-bg-input p-0.5">
+              {(['usd', 'cny'] as const).map((cur) => (
+                <button
+                  key={cur}
+                  onClick={() => commit({ displayCurrency: cur })}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition ${
+                    settings.displayCurrency === cur ? 'bg-accent text-white' : 'text-ink-soft hover:text-ink'
+                  }`}
+                >
+                  {cur === 'usd' ? '$ USD' : '¥ CNY'}
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="flex items-center gap-1.5">
+            <span className="text-[11px] text-ink-faint">{t('pricingCnyRate')}</span>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              value={settings.cnyRate}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isFinite(v) && v > 0) commit({ cnyRate: v });
+              }}
+              className="w-16 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none focus:border-accent"
+            />
+            <span className="text-[11px] text-ink-faint">{t('pricingCnyRateHint')}</span>
+          </label>
+          <span className="text-[11px] text-ink-faint">{t('pricingSummaryOnlyHint')}</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <div className="relative flex-1 max-w-xs">
+            <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+            <input
+              value={query}
+              placeholder={t('pricingSearchPlaceholder')}
+              onChange={(e) => setQuery(e.target.value)}
+              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-7 pr-2.5 text-ui outline-none placeholder:text-ink-faint"
+            />
+          </div>
+          {userPricing.length > 0 && (
+            <button
+              onClick={() => commit({ userPricing: [] })}
+              className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <RotateCcw size={13} /> {t('pricingResetAll')}
+            </button>
+          )}
+          <button
+            onClick={startAdd}
+            className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            <Plus size={13} /> {t('pricingAdd')}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingHint')}</p>
+        <p className="mt-1 text-[11px] leading-5 text-ink-faint">
+          {t('pricingUnitNote')} · {t('usageCostHint')}
+        </p>
+      </Section>
+      {/* 表格：单一滚动容器 + header sticky 吸顶 — 滚动只发生在表格区域内，
+          不撑开设置页；header 与行同容器同宽，列不随滚动条占位错位。 */}
+      <div className="max-h-[55vh] overflow-y-auto overflow-x-hidden rounded-xl border border-line">
+        <div className={`${grid} sticky top-0 z-10 border-b border-line bg-bg-input px-4 py-2 text-[11px] text-ink-faint`}>
+          {sortHead(t('usageColModel'), 'model', 'left')}
+          {sortHead(t('pricingColRateInput'), 'input')}
+          {sortHead(t('pricingColRateOutput'), 'output')}
+          {sortHead(t('pricingColRateCache'), 'cacheRead')}
+          {sortHead(t('pricingColOffpeak'), 'offpeak', 'center')}
+          {sortHead(t('pricingColSource'), 'source', 'center')}
+          <span />
+        </div>
+        {/* 新增行（未保存前只存在于本地草稿） */}
+        {editing === '__add__' && draft && (
+          <div className="border-b border-line px-4 py-2.5">
+            <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew onSave={saveDraft} onCancel={cancelEdit} inputCls={inputCls} />
+          </div>
+        )}
+        {table === null ? (
+          <div className="flex items-center gap-2 px-4 py-4 text-ui text-ink-faint">
+            <BrandSpinner size={13} /> …
+          </div>
+        ) : sorted.length === 0 ? (
+          <div className="px-4 py-4 text-ui text-ink-faint">—</div>
+        ) : (
+          sorted.map((e) =>
+            editing === e.model && draft ? (
+              <div key={e.model} className="border-b border-line px-4 py-2.5 last:border-b-0">
+                <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew={false} onSave={saveDraft} onCancel={cancelEdit} inputCls={inputCls} />
+              </div>
+            ) : (
+              <div key={e.model} className={`${grid} group border-b border-line px-4 py-2 last:border-b-0 hover:bg-bg-hover/50`}>
+                <span className="flex min-w-0 items-center gap-1.5">
+                  <span className="truncate font-mono text-ui text-ink">{e.model}</span>
+                  {e.contextTiers && e.contextTiers.length > 0 && (
+                    <Tip content={e.contextTiers
+                        .map((t) => {
+                          const c = pricingCurrencyOf(e);
+                          return `≤ ${t.max ?? '∞'} tokens · ${fmtPricingRate(t.input, c)} / ${fmtPricingRate(t.output, c)} / ${fmtPricingRate(t.cacheRead, c)}`;
+                        })
+                        .join('\n')} side="bottom">
+                    <span
+                      className="shrink-0 rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft"
+                    >
+                      {t('pricingContextTierBadge')}×{e.contextTiers.length}
+                    </span>
+                    </Tip>
+                  )}
+                </span>
+                <span className="text-right text-ui tabular-nums text-ink-soft">{fmtPricingRate(e.input, pricingCurrencyOf(e))}</span>
+                <span className="text-right text-ui tabular-nums text-ink-soft">{fmtPricingRate(e.output, pricingCurrencyOf(e))}</span>
+                <span className="text-right text-ui tabular-nums text-ink-soft">{fmtPricingRate(e.cacheRead, pricingCurrencyOf(e))}</span>
+                <span className="flex items-center justify-center">
+                  {e.offpeak && (
+                    <Tip content={`${t('pricingOffpeakHint')}: ${fmtPricingRate(e.offpeak.input, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.output, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.cacheRead, pricingCurrencyOf(e))}\n${t('pricingWindows')} (${tzLabel(offpeakTimezoneOf(e))}): ${fmtPricingWindows(e.offpeak.windows, offpeakTimezoneOf(e))}`} side="bottom">
+                    <span
+                      className="rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft"
+                    >
+                      {t('pricingColOffpeak')}
+                    </span>
+                    </Tip>
+                  )}
+                </span>
+                <span
+                  className={`justify-self-center rounded px-1.5 py-0.5 text-[10px] ${
+                    e.source === 'user' ? 'bg-accent/10 text-accent' : e.source === 'online' ? 'bg-info/10 text-info' : 'bg-bg-active text-ink-faint'
+                  }`}
+                >
+                  {e.source === 'user' ? t('pricingSourceUser') : e.source === 'online' ? t('pricingSourceOnline') : t('pricingSourceBuiltin')}
+                </span>
+                <span className="flex items-center justify-end gap-0.5">
+                  {hasConflict(e) && (
+                    <Tip content={t('pricingConflictBadge')}>
+                    <button
+                      onClick={(ev) => {
+                        const r = ev.currentTarget.getBoundingClientRect();
+                        setConflict({ entry: e, x: r.left, y: r.bottom + 6 });
+                      }}
+                      className="rounded-md p-1 text-warn transition hover:bg-bg-hover"
+                    >
+                      <CircleAlert size={13} />
+                    </button>
+                    </Tip>
+                  )}
+                  <span className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                    <Tip content={t('pricingEdit')}><button onClick={() => startEdit(e)} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+                      <Pencil size={13} />
+                    </button></Tip>
+                    <Tip content={e.source === 'user' ? t('pricingDelete') : t('pricingExclude')}>
+                    <button
+                      onClick={() => {
+                        setTable((prev) => (prev ? prev.filter((x) => x.model !== e.model) : prev));
+                        if (e.source === 'user') {
+                          commit({ userPricing: userPricing.filter((x) => x.model !== e.model) });
+                        } else {
+                          commit({ pricingExcluded: [...excluded.filter((m) => m !== e.model), e.model] });
+                        }
+                      }}
+                      className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                    </Tip>
+                  </span>
+                </span>
+              </div>
+            ),
+          )
+        )}
+      </div>
+
+      {/* 已排除来源行：不在上方表格显示，也不参与费用估算；用户覆盖可复活。 */}
+      {excluded.length > 0 && (
+        <div className="rounded-xl border border-line bg-bg-panel p-3">
+          <div className="flex items-center gap-2">
+            <h3 className="text-ui font-medium text-ink">{t('pricingExcludedTitle')}</h3>
+            <span className="text-[11px] text-ink-faint">{t('pricingExcludedCount', { n: excluded.length })}</span>
+            <button
+              onClick={() => commit({ pricingExcluded: [] })}
+              className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <RotateCcw size={13} /> {t('pricingRestoreAll')}
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {excluded.map((m) => (
+              <span key={m} className="flex items-center gap-1 rounded-md border border-line bg-bg-input px-1.5 py-0.5 font-mono text-[11px] text-ink-soft">
+                {m}
+                <Tip content={t('pricingRestore')}>
+                <button
+                  onClick={() => commit({ pricingExcluded: excluded.filter((x) => x !== m) })}
+                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <RotateCcw size={11} />
+                </button>
+                </Tip>
+              </span>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingExcludedHint')}</p>
+        </div>
+      )}
+
+      {/* 冲突详情浮层：portal 到 body（表格滚动容器会裁 absolute 浮层）；
+          全屏透明遮罩点击关闭 + Esc 关闭。 */}
+      {conflict && createPortal(
+        <>
+          <div className="fixed inset-0 z-50" onClick={() => setConflict(null)} />
+          <div
+            className="fixed z-50 w-72 rounded-xl border border-line bg-bg-panel p-3 shadow-2xl"
+            style={{
+              left: Math.min(conflict.x, window.innerWidth - 300),
+              top: Math.min(conflict.y, window.innerHeight - 230),
+            }}
+          >
+            <div className="mb-2 flex items-center gap-1.5 text-ui font-medium text-warn">
+              <CircleAlert size={13} />
+              {t('pricingConflictTitle')}
+              <span className="ml-auto rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-faint">
+                {conflict.entry.official!.origin === 'online' ? t('pricingSourceOnline') : t('pricingSourceBuiltin')}
+              </span>
+            </div>
+            <div className="space-y-1 font-mono text-[11px] text-ink-soft">
+              <div className="truncate text-ink">{conflict.entry.model}</div>
+              <div>
+                {t('pricingColRateInput')} {fmtPricingRate(conflict.entry.official!.input, conflict.entry.official!.currency)} ·{' '}
+                {t('pricingColRateOutput')} {fmtPricingRate(conflict.entry.official!.output, conflict.entry.official!.currency)} ·{' '}
+                {t('pricingColRateCache')} {fmtPricingRate(conflict.entry.official!.cacheRead, conflict.entry.official!.currency)}
+              </div>
+              {conflict.entry.official!.contextTiers && conflict.entry.official!.contextTiers.length > 0 && (
+                <div>
+                  {t('pricingContextTiers')}:{' '}
+                  {conflict.entry.official!.contextTiers
+                    .map((ct) => {
+                      const c = conflict.entry.official!.currency;
+                      return `≤${ct.max ?? '∞'} ${fmtPricingRate(ct.input, c)}/${fmtPricingRate(ct.output, c)}/${fmtPricingRate(ct.cacheRead, c)}`;
+                    })
+                    .join('  ')}
+                </div>
+              )}
+              {conflict.entry.official!.offpeak && (
+                <div>
+                  {t('pricingColOffpeak')} {fmtPricingRate(conflict.entry.official!.offpeak!.input, conflict.entry.official!.currency)} /{' '}
+                  {fmtPricingRate(conflict.entry.official!.offpeak!.output, conflict.entry.official!.currency)} ·{' '}
+                  {t('pricingWindows')} ({tzLabel(offpeakTimezoneOf(conflict.entry.official!))}) {fmtPricingWindows(conflict.entry.official!.offpeak!.windows, offpeakTimezoneOf(conflict.entry.official!))}
+                </div>
+              )}
+            </div>
+            <div className="mt-3 flex items-center gap-2">
+              <button
+                onClick={() => syncOfficial(conflict.entry.model)}
+                className="rounded-lg bg-accent px-2.5 py-1 text-ui font-medium text-white transition hover:opacity-90"
+              >
+                {t('pricingConflictSync')}
+              </button>
+              <button
+                onClick={() => ignoreOfficial(conflict.entry.model, conflict.entry.official!.fp)}
+                className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                {t('pricingConflictIgnore')}
+              </button>
+            </div>
+          </div>
+        </>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
+/** 费率编辑行（编辑既有 / 新增共用）：三档高峰值 + 可选错峰档。 */
+function PricingEditRow({
+  draft,
+  setDraft,
+  err,
+  isNew,
+  onSave,
+  onCancel,
+  inputCls,
+}: {
+  draft: PricingEditDraft;
+  setDraft: (d: PricingEditDraft) => void;
+  err: string;
+  isNew: boolean;
+  onSave: () => void;
+  onCancel: () => void;
+  inputCls: string;
+}): JSX.Element {
+  const t = useT();
+  const patch = (p: Partial<PricingEditDraft>): void => setDraft({ ...draft, ...p });
+  /** 切换编辑时区时把窗口数值一并换算，保持同一段绝对时间不漂移。 */
+  const changeTimezone = (next: OffpeakTimezone): void => {
+    const converted = draft.windows.map((w) => {
+      const s = Number(w.start);
+      const e = Number(w.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e)) return w;
+      const utc = windowToUtc({ start: s, end: e }, draft.windowsTimezone);
+      const d = windowToDisplay(utc, next);
+      return { start: String(d.start), end: String(d.end) };
+    });
+    patch({ windowsTimezone: next, windows: converted });
+  };
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          value={draft.model}
+          placeholder={t('pricingModelPlaceholder')}
+          onChange={(e) => patch({ model: e.target.value })}
+          className="w-56 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+        />
+        <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+          <span>{t('pricingEntryCurrency')}</span>
+          <select
+            value={draft.currency}
+            onChange={(e) => patch({ currency: e.target.value as PricingCurrency })}
+            className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none focus:border-accent"
+          >
+            <option value="usd">$ USD</option>
+            <option value="cny">¥ CNY</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+          {t('pricingColRateInput')}
+          <input value={draft.input} onChange={(e) => patch({ input: e.target.value })} className={inputCls} />
+        </label>
+        <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+          {t('pricingColRateOutput')}
+          <input value={draft.output} onChange={(e) => patch({ output: e.target.value })} className={inputCls} />
+        </label>
+        <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+          {t('pricingColRateCache')}
+          <input value={draft.cacheRead} onChange={(e) => patch({ cacheRead: e.target.value })} className={inputCls} />
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-1.5 text-[11px] text-ink-soft">
+          <input
+            type="checkbox"
+            checked={draft.contextTiers.length > 0}
+            onChange={(e) => patch({ contextTiers: e.target.checked ? [{ max: '', input: '', output: '', cacheRead: '' }] : [] })}
+            className="accent-accent"
+          />
+          {t('pricingContextTiers')}
+        </label>
+        {draft.contextTiers.length > 0 && (
+          <button
+            onClick={() => patch({ contextTiers: [...draft.contextTiers, { max: '', input: '', output: '', cacheRead: '' }] })}
+            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            <Plus size={12} /> {t('pricingAddContextTier')}
+          </button>
+        )}
+      </div>
+      {draft.contextTiers.length > 0 && (
+        <div className="rounded-lg border border-line bg-bg-panel px-2.5 py-2">
+          <div className="space-y-1.5">
+            {draft.contextTiers.map((tier, i) => (
+              <div key={i} className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-ink-faint">≤</span>
+                <input
+                  value={tier.max}
+                  onChange={(e) =>
+                    patch({
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, max: e.target.value } : x)),
+                    })
+                  }
+                  placeholder="∞"
+                  title={t('pricingContextMax')}
+                  className="w-24 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent"
+                />
+                <span className="text-[10px] text-ink-faint">tokens</span>
+                <input
+                  value={tier.input}
+                  onChange={(e) =>
+                    patch({
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)),
+                    })
+                  }
+                  title={t('pricingColRateInput')}
+                  className={inputCls}
+                />
+                <input
+                  value={tier.output}
+                  onChange={(e) =>
+                    patch({
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)),
+                    })
+                  }
+                  title={t('pricingColRateOutput')}
+                  className={inputCls}
+                />
+                <input
+                  value={tier.cacheRead}
+                  onChange={(e) =>
+                    patch({
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, cacheRead: e.target.value } : x)),
+                    })
+                  }
+                  title={t('pricingColRateCache')}
+                  className={inputCls}
+                />
+                <button
+                  disabled={draft.contextTiers.length <= 1}
+                  title={t('remove')}
+                  onClick={() => patch({ contextTiers: draft.contextTiers.filter((_, j) => j !== i) })}
+                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingContextTiersHint')}</p>
+        </div>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <label className="flex items-center gap-1.5 text-[11px] text-ink-soft">
+          <input type="checkbox" checked={draft.offpeak} onChange={(e) => patch({ offpeak: e.target.checked })} className="accent-accent" />
+          {t('pricingEnableOffpeak')}
+        </label>
+        {draft.offpeak && (
+          <>
+            <input value={draft.opInput} onChange={(e) => patch({ opInput: e.target.value })} className={inputCls} title={t('pricingColRateInput')} />
+            <input value={draft.opOutput} onChange={(e) => patch({ opOutput: e.target.value })} className={inputCls} title={t('pricingColRateOutput')} />
+            <input value={draft.opCacheRead} onChange={(e) => patch({ opCacheRead: e.target.value })} className={inputCls} title={t('pricingColRateCache')} />
+          </>
+        )}
+      </div>
+      {draft.offpeak && (
+        <div className="rounded-lg border border-line bg-bg-panel px-2.5 py-2">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
+            <span className="font-medium text-ink-soft">{t('pricingWindows')}</span>
+            <select
+              value={draft.windowsTimezone}
+              onChange={(e) => changeTimezone(e.target.value as OffpeakTimezone)}
+              className="rounded-md border border-line bg-bg-input px-1.5 py-0.5 text-ui outline-none focus:border-accent"
+            >
+              <option value="utc">{t('pricingTimezoneUtc')}</option>
+              <option value="beijing">{t('pricingTimezoneBeijing')}</option>
+            </select>
+            <span className="rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft">{t('pricingWindowsFill')}</span>
+            <button
+              onClick={() => patch({ windows: [...draft.windows, { start: '0', end: '1' }] })}
+              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <Plus size={12} /> {t('pricingAddWindow')}
+            </button>
+            <button
+              onClick={() =>
+                patch({
+                  windows: OFFPEAK_WINDOWS_PRESET.map((w) => {
+                    const d = windowToDisplay({ start: Number(w.start), end: Number(w.end) }, draft.windowsTimezone);
+                    return { start: String(d.start), end: String(d.end) };
+                  }),
+                })
+              }
+              className="rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('pricingWindowsReset')}
+            </button>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {draft.windows.map((w, i) => (
+              <div key={i} className="flex items-center gap-1 rounded-md border border-line bg-bg-input px-1.5 py-1">
+                <input
+                  type="number"
+                  min={0}
+                  max={24}
+                  step={0.5}
+                  value={w.start}
+                  title={t('pricingWindowStart')}
+                  placeholder="0"
+                  onChange={(e) =>
+                    patch({
+                      windows: draft.windows.map((x, j) => (j === i ? { ...x, start: e.target.value } : x)),
+                    })
+                  }
+                  className="w-14 rounded border-0 bg-transparent px-1 text-right text-ui tabular-nums outline-none focus:ring-1 focus:ring-accent"
+                />
+                <span className="text-ink-faint">–</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={24}
+                  step={0.5}
+                  value={w.end}
+                  title={t('pricingWindowEnd')}
+                  placeholder="24"
+                  onChange={(e) =>
+                    patch({
+                      windows: draft.windows.map((x, j) => (j === i ? { ...x, end: e.target.value } : x)),
+                    })
+                  }
+                  className="w-14 rounded border-0 bg-transparent px-1 text-right text-ui tabular-nums outline-none focus:ring-1 focus:ring-accent"
+                />
+                <button
+                  disabled={draft.windows.length <= 1}
+                  title={t('remove')}
+                  onClick={() => patch({ windows: draft.windows.filter((_, j) => j !== i) })}
+                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingWindowsHint')}</p>
+        </div>
+      )}
+      <div className="flex items-center gap-2">
+        <button onClick={onSave} className="rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90">
+          {isNew ? t('pricingAdd') : t('save')}
+        </button>
+        <button onClick={onCancel} className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+          {t('cancel')}
+        </button>
+        {err && <span className="text-[11px] text-err">{err}</span>}
+      </div>
     </div>
   );
 }

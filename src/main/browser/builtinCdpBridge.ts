@@ -108,7 +108,7 @@ class BridgeConn {
     if (sessionId !== undefined) {
       const ses = this.sessions.get(sessionId);
       if (!ses) {
-        this.respond(id, undefined, { code: -32000, message: 'Session with given id not found' });
+        this.respond(id, undefined, { code: -32000, message: 'Session with given id not found' }, sessionId);
         return;
       }
       void this.handleSession(ses, id, method, params).catch(() => undefined);
@@ -160,67 +160,71 @@ class BridgeConn {
   private async handleBrowser(selfId: string | undefined, id: number, method: string, params: Record<string, unknown>): Promise<void> {
     switch (method) {
       case 'Browser.getVersion':
-        this.respond(id, versionPayload());
+        this.respond(id, versionPayload(), undefined, selfId);
         return;
       case 'Browser.setDownloadBehavior':
       case 'Browser.close':
-        this.respond(id, {});
+        this.respond(id, {}, undefined, selfId);
         return;
       case 'Target.setAutoAttach': {
         this.autoAttach = true;
-        this.respond(id, {});
-        // 重放当前目标集（真实 Chrome 行为：autoAttach 开启即对既有目标补发 attachedToTarget）
-        for (const t of this.bridge.currentTargets()) this.attachTarget(t, selfId);
+        this.respond(id, {}, undefined, selfId);
+        // 重放当前目标集（真实 Chrome 行为：autoAttach 开启即对既有目标补发 attachedToTarget）。
+        // 重放过的目标并入 known：否则下一次 notifyTargetsChanged 会把它们当「新增」
+        // 再次 broadcast，playwright 对同一 targetId 重复 attachedToTarget 会断言断连。
+        const current = this.bridge.currentTargets();
+        for (const t of current) this.attachTarget(t, selfId);
+        this.bridge.markTargetsKnown(current);
         return;
       }
       case 'Target.setDiscoverTargets':
-        this.respond(id, {});
+        this.respond(id, {}, undefined, selfId);
         return;
       case 'Target.getTargetInfo':
-        this.respond(id, { targetInfo: { targetId: 'browser', type: 'browser', title: '', url: '', attached: true } });
+        this.respond(id, { targetInfo: { targetId: 'browser', type: 'browser', title: '', url: '', attached: true } }, undefined, selfId);
         return;
       case 'Target.attachToBrowserTarget': {
         const ses = this.newSession('browser', undefined, selfId);
-        this.respond(id, { sessionId: ses.id });
+        this.respond(id, { sessionId: ses.id }, undefined, selfId);
         return;
       }
       case 'Target.attachToTarget': {
         const targetId = typeof params.targetId === 'string' ? params.targetId : '';
         const target = this.bridge.currentTargets().find((t) => t.targetId === targetId);
         if (!target) {
-          this.respond(id, undefined, { code: -32000, message: 'No target with given id' });
+          this.respond(id, undefined, { code: -32000, message: 'No target with given id' }, selfId);
           return;
         }
         // 手动 attach（newCDPSession 路径）：只回 sessionId，不补 attachedToTarget
         // （真实 Chrome 对手动 attach 不向 root 重发；补发会触发 playwright 重复目标断言）。
         const ses = this.attachTarget(target, selfId, false);
-        this.respond(id, { sessionId: ses.id });
+        this.respond(id, { sessionId: ses.id }, undefined, selfId);
         return;
       }
       case 'Target.detachFromTarget': {
         const sesId = typeof params.sessionId === 'string' ? params.sessionId : '';
         this.dropSession(sesId);
-        this.respond(id, {});
+        this.respond(id, {}, undefined, selfId);
         return;
       }
       case 'Target.closeTarget':
         // 红线：桥永远不关闭内置 tab —— tab 是用户资产（受管桶 ownsPage 语义在
         // BrowserService 侧恒 false，正常路径本就不会走到这里；双保险）。
-        this.respond(id, { success: false });
+        this.respond(id, { success: false }, undefined, selfId);
         return;
       case 'Target.createTarget':
         // 内置模式不支持 CDP 建新页：agent 的「新页」语义 = WebBrowserService 侧的
         // 活动 tab 就位（agentEnsureActiveTab），生命周期归用户/视图服务。
-        this.respond(id, undefined, { code: -32000, message: 'Target.createTarget unsupported on builtin browser bridge' });
+        this.respond(id, undefined, { code: -32000, message: 'Target.createTarget unsupported on builtin browser bridge' }, selfId);
         return;
       default:
         // 其余 Browser.*/Target.* 容错 ack（playwright 版本演进的新增握手命令不至于砸连接）；
         // 非这两族的方法出现在浏览器级会话属异常，按 CDP 惯例报 method-not-found。
         if (method.startsWith('Browser.') || method.startsWith('Target.')) {
-          this.respond(id, {});
+          this.respond(id, {}, undefined, selfId);
           return;
         }
-        this.respond(id, undefined, { code: -32601, message: `'${method}' wasn't found` });
+        this.respond(id, undefined, { code: -32601, message: `'${method}' wasn't found` }, selfId);
     }
   }
 
@@ -230,19 +234,19 @@ class BridgeConn {
     if (ses.kind === 'browser') return this.handleBrowser(ses.id, id, method, params);
     const target = this.bridge.currentTargets().find((t) => t.targetId === ses.targetId);
     if (!target) {
-      this.respond(id, undefined, { code: -32000, message: 'Target closed' });
+      this.respond(id, undefined, { code: -32000, message: 'Target closed' }, ses.id);
       return;
     }
     if (method === 'Target.getTargetInfo') {
       // playwright 不公包 Page 的 targetId —— BrowserService 靠页面级会话的
       // Target.getTargetInfo 回读桥 targetId 做「会话 → 活动 tab」映射比对。
-      this.respond(id, { targetInfo: targetInfoOf(target) });
+      this.respond(id, { targetInfo: targetInfoOf(target) }, undefined, ses.id);
       return;
     }
     if (method.startsWith('Target.')) {
       // 页面会话上的 Target 域（playwright 页面初始化会发 setAutoAttach 用于 OOPIF；
       // 单目标桥没有子目标可挂）容错 ack —— P12 实测 Electron 侧也接受该命令。
-      this.respond(id, {});
+      this.respond(id, {}, undefined, ses.id);
       return;
     }
     if (method === 'Page.captureScreenshot') {
@@ -253,17 +257,17 @@ class BridgeConn {
       try {
         const quality = typeof params.quality === 'number' ? params.quality : 50;
         const data = await this.bridge.capture(target.webContentsId, quality);
-        this.respond(id, { data });
+        this.respond(id, { data }, undefined, ses.id);
       } catch (err) {
-        this.respond(id, undefined, { code: -32000, message: errMessage(err) });
+        this.respond(id, undefined, { code: -32000, message: errMessage(err) }, ses.id);
       }
       return;
     }
     try {
       const result = await this.bridge.forward(target.webContentsId, method, params);
-      this.respond(id, (result ?? {}) as Record<string, unknown>);
+      this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
     } catch (err) {
-      this.respond(id, undefined, { code: -32000, message: errMessage(err) });
+      this.respond(id, undefined, { code: -32000, message: errMessage(err) }, ses.id);
     }
   }
 
@@ -299,9 +303,11 @@ class BridgeConn {
     if (ses.targetId && this.autoAttached.get(ses.targetId) === sessionId) this.autoAttached.delete(ses.targetId);
   }
 
-  private respond(id: number, result?: Record<string, unknown>, error?: CdpError): void {
+  private respond(id: number, result?: Record<string, unknown>, error?: CdpError, sessionId?: string): void {
     if (!this.alive) return;
-    this.send(error ? { id, error } : { id, result: result ?? {} });
+    this.send(error
+      ? { id, error, ...(sessionId !== undefined ? { sessionId } : {}) }
+      : { id, result: result ?? {}, ...(sessionId !== undefined ? { sessionId } : {}) });
   }
 
   private send(payload: Record<string, unknown>): void {
@@ -393,6 +399,12 @@ export class BuiltinCdpBridge {
     const address = this.http.address();
     this.port = typeof address === 'object' && address ? address.port : 0;
     return this.port;
+  }
+
+  /** setAutoAttach 重放时并入 known（只增不改删）：重放目标不是新增，后续 notify
+   *  不得再以 added 重播；真正的消失目标仍留给下一次 notify diff 发 detach。 */
+  markTargetsKnown(targets: BuiltinBridgeTarget[]): void {
+    for (const t of targets) this.known.set(t.targetId, t);
   }
 
   /** 目标集变化入口（WebBrowserService 的 listener 回调）：diff 后向各连接扇出

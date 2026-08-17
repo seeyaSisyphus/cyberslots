@@ -23,6 +23,8 @@ export interface TurnUsageNumbers {
   output: number;
   /** 命中 provider 缓存的上行子集。 */
   cached: number;
+  /** 请求上下文长度（tokens；用于按上下文分档计费）。缺省 = 引擎未上报。 */
+  contextUsed?: number;
   /** true = calls 非真实逐调用信号（按回合/工具调用估算）。 */
   estimatedCalls: boolean;
 }
@@ -46,6 +48,10 @@ export function normalizeTurnUsage(
     input,
     output: u?.outputTokens ?? 0,
     cached,
+    contextUsed:
+      typeof u?.contextUsed === 'number' && Number.isFinite(u.contextUsed) && u.contextUsed >= 0
+        ? u.contextUsed
+        : undefined,
     estimatedCalls: explicit == null || u?.apiCallsEstimated === true,
   };
 }

@@ -62,6 +62,8 @@ class CdpClient {
   private seq = 0;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   readonly events: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = [];
+  /** 全部命令应答的原始 id/sessionId（协议路由断言用）。 */
+  readonly responses: Array<{ id: number; sessionId?: string }> = [];
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
@@ -75,6 +77,7 @@ class CdpClient {
         sessionId?: string;
       };
       if (msg.id !== undefined) {
+        this.responses.push({ id: msg.id, sessionId: msg.sessionId });
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
@@ -180,6 +183,44 @@ describe('BuiltinCdpBridge 协议面', () => {
 
       // 页面会话上的 Target.* 容错 ack（playwright 页面初始化发 setAutoAttach）
       await expect(client.send('Target.setAutoAttach', { autoAttach: true, flatten: true }, ses42)).resolves.toEqual({});
+    });
+  });
+
+  it('setAutoAttach 重放过的目标不得被后续 notify 当新增重播（防 playwright Duplicate target）', async () => {
+    await withBridge([target(42)], async ({ bridge, client }) => {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+
+      bridge.notifyTargetsChanged(); // 目标集没有变化，不应把重放过的既有目标再播一次（WS send 同步）
+      const attached42 = client.events.filter(
+        (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === builtinTargetId(42),
+      );
+      expect(attached42).toHaveLength(1);
+    });
+  });
+
+  it('会话级应答必须回带 sessionId：playwright 按顶层 sessionId 路由回调，漏带会断开 CDP 连接', async () => {
+    await withBridge([target(42)], async ({ client }) => {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const autoSes = client.events[0]!.params.sessionId as string;
+
+      // auto-attach 页面会话的命令应答带该会话 id
+      await client.send('Runtime.evaluate', { expression: '1' }, autoSes);
+      expect(client.responses.at(-1)?.sessionId).toBe(autoSes);
+
+      // browser 子会话上 attachToTarget 的应答带 browser 会话 id
+      const { sessionId: browserSes } = (await client.send('Target.attachToBrowserTarget')) as { sessionId: string };
+      expect(client.responses.at(-1)?.sessionId).toBeUndefined(); // 根会话命令无 sessionId
+      const { sessionId: pageSes } = (await client.send('Target.attachToTarget', { targetId: builtinTargetId(42), flatten: true }, browserSes)) as {
+        sessionId: string;
+      };
+      expect(client.responses.at(-1)?.sessionId).toBe(browserSes);
+
+      // 手动 page 会话的 getTargetInfo 应答带 page 会话 id
+      const attachReply = (await client.send('Target.getTargetInfo', {}, pageSes)) as { targetInfo: { targetId: string } };
+      expect(attachReply.targetInfo.targetId).toBe(builtinTargetId(42));
+      expect(client.responses.at(-1)?.sessionId).toBe(pageSes);
     });
   });
 

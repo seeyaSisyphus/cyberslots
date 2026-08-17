@@ -12,7 +12,7 @@ import { useEffect, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 
 import type { AppSettings } from '@shared/types';
-import type { WebBrowserSettings, WebOwnershipRule, WebPasswordSnapshot, WebPermission, WebPermissionPolicy, WebViewportPreset } from '@shared/webBrowser';
+import type { WebBrowserSettings, WebChromeProfile, WebOwnershipRule, WebPasswordSnapshot, WebPermission, WebPermissionPolicy, WebViewportPreset } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -109,6 +109,43 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
       });
   };
 
+  // Chrome 数据导入：枚举本机 Chrome/Edge profiles；历史与书签可分别勾选。
+  const [chromeProfiles, setChromeProfiles] = useState<WebChromeProfile[]>([]);
+  const [chromeProfileId, setChromeProfileId] = useState('');
+  const [importKinds, setImportKinds] = useState({ history: true, bookmarks: true });
+  const [importState, setImportState] = useState<'idle' | 'busy'>('idle');
+  const [importMsg, setImportMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  useEffect(() => {
+    void window.cyberslots.webChromeProfiles().then((list) => {
+      setChromeProfiles(list);
+      setChromeProfileId((prev) => prev || list[0]?.id || '');
+    }).catch(() => undefined);
+  }, []);
+  const selectedProfile = chromeProfiles.find((p) => p.id === chromeProfileId);
+  const runChromeImport = (): void => {
+    if (importState === 'busy' || !selectedProfile) return;
+    const kinds: Array<'history' | 'bookmarks'> = [];
+    if (importKinds.history && selectedProfile.hasHistory) kinds.push('history');
+    if (importKinds.bookmarks && selectedProfile.hasBookmarks) kinds.push('bookmarks');
+    if (!kinds.length) return;
+    setImportState('busy');
+    setImportMsg(null);
+    void window.cyberslots
+      .webChromeImport({ profileId: selectedProfile.id, kinds })
+      .then((r) => {
+        const parts = [
+          r.historyImported > 0 ? t('webChromeImportHistoryDone', { n: r.historyImported }) : '',
+          r.bookmarksImported > 0 ? t('webChromeImportBookmarksDone', { n: r.bookmarksImported }) : '',
+        ].filter(Boolean);
+        const text = r.ok
+          ? (parts.length ? parts.join(' · ') : t('webChromeImportNothing'))
+          : [parts.join(' · '), r.errors.join('；')].filter(Boolean).join(' · ');
+        setImportMsg({ ok: r.ok, text });
+      })
+      .catch(() => setImportMsg({ ok: false, text: t('webChromeImportFail') }))
+      .finally(() => setImportState('idle'));
+  };
+
   // 密码管理器（V2）：快照懒加载，变更操作一律用 IPC 返回的新快照直替
   // （渲染层只见 origin/username，不见密码本体——安全红线）。
   const [pwSnap, setPwSnap] = useState<WebPasswordSnapshot | null>(null);
@@ -159,6 +196,62 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
               </div>
             ))}
           </div>
+        </div>
+      </Section>
+
+      {/* Chrome 数据导入（历史 → 地址栏建议；书签 → 内置浏览器书签条） */}
+      <Section title={t('webChromeImportSection')}>
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('webChromeImportSource')}</div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webChromeImportHint')}</div>
+          <select
+            value={chromeProfileId}
+            onChange={(e) => setChromeProfileId(e.target.value)}
+            className={`${SELECT_CLS} mt-2 w-full`}
+          >
+            {chromeProfiles.length === 0 && <option value="">{t('webChromeImportNoProfile')}</option>}
+            {chromeProfiles.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.browserLabel} — {p.profileName}
+              </option>
+            ))}
+          </select>
+
+          <div className="mt-3 space-y-1.5">
+            <label className={`flex items-center gap-2 text-[12px] ${selectedProfile?.hasHistory ? 'text-ink' : 'opacity-40'}`}>
+              <input
+                type="checkbox"
+                checked={importKinds.history}
+                disabled={!selectedProfile?.hasHistory || importState === 'busy'}
+                onChange={(e) => setImportKinds((v) => ({ ...v, history: e.target.checked }))}
+              />
+              {t('webChromeImportHistory')}
+            </label>
+            <label className={`flex items-center gap-2 text-[12px] ${selectedProfile?.hasBookmarks ? 'text-ink' : 'opacity-40'}`}>
+              <input
+                type="checkbox"
+                checked={importKinds.bookmarks}
+                disabled={!selectedProfile?.hasBookmarks || importState === 'busy'}
+                onChange={(e) => setImportKinds((v) => ({ ...v, bookmarks: e.target.checked }))}
+              />
+              {t('webChromeImportBookmarks')}
+            </label>
+          </div>
+
+          <button
+            type="button"
+            disabled={!selectedProfile || importState === 'busy'}
+            onClick={runChromeImport}
+            className="mt-3 rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+          >
+            {importState === 'busy' ? t('webChromeImporting') : t('webChromeImportRun')}
+          </button>
+          {importMsg && (
+            <div className={`mt-2 text-[11.5px] leading-5 ${importMsg.ok ? 'text-ink-soft' : 'text-err'}`}>
+              {importMsg.text}
+            </div>
+          )}
+          <div className="mt-2 text-[11px] leading-5 text-ink-faint">{t('webChromeImportPrivacy')}</div>
         </div>
       </Section>
 
