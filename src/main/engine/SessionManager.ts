@@ -2949,7 +2949,7 @@ export class SessionManager {
         // 回合内出现可能写文件的工具 → 才允许回合末把无 fileChange 事件的
         // 树间 diff 归因给本会话（纯浏览器/搜索/任务清单回合不抢并发改动）。
         if (mayMutateWorkspaceFiles(event)) {
-          this.changes.noteFileCapable(s.meta.id);
+          this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status);
         }
         // 文件编辑事件 → 标记本会话编辑过该文件（供变更面板过滤）。
         const kind = event.toolKind ?? '';

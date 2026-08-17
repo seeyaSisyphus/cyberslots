@@ -38,7 +38,7 @@
  * （hash 同时见日志 scope=changes 的「undo safety snapshot」行。）
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { app } from 'electron';
 
@@ -108,6 +108,16 @@ interface PendingTurn {
   allowUnattributed: boolean;
 }
 
+/** shell/execute 类工具的起止窗口（无 fileChange 事件时的归因证据）。 */
+interface FileToolWindow {
+  start: number;
+  /** null = 工具尚未收到终态；scanTurnEnd 时按回合结束时刻闭合。 */
+  end: number | null;
+}
+
+/** 文件 mtime 与工具窗口对齐的容差：事件到达/文件系统时间戳的毫秒级偏差。 */
+const FILE_TOOL_WINDOW_PAD_MS = 1000;
+
 /** diffStat 的单条变更（相对 posix 路径 → 增删/类型）。 */
 type DiffEntry = { adds: number; dels: number; status: FileStatus };
 
@@ -124,6 +134,8 @@ export class ChangeTracker {
   private readonly sessions = new Map<string, SessionState>();
   private readonly loaded = new Set<string>();
   private readonly pendingTurns = new Map<string, PendingTurn>();
+  /** 会话 × toolCallId → 本回合可写文件工具的起止窗口（回合结束消费后清理）。 */
+  private readonly fileToolWindows = new Map<string, Map<string, FileToolWindow>>();
   private readonly dir = join(app.getPath('userData'), 'changes');
   /** isGitInvisible 的按目录缓存（目录 → 该级是否存在 .git 条目；实例级，不持久化）。 */
   private readonly gitInvisibleCache = new Map<string, boolean>();
@@ -131,6 +143,7 @@ export class ChangeTracker {
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   async onTurnStart(sessionId: string, root: string): Promise<void> {
     this.ensureLoaded(sessionId);
+    this.fileToolWindows.delete(sessionId);
     const s = this.state(sessionId);
     let dirty = false;
     // 每回合默认关闭无事件归因：本回合必须真的出现过写文件能力工具才会再打开。
@@ -153,11 +166,29 @@ export class ChangeTracker {
 
   /** 本回合出现了可能写工作区文件的工具（execute/edit/task/写类 MCP）。
    *  只有这时 scanTurnEnd 才允许把「没有 fileChange 事件」的树间 diff 归因
-   *  给本会话 —— 纯浏览器/搜索/任务清单回合不会抢并发改动。 */
-  noteFileCapable(sessionId: string): void {
+   *  给本会话 —— 纯浏览器/搜索/任务清单回合不会抢并发改动。除资格开关外，
+   *  还按 toolCallId 记录每个工具的起止窗口，回合末只认领 mtime 落在这些
+   *  窗口内的文件，进一步排除「回合内但工具执行窗口外」的外部并发写入。 */
+  noteFileCapable(sessionId: string, toolCallId?: string, status?: string): void {
     this.ensureLoaded(sessionId);
     const pending = this.pendingTurns.get(sessionId);
     if (pending) pending.allowUnattributed = true;
+    const now = Date.now();
+    const terminal = status === 'completed' || status === 'failed' || status === 'canceled';
+    // 没有 toolCallId 的引擎事件：只能拿到当前这一次时间点；有终态就按
+    // 单点窗口记录，否则记开放窗口（回合结束闭合）。随机 key 防同回合冲突。
+    const key = toolCallId?.trim() || `anonymous:${now}:${Math.random().toString(16).slice(2)}`;
+    let windows = this.fileToolWindows.get(sessionId);
+    if (!windows) {
+      windows = new Map();
+      this.fileToolWindows.set(sessionId, windows);
+    }
+    const win = windows.get(key);
+    if (!win) {
+      windows.set(key, { start: terminal ? now - FILE_TOOL_WINDOW_PAD_MS : now, end: terminal ? now : null });
+    } else if (terminal && win.end === null) {
+      win.end = now;
+    }
     const s = this.state(sessionId);
     if (s.fallbackEligible === true) return;
     s.fallbackEligible = true;
@@ -187,12 +218,14 @@ export class ChangeTracker {
     /** 本回合窗口内归属到本会话的文件；null = 无回合数据（走基线扫描兜底）。 */
     let attributed: Set<string> | null = null;
     const pending = this.pendingTurns.get(sessionId);
-    // 无回合数据（重启丢失 pending）时用持久化的最近回合资格兜底；旧台账无字段 = true。
-    const allowUnattributed = pending ? pending.allowUnattributed : s.fallbackEligible !== false;
+    const allowUnattributed = pending ? pending.allowUnattributed : false;
+    // 本回合可写文件工具的起止窗口：无文件路径直报的 diff 只能落到这些窗口内。
+    const fileToolWindows = this.collectFileToolWindows(sessionId);
+    this.fileToolWindows.delete(sessionId);
     if (pending) {
       this.pendingTurns.delete(sessionId);
       const after = await this.shadow.snapshot(root);
-      // 快照失败 = 窗口情况未知，attributed 保持 null 走兜底。
+      // 快照失败 = 窗口情况未知，attributed 保持 null；下面不再做无证据兜底。
       if (after) {
         attributed = new Set();
         if (after !== pending.hash) {
@@ -200,7 +233,8 @@ export class ChangeTracker {
           const mine = changed.filter((rel) => {
             if (pending.files.has(rel)) return true; // 事件直报：铁证归自己
             if (!allowUnattributed) return false; // 纯只读回合：并发 diff 不归本会话
-            return !this.claimedByOther(sessionId, rel, pending.ts); // 无事件 shell 改动：无人认领才归自己
+            if (!this.changedInFileToolWindow(root, rel, fileToolWindows)) return false; // 外部并发写入不认领
+            return !this.claimedByOther(sessionId, rel, pending.ts); // 无人认领才归自己
           });
           for (const rel of mine) attributed.add(rel);
           if (mine.length > 0) {
@@ -230,19 +264,10 @@ export class ChangeTracker {
           dirty = true;
         }
       }
-    } else if (allowUnattributed) {
-      // ② 基线扫描兜底（无回合归因数据）：其他会话已认领的文件不抢。
-      for (const [rel, st] of stat) {
-        const abs = join(root, rel);
-        const acc = s.accepted.get(abs);
-        // 已接受且统计未变化 = 仍是同一份已接受改动，不要重新变成待接受。
-        if (acc && acc.status === st.status && acc.adds === st.adds && acc.dels === st.dels) continue;
-        if (!s.touched.has(abs) && !this.claimedByOther(sessionId, rel, 0)) {
-          // 无事件改动的归因精度 = 回合时间窗：以发现时刻记入（undo 的 ts 过滤口径）。
-          s.touched.set(abs, Date.now());
-          dirty = true;
-        }
-      }
+    } else {
+      // ② 无回合数据（重启丢失 pending）时不再做全基线兜底归因——没有工具起止
+      //    窗口可校验，无法区分「本会话 shell 写入」与外部并发写入；宁可不归因，
+      //    也不错挂。fileChange 直报路径（noteEdit）仍会照常进清单。
     }
     if (dirty) this.persist(sessionId);
   }
@@ -592,6 +617,28 @@ export class ChangeTracker {
       if (parent === dir) return false; // 文件系统根（路径在 root 之外的情况）
       dir = parent;
     }
+  }
+
+  /** 把本会话本回合记录的可写文件工具窗口取出（开放窗口闭合到当前时刻）。
+   *  调用方随后清理 fileToolWindows，避免跨回合串台。 */
+  private collectFileToolWindows(sessionId: string): Array<{ start: number; end: number }> {
+    const windows = this.fileToolWindows.get(sessionId);
+    if (!windows) return [];
+    const now = Date.now();
+    return [...windows.values()].map((w) => ({ start: w.start, end: w.end ?? now }));
+  }
+
+  /** 文件 mtime 是否落在任一可写文件工具执行窗口内（含事件/时间戳容差）。
+   *  文件已不存在（删除类 diff）拿不到 mtime 证据 → 不归因，宁缺毋滥。 */
+  private changedInFileToolWindow(root: string, rel: string, windows: Array<{ start: number; end: number }>): boolean {
+    if (windows.length === 0) return false;
+    let mtimeMs = 0;
+    try {
+      mtimeMs = statSync(join(root, rel)).mtimeMs;
+    } catch {
+      return false;
+    }
+    return windows.some((w) => mtimeMs >= w.start - FILE_TOOL_WINDOW_PAD_MS && mtimeMs <= w.end + FILE_TOOL_WINDOW_PAD_MS);
   }
 
   /** 该文件是否已被其他会话认领（进行中回合的事件直报 / 时间窗内已落账的

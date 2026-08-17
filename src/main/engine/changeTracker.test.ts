@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -39,16 +39,34 @@ describe('ChangeTracker unattributed diff gating', () => {
     await expect(tracker.list('readonly-session', root)).resolves.toEqual([]);
   });
 
-  it('出现 shell/execute 类工具后仍保留无事件 diff 归因', async () => {
+  it('shell/execute 工具窗口内写入的无事件 diff 仍可归因', async () => {
     const tracker = new ChangeTracker();
     await tracker.onTurnStart('shell-session', root);
 
+    tracker.noteFileCapable('shell-session', 'cmd-1', 'in_progress');
     writeFileSync(join(root, 'shell-written.txt'), 'shell\n');
-    tracker.noteFileCapable('shell-session');
+    tracker.noteFileCapable('shell-session', 'cmd-1', 'completed');
 
     await tracker.scanTurnEnd('shell-session', root);
     const entries = await tracker.list('shell-session', root);
     expect(entries.map((e) => e.path)).toContain(join(root, 'shell-written.txt'));
+  });
+
+  it('可写文件工具窗口之外的外部并发写入不归因', async () => {
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('outside-session', root);
+
+    // 外部写入早于本会话 shell 工具开始（用旧 mtime 模拟更早的并发写入）。
+    const outside = join(root, 'outside-written.txt');
+    writeFileSync(outside, 'external\n');
+    const oldTime = new Date(Date.now() - 10_000);
+    utimesSync(outside, oldTime, oldTime);
+
+    tracker.noteFileCapable('outside-session', 'cmd-1', 'in_progress');
+    tracker.noteFileCapable('outside-session', 'cmd-1', 'completed');
+
+    await tracker.scanTurnEnd('outside-session', root);
+    await expect(tracker.list('outside-session', root)).resolves.toEqual([]);
   });
 
   it('edit 事件直报不依赖无事件归因开关', async () => {
