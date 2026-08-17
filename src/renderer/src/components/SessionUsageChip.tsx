@@ -168,26 +168,18 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
             ) : (
               <>
                 {(hasTiming || hasLatency) && (
-                  <div className="mt-2 border-t border-line pt-2 text-[11.5px] leading-5 text-ink">
+                  <div className="mt-2 border-t border-line pt-2">
                     {hasTiming && (
-                      <div>
-                        <span className="font-medium">LLM</span>{' '}
-                        <span className="font-medium tabular-nums">{fmtDurationCompact(summary.llmMs)}</span>
-                        <span className="text-ink-faint"> · {t('sessUsageToolTime')} </span>
-                        <span className="font-medium tabular-nums">{fmtDurationCompact(summary.toolMs)}</span>
-                      </div>
+                      <>
+                        {row('LLM', fmtDurationCompact(summary.llmMs))}
+                        {row(t('sessUsageToolTime'), fmtDurationCompact(summary.toolMs))}
+                      </>
                     )}
                     {hasLatency && (
-                      <div className={hasTiming ? 'mt-0.5' : ''}>
-                        <span className="text-ink-faint">{t('sessUsageFirstTokenAvg')}</span>{' '}
-                        <span className="font-medium tabular-nums">{firstTokenAvg}</span>
-                        {tokensPerSec && (
-                          <>
-                            <span className="text-ink-faint"> · </span>
-                            <span className="font-medium tabular-nums">{tokensPerSec}</span>
-                          </>
-                        )}
-                      </div>
+                      <>
+                        {row(t('sessUsageFirstTokenAvg'), firstTokenAvg)}
+                        {tokensPerSec && row(t('sessUsageTokPerSec'), tokensPerSec)}
+                      </>
                     )}
                   </div>
                 )}
