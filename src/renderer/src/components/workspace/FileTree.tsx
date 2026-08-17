@@ -3,9 +3,9 @@
  * Absolute paths flow through; boundary checks live in the main process.
  */
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, Copy, Folder, FolderOpen, FolderSearch, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, ClipboardCopy, Copy, Folder, FolderOpen, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
@@ -14,6 +14,7 @@ import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
+import { useChatStore } from '../../store/chatStore';
 
 interface Props {
   /** workspace 全部根目录（首个为 primary）；普通项目传单元素数组。 */
@@ -21,6 +22,10 @@ interface Props {
   /** 当前在预览/编辑面板中打开的文件 — 树中常驻高亮（无则 null）。 */
   activePath?: string | null;
   onOpenFile: (path: string) => void;
+  /** 当前 session id — 用于「添加到对话」（写入 chatStore）。 */
+  sessionId: string;
+  /** 终端目录候选 — 用于「通过终端打开」（打开新终端 tab）。 */
+  onAddTerminal?: (cwd: string) => void;
 }
 
 /** 绝对路径归属的 workspace 根（Windows 不区分大小写）；找不到退回 primary。
@@ -56,7 +61,7 @@ const GIT_COLORS: Record<string, string> = {
   R: 'text-info',
 };
 
-export default function FileTree({ roots, activePath = null, onOpenFile }: Props): JSX.Element {
+export default function FileTree({ roots, activePath = null, onOpenFile, sessionId, onAddTerminal }: Props): JSX.Element {
   const t = useT();
   const [children, setChildren] = useState<Record<string, FsNode[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -66,6 +71,10 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
   const [error, setError] = useState<string | null>(null);
   // 拖放导入高亮（拖入区域时描边）。
   const [dragOver, setDragOver] = useState(false);
+  // 搜索过滤。
+  const [filter, setFilter] = useState('');
+  // 剪切标记（仅路径高亮用，未来 paste 可扩展）。
+  const [cutPath, setCutPath] = useState<string | null>(null);
 
   // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
   const [menu, setMenu] = useState<{ x: number; y: number; node: FsNode } | null>(null);
@@ -75,10 +84,10 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
   const closeMenu = useCallback((): void => setMenuShown(false), []);
   const openMenu = useCallback((e: React.MouseEvent, n: FsNode): void => {
     e.preventDefault();
-    // 贴边时向左/上翻，避免溢出视口（菜单约 176px 宽、3 行高）。
+    // 贴边时向左/上翻，避免溢出视口（菜单约 208px 宽、12 行 ≈ 420px 高）。
     setMenu({
-      x: Math.min(e.clientX, window.innerWidth - 184),
-      y: Math.min(e.clientY, window.innerHeight - 120),
+      x: Math.min(e.clientX, window.innerWidth - 220),
+      y: Math.min(e.clientY, window.innerHeight - 420),
       node: n,
     });
     setMenuShown(true);
@@ -151,6 +160,27 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rootsKey]);
 
+  // 外部变更感知：窗口获得焦点 / 从后台切回时自动刷新文件树 + git 状态。
+  // 节流 2s — 快速切窗口不连发。
+  const lastRefreshAt = useRef(0);
+  useEffect(() => {
+    const throttledRefresh = (): void => {
+      const now = Date.now();
+      if (now - lastRefreshAt.current < 2000) return;
+      lastRefreshAt.current = now;
+      void refresh();
+    };
+    const onVisChange = (): void => {
+      if (document.visibilityState === 'visible') throttledRefresh();
+    };
+    window.addEventListener('focus', throttledRefresh);
+    document.addEventListener('visibilitychange', onVisChange);
+    return () => {
+      window.removeEventListener('focus', throttledRefresh);
+      document.removeEventListener('visibilitychange', onVisChange);
+    };
+  }, [refresh]);
+
   const toggle = (dir: string): void => {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -197,8 +227,36 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
     if (paths.length) void window.cyberslots.fsImport(roots[0]!, paths).then(() => void refresh());
   };
 
+  // 过滤：匹配名称的所有节点 + 所有祖先目录（保持树结构可见）。
+  const filterLower = filter.toLowerCase();
+
+  const filteredPaths = useMemo<Set<string> | null>(() => {
+    if (!filter) return null;
+    const matches = new Set<string>();
+    const walk = (d: string): boolean => {
+      let anyChild = false;
+      for (const n of children[d] ?? []) {
+        if (n.name.toLowerCase().includes(filterLower)) {
+          matches.add(n.path);
+          anyChild = true;
+        }
+        if (n.dir && children[n.path]) {
+          if (walk(n.path)) {
+            matches.add(n.path);
+            anyChild = true;
+          }
+        }
+      }
+      return anyChild;
+    };
+    for (const r of roots) walk(r);
+    return matches;
+  }, [children, roots, filter, filterLower]);
+
   const renderNodes = (dir: string, depth: number): JSX.Element[] =>
-    (children[dir] ?? []).map((n) => {
+    (children[dir] ?? [])
+      .filter((n) => !filteredPaths || filteredPaths.has(n.path))
+      .map((n) => {
       const isActive = !n.dir && activeKey !== null && normKey(n.path) === activeKey;
       const fileCode = !n.dir ? git[n.path] : undefined;
       // 目录级提示：任一后代变更即在右侧显圆点；未展开子节点也照常显
@@ -213,6 +271,8 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
           : dirChanged
             ? 'text-warn/85'
             : 'text-ink-soft';
+      // 搜索模式下包含匹配后代的目录自动展开。
+      const isExpanded = n.dir && (expanded.has(n.path) || (filteredPaths !== null && filteredPaths.has(n.path)));
       return (
         <div key={n.path}>
           <button
@@ -226,14 +286,14 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
               // 非 active 走 hover；不再把 text-ink / text-ink-soft 压按钮上，
               // 否则会覆盖 fileCode/dirChanged 的状态色。
               isActive ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
-            }`}
+            }${cutPath === n.path ? ' opacity-50' : ''}`}
             style={{ paddingLeft: 6 + depth * 14 }}
             title={n.path}
           >
             {n.dir ? (
               <>
-                {expanded.has(n.path) ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
-                {expanded.has(n.path) ? <FolderOpen size={13} className="shrink-0 text-accent/80" /> : <Folder size={13} className="shrink-0 text-accent/80" />}
+                {isExpanded ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
+                {isExpanded ? <FolderOpen size={13} className="shrink-0 text-accent/80" /> : <Folder size={13} className="shrink-0 text-accent/80" />}
               </>
             ) : (
               <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : ''}`} />
@@ -253,7 +313,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
               />
             )}
           </button>
-          {n.dir && expanded.has(n.path) && renderNodes(n.path, depth + 1)}
+          {n.dir && isExpanded && renderNodes(n.path, depth + 1)}
         </div>
       );
     });
@@ -285,6 +345,28 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
         <button onClick={() => void refresh()} title={t('treeRefresh')} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
           <RefreshCw size={12} />
         </button>
+      </div>
+      {/* 搜索过滤 — 顶部固定，不随树滚动 */}
+      <div className="flex items-center gap-1 px-2 pb-1">
+        <div className="relative flex flex-1 items-center">
+          <Search size={12} className="pointer-events-none absolute left-2 text-ink-faint" />
+          <input
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder={t('treeSearch')}
+            className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+          />
+          {filter && (
+            <button
+              onClick={() => setFilter('')}
+              title={t('treeSearchClear')}
+              className="absolute right-1.5 rounded p-0.5 text-ink-faint hover:text-ink"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-1 pb-2">
         {error && <div className="px-2 py-1 text-[11px] text-err">{error}</div>}
@@ -338,9 +420,13 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
         ) : (
           renderNodes(roots[0]!, 0)
         )}
+        {/* 搜索无结果提示 */}
+        {filter && filteredPaths && filteredPaths.size === 0 && (
+          <div className="px-2 py-4 text-center text-[12px] text-ink-faint">{t('treeNoResults')}</div>
+        )}
       </div>
 
-      {/* 节点右键菜单：复制路径 / 复制相对路径 / 在文件管理器中显示（VS Code 同款） */}
+      {/* 节点右键菜单 */}
       {menuOpen &&
         menu &&
         createPortal(
@@ -354,9 +440,79 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
               }}
             />
             <div
-              className={`fixed z-50 min-w-44 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+              className={`fixed z-50 min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
               style={{ left: menu.x, top: menu.y }}
             >
+              {/* ── 1. 在文件管理器中显示 ── */}
+              <button
+                onClick={() => {
+                  void window.cyberslots.openIn('explorer', menu.node.path);
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FolderSearch size={14} className="text-ink-softer" />
+                {t('treeReveal')}
+              </button>
+              {/* ── 2. 通过终端打开 ── */}
+              {onAddTerminal && (
+                <button
+                  onClick={() => {
+                    const cwd = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
+                    onAddTerminal(cwd);
+                    closeMenu();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+                >
+                  <Terminal size={14} className="text-ink-softer" />
+                  {t('treeOpenInTerminal')}
+                </button>
+              )}
+              <div className="mx-2 my-1 h-px bg-line" />
+              {/* ── 3. 添加到对话 ── */}
+              <button
+                onClick={() => {
+                  useChatStore.setState((s) => ({
+                    pendingComposerFiles: {
+                      ...s.pendingComposerFiles,
+                      [sessionId]: [
+                        ...(s.pendingComposerFiles[sessionId] ?? []),
+                        { name: menu.node.name, path: menu.node.path, dir: menu.node.dir },
+                      ],
+                    },
+                  }));
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <MessageSquarePlus size={14} className="text-ink-softer" />
+                {t('treeAddToChat')}
+              </button>
+              <div className="mx-2 my-1 h-px bg-line" />
+              {/* ── 4. 剪切 ── */}
+              <button
+                onClick={() => {
+                  void navigator.clipboard.writeText(menu.node.path);
+                  setCutPath(menu.node.path);
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <Scissors size={14} className="text-ink-softer" />
+                {t('treeCut')}
+              </button>
+              {/* ── 5. 复制 ── */}
+              <button
+                onClick={() => {
+                  void navigator.clipboard.writeText(menu.node.path);
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <ClipboardCopy size={14} className="text-ink-softer" />
+                {t('treeCopy')}
+              </button>
+              {/* ── 6. 复制路径 ── */}
               <button
                 onClick={() => {
                   void navigator.clipboard.writeText(menu.node.path);
@@ -367,6 +523,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
                 <Copy size={14} className="text-ink-softer" />
                 {t('treeCopyPath')}
               </button>
+              {/* ── 7. 复制相对路径 ── */}
               <button
                 onClick={() => {
                   void navigator.clipboard.writeText(relOf(menu.node.path));
@@ -377,15 +534,33 @@ export default function FileTree({ roots, activePath = null, onOpenFile }: Props
                 <Copy size={14} className="text-ink-softer" />
                 {t('treeCopyRelPath')}
               </button>
+              <div className="mx-2 my-1 h-px bg-line" />
+              {/* ── 8. 重命名 ── */}
               <button
                 onClick={() => {
-                  void window.cyberslots.openIn('explorer', menu.node.path);
+                  const newName = window.prompt(t('treeRenamePrompt'), menu.node.name);
+                  if (newName && newName !== menu.node.name) {
+                    void window.cyberslots.fsRename(ownerRoot(menu.node.path, roots), menu.node.path, newName).then(() => void refresh());
+                  }
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
               >
-                <FolderSearch size={14} className="text-ink-softer" />
-                {t('treeReveal')}
+                <Pencil size={14} className="text-ink-softer" />
+                {t('treeRename')}
+              </button>
+              {/* ── 9. 删除 ── */}
+              <button
+                onClick={() => {
+                  if (window.confirm(t('treeDeleteConfirm', { name: menu.node.name }))) {
+                    void window.cyberslots.fsDelete(ownerRoot(menu.node.path, roots), menu.node.path).then(() => void refresh());
+                  }
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-err hover:bg-err/10"
+              >
+                <Trash2 size={14} className="text-err" />
+                {t('treeDelete')}
               </button>
             </div>
           </>,

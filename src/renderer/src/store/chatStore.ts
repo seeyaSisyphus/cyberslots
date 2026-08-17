@@ -215,6 +215,8 @@ interface ChatState {
   /** 会话 → 待右侧变更面板打开的 diff（编辑工具卡点击；nonce 驱动重复点击）。
    *  ChatView 只负责开 changes tab（不清除），WorkspacePanel 消费后清除。 */
   pendingChangePreview: Record<string, { path: string; nonce: number } | undefined>;
+  /** 会话 → 待 Composer 插入的文件引用（FileTree 右键「添加到对话」触发；Composer 消费后清除）。 */
+  pendingComposerFiles: Record<string, Array<{ name: string; path: string; dir?: boolean }>>;
   /** 全局搜索命中后的高亮标记：sessionId + messageId + 搜索关键词。
    *  ChatView 据此滚动到目标消息并高亮匹配文本；消费后清空。 */
   searchHighlight: { sessionId: string; messageId?: string; query: string; nonce: number } | null;
@@ -885,6 +887,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   diffComments: readDiffComments(),
   pendingFilePreview: {},
   pendingChangePreview: {},
+  pendingComposerFiles: {},
   searchHighlight: null,
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
   sidebarSearchOpen: false,
@@ -3231,14 +3234,33 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       syncUsageContextWindow(get, set, sessionId, event.current);
       return;
     case 'modes.update':
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        modes: {
-          current: event.current,
-          available: event.available.length ? event.available : ui.modes.available,
-          planMode: event.planMode,
-        },
-      }));
+      mutateUi(set, sessionId, (ui) => {
+        let { messages } = ui;
+        // plan→build 切换（plan_exit approved / 用户发消息触发）：
+        // 自动标记有 planExitRequestId 的 planDoc 卡为已实施（按钮消失）。
+        if (!event.planMode && ui.modes.planMode) {
+          const needMark = messages.some(
+            (m) => m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented,
+          );
+          if (needMark) {
+            messages = messages.map((m) =>
+              m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented
+                ? { ...m, planImplemented: true }
+                : m,
+            );
+            schedulePersist(get, sessionId);
+          }
+        }
+        return {
+          ...ui,
+          messages,
+          modes: {
+            current: event.current,
+            available: event.available.length ? event.available : ui.modes.available,
+            planMode: event.planMode,
+          },
+        };
+      });
       set((s) => ({
         sessions: s.sessions.map((m) =>
           m.id === sessionId
@@ -3629,6 +3651,17 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
           }
         }
       }
+      // plan.document（opencode plan_exit 拦截）到达即开右侧 md 预览。
+      if (event.type === 'plan.document') {
+        const msgs = get().ui[sessionId]?.messages ?? [];
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i]!;
+          if (m.kind === 'text' && m.planDoc && m.text === event.text) {
+            get().setPlanPreview(sessionId, m.id);
+            break;
+          }
+        }
+      }
       // steer 确认回显（user.echo 携带 messageId）到达 = 引擎真正消费了该
       // 输入 → 移除仍标 steering 的队列项，避免残留「引导中」或二次发送。
       if (event.type === 'user.echo' && event.messageId) {
@@ -3974,6 +4007,24 @@ function foldMessage(
         ...base,
         { kind: 'plan', id: crypto.randomUUID(), turnId: event.turnId, entries: event.entries, createdAt: now },
       ];
+    }
+
+    case 'plan.document': {
+      // opencode plan_exit 拦截产出的计划文档 → 落 planDoc 正文卡。
+      // 同回合去重（模型可能多次 plan_exit）+ collapsePlanDocsPerTurn 保持单卡。
+      const base = endStreaming(messages);
+      if (base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.text)) return base;
+      const doc: UnifiedMessage = {
+        kind: 'text',
+        id: crypto.randomUUID(),
+        turnId: event.turnId,
+        text: event.text,
+        streaming: false,
+        planDoc: true,
+        planExitRequestId: event.questionRequestId,
+        createdAt: now,
+      };
+      return collapsePlanDocsPerTurn([...base, doc], event.turnId).messages;
     }
 
     case 'permission.request': {

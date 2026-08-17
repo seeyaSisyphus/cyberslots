@@ -59,15 +59,6 @@ const readPanelWidth = (): number => {
 const clampPanelWidth = (w: number): number =>
   Math.max(PANEL_MIN, Math.min(PANEL_MAX, window.innerWidth - 420, w));
 
-/** 预览面板（文件预览 / diff 对照）宽度配置 — 与树宽独立管理。 */
-const PREVIEW_LS_KEY = 'cs.previewWidth';
-const PREVIEW_MIN = 280;
-const PREVIEW_MAX = 720;
-const PREVIEW_DEF = 510;
-const readPreviewWidth = (): number => {
-  const saved = Number(localStorage.getItem(PREVIEW_LS_KEY));
-  return Number.isFinite(saved) && saved >= PREVIEW_MIN && saved <= PREVIEW_MAX ? saved : PREVIEW_DEF;
-};
 
 interface Props {
   sessionId: string;
@@ -182,12 +173,15 @@ export default function RightDock({
 
   // 面板宽度状态（所有 tab 统一）：拖动中直接改 state（无过渡），松手持久化。
   const [panelWidth, setPanelWidth] = useState<number>(readPanelWidth);
-  // 预览面板宽度（文件预览 / diff 对照）独立管理 — 仅文件/变更面板有此分栏。
-  const [previewWidth, setPreviewWidth] = useState(readPreviewWidth);
-  // WorkspacePanel 报告当前是否有预览面板打开 — 决定左缘把手控制对象。
+  const drag = useRef<{ startX: number; startW: number } | null>(null);
+  // 预览面板打开时 WorkspacePanel 通知 RightDock，让 dock 额外加宽 PREVIEW_BONUS，
+  // 给预览面板更多显示空间；关闭时恢复。对话区只临时少让 PREVIEW_BONUS 的宽度。
+  const PREVIEW_BONUS = 200;
   const [wsHasPreview, setWsHasPreview] = useState(false);
   const handlePreviewOpen = useCallback((open: boolean) => setWsHasPreview(open), []);
-  const drag = useRef<{ target: 'panel' | 'preview'; startX: number; startW: number } | null>(null);
+  // 传给 WorkspacePanel 的有效树宽：预览打开时在 panelWidth 基础上加 PREVIEW_BONUS，
+  // WorkspacePanel 内部计算 effectiveTreeWidth + effectivePreviewWidth = 此值。
+  const wsPanelWidth = isPanelTab && wsHasPreview ? panelWidth + PREVIEW_BONUS : panelWidth;
 
   // 网页调试模式（chatStore.dockFocus）：进入时记住当前面板宽度并拉到「窗口宽 - 420」，
   // 退出时按记忆恢复；localStorage 里的用户宽度全程不动。
@@ -297,38 +291,20 @@ export default function RightDock({
 
   return (
     <div className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-bg-panel/60">
-      {/* 左缘拖拽把手 — 文件/变更面板且有预览打开时控制预览宽度，否则控制全局面板宽度 */}
+      {/* 左缘拖拽把手 — 始终控制全局面板宽度（所有 tab 共享） */}
       <div
         onPointerDown={(e) => {
-          // 文件/变更面板且有预览面板打开 → 拖拽控制预览宽度
-          if (isPanelTab && wsHasPreview) {
-            drag.current = { target: 'preview', startX: e.clientX, startW: previewWidth };
-          } else {
-            // 其余情况统一调整所有 tab 共享的面板宽度（切换 tab 不跳宽）
-            drag.current = { target: 'panel', startX: e.clientX, startW: panelWidth };
-          }
+          drag.current = { startX: e.clientX, startW: panelWidth };
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
         }}
         onPointerMove={(e) => {
           const d = drag.current;
           if (!d) return;
-          if (d.target === 'preview') {
-            const w = Math.min(PREVIEW_MAX, Math.max(PREVIEW_MIN, d.startW + (d.startX - e.clientX)));
-            setPreviewWidth(w);
-          } else {
-            const w = clampPanelWidth(d.startW + (d.startX - e.clientX));
-            setPanelWidth(w);
-          }
+          setPanelWidth(clampPanelWidth(d.startW + (d.startX - e.clientX)));
         }}
         onPointerUp={() => {
-          const d = drag.current;
-          if (!d) return;
           drag.current = null;
-          if (d.target === 'preview') {
-            localStorage.setItem(PREVIEW_LS_KEY, String(previewWidth));
-          } else {
-            localStorage.setItem(PANEL_LS_KEY, String(panelWidth));
-          }
+          localStorage.setItem(PANEL_LS_KEY, String(panelWidth));
         }}
         className="absolute inset-y-0 left-0 z-30 w-1 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
       />
@@ -471,17 +447,12 @@ export default function RightDock({
             sessionId={sessionId}
             roots={termFolders.length ? termFolders : [meta.cwd]}
             tab={activeTab as PanelTab}
-            treeWidth={panelWidth}
-            previewWidth={previewWidth}
+            treeWidth={wsPanelWidth}
             changes={changes}
             changesLoading={changesLoading}
             changesNonce={changesNonce}
             onRefreshChanges={() => setChangesNonce((n) => n + 1)}
-            onTreeWidthChange={(w) => {
-              const clamped = clampPanelWidth(w);
-              setPanelWidth(clamped);
-              localStorage.setItem(PANEL_LS_KEY, String(clamped));
-            }}
+            onAddTerminal={onAddTerminal}
             onPreviewOpen={handlePreviewOpen}
           />
         )}

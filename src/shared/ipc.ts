@@ -23,10 +23,12 @@ import type {
   OmpCatalog,
   OmpQuota,
   PermissionMode,
+  PricingSourceEntry,
   PromptOrigin,
   ProviderQuotaInfo,
   QueuedMessage,
   SessionMeta,
+  SessionUsageCost,
   SlashCommandInfo,
   UnifiedMessage,
   ManagedSkillEntry,
@@ -40,7 +42,7 @@ import type {
   WindowAppearance,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
-import type { WebAnnotationEvent, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
+import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
   // renderer → main (invoke/handle)
@@ -106,7 +108,9 @@ export const IPC = {
   storageShadowGc: 'storage:shadow-gc',
   titleGenerate: 'title:generate',
   usageStats: 'usage:stats',
+  sessionUsageCost: 'usage:session-cost',
   providerQuota: 'usage:provider-quota',
+  pricingTable: 'pricing:table',
   engineConfigsGet: 'engine-configs:get',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
@@ -137,6 +141,8 @@ export const IPC = {
   fsImport: 'fs:import',
   fsIsDir: 'fs:is-dir',
   fsResolve: 'fs:resolve',
+  fsRename: 'fs:rename',
+  fsDelete: 'fs:delete',
   openIn: 'sys:open-in',
   openersDetect: 'sys:openers-detect',
   attachmentSaveTemp: 'attachment:save-temp',
@@ -216,6 +222,14 @@ export const IPC = {
   webUrlRemove: 'web:url-remove',
   webUrlProbe: 'web:url-probe',
   webThemeSync: 'web:theme-sync',
+  // Chrome 数据导入（历史 → 地址栏建议；书签 → 内置浏览器书签条）
+  webChromeProfiles: 'web:chrome-profiles',
+  webChromeImport: 'web:chrome-import',
+  webChromeHistory: 'web:chrome-history',
+  webChromeHistoryRemove: 'web:chrome-history-remove',
+  webBookmarkList: 'web:bookmark-list',
+  webBookmarkAdd: 'web:bookmark-add',
+  webBookmarkRemove: 'web:bookmark-remove',
   // 调试抽屉（console/network 捕获、localStorage、DOM 拾取）
   webDebugSnapshot: 'web:debug-snapshot',
   webDebugWatch: 'web:debug-watch',
@@ -724,9 +738,14 @@ export interface CyberSlotsApi {
   titleGenerate(text: string): Promise<string | null>;
   /** 用量统计：主进程扫描各会话 turn_end 统计行按时间桶聚合。 */
   usageStats(query: UsageStatsQuery): Promise<UsageStatsResult>;
+  /** 单个会话累计估算费用：与 usageStats 同费率口径；fork / 切引擎复制的
+   *  历史 turn_end 行一并计入，因此历史费用不会丢。 */
+  sessionUsageCost(sessionId: string): Promise<SessionUsageCost>;
   /** 供应商余量/余额（kimi/minimax token plan、deepseek 余额）；只返回
    *  本地配置里探到 key 的供应商，主进程代查带缓存（force = 跳过缓存）。 */
   providerQuota(force?: boolean): Promise<ProviderQuotaInfo[]>;
+  /** 当前生效费率表（含来源标记 user/online/builtin）— 设置页费率管理用。 */
+  pricingTable(): Promise<PricingSourceEntry[]>;
   /** CLI 配置只读快照（~/.kimi-code、~/.codex）+ 路由可用性。
    *  force = 跳过主进程短 TTL 缓存；选择器展开等非显式场景不传。 */
   engineConfigsGet(force?: boolean): Promise<EngineConfigsSnapshot>;
@@ -781,6 +800,10 @@ export interface CyberSlotsApi {
   fsIsDir(path: string): Promise<boolean>;
   /** AI 提及的路径 → 工作区内真实存在的文件绝对路径（cwd 直拼失败时全树模糊定位）；找不到返回 null。 */
   fsResolve(root: string, rawPath: string): Promise<string | null>;
+  /** Rename/move a file or directory within the workspace boundary. */
+  fsRename(root: string, oldPath: string, newName: string): Promise<string>;
+  /** Delete a file or empty directory within the workspace boundary. Returns true if deleted. */
+  fsDelete(root: string, path: string): Promise<boolean>;
   openIn(target: OpenTarget, path: string): Promise<void>;
   /** 探测「外部打开」目标程序的本机可用性（VS Code / Cursor / Antigravity / Git Bash）；进程级缓存。 */
   openersDetect(force?: boolean): Promise<OpenerAvailability>;
@@ -902,6 +925,18 @@ export interface CyberSlotsApi {
   webUrlRemove(root: string, url: string): Promise<WebUrlPoolEntry[]>;
   /** 探活：dev server 是否仍在（~1.5s 超时；失败 = 标灰提示）。 */
   webUrlProbe(url: string): Promise<boolean>;
+  // --- Chrome 数据导入 / 内置浏览器书签 ---
+  /** 枚举本机可导入的 Chrome/Edge profiles（Default / Profile N）。 */
+  webChromeProfiles(): Promise<WebChromeProfile[]>;
+  /** 一次性显式导入；历史与书签独立，单项失败不阻断另一项。 */
+  webChromeImport(req: WebChromeImportRequest): Promise<WebChromeImportResult>;
+  /** 已导入的 Chrome 历史建议（全局，按最近访问排序）。 */
+  webChromeHistory(): Promise<WebChromeHistoryEntry[]>;
+  webChromeHistoryRemove(url: string): Promise<WebChromeHistoryEntry[]>;
+  /** 书签列表（全局；用户星标 + Chrome 导入）。 */
+  webBookmarkList(): Promise<WebBookmark[]>;
+  webBookmarkAdd(url: string, title: string): Promise<WebBookmark[]>;
+  webBookmarkRemove(id: string): Promise<WebBookmark[]>;
   /** 主题背景色同步（view 加载前/导航中空白区跟随主题）。 */
   webThemeSync(mode: 'light' | 'dark'): Promise<void>;
   /** 调试抽屉：console/network 全量缓冲快照。 */

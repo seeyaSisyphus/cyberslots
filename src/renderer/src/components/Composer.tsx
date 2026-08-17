@@ -753,6 +753,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     for (const it of items) chipRef.current?.insertFileChip(it.name, it.path, it.dir);
   };
 
+  // FileTree 右键「添加到对话」→ store 信号 → 自动插入行内文件胶囊。
+  const pendingComposerFiles = useChatStore((s) => s.pendingComposerFiles[sessionId]);
+  useEffect(() => {
+    if (!pendingComposerFiles?.length) return;
+    for (const it of pendingComposerFiles) chipRef.current?.insertFileChip(it.name, it.path, it.dir);
+    useChatStore.setState((s) => ({ pendingComposerFiles: { ...s.pendingComposerFiles, [sessionId]: [] } }));
+  }, [pendingComposerFiles, sessionId]);
+
   const addFiles = (fileList: File[]): void => {
     const imgs: Attachment[] = [];
     const refs: Array<{ name: string; path: string }> = [];
@@ -1698,15 +1706,18 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
   //  provider 标题优先 OMP_PROVIDER_LABELS，回落 catalog.providerName ?? provider。
   //  ⚠️ 必须位于下方早期 return 之前——hook 数量跨渲染必须恒定，否则切引擎时
   //  模型列表短暂为空走 return 分支会触发 "Rendered fewer hooks than expected"。
-  const ompGroups = useMemo(() => {
-    if (!isOmp || !ompCatalog) return null;
-    const out = new Map<string, string[]>();
-    for (const slug of available) {
-      const entry = ompCatalog.models.find((m) => m.slug === slug);
-      const pid = entry?.provider ?? '';
-      const list = out.get(pid) ?? [];
-      list.push(slug);
-      out.set(pid, list);
+	const ompGroups = useMemo(() => {
+		if (!isOmp || !ompCatalog) return null;
+		const out = new Map<string, string[]>();
+		for (const slug of available) {
+			const entry = ompCatalog.models.find((m) => m.slug === slug);
+			// 目录缺条目（扩展模型超时未拉全时 ACP 已推送）→ 从 slug 前缀兜底
+			// provider，保证 codebuddy/... 这类条目也能落进正确的分组标题。
+			const pid =
+				entry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')).toLowerCase() : '');
+			const list = out.get(pid) ?? [];
+			list.push(slug);
+			out.set(pid, list);
     }
     return out;
   }, [isOmp, ompCatalog, available]);

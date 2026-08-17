@@ -5,6 +5,10 @@
  * a separate preview panel to the LEFT of the tree (item 9) so the
  * tree stays visible while reading code. Tab 栏已上移到 RightDock 的
  * 统一标签栏（与终端/sidechat 并列），本组件只渲染内容区。
+ *
+ * 当预览/diff 面板打开时，文件树自动收窄到 treePreviewWidth（默认 200px，
+ * 持久化），预览面板填满剩余空间，总 dock 宽不变，对话区不被挤压。
+ * 关闭预览后树宽恢复到 panelWidth（= treeWidth prop）。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -21,24 +25,37 @@ import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { changeStatCh, DiffStat } from '../changeStats';
 
+/** 预览打开时文件树的最小可见宽度（px）。 */
+const TREE_MINI_MIN = 120;
+/** 预览打开时文件树的最大可接受宽度（px）。 */
+const TREE_MINI_MAX = 320;
+/** 预览打开时文件树宽度的默认值（px）。 */
+const TREE_MINI_DEF = 200;
+const TREE_MINI_LS_KEY = 'cs.treeWidthPreview';
+/** 预览面板最小宽度（与 RightDock PREVIEW_MIN 保持一致）。 */
+const PREVIEW_MIN = 280;
+
+const readTreeMiniWidth = (): number => {
+  const v = parseInt(localStorage.getItem(TREE_MINI_LS_KEY) ?? '', 10);
+  return isNaN(v) ? TREE_MINI_DEF : Math.max(TREE_MINI_MIN, Math.min(TREE_MINI_MAX, v));
+};
+
 interface Props {
   sessionId: string;
   /** workspace 全部根目录（首个为 primary）；普通项目为单元素。 */
   roots: string[];
   /** Controlled tab — owned by RightDock's unified tab bar. */
   tab: PanelTab;
-  /** 文件树列宽 — 由 RightDock 统一管理。 */
+  /** 文件树列宽 / 整个 workspace 面板宽度 — 由 RightDock 统一管理。 */
   treeWidth: number;
-  /** 文件预览 / diff 对照面板宽度 — 由 RightDock 统一管理（dock 左缘把手拖拽）。 */
-  previewWidth: number;
   changes: SessionChangeEntry[];
   changesLoading: boolean;
   changesNonce: number;
   /** 接受/回退后触发变更清单重取（nonce+1，由 RightDock 持有）。 */
   onRefreshChanges: () => void;
-  /** 拖拽调整文件树宽度（内部把手）。 */
-  onTreeWidthChange: (w: number) => void;
-  /** 通知 RightDock 当前是否有预览面板打开。 */
+  /** 新开终端 tab（文件树右键「通过终端打开」）。 */
+  onAddTerminal?: (cwd: string) => void;
+  /** 通知 RightDock 当前是否有预览面板打开（控制 dock 额外加宽）。 */
   onPreviewOpen: (open: boolean) => void;
 }
 
@@ -46,19 +63,30 @@ export type PanelTab = 'files' | 'changes';
 
 // 变更清单改由主进程台账（ChangeTracker）驱动，条目类型 = SessionChangeEntry。
 
-export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previewWidth, changes, changesLoading, changesNonce, onRefreshChanges, onTreeWidthChange, onPreviewOpen }: Props): JSX.Element {
+export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal, onPreviewOpen }: Props): JSX.Element {
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [openFileLine, setOpenFileLine] = useState<number | undefined>(undefined);
   // external = 编辑工具卡点击打开的 diff：文件可能尚未进变更清单（拉取延迟），
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
   const [openDiff, setOpenDiff] = useState<{ path: string; external: boolean; accepted?: boolean } | null>(null);
 
-  // 预览与树之间的拖拽把手 — 控制文件树宽度。
+  // 预览打开时文件树的收窄宽度（持久化，可通过中间把手拖拽调整）。
+  const [treePreviewWidth, setTreePreviewWidth] = useState<number>(readTreeMiniWidth);
+  // 拖拽状态：中间把手控制 treePreviewWidth。
   const treeDrag = useRef<{ startX: number; startW: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
 
-  // 通知 RightDock 当前是否有预览面板打开（影响左缘把手行为）。
   const hasPreview = !!(openDiff || openFile);
   useEffect(() => { onPreviewOpen(hasPreview); }, [hasPreview, onPreviewOpen]);
+
+  // 当预览打开时：树宽收窄为 treePreviewWidth，预览填满剩余空间。
+  // 当预览关闭时：树宽恢复为 treeWidth（= panelWidth）。
+  const effectiveTreeWidth = hasPreview
+    ? Math.min(treePreviewWidth, Math.max(0, treeWidth - PREVIEW_MIN - 1))
+    : treeWidth;
+  const effectivePreviewWidth = hasPreview
+    ? Math.max(PREVIEW_MIN, treeWidth - effectiveTreeWidth - 1)
+    : 0;
 
   // AI 正文文件 chip 点击信号：打开该文件预览并消费清除（ChatView 只负责
   // 开 files tab 不清除 — 保证点击时 dock 未挂载也能在挂载后落地）。
@@ -111,10 +139,10 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
 
   return (
     <>
-      {/* 左侧详情面板：变更行 → diff 对照；文件树 → 只读预览（树保持可见） */}
-      {(openDiff || openFile) && (
+      {/* 左侧详情面板：变更行 → diff 对照；文件树 → 只读预览（树保持可见但收窄） */}
+      {hasPreview && (
         <>
-          <aside className="flex min-h-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30" style={{ width: previewWidth }}>
+          <aside className="flex min-h-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30" style={{ width: effectivePreviewWidth }}>
             {openDiff ? (
               <DiffView
                 sessionId={sessionId}
@@ -130,32 +158,43 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, previ
               <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFileLine} onClose={() => setOpenFile(null)} />
             )}
           </aside>
-          {/* 预览与树之间的拖拽把手 — 控制文件树宽度 */}
+          {/* 预览与树之间的拖拽把手 — 调整树收窄宽度 */}
           <div
             onPointerDown={(e) => {
-              treeDrag.current = { startX: e.clientX, startW: treeWidth };
+              treeDrag.current = { startX: e.clientX, startW: treePreviewWidth };
+              setDragging(true);
               (e.target as HTMLElement).setPointerCapture(e.pointerId);
             }}
             onPointerMove={(e) => {
               const d = treeDrag.current;
               if (!d) return;
               // 向右拖 → 树变窄；向左拖 → 树变宽
-              onTreeWidthChange(d.startW + (d.startX - e.clientX));
+              const next = Math.max(TREE_MINI_MIN, Math.min(TREE_MINI_MAX, d.startW + (d.startX - e.clientX)));
+              setTreePreviewWidth(next);
             }}
             onPointerUp={() => {
               treeDrag.current = null;
+              setDragging(false);
+              localStorage.setItem(TREE_MINI_LS_KEY, String(treePreviewWidth));
             }}
             className="w-1 shrink-0 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
           />
         </>
       )}
 
-      <aside className="flex min-h-0 shrink-0 flex-col bg-bg-panel/60" style={{ width: treeWidth }}>
+      {/* 文件树：无预览时占满 treeWidth；有预览时收窄到 effectiveTreeWidth，平滑过渡 */}
+      <aside
+        className="flex min-h-0 shrink-0 flex-col bg-bg-panel/60"
+        style={{
+          width: effectiveTreeWidth,
+          transition: dragging ? 'none' : 'width 0.15s ease-out',
+        }}
+      >
         {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画
             （FileTree/ChangesList 本就随三元切换卸载重挂，动画不引入额外状态损失） */}
         <div key={tab} className="panel-in h-full min-h-0">
           {tab === 'files' ? (
-            <FileTree roots={roots} activePath={activePath} onOpenFile={(p) => { setOpenDiff(null); setOpenFile(p); }} />
+            <FileTree roots={roots} activePath={activePath} onOpenFile={(p) => { setOpenDiff(null); setOpenFile(p); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
           ) : (
             <ChangesList
               changes={changes}

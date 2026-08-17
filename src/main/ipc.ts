@@ -35,12 +35,13 @@ import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
-import { detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, listTree, openIn, readFilePreview, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
+import { deleteEntry, detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, listTree, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
 import { trustService } from './trust/trustService';
 import { getProviderQuotas } from './usage/providerQuota';
+import { effectivePricingTable, setPricingExcluded, setUserPricing } from './usage/pricing';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
 import { setMainLang } from './i18n';
@@ -65,12 +66,14 @@ function handle(channel: string, fn: IpcHandler): void {
   });
 }
 
-/** engineConfigsGet 的短 TTL 结果缓存 — 配置读取 + CLI 版本探测全同步，
- *  频繁展开选择器时不能让主进程事件循环反复被 spawnSync 占住。 */
+/** engineConfigsGet 的短 TTL 结果缓存 — 配置读取 + CLI 版本探测改走异步
+ *  spawn（见 readEngineConfigs），主进程事件循环不再被 spawnSync 占住。 */
 let engineConfigsCache: { at: number; claudeCliPath: string; snap: EngineConfigsSnapshot } | null = null;
+let engineConfigsLoading: Promise<EngineConfigsSnapshot> | null = null;
+let engineConfigsLoadingPath = '';
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
 
-function readEngineConfigsCached(force: boolean, claudeCliPath: string): EngineConfigsSnapshot {
+function readEngineConfigsCached(force: boolean, claudeCliPath: string): Promise<EngineConfigsSnapshot> {
   const now = Date.now();
   if (
     !force &&
@@ -78,11 +81,26 @@ function readEngineConfigsCached(force: boolean, claudeCliPath: string): EngineC
     engineConfigsCache.claudeCliPath === claudeCliPath &&
     now - engineConfigsCache.at < ENGINE_CONFIGS_CACHE_TTL
   ) {
-    return engineConfigsCache.snap;
+    return Promise.resolve(engineConfigsCache.snap);
   }
-  const snap = readEngineConfigs({ claudeCliPath });
-  engineConfigsCache = { at: now, claudeCliPath, snap };
-  return snap;
+  // 非 force 的并发请求汇合到同一次读取；force（设置页「刷新」）始终新读。
+  if (!force && engineConfigsLoading && engineConfigsLoadingPath === claudeCliPath) {
+    return engineConfigsLoading;
+  }
+  const loaded = readEngineConfigs({ claudeCliPath }).then((snap) => {
+    engineConfigsCache = { at: Date.now(), claudeCliPath, snap };
+    return snap;
+  });
+  if (!force) {
+    engineConfigsLoading = loaded;
+    engineConfigsLoadingPath = claudeCliPath;
+  }
+  return loaded.finally(() => {
+    if (engineConfigsLoading === loaded) {
+      engineConfigsLoading = null;
+      engineConfigsLoadingPath = '';
+    }
+  });
 }
 
 export function registerIpc(
@@ -208,10 +226,15 @@ export function registerIpc(
   );
 
   handle(IPC.settingsGet, () => settings.get());
+  // 用户费率覆盖/排除注入费率模块（启动初始 + 每次变更）— 估算与设置页表同步生效。
+  setUserPricing(settings.get().userPricing);
+  setPricingExcluded(settings.get().pricingExcluded);
   handle(IPC.visionTest, () => vision.testConnection());
   handle(IPC.settingsSet, (_e, patch: Partial<AppSettings>) => {
     const next = settings.set(patch);
     setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
+    if (patch.userPricing !== undefined) setUserPricing(next.userPricing);
+    if (patch.pricingExcluded !== undefined) setPricingExcluded(next.pricingExcluded);
     pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）
     if (patch.openAtLogin !== undefined) setLoginItemEnabled(next.openAtLogin === true);
     if (patch.zoomFactor !== undefined) setZoomFactor(next.zoomFactor ?? 1, settings);
@@ -259,12 +282,15 @@ export function registerIpc(
   handle(IPC.titleGenerate, (_e, text: string) => generateTitle(settings.get().titleGen, text));
   // 用量统计 — 扫描各会话消息文件的 turn_end 统计行按时间桶聚合。
   handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStats(query));
+  // 会话顶栏累计费用：与该会话 usageRows 同口径（fork/切引擎历史自然保留）。
+  handle(IPC.sessionUsageCost, (_e, sessionId: string) => sessions.sessionUsageCost(sessionId));
   // 供应商套餐余量/余额 — key 只在主进程使用，结果不含任何密钥。
   handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force));
+  // 当前生效费率表（含来源标记）— 设置页费率管理展示。
+  handle(IPC.pricingTable, () => effectivePricingTable());
   // CLI 配置只读快照 — key 从不跨进 renderer（只有 hasKey 标记）。
-  // 短 TTL 结果缓存：选择器每次展开都会调这里，读多份 CLI 配置 + 版本
-  // 探测对主进程事件循环是同步阻塞（spawnSync 实测单次 1~2s）。展开等
-  // 非显式场景复用缓存；设置页显式「刷新」传 force 跳过缓存。
+  // 短 TTL 结果缓存：选择器每次展开都会调这里；版本/auth 探测走异步 spawn，
+  // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
   handle(IPC.engineConfigsGet, (_e, force?: boolean) => readEngineConfigsCached(!!force, settings.get().claudeCliPath ?? ''));
   // 引擎兼容性审计快照（设置页诊断卡首次打开时拉取；增量走推送）。
   handle(IPC.compatAuditGet, () => compatAudit.snapshot());
@@ -346,6 +372,8 @@ export function registerIpc(
   handle(IPC.fsImport, (_e, root: string, srcPaths: string[]) => importPaths(root, srcPaths));
   handle(IPC.fsIsDir, (_e, path: string) => isDirectory(path));
   handle(IPC.fsResolve, (_e, root: string, rawPath: string) => resolveWorkspaceFile(root, rawPath));
+  handle(IPC.fsRename, (_e, root: string, oldPath: string, newName: string) => renameEntry(root, oldPath, newName));
+  handle(IPC.fsDelete, (_e, root: string, path: string) => deleteEntry(root, path));
   handle(IPC.openIn, (_e, target: OpenTarget, path: string) => openIn(target, path));
   handle(IPC.openersDetect, (_e, force?: boolean) => detectOpeners(force));
   handle(IPC.attachmentSaveTemp, (_e, bytes: Uint8Array, ext: string) => saveTempAttachment(bytes, ext));

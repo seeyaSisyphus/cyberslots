@@ -6,7 +6,7 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { cp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { cp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep, extname, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
@@ -437,4 +437,41 @@ function assertInside(root: string, target: string): void {
   if (rel.startsWith('..') || (rel.includes('..' + sep))) {
     throw new Error(L(`路径越界，拒绝访问工作区之外：${target}`, `Path escapes the workspace, access denied: ${target}`));
   }
+}
+
+/** Rename (or move) a file/directory. newName is the new basename only.
+ *  Returns the new absolute path. Boundary-checked to root. */
+export async function renameEntry(root: string, oldPath: string, newName: string): Promise<string> {
+  const resolvedOld = resolve(oldPath);
+  assertInside(root, resolvedOld);
+  // newName must be a plain filename — no path separators
+  if (newName.includes('/') || newName.includes('\\') || newName === '.' || newName === '..') {
+    throw new Error(L('无效的文件名', 'Invalid file name'));
+  }
+  const newPath = join(dirname(resolvedOld), newName);
+  assertInside(root, newPath);
+  // Check target doesn't already exist
+  try {
+    await stat(newPath);
+    throw new Error(L(`目标已存在：${newName}`, `Target already exists: ${newName}`));
+  } catch (e: unknown) {
+    if (e instanceof Error && 'code' in e && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+  }
+  await rename(resolvedOld, newPath);
+  log.info('fs', 'renamed', { from: resolvedOld, to: newPath });
+  return newPath;
+}
+
+/** Delete a file or directory (recursive). Boundary-checked to root. */
+export async function deleteEntry(root: string, path: string): Promise<boolean> {
+  const resolved = resolve(path);
+  assertInside(root, resolved);
+  // Don't allow deleting the root itself
+  const rel = relative(realpathResolved(root), realpathResolved(resolved));
+  if (!rel || rel === '.') {
+    throw new Error(L('不能删除工作区根目录', 'Cannot delete the workspace root'));
+  }
+  await rm(resolved, { recursive: true });
+  log.info('fs', 'deleted', { path: resolved });
+  return true;
 }
