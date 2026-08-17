@@ -14,6 +14,7 @@ import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
+import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { useChatStore } from '../../store/chatStore';
 
 interface Props {
@@ -75,6 +76,10 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
   const [filter, setFilter] = useState('');
   // 剪切标记（仅路径高亮用，未来 paste 可扩展）。
   const [cutPath, setCutPath] = useState<string | null>(null);
+  // 内联重命名：正在编辑的节点路径（仅一个节点同时可编辑）。
+  const [editingPath, setEditingPath] = useState<string | null>(null);
+  // 删除确认弹窗：记录待删除的节点。
+  const [deleteTarget, setDeleteTarget] = useState<FsNode | null>(null);
 
   // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
   const [menu, setMenu] = useState<{ x: number; y: number; node: FsNode } | null>(null);
@@ -276,10 +281,10 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
       return (
         <div key={n.path}>
           <button
-            draggable
+            draggable={editingPath !== n.path}
             onDragStart={(e) => onNodeDragStart(e, n)}
-            onClick={() => (n.dir ? toggle(n.path) : onOpenFile(n.path))}
-            onDoubleClick={() => !n.dir && onOpenFile(n.path)}
+            onClick={() => editingPath !== n.path && (n.dir ? toggle(n.path) : onOpenFile(n.path))}
+            onDoubleClick={() => editingPath !== n.path && !n.dir && onOpenFile(n.path)}
             onContextMenu={(e) => openMenu(e, n)}
             className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[12.5px] ${
               // 文字色由内部 nameColor span 接管：active 仅给背景 / 字重；
@@ -298,9 +303,45 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
             ) : (
               <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : ''}`} />
             )}
-            {/* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink-soft */}
-            <span className={`min-w-0 flex-1 truncate ${nameColor}`}>{n.name}</span>
-            {!n.dir && fileCode && (
+            {/* 内联重命名模式 — 文件名变为 input */}
+            {editingPath === n.path ? (
+              <input
+                autoFocus
+                defaultValue={n.name}
+                onFocus={(e) => {
+                  // VS Code 风格：选中文件名不含扩展名部分，目录全选。
+                  const val = e.target.value;
+                  const dot = n.dir ? -1 : val.lastIndexOf('.');
+                  e.target.setSelectionRange(0, dot > 0 ? dot : val.length);
+                }}
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    // Escape 取消 — 阻止 blur 提交（标记已取消）。
+                    (e.target as HTMLInputElement).dataset.cancelled = '1';
+                    setEditingPath(null);
+                    return;
+                  }
+                  if (e.key === 'Enter') {
+                    // Enter 确认 — 通过 blur 单一出口提交，避免双重调用。
+                    (e.target as HTMLInputElement).blur();
+                  }
+                }}
+                onBlur={(e) => {
+                  if (e.target.dataset.cancelled) return;
+                  const newName = e.target.value.trim();
+                  if (newName && newName !== n.name) {
+                    void window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName).then(() => void refresh());
+                  }
+                  setEditingPath(null);
+                }}
+                className="min-w-0 flex-1 rounded border border-accent bg-bg-input px-1 py-0 text-[12.5px] text-ink outline-none"
+              />
+            ) : (
+              /* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink-soft */
+              <span className={`min-w-0 flex-1 truncate ${nameColor}`}>{n.name}</span>
+            )}
+            {editingPath !== n.path && !n.dir && fileCode && (
               <span className={`shrink-0 font-mono text-[10px] font-bold ${fileStatusColor(fileCode) || 'text-ink-faint'}`}>
                 {fileCode}
               </span>
@@ -538,10 +579,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
               {/* ── 8. 重命名 ── */}
               <button
                 onClick={() => {
-                  const newName = window.prompt(t('treeRenamePrompt'), menu.node.name);
-                  if (newName && newName !== menu.node.name) {
-                    void window.cyberslots.fsRename(ownerRoot(menu.node.path, roots), menu.node.path, newName).then(() => void refresh());
-                  }
+                  setEditingPath(menu.node.path);
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
@@ -552,9 +590,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
               {/* ── 9. 删除 ── */}
               <button
                 onClick={() => {
-                  if (window.confirm(t('treeDeleteConfirm', { name: menu.node.name }))) {
-                    void window.cyberslots.fsDelete(ownerRoot(menu.node.path, roots), menu.node.path).then(() => void refresh());
-                  }
+                  setDeleteTarget(menu.node);
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-err hover:bg-err/10"
@@ -566,6 +602,79 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
           </>,
           document.body,
         )}
+      {/* 删除确认弹窗 — 自绘主题化模态 */}
+      <DeleteConfirmModal
+        target={deleteTarget}
+        onConfirm={() => {
+          if (!deleteTarget) return;
+          void window.cyberslots.fsDelete(ownerRoot(deleteTarget.path, roots), deleteTarget.path).then(() => void refresh());
+          setDeleteTarget(null);
+        }}
+        onClose={() => setDeleteTarget(null)}
+      />
     </div>
+  );
+}
+
+/** 删除确认弹窗 — 主题化自绘模态，替代 window.confirm。 */
+function DeleteConfirmModal({
+  target,
+  onConfirm,
+  onClose,
+}: {
+  target: FsNode | null;
+  onConfirm: () => void;
+  onClose: () => void;
+}): JSX.Element | null {
+  const t = useT();
+  const { mounted, stage } = useOverlayTransition(target !== null, MODAL_DURATION);
+  useEscClose(target !== null, onClose);
+
+  // 离场动画期间 target 已被置 null，缓存最后一个 target 避免动画中闪空。
+  const lastTarget = useRef<FsNode | null>(null);
+  if (target) lastTarget.current = target;
+  const display = target ?? lastTarget.current;
+
+  if (!mounted || !display) return null;
+
+  return createPortal(
+    <div
+      className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      onClick={onClose}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className={`w-[360px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+      >
+        <div className="mb-3 flex items-center justify-between">
+          <span className="text-sm font-semibold">{t('treeDelete')}</span>
+          <button
+            onClick={onClose}
+            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="text-ui leading-6 text-ink-soft">
+          {t('treeDeleteConfirm', { name: display.name })}
+        </div>
+        <div className="mt-1 text-[12px] text-ink-faint">{t('treeDeleteWarn')}</div>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            onClick={onClose}
+            className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+          >
+            {t('cancel')}
+          </button>
+          <button
+            onClick={() => { onConfirm(); onClose(); }}
+            className="rounded-lg bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+          >
+            {t('treeDelete')}
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
