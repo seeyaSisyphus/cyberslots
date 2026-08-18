@@ -288,6 +288,17 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setTimeoutDraft(String(next));
     if (next !== timeoutMin) commit({ engineTurnTimeoutMin: next });
   };
+  // 代码折叠行数阈值：超过该行数的代码块自动折叠；0 = 不折叠。非法/空输入回退默认 20。
+  const collapseLines = settings.codeCollapseThreshold ?? 20;
+  const [collapseDraft, setCollapseDraft] = useState(String(collapseLines));
+  useEffect(() => setCollapseDraft(String(collapseLines)), [collapseLines]);
+  const saveCollapse = (): void => {
+    const raw = collapseDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(0, Math.min(200, n)) : 20;
+    setCollapseDraft(String(next));
+    if (next !== collapseLines) commit({ codeCollapseThreshold: next });
+  };
   return (
     <div className="space-y-7">
       <Section title={t('language')}>
@@ -390,6 +401,19 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
+      </Section>
+      <Section title={t('codeCollapseThreshold')}>
+        <div className="flex items-center gap-2">
+          <input
+            value={collapseDraft}
+            inputMode="numeric"
+            onChange={(e) => setCollapseDraft(e.target.value)}
+            onBlur={saveCollapse}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+          />
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('codeCollapseThresholdHint')}</p>
       </Section>
     </div>
   );

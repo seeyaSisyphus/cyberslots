@@ -115,6 +115,10 @@ interface ChatState {
   /** 正在创建的会话引擎 — 落地页据此显示「正在启动 X」。creating 是全局标记，
    *  创建也可能来自侧栏 EnginePick，不能读落地页本地的引擎选择（曾因此选 codex 显示 kimi）。 */
   creatingEngine: EngineId | null;
+  /** 「切换引擎继续聊」在途目标（forkToEngine 单飞锁）。切换需要回放/转写历史，
+   *  可能耗时数秒；EngineBadge 据此显示进行中并挡住重复点击，避免每次点击都
+   *  创建一个新引擎分支。与 creating 区分：侧栏建会话等操作也会置 creating。 */
+  engineSwitch: { sessionId: string; engine: EngineId } | null;
   settings: AppSettings | null;
   settingsOpen: boolean;
   swarmBoost: boolean;
@@ -847,6 +851,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activeSessionId: null,
   creating: false,
   creatingEngine: null,
+  engineSwitch: null,
   settings: null,
   settingsOpen: false,
   swarmBoost: false,
@@ -1736,6 +1741,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  的 per-session ui：旧引擎推过的模型/模式/命令残留会在新引擎首次推送前
    *  误显示；消息本为空（主进程以 messages.length===0 判定），无历史可丢。 */
   async forkToEngine(id, engine) {
+    // 单飞防重复：切换引擎要回放/转写历史，可能耗时数秒。在途期间后续点击
+    // 直接忽略（EngineBadge 同步禁用并显示进行中），否则每次点击都会在主进程
+    // fork 出一个新引擎分支——主进程虽有同键汇合兜底，渲染层必须先挡住。
+    if (get().engineSwitch) return;
+    set({ engineSwitch: { sessionId: id, engine } });
+    try {
     // 切换引擎同样过 workspaceTrust：目标引擎在该目录未信任 → 先弹确认框，
     // 确认后 resume 重试本动作（主进程 startRuntime 仍有硬卡口兜底）。
     const forkMeta = get().sessions.find((m) => m.id === id);
@@ -1784,8 +1795,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 切引擎若产生新分支（有历史）→ 和 fork 一样弹定时任务迁移确认框；
       // 原地换引擎（同 id）任务自动跟随，不弹。
       if (!inPlace) get().openCronMigrate(id, meta.id);
+    } catch (err) {
+      rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
+      const raw = err instanceof Error ? err.message : String(err);
+      const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
+      announceSystem(id, `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`);
     } finally {
-      set({ creating: false, creatingEngine: null });
+      set({ creating: false, creatingEngine: null, engineSwitch: null });
     }
   },
 

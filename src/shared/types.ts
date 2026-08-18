@@ -18,6 +18,10 @@ export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | '
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
 
+/** Omp 运行时扩展 provider 名单 —— 命中表示引擎启动后才被发现、目录默认不展示；
+ *  选到该 provider 的模型时引擎需 respawn 去 --no-extensions。详见 §4.17。 */
+export const OMP_RUNTIME_PROVIDERS: readonly string[] = ['codebuddy'];
+
 /** 引擎展示名 — renderer 徽标与主进程系统公告共用（单一真源，勿在别处再定义）。 */
 export const ENGINE_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
@@ -123,6 +127,11 @@ export interface SessionMeta {
    *  赛马菜单进入赛马视图查看（赛马寄生于发起它的对话）。 */
   raceId?: string;
   /** Sidebar grouping: id of the WorkspaceInfo this session belongs to. */
+  /**
+   * 本会话生效的工作区根目录（slot 顺序）—— 与 WorkspaceInfo.folders 解耦，
+   * 会话可单独增删目录不改工作区实体。普通项目会话 = [cwd]；旧数据缺省时
+   * 读取端回退 workspace.folders。详见 §4.1「会话级工作区」。 */
+  workspaceRoots?: string[];
   workspaceId?: string;
   /** Marks sessions that finished a turn while not being viewed. */
   unread?: boolean;
@@ -1830,6 +1839,8 @@ export interface AppSettings {
   /** 程序日志保留时长（天）：早于该时长的 main-/renderer- 分片在启动与
    *  设置变更时自动清理，避免占用过多磁盘空间。默认 14，范围 1–365。 */
   logRetentionDays: number;
+  /** AI 回答中代码块自动折叠的行数阈值：代码超过该行数时默认折叠；0 = 不折叠。默认 20。 */
+  codeCollapseThreshold: number;
   /** 主窗口上次正常尺寸/位置（undefined = 首启用默认）。 */
   windowBounds?: WindowBounds;
   /** 全局界面缩放（Ctrl/Cmd +/-/0 调整；undefined = 100%）。 */

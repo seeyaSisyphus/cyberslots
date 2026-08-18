@@ -376,6 +376,7 @@ const DEFAULTS: AppSettings = {
   agentStatus: false,
   terminalScrollback: false,
   logRetentionDays: 14,
+  codeCollapseThreshold: 20,
 };
 
 /** 0–100 百分比取整消毒；非数值返回 undefined，由调用侧决定回退。 */
@@ -580,6 +581,10 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     terminalScrollback:
       typeof s.terminalScrollback === 'boolean' ? s.terminalScrollback : DEFAULTS.terminalScrollback,
     logRetentionDays: retentionDays(s.logRetentionDays),
+    codeCollapseThreshold:
+      typeof s.codeCollapseThreshold === 'number' && Number.isFinite(s.codeCollapseThreshold)
+        ? Math.max(0, Math.min(200, Math.round(s.codeCollapseThreshold)))
+        : DEFAULTS.codeCollapseThreshold,
     windowBounds: sanitizeWindowBounds(s.windowBounds),
     zoomFactor: sanitizeZoomFactor(s.zoomFactor),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,

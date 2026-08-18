@@ -8,8 +8,10 @@
 import { Children, Fragment, isValidElement, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
 import { useT } from '../i18n';
+import { useChatStore } from '../store/chatStore';
 
-const COLLAPSE_LINES = 4;
+/** 折叠后展示的行数（视觉预览行数，非阈值本身）。 */
+const PREVIEW_LINES = 4;
 
 function diffLineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'md-diff-hunk';
@@ -37,7 +39,8 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
     return typeof value === 'string' ? value.replace(/\n$/, '') : '';
   }, [codeChild]);
   const lines = useMemo(() => rawText.split('\n'), [rawText]);
-  const canCollapse = lines.length > COLLAPSE_LINES;
+  const threshold = useChatStore((s) => s.settings?.codeCollapseThreshold ?? 20);
+  const canCollapse = threshold > 0 && lines.length > threshold;
 
   const copy = (): void => {
     const text = preRef.current?.textContent ?? '';
@@ -83,7 +86,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
       </div>
       <pre
         ref={preRef}
-        style={canCollapse && !expanded ? { maxHeight: `${COLLAPSE_LINES * 1.55 * 12.5}px`, overflowY: 'hidden' } : undefined}
+        style={canCollapse && !expanded ? { maxHeight: `${PREVIEW_LINES * 1.55 * 12.5}px`, overflowY: 'hidden' } : undefined}
       >
         {codeBody}
       </pre>
@@ -94,7 +97,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
           className="flex w-full items-center justify-center gap-1 rounded-b-lg border border-t-0 border-line bg-bg-panel px-3 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
         >
           {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          {expanded ? t('codeCollapse') : t('codeMoreLines', { n: lines.length - COLLAPSE_LINES })}
+          {expanded ? t('codeCollapse') : t('codeMoreLines', { n: lines.length - PREVIEW_LINES })}
         </button>
       )}
     </div>
