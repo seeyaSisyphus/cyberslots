@@ -1,6 +1,6 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 40 个功能模块已按模块拆分为独立文件：
+本章 46 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -21,7 +21,7 @@
 | 4.15 回合导航刻度条（TurnRail） | [04-15-turn-rail.md](04-15-turn-rail.md) |
 | 4.16 用量统计与供应商套餐余量 | [04-16-usage-stats.md](04-16-usage-stats.md) |
 | 4.17 omp 引擎（第四引擎，Oh My Pi，ACP） | [04-17-omp.md](04-17-omp.md) |
-| 4.18 总控制台（Mission Control） | [04-18-mission-control.md](04-18-mission-control.md) |
+| 4.18 总控制台（Mission Control；最近完成列按 completedAt 排序 + 后台挂起延迟盖章） | [04-18-mission-control.md](04-18-mission-control.md) |
 | 4.19 提问级回退（Undo to prompt） | [04-19-undo-to-prompt.md](04-19-undo-to-prompt.md) |
 | 4.20 大模型赛马（竞争式规划工作流，DAG 编排） | [04-20-model-racing.md](04-20-model-racing.md) |
 | 4.21 引擎兼容性审计（优雅降级 + 全量记账） | [04-21-compat-audit.md](04-21-compat-audit.md) |
@@ -44,6 +44,13 @@
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-39-automated-delivery-guard.md) |
 | 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode） | [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) |
+| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接解析） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
+| 4.42 AI 回答代码块自动折叠行数阈值可配置（设置 → 通用，默认 20，0 = 不折叠） | [04-42-code-collapse-threshold.md](04-42-code-collapse-threshold.md) |
+| 4.43 主题化自定义 Tooltip（替代原生 `title=`，Tip 组件 + 主题色板 + portal/避边 + 触发范围收口） | [04-43-custom-tooltip.md](04-43-custom-tooltip.md) |
+| 4.44 AI 回答「只复制最终结论」按钮（回合统计行新增 ClipboardCheck，只复制 Worked for 折叠区之外的最终结论） | [04-44-copy-final-conclusion.md](04-44-copy-final-conclusion.md) |
+| 4.45 引擎后台任务挂起交互（启动嗅探 → 主回合挂起 → 完成通知 → 接续回合；跨引擎一致；BrandSpinner 徽章 + SessionManager deferral + RaceManager 挂起门） | [04-45-background-task-hang.md](04-45-background-task-hang.md) |
+| 4.46 shadow-git 存储自动维护 + 用户数据占用卡（启动延迟 20s 单飞：孤儿清扫 + 陈旧 tmp_pack 清扫 + 安全 gc；设置→存储 11 类归并桶卡 + 影子快照清理/压缩按钮） | [04-46-shadow-git-storage-maintenance.md](04-46-shadow-git-storage-maintenance.md) |
+
 
 > [← 返回总览](../index.md)
 
