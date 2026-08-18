@@ -8,14 +8,14 @@ import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { normalizeTurnUsage } from '@shared/usageSummary';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, ShadowGcResult, ShadowMaintResult, UndoPreview } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
@@ -56,6 +56,14 @@ import { routeSlashPrompt } from '../slash/slashService';
 import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs } from '../extension/mcpProjection';
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
 import { buildInitialContextSeed, mergeSystemPrompt } from './systemPromptSeed';
+import {
+  canonicalWorkspaceFolders,
+  canonicalWorkspaceRoot,
+  findWorkspacesByFingerprint,
+  isSameWorkspacePath,
+  workspaceDisplayName,
+  workspacePathKey,
+} from '../workspace/workspacePaths';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from './automatedPromptGuard';
 import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
@@ -113,6 +121,9 @@ export interface VisionToolProvider extends BrowserToolProvider {
 
 export class SessionManager {
   private readonly sessions = new Map<string, LiveSession>();
+  /** forkToEngine 同键在途 promise —— 双击/超时重试只汇合到同一次切换，
+   *  不会为每个重复请求各自创建一个新引擎分支。 */
+  private readonly forkEngineInflight = new Map<string, Promise<SessionMeta>>();
   /** 各会话活跃 goal 跟踪（goal.update 事件维护）— 见 onEngineEvent。 */
   private readonly goalActive = new Map<string, boolean>();
   private target: WebContents | undefined;
@@ -626,6 +637,8 @@ export class SessionManager {
       cwd: cwd || this.makeScratchDir(id),
       chatMode: cwd ? 'work' : 'chat',
       workspaceId: workspace?.id,
+      // 会话级目录快照：工作区会话初始 = 实体定义；普通项目 = [cwd]。
+      workspaceRoots: workspace ? [...workspace.folders] : cwd ? [cwd] : undefined,
       raceId: req.raceId,
       // 初始 contextSeed：多根工作区提示 +（仅无真 system 注入面的引擎）每引擎
       // 系统提示词降级前缀。claude/omp/codex 有真注入面（buildAdapter 里走
@@ -1351,6 +1364,7 @@ export class SessionManager {
       cwd: src.meta.cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
+      workspaceRoots: src.meta.workspaceRoots,
       modelId: src.meta.modelId,
       effort: src.meta.effort,
       permissionMode: src.meta.permissionMode,
@@ -1384,12 +1398,29 @@ export class SessionManager {
   }
 
   /**
+   * “换引擎继续聊”入口：同会话同目标引擎的并发请求汇合到同一个 promise。
+   * 渲染层已有点击单飞锁，这里兜底覆盖双击、IPC 超时重试以及未来其他调用方。
+   */
+  async forkToEngine(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
+    const key = `${sessionId}->${engine}`;
+    const inflight = this.forkEngineInflight.get(key);
+    if (inflight) return inflight;
+    const task = this.forkToEngineInner(sessionId, engine);
+    this.forkEngineInflight.set(key, task);
+    try {
+      return await task;
+    } finally {
+      if (this.forkEngineInflight.get(key) === task) this.forkEngineInflight.delete(key);
+    }
+  }
+
+  /**
    * “换引擎继续聊”：历史重放式分支到另一个引擎（引擎侧无法跨引擎
    * 迁移会话，所以始终走 contextSeed 前缀注入）。数据上是新会话（干净的
    * 分支模型，父会话原生上下文完整保留可无损回切），视觉上接管父会话：
    * 沿用原标题、chained 标记让侧栏折叠链上祖先、消息流末尾追加切换分割线。
    */
-  async forkToEngine(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
+  private async forkToEngineInner(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
     const src = this.require(sessionId);
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     const engineChanged = engine !== src.meta.engine;
@@ -1441,6 +1472,7 @@ export class SessionManager {
       cwd: src.meta.cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
+      workspaceRoots: src.meta.workspaceRoots,
       engineSessionId: undefined,
       title: src.meta.title.replace(/^[⑂⇄] /, ''), // 视觉连续：沿用原标题，不加分支前缀
       parentId: src.meta.id,
@@ -1923,31 +1955,241 @@ export class SessionManager {
     this.forward(sessionId, { type: 'session.meta', patch: { pinned } });
   }
 
-  /** Project → Workspace 升级：把同 cwd 的散装 Project 会话挂到工作区下。 */
-  assignWorkspace(cwd: string, workspaceId: string): void {
-    for (const s of this.sessions.values()) {
-      if (!s.meta.workspaceId && s.meta.chatMode === 'work' && s.meta.cwd === cwd) {
-        s.meta.workspaceId = workspaceId;
-        this.forward(s.meta.id, { type: 'session.meta', patch: { workspaceId } });
-      }
-    }
-    this.persistMetas();
+  // ---------------------------------------------------------- session workspace
+
+  /** 会话当前生效的根目录（优先会话快照；旧数据回退工作区实体定义）。 */
+  private effectiveWorkspaceRoots(meta: SessionMeta): string[] {
+    if (meta.workspaceRoots?.length) return [...meta.workspaceRoots];
+    const ws = meta.workspaceId
+      ? this.settings.get().workspaces.find((w) => w.id === meta.workspaceId)
+      : undefined;
+    if (ws?.folders.length) return [...ws.folders];
+    return meta.cwd ? [meta.cwd] : [];
   }
 
-  /** 工作区目录集变化后，给其所有会话注入一次性目录公告（下一条
-   *  prompt 前置注入，引擎即时获知新增/移除的根目录）。 */
-  announceWorkspaceFolders(workspaceId: string): void {
-    const ws = this.settings.get().workspaces.find((w) => w.id === workspaceId);
-    if (!ws) return;
-    const seed = `工作区「${ws.name}」的目录集已更新，当前包含以下根目录（第一个是工作目录，其余目录同属本项目范围，可用绝对路径访问；不在列表内的旧目录已移出本工作区）：\n${ws.folders.join('\n')}`;
-    for (const s of this.sessions.values()) {
-      // Append rather than overwrite: a pending fork/undo history seed must
-      // not be clobbered by the workspace-folder announcement.
-      if (s.meta.workspaceId === workspaceId) {
-        s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+  /** 创建命名工作区。同集合已存在 → 复用（不产生重复实体）。 */
+  async workspaceCreate(req: WorkspaceCreateRequest): Promise<WorkspaceCreateResult> {
+    const roots = canonicalWorkspaceFolders(req.folders);
+    if (roots.length < 2) {
+      throw new Error(L('工作区至少需要 2 个目录', 'A workspace needs at least 2 folders'));
+    }
+    const settings = this.settings.get();
+    const matches = findWorkspacesByFingerprint(settings.workspaces, roots);
+    if (matches.length > 0) {
+      const workspace = [...matches].sort((a, b) => b.createdAt - a.createdAt)[0]!;
+      return { workspace, settings, reused: true };
+    }
+    const workspace: WorkspaceInfo = {
+      id: randomUUID(),
+      name: req.name?.trim() || workspaceDisplayName(roots),
+      folders: roots,
+      createdAt: Date.now(),
+    };
+    const next = this.settings.set({ workspaces: [...settings.workspaces, workspace] });
+    log.info('workspace', 'workspace created', { workspaceId: workspace.id, folders: workspace.folders });
+    return { workspace, settings: next, reused: false };
+  }
+
+  /** 工作区创建后只允许重命名；目录集合通过会话 slot 增删产生。 */
+  async workspaceRename(id: string, name: string): Promise<WorkspaceCreateResult> {
+    const settings = this.settings.get();
+    const current = settings.workspaces.find((w) => w.id === id);
+    if (!current) throw new Error(L('工作区不存在或已被移除', 'Workspace not found'));
+    const workspace: WorkspaceInfo = { ...current, name: name.trim() || current.name };
+    const next = this.settings.set({
+      workspaces: settings.workspaces.map((w) => (w.id === id ? workspace : w)),
+    });
+    return { workspace, settings: next, reused: false };
+  }
+
+  /** 从侧栏移除工作区实体。绑定会话保留自己的 workspaceRoots 快照继续工作。 */
+  workspaceRemove(id: string): AppSettings {
+    const settings = this.settings.get();
+    return this.settings.set({ workspaces: settings.workspaces.filter((w) => w.id !== id) });
+  }
+
+  /**
+   * 会话级工作区变更（唯一入口）：
+   * - members = 完整目录集合 → 增删目录；单目录自动恢复为普通项目。
+   * - activeCwd = 切换本会话 active cwd。
+   * - 集合指纹命中已有工作区 → 自动绑定；命中多个 → 返回 ambiguous 让 UI 选择。
+   * - 只影响本会话，工作区实体仅在不存在时创建，绝不修改。
+   */
+  async sessionWorkspaceUpdate(req: SessionWorkspaceUpdateRequest): Promise<SessionWorkspaceUpdateResult> {
+    const s = this.require(req.sessionId);
+    if (s.meta.chatMode !== 'work') {
+      throw new Error(L('纯聊天会话不能添加项目', 'Chat sessions cannot join a workspace'));
+    }
+    if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting' || (this.dispatchingCount.get(s.meta.id) ?? 0) > 0) {
+      throw new Error(L('会话执行中，结束后才能调整工作区', 'Finish the current turn before changing the workspace'));
+    }
+    const settings = this.settings.get();
+    const currentRoots = this.effectiveWorkspaceRoots(s.meta);
+    const setChanged = req.members !== undefined;
+    const members = req.members
+      ? canonicalWorkspaceFolders(req.members)
+      : currentRoots.length
+        ? currentRoots
+        : canonicalWorkspaceFolders([s.meta.cwd]);
+    if (members.length === 0) {
+      throw new Error(L('至少需要一个工作区目录', 'At least one workspace folder is required'));
+    }
+
+    // 先确定 active cwd：显式指定 > 当前 cwd 仍在集合内 > 成员首项。
+    let activeCwd: string;
+    if (req.activeCwd) {
+      const wanted = canonicalWorkspaceRoot(req.activeCwd);
+      activeCwd = members.find((m) => isSameWorkspacePath(m, wanted)) ?? wanted;
+      if (!members.some((m) => isSameWorkspacePath(m, activeCwd))) {
+        throw new Error(L('目标 active 目录不在当前工作区内', 'The active folder is not part of this workspace'));
+      }
+    } else {
+      activeCwd = members.find((m) => isSameWorkspacePath(m, s.meta.cwd)) ?? members[0]!;
+    }
+
+    const activeChanged = !isSameWorkspacePath(activeCwd, s.meta.cwd);
+
+    // 无实际变化（重复点击 active / 提交相同目录集）→ 不重绑、不重启引擎。
+    const added = members.filter((m) => !currentRoots.some((r) => isSameWorkspacePath(r, m)));
+    const removed = currentRoots.filter((r) => !members.some((m) => isSameWorkspacePath(m, r)));
+    const orderChanged = setChanged && members.some((m, i) => !isSameWorkspacePath(m, currentRoots[i] ?? ''));
+    if (!activeChanged && added.length === 0 && removed.length === 0 && !orderChanged) {
+      return { meta: { ...s.meta }, settings };
+    }
+
+    // 安全门先于任何写操作：新增根 / 切到未信任根都必须先过 workspaceTrust
+    //（approval never 之后这是扩大工具读写边界的最后一道确认）。未确认时
+    // 不创建工作区实体，取消信任不会留下空壳。
+    const trustTargets: string[] = [];
+    for (const m of members) {
+      if (!currentRoots.some((r) => isSameWorkspacePath(r, m))) trustTargets.push(m);
+    }
+    if (activeChanged && !trustTargets.some((r) => isSameWorkspacePath(r, activeCwd))) {
+      trustTargets.push(activeCwd);
+    }
+    for (const root of trustTargets) {
+      const chk = await trustService.isTrusted(s.meta.engine, root);
+      if (!chk.trusted) {
+        if (settings.workspaceAutoTrust) {
+          await trustService.confirm(s.meta.engine, root);
+        } else {
+          return { meta: { ...s.meta }, settings, untrusted: { engine: s.meta.engine, cwd: root } };
+        }
       }
     }
+
+    // 解析目标工作区：>1 目录才可能是工作区；1 个目录恢复普通项目。
+    // 仅切换 active（members 未传）时保持当前工作区绑定，不重查指纹。
+    let workspaceId: string | undefined;
+    let nextSettings = settings;
+    let workspaceName: string | undefined;
+    if (members.length > 1 && setChanged) {
+      const matches = findWorkspacesByFingerprint(settings.workspaces, members);
+      if (matches.length > 1 && !req.workspaceId) {
+        return { meta: { ...s.meta }, settings, ambiguous: matches };
+      }
+      const selected = req.workspaceId
+        ? matches.find((w) => w.id === req.workspaceId)
+        : matches[0];
+      if (req.workspaceId && !selected) {
+        throw new Error(L('所选工作区不存在或目录集合已变化', 'The selected workspace no longer matches this folder set'));
+      }
+      if (selected) {
+        workspaceId = selected.id;
+        workspaceName = selected.name;
+      } else {
+        const created: WorkspaceInfo = {
+          id: randomUUID(),
+          name: workspaceDisplayName(members),
+          folders: members,
+          createdAt: Date.now(),
+        };
+        nextSettings = this.settings.set({ workspaces: [...settings.workspaces, created] });
+        workspaceId = created.id;
+        workspaceName = created.name;
+        log.info('workspace', 'workspace created from session', {
+          sessionId: s.meta.id,
+          workspaceId: created.id,
+          folders: members,
+        });
+      }
+    } else if (members.length > 1) {
+      workspaceId = s.meta.workspaceId;
+      workspaceName = workspaceId
+        ? settings.workspaces.find((w) => w.id === workspaceId)?.name
+        : undefined;
+    }
+    const prevWorkspaceId = s.meta.workspaceId;
+    const prevRoots = currentRoots;
+    const prevCwd = s.meta.cwd;
+    s.meta.workspaceId = workspaceId;
+    s.meta.workspaceRoots = members;
+    s.meta.cwd = activeCwd;
+    s.meta.chatMode = 'work';
+    this.touch(s.meta);
+    this.forward(s.meta.id, {
+      type: 'session.meta',
+      patch: {
+        cwd: activeCwd,
+        workspaceId,
+        workspaceRoots: members,
+        chatMode: 'work',
+      },
+    });
+
+    // 只给本会话注入一次性目录公告（实体编辑不再有广播通道）。
+    const label = workspaceName ?? members.map((m) => basename(m) || m).join(' + ');
+    const removedText = removed.length
+      ? L(`已从本会话移除：${removed.join('\n')}`, `Removed from this conversation:\n${removed.join('\n')}`)
+      : '';
+    const seed =
+      added.length || removed.length
+        ? L(
+            `本会话工作区已更新为「${label}」。\n当前工作目录（相对路径基准）：${activeCwd}\n当前根目录列表（按 slot 顺序，均可用绝对路径访问）：\n${members.join('\n')}${removedText ? `\n${removedText}` : ''}`,
+            `This conversation's workspace is now "${label}".\nCurrent working directory (base for relative paths): ${activeCwd}\nCurrent roots in slot order (all accessible via absolute paths):\n${members.join('\n')}${removedText ? `\n${removedText}` : ''}`,
+          )
+        : activeChanged
+          ? L(
+              `本会话当前工作目录已切换为：${activeCwd}（其余根目录仍可用绝对路径访问）`,
+              `Current working directory switched to: ${activeCwd} (other roots remain accessible via absolute paths)`,
+            )
+          : undefined;
+    if (seed) {
+      s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+      this.persistMetas();
+    }
+
+    log.info('session', 'session workspace updated', {
+      sessionId: s.meta.id,
+      workspaceId: s.meta.workspaceId,
+      prevWorkspaceId,
+      prevCwd,
+      cwd: s.meta.cwd,
+      roots: s.meta.workspaceRoots,
+      added,
+      removed,
+    });
+
+    // 引擎 cwd / --add-dir / writable_roots 都是 spawn 时定死的：
+    // 有运行中 adapter 就热重启并以原生 session 续接，权限与 cwd 立即生效。
+    // 纯 slot 顺序变化不影响引擎权限，不重启。
+    if (s.adapter && (activeChanged || added.length > 0 || removed.length > 0)) {
+      const adapter = s.adapter;
+      s.adapter = undefined;
+      const restarting = this.trackStarting(s, this.rehomeRuntime(s, adapter));
+      void restarting.catch(() => undefined);
+    }
+
+    return { meta: { ...s.meta }, settings: nextSettings };
+  }
+
+  /** 会话工作区变化后的引擎热重启：dispose 旧进程 → 以 engineSessionId 续接。 */
+  private async rehomeRuntime(s: LiveSession, adapter: EngineAdapter | undefined): Promise<void> {
+    s.meta.status = 'starting';
     this.persistMetas();
+    this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
+    await adapter?.dispose().catch(() => undefined);
+    await this.startRuntime(s);
   }
 
   async close(sessionId: string): Promise<void> {
@@ -2492,12 +2734,10 @@ export class SessionManager {
     // 引擎侧常未落盘（no rollout），报错纯噪音。
     const quietResumeFallback = resumeSessionId ? this.getMessages(meta.id).length === 0 : undefined;
     // 多根工作区的其余根目录（提示注入只解决「认知」，有访问控制的
-    // 引擎还需原生硬放行）。读当前 settings 而非建会时快照 — 目录
-    // 增删后的懒唤醒/重启自动生效。
-    const wsFolders = meta.workspaceId
-      ? settings.workspaces.find((w) => w.id === meta.workspaceId)?.folders ?? []
-      : [];
-    const extraRoots = wsFolders.filter((f) => f !== meta.cwd);
+    // 引擎还需原生硬放行）。以会话级 workspaceRoots 快照为准 —— 会话
+    // 可单独增删目录，不能反查工作区实体；热重启后立即按新集合生效。
+    const sessionRoots = this.effectiveWorkspaceRoots(meta);
+    const extraRoots = sessionRoots.filter((f) => !isSameWorkspacePath(f, meta.cwd));
     if (meta.engine === 'kimi') {
       // 路由开：镜像 home（base_url 指向本地 chat 前端）；关：不设
       // KIMI_CODE_HOME → kimi 直接用用户自己的 ~/.kimi-code 配置。
@@ -3329,6 +3569,17 @@ export class SessionManager {
           meta.planMode = true;
         }
         meta.planMode = meta.planMode === true;
+        // 旧数据迁移：无会话级目录快照时，从工作区实体 / cwd 回填。
+        if (meta.chatMode === 'work' && !meta.workspaceRoots?.length) {
+          const ws = meta.workspaceId
+            ? this.settings.get().workspaces.find((w) => w.id === meta.workspaceId)
+            : undefined;
+          meta.workspaceRoots = ws?.folders.length
+            ? [...ws.folders]
+            : meta.cwd
+              ? [meta.cwd]
+              : undefined;
+        }
         // Engine processes did not survive the restart — mark closed until resumed.
         // 上次仍在执行/待回答的会话 = 被重启打断：置未读，让侧栏有醒目
         // 提示，用户不会把半截任务误当已完成。
