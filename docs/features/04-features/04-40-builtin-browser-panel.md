@@ -37,5 +37,12 @@
 - **页内查找**：view 聚焦时 `Ctrl+F` 走主进程拦截，显示页内查找条（输入即查、Enter 下一个、Esc 关闭）。
 - **对话区布局**：消息滚动容器禁用横向滚动条，内容列 `min-w-0` 防止被 panel 推挤出横滚。
 - **下载 / 上传 / 权限 API**：下载默认到 `Downloads/CyberSlots` 并防同名覆盖；上传走 Chromium 原生文件选择器；网页权限在设置中可配置 allow/ask/deny（位置、通知、摄像头/麦克风、指针锁定、全屏、打开外部应用）。
+- **批注单个和批量时，加一个按钮「发送到对话」**：批注卡侧新增第三按钮「发送到对话」（与「发送」「加入清单」并列）。点它不直接发 agent，而是把批注作为魔法贴打进输入框：
+  - 批注截图自动作为附件进输入框；
+  - 输入框插入 `🔖 页面批注：<指令>` 引用胶囊；
+  - 用户可继续补充文字、粘贴图片、添加文件后统一发送；
+  - 发送后对话区渲染为“页面批注”魔法贴卡片（🔖 图标 + 指令 + selector + URL），agent 收到结构化 `<browser-annotation>`（Request / Target / Component / Page / Box）。
+  - 实现：`ChatSelection` 新增 `AnnotationSelection`，`ChipInput.insertAnnotationChip`，Composer 发送时自动并入批注截图附件，`onWebAnnotationEvent` 路由 `action='tochat'`；
+  - 中英文混排对齐：输入框胶囊沿用 `oc-file-chip` 体系（🔖 前缀 + 指令摘要）；对话区卡片采用中性 `bg-panel + border-line`，文字统一 `leading-5/leading-4` + `items-start`，中文指令与英文 selector/URL 混排不上跳。
 - **深度定位**：Open Shadow DOM 生成 shadow host 链；iframe（含跨域）通过 CDP frame owner / box model 计算顶层坐标并生成 frame path；探活和复验按 frame/shadow 路径逐层进入；micro-app 宿主自动附带 `MicroApp: name(url)`。
 - **企业与安全**：mTLS 唯一客户端证书自动选择；OAuth 拒绝 Electron UA 时提示用系统浏览器打开；内置浏览器权限默认按 settings.browser.permissions 处理。
