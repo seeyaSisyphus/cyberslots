@@ -5,6 +5,8 @@
  * 相对目录前缀（弱化色，过长截断省略）+ 文件名（恒完整可见），title 给完整路径。
  */
 
+import { Tip } from './Tip';
+
 /**
  * 返回 path 相对 root 的目录部分（posix 分隔符、尾带 '/'），如 `src/main/engine/`。
  * 文件就在 root 下返回 ''；path 不在 root 内（嵌套 git 仓库/目录外的
@@ -33,9 +35,11 @@ export function relativeDirLabel(path: string, root: string, showRootName = fals
 export function FileLabel({ path, name, root, faint, showRootName }: { path: string; name: string; root: string; faint?: boolean; showRootName?: boolean }): JSX.Element {
   const dir = relativeDirLabel(path, root, showRootName);
   return (
-    <span className="flex min-w-0 flex-1 items-baseline" title={path}>
+    <Tip content={path}>
+    <span className="flex min-w-0 flex-1 items-baseline">
       {dir !== '' && <span className="min-w-0 truncate text-ink-faint">{dir}</span>}
       <span className={`shrink-0 ${faint ? 'text-ink-faint' : ''}`}>{name}</span>
     </span>
+    </Tip>
   );
 }

@@ -17,6 +17,7 @@ import { CalendarClock, ChevronDown, Minus, Plus, X } from 'lucide-react';
 import { useT, type MsgKey } from '../../i18n';
 import { nextRunAtAny } from '../mission/cronNext';
 import { TimePanel } from './TimePicker';
+import { Tip } from '../Tip';
 import {
   cronsFromState,
   describeState,
@@ -53,33 +54,36 @@ function NumberInput({
 }): JSX.Element {
   return (
     <div className="flex items-center gap-0.5">
-      <button
-        title={`${title} -`}
-        onClick={() => onChange(Math.max(min, value - 1))}
-        className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-bg-hover text-ink-soft hover:text-ink"
-      >
-        <Minus size={11} />
-      </button>
-      <input
-        type="number"
-        value={value}
-        min={min}
-        max={max}
-        onChange={(e) => onChange(Number(e.target.value))}
-        onBlur={(e) => {
-          const n = Number(e.target.value);
-          onChange(Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : min);
-        }}
-        title={title}
-        className="h-6 w-14 rounded-md border border-line bg-bg-input text-center font-mono text-[12px] outline-none focus:border-accent"
-      />
-      <button
-        title={`${title} +`}
-        onClick={() => onChange(Math.min(max, value + 1))}
-        className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-bg-hover text-ink-soft hover:text-ink"
-      >
-        <Plus size={11} />
-      </button>
+      <Tip content={`${title} -`}>
+        <button
+          onClick={() => onChange(Math.max(min, value - 1))}
+          className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-bg-hover text-ink-soft hover:text-ink"
+        >
+          <Minus size={11} />
+        </button>
+      </Tip>
+      <Tip content={title}>
+        <input
+          type="number"
+          value={value}
+          min={min}
+          max={max}
+          onChange={(e) => onChange(Number(e.target.value))}
+          onBlur={(e) => {
+            const n = Number(e.target.value);
+            onChange(Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : min);
+          }}
+          className="h-6 w-14 rounded-md border border-line bg-bg-input text-center font-mono text-[12px] outline-none focus:border-accent"
+        />
+      </Tip>
+      <Tip content={`${title} +`}>
+        <button
+          onClick={() => onChange(Math.min(max, value + 1))}
+          className="flex h-6 w-6 items-center justify-center rounded-md border border-line bg-bg-hover text-ink-soft hover:text-ink"
+        >
+          <Plus size={11} />
+        </button>
+      </Tip>
     </div>
   );
 }
@@ -156,14 +160,15 @@ export function CronBuilder({
                 {t(key)}
               </button>
             ))}
-            <button
-              onClick={() => setRawTab(true)}
-              title={t('cronAdvancedToggle')}
-              className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <code className="font-mono">{t('cronAdvancedToggle')}</code>
-              <ChevronDown size={11} className="-rotate-90 self-center" />
-            </button>
+            <Tip content={t('cronAdvancedToggle')}>
+              <button
+                onClick={() => setRawTab(true)}
+                className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <code className="font-mono">{t('cronAdvancedToggle')}</code>
+                <ChevronDown size={11} className="-rotate-90 self-center" />
+              </button>
+            </Tip>
           </div>
 
           {/* 场景化控件 */}
@@ -178,16 +183,17 @@ export function CronBuilder({
                       {[0, 1, 2, 3, 4, 5, 6].map((d) => {
                         const on = state.weekdays.includes(d);
                         return (
-                          <button
-                            key={d}
-                            onClick={() => toggleWeekday(d)}
-                            title={lang === 'zh' ? '周' + WD_ZH[d] : WD_EN[d]}
-                            className={`h-6 w-6 rounded-md text-[11px] transition ${
-                              on ? 'bg-accent font-medium text-white' : 'bg-bg-hover text-ink-soft hover:text-ink'
-                            }`}
-                          >
-                            {lang === 'zh' ? WD_ZH[d] : WD_EN[d]}
-                          </button>
+                          <Tip content={lang === 'zh' ? '周' + WD_ZH[d] : WD_EN[d]}>
+                            <button
+                              key={d}
+                              onClick={() => toggleWeekday(d)}
+                              className={`h-6 w-6 rounded-md text-[11px] transition ${
+                                on ? 'bg-accent font-medium text-white' : 'bg-bg-hover text-ink-soft hover:text-ink'
+                              }`}
+                            >
+                              {lang === 'zh' ? WD_ZH[d] : WD_EN[d]}
+                            </button>
+                          </Tip>
                         );
                       })}
                     </div>
@@ -267,20 +273,22 @@ function TimeChips({
             key={tm}
             className="flex items-center gap-0.5 rounded-md border border-line bg-bg-input"
           >
-            <button
-              title={t('cronEditTime')}
-              onClick={() => setPanel(i)}
-              className="px-1.5 py-0.5 font-mono text-[12px] text-ink transition hover:text-accent"
-            >
-              {tm}
-            </button>
-            <button
-              title={t('removeTime')}
-              onClick={() => remove(tm)}
-              className="rounded p-0.5 pr-1 text-ink-faint transition hover:text-err"
-            >
-              <X size={10} />
-            </button>
+            <Tip content={t('cronEditTime')}>
+              <button
+                onClick={() => setPanel(i)}
+                className="px-1.5 py-0.5 font-mono text-[12px] text-ink transition hover:text-accent"
+              >
+                {tm}
+              </button>
+            </Tip>
+            <Tip content={t('removeTime')}>
+              <button
+                onClick={() => remove(tm)}
+                className="rounded p-0.5 pr-1 text-ink-faint transition hover:text-err"
+              >
+                <X size={10} />
+              </button>
+            </Tip>
           </span>
         ))}
         <button
@@ -330,13 +338,14 @@ function RawEditor({
         <span className={`text-[11px] ${allOk ? 'text-ok' : 'text-err'}`}>
           {allOk ? t('cronRawOk') : t('cronInvalidCron')}
         </span>
-        <button
-          onClick={onBack}
-          title={t('cronBasicToggle')}
-          className="ml-auto rounded-md border border-line px-2 py-1 text-[11px] text-ink-soft hover:bg-bg-hover"
-        >
-          {t('cronBasicToggle')}
-        </button>
+        <Tip content={t('cronBasicToggle')}>
+          <button
+            onClick={onBack}
+            className="ml-auto rounded-md border border-line px-2 py-1 text-[11px] text-ink-soft hover:bg-bg-hover"
+          >
+            {t('cronBasicToggle')}
+          </button>
+        </Tip>
       </div>
     </div>
   );

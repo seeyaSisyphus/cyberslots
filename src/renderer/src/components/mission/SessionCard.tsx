@@ -27,6 +27,7 @@ import { useT } from '../../i18n';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { fmtShort } from '../UsageQuota';
+import { Tip } from '../Tip';
 
 // ------------------------------------------------------------- helpers
 
@@ -139,12 +140,14 @@ function PlanBar({ done, total }: { done: number; total: number }): JSX.Element 
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const color = done >= total ? 'bg-ok' : 'bg-accent';
   return (
-    <span className="flex min-w-0 flex-1 items-center gap-1.5" title={`todo ${done}/${total}`}>
+    <Tip content={`todo ${done}/${total}`}>
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
       <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
         <span className={`block h-full rounded-full ${color} transition-[width] duration-500`} style={{ width: `${pct}%` }} />
       </span>
       <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{done}/{total}</span>
     </span>
+    </Tip>
   );
 }
 
@@ -156,7 +159,8 @@ function ContextRing({ used, size }: { used: number; size: number }): JSX.Elemen
   const c = 2 * Math.PI * r;
   const color = pct >= 0.9 ? 'var(--err)' : pct >= 0.7 ? 'var(--warn)' : 'var(--ink-faint)';
   return (
-    <span className="shrink-0" title={`Context ${Math.round(pct * 100)}%`}>
+    <Tip content={`Context ${Math.round(pct * 100)}%`}>
+    <span className="shrink-0">
       <svg width={14} height={14} viewBox="0 0 14 14" className="-rotate-90">
         <circle cx="7" cy="7" r={r} fill="none" stroke="var(--line)" strokeWidth="2" />
         <circle
@@ -172,6 +176,7 @@ function ContextRing({ used, size }: { used: number; size: number }): JSX.Elemen
         />
       </svg>
     </span>
+    </Tip>
   );
 }
 
@@ -307,7 +312,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       <div className="flex items-center gap-2">
         <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
-        {meta.unread && !meta.interrupted && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title={t('unreadOnly')} />}
+        {meta.unread && !meta.interrupted && <Tip content={t('unreadOnly')}><span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" /></Tip>}
         <span className={`flex shrink-0 items-center gap-1 text-[11px] ${style.text}`}>
           {/* 状态图标与左侧会话列表保持一致：执行中/后台挂起=品牌三星动效，
               等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
@@ -331,7 +336,8 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {/* 归属行：workspace/project 小字标识（弱化一档墨色，truncate 截断，hover 见全路径）。
           固定紧贴标题行（mt-1），全卡片同一 y 偏移，列内扫读时纵向对齐。 */}
       {origin && (
-        <div className="mt-1 flex items-baseline gap-1 text-[10.5px] text-ink-faint" title={meta.cwd}>
+        <Tip content={meta.cwd}>
+        <div className="mt-1 flex items-baseline gap-1 text-[10.5px] text-ink-faint">
           {origin.workspace ? (
             <FolderGit2 size={10} className="shrink-0 self-center" />
           ) : (
@@ -339,6 +345,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
           )}
           <span className="min-w-0 truncate">{origin.name}</span>
         </div>
+        </Tip>
       )}
 
       {/* 「正在做什么」实时行（运行中 shimmer；出错/完成列不显示避免噪音） */}
@@ -359,9 +366,11 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
           {ui?.usage && ui.usage.size > 0 && <ContextRing used={ui.usage.used} size={ui.usage.size} />}
           {plan && <PlanBar done={plan.done} total={plan.total} />}
           {queueLen > 0 && (
-            <span className="shrink-0 rounded bg-bg-hover px-1 text-[10.5px] tabular-nums text-ink-faint" title={t('mcQueueBadge')}>
+            <Tip content={t('mcQueueBadge')}>
+            <span className="shrink-0 rounded bg-bg-hover px-1 text-[10.5px] tabular-nums text-ink-faint">
               +{queueLen}
             </span>
+            </Tip>
           )}
           {ui?.usage?.costUsd != null && ui.usage.costUsd > 0 && (
             <span className="flex shrink-0 items-center gap-0.5 text-[10.5px] tabular-nums text-ink-faint">
@@ -377,16 +386,17 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         <div className="mt-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">
           <div className="flex items-center gap-1.5">
             <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">🎯 {goal.objective}</span>
-            <button
-              title={goal.status === 'paused' ? t('mcGoalResume') : t('mcGoalPause')}
-              onClick={(e) => {
-                e.stopPropagation();
-                void window.cyberslots.sessionGoalControl(meta.id, goal.status === 'paused' ? 'resume' : 'pause');
-              }}
-              className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-            >
-              {goal.status === 'paused' ? <Play size={12} /> : <Pause size={12} />}
-            </button>
+            <Tip content={goal.status === 'paused' ? t('mcGoalResume') : t('mcGoalPause')}>
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void window.cyberslots.sessionGoalControl(meta.id, goal.status === 'paused' ? 'resume' : 'pause');
+                }}
+                className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              >
+                {goal.status === 'paused' ? <Play size={12} /> : <Pause size={12} />}
+              </button>
+            </Tip>
           </div>
           {goal.tokenBudget != null && goal.tokenBudget > 0 && (
             <div className="mt-1 flex items-center gap-1.5">
@@ -516,31 +526,34 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         className="mt-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
         onClick={(e) => e.stopPropagation()}
       >
-        <button
-          title={t('mcSteerTitle')}
-          onClick={() => setSteerOpen((v) => !v)}
-          className={`rounded-md p-1 transition hover:bg-bg-hover ${steerOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
-        >
-          <MessageSquarePlus size={13} />
-        </button>
-        {live && (
+        <Tip content={t('mcSteerTitle')}>
           <button
-            disabled={cancelling}
-            title={cancelling ? t('stopping') : t('mcStop')}
-            onClick={() => void useChatStore.getState().cancelSession(meta.id)}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
+            onClick={() => setSteerOpen((v) => !v)}
+            className={`rounded-md p-1 transition hover:bg-bg-hover ${steerOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
           >
-            {cancelling ? <BrandSpinner size={12} /> : <Square size={12} />}
+            <MessageSquarePlus size={13} />
           </button>
+        </Tip>
+        {live && (
+          <Tip content={cancelling ? t('stopping') : t('mcStop')}>
+            <button
+              disabled={cancelling}
+              onClick={() => void useChatStore.getState().cancelSession(meta.id)}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
+            >
+              {cancelling ? <BrandSpinner size={12} /> : <Square size={12} />}
+            </button>
+          </Tip>
         )}
         {meta.unread && (
-          <button
-            title={t('mcMarkRead')}
-            onClick={() => void useChatStore.getState().markSessionRead(meta.id)}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-          >
-            <ListChecks size={13} />
-          </button>
+          <Tip content={t('mcMarkRead')}>
+            <button
+              onClick={() => void useChatStore.getState().markSessionRead(meta.id)}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ListChecks size={13} />
+            </button>
+          </Tip>
         )}
         <span className="flex-1" />
         <span className="text-[10.5px] text-ink-faint">{t('mcOpenHint')}</span>

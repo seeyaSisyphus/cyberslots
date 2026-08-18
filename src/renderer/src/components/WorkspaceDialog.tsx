@@ -1,16 +1,13 @@
 /**
- * WorkspaceDialog — create/edit a named multi-folder workspace,
- * codex-desktop「创建项目」style (item 10): name field with folder
- * icon, "Source folders" list with a Primary badge on the first
- * folder, × per row, and an "添加文件夹" row at the bottom.
- * The first folder becomes the engine cwd; extra folders reach engines
- * via a context prefix (all engines) plus native multi-root channels
- * (claude/omp --add-dir, codex writable_roots, opencode permission rules).
+ * WorkspaceDialog — 新建命名工作区 / 重命名已有工作区。
+ * 工作区目录集合在创建后不可再编辑：目录增删一律通过会话 Header 的
+ * workspace slots 完成（会话级语义，不广播到其他会话）。
  */
 
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Folder, FolderPlus, X } from 'lucide-react';
+import { Tip } from './Tip';
 
 import type { WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -19,10 +16,10 @@ import { useT } from '../i18n';
 
 interface Props {
   open: boolean;
-  /** When set, the dialog edits the given workspace instead of creating. */
+  /** When set, the dialog renames the given workspace (folders are immutable). */
   editing?: WorkspaceInfo | null;
   onClose: () => void;
-  /** Fired after a new workspace is created (not on edit). */
+  /** Fired after a new workspace is created (not on rename). */
   onCreated?: (ws: WorkspaceInfo) => void;
 }
 
@@ -32,13 +29,14 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
   const updateWorkspace = useChatStore((s) => s.updateWorkspace);
   const [name, setName] = useState('');
   const [folders, setFolders] = useState<string[]>([]);
-  /* 创建/保存走 IPC 异步 — 进行中态给品牌 spinner，顺便防连点重复创建 */
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (open) {
       setName(editing?.name ?? '');
       setFolders(editing?.folders ?? []);
+      setError(null);
     }
   }, [open, editing]);
 
@@ -53,17 +51,23 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
   };
 
   const submit = async (): Promise<void> => {
-    const finalName = name.trim() || folders[0]?.split(/[\\/]/).pop() || 'workspace';
-    if (folders.length === 0 || busy) return;
+    if (busy) return;
+    if (!editing && folders.length < 2) {
+      setError(t('workspaceNeedTwoFolders'));
+      return;
+    }
     setBusy(true);
+    setError(null);
     try {
       if (editing) {
-        await updateWorkspace({ ...editing, name: finalName, folders });
+        await updateWorkspace(editing.id, name);
       } else {
-        const ws = await addWorkspace(finalName, folders);
+        const ws = await addWorkspace(name.trim() || folders[0]!.split(/[\\/]/).pop() || 'workspace', folders);
         onCreated?.(ws);
       }
       onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -78,7 +82,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
         className="flex w-[520px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl"
       >
         <div className="flex items-center justify-between px-5 pb-1 pt-4">
-          <span className="text-base font-semibold">{editing ? t('manageWorkspace') : t('newWorkspace')}</span>
+          <span className="text-base font-semibold">{editing ? t('renameWorkspace') : t('newWorkspace')}</span>
           <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
@@ -89,6 +93,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
           <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-input px-3.5 py-2.5 transition focus-within:border-accent">
             <Folder size={16} className="shrink-0 text-ink-soft" />
             <input
+              autoFocus
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t('workspaceName')}
@@ -96,52 +101,63 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
             />
           </div>
 
-          <div>
-            <div className="mb-1.5 text-[12px] text-ink-soft">{t('sourceFolders')}</div>
-            <div className="overflow-hidden rounded-xl border border-line">
-              {folders.length === 0 && (
-                <div className="px-4 py-6 text-center text-ui text-ink-faint">{t('noFoldersYet')}</div>
-              )}
-              {folders.map((f, i) => (
-                <div key={f} className="group flex items-center gap-2.5 border-b border-line bg-bg-input px-3.5 py-2.5">
-                  <Folder size={14} className="shrink-0 text-ink-soft" />
-                  <div className="min-w-0 flex-1">
-                    <span className="block truncate text-ui" title={f}>
-                      {f.split(/[\\/]/).pop()}
-                    </span>
+          {!editing && (
+            <div>
+              <div className="mb-1.5 flex items-baseline justify-between text-[12px] text-ink-soft">
+                <span>{t('sourceFolders')}</span>
+                <span className="text-[10.5px] text-ink-faint">{t('workspaceFolderHint')}</span>
+              </div>
+              <div className="overflow-hidden rounded-xl border border-line">
+                {folders.length === 0 && (
+                  <div className="px-4 py-6 text-center text-ui text-ink-faint">{t('noFoldersYet')}</div>
+                )}
+                {folders.map((f, i) => (
+                  <div key={f} className="group flex items-center gap-2.5 border-b border-line bg-bg-input px-3.5 py-2.5">
+                    <Folder size={14} className="shrink-0 text-ink-soft" />
+                    <div className="min-w-0 flex-1">
+                      <Tip content={f}>
+                        <span className="block truncate text-ui">
+                          {f.split(/[\\/]/).pop()}
+                        </span>
+                      </Tip>
+                    </div>
+                    {i === 0 && (
+                      <span className="shrink-0 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+                        {t('defaultFolder')}
+                      </span>
+                    )}
+                    <button
+                      onClick={() => setFolders((prev) => prev.filter((x) => x !== f))}
+                      className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <X size={13} />
+                    </button>
                   </div>
-                  {i === 0 && (
-                    <span className="shrink-0 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
-                      {t('primaryFolder')}
-                    </span>
-                  )}
-                  <button
-                    onClick={() => setFolders((prev) => prev.filter((x) => x !== f))}
-                    className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                  >
-                    <X size={13} />
-                  </button>
-                </div>
-              ))}
-              <button
-                onClick={() => void pickFolder()}
-                className="flex w-full items-center gap-2.5 bg-bg-panel/70 px-3.5 py-2.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              >
-                <FolderPlus size={14} /> {t('addFolder')}
-              </button>
+                ))}
+                <button
+                  onClick={() => void pickFolder()}
+                  className="flex w-full items-center gap-2.5 bg-bg-panel/70 px-3.5 py-2.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <FolderPlus size={14} /> {t('addFolder')}
+                </button>
+              </div>
             </div>
-          </div>
+          )}
+
+          {error && <div className="rounded-lg bg-err/10 px-3 py-2 text-[12px] text-err">{error}</div>}
         </div>
 
         <div className="flex items-center justify-between px-5 pb-4 pt-1">
-          <span className="text-[11px] text-ink-faint">{folders.length === 0 ? t('needFolders') : ''}</span>
+          <span className="text-[11px] text-ink-faint">
+            {editing ? t('workspaceRenameHint') : folders.length < 2 ? t('needFolders') : ''}
+          </span>
           <div className="flex gap-2">
             <button onClick={onClose} className="rounded-lg px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
               {t('cancel')}
             </button>
             <button
               onClick={() => void submit()}
-              disabled={folders.length === 0 || busy}
+              disabled={busy || (!editing && folders.length < 2)}
               className="flex items-center gap-1.5 rounded-lg bg-ink px-4 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
             >
               {busy && <BrandSpinner size={12} />}

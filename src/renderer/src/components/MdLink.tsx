@@ -1,4 +1,5 @@
 import type { MouseEvent, ReactNode } from 'react';
+import { Tip } from './Tip';
 
 import { useChatStore } from '../store/chatStore';
 
@@ -115,9 +116,11 @@ export default function MdLink({ href, children, sessionId }: { href?: string; c
   if (parsed === null) {
     // 无法识别为文件的非 http 链接：原地拦下，绝不让相对 href 默认导航。
     return (
-      <a href={href} onClick={(e: MouseEvent<HTMLAnchorElement>) => e.preventDefault()} title={href}>
+      <Tip content={href}>
+      <a href={href} onClick={(e: MouseEvent<HTMLAnchorElement>) => e.preventDefault()}>
         {children}
       </a>
+      </Tip>
     );
   }
   const filePath = parsed.path;
@@ -140,8 +143,10 @@ export default function MdLink({ href, children, sessionId }: { href?: string; c
   };
 
   return (
-    <a href={href} target="_blank" rel="noreferrer" onClick={onClick} title={title}>
+    <Tip content={title}>
+    <a href={href} target="_blank" rel="noreferrer" onClick={onClick}>
       {children}
     </a>
+    </Tip>
   );
 }

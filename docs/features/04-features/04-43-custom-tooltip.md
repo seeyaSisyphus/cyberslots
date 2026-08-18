@@ -1,0 +1,65 @@
+# 4.43 主题化自定义 Tooltip（替代原生 `title=`，2026-08-18）
+
+- **背景与定位**：项目里 60+ 个 `.tsx` 共计 **~450 处**散落 `title="…"` 原生 tooltip——浏览器默认黄色方块，与项目品牌色板（Notion 米白 / Solarized 暖阳 / Everforest 森林 × 浅深模式 6 套主题）完全脱节，且原生 tooltip 行为与项目现有 `useOverlayTransition` / `useMenuAnimation` 弹层生态、GPU 合成层规范脱节。属「悬浮提示只按浏览器默认规划、未按品牌主题与弹层体系规划」的设计遗漏。本模块新增**通用 `Tip` 组件**统一收口，全应用替换原生 `title=`；触发元素一律走主题 token，弹出方向/对齐/延迟/避边/箭头/单行模式走组件 API。
+
+## 组件形态与 API
+
+- **位置**：`src/renderer/src/components/Tip.tsx`。
+- **包裹式 API**（children 必为单个 `ReactElement`）：
+
+  ```tsx
+  <Tip content="复制代码" side="top" delay={400}>
+    <button><Copy size={12} /></button>
+  </Tip>
+  ```
+
+- **属性**：
+  - `content: ReactNode` —— 必填，传 `null` / 空串 / `disabled:true` 时原样渲染 children、不渲染 tooltip；
+  - `side?: 'top' | 'bottom' | 'left' | 'right'` —— 弹出方向，默认 `top`；
+  - `align?: 'start' | 'center' | 'end'` —— 沿边对齐，默认 `center`；
+  - `delay?: number` —— 进入延迟 ms，默认 `400`（与原生 title 体感接近）；
+  - `disabled?: boolean` —— 条件性关闭（如无 `statsTitle` 时不弹 token tip）；
+  - `nowrap?: boolean` —— 强制单行（`whitespace: nowrap` + `maxWidth: none` + `wordBreak: normal`），适合短文本 token 统计、角色标签等不需要折行的场景；默认 false（仍走原 `maxWidth: 280px` + `wordBreak: break-word` 折行策略）。
+- **行为细节**：`pointer-events: none`（不拦截点击）；点击触发元素立即关闭（操作反馈优先）；hover 进入 400ms 延迟、离开 100ms 退出动画；视口碰边自动翻转（上下 / 左右单轴）+ 箭头自动重定位。
+
+## 实现关键
+
+- **portal 到 body 规避 `will-change` 包含块**（与 §4.37 同源机制）：主视图根常驻 `view-enter` 带 `will-change: transform`，祖先 `transform` 会让 `position: fixed` 退化为相对祖先，Tooltip 整体飘移——故 Tip 走 `createPortal(node, document.body)` 脱离子树。
+- **定位策略 = `getBoundingClientRect` + `calcPosition` 纯函数**：入参 = 触发元素 rect、tooltip 自身测量宽高、side/align，输出 `{ top, left, actualSide, arrowLeft/Top }`；`EDGE_PAD=8` 距视口边缘最小距离，碰边自动翻 `actualSide` + 重新计算 arrow 偏移。`window scroll/resize` 监听立即关闭（避免位置错位）。
+- **箭头**：`Arrow` 子组件，5×5 SVG 三角，按 `actualSide` 旋转 + 定位（`left`/`top` 像素），与 tooltip 同 `--bg-panel` 描边色（描边即外框 1px 延伸，不破坏圆角）。
+- **进出场动画**：`tip-in` / `tip-out`（CSS keyframes，100ms，进场 `opacity 0→1 + scale 0.96→1 + translateY(--tip-dy/-dx)`，离场反向）；**离场类保留 `will-change`，进场类不挂**——与 §4.11「动画类 will-change 收口」一致（常驻 `*-in` 类在 pop-out/overlay-out 才挂 will-change 绑合成层，规避文字纹理化丢失亚像素抗锯齿）。
+- **children 注入策略**：`cloneElement` 注入 `ref` + `onPointerEnter/Leave/Down`（保留原 props）；多个 Tip 嵌套时各自事件独立、不互踩。
+
+## 应用范围
+
+- **覆盖 ≈ 30 个文件、~100 处**：侧栏（`Sidebar.tsx`）、总控台（`MissionControl.tsx`、三列头、cron 条、阶段进度条、上下文环等）、赛马（`RaceView.tsx` / `RaceLane.tsx` / `JudgePanel.tsx` / `RaceCircuit.tsx` / `ArtifactsPreview.tsx` / `EliminateButton.tsx`）、工作区（`DiffView.tsx` / `FilePreview.tsx` / `FileTree.tsx` / `WorkspacePanel.tsx`，含 line number / 文件路径 / 折叠区 / 预览 minimap）、网页面板（`WebBrowserPanel.tsx` / `WebDebugDrawer.tsx` / `WebExternalAnnotateDialog.tsx` / `WebPasswordSaveDialog.tsx`）、Composer（`IconBtn` 内部化）、SessionCard、TerminalPanel、AtFileMenu、changeStats、MdLink、DotMenu、changedFilePath、WorkspaceDialog、App.tsx 标题栏、CronBuilder/OncePicker NumberInput、RaceSetup 角色调谐等。
+- **组件内化**：`IconBtn`（`FilePreview.tsx` / `Composer.tsx` 两份）、`ConfirmTrashButton`、`DockTab`、`RailButton`、`TermRailButton`、`NumberInput` 等已有 title 属性的内部组件——**改造其内部 `<button title={title}>` → `<Tip content={title}><button …>…</button></Tip>`**，所有调用方自动生效，不需改 caller。IconBtn 同款机制覆盖 `goal` 目标编辑/暂停/继续/删除、`fp` 编辑工具栏、`railOpenIn`、`fpEdit/fpWordWrap/fpExitEdit` 等全部 IconBtn 调用。
+- **保留未转换（正确行为）**：
+  - **组件 props**（`<Section title=>`、`<BoardColumn title=>`、`<RaceLane title=>`、`<ArtifactZoom title=>`、`<Column title=>`、`<RailButton title=>` 实际是 prop）—— 这些是可见标题文字、不是浏览器 title；
+  - **`confirmTitle` / `windowTitle` / `tooltipText`** 等其他 prop 名 —— 不属于本模块范围；
+  - **拖拽手柄**（`WebDebugDrawer.tsx` 顶部 `cursor-ns-resize`）—— 拖动手柄保留原生 title（拖动期与原生 hover 行为一致，避免 portal 浮层干扰拖拽手感）。
+
+## 触发范围收口（设计决策）
+
+- **触发元素必须单一意图**：trigger 元素 = 单一可 hover 目标；同一元素承载「按钮 + 浮层」两套交互时，Tip 应只包裹真正需要悬浮提示的部分，**不裹整行**——否则「点 A 按钮」也会弹「B 元素」的 tip，串台。
+- **Token 统计行 tip 收口**（`MessageItem.tsx` TurnStats）—— 早期实现把整个 stats 行 `<div>` 裹在 `<Tip content={statsTitle}>` 里，导致「点只复制最终结论按钮 / 上下文环 / 复制整回合回答按钮」都触发 token tip 浮出遮挡内容。已收口为：外层 `<div>` 不挂 Tip，**只把 `parts.map(...)` 数字文本 `<span>` 单独裹 Tip**，并加 `nowrap` 强制单行（「↑ 本回合累计上行（含写/读内为缓存命中率）· ↓ 下行 · t/s 输出速度 · 用时」整条不再折行）。
+- **用量入口触发按钮 Tip 撤除**（`UsageQuota.tsx` 侧栏入口）—— `<Tip content={t('usageEntry')}>` 包在 hover 触发的小窗按钮上时，hover 期间 tip 与小窗**同时浮出叠加**遮挡小窗内文字。已撤除外层 Tip（小窗内部 truncate 文本的 Tip 仍保留——那些是给「邮件地址截断 / 错误信息截断」补充完整内容，与触发不冲突）。
+
+## 视觉规范
+
+- **色板**：背景 `var(--bg-panel)`、边框 `var(--line)`、文字 `var(--ink)`，与项目其他 popover/菜单/dialog 同族，主题切换自动跟随。
+- **尺寸**：`padding 4px 8px`、`fontSize 12px` / `lineHeight 1.4`、`borderRadius 6px`、`boxShadow 0 2px 8px rgba(0,0,0,0.12)`，暗色主题阴影自然加重。
+- **`max-width`**：默认 `280px` + `word-break: break-word`（长句/多行场景折行）；`nowrap` 时取消宽度上限、`white-space: nowrap` 强制一行。
+- **箭头色**：与 tooltip 同 `var(--bg-panel)` 描边，视觉与边框融合为单一边框，5px 三角不喧宾夺主。
+
+## 实现
+
+- 组件：`src/renderer/src/components/Tip.tsx`（核心组件，纯 portal + 定位 + 状态机）；
+- CSS：`src/renderer/src/styles/index.css`（`tip-in` / `tip-out` keyframes + `--tip-dy/--tip-dx` 自定义属性驱动方向）；
+- 验证：`npm run typecheck` 双配置通过（除 `@codemirror/*` 类型声明缺失与 `chipMarkers.ts` `AnnotationSelection` 的预先存在问题外零新增错误）。
+
+## 相关
+
+- §4.37 页面过渡动画体系（`useOverlayTransition` / `useMenuAnimation`）—— 同源 useLayoutEffect / portal / 动画类 will-change 收口；
+- §4.11 主题与窗口（CSS 变量与色板）；
+- §4.22 品牌 loading 动效（会话状态图标统一映射，Tip 不承担 loading 语义）。

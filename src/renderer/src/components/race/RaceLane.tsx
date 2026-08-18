@@ -6,6 +6,7 @@
  */
 
 import { RotateCcw, Square } from 'lucide-react';
+import { Tip } from '../Tip';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
@@ -134,27 +135,29 @@ export default function RaceLane({
             <>
               <BrandSpinner size={11} /> {t('raceLaneRunning')}
               {onStop && sessionId && (
-                <button
-                  disabled={cancelling}
-                  title={cancelling ? t('stopping') : t('raceLaneStopTitle')}
-                  onClick={onStop}
-                  className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-                >
-                  {cancelling ? <BrandSpinner size={11} /> : <Square size={10} fill="currentColor" />}
-                </button>
+                <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>
+                  <button
+                    disabled={cancelling}
+                    onClick={onStop}
+                    className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+                  >
+                    {cancelling ? <BrandSpinner size={11} /> : <Square size={10} fill="currentColor" />}
+                  </button>
+                </Tip>
               )}
             </>
           ) : (
             <>
               <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
               {onRetry && sessionId && (
-                <button
-                  title={t('raceLaneRetryTitle')}
-                  onClick={onRetry}
-                  className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                >
-                  <RotateCcw size={10} /> {t('raceRetry')}
-                </button>
+                <Tip content={t('raceLaneRetryTitle')}>
+                  <button
+                    onClick={onRetry}
+                    className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    <RotateCcw size={10} /> {t('raceRetry')}
+                  </button>
+                </Tip>
               )}
             </>
           )}

@@ -4,6 +4,7 @@
  * 可选 footer 分区：常规项之下加分隔线渲染自定义内容（如「用外部
  * 程序打开」的 OpenInList），回调收到 close 供选中后收起菜单。
  */
+import { Tip } from './Tip';
 
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -133,10 +134,9 @@ export default function DotMenu({
               {items.map((item) => {
                 const inConfirm = item.confirmLabel != null && confirming === item.label;
                 return (
+                  <Tip key={item.label} content={item.title} side="left">
                   <button
-                    key={item.label}
                     disabled={item.disabled}
-                    title={item.title}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (item.confirmLabel && !inConfirm) {
@@ -164,6 +164,7 @@ export default function DotMenu({
                   >
                     {inConfirm ? <Check size={13} /> : item.icon} {inConfirm ? item.confirmLabel : item.label}
                   </button>
+                  </Tip>
                 );
               })}
               {footer && <div className="mt-1 border-t border-line pt-1">{footer(close)}</div>}

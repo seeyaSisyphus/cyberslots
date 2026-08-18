@@ -11,6 +11,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 
+import { Tip } from './Tip';
 import { AppWindow, Loader2, RotateCw, Send, Trash2, X } from 'lucide-react';
 
 import { useEscClose } from '../hooks/useEscClose';
@@ -104,20 +105,20 @@ function EditCanvas(): JSX.Element {
 
   return (
     <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-bg-input p-2">
+      <Tip content={t('webExtEditHint')}>
       <div
         ref={wrapRef}
         className="relative cursor-crosshair select-none"
         onMouseDown={onMouseDown}
-        title={t('webExtEditHint')}
       >
         <img src={capture.dataUrl} alt={capture.windowTitle} draggable={false} className="block h-auto w-full" />
         {/* 已成框（图像像素 → 显示 px 换算渲染） */}
         {dispW > 0 && regions.map((r, i) => (
+          <Tip content={r.instruction || t('webExtInstructionPlaceholder')}>
           <button
             key={r.id}
             className="absolute rounded-md border-2 border-accent bg-accent/10 transition hover:bg-accent/20"
             style={{ left: r.box.x / scale, top: r.box.y / scale, width: r.box.width / scale, height: r.box.height / scale }}
-            title={r.instruction || t('webExtInstructionPlaceholder')}
             onMouseDown={(e) => e.stopPropagation()}
             onClick={() => setActiveRegion(r.id)}
           >
@@ -125,6 +126,7 @@ function EditCanvas(): JSX.Element {
               {i + 1}
             </span>
           </button>
+          </Tip>
         ))}
         {/* 在拖框（虚线预览） */}
         {draft && (
@@ -134,6 +136,7 @@ function EditCanvas(): JSX.Element {
           />
         )}
       </div>
+      </Tip>
     </div>
   );
 }
@@ -178,27 +181,31 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
             {phase === 'pick' ? t('webExtPickTitle') : t('webExtEditTitle')}
           </span>
           {phase === 'edit' && capture && (
-            <span className="min-w-0 flex-1 truncate text-[12px] text-ink-faint" title={capture.windowTitle}>
+            <Tip content={capture.windowTitle}>
+            <span className="min-w-0 flex-1 truncate text-[12px] text-ink-faint">
               {capture.windowTitle} · {capture.width}×{capture.height}px
             </span>
+            </Tip>
           )}
           {phase === 'pick' && (
+            <Tip content={t('webExtPickRefresh')} side="bottom">
             <button
               className="ml-auto shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
               disabled={loading}
-              title={t('webExtPickRefresh')}
               onClick={() => void refresh()}
             >
               <RotateCw size={13} className={loading ? 'animate-spin' : ''} />
             </button>
+            </Tip>
           )}
+          <Tip content={t('cancel')} side="bottom">
           <button
             className={`shrink-0 rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink ${phase === 'pick' ? '' : 'ml-auto'}`}
-            title={t('cancel')}
             onClick={close}
           >
             <X size={14} />
           </button>
+          </Tip>
         </div>
 
         {phase === 'pick' ? (
@@ -228,9 +235,11 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
                         ? <img src={w.thumbDataUrl} alt="" className="h-full w-full object-contain" />
                         : <AppWindow size={22} className="text-ink-faint" />}
                     </div>
-                    <span className="truncate px-2 pt-1.5 text-left text-[12px] text-ink-soft" title={w.name}>
+                    <Tip content={w.name}>
+                    <span className="truncate px-2 pt-1.5 text-left text-[12px] text-ink-soft">
                       {w.name}
                     </span>
+                    </Tip>
                     {(w.app || w.minimized) && (
                       <span className="truncate px-2 pb-1 text-left text-[10.5px] text-ink-faint">
                         {w.app}{w.minimized ? ` · ${t('webExtMinimized')}` : ''}
@@ -276,13 +285,14 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
                           {r.box.x},{r.box.y} · {r.box.width}×{r.box.height}px
                         </div>
                       </div>
+                      <Tip content={t('webExtDeleteRegion')}>
                       <button
                         className="mt-1 shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                        title={t('webExtDeleteRegion')}
                         onClick={() => removeRegion(r.id)}
                       >
                         <Trash2 size={12} />
                       </button>
+                      </Tip>
                     </div>
                   ))}
                   {!regions.length && (

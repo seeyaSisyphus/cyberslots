@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, ClipboardCopy, Copy, Folder, FolderOpen, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, Folder, FolderOpen, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
@@ -16,10 +16,14 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { useChatStore } from '../../store/chatStore';
+import { Tip } from '../Tip';
+
 
 interface Props {
-  /** workspace 全部根目录（首个为 primary）；普通项目传单元素数组。 */
+  /** 会话级根目录（slot 顺序，不再以首个为 active）。 */
   roots: string[];
+  /** 当前 active cwd — 导入/粘贴默认目标与高亮徽标。 */
+  activeRoot?: string;
   /** 当前在预览/编辑面板中打开的文件 — 树中常驻高亮（无则 null）。 */
   activePath?: string | null;
   onOpenFile: (path: string) => void;
@@ -62,7 +66,7 @@ const GIT_COLORS: Record<string, string> = {
   R: 'text-info',
 };
 
-export default function FileTree({ roots, activePath = null, onOpenFile, sessionId, onAddTerminal }: Props): JSX.Element {
+export default function FileTree({ roots, activeRoot, activePath = null, onOpenFile, sessionId, onAddTerminal }: Props): JSX.Element {
   const t = useT();
   const [children, setChildren] = useState<Record<string, FsNode[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -74,8 +78,8 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
   const [dragOver, setDragOver] = useState(false);
   // 搜索过滤。
   const [filter, setFilter] = useState('');
-  // 剪切标记（仅路径高亮用，未来 paste 可扩展）。
-  const [cutPath, setCutPath] = useState<string | null>(null);
+  // 剪贴板状态：记录剪切/复制的源节点 + 操作类型（cut = 移动，copy = 拷贝）。
+  const [clipboard, setClipboard] = useState<{ node: FsNode; op: 'cut' | 'copy' } | null>(null);
   // 内联重命名：正在编辑的节点路径（仅一个节点同时可编辑）。
   const [editingPath, setEditingPath] = useState<string | null>(null);
   // 删除确认弹窗：记录待删除的节点。
@@ -112,6 +116,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
 
   // Windows 路径大小写不敏感 + 分隔符混用，比较前统一归一化。
   const normKey = (p: string): string => p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+  const primary = activeRoot && roots.some((r) => normKey(r) === normKey(activeRoot)) ? roots.find((r) => normKey(r) === normKey(activeRoot))! : roots[0]!;
   // normKey 必须在 useMemo 工厂之前声明——渲染期同步执行工厂，let/const
   // 没有提升会撞 TDZ（曾在第一次跑 set-git 时叠造成静默崩溃，已踩坑）。
   const activeKey = activePath ? normKey(activePath) : null;
@@ -229,8 +234,59 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
       const p = window.cyberslots.getPathForFile(file);
       if (p) paths.push(p);
     }
-    if (paths.length) void window.cyberslots.fsImport(roots[0]!, paths).then(() => void refresh());
+    if (paths.length) void window.cyberslots.fsImport(primary, paths).then(() => void refresh());
   };
+
+  /** 粘贴：把 clipboard 里的源拷贝/移动到 destDir。
+   *  destDir = 目标节点是目录则自身，否则取父目录（VS Code 同款）。 */
+  const paste = useCallback(async (destNode: FsNode | null): Promise<void> => {
+    if (!clipboard) return;
+    const destDir = destNode
+      ? destNode.dir ? destNode.path : destNode.path.replace(/[\\/][^\\/]+$/, '')
+      : primary;
+    const root = ownerRoot(clipboard.node.path, roots);
+    if (clipboard.op === 'cut') {
+      await window.cyberslots.fsMove(root, clipboard.node.path, destDir);
+      setClipboard(null); // 剪切后清空（VS Code：粘贴一次即消）
+    } else {
+      await window.cyberslots.fsCopy(root, clipboard.node.path, destDir);
+    }
+    void refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clipboard, roots, refresh]);
+
+  // Ctrl+C / Ctrl+X / Ctrl+V — 仅在文件树区域内、且无内联编辑/搜索框焦点时响应。
+  // focusedNode: 最近一次获得焦点的树节点（右键菜单也会更新）；
+  // 粘贴目标用 focusedNode（目录则粘入、文件则粘入父目录）。
+  const treeRef = useRef<HTMLDivElement>(null);
+  const focusedNode = useRef<FsNode | null>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      const tag = (e.target as HTMLElement).tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      if (!treeRef.current?.contains(e.target as Node)) return;
+      if (e.key === 'c') {
+        if (focusedNode.current) {
+          setClipboard({ node: focusedNode.current, op: 'copy' });
+          e.preventDefault();
+        }
+      } else if (e.key === 'x') {
+        if (focusedNode.current) {
+          setClipboard({ node: focusedNode.current, op: 'cut' });
+          e.preventDefault();
+        }
+      } else if (e.key === 'v') {
+        if (clipboard) {
+          void paste(focusedNode.current ?? null);
+          e.preventDefault();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [clipboard, paste]);
+
 
   // 过滤：匹配名称的所有节点 + 所有祖先目录（保持树结构可见）。
   const filterLower = filter.toLowerCase();
@@ -280,21 +336,19 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
       const isExpanded = n.dir && (expanded.has(n.path) || (filteredPaths !== null && filteredPaths.has(n.path)));
       return (
         <div key={n.path}>
-          <button
-            draggable={editingPath !== n.path}
-            onDragStart={(e) => onNodeDragStart(e, n)}
-            onClick={() => editingPath !== n.path && (n.dir ? toggle(n.path) : onOpenFile(n.path))}
-            onDoubleClick={() => editingPath !== n.path && !n.dir && onOpenFile(n.path)}
-            onContextMenu={(e) => openMenu(e, n)}
-            className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[12.5px] ${
-              // 文字色由内部 nameColor span 接管：active 仅给背景 / 字重；
-              // 非 active 走 hover；不再把 text-ink / text-ink-soft 压按钮上，
-              // 否则会覆盖 fileCode/dirChanged 的状态色。
-              isActive ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
-            }${cutPath === n.path ? ' opacity-50' : ''}`}
-            style={{ paddingLeft: 6 + depth * 14 }}
-            title={n.path}
-          >
+          <Tip content={n.path}>
+            <button
+              draggable={editingPath !== n.path}
+              onDragStart={(e) => onNodeDragStart(e, n)}
+              onFocus={() => { focusedNode.current = n; }}
+              onClick={() => { focusedNode.current = n; if (editingPath !== n.path) n.dir ? toggle(n.path) : onOpenFile(n.path); }}
+              onDoubleClick={() => editingPath !== n.path && !n.dir && onOpenFile(n.path)}
+              onContextMenu={(e) => { focusedNode.current = n; openMenu(e, n); }}
+              className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[13px] ${
+                isActive ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
+              }${clipboard?.op === 'cut' && clipboard.node.path === n.path ? ' opacity-50' : ''}`}
+              style={{ paddingLeft: 6 + depth * 14 }}
+            >
             {n.dir ? (
               <>
                 {isExpanded ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
@@ -335,7 +389,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
                   }
                   setEditingPath(null);
                 }}
-                className="min-w-0 flex-1 rounded border border-accent bg-bg-input px-1 py-0 text-[12.5px] text-ink outline-none"
+                className="min-w-0 flex-1 rounded border border-accent bg-bg-input px-1 py-0 text-[13px] text-ink outline-none"
               />
             ) : (
               /* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink-soft */
@@ -354,6 +408,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
               />
             )}
           </button>
+          </Tip>
           {n.dir && isExpanded && renderNodes(n.path, depth + 1)}
         </div>
       );
@@ -361,6 +416,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
 
   return (
     <div
+      ref={treeRef}
       className={`flex h-full flex-col ${dragOver ? 'outline outline-2 -outline-offset-2 outline-accent/60' : ''}`}
       onDragEnter={(e) => {
         e.preventDefault();
@@ -380,12 +436,14 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
       onDrop={onDrop}
     >
       <div className="flex items-center justify-between px-2 py-1.5">
-        <span className="truncate font-mono text-[11px] text-ink-faint" title={multi ? roots.join('\n') : roots[0]}>
-          {multi ? t('treeProjectCount', { n: roots.length }) : roots[0]!.split(/[\\/]/).pop()}
-        </span>
-        <button onClick={() => void refresh()} title={t('treeRefresh')} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+        <Tip content={multi ? roots.join('\n') : primary}>
+          <span className="truncate font-mono text-[11px] text-ink-faint">
+            {multi ? t('treeProjectCount', { n: roots.length }) : primary.split(/[\\/]/).pop()}
+          </span>
+        </Tip>
+        <Tip content={t('treeRefresh')}><button onClick={() => void refresh()} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
           <RefreshCw size={12} />
-        </button>
+        </button></Tip>
       </div>
       {/* 搜索过滤 — 顶部固定，不随树滚动 */}
       <div className="flex items-center gap-1 px-2 pb-1">
@@ -399,26 +457,27 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
             className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
           />
           {filter && (
-            <button
-              onClick={() => setFilter('')}
-              title={t('treeSearchClear')}
-              className="absolute right-1.5 rounded p-0.5 text-ink-faint hover:text-ink"
-            >
-              <X size={12} />
-            </button>
+            <Tip content={t('treeSearchClear')}>
+              <button
+                onClick={() => setFilter('')}
+                className="absolute right-1.5 rounded p-0.5 text-ink-faint hover:text-ink"
+              >
+                <X size={12} />
+              </button>
+            </Tip>
           )}
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-1 pb-2">
         {error && <div className="px-2 py-1 text-[11px] text-err">{error}</div>}
-        {dragOver && <div className="px-2 py-1 text-[11px] text-accent">{t('treeDropImport', { name: roots[0]!.split(/[\\/]/).pop() ?? '' })}</div>}
+        {dragOver && <div className="px-2 py-1 text-[11px] text-accent">{t('treeDropImport', { name: primary.split(/[\\/]/).pop() ?? '' })}</div>}
         {/* 根目录未到达（undefined）= 读盘中，与空目录（[]）区分 — 避免初载瞬间的无指示空白 */}
-        {children[roots[0]!] === undefined && !error ? (
+        {children[primary] === undefined && !error ? (
           <div className="flex items-center gap-2 px-2 py-2 text-[12px] text-ink-faint">
             <BrandSpinner size={12} /> {t('treeReadingDir')}
           </div>
         ) : multi ? (
-          // 多根：每个项目一个可折叠分组（VS Code 多根风格），primary 在首。
+          // 多根：每个项目一个可折叠分组（VS Code 多根风格），active 徽标跟随会话。
           roots.map((r) => {
             const folded = collapsedRoots.has(r);
             // 多根项目本身也按 dirsWithChanges 染色；与递归节点同一组 key 空间，
@@ -427,25 +486,25 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
             const rootName = r.split(/[\\/]/).filter(Boolean).pop();
             return (
               <div key={r}>
-                <button
-                  draggable
-                  onDragStart={(e) => onNodeDragStart(e, { name: rootName ?? r, path: r, dir: true })}
-                  onClick={() =>
-                    setCollapsedRoots((prev) => {
-                      const next = new Set(prev);
-                      if (next.has(r)) next.delete(r);
-                      else next.add(r);
-                      return next;
-                    })
-                  }
-                  className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold hover:bg-bg-hover ${
-                    rootChanged ? 'text-warn/85' : 'text-ink'
-                  }`}
-                  title={r}
-                >
+                <Tip content={r}>
+                  <button
+                    draggable
+                    onDragStart={(e) => onNodeDragStart(e, { name: rootName ?? r, path: r, dir: true })}
+                    onClick={() =>
+                      setCollapsedRoots((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(r)) next.delete(r);
+                        else next.add(r);
+                        return next;
+                      })
+                    }
+                    className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold hover:bg-bg-hover ${
+                      rootChanged ? 'text-warn/85' : 'text-ink'
+                    }`}
+                  >
                   {folded ? <ChevronRight size={12} className="shrink-0" /> : <ChevronDown size={12} className="shrink-0" />}
                   <span className="min-w-0 flex-1 truncate">{rootName}</span>
-                  {r === roots[0] && <span className="shrink-0 rounded bg-accent-soft px-1 text-[9px] font-normal text-accent">primary</span>}
+                  {r === primary && <span className="shrink-0 rounded bg-accent-soft px-1 text-[9px] font-normal text-accent">active</span>}
                   {rootChanged && (
                     // 多根分组头：含变更时右侧暖色圆点，与递归目录对齐。
                     <span
@@ -454,12 +513,13 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
                     />
                   )}
                 </button>
+                </Tip>
                 {!folded && renderNodes(r, 0)}
               </div>
             );
           })
         ) : (
-          renderNodes(roots[0]!, 0)
+          renderNodes(primary, 0)
         )}
         {/* 搜索无结果提示 */}
         {filter && filteredPaths && filteredPaths.size === 0 && (
@@ -533,8 +593,8 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
               {/* ── 4. 剪切 ── */}
               <button
                 onClick={() => {
+                  setClipboard({ node: menu.node, op: 'cut' });
                   void navigator.clipboard.writeText(menu.node.path);
-                  setCutPath(menu.node.path);
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
@@ -545,6 +605,7 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
               {/* ── 5. 复制 ── */}
               <button
                 onClick={() => {
+                  setClipboard({ node: menu.node, op: 'copy' });
                   void navigator.clipboard.writeText(menu.node.path);
                   closeMenu();
                 }}
@@ -553,6 +614,19 @@ export default function FileTree({ roots, activePath = null, onOpenFile, session
                 <ClipboardCopy size={14} className="text-ink-softer" />
                 {t('treeCopy')}
               </button>
+              {/* ── 5b. 粘贴（有剪贴板内容时显示）── */}
+              {clipboard && (
+                <button
+                  onClick={() => {
+                    void paste(menu.node);
+                    closeMenu();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+                >
+                  <ClipboardPaste size={14} className="text-ink-softer" />
+                  {t('treePaste')}
+                </button>
+              )}
               {/* ── 6. 复制路径 ── */}
               <button
                 onClick={() => {

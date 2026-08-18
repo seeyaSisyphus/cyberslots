@@ -31,6 +31,7 @@ import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
 import { fmtEta, nextRunAtAny } from './cronNext';
 import { useEscClose } from '../../hooks/useEscClose';
+import { Tip } from '../Tip';
 
 type ChipId = 'all' | 'projects' | 'chats' | string;
 
@@ -296,15 +297,16 @@ export default function MissionControl(): JSX.Element {
           count={columns.running.length}
           headerExtra={
             columns.running.length > 1 ? (
-              <button
-                disabled={stopAllBusy}
-                title={stopAllBusy ? t('stopping') : t('mcStopAll')}
-                onClick={() => setConfirmStopAll(true)}
-                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
-              >
-                {stopAllBusy ? <BrandSpinner size={11} /> : <OctagonX size={11} />}
-                {t('mcStopAll')}
-              </button>
+              <Tip content={stopAllBusy ? t('stopping') : t('mcStopAll')} side="bottom">
+                <button
+                  disabled={stopAllBusy}
+                  onClick={() => setConfirmStopAll(true)}
+                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
+                >
+                  {stopAllBusy ? <BrandSpinner size={11} /> : <OctagonX size={11} />}
+                  {t('mcStopAll')}
+                </button>
+              </Tip>
             ) : undefined
           }
           empty={t('mcEmptyRunning')}
@@ -480,12 +482,13 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
               {/* 阶段分段进度条 */}
               <span className="flex shrink-0 items-center gap-0.5">
                 {RACE_STAGE_ORDER.slice(1, -1).map((st, i) => (
-                  <span
-                    key={st}
-                    title={t(raceStageKey(st))}
-                    className={`h-1 w-5 rounded-full transition-colors ${i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
-                      }`}
-                  />
+                  <Tip content={t(raceStageKey(st))} side="bottom">
+                    <span
+                      key={st}
+                      className={`h-1 w-5 rounded-full transition-colors ${i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
+                        }`}
+                    />
+                  </Tip>
                 ))}
               </span>
               <span className="w-16 shrink-0 text-[11px] text-ink-soft">
@@ -579,10 +582,12 @@ function CronStrip(): JSX.Element | null {
       <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-ink-soft">
         <AlarmClock size={12} className="text-info" />
         {t('scheduled')}
-        {/* 窗口过滤说明：native title 悬浮提示（与全应用按钮提示同一通道） */}
-        <span className="inline-flex cursor-help self-center text-ink-faint" title={t('mcCronWindowHint')}>
-          <Info size={11} />
-        </span>
+        {/* 窗口过滤说明 */}
+        <Tip content={t('mcCronWindowHint')}>
+          <span className="inline-flex cursor-help self-center text-ink-faint">
+            <Info size={11} />
+          </span>
+        </Tip>
       </div>
       <div className="flex flex-col gap-1">
         {visible.map(({ task, next }) => (
@@ -608,28 +613,31 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
       <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink">
         {task.name}
       </span>
-      <code
-        className="shrink-0 self-center rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint"
-        title={task.onceAt != null ? new Date(task.onceAt).toLocaleString() : crons.join(' | ')}
-      >
-        {task.onceAt != null
-          ? t('mcCronOnce')
-          : crons.length > 1
-            ? `${crons.length}×`
-            : (crons[0] ?? task.cron).split(/(\*)/).map((seg, i) =>
-                seg === '*' ? (
-                  <span key={i} className="inline-block translate-y-[1.5px]">
-                    *
-                  </span>
-                ) : (
-                  seg
-                ),
-              )}
-      </code>
-      <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-soft" title={new Date(next).toLocaleString()}>
-        {/* 一次性任务已到期未触发（tick 间隙/补触发窗口）显示「即将触发」而非 0m */}
-        {t('mcCronNext')} {task.onceAt != null && next <= now ? t('cronOnceDue') : fmtEta(next, now)}
-      </span>
+      <Tip content={task.onceAt != null ? new Date(task.onceAt).toLocaleString() : crons.join(' | ')}>
+        <code
+          className="shrink-0 self-center rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint"
+        >
+          {task.onceAt != null
+            ? t('mcCronOnce')
+            : crons.length > 1
+              ? `${crons.length}×`
+              : (crons[0] ?? task.cron).split(/(\*)/).map((seg, i) =>
+                  seg === '*' ? (
+                    <span key={i} className="inline-block translate-y-[1.5px]">
+                      *
+                    </span>
+                  ) : (
+                    seg
+                  ),
+                )}
+        </code>
+      </Tip>
+      <Tip content={new Date(next).toLocaleString()}>
+        <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-soft">
+          {/* 一次性任务已到期未触发（tick 间隙/补触发窗口）显示「即将触发」而非 0m */}
+          {t('mcCronNext')} {task.onceAt != null && next <= now ? t('cronOnceDue') : fmtEta(next, now)}
+        </span>
+      </Tip>
       {task.lastResult && (
         <span className={`shrink-0 text-[11px] leading-[19px] ${task.lastResult === 'ok' ? 'text-ok' : 'text-err'}`}>
           {task.lastResult === 'ok' ? '✓' : '✗'}
@@ -637,41 +645,44 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
       )}
       <span className="flex shrink-0 items-center gap-0.5 self-center opacity-0 transition group-hover:opacity-100">
         {task.lastSessionId && (
-          <button
-            title={t('mcCronLastSession')}
-            onClick={() => {
-              // 打开定时任务最近会话 = 导航：侧栏同步定位。
-              const cs = useChatStore.getState();
-              cs.selectSession(task.lastSessionId!);
-              cs.requestSidebarReveal(task.lastSessionId!);
-            }}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-          >
-            <Search size={11} />
-          </button>
+          <Tip content={t('mcCronLastSession')}>
+            <button
+              onClick={() => {
+                // 打开定时任务最近会话 = 导航：侧栏同步定位。
+                const cs = useChatStore.getState();
+                cs.selectSession(task.lastSessionId!);
+                cs.requestSidebarReveal(task.lastSessionId!);
+              }}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+            >
+              <Search size={11} />
+            </button>
+          </Tip>
         )}
-        <button
-          title={t('mcCronRunNow')}
-          disabled={running}
-          onClick={() => {
-            setRunning(true);
-            void useChatStore
-              .getState()
-              .runCronNow(task.id)
-              .finally(() => setTimeout(() => setRunning(false), 1500));
-          }}
-          className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-accent disabled:opacity-50"
-        >
-          {/* 进行中态用品牌 spinner 替换图标，不用 animate-pulse 表达 loading */}
-          {running ? <BrandSpinner size={11} /> : <Play size={11} />}
-        </button>
-        <button
-          title={t('mcCronPause')}
-          onClick={() => void useChatStore.getState().saveCron({ ...task, enabled: false })}
-          className="rounded-md p-1 transition hover:bg-bg-active text-ok hover:text-warn"
-        >
-          <Power size={11} className="-translate-y-[1px]" />
-        </button>
+        <Tip content={t('mcCronRunNow')}>
+          <button
+            disabled={running}
+            onClick={() => {
+              setRunning(true);
+              void useChatStore
+                .getState()
+                .runCronNow(task.id)
+                .finally(() => setTimeout(() => setRunning(false), 1500));
+            }}
+            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-accent disabled:opacity-50"
+          >
+            {/* 进行中态用品牌 spinner 替换图标，不用 animate-pulse 表达 loading */}
+            {running ? <BrandSpinner size={11} /> : <Play size={11} />}
+          </button>
+        </Tip>
+        <Tip content={t('mcCronPause')}>
+          <button
+            onClick={() => void useChatStore.getState().saveCron({ ...task, enabled: false })}
+            className="rounded-md p-1 transition hover:bg-bg-active text-ok hover:text-warn"
+          >
+            <Power size={11} className="-translate-y-[1px]" />
+          </button>
+        </Tip>
       </span>
     </div>
   );

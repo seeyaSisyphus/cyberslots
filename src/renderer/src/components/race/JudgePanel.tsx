@@ -22,6 +22,7 @@ import { ENGINE_LABELS } from '../EngineIcon';
 import ArtifactZoom from './ArtifactZoom';
 import RaceLane from './RaceLane';
 import MdLink from '../MdLink';
+import { Tip } from '../Tip';
 
 const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
 
@@ -156,13 +157,14 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
             {adoptStrategyLabel(t, preJudge.strategy)}
             {preJudge.summary && <span className="text-ink-faint"> · {preJudge.summary}</span>}
           </span>
+          <Tip content={t('racePreJudgeExpandTitle')}>
           <button
             onClick={() => setZoomPreJudge(true)}
-            title={t('racePreJudgeExpandTitle')}
             className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             {t('racePreJudgeExpand')}
           </button>
+          </Tip>
           {!isAutoMode && (
             <>
               <button
@@ -171,13 +173,14 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
               >
                 {t('racePreJudgeAccept')}
               </button>
+              <Tip content={t('racePreJudgeDismissTitle')}>
               <button
                 onClick={() => void dismissPreJudge()}
-                title={t('racePreJudgeDismissTitle')}
                 className="shrink-0 rounded-lg p-0.5 text-ink-faint transition hover:text-ink"
               >
                 <X size={12} />
               </button>
+              </Tip>
             </>
           )}
         </div>
@@ -213,20 +216,22 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
       />
       <div className="flex items-center justify-between">
         <div className="flex gap-2">
+          <Tip content={t('raceTuneAllTitle')}>
           <button
             onClick={openTune}
-            title={t('raceTuneAllTitle')}
             className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             {t('raceTuneRacers')}
           </button>
+          </Tip>
+          <Tip content={t('raceRestartPlanningTitle')}>
           <button
             onClick={() => void restartPlanning()}
-            title={t('raceRestartPlanningTitle')}
             className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:border-warn hover:text-warn"
           >
             {t('raceRestartPlanning')}
           </button>
+          </Tip>
         </div>
         <button
           disabled={!strategy}
@@ -279,13 +284,14 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           {race.adopt && (
             <span className="text-[11px] text-ink-faint">{t('raceStrategyLabel', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })}</span>
           )}
+          <Tip content={t('raceZoom')}>
           <button
-            title={t('raceZoom')}
             onClick={() => setZoomed(true)}
             className="ml-auto rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <Maximize2 size={13} />
           </button>
+          </Tip>
         </div>
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -329,23 +335,25 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
             className="min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
           />
           <div className="mt-2 flex items-center gap-2">
+            <Tip content={t('raceTuneJudgeTitle')}>
             <button
               onClick={openTune}
-              title={t('raceTuneJudgeTitle')}
               className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               {t('raceTuneRoles')}
             </button>
+            </Tip>
+            <Tip content={t('raceRerunJudgeTitle')}>
             <button
               onClick={() => {
                 setPending('rework');
                 void rerunJudge();
               }}
-              title={t('raceRerunJudgeTitle')}
               className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               {t('raceRerunJudge')}
             </button>
+            </Tip>
             <div className="flex-1" />
             <button
               disabled={!note.trim()}
@@ -397,23 +405,25 @@ function Working({
         <BrandSpinner size={13} />
         {label}
         {onRevoke && (
+          <Tip content={t('raceRevokeWorkingTitle')}>
           <button
-            title={t('raceRevokeWorkingTitle')}
             onClick={onRevoke}
             className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             {t('raceReselectStrategy')}
           </button>
+          </Tip>
         )}
         {onStop && (
+          <Tip content={cancelling ? t('stopping') : t('raceStopJudgeTitle')}>
           <button
             disabled={cancelling}
-            title={cancelling ? t('stopping') : t('raceStopJudgeTitle')}
             onClick={onStop}
             className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:border-err hover:text-err disabled:opacity-40"
           >
             {cancelling ? <BrandSpinner size={11} /> : <Square size={10} fill="currentColor" />} {t('raceCancel')}
           </button>
+          </Tip>
         )}
       </div>
       {/* 裁判过程直播：占满剩余高度内滚（fill），不撑出容器级滚动条；

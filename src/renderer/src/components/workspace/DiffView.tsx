@@ -21,6 +21,8 @@ import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { buildRows, foldRows, type Row } from './diffRows';
+import { Tip } from '../Tip';
+
 
 /** zustand selector 返回稳定空数组，避免每次渲染新引用触发订阅风暴。 */
 const NO_DIFF_COMMENTS: DiffComment[] = [];
@@ -177,55 +179,60 @@ export default function DiffView({
         <span className="font-mono text-[11px] text-ok">+{adds}</span>
         <span className="font-mono text-[11px] text-err">-{dels}</span>
         {/* 文件级批注（line=0）：对整份改动写总评 */}
-        <button
-          title={t('diffCommentAddFile')}
-          onClick={() => { setCommentLine(0); setCommentDraft(''); }}
-          className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-        >
-          <MessageSquarePlus size={13} />
-        </button>
-        {unsent.length > 0 && (
+        <Tip content={t('diffCommentAddFile')}>
           <button
-            title={t('diffCommentsSend')}
-            onClick={() => void sendComments()}
-            disabled={sendingComments}
-            className="flex items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
-          >
-            <Send size={11} />
-            {unsent.length}
-          </button>
-        )}
-        {sentCount > 0 && (
-          <button
-            title={t('diffCommentsClearSent')}
-            onClick={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
+            onClick={() => { setCommentLine(0); setCommentDraft(''); }}
             className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
           >
-            <Trash2 size={12} />
+            <MessageSquarePlus size={13} />
           </button>
+        </Tip>
+        {unsent.length > 0 && (
+          <Tip content={t('diffCommentsSend')}>
+            <button
+              onClick={() => void sendComments()}
+              disabled={sendingComments}
+              className="flex items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
+            >
+              <Send size={11} />
+              {unsent.length}
+            </button>
+          </Tip>
+        )}
+        {sentCount > 0 && (
+          <Tip content={t('diffCommentsClearSent')}>
+            <button
+              onClick={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+            >
+              <Trash2 size={12} />
+            </button>
+          </Tip>
         )}
         {/* 查看完整文件：切文件 tab 预览（deleted 文件磁盘上不存在，无此入口） */}
         {data !== null && data.after !== null && (
-          <button
-            title={t('diffOpenFullFile')}
-            onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-          >
-            <FileCode size={13} />
-          </button>
+          <Tip content={t('diffOpenFullFile')}>
+            <button
+              onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+            >
+              <FileCode size={13} />
+            </button>
+          </Tip>
         )}
         {canRevert && (
-          <button
-            title={t('wsRevertFileTitle')}
-            onClick={onRevert}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-err"
-          >
-            <RotateCcw size={13} />
-          </button>
+          <Tip content={t('wsRevertFileTitle')}>
+            <button
+              onClick={onRevert}
+              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-err"
+            >
+              <RotateCcw size={13} />
+            </button>
+          </Tip>
         )}
-        <button title={t('close')} onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink">
+        <Tip content={t('close')}><button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink">
           <X size={14} />
-        </button>
+        </button></Tip>
       </div>
       <div ref={bodyRef} className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5">
         {segments === null ? (
@@ -287,29 +294,34 @@ export default function DiffView({
 }
 
 function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: Row; hasComments: boolean; onAddComment?: () => void; addCommentTitle: string }): JSX.Element {
+  // 行号/标记 gutter 在横向滚动时固定，并用与当前行一致的背景盖住从下方穿过的代码。
+  const gutterBg = r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : 'bg-bg-panel';
   return (
-    <div className={`group flex whitespace-pre-wrap px-2 ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
-      <span className="w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
-      <span className="flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
-        <span>{r.newN ?? ''}</span>
-        {onAddComment && (
-          <button
-            title={addCommentTitle}
-            onClick={onAddComment}
-            className={`shrink-0 rounded transition ${
-              hasComments
-                ? 'text-accent opacity-100'
-                : 'text-ink-faint opacity-0 hover:bg-bg-active hover:text-ink group-hover:opacity-100'
-            }`}
-          >
-            <MessageSquarePlus size={10} />
-          </button>
-        )}
+    <div className={`group flex w-max min-w-full whitespace-pre ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
+      <span className={`sticky left-0 z-10 flex shrink-0 pl-2 ${gutterBg}`}>
+        <span className="w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
+        <span className="flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
+          <span>{r.newN ?? ''}</span>
+          {onAddComment && (
+            <Tip content={addCommentTitle}>
+              <button
+                onClick={onAddComment}
+                className={`shrink-0 rounded transition ${
+                  hasComments
+                    ? 'text-accent opacity-100'
+                    : 'text-ink-faint opacity-0 hover:bg-bg-active hover:text-ink group-hover:opacity-100'
+                }`}
+              >
+                <MessageSquarePlus size={10} />
+              </button>
+            </Tip>
+          )}
+        </span>
+        <span className={`w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
+          {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
+        </span>
       </span>
-      <span className={`w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
-        {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
-      </span>
-      <span className="min-w-0 flex-1 break-all">{r.text || ' '}</span>
+      <span className="shrink-0 pr-2">{r.text || ' '}</span>
     </div>
   );
 }
@@ -327,13 +339,14 @@ function CommentCard({ comment, onDelete, stale = false }: { comment: DiffCommen
           <span className="rounded bg-warn/10 px-1 text-warn">{t('diffCommentUnsent')}</span>
         )}
         {stale && <span className="text-ink-faint/70">{t('diffCommentStale')}</span>}
-        <button
-          title={t('diffCommentDelete')}
-          onClick={onDelete}
-          className="ml-auto rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-        >
-          <Trash2 size={11} />
-        </button>
+        <Tip content={t('diffCommentDelete')}>
+          <button
+            onClick={onDelete}
+            className="ml-auto rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+          >
+            <Trash2 size={11} />
+          </button>
+        </Tip>
       </div>
       <div className="mt-0.5 whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-ink-soft">{comment.body}</div>
     </div>

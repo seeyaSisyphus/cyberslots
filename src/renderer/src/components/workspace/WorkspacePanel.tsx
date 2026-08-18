@@ -6,9 +6,12 @@
  * tree stays visible while reading code. Tab 栏已上移到 RightDock 的
  * 统一标签栏（与终端/sidechat 并列），本组件只渲染内容区。
  *
- * 当预览/diff 面板打开时，文件树自动收窄到 treePreviewWidth（默认 200px，
- * 持久化），预览面板填满剩余空间，总 dock 宽不变，对话区不被挤压。
- * 关闭预览后树宽恢复到 panelWidth（= treeWidth prop）。
+ * 当预览/diff 面板打开时，文件树 / 变更清单自动收窄（默认 160px / 240px，
+ * 分别持久化），详情面板填满当前 panelWidth 的剩余空间，总 dock 宽不变，
+ * 对话区不被挤压。关闭详情后左侧栏宽恢复到 panelWidth（= treeWidth prop）。
+ *
+ * files/changes 切到其他 tab 时本组件保持挂载（hidden），因此已打开的
+ * 文件预览/编辑（含未保存草稿）与 diff 状态都能在切回时保留。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -23,27 +26,51 @@ import FilePreview from './FilePreview';
 import DiffView from './DiffView';
 import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
+import { Tip } from '../Tip';
 import { changeStatCh, DiffStat } from '../changeStats';
 
 /** 预览打开时文件树的最小可见宽度（px）。 */
 const TREE_MINI_MIN = 120;
 /** 预览打开时文件树的最大可接受宽度（px）。 */
 const TREE_MINI_MAX = 320;
-/** 预览打开时文件树宽度的默认值（px）。 */
-const TREE_MINI_DEF = 200;
+/** 预览打开时文件树宽度的默认值（px）——给预览面板多让一些宽度。 */
+const TREE_MINI_DEF = 160;
 const TREE_MINI_LS_KEY = 'cs.treeWidthPreview';
-/** 预览面板最小宽度（与 RightDock PREVIEW_MIN 保持一致）。 */
+
+/** diff 打开时变更清单的最小宽度（px）——文件名 + 状态 + 统计不能挤在一起。 */
+const CHANGES_MINI_MIN = 180;
+/** diff 打开时变更清单的最大可接受宽度（px）。 */
+const CHANGES_MINI_MAX = 360;
+/** diff 打开时变更清单宽度的默认值（px）。 */
+const CHANGES_MINI_DEF = 240;
+const CHANGES_MINI_LS_KEY = 'cs.changesWidthPreview';
+
+/** 详情与左侧栏之间拖拽把手的实际宽度（w-1 = 4px）。 */
+const PANE_DIVIDER_W = 4;
+
+/** 文件预览面板的期望最小宽度（px）。 */
 const PREVIEW_MIN = 280;
+/** diff 对照面板的期望最小宽度（px）。 */
+const DIFF_MIN = 220;
+
+const clampPane = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
 
 const readTreeMiniWidth = (): number => {
   const v = parseInt(localStorage.getItem(TREE_MINI_LS_KEY) ?? '', 10);
-  return isNaN(v) ? TREE_MINI_DEF : Math.max(TREE_MINI_MIN, Math.min(TREE_MINI_MAX, v));
+  return isNaN(v) ? TREE_MINI_DEF : clampPane(v, TREE_MINI_MIN, TREE_MINI_MAX);
+};
+
+const readChangesMiniWidth = (): number => {
+  const v = parseInt(localStorage.getItem(CHANGES_MINI_LS_KEY) ?? '', 10);
+  return isNaN(v) ? CHANGES_MINI_DEF : clampPane(v, CHANGES_MINI_MIN, CHANGES_MINI_MAX);
 };
 
 interface Props {
   sessionId: string;
-  /** workspace 全部根目录（首个为 primary）；普通项目为单元素。 */
+  /** 会话级根目录（slot 顺序）；普通项目为单元素。 */
   roots: string[];
+  /** 当前 active cwd（相对路径基准 / 文件树高亮）。 */
+  activeRoot?: string;
   /** Controlled tab — owned by RightDock's unified tab bar. */
   tab: PanelTab;
   /** 文件树列宽 / 整个 workspace 面板宽度 — 由 RightDock 统一管理。 */
@@ -55,37 +82,49 @@ interface Props {
   onRefreshChanges: () => void;
   /** 新开终端 tab（文件树右键「通过终端打开」）。 */
   onAddTerminal?: (cwd: string) => void;
-  /** 通知 RightDock 当前是否有预览面板打开（控制 dock 额外加宽）。 */
-  onPreviewOpen: (open: boolean) => void;
+  /** 非 files/changes tab 时隐藏但保持挂载（保留预览/编辑与 diff 状态）。 */
+  hidden?: boolean;
 }
 
 export type PanelTab = 'files' | 'changes';
 
 // 变更清单改由主进程台账（ChangeTracker）驱动，条目类型 = SessionChangeEntry。
 
-export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal, onPreviewOpen }: Props): JSX.Element {
+export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, treeWidth, hidden = false, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal }: Props): JSX.Element {
   const [openFile, setOpenFile] = useState<string | null>(null);
   const [openFileLine, setOpenFileLine] = useState<number | undefined>(undefined);
   // external = 编辑工具卡点击打开的 diff：文件可能尚未进变更清单（拉取延迟），
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
   const [openDiff, setOpenDiff] = useState<{ path: string; external: boolean; accepted?: boolean } | null>(null);
 
-  // 预览打开时文件树的收窄宽度（持久化，可通过中间把手拖拽调整）。
+  // 预览打开时文件树 / 变更清单的收窄宽度（分别持久化，中间把手按当前 tab 调整对应项）。
   const [treePreviewWidth, setTreePreviewWidth] = useState<number>(readTreeMiniWidth);
-  // 拖拽状态：中间把手控制 treePreviewWidth。
+  const [changesPreviewWidth, setChangesPreviewWidth] = useState<number>(readChangesMiniWidth);
+  const treePreviewWidthRef = useRef(treePreviewWidth);
+  treePreviewWidthRef.current = treePreviewWidth;
+  const changesPreviewWidthRef = useRef(changesPreviewWidth);
+  changesPreviewWidthRef.current = changesPreviewWidth;
+  // 拖拽状态：中间把手控制当前 tab 的左侧栏宽。
   const treeDrag = useRef<{ startX: number; startW: number } | null>(null);
-  const [dragging, setDragging] = useState(false);
 
-  const hasPreview = !!(openDiff || openFile);
-  useEffect(() => { onPreviewOpen(hasPreview); }, [hasPreview, onPreviewOpen]);
+  // files / changes 各自只显示自己的详情视图；状态分别保留，切回时恢复。
+  const filePreviewPath = tab === 'files' ? openFile : null;
+  const activeDiff = tab === 'changes' ? openDiff : null;
+  const hasPreview = !!(filePreviewPath || activeDiff);
 
-  // 当预览打开时：树宽收窄为 treePreviewWidth，预览填满剩余空间。
-  // 当预览关闭时：树宽恢复为 treeWidth（= panelWidth）。
+  const paneMin = tab === 'files' ? TREE_MINI_MIN : CHANGES_MINI_MIN;
+  const paneMax = tab === 'files' ? TREE_MINI_MAX : CHANGES_MINI_MAX;
+  const panePreviewWidth = tab === 'files' ? treePreviewWidth : changesPreviewWidth;
+  const previewTargetMin = tab === 'files' ? PREVIEW_MIN : DIFF_MIN;
+
+  // 当预览/diff 打开时：左侧栏收窄为当前 tab 的偏好宽度，详情填满当前面板的剩余空间；
+  // 总宽严格等于 treeWidth（= panelWidth），不向外撑宽 dock。
+  // 面板过窄时优先保住左侧栏最小宽度，详情压缩占用余量。
   const effectiveTreeWidth = hasPreview
-    ? Math.min(treePreviewWidth, Math.max(0, treeWidth - PREVIEW_MIN - 1))
+    ? Math.max(paneMin, Math.min(panePreviewWidth, Math.max(0, treeWidth - previewTargetMin - PANE_DIVIDER_W)))
     : treeWidth;
   const effectivePreviewWidth = hasPreview
-    ? Math.max(PREVIEW_MIN, treeWidth - effectiveTreeWidth - 1)
+    ? Math.max(0, treeWidth - effectiveTreeWidth - PANE_DIVIDER_W)
     : 0;
 
   // AI 正文文件 chip 点击信号：打开该文件预览并消费清除（ChatView 只负责
@@ -93,7 +132,6 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, chang
   const pendingPreview = useChatStore((s) => s.pendingFilePreview[sessionId]);
   useEffect(() => {
     if (!pendingPreview) return;
-    setOpenDiff(null);
     setOpenFile(pendingPreview.path);
     setOpenFileLine(pendingPreview.line);
     useChatStore.setState((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: undefined } }));
@@ -104,7 +142,6 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, chang
   const pendingChange = useChatStore((s) => s.pendingChangePreview[sessionId]);
   useEffect(() => {
     if (!pendingChange) return;
-    setOpenFile(null);
     setOpenDiff({ path: pendingChange.path, external: true });
     useChatStore.setState((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: undefined } }));
     onRefreshChanges();
@@ -124,8 +161,8 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, chang
     const st = s.sessions.find((x) => x.id === sessionId)?.status ?? '';
     return `${n}|${st}`;
   });
-  // 树中常驻高亮当前打开的文件（预览 / diff 对照均算）。
-  const activePath = openFile ?? openDiff?.path ?? null;
+  // 树中只高亮 files tab 自己打开的文件；changes tab 的 diff 不污染文件树高亮。
+  const activePath = tab === 'files' ? openFile : (openDiff?.path ?? null);
 
   // 会话级精准回退：conflicts = 与其他会话改动交织、无法只撤销本会话部分的
   // 文件（主进程已跳过、未动盘），ChangesList 横幅只作说明，可关闭。
@@ -139,62 +176,73 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, chang
 
   return (
     <>
-      {/* 左侧详情面板：变更行 → diff 对照；文件树 → 只读预览（树保持可见但收窄） */}
+      {/* 详情面板：files tab → 文件预览；changes tab → diff 对照。
+          两个视图在打开后都保持挂载，只随 tab 切换 hidden/显示，因此各自的
+          编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。 */}
+      {openFile && (
+        <aside
+          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30`}
+          style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
+        >
+          <FilePreview path={openFile} root={ownerRoot(openFile, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFileLine} hidden={hidden || tab !== 'files'} onClose={() => setOpenFile(null)} />
+        </aside>
+      )}
+      {openDiff && (
+        <aside
+          className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30`}
+          style={tab === 'changes' ? { width: effectivePreviewWidth } : undefined}
+        >
+          <DiffView
+            sessionId={sessionId}
+            path={openDiff.path}
+            nonce={changesNonce}
+            canRevert={!openDiff.accepted}
+            root={ownerRoot(openDiff.path, roots)}
+            showRootName={roots.length > 1}
+            onClose={() => setOpenDiff(null)}
+            onRevert={() => doRevert(openDiff.path, false, () => setOpenDiff(null))}
+          />
+        </aside>
+      )}
       {hasPreview && (
         <>
-          <aside className="flex min-h-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30" style={{ width: effectivePreviewWidth }}>
-            {openDiff ? (
-              <DiffView
-                sessionId={sessionId}
-                path={openDiff.path}
-                nonce={changesNonce}
-                canRevert={!openDiff.accepted}
-                root={ownerRoot(openDiff.path, roots)}
-                showRootName={roots.length > 1}
-                onClose={() => setOpenDiff(null)}
-                onRevert={() => doRevert(openDiff.path, false, () => setOpenDiff(null))}
-              />
-            ) : (
-              <FilePreview path={openFile!} root={ownerRoot(openFile!, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFileLine} onClose={() => setOpenFile(null)} />
-            )}
-          </aside>
-          {/* 预览与树之间的拖拽把手 — 调整树收窄宽度 */}
+          {/* 预览与树/变更清单之间的拖拽把手 — 调整当前 tab 的左侧栏收窄宽度 */}
           <div
             onPointerDown={(e) => {
-              treeDrag.current = { startX: e.clientX, startW: treePreviewWidth };
-              setDragging(true);
+              treeDrag.current = { startX: e.clientX, startW: panePreviewWidth };
               (e.target as HTMLElement).setPointerCapture(e.pointerId);
             }}
             onPointerMove={(e) => {
               const d = treeDrag.current;
               if (!d) return;
-              // 向右拖 → 树变窄；向左拖 → 树变宽
-              const next = Math.max(TREE_MINI_MIN, Math.min(TREE_MINI_MAX, d.startW + (d.startX - e.clientX)));
-              setTreePreviewWidth(next);
+              // 向右拖 → 左侧栏变窄；向左拖 → 左侧栏变宽
+              const next = Math.max(paneMin, Math.min(paneMax, d.startW + (d.startX - e.clientX)));
+              if (tab === 'files') setTreePreviewWidth(next);
+              else setChangesPreviewWidth(next);
             }}
             onPointerUp={() => {
               treeDrag.current = null;
-              setDragging(false);
-              localStorage.setItem(TREE_MINI_LS_KEY, String(treePreviewWidth));
+              const key = tab === 'files' ? TREE_MINI_LS_KEY : CHANGES_MINI_LS_KEY;
+              const value = tab === 'files' ? treePreviewWidthRef.current : changesPreviewWidthRef.current;
+              localStorage.setItem(key, String(value));
             }}
             className="w-1 shrink-0 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
           />
         </>
       )}
 
-      {/* 文件树：无预览时占满 treeWidth；有预览时收窄到 effectiveTreeWidth，平滑过渡 */}
+      {/* 文件树/变更清单：无详情时占满 treeWidth；有详情时收窄到 effectiveTreeWidth。
+          这里不设 width transition：详情挂载瞬间若左栏仍在过渡，总宽会短暂超过
+          panelWidth，把中间对话区挤动一下再弹回（用户可见跳变）。 */}
       <aside
-        className="flex min-h-0 shrink-0 flex-col bg-bg-panel/60"
-        style={{
-          width: effectiveTreeWidth,
-          transition: dragging ? 'none' : 'width 0.15s ease-out',
-        }}
+        className="flex min-h-0 min-w-0 shrink-0 flex-col bg-bg-panel/60"
+        style={{ width: effectiveTreeWidth }}
       >
         {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画
             （FileTree/ChangesList 本就随三元切换卸载重挂，动画不引入额外状态损失） */}
         <div key={tab} className="panel-in h-full min-h-0">
           {tab === 'files' ? (
-            <FileTree roots={roots} activePath={activePath} onOpenFile={(p) => { setOpenDiff(null); setOpenFile(p); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
+            <FileTree roots={roots} activeRoot={activeRoot ?? roots[0] ?? ''} activePath={activePath} onOpenFile={(p) => { setOpenFile(p); setOpenFileLine(undefined); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
           ) : (
             <ChangesList
               changes={changes}
@@ -205,10 +253,10 @@ export default function WorkspacePanel({ sessionId, roots, tab, treeWidth, chang
               onRevert={(path) => doRevert(path)}
               onDismissConflicts={() => setRevertConflicts([])}
               onOpen={(p, accepted) => {
-                setOpenFile(null);
                 setOpenDiff({ path: p, external: false, accepted });
               }}
               onRefresh={onRefreshChanges}
+              detailOpen={hasPreview}
             />
           )}
         </div>
@@ -226,7 +274,9 @@ export interface ChangedFilesResult {
 }
 
 /** 变更清单来自主进程台账（ChangeTracker）：真实基线 diff + 可回退。
- *  编辑类工具调用数变化时自动刷新；接受/回退后由 onRefresh 触发重取。
+ *  编辑/写文件类工具「新增」与「终态」都会触发重取——AI 自己改完又回退时，
+ *  工具卡先出现（in_progress）再完成（completed），仅按数量计算会漏掉后者，
+ *  面板可能停留在回退前的旧清单。接受/回退后由 onRefresh 触发重取。
  *  由 RightDock 调用（tab 栏徽标 + 本面板共用一份数据）。
  *  返回 { entries, loading }：首次拉取完成前 loading=true，面板可
  *  据此展示加载指示器而非误导性的"无文件变更"。 */
@@ -238,11 +288,21 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
     }
     return n;
   });
+  // 终态文件类工具数：工具从 in_progress → completed 时数量不变、状态变，
+  // 单独计数才能在编辑真正落盘后立即刷新（AI 自改自回的常见时序）。
+  const settledFileToolTick = useChatStore((s) => {
+    let n = 0;
+    for (const m of s.ui[sessionId]?.messages ?? []) {
+      if (m.kind !== 'tool_call' || !isFileCapableTool(m.toolKind, m.toolName, m.title)) continue;
+      if (m.status === 'completed' || m.status === 'failed' || m.status === 'canceled') n++;
+    }
+    return n;
+  });
   // 初始值优先用缓存，避免面板切换 / 重挂载闪空。
   const [entries, setEntries] = useState<SessionChangeEntry[]>(() => changesCache.get(sessionId) ?? []);
   const [loading, setLoading] = useState(() => !changesCache.has(sessionId));
   // 回合结束（status 变化）也要重取：shell 命令改动由主进程在 turn.ended
-  // 后异步 git 扫尾登记（~百毫秒），故延迟再取一次兜底。
+  // 后异步 git 扫尾登记，大仓库可能超过 900ms，故延迟两拍兜底。
   const status = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.status);
   useEffect(() => {
     let alive = true;
@@ -258,11 +318,13 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
       });
     fetchNow();
     const timer = setTimeout(fetchNow, 900);
+    const settleTimer = setTimeout(fetchNow, 1800);
     return () => {
       alive = false;
       clearTimeout(timer);
+      clearTimeout(settleTimer);
     };
-  }, [sessionId, editTick, status, nonce]);
+  }, [sessionId, editTick, settledFileToolTick, status, nonce]);
   return { entries, loading };
 }
 
@@ -271,6 +333,16 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
 function isEditish(toolKind: string, title: string): boolean {
   if (['edit', 'write', 'delete', 'move'].includes(toolKind)) return true;
   return /^(writ(e|ing)|edit(ing)?|creat(e|ing)|delet(e|ing)|mov(e|ing)|修改|创建|删除|写入)/i.test(title);
+}
+
+/** 可能改工作区文件的工具（与主进程 fileMutationRisk 同口径的宽松子集）。
+ *  终态刷新用：宁可多刷新一次，不能漏掉 shell 写文件后的自回退。 */
+function isFileCapableTool(toolKind: string, toolName: string | undefined, title: string): boolean {
+  if (['edit', 'write', 'delete', 'move', 'execute', 'shell', 'bash', 'command', 'task'].includes(toolKind)) return true;
+  const name = (toolName ?? '').toLowerCase();
+  if (/(?:^|[^\w])(?:bash|shell|sh|cmd|command|terminal|powershell|pwsh|exec|execute|python|node)(?:$|[^\w])/i.test(name)) return true;
+  if (/(?:^|[^\w])(?:edit_file|write_file|write|create_file|delete_file|move_file|remove_file|apply_patch|patch)(?:$|[^\w])/i.test(name)) return true;
+  return isEditish(toolKind, title);
 }
 
 /** zustand selector 稳定空数组。 */
@@ -293,6 +365,7 @@ function ChangesList({
   onDismissConflicts,
   onOpen,
   onRefresh,
+  detailOpen = false,
 }: {
   changes: SessionChangeEntry[];
   loading: boolean;
@@ -306,6 +379,8 @@ function ChangesList({
   onDismissConflicts: () => void;
   onOpen: (path: string, accepted: boolean) => void;
   onRefresh: () => void;
+  /** diff 明细已打开：列表收窄，隐藏行尾接受/回退与头部批量接受/回退以省宽度。 */
+  detailOpen?: boolean;
 }): JSX.Element {
   const t = useT();
   // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销）。
@@ -350,31 +425,35 @@ function ChangesList({
           )}
         </span>
         <DiffStat adds={totalAdds} dels={totalDels} ch={statCh} />
-        {pendingCount > 0 && (
+        {pendingCount > 0 && !detailOpen && (
           <div className="ml-auto flex items-center gap-1">
-            <button
-              onClick={() => accept()}
-              title={t('wsAcceptAllTitle')}
-              className="rounded-md px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover"
-            >
-              {t('wsAcceptAll')}
-            </button>
-            <button
-              onClick={() => (confirmAll ? onRevert() : setConfirmAll(true))}
-              title={t('wsRevertAllTitle')}
-              className={`rounded-md px-2 py-0.5 text-[11px] transition ${confirmAll ? 'bg-err/10 font-medium text-err' : 'text-ink-soft hover:bg-bg-hover'
-                }`}
-            >
-              {confirmAll ? t('wsConfirmRevertAll') : t('wsRevertAll')}
-            </button>
+            <Tip content={t('wsAcceptAllTitle')}>
+              <button
+                onClick={() => accept()}
+                className="rounded-md px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover"
+              >
+                {t('wsAcceptAll')}
+              </button>
+            </Tip>
+            <Tip content={t('wsRevertAllTitle')}>
+              <button
+                onClick={() => (confirmAll ? onRevert() : setConfirmAll(true))}
+                className={`rounded-md px-2 py-0.5 text-[11px] transition ${confirmAll ? 'bg-err/10 font-medium text-err' : 'text-ink-soft hover:bg-bg-hover'
+                  }`}
+              >
+                {confirmAll ? t('wsConfirmRevertAll') : t('wsRevertAll')}
+              </button>
+            </Tip>
           </div>
         )}
       </div>
       {conflicts.length > 0 && (
         <div className="flex shrink-0 items-baseline gap-2 border-b border-line bg-warn/10 px-3 py-2 text-[11.5px] text-warn">
-          <span className="min-w-0 flex-1" title={conflicts.join('\n')}>
-            {t('wsRevertConflicts', { n: conflicts.length })}
-          </span>
+          <Tip content={conflicts.join('\n')}>
+            <span className="min-w-0 flex-1">
+              {t('wsRevertConflicts', { n: conflicts.length })}
+            </span>
+          </Tip>
           <button onClick={onDismissConflicts} className="shrink-0 self-center rounded-md px-2 py-0.5 text-ink-soft transition hover:bg-bg-hover">
             {t('wsRevertConflictsDismiss')}
           </button>
@@ -388,63 +467,80 @@ function ChangesList({
           return (
             <div key={c.path} className="group flex items-baseline gap-2 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
               {untracked ? (
-                <span title={c.path} className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
-                  <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
-                  <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} />
-                  {c.status === 'accepted' && (
-                    <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-                  )}
-                  <span title={t('wsUntrackedFileTitle')} className="shrink-0 self-center text-ink-faint">
-                    <Info size={12} />
+                <Tip content={c.path}>
+                  <span className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
+                    <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
+                    <span className="min-w-0 flex-1 overflow-hidden">
+                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} />
+                    </span>
+                    {c.status === 'accepted' && (
+                      <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                    )}
+                    <Tip content={t('wsUntrackedFileTitle')}>
+                      <span className="shrink-0 self-center text-ink-faint">
+                        <Info size={12} />
+                      </span>
+                    </Tip>
                   </span>
-                </span>
+                </Tip>
               ) : (
-                <button onClick={() => onOpen(c.path, c.status === 'accepted')} title={c.path} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
-                  <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
-                  <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} />
-                  {diffComments.some((cm) => cm.path === c.path) && (
-                    <span title={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })} className="shrink-0 self-center rounded bg-accent/10 px-1 text-[10px] text-accent">
-                      💬{diffComments.filter((cm) => cm.path === c.path).length}
+                <Tip content={c.path}>
+                  <button onClick={() => onOpen(c.path, c.status === 'accepted')} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
+                    <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
+                    <span className="min-w-0 flex-1 overflow-hidden">
+                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} />
                     </span>
-                  )}
-                  {c.status === 'accepted' && (
-                    <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-                  )}
-                  {c.sessions > 1 && (
-                    <span
-                      title={t('wsMultiSessionTitle', { n: c.sessions })}
-                      className="shrink-0 self-center rounded bg-warn/15 px-1 text-[10px] text-warn"
-                    >
-                      {t('wsSessionsBadge', { n: c.sessions })}
-                    </span>
-                  )}
-                  <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
-                </button>
+                    {diffComments.some((cm) => cm.path === c.path) && (
+                      <Tip content={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })}>
+                        <span className="shrink-0 self-center rounded bg-accent/10 px-1 text-[10px] text-accent">
+                          💬{diffComments.filter((cm) => cm.path === c.path).length}
+                        </span>
+                      </Tip>
+                    )}
+                    {c.status === 'accepted' && (
+                      <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                    )}
+                    {c.sessions > 1 && (
+                      <Tip content={t('wsMultiSessionTitle', { n: c.sessions })}>
+                        <span
+                          className="shrink-0 self-center rounded bg-warn/15 px-1 text-[10px] text-warn"
+                        >
+                          {t('wsSessionsBadge', { n: c.sessions })}
+                        </span>
+                      </Tip>
+                    )}
+                    <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
+                  </button>
+                </Tip>
               )}
-              {c.status === 'accepted' ? (
-                <span title={t('wsAcceptedFile')} className="shrink-0 self-center text-ok">
-                  <Check size={13} />
-                </span>
+              {!detailOpen && (c.status === 'accepted' ? (
+                <Tip content={t('wsAcceptedFile')}>
+                  <span className="shrink-0 self-center text-ok">
+                    <Check size={13} />
+                  </span>
+                </Tip>
               ) : (
                 <>
-                  <button
-                    title={t('wsAcceptFile')}
-                    onClick={() => accept(c.path)}
-                    className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ok group-hover:opacity-100"
-                  >
-                    <Check size={13} />
-                  </button>
-                  {!untracked && (
+                  <Tip content={t('wsAcceptFile')}>
                     <button
-                      title={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}
-                      onClick={() => onRevert(c.path)}
-                      className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
+                      onClick={() => accept(c.path)}
+                      className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ok group-hover:opacity-100"
                     >
-                      <RotateCcw size={13} />
+                      <Check size={13} />
                     </button>
+                  </Tip>
+                  {!untracked && (
+                    <Tip content={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}>
+                      <button
+                        onClick={() => onRevert(c.path)}
+                        className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
+                      >
+                        <RotateCcw size={13} />
+                      </button>
+                    </Tip>
                   )}
                 </>
-              )}
+              ))}
             </div>
           );
         })}

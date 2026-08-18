@@ -15,6 +15,8 @@ import {
   ArrowLeft, ArrowRight, Bookmark, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
   Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Star, Trash2, X,
 } from 'lucide-react';
+import { Tip } from './Tip';
+
 
 import type { SessionMeta } from '@shared/types';
 import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
@@ -337,81 +339,88 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                   active ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
                 } ${tab.frozen ? 'opacity-55' : ''}`}
               >
-                <button
-                  className="flex min-w-0 items-center gap-1"
-                  title={tab.url || tab.title || t('webTabUntitled')}
-                  onClick={() => void window.cyberslots.webTabActivate(sessionId, tab.id)}
-                >
-                  {tab.frozen && <Snowflake size={10} className="shrink-0" />}
-                  <span className="truncate">{tab.title || tab.url || t('webTabUntitled')}</span>
-                </button>
-                {!tab.frozen && (
+                <Tip content={tab.url || tab.title || t('webTabUntitled')} side="bottom">
                   <button
-                    className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:opacity-100 disabled:opacity-25"
-                    disabled={active && tabs.length < 2}
-                    title={t('webTabFreeze')}
-                    onClick={() => void window.cyberslots.webTabFreeze(sessionId, tab.id, true)}
+                    className="flex min-w-0 items-center gap-1"
+                    onClick={() => void window.cyberslots.webTabActivate(sessionId, tab.id)}
                   >
-                    <Snowflake size={10} />
+                    {tab.frozen && <Snowflake size={10} className="shrink-0" />}
+                    <span className="truncate">{tab.title || tab.url || t('webTabUntitled')}</span>
                   </button>
+                </Tip>
+                {!tab.frozen && (
+                  <Tip content={t('webTabFreeze')} side="bottom">
+                    <button
+                      className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:opacity-100 disabled:opacity-25"
+                      disabled={active && tabs.length < 2}
+                      onClick={() => void window.cyberslots.webTabFreeze(sessionId, tab.id, true)}
+                    >
+                      <Snowflake size={10} />
+                    </button>
+                  </Tip>
                 )}
-                <button
-                  className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:text-err hover:opacity-100"
-                  title={t('webTabClose')}
-                  onClick={() => void window.cyberslots.webTabClose(sessionId, tab.id)}
-                >
-                  <X size={10} />
-                </button>
+                <Tip content={t('webTabClose')} side="bottom">
+                  <button
+                    className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:text-err hover:opacity-100"
+                    onClick={() => void window.cyberslots.webTabClose(sessionId, tab.id)}
+                  >
+                    <X size={10} />
+                  </button>
+                </Tip>
               </div>
             );
           })}
-          <button
-            className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-            disabled={tabs.length >= tabLimit}
-            title={tabs.length >= tabLimit ? t('webTabLimit', { n: tabLimit }) : t('webTabNew')}
-            onClick={() => {
-              void window.cyberslots.webTabNew(sessionId);
-              addrRef.current?.focus(); // 空白 tab 直接聚焦地址栏待输入
-            }}
-          >
-            <Plus size={12} />
-          </button>
+          <Tip content={tabs.length >= tabLimit ? t('webTabLimit', { n: tabLimit }) : t('webTabNew')} side="bottom">
+            <button
+              className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+              disabled={tabs.length >= tabLimit}
+              onClick={() => {
+                void window.cyberslots.webTabNew(sessionId);
+                addrRef.current?.focus();
+              }}
+            >
+              <Plus size={11} />
+            </button>
+          </Tip>
         </div>
       )}
 
       {/* 书签条（V1 极简书签：星标当前页 + 横向滚动打开/删除；无 view 且无书签时隐藏） */}
       {(hasView || bookmarks.length > 0) && (
         <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-0.5">
-          <button
-            className={`shrink-0 rounded p-1 transition disabled:opacity-30 ${
-              isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-            }`}
-            disabled={!view?.url || !/^https?:/i.test(view.url)}
-            title={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}
-            onClick={toggleBookmark}
-          >
-            <Star size={12} />
-          </button>
+          <Tip content={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}>
+            <button
+              className={`shrink-0 rounded p-1 transition disabled:opacity-30 ${
+                isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+              }`}
+              disabled={!view?.url || !/^https?:/i.test(view.url)}
+              onClick={toggleBookmark}
+            >
+              <Star size={12} />
+            </button>
+          </Tip>
           {bookmarks.length === 0 ? (
             <span className="px-1 text-[10.5px] text-ink-faint">{t('webBookmarkEmpty')}</span>
           ) : (
             bookmarks.map((b) => (
               <div key={b.id} className="group/bm relative shrink-0">
-                <button
-                  className="flex max-w-40 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                  title={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`}
-                  onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
-                >
-                  <Bookmark size={10} className="shrink-0 text-ink-faint" />
-                  <span className="truncate">{b.title}</span>
-                </button>
-                <button
-                  className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
-                  title={t('webBookmarkDelete')}
-                  onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
-                >
-                  <X size={9} />
-                </button>
+                <Tip content={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`} side="bottom">
+                  <button
+                    className="flex max-w-40 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
+                  >
+                    <Bookmark size={10} className="shrink-0 text-ink-faint" />
+                    <span className="truncate">{b.title}</span>
+                  </button>
+                </Tip>
+                <Tip content={t('webBookmarkDelete')}>
+                  <button
+                    className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
+                    onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
+                  >
+                    <X size={9} />
+                  </button>
+                </Tip>
               </div>
             ))
           )}
@@ -420,30 +429,33 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
 
       {/* 工具行：导航钮 + 地址栏 */}
       <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
-        <button
-          className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-          disabled={!view?.canBack}
-          title={t('webBack')}
-          onClick={() => void window.cyberslots.webGoBack(sessionId)}
-        >
-          <ArrowLeft size={13} />
-        </button>
-        <button
-          className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-          disabled={!view?.canForward}
-          title={t('webForward')}
-          onClick={() => void window.cyberslots.webGoForward(sessionId)}
-        >
-          <ArrowRight size={13} />
-        </button>
-        <button
-          className={`rounded p-1 transition hover:bg-bg-hover hover:text-ink disabled:opacity-40 ${view?.status === 'loading' ? 'animate-spin text-accent' : 'text-ink-soft'}`}
-          disabled={!hasView}
-          title={t('webReload')}
-          onClick={() => void window.cyberslots.webReload(sessionId, false)}
-        >
-          <RotateCw size={13} />
-        </button>
+        <Tip content={t('webBack')} side="bottom">
+          <button
+            className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+            disabled={!view?.canBack}
+            onClick={() => void window.cyberslots.webGoBack(sessionId)}
+          >
+            <ArrowLeft size={13} />
+          </button>
+        </Tip>
+        <Tip content={t('webForward')} side="bottom">
+          <button
+            className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+            disabled={!view?.canForward}
+            onClick={() => void window.cyberslots.webGoForward(sessionId)}
+          >
+            <ArrowRight size={13} />
+          </button>
+        </Tip>
+        <Tip content={t('webReload')} side="bottom">
+          <button
+            className={`rounded p-1 transition hover:bg-bg-hover hover:text-ink disabled:opacity-40 ${view?.status === 'loading' ? 'animate-spin text-accent' : 'text-ink-soft'}`}
+            disabled={!hasView}
+            onClick={() => void window.cyberslots.webReload(sessionId, false)}
+          >
+            <RotateCw size={13} />
+          </button>
+        </Tip>
         <div className="relative min-w-0 flex-1">
           <input
             ref={addrRef}
@@ -475,21 +487,23 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                     </div>
                   )}
                   <div className="group/pool relative">
-                    <button
-                      className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                      title={p.title !== p.url ? p.title : undefined}
-                      onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
-                    >
-                      {p.url}
-                    </button>
+                    <Tip content={p.title !== p.url ? p.title : undefined} side="bottom">
+                      <button
+                        className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                        onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
+                      >
+                        {p.url}
+                      </button>
+                    </Tip>
                     {/* 悬浮右侧删除：onMouseDown 先于地址栏 blur 执行，避免下拉先关掉点不到 */}
-                    <button
-                      className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
-                      title={t('webUrlRemove')}
-                      onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url, p.kind); }}
-                    >
-                      <X size={12} />
-                    </button>
+                    <Tip content={t('webUrlRemove')} side="bottom">
+                      <button
+                        className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
+                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url, p.kind); }}
+                      >
+                        <X size={12} />
+                      </button>
+                    </Tip>
                   </div>
                 </div>
               ))}
@@ -500,81 +514,88 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
 
       {/* 工具行 2：视口档位 + 批注/DevTools/查找/更多 */}
       <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
+        <Tip content={t('webViewport')} side="bottom">
         <select
           className="rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
           value={view?.viewportPreset ?? 'adaptive'}
           disabled={!hasView}
-          title={t('webViewport')}
           onChange={(e) => void window.cyberslots.webSetViewport(sessionId, e.target.value as WebViewportPreset)}
         >
           {VIEWPORT_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
         </select>
+        </Tip>
         <div className="flex-1" />
         {canAnnotate && (
-          <button
-            className={`rounded p-1 transition disabled:opacity-40 ${annotating ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!view?.annotateSupported}
-            title={annotating ? t('webAnnotateOff') : t('webAnnotate')}
-            onClick={() => void window.cyberslots.webAnnotate(sessionId, !annotating)}
-          >
-            <SquarePen size={13} />
-          </button>
+          <Tip content={annotating ? t('webAnnotateOff') : t('webAnnotate')}>
+            <button
+              className={`rounded p-1 transition disabled:opacity-40 ${annotating ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+              disabled={!view?.annotateSupported}
+              onClick={() => void window.cyberslots.webAnnotate(sessionId, !annotating)}
+            >
+              <SquarePen size={13} />
+            </button>
+          </Tip>
         )}
-        <button
-          className={`rounded p-1 transition disabled:opacity-40 ${view?.devtoolsOpen ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-          disabled={!hasView}
-          title={t('webDevtools')}
-          onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
-        >
-          <Bug size={13} />
-        </button>
-        <button
-          className={`relative rounded p-1 transition disabled:opacity-40 ${drawerOpen ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-          disabled={!hasView}
-          title={t('webDebug')}
-          onClick={() => setDrawerOpen((v) => !v)}
-        >
-          <PanelBottom size={13} />
-          {/* 网络错误小圆点（纯展示态，复用 view.netErrorCount，提示抽屉里有失败请求） */}
-          {(view?.netErrorCount ?? 0) > 0 && (
-            <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-err" />
-          )}
-        </button>
+        <Tip content={t('webDevtools')}>
+          <button
+            className={`rounded p-1 transition disabled:opacity-40 ${view?.devtoolsOpen ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={!hasView}
+            onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
+          >
+            <Bug size={13} />
+          </button>
+        </Tip>
+        <Tip content={t('webDebug')}>
+          <button
+            className={`relative rounded p-1 transition disabled:opacity-40 ${drawerOpen ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={!hasView}
+            onClick={() => setDrawerOpen((v) => !v)}
+          >
+            <PanelBottom size={13} />
+            {(view?.netErrorCount ?? 0) > 0 && (
+              <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-err" />
+            )}
+          </button>
+        </Tip>
         {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
-        <button
-          className={`rounded p-1 transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-          disabled={!hasView}
-          title={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}
-          onClick={toggleDockFocus}
-        >
-          {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
-        </button>
-        <button
-          className={`rounded p-1 transition disabled:opacity-40 ${popped ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-          disabled={!hasView}
-          title={popped ? t('webPopIn') : t('webPopOut')}
-          onClick={onPopToggle}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
-        <button
-          className={`rounded p-1 transition disabled:opacity-40 ${errTotal > 0 ? 'text-err hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-          disabled={!hasView || errTotal === 0}
-          title={t('webReportErrors', { n: errTotal })}
-          onClick={() => void sendWebErrorReport(sessionId)}
-        >
-          <FileWarning size={13} />
-        </button>
+        <Tip content={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}>
+          <button
+            className={`rounded p-1 transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={!hasView}
+            onClick={toggleDockFocus}
+          >
+            {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
+          </button>
+        </Tip>
+        <Tip content={popped ? t('webPopIn') : t('webPopOut')}>
+          <button
+            className={`rounded p-1 transition disabled:opacity-40 ${popped ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={!hasView}
+            onClick={onPopToggle}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        </Tip>
+        <Tip content={t('webReportErrors', { n: errTotal })}>
+          <button
+            className={`rounded p-1 transition disabled:opacity-40 ${errTotal > 0 ? 'text-err hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={!hasView || errTotal === 0}
+            onClick={() => void sendWebErrorReport(sessionId)}
+          >
+            <FileWarning size={13} />
+          </button>
+        </Tip>
         <div className="relative">
           {/* 菜单恒可用：「批注外部浏览器窗口」不依赖内置 view（无 view 空态也可达），
               依赖 view 的条目在菜单内按 hasView 禁用 */}
-          <button
-            className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-            title={t('webMore')}
-            onClick={() => setMenuOpen((v) => !v)}
-          >
-            <MoreHorizontal size={13} />
-          </button>
+          <Tip content={t('webMore')}>
+            <button
+              className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+              onClick={() => setMenuOpen((v) => !v)}
+            >
+              <MoreHorizontal size={13} />
+            </button>
+          </Tip>
           {menuOpen && (
             <div className="absolute right-0 top-full z-10 mt-1 w-52 rounded-md border border-line bg-bg-input py-1 shadow-lg">
               {/* 来源 2（V1.5 无 CDP 降级形态）：批注系统里任意浏览器窗口；赛马会话不显示批注入口（附录 B） */}
@@ -661,17 +682,18 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
               }
             }}
           />
-          <button
-            className="rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            title={t('close')}
-            onClick={() => {
-              setFindOpen(false);
-              setFindText('');
-              void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
-            }}
-          >
-            <X size={12} />
-          </button>
+          <Tip content={t('close')}>
+            <button
+              className="rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              onClick={() => {
+                setFindOpen(false);
+                setFindText('');
+                void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
+              }}
+            >
+              <X size={12} />
+            </button>
+          </Tip>
         </div>
       )}
 
@@ -766,9 +788,11 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           {pendingBatches.map((b) => (
             <div key={b.id} className="border-b border-line/50 px-2.5 py-1.5 last:border-b-0">
               <div className="flex items-center gap-1.5">
-                <span className="min-w-0 flex-1 truncate text-[12px] text-ink" title={b.url}>
-                  {b.title || b.url}
-                </span>
+                <Tip content={b.url} side="bottom">
+                  <span className="min-w-0 flex-1 truncate text-[12px] text-ink">
+                    {b.title || b.url}
+                  </span>
+                </Tip>
                 {b.kind === 'errorReport' && (
                   <span className="shrink-0 rounded bg-err/15 px-1 text-[10px] font-medium text-err">{t('webAcceptKindError')}</span>
                 )}
@@ -776,13 +800,14 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                   {new Date(b.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                   {` · ${t('webAcceptItems', { n: b.items.length })}`}
                 </span>
-                <button
-                  className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                  title={t('webAcceptRemove')}
-                  onClick={() => removeAcceptBatch(sessionId, b.id)}
-                >
-                  <Trash2 size={12} />
-                </button>
+                <Tip content={t('webAcceptRemove')}>
+                  <button
+                    className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                    onClick={() => removeAcceptBatch(sessionId, b.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </Tip>
               </div>
               {b.items.map((it) => (
                 <div key={it.id} className="mt-1 flex items-center gap-2">
@@ -830,25 +855,27 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                     onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') setEditingAnn(null); }}
                   />
                 ) : (
-                  <button
-                    className="block w-full truncate text-left text-[12px] text-ink hover:text-accent"
-                    title={a.selector}
-                    onClick={() => setEditingAnn(a.id)}
-                  >
-                    {a.instruction}
-                  </button>
+                  <Tip content={a.selector} side="bottom">
+                    <button
+                      className="block w-full truncate text-left text-[12px] text-ink hover:text-accent"
+                      onClick={() => setEditingAnn(a.id)}
+                    >
+                      {a.instruction}
+                    </button>
+                  </Tip>
                 )}
                 <div className="truncate text-[10.5px] text-ink-faint">
                   {a.selector}{a.frameStale ? ` · ${t('webAnnStale')}` : ''}
                 </div>
               </div>
-              <button
-                className="mt-0.5 shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                title={t('webAnnRemove')}
-                onClick={() => removeWebAnnotation(sessionId, a.id)}
-              >
-                <Trash2 size={12} />
-              </button>
+              <Tip content={t('webAnnRemove')}>
+                <button
+                  className="mt-0.5 shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                  onClick={() => removeWebAnnotation(sessionId, a.id)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </Tip>
             </div>
           ))}
           <div className="sticky bottom-0 flex items-center justify-between gap-2 border-t border-line bg-bg-panel px-2.5 py-1.5">

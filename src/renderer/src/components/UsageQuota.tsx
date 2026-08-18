@@ -338,17 +338,17 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
         <span className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
           {q.balances.map((b, bi) =>
             roomy ? (
-              /* roomy: 金额直接顶格内容区，与上方百分比列左对齐；余额 label 缩进到供应商名列后即内容起始 */
+              /* roomy: 金额从百分比列右边缘起始，¥ 与上方 % 号对齐 */
               <span key={bi} className="flex w-52 items-center whitespace-nowrap">
-                <span className="w-14 text-ink-faint">{t('quotaBalance')}</span>
+                <span className="w-[104px] text-ink-faint">{t('quotaBalance')}</span>
                 <span className="font-semibold tabular-nums text-ink">
                   {currencySymbol(b.currency)}{b.amount.toFixed(2)}
                 </span>
               </span>
             ) : (
-              /* compact (flyout): 同宽 w-11 label，金额左对齐不右对齐 */
+              /* compact (flyout): 金额从百分比列右边缘起始，¥ 与上方 % 号对齐 */
               <span key={bi} className="flex items-center whitespace-nowrap">
-                <span className="w-[52px] text-ink-faint">{t('quotaBalance')}</span>
+                <span className="w-[96px] text-ink-faint">{t('quotaBalance')}</span>
                 <span className="font-semibold tabular-nums text-ink">
                   {currencySymbol(b.currency)}{b.amount.toFixed(2)}
                 </span>
@@ -491,7 +491,7 @@ export function UsageQuickButton(): JSX.Element {
   const { quotas } = useProviderQuotas(open);
   // Antigravity 余量已暂隐藏：不再拉取当前活动账号额度（恢复时取消注释并加回显示条件/行）
   // const { quota: agyQuota } = useActiveAgyQuota(open);
-  const { quota: ompQuota } = useOmpQuota(open);
+  // omp 余量已从小窗移除（账号太多占满空间）——大窗（UsageView）仍展示完整列表
 
   useEffect(() => () => {
     window.clearTimeout(timer.current);
@@ -542,15 +542,13 @@ export function UsageQuickButton(): JSX.Element {
 
   return (
     <div className="relative" onMouseEnter={show} onMouseLeave={hide}>
-      <Tip content={t('usageEntry')}>
-        <button
-          onClick={openBig}
-          className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-        >
-          {/* 圆形仪表盘 — 比折线图更能传达「用量/额度」语义 */}
-          <CircleGauge size={15} />
-        </button>
-      </Tip>
+      <button
+        onClick={openBig}
+        className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+      >
+        {/* 圆形仪表盘 — 比折线图更能传达「用量/额度」语义 */}
+        <CircleGauge size={15} />
+      </button>
       {menuOpen && (
         /* fixed 锚在侧栏左下角上方 — 小窗比按钮宽得多，absolute right-0 对齐按钮
            会向左伸出窗口左缘被裁（实测）；锚定后完整落在侧栏区域内。
@@ -569,7 +567,7 @@ export function UsageQuickButton(): JSX.Element {
             <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-[11px] text-ink-faint">
               <BrandSpinner size={11} /> {t('quotaLoading')}
             </div>
-          ) : quotas.length > 0 || (ompQuota?.ok && ompQuota.accounts.length > 0) ? (
+          ) : quotas.length > 0 ? (
             <div className="mt-2.5 flex flex-col gap-2 border-t border-line pt-2.5">
               {/* 排序：时间窗额度类（kimi/minimax）→ Antigravity → 余额类（deepseek）垫底 */}
               {quotas
@@ -579,8 +577,6 @@ export function UsageQuickButton(): JSX.Element {
                 ))}
               {/* Antigravity 余量行（暂隐藏）：当前活动 agy 账号 + Claude 组 5小时/7天剩余量
                   {agyQuota?.email && <AgyQuotaRow data={agyQuota} />} */}
-              {/* omp Claude 余量：有活跃 omp 会话且拿到数据时显示 */}
-              {ompQuota?.ok && ompQuota.accounts.length > 0 && <OmpQuotaRow data={ompQuota} />}
               {quotas
                 .filter((q) => q.provider === 'deepseek')
                 .map((q) => (

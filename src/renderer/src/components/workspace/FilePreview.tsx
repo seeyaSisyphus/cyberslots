@@ -13,8 +13,9 @@ import hljs from 'highlight.js';
 import CodeMirror from '@uiw/react-codemirror';
 import { languages } from '@codemirror/language-data';
 import { foldable, foldEffect, foldService, foldedRanges, HighlightStyle, LanguageDescription, syntaxHighlighting, unfoldEffect, type LanguageSupport } from '@codemirror/language';
-import { Compartment, RangeSet, RangeSetBuilder, StateEffect, StateField, type EditorState, type Text } from '@codemirror/state';
-import { vsFindSearch } from './cmFindPanel';
+import { closeSearchPanel, openSearchPanel, searchPanelOpen } from '@codemirror/search';
+import { Compartment, RangeSet, RangeSetBuilder, StateEffect, StateField, type EditorState, type Text as CmText } from '@codemirror/state';
+import { VS_FIND_ICON_PATHS, vsFindSearch } from './cmFindPanel';
 import { Decoration, EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, WrapText, X } from 'lucide-react';
@@ -26,8 +27,10 @@ import { FileLabel } from '../changedFilePath';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
-import { computeLineDiff, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
+import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
 import MdLink from '../MdLink';
+import { Tip } from '../Tip';
+
 
 import type { OpenTarget } from '@shared/ipc';
 
@@ -67,10 +70,47 @@ const IMG_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'av
 
 const EMPTY_STICKY: Array<{ ln: number; text: string }> = [];
 
+/** 大文件预览 highlight.js 全量高亮的上限。视口虚拟化已解决 DOM 渲染开销，
+ *  唯一成本是 hljs 的一次性解析——512KB JSON 约 2-3s，可接受（useMemo）。
+ *  阈值与后端 PREVIEW_CAP（512KB）对齐，确保截断后的文本仍能高亮。 */
+const HLJS_PREVIEW_MAX_CHARS = 600_000;
+const HLJS_PREVIEW_MAX_LINES = 20_000;
+const PREVIEW_FOLD_MAX_LINES = 6000;
+/** NumberedSource 固定行高（leading-5）与上下 padding（py-2）。 */
+const PV_ROW_H = 20;
+const PV_TOP_PAD = 8;
+const PV_OVERSCAN = 40;
+/** 行数超过该阈值才启用视口窗口化；小文件保持全量渲染，不扰动既有
+ *  划选投递/折叠交互（只对大文件走 VS Code 式虚拟滚动）。 */
+const PV_VIRTUAL_MIN_ROWS = 400;
+/** 预览搜索匹配上限：够导航用即可，避免 query 很短时把 50 万字符文件
+ *  的所有命中都物化成对象拖垮渲染。 */
+const PREVIEW_FIND_MAX = 5000;
+
+type PreviewFindMatch = { line: number; start: number; end: number; index: number };
+interface PreviewFindData {
+  query: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regexp: boolean;
+  valid: boolean;
+  matches: PreviewFindMatch[];
+  capped: boolean;
+}
+const EMPTY_PREVIEW_FIND: PreviewFindData = {
+  query: '',
+  caseSensitive: false,
+  wholeWord: false,
+  regexp: false,
+  valid: true,
+  matches: [],
+  capped: false,
+};
+
 /** Sticky scroll 父链（VS Code indentation 模型同款语义）：从首个可见行向上找
  *  「缩进严格更小」的非空行递归成链（最多 max 级）。基线取首个可见行自身缩进，
  *  因此已经 dedent 结束的块不会被误收进链。上扫预算兜底超深嵌套文件。 */
-function computeStickyChain(doc: Text, firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
+function computeStickyChain(doc: CmText, firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
   const indentOf = (ln: number): number | null => {
     const s = doc.line(ln).text;
     if (!s.trim()) return null; // 空行不做锚点
@@ -100,6 +140,8 @@ interface Props {
   reloadKey?: string;
   /** 打开时滚动到的行号（AI 文件链接 path:line）；1-based，未提供不跳转。 */
   initialLine?: number;
+  /** 所在 WorkspacePanel 被其他 tab 隐藏时保持挂载；隐藏时关闭浮层/搜索并停用快捷键。 */
+  hidden?: boolean;
   onClose: () => void;
 }
 
@@ -129,8 +171,23 @@ const CM_THEME = EditorView.theme({
   '& .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
   // brand-hi 18%：暗色 #f6e2a4 → 淡雅奶金；浅色 #c99d3f → 柔暖金。
   '.cm-selected-line': { backgroundColor: 'color-mix(in srgb, var(--brand-hi) 18%, transparent)' },
-  // 光标所在行（非选区）— 极淡中性提亮，不与选区混淆。
-  '.cm-activeLine': { backgroundColor: 'color-mix(in srgb, var(--ink) 5%, transparent)' },
+  // 光标所在行（非选区）— 暖调中性提亮，bg-hover 比容器 bg-input 亮一级，
+  // 深浅主题自动切换（暗=#2c2a27，亮=#f4f0e1），不用 alpha 混合避免 CM 底色渗透。
+  '.cm-activeLine': { backgroundColor: 'var(--bg-hover)' },
+  // 当前行行号：背景用 bg-active（比正文当前行的 bg-hover 再强一档：
+  // 深色里更亮、浅色里更深），让「行号块」作为当前行锚点更明确，文字提为 ink。
+  // 这里不能写 &.cm-light / &.cm-dark —— CM 根节点上的明暗类名是 baseTheme
+  // 生成的私有 scope class，不是字面量 cm-light/cm-dark；此前该选择器从未命中，
+  // 一直漏出 CM light 基底的浅蓝 #e2f2ff（深浅主题因此同色）。
+  // 用 & 生成 .cm-editor 前置 + 行号列路径（3 个 class）压过 CM 基底的 2 个 class，
+  // 颜色走 CSS 变量，data-mode 切换时深浅色自动跟随。
+  // 验证方法：进入文件编辑态后，DevTools 检查 .cm-activeLineGutter 的 computed
+  // background 应为 var(--bg-active) 而非 #e2f2ff / #222227；切浅/深主题应分别看到
+  // #ece8d7 / #363330（而不是两边都是同一个浅蓝）。
+  '& .cm-lineNumbers .cm-activeLineGutter': {
+    backgroundColor: 'var(--bg-active)',
+    color: 'var(--ink)',
+  },
   '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)' },
   '&.cm-focused': { outline: 'none' },
   // ── 搜索 / 替换面板（VS Code 风格浮动面板）──
@@ -146,143 +203,6 @@ const CM_THEME = EditorView.theme({
     right: 0,
     zIndex: '30',
     pointerEvents: 'none',
-  },
-  // 浮动面板主容器
-  '.cm-panel.cm-vsfind': {
-    pointerEvents: 'auto',
-    position: 'absolute',
-    top: '6px',
-    right: '14px',
-    display: 'flex',
-    gap: '2px',
-    alignItems: 'flex-start',
-    backgroundColor: 'var(--bg-panel)',
-    border: '1px solid var(--line)',
-    borderRadius: '6px',
-    boxShadow: '0 4px 16px rgb(0 0 0 / 16%)',
-    padding: '4px 4px 4px 2px',
-    fontSize: '12px',
-    color: 'var(--ink)',
-  },
-  // 展开/折叠替换行的 chevron
-  '.cm-vsf-expand': {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: '18px',
-    height: '24px',
-    padding: 0,
-    margin: 0,
-    border: 'none',
-    background: 'none',
-    color: 'var(--ink-faint)',
-    cursor: 'pointer',
-    borderRadius: '3px',
-    flexShrink: '0',
-    '&:hover': { color: 'var(--ink)', backgroundColor: 'var(--bg-hover)' },
-  },
-  '.cm-vsf-body': {
-    display: 'flex',
-    flexDirection: 'column',
-    gap: '4px',
-  },
-  '.cm-vsf-row': {
-    display: 'flex',
-    alignItems: 'center',
-    gap: '4px',
-  },
-  // 输入框 + 内嵌 toggle 容器
-  '.cm-vsf-inputbox': {
-    display: 'flex',
-    alignItems: 'center',
-    border: '1px solid var(--line)',
-    borderRadius: '4px',
-    backgroundColor: 'var(--bg-input)',
-    padding: '1px 2px',
-    gap: '1px',
-    minWidth: '180px',
-    '&:focus-within': { borderColor: 'var(--accent)' },
-  },
-  '.cm-vsf-input': {
-    flex: '1',
-    minWidth: '60px',
-    border: 'none',
-    outline: 'none',
-    backgroundColor: 'transparent',
-    color: 'var(--ink)',
-    padding: '2px 4px',
-    fontSize: '12px',
-    fontFamily: 'inherit',
-    lineHeight: '20px',
-  },
-  // 无匹配时输入框红色边框
-  '.cm-vsf-inputbox:has(.cm-vsf-no-match)': {
-    borderColor: 'var(--err)',
-  },
-  // 内嵌 toggle 按钮 (Aa / ab / .*)
-  '.cm-vsf-toggle': {
-    display: 'inline-flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    minWidth: '22px',
-    height: '20px',
-    padding: '0 3px',
-    border: '1px solid transparent',
-    borderRadius: '3px',
-    background: 'none',
-    color: 'var(--ink-faint)',
-    fontSize: '11px',
-    fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace',
-    fontWeight: '600',
-    cursor: 'pointer',
-    lineHeight: '1',
-    '&:hover': {
-      color: 'var(--ink-soft)',
-      backgroundColor: 'var(--bg-hover)',
-    },
-    '&.active': {
-      color: 'var(--accent)',
-      backgroundColor: 'color-mix(in srgb, var(--accent) 14%, transparent)',
-      borderColor: 'color-mix(in srgb, var(--accent) 35%, transparent)',
-    },
-  },
-  // 匹配计数
-  '.cm-vsf-count': {
-    fontSize: '11px',
-    color: 'var(--ink-faint)',
-    whiteSpace: 'nowrap',
-    minWidth: '50px',
-    textAlign: 'center',
-    userSelect: 'none',
-  },
-  '.cm-vsf-no-results': {
-    color: 'var(--err)',
-  },
-  // 图标按钮 (↑ ↓ × replace replace-all)
-  '.cm-vsf-icon-btn': {
-    display: 'flex',
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: '22px',
-    height: '22px',
-    padding: 0,
-    border: 'none',
-    borderRadius: '3px',
-    background: 'none',
-    color: 'var(--ink-soft)',
-    cursor: 'pointer',
-    '&:hover': {
-      backgroundColor: 'var(--bg-hover)',
-      color: 'var(--ink)',
-    },
-  },
-  '.cm-vsf-close:hover': {
-    backgroundColor: 'color-mix(in srgb, var(--err) 18%, transparent)',
-    color: 'var(--err)',
-  },
-  // 替换行
-  '.cm-vsf-replace-row': {
-    paddingTop: '0',
   },
   // ── 保留 cm-textfield / cm-button 供其他 CM 面板使用 ──
   '.cm-textfield': {
@@ -443,6 +363,7 @@ function injectIndentGuides(html: string, raw: string): string {
  *  块起始行（`xxx {` / `(` / `[` / 冒号分块如 Python `def f():`）优先 → 可折叠顶层的
  *  函数、类、if、对象、def 等；无块起始符时退回缩进启发式（与编辑模式 INDENT_FOLD 同口径）。 */
 function buildPreviewFoldRanges(lines: string[]): Array<{ start: number; end: number }> {
+  if (lines.length > PREVIEW_FOLD_MAX_LINES) return []; // 超大文件先纯文本上屏，不花数百 ms 扫折叠点
   const ranges: Array<{ start: number; end: number }> = [];
   const n = lines.length;
   // 隐藏 header 行之后的空白/更缩进行，直到首个缩进 <= header 的非空行。
@@ -539,6 +460,153 @@ function splitHighlightLines(html: string): string[] {
   // 无条件 push：文件以 \n 结尾时 cur 为空串，也要保留以与 text.split('\n') 行数对齐。
   out.push(cur + closeAll());
   return out;
+}
+
+/** 数行数：只扫换行字节，不 split 出整个字符串数组。编辑大文件时 draft
+ *  每次击键都变，split 会反复分配 1.4 万行的数组。 */
+function countTextLines(s: string): number {
+  let n = 1;
+  for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++;
+  return n;
+}
+
+/** 转义纯文本行（hljs 未覆盖/大文件纯文本路径），顺带修掉把原始文本直接
+ *  dangerouslySetInnerHTML 注入的 XSS 风险。 */
+function escapeHtml(s: string): string {
+  return s.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'));
+}
+
+/** 收集预览搜索命中。普通/大小写/全词走线性 indexOf（大文件每键 ~10ms）；
+ *  正则直接跑在原始字符串上，偏移与 NumberedSource 的行文本严格一致。
+ *  行号由预计算的换行偏移二分得到；超过 PREVIEW_FIND_MAX 后封顶。 */
+function collectPreviewFind(
+  text: string,
+  lineStarts: number[],
+  query: string,
+  caseSensitive: boolean,
+  wholeWord: boolean,
+  regexp: boolean,
+): PreviewFindData {
+  const empty = { query, caseSensitive, wholeWord, regexp, valid: true, matches: [] as PreviewFindMatch[], capped: false };
+  if (!query) return empty;
+  const lineAt = (offset: number): number => {
+    let lo = 0;
+    let hi = lineStarts.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineStarts[mid]! <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+  const push = (matches: PreviewFindMatch[], from: number, to: number): void => {
+    const line = lineAt(from);
+    const lineStart = lineStarts[line - 1]!;
+    matches.push({ line, start: from - lineStart, end: to - lineStart, index: matches.length });
+  };
+  const wordAt = (i: number): boolean => i >= 0 && i < text.length && /[\p{L}\p{N}_]/u.test(text[i]!);
+
+  if (regexp) {
+    let re: RegExp;
+    try {
+      re = new RegExp(query, caseSensitive ? 'g' : 'gi');
+    } catch {
+      return { ...empty, valid: false };
+    }
+    const matches: PreviewFindMatch[] = [];
+    let capped = false;
+    let zeroSkips = 0;
+    for (;;) {
+      const m = re.exec(text);
+      if (!m) break;
+      if (matches.length >= PREVIEW_FIND_MAX || zeroSkips >= PREVIEW_FIND_MAX) {
+        capped = true;
+        break;
+      }
+      if (m[0].length === 0) {
+        zeroSkips++;
+        re.lastIndex++; // 零宽命中推进游标，不显示
+        continue;
+      }
+      const from = m.index;
+      const to = from + m[0].length;
+      if (!wholeWord || (!wordAt(from - 1) && !wordAt(to))) push(matches, from, to);
+    }
+    return { query, caseSensitive, wholeWord, regexp, valid: true, matches, capped };
+  }
+
+  const needle = query.replace(/\\([nrt\\])/g, (_, ch: string) => (ch === 'n' ? '\n' : ch === 'r' ? '\r' : ch === 't' ? '\t' : '\\'));
+  const hay = caseSensitive ? text : text.toLowerCase();
+  const find = caseSensitive ? needle : needle.toLowerCase();
+  const matches: PreviewFindMatch[] = [];
+  let from = 0;
+  let capped = false;
+  while (matches.length < PREVIEW_FIND_MAX) {
+    const idx = hay.indexOf(find, from);
+    if (idx < 0) break;
+    if (!wholeWord || (!wordAt(idx - 1) && !wordAt(idx + needle.length))) push(matches, idx, idx + needle.length);
+    from = idx + needle.length;
+    if (from > text.length) break;
+  }
+  capped = from <= text.length && hay.indexOf(find, from) >= 0;
+  return { query, caseSensitive, wholeWord, regexp, valid: true, matches, capped };
+}
+
+/** 纯文本行 + 搜索命中标记。 */
+function plainHtmlWithFind(raw: string, ranges: PreviewFindMatch[] | undefined, activeIndex: number): string {
+  if (!ranges || ranges.length === 0) return escapeHtml(raw);
+  let out = '';
+  let pos = 0;
+  for (const r of ranges) {
+    const s = Math.max(0, Math.min(r.start, raw.length));
+    const e = Math.max(s, Math.min(r.end, raw.length));
+    if (e <= s) continue;
+    if (s > pos) out += escapeHtml(raw.slice(pos, s));
+    out += `<mark class="pv-find-match${r.index === activeIndex ? ' pv-find-match-current' : ''}">${escapeHtml(raw.slice(s, e))}</mark>`;
+    pos = e;
+  }
+  return out + escapeHtml(raw.slice(pos));
+}
+
+/** 在 highlight.js 行段 HTML 上打搜索命中标记：用 template + TreeWalker 定位
+ *  文本节点，逐节点切分重建，因此标记不会切断 hljs token span、也不碰实体。 */
+function markFindInHtml(html: string, raw: string, ranges: PreviewFindMatch[] | undefined, activeIndex: number): string {
+  if (!ranges || ranges.length === 0) return html;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const nodes: Text[] = [];
+  const walker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+  // hljs 的 HTML 文本内容必须与 raw 完全一致，否则偏移不可信，退回无标记 HTML。
+  const total = nodes.reduce((n, node) => n + node.nodeValue!.length, 0);
+  if (total !== raw.length) return html;
+
+  let base = 0;
+  for (const node of nodes) {
+    const value = node.nodeValue!;
+    const localRanges = ranges
+      .filter((r) => r.end > base && r.start < base + value.length)
+      .map((r) => ({ ...r, s: Math.max(0, r.start - base), e: Math.min(value.length, r.end - base) }));
+    if (localRanges.length === 0) {
+      base += value.length;
+      continue;
+    }
+    const frag = document.createDocumentFragment();
+    let pos = 0;
+    for (const r of localRanges) {
+      if (r.e <= pos) continue;
+      if (r.s > pos) frag.append(document.createTextNode(value.slice(pos, r.s)));
+      const mark = document.createElement('mark');
+      mark.className = `pv-find-match${r.index === activeIndex ? ' pv-find-match-current' : ''}`;
+      mark.textContent = value.slice(r.s, r.e);
+      frag.append(mark);
+      pos = r.e;
+    }
+    if (pos < value.length) frag.append(document.createTextNode(value.slice(pos)));
+    node.parentNode?.replaceChild(frag, node);
+    base += value.length;
+  }
+  return tpl.innerHTML;
 }
 
 /** DOM 行数近似：代码区起点到指定位置之间的块级换行计数（选区跨折叠块时兜底）。 */
@@ -763,6 +831,12 @@ function buildLineMarkers(
   const decoMod = Decoration.line({ class: 'cm-diff-line-mod' });
   const deco = new RangeSetBuilder<Decoration>();
   const markers = new RangeSetBuilder<GutterMarker>();
+  // 超大文档不逐行造 gutter marker：CM 的 lineNumber gutter 对缺 marker 的行
+  // 会回退画默认行号，因此返回空集 = 自动降级为按视口渲染行号。否则 1.4 万行
+  // 的 package-lock 每敲一键都要重建 1.4 万个 GutterMarker + 调用同样多次
+  // foldable()，编辑/保存都会卡成秒级。取舍：超大文件暂不显示 gutter 折叠箭头，
+  // 键盘 foldKeymap 仍可用（computeLineDiff 对 >3000 行也早已返回空 diff）。
+  if (state.doc.lines > DIFF_MAX_LINES) return { deco: Decoration.none, markers: RangeSet.empty };
   const folded = state.field(foldedLinesField);
   for (let ln = 1; ln <= state.doc.lines; ln++) {
     const line = state.doc.line(ln);
@@ -778,7 +852,7 @@ function buildLineMarkers(
   return { deco: deco.finish(), markers: markers.finish() };
 }
 
-export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, hidden = false, onClose }: Props): JSX.Element {
   const t = useT();
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -807,6 +881,37 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const fullLoadedRef = useRef(false);
   /** 非文本文件（图片/二进制）：reload 同步跳过（不能当文本读盘）。 */
   const nonTextRef = useRef(false);
+
+  /** 预览态（源码/纯文本视图）文件内搜索。编辑态仍走 CodeMirror search panel。 */
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findCase, setFindCase] = useState(false);
+  const [findWord, setFindWord] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findIndex, setFindIndex] = useState(0);
+  /** 每次 Ctrl+F 递增：让已打开的搜索条重新 focus+select 输入框。 */
+  const [findFocusNonce, setFindFocusNonce] = useState(0);
+  /** 换行偏移只在搜索面板打开后构建，平时大文件预览零额外开销。 */
+  const findLineStarts = useMemo(() => {
+    const starts: number[] = [0];
+    if (text !== null && findOpen) {
+      for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) === 10) starts.push(i + 1);
+      }
+    }
+    return starts;
+  }, [text, findOpen]);
+  const findData = useMemo(
+    () =>
+      text === null || !findOpen
+        ? EMPTY_PREVIEW_FIND
+        : collectPreviewFind(text, findLineStarts, findQuery, findCase, findWord, findRegex),
+    [text, findOpen, findLineStarts, findQuery, findCase, findWord, findRegex],
+  );
+  const activeFind = findData.matches[findIndex] ?? null;
+  useEffect(() => {
+    if (findIndex > 0 && findIndex >= findData.matches.length) setFindIndex(Math.max(0, findData.matches.length - 1));
+  }, [findIndex, findData.matches.length]);
 
   const isMd = ext === 'md' || ext === 'markdown';
   const fileName = useMemo(() => path.split(/[\\/]/).pop() ?? path, [path]);
@@ -862,6 +967,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     setLoadingFull(false);
     fullLoadedRef.current = false;
     nonTextRef.current = false;
+    setFindOpen(false);
+    setFindQuery('');
+    setFindCase(false);
+    setFindWord(false);
+    setFindRegex(false);
+    setFindIndex(0);
     const e = path.split(/[.]/).pop()?.toLowerCase() ?? '';
     // 图片：走 data URL 直接渲染；读不出来（非真图片/损坏）落回二进制提示。
     if (IMG_EXTS.has(e)) {
@@ -948,8 +1059,80 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const saveRef = useRef(save);
   useEffect(() => { saveRef.current = save; }, [save]);
 
+  /** 预览搜索上/下一条。 */
+  const goFind = useCallback((delta: 1 | -1): void => {
+    setFindIndex((i) => {
+      const n = findData.matches.length;
+      return n === 0 ? 0 : (i + delta + n) % n;
+    });
+  }, [findData.matches.length]);
+
+  // 隐藏时收起浮层与文件内搜索：它们不能跟着挂载态泄漏到其他 tab；
+  // 未保存草稿仍留在本组件状态中，切回后原样恢复。
+  useEffect(() => {
+    if (!hidden) return;
+    setUnsavedAsk(null);
+    setFindOpen(false);
+  }, [hidden]);
+
+  // 文件预览打开期间接管工作区面板内的 Ctrl+F / F3 / Esc：
+  // 焦点在文件树行上（没有点进文件）也能打开/导航文件内搜索，而不是误开侧栏会话搜索。
+  // App.tsx 的全局 Ctrl+F 看到 data-file-preview-ready 会让路，由这里兜底。
+  // 隐藏期间不接管任何快捷键（终端/其他 tab 的 Ctrl+F 不受影响）。
+  useEffect(() => {
+    if (hidden) return;
+    const onKey = (e: KeyboardEvent): void => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.('.cm-editor') || target?.closest?.('input, textarea, [contenteditable="true"]') || target?.closest?.('.xterm')) return;
+      if (e.defaultPrevented) return;
+
+      const key = e.key.toLowerCase();
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && key === 'f') {
+        if (mode !== 'edit' && (text === null || binary || imageUrl)) return;
+        e.preventDefault();
+        if (mode === 'edit') {
+          const view = editorViewRef.current;
+          if (view) {
+            if (searchPanelOpen(view.state)) closeSearchPanel(view);
+            else { view.focus(); openSearchPanel(view); }
+          }
+          return;
+        }
+        // md 渲染预览按行号搜索没有意义：切到源码视图再开搜索（与「查看源码」同一入口）。
+        if (isMd && mode === 'preview') setMode('source');
+        if (findOpen) { setFindOpen(false); return; }
+        setFindOpen(true);
+        setFindFocusNonce((n) => n + 1);
+        return;
+      }
+      if (!findOpen) return;
+      if (e.key === 'F3') {
+        e.preventDefault();
+        goFind(e.shiftKey ? -1 : 1);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        setFindOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [hidden, mode, isMd, text, binary, imageUrl, findOpen, goFind]);
+
+  // 当前命中滚动到视口中线（源码视图行高恒定 20px）。折叠态由 NumberedSource
+  // 收到 activeFind.line 后自动展开该行所在折叠块。
+  useEffect(() => {
+    if (!findOpen || !activeFind) return;
+    const el = contentScrollRef.current;
+    if (!el) return;
+    el.scrollTo({
+      top: Math.max(0, (activeFind.line - 1) * PV_ROW_H + PV_TOP_PAD - el.clientHeight / 2),
+      behavior: 'smooth',
+    });
+  }, [findOpen, activeFind]);
+
   /** 进入编辑：截断预览的大文件先读全量——截断草稿一旦保存会半个文件覆盖整个文件。 */
   const enterEdit = useCallback(async (): Promise<void> => {
+    setFindOpen(false);
     if (!truncated || fullLoadedRef.current) {
       setMode('edit');
       return;
@@ -1053,7 +1236,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   /** 源码/预览态的滚动容器（编辑态由 CodeMirror 内部自滚动）。 */
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
   /** 当前文档行数（编辑中随草稿实时变），供 DiffOverview 比例映射。 */
-  const totalLines = useMemo(() => Math.max(1, draft.split('\n').length), [draft]);
+  const totalLines = useMemo(() => countTextLines(draft), [draft]);
   const showDiffOverview =
     text !== null && (lineDiff.rows.size > 0 || lineDiff.dels.size > 0) && !(isMd && mode === 'preview');
   /** 点击概览条竖条跳转：编辑态走 CodeMirror scrollIntoView；源码态按行高比例滚。 */
@@ -1094,6 +1277,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       syntaxHighlighting(CM_HIGHLIGHT),
       highlightTrailingWhitespace(),
       keymap.of([
+        { key: 'Mod-f', run: (v) => { if (searchPanelOpen(v.state)) { closeSearchPanel(v); } else { openSearchPanel(v); } return true; } },
         { key: 'Mod-s', run: () => { void saveRef.current(); return true; } },
         { key: 'Alt-z', run: () => { toggleWrap(); return true; } },
       ]),
@@ -1138,7 +1322,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   );
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-file-preview-ready={!hidden && text !== null && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-3 pb-1 pt-2">
         {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
         <span className="min-w-0 flex-1 font-mono text-[11.5px] text-ink-soft">
@@ -1150,7 +1334,13 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           </span>
         )}
         {isMd && mode !== 'edit' && !imageUrl && !binary && (
-          <IconBtn title={mode === 'preview' ? t('fpViewSource') : t('fpPreview')} onClick={() => setMode(mode === 'preview' ? 'source' : 'preview')}>
+          <IconBtn
+            title={mode === 'preview' ? t('fpViewSource') : t('fpPreview')}
+            onClick={() => {
+              setFindOpen(false);
+              setMode(mode === 'preview' ? 'source' : 'preview');
+            }}
+          >
             {mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />}
           </IconBtn>
         )}
@@ -1207,6 +1397,38 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       {/* 外层不滚动：给 DiffOverview 一个「视口等高」的定位锚（VS Code overview ruler
           语义——整文档按行号比例映射到可见高度）；内层才是唯一滚动容器。 */}
       <div className="relative min-h-0 flex-1">
+        {findOpen && mode !== 'edit' && text !== null && !imageUrl && !binary && (
+          <PreviewFindBar
+            query={findQuery}
+            caseSensitive={findCase}
+            wholeWord={findWord}
+            regexp={findRegex}
+            valid={findData.valid}
+            total={findData.matches.length}
+            capped={findData.capped}
+            activeIndex={findIndex}
+            onQuery={(q) => {
+              setFindQuery(q);
+              setFindIndex(0);
+            }}
+            onToggleCase={() => {
+              setFindCase((v) => !v);
+              setFindIndex(0);
+            }}
+            onToggleWord={() => {
+              setFindWord((v) => !v);
+              setFindIndex(0);
+            }}
+            onToggleRegex={() => {
+              setFindRegex((v) => !v);
+              setFindIndex(0);
+            }}
+            onPrev={() => goFind(-1)}
+            onNext={() => goFind(1)}
+            onClose={() => setFindOpen(false)}
+            focusNonce={findFocusNonce}
+          />
+        )}
         <div ref={contentScrollRef} className="h-full overflow-auto">
           {imageUrl ? (
             <div className="flex h-full items-center justify-center p-4">
@@ -1237,16 +1459,17 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
                 {sticky.length > 0 && (
                   <div className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/70 bg-bg-input/95 backdrop-blur-sm">
                     {sticky.map((s) => (
-                      <button
-                        key={s.ln}
-                        title={`L${s.ln}`}
-                        onClick={() => jumpToLine(s.ln)}
-                        className="block h-5 w-full overflow-hidden text-left font-mono text-[12px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
-                      >
-                        <span className="inline-block whitespace-pre" style={{ paddingLeft: stickyPad, transform: `translateX(${-stickyX}px)` }}>
-                          {s.text}
-                        </span>
-                      </button>
+                      <Tip content={`L${s.ln}`}>
+                        <button
+                          key={s.ln}
+                          onClick={() => jumpToLine(s.ln)}
+                          className="block h-5 w-full overflow-hidden text-left font-mono text-[12px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                        >
+                          <span className="inline-block whitespace-pre" style={{ paddingLeft: stickyPad, transform: `translateX(${-stickyX}px)` }}>
+                            {s.text}
+                          </span>
+                        </button>
+                      </Tip>
                     ))}
                   </div>
                 )}
@@ -1260,7 +1483,18 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{text ?? ''}</ReactMarkdown>
             </div>
           ) : (
-            <NumberedSource text={text ?? ''} ext={ext} path={path} fileName={fileName} sessionId={sessionId} lineDiff={lineDiff} />
+            <NumberedSource
+              text={text ?? ''}
+              ext={ext}
+              path={path}
+              fileName={fileName}
+              sessionId={sessionId}
+              lineDiff={lineDiff}
+              scrollRef={contentScrollRef}
+              findMatches={findOpen ? findData.matches : []}
+              findActiveIndex={findOpen ? findIndex : -1}
+              findActiveLine={findOpen ? (activeFind?.line ?? null) : null}
+            />
           )}
         </div>
         {showDiffOverview && <DiffOverview lineDiff={lineDiff} total={totalLines} onJump={jumpToLine} />}
@@ -1298,6 +1532,139 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   );
 }
 
+/** 与 cmFindPanel 同款 SVG 图标（路径从 cmFindPanel 导出，编辑/预览像素一致）。 */
+function VsFindGlyph({ path, size = 14 }: { path: string; size?: number }): JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: path }}
+    />
+  );
+}
+
+/** 预览态文件内搜索条 — 与编辑态 cmFindPanel 同一套 .cm-vsf-* 样式，
+ *  浮动于内容区右上角；仅去掉替换行，查找/全词/正则/计数/导航均一致。 */
+function PreviewFindBar({
+  query,
+  caseSensitive,
+  wholeWord,
+  regexp,
+  valid,
+  total,
+  capped,
+  activeIndex,
+  onQuery,
+  onToggleCase,
+  onToggleWord,
+  onToggleRegex,
+  onPrev,
+  onNext,
+  onClose,
+  focusNonce,
+}: {
+  query: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regexp: boolean;
+  valid: boolean;
+  total: number;
+  capped: boolean;
+  activeIndex: number;
+  onQuery: (q: string) => void;
+  onToggleCase: () => void;
+  onToggleWord: () => void;
+  onToggleRegex: () => void;
+  onPrev: () => void;
+  onNext: () => void;
+  onClose: () => void;
+  focusNonce: number;
+}): JSX.Element {
+  const t = useT();
+  const inputRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    inputRef.current?.focus();
+    inputRef.current?.select();
+  }, [focusNonce]);
+  const noResults = query !== '' && valid && total === 0;
+  const count = !query || !valid ? '' : noResults ? t('fpFindNoResults') : `${activeIndex + 1} of ${total}${capped ? '+' : ''}`;
+  return (
+    <div data-preview-find="" className="cm-vsfind">
+      <div className="cm-vsf-body">
+        <div className="cm-vsf-row">
+          <div className="cm-vsf-inputbox">
+            <input
+              ref={inputRef}
+              value={query}
+              onChange={(e) => onQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (e.shiftKey) onPrev();
+                  else onNext();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  onClose();
+                } else if (e.key === 'F3') {
+                  e.preventDefault();
+                  if (e.shiftKey) onPrev();
+                  else onNext();
+                } else if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+                  e.preventDefault();
+                  onClose();
+                }
+              }}
+              placeholder={t('fpFindPlaceholder')}
+              aria-label={t('fpFindPlaceholder')}
+              spellCheck={false}
+              className={`cm-vsf-input${noResults ? ' cm-vsf-no-match' : ''}`}
+            />
+            <button type="button" onClick={onToggleCase} title={t('fpFindMatchCase')} className={`cm-vsf-toggle${caseSensitive ? ' active' : ''}`}>
+              Aa
+            </button>
+            <button type="button" onClick={onToggleWord} title={t('fpFindWholeWord')} className={`cm-vsf-toggle${wholeWord ? ' active' : ''}`}>
+              ab
+            </button>
+            <button type="button" onClick={onToggleRegex} title={t('fpFindRegexp')} className={`cm-vsf-toggle${regexp ? ' active' : ''}`}>
+              .*
+            </button>
+          </div>
+          <span className={`cm-vsf-count${noResults ? ' cm-vsf-no-results' : ''}`}>{count}</span>
+          <button type="button" onClick={onPrev} title={t('fpFindPrevious')} className="cm-vsf-icon-btn">
+            <VsFindGlyph path={VS_FIND_ICON_PATHS.arrowUp} />
+          </button>
+          <button type="button" onClick={onNext} title={t('fpFindNext')} className="cm-vsf-icon-btn">
+            <VsFindGlyph path={VS_FIND_ICON_PATHS.arrowDown} />
+          </button>
+          <button type="button" onClick={onClose} title={t('close')} className="cm-vsf-icon-btn cm-vsf-close">
+            <VsFindGlyph path={VS_FIND_ICON_PATHS.close} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** 按 tab 展开后的视觉列数（tabSize=8，与浏览器默认 / VS Code 一致）。
+ *  虚拟化时用 ch 近似撑出整份文档的最大行宽，避免只渲染可视行导致横向滚动条宽度漂移。 */
+function visualCols(line: string): number {
+  const TAB_SIZE = 8;
+  let col = 0;
+  for (const ch of line) {
+    if (ch === '\t') col = (Math.floor(col / TAB_SIZE) + 1) * TAB_SIZE;
+    else col += 1;
+  }
+  return col;
+}
+
 /** 带行号的代码视图 — highlight.js 整块着色后按行切分（跨行 token 颜色连续），
  *  gutter 悬停出折叠箭头（花括号/缩进块），行号列与代码共享行高，滚动同步。 */
 function NumberedSource({
@@ -1307,6 +1674,10 @@ function NumberedSource({
   fileName,
   sessionId,
   lineDiff,
+  scrollRef,
+  findMatches,
+  findActiveIndex,
+  findActiveLine,
 }: {
   text: string;
   ext: string;
@@ -1314,6 +1685,13 @@ function NumberedSource({
   fileName: string;
   sessionId: string;
   lineDiff: LineDiff;
+  /** 外层唯一滚动容器（FilePreview 的 contentScrollRef）——NumberedSource
+   *  自己只渲染可视窗口，高度靠上下 spacer 撑足；垂直/水平滚动都由外层承担，
+   *  行号列 sticky left，横向滚动条因此能像 VS Code 一样停在预览区底部。 */
+  scrollRef: { current: HTMLDivElement | null };
+  findMatches: PreviewFindMatch[];
+  findActiveIndex: number;
+  findActiveLine: number | null;
 }): JSX.Element {
   const t = useT();
   const addSelection = useChatStore((s) => s.addSelection);
@@ -1324,6 +1702,9 @@ function NumberedSource({
   const [selBtn, setSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
   /** 已折叠的块头行号集合（1-based）。 */
   const [folds, setFolds] = useState<ReadonlySet<number>>(new Set());
+  /** 视口虚拟化状态：行高/上下 padding 恒定，可以直接按 scrollTop 换算首行。 */
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(600);
   const toggleFold = (ln: number): void =>
     setFolds((prev) => {
       const next = new Set(prev);
@@ -1332,9 +1713,27 @@ function NumberedSource({
       return next;
     });
 
+  useEffect(() => {
+    if (lines.length <= PV_VIRTUAL_MIN_ROWS) return;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const onScroll = (): void => setScrollTop(scroller.scrollTop);
+    const ro = new ResizeObserver(() => setViewportH(scroller.clientHeight));
+    onScroll();
+    ro.observe(scroller);
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      scroller.removeEventListener('scroll', onScroll);
+      ro.disconnect();
+    };
+  }, [scrollRef, lines.length]);
+
   // 折叠点 + 行段渲染源：整块高亮后按行切分（跨行 token 颜色连续），
   // 切分结果与源行数不一致时退回纯文本（保证行号/行段一一对应不错位）。
+  // 大文件跳过 hljs：全量高亮 50 万字符的 package-lock 单次就要 ~1s，
+  // VS Code 对这类文件同样是先纯文本上屏，语法着色异步/按需补。
   const highlighted = useMemo<{ rows: string[]; ok: boolean }>(() => {
+    if (text.length > HLJS_PREVIEW_MAX_CHARS || lines.length > HLJS_PREVIEW_MAX_LINES) return { rows: lines, ok: false };
     const lang = LANG_BY_EXT[ext] ?? ext;
     let out: string[] | undefined;
     try {
@@ -1371,6 +1770,33 @@ function NumberedSource({
     }
     return out;
   }, [lines.length, foldEndBy, folds]);
+
+  /** 每行命中范围（按全局 match index 排序），只在可视行上打 <mark>。 */
+  const findByLine = useMemo(() => {
+    const m = new Map<number, PreviewFindMatch[]>();
+    for (const match of findMatches) {
+      const arr = m.get(match.line);
+      if (arr) arr.push(match);
+      else m.set(match.line, [match]);
+    }
+    return m;
+  }, [findMatches]);
+
+  // 搜索跳转到某行时，自动展开包含该行的折叠块，保证命中可见。
+  useEffect(() => {
+    if (!findActiveLine) return;
+    setFolds((prev) => {
+      let next: Set<number> | null = null;
+      for (const start of prev) {
+        const end = foldEndBy.get(start);
+        if (end !== undefined && start <= findActiveLine && findActiveLine <= end) {
+          if (!next) next = new Set(prev);
+          next.delete(start);
+        }
+      }
+      return next ?? prev;
+    });
+  }, [findActiveLine, foldEndBy]);
 
   // 文件内容刷新（AI 改动/切文件）后旧选区快照与折叠态作废 → 复位。
   useEffect(() => {
@@ -1450,31 +1876,57 @@ function NumberedSource({
     setSelBtn(null);
   };
 
+  // 可视窗口 [firstRow, lastRow)。上下 spacer 撑足总高度，外层滚动条比例不变。
+  const virtual = rows.length > PV_VIRTUAL_MIN_ROWS;
+  // 虚拟化时 DOM 里只有可视行，w-max 会漏掉屏外长行——按全部可见行的最大
+  // 视觉列数给代码列一个 ch 宽度，横向滚动条比例才能稳定（VS Code 同款）。
+  const maxLineCols = useMemo(() => {
+    if (!virtual) return 0;
+    let max = 0;
+    for (const r of rows) {
+      if (r.kind !== 'line') continue;
+      const len = visualCols(lines[r.n - 1] ?? '');
+      if (len > max) max = len;
+    }
+    return max;
+  }, [virtual, rows, lines]);
+  const firstRow = virtual
+    ? Math.min(rows.length, Math.max(0, Math.floor((scrollTop - PV_TOP_PAD) / PV_ROW_H) - PV_OVERSCAN))
+    : 0;
+  const lastRow = virtual
+    ? Math.max(firstRow, Math.min(rows.length, Math.ceil((scrollTop + (viewportH || 600) - PV_TOP_PAD) / PV_ROW_H) + PV_OVERSCAN))
+    : rows.length;
+  const slice = rows.slice(firstRow, lastRow);
+  const topSpacer = firstRow * PV_ROW_H;
+  const bottomSpacer = Math.max(0, (rows.length - lastRow) * PV_ROW_H);
+
   return (
     <div
       ref={rootRef}
-      className="relative flex font-mono text-[12px] leading-5"
+      className="relative flex w-max min-w-full font-mono text-[12px] leading-5"
       onMouseUp={evalSelection}
       onKeyUp={(e) => {
         // 键盘 Shift+方向键选择也能触发。
         if (e.shiftKey) evalSelection();
       }}
     >
-      <div className="select-none py-2 text-right text-ink-faint/70">
-        {rows.map((r) => {
+      <div className="sticky left-0 z-10 shrink-0 select-none bg-bg-panel pb-2 pt-2 text-right text-ink-faint/70">
+        {topSpacer > 0 && <div style={{ height: topSpacer }} />}
+        {slice.map((r) => {
           if (r.kind === 'fold') {
             return (
               <div key={`f${r.n}`} className="group relative px-2">
-                <button
-                  title={t('fpExpandRegion')}
-                  onClick={() => toggleFold(r.n)}
-                  className="flex w-full items-center justify-end leading-5 text-ink-faint transition hover:text-ink"
-                >
-                  <span className="text-ink-faint/70 tabular-nums">{r.n}</span>
-                  <span className="flex w-3.5 shrink-0 items-center justify-center">
-                    <ChevronRight size={11} />
-                  </span>
-                </button>
+                <Tip content={t('fpExpandRegion')}>
+                  <button
+                    onClick={() => toggleFold(r.n)}
+                    className="flex w-full items-center justify-end leading-5 text-ink-faint transition hover:text-ink"
+                  >
+                    <span className="text-ink-faint/70 tabular-nums">{r.n}</span>
+                    <span className="flex w-3.5 shrink-0 items-center justify-center">
+                      <ChevronRight size={11} />
+                    </span>
+                  </button>
+                </Tip>
               </div>
             );
           }
@@ -1489,44 +1941,56 @@ function NumberedSource({
                 <span className="tabular-nums">{r.n}</span>
                 <span className="flex w-3.5 shrink-0 items-center justify-center">
                   {isHeader && (
-                    <button
-                      title={t('fpFoldRegion')}
-                      onClick={() => toggleFold(r.n)}
-                      className="pv-fold-btn flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink"
-                    >
-                      <ChevronDown size={11} />
-                    </button>
+                    <Tip content={t('fpFoldRegion')}>
+                      <button
+                        onClick={() => toggleFold(r.n)}
+                        className="pv-fold-btn flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        <ChevronDown size={11} />
+                      </button>
+                    </Tip>
                   )}
                 </span>
               </span>
             </div>
           );
         })}
+        {bottomSpacer > 0 && <div style={{ height: bottomSpacer }} />}
       </div>
-      <div ref={preRef} className="hljs min-w-0 flex-1 overflow-x-auto bg-transparent px-3 py-2">
-        {rows.map((r) => {
+      <div
+        ref={preRef}
+        className="hljs grow bg-transparent px-3 pb-2 pt-2"
+        style={virtual ? { minWidth: `calc(${Math.max(maxLineCols, 1)}ch + 24px)` } : undefined}
+      >
+        {topSpacer > 0 && <div style={{ height: topSpacer }} />}
+        {slice.map((r) => {
           if (r.kind === 'fold') {
             return (
-              <button
-                key={`fc${r.n}`}
-                title={t('fpExpandRegion')}
-                onClick={() => toggleFold(r.n)}
-                className="flex h-5 items-center gap-1 pr-2 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                <ChevronRight size={10} className="shrink-0" />
-                <span>⋯ {r.hidden}</span>
-              </button>
+              <Tip key={`fc${r.n}`} content={t('fpExpandRegion')}>
+                <button
+                  onClick={() => toggleFold(r.n)}
+                  className="flex h-5 items-center gap-1 pr-2 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <ChevronRight size={10} className="shrink-0" />
+                  <span>⋯ {r.hidden}</span>
+                </button>
+              </Tip>
             );
           }
           const kind = lineDiff.rows.get(r.n) ?? (lineDiff.dels.has(r.n) ? 'del' : null);
           const bgCls = kind === 'add' ? 'pv-diff-line-add' : kind === 'mod' ? 'pv-diff-line-mod' : '';
           const raw = lines[r.n - 1]!;
-          return highlighted.ok ? (
-            <div key={r.n} className={`min-h-5 whitespace-pre ${bgCls}`} dangerouslySetInnerHTML={{ __html: injectIndentGuides(highlighted.rows[r.n - 1]!, raw) }} />
-          ) : (
-            <div key={r.n} className={`min-h-5 whitespace-pre ${bgCls}`} dangerouslySetInnerHTML={{ __html: injectIndentGuides(raw, raw) }} />
-          );
+          const ranges = findByLine.get(r.n);
+          let html: string;
+          if (highlighted.ok) {
+            html = injectIndentGuides(highlighted.rows[r.n - 1]!, raw);
+            if (ranges) html = markFindInHtml(html, raw, ranges, findActiveIndex);
+          } else {
+            html = plainHtmlWithFind(raw, ranges, findActiveIndex);
+          }
+          return <div key={r.n} className={`min-h-5 whitespace-pre ${bgCls}`} dangerouslySetInnerHTML={{ __html: html }} />;
         })}
+        {bottomSpacer > 0 && <div style={{ height: bottomSpacer }} />}
       </div>
       {selBtn && (
         <button
@@ -1627,15 +2091,16 @@ function DiffOverview({ lineDiff, total, onJump }: { lineDiff: LineDiff; total: 
           const h = Math.max(m.kind === 'del' ? 2 : 3, (m.to - m.from + 1) * step);
           const top = Math.min((m.from - 1) * step, Math.max(0, height - h));
           return (
-            <button
-              key={i}
-              title={`${KIND_LABEL[m.kind]} · L${m.from}${m.to > m.from ? `-${m.to}` : ''}`}
-              onClick={() => onJump(m.from)}
-              className={`pointer-events-auto absolute right-0 w-full cursor-pointer rounded-sm opacity-60 transition-opacity hover:opacity-100 ${
-                m.kind === 'add' ? 'bg-ok' : m.kind === 'mod' ? 'bg-warn' : 'bg-err'
-              }`}
-              style={{ top, height: h }}
-            />
+            <Tip content={`${KIND_LABEL[m.kind]} · L${m.from}${m.to > m.from ? `-${m.to}` : ''}`}>
+              <button
+                key={i}
+                onClick={() => onJump(m.from)}
+                className={`pointer-events-auto absolute right-0 w-full cursor-pointer rounded-sm opacity-60 transition-opacity hover:opacity-100 ${
+                  m.kind === 'add' ? 'bg-ok' : m.kind === 'mod' ? 'bg-warn' : 'bg-err'
+                }`}
+                style={{ top, height: h }}
+              />
+            </Tip>
           );
         })}
     </div>
@@ -1751,19 +2216,20 @@ function IconBtn({
   children: React.ReactNode;
 }): JSX.Element {
   return (
-    <button
-      title={title}
-      onClick={onClick}
-      disabled={disabled}
-      className={`rounded-md p-1 ${
-        disabled
-          ? 'cursor-default text-ink-faint/40'
-          : accent
-            ? 'text-accent hover:bg-bg-hover'
-            : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-      }`}
-    >
-      {children}
-    </button>
+    <Tip content={title}>
+      <button
+        onClick={onClick}
+        disabled={disabled}
+        className={`rounded-md p-1 ${
+          disabled
+            ? 'cursor-default text-ink-faint/40'
+            : accent
+              ? 'text-accent hover:bg-bg-hover'
+              : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+        }`}
+      >
+        {children}
+      </button>
+    </Tip>
   );
 }

@@ -19,7 +19,6 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
-  FolderPlus,
   Languages,
   LayoutDashboard,
   Moon,
@@ -48,6 +47,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { rlog } from '../log/logger';
+import { Tip } from './Tip';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
@@ -138,7 +138,7 @@ function ArchiveAllSummary({ result }: { result: ArchiveAllResult }): JSX.Elemen
       className={`flex items-center gap-2 px-3 py-1.5 text-ui ${failed ? 'text-err' : 'text-ink-soft'}`}
     >
       {failed ? <CircleAlert size={13} className="shrink-0 text-err" /> : <Check size={13} className="shrink-0 text-ok" />}
-      <span className="min-w-0 truncate" title={text}>{text}</span>
+      <Tip content={text} side="bottom"><span className="min-w-0 truncate">{text}</span></Tip>
     </div>
   );
 }
@@ -293,31 +293,33 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         </button>
         {/* 总控制台入口 — p-1 小钮，图标右缘与 SESSIONS 行过滤按钮纵向对齐（同 pr-2）。
             -ml-[3px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘。 */}
-        <button
-          title={t('mcTitle')}
-          onClick={() => useChatStore.getState().openDashboard()}
-          className="relative -ml-[3px] flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-        >
-          <LayoutDashboard size={15} />
-          {inboxCount > 0 && (
-            <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-warn px-1 text-[9.5px] font-semibold leading-none text-white">
-              {inboxCount > 9 ? '9+' : inboxCount}
-            </span>
-          )}
-        </button>
+        <Tip content={t('mcTitle')}>
+          <button
+            onClick={() => useChatStore.getState().openDashboard()}
+            className="relative -ml-[3px] flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <LayoutDashboard size={15} />
+            {inboxCount > 0 && (
+              <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-warn px-1 text-[9.5px] font-semibold leading-none text-white">
+                {inboxCount > 9 ? '9+' : inboxCount}
+              </span>
+            )}
+          </button>
+        </Tip>
       </div>
       {/* SESSIONS 标题行 + 搜索/筛选 — pr-2 与上方新会话行同右边距，
           gap-1 使搜索按钮右缘与新会话按钮右缘纵向对齐（8+22+4=34px = 总控台偏移量）。 */}
       <div className="flex items-center justify-between pl-4 pr-2 pb-1 pt-2.5">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Sessions</span>
         <div className="flex items-center gap-1">
-          <button
-            title={`${t('search')} (Ctrl+F)`}
-            onClick={() => setSearchOpen(!searchOpen)}
-            className={`rounded-md p-1 transition hover:bg-bg-hover ${searchOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
-          >
-            <Search size={14} />
-          </button>
+          <Tip content={`${t('search')} (Ctrl+F)`}>
+            <button
+              onClick={() => setSearchOpen(!searchOpen)}
+              className={`rounded-md p-1 transition hover:bg-bg-hover ${searchOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
+            >
+              <Search size={14} />
+            </button>
+          </Tip>
           <FilterMenu />
         </div>
       </div>
@@ -671,13 +673,14 @@ function GroupHeader({
         />
       ) : (
         onAdd && (
-          <button
-            title={addTitle}
-            onClick={onAdd}
-            className="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
-          >
-            <Plus size={13} />
-          </button>
+          <Tip content={addTitle}>
+            <button
+              onClick={onAdd}
+              className="rounded-md p-1.5 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover/head:opacity-100"
+            >
+              <Plus size={13} />
+            </button>
+          </Tip>
         )
       )}
     </div>
@@ -723,17 +726,18 @@ function EnginePick({
   };
   return (
     <div className="relative">
-      <button
-        ref={btnRef}
-        title={title}
-        onClick={(e) => {
-          e.stopPropagation();
-          setOpen(!open);
-        }}
-        className={btnClass}
-      >
-        <Plus size={iconSize} />
-      </button>
+      <Tip content={title}>
+        <button
+          ref={btnRef}
+          onClick={(e) => {
+            e.stopPropagation();
+            setOpen(!open);
+          }}
+          className={btnClass}
+        >
+          <Plus size={iconSize} />
+        </button>
+      </Tip>
       {open &&
         createPortal(
           <>
@@ -747,22 +751,22 @@ function EnginePick({
               // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
               const unavailable = availability ? !availability[id] : false;
               return (
-                <button
-                  key={id}
-                  disabled={unavailable}
-                  title={unavailable ? t('engineNotDetectedTitle') : undefined}
-                  onClick={(ev) => {
-                    ev.stopPropagation();
-                    setOpen(false);
-                    onPick(id);
-                  }}
-                  className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
-                    }`}
-                >
-                  <EngineIcon engine={id} size={13} />
-                  <span className="min-w-0 flex-1 truncate">{ENGINE_LABELS[id]}</span>
-                  {multiRootBadge && <PseudoWorkspaceBadge engine={id} />}
-                </button>
+                <Tip key={id} content={unavailable ? t('engineNotDetectedTitle') : undefined}>
+                  <button
+                    disabled={unavailable}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setOpen(false);
+                      onPick(id);
+                    }}
+                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
+                      }`}
+                  >
+                    <EngineIcon engine={id} size={13} />
+                    <span className="min-w-0 flex-1 truncate">{ENGINE_LABELS[id]}</span>
+                    {multiRootBadge && <PseudoWorkspaceBadge engine={id} />}
+                  </button>
+                </Tip>
               );
             })}
             </div>
@@ -836,7 +840,7 @@ function WorkspaceGroup({
             if (open) archiveAll.reset();
           }}
           items={[
-            { icon: <Pencil size={13} />, label: t('manageWorkspace'), onClick: onEdit },
+            { icon: <Pencil size={13} />, label: t('renameWorkspace'), onClick: onEdit },
             {
               icon: archiveAll.busy ? <BrandSpinner size={13} /> : <Archive size={13} />,
               label: archiveAll.busy ? t('archiveAllBusy') : t('archiveAllChats'),
@@ -922,7 +926,6 @@ function ProjectGroup({
   reveal?: { sessionId: string; nonce: number } | null;
 }): JSX.Element {
   const t = useT();
-  const convertProjectToWorkspace = useChatStore((s) => s.convertProjectToWorkspace);
   const createSession = useChatStore((s) => s.createSession);
   const deleteSession = useChatStore((s) => s.deleteSession);
   // 组内是否还有未归档会话（取全量列表，不受侧栏筛选器影响）。谓词与
@@ -971,19 +974,11 @@ function ProjectGroup({
     for (const s of list) await deleteSession(s.id);
   };
 
-  /** Project → Workspace：选一个新目录，和现有 cwd 合并成多目录工作区，
-   *  本组会话整体迁入新工作区（引擎下一条消息前获知新目录）。 */
-  const convert = async (): Promise<void> => {
-    const dir = await window.cyberslots.dialogPickFolder();
-    if (!dir) return;
-    const folders = dir === cwd ? [cwd] : [cwd, dir];
-    await convertProjectToWorkspace(cwd, name, folders);
-  };
-
   return (
     <div>
       <div className={`group flex items-center gap-1 rounded-md px-2 py-1 ${menuOpen ? 'bg-bg-hover' : 'hover:bg-bg-hover'}`}>
-        <button onClick={() => setExpanded(!expanded)} title={cwd} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
+      <Tip content={cwd} side="bottom">
+        <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
           {expanded ? (
             <FolderOpen size={15} className="shrink-0 text-ink-soft" />
           ) : (
@@ -991,14 +986,13 @@ function ProjectGroup({
           )}
           <span className="min-w-0 truncate font-medium">{name}</span>
         </button>
+      </Tip>
         <DotMenu
           onOpenChange={(open) => {
             setMenuOpen(open);
             if (open) archiveAll.reset();
           }}
           items={[
-            {
-              icon: <FolderPlus size={13} />, label: t('convertToWorkspace'), onClick: () => void convert() },
             {
               icon: archiveAll.busy ? <BrandSpinner size={13} /> : <Archive size={13} />,
               label: archiveAll.busy ? t('archiveAllBusy') : t('archiveAllChats'),
@@ -1135,16 +1129,17 @@ function SessionRow({
       {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
           无子分支的行留同宽占位槽，保证各 depth 标题对齐、缩进层级可见。 */}
       {hasChildren ? (
-        <button
-          title={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleChildren?.();
-          }}
-          className="flex w-[15px] shrink-0 self-center items-center justify-center rounded text-ink-faint transition hover:bg-bg-active hover:text-ink"
-        >
-          <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
-        </button>
+        <Tip content={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleChildren?.();
+            }}
+            className="flex w-[15px] shrink-0 self-center items-center justify-center rounded text-ink-faint transition hover:bg-bg-active hover:text-ink"
+          >
+            <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
+          </button>
+        </Tip>
       ) : (
         <span className="w-[15px] shrink-0 self-center" />
       )}
@@ -1166,34 +1161,36 @@ function SessionRow({
         <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
       </span>
       {meta.pinned && (
-        <button
-          title={t('unpinChat')}
-          onClick={(e) => {
-            e.stopPropagation();
-            void useChatStore.getState().pinSession(meta.id, false);
-          }}
-          className="hidden self-center rounded-md p-0.5 text-ink-faint transition group-hover:block hover:bg-bg-active hover:text-ink"
-        >
-          <PinOff size={13} />
-        </button>
+        <Tip content={t('unpinChat')}>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              void useChatStore.getState().pinSession(meta.id, false);
+            }}
+            className="hidden self-center rounded-md p-0.5 text-ink-faint transition group-hover:block hover:bg-bg-active hover:text-ink"
+          >
+            <PinOff size={13} />
+          </button>
+        </Tip>
       )}
-      <button
-        title={blocked ? t('archiveBlockedBusy') : confirming ? t('confirmArchive') : t('archive')}
-        onClick={onArchive}
-        disabled={blocked}
-        onMouseLeave={() => {
-          clearTimeout(timer.current);
-          setConfirming(false);
-        }}
-        className={`hidden self-center rounded-md p-0.5 transition group-hover:block ${blocked
-            ? 'cursor-not-allowed text-ink-faint opacity-40'
-            : confirming
-              ? 'block bg-warn/15 text-warn'
-              : 'text-ink-faint hover:text-ink'
-          }`}
-      >
-        {confirming ? <Check size={13} /> : <Archive size={13} />}
-      </button>
+      <Tip content={blocked ? t('archiveBlockedBusy') : confirming ? t('confirmArchive') : t('archive')}>
+        <button
+          onClick={onArchive}
+          disabled={blocked}
+          onMouseLeave={() => {
+            clearTimeout(timer.current);
+            setConfirming(false);
+          }}
+          className={`hidden self-center rounded-md p-0.5 transition group-hover:block ${blocked
+              ? 'cursor-not-allowed text-ink-faint opacity-40'
+              : confirming
+                ? 'block bg-warn/15 text-warn'
+                : 'text-ink-faint hover:text-ink'
+            }`}
+        >
+          {confirming ? <Check size={13} /> : <Archive size={13} />}
+        </button>
+      </Tip>
     </div>
   );
 }
@@ -1224,28 +1221,34 @@ function RowIndicator({ meta, raceHint, dispatching }: {
     default:
       if (raceHint === 'awaiting')
         return (
-          <span title={t('raceAwaitingTitle')} className="flex shrink-0 items-center">
-            <CircleHelp size={14} className="animate-pulse text-warn" />
-          </span>
+          <Tip content={t('raceAwaitingTitle')}>
+            <span className="flex shrink-0 items-center">
+              <CircleHelp size={14} className="animate-pulse text-warn" />
+            </span>
+          </Tip>
         );
       if (raceHint === 'running')
         return (
-          <span title={t('raceRunningTitle')} className="flex shrink-0 items-center">
-            <BrandSpinner size={15} className="text-[var(--brand-star)]" />
-          </span>
+          <Tip content={t('raceRunningTitle')}>
+            <span className="flex shrink-0 items-center">
+              <BrandSpinner size={15} className="text-[var(--brand-star)]" />
+            </span>
+          </Tip>
         );
       // 后台任务运行中（回合已收尾）：进行中语义用品牌三星，
       // 与总控台 SessionCard 徽章同表达。
       if (bgPending && bgPending.alive + bgPending.pending > 0)
         return (
-          <span title={t('statusBgRunning')} className="flex shrink-0 items-center">
-            <BrandSpinner size={15} className="text-[var(--brand-star)]" />
-          </span>
+          <Tip content={t('statusBgRunning')}>
+            <span className="flex shrink-0 items-center">
+              <BrandSpinner size={15} className="text-[var(--brand-star)]" />
+            </span>
+          </Tip>
         );
       // 被打断：琥珀点（比「已完成未看」的蓝点语义更准）
       if (meta.interrupted)
-        return <span title={t('interrupted')} className="h-2 w-2 shrink-0 rounded-full bg-warn" />;
-      if (meta.unread) return <span title={t('unreadDoneTitle')} className="h-2 w-2 shrink-0 rounded-full bg-accent" />;
+        return <Tip content={t('interrupted')}><span className="h-2 w-2 shrink-0 rounded-full bg-warn" /></Tip>;
+      if (meta.unread) return <Tip content={t('unreadDoneTitle')}><span className="h-2 w-2 shrink-0 rounded-full bg-accent" /></Tip>;
       return <span className="text-[10px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>;
   }
 }
@@ -1271,13 +1274,14 @@ function FilterMenu(): JSX.Element {
 
   return (
     <div className="relative flex">
-      <button
-        title={t('filter')}
-        onClick={() => setOpen(!open)}
-        className={`rounded-md p-1 transition hover:bg-bg-hover ${dirty ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
-      >
-        <Filter size={14} />
-      </button>
+      <Tip content={t('filter')}>
+        <button
+          onClick={() => setOpen(!open)}
+          className={`rounded-md p-1 transition hover:bg-bg-hover ${dirty ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
+        >
+          <Filter size={14} />
+        </button>
+      </Tip>
       {menuOpen && (
         <>
           <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
@@ -1350,14 +1354,15 @@ function GearMenu(): JSX.Element {
 
   return (
     <div className="relative">
-      <button
-        title={hasCompatIssues ? `${t('settings')}${t('compatNewEntries')}` : t('settings')}
-        onClick={() => setOpen(!open)}
-        className="relative rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-      >
-        <Settings size={15} />
-        {hasCompatIssues && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warn" />}
-      </button>
+      <Tip content={hasCompatIssues ? `${t('settings')}${t('compatNewEntries')}` : t('settings')} side="bottom">
+        <button
+          onClick={() => setOpen(!open)}
+          className="relative rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+        >
+          <Settings size={15} />
+          {hasCompatIssues && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-warn" />}
+        </button>
+      </Tip>
       {menuOpen && (
         <>
           <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />

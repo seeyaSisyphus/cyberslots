@@ -5,6 +5,7 @@
  */
 
 import { ArrowLeft, CircleAlert, OctagonX, X } from 'lucide-react';
+import { Tip } from '../Tip';
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -132,22 +133,25 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         >
           <ArrowLeft size={13} /> {t('raceBack')}
         </button>
-        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] font-semibold text-ink" title={race.prompt}>
-          <RaceHorse size={16} className="shrink-0" />
-          <span className="min-w-0 truncate">{race.prompt}</span>
-        </span>
+        <Tip content={race.prompt}>
+          <span className="flex min-w-0 flex-1 items-center gap-1.5 text-[13px] font-semibold text-ink">
+            <RaceHorse size={16} className="shrink-0" />
+            <span className="min-w-0 truncate">{race.prompt}</span>
+          </span>
+        </Tip>
         <span className="rounded-full border border-line bg-accent-soft px-3 py-1 text-[11px] text-accent">
           {t(raceStageKey(stage))}
         </span>
         {stage !== 'done' && (
-          <button
-            disabled={cancellingRace}
-            onClick={() => void cancelRace()}
-            title={cancellingRace ? t('stopping') : t('raceCancelTitle')}
-            className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-          >
-            {cancellingRace ? <BrandSpinner size={12} /> : <OctagonX size={13} />} {t('raceCancel')}
-          </button>
+          <Tip content={cancellingRace ? t('stopping') : t('raceCancelTitle')} side="bottom">
+            <button
+              disabled={cancellingRace}
+              onClick={() => void cancelRace()}
+              className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+            >
+              {cancellingRace ? <BrandSpinner size={12} /> : <OctagonX size={13} />} {t('raceCancel')}
+            </button>
+          </Tip>
         )}
       </div>
 
@@ -189,21 +193,23 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             <>
               {/* 裁判出方案前被中止/报错 → 可反悔回选策略关口（而非按原策略重跑） */}
               {stage === 'judging' && race.adopt && !race.finalPlan && (
+                <Tip content={t('raceRevokeTitle')}>
+                  <button
+                    onClick={() => void useRaceStore.getState().revokeAdopt()}
+                    className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    {t('raceReselectStrategy')}
+                  </button>
+                </Tip>
+              )}
+              <Tip content={t('raceTuneRacersTitle')}>
                 <button
-                  onClick={() => void useRaceStore.getState().revokeAdopt()}
-                  title={t('raceRevokeTitle')}
+                  onClick={openTune}
                   className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                 >
-                  {t('raceReselectStrategy')}
+                  {t('raceTuneRacers')}
                 </button>
-              )}
-              <button
-                onClick={openTune}
-                title={t('raceTuneRacersTitle')}
-                className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              >
-                {t('raceTuneRacers')}
-              </button>
+              </Tip>
               <button
                 onClick={() => void resumeRace()}
                 className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
@@ -214,13 +220,14 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           )}
           {/* 手动关闭横幅：仅隐藏提示（已知悉/想先看泳道），阶段重试
               入口仍在各泳道「重试」按钮上。 */}
-          <button
-            onClick={dismissError}
-            title={t('raceDismissError')}
-            className="shrink-0 rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-          >
-            <X size={13} />
-          </button>
+          <Tip content={t('raceDismissError')}>
+            <button
+              onClick={dismissError}
+              className="shrink-0 rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <X size={13} />
+            </button>
+          </Tip>
         </div>
       )}
 
@@ -398,13 +405,14 @@ function BuilderSection({ race, review = false }: { race: RaceGroup; review?: bo
           ) : null}
           {!review && race.audit && !race.audit.passed && race.stage !== 'done' && !race.delivered && (
             <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
-              <button
-                onClick={() => void overrideAudit()}
-                title={t('raceOverrideAuditTitle')}
-                className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
-              >
-                {t('raceOverrideAudit')}
-              </button>
+              <Tip content={t('raceOverrideAuditTitle')}>
+                <button
+                  onClick={() => void overrideAudit()}
+                  className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
+                >
+                  {t('raceOverrideAudit')}
+                </button>
+              </Tip>
             </div>
           )}
         </div>

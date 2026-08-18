@@ -344,6 +344,17 @@ function renderUserTextWithChips(
               </span>
               </Tip>
             );
+          case 'ann':
+            return (
+              <Tip content={`${seg.name} — ${seg.path}`}>
+              <span
+                key={`ac-${seg.id}-${i}`}
+                className="oc-file-chip oc-ann-chip"
+              >
+                🔖 {seg.name}
+              </span>
+              </Tip>
+            );
         }
       })}
     </>
@@ -379,8 +390,10 @@ export async function buildQuestionCopyHtml(
         body += escapeHtml(seg.text);
       } else if (seg.type === 'file') {
         body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}">${escapeHtml(seg.name)}</span>`;
-      } else {
+      } else if (seg.type === 'sel') {
         body += `<span data-chip="1" data-name="${escapeAttr(seg.name + seg.rangeLabel)}" data-path="${escapeAttr(seg.path)}" data-selid="${escapeAttr(seg.id)}"><span>${escapeHtml(seg.name)}</span><span class="oc-sel-range">${escapeHtml(seg.rangeLabel)}</span></span>`;
+      } else {
+        body += `<span data-chip="1" data-name="${escapeAttr(`批注：${seg.name}`)}" data-path="${escapeAttr(seg.path)}" data-annid="${escapeAttr(seg.id)}">🔖 ${escapeHtml(seg.name)}</span>`;
       }
     }
   } else {
@@ -447,8 +460,8 @@ function AnnotationSelectionCard({ sel }: { sel: Extract<ChatSelection, { kind: 
           <span className="shrink-0">{t('dbgAnnotation')}</span>
         </div>
         <div className="mt-0.5 text-[12px] leading-5 text-ink-soft">{sel.instruction}</div>
-        {sel.selector && <div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint" title={sel.selector}>{sel.selector}</div>}
-        <div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint" title={sel.url}>{sel.url}</div>
+        {sel.selector && <Tip content={sel.selector} side="bottom"><div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint">{sel.selector}</div></Tip>}
+        <Tip content={sel.url} side="bottom"><div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint">{sel.url}</div></Tip>
       </div>
     </div>
   );
@@ -708,7 +721,6 @@ function TurnStats({
   };
 
   return (
-    <Tip content={statsTitle} side="bottom">
     <div
       className="group/stats -my-1 flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums text-ink-faint"
     >
@@ -773,14 +785,17 @@ function TurnStats({
           </div>
         )}
       </span>
-      {parts.map((p, i) => (
-        <span key={i} className="flex items-center gap-1.5">
-          {i > 0 && <span className="text-ink-faint/40">·</span>}
-          {p}
-        </span>
-      ))}
+      <Tip content={statsTitle} side="bottom" nowrap disabled={!statsTitle}>
+      <span className="flex items-center gap-1.5">
+        {parts.map((p, i) => (
+          <span key={i} className="flex items-center gap-1.5">
+            {i > 0 && <span className="text-ink-faint/40">·</span>}
+            {p}
+          </span>
+        ))}
+      </span>
+      </Tip>
     </div>
-    </Tip>
   );
 }
 
@@ -851,8 +866,8 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           <Lightbulb size={14} className="shrink-0 text-ink-faint" />
           <span className="min-w-0 flex-1 truncate text-ui text-ink-soft">Plan</span>
           {implementButton}
+          <Tip content={t('planCollapse')}>
           <button
-            title={t('planCollapse')}
             onClick={() => {
               // 收起预览同时让右侧 dock 跟随收起：本次预览的 panel 是自动
               // 弹出的，若它正停在「计划预览」tab 就让整个 dock 一起合拢，
@@ -865,6 +880,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           >
             <Minimize2 size={13} />
           </button>
+          </Tip>
         </div>
       </div>
     );
@@ -889,27 +905,30 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           </span>
           {!msg.streaming && (
             <div className="flex items-center gap-0.5" onClick={(e) => e.stopPropagation()}>
+              <Tip content={t('planDownload')}>
               <button
-                title={t('planDownload')}
                 onClick={() => downloadMarkdown(title, msg.text)}
                 className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <Download size={13} />
               </button>
+              </Tip>
+              <Tip content={copied ? t('copied') : t('planCopy')}>
               <button
-                title={copied ? t('copied') : t('planCopy')}
                 onClick={copy}
                 className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
               </button>
+              </Tip>
+              <Tip content={t('planOpen')}>
               <button
-                title={t('planOpen')}
                 onClick={() => (isRaceRole ? setModalOpen(true) : setPlanPreview(sessionId, msg.id))}
                 className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <Maximize2 size={13} />
               </button>
+              </Tip>
             </div>
           )}
         </div>
@@ -947,13 +966,14 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
                 <span className="truncate">{title}</span>
               </span>
               <div className="flex shrink-0 items-center gap-1">
+                <Tip content={t('planDownload')}>
                 <button
-                  title={t('planDownload')}
                   onClick={() => downloadMarkdown(title, msg.text)}
                   className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <Download size={14} />
                 </button>
+                </Tip>
                 <button
                   onClick={() => setModalOpen(false)}
                   className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
@@ -1333,9 +1353,11 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         {/* 免审批标：仅引擎真为 headless 子代理强制 yolo（omp）时显 —— 弱化为中性小字，
             不与标题争焦（此前警示色对全引擎误显且刺眼）。 */}
         {c?.autoApproved && (
-          <span className="shrink-0 text-[10.5px] text-ink-faint/70" title={t('subagentAutoApprovedTitle')}>
+          <Tip content={t('subagentAutoApprovedTitle')}>
+          <span className="shrink-0 text-[10.5px] text-ink-faint/70">
             {t('subagentAutoApproved')}
           </span>
+          </Tip>
         )}
         {active ? (
           <span className="shimmer-text shrink-0 text-[11.5px] font-medium">Delegating…</span>
@@ -1624,12 +1646,12 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
       className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : proposed ? 'border-warn/40' : 'border-line'
         }`}
     >
+      <Tip content={canOpenPanel ? `${panelPath} — ${t('openFileInPanel')}` : fullPath} side="bottom">
       <button
         onClick={() => {
           if (canOpenPanel) useChatStore.getState().requestChangePreview(sessionId, panelPath!);
           else if (hasDetail) setOpen(!open);
         }}
-        title={canOpenPanel ? `${panelPath} — ${t('openFileInPanel')}` : fullPath}
         className={`flex w-full items-baseline gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${active ? 'card-sweep' : ''} ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
         <FileTypeIcon name={file} />
@@ -1657,6 +1679,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
       </button>
+      </Tip>
       <Collapsible open={open && hasDetail && !canOpenPanel}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel/60 px-3 py-2">
           {c?.patch ? (

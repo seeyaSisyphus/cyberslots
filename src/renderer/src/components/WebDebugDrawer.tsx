@@ -17,6 +17,7 @@ import type { WebDebugCard } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { useT } from '../i18n';
+import { Tip } from './Tip';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
 const CONSOLE_CAP = 300;
@@ -667,14 +668,15 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             )}
           </button>
         ))}
-        <button
-          className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-          title={t('dbgClearHint')}
-          disabled={!hasDebugData}
-          onClick={clearDebug}
-        >
-          <Ban size={12} />
-        </button>
+        <Tip content={t('dbgClearHint')}>
+          <button
+            className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+            disabled={!hasDebugData}
+            onClick={clearDebug}
+          >
+            <Ban size={12} />
+          </button>
+        </Tip>
         <input
           value={search}
           placeholder={t('dbgSearch')}
@@ -682,18 +684,21 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           className="min-w-0 flex-1 rounded-md border border-line bg-bg px-1.5 py-0.5 text-[11px] text-ink outline-none focus:border-accent"
           onChange={(e) => setSearch(e.target.value)}
         />
-        <button
-          className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          title={t('dbgSelectAll')}
-          onClick={toggleSelectAll}
-        >
-          {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
-          {t('dbgSelectAll')}
-        </button>
-        <label className="flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] text-ink-soft" title={t('dbgPreserveHint')}>
-          <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
-          {t('dbgPreserve')}
-        </label>
+        <Tip content={t('dbgSelectAll')}>
+          <button
+            className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            onClick={toggleSelectAll}
+          >
+            {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
+            {t('dbgSelectAll')}
+          </button>
+        </Tip>
+        <Tip content={t('dbgPreserveHint')}>
+          <label className="flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] text-ink-soft">
+            <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
+            {t('dbgPreserve')}
+          </label>
+        </Tip>
         {tab === 'console' && (
           <select
             className="shrink-0 rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
@@ -729,22 +734,24 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           </>
         )}
         {tab === 'storage' && (
-          <button
-            className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-            title={t('dbgRefresh')}
-            onClick={loadStorage}
-          >
-            <RotateCw size={12} />
-          </button>
+          <Tip content={t('dbgRefresh')}>
+            <button
+              className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+              onClick={loadStorage}
+            >
+              <RotateCw size={12} />
+            </button>
+          </Tip>
         )}
-        <button
-          className={`shrink-0 rounded p-1 transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-          disabled={picking || external}
-          title={external ? t('dbgExternalDisabled') : t('dbgPickDom')}
-          onClick={onPickDom}
-        >
-          <Crosshair size={12} />
-        </button>
+        <Tip content={external ? t('dbgExternalDisabled') : t('dbgPickDom')}>
+          <button
+            className={`shrink-0 rounded p-1 transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={picking || external}
+            onClick={onPickDom}
+          >
+            <Crosshair size={12} />
+          </button>
+        </Tip>
         <button
           className="flex shrink-0 items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
           disabled={n === 0 && selectedAnyCount === 0}
@@ -874,9 +881,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 <ChevronLeft size={12} />
                 {t('dbgBack')}
               </button>
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-soft" title={netDetail.url}>
-                {netDetail.method} {netDetail.url}
-              </span>
+              <Tip content={netDetail.url}>
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-soft">
+                  {netDetail.method} {netDetail.url}
+                </span>
+              </Tip>
               <span className={`font-mono text-[11px] ${statusClass(netDetail)}`}>
                 {netDetail.error ? 'ERR' : (netDetail.status ?? '…')}
               </span>
@@ -903,9 +912,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     <div className="text-ink-faint">{t('dbgNoData')}</div>
                   ) : (
                     sanitizeHeaders(netDetail.reqHeaders).map(([k, v]) => (
-                      <div key={`req:${k}`} className="truncate" title={`${k}: ${v}`}>
-                        <span className="text-accent">{k}:</span> {v}
-                      </div>
+                      <Tip content={`${k}: ${v}`} key={`req:${k}`}>
+                        <div className="truncate">
+                          <span className="text-accent">{k}:</span> {v}
+                        </div>
+                      </Tip>
                     ))
                   )}
                   <div className="mb-1 mt-3 font-semibold text-ink">{t('dbgResHeaders')}</div>
@@ -913,9 +924,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     <div className="text-ink-faint">{t('dbgNoData')}</div>
                   ) : (
                     sanitizeHeaders(netDetail.resHeaders).map(([k, v]) => (
-                      <div key={`res:${k}`} className="truncate" title={`${k}: ${v}`}>
-                        <span className="text-accent">{k}:</span> {v}
-                      </div>
+                      <Tip content={`${k}: ${v}`} key={`res:${k}`}>
+                        <div className="truncate">
+                          <span className="text-accent">{k}:</span> {v}
+                        </div>
+                      </Tip>
                     ))
                   )}
                 </>
@@ -951,7 +964,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 <span className={`shrink-0 rounded px-1 py-px font-mono text-[9px] font-semibold leading-4 ${tone.badge}`}>
                   {e.level === 'error' ? 'ERR' : e.level === 'warn' ? 'WARN' : e.level.toUpperCase()}
                 </span>
-                <span className={`min-w-0 flex-1 truncate font-mono text-[11px] ${tone.text}`} title={e.text}>{e.text}</span>
+                <Tip content={e.text}><span className={`min-w-0 flex-1 truncate font-mono text-[11px] ${tone.text}`}>{e.text}</span></Tip>
               </label>
             );
           })
@@ -975,7 +988,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 >
                   <span className="shrink-0 rounded bg-bg-input px-1 font-mono text-[10px] text-ink-soft">{e.method}</span>
                   <span className={`shrink-0 font-mono text-[11px] ${statusClass(e)}`}>{e.error ? 'ERR' : (e.status ?? '…')}</span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-soft" title={e.url}>{e.url}</span>
+                  <Tip content={e.url}><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-soft">{e.url}</span></Tip>
                 </button>
               </div>
             );
@@ -986,10 +999,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             return (
               <label key={key} className="flex cursor-pointer items-center gap-2 px-2 py-0.5 transition hover:bg-bg-hover">
                 <input type="checkbox" checked={selected.has(key)} onChange={() => toggleSel(key)} />
-                <span className="w-2/5 shrink-0 truncate font-mono text-[11px] text-ink" title={k}>{k}</span>
-                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={v}>
+                <Tip content={k}><span className="w-2/5 shrink-0 truncate font-mono text-[11px] text-ink">{k}</span></Tip>
+                <Tip content={v}><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
                   {v.length > 200 ? `${v.slice(0, 200)}…` : v}
-                </span>
+                </span></Tip>
               </label>
             );
           })

@@ -16,6 +16,7 @@ import { useT } from '../../i18n';
 import { fmtEta } from '../mission/cronNext';
 import { TimePanel } from './TimePicker';
 import { describeOnce } from './cronFmt';
+import { Tip } from '../Tip';
 
 const two = (n: number): string => String(n).padStart(2, '0');
 
@@ -106,22 +107,24 @@ export function OncePicker({
 
       {/* 日期 + 时间选择 */}
       <div className="relative flex flex-wrap items-center gap-2">
-        <button
-          title={t('cronOncePickDate')}
-          onClick={() => setPanel(panel === 'date' ? null : 'date')}
-          className="flex items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink transition hover:border-accent hover:text-ink"
-        >
-          <CalendarDays size={11} className="text-ink-faint" />
-          {curDate.getFullYear()}-{two(curDate.getMonth() + 1)}-{two(curDate.getDate())}
-        </button>
-        <button
-          title={t('cronOncePickTime')}
-          onClick={() => setPanel(panel === 'time' ? null : 'time')}
-          className="flex items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink transition hover:border-accent hover:text-ink"
-        >
-          <Clock size={11} className="text-ink-faint" />
-          {two(curDate.getHours())}:{two(curDate.getMinutes())}
-        </button>
+        <Tip content={t('cronOncePickDate')}>
+          <button
+            onClick={() => setPanel(panel === 'date' ? null : 'date')}
+            className="flex items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink transition hover:border-accent hover:text-ink"
+          >
+            <CalendarDays size={11} className="text-ink-faint" />
+            {curDate.getFullYear()}-{two(curDate.getMonth() + 1)}-{two(curDate.getDate())}
+          </button>
+        </Tip>
+        <Tip content={t('cronOncePickTime')}>
+          <button
+            onClick={() => setPanel(panel === 'time' ? null : 'time')}
+            className="flex items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink transition hover:border-accent hover:text-ink"
+          >
+            <Clock size={11} className="text-ink-faint" />
+            {two(curDate.getHours())}:{two(curDate.getMinutes())}
+          </button>
+        </Tip>
         <label className="ml-auto flex items-center gap-1.5 text-[12px] text-ink-faint">
           <span className="shrink-0">{t('cronOnceAfter')}</span>
           <select

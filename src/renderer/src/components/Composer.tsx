@@ -36,7 +36,7 @@ import {
 
 import type { FsNode, SlashItem } from '@shared/ipc';
 import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode } from '@shared/types';
-import { MCP_TOOL_SUPPORT } from '@shared/types';
+import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS } from '@shared/types';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -47,6 +47,7 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
+import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
 import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
@@ -54,8 +55,9 @@ import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
+import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
+import { activeFirstRoots } from '../workspaceContext';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
@@ -291,7 +293,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     // （goal API 无附件载体）；此前静默丢弃，图片发不出去。
     if (goalMode) {
       if (!fullText) return;
-      const paths = attachments.length ? attachments.map((a) => a.path) : undefined;
+      const annPaths = selections.filter(isAnnotationSelection).map((s) => s.attachmentPath).filter((p): p is string => !!p);
+      const paths = attachments.length || annPaths.length ? [...attachments.map((a) => a.path), ...annPaths] : undefined;
       setText('');
       for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
       setAttachments([]);
@@ -308,7 +311,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setCtxFullOpen(true);
       return;
     }
-    const paths = attachments.length ? attachments.map((a) => a.path) : undefined;
+    const annPaths = selections.filter(isAnnotationSelection).map((s) => s.attachmentPath).filter((p): p is string => !!p);
+    const paths = attachments.length || annPaths.length ? [...attachments.map((a) => a.path), ...annPaths] : undefined;
     const sels = selections.length ? selections : undefined;
     setText('');
     for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
@@ -482,7 +486,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const [atLoading, setAtLoading] = useState(false);
   const settings = useChatStore((s) => s.settings);
   const workspace = meta?.workspaceId ? settings?.workspaces.find((w) => w.id === meta.workspaceId) : undefined;
-  const atRoots = meta?.chatMode === 'work' ? (workspace?.folders.length ? workspace.folders : meta?.cwd ? [meta.cwd] : []) : [];
+  // 候选 = 会话级 roots；active 目录优先（命中排序与默认路径基准一致）。
+  const atRoots = meta?.chatMode === 'work' ? activeFirstRoots(meta, workspace) : [];
   const atOpen = !slashOpen && !goalMode && atQuery !== null && atRoots.length > 0;
 
   // text/选区变化后重读光标上下文（ChipInput 的 onChange 同步回调里选区仍有效）。
@@ -612,6 +617,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       return;
     }
     for (const s of added) {
+      if (isAnnotationSelection(s)) {
+        chipRef.current?.insertAnnotationChip(s);
+        continue;
+      }
       chipRef.current?.insertSelectionChip({
         id: s.id,
         fileName: s.fileName,
@@ -1018,19 +1027,20 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <SwarmToggle sessionId={sessionId} />
             <RaceToggle sessionId={sessionId} />
             {/* 始终展示：不支持的引擎置灰（不用 disabled —— 仍可点击，点击弹「不支持」提示，显式告知而非隐藏）*/}
-            <button
-              title={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}
-              onClick={toggleGoalMode}
-              className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${!goalCapable
-                ? 'cursor-not-allowed text-ink-faint/50'
-                : goalMode || goalActive
-                  ? 'bg-accent-soft font-medium text-accent'
-                  : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-                }`}
-            >
-              {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分（与发送按钮的 Target 同款）*/}
-              <Target size={13} />
-            </button>
+            <Tip content={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}>
+              <button
+                onClick={toggleGoalMode}
+                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${!goalCapable
+                  ? 'cursor-not-allowed text-ink-faint/50'
+                  : goalMode || goalActive
+                    ? 'bg-accent-soft font-medium text-accent'
+                    : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+                  }`}
+              >
+                {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分（与发送按钮的 Target 同款）*/}
+                <Target size={13} />
+              </button>
+            </Tip>
 
             <div className="flex-1" />
 
@@ -1045,43 +1055,47 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             {inFlight ? (
               text.trim() || attachments.length > 0 || selections.length > 0 ? (
                 // 有输入 → 与发送按钮合并为「加入等待队列」（时钟），本轮结束后自动发送
-                <button
-                  onClick={() => send()}
-                  title={t('enqueue')}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90"
-                >
-                  <Clock size={15} />
-                </button>
+                <Tip content={t('enqueue')}>
+                  <button
+                    onClick={() => send()}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90"
+                  >
+                    <Clock size={15} />
+                  </button>
+                </Tip>
               ) : busy ? (
                 // 回合在跑且输入为空 → 同位显示中止按钮
-                <button
-                  onClick={() => void cancel()}
-                  disabled={cancelling}
-                  title={cancelling ? t('stopping') : t('stop')}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
-                >
-                  {cancelling ? <BrandSpinner size={14} /> : <Square size={13} fill="currentColor" />}
-                </button>
+                <Tip content={cancelling ? t('stopping') : t('stop')}>
+                  <button
+                    onClick={() => void cancel()}
+                    disabled={cancelling}
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
+                  >
+                    {cancelling ? <BrandSpinner size={14} /> : <Square size={13} fill="currentColor" />}
+                  </button>
+                </Tip>
               ) : (
                 // 投递在途（转写/引擎启动中）且输入为空 → 只读进行中指示：
                 // 尚无回合可停，不显示中止按钮（点了也停不下任何东西，纯误导）。
-                <button
-                  disabled
-                  title={t('promptDispatching')}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white"
-                >
-                  <BrandSpinner size={14} />
-                </button>
+                <Tip content={t('promptDispatching')}>
+                  <button
+                    disabled
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white"
+                  >
+                    <BrandSpinner size={14} />
+                  </button>
+                </Tip>
               )
             ) : (
-              <button
-                onClick={() => send()}
-                disabled={!text.trim() && attachments.length === 0 && selections.length === 0}
-                title={goalMode ? t('goalSet') : t('send')}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
-              >
-                {goalMode ? <Target size={14} /> : <ArrowUp size={15} />}
-              </button>
+              <Tip content={goalMode ? t('goalSet') : t('send')}>
+                <button
+                  onClick={() => send()}
+                  disabled={!text.trim() && attachments.length === 0 && selections.length === 0}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
+                >
+                  {goalMode ? <Target size={14} /> : <ArrowUp size={15} />}
+                </button>
+              </Tip>
             )}
           </div>
         </div>
@@ -1230,39 +1244,44 @@ function QueuePanel({
               className="queue-row-in group flex items-baseline gap-1.5 py-1 transition hover:bg-bg-hover"
             >
               <GripVertical size={13} className="shrink-0 cursor-grab self-center text-ink-faint/60 group-hover:text-ink-faint" />
-              <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-ink" title={item.text}>
-                {item.text}
-              </span>
+              <Tip content={item.text} side="bottom">
+                <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-ink">
+                  {item.text}
+                </span>
+              </Tip>
               {item.source === 'cron' && (
                 // 定时任务角标：会话忙碌时由主进程插入的排队消息，与用户手打
                 // 排队区分；hover 提示任务名与「本轮结束后自动发送」。
-                <span
-                  title={t('queueCronTitle', { name: item.cronTaskName ?? t('queueCronBadge') })}
-                  className="flex shrink-0 items-center gap-1 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
-                >
-                  <Clock size={10} />
-                  <span className="max-w-[140px] truncate">{item.cronTaskName ?? t('queueCronBadge')}</span>
-                </span>
+                <Tip content={t('queueCronTitle', { name: item.cronTaskName ?? t('queueCronBadge') })} side="bottom">
+                  <span
+                    className="flex shrink-0 items-center gap-1 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
+                  >
+                    <Clock size={10} />
+                    <span className="max-w-[140px] truncate">{item.cronTaskName ?? t('queueCronBadge')}</span>
+                  </span>
+                </Tip>
               )}
               {item.selections && item.selections.length > 0 && (
-                <span
-                  title={item.selections.map((s) => s.fileName).join(', ')}
-                  className="shrink-0 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
-                >
-                  +{item.selections.length} {t('selRefs')}
-                </span>
+                <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : s.fileName)).join(', ')} side="bottom">
+                  <span
+                    className="shrink-0 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
+                  >
+                    +{item.selections.length} {t('selRefs')}
+                  </span>
+                </Tip>
               )}
               {item.attachments && item.attachments.length > 0 && (
-                <span
-                  title={item.attachments.join('\n')}
-                  className="flex shrink-0 items-center gap-1 self-center rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-soft"
-                >
-                  {/* translate-y-[0.5px] 光学校正：10px 小字行盒 15px，items-center
-                      几何居中后回形针图标视心偏高 ~0.8px（实测 Δmass -0.77），
-                      下移 0.5px 后与「N 附件」文字质量中心重合（Δmass≈-0.27）。 */}
-                  <Paperclip size={10} className="translate-y-[0.5px] text-ink-faint" />
-                  {item.attachments.length} {t('attachments')}
-                </span>
+                <Tip content={item.attachments.join('\n')} side="bottom">
+                  <span
+                    className="flex shrink-0 items-center gap-1 self-center rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-soft"
+                  >
+                    {/* translate-y-[0.5px] 光学校正：10px 小字行盒 15px，items-center
+                        几何居中后回形针图标视心偏高 ~0.8px（实测 Δmass -0.77），
+                        下移 0.5px 后与「N 附件」文字质量中心重合（Δmass≈-0.27）。 */}
+                    <Paperclip size={10} className="translate-y-[0.5px] text-ink-faint" />
+                    {item.attachments.length} {t('attachments')}
+                  </span>
+                </Tip>
               )}
               {(item.steering || steeringId === item.id) && (
                 <span className="flex shrink-0 items-center gap-1 self-center text-[11px] text-accent">
@@ -1270,36 +1289,39 @@ function QueuePanel({
                   {t('queueItemSteering')}
                 </span>
               )}
-              <button
-                title={t('queueSteer')}
-                disabled={steeringId !== null || item.steering}
-                onClick={() => {
-                  setSteeringId(item.id);
-                  void steerQueued(sessionId, item.id)
-                    .then((r) => {
-                      if (r === 'moved' || r === 'head' || r === 'sent') setSteerNotice({ id: item.id, kind: r });
-                    })
-                    .finally(() => setSteeringId(null))
-                    .catch(() => undefined);
-                }}
-                className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent disabled:opacity-40"
-              >
-                <ArrowUp size={12} className="rotate-45" />
-              </button>
-              <button
-                title={t('queueEdit')}
-                onClick={() => onEditItem(item)}
-                className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                <Pencil size={12} />
-              </button>
-              <button
-                title={t('remove')}
-                onClick={() => removeQueued(sessionId, item.id)}
-                className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-              >
-                <Trash2 size={12} />
-              </button>
+              <Tip content={t('queueSteer')}>
+                <button
+                  disabled={steeringId !== null || item.steering}
+                  onClick={() => {
+                    setSteeringId(item.id);
+                    void steerQueued(sessionId, item.id)
+                      .then((r) => {
+                        if (r === 'moved' || r === 'head' || r === 'sent') setSteerNotice({ id: item.id, kind: r });
+                      })
+                      .finally(() => setSteeringId(null))
+                      .catch(() => undefined);
+                  }}
+                  className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent disabled:opacity-40"
+                >
+                  <ArrowUp size={12} className="rotate-45" />
+                </button>
+              </Tip>
+              <Tip content={t('queueEdit')}>
+                <button
+                  onClick={() => onEditItem(item)}
+                  className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <Pencil size={12} />
+                </button>
+              </Tip>
+              <Tip content={t('remove')}>
+                <button
+                  onClick={() => removeQueued(sessionId, item.id)}
+                  className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </Tip>
             </div>
           ))}
           {steerNotice && (
@@ -1327,31 +1349,35 @@ function ModeSwitch({ isPlan, onCycle, compact }: { isPlan: boolean; onCycle: ()
   // 窄宽只显当前激活模式（codex 小窗同款），点击在两模式间循环。
   if (compact) {
     return (
-      <div title={t('shiftTabToggle')} className="flex shrink-0 items-center rounded-lg border border-line bg-bg-panel p-0.5">
-        <button
-          onClick={onCycle}
-          className="whitespace-nowrap rounded-md bg-bg px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm"
-        >
-          {isPlan ? t('modePlan') : t('modeAgent')}
-        </button>
-      </div>
+      <Tip content={t('shiftTabToggle')} side="bottom">
+        <div className="flex shrink-0 items-center rounded-lg border border-line bg-bg-panel p-0.5">
+          <button
+            onClick={onCycle}
+            className="whitespace-nowrap rounded-md bg-bg px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm"
+          >
+            {isPlan ? t('modePlan') : t('modeAgent')}
+          </button>
+        </div>
+      </Tip>
     );
   }
   return (
-    <div title={t('shiftTabToggle')} className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5">
-      <button
-        onClick={() => void setPlanMode(false)}
-        className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${!isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
-      >
-        {t('modeAgent')}
-      </button>
-      <button
-        onClick={() => void setPlanMode(true)}
-        className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
-      >
-        {t('modePlan')}
-      </button>
-    </div>
+    <Tip content={t('shiftTabToggle')} side="bottom">
+      <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5">
+        <button
+          onClick={() => void setPlanMode(false)}
+          className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${!isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
+        >
+          {t('modeAgent')}
+        </button>
+        <button
+          onClick={() => void setPlanMode(true)}
+          className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
+        >
+          {t('modePlan')}
+        </button>
+      </div>
+    </Tip>
   );
 }
 
@@ -1369,24 +1395,30 @@ function EngineBadge({
   const availability = useChatStore((s) => s.engineAvailability);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
   const engineOrder = useEngineOrder();
+  const engineSwitch = useChatStore((s) => s.engineSwitch);
   const [open, setOpen] = useState(false);
   if (!meta) return null;
   // 五引擎：按设置 engineOrder 列出除当前引擎外的全部选项。
   const others = engineOrder.filter((e) => e !== meta.engine);
   // 多目录工作区会话切到无原生多根的引擎时挂「非原生工作区」徽标提醒。
   const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
-  const multiRoot = (ws?.folders.length ?? 0) > 1;
+  const multiRoot = activeFirstRoots(meta, ws).length > 1;
+  // 切换引擎在途：图标位变 BrandSpinner，按钮禁用；此时再点多少次都只会有
+  // 一次 fork（store 内另有 engineSwitch 单飞锁兜底）。
+  const switching = engineSwitch?.sessionId === sessionId;
 
   return (
     <div className="relative">
-      <button
-        title={`${t('engine')} · ${ENGINE_LABELS[meta.engine]}`}
-        onClick={() => setOpen(!open)}
-        className="flex items-center rounded-lg px-2 py-1 text-ink-soft transition hover:bg-bg-hover"
-      >
-        <EngineIcon engine={meta.engine} size={14} />
-      </button>
-      {open && (
+      <Tip content={switching ? t('switchingEngine') : `${t('engine')} · ${ENGINE_LABELS[meta.engine]}`}>
+        <button
+          disabled={switching}
+          onClick={() => setOpen(!open)}
+          className={`flex items-center rounded-lg px-2 py-1 text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover'}`}
+        >
+          {switching ? <BrandSpinner size={14} /> : <EngineIcon engine={meta.engine} size={14} />}
+        </button>
+      </Tip>
+      {open && !switching && (
         <Dropdown onClose={() => setOpen(false)}>
           {meta.engine === 'antigravity' && (
             <>
@@ -1420,14 +1452,15 @@ function EngineBadge({
                   void forkToEngine(sessionId, other);
                 }}
               >
-                <span
-                  className={`flex items-center gap-2 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                  title={unavailable ? t('engineNotDetectedTitle') : undefined}
-                >
-                  <EngineIcon engine={other} size={13} />
-                  {ENGINE_LABELS[other]}
-                  {multiRoot && <PseudoWorkspaceBadge engine={other} />}
-                </span>
+                <Tip content={unavailable ? t('engineNotDetectedTitle') : undefined} disabled={!unavailable}>
+                  <span
+                    className={`flex items-center gap-2 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
+                  >
+                    <EngineIcon engine={other} size={13} />
+                    {ENGINE_LABELS[other]}
+                    {multiRoot && <PseudoWorkspaceBadge engine={other} />}
+                  </span>
+                </Tip>
               </DropdownItem>
             );
           })}
@@ -1458,14 +1491,15 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
 
   return (
     <div className="relative">
-      <button
-        title={label(current)}
-        onClick={() => setOpen(!open)}
-        className="flex items-center whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-      >
-        {/* 选中态只显示档位图标，完整文案进 title */}
-        <CurrentIcon size={13} />
-      </button>
+      <Tip content={label(current)}>
+        <button
+          onClick={() => setOpen(!open)}
+          className="flex items-center whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+        >
+          {/* 选中态只显示档位图标，完整文案进 Tip */}
+          <CurrentIcon size={13} />
+        </button>
+      </Tip>
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           {options.map((m) => {
@@ -1485,20 +1519,21 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
                   void setMode(m);
                 }}
               >
-                <span
-                  className={`flex items-start gap-2 ${disabled ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                  title={disabled ? t('headlessNoApproval') : undefined}
-                >
-                  {/* 图标对齐标题首行：text-ui 行高 20px，3px 图标居中需下移 (20-13)/2；置灰项不着色 */}
-                  <Icon size={13} className={`mt-[3.5px] shrink-0 ${disabled ? '' : PERM_ICON_TINTS[m]}`} />
-                  <span className="block">
-                    {label(m)}
-                    {/* 副标题小字 — 选中态不继承 accent，保持弱化层级 */}
-                    <span className="mt-0.5 block whitespace-nowrap text-[11px] font-normal leading-4 text-ink-faint">
-                      {t(PERM_DESC_KEYS[m])}
+                <Tip content={disabled ? t('headlessNoApproval') : undefined} disabled={!disabled}>
+                  <span
+                    className={`flex items-start gap-2 ${disabled ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
+                  >
+                    {/* 图标对齐标题首行：text-ui 行高 20px，3px 图标居中需下移 (20-13)/2；置灰项不着色 */}
+                    <Icon size={13} className={`mt-[3.5px] shrink-0 ${disabled ? '' : PERM_ICON_TINTS[m]}`} />
+                    <span className="block">
+                      {label(m)}
+                      {/* 副标题小字 — 选中态不继承 accent，保持弱化层级 */}
+                      <span className="mt-0.5 block whitespace-nowrap text-[11px] font-normal leading-4 text-ink-faint">
+                        {t(PERM_DESC_KEYS[m])}
+                      </span>
                     </span>
                   </span>
-                </span>
+                </Tip>
               </DropdownItem>
             );
           })}
@@ -1544,17 +1579,18 @@ function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element {
     else useChatStore.setState({ swarmBoost: !swarmBoost });
   };
   return (
-    <button
-      title={disabled ? t('swarmCodexOff') : `${on ? t('swarmOn') : t('swarmOff')}${nativeCapable ? t('swarmNativeTag') : ''}`}
-      onClick={toggle}
-      disabled={disabled}
-      className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${disabled
-        ? 'cursor-not-allowed text-ink-faint opacity-50'
-        : on ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-        }`}
-    >
-      <Zap size={13} fill={on ? 'currentColor' : 'none'} />
-    </button>
+    <Tip content={disabled ? t('swarmCodexOff') : `${on ? t('swarmOn') : t('swarmOff')}${nativeCapable ? t('swarmNativeTag') : ''}`}>
+      <button
+        onClick={toggle}
+        disabled={disabled}
+        className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${disabled
+          ? 'cursor-not-allowed text-ink-faint opacity-50'
+          : on ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+          }`}
+      >
+        <Zap size={13} fill={on ? 'currentColor' : 'none'} />
+      </button>
+    </Tip>
   );
 }
 
@@ -1586,21 +1622,22 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   const plain = mine.length === 0;
   return (
     <div className="relative">
-      <button
-        title={
+      <Tip content={
           unfinished.length
             ? (unfinished[0]!.interrupted ? t('composerRaceResume') : t('composerRaceRunning'))
             : doneOnes.length
               ? t('composerRaceReview')
               : t('composerRaceStart')
-        }
-        onClick={() =>
-          unfinished.length ? openRace(unfinished[0]!.id) : doneOnes.length ? setOpen(!open) : openSetup()
-        }
-        className={`group flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${tint}`}
-      >
-        <RaceHorse size={15} className={plain ? 'opacity-70 transition group-hover:opacity-100' : ''} />
-      </button>
+        }>
+        <button
+          onClick={() =>
+            unfinished.length ? openRace(unfinished[0]!.id) : doneOnes.length ? setOpen(!open) : openSetup()
+          }
+          className={`group flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${tint}`}
+        >
+          <RaceHorse size={15} className={plain ? 'opacity-70 transition group-hover:opacity-100' : ''} />
+        </button>
+      </Tip>
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('composerRaceMenu')}</div>
@@ -1674,7 +1711,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
   const catalogSlugs = catalog.map((c) => c.slug);
   const current = uiModels?.current || meta?.modelId || '';
   const ompSlugs = isOmp ? (ompCatalog?.models ?? []).map((m) => m.slug) : [];
-  const rawAvailable =
+  let rawAvailable =
     uiModels?.available.length
       ? uiModels.available
       : meta?.engine === 'codex'
@@ -1694,6 +1731,19 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
             : current
               ? [current]
               : [];
+  // omp：运行时扩展模型（codebuddy/*）由目录全量发现提供；无扩展启动的
+  // 引擎进程 models.update 不会包含它们，但仍要可见可选 —— 选择时
+  // OmpAdapter.setModel 会触发去 --no-extensions 的 respawn。
+  if (isOmp) {
+    const runtimeSlugs = (ompCatalog?.models ?? [])
+      .filter((m) => (OMP_RUNTIME_PROVIDERS as readonly string[]).includes(m.provider.toLowerCase()))
+      .map((m) => m.slug);
+    if (runtimeSlugs.length) {
+      const merged = current && !rawAvailable.includes(current) ? [current, ...rawAvailable] : [...rawAvailable];
+      for (const slug of runtimeSlugs) if (!merged.includes(slug)) merged.push(slug);
+      rawAvailable = merged;
+    }
+  }
   // antigravity/omp：按设置页隐藏黑名单过滤选择器（始终保留当前模型，避免选中项消失）。
   const available =
     meta?.engine === 'antigravity' && agyHiddenList?.length
@@ -1728,9 +1778,11 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
     // omp 目录未就绪或引擎尚未推送 models.update 且无任何可展示项 → BrandSpinner 占位。
     if (ompLoading) {
       return (
-        <span title={t('ocModelLoading')} className="flex items-center px-2 py-1 text-ink-faint">
-          <BrandSpinner size={12} />
-        </span>
+        <Tip content={t('ocModelLoading')}>
+          <span className="flex items-center px-2 py-1 text-ink-faint">
+            <BrandSpinner size={12} />
+          </span>
+        </Tip>
       );
     }
     return null;
@@ -1784,21 +1836,22 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
 
   return (
     <div className="relative min-w-0">
-      <button
-        onClick={() => {
-          // 展开时后台重读配置目录（TTL 节流）→ 换 catalog 后无需重启应用即可看到新模型。
-          if (!open) void maybeRefreshEngineConfigs();
-          setOpen(!open);
-        }}
-        title={`${labelFor(activeId)} · ${t('modelCycleHint')}`}
-        className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-      >
+      <Tip content={`${labelFor(activeId)} · ${t('modelCycleHint')}`}>
+        <button
+          onClick={() => {
+            // 展开时后台重读配置目录（TTL 节流）→ 换 catalog 后无需重启应用即可看到新模型。
+            if (!open) void maybeRefreshEngineConfigs();
+            setOpen(!open);
+          }}
+          className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+        >
         {/* min-w-0 + truncate：宽度不够时模型名截断省略，不撑出输入框 */}
         <span className="min-w-0 truncate font-medium">
           {labelFor(activeId)}
         </span>
         <ChevronDown size={12} className="shrink-0" />
-      </button>
+        </button>
+      </Tip>
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} align="right" leaving={leaving}>
           {(() => {
@@ -1956,18 +2009,19 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     };
     return (
       <div className="relative">
-        <button
-          ref={btnRef}
-          title={`${t('effort')} · ${t('effortCycleHint')}`}
-          onClick={() => {
-            if (!open) void maybeRefreshEngineConfigs();
-            setOpen(!open);
-          }}
-          className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-        >
-          <span className={kEffort === 'max' ? 'effort-max-label' : ''}>{kLabel(kEffort)}</span>
-          <ChevronDown size={11} />
-        </button>
+        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+          <button
+            ref={btnRef}
+            onClick={() => {
+              if (!open) void maybeRefreshEngineConfigs();
+              setOpen(!open);
+            }}
+            className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          >
+            <span className={kEffort === 'max' ? 'effort-max-label' : ''}>{kLabel(kEffort)}</span>
+            <ChevronDown size={11} />
+          </button>
+        </Tip>
         {menuOpen && (
           <>
             <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
@@ -1993,9 +2047,11 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     // 避免先展示 off/auto 假两档误导选择；ACP 已推送时跳过等待。
     if (!ompCatalog && !ompThinking?.available.length) {
       return (
-        <span title={`${t('effort')} · ${t('effortCycleHint')}`} className="flex items-center px-2 py-1 text-ink-faint">
-          <BrandSpinner size={12} />
-        </span>
+        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+          <span className="flex items-center px-2 py-1 text-ink-faint">
+            <BrandSpinner size={12} />
+          </span>
+        </Tip>
       );
     }
     if (!resolved) return null;
@@ -2008,15 +2064,16 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     };
     return (
       <div className="relative">
-        <button
-          ref={btnRef}
-          title={`${t('effort')} · ${t('effortCycleHint')}`}
-          onClick={() => setOpen(!open)}
-          className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-        >
-          <span>{ompLabel(ompEffort)}</span>
-          <ChevronDown size={11} />
-        </button>
+        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+          <button
+            ref={btnRef}
+            onClick={() => setOpen(!open)}
+            className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          >
+            <span>{ompLabel(ompEffort)}</span>
+            <ChevronDown size={11} />
+          </button>
+        </Tip>
         {menuOpen && (
           <>
             <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
@@ -2049,15 +2106,16 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     };
     return (
       <div className="relative">
-        <button
-          ref={btnRef}
-          title={`${t('effort')} · ${t('effortCycleHint')}`}
-          onClick={() => setOpen(!open)}
-          className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-        >
-          <span className={cEffort === 'max' ? 'effort-max-label' : ''}>{cLabel(cEffort)}</span>
-          <ChevronDown size={11} />
-        </button>
+        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+          <button
+            ref={btnRef}
+            onClick={() => setOpen(!open)}
+            className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          >
+            <span className={cEffort === 'max' ? 'effort-max-label' : ''}>{cLabel(cEffort)}</span>
+            <ChevronDown size={11} />
+          </button>
+        </Tip>
         {menuOpen && (
           <>
             <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
@@ -2094,21 +2152,22 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
 
   return (
     <div className="relative">
-      <button
-        ref={btnRef}
-        title={`${t('effort')} · ${t('effortCycleHint')}`}
-        onClick={() => {
-          // 同 ModelPicker：展开时后台刷新（TTL 节流；档位元数据同源于 catalog）。
-          if (!open) void maybeRefreshEngineConfigs();
-          setOpen(!open);
-        }}
-        className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-      >
-        <span className={effort === 'xhigh' ? 'effort-max-label' : ''}>
-          {showFollowDefault ? t('effortFollowDefault') : label(effort)}
-        </span>
-        <ChevronDown size={11} />
-      </button>
+      <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+        <button
+          ref={btnRef}
+          onClick={() => {
+            // 同 ModelPicker：展开时后台刷新（TTL 节流；档位元数据同源于 catalog）。
+            if (!open) void maybeRefreshEngineConfigs();
+            setOpen(!open);
+          }}
+          className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+        >
+          <span className={effort === 'xhigh' ? 'effort-max-label' : ''}>
+            {showFollowDefault ? t('effortFollowDefault') : label(effort)}
+          </span>
+          <ChevronDown size={11} />
+        </button>
+      </Tip>
       {menuOpen && (
         <>
           <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
@@ -2200,11 +2259,11 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
 
   return (
     <div className="relative">
-      <button
-        title={`${t('context')} ${Math.round(pct * 100)}% · ${usage.used.toLocaleString()} / ${usage.size.toLocaleString()} tokens`}
-        onClick={() => setOpen(!open)}
-        className="flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-bg-hover"
-      >
+      <Tip content={`${t('context')} ${Math.round(pct * 100)}% · ${usage.used.toLocaleString()} / ${usage.size.toLocaleString()} tokens`}>
+        <button
+          onClick={() => setOpen(!open)}
+          className="flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-bg-hover"
+        >
         <svg width="17" height="17" viewBox="0 0 17 17">
           <circle cx="8.5" cy="8.5" r={R} fill="none" stroke="var(--line)" strokeWidth="2.5" />
           <circle
@@ -2220,6 +2279,7 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
           />
         </svg>
       </button>
+      </Tip>
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
@@ -2397,15 +2457,18 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         <Target size={12} className={`shrink-0 self-center ${goal.status === 'active' ? 'text-accent' : 'text-ink-faint'}`} />
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
-        <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-soft" title={goal.objective}>
-          {goal.objective}
-        </span>
-        <span
-          className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
-          title={`${t('goalTokensTitle', { n: goal.tokensUsed.toLocaleString() })}${goal.tokenBudget ? t('goalTokensBudget', { n: goal.tokenBudget.toLocaleString() }) : ''}`}
-        >
-          {formatElapsed(displaySeconds * 1000)}
-        </span>
+        <Tip content={goal.objective} side="bottom">
+          <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-soft">
+            {goal.objective}
+          </span>
+        </Tip>
+        <Tip content={`${t('goalTokensTitle', { n: goal.tokensUsed.toLocaleString() })}${goal.tokenBudget ? t('goalTokensBudget', { n: goal.tokenBudget.toLocaleString() }) : ''}`} side="bottom">
+          <span
+            className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
+          >
+            {formatElapsed(displaySeconds * 1000)}
+          </span>
+        </Tip>
         {paused ? (
           <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
             <Play size={11} />
@@ -2481,9 +2544,11 @@ function GoalDeleteDialog({
           <Target size={15} className="text-accent" />
           {t('goalDeleteTitle')}
         </div>
-        <div className="mb-3 truncate rounded-lg bg-bg-panel px-3 py-2 text-[12px] text-ink-soft" title={objective}>
-          {objective}
-        </div>
+        <Tip content={objective} side="bottom">
+          <div className="mb-3 truncate rounded-lg bg-bg-panel px-3 py-2 text-[12px] text-ink-soft">
+            {objective}
+          </div>
+        </Tip>
         <p className="mb-4 text-ui leading-6 text-ink-soft">{t('goalDeleteBody')}</p>
         {busy && (
           <label className="mb-4 flex items-center gap-2 text-ui text-ink-soft">
@@ -2557,13 +2622,14 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
   };
   return (
     <div className="relative">
-      <button
-        title={t('addMenu')}
-        onClick={() => setOpen(!open)}
-        className={`shrink-0 rounded-lg p-1.5 transition ${open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
-      >
-        <Plus size={14} />
-      </button>
+      <Tip content={t('addMenu')}>
+        <button
+          onClick={() => setOpen(!open)}
+          className={`shrink-0 rounded-lg p-1.5 transition ${open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+        >
+          <Plus size={14} />
+        </button>
+      </Tip>
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           <button
@@ -2586,14 +2652,18 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
             <Maximize2 size={13} className="text-ink-faint" />
             {t('expandInput')}
           </button>
-          <button onClick={() => openControl('browser')} className={item + blockedCls} title={blockedHint}>
-            <Globe size={13} className="text-ink-faint" />
-            {t('browserControl')}
-          </button>
-          <button onClick={() => openControl('computer')} className={item + blockedCls} title={blockedHint}>
-            <Monitor size={13} className="text-ink-faint" />
-            {t('computerControl')}
-          </button>
+          <Tip content={blockedHint} disabled={!blockedHint}>
+            <button onClick={() => openControl('browser')} className={item + blockedCls}>
+              <Globe size={13} className="text-ink-faint" />
+              {t('browserControl')}
+            </button>
+          </Tip>
+          <Tip content={blockedHint} disabled={!blockedHint}>
+            <button onClick={() => openControl('computer')} className={item + blockedCls}>
+              <Monitor size={13} className="text-ink-faint" />
+              {t('computerControl')}
+            </button>
+          </Tip>
         </Dropdown>
       )}
     </div>
@@ -2651,9 +2721,11 @@ function ExpandDialog({
 
 function IconBtn({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }): JSX.Element {
   return (
-    <button title={title} onClick={onClick} className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
-      {children}
-    </button>
+    <Tip content={title}>
+      <button onClick={onClick} className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+        {children}
+      </button>
+    </Tip>
   );
 }
 

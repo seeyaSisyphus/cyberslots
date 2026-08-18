@@ -18,6 +18,7 @@ import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { Tip } from './Tip';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
@@ -113,16 +114,17 @@ export default function ArchivedView(): JSX.Element | null {
                   busy={clearingAll}
                   onConfirm={() => void clearAll()}
                 />
-                <button
-                  title={t('archivedCleanup')}
-                  onClick={() => {
-                    setCleanupOpen(!cleanupOpen);
-                    setCleaned(null);
-                  }}
-                  className={`rounded-md p-1 transition hover:bg-bg-hover ${cleanupOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
-                >
-                  <CalendarX2 size={15} />
-                </button>
+                <Tip content={t('archivedCleanup')}>
+                  <button
+                    onClick={() => {
+                      setCleanupOpen(!cleanupOpen);
+                      setCleaned(null);
+                    }}
+                    className={`rounded-md p-1 transition hover:bg-bg-hover ${cleanupOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
+                  >
+                    <CalendarX2 size={15} />
+                  </button>
+                </Tip>
               </>
             )}
             <button onClick={close} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
@@ -338,11 +340,11 @@ function GroupBlock({
   return (
     <div className="pb-1">
       <div className="group flex items-center gap-1.5 px-2.5 pb-1 pt-3">
-        <span title={hint} className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-semibold text-ink-faint">
+        <Tip content={hint} side="bottom"><span className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-semibold text-ink-faint">
           {icon}
           <span className="min-w-0 truncate">{label}</span>
           <span className="shrink-0 font-normal tabular-nums text-ink-faint/70">{list.length}</span>
-        </span>
+        </span></Tip>
         <ConfirmTrashButton
           title={t('archivedClearGroup')}
           confirmTitle={t('confirmDelete')}
@@ -372,11 +374,11 @@ function ArchivedRow({ meta, onOpen }: { meta: SessionMeta; onOpen: () => void }
   };
 
   return (
-    <div
-      onClick={openSession}
-      title={t('archivedOpenSession')}
-      className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition hover:bg-bg-hover"
-    >
+    <Tip content={t('archivedOpenSession')} side="bottom">
+      <div
+        onClick={openSession}
+        className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition hover:bg-bg-hover"
+      >
       {/* 引擎标签定宽居中 —— 不同长度引擎名（Codex ~ Antigravity）行间对齐。
           文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
           仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
@@ -385,16 +387,17 @@ function ArchivedRow({ meta, onOpen }: { meta: SessionMeta; onOpen: () => void }
       </span>
       <span className="min-w-0 flex-1 truncate text-ui text-ink">{meta.title}</span>
       <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>
-      <button
-        title={t('unarchive')}
-        onClick={(e) => {
-          e.stopPropagation();
-          void archiveSession(meta.id, false);
-        }}
-        className="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-accent group-hover:opacity-100"
-      >
-        <ArchiveRestore size={14} />
-      </button>
+      <Tip content={t('unarchive')}>
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            void archiveSession(meta.id, false);
+          }}
+          className="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-accent group-hover:opacity-100"
+        >
+          <ArchiveRestore size={14} />
+        </button>
+      </Tip>
       <ConfirmTrashButton
         title={t('remove')}
         confirmTitle={t('confirmDelete')}
@@ -405,7 +408,8 @@ function ArchivedRow({ meta, onOpen }: { meta: SessionMeta; onOpen: () => void }
           void deleteSession(meta.id).finally(() => setDeleting(false));
         }}
       />
-    </div>
+      </div>
+    </Tip>
   );
 }
 
@@ -446,26 +450,28 @@ function ConfirmTrashButton({
     onConfirm();
   };
 
+  const tipContent = busy ? t('deleting') : confirming ? confirmTitle : title;
   return (
-    <button
-      title={busy ? t('deleting') : confirming ? confirmTitle : title}
-      onClick={onClick}
-      onMouseLeave={() => {
-        clearTimeout(timer.current);
-        setConfirming(false);
-      }}
-      disabled={busy}
-      className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 transition ${
-        busy
-          ? 'cursor-default opacity-100'
-          : confirming
-            ? 'bg-err/15 text-err opacity-100'
-            : `text-ink-faint hover:bg-bg-active hover:text-err ${hoverReveal ? 'opacity-0 group-hover:opacity-100' : ''}`
-      }`}
-    >
-      {busy ? <BrandSpinner size={13} /> : confirming ? <Check size={14} /> : <Trash2 size={14} />}
-      {label && <span className="text-[11px]">{busy ? t('deleting') : confirming ? confirmTitle : label}</span>}
-    </button>
+    <Tip content={tipContent}>
+      <button
+        onClick={onClick}
+        onMouseLeave={() => {
+          clearTimeout(timer.current);
+          setConfirming(false);
+        }}
+        disabled={busy}
+        className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 transition ${
+          busy
+            ? 'cursor-default opacity-100'
+            : confirming
+              ? 'bg-err/15 text-err opacity-100'
+              : `text-ink-faint hover:bg-bg-active hover:text-err ${hoverReveal ? 'opacity-0 group-hover:opacity-100' : ''}`
+        }`}
+      >
+        {busy ? <BrandSpinner size={13} /> : confirming ? <Check size={14} /> : <Trash2 size={14} />}
+        {label && <span className="text-[11px]">{busy ? t('deleting') : confirming ? confirmTitle : label}</span>}
+      </button>
+    </Tip>
   );
 }
 

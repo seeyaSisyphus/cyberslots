@@ -14,6 +14,7 @@ import { ENGINE_LABELS } from '@shared/types';
 import { DEFAULT_VISION_PROMPT } from '@shared/vision';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import { Tip } from './Tip';
 import { Section, Toggle } from './SettingsView';
 
 interface VisionPaneProps {
@@ -111,14 +112,15 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 placeholder="sk-…"
                 autoComplete="off"
               />
+              <Tip content={showKey ? t('visionHideKey') : t('visionShowKey')}>
               <button
                 type="button"
                 onClick={() => setShowKey((v) => !v)}
                 className={`${ICON_BTN_CLS} absolute right-1 top-1/2 -translate-y-1/2`}
-                title={showKey ? t('visionHideKey') : t('visionShowKey')}
               >
                 {showKey ? <EyeOff size={13} /> : <Eye size={13} />}
               </button>
+              </Tip>
             </span>
             <span className="mt-1 block text-[11px] text-ink-faint">{t('visionApiKeyHint')}</span>
           </label>
@@ -306,18 +308,19 @@ function VisionTargetRow({
         onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
         className={`${MONO_INPUT_CLS} min-w-[180px] flex-1`}
       />
+      <Tip content={t('visionOnError')}>
       <select
         value={target.onError}
         onChange={(e) => onChange({ onError: e.target.value === 'block' ? 'block' : 'note' })}
         className={SELECT_CLS}
-        title={t('visionOnError')}
       >
         <option value="note">{t('visionOnErrorNote')}</option>
         <option value="block">{t('visionOnErrorBlock')}</option>
       </select>
-      <button type="button" onClick={onRemove} className={ICON_BTN_CLS} title={t('visionRemoveTarget')}>
+      </Tip>
+      <Tip content={t('visionRemoveTarget')}><button type="button" onClick={onRemove} className={ICON_BTN_CLS}>
         <Trash2 size={13} />
-      </button>
+      </button></Tip>
     </div>
   );
 }
