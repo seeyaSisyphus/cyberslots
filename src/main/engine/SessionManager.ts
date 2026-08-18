@@ -170,14 +170,30 @@ export class SessionManager {
    *  异常）时按已送达回显，避免队列项和气泡永久卡在「引导中」。 */
   private readonly STEER_CONFIRM_TIMEOUT_MS = 60_000;
 
+  /** 提问 mark 快照的等待上限：影子 git 在同 root 多会话争用时可能排队
+   *  数秒到数分钟，而 mark 只是「回退到此提问」的还原点、不是消息投递的
+   *  前置条件。超时丢弃本次 mark（undo 自动降级为仅移除消息），prompt 照常
+   *  下发，避免发送/回退路径被 ShadowGit 拖死。 */
+  private readonly MARK_PROMPT_TIMEOUT_MS = 8_000;
+
+  /** 已被 undo 移除的提问 id（sessionId → Set<messageId>）。在途 markPrompt
+   *  快照完成时据此丢弃迟到 mark，防止「发送被取消后立即回退该提问」竞态
+   *  把指向已删消息的孤儿 mark 写进台账。随会话删除清理。 */
+  private readonly retiredPromptMarks = new Map<string, Set<string>>();
+
+  /** 正在执行「回退到某个提问」的会话：事务期间拒绝新的 prompt/steer，
+   *  避免渲染层切走后再切回时并发投递与消息截断/文件还原互相踩踏。 */
+  private readonly undoingSessions = new Set<string>();
+
   /** 历史图片转写结果缓存（sessionId → path → outcome）。
-   *  引擎切换/fork/undo 的种子序列化 + 模型切换补注共用：同一会话多次
-   *  重建（undo→redo）或多次补注不重复转写同一张图；随会话删除清理。
-   *  内容变化由 VisionService 侧按 mtime+size 指纹兜底（缓存键含文件
-   *  指纹，变脸即失效），本层只做会话内引用去重。 */
+   *  引擎切换/fork 的种子序列化 + 模型切换补注共用：同一会话多次重建或
+   *  多次补注不重复转写同一张图；随会话删除清理。undo 不再在事务内转写，
+   *  下一条 prompt 的 buildHistoryImageNote 会走此缓存补注。内容变化由
+   *  VisionService 侧按 mtime+size 指纹兜底（缓存键含文件指纹，变脸即失效），
+   *  本层只做会话内引用去重。 */
   private readonly historyImageCache = new Map<string, Map<string, HistoryImageOutcome>>();
   /** 已「以文本形式进入引擎侧会话」的图片路径（sessionId → Set<path>）：
-   *  发送时被转写（prompt/steer/command）、种子转写（fork/undo）、补注
+   *  发送时被转写（prompt/steer/command）、种子转写（fork/切引擎）、补注
    *  转写三类来源统一登记 —— 补注只对「未以文本进过引擎」的历史图片生效，
    *  防重复转写/重复注入；随会话删除清理。 */
   private readonly textedImages = new Map<string, Set<string>>();
@@ -741,6 +757,34 @@ export class SessionManager {
     return true;
   }
 
+  /** best-effort 提问 mark 快照：独立超时 + 会话删除/undo 后丢弃迟到结果。
+   *  markPrompt 失败（影子 git 不可用）保持原语义：吞掉，不阻断 prompt。 */
+  private markPromptBestEffort(sessionId: string, root: string, messageId: string, signal: AbortSignal): Promise<void> {
+    const deadline = new AbortController();
+    const guard = AbortSignal.any([signal, deadline.signal]);
+    const mark = this.changes
+      .markPrompt(sessionId, root, messageId, {
+        signal: guard,
+        isMessageAlive: () => !this.retiredPromptMarks.get(sessionId)?.has(messageId),
+      })
+      .catch(() => undefined);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        log.warn('changes', 'prompt mark snapshot timed out — undo for this question degrades to message-only', {
+          sessionId,
+          messageId,
+          timeoutMs: this.MARK_PROMPT_TIMEOUT_MS,
+        });
+        deadline.abort();
+        resolve();
+      }, this.MARK_PROMPT_TIMEOUT_MS);
+    });
+    return Promise.race([mark, timeout]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  }
+
   private trackHistoryVisionSkip(sessionId: string, ctrl: AbortController): void {
     let set = this.historyVisionSkips.get(sessionId);
     if (!set) {
@@ -800,6 +844,9 @@ export class SessionManager {
     userMessageId?: string,
     origin: PromptOrigin = 'user',
   ): Promise<void> {
+    if (this.undoingSessions.has(sessionId)) {
+      throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
+    }
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl);
     const historySkip = new AbortController();
@@ -863,9 +910,10 @@ export class SessionManager {
       this.forward(sessionId, { type: 'session.meta', patch: { interrupted: undefined } });
     }
     // 逐提问快照（AI 未动手，race-free）——「回退到此提问」的还原点；
-    // 与引擎启动并行，不拖慢首条消息的投递。
+    // 与引擎启动并行，且带独立超时：影子 git 慢/卡时丢弃 mark，不拖慢投递
+    //（该提问的 undo 自动降级为消息级回退）。
     const marking = userMessageId && s.meta.cwd
-      ? this.changes.markPrompt(sessionId, s.meta.cwd, userMessageId).catch(() => undefined)
+      ? this.markPromptBestEffort(sessionId, s.meta.cwd, userMessageId, signal)
       : undefined;
     // 并行启动引擎 + 斜杠路由解析（command/skill 分支仍等引擎就绪后执行）；
     // 图片转写随后与引擎启动并行 —— 带图首条消息不再「先等引擎再等转写」。
@@ -1563,48 +1611,73 @@ export class SessionManager {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting') {
       throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
     }
-    const messages = this.getMessages(sessionId);
-    const idx = messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-    if (idx < 0) throw new Error(L('未找到该提问', 'Question message not found'));
-    const target = messages[idx] as Extract<UnifiedMessage, { kind: 'user' }>;
-
-    // 1. 磁盘文件还原到该提问发送前的快照（无快照 = 仅移除消息）。
-    await this.changes.undoRevert(sessionId, s.meta.cwd, messageId);
-
-    // 2. 截断消息；先全量备份（数据安全底线：保留最近一次回退前的历史）。
+    if (this.undoingSessions.has(sessionId)) {
+      throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
+    }
+    this.undoingSessions.add(sessionId);
     try {
-      writeFileSync(this.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json'), JSON.stringify(messages), 'utf8');
-    } catch {
-      /* best effort */
-    }
-    const truncated = messages.slice(0, idx);
-    this.saveMessages(sessionId, truncated);
+      const messages = this.getMessages(sessionId);
+      const idx = messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
+      if (idx < 0) throw new Error(L('未找到该提问', 'Question message not found'));
+      const target = messages[idx] as Extract<UnifiedMessage, { kind: 'user' }>;
 
-    // 3. 重置引擎绑定 — 引擎侧历史无法截断（codex/kimi 无 rollback API），
-    //    统一换新会话 + contextSeed 重播，三引擎行为一致。
-    await this.close(sessionId);
-    s.meta.engineSessionId = undefined;
-    // 重播种子里的历史图片同样转写（当前引擎+模型命中才转）—— 回退后
-    // 纯文本模型仍能读到被截断之前历史里的图；已转写成功的登记 textedImages。
-    const seedImages = truncated.length > 0
-      ? await this.transcribeHistoryImagesFor(sessionId, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId), truncated)
-      : undefined;
-    if (seedImages?.size) {
-      const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
-      if (ok.length) {
-        const set = this.textedImages.get(sessionId) ?? new Set<string>();
-        for (const p of ok) set.add(p);
-        this.textedImages.set(sessionId, set);
+      // 先标记将被移除的提问：此刻仍在途的 markPrompt 快照完成后必须丢弃，
+      // 不能补记指向已删消息的孤儿 mark（发送取消→立即回退的实测竞态）。
+      let retired = this.retiredPromptMarks.get(sessionId);
+      if (!retired) {
+        retired = new Set();
+        this.retiredPromptMarks.set(sessionId, retired);
       }
-    }
-    s.meta.contextSeed = truncated.length > 0 ? serializeHistory(truncated, seedImages) : undefined;
-    this.persistMetas();
+      for (const m of messages.slice(idx)) {
+        if (m.kind === 'user') retired.add(m.id);
+      }
 
-    return { text: target.text, attachments: target.attachments };
+      // 1. 磁盘文件还原到该提问发送前的快照（无快照 = 仅移除消息）；
+      //    顺手清掉该提问可能已写入的 mark（在途快照由上面的 retired 集合拦截）。
+      await this.changes.undoRevert(sessionId, s.meta.cwd, messageId);
+      await this.changes.dropMark(sessionId, messageId).catch(() => undefined);
+
+      // 2. 截断消息；先全量备份（数据安全底线：保留最近一次回退前的历史）。
+      try {
+        writeFileSync(this.messagesFile(sessionId).replace(/\.json$/, '.undo-bak.json'), JSON.stringify(messages), 'utf8');
+      } catch {
+        /* best effort */
+      }
+      const truncated = messages.slice(0, idx);
+      this.saveMessages(sessionId, truncated);
+
+      // 3. 重置引擎绑定 — 引擎侧历史无法截断（codex/kimi 无 rollback API），
+      //    统一换新会话 + contextSeed 重播，三引擎行为一致。
+      await this.close(sessionId);
+      s.meta.engineSessionId = undefined;
+      // 引擎会话已换新：旧会话里「图片已以文本进过引擎」的登记不再成立，必须
+      // 清掉 —— 下一条 prompt 的 buildHistoryImageNote 才会把截断后历史里的
+      // 图片描述补注进新会话（走缓存/截止线/进度/跳过按钮）。
+      this.textedImages.delete(sessionId);
+      // 回退事务到此必须同步收尾，不能再做任何网络/视觉转写：历史图片描述
+      // 留给下一条 prompt 的 buildHistoryImageNote —— 那条路径已有发送截止线、
+      // 进度提示和「跳过历史转写」按钮；这里若逐张转写，视觉端点慢/挂起时
+      // 会把「回退一个提问」拖成数分钟到十几分钟（用户实测）。
+      // 种子因此按路径文本渲染历史图片（旧有零网络降级行为），下条消息会补注。
+      s.meta.contextSeed = truncated.length > 0 ? serializeHistory(truncated) : undefined;
+      this.persistMetas();
+      log.info('session', 'undo to message completed', {
+        sessionId,
+        messageId,
+        keptMessages: truncated.length,
+        removedMessages: messages.length - idx,
+        contextSeedChars: s.meta.contextSeed?.length ?? 0,
+      });
+
+      return { text: target.text, attachments: target.attachments };
+    } finally {
+      this.undoingSessions.delete(sessionId);
+    }
   }
 
   /** Steer the running turn; false = not supported / not steerable (re-queue). */
   async steer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    if (this.undoingSessions.has(sessionId)) return false;
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl);
     let dispatched = false;
@@ -1699,13 +1772,10 @@ export class SessionManager {
     }
     try {
       // 与普通提问同语义：注入前先拍「该提问发送前」的快照，作为回退还原点。
-      // 快照失败（引擎正在写盘/影子 git 不可用）不影响注入，undo 自动降级为
-      // 「无快照」消息级回退——最坏情况与旧行为一致，不会更糟。
+      // 快照失败/超时（引擎正在写盘/影子 git 不可用）不影响注入，undo 自动
+      // 降级为「无快照」消息级回退——最坏情况与旧行为一致，不会更糟。
       if (messageId && s.meta.cwd) {
-        await this.abortable(
-          signal,
-          this.changes.markPrompt(sessionId, s.meta.cwd, messageId).catch(() => undefined),
-        );
+        await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal));
       }
       throwIfAborted(signal);
       markDispatched();
@@ -2244,6 +2314,7 @@ export class SessionManager {
     this.deferredCompletion.delete(sessionId);
     this.historyImageCache.delete(sessionId);
     this.textedImages.delete(sessionId);
+    this.retiredPromptMarks.delete(sessionId);
     this.pendingDispatchAborts.delete(sessionId);
     this.historyVisionSkips.delete(sessionId);
     this.persistMetas();

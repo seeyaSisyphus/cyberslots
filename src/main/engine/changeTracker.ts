@@ -394,11 +394,24 @@ export class ChangeTracker {
     return result;
   }
 
-  /** 提问发送前拍快照 — 记录「回退到此提问」的还原点（AI 未动手，race-free）。 */
-  async markPrompt(sessionId: string, root: string, messageId: string): Promise<void> {
+  /**
+   * 提问发送前拍快照 — 记录「回退到此提问」的还原点（AI 未动手，race-free）。
+   * 快照是 best-effort：signal 中止（用户停止/投递超时）或 isMessageAlive
+   * 判定该提问已被回退/移除时，**丢弃迟到快照**，绝不把孤儿 mark 写进台账
+   * （用户实测：发送被取消后立即回退该提问，后台快照仍会补记一个指向已删
+   * 消息的 mark）。
+   */
+  async markPrompt(
+    sessionId: string,
+    root: string,
+    messageId: string,
+    opts?: { signal?: AbortSignal; isMessageAlive?: () => boolean },
+  ): Promise<void> {
     this.ensureLoaded(sessionId);
     const hash = await this.shadow.snapshot(root);
     if (!hash) return;
+    if (opts?.signal?.aborted) return;
+    if (opts?.isMessageAlive && !opts.isMessageAlive()) return;
     const s = this.state(sessionId);
     s.marks.push({ messageId, hash, ts: Date.now() });
     if (s.marks.length > MAX_MARKS) s.marks.splice(0, s.marks.length - MAX_MARKS);

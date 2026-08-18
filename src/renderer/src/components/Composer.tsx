@@ -196,12 +196,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const cancelling = useChatStore((s) => !!s.cancelling[sessionId]);
   // 主进程侧投递在途（cron/赛马等来源）：无回合可停但消息应走排队、状态要可见。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
+  // 回退事务进行中：本会话输入不直发，走排队；用户仍可切换到其他会话。
+  const undoing = useChatStore((s) => !!s.undoing[sessionId]);
 
   // 在途发送（含启动期等待投递）也算忙 — 后续消息走排队，避免并发 prompt。
   const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending;
-  // 广义在途 = 回合在跑（busy，可停）或投递在途（dispatching，无可停）——
+  // 广义在途 = 回合在跑（busy，可停）或投递在途/回退事务（无可停）——
   // 排队/占位/按钮指示用它；停止按钮仍只看 busy。
-  const inFlight = busy || dispatching;
+  const inFlight = busy || dispatching || undoing;
   // 引擎启动中：不再拦发送 — 主进程 prompt 会等启动完成后自动投递
   //（ws-b 同款体验：输入永不禁用，首条消息后台补投）。
   const starting = meta?.status === 'starting';

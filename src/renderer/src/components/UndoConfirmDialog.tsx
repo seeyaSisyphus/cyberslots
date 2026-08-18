@@ -2,7 +2,10 @@
  * UndoConfirmDialog — 「回退到某个提问」的确认弹窗（Claude Code 的
  * Confirm Undo 同款）：列出将被一并撤销的本会话文件变更（+N -M / A·M·D /
  * 多会话共编警示）；空集但有未归属变更时给出数量提示；无快照时给出降级
- * 说明。确认即进入不可取消的执行态（回退事务耗时可能较长），成功后自动关闭。
+ * 说明。
+ *
+ * 确认前是模态弹窗；确认后立即切换为非阻塞进度角标 —— 主进程继续执行
+ * 回退事务，但用户可以切换其他对话。目标会话由 chatStore.undoing 锁住。
  */
 
 import { useRef, useState } from 'react';
@@ -33,13 +36,13 @@ export default function UndoConfirmDialog({
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // busy 用 ref 同步守卫：确认后到 React 提交状态前，Esc/取消也不能穿透关闭。
+  // 防重复确认；确认后关闭进度卡/成功回调都只 onClose 一次。
   const busyRef = useRef(false);
+  const closedRef = useRef(false);
 
-  /** 执行中不可取消：回退是「还原文件 → 截断消息 → 重置引擎」的连续事务，
-   *  中途关闭只隐藏弹窗，主进程仍会继续执行，用户会误以为已取消。 */
   const close = (): void => {
-    if (busyRef.current) return;
+    if (closedRef.current) return;
+    closedRef.current = true;
     onClose();
   };
   useEscClose(true, close);
@@ -50,15 +53,43 @@ export default function UndoConfirmDialog({
     setBusy(true);
     setError(null);
     void onConfirm()
-      .then(() => {
-        onClose();
-      })
+      .then(() => close())
       .catch((err) => {
+        // 若用户已切走，store 内也会以系统消息显性化错误；这里覆盖仍停留在
+        // 本会话时进度卡上的错误展示。
         busyRef.current = false;
         setBusy(false);
         setError(err instanceof Error ? err.message : String(err));
       });
   };
+
+  // 执行中/失败：不再盖全屏遮罩，右下角小卡即可；sidebar/其他会话照常可点。
+  if (busy || error) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="pointer-events-auto fixed bottom-20 right-5 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl pop-in"
+      >
+        <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
+          <BrandSpinner size={14} className="shrink-0 self-center text-accent" />
+          <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
+            {error ? t('undoFailed') : t('undoRunning')}
+          </span>
+          <button
+            onClick={close}
+            title={t('close')}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <X size={14} />
+          </button>
+        </div>
+        <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">
+          {error ?? t('undoRunningHint')}
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={close}>
@@ -67,8 +98,7 @@ export default function UndoConfirmDialog({
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button
             onClick={close}
-            disabled={busy}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <X size={16} />
           </button>
@@ -115,30 +145,19 @@ export default function UndoConfirmDialog({
           </>
         )}
 
-        {busy && (
-          <div className="mt-2 flex items-center gap-2 rounded-lg border border-line bg-bg-input px-3 py-2 text-[12px] leading-5 text-ink-soft">
-            <BrandSpinner size={12} />
-            <span>{t('undoRunning')}</span>
-          </div>
-        )}
-
-        {error && <div className="mt-2 text-[12px] text-err">{t('undoFailed')}：{error}</div>}
-
         <div className="mt-4 flex justify-end gap-2">
           <button
             onClick={close}
-            disabled={busy}
-            className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
+            className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
             {t('cancel')}
           </button>
           <button
             onClick={confirm}
-            disabled={busy || preview === undefined}
+            disabled={preview === undefined}
             className="flex items-center gap-1.5 rounded-lg bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
           >
-            {busy && <BrandSpinner size={12} />}
-            {busy ? t('undoRunningBtn') : t('undoConfirmBtn')}
+            {t('undoConfirmBtn')}
           </button>
         </div>
       </div>

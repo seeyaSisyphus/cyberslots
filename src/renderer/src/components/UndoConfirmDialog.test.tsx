@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
 /**
- * UndoConfirmDialog 执行中关闭守卫回归测试。
+ * UndoConfirmDialog 非阻塞执行回归测试。
  *
- * 背景：确认回退后主进程要依次「还原文件 → 截断消息 → 重置引擎」，耗时不可忽略；
- * 旧实现 busy 期间仍允许取消/Esc/遮罩关闭，弹窗虽然消失，回退事务却仍在主进程执行，
- * 用户误以为已经取消。修复后执行中所有关闭路径都被锁住，完成后自动关闭，失败则留在
- * 弹窗内展示错误并可手动关闭。
+ * 背景：确认前是模态确认弹窗；确认后回退事务在后台执行，弹窗立即切换为
+ * 右下角进度角标 —— 不再盖住整个程序，用户可以切换其他对话。进度角标可
+ * 手动关闭（关闭不等于取消事务）；成功自动关闭；失败留在角标内展示错误。
  */
 
 import { act } from 'react';
@@ -47,8 +46,8 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('UndoConfirmDialog 执行中关闭守卫', () => {
-  it('确认后执行期间取消/Esc/遮罩/× 均不能关闭；完成后自动关闭', async () => {
+describe('UndoConfirmDialog 非阻塞执行', () => {
+  it('确认后不再盖全屏遮罩，进度角标可关闭且不取消后台事务', async () => {
     const d = deferred<void>();
     const onClose = vi.fn();
     const { container, root } = await mountDialog(
@@ -59,22 +58,20 @@ describe('UndoConfirmDialog 执行中关闭守卫', () => {
       button(container, '确认回退').click();
     });
     expect(onClose).not.toHaveBeenCalled();
-    expect(container.textContent).toContain('不可取消');
+    expect(container.textContent).toContain('正在回退文件与消息');
+    expect(container.textContent).toContain('可切换到其他对话');
 
+    // 执行中关闭进度卡：只隐藏角标，不代表取消事务；后台 promise 继续。
     act(() => {
-      button(container, '取消').click();
-      (container.querySelector('button') as HTMLButtonElement).click(); // × 无文本，是第一个按钮
-      (container.firstElementChild as HTMLElement).click(); // 遮罩
+      (container.querySelector('button') as HTMLButtonElement).click();
     });
-    act(() => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-    });
-    expect(onClose).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       d.resolve();
       await d.promise;
     });
+    // 成功后不再重复触发 onClose。
     expect(onClose).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -83,7 +80,7 @@ describe('UndoConfirmDialog 执行中关闭守卫', () => {
     container.remove();
   });
 
-  it('执行失败时保留弹窗展示错误，解锁后可手动关闭', async () => {
+  it('执行失败时进度角标展示错误，可手动关闭', async () => {
     const d = deferred<void>();
     const onClose = vi.fn();
     const { container, root } = await mountDialog(
@@ -101,8 +98,25 @@ describe('UndoConfirmDialog 执行中关闭守卫', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(container.textContent).toContain('回退失败');
     expect(container.textContent).toContain('disk exploded');
-    expect(button(container, '确认回退').disabled).toBe(false);
 
+    act(() => {
+      (container.querySelector('button') as HTMLButtonElement).click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('确认前仍是模态弹窗，取消可关闭', async () => {
+    const onClose = vi.fn();
+    const { container, root } = await mountDialog(
+      <UndoConfirmDialog preview={PREVIEW} onConfirm={() => Promise.resolve()} onClose={onClose} />,
+    );
+
+    expect(container.textContent).toContain('确认回退');
     act(() => {
       button(container, '取消').click();
     });

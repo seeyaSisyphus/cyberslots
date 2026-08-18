@@ -474,6 +474,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   const t = useT();
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
+  const undoing = useChatStore((s) => !!s.undoing[sessionId]);
   const [undoOpen, setUndoOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   // 超长提问折叠（codex 同款）：默认限高约 10 行，确实溢出才显展开/收起。
@@ -494,7 +495,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   const busy = status === 'running' || status === 'awaiting' || sending;
   // steer 注入前主进程已拍快照（changeTracker markPrompt），可完整回退；
   // Goal 提交没有快照与回合边界，仍不提供回退。
-  const canUndo = !busy && !msg.sentAsGoal && !isRaceRole;
+  const canUndo = !busy && !undoing && !msg.sentAsGoal && !isRaceRole;
 
   const openUndo = (): void => {
     setPreview(undefined);

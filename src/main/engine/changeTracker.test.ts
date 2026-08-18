@@ -82,4 +82,24 @@ describe('ChangeTracker unattributed diff gating', () => {
     const entries = await tracker.list('edit-session', root);
     expect(entries.map((e) => e.path)).toContain(path);
   });
+
+  it('markPrompt 正常写入提问还原点', async () => {
+    const tracker = new ChangeTracker();
+    writeFileSync(join(root, 'mark-ok.txt'), 'mark-ok\n');
+    await tracker.markPrompt('mark-ok-session', root, 'q-ok');
+    await expect(tracker.undoPreview('mark-ok-session', root, 'q-ok')).resolves.not.toBeNull();
+  });
+
+  it('markPrompt 取消/提问已移除时不写孤儿 mark', async () => {
+    const tracker = new ChangeTracker();
+    writeFileSync(join(root, 'mark-gone.txt'), 'mark-gone\n');
+
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await tracker.markPrompt('mark-gone-1', root, 'q-gone-1', { signal: cancelled.signal });
+    await expect(tracker.undoPreview('mark-gone-1', root, 'q-gone-1')).resolves.toBeNull();
+
+    await tracker.markPrompt('mark-gone-2', root, 'q-gone-2', { isMessageAlive: () => false });
+    await expect(tracker.undoPreview('mark-gone-2', root, 'q-gone-2')).resolves.toBeNull();
+  });
 });

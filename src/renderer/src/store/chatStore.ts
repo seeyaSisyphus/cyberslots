@@ -181,6 +181,9 @@ interface ChatState {
   >;
   /** 中止请求在途标记 — 点击停止后到引擎确认中断期间，按钮显示进行中态。 */
   cancelling: Record<string, boolean>;
+  /** 提问回退事务进行中（按会话）：确认弹窗立即关闭，进度改为非阻塞角标；
+   *  该会话在回退完成前禁止再次回退/直接投递，但允许切换到其他对话。 */
+  undoing: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
   composerDrafts: Record<string, { text: string; attachments?: string[]; nonce: number } | undefined>;
   /** 输入框未发送草稿（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
@@ -875,6 +878,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dispatching: {},
   visionProgress: {},
   cancelling: {},
+  undoing: {},
   composerDrafts: {},
   drafts: {},
   draftAttachments: {},
@@ -1746,7 +1750,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // fork 出一个新引擎分支——主进程虽有同键汇合兜底，渲染层必须先挡住。
     if (get().engineSwitch) return;
     set({ engineSwitch: { sessionId: id, engine } });
-    try {
     // 切换引擎同样过 workspaceTrust：目标引擎在该目录未信任 → 先弹确认框，
     // 确认后 resume 重试本动作（主进程 startRuntime 仍有硬卡口兜底）。
     const forkMeta = get().sessions.find((m) => m.id === id);
@@ -2167,19 +2170,42 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async undoToMessage(sessionId, messageId) {
-    const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
-    mutateUi(set, sessionId, (ui) => {
-      const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-      return idx < 0 ? ui : { ...ui, messages: ui.messages.slice(0, idx) };
-    });
-    // 立即落盘：取消防抖窗口内可能把旧列表回写磁盘的定时器。
-    persistNow(get, sessionId);
-    set((s) => ({
-      composerDrafts: {
-        ...s.composerDrafts,
-        [sessionId]: { text: removed.text, attachments: removed.attachments, nonce: Date.now() },
-      },
-    }));
+    if (get().undoing[sessionId]) return;
+    set((s) => ({ undoing: { ...s.undoing, [sessionId]: true } }));
+    let completed = false;
+    try {
+      const removed = await window.cyberslots.sessionUndo(sessionId, messageId);
+      mutateUi(set, sessionId, (ui) => {
+        const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
+        return idx < 0 ? ui : { ...ui, messages: ui.messages.slice(0, idx) };
+      });
+      // 立即落盘：取消防抖窗口内可能把旧列表回写磁盘的定时器。
+      persistNow(get, sessionId);
+      set((s) => ({
+        composerDrafts: {
+          ...s.composerDrafts,
+          [sessionId]: { text: removed.text, attachments: removed.attachments, nonce: Date.now() },
+        },
+      }));
+      completed = true;
+    } catch (err) {
+      // 弹窗确认后可能已切走：这里显性化错误，不依赖确认弹窗仍挂载。
+      const emsg = err instanceof Error ? err.message : String(err);
+      announceSystem(
+        sessionId,
+        (get().settings?.language ?? 'zh') === 'zh'
+          ? `⚠ 回退失败：${emsg}`
+          : `⚠ Undo failed: ${emsg}`,
+      );
+      throw err;
+    } finally {
+      set((s) => ({ undoing: { ...s.undoing, [sessionId]: false } }));
+      // 回退期间用户在目标会话的输入会走排队；事务成功后才补发，避免失败后乱序。
+      if (completed) {
+        const queue = get().queues[sessionId];
+        if (queue?.length) dispatchNextQueued(get, set, sessionId);
+      }
+    }
   },
 
   async setModel(modelId) {
@@ -2578,6 +2604,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       goals: { ...s.goals, [id]: undefined },
       efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
       queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
+      undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
@@ -3350,6 +3377,9 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         } else {
           mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, doneMsg] }));
           schedulePersist(get, sessionId);
+          // 推断完成（claude 无完成事件、静默窗口超时到达）没有回合收尾事件触发
+          // 队列补发 —— goal 已完结、引擎不再自起，期间排队的消息在此放行，防滞留。
+          dispatchNextQueued(get, set, sessionId);
         }
       } else {
         set((s) => ({ goals: { ...s.goals, [sessionId]: g ?? undefined } }));
