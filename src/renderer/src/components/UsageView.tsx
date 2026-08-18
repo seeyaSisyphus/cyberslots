@@ -444,17 +444,21 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
         onClick={() => toggle(key)}
         title={label}
         aria-pressed={active}
-        className={`group flex cursor-pointer items-baseline gap-1 transition ${right ? 'justify-end' : ''} ${
+        className={`group flex cursor-pointer items-center whitespace-nowrap transition ${right ? 'justify-end' : ''} ${
           active ? 'font-medium text-ink' : 'text-ink-faint hover:text-ink'
         }`}
       >
-        <span>{label}</span>
-        <Icon
-          size={11}
-          className={`shrink-0 self-center transition-opacity ${
-            active ? 'text-accent' : 'opacity-0 group-hover:opacity-100'
-          }`}
-        />
+        {/* 排序图标绝对定位在“文字”右侧（而非整列按钮边缘）：右对齐列会落在本列与下一列
+            的间隙，模型列则紧跟在文字后，不会飘到相邻列表头旁造成误读；图标不占布局。 */}
+        <span className="relative">
+          {label}
+          <Icon
+            size={11}
+            className={`absolute -right-3 top-1/2 -translate-y-1/2 transition-opacity ${
+              active ? 'text-accent' : 'opacity-0 group-hover:opacity-100'
+            }`}
+          />
+        </span>
       </button>
     );
   };
