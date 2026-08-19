@@ -45,11 +45,29 @@ export default function SessionWorkspaceDialog({
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
   const settings = useChatStore((s) => s.settings);
-  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
+  const dispatching = useChatStore((s) => !!(s.sending[sessionId] || s.dispatching[sessionId]));
   const sessionWorkspaceUpdate = useChatStore((s) => s.sessionWorkspaceUpdate);
 
   const roots = sessionWorkspaceRoots(meta, workspace);
-  const busy = meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting' || dispatching;
+  const busyReason: 'starting' | 'running' | 'awaiting' | null =
+    meta.status === 'starting'
+      ? 'starting'
+      : meta.status === 'running'
+        ? 'running'
+        : meta.status === 'awaiting'
+          ? 'awaiting'
+          : dispatching
+            ? 'starting'
+            : null;
+  const busy = busyReason !== null;
+  const busyTitle =
+    busyReason === 'starting'
+      ? t('slotBusyStarting')
+      : busyReason === 'awaiting'
+        ? t('slotBusyAwaiting')
+        : busyReason === 'running'
+          ? t('slotBusy')
+          : undefined;
 
   const [view, setView] = useState<View>(initialView);
   const [query, setQuery] = useState('');
@@ -388,7 +406,7 @@ export default function SessionWorkspaceDialog({
                 <FolderPlus size={13} />
                 {t('slotAddFromManage')}
               </button>
-              {busy && <span className="text-[10.5px] text-ink-faint">{t('slotBusy')}</span>}
+              {busy && <span className="text-[10.5px] text-ink-faint">{busyTitle}</span>}
               <div className="flex-1" />
               <button onClick={onClose} className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
                 {t('close')}

@@ -61,6 +61,10 @@ const SWAP_MS = 200;
  *  禁用态在 SessionRow 里另行订阅。 */
 function archiveBlocked(meta: SessionMeta): boolean {
   if (meta.status === 'running' || meta.status === 'starting') return true;
+  // 用户刚发送、引擎尚未回 starting/running 时 meta.status 可能仍是 idle/closed；
+  // sending/dispatching 瞬态同样拦截，避免动作层把「正在启动」的会话归档。
+  const store = useChatStore.getState();
+  if (store.sending[meta.id] || store.dispatching[meta.id]) return true;
   return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceActive(g));
 }
 
@@ -1090,6 +1094,13 @@ function SessionRow({
   // 避免误显「已完成/空闲」。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
   const dispatching = useChatStore((s) => !!(s.sending[meta.id] || s.dispatching[meta.id]) && (meta.status === 'idle' || meta.status === 'closed'));
   const blocked = meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
+  const archiveTitle = raceBusy
+    ? t('archiveBlockedRace')
+    : meta.status === 'starting' || dispatching
+      ? t('archiveBlockedStarting')
+      : meta.status === 'running'
+        ? t('archiveBlockedRunning')
+        : undefined;
   // 名下赛马状态提示（会话自身空闲时兜底显示）：等用户处理
   // （裁判阶段等决策/定稿、被打断待恢复）优先于在跑；config/done 不提示。
   const raceHint = useRaceStore((s) => {
@@ -1174,7 +1185,7 @@ function SessionRow({
           </button>
         </Tip>
       )}
-      <Tip content={blocked ? t('archiveBlockedBusy') : confirming ? t('confirmArchive') : t('archive')}>
+      <Tip content={blocked ? (archiveTitle ?? t('archiveBlockedBusy')) : confirming ? t('confirmArchive') : t('archive')}>
         <button
           onClick={onArchive}
           disabled={blocked}
