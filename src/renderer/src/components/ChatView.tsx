@@ -15,9 +15,11 @@ import {
   CalendarPlus,
   FileDiff,
   FileDown,
+  FolderPlus,
   FolderTree,
   Globe,
   GitFork,
+  Layers,
   ListTodo,
   MessagesSquare,
   Monitor,
@@ -33,6 +35,7 @@ import { announceSystem, useChatStore, type TerminalTab } from '../store/chatSto
 import { useRaceStore } from '../store/raceStore';
 import { isRaceActive } from '@shared/race';
 import { useT } from '../i18n';
+import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
 import { inCodeMirror } from '../shortcuts';
 import MessageList from './MessageList';
 import Composer from './Composer';
@@ -43,9 +46,11 @@ import { RaceHorse } from './RaceHorse';
 import OpenInRail from './OpenInRail';
 import TurnRail from './TurnRail';
 import DotMenu from './DotMenu';
+import SessionWorkspaceDialog from './workspace/SessionWorkspaceDialog';
 import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
+import { Tip } from './Tip';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -59,8 +64,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   );
   const ui = useChatStore((s) => s.ui[sessionId]);
   const creating = useChatStore((s) => s.creating);
-  // 主进程投递在途（cron/赛马等来源）：心跳「执行中」同样覆盖转写/启动窗口。
-  const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
+  // 发送/主进程投递在途（用户刚发消息、引擎尚未回 starting/running 的窗口），
+  // 心跳与忙碌提示统一按「启动中」处理，避免误显空闲或「执行中」。
+  const dispatching = useChatStore((s) => !!(s.sending[sessionId] || s.dispatching[sessionId]));
   // 无值用模块级常量回退：选择器若每次快照都返回新的 []，会让 ChatView
   // 在任意无关 store 更新时无谓重渲染（与 Sidebar 白屏教训同类）。
   const sidechatIds = useChatStore((s) => s.sidechats[sessionId]) ?? EMPTY_IDS;
@@ -84,6 +90,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 标题内联重命名（⋯ 菜单触发）：Enter/blur 提交，Esc 取消，空标题不提交。
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  const [workspaceDialog, setWorkspaceDialog] = useState<{ open: boolean; view: 'add' | 'manage' } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -104,10 +111,44 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     }
     return best;
   }, [myCrons]);
-  const openFolders =
-    isWork && meta
-      ? [meta.cwd, ...(workspace?.folders ?? []).filter((f) => f !== meta.cwd)].filter(Boolean)
-      : [];
+  const workspaceRoots = isWork && meta ? sessionWorkspaceRoots(meta, workspace) : [];
+  const openFolders = isWork && meta ? activeFirstRoots(meta, workspace) : [];
+  const workspaceLabel = workspaceRoots
+    .map((p) => p.split(/[\\/]/).filter(Boolean).pop() ?? p)
+    .join(' + ');
+  const workspaceBusyReason: 'starting' | 'running' | 'awaiting' | null = meta
+    ? meta.status === 'starting'
+      ? 'starting'
+      : meta.status === 'running'
+        ? 'running'
+        : meta.status === 'awaiting'
+          ? 'awaiting'
+          : dispatching
+            ? 'starting'
+            : null
+    : null;
+  const workspaceBusy = workspaceBusyReason !== null;
+  const workspaceBusyTitle =
+    workspaceBusyReason === 'starting'
+      ? t('slotBusyStarting')
+      : workspaceBusyReason === 'awaiting'
+        ? t('slotBusyAwaiting')
+        : workspaceBusyReason === 'running'
+          ? t('slotBusy')
+          : undefined;
+  const archiveBlocked =
+    meta?.status === 'running' || meta?.status === 'starting' || dispatching || raceBusy;
+  const archiveBlockedTitle = raceBusy
+    ? t('archiveBlockedRace')
+    : meta?.status === 'starting' || dispatching
+      ? t('archiveBlockedStarting')
+      : meta?.status === 'running'
+        ? t('archiveBlockedRunning')
+        : undefined;
+  // 切会话时关掉上一个会话的工作区弹窗（组件实例跨会话复用）。
+  useEffect(() => {
+    setWorkspaceDialog(null);
+  }, [sessionId]);
 
   // 切会话时复位贴底状态 — 组件实例跨会话复用，避免上个会话的离底状态泄漏到新会话。
   // switchGuard 短暂屏蔽 onScroll 对 stickToBottom 的置 false：切会话后消息列表
@@ -319,6 +360,12 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     else if (tab.startsWith(TERM_PREFIX)) useChatStore.getState().removeTerminal(sessionId, tab.slice(TERM_PREFIX.length));
     else if (tab.startsWith(SIDE_PREFIX)) void useChatStore.getState().closeSidechat(tab.slice(SIDE_PREFIX.length));
     if (activeTab === tab) {
+      // plan 预览 tab 是自动弹出的（planPreview 置位即弹）：关掉它时 dock 跟随
+      // 收起（与 PlanDocCard「收起预览」按钮同一先例），不落到邻居 tab 留空转面板。
+      if (tab === 'plan') {
+        setRightPanel(sessionId, { open: false });
+        return;
+      }
       const neighbor = remaining[Math.min(Math.max(idx, 0), remaining.length - 1)];
       if (neighbor) setRightPanel(sessionId, { activeTab: neighbor });
       else setRightPanel(sessionId, { open: false });
@@ -489,6 +536,21 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                     setRenaming(true);
                   },
                 },
+                ...(isWork
+                  ? [
+                      {
+                        icon: workspaceRoots.length > 1 ? <Layers size={13} /> : <FolderPlus size={13} />,
+                        label: workspaceRoots.length > 1 ? t('menuWorkspaceManage') : t('menuWorkspaceAdd'),
+                        disabled: workspaceBusy,
+                        title: workspaceBusyTitle,
+                        onClick: () =>
+                          setWorkspaceDialog({
+                            open: true,
+                            view: workspaceRoots.length > 1 ? 'manage' : 'add',
+                          }),
+                      },
+                    ]
+                  : []),
                 {
                   icon: meta.pinned ? <PinOff size={13} /> : <Pin size={13} />,
                   label: meta.pinned ? t('unpinChat') : t('pinChat'),
@@ -504,8 +566,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   icon: <Archive size={13} />,
                   label: t('archiveChat'),
                   confirmLabel: t('confirmArchive'),
-                  disabled: meta.status === 'running' || meta.status === 'starting' || raceBusy,
-                  title: meta.status === 'running' || meta.status === 'starting' || raceBusy ? t('archiveBlockedBusy') : undefined,
+                  disabled: archiveBlocked,
+                  title: archiveBlockedTitle,
                   onClick: () => void useChatStore.getState().archiveSession(sessionId, true),
                 },
                 {
@@ -543,7 +605,23 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             // pt/pb 非对称光学校正（离屏墨迹实测 scripts/_badge-align.cjs）：11px mono
             // 路径文字墨迹质心比标题/图标/定时任务计数高 ~1.1px（py 对称 3px 时），
             // 改 pt4/pb2 把文字压下 1px，胶囊盒总高不变保持几何居中，全行收敛 ±0.4px 内。
-            <span className="truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">{meta.cwd}</span>
+            // 多目录工作区默认显示目录名集合（A + B），悬浮逐行展示完整路径与 active。
+            <Tip
+              content={
+                <div className="space-y-1">
+                  {workspaceRoots.map((root) => (
+                    <div key={root} className={`flex items-center gap-1.5 ${root === meta.cwd ? 'text-accent' : 'text-ink'}`}>
+                      {root === meta.cwd && <span className="size-1.5 rounded-full bg-accent" />}
+                      <span className="font-mono">{root}</span>
+                    </div>
+                  ))}
+                </div>
+              }
+            >
+              <span className="max-w-64 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">
+                {workspaceRoots.length > 1 ? workspaceLabel : meta.cwd}
+              </span>
+            </Tip>
           )}
           <div className="flex-1" />
           <SessionUsageChip sessionId={sessionId} />
@@ -612,6 +690,18 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           />
         )}
       </DockReveal>
+
+      {/* 会话级工作区管理弹窗：单项目 = 添加项目，多目录 = 管理本会话工作区 */}
+      {meta && workspaceDialog && (
+        <SessionWorkspaceDialog
+          sessionId={sessionId}
+          meta={meta}
+          workspace={workspace}
+          open={workspaceDialog.open}
+          initialView={workspaceDialog.view}
+          onClose={() => setWorkspaceDialog(null)}
+        />
+      )}
 
       {/* 右侧快捷图标 rail — 常驻不折叠；顶部按钮切换旁边的工作区面板 */}
       <div className="flex w-11 shrink-0 flex-col items-center gap-1 py-2.5">

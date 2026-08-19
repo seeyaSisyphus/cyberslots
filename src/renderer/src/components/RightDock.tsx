@@ -19,6 +19,7 @@ import type { SessionMeta } from '@shared/types';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useT } from '../i18n';
+import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import WorkspacePanel, { useChangedFiles, type ChangedFilesResult, type PanelTab } from './workspace/WorkspacePanel';
 import SideChatPanel from './SideChatPanel';
@@ -108,16 +109,15 @@ export default function RightDock({
 }: Props): JSX.Element {
   const t = useT();
   const isWork = meta.chatMode === 'work';
-  // "+"菜单的终端目录候选 / 文件树多根：workspace 全部根目录，普通项目仅 cwd。
-  // cwd 强制置首（primary）— 防 workspace 编辑后 folders 顺序与会话 cwd 脱钩。
+  // "+"菜单的终端目录候选 / 文件树多根：优先会话级 workspaceRoots 快照
+  // （旧数据回退工作区实体定义）；active cwd 在终端候选里置首。
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta.workspaceId));
+  const sessionRoots = isWork ? sessionWorkspaceRoots(meta, workspace) : [];
   // browser use 开关：关时浏览器 tab 不进入 tab 栏（UI 入口按开关显隐）。
   const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
   // computer use 开关：同 browser — 关时电脑 tab 不进入 tab 栏。
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
-  const termFolders = isWork
-    ? [meta.cwd, ...(workspace?.folders ?? []).filter((f) => f !== meta.cwd)]
-    : [];
+  const termFolders = isWork ? activeFirstRoots(meta, workspace) : [];
   const [menuOpen, setMenuOpen] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
@@ -445,7 +445,8 @@ export default function RightDock({
         {isPanelTab && isWork && (
           <WorkspacePanel
             sessionId={sessionId}
-            roots={termFolders.length ? termFolders : [meta.cwd]}
+            roots={sessionRoots.length ? sessionRoots : [meta.cwd]}
+            activeRoot={meta.cwd}
             tab={activeTab as PanelTab}
             treeWidth={wsPanelWidth}
             changes={changes}
