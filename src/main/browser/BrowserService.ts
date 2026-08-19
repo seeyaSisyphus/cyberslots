@@ -97,6 +97,11 @@ const PREVIEW_SCREENSHOT_REUSE_MS = 2_500;
 /** CDP 接管：等待应用窗口出现的上限/轮询间隔（窗口未就绪时应用可能仍在加载）。 */
 const APP_ATTACH_WAIT_MS = 5_000;
 const APP_ATTACH_POLL_MS = 250;
+/** 内置模式：ensureAgentTab（建组/空白页加载/debugger 初始化）的总预算。 */
+const BUILTIN_TAB_ENSURE_TIMEOUT_MS = 10_000;
+/** 内置模式：逐页 Target.getTargetInfo 探测的单候选预算（防单个坏页挂死整个映射）。 */
+const BUILTIN_CDP_PROBE_TIMEOUT_MS = 1_000;
+const BUILTIN_CDP_DETACH_TIMEOUT_MS = 250;
 
 /** 写动作后等待策略：导航监听窗口 → domcontentloaded 封顶 → DOM 静默。禁用 networkidle。
  *  快速路径（默认）只做导航监听窗口，不跑 DOM 静默轮询 —— 页面是否稳定由模型
@@ -602,7 +607,14 @@ export class BrowserService {
           }
           await sleep(APP_ATTACH_POLL_MS);
         }
-        const ensured = await host.ensureAgentTab(sessionId, root);
+        // ensureAgentTab 内部会碰 webContents.loadURL/ensureDebugger；任一 CDP
+        // 命令在竞态下不回包都会让这里无限挂起（MCP 客户端超时不会取消主进程
+        // 任务，acting 会一直亮着）。包预算后快速失败，锁链与边缘光都能收口。
+        const ensured = await withTimeout(
+          host.ensureAgentTab(sessionId, root),
+          BUILTIN_TAB_ENSURE_TIMEOUT_MS,
+          '内置浏览器标签页接入超时（ensureAgentTab 未在预算内返回）',
+        );
         if (!ensured) throw new Error('内置浏览器没有可用标签页（建组失败）');
         // 等桥把目标广播给 playwright（attachedToTarget → CRPage 初始化是异步的）
         const deadline = Date.now() + APP_ATTACH_WAIT_MS;
@@ -632,21 +644,34 @@ export class BrowserService {
   }
 
   /** 在 playwright 默认上下文中找桥 targetId 对应的 Page（逐页 Target.getTargetInfo
-   *  比对；已被其他会话桶认领的页跳过 —— 一个 tab 同一时刻只服务一个会话）。 */
+   *  比对；已被其他会话桶认领的页跳过 —— 一个 tab 同一时刻只服务一个会话）。
+   *  每个候选的 newCDPSession/send/detach 都带预算：目标页尚未初始化完时这些
+   *  Playwright 调用可能不返回，不能把 builtinSessionPage 的外层轮询一起拖死。
+   *  新目标通常出现在 context 页面列表末尾，倒序扫描能先命中刚接入的 tab。 */
   private async findBuiltinPage(targetId: string): Promise<Page | undefined> {
     const claimed = new Set<Page>();
     for (const r of this.pages.values()) if (r.page) claimed.add(r.page);
-    for (const p of this.context().pages()) {
+    for (const p of [...this.context().pages()].reverse()) {
       if (p.isClosed() || claimed.has(p)) continue;
       let cdp: CDPSession | undefined;
       try {
-        cdp = await this.context().newCDPSession(p);
-        const info = (await cdp.send('Target.getTargetInfo')) as { targetInfo?: { targetId?: string } };
+        cdp = await withTimeout(
+          this.context().newCDPSession(p),
+          BUILTIN_CDP_PROBE_TIMEOUT_MS,
+          'CDP attach 超时（候选页面未在预算内就绪）',
+        );
+        const info = (await withTimeout(
+          cdp.send('Target.getTargetInfo'),
+          BUILTIN_CDP_PROBE_TIMEOUT_MS,
+          'Target.getTargetInfo 超时（候选页面未在预算内就绪）',
+        )) as { targetInfo?: { targetId?: string } };
         if (info.targetInfo?.targetId === targetId) return p;
       } catch {
         /* 页面正在关闭/桥目标切换的竞态：跳过该候选 */
       } finally {
-        await cdp?.detach().catch(() => undefined);
+        if (cdp) {
+          await withTimeout(cdp.detach(), BUILTIN_CDP_DETACH_TIMEOUT_MS, 'CDP detach 超时').catch(() => undefined);
+        }
       }
     }
     return undefined;
@@ -2266,6 +2291,25 @@ function isBlankPage(page: Page): boolean {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/** 给 promise 加硬预算。只用于「卡住也不会取消」的探测路径：超时后调用方先
+ *  收口（锁/acting/HTTP 响应都能结束），被放弃的原任务由自身 finally/错误路径
+ *  兜底，不得再向调用方写入结果。 */
+function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
 }
 
 /** 坐标参数归一：非有限数回落 0（validateArgs 已拦硬错，这里是防御）。 */
