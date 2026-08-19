@@ -9,7 +9,7 @@
  * 卡片 + 按引擎/按模型聚合 + 自绘 SVG 趋势图。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Activity,
   ArrowDown,
@@ -31,12 +31,13 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { EngineId, ModelUsageRow, OffpeakTimezone, UsageBucket, UsageStatsResult } from '@shared/types';
+import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { useChatStore } from '../store/chatStore';
 import { BrandHero, BrandSpinner } from './brand';
+import { Tip } from './Tip';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { fmtInt, fmtShort, fmtCost, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
@@ -219,13 +220,17 @@ export default function UsageView(): JSX.Element | null {
             <div className="flex items-center gap-2">
               {/* 引擎筛选 — 全部 / 单引擎 */}
               <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-input p-0.5">
-                <button title={t('usageAllEngines')} onClick={() => setEngine('all')} className={segCls(engine === 'all')}>
-                  <LayoutGrid size={14} />
-                </button>
-                {engines.map((e) => (
-                  <button key={e} title={ENGINE_LABELS[e]} onClick={() => setEngine(e)} className={segCls(engine === e)}>
-                    <EngineIcon engine={e} size={14} />
+                <Tip content={t('usageAllEngines')}>
+                  <button onClick={() => setEngine('all')} className={segCls(engine === 'all')}>
+                    <LayoutGrid size={14} />
                   </button>
+                </Tip>
+                {engines.map((e) => (
+                  <Tip content={ENGINE_LABELS[e]} key={e}>
+                    <button onClick={() => setEngine(e)} className={segCls(engine === e)}>
+                      <EngineIcon engine={e} size={14} />
+                    </button>
+                  </Tip>
                 ))}
               </div>
               <RangePicker sel={range} label={rangeLabel} onApply={setRange} />
@@ -249,17 +254,16 @@ export default function UsageView(): JSX.Element | null {
                 </div>
               </div>
               <div className="flex gap-3">
-                <div
-                className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right"
-                title={totals?.costPartial ? t('usageCostPartial') : t('usageCostHint')}
-              >
-                  <div className="text-[11px] text-ink-faint">{t('usageCost')}</div>
-                  <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-accent">
-                    <Coins size={14} className="self-center" />
-                    {totals?.costPartial ? '≥ ' : ''}
-                    {fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}
+                <Tip content={totals?.costPartial ? t('usageCostPartial') : t('usageCostHint')} side="bottom">
+                  <div className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right">
+                    <div className="text-[11px] text-ink-faint">{t('usageCost')}</div>
+                    <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-accent">
+                      <Coins size={14} className="self-center" />
+                      {totals?.costPartial ? '≥ ' : ''}
+                      {fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}
+                    </div>
                   </div>
-                </div>
+                </Tip>
                 <div className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right">
                   <div className="text-[11px] text-ink-faint">{t('usageTotalRequests')}</div>
                   <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-ink">
@@ -303,14 +307,15 @@ export default function UsageView(): JSX.Element | null {
                 <h2 className="flex items-center gap-2 text-[15px] font-semibold text-ink">
                   <Gauge size={15} className="text-accent" /> {t('quotaTitle')}
                 </h2>
-                <button
-                  title={t('quotaRefresh')}
-                  onClick={() => refreshQuotas(true)}
-                  disabled={quotaRefreshing}
-                  className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
-                >
-                  {quotaRefreshing ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
-                </button>
+                <Tip content={t('quotaRefresh')}>
+                  <button
+                    onClick={() => refreshQuotas(true)}
+                    disabled={quotaRefreshing}
+                    className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
+                  >
+                    {quotaRefreshing ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+                  </button>
+                </Tip>
               </div>
               <div className="flex flex-col gap-2.5">
                 {quotas?.filter((q) => q.provider !== 'deepseek').map((q) => (
@@ -329,14 +334,15 @@ export default function UsageView(): JSX.Element | null {
             <div className="mt-4 rounded-2xl border border-line bg-bg-panel p-5">
               <div className="mb-3 flex items-center justify-between">
                 <h2 className="text-[15px] font-semibold text-ink">Oh My Pi</h2>
-                <button
-                  title={t('quotaRefresh')}
-                  onClick={() => refreshOmp(true)}
-                  disabled={ompRefreshing}
-                  className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
-                >
-                  {ompRefreshing ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
-                </button>
+                <Tip content={t('quotaRefresh')}>
+                  <button
+                    onClick={() => refreshOmp(true)}
+                    disabled={ompRefreshing}
+                    className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
+                  >
+                    {ompRefreshing ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+                  </button>
+                </Tip>
               </div>
               <OmpAccountsGrid data={ompActive} />
             </div>
@@ -439,27 +445,28 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
     const active = sort.key === key;
     const Icon = active ? (sort.dir === 'asc' ? ArrowUp : ArrowDown) : ArrowUpDown;
     return (
-      <button
-        type="button"
-        onClick={() => toggle(key)}
-        title={label}
-        aria-pressed={active}
-        className={`group flex cursor-pointer items-center whitespace-nowrap transition ${right ? 'justify-end' : ''} ${
-          active ? 'font-medium text-ink' : 'text-ink-faint hover:text-ink'
-        }`}
-      >
-        {/* 排序图标绝对定位在“文字”右侧（而非整列按钮边缘）：右对齐列会落在本列与下一列
-            的间隙，模型列则紧跟在文字后，不会飘到相邻列表头旁造成误读；图标不占布局。 */}
-        <span className="relative">
-          {label}
-          <Icon
-            size={11}
-            className={`absolute -right-3 top-1/2 -translate-y-1/2 transition-opacity ${
-              active ? 'text-accent' : 'opacity-0 group-hover:opacity-100'
-            }`}
-          />
-        </span>
-      </button>
+      <Tip content={label}>
+        <button
+          type="button"
+          onClick={() => toggle(key)}
+          aria-pressed={active}
+          className={`group flex cursor-pointer items-center whitespace-nowrap transition ${right ? 'justify-end' : ''} ${
+            active ? 'font-medium text-ink' : 'text-ink-faint hover:text-ink'
+          }`}
+        >
+          {/* 排序图标绝对定位在"文字"右侧（而非整列按钮边缘）：右对齐列会落在本列与下一列
+              的间隙，模型列则紧跟在文字后，不会飘到相邻列表头旁造成误读；图标不占布局。 */}
+          <span className="relative">
+            {label}
+            <Icon
+              size={11}
+              className={`absolute -right-3 top-1/2 -translate-y-1/2 transition-opacity ${
+                active ? 'opacity-100' : 'opacity-0 group-hover:opacity-40'
+              }`}
+            />
+          </span>
+        </button>
+      </Tip>
     );
   };
 
@@ -472,42 +479,125 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
     const cny = p.currency === 'cny';
     return `${cny ? '¥' : '$'}${String(+(v.toFixed(cny ? 2 : 4)))}`;
   };
-  /** 费用单元格悬浮提示：该模型实际命中的费率条目详情。 */
-  const pricingTooltip = (mb: ModelUsageRow): string => {
+  /** 拆分大数短格式：数字串与单位分开，便于与符号组合对齐。 */
+  const fmtShortSplit = (n: number, l: 'zh' | 'en'): { num: string; unit: string } => {
+    if (l === 'zh') {
+      if (n >= 1e8) return { num: (n / 1e8).toFixed(2), unit: '亿' };
+      if (n >= 1e4) return { num: (n / 1e4).toFixed(1), unit: '万' };
+      return { num: fmtInt(n), unit: '' };
+    }
+    if (n >= 1e9) return { num: (n / 1e9).toFixed(2), unit: 'B' };
+    if (n >= 1e6) return { num: (n / 1e6).toFixed(2), unit: 'M' };
+    if (n >= 1e3) return { num: (n / 1e3).toFixed(1), unit: 'k' };
+    return { num: fmtInt(n), unit: '' };
+  };
+  /** 费用单元格悬浮提示：该模型实际命中的费率条目详情。
+   *  存在上下文分档/错峰档时按表格纵向对齐——档位上下文数字与三列
+   *  费率各自右对齐成列；仅基准价时保持两行紧凑文本。 */
+  const pricingTooltip = (mb: ModelUsageRow): ReactNode => {
     const p = mb.pricing;
     if (!p) {
-      return mb.inputTokens + mb.outputTokens + mb.cachedTokens > 0
-        ? t('usageCostPartial')
-        : t('usageCostHint');
-    }
-    const lines = [
-      `${p.model} · ${p.currency === 'cny' ? 'CNY' : 'USD'} / 1M tokens`,
-      `${t('pricingColRateInput')} ${fmtNativeRate(p.input, p)} · ${t('pricingColRateOutput')} ${fmtNativeRate(p.output, p)} · ${t('pricingColRateCache')} ${fmtNativeRate(p.cacheRead, p)}`,
-    ];
-    if (p.contextTiers?.length) {
-      lines.push(t('pricingContextTiers'));
-      for (const tier of p.contextTiers) {
-        lines.push(
-          `≤ ${tier.max ?? '∞'} tokens · ${fmtNativeRate(tier.input, p)} / ${fmtNativeRate(tier.output, p)} / ${fmtNativeRate(tier.cacheRead, p)}`,
-        );
-      }
-    }
-    if (p.offpeak) {
-      lines.push(
-        `${t('pricingColOffpeak')} ${fmtNativeRate(p.offpeak.input, p)} / ${fmtNativeRate(p.offpeak.output, p)} / ${fmtNativeRate(p.offpeak.cacheRead, p)}`,
-      );
-      const tz: OffpeakTimezone = p.offpeak.timezone === 'beijing' ? 'beijing' : 'utc';
-      const label = tz === 'beijing' ? t('pricingTimezoneBeijing') : t('pricingTimezoneUtc');
-      lines.push(
-        `${t('pricingWindows')} (${label}): ${p.offpeak.windows
-          .map((w) => {
-            const d = windowToDisplay(w, tz);
-            return `${fmtTipHour(d.start)}–${fmtTipHour(d.end)}`;
-          })
-          .join('  ')}`,
+      return (
+        <span>
+          {mb.inputTokens + mb.outputTokens + mb.cachedTokens > 0
+            ? t('usageCostPartial')
+            : t('usageCostHint')}
+        </span>
       );
     }
-    return lines.join('\n');
+    const head = `${p.model} · ${p.currency === 'cny' ? 'CNY' : 'USD'} / 1M tokens`;
+    const tiers = p.contextTiers ?? [];
+    if (tiers.length === 0 && !p.offpeak) {
+      return (
+        <div>
+          <div>{head}</div>
+          <div>
+            {t('pricingColRateInput')} {fmtNativeRate(p.input, p)} · {t('pricingColRateOutput')}{' '}
+            {fmtNativeRate(p.output, p)} · {t('pricingColRateCache')} {fmtNativeRate(p.cacheRead, p)}
+          </div>
+        </div>
+      );
+    }
+    const base = p;
+    // 基准与首档价完全一致时省略「基准」行（同价重复）
+    const firstTier = tiers[0];
+    const baseDup =
+      firstTier != null &&
+      firstTier.input === base.input &&
+      firstTier.output === base.output &&
+      firstTier.cacheRead === base.cacheRead;
+    const rows: Array<{
+      kind: 'base' | 'tier' | 'offpeak';
+      label: string;
+      max: number | null;
+      r: PricingTier;
+    }> = [];
+    if (!baseDup) rows.push({ kind: 'base', label: t('usageRateBase'), max: null, r: base });
+    for (const tier of tiers) {
+      rows.push({
+        kind: 'tier',
+        label: `≤ ${tier.max != null ? fmtShort(tier.max, lang) : '∞'}`,
+        max: tier.max ?? null,
+        r: tier,
+      });
+    }
+    if (p.offpeak) rows.push({ kind: 'offpeak', label: t('pricingColOffpeak'), max: null, r: p.offpeak });
+    // 档位数字最大字符数：让"万"等单位在所有档位行纵向对齐
+    const maxTierNumLen = Math.max(
+      ...rows
+        .filter(
+          (r): r is typeof r & { kind: 'tier'; max: number } => r.kind === 'tier' && r.max != null,
+        )
+        .map((r) => fmtShortSplit(r.max, lang).num.length),
+      1,
+    );
+    const rateCell = 'text-right font-mono tabular-nums';
+    return (
+      <div className="text-left">
+        <div className="mb-1">{head}</div>
+        <div className="grid grid-cols-[auto_repeat(3,auto)] items-baseline gap-x-3 gap-y-0.5 leading-5">
+          <div />
+          <div className="text-right text-ink-faint">{t('pricingColRateInput')}</div>
+          <div className="text-right text-ink-faint">{t('pricingColRateOutput')}</div>
+          <div className="text-right text-ink-faint">{t('pricingColRateCache')}</div>
+          {rows.map((row) => (
+            <Fragment key={row.label}>
+              {row.kind === 'tier' && row.max != null ? (
+                <div className="whitespace-nowrap text-right text-ink-soft">
+                  <span>≤ </span>
+                  <span
+                    className="inline-block text-right font-mono tabular-nums"
+                    style={{ minWidth: `${maxTierNumLen}ch` }}
+                  >
+                    {fmtShortSplit(row.max, lang).num}
+                  </span>
+                  {fmtShortSplit(row.max, lang).unit && (
+                    <span> {fmtShortSplit(row.max, lang).unit}</span>
+                  )}
+                </div>
+              ) : (
+                <div className="whitespace-nowrap text-right text-ink-soft">{row.label}</div>
+              )}
+              <div className={rateCell}>{fmtNativeRate(row.r.input, p)}</div>
+              <div className={rateCell}>{fmtNativeRate(row.r.output, p)}</div>
+              <div className={rateCell}>{fmtNativeRate(row.r.cacheRead, p)}</div>
+            </Fragment>
+          ))}
+        </div>
+        {p.offpeak && (
+          <div className="mt-1 text-ink-faint">
+            {t('pricingWindows')} (
+            {p.offpeak.timezone === 'beijing' ? t('pricingTimezoneBeijing') : t('pricingTimezoneUtc')}
+            ): {p.offpeak.windows
+              .map((w) => {
+                const d = windowToDisplay(w, p.offpeak!.timezone === 'beijing' ? 'beijing' : 'utc');
+                return `${fmtTipHour(d.start)}–${fmtTipHour(d.end)}`;
+              })
+              .join('  ')}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -538,9 +628,11 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
             <span className="text-right text-ui font-medium tabular-nums text-ok">
               {pct.toFixed(pct >= 99.95 ? 0 : 1)}%
             </span>
-            <span className="text-right text-ui font-medium tabular-nums text-accent" title={pricingTooltip(mb)}>
-              {fmtCost(mb.costUsd, currency, cnyRate)}
-            </span>
+            <Tip content={pricingTooltip(mb)}>
+              <span className="text-right text-ui font-medium tabular-nums text-accent">
+                {fmtCost(mb.costUsd, currency, cnyRate)}
+              </span>
+            </Tip>
           </div>
         );
       })}
@@ -856,16 +948,17 @@ function RangePicker({ sel, label, onApply }: { sel: RangeSel; label: string; on
 
   return (
     <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        title={label}
-        className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-ui transition ${sel.preset === 'custom' ? 'border-accent bg-accent-soft text-accent' : 'border-line bg-bg-input text-ink-soft hover:text-ink'
-          }`}
-      >
-        <CalendarDays size={14} />
-        <span className="max-w-40 truncate">{label}</span>
-        <ChevronDown size={13} className="opacity-60" />
-      </button>
+      <Tip content={label}>
+        <button
+          onClick={() => setOpen(!open)}
+          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-ui transition ${sel.preset === 'custom' ? 'border-accent bg-accent-soft text-accent' : 'border-line bg-bg-input text-ink-soft hover:text-ink'
+            }`}
+        >
+          <CalendarDays size={14} />
+          <span className="max-w-40 truncate">{label}</span>
+          <ChevronDown size={13} className="opacity-60" />
+        </button>
+      </Tip>
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
