@@ -677,7 +677,10 @@ export class BrowserService {
           BUILTIN_CDP_PROBE_TIMEOUT_MS,
           'Target.getTargetInfo 超时（候选页面未在预算内就绪）',
         )) as { targetInfo?: { targetId?: string } };
-        if (info.targetInfo?.targetId === targetId) return p;
+        // targetId 命中只说明「Playwright 知道这个 Page」；CRPage 初始化失败时
+        // Page 会带着 dummy frame 出现在 context 里，后续 goto 直接报
+        // Frame has been detached。补一次无害 JS 探测，确认 frame 真能执行。
+        if (info.targetInfo?.targetId === targetId && (await this.isPageOperational(p))) return p;
       } catch {
         /* 页面正在关闭/桥目标切换的竞态：跳过该候选 */
       } finally {
@@ -687,6 +690,16 @@ export class BrowserService {
       }
     }
     return undefined;
+  }
+
+  /** 页面可用性探测：CRPage 初始化失败时 frame 是 dummy，evaluate 不会返回。
+   *  带同候选同预算，防止坏页把整个工具链带进「已找到页面但无法操作」的次生挂起。 */
+  private async isPageOperational(page: Page): Promise<boolean> {
+    try {
+      return (await withTimeout(page.evaluate('true'), BUILTIN_CDP_PROBE_TIMEOUT_MS, '页面可用性探测超时')) === true;
+    } catch {
+      return false;
+    }
   }
 
   /** app 页入桶（attach 全量入桶与 context 'page' 事件自动入桶共用）：挂

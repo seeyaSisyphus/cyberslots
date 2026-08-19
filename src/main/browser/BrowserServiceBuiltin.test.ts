@@ -84,7 +84,7 @@ class FakePage {
     return Buffer.from('jpeg-bytes');
   }
   async evaluate(): Promise<unknown> {
-    return undefined;
+    return true; // builtin 页可用性探测（isPageOperational）
   }
   waitForNavigation(): Promise<never> {
     return new Promise(() => {});
