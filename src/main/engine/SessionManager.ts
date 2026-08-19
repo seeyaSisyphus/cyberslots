@@ -113,6 +113,9 @@ export interface BrowserToolProvider {
   releaseSession?(sessionId: string): Promise<void>;
   /** 回合结束释放 write 占用（仅 computer 实现；占用者是该会话才动，保留授权记忆）。 */
   releaseOwnerForSession?(sessionId: string): void;
+  /** 回合结束强清该会话仍悬挂的工具执行指示（browser/computer 都实现）。
+   *  底层 CDP/UIA promise 可能永不返回；停止/回合结束必须让边缘光熄灭。 */
+  turnEnded?(sessionId: string): void;
 }
 
 /** computer use 工具服务提供方契约（由 src/main/computer/ComputerService 实现，
@@ -1437,6 +1440,11 @@ export class SessionManager {
     } else {
       log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
     }
+    // 停止按钮按下即收口工具执行指示：不等引擎 turn.ended 事件，避免底层
+    // 工具调用悬挂时黄框一直呼吸。占用释放同回合语义（幂等）。
+    this.browserTools?.turnEnded?.(sessionId);
+    this.computerTools?.turnEnded?.(sessionId);
+    this.computerTools?.releaseOwnerForSession?.(sessionId);
     return { goalPauseFailed: goalPauseFailed || undefined };
   }
 
@@ -3469,6 +3477,10 @@ export class SessionManager {
         );
         // 桌面控制 write 占用随回合结束释放：防干扰穿透不跨回合悬挂（TTL/审批暂停语义不变）。
         this.computerTools?.releaseOwnerForSession?.(s.meta.id);
+        // 边缘光账本同回合收口：即使某个工具 promise 已悬挂，停止后黄色呼吸
+        // 效果也必须立刻熄灭（僵尸执行晚到的 finally 由 generation 作废）。
+        this.browserTools?.turnEnded?.(s.meta.id);
+        this.computerTools?.turnEnded?.(s.meta.id);
       } else if (event.type === 'turn.started') {
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);

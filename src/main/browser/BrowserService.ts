@@ -60,6 +60,7 @@ import type {
 import type { SettingsStore } from '../config/settings';
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { log } from '../log/logger';
+import { ActingLedger } from '../actingLedger';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
 import { createBrowserHost } from './hostFactory';
 import { isBuiltinHost, type BrowserHostLike } from './hostTypes';
@@ -228,8 +229,8 @@ export class BrowserService {
   private focusSessionId: string | undefined;
   /** 会话串行锁（promise 链尾）：同会话工具执行整串排队，跨会话并发放行。 */
   private readonly locks = new Map<string, Promise<void>>();
-  /** 进行中工具执行计数（跨会话并发）：>0 时 acting=true，边缘发光提示。 */
-  private actingCount = 0;
+  /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
+  private readonly acting = new ActingLedger(() => this.pushState());
   private actions: BrowserActionRecord[] = [];
   private seq = 0;
 
@@ -274,7 +275,7 @@ export class BrowserService {
       pageUrl: focus?.pageUrl,
       screenshot: focus?.screenshot,
       actions: [...this.actions].reverse(),
-      acting: this.actingCount > 0,
+      acting: this.acting.active,
       error: this.error,
     };
   }
@@ -285,14 +286,21 @@ export class BrowserService {
     }
   }
 
-  /** 标记一次工具执行开始（0→1 边沿推状态）；跨会话并发计数，仅边沿推送。 */
-  private beginActing(): void {
-    if (this.actingCount++ === 0) this.pushState();
+  /** 标记一次工具执行开始；返回 generation 供结束/回合作废配对。 */
+  private beginActing(sessionId: string): number {
+    return this.acting.begin(sessionId);
   }
 
-  /** 标记一次工具执行结束（→0 边沿推状态）。 */
-  private endActing(): void {
-    if (--this.actingCount === 0) this.pushState();
+  /** 标记一次工具执行结束；generation 不匹配的迟到结束会被忽略。 */
+  private endActing(sessionId: string, generation: number): void {
+    this.acting.end(sessionId, generation);
+  }
+
+  /** 回合结束（SessionManager 接线）：强制清掉该会话仍悬挂的执行计数。
+   *  僵尸执行晚到的 finally 不会误扣新回合，其他会话的指示不受影响。 */
+  turnEnded(sessionId: string): void {
+    if (!sessionId) return;
+    this.acting.reset(sessionId);
   }
 
 
@@ -349,6 +357,7 @@ export class BrowserService {
     log.warn('browser', 'managed chrome exited; reset to off (auto-relaunch on next call)', {});
     this.pwBrowser = undefined;
     this.clearManagedBuckets();
+    this.acting.clear();
     if (this.status === 'running') this.status = 'off';
     this.error = undefined;
     this.pushState();
@@ -390,6 +399,7 @@ export class BrowserService {
       /* 忽略 */
     }
     this.host.stop();
+    this.acting.clear();
     this.status = 'off';
     log.info('browser', 'service stopped');
     this.pushState();
@@ -402,6 +412,8 @@ export class BrowserService {
    */
   async releaseSession(sessionId: string): Promise<void> {
     if (!sessionId) return;
+    // 0) 会话关闭先把边缘光账本收口：执行段可能已悬挂，不能等它自然结束。
+    this.turnEnded(sessionId);
     // 1) 挂起审批按拒绝收尾（卡片不再悬置；对应 execute 走拒绝路径退出）。
     for (const [id, p] of this.pending) {
       if (p.sessionId !== sessionId) continue;
@@ -1064,7 +1076,7 @@ export class BrowserService {
     const summary = summarizeArgs(name, args);
     let ok = false;
     let error: string | undefined;
-    let acting = false;
+    let actingGeneration: number | undefined;
     try {
       // 双保险：状态漏同步时（exit 钩子之外的路径）当场发现 CDP 断连就清场重拉。
       if (this.status === 'running' && !this.pwBrowser?.isConnected()) this.onChromeGone();
@@ -1073,8 +1085,7 @@ export class BrowserService {
         error = `受管浏览器未就绪：${this.error ?? this.status}`;
         return textResult(error, true);
       }
-      this.beginActing();
-      acting = true;
+      actingGeneration = this.beginActing(sessionId);
 
       const gate = decideGate(def, args, this.settings.get().browserNavWhitelist);
       if (gate.decision === 'approve') {
@@ -1123,7 +1134,7 @@ export class BrowserService {
       }
       return textResult(`执行失败：${error}`, true);
     } finally {
-      if (acting) this.endActing();
+      if (actingGeneration !== undefined) this.endActing(sessionId, actingGeneration);
       this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
     }
   }
