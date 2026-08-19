@@ -12,7 +12,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Tip } from './Tip';
 
 import { EMPTY_SESSION_USAGE, summarizeMessages } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
@@ -159,7 +158,6 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
 
   return (
     <span className="flex shrink-0 items-center" onMouseEnter={onEnter} onMouseLeave={onLeave}>
-      <Tip content={t('sessUsageTitle')}>
         <button
           ref={chipRef}
           className="flex items-center gap-1 rounded-md bg-bg-panel px-2 py-[3px] text-[11px] leading-[1.2] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
@@ -171,7 +169,6 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
           <RollingNumber key={sessionId} text={fmtShort(total, lang)} />
         )}
       </button>
-      </Tip>
       {menuOpen &&
         rect &&
         createPortal(
