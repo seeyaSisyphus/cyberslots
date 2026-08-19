@@ -318,8 +318,12 @@ export class WebBrowserService {
     return g;
   }
 
-  /** 建 tab 的 WebContentsView（出生即隐藏，等挂载 + 渲染层报 bounds）。 */
-  private buildView(g: WebGroup, tab: WebTab): WebContentsView {
+  /** 建 tab 的 WebContentsView（出生即隐藏，等挂载 + 渲染层报 bounds）。
+   *  initDebugger=false 用于空白 tab：空 WCV 尚无 renderer 时 Page.enable 等
+   *  CDP 命令会永久挂起；这类 tab 的 debugger 由 agentEnsureActiveTab 在
+   *  about:blank 落盘后、或首次 loadTabUrl 前按需初始化，避免悬死命令占住
+   *  Electron debugger 命令队列。 */
+  private buildView(g: WebGroup, tab: WebTab, initDebugger = true): WebContentsView {
     const view = new WebContentsView({
       webPreferences: {
         session: this.sessionFor(g.partition),
@@ -339,8 +343,9 @@ export class WebBrowserService {
     view.setBounds(OFF);
     this.wireWebContents(g, tab, view);
     // Network 捕获 best-effort：不阻塞 loadURL，先挂 debugger/Network.enable；
-    // 打开调试抽屉时 debugWatch 还会兜底补发 Network.enable。
-    void this.ensureDebugger(g, tab).catch(() => undefined);
+    // 打开调试抽屉时 debugWatch 还会兜底补发 Network.enable。空白 tab 延后
+    // （见签名注释）：此刻无 renderer，提前初始化反而会留下永不回包的 CDP 命令。
+    if (initDebugger) void this.ensureDebugger(g, tab).catch(() => undefined);
     return view;
   }
 
@@ -376,7 +381,7 @@ export class WebBrowserService {
       layerContexts: new Map(),
     };
     g.tabs.push(tab);
-    tab.view = this.buildView(g, tab);
+    tab.view = this.buildView(g, tab, !!url);
     log.info('web.tab', 'tab created', { sessionId: g.sessionId, tabId: tab.id, url });
     this.activateTab(g.sessionId, tab.id); // 内含挂载 / enforceTabLru / pushState
     if (url) this.loadTabUrl(g, tab, url);
@@ -411,7 +416,7 @@ export class WebBrowserService {
       // 冻结重建：view 已销毁，惰性重建并加载记录的 url（§4 后台 tab 冻结恢复）
       tab.frozen = false;
       tab.status = 'ready';
-      tab.view = this.buildView(g, tab);
+      tab.view = this.buildView(g, tab, !!tab.url);
       this.mountTab(g, tab);
       if (tab.url) this.loadTabUrl(g, tab, tab.url);
     } else {
@@ -548,7 +553,7 @@ export class WebBrowserService {
     tab.dead = false;
     tab.devtoolsOpen = false;
     tab.frozen = false;
-    tab.view = this.buildView(g, tab);
+    tab.view = this.buildView(g, tab, !!url);
     if (wasActive) {
       this.mountTab(g, tab);
       tab.debugWatch = g.debugWatchWanted;
