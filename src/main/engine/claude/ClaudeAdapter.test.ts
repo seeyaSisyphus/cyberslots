@@ -752,6 +752,50 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
   });
 });
 
+// ---------------------------------------------------------------- stream_event usage（ContextRing 单次占用）
+
+/**
+ * 回归锚点（2026-08-19 实测）：MiniMax 等 Anthropic 兼容端点把真实 usage 放在流末
+ * message_delta，message_start 与 CLI 转发的 assistant 快照 usage 恒 0；官方 API 则
+ * 在 message_start。只认 assistant 快照时 lastApiInputTokens 永不更新，result 兜底
+ * 成回合累计值（多工具循环回合轻易 >1M），ContextRing 假红撑满。
+ */
+describe('ClaudeAdapter stream_event 单次 usage 提取', () => {
+  type UsageInternals = AdapterInternals & { lastApiInputTokens: number };
+  const internals = (a: ClaudeAdapter): UsageInternals => a as unknown as UsageInternals;
+
+  it('message_delta 带真实 usage（MiniMax 形态）：更新单次占用，全零 message_start 不生效', async () => {
+    const { adapter, as } = makeAdapter();
+    const priv = internals(adapter);
+    // MiniMax 形态：message_start 全零 —— 不得更新
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 0, output_tokens: 0 } } } }));
+    expect(priv.lastApiInputTokens).toBe(0);
+    // 流末 message_delta 携带全量 usage（实测 in=21583 cacheRead=128）
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { input_tokens: 21_583, output_tokens: 104, cache_read_input_tokens: 128 } } }));
+    expect(priv.lastApiInputTokens).toBe(21_583 + 128);
+    await adapter.dispose();
+  });
+
+  it('message_start 带真实 usage（官方 API 形态）：更新且不被只含 output 的 message_delta 冲掉', async () => {
+    const { adapter, as } = makeAdapter();
+    const priv = internals(adapter);
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 31_241, cache_read_input_tokens: 1_200, cache_creation_input_tokens: 50 } } } }));
+    expect(priv.lastApiInputTokens).toBe(31_241 + 1_200 + 50);
+    // 官方 message_delta 只有 output_tokens —— 输入侧为 0 不得回退读数
+    as.handleLine(line({ type: 'stream_event', event: { type: 'message_delta', delta: {}, usage: { output_tokens: 87 } } }));
+    expect(priv.lastApiInputTokens).toBe(31_241 + 1_200 + 50);
+    await adapter.dispose();
+  });
+
+  it('子代理 stream_event 的 usage 不混入主线程占用', async () => {
+    const { adapter, as } = makeAdapter();
+    const priv = internals(adapter);
+    as.handleLine(line({ type: 'stream_event', parent_tool_use_id: 'task-9', event: { type: 'message_delta', delta: {}, usage: { input_tokens: 5_000, cache_read_input_tokens: 100 } } }));
+    expect(priv.lastApiInputTokens).toBe(0);
+    await adapter.dispose();
+  });
+});
+
 // ---------------------------------------------------------------- 动态工作流（Workflow 工具）
 
 /**
@@ -1054,6 +1098,355 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     const bg = bgStatus(events);
     expect(bg).toHaveLength(2);
     expect(bg[1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ClaudeAdapter — goal 生命周期单测
+// mock stream 路径：不经真实 spawn，直调 handleLine 驱动事件流。
+// ─────────────────────────────────────────────────────────────────────────────
+
+type GoalInternals = AdapterInternals & TurnInternals & {
+  goal: Record<string, unknown> | null;
+  goalPauseRequested: boolean;
+  goalInterruptCount: number;
+  goalTokensAccum: number;
+  goalCompletionTimer: unknown;
+  goalHookBroken: boolean;
+  goalEscalationClear: boolean;
+  pendingCont: number;
+  engineStdinBusy: boolean;
+  setGoal: ((obj: string) => Promise<void>) | undefined;
+  controlGoal: ((action: string) => Promise<void>) | undefined;
+  sendInternalCommand: (cmd: string) => Promise<void>;
+  sendInterrupt: () => void;
+  handleGoalContinuationInit: () => void;
+};
+
+/** 让 setGoal/controlGoal 的内部命令立即兑现（mock stdin 写出后触发 internalCommandDone）。 */
+function makeGoalAdapter(): { adapter: ClaudeAdapter; g: GoalInternals; events: EngineEvent[]; written: string[] } {
+  const events: EngineEvent[] = [];
+  const written: string[] = [];
+  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+  const g = adapter as unknown as GoalInternals;
+  // mock child.stdin.write — 收集写出并立即兑现 internalCommandDone（静默命令不等真实 result）
+  (adapter as unknown as { child: unknown }).child = {
+    stdin: { write: (s: string) => { written.push(s); return true; } },
+  };
+  return { adapter, g, events, written };
+}
+/** 完整驱动 setGoal 流程：让 setGoal 过 waitEngineQuiesce（microtick yield）、
+ *  发 init 认领首回合、发 result 收尾注入回合 → setGoal resolve。 */
+async function driveGoalSetup(g: GoalInternals, objective: string): Promise<void> {
+  const p = g.setGoal!(objective);
+  // yield：setGoal 内 await waitEngineQuiesce() 需要一个 microtick 才过去设 goalCommandPending
+  await Promise.resolve();
+  g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+  await p;
+  // 收尾 init 开的注入回合，否则后续 controlGoal clear 的 waitEngineQuiesce 会因 injectedTurnActive 挂起
+  g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+}
+
+const goalUpdates = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'goal.update' }> => e.type === 'goal.update');
+const notices = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'system.notice' }> => e.type === 'system.notice');
+
+describe('ClaudeAdapter goal 生命周期', () => {
+  it('setGoal → goal.update active，controlGoal clear → goal.update null', async () => {
+    const { adapter, g, events } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    await driveGoalSetup(g, '完成所有测试');
+    const upds = goalUpdates(events);
+    expect(upds.length).toBeGreaterThanOrEqual(1);
+    expect(upds.at(-1)!.goal?.status).toBe('active');
+    expect(upds.at(-1)!.goal?.objective).toBe('完成所有测试');
+    await g.controlGoal!('clear');
+    expect(goalUpdates(events).at(-1)!.goal).toBeNull();
+    await adapter.dispose();
+  });
+
+  it('controlGoal pause → status=paused，resume → status=active', async () => {
+    const { adapter, g, events } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    await driveGoalSetup(g, '重构模块');
+    await g.controlGoal!('pause');
+    expect(goalUpdates(events).at(-1)!.goal?.status).toBe('paused');
+    await g.controlGoal!('resume');
+    expect(goalUpdates(events).at(-1)!.goal?.status).toBe('active');
+    await adapter.dispose();
+  });
+
+  it('pause 标记 + 续跑 init → interrupt 发出，goalInterruptCount 递增', async () => {
+    const { adapter, g } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    await driveGoalSetup(g, '目标X');
+    await g.controlGoal!('pause');
+    // 恢复为 active 状态以触发续跑判断（controlGoal pause 将其置 paused）
+    g.goal = { objective: '目标X', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+    g.goalPauseRequested = true;
+    let interruptCalled = false;
+    g.sendInterrupt = () => { interruptCalled = true; };
+    g.handleGoalContinuationInit();
+    expect(interruptCalled).toBe(true);
+    expect(g.goalInterruptCount).toBe(1);
+    await adapter.dispose();
+  });
+
+  it('连续 3 次 interrupt 升级 clear + 系统公告 + 延迟落笔标记', async () => {
+    const { adapter, g, events } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    await driveGoalSetup(g, '目标Y');
+    g.goal = { objective: '目标Y', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+    g.goalPauseRequested = true;
+    g.goalInterruptCount = 2; // 再触发一次即为第 3 次
+    let interruptCalled = false;
+    g.sendInterrupt = () => { interruptCalled = true; };
+    g.handleGoalContinuationInit();
+    // 升级路径：先 interrupt 掐断续跑回合，再标延迟落笔由 finishTurn 补发 /goal clear
+    expect(interruptCalled).toBe(true);
+    expect(g.goal).toBeNull();
+    expect(g.goalEscalationClear).toBe(true);
+    expect(notices(events).some((n) => /暂停无法生效/.test(n.text) || /Pause could not take effect/.test(n.text))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('goal token 累计：handleResult 里 goal active 时叠加 inputTokens+outputTokens', () => {
+    const { g } = makeGoalAdapter();
+    g.goal = { objective: '目标Z', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+    g.goalTokensAccum = 0;
+    armTurn(g);
+    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false,
+      usage: { input_tokens: 100, output_tokens: 50 } }));
+    expect(g.goalTokensAccum).toBe(150);
+  });
+
+  it('干净回合收尾后 goal active → 武装完成推断定时器；续跑 init 清除；30s 静默 → 推断 complete', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, g, events } = makeGoalAdapter();
+      g.goal = { objective: '目标W', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+      armTurn(g);
+      // 正常回合干净收尾（goal active）→ 同样武装完成推断定时器
+      //（Stop hook 在每个模型回合尾评估；30s 无续跑即推断完成，不再仅限注入回合）
+      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      expect(g.goalCompletionTimer).toBeDefined();
+      // 续跑 init 到达 → 定时器清除（引擎还在跑，尚未完成），注入回合开始
+      g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      expect(g.goalCompletionTimer).toBeUndefined();
+      expect(g.injectedTurnActive).toBe(true);
+      // 注入回合 result 收尾
+      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      expect(g.injectedTurnActive).toBe(false);
+      // goal active → 定时器武装
+      expect(g.goalCompletionTimer).toBeDefined();
+      // 推进 30s → 完成推断触发
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(goalUpdates(events).at(-1)?.goal?.status).toBe('complete');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stop-hook-error 后 30s 无续跑 → 推断 blocked（不误判 complete）+ 中途公告', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, g, events } = makeGoalAdapter();
+      g.goal = { objective: '目标K', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+      armTurn(g);
+      // hook 报错（goal active）→ 机制性故障记账 + 节流公告
+      g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
+      expect(g.goalHookBroken).toBe(true);
+      // 干净回合收尾 → 看门狗照常武装（续跑仍可能来）
+      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      expect(g.goalCompletionTimer).toBeDefined();
+      // 30s 静默：无续跑是评估挂了而非判完成 → blocked，绝不 complete
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(goalUpdates(events).at(-1)?.goal?.status).toBe('blocked');
+      expect(notices(events).some((n) => /停在中途|stalled mid-way/.test(n.text))).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('hook 报错后续跑 init 仍到达 → 复位故障记账，之后 30s 静默正常推断 complete', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, g, events } = makeGoalAdapter();
+      g.goal = { objective: '目标R', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+      armTurn(g);
+      g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error' }));
+      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      // 续跑真的发生 = 机制仍在工作 → 故障记账复位、看门狗清除
+      g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      expect(g.goalHookBroken).toBe(false);
+      expect(g.goalCompletionTimer).toBeUndefined();
+      // 后续回合干净收尾后再静默 → 正常 complete（不被旧故障记账污染）
+      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(goalUpdates(events).at(-1)?.goal?.status).toBe('complete');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('setGoal 首回合可见化：stdin 发 /goal 文本，init 认领 → turn.started + running', async () => {
+    const { adapter, g, events, written } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    const p = g.setGoal!('问候用户');
+    await Promise.resolve(); // yield 让 setGoal 过 waitEngineQuiesce 设好 goalCommandPending
+    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    await p;
+    expect(written.some((w) => w.includes('/goal 问候用户'))).toBe(true);
+    expect(events.some((e) => e.type === 'turn.started')).toBe(true);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('setGoal 8s 无 init 认领 → goal 降级 blocked + 失败公告', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, g, events } = makeGoalAdapter();
+      g.sendInternalCommand = async () => {};
+      const p = g.setGoal!('目标T');
+      await vi.advanceTimersByTimeAsync(8_000);
+      await p;
+      expect(goalUpdates(events).at(-1)!.goal?.status).toBe('blocked');
+      expect(notices(events).some((n) => /设置目标失败|Failed to set goal/.test(n.text))).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('controlGoal clear 向 CLI 发 /goal clear（实锤语法，非无参查询）', async () => {
+    const { adapter, g } = makeGoalAdapter();
+    const cmds: string[] = [];
+    g.sendInternalCommand = async (c: string) => { cmds.push(c); };
+    await driveGoalSetup(g, '目标C');
+    await g.controlGoal!('clear');
+    expect(cmds).toContain('/goal clear');
+    await adapter.dispose();
+  });
+
+  it('goal 活跃期 stop-hook-error → 系统公告一次（节流，第二次不再公告）', async () => {
+    const { adapter, g, events } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    await driveGoalSetup(g, '目标H');
+    const before = notices(events).length;
+    g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
+    g.handleLine(line({ type: 'system', subtype: 'notification', key: 'stop-hook-error', text: 'Stop hook error occurred' }));
+    expect(notices(events).length).toBe(before + 1);
+    expect(notices(events).at(-1)!.text).toMatch(/Stop hook/);
+    await adapter.dispose();
+  });
+
+  it('并发 setGoal 串行：第二个在首回合收尾前不得写 stdin，并先 clear 旧 goal', async () => {
+    const { adapter, g, written } = makeGoalAdapter();
+    const internal: string[] = [];
+    g.sendInternalCommand = async (c: string) => { internal.push(c); };
+    const p1 = g.setGoal!('并发A');
+    const p2 = g.setGoal!('并发B');
+    // 两个调用都越过 waitEngineQuiesce 的首次检查：互斥位必须保证只有 A 动笔。
+    await Promise.resolve();
+    await Promise.resolve();
+    const goalWrites = () => written.filter((w) => w.includes('/goal ')).map((w) => JSON.parse(w).message.content[0].text as string);
+    expect(goalWrites()).toEqual(['/goal 并发A']);
+    // A 的 init 认领后，B 因 injectedTurnActive 仍不能写。
+    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    await p1;
+    await Promise.resolve();
+    expect(goalWrites()).toEqual(['/goal 并发A']);
+    // A 的首回合收尾后，B 获得 stdin 权：先 /goal clear 旧目标，再写 B。
+    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(internal).toContain('/goal clear');
+    expect(goalWrites()).toEqual(['/goal 并发A', '/goal 并发B']);
+    // 认领 B 首回合，让 p2 正常兑现。
+    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    await p2;
+    await adapter.dispose();
+  });
+
+  it('prompt 等待 goal 首回合：init 认领后仍不写 stdin，回合收尾才动笔', async () => {
+    const { adapter, g, written } = makeGoalAdapter();
+    g.sendInternalCommand = async () => {};
+    const p = g.setGoal!('目标P');
+    await Promise.resolve();
+    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    await p;
+    const texts = () => written.map((w) => JSON.parse(w).message.content[0].text as string);
+    const pp = adapter.prompt('普通追问');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(texts()).toEqual(['/goal 目标P']);
+    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(texts()).toEqual(['/goal 目标P', '普通追问']);
+    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await pp;
+    await adapter.dispose();
+  });
+
+  it('replace goal 会清除旧完成看门狗：残留 timer 不得把新 goal 误判终态', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, g, events } = makeGoalAdapter();
+      g.sendInternalCommand = async () => {};
+      g.goal = { objective: '目标A', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+      armTurn(g);
+      g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+      expect(g.goalCompletionTimer).toBeDefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      const p = g.setGoal!('目标B');
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      // setGoal 越过 waitEngineQuiesce 后第一时间作废旧 timer。
+      expect(g.goalCompletionTimer).toBeUndefined();
+      g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+      await p;
+      await vi.advanceTimersByTimeAsync(20_000);
+      const last = goalUpdates(events).at(-1)?.goal;
+      expect(last?.objective).toBe('目标B');
+      expect(last?.status).toBe('active');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('pendingCont>0 的 init 是后台汇报回合：不复位 goalHookBroken，也不误触发 pause', async () => {
+    const { adapter, g, written } = makeGoalAdapter();
+    g.goal = { objective: '目标G', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+    g.goalPauseRequested = true;
+    g.goalHookBroken = true;
+    g.pendingCont = 1;
+    g.turnId = 1;
+    const before = written.length;
+    g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
+    expect(g.goalHookBroken).toBe(true);
+    expect(g.pendingCont).toBe(0); // beginInjectedTurn 认领了后台 pending
+    expect(written.length).toBe(before); // 未对汇报回合发 interrupt
+    expect(g.injectedTurnActive).toBe(true);
+    g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await adapter.dispose();
+  });
+
+  it('start() 时 emit goal.update null 冲残留 GoalBar', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+    const internals = adapter as unknown as { spawnProcess: () => void };
+    internals.spawnProcess = () => {};
+    await adapter.start();
+    expect(events.some((e) => e.type === 'goal.update' && e.goal === null)).toBe(true);
     await adapter.dispose();
   });
 });

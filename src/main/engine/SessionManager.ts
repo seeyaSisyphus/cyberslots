@@ -12,8 +12,9 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
@@ -84,6 +85,13 @@ interface LiveSession {
   /** 用户 setModel 在途的期望模型 — 引擎启动完成时回推的「启动时模型」
    *  快照不得覆盖它，否则进入对话后快速改模型会被旧快照重置。 */
   desiredModel?: string;
+  /** adapter 最近一次真实使用时间（spawn/prompt/事件），空闲 LRU 淘汰依据。 */
+  adapterLastUsedAt: number;
+  /** 引擎后台任务账本快照（background.status 镜像）：alive/pending 未归零
+   *  的会话即使 meta 已 idle 也不能挂起 adapter —— 挂起会杀掉仍在运行或
+   *  待接续的后台任务，破坏完成语义。 */
+  bgAlive: number;
+  bgPending: number;
 }
 
 
@@ -124,8 +132,13 @@ export class SessionManager {
   /** forkToEngine 同键在途 promise —— 双击/超时重试只汇合到同一次切换，
    *  不会为每个重复请求各自创建一个新引擎分支。 */
   private readonly forkEngineInflight = new Map<string, Promise<SessionMeta>>();
-  /** 各会话活跃 goal 跟踪（goal.update 事件维护）— 见 onEngineEvent。 */
-  private readonly goalActive = new Map<string, boolean>();
+  /** 各会话活跃 goal 状态（goal.update 事件维护）— 见 onEngineEvent。
+   *  存状态而非布尔：cancel 联动暂停只对未终结的活跃态生效（blocked/complete
+   *  已终结，再 pause 会把终态改回 paused）；挂起闸门沿用「非 complete 即占用」。 */
+  private readonly goalStatus = new Map<string, GoalInfo['status']>();
+  /** goal 投递在途（setGoal 全程）：期间引擎侧 goal.update null 快照（冷启动
+   *  start() 冲残留）不转发渲染层 —— 否则会把渲染层乐观置入的 GoalBar 清出空窗。 */
+  private readonly goalDispatchInFlight = new Set<string>();
   private target: WebContents | undefined;
   /** 逐会话文件编辑台账 + 回退能力（变更面板接受/拒绝）。 */
   private readonly changes = new ChangeTracker();
@@ -211,6 +224,16 @@ export class SessionManager {
   private activeSpawns = 0;
   private spawnQueue: Array<() => void> = [];
 
+  /** 空闲 adapter 常驻上限：用户浏览过的会话只保留最近 6 个引擎进程，
+   *  更早的 idle 会话挂起（dispose adapter，但保留 engineSessionId + 磁盘
+   *  消息）。下次发送/预热时懒唤醒并按原会话续接，上下文不丢。 */
+  private readonly MAX_RESIDENT_ADAPTERS = 6;
+  /** idle 超过该时长即使未超上限也挂起，避免整天不用的引擎白占内存。 */
+  private readonly ADAPTER_IDLE_TTL_MS = 10 * 60 * 1000;
+  /** 空闲扫描周期：低频兜底，正常路径由「adapter 就绪/会话回 idle」即时触发。 */
+  private readonly ADAPTER_SWEEP_INTERVAL_MS = 30 * 1000;
+  private idleAdapterSweep: ReturnType<typeof setInterval> | null = null;
+
   /** 消息文件异步写串行链（sessionId → promise）：保顺序、防并发覆盖。 */
   private readonly messageWriteChains = new Map<string, Promise<void>>();
   /** 已删除会话的用量台账（删除时沉淀 turn_end 行，统计叠加 — 不受会话删除影响）。 */
@@ -228,6 +251,8 @@ export class SessionManager {
   ) {
     this.usageLedger = new UsageLedger(join(app.getPath('userData'), 'usage-ledger.json'));
     this.loadPersistedMetas();
+    this.idleAdapterSweep = setInterval(() => this.sweepIdleAdapters(), this.ADAPTER_SWEEP_INTERVAL_MS);
+    this.idleAdapterSweep.unref?.();
     // kimi 引擎原生信任桥（KAP REST）：trustService 统一卡口经此读写 kimi home
     // 的 workspace-trust 记录（ACP 每次新进程启动读同一记录，两个通道一并覆盖）。
     trustService.setKimiTrustBridge({
@@ -677,7 +702,7 @@ export class SessionManager {
       updatedAt: Date.now(),
       pinned: false,
     };
-    this.sessions.set(id, { meta, adapter: undefined });
+    this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
     log.info('session', 'session created', {
       sessionId: id,
@@ -1185,6 +1210,7 @@ export class SessionManager {
 
   /** Lazily revive the engine process for sessions closed by app restart. */
   private async ensureRuntime(s: LiveSession): Promise<void> {
+    this.noteAdapterUse(s); // 本次请求把该会话推到空闲 LRU 最近端
     if (s.starting) await s.starting; // 后台启动进行中 — 汇合而非重复 spawn
     if (s.adapter) return;
     // 登记 in-flight — 并发调用（如快速连点的 warmUp 与 prompt）汇合到
@@ -1195,6 +1221,10 @@ export class SessionManager {
 
   /** Spawn + 握手；create（后台）与 ensureRuntime（懒唤醒）共用。
    *  失败时广播 error 事件并抛出，adapter 清空以便下次重试。 */
+  private noteAdapterUse(s: LiveSession): void {
+    s.adapterLastUsedAt = Date.now();
+  }
+
   /** Registers an in-flight startRuntime promise; only the registrar's own
    *  generation clears the slot, so a stale finally cannot wipe the next
    *  generation's registration (close() -> immediate prompt() re-entry). */
@@ -1207,6 +1237,7 @@ export class SessionManager {
   }
 
   private async startRuntime(s: LiveSession): Promise<void> {
+    this.noteAdapterUse(s);
     // workspaceTrust 第二道卡：create 之前存在的历史会话懒唤醒也在这里拦
     //（omp/opencode 项目代码在引擎启动时执行，spawn 前必须过信任门）。
     if (s.meta.cwd && !(await trustService.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
@@ -1274,7 +1305,24 @@ export class SessionManager {
         ms: Date.now() - startTs,
       });
       this.forward(s.meta.id, { type: 'session.status', status: 'idle' });
+      // 新 adapter 常驻后立即做一次 LRU 收口：一次浏览大量会话时不用
+      // 等 30s 周期扫描，超出上限的旧 idle 进程当场释放。
+      this.sweepIdleAdapters();
     } catch (err) {
+      // close() detached us mid-start（失败版，成功路径见上方自毁检查）：
+      // 典型 = starting 窗口点回退 → undo 的 close dispose 了在途握手的
+      // adapter → 迟到的启动失败。此刻 undo 已完成（消息截断、engineSessionId
+      // 清空），回写 error 状态 + 红错会污染已回退干净的会话 — 静默收尾，
+      // 下次 prompt 走全新启动。
+      if (s.adapter !== adapter) {
+        log.info('session', 'engine runtime start raced close, late failure dropped', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+          ms: Date.now() - startTs,
+        });
+        await adapter.dispose().catch(() => undefined);
+        return;
+      }
       s.adapter = undefined;
       s.meta.status = 'error';
       this.persistMetas();
@@ -1295,6 +1343,58 @@ export class SessionManager {
     }
   }
 
+  /** 判断一个已存在的 adapter 是否可以安全挂起。只挂起完全空闲的会话：
+   *  running/starting/awaiting、在途投递、活跃 goal、后台任务账本非零、
+   *  赛马角色与 sidechat 分支都不在候选内。挂起只 dispose 进程，保留
+   *  engineSessionId 与磁盘历史，下次发送会懒唤醒并续接。 */
+  private canSuspendAdapter(s: LiveSession): boolean {
+    if (!s.adapter || s.starting) return false;
+    if (s.meta.status !== 'idle') return false;
+    const id = s.meta.id;
+    if (s.meta.raceId || s.meta.sidechat) return false;
+    if (this.dispatchingCount.has(id)) return false;
+    if (this.pendingDispatchAborts.has(id)) return false;
+    if (this.pendingSteerEcho.has(id)) return false;
+    if (this.historyVisionSkips.has(id)) return false;
+    if (this.undoingSessions.has(id)) return false;
+    if (this.turnOpen.has(id)) return false;
+    if (this.goalStatus.get(id) && this.goalStatus.get(id) !== 'complete') return false;
+    if (s.bgAlive > 0 || s.bgPending > 0) return false;
+    return true;
+  }
+
+  /** 空闲 adapter 的 LRU + TTL 收口。候选按最近使用时间从旧到新排序：
+   *  先挂起超过 TTL 的，再挂起超出常驻上限的最旧若干。dispose 前先摘
+   *  adapter 引用（与 close 同规则：dispose 迟到事件不得回写状态）。 */
+  private sweepIdleAdapters(): void {
+    const now = Date.now();
+    const idle = [...this.sessions.values()]
+      .filter((s) => this.canSuspendAdapter(s))
+      .sort((a, b) => a.adapterLastUsedAt - b.adapterLastUsedAt);
+    if (idle.length === 0) return;
+
+    const expired = idle.filter((s) => now - s.adapterLastUsedAt >= this.ADAPTER_IDLE_TTL_MS);
+    // 以「最终常驻不超过 MAX_RESIDENT_ADAPTERS」为目标取最旧 N 个，再与
+    // TTL 到期集合取并集 —— 防止 expired 恰好在排序中段时多挂/漏挂。
+    const totalToSuspend = Math.max(0, idle.length - this.MAX_RESIDENT_ADAPTERS);
+    const overCap = idle.slice(0, totalToSuspend);
+    const selected = new Set([...expired, ...overCap]);
+    for (const s of selected) {
+      const adapter = s.adapter;
+      if (!adapter) continue;
+      s.adapter = undefined;
+      log.info('session', 'suspending idle engine adapter', {
+        sessionId: s.meta.id,
+        engine: s.meta.engine,
+        idleMs: now - s.adapterLastUsedAt,
+        engineSessionId: s.meta.engineSessionId,
+      });
+      void adapter.dispose().catch((err) => {
+        log.warn('session', 'idle engine adapter dispose failed', { sessionId: s.meta.id, engine: s.meta.engine }, err);
+      });
+    }
+  }
+
   async cancel(sessionId: string): Promise<CancelSessionResult> {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.require(sessionId);
@@ -1305,11 +1405,15 @@ export class SessionManager {
     // （claude 等），所以有在途投递且无活跃回合时消费掉本次停止即可。
     const pendingAborted = this.abortPendingDispatches(sessionId);
     const activeTurn = s.meta.status === 'running' || s.meta.status === 'awaiting';
+    // goal 首回合命令在途（goalDispatchInFlight 且尚未被 abort）时，session
+    // status 还是 idle：此时点停止同样要 pause goal，否则 init 到了只 interrupt
+    // 第一个回合、goal 本体仍 active，Stop hook 可能继续自起续跑。
+    const goalCommandInFlight = !pendingAborted && this.goalDispatchInFlight.has(sessionId);
     // 官方 codex 客户端行为（TUI pause_active_goal_for_interrupt）：中断时
     // 有活跃 goal 一并暂停 —— 否则 codex 回合中断后 idle 会立刻自动重启
     // goal 续跑，「停止」看起来无效。（kimi 引擎中断会自己 pauseOnInterrupt，
     // 多发一次 pause 无害且幂等。）
-    if (activeTurn && this.goalActive.get(sessionId) && s.adapter?.controlGoal) {
+    if ((activeTurn || goalCommandInFlight) && this.goalStatus.get(sessionId) === 'active' && s.adapter?.controlGoal) {
       // pause 失败/超时都不能拖住停止 —— 引擎卡死时停止按钮必须照样可用，
       // 3s 上限后照常 interrupt（暂停失败的最坏结果是续跑再起，再点一次即可）。
       let pauseRejected = false;
@@ -1431,7 +1535,7 @@ export class SessionManager {
       updatedAt: Date.now(),
       pinned: false,
     };
-    this.sessions.set(id, { meta, adapter: undefined });
+    this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
     await this.saveMessages(id, history);
     log.info('session', 'session forked', {
@@ -1539,7 +1643,7 @@ export class SessionManager {
       updatedAt: Date.now(),
       pinned: false,
     };
-    this.sessions.set(id, { meta, adapter: undefined });
+    this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
     // 聊天区呈现为原地换引擎：历史原样带入 + 一条切换分割线。
     const divider: UnifiedMessage = {
@@ -1571,28 +1675,48 @@ export class SessionManager {
     await s.adapter.compact();
   }
 
-  /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。 */
+  /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。
+   *  主对话会同时归并已挂接的赛马 Builder 会话变更（见 linkChanges）。 */
   changesList(sessionId: string): Promise<SessionChangeEntry[]> {
     const s = this.sessions.get(sessionId);
-    return s ? this.changes.list(sessionId, s.meta.cwd) : Promise.resolve([]);
+    return s ? this.changes.listMerged(sessionId, s.meta.cwd) : Promise.resolve([]);
   }
 
-  /** 单文件编辑前/后内容（diff 视图）。 */
+  /** 单文件编辑前/后内容（diff 视图）。主对话入口会解析到实际归属会话。 */
   changesDiff(sessionId: string, path: string): Promise<SessionChangeDiff> {
     const s = this.sessions.get(sessionId);
-    return s ? this.changes.diff(sessionId, s.meta.cwd, path) : Promise.resolve({ path, before: null, after: null });
+    return s ? this.changes.diffMerged(sessionId, s.meta.cwd, path) : Promise.resolve({ path, before: null, after: null });
   }
 
-  /** 回退（默认只撤销本会话的改动；force = 整文件恢复到基线）；path 省略 = 全部。 */
+  /** 回退（默认只撤销实际归属会话的改动；force = 整文件恢复到基线）；path 省略 = 全部。 */
   changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.sessions.get(sessionId);
-    return s ? this.changes.revert(sessionId, s.meta.cwd, path, force) : Promise.resolve({ reverted: [], conflicts: [] });
+    return s ? this.changes.revertMerged(sessionId, s.meta.cwd, path, force) : Promise.resolve({ reverted: [], conflicts: [] });
   }
 
-  /** 接受（保留改动、标记已接受）；path 省略 = 全部。 */
+  /** 接受（保留改动、标记已接受）；path 省略 = 全部。主对话入口会落到实际归属会话。 */
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.sessions.get(sessionId);
-    if (s) await this.changes.accept(sessionId, s.meta.cwd, path);
+    if (s) await this.changes.acceptMerged(sessionId, s.meta.cwd, path);
+  }
+
+  /** 把赛马 Builder 会话挂到主对话的变更台账（同 cwd 才挂接；幂等）。
+   *  挂接后主对话的变更面板直接复用 Builder 台账：查询/diff/接受/回退都
+   *  解析回 Builder，不在主对话复制第二份 touched/turns。 */
+  linkChanges(hostSessionId: string, builderSessionId: string): void {
+    const host = this.sessions.get(hostSessionId);
+    const builder = this.sessions.get(builderSessionId);
+    if (!host || !builder || !host.meta.cwd || !builder.meta.cwd) return;
+    if (!isSameWorkspacePath(host.meta.cwd, builder.meta.cwd)) {
+      log.warn('changes', 'race builder cwd differs from host; skip change linking', {
+        hostSessionId,
+        builderSessionId,
+        hostCwd: host.meta.cwd,
+        builderCwd: builder.meta.cwd,
+      });
+      return;
+    }
+    this.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
   }
 
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（旧消息/cron 注入）。 */
@@ -1858,21 +1982,57 @@ export class SessionManager {
    * （view_image 类工具）——此前渲染层静默丢弃附件，图片发不出去。 */
   async setGoal(sessionId: string, objective: string, attachments?: string[]): Promise<void> {
     const s = this.require(sessionId);
-    await this.ensureRuntime(s);
+    // 全程在途：冷启动 start() 会推 goal.update null 冲残留，此标记让
+    // onEngineEvent 抑制该 null，保护渲染层乐观 GoalBar。必须在 ensureRuntime
+    // 之前置位（start() 发生在 ensureRuntime 内部，晚置位等于没保护）。
+    this.goalDispatchInFlight.add(sessionId);
+    const ctrl = new AbortController();
+    this.trackPendingDispatchAbort(sessionId, ctrl);
+    this.dispatchingBegin(sessionId);
+    let dispatched = false;
+    const markDispatched = (): void => {
+      // 已交到 adapter：后续「停止」走 adapter.cancel / goal pause 路径，
+      // 不再 abort 本次投递。
+      dispatched = true;
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+    };
+    try {
+      await this.setGoalInner(s, sessionId, objective, attachments, ctrl.signal, markDispatched);
+    } finally {
+      this.untrackPendingDispatchAbort(sessionId, ctrl);
+      this.dispatchingEnd(sessionId);
+      this.goalDispatchInFlight.delete(sessionId);
+    }
+  }
+
+  private async setGoalInner(
+    s: LiveSession,
+    sessionId: string,
+    objective: string,
+    attachments: string[] | undefined,
+    signal: AbortSignal,
+    markDispatched: () => void,
+  ): Promise<void> {
+    throwIfAborted(signal);
+    await this.abortable(signal, this.ensureRuntime(s));
+    throwIfAborted(signal);
     if (!s.adapter?.setGoal) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生 Goal`, `Engine ${s.meta.engine} does not support native Goal`));
     let text = objective;
     let rest = attachments;
     // goal 通道同样先做本地文档文本提取（跳过引擎原生可收的扩展名）；
-    // 无附件/无文档时零开销透传。
+    // 无附件/无文档时零开销透传。预处理与 prompt 通道一样可被停止键打断。
     if (attachments?.length) {
-      const plan = this.documentPlan(s);
+      const plan = await this.abortable(signal, Promise.resolve(this.documentPlan(s)));
       text = (
-        await enrichTextWithDocuments(
-          objective,
-          attachments,
-          undefined,
-          plan.nativeExtensions,
-          plan.forcedExtractExtensions,
+        await this.abortable(
+          signal,
+          enrichTextWithDocuments(
+            objective,
+            attachments,
+            signal,
+            plan.nativeExtensions,
+            plan.forcedExtractExtensions,
+          ),
         )
       ).text;
       rest = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
@@ -1886,9 +2046,11 @@ export class SessionManager {
         const vt = await this.withVisionDeadline(
           sessionId,
           deadlineAt,
-          transcribeForModel(cfg, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), text, rest, this.visionTools, tracker.track('current'), tracker.delta('current')),
+          this.abortable(signal, transcribeForModel(cfg, s.meta.engine, this.visionModelId(s.meta.engine, s.meta.modelId || ''), text, rest, this.visionTools, tracker.track('current'), tracker.delta('current'))),
           () => degradeOnDeadline(text, rest, this.visionOnError(s.meta.engine)),
+          signal,
         );
+        throwIfAborted(signal);
         this.announceVisionOutcome(sessionId, vt);
         // 转写成功 → 登记 textedImages，历史补注不再重复处理（同 prompt 通道）。
         if (vt.transcribed) {
@@ -1906,6 +2068,8 @@ export class SessionManager {
     if (rest?.length) {
       text = [text, ...rest.map((p) => (inlineImageMime(p) ? `[图片] ${p}` : `[附件] ${p}`))].filter(Boolean).join('\n');
     }
+    throwIfAborted(signal);
+    markDispatched();
     await s.adapter.setGoal(text);
   }
 
@@ -2268,6 +2432,7 @@ export class SessionManager {
     this.clearPendingSteerEcho(sessionId);
     // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
     this.abortPendingDispatches(sessionId);
+    this.goalDispatchInFlight.delete(sessionId);
     const hadAdapter = !!s.adapter;
     // Detach BEFORE dispose: an in-flight startRuntime checks this reference
     // after adapter.start() resolves and self-destructs instead of writing
@@ -2298,7 +2463,8 @@ export class SessionManager {
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
     this.sessions.delete(sessionId);
-    this.goalActive.delete(sessionId);
+    this.goalStatus.delete(sessionId);
+    this.goalDispatchInFlight.delete(sessionId);
     this.changes.clear(sessionId);
     // 最后一个使用该 cwd 的会话被删 → 影子仓库整体销毁（其快照对象已无任何
     // 台账引用，留着只是垃圾）。归档会话仍占引用（可还原、可回退）。
@@ -2439,7 +2605,7 @@ export class SessionManager {
         mkdirSync(join(app.getPath('userData'), 'messages'), { recursive: true });
         const tmp = `${file}.tmp`;
         await writeFileAsync(tmp, JSON.stringify(messages), 'utf8');
-        await renameAsync(tmp, file);
+        await renameWithRetry(tmp, file);
       } catch (err) {
         log.error('session', 'save messages failed', { sessionId }, err);
       }
@@ -2556,18 +2722,31 @@ export class SessionManager {
    *  全部计入，因此切换引擎/分叉不会丢失历史费用。 */
   sessionUsageCost(sessionId: string): SessionUsageCost {
     const meta = this.sessions.get(sessionId)?.meta;
-    if (!meta) return { costUsd: 0, costPartial: false };
+    if (!meta) return { costUsd: 0, costPartial: false, byModel: [] };
     const cnyRate = this.settings.get().cnyRate;
-    const out: SessionUsageCost = { costUsd: 0, costPartial: false };
+    const out: SessionUsageCost = { costUsd: 0, costPartial: false, byModel: [] };
+    const modelMap = new Map<string, { costUsd: number; input: number; output: number; cached: number }>();
     for (const r of this.usageRows(sessionId, meta.modelId)) {
       if (r.input + r.output + r.cached <= 0) continue;
       const entry = findPricing(r.model, pricingTable());
       if (entry) {
-        out.costUsd += estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
+        const cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
+        out.costUsd += cost;
+        const key = r.model || '';
+        let m = modelMap.get(key);
+        if (!m) { m = { costUsd: 0, input: 0, output: 0, cached: 0 }; modelMap.set(key, m); }
+        m.costUsd += cost;
+        m.input += r.input;
+        m.output += r.output;
+        m.cached += r.cached;
       } else {
         out.costPartial = true;
       }
     }
+    for (const [model, v] of modelMap) {
+      if (v.costUsd > 0) out.byModel.push({ model, ...v });
+    }
+    out.byModel.sort((a, b) => b.costUsd - a.costUsd);
     return out;
   }
 
@@ -2755,6 +2934,10 @@ export class SessionManager {
 
   /** Kill every child process — called on app quit (anti-orphan). */
   async disposeAll(): Promise<void> {
+    if (this.idleAdapterSweep) {
+      clearInterval(this.idleAdapterSweep);
+      this.idleAdapterSweep = null;
+    }
     // 合批队列尾部事件直接冲刷；防抖元数据改为强制落盘。
     this.flushBatch();
     if (this.persistMetasTimer) {
@@ -3202,6 +3385,9 @@ export class SessionManager {
     event = this.withSessionTurnId(sessionId, event);
     const s = this.sessions.get(sessionId);
     if (s) {
+      // 引擎有事件产出即视为近期使用；后台任务状态等周期性事件也会因此
+      // 让会话保持常驻，避免账本非零窗口内被 sweep 误杀。
+      if (s.adapter) this.noteAdapterUse(s);
       if (event.type === 'session.status') {
         s.meta.status = event.status;
         // Engine process died unexpectedly (kimi/codex/omp ACP adapters emit
@@ -3219,6 +3405,8 @@ export class SessionManager {
         // 持久化运行态：崩溃/重启后 loadPersistedMetas 才能据此识别
         // 「上次仍在执行/待回答」并标记未读（否则中断的任务无痕）。
         this.persistMetas();
+        // 回到 idle 时立即收口一次：常驻引擎进程数不随浏览会话数线性增长。
+        if (event.status === 'idle') this.sweepIdleAdapters();
       } else if (event.type === 'session.meta') {
         // 适配器回填的元数据（如 antigravity 首个 prompt 后的 conversation_id、
         // opencode 服务端会话重建后的新 id）必须合并进 meta 并落盘 —— 否则
@@ -3285,6 +3473,9 @@ export class SessionManager {
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);
       } else if (event.type === 'background.status') {
+        // 主进程镜像后台任务账本 —— idle 挂起判定必须避开仍在跑/待接续的会话。
+        s.bgAlive = event.alive;
+        s.bgPending = event.pending;
         // drain 路径 B（无回合 drain）：alive/pending 双归零且当前无活跃回合
         // （turnOpen 由 trackTurnText 按 turn.started/ended 维护，可复用）时，
         // 把挂起期间延迟的完成语义统一实现 —— 补盖章 + 复用任务完成通知报喜。
@@ -3304,12 +3495,17 @@ export class SessionManager {
           const prefs = this.settings.get().notifications;
           if (prefs.taskComplete && !s.meta.title.startsWith('⏰')) this.notifyTaskComplete(s.meta);
         }
+        // 后台账本刚归零且会话 idle：立刻收口，不等 30s 周期扫描。
+        if (event.alive === 0 && event.pending === 0 && s.meta.status === 'idle') this.sweepIdleAdapters();
       } else if (event.type === 'goal.update') {
+        // goal 投递在途期间引擎 start() 冲残留会推一次 null：不转发渲染层，
+        // 否则渲染层乐观 GoalBar 被清成空窗。
+        if (!event.goal && this.goalDispatchInFlight.has(sessionId)) return;
         // 跟踪活跃 goal：① 完成桌面通知仅发给「本会话真实经历过进行中」的
         // goal（resume 快照重放引擎 DB 里的 complete 残留行不重复通知）；
         // ② cancel 时联动暂停（见 cancel()）。
-        const wasActive = this.goalActive.get(sessionId) === true;
-        this.goalActive.set(sessionId, !!event.goal && event.goal.status !== 'complete');
+        const wasActive = this.goalStatus.get(sessionId) === 'active';
+        if (event.goal?.status) this.goalStatus.set(sessionId, event.goal.status); else this.goalStatus.delete(sessionId);
         if (event.goal?.status === 'complete' && wasActive) this.notifyGoalComplete(s.meta, event.goal.objective);
       } else if (event.type === 'steer.confirmed') {
         // 引擎确认已真正消费该 steer：此刻补发 user.echo（turnId 已映射为
@@ -3562,7 +3758,10 @@ export class SessionManager {
    *  就会拿到「改动尚未归档」的空摘要（2026-08-08 审计误判 FAIL 的根因）。 */
   async changesDigest(sessionId: string): Promise<string> {
     await (this.scanSettle.get(sessionId) ?? Promise.resolve()).catch(() => {});
-    const list = await this.changesList(sessionId);
+    // 审计摘要只取 Builder 自己的台账 —— 若 Builder 会话后来又被当作其它
+    // 赛马的宿主，归并视图会混入嵌套赛马的改动，污染审计输入。
+    const s = this.sessions.get(sessionId);
+    const list = s ? await this.changes.list(sessionId, s.meta.cwd) : [];
     if (!list.length) return '';
     return list
       .map((c) => `${c.status === 'accepted' ? '✓' : c.status === 'added' ? 'A' : c.status === 'deleted' ? 'D' : 'M'} ${c.path} (+${c.adds}/-${c.dels})${c.status === 'accepted' ? ' [已接受]' : ''}`)
@@ -3666,6 +3865,9 @@ export class SessionManager {
             interrupted: wasActive ? { at: meta.updatedAt || Date.now() } : meta.interrupted,
           },
           adapter: undefined,
+          adapterLastUsedAt: 0,
+          bgAlive: 0,
+          bgPending: 0,
         });
       }
       log.info('session', 'persisted sessions restored', { count: this.sessions.size });
@@ -3680,6 +3882,24 @@ export class SessionManager {
  * 持久化历史里的 tool_call 转圈、待处理授权、进行中计划项永远不会再有
  * 后续事件，重启后必须按终态渲染，否则界面永远停在加载中。
  */
+/** Windows 下 tmp→json 的原子 rename 偶发 EPERM（杀软/索引器短暂占用目标
+ *  文件）。退避重试通常几十到几百毫秒内自愈；真失败仍交由上层记日志。 */
+const RENAME_RETRY_DELAYS_MS = [60, 180, 450, 1000];
+
+async function renameWithRetry(tmp: string, file: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await renameAsync(tmp, file);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      const retriable = process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
+      if (!retriable || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
+      await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]));
+    }
+  }
+}
+
 function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[] {
   let changed = false;
   const out = messages.map((m) => {
@@ -3706,8 +3926,9 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
     }
     return m;
   });
-  const merged = mergeSplitSegments(out);
-  return changed || merged.length !== out.length ? merged : messages;
+  const hoisted = hoistLateQuestionPreamble(out);
+  const merged = mergeSplitSegments(hoisted);
+  return changed || hoisted !== out || merged.length !== hoisted.length ? merged : messages;
 }
 
 /** 相邻同 turn 的 text/thinking 碎段并回一条 —— 渲染层 foldMessage 曾在工具/

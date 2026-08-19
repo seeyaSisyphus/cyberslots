@@ -302,7 +302,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setAttachments([]);
       setGoalMode(false);
       chipRef.current?.setPlainText('');
-      void useChatStore.getState().setGoal(fullText, paths);
+      // busy/投递/回退期间 goal 提交同样入 FIFO 队列 —— 否则主进程虽然会
+      // 串行等待空闲，但可能抢在已排队普通消息之前动笔（按钮此时显示的就是
+      // 「加入等待队列」图标，行为必须与图标一致）。
+      if (inFlight) {
+        useChatStore.getState().enqueueTo(sessionId, fullText, paths, undefined, { goal: true });
+      } else {
+        void useChatStore.getState().setGoal(fullText, paths);
+      }
       chipRef.current?.focus();
       return;
     }
@@ -917,6 +924,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           }}
           onEditItem={(item) => {
             restoreMessage(item.text, item.attachments, item.selections);
+            if (item.goal) setGoalMode(true); // goal 队列项编辑后仍以 goal 提交
             useChatStore.getState().removeQueued(sessionId, item.id);
             chipRef.current?.focus();
           }}
@@ -2395,6 +2403,7 @@ function fmtTokens(n: number): string {
 function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
   const t = useT();
   const goal = useChatStore((s) => s.goals[sessionId]);
+  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
   const controlGoal = useChatStore((s) => s.controlGoal);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -2436,7 +2445,13 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
   const displaySeconds = Math.max(shownRef.current, extrapolated);
   shownRef.current = displaySeconds;
 
-  const paused = goal.status !== 'active';
+  const paused = goal.status === 'paused';
+  // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
+  // 不会真正重启引擎 —— 这种情况下 resume 按钮是误导，只保留 edit/delete。
+  // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
+  // （如 agy 切号/充值后 relaunch），沿用原控制面。
+  const claudeBlockedTerminal = meta?.engine === 'claude' && goal.status === 'blocked';
+  const terminalGoal = claudeBlockedTerminal;
   const statusKey =
     goal.status === 'blocked'
       ? ('goalStatusBlocked' as const)
@@ -2471,7 +2486,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
             {formatElapsed(displaySeconds * 1000)}
           </span>
         </Tip>
-        {paused ? (
+        {!terminalGoal && (paused ? (
           <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
             <Play size={11} />
           </IconBtn>
@@ -2479,7 +2494,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
           <IconBtn title={t('goalPause')} onClick={() => void controlGoal('pause')}>
             <Pause size={11} />
           </IconBtn>
-        )}
+        ))}
         <IconBtn title={t('goalEdit')} onClick={() => onEdit(goal.objective)}>
           <Pencil size={11} />
         </IconBtn>

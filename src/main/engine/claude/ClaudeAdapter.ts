@@ -50,6 +50,8 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   EngineEvent,
+  GoalControlAction,
+  GoalInfo,
   PermissionMode,
   PermissionOptionView,
   PlanEntry,
@@ -65,7 +67,7 @@ import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
-import { claudeSpawnEnv, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
+import { claudeSpawnEnv, claudeSupportsGoalCommand, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 
 const INIT_TIMEOUT_MS = 30_000;
 
@@ -244,8 +246,6 @@ export class ClaudeAdapter implements EngineAdapter {
    *  —— scripts/_probe-init-timing.mjs 实测）。建模为独立 background 回合：正文
    *  与统计行进新时间线段，不再粘到上一回合的统计行之后。 */
   private injectedTurnActive = false;
-  /** 注入回合收尾的兑现链（prompt() 串行化等待用，防 stream-json stdin 交错污染）。 */
-  private injectedTurnDone: (() => void) | undefined;
   /** 回合挂起（后台 Agent 仍在跑）期间到达的 result 用量/耗时累积 —— 真正收尾时
    *  合并进唯一的 turn_end 统计行（主线程派发 + 各注入回合播报的总账）。 */
   private heldUsage: { input: number; output: number; cached: number; apiCalls: number } | undefined;
@@ -286,6 +286,44 @@ export class ClaudeAdapter implements EngineAdapter {
   private ownSessionId = false;
   /** MCP 服务器失败提示只发一次（init 每回合重发，防刷屏）。 */
   private mcpFailureReported = false;
+  /** Goal 状态快照（本地持有，CLI 无回放面）。null = 无 goal。 */
+  private goal: GoalInfo | null = null;
+  /** goal 计时：goalAccumMs 存已累计 active 时长，goalResumedAt 为本轮 active 起点（0 = 非 active）。 */
+  private goalAccumMs = 0;
+  private goalResumedAt = 0;
+  /** pause 标记：下个续跑回合 init 到达时 interrupt 掐断。 */
+  private goalPauseRequested = false;
+  /** 连续 pause interrupt 次数（防死循环：连续 3 次仍自起 → 升级 clear）。 */
+  private goalInterruptCount = 0;
+  /** goal 用量本地累计（回合 usage 叠加，非引擎原生口径，仅作见）。 */
+  private goalTokensAccum = 0;
+  /** goal 完成推断定时器：注入回合收尾后若 goal 仍 active 且一段时间无新 init 到达，
+   *  推断 Stop hook 判断已完成，emit goal complete（看门狗兜底，优先结构化信号）。 */
+  private goalCompletionTimer: NodeJS.Timeout | undefined;
+  /** /goal 首回合待认领：命令已发 stdin、回合 init 未到。期间 prompt() 串行等待
+   * （防 stream-json stdin 交错污染）；init 认领或 8s 超时/dispose 时清除。 */
+  private goalCommandPending = false;
+  /** goal 首回合认领等待链：init 落定（true）/ 超时或 dispose（false）兑现。 */
+  private goalCommandWaiters: Array<(claimed: boolean) => void> = [];
+  /** stop-hook-error 公告节流：每个 goal 生命周期只公告一次（setGoal/resume 复位）。 */
+  private goalHookWarned = false;
+  /** Stop hook 在本 goal 生命周期内报过错：完成推断看门狗的「无续跑 = 判完成」
+   *  前提不再成立（没续跑是评估挂了，不是判 yes）—— 超时落 blocked 而非 complete。
+   *  续跑 init 到达（机制仍工作）与 setGoal/resume/dispose 时复位。 */
+  private goalHookBroken = false;
+  /** pause 防死循环升级 clear 的延迟落笔标记：interrupt 掐掉当前续跑回合，
+   *  待其收尾、引擎空闲后由 finishTurn 补发 /goal clear（此刻写 stdin 不与
+   *  任何回合交错；控制面 clear 亦会复位本标记）。 */
+  private goalEscalationClear = false;
+  /** 引擎空闲等待链：setGoal/controlGoal（斜杠命令写 stdin 面）等待
+   *  prompt/注入/goal 首回合/内部命令全部落定再动笔 —— 与 prompt() 的
+   *  串行化同一互斥约定（stream-json stdin 交错两条 user 消息会污染回合）。
+   *  finishTurn / sendInternalCommand / settleGoalCommand / dispose 兑现。 */
+  private engineIdleWaiters: Array<() => void> = [];
+  /** stdin 写互斥：waitEngineQuiesce 通过后才持有；prompt/setGoal/controlGoal
+   *  写入 user/斜杠命令后释放，之后由 promptActive/goalCommandPending/
+   *  internalCommandDone 等状态继续挡住后来者（防并发调用同时通过空闲检查）。 */
+  private engineStdinBusy = false;
 
   constructor(
     private readonly opts: ClaudeAdapterOptions,
@@ -308,6 +346,13 @@ export class ClaudeAdapter implements EngineAdapter {
       this.sessionId = randomUUID();
       this.ownSessionId = true;
     }
+    // 版本门：/goal 斜杠命令（含 Stop hook 续跑语义）仅 2.1.0+ 版本支持。
+    // 旧版本将实例方法置 undefined 遮蔽原型实现；能力快照（!!adapter.setGoal）自动 false，
+    // UI 走「不支持」提示路径，不误报能力。探测失败默认放行（不剥夺能力）。
+    if (!claudeSupportsGoalCommand(opts.cliEntry)) {
+      this.setGoal = undefined as unknown as ClaudeAdapter['setGoal'];
+      this.controlGoal = undefined as unknown as ClaudeAdapter['controlGoal'];
+    }
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -318,6 +363,8 @@ export class ClaudeAdapter implements EngineAdapter {
     // 常驻进程 spawn 后立即 idle；session_id 由首个 init 事件回填。
     // 静态下发模型/权限模式列表（Claude 无独立的运行时枚举事件）。
     this.announceMeta();
+    // goal 内存态无回放面：重建/续接时主动冲残留 GoalBar（防旧快照悬空）。
+    this.emit({ type: 'goal.update', goal: null });
     this.emit({ type: 'session.status', status: 'idle' });
     this.started = true;
     return { engineSessionId: this.sessionId };
@@ -490,6 +537,7 @@ export class ClaudeAdapter implements EngineAdapter {
       this.internalCommandDone();
       this.internalCommandDone = undefined;
     }
+    this.settleGoalCommand(false);
     for (const card of this.subagentCards.values()) {
       if (card.pending) clearTimeout(card.pending);
     }
@@ -501,6 +549,17 @@ export class ClaudeAdapter implements EngineAdapter {
     this.pendingClose.clear();
     if (this.agentSettleTimer) clearTimeout(this.agentSettleTimer);
     this.agentSettleTimer = undefined;
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    // goal 内存态清零（dispose = 会话销毁，不 emit null —— 会话已消失，渲染层不关心）。
+    this.goal = null;
+    this.goalAccumMs = 0;
+    this.goalResumedAt = 0;
+    this.goalTokensAccum = 0;
+    this.goalPauseRequested = false;
+    this.goalInterruptCount = 0;
+    this.goalHookWarned = false;
+    this.goalHookBroken = false;
     // 后台挂起账本清账（不广播 —— 会话已销毁，无需自愈渲染层）。
     this.clearPendingTimer();
     this.bgAlive = 0;
@@ -511,10 +570,10 @@ export class ClaudeAdapter implements EngineAdapter {
     this.heldDurationMs = 0;
     this.turnHeld = false;
     this.injectedTurnActive = false;
-    if (this.injectedTurnDone) {
-      this.injectedTurnDone();
-      this.injectedTurnDone = undefined;
-    }
+    this.goalEscalationClear = false;
+    this.engineStdinBusy = false;
+    // 兑现互斥等待链（等待方复查 disposed 自行抛出，不再滞留）。
+    this.settleEngineIdleWaiters();
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
   }
@@ -523,50 +582,48 @@ export class ClaudeAdapter implements EngineAdapter {
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     if (this.disposed) throw new Error('claude session disposed');
-    // 并发防护：stream-json stdin 交错两条 user 消息会污染进行中的回合
-    //（正常路径不会触发 —— UI busy 禁用 + 排队机制；双保险）。
+    // 并发防护：stream-json stdin 交错两条 user 消息会污染进行中的回合。
+    // promptActive 直接拒绝（自动化安全门已有同语义）；注入回合 / goal 首回合 /
+    // 内部斜杠命令则串行等待。waitEngineQuiesce(true) 每次醒来都会重查
+    // promptActive —— 等待期间若已有别的 prompt 开跑，仍按在途回合拒绝。
     if (this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
-    // 注入回合（后台子代理完成通知驱动的引擎自发回合）进行中：等它收尾再发 ——
-    // 与上方并发防护同理，stream-json stdin 交错会污染进行中的回合。
-    if (this.injectedTurnActive) {
-      await new Promise<void>((resolve) => {
-        const prev = this.injectedTurnDone;
-        this.injectedTurnDone = () => {
-          prev?.();
-          resolve();
-        };
-      });
-      if (this.disposed) throw new Error('claude session disposed');
-      if (this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
-    }
-    if (!this.child) this.spawnProcess();
-    // effort 热切：Claude 的思考档是运行时斜杠命令 `/effort <level>`
-    // （非 control 协议，非 spawn 旗标 —— scripts/probe-claude-effort.mjs 实测）。
-    // 仅在与已生效档不同时，先发一条内部静默 /effort 回合再跑正文。
-    if (effort && CLAUDE_EFFORTS.includes(effort) && effort !== this.appliedEffort) {
-      await this.applyEffort(effort);
-    }
+    await this.waitEngineQuiesce(true);
+    try {
+      if (!this.child) this.spawnProcess();
+      // effort 热切：Claude 的思考档是运行时斜杠命令 `/effort <level>`
+      // （非 control 协议，非 spawn 旗标 —— scripts/probe-claude-effort.mjs 实测）。
+      // 仅在与已生效档不同时，先发一条内部静默 /effort 回合再跑正文。
+      if (effort && CLAUDE_EFFORTS.includes(effort) && effort !== this.appliedEffort) {
+        await this.applyEffort(effort);
+      }
 
-    // /compact 命令回合（compact() 触发或用户手输）：标 background 收尾，
-    // 防 chatStore 拿旧 usage 重复触发自动压缩；引擎 auto-compact 在普通
-    // 回合内部发生，不走这里。
-    this.compactPromptActive = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
-    this.compactStatusSeen = false;
-    const turnId = ++this.turnId;
-    this.promptActive = true;
-    this.turnOutputChars = 0;
-    this.toolCallSeen.clear();
-    this.emit({ type: 'turn.started', turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+      // /compact 命令回合（compact() 触发或用户手输）：标 background 收尾，
+      // 防 chatStore 拿旧 usage 重复触发自动压缩；引擎 auto-compact 在普通
+      // 回合内部发生，不走这里。
+      this.compactPromptActive = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
+      this.compactStatusSeen = false;
+      const turnId = ++this.turnId;
+      this.promptActive = true;
+      // 新回合开跑：goal 完成推断窗口作废（引擎在活动，不是静默完成）。
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.turnOutputChars = 0;
+      this.toolCallSeen.clear();
+      this.emit({ type: 'turn.started', turnId });
+      this.emit({ type: 'session.status', status: 'running' });
 
-    // 组装 user 消息内容块：文本 + 附件（图片走 image 块，其余走文本引用）。
-    const content = this.buildUserContent(text, attachments);
-    this.send({ type: 'user', message: { role: 'user', content } });
+      // 组装 user 消息内容块：文本 + 附件（图片走 image 块，其余走文本引用）。
+      const content = this.buildUserContent(text, attachments);
+      this.send({ type: 'user', message: { role: 'user', content } });
 
-    // 若在 turn 开跑前用户已点停止，立刻补发 interrupt。
-    if (this.cancelRequested) {
-      this.cancelRequested = false;
-      this.sendInterrupt();
+      // 若在 turn 开跑前用户已点停止，立刻补发 interrupt。
+      if (this.cancelRequested) {
+        this.cancelRequested = false;
+        this.sendInterrupt();
+      }
+    } finally {
+      // 释放 stdin 写互斥：此后 promptActive=true 会继续挡住其他 writer。
+      this.releaseEngineStdin();
     }
 
     await new Promise<void>((resolve) => {
@@ -641,6 +698,9 @@ export class ClaudeAdapter implements EngineAdapter {
         settled = true;
         this.internalCommandDone = undefined;
         resolve();
+        // /effort 也是斜杠 user 消息：完成时唤醒 stdin 互斥等待者（与
+        // sendInternalCommand 对齐；否则等 /effort 的人要拖到整个回合结束）。
+        this.settleEngineIdleWaiters();
       };
       this.internalCommandDone = done;
       this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
@@ -706,6 +766,273 @@ export class ClaudeAdapter implements EngineAdapter {
       await this.prompt('/compact');
     } finally {
       this.compactTurnActive = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ goal
+
+  /** Goal 模式：发 `/goal <objective>` 静默命令，进入 Stop hook 续跑模式。
+   *  复用 internalCommandDone 通道（与 /effort 同款），不泄露流式输出。
+   *  Replace 语义对齐 codex/kimi：先 clear 旧 goal、再 set 新 goal。
+   *  不强停进行中回合（对齐 codex/kimi：setGoal 是线程级元数据操作，与回合正交）。 */
+  async setGoal(objective: string): Promise<void> {
+    const text = objective.trim();
+    if (!text) throw new Error(L('goal 目标不能为空', 'Goal objective must not be empty'));
+    if (this.disposed) throw new Error('claude session disposed');
+    // stdin 互斥：等 prompt/注入/goal 首回合/内部命令全部落定再动笔 ——
+    // /goal 斜杠命令是 user 消息，回合进行中交错写出会污染回合（prompt()
+    // 同款约定；「不强停进行中回合」语义保留：等待 ≠ 打断）。
+    await this.waitEngineQuiesce();
+    try {
+      // 旧 goal 的完成推断看门狗随 replace 一并作废：定时器回调只看
+      // status==='active'，不校验 objective —— 残留 timer 会在窗口剩余时间内
+      // 把新 goal 误判 complete/blocked（代际污染）。
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.goalEscalationClear = false;
+      // replace 语义：先 clear（emit null），再 set 新目标。
+      if (this.goal) {
+        this.goal = null;
+        this.goalAccumMs = 0;
+        this.goalResumedAt = 0;
+        this.goalTokensAccum = 0;
+        this.goalPauseRequested = false;
+        this.goalInterruptCount = 0;
+        // 静默发送 /goal clear（2.1.234 二进制文案实锤清空语法是 /goal clear；
+        // 无参 /goal 只是查询，不清空）。clear 回合无正文诉求，走静默通道。
+        await this.sendInternalCommand('/goal clear');
+      }
+      // 建立新 goal 快照（本地持有，CLI 无推送面）。
+      this.goal = { objective: text, status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
+      this.goalAccumMs = 0;
+      this.goalResumedAt = Date.now();
+      this.goalTokensAccum = 0;
+      this.goalPauseRequested = false;
+      this.goalInterruptCount = 0;
+      this.goalHookWarned = false;
+      this.goalHookBroken = false;
+      this.emitGoalUpdate();
+      // /goal 设置回合是真实工作回合（设完立即开工产出回答，2.1.234 实测）——
+      // 不能走 internalCommandDone 静默通道（会吞掉首回合正文与 turn 生命周期，
+      // 表现为「发出后无响应、无执行中状态、无停止按钮」）。标 goalCommandPending，
+      // 其 init 到达时按注入回合开回合（正文流式可见、running/停止按钮生效）；
+      // prompt() 在落定前串行等待，防 stdin 交错。
+      this.goalCommandPending = true;
+      this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/goal ${text}` }] } });
+    } finally {
+      // 释放 stdin 写权：goalCommandPending 已置位，后来者会继续等待。
+      this.releaseEngineStdin();
+    }
+    const claimed = await new Promise<boolean>((resolve) => {
+      this.goalCommandWaiters.push(resolve);
+      // 兜底：init 始终不到（进程异常/旧版不消费 /goal）→ 8s 超时按失败公告。
+      const timer = setTimeout(() => this.settleGoalCommand(false), 8_000);
+      timer.unref?.();
+    });
+    if (!claimed && this.goal?.status === 'active' && this.goal.objective === text) {
+      const msg = L('目标命令未被引擎消费（8s 无回合开始）', 'Goal command was not consumed by the engine (no turn started within 8s)');
+      compatAudit.record('claude', 'rejected-method', '/goal set', msg);
+      log.warn('engine.claude', '/goal command not claimed by a turn');
+      this.goal = { ...this.goal, status: 'blocked' };
+      this.emitGoalUpdate();
+      this.emit({
+        type: 'system.notice',
+        turnId: -1,
+        text: L(
+          `⚠ 设置目标失败：${msg}。请检查 claude CLI 版本是否支持 /goal 命令。`,
+          `⚠ Failed to set goal: ${msg}. Please check if your claude CLI version supports the /goal command.`,
+        ),
+      });
+    }
+  }
+
+  /** Goal 控制：pause（本地标记，续跑 init 起点 interrupt）/ resume / clear。 */
+  async controlGoal(action: GoalControlAction): Promise<void> {
+    if (!this.goal) return;
+    if (action === 'pause') {
+      // pause = 本地置标记：下个 goal 续跑 init 到达时 interrupt 掐断。
+      // 生效延迟到下个续跑 init 起点（GoalBar tooltip 可注明）。
+      this.goalPauseRequested = true;
+      this.goalInterruptCount = 0;
+      // 暂停时完成推断看门狗作废：回调只认 active，留着不 fire，但 resume 会
+      // 把 status 拉回 active、旧 timer 复活误判 —— 所有 goal 状态迁移统一清。
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.stopGoalClock();
+      this.goal = { ...this.goal, status: 'paused', timeUsedSeconds: this.goalTimeSeconds() };
+      this.emitGoalUpdate();
+      return;
+    }
+    if (action === 'resume') {
+      this.goalPauseRequested = false;
+      this.goalInterruptCount = 0;
+      this.goalHookWarned = false;
+      this.goalHookBroken = false;
+      // 暂停前武装的旧看门狗作废（见 pause 注释）；后续回合 result 重新武装。
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+      this.goal = { ...this.goal, status: 'active' };
+      this.goalResumedAt = Date.now();
+      this.emitGoalUpdate();
+      return;
+    }
+    // clear
+    this.goal = null;
+    this.goalAccumMs = 0;
+    this.goalResumedAt = 0;
+    this.goalTokensAccum = 0;
+    this.goalPauseRequested = false;
+    this.goalInterruptCount = 0;
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.goalEscalationClear = false;
+    this.emitGoalUpdate();
+    // 通知 CLI 清空 goal（2.1.234 实锤语法 /goal clear；无参 /goal 只是查询）。
+    // /goal clear 同为 user 消息：等引擎空闲再写 stdin（prompt() 同款互斥），
+    // 防「先停再清」路径 interrupt 尚未收尾时交错污染旧回合。
+    try {
+      await this.waitEngineQuiesce();
+      try {
+        await this.sendInternalCommand('/goal clear');
+      } finally {
+        this.releaseEngineStdin();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      compatAudit.record('claude', 'rejected-method', '/goal clear', msg);
+    }
+  }
+
+  /** goal 计时停止（pause/clear）。 */
+  private stopGoalClock(): void {
+    this.goalAccumMs += this.goalResumedAt ? Date.now() - this.goalResumedAt : 0;
+    this.goalResumedAt = 0;
+  }
+
+  /** goal 已用秒数（累计 + 本轮活跃时长）。 */
+  private goalTimeSeconds(): number {
+    const ms = this.goalAccumMs + (this.goalResumedAt ? Date.now() - this.goalResumedAt : 0);
+    return Math.round(ms / 1000);
+  }
+
+  /** 发 goal.update 事件（goal 状态变更时调用）。 */
+  private emitGoalUpdate(): void {
+    if (this.disposed) return;
+    this.emit({ type: 'goal.update', goal: this.goal ? { ...this.goal } : null });
+  }
+
+  /** 兑现 goal 首回合认领等待链：init 落定（true）/ 8s 超时或 dispose（false）。
+   *  认领失败时空窗期停止记账（cancelRequested）一并作废 —— 该 stop 语义
+   *  已由「goal 降级 blocked」兑现，残账会让下一普通回合一开跑就被补发
+   *  interrupt 误杀。 */
+  private settleGoalCommand(claimed: boolean): void {
+    if (!this.goalCommandPending && this.goalCommandWaiters.length === 0) return;
+    this.goalCommandPending = false;
+    if (!claimed) this.cancelRequested = false;
+    const waiters = this.goalCommandWaiters;
+    this.goalCommandWaiters = [];
+    for (const w of waiters) w(claimed);
+    this.settleEngineIdleWaiters();
+  }
+
+  /** 等待引擎完全空闲并**预留** stdin 写权。
+   *
+   *  仅检查空闲不够：两个并发 setGoal 可能都在对方写入 goalCommandPending
+   *  之前通过检查，随后同时写 `/goal`（实测两条 user 消息都落进 stdin）。
+   *  因此通过检查时必须同步置 engineStdinBusy；调用方写完并设置好后续状态
+   * （promptActive / goalCommandPending / internalCommandDone）后 release。
+   *
+   *  promptMode=true 时每次醒来重查 promptActive：等待期间若已有别的 prompt
+   *  开跑，prompt 仍按「回合进行中」拒绝，不自动排到该回合之后。 */
+  private async waitEngineQuiesce(promptMode = false): Promise<void> {
+    for (;;) {
+      if (this.disposed) throw new Error('claude session disposed');
+      if (promptMode && this.promptActive) throw new Error(L('回合进行中，无法发送', 'Turn in flight — cannot send'));
+      if (!this.engineStdinBusy && !this.promptActive && !this.injectedTurnActive && !this.goalCommandPending && !this.internalCommandDone) {
+        this.engineStdinBusy = true;
+        return;
+      }
+      await new Promise<void>((resolve) => this.engineIdleWaiters.push(resolve));
+    }
+  }
+
+  /** 释放 stdin 写权并唤醒等待者（等待方在循环里复查完整条件）。 */
+  private releaseEngineStdin(): void {
+    if (!this.engineStdinBusy) return;
+    this.engineStdinBusy = false;
+    this.settleEngineIdleWaiters();
+  }
+
+  /** 唤醒所有等待引擎空闲的调用方（回合/命令收尾点调用，等待方循环复查条件）。 */
+  private settleEngineIdleWaiters(): void {
+    const ws = this.engineIdleWaiters;
+    this.engineIdleWaiters = [];
+    for (const w of ws) w();
+  }
+
+  /** 内部静默命令（通用版，对齐 applyEffort）：发斜杠命令回合，
+   *  不泄露流式输出，等 result 到达兑现（8s 超时防旧版悬挂）。 */
+  private sendInternalCommand(cmd: string): Promise<void> {
+    if (!this.child || this.disposed) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      const done = (): void => {
+        if (settled) return;
+        settled = true;
+        this.internalCommandDone = undefined;
+        resolve();
+        this.settleEngineIdleWaiters();
+      };
+      this.internalCommandDone = done;
+      this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: cmd }] } });
+      const timer = setTimeout(done, 8_000);
+      timer.unref?.();
+    });
+  }
+
+  /** goal 续跑 init 处理：pause 标记 → interrupt 掐断（防死循环：3 次后升级 clear）。 */
+  private handleGoalContinuationInit(): void {
+    if (!this.goal || this.goal.status !== 'active') return; // 已 clear/complete，当普通注入回合
+    // 新续跑 init 到达：清完成推断定时器（引擎还在跑，尚未完成）；
+    // 续跑真的发生 = Stop hook 机制仍在工作，复位故障记账。
+    clearTimeout(this.goalCompletionTimer);
+    this.goalCompletionTimer = undefined;
+    this.goalHookBroken = false;
+    // 续跑 init 到达：更新 goal 用量快照（本地累计）。
+    this.goal = {
+      ...this.goal,
+      tokensUsed: this.goalTokensAccum,
+      timeUsedSeconds: this.goalTimeSeconds(),
+    };
+    this.emitGoalUpdate();
+    if (this.goalPauseRequested) {
+      this.goalInterruptCount++;
+      if (this.goalInterruptCount >= 3) {
+        // 防死循环：连续 3 次 interrupt 仍自起 → 升级 clear goal + 系统公告。
+        log.warn('engine.claude', 'goal pause interrupt loop — escalating to clear', { count: this.goalInterruptCount });
+        this.goal = null;
+        this.goalAccumMs = 0;
+        this.goalResumedAt = 0;
+        this.goalPauseRequested = false;
+        this.goalInterruptCount = 0;
+        this.emitGoalUpdate();
+        this.emit({
+          type: 'system.notice',
+          turnId: -1,
+          text: L(
+            '⚠ 暂停无法生效，已自动清空目标（引擎 Stop hook 持续续跑）。',
+            '⚠ Pause could not take effect — goal has been cleared (engine Stop hook kept restarting).',
+          ),
+        });
+        // 发 /goal clear 让 CLI 侧也感知（尽力而为）—— 但此刻续跑回合刚起，
+        // 直接写 stdin 会与该回合交错污染（prompt() 同款互斥约定）：先 interrupt
+        // 掐掉本轮，标记延迟落笔，等回合收尾、引擎空闲后由 finishTurn 补发。
+        this.sendInterrupt();
+        this.goalEscalationClear = true;
+      } else {
+        // 掐断本轮续跑回合。
+        this.sendInterrupt();
+      }
     }
   }
 
@@ -808,7 +1135,16 @@ export class ClaudeAdapter implements EngineAdapter {
       // 回合首到达（启动/重连后无 prompt 不会自发 init —— _probe-init-timing.mjs
       // 实测 15s 空等零事件），故空闲期（非 prompt 回合、非内部静默命令）且已有过
       // 真实回合（turnId>0，排掉极个别版本可能的启动 init）的 init = 注入回合开始。
-      if (!this.promptActive && !this.internalCommandDone && !this.injectedTurnActive && this.turnId > 0) {
+      if (!this.promptActive && !this.internalCommandDone && !this.injectedTurnActive && (this.turnId > 0 || this.goalCommandPending)) {
+        // /goal 首回合（goalCommandPending，turnId 可能仍为 0）：认领兑现等待链，
+        // 同样按注入回合开回合 —— 首回合是真实工作回合（正文流式可见）。
+        this.settleGoalCommand(true);
+        // goal 活跃时：idle init = goal 续跑回合开始 → 先处理 pause/防死循环逻辑，再开回合。
+        // pendingCont>0 的 init 是后台任务完成后的汇报注入回合（task_notification 驱动，
+        // beginInjectedTurn 会认领 pending）—— 不是 goal 续跑：不据此复位 stop-hook
+        // 故障记账（否则坏 hook 会被无关汇报回合误清，看门狗误判 complete）、
+        // 也不对它做 pause 掐断（掐掉的是汇报回合，续跑暂停顺延到下一轮）。
+        if (this.goal?.status === 'active' && this.pendingCont === 0) this.handleGoalContinuationInit();
         this.beginInjectedTurn();
       } else if (this.turnHeld) {
         // 挂起回合内的 init = 注入接续回合开始（其播报合并进主回合收尾、不另起
@@ -929,7 +1265,28 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // task_updated / background_tasks_changed：进度已由
     // parent_tool_use_id 转发事件覆盖（更细），这些快照类事件无增量价值，忽略。
-    // system/status / thinking_tokens / notification 等 — 无 UI 影响。
+    if (subtype === 'notification') {
+      // goal 自动续跑由 Stop hook 评估驱动；hook 报错 = 续跑机制失效（评估小模型
+      // 不被代理支持 / 用户自配 Stop hook 故障都会走这个通知）。goal 活跃期每个
+      // 生命周期公告一次（setGoal/resume 复位节流标记），并留 compat 账。
+      if (ev.key === 'stop-hook-error' && this.goal?.status === 'active') {
+        // 机制性故障记账（不受公告节流影响）：完成推断看门狗据此改判 blocked。
+        this.goalHookBroken = true;
+        if (this.goalHookWarned) return;
+        this.goalHookWarned = true;
+        log.warn('engine.claude', 'stop hook error while goal active — continuation may not work');
+        this.emit({
+          type: 'system.notice',
+          turnId: -1,
+          text: L(
+            '⚠ 引擎 Stop hook 报错，目标的自动续跑可能失效（常见于评估小模型不被当前代理支持）。',
+            '⚠ Engine Stop hook error — automatic goal continuation may not work (often the evaluator model is unsupported by the proxy).',
+          ),
+        });
+      }
+      return;
+    }
+    // system/status / thinking_tokens 等 — 无 UI 影响。
   }
 
   /** compact_boundary 到达时把压缩后的占用回灌到应用层 ContextRing。
@@ -968,6 +1325,11 @@ export class ClaudeAdapter implements EngineAdapter {
     const turnId = ++this.turnId;
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
+    // 回合开跑前用户已点停止（goal 首回合认领前的空窗）：补发 interrupt（对齐 prompt()）。
+    if (this.cancelRequested) {
+      this.cancelRequested = false;
+      this.sendInterrupt();
+    }
   }
 
   /** 后台子代理终态（2.1.220 实测：status=completed/failed/stopped，summary =
@@ -1368,13 +1730,31 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /** stream_event：Anthropic SSE 原始块。只取增量 delta 做流式展示（子代理转发的
    *  delta 聚到对应 Task 卡进度行，不进主正文流），
-   *  完整块（assistant/user）另走 handleMessage（工具调用/最终文本）。 */
+   *  完整块（assistant/user）另走 handleMessage（工具调用/最终文本）。
+   *  另从 message_start/message_delta 提取单次 usage（ContextRing 口径，见下）。 */
   private handleStreamEvent(event: Record<string, unknown> | undefined, subagentId?: string): void {
     if (!event) return;
     // 内部 /effort 等静默命令进行中：不泄露其流式输出。
     if (this.internalCommandDone) return;
     const turnId = this.turnId;
     const etype = String(event.type ?? '');
+    // 单次上下文占用提取：官方 API 的 usage 在 message_start（message_delta 只补
+    // output）；MiniMax 等 Anthropic 兼容端点相反 —— message_start 恒 0，全部 usage
+    // 在流末 message_delta（2026-08-19 实测。此形态下 CLI 转发的 assistant 快照
+    // usage 恒 0，只认快照会让 lastApiInputTokens 永不更新，result 兜底成回合
+    // 累计值把 ContextRing 撑到 180% 假红）。两处都取、>0 才更新，天然兼容两种
+    // 端点；子代理调用是独立上下文，不混入主线程占用。
+    if (!subagentId && (etype === 'message_start' || etype === 'message_delta')) {
+      const su = (etype === 'message_start'
+        ? (event.message as Record<string, unknown> | undefined)?.usage
+        : event.usage) as Record<string, unknown> | undefined;
+      const input = num(su?.input_tokens) ?? 0;
+      const cacheRead = num(su?.cache_read_input_tokens) ?? 0;
+      const cacheCreate = num(su?.cache_creation_input_tokens) ?? 0;
+      if (input + cacheRead + cacheCreate > 0) {
+        this.lastApiInputTokens = input + cacheRead + cacheCreate;
+      }
+    }
     if (etype !== 'content_block_delta') return; // start/stop/message_* 由完整块覆盖
     const delta = event.delta as Record<string, unknown> | undefined;
     if (!delta) return;
@@ -1928,6 +2308,8 @@ export class ClaudeAdapter implements EngineAdapter {
       this.internalCommandDone();
       return;
     }
+    // /goal 首回合 result 先于 init 认领到达的极端时序：认领防 8s 超时误报失败。
+    if (this.goalCommandPending) this.settleGoalCommand(true);
     const turnId = this.turnId;
     const isError = ev.is_error === true;
     const subtype = String(ev.subtype ?? '');
@@ -1974,6 +2356,10 @@ export class ClaudeAdapter implements EngineAdapter {
       });
     }
     this.lastUsage = usage;
+    // goal 活跃时：累计本回合 token 用量（本地账，非引擎原生口径）。
+    if (this.goal?.status === 'active' && (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) > 0) {
+      this.goalTokensAccum += (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+    }
     const durationMs = num(ev.duration_ms);
     // 后台异步 Agent 仍在跑：回合不判终 —— 2.1.220 实测主线程 result 在 Agent 运行
     // 期照常到达（CLI 不扣留），但此刻收尾会让「等 subagent 汇总」的回合提前出现
@@ -2078,6 +2464,7 @@ export class ClaudeAdapter implements EngineAdapter {
     // 无进行中回合（含注入回合）—— 已被 dispose/cancel 兑现过，勿重复收尾。
     if (!this.promptActive && !this.turnDone && !this.injectedTurnActive) return;
     const injected = this.injectedTurnActive;
+    const compacting = this.compactPromptActive;
     this.injectedTurnActive = false;
     const finalUsage = usage ?? this.lastUsage ?? (this.turnOutputChars ? { outputTokens: estimateTokens(this.turnOutputChars), approx: true } : undefined);
     this.emit({
@@ -2085,9 +2472,18 @@ export class ClaudeAdapter implements EngineAdapter {
       turnId: this.turnId,
       stopReason,
       // compact 回合收尾时该标记仍为 true（下方才重置）→ 渲染层据此补发队列。
-      // 注入回合标 'task'（对齐 omp 异步任务结果注入回合）：不弹「任务完成」通知、
-      // 不触自动压缩，但排队消息照常补发。
-      backgroundKind: this.compactPromptActive ? 'compact' : injected ? 'task' : undefined,
+      // 注入回合 + goal 活跃续跑：不置 backgroundKind（引擎还会自起下一轮，不补发队列）；
+      // 注入回合 + goal 已 pause/clear/complete 或普通注入回合：置 'task' 或 'goal-idle'
+      // 让渲染层补发排队消息（引擎不再自起）。
+      backgroundKind: this.compactPromptActive
+        ? 'compact'
+        : injected
+          ? this.goal?.status === 'active'
+            ? undefined           // goal 活跃续跑，引擎还会自起，不补发队列
+            : this.goal != null
+              ? 'goal-idle'       // goal 存在但非 active（paused/complete/…），防滞留
+              : 'task'            // 普通注入回合
+          : undefined,
       // 注入回合的主线程汇报（子代理结论汇总）是用户可见回答 —— 出统计行
       // （对齐 goal 续跑口径），否则正文没有复制/token 行。
       showStats: injected ? true : undefined,
@@ -2101,10 +2497,68 @@ export class ClaudeAdapter implements EngineAdapter {
     // 注入回合没有 prompt() 的 turnDone 回调（status idle 与队列放行在此补齐）。
     if (injected && !this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     if (this.turnDone) this.turnDone();
-    // 放行在注入回合期间串行等待的 prompt（防 stdin 交错污染）。
-    const injectedDone = this.injectedTurnDone;
-    this.injectedTurnDone = undefined;
-    injectedDone?.();
+    // goal 完成推断：任何干净收尾的回合（prompt/注入，含 goal 首回合；排除
+    // compact 命令回合与 error/interrupted —— 命令回合不触发 Stop hook 评估）
+    // 后 goal 仍 active → 可能是 Stop hook 判完成后不再自起（CLI 不推 goal
+    // 完成事件）。武装一段静默窗口（30s，与 INIT_TIMEOUT_MS 级别相当）：
+    // 新 init 到达（下一轮续跑）或新 prompt 回合开跑清定时器；超时无活动推断完成。
+    if (!compacting && stopReason !== 'error' && stopReason !== 'interrupted' && this.goal?.status === 'active' && !this.disposed) {
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = setTimeout(() => {
+        this.goalCompletionTimer = undefined;
+        if (this.goal?.status !== 'active' || this.disposed) return;
+        // Stop hook 报过错：「无续跑」是评估挂了而非判完成 —— 落 blocked（诚实
+        // 停在中途），绝不误报 complete；公告说明后续动作（清除后可普通消息推进）。
+        if (this.goalHookBroken) {
+          log.warn('engine.claude', 'goal stalled — stop hook broken, marking blocked (not complete)', {
+            objective: this.goal.objective,
+            tokensAccum: this.goalTokensAccum,
+          });
+          this.stopGoalClock();
+          this.goal = {
+            ...this.goal,
+            status: 'blocked',
+            tokensUsed: this.goalTokensAccum,
+            timeUsedSeconds: this.goalTimeSeconds(),
+          };
+          this.emitGoalUpdate();
+          this.emit({
+            type: 'system.notice',
+            turnId: -1,
+            text: L(
+              '⚠ 目标停在中途（非完成）：Stop hook 报错导致自动续跑失效。可清除目标后以普通消息继续推进。',
+              '⚠ Goal stalled mid-way (not complete): Stop hook error disabled automatic continuation. Clear the goal and continue with a normal message.',
+            ),
+          });
+          return;
+        }
+        // 推断完成：Stop hook 判 yes → 引擎不再自起。
+        log.info('engine.claude', 'goal inferred complete (no continuation turn within window)', {
+          objective: this.goal.objective,
+          tokensAccum: this.goalTokensAccum,
+        });
+        this.stopGoalClock();
+        this.goal = {
+          ...this.goal,
+          status: 'complete',
+          tokensUsed: this.goalTokensAccum,
+          timeUsedSeconds: this.goalTimeSeconds(),
+        };
+        this.emitGoalUpdate();
+      }, 30_000);
+      this.goalCompletionTimer.unref?.();
+    } else if (this.goalCompletionTimer) {
+      // 非 goal 续跑回合（或 goal 已非 active）：清推断定时器。
+      clearTimeout(this.goalCompletionTimer);
+      this.goalCompletionTimer = undefined;
+    }
+    // 回合已收尾、引擎空闲：兑现 setGoal/controlGoal 的互斥等待，并补发
+    // pause 防死循环升级 clear 的延迟落笔（此刻写 stdin 不与任何回合交错）。
+    this.settleEngineIdleWaiters();
+    if (this.goalEscalationClear) {
+      this.goalEscalationClear = false;
+      void this.sendInternalCommand('/goal clear').catch(() => undefined);
+    }
   }
 
   /** 首次拿到 session_id 时回填 engineSessionId（供续接与持久化）。 */
