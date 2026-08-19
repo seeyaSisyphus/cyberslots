@@ -38,7 +38,7 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { SessionCreateRequest, OpenerAvailability } from '@shared/ipc';
+import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
@@ -297,10 +297,16 @@ interface ChatState {
   /** 主进程直写 settings 后的重拉（skill 管理操作等不经过 saveSettings 的写路径）。 */
   refreshSettings(): Promise<void>;
   addWorkspace(name: string, folders: string[]): Promise<WorkspaceInfo>;
-  updateWorkspace(ws: WorkspaceInfo): Promise<void>;
+  /** 重命名工作区实体；目录集合不可再编辑（会话 slot 是唯一变更入口）。 */
+  updateWorkspace(id: string, name: string): Promise<void>;
   removeWorkspace(id: string): Promise<void>;
-  /** Project → Workspace 升级：建工作区并把同 cwd 会话挂进去。 */
-  convertProjectToWorkspace(cwd: string, name: string, folders: string[]): Promise<void>;
+  /**
+   * 会话级工作区变更：members 为期望完整目录集合（slot 顺序）。
+   * 返回 ambiguous 时表示同集合存在多个工作区实体，调用方需让用户选择后重试。
+   */
+  sessionWorkspaceUpdate(sessionId: string, members: string[] | undefined, opts?: { activeCwd?: string; workspaceId?: string }): Promise<{ ambiguous?: WorkspaceInfo[]; deferred?: boolean } | undefined>;
+  /** 切换会话 active cwd（相对路径基准）。 */
+  setSessionActiveRoot(sessionId: string, cwd: string): Promise<void>;
   createSession(req: SessionCreateRequest): Promise<void>;
   selectSession(id: string, opts?: { restoreRace?: boolean }): void;
   /** 系统通知点击 → 定位到该会话（主进程 session:activate 推送）。 */
@@ -1257,32 +1263,47 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async addWorkspace(name, folders) {
-    const ws: WorkspaceInfo = { id: crypto.randomUUID(), name, folders, createdAt: Date.now() };
-    await get().saveSettings({ workspaces: [...(get().settings?.workspaces ?? []), ws] });
-    return ws;
+    const res = await window.cyberslots.workspaceCreate({ name, folders });
+    set({ settings: res.settings });
+    return res.workspace;
   },
 
-  async updateWorkspace(ws) {
-    const workspaces = (get().settings?.workspaces ?? []).map((w) => (w.id === ws.id ? ws : w));
-    await get().saveSettings({ workspaces });
-    // 目录集可能变了 — 让引擎在下一条消息前获知最新根目录列表。
-    await window.cyberslots.workspaceAnnounce(ws.id);
-  },
-
-  async convertProjectToWorkspace(cwd, name, folders) {
-    const ws = await get().addWorkspace(name, folders);
-    await window.cyberslots.sessionAssignWorkspace(cwd, ws.id);
-    await window.cyberslots.workspaceAnnounce(ws.id);
-    set((s) => ({
-      sessions: s.sessions.map((m) =>
-        !m.workspaceId && m.chatMode === 'work' && m.cwd === cwd ? { ...m, workspaceId: ws.id } : m,
-      ),
-    }));
+  async updateWorkspace(id, name) {
+    const res = await window.cyberslots.workspaceRename(id, name);
+    set({ settings: res.settings });
   },
 
   async removeWorkspace(id) {
-    const workspaces = (get().settings?.workspaces ?? []).filter((w) => w.id !== id);
-    await get().saveSettings({ workspaces });
+    const settings = await window.cyberslots.workspaceRemove(id);
+    set({ settings });
+  },
+
+  async sessionWorkspaceUpdate(sessionId, members, opts) {
+    const req: SessionWorkspaceUpdateRequest = {
+      sessionId,
+      members,
+      activeCwd: opts?.activeCwd,
+      workspaceId: opts?.workspaceId,
+    };
+    const res = await window.cyberslots.sessionWorkspaceUpdate(req);
+    // 新根未过信任门：弹现有 workspaceTrust 确认，确认后重试同一动作。
+    if (res.untrusted) {
+      useTrustStore.getState().requestTrust({
+        engine: res.untrusted.engine,
+        cwd: res.untrusted.cwd,
+        resume: () => void get().sessionWorkspaceUpdate(sessionId, members, opts),
+      });
+      return { deferred: true };
+    }
+    set((s) => ({
+      settings: res.settings,
+      sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, ...res.meta } : m)),
+    }));
+    return res.ambiguous ? { ambiguous: res.ambiguous } : undefined;
+  },
+
+  async setSessionActiveRoot(sessionId, cwd) {
+    await get().sessionWorkspaceUpdate(sessionId, undefined, { activeCwd: cwd });
   },
 
   async createSession(req) {

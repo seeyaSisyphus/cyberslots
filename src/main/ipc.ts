@@ -6,7 +6,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { join } from 'node:path';
 
-import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
@@ -218,11 +218,15 @@ export function registerIpc(
   handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
     sessions.setPinned(sessionId, pinned),
   );
-  handle(IPC.sessionAssignWorkspace, (_e, cwd: string, workspaceId: string) =>
-    sessions.assignWorkspace(cwd, workspaceId),
+  handle(IPC.workspaceCreate, (_e, req: WorkspaceCreateRequest) =>
+    sessions.workspaceCreate(req),
   );
-  handle(IPC.workspaceAnnounce, (_e, workspaceId: string) =>
-    sessions.announceWorkspaceFolders(workspaceId),
+  handle(IPC.workspaceRename, (_e, id: string, name: string) =>
+    sessions.workspaceRename(id, name),
+  );
+  handle(IPC.workspaceRemove, (_e, id: string) => sessions.workspaceRemove(id));
+  handle(IPC.sessionWorkspaceUpdate, (_e, req: SessionWorkspaceUpdateRequest) =>
+    sessions.sessionWorkspaceUpdate(req),
   );
 
   handle(IPC.settingsGet, () => settings.get());

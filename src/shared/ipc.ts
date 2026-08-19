@@ -40,6 +40,7 @@ import type {
   UsageStatsResult,
   VisionTestResult,
   WindowAppearance,
+  WorkspaceInfo,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
@@ -81,8 +82,10 @@ export const IPC = {
   sessionMarkRead: 'session:mark-read',
   sessionSetArchived: 'session:set-archived',
   sessionSetPinned: 'session:set-pinned',
-  sessionAssignWorkspace: 'session:assign-workspace',
-  workspaceAnnounce: 'workspace:announce',
+  workspaceCreate: 'workspace:create',
+  workspaceRename: 'workspace:rename',
+  workspaceRemove: 'workspace:remove',
+  sessionWorkspaceUpdate: 'session:workspace-update',
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
   /** 视觉 MCP 配置连通性测试（内置 1x1 图片走一遍真实转写）。 */
@@ -310,6 +313,49 @@ export interface SessionCreateRequest {
   /** 赛马角色会话：所属 RaceGroup id（侧栏隐藏标记）。 */
   raceId?: string;
 }
+
+
+
+/** 新建/重命名工作区实体（目录集合创建后不可编辑）。 */
+export interface WorkspaceCreateRequest {
+  name?: string;
+  /** 至少 2 个绝对路径；主进程会 realpath 规范化并拒绝嵌套根。 */
+  folders: string[];
+}
+
+
+
+export interface WorkspaceCreateResult {
+  workspace: WorkspaceInfo;
+  settings: AppSettings;
+  reused: boolean;
+}
+
+
+
+/** 会话级工作区唯一变更入口：members = 期望完整目录集合（slot 顺序）。 */
+export interface SessionWorkspaceUpdateRequest {
+  sessionId: string;
+  /** 省略 = 只切换 active / 保持当前目录集合。 */
+  members?: string[];
+  /** 切 active cwd；省略 = 当前 cwd 仍在集合内则保留，否则取成员首项。 */
+  activeCwd?: string;
+  /** 同集合存在多个工作区实体时，用户选择后重试传入。 */
+  workspaceId?: string;
+}
+
+
+
+export interface SessionWorkspaceUpdateResult {
+  meta: SessionMeta;
+  settings: AppSettings;
+  /** 同集合命中多个工作区实体，调用方让用户选择后携带 workspaceId 重试。 */
+  ambiguous?: WorkspaceInfo[];
+  /** 新增/切换目录未过 trust 门；UI 弹 trust 确认后原参数重试。 */
+  untrusted?: { engine: EngineId; cwd: string };
+}
+
+
 
 export interface SessionPromptRequest {
   sessionId: string;
@@ -699,10 +745,14 @@ export interface CyberSlotsApi {
   sessionSetArchived(sessionId: string, archived: boolean): Promise<void>;
   /** 固定/取消固定：置顶到侧栏「固定对话」分组（纯展示态，不碰引擎进程）。 */
   sessionSetPinned(sessionId: string, pinned: boolean): Promise<void>;
-  /** 把某个 Project（按 cwd 分组）的会话挂到工作区下（Project → Workspace 升级）。 */
-  sessionAssignWorkspace(cwd: string, workspaceId: string): Promise<void>;
-  /** 工作区目录集变化后，向其会话注入一次性目录公告前缀。 */
-  workspaceAnnounce(workspaceId: string): Promise<void>;
+  /** 新建命名工作区（同目录集合自动复用既有实体）。 */
+  workspaceCreate(req: WorkspaceCreateRequest): Promise<WorkspaceCreateResult>;
+  /** 重命名工作区实体；目录集合不可编辑。 */
+  workspaceRename(id: string, name: string): Promise<WorkspaceCreateResult>;
+  /** 从侧栏移除工作区实体；已绑定会话保留 workspaceRoots 快照继续工作。 */
+  workspaceRemove(id: string): Promise<AppSettings>;
+  /** 会话级工作区唯一变更入口（增删目录 / 切换 active / 绑定实体）。 */
+  sessionWorkspaceUpdate(req: SessionWorkspaceUpdateRequest): Promise<SessionWorkspaceUpdateResult>;
   settingsGet(): Promise<AppSettings>;
   settingsSet(patch: Partial<AppSettings>): Promise<AppSettings>;
   /** 视觉 MCP「测试连接」：验证 baseUrl/apiKey/model 配置可用（不传图）。 */
