@@ -1,0 +1,36 @@
+# Shared WSL/Windows checkout rules.
+# Text files are stored as LF in Git. Source/docs force LF in the worktree on
+# both platforms so WSL (/mnt/d) and Windows see identical bytes and stop
+# reporting the same files as modified just because of CRLF differences.
+* text=auto
+
+# Source / docs / config — LF on checkout everywhere.
+*.ts   text eol=lf
+*.tsx  text eol=lf
+*.js   text eol=lf
+*.mjs  text eol=lf
+*.cjs  text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+*.css  text eol=lf
+*.html text eol=lf
+*.yml  text eol=lf
+*.txt  text eol=lf
+*.svg  text eol=lf
+*.py   text eol=lf
+*.cs   text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.npmrc text eol=lf
+
+# Windows-native scripts stay CRLF on checkout.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files are never converted.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
