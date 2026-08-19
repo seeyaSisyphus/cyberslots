@@ -10,8 +10,8 @@
  * 分别持久化），详情面板填满当前 panelWidth 的剩余空间，总 dock 宽不变，
  * 对话区不被挤压。关闭详情后左侧栏宽恢复到 panelWidth（= treeWidth prop）。
  *
- * files/changes 切到其他 tab 时本组件保持挂载（hidden），因此已打开的
- * 文件预览/编辑（含未保存草稿）与 diff 状态都能在切回时保留。
+ * files/changes 切到其他 tab 或会话时组件可能卸载；已打开的文件预览/编辑
+ * （含未保存草稿）与 diff 状态保存在 chatStore 的会话级视图台账中，切回时恢复。
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -83,6 +83,8 @@ interface Props {
   onRefreshChanges: () => void;
   /** 新开终端 tab（文件树右键「通过终端打开」）。 */
   onAddTerminal?: (cwd: string) => void;
+  /** 详情视图打开/关闭时通知 RightDock 额外加宽 dock（给预览更多空间）。 */
+  onPreviewOpen?: (open: boolean) => void;
   /** 非 files/changes tab 时隐藏但保持挂载（保留预览/编辑与 diff 状态）。 */
   hidden?: boolean;
 }
@@ -91,12 +93,15 @@ export type PanelTab = 'files' | 'changes';
 
 // 变更清单改由主进程台账（ChangeTracker）驱动，条目类型 = SessionChangeEntry。
 
-export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, treeWidth, hidden = false, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal }: Props): JSX.Element {
-  const [openFile, setOpenFile] = useState<string | null>(null);
-  const [openFileLine, setOpenFileLine] = useState<number | undefined>(undefined);
+export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, treeWidth, hidden = false, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal, onPreviewOpen }: Props): JSX.Element {
+  // 文件预览 / 变更 diff 的打开状态提升到 chatStore（按会话隔离）：
+  // 切到其他 tab、折叠 dock、切到其他对话再回来时，视图与明细原样恢复。
+  const workspaceView = useChatStore((s) => s.workspaceViews[sessionId]);
+  const setWorkspaceView = useChatStore((s) => s.setWorkspaceView);
+  const openFile = workspaceView?.file ?? null;
   // external = 编辑工具卡点击打开的 diff：文件可能尚未进变更清单（拉取延迟），
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
-  const [openDiff, setOpenDiff] = useState<{ path: string; external: boolean; accepted?: boolean } | null>(null);
+  const openDiff = workspaceView?.diff ?? null;
 
   // 预览打开时文件树 / 变更清单的收窄宽度（分别持久化，中间把手按当前 tab 调整对应项）。
   const [treePreviewWidth, setTreePreviewWidth] = useState<number>(readTreeMiniWidth);
@@ -109,9 +114,14 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const treeDrag = useRef<{ startX: number; startW: number } | null>(null);
 
   // files / changes 各自只显示自己的详情视图；状态分别保留，切回时恢复。
-  const filePreviewPath = tab === 'files' ? openFile : null;
+  const filePreview = tab === 'files' ? openFile : null;
   const activeDiff = tab === 'changes' ? openDiff : null;
-  const hasPreview = !!(filePreviewPath || activeDiff);
+  const hasPreview = !!(filePreview || activeDiff);
+
+  // 详情打开时让 RightDock 额外加宽面板（PREVIEW_BONUS），关闭时恢复。
+  useEffect(() => {
+    onPreviewOpen?.(hasPreview);
+  }, [hasPreview, onPreviewOpen]);
 
   const paneMin = tab === 'files' ? TREE_MINI_MIN : CHANGES_MINI_MIN;
   const paneMax = tab === 'files' ? TREE_MINI_MAX : CHANGES_MINI_MAX;
@@ -133,25 +143,28 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const pendingPreview = useChatStore((s) => s.pendingFilePreview[sessionId]);
   useEffect(() => {
     if (!pendingPreview) return;
-    setOpenFile(pendingPreview.path);
-    setOpenFileLine(pendingPreview.line);
+    setWorkspaceView(sessionId, { file: { path: pendingPreview.path, ...(pendingPreview.line ? { line: pendingPreview.line } : {}) } });
     useChatStore.setState((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: undefined } }));
-  }, [pendingPreview, sessionId]);
+  }, [pendingPreview, sessionId, setWorkspaceView]);
 
   // 编辑工具卡点击信号：打开该文件的变更 diff 并消费清除（同上，ChatView
   // 只开 changes tab）；同时触发清单重取，让该文件尽快进列表/徽标。
   const pendingChange = useChatStore((s) => s.pendingChangePreview[sessionId]);
   useEffect(() => {
     if (!pendingChange) return;
-    setOpenDiff({ path: pendingChange.path, external: true });
+    setWorkspaceView(sessionId, { diff: { path: pendingChange.path, external: true } });
     useChatStore.setState((s) => ({ pendingChangePreview: { ...s.pendingChangePreview, [sessionId]: undefined } }));
     onRefreshChanges();
-  }, [pendingChange, sessionId, onRefreshChanges]);
+  }, [pendingChange, sessionId, setWorkspaceView, onRefreshChanges]);
 
   // 文件被回退/接受后从清单消失 → 关掉其 diff 视图（仅清单内打开的）。
   useEffect(() => {
-    if (openDiff && !openDiff.external && !changes.some((c) => c.path === openDiff.path)) setOpenDiff(null);
-  }, [changes, openDiff]);
+    // 刚重挂载时清单可能还在拉取中，等首包落地再判断，避免误关恢复出来的 diff。
+    if (changesLoading) return;
+    if (openDiff && !openDiff.external && !changes.some((c) => c.path === openDiff.path)) {
+      setWorkspaceView(sessionId, { diff: null });
+    }
+  }, [changes, changesLoading, openDiff, sessionId, setWorkspaceView]);
 
   // 预览刷新信号：工具调用数（AI 流式编辑）+ 会话状态（回合边界，捕获
   // shell 改动）+ 回退 nonce（磁盘被写回）任一变化 → FilePreview 重读盘。
@@ -163,7 +176,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     return `${n}|${st}`;
   });
   // 树中只高亮 files tab 自己打开的文件；changes tab 的 diff 不污染文件树高亮。
-  const activePath = tab === 'files' ? openFile : (openDiff?.path ?? null);
+  const activePath = tab === 'files' ? (openFile?.path ?? null) : (openDiff?.path ?? null);
 
   // 会话级精准回退：conflicts = 与其他会话改动交织、无法只撤销本会话部分的
   // 文件（主进程已跳过、未动盘），ChangesList 横幅只作说明，可关闭。
@@ -185,7 +198,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel`}
           style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
         >
-          <FilePreview path={openFile} root={ownerRoot(openFile, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFileLine} hidden={hidden || tab !== 'files'} onClose={() => setOpenFile(null)} />
+          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFile.line} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
         </aside>
       )}
       {openDiff && (
@@ -200,8 +213,8 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             canRevert={!openDiff.accepted}
             root={ownerRoot(openDiff.path, roots)}
             showRootName={roots.length > 1}
-            onClose={() => setOpenDiff(null)}
-            onRevert={() => doRevert(openDiff.path, false, () => setOpenDiff(null))}
+            onClose={() => setWorkspaceView(sessionId, { diff: null })}
+            onRevert={() => doRevert(openDiff.path, false, () => setWorkspaceView(sessionId, { diff: null }))}
           />
         </aside>
       )}
@@ -243,7 +256,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             （FileTree/ChangesList 本就随三元切换卸载重挂，动画不引入额外状态损失） */}
         <div key={tab} className="panel-in h-full min-h-0">
           {tab === 'files' ? (
-            <FileTree roots={roots} activeRoot={activeRoot ?? roots[0] ?? ''} activePath={activePath} onOpenFile={(p) => { setOpenFile(p); setOpenFileLine(undefined); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
+            <FileTree roots={roots} activeRoot={activeRoot ?? roots[0] ?? ''} activePath={activePath} onOpenFile={(p) => { setWorkspaceView(sessionId, { file: { path: p } }); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
           ) : (
             <ChangesList
               changes={changes}
@@ -254,7 +267,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               onRevert={(path) => doRevert(path)}
               onDismissConflicts={() => setRevertConflicts([])}
               onOpen={(p, accepted) => {
-                setOpenDiff({ path: p, external: false, accepted });
+                setWorkspaceView(sessionId, { diff: { path: p, external: false, accepted } });
               }}
               onRefresh={onRefreshChanges}
               detailOpen={hasPreview}

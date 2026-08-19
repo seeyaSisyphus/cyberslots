@@ -21,7 +21,7 @@ import { tags } from '@lezer/highlight';
 import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, WrapText, X } from 'lucide-react';
 
 import type { GitBaseContent } from '@shared/ipc';
-import { useChatStore } from '../../store/chatStore';
+import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useT } from '../../i18n';
@@ -879,6 +879,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const [loadingFull, setLoadingFull] = useState(false);
   /** 已读全量的大文件：reload 同步也要读全量，避免被截断文本顶掉。 */
   const fullLoadedRef = useRef(false);
+  /** 当前 state 已经归属的 path；防止切文件那一帧把上一文件的草稿写进新 path。 */
+  const loadedPathRef = useRef<string | null>(null);
   /** 非文本文件（图片/二进制）：reload 同步跳过（不能当文本读盘）。 */
   const nonTextRef = useRef(false);
 
@@ -917,6 +919,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const fileName = useMemo(() => path.split(/[\\/]/).pop() ?? path, [path]);
   const draftRef = useRef(draft);
   draftRef.current = draft;
+  const textRef = useRef(text);
+  textRef.current = text;
+  const sessionPathRef = useRef({ sessionId, path });
+  sessionPathRef.current = { sessionId, path };
   // 始终持有最新标记表：CodeMirror StateField 的 create/update 从 ref 读取，
   // 避免扩展重建与 React 渲染的时序竞态。
   // 行级变更标记：随 git 基准 / 草稿实时重算（未保存编辑也参与，效果同 VS Code）。
@@ -959,21 +965,31 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   }, [fileName]);
 
   useEffect(() => {
-    setText(null);
+    let alive = true;
+    const persisted: FilePreviewViewState | undefined =
+      useChatStore.getState().filePreviewViews[sessionId]?.[path];
+    const restoreDirty =
+      persisted?.draft !== undefined &&
+      persisted.baseline !== undefined &&
+      persisted.draft !== persisted.baseline;
+
+    // 任何一次 path 变更都先作废旧快照归属，待新文件内容真正读回后再恢复写入。
+    loadedPathRef.current = null;
     setError(null);
     setConflict(null);
     setImageUrl(null);
     setBinary(false);
     setLoadingFull(false);
-    fullLoadedRef.current = false;
-    nonTextRef.current = false;
     setFindOpen(false);
     setFindQuery('');
     setFindCase(false);
     setFindWord(false);
     setFindRegex(false);
     setFindIndex(0);
+    fullLoadedRef.current = persisted?.full === true;
+    nonTextRef.current = false;
     const e = path.split(/[.]/).pop()?.toLowerCase() ?? '';
+    const fallbackMode = e === 'md' || e === 'markdown' ? 'preview' : 'source';
     // 图片：走 data URL 直接渲染；读不出来（非真图片/损坏）落回二进制提示。
     if (IMG_EXTS.has(e)) {
       nonTextRef.current = true;
@@ -981,13 +997,38 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       setMode('preview');
       window.cyberslots
         .attachmentDataUrl(path)
-        .then((url) => (url ? setImageUrl(url) : setBinary(true)))
-        .catch(() => setBinary(true));
-      return;
+        .then((url) => {
+          if (!alive) return;
+          if (url) setImageUrl(url);
+          else setBinary(true);
+        })
+        .catch(() => {
+          if (alive) setBinary(true);
+        });
+      return () => {
+        alive = false;
+      };
+    }
+    if (restoreDirty && persisted) {
+      // 切会话/折叠 dock 后重挂载：先用快照恢复编辑视图（草稿 + 磁盘基线），
+      // 不让异步读盘把未保存内容顶掉；读盘后仅做冲突检测。
+      setText(persisted.baseline ?? '');
+      setDraft(persisted.draft ?? '');
+      setMode('edit');
+      setTruncated(false);
+      setExt(e);
+      loadedPathRef.current = path;
+    } else {
+      setText(null);
+      setDraft('');
+      setTruncated(false);
+      setExt(e);
+      setMode(persisted?.mode ?? fallbackMode);
     }
     window.cyberslots
-      .fsRead(path)
+      .fsRead(path, fullLoadedRef.current)
       .then((f) => {
+        if (!alive) return;
         // 二进制探测：首 8KB 含 NUL 即判二进制（UTF-16 文本也会命中——
         // 本就按 UTF-8 读，与其乱码不如明示不可编辑）。
         if (f.text.slice(0, 8192).includes('\0')) {
@@ -998,14 +1039,39 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           setMode('source');
           return;
         }
+        if (restoreDirty) {
+          setExt(f.ext);
+          setTruncated(f.truncated);
+          // 离开期间磁盘被外部修改：保留草稿并提示冲突，由用户选择保留哪版。
+          if (f.text !== (persisted?.baseline ?? '')) setConflict(f.text);
+          return;
+        }
+        loadedPathRef.current = path;
         setText(f.text);
         setDraft(f.text);
         setTruncated(f.truncated);
         setExt(f.ext);
-        setMode(f.ext === 'md' || f.ext === 'markdown' ? 'preview' : 'source');
+        setMode(persisted?.mode ?? fallbackMode);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
-  }, [path]);
+      .catch((e) => {
+        if (alive) setError(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [path, sessionId]);
+
+  // 把当前已加载文件的干净视图快照写入 chatStore。loadedPathRef 兜住 path 切换帧：
+  // 那一帧 path 已变但 text/draft 还属于上一个文件，不能张冠李戴。
+  // dirty 快照由 handleChange 在击键时同步写（最新击键不丢），这里只负责模式/读盘状态。
+  useEffect(() => {
+    if (text === null || imageUrl || binary || loadedPathRef.current !== path) return;
+    if (draft !== text) return;
+    useChatStore.getState().setFilePreviewView(sessionId, path, {
+      mode,
+      ...(fullLoadedRef.current ? { full: true } : {}),
+    });
+  }, [sessionId, path, mode, draft, text, imageUrl, binary]);
 
   // AI 改动/回退后重新读盘 — 实时同步预览。编辑模式不覆盖未保存草稿；
   // 首渲染跳过（交由上面的 [path] 效果加载）。
@@ -1036,6 +1102,11 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   /** 有未保存改动（草稿 ≠ 最近一次读盘/保存的内容）。字符串比较先比长度，开销可忽略。 */
   const dirty = text !== null && draft !== text;
 
+  /** 显式关闭文件：同步摘掉快照，避免丢弃/保存并关闭后旧草稿又复活。 */
+  const clearPersistedView = useCallback(() => {
+    useChatStore.getState().setFilePreviewView(sessionId, path, undefined);
+  }, [sessionId, path]);
+
   /** 保存；无改动时短路不写盘。返回是否成功（供「保存并关闭」决定是否真的关）。 */
   const save = useCallback(async (): Promise<boolean> => {
     if (draft === text) return true;
@@ -1046,6 +1117,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       setText(draft);
       setConflict(null);
       setMode(isMd ? 'preview' : 'source');
+      // 先同步清掉 dirty 快照，再让 React 状态落地；即使保存后立刻切会话，
+      // 回来也不会把已保存内容误当未保存草稿恢复。
+      useChatStore.getState().setFilePreviewView(sessionId, path, {
+        mode: isMd ? 'preview' : 'source',
+        ...(fullLoadedRef.current ? { full: true } : {}),
+      });
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -1053,7 +1130,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     } finally {
       setSaving(false);
     }
-  }, [draft, isMd, path, root, text]);
+  }, [draft, isMd, path, root, sessionId, text]);
 
   // keymap 引用最新 save，但不随每次输入重建扩展（避免编辑器频繁重配置）。
   const saveRef = useRef(save);
@@ -1298,7 +1375,19 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   // 稳定回调：@uiw/react-codemirror 的 reconfigure 依赖这些 prop 的引用，
   // 每次渲染传新函数会触发整套扩展重建（折叠状态被抖掉）。
-  const handleChange = useCallback((v: string) => setDraft(v), []);
+  // 顺手同步写 chatStore：即使输入后立刻切会话/折叠 dock，最新一次击键
+  // 也不会因 React effect 尚未提交而丢失。
+  const handleChange = useCallback((v: string) => {
+    setDraft(v);
+    const { sessionId: sid, path: p } = sessionPathRef.current;
+    if (loadedPathRef.current !== p || textRef.current === null) return;
+    useChatStore.getState().setFilePreviewView(sid, p, {
+      mode: 'edit',
+      draft: v,
+      baseline: textRef.current,
+      ...(fullLoadedRef.current ? { full: true } : {}),
+    });
+  }, []);
   const handleUpdate = useCallback(
     (vu: ViewUpdate) => {
       if (vu.selectionSet || vu.docChanged) updateStat(vu.view);
@@ -1368,7 +1457,16 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             </>
           ))}
         <OpenInMenu path={path} />
-        <IconBtn title={t('close')} onClick={() => (dirty ? setUnsavedAsk('close') : onClose())}>
+        <IconBtn
+          title={t('close')}
+          onClick={() => {
+            if (dirty) setUnsavedAsk('close');
+            else {
+              clearPersistedView();
+              onClose();
+            }
+          }}
+        >
           <X size={13} />
         </IconBtn>
       </div>
@@ -1510,10 +1608,16 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           const v = unsavedAsk;
           setUnsavedAsk(null);
           if (v === 'close') {
+            clearPersistedView();
             onClose();
           } else {
             setDraft(text ?? ''); // 放弃修改：草稿回滚到已存内容
             setMode(isMd ? 'preview' : 'source');
+            // 同步清掉 dirty 快照，防止随后立即切会话又复活已放弃的草稿。
+            useChatStore.getState().setFilePreviewView(sessionId, path, {
+              mode: isMd ? 'preview' : 'source',
+              ...(fullLoadedRef.current ? { full: true } : {}),
+            });
           }
         }}
         onSaveConfirm={() => {
@@ -1523,8 +1627,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               setUnsavedAsk(null); // 保存失败：关弹窗露出编辑器顶部的错误条，草稿保留
               return;
             }
-            if (v === 'close') onClose();
-            else setUnsavedAsk(null); // exit：save 成功已自行切回查看态
+            if (v === 'close') {
+              clearPersistedView();
+              onClose();
+            } else {
+              setUnsavedAsk(null); // exit：save 成功已自行切回查看态
+            }
           });
         }}
       />

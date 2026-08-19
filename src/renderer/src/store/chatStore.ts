@@ -203,6 +203,10 @@ interface ChatState {
   sidebarReveal: { sessionId: string; nonce: number } | null;
   /** 会话 → 右侧 dock 的打开状态与当前 tab（纯内存；切会话保留，重启不保留）。 */
   rightPanels: Record<string, RightPanelState | undefined>;
+  /** 会话 → WorkspacePanel 的文件预览 / 变更 diff 明细视图（纯内存；切会话保留）。 */
+  workspaceViews: Record<string, WorkspacePanelView | undefined>;
+  /** 会话 → 路径 → 文件预览视图快照（模式 / 未保存草稿；纯内存；切会话保留）。 */
+  filePreviewViews: Record<string, Record<string, FilePreviewViewState | undefined> | undefined>;
   /** 主会话 → 右侧 sidechat 分支会话 id 列表（支持多个分支 tab）。 */
   sidechats: Record<string, string[] | undefined>;
   /** 主会话 → 右侧内嵌终端 tab 列表（多实例，cwd 可选不同工作区根目录）。 */
@@ -335,6 +339,10 @@ interface ChatState {
   requestSidebarReveal(sessionId: string): void;
   /** 更新某会话右侧 dock 状态（只写补丁，保留未提及字段）。 */
   setRightPanel(sessionId: string, patch: Partial<RightPanelState>): void;
+  /** 更新某会话 WorkspacePanel 的视图状态（只写补丁，保留未提及字段）。 */
+  setWorkspaceView(sessionId: string, patch: Partial<WorkspacePanelView>): void;
+  /** 保存/清除某会话下某路径的文件预览视图快照。 */
+  setFilePreviewView(sessionId: string, path: string, view: FilePreviewViewState | undefined): void;
   setPlanPreview(sessionId: string, messageId: string | undefined): void;
   /** 收起授权卡暂不答复（引擎继续等待），底部待批复条可恢复。 */
   snoozeDecision(sessionId: string, requestId: string): void;
@@ -1000,6 +1008,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dockFocusSidebar: null,
   sidebarReveal: null,
   rightPanels: {},
+  workspaceViews: {},
+  filePreviewViews: {},
   sidechats: {},
   terminals: {},
   planPreview: {},
@@ -1637,6 +1647,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
         [sessionId]: { open: false, activeTab: 'files', ...s.rightPanels[sessionId], ...patch },
       },
     }));
+  },
+
+  setWorkspaceView(sessionId, patch) {
+    set((s) => {
+      const prev = s.workspaceViews[sessionId];
+      const next: WorkspacePanelView = { file: null, diff: null, ...prev, ...patch };
+      return { workspaceViews: { ...s.workspaceViews, [sessionId]: next } };
+    });
+  },
+
+  setFilePreviewView(sessionId, path, view) {
+    set((s) => {
+      const byPath = { ...(s.filePreviewViews[sessionId] ?? {}) };
+      if (view === undefined) delete byPath[path];
+      else byPath[path] = view;
+      const filePreviewViews = { ...s.filePreviewViews };
+      if (Object.keys(byPath).length === 0) delete filePreviewViews[sessionId];
+      else filePreviewViews[sessionId] = byPath;
+      return { filePreviewViews };
+    });
   },
 
   setPlanPreview(sessionId, messageId) {
@@ -2749,6 +2779,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const busy =
         meta?.status === 'running' ||
         meta?.status === 'starting' ||
+        get().sending[id] ||
+        get().dispatching[id] ||
         Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceActive(g));
       if (busy) return;
     }
@@ -2780,6 +2812,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
       terminals: { ...s.terminals, [id]: undefined },
       rightPanels: { ...s.rightPanels, [id]: undefined },
+      workspaceViews: Object.fromEntries(Object.entries(s.workspaceViews).filter(([k]) => k !== id)),
+      filePreviewViews: Object.fromEntries(Object.entries(s.filePreviewViews).filter(([k]) => k !== id)),
       goals: { ...s.goals, [id]: undefined },
       efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
       queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
