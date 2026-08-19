@@ -150,7 +150,7 @@ type Mode = 'preview' | 'source' | 'edit';
 /** 编辑模式 CodeMirror 主题：底色交给容器，行号/光标/选区跟随主题变量，
  *  token 色取 --code-*（与预览模式 .hljs 同一色板）。 */
 const CM_THEME = EditorView.theme({
-  '&': { height: '100%', fontSize: '12px', backgroundColor: 'transparent', color: 'var(--ink)' },
+  '&': { height: '100%', fontSize: '13px', backgroundColor: 'transparent', color: 'var(--ink)' },
   '.cm-scroller': { fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace', lineHeight: '20px' },
   // 上下 padding 与预览态 <pre class="py-2"> (8px) 对齐，水平 padding 与预览态 <div class="px-3"> (12px) 对齐。
   // 编辑态若 padding 大于预览态，切到编辑模式后内容会向右下「挪」一点，跟预览态对不齐。
@@ -1325,7 +1325,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     <div data-file-preview-ready={!hidden && text !== null && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-3 pb-1 pt-2">
         {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
-        <span className="min-w-0 flex-1 font-mono text-[11.5px] text-ink-soft">
+        <span className="min-w-0 flex-1 font-mono text-[12.5px] text-ink">
           <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
         </span>
         {gitBase?.status && (
@@ -1457,13 +1457,13 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
                 {/* Sticky scroll：缩进父链吸附在顶部（VS Code 同款语义），点击行跳转；
                     横向 transform 与编辑器 scrollLeft 同步，paddingLeft 对齐代码区左缘。 */}
                 {sticky.length > 0 && (
-                  <div className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/70 bg-bg-input/95 backdrop-blur-sm">
+                  <div className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/70 bg-bg-input">
                     {sticky.map((s) => (
                       <Tip content={`L${s.ln}`}>
                         <button
                           key={s.ln}
                           onClick={() => jumpToLine(s.ln)}
-                          className="block h-5 w-full overflow-hidden text-left font-mono text-[12px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                          className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
                         >
                           <span className="inline-block whitespace-pre" style={{ paddingLeft: stickyPad, transform: `translateX(${-stickyX}px)` }}>
                             {s.text}
@@ -1475,7 +1475,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
                 )}
                 {/* 状态栏浮在内容底部（不占 flex 高度），与预览态内容区上下沿对齐，
                     避免切换 mode 后内容相对位置跳动。 */}
-                <EditorStatusBar className="absolute bottom-0 left-0 right-0 z-10 border-t border-line/70 bg-bg-panel/85 backdrop-blur-sm" stat={stat} ext={ext} gitBase={gitBase} />
+                <EditorStatusBar className="absolute bottom-0 left-0 right-0 z-10 border-t border-line/70 bg-bg-panel" stat={stat} ext={ext} gitBase={gitBase} />
               </div>
             </div>
           ) : isMd && mode === 'preview' ? (
@@ -1903,14 +1903,14 @@ function NumberedSource({
   return (
     <div
       ref={rootRef}
-      className="relative flex w-max min-w-full font-mono text-[12px] leading-5"
+      className="relative flex w-max min-w-full font-mono text-[13px] leading-5"
       onMouseUp={evalSelection}
       onKeyUp={(e) => {
         // 键盘 Shift+方向键选择也能触发。
         if (e.shiftKey) evalSelection();
       }}
     >
-      <div className="sticky left-0 z-10 shrink-0 select-none bg-bg-panel pb-2 pt-2 text-right text-ink-faint/70">
+      <div className="sticky left-0 z-10 shrink-0 select-none bg-bg-panel pb-2 pt-2 text-right text-ink-faint">
         {topSpacer > 0 && <div style={{ height: topSpacer }} />}
         {slice.map((r) => {
           if (r.kind === 'fold') {
@@ -2130,7 +2130,7 @@ function EditorStatusBar({
           ? 'text-err'
           : 'text-info';
   return (
-    <div className={`flex items-center gap-3 border-t border-line bg-bg-panel/40 px-3 py-[3px] font-mono text-[10.5px] text-ink-faint ${className ?? ''}`}>
+    <div className={`flex items-center gap-3 border-t border-line bg-bg-panel px-3 py-[3px] font-mono text-[10.5px] text-ink-faint ${className ?? ''}`}>
       <span className="tabular-nums">{t('fpLnCol', { ln: stat.line, col: stat.col })}</span>
       {stat.selLen > 0 && <span className="tabular-nums">{t('fpSelected', { n: stat.selLen })}</span>}
       <span className="ml-auto">{ext ? ext.toUpperCase() : t('fpPlainText')}</span>

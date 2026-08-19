@@ -182,7 +182,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。 */}
       {openFile && (
         <aside
-          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30`}
+          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel`}
           style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
         >
           <FilePreview path={openFile} root={ownerRoot(openFile, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFileLine} hidden={hidden || tab !== 'files'} onClose={() => setOpenFile(null)} />
@@ -190,7 +190,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
       )}
       {openDiff && (
         <aside
-          className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel/30`}
+          className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel`}
           style={tab === 'changes' ? { width: effectivePreviewWidth } : undefined}
         >
           <DiffView
@@ -236,7 +236,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           这里不设 width transition：详情挂载瞬间若左栏仍在过渡，总宽会短暂超过
           panelWidth，把中间对话区挤动一下再弹回（用户可见跳变）。 */}
       <aside
-        className="flex min-h-0 min-w-0 shrink-0 flex-col bg-bg-panel/60"
+        className="flex min-h-0 min-w-0 shrink-0 flex-col bg-bg-panel"
         style={{ width: effectiveTreeWidth }}
       >
         {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画

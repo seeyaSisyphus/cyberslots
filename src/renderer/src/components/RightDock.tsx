@@ -290,7 +290,7 @@ export default function RightDock({
   }, [tabsKey]);
 
   return (
-    <div className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-bg-panel/60">
+    <div className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-bg-panel">
       {/* 左缘拖拽把手 — 始终控制全局面板宽度（所有 tab 共享） */}
       <div
         onPointerDown={(e) => {

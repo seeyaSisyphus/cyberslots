@@ -326,7 +326,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
     // 未裁剪宽，主进程会把原生 WCV 摆到对话区上方（网页/panel 看似 z-index 不同）。
-    <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel/60 transition-[width] duration-200 ease-out" style={{ width }}>
+    <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel transition-[width] duration-200 ease-out" style={{ width }}>
       {/* tab 条（V1.5 §4 多 tab；弹出态不显示——popup 只承载弹出时的活动 tab） */}
       {hasView && !popped && (
         <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-1">

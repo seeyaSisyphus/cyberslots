@@ -331,7 +331,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
           ? fileStatusColor(fileCode)
           : dirChanged
             ? 'text-warn/85'
-            : 'text-ink-soft';
+            : 'text-ink';
       // 搜索模式下包含匹配后代的目录自动展开。
       const isExpanded = n.dir && (expanded.has(n.path) || (filteredPaths !== null && filteredPaths.has(n.path)));
       return (

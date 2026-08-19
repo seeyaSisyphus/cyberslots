@@ -99,7 +99,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   };
 
   return (
-    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel/50" style={{ width }}>
+    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel" style={{ width }}>
       <div
         ref={scrollRef}
         onScroll={() => {

@@ -359,7 +359,7 @@ export default function PlanDocPanel({
   // ── Render ───────────────────────────────────────────────────
 
   return (
-    <aside ref={panelRef} className="panel-in relative flex min-h-0 shrink flex-col bg-bg-panel/50" style={{ width }}>
+    <aside ref={panelRef} className="panel-in relative flex min-h-0 shrink flex-col bg-bg-panel" style={{ width }}>
       {/* ── Header ── */}
       <div className="flex shrink-0 items-center gap-2 px-3 pb-1.5 pt-2.5">
         <NotebookText size={14} className="shrink-0 text-accent" />
