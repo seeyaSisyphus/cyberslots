@@ -2140,7 +2140,11 @@ export class BrowserService {
       if (shot.width > 0 && shot.height > 0) {
         let vp = page.viewportSize();
         if (!vp || !vp.width || !vp.height) {
-          const inner = (await page.evaluate('window.innerWidth + "," + window.innerHeight').catch(() => '')) as string;
+          const inner = (await withTimeout(
+            page.evaluate('window.innerWidth + "," + window.innerHeight'),
+            BUILTIN_CDP_PROBE_TIMEOUT_MS,
+            'viewport query timed out',
+          ).catch(() => '')) as string;
           const parts = inner.split(',').map(Number);
           if (parts.length === 2 && parts[0]! > 0 && parts[1]! > 0) vp = { width: parts[0]!, height: parts[1]! };
         }
