@@ -5,6 +5,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Image as ImageIcon, X } from 'lucide-react';
 
 import { useT } from '../i18n';
@@ -125,7 +126,7 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
 
   if (!mounted || !lastSrc.current) return null;
   const leaving = stage === 'leaving';
-  return (
+  return createPortal(
     <div
       className={`fixed inset-0 z-50 flex items-center justify-center bg-black/60 ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={onClose}
@@ -170,6 +171,7 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
           />
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

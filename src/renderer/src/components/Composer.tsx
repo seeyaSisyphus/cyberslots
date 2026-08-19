@@ -806,10 +806,19 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       try {
         const node = JSON.parse(rawNode) as { name: string; path: string; dir: boolean };
         if (!node.dir && IMAGE_RE.test(node.path)) {
-          // 工作区图片 → 图片附件（无 File 对象，缩略图用图标占位）。
-          setAttachments((prev) =>
-            prev.some((a) => a.path === node.path) ? prev : [...prev, { path: node.path, name: node.name, isImage: true }],
-          );
+          // 工作区图片 → 图片附件（无 File 对象，缩略图用图标占位；
+          // 异步读盘加载预览 data URL，同 restorePaths）。
+          if (!attachments.some((a) => a.path === node.path)) {
+            setAttachments((prev) =>
+              prev.some((a) => a.path === node.path) ? prev : [...prev, { path: node.path, name: node.name, isImage: true }],
+            );
+            window.cyberslots.attachmentDataUrl(node.path).then((dataUrl) => {
+              if (!dataUrl) return;
+              setAttachments((prev) =>
+                prev.map((a) => (a.path === node.path && !a.preview ? { ...a, preview: dataUrl } : a)),
+              );
+            });
+          }
         } else {
           // 工作区文件/文件夹 → 行内胶囊插到光标处（与文本同一行）。
           insertFileChips([{ name: node.name, path: node.path, dir: node.dir }]);
