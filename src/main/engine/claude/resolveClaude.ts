@@ -123,6 +123,19 @@ function probeVersion(explicitEntry?: string): string | undefined {
   return cachedVersion ?? undefined;
 }
 
+/** /goal 斜杠命令可用性的版本门（goal 对接见 ClaudeAdapter 的 setGoal）。
+ *  2.1.220（项目校对版本）的 init.slash_commands 已携带 goal 条目（
+ *  scripts/probe-claude-goal.mjs 观察面），取 2.1.0 作保守门槛；确切最低
+ *  版本以探针实测为准后再收紧。探测失败返回 true（不剥夺能力）——旧版
+ *  最坏只是 /goal 当文本发送、无 Stop hook 续跑，无害降级；probe 有 10s
+ *  超时与 5min 失败 TTL，不会反复阻塞。 */
+export function claudeSupportsGoalCommand(explicitEntry?: string): boolean {
+  const v = probeVersion(explicitEntry);
+  if (!v) return true;
+  const [maj = 0, min = 0] = v.split('.').map((p) => Number(p) || 0);
+  return maj > 2 || (maj === 2 && min >= 1);
+}
+
 let versionProbe: Promise<string | undefined> | undefined;
 function probeVersionAsync(explicitEntry?: string): Promise<string | undefined> {
   const entryKey = explicitEntry?.trim() || '';

@@ -12,7 +12,7 @@
  * MAX_SELECTION_CHARS 的部分截到最后一个完整行并标注剩余内容的读取方式。
  */
 
-import type { ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
+import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
 
 /** 单个选区注入内容的字符上限（Claude Code maxSelectionLength 同款）。 */
 export const MAX_SELECTION_CHARS = 2000;
@@ -20,6 +20,11 @@ export const MAX_SELECTION_CHARS = 2000;
 /** 终端选区判别：没有文件路径/行号，用 termId 字段区分。 */
 export function isTerminalSelection(sel: ChatSelection): sel is TerminalSelection {
   return 'termId' in sel;
+}
+
+/** 浏览器批注引用判别：kind 字段唯一标识（发送时走附件+定位信息序列化）。 */
+export function isAnnotationSelection(sel: ChatSelection): sel is AnnotationSelection {
+  return 'kind' in sel && sel.kind === 'annotation';
 }
 
 /** 卡片上的行号标签：单行 `#L460`，跨行 `#L460-467`。 */
@@ -33,6 +38,7 @@ export function selectionLineCount(sel: ChatSelection): number {
     const lines = sel.text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
     return lines.length || 1;
   }
+  if (isAnnotationSelection(sel)) return 1;
   return sel.endLine - sel.startLine + 1;
 }
 
@@ -51,6 +57,7 @@ export function serializeSelections(sels?: ChatSelection[]): string {
   if (!sels?.length) return '';
   const blocks = sels.map((s) => {
     if (isTerminalSelection(s)) return serializeTerminalSelection(s);
+    if (isAnnotationSelection(s)) return serializeAnnotationSelection(s);
     const lang = s.ext || 'text';
     const totalLines = s.endLine - s.startLine + 1;
     const { code, note } = truncateSelection(
@@ -61,10 +68,27 @@ export function serializeSelections(sels?: ChatSelection[]): string {
     return `<selection path="${s.path}" lines="${s.startLine}-${s.endLine}">\n\`\`\`${lang}\n${code}\n\`\`\`${note}\n</selection>`;
   });
   const hasTerminal = sels.some(isTerminalSelection);
+  const hasAnnotation = sels.some(isAnnotationSelection);
   const intro = hasTerminal
     ? '用户引用了以下内容（来自文件预览或内嵌终端，为添加时的快照；如需选区外的更多上下文，可用 read 工具读取文件，或直接在终端重新执行命令获取完整输出）：\n\n'
-    : '用户引用了以下代码选区（来自文件预览，内容为添加时的快照；如需选区外的更多上下文，可用 read 工具按 path 与行号读取该文件）：\n\n';
+    : hasAnnotation
+      ? '用户附加了浏览器页面批注（含截图附件与定位信息）：\n\n'
+      : '用户引用了以下代码选区（来自文件预览，内容为添加时的快照；如需选区外的更多上下文，可用 read 工具按 path 与行号读取该文件）：\n\n';
   return `${intro}${blocks.join('\n\n')}\n\n`;
+}
+
+/** 浏览器批注序列化：请求/定位/组件上下文结构化注入，截图附件走 attachments 通道。 */
+function serializeAnnotationSelection(sel: AnnotationSelection): string {
+  const lines = ['<browser-annotation>', `Request: ${sel.instruction}`];
+  if (sel.selector) lines.push(`Target: ${sel.selector}`);
+  if (sel.componentPath) lines.push(`Component: ${sel.componentPath}`);
+  if (sel.componentSource) lines.push(`Source: ${sel.componentSource}`);
+  lines.push(`Page: ${sel.url}`);
+  if (sel.box) {
+    lines.push(`Box: ${Math.round(sel.box.x)},${Math.round(sel.box.y)} ${Math.round(sel.box.width)}×${Math.round(sel.box.height)} (CSS px)`);
+  }
+  lines.push('</browser-annotation>');
+  return lines.join('\n');
 }
 
 /** 终端选区序列化：cwd 给出处，快照按纯文本 code block 注入。 */

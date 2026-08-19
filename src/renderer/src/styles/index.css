@@ -19,8 +19,8 @@
   --bg-active: #ece8d7;
   --bg-input: #fffef8;
   --ink: #37352f;
-  --ink-soft: #6f6c64;
-  --ink-faint: #9b978c;
+  --ink-soft: #605e56;
+  --ink-faint: #6f6b62;
   --line: #e9e4d3;
   /* 浅色深金（品牌金压深适配奶油底），与暗色香槟金同属黑金体系 */
   --accent: #96721f;
@@ -56,8 +56,8 @@
   --bg-active: #363330;
   --bg-input: #211f1e;
   --ink: #cecdc3;
-  --ink-soft: #a8a49b;
-  --ink-faint: #84817a;
+  --ink-soft: #bcb8af;
+  --ink-faint: #969188;
   --line: #34312e;
   /* accent/warn 对齐品牌香槟金（brand.tsx 星芒 #cea54b），不再用高饱和芥末黄 #d0a215 */
   --accent-soft: #352e20;
@@ -101,7 +101,11 @@ body,
 }
 
 body {
-  @apply bg-bg text-ink font-sans antialiased;
+  /* Windows 小字号 CJK 用灰阶 antialiased 时斜笔/点画阶梯感重；
+     subpixel-antialiased（= -webkit-font-smoothing:auto）启用 ClearType
+     子像素渲染，在已移除常驻合成层、底色不透明的前提下边缘更平滑。
+     不改变字体族、字号、字重。 */
+  @apply bg-bg text-ink font-sans subpixel-antialiased;
   font-size: 14px;
 }
 
@@ -617,25 +621,20 @@ input[type='number']::-webkit-inner-spin-button {
   to   { opacity: 1; }
 }
 
-/* ============ GPU 合成层提升（全局动画加速）============
-   所有 keyframe 动画类只用 transform + opacity（compositor 可处理属性），
-   但不加 will-change 时浏览器会在动画首帧临时创建合成层，导致第一帧
-   掉帧（jank）。显式声明 will-change 让合成层在动画开始前就绑定好，
-   整段动画全程 GPU 渲染。
-   这些类仅在动画期间挂载（动画结束后 React 卸载或移除 class），
-   不会常驻占用 GPU 显存。 */
-.pop-in, .pop-out,
-.overlay-slide-in, .overlay-slide-out,
-.overlay-fade-in, .overlay-fade-out,
-.overlay-in, .overlay-out,
-.modal-scale-in, .modal-scale-out,
-.panel-in,
-.view-enter,
-.tab-in, .tab-out,
-.pane-in, .pane-out,
-.queue-row-in,
-.race-stage-toast,
-.tip-in, .tip-out {
+/* ============ GPU 合成层收口（文字清晰度优先）============
+   动画仍只用 transform + opacity；但 will-change 只保留给离场类（*-out，
+   动画结束后随 DOM 卸载）。进场类 view-enter / panel-in / tab-in / pop-in
+   等会常驻 DOM —— 常驻 will-change 会让整棵子树长期停在 GPU 合成层，
+   小号文字被纹理化后丢失亚像素抗锯齿，表现为发虚（Windows 低 DPI 尤甚）。
+   因此这些类不再预绑定合成层；浏览器在动画运行期间仍会自行提升，结束即回收。 */
+.pop-out,
+.overlay-slide-out,
+.overlay-fade-out,
+.overlay-out,
+.modal-scale-out,
+.tab-out,
+.pane-out,
+.tip-out {
   will-change: transform, opacity;
 }
 

@@ -29,7 +29,7 @@ import {
   SquareTerminal,
 } from 'lucide-react';
 
-import { announceSystem, useChatStore } from '../store/chatStore';
+import { announceSystem, useChatStore, type TerminalTab } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { isRaceActive } from '@shared/race';
 import { useT } from '../i18n';
@@ -47,6 +47,9 @@ import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
 
+const EMPTY_IDS: string[] = [];
+const EMPTY_TERMS: TerminalTab[] = [];
+
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -58,8 +61,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const creating = useChatStore((s) => s.creating);
   // 主进程投递在途（cron/赛马等来源）：心跳「执行中」同样覆盖转写/启动窗口。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
-  const sidechatIds = useChatStore((s) => s.sidechats[sessionId]) ?? [];
-  const terms = useChatStore((s) => s.terminals[sessionId]) ?? [];
+  // 无值用模块级常量回退：选择器若每次快照都返回新的 []，会让 ChatView
+  // 在任意无关 store 更新时无谓重渲染（与 Sidebar 白屏教训同类）。
+  const sidechatIds = useChatStore((s) => s.sidechats[sessionId]) ?? EMPTY_IDS;
+  const terms = useChatStore((s) => s.terminals[sessionId]) ?? EMPTY_TERMS;
   const planPreviewId = useChatStore((s) => s.planPreview[sessionId]);
   const pendingFilePreview = useChatStore((s) => s.pendingFilePreview[sessionId]);
   const pendingChangePreview = useChatStore((s) => s.pendingChangePreview[sessionId]);

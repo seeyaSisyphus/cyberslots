@@ -14,7 +14,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-builtin-test-')) },
@@ -23,6 +23,8 @@ vi.mock('electron', () => ({
 vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
 
 const ensureAgentTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetId: string } | null>>();
+const agentViewReady = vi.fn<(sessionId: string) => boolean>();
+const requestAgentPanel = vi.fn<(sessionId: string) => void>();
 const hostStop = vi.fn();
 vi.mock('./hostFactory', () => ({
   createBrowserHost: vi.fn(() => ({
@@ -32,6 +34,8 @@ vi.mock('./hostFactory', () => ({
     ensure: async () => 0,
     stop: hostStop,
     ensureAgentTab,
+    agentViewReady,
+    requestAgentPanel,
   })),
 }));
 
@@ -151,9 +155,39 @@ function approvalIds(send: Send): string[] {
 }
 
 describe('内置浏览器模式（browserUseMode=builtin）', () => {
+  beforeEach(() => {
+    ensureAgentTab.mockReset();
+    agentViewReady.mockReset();
+    // 默认视图就绪（面板已展开）：视图等待语义由下方独立用例覆盖。
+    agentViewReady.mockReturnValue(true);
+    requestAgentPanel.mockReset();
+    hostStop.mockReset();
+  });
+
   it('getState 携带 builtin 模式（面板提示用）', () => {
     const { svc } = harness();
     expect(svc.getState().mode).toBe('builtin');
+  });
+
+  it('视图未挂载（agentViewReady=false）→ 请求展开面板恰一次，就绪后再 ensureAgentTab', async () => {
+    const { svc, pages } = harness();
+    // 首轮未就绪（面板没开、view 0×0），面板展开后（第二次探测起）就绪。
+    agentViewReady.mockReturnValueOnce(false).mockReturnValue(true);
+    ensureAgentTab.mockImplementation(async (sessionId: string) => {
+      const p = new FakePage(`builtin-wc-${sessionId}`, 'about:blank');
+      pages.push(p);
+      return { targetId: p.targetId };
+    });
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+
+    expect(requestAgentPanel).toHaveBeenCalledTimes(1);
+    expect(requestAgentPanel).toHaveBeenCalledWith('s1');
+    // ensureAgentTab 必须发生在视图就绪之后（请求面板先于建组暴露目标）。
+    expect(agentViewReady).toHaveBeenCalled();
+    expect(ensureAgentTab).toHaveBeenCalledWith('s1', 'D:/root/s1');
+    const page = pages.find((p) => p.targetId === 'builtin-wc-s1')!;
+    expect(page.gotoCalls).toEqual(['https://a.example/']);
   });
 
   it('navigate：无 view 经 ensureAgentTab 建组（带会话 root），工具落在该 tab 对应页面上', async () => {

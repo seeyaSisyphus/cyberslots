@@ -18,11 +18,16 @@ import { resolveMode } from '../windowTheme';
 import { log } from '../log/logger';
 
 const SCOPE = 'notification';
-/** 360 内容 + 8*2 body padding = 阴影溢出空间。 */
-const POPUP_W = 376;
-/** 品牌栏 ~35 + 双行内容 ~65 + body padding 16 = ~132，向上取整留余量。 */
-const POPUP_H = 140;
+/** 卡片铺满整窗，不再为阴影溢出预留透明边（透明窗口会禁用 ClearType）。 */
+const POPUP_W = 360;
+/** 品牌栏 44 + 双行内容 70 ≈ 114；留 10px 余量应对 Windows 字体度量差异。 */
+const POPUP_H = 124;
 const MARGIN = 16;
+/** 与 notify-popup.html 的 --bg-panel 保持一致；不透明底是子像素文字渲染的前提。 */
+const POPUP_BG: Record<'light' | 'dark', string> = {
+  light: '#f9f6ea',
+  dark: '#242220',
+};
 /**
  * 卡死兜底时间：正常的自动消失（4.5s、悬停暂停）由弹窗页面自己负责
  * （见 notify-popup.html），主进程这个定时器只在页面加载失败/脚本卡死、
@@ -69,6 +74,7 @@ export class NotifyPopupWindow {
       : join(app.getAppPath(), 'resources', 'notify-popup');
 
     const { x, y } = this.position();
+    const theme = resolveMode(this.settings.get().themeMode);
 
     this.win = new BrowserWindow({
       width: POPUP_W,
@@ -76,7 +82,10 @@ export class NotifyPopupWindow {
       x,
       y,
       frame: false,
-      transparent: true,
+      // 透明窗口在 Windows/Chromium 下必定退化为灰阶文字渲染（CSS 无法补救），
+      // 必须用不透明窗口 + 随主题背景色才能拿到 ClearType 子像素渲染。
+      transparent: false,
+      backgroundColor: POPUP_BG[theme] ?? POPUP_BG.light,
       resizable: false,
       minimizable: false,
       maximizable: false,
@@ -84,7 +93,7 @@ export class NotifyPopupWindow {
       skipTaskbar: true,
       // 不设 focusable:false — Windows 上会导致窗口无法接收鼠标事件。
       // 改用 showInactive() 无焦显示，用户主动点击时才自然获焦。
-      hasShadow: false, // 阴影由 CSS box-shadow 实现
+      hasShadow: false,
       show: false,
       webPreferences: {
         preload: join(dir, 'notify-popup-preload.cjs'),
@@ -120,6 +129,8 @@ export class NotifyPopupWindow {
 
   private sendShow(item: NotificationCenterItem): void {
     const theme = resolveMode(this.settings.get().themeMode);
+    // 复用窗口跨主题切换时同步窗口底色，避免旧主题底色残留。
+    this.win?.setBackgroundColor(POPUP_BG[theme] ?? POPUP_BG.light);
     this.win?.webContents.send('notify-popup:show', {
       title: item.title,
       body: item.body,

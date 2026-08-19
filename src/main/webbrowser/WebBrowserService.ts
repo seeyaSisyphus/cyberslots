@@ -1284,6 +1284,24 @@ export class WebBrowserService {
     this.agentTargetsNotify = fn;
   }
 
+  /** agent 视图就绪判定：活动 tab 的 view bounds 非零（dock 展开 / popup 弹出均算；
+   *  overlay 打开时渲染层上报 null → bounds OFF → false）。view 0×0 时截图拦截层
+   *  报「视图不可见」、导航提交也会被后台节流拖慢 —— builtin 会话页解析前先等
+   *  本判定通过，顺带请求展开面板让用户能看到 agent 在操作什么。 */
+  agentViewReady(sessionId: string): boolean {
+    const g = this.groups.get(sessionId);
+    const tab = g && (g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0]);
+    const b = tab?.view?.getBounds();
+    return !!b && b.width > 0 && b.height > 0;
+  }
+
+  /** 请求渲染层展开该会话的「网页」面板（agent browser use 时视图未挂载 → 面板
+   *  挂载 → WebBrowserPanel 上报 bounds → renderer 激活）。渲染层收到后等价
+   *  webOpenInPanel(sessionId)，不抢 dockFocus。 */
+  agentRequestPanel(sessionId: string): void {
+    this.send(IPC.webPanelRequest, { sessionId });
+  }
+
   /** 当前暴露给 agent 的 CDP 目标集：每会话活动 tab 各一（view 存活才暴露）。 */
   agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string }> {
     const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string }> = [];
@@ -1296,9 +1314,12 @@ export class WebBrowserService {
     return out;
   }
 
-  /** agent 目标 tab 就位：无组 → 按 root 建组（空白 tab，不导航）；活动 tab 冻结 →
-   *  惰性重建；崩溃 → 原地重建。返回 null = 建不了（理论上只剩建组即首个 tab，无上限问题）。 */
-  agentEnsureActiveTab(sessionId: string, root: string): { targetId: string; webContentsId: number } | null {
+  /** agent 目标 tab 就位：无组 → 按 root 建组（空白 tab）；活动 tab 冻结 → 惰性
+   *  重建；崩溃 → 原地重建。空白 tab（从未导航 → 无 renderer 进程/主 frame）必须
+   *  先导航 about:blank —— 无 renderer 时 debugger 页面级命令挂死不回包（实测
+   *  Page.enable 永久 pending），buildView 悬死的 ensureDebugger 初始化也要
+   *  detach 后重跑（批注绑定/脚本注入只在 init 序列里装）。返回 null = 建不了。 */
+  async agentEnsureActiveTab(sessionId: string, root: string): Promise<{ targetId: string; webContentsId: number } | null> {
     let g = this.groups.get(sessionId);
     if (!g) g = this.createGroup(sessionId, '', root);
     let tab = this.activeTab(g);
@@ -1307,6 +1328,19 @@ export class WebBrowserService {
       tab = this.activeTab(g);
     }
     if (tab.dead) this.recreateTab(g, tab);
+    if (!tab.url && tab.view) {
+      try {
+        await tab.view.webContents.loadURL('about:blank');
+      } catch {
+        /* 已销毁/竞态：后续命令会得到可诊断错误 */
+      }
+      try {
+        tab.dbg?.detach(); // 'detach' 事件回调清 tab.dbg → 下方 ensureDebugger 全新重跑
+      } catch {
+        /* 已断开 */
+      }
+      await this.ensureDebugger(g, tab).catch(() => undefined);
+    }
     const wc = tab.view?.webContents;
     if (!wc || wc.isDestroyed()) return null;
     return { targetId: builtinTargetId(wc.id), webContentsId: wc.id };

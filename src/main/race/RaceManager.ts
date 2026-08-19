@@ -37,7 +37,9 @@ export class RaceManager implements RaceSessionHost {
   private readonly awaitingBgDrain = new Set<string>();
 
   constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
-    this.orchestrator = new RaceOrchestrator(this, this.loadPersisted());
+    const persisted = this.loadPersisted();
+    this.orchestrator = new RaceOrchestrator(this, persisted);
+    this.backfillBuilderLinks(persisted);
   }
 
   /** Renderer webContents that receives race events. */
@@ -306,9 +308,15 @@ export class RaceManager implements RaceSessionHost {
   }
 
   emit(raceId: string, event: RaceEvent): void {
+    // Builder 会话创建/赛马收官时，把它的变更台账挂到主对话 —— 主对话的
+    // 「文件变更」面板从此可看到并直接接受/回退赛马写入（同 cwd 才挂接）。
+    if (event.type === 'race.role' && event.role === 'builder') this.linkBuilderToHost(raceId);
     // 赛马收官（完成/取消/人工放行统一发 race.done）：清掉本场角色会话
-    // 可能残留的后台挂起标记。
-    if (event.type === 'race.done') this.clearAwaitingBgDrain(raceId);
+    // 可能残留的后台挂起标记；兜底补一次挂接（旧数据/重启恢复路径）。
+    if (event.type === 'race.done') {
+      this.clearAwaitingBgDrain(raceId);
+      this.linkBuilderToHost(raceId);
+    }
     const envelope: RaceEventEnvelope = { raceId, event, ts: Date.now() };
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.raceEvent, envelope);
@@ -324,6 +332,24 @@ export class RaceManager implements RaceSessionHost {
   }
 
   // ---------------------------------------------------------------- private
+
+  /** 把指定赛马的 Builder 会话挂到其宿主对话变更台账。 */
+  private linkBuilderToHost(raceId: string): void {
+    const g = this.orchestrator.get(raceId);
+    const parentSessionId = g?.parentSessionId;
+    const builderSessionId = g?.sessions.builder;
+    if (!parentSessionId || !builderSessionId) return;
+    this.sessions.linkChanges(parentSessionId, builderSessionId);
+  }
+
+  /** 启动时补齐历史赛马的 Builder 挂接（linkChanges 幂等，新赛马在
+   *  builder 角色会话创建事件里即时挂接，不依赖这里的全量回填）。 */
+  private backfillBuilderLinks(groups: RaceGroup[]): void {
+    for (const g of groups) {
+      if (!g.parentSessionId || !g.sessions.builder) continue;
+      this.sessions.linkChanges(g.parentSessionId, g.sessions.builder);
+    }
+  }
 
   /** 赛马收官清理：删掉本场全部角色会话残留的后台挂起标记。 */
   private clearAwaitingBgDrain(raceId: string): void {

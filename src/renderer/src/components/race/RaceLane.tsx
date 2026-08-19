@@ -58,6 +58,13 @@ export default function RaceLane({
   // 选择链路，需自行触发一次，否则已冲线角色（如执行者）恢复后
   // 永远空白。hydrateSession 幂等，重复调用零成本。
   const hydrateSession = useChatStore((s) => s.hydrateSession);
+  const pinHistory = useChatStore((s) => s.pinHistory);
+  const unpinHistory = useChatStore((s) => s.unpinHistory);
+  useEffect(() => {
+    if (!sessionId) return;
+    pinHistory(sessionId);
+    return () => unpinHistory(sessionId);
+  }, [sessionId, pinHistory, unpinHistory]);
   useEffect(() => {
     if (sessionId) hydrateSession(sessionId);
   }, [sessionId, hydrateSession]);

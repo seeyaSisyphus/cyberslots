@@ -85,6 +85,10 @@ const CALL_BODY_MAX = 64 * 1024;
 const CDP_FIRST_DELAY_MS = 500;
 const CDP_RETRY_INTERVAL_MS = 500;
 const CDP_ATTACH_BUDGET_MS = 10_000;
+/** Chromium 系浏览器主程序名（basename 去 .exe 小写）。launch cdp 时识别浏览器
+ *  目标 —— 只有浏览器才追加独立 --user-data-dir（Electron 应用有自己的 userData
+ *  语义，改写其目录会导致应用数据丢失，代价远大于撞单实例锁）。 */
+const BROWSER_LAUNCH_BASENAMES = new Set(['chrome', 'msedge', 'brave', 'vivaldi', 'chromium', 'opera']);
 /** 轮询等待实现（模块级 const，测试可用假定时器接管避免真等）。 */
 const cdpSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -737,6 +741,17 @@ export class ComputerService {
     if (cdp) {
       port = await freePort();
       launchArgs.push(`--remote-debugging-port=${port}`);
+      // Chromium 单实例坑：同 user-data-dir 已有实例时，新进程把命令行转交旧实例
+      // 后立即退出，调试端口永不监听（对用户日常开着的 Chrome launch cdp 必撞）。
+      // 浏览器目标且用户未显式指定 --user-data-dir → 追加独立临时 profile（与受管
+      // Chrome 的 browser-profile 目录分开，避免互撞）；Electron 应用不加 —— 改写
+      // 其数据目录的代价（应用数据丢失）远大于撞锁。
+      const explicitProfile = extraArgs.some((a) => a.toLowerCase().startsWith('--user-data-dir='));
+      if (!explicitProfile && isBrowserLaunch(path ?? name)) {
+        const profileDir = join(app.getPath('userData'), 'cdp-launch-profiles', String(port));
+        mkdirSync(profileDir, { recursive: true });
+        launchArgs.push(`--user-data-dir=${profileDir}`);
+      }
     }
     const receipt = (await this.host.call('launch', { ...(path ? { path } : { name: name! }), args: launchArgs })) as
       | { resolvedPath?: unknown; pid?: unknown }
@@ -765,13 +780,24 @@ export class ComputerService {
         let waitedMs = CDP_FIRST_DELAY_MS;
         await cdpSleep(CDP_FIRST_DELAY_MS);
         let res = await attempt();
+        // pid 已退出且端口从未就绪：几乎必然是 Chromium 单实例锁（命令行被既有
+        // 实例接收后新进程自杀），端口永远不可能起来 —— 提前终止给可操作提示，
+        // 不傻等预算（Electron 应用 requestSingleInstanceLock 同款表现）。
+        let pidGone = false;
         while (!res.ok && waitedMs < CDP_ATTACH_BUDGET_MS) {
+          if (pid > 0 && !isPidAlive(pid)) {
+            pidGone = true;
+            break;
+          }
           await cdpSleep(CDP_RETRY_INTERVAL_MS);
           waitedMs += CDP_RETRY_INTERVAL_MS;
           res = await attempt();
         }
         if (res.ok) {
           text += '\nCDP 接管成功：已注入 browser 工具集（list_pages 可见）';
+        } else if (pidGone) {
+          log.warn('computer', 'CDP 接管失败：进程已退出（疑似单实例锁）', { port, pid, waitedMs });
+          text += `\nCDP 接管失败：进程已退出（pid ${pid}），疑似单实例锁——命令行被已在运行的同类程序接收后新进程退出。请关闭已在运行的实例后重试；浏览器目标也可在 args 里显式指定独立的 --user-data-dir。`;
         } else {
           log.warn('computer', 'CDP 接管轮询预算耗尽，降级处理', { port, pid, waitedMs, error: truncate(res.error, 120) });
           text += `\nCDP 接管失败：等待 ${(waitedMs / 1000).toFixed(1)}s 后 CDP 未就绪（${truncate(res.error, 120)}；程序已启动，可用 UIA/坐标继续操作）`;
@@ -1033,6 +1059,25 @@ function freePort(): Promise<number> {
       srv.close(() => (port > 0 ? resolve(port) : reject(new Error('未能分配空闲端口'))));
     });
   });
+}
+
+/** launch 目标是否为 Chromium 系浏览器主程序（按 path/name 的 basename 判定，
+ *  兼容带/不带 .exe、全路径/裸名形态）。 */
+function isBrowserLaunch(input?: string): boolean {
+  if (!input) return false;
+  const stem = (input.split(/[\\/]/).pop() ?? '').replace(/\.exe$/i, '').toLowerCase();
+  return BROWSER_LAUNCH_BASENAMES.has(stem);
+}
+
+/** pid 存活探测（信号 0 不实际发送）。Windows 上对存在但无权限的进程抛
+ *  EPERM —— 同样算活着。 */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 /** 点击族参数归一：id 优先，其次 x/y。 */

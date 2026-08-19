@@ -8,6 +8,7 @@
  * stub（或恢复真实 run + 自定义 host 桩），审批走真实 requestApproval 通道。
  */
 
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -465,7 +466,7 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
     vi.useFakeTimers();
     try {
       const { svc } = harness();
-      const hostCall = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ resolvedPath: 'D:\\apps\\demo.exe', pid: 777 }));
+      const hostCall = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ resolvedPath: 'D:\\apps\\demo.exe', pid: process.pid }));
       realRun(svc, hostCall);
       const attach = vi.fn(async () => ({ ok: true as const }));
       svc.attachCdpApp = attach;
@@ -482,7 +483,7 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
       expect(portArg).toBeDefined();
       const port = Number(portArg!.split('=')[1]);
       expect(port).toBeGreaterThan(0);
-      expect(attach).toHaveBeenCalledWith({ port, label: 'demo', pid: 777, sessionId: 's1' });
+      expect(attach).toHaveBeenCalledWith({ port, label: 'demo', pid: process.pid, sessionId: 's1' });
     } finally {
       vi.useRealTimers();
     }
@@ -516,7 +517,7 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
     vi.useFakeTimers();
     try {
       const { svc } = harness();
-      const hostCall = vi.fn(async () => ({ resolvedPath: 'D:\\apps\\demo.exe', pid: 777 }));
+      const hostCall = vi.fn(async () => ({ resolvedPath: 'D:\\apps\\demo.exe', pid: process.pid }));
       realRun(svc, hostCall);
       const attach = vi.fn(async (): Promise<{ ok: true } | { ok: false; error: string }> => ({ ok: false, error: 'ws 握手超时' }));
       svc.attachCdpApp = attach;
@@ -536,7 +537,7 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
       expect(warn).toHaveBeenCalledWith(
         'computer',
         'CDP 接管轮询预算耗尽，降级处理',
-        expect.objectContaining({ pid: 777, waitedMs: 10_000, port: expect.any(Number) }),
+        expect.objectContaining({ pid: process.pid, waitedMs: 10_000, port: expect.any(Number) }),
       );
 
       svc.attachCdpApp = undefined;
@@ -546,6 +547,88 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
       expect(unwired.isError).toBeUndefined();
       expect((unwired.content[0] as { text: string }).text).toContain('（cdp 接管未接线，程序已正常启动）');
       expect(warn).toHaveBeenCalledTimes(1); // 未接线走原有降级文案，不记轮询摘要
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cdp 浏览器目标（name 或 chrome.exe 路径）→ 自动追加独立 --user-data-dir；非浏览器不追加', async () => {
+    vi.useFakeTimers();
+    try {
+      const { svc } = harness();
+      const hostCall = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ resolvedPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', pid: process.pid }));
+      realRun(svc, hostCall);
+      svc.attachCdpApp = vi.fn(async () => ({ ok: true as const }));
+
+      const p1 = svc.execute('s1', 'launch', { name: 'chrome', cdp: true });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await p1;
+      const args1 = (hostCall.mock.calls.find((c) => c[0] === 'launch')![1] as unknown as { args: string[] }).args;
+      const profile1 = args1.find((a) => a.startsWith('--user-data-dir='));
+      expect(profile1).toBeDefined();
+      expect(profile1).toContain('cdp-launch-profiles'); // 独立临时 profile，避开日常 Chrome 单实例锁
+
+      // path 完整路径形态同样命中
+      const p2 = svc.execute('s1', 'launch', { path: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', cdp: true });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await p2;
+      const args2 = (hostCall.mock.calls.filter((c) => c[0] === 'launch').at(-1)![1] as unknown as { args: string[] }).args;
+      expect(args2.find((a) => a.startsWith('--user-data-dir='))).toBeDefined();
+
+      // 非 Chromium 浏览器目标（Electron 应用等）不追加 —— 改写其数据目录会丢应用数据
+      const p3 = svc.execute('s1', 'launch', { name: 'some-electron-app', cdp: true });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await p3;
+      const args3 = (hostCall.mock.calls.filter((c) => c[0] === 'launch').at(-1)![1] as unknown as { args: string[] }).args;
+      expect(args3.find((a) => a.startsWith('--user-data-dir='))).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cdp 用户显式传 --user-data-dir → 不覆盖用户参数', async () => {
+    vi.useFakeTimers();
+    try {
+      const { svc } = harness();
+      const hostCall = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ resolvedPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', pid: process.pid }));
+      realRun(svc, hostCall);
+      svc.attachCdpApp = vi.fn(async () => ({ ok: true as const }));
+
+      const p = svc.execute('s1', 'launch', { name: 'chrome', cdp: true, args: ['--user-data-dir=D:\\my-profile'] });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await p;
+      const launchArgs = (hostCall.mock.calls.find((c) => c[0] === 'launch')![1] as unknown as { args: string[] }).args;
+      const profiles = launchArgs.filter((a) => a.startsWith('--user-data-dir='));
+      expect(profiles).toEqual(['--user-data-dir=D:\\my-profile']); // 只有用户那份
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cdp 进程启动即退出（单实例锁形态）→ 提前终止轮询并给可操作提示，不傻等 10s 预算', async () => {
+    vi.useFakeTimers();
+    try {
+      // spawnSync 同步等子进程退出，拿到一个确定已死的真实 pid
+      const dead = spawnSync(process.execPath, ['-e', 'process.exit(0)']);
+      expect(dead.pid).toBeGreaterThan(0);
+
+      const { svc } = harness();
+      const hostCall = vi.fn(async () => ({ resolvedPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', pid: dead.pid }));
+      realRun(svc, hostCall);
+      const attach = vi.fn(async (): Promise<{ ok: true } | { ok: false; error: string }> => ({ ok: false, error: 'connection refused' }));
+      svc.attachCdpApp = attach;
+      const warn = log.warn as ReturnType<typeof vi.fn>;
+      warn.mockClear();
+
+      const p = svc.execute('s1', 'launch', { name: 'chrome', cdp: true, args: ['--user-data-dir=C:\\locked-profile'] });
+      await vi.advanceTimersByTimeAsync(2_000);
+      const res = await p;
+      expect(res.isError).toBeUndefined();
+      const text = (res.content[0] as { text: string }).text;
+      expect(text).toContain('疑似单实例锁');
+      expect(text).toContain('关闭已在运行的实例后重试');
+      expect(attach).toHaveBeenCalledTimes(1); // 仅首试，随后 pid 探测发现进程已死立即终止
+      expect(warn).toHaveBeenCalledWith('computer', 'CDP 接管失败：进程已退出（疑似单实例锁）', expect.objectContaining({ pid: dead.pid }));
     } finally {
       vi.useRealTimers();
     }

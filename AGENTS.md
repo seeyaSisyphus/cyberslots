@@ -31,6 +31,10 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 
 新增全局快捷键一律走 `src/renderer/src/shortcuts.ts` 的 `installGlobalShortcuts` 统一注册，守卫 predicate（`isEditableTarget` / `inTerminal` / `inCodeMirror`）复用该模块；弹层 Esc 关闭用 `src/renderer/src/hooks/useEscClose.ts` 共享 hook。不要再散落写 window keydown。完整键位表见设置页「快捷键」。
 
+## Tooltip 规范（强制）
+
+所有悬浮提示一律使用本程序自己的 `src/renderer/src/components/Tip.tsx` 的 `<Tip content={…}>` 组件；禁止原生 `title` 属性，禁止再引入其他 tooltip 库或自造浮层。`content` 支持 `string | ReactNode`——多行/表格类内容直接传 ReactNode（自带布局），不要传 `\n` 字符串（Tip 不做 pre-line 处理，换行会被折叠成空格）。
+
 ## 日志系统规范（强制）
 
 本程序行为全量留痕、引擎行为归引擎。完整设计与 scope 表见 `docs/logging.md`，要点：
@@ -251,10 +255,10 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 - **离场期 pointer-events**：离场动画期间 CSS 类已自带 `pointer-events: none`（`overlay-slide-out` / `modal-scale-out` / `overlay-fade-out`），不要重复添加。
 - **缓动曲线**：全屏滑入用 `cubic-bezier(0.32, 0.72, 0, 1)`（与侧栏滑动同曲线），模态弹入用同一曲线，弹出用 `ease-in`。不要用 `linear` 或 `ease`。
 - **useLayoutEffect 红线**：`useOverlayTransition` / `useMenuAnimation` 的状态翻转**必须保持 `useLayoutEffect`（勿改回 `useEffect`）**——`useEffect` 在浏览器绘制后才跑，open→false 时派生值（`menuOpen=open||leaving` / `mounted=open||stage==='leaving'`）会先变 false 把浮层**硬切卸载一帧**、effect 再置 leaving 重挂载播离场动画——表现为「闪一下 + 离场动画根本没播」（pop-out/slide-out 每次都是先硬切消失再重挂载）。`useLayoutEffect` 绘制前同步跑、二次渲染合并进同一帧。改回 `useEffect` 会重新引入此 bug（实测踩坑）。
-- **动画只用 transform/opacity + will-change**：keyframe 动画类已统一挂 `will-change: transform, opacity`（合成层动画开始前绑定，防首帧掉帧）；新增动画**只用这两个 compositor 可处理属性**（不触发 layout/paint），禁止动画 layout 属性（margin/top/width/height 等；侧栏折叠的 `grid-template-rows` 是唯一例外，见下条）；动画类只在动画期间挂载（结束后卸载/移除 class），不常驻占 GPU 显存。
+- **动画只用 transform/opacity；will-change 只给离场类**：进场/常驻类（`view-enter` / `panel-in` / `tab-in` / `pop-in` 等）不再挂 `will-change`——它们常在动画结束后继续留在 DOM，常驻 `will-change: transform, opacity` 会让整棵子树停在 GPU 合成层，小号文字纹理化后丢失亚像素抗锯齿、表现为发虚（Windows 低 DPI 尤甚，2026-08-18 清晰度收口）。只有 `*-out` 离场类（动画结束即随 DOM 卸载）保留 will-change 防首帧掉帧。新增动画**只用 transform/opacity 两个 compositor 可处理属性**（不触发 layout/paint），禁止动画 layout 属性（margin/top/width/height 等；侧栏折叠的 `grid-template-rows` 是唯一例外，见下条）。
 - **group-collapse 禁 opacity（侧栏分组折叠）**：`.group-collapse` 容器**禁止加 opacity 过渡**——侧栏频繁重渲染（会话状态变更等 store 更新）时 `opacity 0→1` 过渡会被样式重算意外重播、分组内容闪烁；`grid-template-rows: 0fr` + 内层 `overflow:hidden` 已足够隐藏折叠内容。内层 `.group-collapse-inner` 已挂 `contain: layout style` 隔离 grid 过渡的重排范围，勿移除。
 - **大小窗串行衔接**：`fixed z-50` 浮层与 `z-30` 覆盖层同屏时，浮层层级更高会叠在覆盖层之上——浮层收起与覆盖层开启动画必须**串行**（先播完浮层收起再开覆盖层，延迟 = 浮层收起动画时长）；悬浮触发的浮层在「覆盖层已打开、或正等串行开覆盖层的窗口期」内不得弹出（守卫在 show 的延迟回调里查覆盖层 open 状态 + 等待定时器，按同类实现`show()`/`openBig()` 的 `bigTimer` 模式）。
-- **fixed 定位必须 portal 到 body**：四大主视图根常驻 `view-enter` 类，而 `view-enter` 在 GPU 合成层清单里带 `will-change: transform`——will-change/transform 会使该元素成为 fixed 后代的包含块，`position: fixed` 不再相对视口，按视口坐标（getBoundingClientRect）定位的浮层会整体偏移（实测：RightDock 下拉飘到按钮左下方，偏移量 = 侧栏宽 + 标题栏高）。主视图内任何 `position: fixed` 浮层（下拉、tooltip 等）一律 `createPortal(…, document.body)`（RightDock 下拉、DotMenu、Sidebar 菜单已接入）。
+- **fixed 定位必须 portal 到 body**：主视图根挂 `view-enter` 动画类；虽然该 class 已不再常驻 will-change（见上条），但动画运行中的 transform 仍会暂时让 fixed 后代相对该元素定位，按视口坐标（getBoundingClientRect）定位的浮层会偏移。主视图内任何 `position: fixed` 浮层（下拉、tooltip 等）一律 `createPortal(…, document.body)`（RightDock 下拉、DotMenu、Sidebar 菜单已接入）。
 - **已应用的组件**：SettingsView / UsageView（全屏覆盖层）、ScheduledView / ArchivedView / RaceSetup / RoleTuneDialog（模态弹窗）、Sidebar 四大分组 + WorkspaceGroup / ProjectGroup（折叠展开）、NewSessionView / MissionControl / ChatView / RaceView（主视图淡入）、Composer 全部弹出菜单（pop-in/pop-out）、RightDock tab 条 + 内容面板 + 下拉（tab-in/tab-out/panel-in/pop-in）、用量悬浮小窗（pop-in/pop-out + 大小窗串行）已全部接入。新增同类组件必须遵循。
 
 ## 行内混排对齐规范（强制）

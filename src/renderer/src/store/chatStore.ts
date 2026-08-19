@@ -42,6 +42,7 @@ import type { SessionCreateRequest, OpenerAvailability } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
+import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import {
   agyWindowThreshold,
@@ -308,6 +309,11 @@ interface ChatState {
    *  回落到引擎默认解析链）。新建默认/用户 picker/快捷键循环均走这里。 */
   setSessionEffort(sessionId: string, effort: string | null): void;
   hydrateSession(id: string): void;
+  /** 组件持有历史引用期间置 pin（MissionControl 卡片等只读面板），
+   *  LRU 淘汰不得把这些会话卸下 —— 否则已挂载卡片看到 hydrated 回退 false
+   *  会再次水合，形成 hydrate→evict 抖动循环。 */
+  pinHistory(id: string): void;
+  unpinHistory(id: string): void;
   forkSession(id: string): Promise<void>;
   /** 新建一个 sidechat 分支（总是 fork 新会话），返回分支会话 id。 */
   openSidechat(parentId: string): Promise<string>;
@@ -419,12 +425,14 @@ interface ChatState {
     text: string,
     attachments?: string[],
     selections?: ChatSelection[],
-    extra?: Pick<QueuedMessage, 'source' | 'cronTaskName'>,
+    extra?: Pick<QueuedMessage, 'source' | 'cronTaskName' | 'goal'>,
   ): void;
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;
   steerQueued(sessionId: string, id: string): Promise<'steering' | 'moved' | 'head' | 'sent' | 'none'>;
   setGoal(objective: string, attachments?: string[]): Promise<void>;
+  /** 面向指定会话的 goal 提交（队列派发用；setGoal 是 activeSession 便捷入口）。 */
+  setGoalTo(sessionId: string, objective: string, attachments?: string[]): Promise<void>;
   controlGoal(action: GoalControlAction): Promise<void>;
   /** 原生 swarm 开关（仅 capabilities.swarm 会话；其余引擎用 swarmBoost 前缀）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
@@ -609,6 +617,7 @@ let computerUnsubscribe: (() => void) | undefined;
 let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
+let webPanelRequestUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 
@@ -657,6 +666,9 @@ const stopRequested = new Set<string>();
 /** 停止后引擎长时间不确认收尾的看门狗（sessionId → timer）：超时恢复按钮并提示，
  *  防止 notify 型 cancel 返回后用户连点，也防止引擎彻底卡死时按钮永久锁死。 */
 const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
+/** dispatchNextQueued 的空闲重试定时器（sessionId → timer）：队列已就绪但会话
+ *  仍 sending/dispatching 时保留队首，等待这些瞬态结束再补发。 */
+const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /** 自动压缩冷却：触发后 usage 未见明显下降（omp 等不回推 usage 的通道）时
  *  跳过接下来 N 个回合，防连环触发；下降即解除。 */
 const autoCompactGuard = new Map<string, { baselineUsed: number; skipTurns: number }>();
@@ -713,6 +725,66 @@ function flushPersist(get: () => ChatState, sessionId: string): void {
 /** 退出前把所有挂起的落盘立即写完（尽力而为，减少尾部丢失）。 */
 function flushAllPersist(get: () => ChatState): void {
   for (const id of [...persistTimers.keys()]) persistNow(get, id);
+}
+
+// ------------------------------------------------ renderer history residency
+
+/** 渲染层常驻的完整历史条数上限。超出后把最久未触碰的闲置会话消息
+ *  从内存卸下（保留 models/modes/bgPending 等轻量 UI 态），下次打开时
+ *  再从 messages/<id>.json 水合 —— 功能不丢，内存不再随打开过的会话数
+ *  线性增长。活跃/运行中/赛马/sidechat/有排队消息的会话不参与淘汰。 */
+const MAX_RESIDENT_HISTORIES = 8;
+/** 会话历史最近一次被使用/更新的时间（用于 LRU；不入 store，避免额外渲染）。 */
+const historyTouchedAt = new Map<string, number>();
+/** 有组件正在消费该会话消息的 pin 集合。MissionControl 卡片水合后必须
+ *   pin 到卸载 —— 否则 evict 把 hydrated 清回 false 后，卡片 effect 会
+ *  再次 hydrate，形成抖动循环（此前进入总控台 OOM 的根因）。 */
+const pinnedHistories = new Set<string>();
+
+function touchHistory(sessionId: string): void {
+  historyTouchedAt.set(sessionId, Date.now());
+}
+
+function canEvictHistory(get: () => ChatState, sessionId: string): boolean {
+  const s = get();
+  if (s.activeSessionId === sessionId || pinnedHistories.has(sessionId)) return false;
+  if (s.sending[sessionId] || s.dispatching[sessionId] || s.cancelling[sessionId] || s.undoing[sessionId]) return false;
+  if (s.visionProgress[sessionId]) return false;
+  const meta = s.sessions.find((m) => m.id === sessionId);
+  if (!meta) return false;
+  if (meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting') return false;
+  // 赛马角色会话与打开的 sidechat 分支属于活跃视图/编排参与者，不淘汰。
+  if (meta.raceId || meta.sidechat) return false;
+  if ((s.queues[sessionId]?.length ?? 0) > 0) return false;
+  return true;
+}
+
+/** 淘汰闲置历史。先 persistNow：既保证最新消息落盘，也清掉该会话的防抖
+ *  定时器 —— 否则定时器稍后会把清空后的 [] 写回磁盘，永久截断历史。
+ *  纯读水合已经不再 schedulePersist，因此这里只在实际发生 LRU 淘汰时写一次。 */
+function evictSessionHistories(set: SetFn, get: GetFn): void {
+  const state = get();
+  const loaded = Object.keys(state.ui)
+    .filter((id) => {
+      const ui = state.ui[id];
+      return !!ui?.hydrated && ui.messages.length > 0 && canEvictHistory(get, id);
+    })
+    .sort((a, b) => (historyTouchedAt.get(a) ?? 0) - (historyTouchedAt.get(b) ?? 0));
+  if (loaded.length <= MAX_RESIDENT_HISTORIES) return;
+  const evictIds = loaded.slice(0, loaded.length - MAX_RESIDENT_HISTORIES);
+  for (const id of evictIds) {
+    persistNow(get, id);
+    historyTouchedAt.delete(id);
+  }
+  set((s) => {
+    let ui = s.ui;
+    for (const id of evictIds) {
+      const cur = ui[id];
+      if (!cur?.hydrated) continue;
+      ui = { ...ui, [id]: { ...cur, messages: [], hydrated: false } };
+    }
+    return ui === s.ui ? s : { ui };
+  });
 }
 
 // ---------------------------------------------------------------- outbox
@@ -1058,7 +1130,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     unsubscribe = window.cyberslots.onEngineEvent((payload) => {
       // 主进程 16ms 合批后一次可能送来多个 envelope（兼容旧单条路径）。
       const envelopes = Array.isArray(payload) ? payload : [payload];
-      for (const envelope of envelopes) {
+      // 同会话、同回合、同类型的连续 text/thinking delta 合并后再进 reducer：
+      // 主进程每帧可送来几十个 token，合并能把 React/Zustand 的 set 与
+      // MessageList 折叠次数从「每 token 一次」降到「每帧每个流片段一次」。
+      for (const envelope of coalesceEngineEventEnvelopes(envelopes)) {
         applyEnvelope(set, get, envelope);
       }
     });
@@ -1108,6 +1183,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     webShortcutUnsubscribe?.();
     webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
       set({ webShortcut: { ...e, nonce: Date.now() } });
+    });
+    // agent browser use 面板展开请求：视图未挂载（view 0×0 → renderer 惰性 → CDP
+    // 挂死）时主进程推送，等价 webOpenInPanel（不抢 dockFocus）。
+    webPanelRequestUnsubscribe?.();
+    webPanelRequestUnsubscribe = window.cyberslots.onWebPanelRequest(({ sessionId }) => {
+      get().webOpenInPanel(sessionId);
     });
     // 密码管理器（V2）：主进程「保存密码？」确认推送 → webPasswordStore 确认闸。
     webPasswordAskUnsubscribe?.();
@@ -1230,7 +1311,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } else if (opts?.restoreRace === false) {
       raceStore.setRaceView(id, undefined);
     }
+    if (prevSessionId && prevSessionId !== id) touchHistory(prevSessionId); // 刚切走的会话仍视为最近使用
     set({ activeSessionId: id });
+    touchHistory(id); // 已水合历史切回也算最近使用，LRU 不误杀刚切走的会话
     void window.cyberslots.sessionMarkRead(id);
     set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, unread: false } : m)) }));
     get().hydrateSession(id);
@@ -1355,10 +1438,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
           }
         }
       }
+      // 水合前已到达的实时消息（引擎事件早于磁盘读取返回）需要合并；
+      // 没有 live 消息时这就是一次纯读水合，不写盘 —— 总控台打开时
+      // 前 12 张已完成卡会批量水合，写盘会产生一波无意义 IPC+rename。
+      const live = get().ui[id]?.messages ?? [];
       set((s) => {
         // 合并而非二选一 — 曾经「流非空就丢弃持久化历史」，与早于水合
         // 到达的引擎事件（恢复降级报错等）竞态，导致历史被截断并回写覆盖。
-        const live = s.ui[id]?.messages ?? [];
         const liveIds = new Set(live.map((m) => m.id));
         return {
           ui: {
@@ -1371,9 +1457,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
           },
         };
       });
-      // 水合前被门禁的落盘在此补上（合并后的完整列表）。
-      schedulePersist(get, id);
+      touchHistory(id);
+      // 只有确实合并了水合前实时消息时才补落盘；纯读水合不写。
+      if (live.length > 0) schedulePersist(get, id);
+      // 若本次水合把常驻历史推到上限以上，立即按 LRU 卸下闲置会话。
+      evictSessionHistories(set, get);
     });
+  },
+
+  /** 组件持有消息引用期间 pin 住历史，防止 LRU 淘汰后被组件重新水合。 */
+  pinHistory(id) {
+    pinnedHistories.add(id);
+  },
+  unpinHistory(id) {
+    if (!pinnedHistories.delete(id)) return;
+    // 面板卸载后立即收口：把多出来的历史交还给 LRU，避免一直占用内存。
+    evictSessionHistories(set, get);
   },
 
   /** Sidechat: branch off the given session and jump into the branch. */
@@ -2390,6 +2489,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       selections: selections?.length ? selections : undefined,
       source: extra?.source,
       cronTaskName: extra?.cronTaskName,
+      goal: extra?.goal,
     };
     set((s) => ({ queues: { ...s.queues, [sessionId]: [...(s.queues[sessionId] ?? []), item] } }));
     scheduleOutboxPersist(get);
@@ -2469,6 +2569,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async setGoal(objective, attachments) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
+    await get().setGoalTo(activeSessionId, objective, attachments);
+  },
+
+  /** 面向指定会话提交 goal（队列补发时 activeSessionId 不一定是目标会话）。 */
+  async setGoalTo(sessionId, objective, attachments) {
+    if (!get().sessions.some((s) => s.id === sessionId)) return;
+    // 用户主动设 goal = 新意图：清除上一轮「停止」残账，避免没有产生
+    // turn.ended 的空窗停止误伤本次 goal 回合的队列派发。
+    stopRequested.delete(sessionId);
     // 提问入气泡并标注「Sent as goal」（engine 的 thread/goal 不产出用户消息）。
     const userMsg: UnifiedMessage = {
       kind: 'user',
@@ -2479,15 +2588,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: Date.now(),
       sentAsGoal: true,
     };
-    mutateUi(set, activeSessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
-    schedulePersist(get, activeSessionId);
+    mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
+    schedulePersist(get, sessionId);
     // 乐观置入状态条 — thread/goal/set 往返（含懒启动引擎）期间 GoalBar
     // 不能空窗；引擎真实快照到达后覆盖，失败则回滚。
-    const prevGoal = get().goals[activeSessionId];
+    const prevGoal = get().goals[sessionId];
     set((s) => ({
       goals: {
         ...s.goals,
-        [activeSessionId]: {
+        [sessionId]: {
           objective,
           status: 'active' as const,
           // replace 语义（引擎侧 clear+set）— 计数从零开始，别继承旧 goal。
@@ -2498,32 +2607,46 @@ export const useChatStore = create<ChatState>((set, get) => ({
       },
     }));
     // 首条消息即会话标题（与普通提问同规则）。
-    const session = get().sessions.find((s) => s.id === activeSessionId);
+    const session = get().sessions.find((s) => s.id === sessionId);
     if (session && isDefaultTitle(session.title)) {
-      autoTitleSession(get, set, activeSessionId, objective, objective.slice(0, 24) || session.title);
+      autoTitleSession(get, set, sessionId, objective, objective.slice(0, 24) || session.title);
     }
+    // 在途标记（同 sendPrompt）：goal 下发期间（引擎懒启动/视觉转写/首回合
+    // 认领等待）输入框立即切换为中止钮 —— 此前只靠回合 running 状态，发出后
+    // 到 working 出现前按钮一直是置灰「发送」，也无中止入口。claude 侧
+    // sessionGoalSet 在首回合 init 认领后才兑现，此刻 status 已 running，
+    // sending 清除与 busy 无缝衔接；期间点停止走 cancel 空窗记账补发 interrupt。
+    set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
     try {
-      await window.cyberslots.sessionGoalSet(activeSessionId, objective, attachments);
+      await window.cyberslots.sessionGoalSet(sessionId, objective, attachments);
     } catch (err) {
-      // 失败回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注），
-      // 并把错误显性化到消息流。
-      set((s) => ({ goals: { ...s.goals, [activeSessionId]: prevGoal } }));
-      mutateUi(set, activeSessionId, (ui) => ({
-        ...ui,
-        messages: [
-          ...ui.messages.filter((m) => m.id !== userMsg.id),
-          {
-            kind: 'error',
-            id: crypto.randomUUID(),
-            turnId: -1,
-            message:
-              (get().settings?.language ?? 'zh') === 'zh'
-                ? `Goal 设置失败：${err instanceof Error ? err.message : String(err)}`
-                : `Goal setup failed: ${err instanceof Error ? err.message : String(err)}`,
-            createdAt: Date.now(),
-          },
-        ],
-      }));
+      // 失败/投递期取消回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注）。
+      const raw = err instanceof Error ? err.message : String(err);
+      const aborted = (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
+        /AbortError|The operation was aborted/i.test(raw);
+      set((s) => ({ goals: { ...s.goals, [sessionId]: prevGoal } }));
+      mutateUi(set, sessionId, (ui) => {
+        const messages = ui.messages.filter((m) => m.id !== userMsg.id);
+        if (aborted) return { ...ui, messages }; // 用户主动停止：静默回滚，不落错误卡
+        return {
+          ...ui,
+          messages: [
+            ...messages,
+            {
+              kind: 'error',
+              id: crypto.randomUUID(),
+              turnId: -1,
+              message:
+                (get().settings?.language ?? 'zh') === 'zh'
+                  ? `Goal 设置失败：${raw}`
+                  : `Goal setup failed: ${raw}`,
+              createdAt: Date.now(),
+            },
+          ],
+        };
+      });
+    } finally {
+      set((s) => ({ sending: { ...s.sending, [sessionId]: false } }));
     }
   },
 
@@ -2620,11 +2743,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
     persistLastRun.delete(id);
+    historyTouchedAt.delete(id);
+    pinnedHistories.delete(id);
     pendingGoalDone.delete(id);
     stopRequested.delete(id);
     const cancelTimer = cancelWatchdogs.get(id);
     if (cancelTimer) clearTimeout(cancelTimer);
     cancelWatchdogs.delete(id);
+    const queueTimer = queueDispatchTimers.get(id);
+    if (queueTimer) clearTimeout(queueTimer);
+    queueDispatchTimers.delete(id);
     autoCompactGuard.delete(id);
     agyAutoSwitchSessionWins.delete(id);
     const pendingAgyRetry = agyAutoRetryTimers.get(id);
@@ -3139,9 +3267,64 @@ export function bumpSessionChain(sessions: SessionMeta[], sessionId: string): Se
   return sessions.map((m) => (ids.has(m.id) ? { ...m, updatedAt: now } : m));
 }
 
+type StreamDeltaEvent = Extract<EngineEvent, { type: 'text.delta' | 'thinking.delta' }>;
+
+function isStreamDelta(event: EngineEvent): event is StreamDeltaEvent {
+  return event.type === 'text.delta' || event.type === 'thinking.delta';
+}
+
+/**
+ * 把同一批 IPC envelope 里相邻的同会话/同回合/同类型 text|thinking delta
+ * 合并为一个事件。foldMessage 本来就会把相邻 delta 拼进同一个消息对象，
+ * 这里提前合并只是减少中间态渲染，不改变最终消息内容。thinking 的
+ * durationMs 取合并段最后一个非空值（与逐条 fold 的最终值一致）。
+ */
+export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): EngineEventEnvelope[] {
+  const out: EngineEventEnvelope[] = [];
+  for (const envelope of envelopes) {
+    const prev = out[out.length - 1];
+    if (
+      prev &&
+      prev.sessionId === envelope.sessionId &&
+      isStreamDelta(prev.event) &&
+      isStreamDelta(envelope.event) &&
+      prev.event.type === envelope.event.type &&
+      prev.event.turnId === envelope.event.turnId
+    ) {
+      if (prev.event.type === 'thinking.delta' && envelope.event.type === 'thinking.delta') {
+        out[out.length - 1] = {
+          sessionId: envelope.sessionId,
+          ts: envelope.ts,
+          event: {
+            type: 'thinking.delta',
+            turnId: envelope.event.turnId,
+            text: prev.event.text + envelope.event.text,
+            durationMs: envelope.event.durationMs ?? prev.event.durationMs,
+          },
+        };
+      } else {
+        out[out.length - 1] = {
+          sessionId: envelope.sessionId,
+          ts: envelope.ts,
+          event: {
+            type: prev.event.type,
+            turnId: envelope.event.turnId,
+            text: prev.event.text + envelope.event.text,
+          },
+        };
+      }
+      continue;
+    }
+    out.push(envelope);
+  }
+  return out;
+}
+
 function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
+  // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
+  if (get().ui[sessionId]?.hydrated) touchHistory(sessionId);
   switch (event.type) {
     case 'session.status': {
       // 仅真正开跑才刷新 updatedAt — 预热/唤醒的 starting→idle 过渡
@@ -3383,6 +3566,14 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         }
       } else {
         set((s) => ({ goals: { ...s.goals, [sessionId]: g ?? undefined } }));
+        // blocked 终态（claude Stop hook 失效推断 / agy 回合崩退）：引擎不再自起，
+        // 同 complete 推断路径放行排队消息防滞留（仅空闲时；回合在跑由 turn.ended
+        // 统一处理，此处抢先补发会顺序倒置）。
+        if (g?.status === 'blocked') {
+          // 终态：引擎不再自起。dispatchNextQueued 自己会在 sending/dispatching
+          // 等瞬态结束后重试，不会在 goal 投递窗口内抢发。
+          dispatchNextQueued(get, set, sessionId);
+        }
       }
       return;
     }
@@ -3848,27 +4039,55 @@ function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used
   return true;
 }
 
-/** 派发队列下一条（跳过 steering 项）。调用方需保证会话已回到 idle。 */
+/** 队列能否此刻出队：会话存在、不在 running/awaiting/starting，且没有其它
+ *  在途投递/回退/停止/后台挂起。不满足时保留队首，由重试定时器稍后再看。 */
+function canDispatchQueuedNow(get: GetFn, sessionId: string): boolean {
+  const st = get();
+  const meta = st.sessions.find((m) => m.id === sessionId);
+  if (!meta) return false;
+  if (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') return false;
+  if (st.sending[sessionId] || st.dispatching[sessionId] || st.cancelling[sessionId] || st.undoing[sessionId]) return false;
+  const bg = st.ui[sessionId]?.bgPending;
+  if (bg && bg.alive + bg.pending > 0) return false;
+  return true;
+}
+
+/** 派发队列下一条（跳过 steering 项）。会话仍忙时不摘队，500ms 后重试。 */
 function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
+  const existing = queueDispatchTimers.get(sessionId);
+  if (existing) clearTimeout(existing);
+  queueDispatchTimers.delete(sessionId);
   const queue = [...(get().queues[sessionId] ?? [])];
   const idx = queue.findIndex((q) => !q.steering);
   if (idx < 0) return;
+  if (!canDispatchQueuedNow(get, sessionId)) {
+    queueDispatchTimers.set(
+      sessionId,
+      setTimeout(() => {
+        queueDispatchTimers.delete(sessionId);
+        dispatchNextQueued(get, set, sessionId);
+      }, 500),
+    );
+    return;
+  }
   const [next] = queue.splice(idx, 1);
   set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
   scheduleOutboxPersist(get);
-  setTimeout(
-    () =>
-      void get().sendPromptTo(
-        sessionId,
-        next!.text,
-        next!.attachments,
-        undefined,
-        next!.selections,
-        undefined,
-        next!.source === 'cron' || next!.source === 'auto' ? 'auto' : 'user',
-      ),
-    500,
-  );
+  setTimeout(() => {
+    if (next!.goal) {
+      void get().setGoalTo(sessionId, next!.text, next!.attachments);
+      return;
+    }
+    void get().sendPromptTo(
+      sessionId,
+      next!.text,
+      next!.attachments,
+      undefined,
+      next!.selections,
+      undefined,
+      next!.source === 'cron' || next!.source === 'auto' ? 'auto' : 'user',
+    );
+  }, 500);
 }
 
 /** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */
@@ -3910,7 +4129,7 @@ function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {
   return status === 'completed' || status === 'failed' || status === 'canceled';
 }
 
-function foldMessage(
+export function foldMessage(
   messages: UnifiedMessage[],
   event: EngineEvent,
   stamp?: { engine?: EngineId; modelId?: string; effort?: string; aborted?: boolean },
@@ -3975,8 +4194,8 @@ function foldMessage(
         return messages;
       }
       // 开启新的文本/思考段前，先给上一段流式内容收尾。
-      return [
-        ...endStreaming(messages),
+      const base = endStreaming(messages);
+      const segment: UnifiedMessage =
         kind === 'thinking'
           ? {
               kind,
@@ -3987,8 +4206,27 @@ function foldMessage(
               createdAt: now,
               durationMs: engineDuration,
             }
-          : { kind, id: crypto.randomUUID(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now },
-      ];
+          : { kind, id: crypto.randomUUID(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now };
+      // 引擎可能先把 question.asked 发出来、稍后才送达提问前的最后一段
+      // 正文快照（opencode 1.18.x 实测）：未应答提问卡之前的同回合文本
+      // 是前导正文而不是答复后的续写，插到卡前保持阅读顺序。
+      const questionAt = pendingQuestionInsertIndex(base, event.turnId);
+      if (questionAt >= 0) {
+        // 迟到正文通常分多个 delta 连续到达：若卡前已有同段正文/思考，
+        // 续接到既有段上，避免每次 delta 生成一个碎块。
+        const prev = questionAt > 0 ? base[questionAt - 1] : undefined;
+        if (prev?.kind === kind && prev.turnId === event.turnId) {
+          const next = base.slice();
+          next[questionAt - 1] = prev.kind === 'thinking'
+            ? { ...prev, text: prev.text + event.text, streaming: true, durationMs: engineDuration ?? prev.durationMs }
+            : { ...prev, text: prev.text + event.text, streaming: true };
+          return next;
+        }
+        const next = base.slice();
+        next.splice(questionAt, 0, segment);
+        return next;
+      }
+      return [...base, segment];
     }
 
     case 'tool.upsert': {

@@ -236,8 +236,8 @@ export default function MissionControl(): JSX.Element {
 
   return (
     <div className="view-enter flex h-full flex-col overflow-hidden">
-      {/* 头部：标题 + 键盘提示 + 搜索 — h-12 与会话头部/新会话行同高，
-          内容中线同落 y=64（40 标题条 + 24） */}
+      {/* 头部：标题 + 键盘提示 + 搜索 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
+          与侧栏新会话行按钮中线（pt-[5px] + 38/2）对齐；图标 18px 与侧栏入口图标同尺寸。 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
         <LayoutDashboard size={18} className="text-accent" />
         <h1 className="text-[16px] font-semibold text-ink">{t('mcTitle')}</h1>

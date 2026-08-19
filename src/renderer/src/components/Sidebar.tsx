@@ -276,8 +276,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         }`}
     >
       {/* 新会话 + 总控制台 — Plus 图标左缘对齐下方 Folder 图标（均 16px from sidebar left）：
-          8(px-2) + 1(border) + 7(pl) = 16；加号左右等距 = 1+7 = 8 = gap-2。 */}
-      <div className="flex items-center gap-1.5 px-2 pb-1 pt-1.5">
+          8(px-2) + 1(border) + 7(pl) = 16；加号左右等距 = 1+7 = 8 = gap-2。
+          pt-[5px] 使按钮中线落 y=64（40 标题条 + 5 + 38/2），与 h-12 头部（总控台/会话）中线对齐。 */}
+      <div className="flex items-center gap-[5px] pl-2 pr-[5px] pb-1 pt-[5px]">
         <button
           onClick={() => {
             // 新建对话落地页也是导航 —— 退出赛马全屏视图（赛马后台继续）。
@@ -291,14 +292,14 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         >
           <Plus size={14} /> {t('newSession')}
         </button>
-        {/* 总控制台入口 — p-1 小钮，图标右缘与 SESSIONS 行过滤按钮纵向对齐（同 pr-2）。
-            -ml-[3px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘。 */}
+        {/* 总控制台入口 — p-1 小钮，图标 18px 与总控台头部同尺寸；图标右缘与 SESSIONS 行过滤按钮纵向对齐（同 pr-2）。
+            -ml-[4px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘（8+22+4=34）。 */}
         <Tip content={t('mcTitle')}>
           <button
             onClick={() => useChatStore.getState().openDashboard()}
-            className="relative -ml-[3px] flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
-            <LayoutDashboard size={15} />
+            <LayoutDashboard size={18} />
             {inboxCount > 0 && (
               <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-warn px-1 text-[9.5px] font-semibold leading-none text-white">
                 {inboxCount > 9 ? '9+' : inboxCount}

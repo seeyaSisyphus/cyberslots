@@ -24,6 +24,9 @@ release/
 *.tsbuildinfo
 
 # ==== Runtime data (default %APPDATA%\CyberSlots; custom pointer via .data-path.json) ====
+
+# change-tracker / shadow-git 运行时产物（会话级临时目录，见 src/main/engine/changeTracker.ts）
+cs-change-tracker-*/
 data/
 .data-path.json
 logs/

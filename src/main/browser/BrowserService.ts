@@ -583,6 +583,25 @@ export class BrowserService {
         const host = this.host;
         if (!isBuiltinHost(host)) throw new Error('宿主非内置浏览器模式');
         const root = this.sessionInfo?.(sessionId)?.root ?? '';
+        // 视图就绪前置：面板未展开时 view bounds 0×0 → renderer 惰性 → 页面级
+        // CDP 命令（Page.enable 等）挂死不回包（实测）→ playwright 页面初始化
+        // 卡死 → findBuiltinPage 永远等不到。先请求渲染层展开「网页」面板，等
+        // bounds 就位后再 ensureAgentTab（attachedToTarget 后的页面命令才有
+        // 活着的 renderer 应答）。overlay 打开（渲染层上报 null 隐藏 view）时
+        // 请求无效，等满预算报可诊断错误。
+        let panelRequested = false;
+        const viewDeadline = Date.now() + APP_ATTACH_WAIT_MS;
+        while (!host.agentViewReady(sessionId)) {
+          if (!panelRequested) {
+            panelRequested = true;
+            host.requestAgentPanel(sessionId);
+            log.info('browser', 'agent panel requested (view not mounted)', { sessionId });
+          }
+          if (Date.now() > viewDeadline) {
+            throw new Error('内置浏览器视图不可见（「网页」面板未展开或被覆盖层遮挡），等待超时');
+          }
+          await sleep(APP_ATTACH_POLL_MS);
+        }
         const ensured = await host.ensureAgentTab(sessionId, root);
         if (!ensured) throw new Error('内置浏览器没有可用标签页（建组失败）');
         // 等桥把目标广播给 playwright（attachedToTarget → CRPage 初始化是异步的）

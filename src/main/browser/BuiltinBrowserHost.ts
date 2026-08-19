@@ -68,15 +68,27 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     if (bridge) void bridge.stop();
   }
 
-  /** 调用方会话的活动 tab 就位（无 view → 建组；冻结/崩溃 → 恢复），返回桥 targetId。 */
+  /** 调用方会话的活动 tab 就位（无 view → 建组并导航 about:blank 激活 renderer；
+   *  冻结/崩溃 → 恢复），返回桥 targetId。 */
   async ensureAgentTab(sessionId: string, root: string): Promise<{ targetId: string } | null> {
     if (!this.webBrowser) return null;
-    const tab = this.webBrowser.agentEnsureActiveTab(sessionId, root);
+    const tab = await this.webBrowser.agentEnsureActiveTab(sessionId, root);
     if (!tab) return null;
     // 目标出现/变化经 setAgentTargetsListener → notifyTargetsChanged 广播给 playwright；
     // 这里主动捅一次，消除「建组早于 listener 注册」的时序盲区（notify 本身幂等）。
     this.bridge?.notifyTargetsChanged();
     return { targetId: tab.targetId };
+  }
+
+  /** 活动 tab view bounds 非零判定（面板未展开 = renderer 惰性 = CDP 挂死，见
+   *  WebBrowserService.agentViewReady）。 */
+  agentViewReady(sessionId: string): boolean {
+    return this.webBrowser?.agentViewReady(sessionId) ?? false;
+  }
+
+  /** 请求渲染层展开「网页」面板（agent browser use 自动展开视图）。 */
+  requestAgentPanel(sessionId: string): void {
+    this.webBrowser?.agentRequestPanel(sessionId);
   }
 }
 

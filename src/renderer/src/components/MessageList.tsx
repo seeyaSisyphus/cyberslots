@@ -11,7 +11,7 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
@@ -182,7 +182,7 @@ function foldFinishedTurns(items: StreamItem[], messages: UnifiedMessage[]): Ren
   return rendered;
 }
 
-export default function MessageList({
+function MessageList({
   sessionId,
   messages,
 }: {
@@ -198,8 +198,12 @@ export default function MessageList({
   // 视觉转写进行态（主进程 vision.progress）：独立于通用 Working… 指示 —
   // 转写期发送在途/steer 期流仍活动，两种场景都要能看到转写进度。
   const vision = useChatStore((s) => s.visionProgress[sessionId]);
-  const items = foldFinishedTurns(buildStream(messages), messages);
+  // 流式热路径：buildStream / 回合折叠 / 结论提取 / 活动判定都是 O(n)
+  // 遍历，只在 messages 引用变化（尾替换/边界折叠）时重算；否则每次无关
+  // store 更新（usage/models/草稿等）都会整段重扫长历史。
+  const items = useMemo(() => foldFinishedTurns(buildStream(messages), messages), [messages]);
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
+  const visibleActivity = useMemo(() => hasVisibleActivity(messages), [messages]);
   return (
     <>
       {items.map((it) =>
@@ -235,10 +239,17 @@ export default function MessageList({
           text={vision.text}
         />
       )}
-      {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !hasVisibleActivity(messages) && <ActivityIndicator />}
+      {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && !visibleActivity && <ActivityIndicator />}
     </>
   );
 }
+
+/**
+ * memo：ChatView 的 meta/usage/草稿等更新不一定改变 messages；长历史下
+ * 避免父级无关重渲染触发 MessageList 整树协调。foldMessage 的尾替换保证
+ * 非尾部消息对象引用不变，内部 MessageItemMemo 仍可继续命中。
+ */
+export default memo(MessageList);
 
 /** 已结束回合的过程总折叠行：一行 “Worked for Xm Xs”，点开还原现有
  *  分组明细（Thought/Explored/Ran 两级折叠都保留）。样式对齐 ToolSummary。 */

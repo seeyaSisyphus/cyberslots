@@ -207,6 +207,17 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const [resuming, setResuming] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   const tipTimer = useRef<ReturnType<typeof setTimeout>>();
+  const pinHistory = useChatStore((s) => s.pinHistory);
+  const unpinHistory = useChatStore((s) => s.unpinHistory);
+
+  // 卡片挂载期间 pin 住历史。不能只靠「hydrated 后不卸载」：renderer LRU
+  // 会把闲置历史卸下，一旦这里看到 hydrated 回退 false 就再次水合，
+  // 形成 hydrate→evict→hydrate 抖动循环（总控台崩溃根因）。
+  useEffect(() => {
+    if (!hydrate) return;
+    pinHistory(meta.id);
+    return () => unpinHistory(meta.id);
+  }, [hydrate, meta.id, pinHistory, unpinHistory]);
 
   // 懒水合：卡面直批/成果摘要都要读历史消息（只读拉取，不碰落盘）。
   useEffect(() => {

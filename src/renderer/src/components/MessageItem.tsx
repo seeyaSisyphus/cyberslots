@@ -725,15 +725,7 @@ function TurnStats({
     <div
       className="group/stats -my-1 flex items-center gap-1.5 font-mono text-[11px] leading-none tabular-nums text-ink-faint"
     >
-      {/* 复制本回合回答 — 行首常驻图标，与统计文字同一中线 */}
-      <Tip content={copied ? t('copied') : t('copyAnswer')}>
-      <button
-        onClick={copyAnswer}
-        className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
-      >
-        {copied ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
-      </button>
-      </Tip>
+      {/* 只复制最终结论 — 行首常驻图标（有结论时显示），与统计文字同一中线 */}
       {conclusionText && (
         <Tip content={conclusionCopied ? t('copied') : t('copyConclusion')}>
         <button
@@ -744,6 +736,15 @@ function TurnStats({
         </button>
         </Tip>
       )}
+      {/* 复制本回合完整回答 — 行首常驻图标，与统计文字同一中线 */}
+      <Tip content={copied ? t('copied') : t('copyAnswer')}>
+      <button
+        onClick={copyAnswer}
+        className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
+      >
+        {copied ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
+      </button>
+      </Tip>
       {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
       <span
         className="relative flex items-center"

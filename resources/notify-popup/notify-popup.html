@@ -9,8 +9,8 @@
     --bg-panel: #f9f6ea;
     --bg-hover: #f4f0e1;
     --ink: #37352f;
-    --ink-soft: #6f6c64;
-    --ink-faint: #9b978c;
+    --ink-soft: #605e56;
+    --ink-faint: #6f6b62;
     --line: #e9e4d3;
     --accent: #96721f;
     --ok: #3a8f5f;
@@ -21,8 +21,8 @@
     --bg-panel: #242220;
     --bg-hover: #2c2a27;
     --ink: #cecdc3;
-    --ink-soft: #a8a49b;
-    --ink-faint: #84817a;
+    --ink-soft: #bcb8af;
+    --ink-faint: #969188;
     --line: #34312e;
     --accent: #96721f;
     --ok: #66a06b;
@@ -31,18 +31,21 @@
   html, body {
     margin: 0;
     padding: 0;
-    background: transparent;
+    /* 不透明窗口：html/body/card 全部铺满底色，才能让 Windows 保留
+       ClearType 子像素文字渲染（透明底会让 Chromium 退回灰阶抗锯齿）。 */
+    background: var(--bg-panel);
     overflow: hidden;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: auto; /* 显式启用 ClearType 子像素渲染，减少小字阶梯感 */
   }
-  body { padding: 8px; /* 阴影溢出空间 */ }
   .card {
     position: relative;
-    width: 360px;
-    border-radius: 12px;
+    box-sizing: border-box;
+    width: 100%;
+    height: 100vh;
+    border-radius: 0; /* Win11 圆角由 DWM 裁切，Win10 保持直角 */
     border: 1px solid var(--line);
     background: var(--bg-panel);
-    box-shadow: 0 10px 15px -3px rgba(0,0,0,0.1), 0 4px 6px -4px rgba(0,0,0,0.1);
     overflow: hidden;
     display: flex;
     flex-direction: column;

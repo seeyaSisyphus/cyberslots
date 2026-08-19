@@ -25,6 +25,10 @@
  * 无事件的（shell 改动）若被并行会话认领则让出 —— 宁可不归因，不错抢。
  * 多会话：各持自己的不可变基线 hash 与回合台账，回退互不干扰。
  *
+ * 「赛马 Builder 归并」：主对话通过 link() 只记 Builder 会话引用（同 cwd），
+ * listMerged/diffMerged/acceptMerged/revertMerged 按路径解析回实际归属会话 ——
+ * 不复制 touched/turns，主对话接受/回退即直接操作 Builder 台账，两边天然一致。
+ *
  * 「回退到某个提问」（undoPreview/undoRevert）的回退集 = diffStat(mark.hash)
  * ∩（touched ∪ accepted），口径与变更面板 list() 一致 —— 只还原本会话动过
  * 的文件；用户手改、构建/依赖副作用、共享 cwd 的其他会话写入一律不动（未
@@ -65,6 +69,11 @@ interface SessionState {
    *  把无编辑事件的树间 diff 归因给本会话；旧台账缺省 undefined 按 true
    *  兼容（不改变历史数据语义）。 */
   fallbackEligible?: boolean;
+  /** 本会话作为主对话时归并展示的子会话（赛马 Builder）台账：
+   *  子会话 id → 子会话影子 git 根目录。查询/接受/回退按路径解析到
+   *  实际归属会话，保持单一事实来源，避免把 Builder 改动复制进主对话
+   *  台账后产生双份归因。 */
+  linked: Map<string, string>;
 }
 
 interface PromptMark {
@@ -309,6 +318,86 @@ export class ChangeTracker {
       });
     }
     return out;
+  }
+
+  /**
+   * 把赛马 Builder 会话的变更台账挂到主对话（只记引用，不复制 touched/
+   * turns）。主对话查询/接受/回退时按路径解析回 Builder 会话，保持单一
+   * 事实来源；接受/回退后两边台账天然一致，不会出现「主对话已接受、
+   * Builder 面板仍待接受」的双份账。幂等：重复挂接（重试/重启恢复）安全。
+   */
+  link(hostSessionId: string, builderSessionId: string, builderRoot: string): void {
+    if (!hostSessionId || !builderSessionId || !builderRoot || hostSessionId === builderSessionId) return;
+    this.ensureLoaded(hostSessionId);
+    this.ensureLoaded(builderSessionId);
+    const host = this.state(hostSessionId);
+    if (host.linked.get(builderSessionId) === builderRoot) return;
+    host.linked.set(builderSessionId, builderRoot);
+    this.persist(hostSessionId);
+  }
+
+  /** 主对话口径的变更清单：本会话条目 + 已挂接 Builder 条目（按绝对路径去重）。
+   *  合并策略与 resolveOwner 严格一致：待接受条目优先于已接受条目；双方
+   *  同为待接受时保留主对话条目（主对话自己的归因永远优先展示）。 */
+  async listMerged(sessionId: string, root: string): Promise<SessionChangeEntry[]> {
+    const merged = new Map<string, SessionChangeEntry>();
+    for (const e of await this.list(sessionId, root)) merged.set(changePathKey(e.path), e);
+    const host = this.sessions.get(sessionId);
+    if (!host) return [...merged.values()];
+    for (const [sourceId, sourceRoot] of host.linked) {
+      if (sourceId === sessionId || !sourceRoot) continue;
+      for (const e of await this.list(sourceId, sourceRoot)) {
+        const key = changePathKey(e.path);
+        const prev = merged.get(key);
+        if (!prev || (prev.status === 'accepted' && e.status !== 'accepted')) merged.set(key, e);
+      }
+    }
+    return [...merged.values()];
+  }
+
+  /** 主对话口径的单文件 diff：解析到实际归属会话后取它的基线。 */
+  async diffMerged(sessionId: string, root: string, abs: string): Promise<SessionChangeDiff> {
+    const owner = this.resolveOwner(sessionId, abs);
+    return this.diff(owner, this.rootFor(sessionId, owner, root), abs);
+  }
+
+  /** 主对话口径的接受：指定路径只落到归属会话；全部接受则覆盖本会话 +
+   *  全部挂接 Builder 会话的待接受台账。 */
+  async acceptMerged(sessionId: string, root: string, path?: string): Promise<void> {
+    this.ensureLoaded(sessionId);
+    if (path) {
+      const owner = this.resolveOwner(sessionId, path);
+      await this.accept(owner, this.rootFor(sessionId, owner, root), path);
+      return;
+    }
+    await this.accept(sessionId, root);
+    const host = this.sessions.get(sessionId);
+    if (!host) return;
+    for (const [sourceId, sourceRoot] of host.linked) {
+      if (sourceId !== sessionId && sourceRoot) await this.accept(sourceId, sourceRoot);
+    }
+  }
+
+  /** 主对话口径的回退：指定路径落到归属会话；全部回退按会话聚合结果。 */
+  async revertMerged(sessionId: string, root: string, path?: string, force = false): Promise<SessionRevertResult> {
+    this.ensureLoaded(sessionId);
+    if (path) {
+      const owner = this.resolveOwner(sessionId, path);
+      return this.revert(owner, this.rootFor(sessionId, owner, root), path, force);
+    }
+    const result: SessionRevertResult = { reverted: [], conflicts: [] };
+    const collect = (r: SessionRevertResult): void => {
+      for (const p of r.reverted) if (!result.reverted.some((x) => changePathKey(x) === changePathKey(p))) result.reverted.push(p);
+      for (const p of r.conflicts) if (!result.conflicts.some((x) => changePathKey(x) === changePathKey(p))) result.conflicts.push(p);
+    };
+    collect(await this.revert(sessionId, root, undefined, force));
+    const host = this.sessions.get(sessionId);
+    if (host) {
+      for (const [sourceId, sourceRoot] of host.linked) {
+        if (sourceId !== sessionId && sourceRoot) collect(await this.revert(sourceId, sourceRoot, undefined, force));
+      }
+    }
+    return result;
   }
 
   /** 单文件的 before(快照)/after(磁盘)，供 diff 视图。 */
@@ -571,10 +660,36 @@ export class ChangeTracker {
   private state(sessionId: string): SessionState {
     let s = this.sessions.get(sessionId);
     if (!s) {
-      s = { baselineHash: null, touched: new Map(), accepted: new Map(), marks: [], turns: [] };
+      s = { baselineHash: null, touched: new Map(), accepted: new Map(), marks: [], turns: [], linked: new Map() };
       this.sessions.set(sessionId, s);
     }
     return s;
+  }
+
+  /** 解析一条绝对路径在主对话口径下实际归属哪个会话（与 listMerged 合并
+   *  策略同序）：主对话待接受 → 挂接 Builder 待接受 → 主对话已接受 →
+   *  挂接 Builder 已接受 → 兜底主对话。 */
+  private resolveOwner(sessionId: string, abs: string): string {
+    this.ensureLoaded(sessionId);
+    const host = this.state(sessionId);
+    if (host.touched.has(abs)) return sessionId;
+    for (const [sourceId] of host.linked) {
+      this.ensureLoaded(sourceId);
+      const source = this.state(sourceId);
+      if (source.touched.has(abs)) return sourceId;
+    }
+    if (host.accepted.has(abs)) return sessionId;
+    for (const [sourceId] of host.linked) {
+      const source = this.state(sourceId);
+      if (source.accepted.has(abs)) return sourceId;
+    }
+    return sessionId;
+  }
+
+  /** 归属会话对应的影子 git 根：主对话用调用方 root，挂接会话用挂接时记录的根。 */
+  private rootFor(sessionId: string, ownerId: string, fallbackRoot: string): string {
+    if (ownerId === sessionId) return fallbackRoot;
+    return this.state(sessionId).linked.get(ownerId) ?? fallbackRoot;
   }
 
   /**
@@ -736,11 +851,15 @@ export class ChangeTracker {
         turns?: unknown;
         lastUndoSafety?: unknown;
         fallbackEligible?: unknown;
+        linked?: unknown;
       };
       // touched 双格式：旧 = string 数组（无编辑时刻 → ts=0 恒有效，undo 过滤
       // 退化为纯路径交集）；新 = { path: ts }。只读旧、不丢旧、不阻断。
       const touchedValid = Array.isArray(raw.touched) || (!!raw.touched && typeof raw.touched === 'object');
-      if (raw && typeof raw === 'object' && touchedValid) {
+      // 主对话只有 linked 引用（Builder 变更尚未发生/全部已接受）时可能没有
+      // touched 字段 —— 同样要加载，否则重启后挂接关系丢失。
+      const linkedValid = !!raw.linked && typeof raw.linked === 'object' && !Array.isArray(raw.linked);
+      if (raw && typeof raw === 'object' && (touchedValid || linkedValid)) {
         const marks = Array.isArray(raw.marks)
           ? raw.marks.filter(
               (m): m is PromptMark =>
@@ -779,7 +898,7 @@ export class ChangeTracker {
         const touched = new Map<string, number>();
         if (Array.isArray(raw.touched)) {
           for (const x of raw.touched) if (typeof x === 'string') touched.set(x, 0);
-        } else {
+        } else if (raw.touched && typeof raw.touched === 'object') {
           for (const [p, ts] of Object.entries(raw.touched as Record<string, unknown>)) {
             if (typeof ts === 'number') touched.set(p, ts);
           }
@@ -789,6 +908,12 @@ export class ChangeTracker {
           rawSafety && typeof rawSafety === 'object' && typeof rawSafety.hash === 'string' && typeof rawSafety.ts === 'number'
             ? { hash: rawSafety.hash, ts: rawSafety.ts }
             : undefined;
+        const linked = new Map<string, string>();
+        if (raw.linked && typeof raw.linked === 'object' && !Array.isArray(raw.linked)) {
+          for (const [sourceId, sourceRoot] of Object.entries(raw.linked as Record<string, unknown>)) {
+            if (sourceId && typeof sourceRoot === 'string' && sourceRoot) linked.set(sourceId, sourceRoot);
+          }
+        }
         this.sessions.set(sessionId, {
           baselineHash: typeof raw.baselineHash === 'string' ? raw.baselineHash : null,
           touched,
@@ -797,6 +922,7 @@ export class ChangeTracker {
           turns,
           lastUndoSafety,
           fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
+          linked,
         });
       }
     } catch (err) {
@@ -808,7 +934,16 @@ export class ChangeTracker {
   private persist(sessionId: string): void {
     try {
       const s = this.sessions.get(sessionId);
-      if (!s || (!s.baselineHash && s.touched.size === 0 && s.accepted.size === 0 && s.marks.length === 0 && s.turns.length === 0 && s.fallbackEligible !== true)) {
+      if (
+        !s ||
+        (!s.baselineHash &&
+          s.touched.size === 0 &&
+          s.accepted.size === 0 &&
+          s.marks.length === 0 &&
+          s.turns.length === 0 &&
+          s.linked.size === 0 &&
+          s.fallbackEligible !== true)
+      ) {
         rmSync(this.file(sessionId), { force: true });
         return;
       }
@@ -823,6 +958,7 @@ export class ChangeTracker {
           turns: s.turns,
           lastUndoSafety: s.lastUndoSafety,
           fallbackEligible: s.fallbackEligible,
+          linked: Object.fromEntries(s.linked),
         }),
         'utf8',
       );
@@ -830,6 +966,12 @@ export class ChangeTracker {
       log.error('changes', 'change ledger persist failed', { sessionId }, err);
     }
   }
+}
+
+/** 绝对路径比较键：分隔符统一；Windows 大小写不敏感。 */
+function changePathKey(p: string): string {
+  const key = p.split('/').join('\\');
+  return process.platform === 'win32' ? key.toLowerCase() : key;
 }
 
 /** 绝对路径 → 相对 root 的 posix 形式。touched 里混有引擎上报的正斜杠绝对

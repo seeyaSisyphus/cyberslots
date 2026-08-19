@@ -433,7 +433,16 @@ export class CodexAdapter implements EngineAdapter {
     } catch (err) {
       if (method === 'thread/resume') {
         // 空会话不弹红色报错 — 无上下文可丢，降级对用户无感。
-        if (!this.opts.quietResumeFallback) {
+        // 「no rollout found」同理静默：该 thread 在 codex 侧从未跑过一轮
+        //（thread/start 不落 rollout，首轮回合才写）——fork/切引擎后零轮次
+        // 的会话每次打开都会命中，codex 侧本无上下文可丢，降级无损。
+        const noRollout = /no rollout found/i.test(errorMessage(err));
+        if (noRollout) {
+          log.info('engine.codex', 'thread/resume: no rollout (zero-turn thread), starting fresh', {
+            resumeThreadId: params.threadId as string | undefined,
+          });
+        }
+        if (!this.opts.quietResumeFallback && !noRollout) {
           this.emit({
             type: 'error',
             source: 'engine',

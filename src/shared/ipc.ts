@@ -259,6 +259,9 @@ export const IPC = {
   webAnnotation: 'web:annotation',
   webShortcut: 'web:shortcut',
   webDebugEvent: 'web:debug-event',
+  /** agent browser use 请求渲染层展开该会话的「网页」面板（view 0×0 时 renderer 惰性、
+   *  页面级 CDP 命令挂死不回包，必须展开面板让 WebBrowserPanel 上报非零 bounds）。 */
+  webPanelRequest: 'web:panel-request',
   // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
   computerGetState: 'computer:get-state',
   computerEnsure: 'computer:ensure',
@@ -980,6 +983,8 @@ export interface CyberSlotsApi {
   onWebAnnotation(listener: (e: WebAnnotationEvent) => void): () => void;
   /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */
   onWebShortcut(listener: (e: WebShortcutEvent) => void): () => void;
+  /** 订阅 agent 面板展开请求（agent browser use 时视图未挂载，主进程请求展开该会话「网页」面板）。 */
+  onWebPanelRequest(listener: (e: { sessionId: string }) => void): () => void;
   /** 引擎事件订阅：主进程 16ms 合批后一次可能送来单条或数组。 */
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */

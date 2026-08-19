@@ -25,6 +25,11 @@ export interface BrowserHostLike {
 export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 无 view/tab 时建组；返回 null = 建不了（tab 上限等）。 */
   ensureAgentTab(sessionId: string, root: string): Promise<{ targetId: string } | null>;
+  /** 该会话活动 tab 的 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
+   *  renderer 惰性、页面级 CDP 命令挂死，builtin 会话页解析必须先等本判定通过。 */
+  agentViewReady(sessionId: string): boolean;
+  /** 请求渲染层展开该会话的「网页」面板（视图未挂载时激活 renderer 的正规通道）。 */
+  requestAgentPanel(sessionId: string): void;
 }
 
 export function isBuiltinHost(host: BrowserHostLike): host is BuiltinBrowserHostLike {

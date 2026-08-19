@@ -1,0 +1,102 @@
+/**
+ * workspacePaths — 工作区目录规范化的纯函数集合（仅主进程）。
+ *
+ * 工作区身份 = 目录集合指纹（与顺序无关）：
+ *   fingerprint = join(sort(workspacePathKey(realpath(root))))
+ * 用于「会话中途加目录时自动复用已有工作区」的精确匹配；只做精确集合
+ * 匹配，子集/超集不自动迁移。
+ */
+
+import { existsSync, realpathSync } from 'node:fs';
+import { basename, isAbsolute, resolve, sep } from 'node:path';
+
+import type { WorkspaceInfo } from '@shared/types';
+
+import { L } from '../i18n';
+
+/** 跨平台路径比较键：resolve + 正斜杠 + 去尾 slash；Windows 不区分大小写。 */
+export function workspacePathKey(p: string): string {
+  let s = resolve(p).split(sep).join('/');
+  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+/** 两个绝对路径是否指向同一目录（符号链接需先经 canonicalWorkspaceRoot）。 */
+export function isSameWorkspacePath(a: string, b: string): boolean {
+  return workspacePathKey(a) === workspacePathKey(b);
+}
+
+/** 单个目录规范化：存在则 realpath（解符号链接/大小写），不存在则 resolve。 */
+export function canonicalWorkspaceRoot(raw: string): string {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(L('工作区目录不能为空', 'Workspace folder must not be empty'));
+  }
+  const trimmed = raw.trim();
+  if (!isAbsolute(trimmed)) {
+    throw new Error(L('工作区目录必须是绝对路径', 'Workspace folders must be absolute paths'));
+  }
+  const abs = resolve(trimmed);
+  try {
+    return existsSync(abs) ? realpathSync(abs) : abs;
+  } catch {
+    return abs;
+  }
+}
+
+/** 规范目录集合：绝对化/realpath → 去重 → 拒绝嵌套根。 */
+export function canonicalWorkspaceFolders(paths: string[]): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const root = canonicalWorkspaceRoot(raw);
+    const key = workspacePathKey(root);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    roots.push(root);
+  }
+  if (roots.length === 0) {
+    throw new Error(L('至少需要一个工作区目录', 'At least one workspace folder is required'));
+  }
+  for (let i = 0; i < roots.length; i++) {
+    for (let j = 0; j < roots.length; j++) {
+      if (i === j) continue;
+      const a = workspacePathKey(roots[i]!);
+      const b = workspacePathKey(roots[j]!);
+      if (b.startsWith(a + '/')) {
+        throw new Error(
+          L(
+            `不能把嵌套目录同时加入工作区：${roots[i]} 包含 ${roots[j]}`,
+            `Nested folders cannot share a workspace: ${roots[i]} contains ${roots[j]}`,
+          ),
+        );
+      }
+    }
+  }
+  return roots;
+}
+
+/** 集合指纹：只看规范路径集合，不看名称与顺序。 */
+export function workspaceFingerprint(roots: string[]): string {
+  return roots.map((r) => workspacePathKey(r)).sort().join('\n');
+}
+
+/** 自动显示名：目录 basename 以 + 连接（重名时保留完整路径语义交由 UI tooltip）。 */
+export function workspaceDisplayName(roots: string[]): string {
+  return roots.map((r) => basename(r) || r).join(' + ');
+}
+
+/** 在 settings.workspaces 中查找同集合工作区（精确匹配）。 */
+export function findWorkspacesByFingerprint(workspaces: WorkspaceInfo[], roots: string[]): WorkspaceInfo[] {
+  const fp = workspaceFingerprint(roots);
+  const out: WorkspaceInfo[] = [];
+  for (const ws of workspaces) {
+    try {
+      // 旧实体可能以符号链接/非规范路径落盘；匹配前统一 realpath 规范化。
+      const canonical = canonicalWorkspaceFolders(ws.folders);
+      if (workspaceFingerprint(canonical) === fp) out.push(ws);
+    } catch {
+      // 手编配置里的脏目录条目不参与匹配。
+    }
+  }
+  return out;
+}

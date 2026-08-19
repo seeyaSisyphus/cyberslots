@@ -74,6 +74,14 @@ const ICON_REPLACE_ALL =
   '<path d="m3 7 3 3 3-3"/><path d="M6 10V5a3 3 0 0 1 3-3h1"/>' +
   '<rect x="2" y="14" width="8" height="8" rx="2"/>';
 
+
+/** FilePreview 渲染方向按钮用的图标 path（VS Code 风格，导出供复用）。 */
+export const VS_FIND_ICON_PATHS = {
+  arrowUp: ICON_ARROW_UP,
+  arrowDown: ICON_ARROW_DOWN,
+  close: ICON_CLOSE,
+};
+
 /* ── 匹配计数 ─────────────────────────────── */
 
 const COUNT_LIMIT = 999;

@@ -14,12 +14,13 @@
  * 文件预览/编辑（含未保存草稿）与 diff 状态都能在切回时保留。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Info, RotateCcw } from 'lucide-react';
 
 import type { DiffComment, UnifiedMessage } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 import { useT } from '../../i18n';
 import FileTree, { ownerRoot } from './FileTree';
 import FilePreview from './FilePreview';
@@ -304,6 +305,26 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
   // 回合结束（status 变化）也要重取：shell 命令改动由主进程在 turn.ended
   // 后异步 git 扫尾登记，大仓库可能超过 900ms，故延迟两拍兜底。
   const status = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.status);
+  // 赛马 Builder 的台账已由主进程挂接到主对话：观察本会话名下赛马的阶段
+  // 快照与 Builder 会话状态，用户停在主对话时赛马后台改完文件也会刷新。
+  const raceTick = useRaceStore((s) => {
+    let sig = '';
+    for (const [raceId, g] of Object.entries(s.races)) {
+      if (g.parentSessionId !== sessionId) continue;
+      sig += `${raceId}:${g.stage}:${g.updatedAt}:${g.sessions.builder ?? ''};`;
+    }
+    return sig;
+  });
+  const raceBuilderIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const g of Object.values(useRaceStore.getState().races)) {
+      if (g.parentSessionId === sessionId && g.sessions.builder) ids.push(g.sessions.builder);
+    }
+    return ids;
+  }, [raceTick, sessionId]);
+  const raceBuilderStatus = useChatStore((s) =>
+    raceBuilderIds.map((id) => s.sessions.find((x) => x.id === id)?.status ?? '').join('|'),
+  );
   useEffect(() => {
     let alive = true;
     // 依赖变化时仅在无缓存时标记 loading（有缓存则静默刷新，不闪屏）。
@@ -324,7 +345,7 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
       clearTimeout(timer);
       clearTimeout(settleTimer);
     };
-  }, [sessionId, editTick, settledFileToolTick, status, nonce]);
+  }, [sessionId, editTick, settledFileToolTick, status, raceTick, raceBuilderStatus, nonce]);
   return { entries, loading };
 }
 

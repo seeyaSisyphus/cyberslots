@@ -67,17 +67,16 @@ function readUserEnvironmentVariable(name: string): string | undefined {
   }
 }
 
-/** spawn omp 的 env：透传 process.env，Windows 下补读注册表里缺失的
- *  codebuddy 登录变量（进程继承快照早于登录，注册表才是最新值）。 */
+/** spawn omp 的 env：透传 process.env，但 codebuddy 登录变量以注册表
+ * （用户级环境变量）为最新值 —— 进程继承快照可能早于登录/换号，
+ * 注册表里的当前账号才是要用的，避免应用不重启就一直拿旧 token。 */
 export function ompSpawnEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const name of ['CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_INTERNET_ENVIRONMENT']) {
-    if (env[name] === undefined) {
-      const v = readUserEnvironmentVariable(name);
-      if (v) env[name] = v;
-    }
-  }
-  return env;
+	const env: NodeJS.ProcessEnv = { ...process.env };
+	for (const name of ['CODEBUDDY_AUTH_TOKEN', 'CODEBUDDY_INTERNET_ENVIRONMENT']) {
+		const v = readUserEnvironmentVariable(name);
+		if (v) env[name] = v;
+	}
+	return env;
 }
 
 // 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟。同步版保留给会话路径

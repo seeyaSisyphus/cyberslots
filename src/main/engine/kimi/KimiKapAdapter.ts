@@ -304,6 +304,9 @@ export class KimiKapAdapter implements EngineAdapter {
         await this.api('GET', `/sessions/${this.opts.resumeSessionId}/prompts`).catch(() => undefined);
         return String(sess.id ?? this.opts.resumeSessionId);
       } catch (err) {
+        // start() 在途被上层 close/undo dispose（starting 窗口点回退）：失败
+        // 属已废弃一代 — 不 emit 红错，直接抛错快速失败（omp/kimi ACP 同族）。
+        if (this.disposed) throw err;
         // 空会话不弹红色报错 — 无上下文可丢，降级对用户无感。
         // （跨通道切换 ACP→KAP 的旧 id 也走这里：两侧引擎代际不同。）
         if (!this.opts.quietResumeFallback) {

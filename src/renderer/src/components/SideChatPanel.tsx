@@ -7,7 +7,7 @@
  * 面板宽度由 RightDock 统一管理（dock 左缘把手拖拽），此处只受控渲染。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, ChevronDown, Square } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
@@ -45,7 +45,9 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   // 分支起始继承的历史仅作上下文（引擎侧仍完整可见），面板不重复渲染主对话——
   // 只显示分支内新产生的问答；forkSeedCount 为 fork 时的历史条数。
   const seed = meta?.forkSeedCount ?? 0;
-  const visible = seed > 0 ? messages.slice(seed) : messages;
+  // 稳定引用：父级无关重渲染时不生成新的 slice 数组，让 MessageList
+  // 的 memo/useMemo 能命中，避免每次都对分支历史重跑折叠。
+  const visible = useMemo(() => (seed > 0 ? messages.slice(seed) : messages), [messages, seed]);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   // 主进程投递在途（cron/赛马等来源）同样算忙：此时直发会撞上在途投递。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
