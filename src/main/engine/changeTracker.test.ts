@@ -52,6 +52,22 @@ describe('ChangeTracker unattributed diff gating', () => {
     expect(entries.map((e) => e.path)).toContain(join(root, 'shell-written.txt'));
   });
 
+  it('外部 git 元数据写入（.gitattributes/.gitignore）不做 shell 兜底归因', async () => {
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('bookkeeping-session', root);
+
+    tracker.noteFileCapable('bookkeeping-session', 'cmd-1', 'in_progress');
+    writeFileSync(join(root, '.gitattributes'), '* text=auto\n');
+    writeFileSync(join(root, '.gitignore'), 'out/\n');
+    tracker.noteFileCapable('bookkeeping-session', 'cmd-1', 'completed');
+
+    await tracker.scanTurnEnd('bookkeeping-session', root);
+    const entries = await tracker.list('bookkeeping-session', root);
+    const paths = entries.map((e) => e.path);
+    expect(paths).not.toContain(join(root, '.gitattributes'));
+    expect(paths).not.toContain(join(root, '.gitignore'));
+  });
+
   it('可写文件工具窗口之外的外部并发写入不归因', async () => {
     const tracker = new ChangeTracker();
     await tracker.onTurnStart('outside-session', root);

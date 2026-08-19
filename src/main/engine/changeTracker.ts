@@ -241,6 +241,7 @@ export class ChangeTracker {
           const changed = await this.shadow.diffNames(root, pending.hash, after);
           const mine = changed.filter((rel) => {
             if (pending.files.has(rel)) return true; // 事件直报：铁证归自己
+            if (this.isRepoBookkeepingFile(rel)) return false; // 外部 git/编辑器常写的版本库元数据不猜归因
             if (!allowUnattributed) return false; // 纯只读回合：并发 diff 不归本会话
             if (!this.changedInFileToolWindow(root, rel, fileToolWindows)) return false; // 外部并发写入不认领
             return !this.claimedByOther(sessionId, rel, pending.ts); // 无人认领才归自己
@@ -758,6 +759,21 @@ export class ChangeTracker {
 
   /** 文件 mtime 是否落在任一可写文件工具执行窗口内（含事件/时间戳容差）。
    *  文件已不存在（删除类 diff）拿不到 mtime 证据 → 不归因，宁缺毋滥。 */
+  /** 版本库自己的元数据文件（.gitattributes/.gitignore/.git/*）经常由外部
+   *  git、编辑器或另一套 WSL/Windows 工具改写，而不是引擎 shell 工具写业务
+   *  文件。无 fileChange 事件时不允许时间窗兜底猜归因；显式编辑事件仍会经
+   *  pending.files 铁证归因。 */
+  private isRepoBookkeepingFile(rel: string): boolean {
+    const segments = rel.split(/[\\/]/);
+    const base = segments[segments.length - 1]?.toLowerCase() ?? '';
+    return (
+      segments[0] === '.git' ||
+      base === '.gitattributes' ||
+      base === '.gitignore' ||
+      base === '.gitmodules'
+    );
+  }
+
   private changedInFileToolWindow(root: string, rel: string, windows: Array<{ start: number; end: number }>): boolean {
     if (windows.length === 0) return false;
     let mtimeMs = 0;
