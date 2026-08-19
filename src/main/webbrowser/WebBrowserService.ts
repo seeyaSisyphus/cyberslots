@@ -82,6 +82,8 @@ interface WebTab {
   lastActiveAt: number;
   /* CDP 批注管线 */
   dbg: Electron.Debugger | null;
+  /** 空白 tab 建组时未初始化 debugger，首次成功导航后补挂。 */
+  debuggerDeferred: boolean;
   mainFrameId: string | null;
   isoContextId: number | null;
   /** frameId → cyber-annotate isolated world executionContextId（含 iframe）。 */
@@ -345,7 +347,11 @@ export class WebBrowserService {
     // Network 捕获 best-effort：不阻塞 loadURL，先挂 debugger/Network.enable；
     // 打开调试抽屉时 debugWatch 还会兜底补发 Network.enable。空白 tab 延后
     // （见签名注释）：此刻无 renderer，提前初始化反而会留下永不回包的 CDP 命令。
-    if (initDebugger) void this.ensureDebugger(g, tab).catch(() => undefined);
+    if (initDebugger) {
+      void this.ensureDebugger(g, tab).catch(() => undefined);
+    } else {
+      tab.debuggerDeferred = true;
+    }
     return view;
   }
 
@@ -357,9 +363,17 @@ export class WebBrowserService {
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
     this.pushState(g);
     log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target });
-    void tab.view.webContents.loadURL(target).catch((err: unknown) => {
-      log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target }, err);
-    });
+    void tab.view.webContents.loadURL(target)
+      .then(() => {
+        // 空白 tab 的 debugger 是延后初始化：等首个真实页面加载成功再补挂，
+        // 既不会在空 renderer 上留悬死命令，也能接住后续 console/network 采集。
+        if (!tab.debuggerDeferred) return;
+        tab.debuggerDeferred = false;
+        void this.ensureDebugger(g, tab).catch(() => undefined);
+      })
+      .catch((err: unknown) => {
+        log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target }, err);
+      });
   }
 
   /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
@@ -377,7 +391,7 @@ export class WebBrowserService {
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
       domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
-      dbg: null, mainFrameId: null, isoContextId: null,
+      dbg: null, debuggerDeferred: false, mainFrameId: null, isoContextId: null,
       layerContexts: new Map(),
     };
     g.tabs.push(tab);
@@ -1344,6 +1358,7 @@ export class WebBrowserService {
       } catch {
         /* 已断开 */
       }
+      tab.debuggerDeferred = false;
       await this.ensureDebugger(g, tab).catch(() => undefined);
     }
     const wc = tab.view?.webContents;
