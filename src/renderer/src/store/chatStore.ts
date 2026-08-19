@@ -472,6 +472,41 @@ export interface RightPanelState {
   activeTab: string;
 }
 
+/** 文件预览面板打开的文件（切会话恢复用；line 为 AI 链接带入的行号）。 */
+export interface WorkspaceFileView {
+  path: string;
+  line?: number;
+}
+
+/** 变更明细面板打开的 diff（external = 编辑工具卡点击打开，不受清单消失自动关闭）。 */
+export interface WorkspaceDiffView {
+  path: string;
+  external: boolean;
+  accepted?: boolean;
+}
+
+/** WorkspacePanel 的会话级视图状态：文件预览与变更 diff 分别保留，
+ *  切到其他 tab / 会话再回来时原样恢复（纯内存，不落盘）。 */
+export interface WorkspacePanelView {
+  file?: WorkspaceFileView | null;
+  diff?: WorkspaceDiffView | null;
+}
+
+/** 文件预览/编辑器的查看模式。 */
+export type FilePreviewMode = 'preview' | 'source' | 'edit';
+
+/** 文件预览的跨挂载视图快照：至少保存查看模式；编辑中有未保存草稿时
+ *  同时保存草稿与磁盘基线，切会话/折叠 dock 后重挂载可继续编辑。 */
+export interface FilePreviewViewState {
+  mode: FilePreviewMode;
+  /** 未保存草稿；与 baseline 不同才算 dirty。 */
+  draft?: string;
+  /** 草稿对应的磁盘基线（最近一次读盘/保存内容）。 */
+  baseline?: string;
+  /** 当前内容是否已按全量读取（大文件进入编辑前会读全量）。 */
+  full?: boolean;
+}
+
 /** 输入框草稿中的附件（图片缩略图预览为 object URL，同页面切会话时仍有效）。 */
 export interface DraftAttachment {
   path: string;
