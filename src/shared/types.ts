@@ -744,6 +744,17 @@ export interface SessionUsageCost {
   costUsd: number;
   /** true = 历史里有实际 token 用量但未匹配到费率的模型（费用为下限）。 */
   costPartial: boolean;
+  /** 按模型聚合的费用明细（costUsd > 0 的模型）。 */
+  byModel: SessionModelCost[];
+}
+
+/** 单个模型在该会话中的累计费用。 */
+export interface SessionModelCost {
+  model: string;
+  costUsd: number;
+  input: number;
+  output: number;
+  cached: number;
 }
 
 // -------------------------------------------------------- model pricing
