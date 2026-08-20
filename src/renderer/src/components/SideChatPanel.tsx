@@ -8,14 +8,17 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, ChevronDown, Square } from 'lucide-react';
+import { ArrowUp, GitFork, Square } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
-import { EffortPicker } from './Composer';
+import { EffortPicker, ModelPicker } from './Composer';
+import OpencodeModelPicker from './OpencodeModelPicker';
+
 
 /** kimi 分支的只读护栏：kimi 没有 read-only sandbox，靠每条消息前置
  *  硬指令约束（codex 分支用 plan/read-only 模式，无需此护栏）。 */
@@ -109,11 +112,13 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
         className="min-h-0 flex-1 overflow-y-auto"
       >
         <div ref={contentRef} className="flex flex-col gap-3 px-3 py-3 text-[13px]">
-          {visible.length === 0 && !busy ? (
-            <p className="px-1 py-8 text-center text-[12px] leading-5 text-ink-faint">{t('sidechatEmpty')}</p>
-          ) : (
-            <MessageList sessionId={sessionId} messages={visible} />
-          )}
+          <ForkSeam
+            anchorText={meta?.forkAnchorText}
+            anchorId={meta?.forkAnchorId}
+            parentId={meta?.parentId}
+            empty={visible.length === 0 && !busy}
+          />
+          {visible.length > 0 && <MessageList sessionId={sessionId} messages={visible} />}
         </div>
       </div>
 
@@ -128,12 +133,16 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             onKeyDown={onKeyDown}
             rows={Math.min(5, Math.max(1, text.split('\n').length))}
             placeholder={t('sidechatPlaceholder')}
-            className="no-scrollbar max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-faint"
+            className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-faint"
           />
           <div className="flex items-center gap-1.5 px-3 pb-2.5">
-            <MiniModelPicker sessionId={sessionId} />
-            {(meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'kimi' || meta?.engine === 'omp' || meta?.engine === 'claude') && <EffortPicker sessionId={sessionId} align="left" />}
             <div className="flex-1" />
+            {meta?.engine === 'opencode' ? (
+              <OpencodeModelPicker sessionId={sessionId} portal />
+            ) : (
+              <ModelPicker sessionId={sessionId} portal />
+            )}
+            {(meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'kimi' || meta?.engine === 'omp' || meta?.engine === 'claude') && <EffortPicker sessionId={sessionId} align="right" />}
             {busy ? (
               <button
                 onClick={() => void useChatStore.getState().cancelSession(sessionId)}
@@ -160,78 +169,58 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   );
 }
 
-function MiniModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
-  const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
-  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const catalog = useChatStore((s) => s.codexCatalog);
-  const [open, setOpen] = useState(false);
-  // 同主 Composer：引擎未运行时用持久化 meta.modelId + catalog 兑底。
-  const current = uiModels?.current || meta?.modelId || '';
-  const available = uiModels?.available.length
-    ? uiModels.available
-    : meta?.engine === 'codex' && catalog.length
-      ? catalog.map((c) => c.slug)
-      : current
-        ? [current]
-        : [];
-  if (!current && !available.length) return null;
-  const displayOf = (id: string): string => catalog.find((c) => c.slug === id)?.displayName ?? id;
-  return (
-    <MiniDropdown
-      open={open}
-      setOpen={setOpen}
-      label={displayOf(current || available[0]!)}
-      items={available}
-      active={current}
-      onPick={(m) => void window.cyberslots.sessionSetModel(sessionId, m)}
-    />
-  );
-}
+let seamNonce = 0;
 
-function MiniDropdown({
-  open,
-  setOpen,
-  label,
-  items,
-  active,
-  onPick,
+/** Fork seam — 分叉缝：标识分支快照点。
+ *  锚点行可点击定位主对话（Tip 提示），附带临时分支提醒。 */
+function ForkSeam({
+  anchorText,
+  anchorId,
+  parentId,
+  empty,
 }: {
-  open: boolean;
-  setOpen: (v: boolean) => void;
-  label: string;
-  items: string[];
-  active: string;
-  onPick: (item: string) => void;
+  anchorText?: string;
+  anchorId?: string;
+  parentId?: string;
+  empty: boolean;
 }): JSX.Element {
+  const t = useT();
+  const label = anchorText
+    ? t('sidechatSeamAnchor', { q: anchorText.length > 24 ? anchorText.slice(0, 24) + '…' : anchorText })
+    : t('sidechatSeamStart');
+  const canLocate = !!(anchorId && parentId);
+
+  const locate = (): void => {
+    if (!canLocate) return;
+    useChatStore.setState({
+      searchHighlight: { sessionId: parentId, messageId: anchorId, query: '', nonce: ++seamNonce },
+    });
+  };
+
+  const anchor = (
+    <span className={`flex items-center gap-1 ${canLocate ? 'cursor-pointer transition hover:text-accent' : ''}`}>
+      <GitFork size={12} className="shrink-0 rotate-180" />
+      <span className="max-w-[90%] truncate">{label}</span>
+    </span>
+  );
+
   return (
-    <div className="relative">
-      <button
-        onClick={() => setOpen(!open)}
-        className="flex max-w-36 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover"
-      >
-        <span className="truncate">{label}</span>
-        <ChevronDown size={10} className="shrink-0" />
-      </button>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-7 left-0 z-20 min-w-32 rounded-lg border border-line bg-bg-input py-1 shadow-lg">
-            {items.map((item) => (
-              <button
-                key={item}
-                onClick={() => {
-                  setOpen(false);
-                  onPick(item);
-                }}
-                className={`block w-full px-2.5 py-1 text-left text-[11.5px] transition hover:bg-bg-hover ${item === active ? 'font-semibold text-accent' : 'text-ink'
-                  }`}
-              >
-                {item}
-              </button>
-            ))}
-          </div>
-        </>
+    <div className={`flex flex-col items-center gap-1 text-[11.5px] text-ink-faint ${empty ? 'py-4' : 'pb-1'}`}>
+      {canLocate ? (
+        <Tip content={t('sidechatSeamLocate')}>
+          <button onClick={locate}>{anchor}</button>
+        </Tip>
+      ) : (
+        anchor
+      )}
+      {empty && (
+        <p className="mt-1 max-w-[85%] text-center text-[11px] leading-[18px] text-ink-faint/60">
+          {t('sidechatEmpty')}
+          <br />
+          {t('sidechatEphemeral')}
+        </p>
       )}
     </div>
   );
 }
+

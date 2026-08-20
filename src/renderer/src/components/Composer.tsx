@@ -433,6 +433,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         codexDefaultEffort: s.codexDefaultEffort,
         opencodeCatalog: s.opencodeCatalog,
         ompCatalog: s.ompCatalog,
+        dshCatalog: s.dshCatalog,
         ompThinking: ui?.thinking,
       });
       if (!resolved || resolved.options.length < 2) return;
@@ -1682,7 +1683,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
 
 /** 导出供单测：hook 顺序稳定性（切引擎瞬时模型列表为空时早期 return
  *  不得跳过 useMemo——曾触发 "Rendered fewer hooks than expected"）。 */
-export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
+export function ModelPicker({ sessionId, align = 'right', portal = false }: { sessionId: string; align?: 'left' | 'right'; portal?: boolean }): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
@@ -1700,6 +1701,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const isOmp = meta?.engine === 'omp';
   // omp：引擎启动前 models.update 未到，模型列表用目录兜底（懒加载）。
@@ -1779,6 +1781,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
   }, [isOmp, ompCatalog, available]);
 
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
   if (!current && !available.length) {
     // omp 目录未就绪或引擎尚未推送 models.update 且无任何可展示项 → BrandSpinner 占位。
@@ -1801,7 +1804,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
   // 展示名解析链与回答信息 tooltip 共用（modelDisplayLabel）；claude 'default'
   // 无自定义映射时的文案即 claudeDefaultFollow（claudeModelLabel 内置同款）。
   const labelFor = (id: string): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, claudeLabels, lang });
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, dshCatalog, claudeLabels, lang });
   const activeId = current || available[0]!;
 
   const pick = (id: string): void => {
@@ -1844,6 +1847,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
     <div className="relative min-w-0">
       <Tip content={`${labelFor(activeId)} · ${t('modelCycleHint')}`}>
         <button
+          ref={btnRef}
           onClick={() => {
             // 展开时后台重读配置目录（TTL 节流）→ 换 catalog 后无需重启应用即可看到新模型。
             if (!open) void maybeRefreshEngineConfigs();
@@ -1859,7 +1863,7 @@ export function ModelPicker({ sessionId }: { sessionId: string }): JSX.Element |
         </button>
       </Tip>
       {menuOpen && (
-        <Dropdown onClose={() => setOpen(false)} align="right" leaving={leaving}>
+        <Dropdown onClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
           {(() => {
             // 单模型行的渲染（omp 分组与平铺共用）。
             const modelRow = (m: string): JSX.Element => {
@@ -1938,6 +1942,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
   // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
@@ -1992,6 +1997,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     codexDefaultEffort: cfgDefault,
     opencodeCatalog: ocCatalog,
     ompCatalog,
+    dshCatalog,
     ompThinking,
   });
   // kimi：值域来自 config.toml 声明（off + support_efforts，always_thinking
@@ -2747,11 +2753,16 @@ function Dropdown({
   onClose,
   align = 'left',
   leaving = false,
+  /** 锚点按钮：传入时弹层改为 fixed + portal 到 body —— sidechat 等嵌在
+   *  DockReveal overflow-clip 裁剪链里的场景，absolute 会被裁掉
+   *  （同 RightDock dropAt / EffortPicker popupStyle 的既有踩坑结论）。 */
+  anchor,
 }: {
   children: React.ReactNode;
   onClose: () => void;
   align?: 'left' | 'right';
   leaving?: boolean;
+  anchor?: HTMLElement | null;
 }): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -2760,14 +2771,27 @@ function Dropdown({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
-  return (
+  // fixed 模式：按锚点按钮 rect 对齐（bottom-9 同款 36px 上移 + 4px 间隙 → bottom = r.top - 4）。
+  const anchorStyle = (): React.CSSProperties => {
+    const r = anchor?.getBoundingClientRect();
+    if (!r) return {};
+    const s: React.CSSProperties = { position: 'fixed', bottom: window.innerHeight - r.top + 4 };
+    if (align === 'left') s.left = r.left;
+    else s.right = Math.max(8, window.innerWidth - r.right);
+    return s;
+  };
+  const body = (
     <>
       <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={onClose} />
-      <div className={`absolute bottom-9 z-20 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${align === 'left' ? 'left-0' : 'right-0'}`}>
+      <div
+        style={anchor ? anchorStyle() : undefined}
+        className={`z-20 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
+      >
         {children}
       </div>
     </>
   );
+  return anchor ? createPortal(body, document.body) : body;
 }
 
 function DropdownItem({

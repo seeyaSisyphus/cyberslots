@@ -5,7 +5,8 @@
  * 只含已连接+启用的模型；不做「未连接置灰」）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, Image as ImageIcon, RefreshCw, Search, Star } from 'lucide-react';
 
 import type { OpencodeModelEntry } from '@shared/types';
@@ -31,7 +32,7 @@ function writeList(key: string, list: string[]): void {
   localStorage.setItem(key, JSON.stringify(list));
 }
 
-export default function OpencodeModelPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
+export default function OpencodeModelPicker({ sessionId, align = 'right', portal = false }: { sessionId: string; align?: 'left' | 'right'; portal?: boolean }): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
@@ -41,6 +42,7 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
   const hiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
 
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const [query, setQuery] = useState('');
   const [hover, setHover] = useState<string | null>(null);
@@ -57,8 +59,16 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
   const bySlug = useMemo(() => new Map((catalog?.models ?? []).map((m) => [m.slug, m])), [catalog]);
   // 列表只展示未隐藏的模型（设置 → 引擎 → opencode 卡片可管理黑名单）。
   const models = useMemo(() => (catalog?.models ?? []).filter((m) => !hidden.has(m.slug)), [catalog, hidden]);
-  // 恢复态兜底：models.update 未到时用持久化的 meta.modelId。
   const current = uiModels?.current || meta?.modelId || '';
+  // fixed 弹层锚点（bottom-9 同款 36px 上移 + 4px 间隙 → bottom = r.top - 4）。
+  // portal=false（主 Composer 场景）走原 absolute bottom-9 定位，行为不变。
+  const popupStyle = (): React.CSSProperties => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    const s: React.CSSProperties = { position: 'fixed', bottom: window.innerHeight - r.top + 4 };
+    if (align === 'left') s.left = r.left; else s.right = Math.max(8, window.innerWidth - r.right);
+    return s;
+  };
 
   const q = query.trim().toLowerCase();
   const filtered = useMemo(
@@ -154,6 +164,7 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
   return (
     <div className="relative min-w-0">
       <button
+        ref={btnRef}
         onClick={() => setOpen(!open)}
         title={activeEntry?.displayName ?? current}
         className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
@@ -161,12 +172,18 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
         <span className="min-w-0 truncate font-medium">{activeEntry?.displayName ?? (current || t('ocPickModel'))}</span>
         <ChevronDown size={12} className="shrink-0" />
       </button>
-      {menuOpen && (
+      {menuOpen && createPortal(
         <>
           <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
           {/* 定位容器无 overflow — 详情卡从弹层右侧浮出（openchamber 同款），
-              列表主体保持 right-0 锚定不因详情出现/消失而跳动。 */}
-          <div className={`absolute bottom-9 right-0 z-20 ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+              列表主体锚定不因详情出现/消失而跳动。portal 时 fixed 定位（同
+              RightDock dropAt / EffortPicker popupStyle）：sidechat 面板嵌在
+              DockReveal overflow-clip 裁剪链里，absolute 会被裁掉；主 Composer
+              场景保持原 absolute bottom-9 锚定。 */}
+          <div
+            style={portal ? popupStyle() : undefined}
+            className={`z-20 ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${portal ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
+          >
             {detail && (
               <div className="absolute bottom-0 left-full ml-2 w-60 rounded-xl border border-line bg-bg-input p-3 shadow-lg">
                 <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -257,7 +274,7 @@ export default function OpencodeModelPicker({ sessionId }: { sessionId: string }
             </div>
           </div>
         </>
-      )}
+      , document.body)}
     </div>
   );
 }
