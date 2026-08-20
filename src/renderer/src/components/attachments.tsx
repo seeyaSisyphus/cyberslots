@@ -35,9 +35,15 @@ export function ImageThumb({ att, onOpen, onRemove }: { att: DraftAttachment; on
   const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
   return (
     <div className="group relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-line bg-bg-panel">
-      <button onClick={controlActive ? undefined : onOpen} title={att.name} className="h-full w-full">
+      <button
+        type="button"
+        onClick={controlActive ? undefined : onOpen}
+        onDragStart={(e) => e.preventDefault()}
+        title={att.name}
+        className="h-full w-full cursor-pointer"
+      >
         {att.preview ? (
-          <img src={att.preview} alt={att.name} className="h-full w-full object-cover" />
+          <img src={att.preview} alt={att.name} draggable={false} className="h-full w-full object-cover" />
         ) : (
           <span className="flex h-full w-full items-center justify-center text-ink-faint">
             <ImageIcon size={18} />

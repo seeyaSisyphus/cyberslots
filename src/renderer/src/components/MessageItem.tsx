@@ -259,7 +259,7 @@ function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string)
       className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-line bg-bg-panel transition hover:border-accent/50 disabled:cursor-default"
     >
       {src ? (
-        <img src={src} alt={name} className="h-full w-full object-cover" />
+        <img src={src} alt={name} draggable={false} className="h-full w-full object-cover" />
       ) : (
         <BrandSpinner size={14} />
       )}
