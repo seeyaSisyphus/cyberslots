@@ -195,20 +195,45 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     return () => ro.disconnect();
   }, []);
 
-  // 搜索高亮定位：searchHighlight 变化时滚动到目标消息并闪烁高亮。
+  // 搜索高亮定位 — searchHighlight 是一次性信号：滚动到目标消息并闪烁后
+  // 必须清掉。否则信号残留 → 用户切到别的会话再切回时旧锚点重放「跳闪」，
+  // 并被切会话的贴底 guard 拽回底部（表现：闪一下又跳回底部）。
+  // 信号属于别的会话（用户已切走）→ 直接丢弃；
+  // 目标消息未渲染（水合中）→ 退避重试（总窗口约 3s）后放弃并清信号。
   const searchHighlight = useChatStore((s) => s.searchHighlight);
   useEffect(() => {
-    if (!searchHighlight || searchHighlight.sessionId !== sessionId || !searchHighlight.messageId) return;
+    if (!searchHighlight) return;
+    if (searchHighlight.sessionId !== sessionId) {
+      // 信号属于其他会话 — 丢弃，防切回时旧锚点重放。
+      useChatStore.setState({ searchHighlight: null });
+      return;
+    }
+    if (!searchHighlight.messageId) return;
     const { messageId } = searchHighlight;
-    // 延迟等水合完成后再滚动（切会话时消息可能尚未渲染）。
-    const timer = setTimeout(() => {
+    // 水合可能分帧完成：找不到目标节点时按梯度退避重试。
+    const delays = [200, 300, 500, 800, 1200];
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tryScroll = (): void => {
       const el = scrollRef.current?.querySelector(`[data-msg-id="${messageId}"]`) as HTMLElement | null;
-      if (!el) return;
+      if (!el) {
+        if (attempt < delays.length - 1) {
+          timer = setTimeout(tryScroll, delays[++attempt]!);
+        } else {
+          // 超窗未找到 — 清信号避免残留。
+          useChatStore.setState({ searchHighlight: null });
+        }
+        return;
+      }
       el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-      // 闪烁高亮
       el.classList.add('search-flash');
       setTimeout(() => el.classList.remove('search-flash'), 2000);
-    }, 200);
+      // 刻意离开底部：阻止会话切换 guard（500ms 强制贴底）把视图拽回底部。
+      stickToBottom.current = false;
+      setAtBottom(false);
+      useChatStore.setState({ searchHighlight: null }); // 消费即清
+    };
+    timer = setTimeout(tryScroll, delays[0]!);
     return () => clearTimeout(timer);
   }, [searchHighlight, sessionId]);
 
@@ -508,13 +533,18 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           {!renaming && myCrons.length > 0 && (
             // 定时任务徽标：只读指示本对话挂了 N 个定时任务；hover 看数量与最近触发，
             // 点击打开「查看本会话定时任务」。translate-y-px 与右侧 ⋯ 菜单同款光学校正。
+            // 图标 -translate-y-px 反向补偿：真实窗口原生分辨率截屏软质心实测（dpr=1，
+            // scripts/_real-analyze.cjs）图标墨迹带 21..33 比标题 20..33 整体低 ~1px
+            // （质心 +0.98），外层 translate-y-px 对图标是过头校正，回移 1px 后≈标题质心；
+            // 数字不做位移：实测 num-title=-0.10 已居中（10.5px mono 数字在 items-center
+            // 下天然抵消外层 +1px），动 0.5px 会被 dpr=1 栅格化吸附、1px 直接过头。
             <span className="flex translate-y-px items-center">
               <button
                 onClick={() => useChatStore.getState().openCronListForSession(sessionId)}
                 title={`${t('cronTitleBadge', { count: myCrons.length })}${nextCronAt ? ` · ${t('cronTitleNext', { time: new Date(nextCronAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}` : ''}`}
                 className="flex items-center gap-1 rounded-md px-1 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-accent"
               >
-                <CalendarClock size={13} className="self-center" />
+                <CalendarClock size={13} className="self-center -translate-y-px" />
                 <span className="self-center font-mono text-[10.5px] leading-none">{myCrons.length}</span>
               </button>
             </span>
