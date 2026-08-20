@@ -29,6 +29,7 @@ import BrowserPanel from './BrowserPanel';
 import ComputerPanel from './ComputerPanel';
 import WebBrowserPanel from './WebBrowserPanel';
 import { BrandHero, BrandSpinner } from './brand';
+import { Tip } from './Tip';
 
 /** tab id 约定：固定 tab 用字面量；动态 tab 用 `term:<id>` / `side:<会话id>`。 */
 export const TERM_PREFIX = 'term:';
@@ -78,7 +79,7 @@ interface TabDesc {
   id: string;
   icon: React.ReactNode;
   label: string;
-  title?: string;
+  title?: React.ReactNode;
   closable?: boolean;
 }
 
@@ -224,8 +225,8 @@ export default function RightDock({
     const branchMeta = useChatStore.getState().sessions.find((m) => m.id === sid);
     const anchor = branchMeta?.forkAnchorText;
     const hint = t('sidechatHint');
-    const tip = anchor
-      ? `${hint}\n\n⑂ ${anchor.length > 40 ? anchor.slice(0, 40) + '…' : anchor}`
+    const tip: React.ReactNode = anchor
+      ? <><div>{hint}</div><div className="mt-1">⑂ {anchor.length > 40 ? anchor.slice(0, 40) + '…' : anchor}</div></>
       : hint;
     tabs.push({
       id: `${SIDE_PREFIX}${sid}`,
@@ -350,14 +351,15 @@ export default function RightDock({
           {/* 溢出兜底：列出全部 tab（含滚出视野的），一眼定位并跳转 */}
           {overflowing && (
             <div className="relative">
+              <Tip content={t('dockAllTabs')}>
               <button
                 ref={listBtnRef}
-                title={t('dockAllTabs')}
                 onClick={() => setListOpen(!listOpen)}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <ChevronDown size={14} />
               </button>
+              </Tip>
               {listShown &&
                 createPortal(
                   <>
@@ -368,8 +370,8 @@ export default function RightDock({
                         key={tb.id}
                         className={`group flex items-center gap-1 pr-1.5 transition hover:bg-bg-hover ${activeTab === tb.id ? 'text-accent' : 'text-ink'}`}
                       >
+                        <Tip content={tb.title}>
                         <button
-                          title={tb.title}
                           onClick={() => {
                             setListOpen(false);
                             onSelectTab(tb.id);
@@ -379,14 +381,16 @@ export default function RightDock({
                           <span className="shrink-0">{tb.icon}</span>
                           <span className={`min-w-0 truncate ${activeTab === tb.id ? 'font-medium' : ''}`}>{tb.label}</span>
                         </button>
+                        </Tip>
                         {tb.closable && (
+                          <Tip content={t('closeTab')}>
                           <button
-                            title={t('closeTab')}
                             onClick={() => requestCloseTab(tb.id)}
                             className="shrink-0 rounded p-0.5 text-transparent transition hover:bg-bg-active hover:text-ink group-hover:text-ink-faint"
                           >
                             <X size={11} />
                           </button>
+                          </Tip>
                         )}
                       </div>
                     ))}
@@ -399,23 +403,23 @@ export default function RightDock({
 
           {/* "+"：按文件夹新开终端 / 新开 sidechat（codex 的 New tab 菜单） */}
           <div className="relative">
+            <Tip content={t('dockAddTab')}>
             <button
               ref={menuBtnRef}
-              title={t('dockAddTab')}
               onClick={() => setMenuOpen(!menuOpen)}
               className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
               <Plus size={14} />
             </button>
+            </Tip>
             {menuShown &&
               createPortal(
                 <>
                   <div className={`fixed inset-0 z-10 ${menuLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setMenuOpen(false)} />
                   <div style={dropAt(menuBtnRef.current)} className={`z-20 min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${menuLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
                   {termFolders.map((f, i) => (
+                    <Tip key={f} content={f}>
                     <button
-                      key={f}
-                      title={f}
                       onClick={() => {
                         setMenuOpen(false);
                         onAddTerminal(f);
@@ -430,11 +434,12 @@ export default function RightDock({
                         <span className="shrink-0 rounded border border-line px-1 text-[9.5px] text-ink-faint">{t('primaryFolder')}</span>
                       )}
                     </button>
+                    </Tip>
                   ))}
                   {termFolders.length > 0 && <div className="mx-2 my-1 h-px bg-line" />}
+                  <Tip content={t('sidechatHint')}>
                   <button
                     disabled={creating}
-                    title={t('sidechatHint')}
                     onClick={() => {
                       setMenuOpen(false);
                       onAddSidechat();
@@ -444,6 +449,7 @@ export default function RightDock({
                     <MessagesSquare size={13} className="shrink-0 text-ink-soft" />
                     {t('dockNewSidechat')}
                   </button>
+                  </Tip>
                 </div>
               </>,
               document.body,
@@ -505,7 +511,7 @@ function DockTab({
   closing?: boolean;
   icon: React.ReactNode;
   label: string;
-  title?: string;
+  title?: React.ReactNode;
   onClick: () => void;
   onClose?: () => void;
 }): JSX.Element {
@@ -537,10 +543,10 @@ function DockTab({
     return () => ro.disconnect();
   }, [active]);
   return (
+    <Tip content={title}>
     <button
       ref={ref}
       onClick={onClick}
-      title={title}
       // 新增 tab 滑入（tab-in，挂载即播）；关闭中播 tab-out 反向滑出
       // （RightDock 延迟 160ms 卸载，与动画时长同步）。
       className={`group flex shrink-0 items-center gap-1.5 rounded-md px-2.5 py-1 text-ui ${closing ? 'tab-out' : 'tab-in'} ${active ? 'bg-bg-active font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
@@ -549,9 +555,9 @@ function DockTab({
       {icon}
       <span className="max-w-28 truncate">{label}</span>
       {onClose && (
+        <Tip content={t('closeTab')}>
         <span
           role="button"
-          title={t('closeTab')}
           onClick={(e) => {
             e.stopPropagation();
             onClose();
@@ -561,7 +567,9 @@ function DockTab({
         >
           <X size={11} />
         </span>
+        </Tip>
       )}
     </button>
+    </Tip>
   );
 }
