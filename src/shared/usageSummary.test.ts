@@ -76,6 +76,33 @@ describe('summarizeMessages', () => {
     expect(s.calls).toBe(3 + 7);
     expect(s.fallbackCallsTurns).toBe(1);
   });
+
+  it('apiCalls 有值但 token 全 0 的行仍计入请求次数（omp lastUsage fallback）', () => {
+    const msgs: UnifiedMessage[] = [
+      turnEnd({ inputTokens: 100, outputTokens: 50, apiCalls: 2 }, 1),
+      // omp fallback：只有 contextUsed + apiCalls，无 token 数据
+      turnEnd({ contextUsed: 80_000, apiCalls: 3, apiCallsEstimated: true }, 2),
+      turnEnd({ inputTokens: 200, outputTokens: 80, apiCalls: 1 }, 3),
+    ];
+    const s = summarizeMessages(msgs);
+    expect(s.turns).toBe(3);
+    expect(s.countableTurns).toBe(3);
+    expect(s.calls).toBe(2 + 3 + 1);
+    // token 累计只含有数据的行
+    expect(s.input).toBe(100 + 200);
+    expect(s.output).toBe(50 + 80);
+  });
+
+  it('纯 contextUsed 快照行（无 apiCalls 无 token）不计入任何统计', () => {
+    const msgs: UnifiedMessage[] = [
+      turnEnd({ contextUsed: 50_000 }, 1),
+      turnEnd({ inputTokens: 10, outputTokens: 5 }, 2),
+    ];
+    const s = summarizeMessages(msgs);
+    expect(s.turns).toBe(2);
+    expect(s.countableTurns).toBe(1);
+    expect(s.calls).toBe(1);
+  });
 });
 
 describe('summarizeMessages 耗时/性能口径', () => {

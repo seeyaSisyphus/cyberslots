@@ -160,6 +160,18 @@ interface PendingPermission {
   resolve: (r: RequestPermissionResponse) => void;
 }
 
+/** 批量 task（rawInput.tasks）拆卡的一个子代理槽位。 */
+interface TaskFanoutSlot {
+  /** 子卡 toolCallId：`<原 toolCallId>::<tasks 下标>`。 */
+  toolCallId: string;
+  /** 子卡标题：tasks[i] 的任务文本摘要。 */
+  title: string;
+  /** Spawned 列表回执关联的引擎侧 agentId（"Background task X …" 匹配键）。 */
+  agent?: string;
+  /** 已收到终态（complete/failed/aborted 回执或整卡失败）。 */
+  settled: boolean;
+}
+
 export class OmpAdapter implements EngineAdapter {
   private child: ChildProcessWithoutNullStreams | undefined;
   private client: ClientSideConnection | undefined;
@@ -211,6 +223,17 @@ export class OmpAdapter implements EngineAdapter {
   private bgAlive = 0;
   /** 已计数的 toolCallId：进度回执重复携带 details.async，去重防一次派发计多回。 */
   private readonly bgSniffedToolCalls = new Set<string>();
+  /** 批量 task（rawInput.tasks）拆卡台账：原始 toolCallId → 子代理槽位。
+   *  omp 把一次并行 fan-out 发成单个 tool_call，ACP 面无逐 agent 事件 ——
+   *  拆成 N 张独立子卡（toolCallId 后缀 ::index），后续 update 回到原
+   *  toolCallId 时按回执文本（Spawned 列表 / Background task X … /
+   *  <task-result agent=…>）匹配槽位，驱动各子卡独立终态。 */
+  private readonly taskFanouts = new Map<string, TaskFanoutSlot[]>();
+  /** 工具终态登记（防回退）：omp ACP mapper 对一切 tool_execution_update
+   *  硬编码 status=in_progress —— 后台作业完成回执也是 update，会把已
+   *  completed 的卡打回 in_progress（实测「结束后永远 Delegating」）。
+   *  首个终态后迟到的 update 只更新内容，status 保持已登记终态。 */
+  private readonly settledTools = new Map<string, 'completed' | 'failed' | 'canceled'>();
   /** 最近一次 config_option_update 里的模型值域 — setModel 乐观回发用。 */
   private modelValues: string[] = [];
   /** ACP initialize 声明的图片 prompt 能力（promptCapabilities.image）。
@@ -497,6 +520,7 @@ export class OmpAdapter implements EngineAdapter {
           }
         : this.lastUsage
           ? {
+              outputTokens: estimateTokens(this.turnOutputChars),
               contextUsed: this.lastUsage.used,
               contextMax: this.lastUsage.size || undefined,
               apiCalls: turnApiCalls,
@@ -769,16 +793,21 @@ export class OmpAdapter implements EngineAdapter {
           (toolName ?? '').toLowerCase() === 'task' ||
           (!!rawIn && (typeof rawIn.agent === 'string' || typeof rawIn.task === 'string' || Array.isArray(rawIn.tasks)));
         if (isTask) toolName = 'task'; // 渲染层 isTaskTool 锚点（TaskCard 分派）
+        // 批量并行 task 拆卡：omp 把一次 fan-out 发成单个 tool_call（ACP 面无
+        // 逐 agent 事件），此处按 tasks 数组拆成 N 张独立子卡，后续 update 由
+        // fanoutUpdate 按回执文本驱动各子卡独立终态（用户实测单卡合并问题）。
+        if (u.sessionUpdate === 'tool_call' && Array.isArray(rawIn?.tasks) && (rawIn.tasks as unknown[]).length > 0) {
+          this.emitTaskFanoutCards(turnId, toolCallId, rawIn.tasks as unknown[]);
+          return;
+        }
+        const fanout = this.taskFanouts.get(toolCallId);
+        if (fanout) {
+          this.fanoutUpdate(turnId, fanout, content, mapStatus(String(u.status ?? 'in_progress')) as ToolCallStatus);
+          return;
+        }
         let title = u.title == null ? undefined : String(u.title);
-        if (isTask) {
-          // 批量并行：标题带子代理数量与 context（omp mapper 只给 'task' 字面量）；
-          // 单发带实例名且标题无信息时用实例名。
-          if (Array.isArray(rawIn?.tasks)) {
-            const ctx = typeof rawIn.context === 'string' && rawIn.context ? `：${rawIn.context.slice(0, 60)}` : '';
-            title = `并行子代理 ×${(rawIn.tasks as unknown[]).length}${ctx}`;
-          } else if (typeof rawIn?.name === 'string' && rawIn.name && (!title || title === 'task')) {
-            title = rawIn.name;
-          }
+        if (isTask && typeof rawIn?.name === 'string' && rawIn.name && (!title || title === 'task')) {
+          title = rawIn.name; // 单发：实例名且标题无信息时用实例名
         }
         let status: ToolCallStatus | undefined =
           u.status == null ? undefined : (mapStatus(String(u.status)) as ToolCallStatus);
@@ -788,6 +817,19 @@ export class OmpAdapter implements EngineAdapter {
         // Done，不必等整个主回合结束才由 turn.ended 兜底。
         if (isTask && status !== 'failed' && status !== 'canceled' && (content?.text ?? '').includes('<task-result')) {
           status = 'completed';
+        }
+        // 终态防回退：mapper 对一切 update 硬编码 in_progress，后台作业完成
+        // 回执会把已 completed 的卡打回 Delegating（实测挂死）—— 已登记终态
+        // 的工具，迟到 update 只更新内容，status 保持终态。
+        const settled = toolCallId ? this.settledTools.get(toolCallId) : undefined;
+        if (settled) {
+          if (status === 'completed' || status === 'failed' || status === 'canceled') {
+            this.settledTools.set(toolCallId, status);
+          } else {
+            status = settled;
+          }
+        } else if (toolCallId && (status === 'completed' || status === 'failed' || status === 'canceled')) {
+          this.settledTools.set(toolCallId, status);
         }
         this.emit({
           type: 'tool.upsert',
@@ -904,6 +946,132 @@ export class OmpAdapter implements EngineAdapter {
     const title = u.title == null ? undefined : String(u.title);
     this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
     log.info('engine.omp', 'background job dispatch sniffed from tool result details', { alive: this.bgAlive, toolCallId });
+  }
+
+  /** 批量 task 拆卡：为 tasks[i] 各发一张独立子卡（toolCallId 后缀 ::i），
+   *  登记槽位台账供后续 update 回执匹配。子卡带 background 标志 —— 主回合
+   *  turn.ended 兜底不提前收敛（后台子代理跨回合运行是常态）。 */
+  private emitTaskFanoutCards(turnId: number, origToolCallId: string, tasks: unknown[]): void {
+    const slots: TaskFanoutSlot[] = tasks.map((t, i) => {
+      const task = typeof (t as Record<string, unknown>)?.task === 'string' ? String((t as Record<string, unknown>).task) : '';
+      const title = task.trim().slice(0, 60) || `子代理 ${i + 1}`;
+      return { toolCallId: `${origToolCallId}::${i}`, title, settled: false };
+    });
+    this.taskFanouts.set(origToolCallId, slots);
+    log.info('engine.omp', 'task fanout split into subagent cards', { toolCallId: origToolCallId, count: slots.length });
+    for (const s of slots) {
+      this.emit({
+        type: 'tool.upsert',
+        turnId,
+        toolCallId: s.toolCallId,
+        title: s.title,
+        toolKind: 'task',
+        toolName: 'task',
+        status: 'in_progress',
+        content: { autoApproved: true, background: true },
+      });
+    }
+  }
+
+  /** 批量 task 后续 update 分派：ACP 面只对原 toolCallId 发整卡 update（status
+   *  硬编码 in_progress），逐 agent 生命周期全靠回执文本 —— Spawned 列表关联
+   *  agentId、"Background task X complete/failed." 与 <task-result agent=…>
+   *  驱动各子卡独立终态（oh-my-pi task/index.ts 源码实证的回执形态）。 */
+  private fanoutUpdate(
+    turnId: number,
+    slots: TaskFanoutSlot[],
+    content: ToolCallContent | undefined,
+    status: ToolCallStatus,
+  ): void {
+    const text = content?.text ?? '';
+    // ① Spawned 列表（"- `X` (job `Y`)" 逐行）→ 依序关联未关联槽位的 agent。
+    if (text.includes('(job `')) {
+      const spawned = [...text.matchAll(/- `([^`]+)` \(job `[^`]+`\)/g)].map((m) => m[1]!);
+      let cursor = 0;
+      for (const s of slots) {
+        if (s.agent !== undefined) continue;
+        while (cursor < spawned.length && slots.some((o) => o.agent === spawned[cursor])) cursor++;
+        if (cursor >= spawned.length) break;
+        s.agent = spawned[cursor++];
+      }
+    }
+    // ② 后台作业回执："Background task X complete./failed."（无反引号）。
+    for (const m of text.matchAll(/Background task (\S+) (complete|failed)\./g)) {
+      const slot = this.fanoutSlotForAgent(slots, m[1]!);
+      if (slot && !slot.settled) {
+        this.settleFanoutSlot(turnId, slot, m[2] === 'failed' ? 'failed' : 'completed', text);
+      }
+    }
+    // ③ <task-result …> 收卡回执（同步 fan-out 的 end content / 后台注入文本）。
+    for (const m of text.matchAll(/<task-result[^>]*\bagent="([^"]+)"[^>]*\bstatus="([^"]+)"[^>]*>([\s\S]*?)<\/task-result>/g)) {
+      const slot = this.fanoutSlotForAgent(slots, m[1]!);
+      if (!slot || slot.settled) continue;
+      const st = m[2] === 'failed' ? 'failed' : m[2] === 'aborted' ? 'canceled' : 'completed';
+      const inner = m[3] ?? '';
+      const out = /<(?:output|preview)[^>]*>([\s\S]*?)<\/(?:output|preview)>/.exec(inner);
+      this.settleFanoutSlot(turnId, slot, st, (out?.[1] ?? inner).trim());
+    }
+    // ④ 运行进度："Running background task X..." → 对应子卡进度行。
+    const run = /Running background task (\S+)\.\.\./.exec(text);
+    if (run) {
+      const slot = this.fanoutSlotForAgent(slots, run[1]!);
+      if (slot && !slot.settled) {
+        this.emit({
+          type: 'tool.upsert',
+          turnId,
+          toolCallId: slot.toolCallId,
+          title: slot.title,
+          toolKind: 'task',
+          toolName: 'task',
+          status: 'in_progress',
+          content: { autoApproved: true, background: true, progress: { line: text.slice(0, 160) } },
+        });
+      }
+    }
+    // ⑤ 整卡终态：failed → 未收终态的子卡全标失败；completed（同步 fan-out
+    // 结果已由 ③ settle）→ 无 agent 关联、无从跟踪的槽位收敛完成防挂死，
+    // 有关联但未收回执的保持挂起（后台模式等各自回执）。
+    if (status === 'failed' || status === 'canceled') {
+      for (const s of slots) {
+        if (!s.settled) this.settleFanoutSlot(turnId, s, status, text);
+      }
+    } else if (status === 'completed') {
+      for (const s of slots) {
+        if (!s.settled && s.agent === undefined) this.settleFanoutSlot(turnId, s, 'completed', text);
+      }
+    }
+    if (slots.every((s) => s.settled)) this.taskFanouts.delete(slots[0]!.toolCallId.split('::')[0]!);
+  }
+
+  /** 按 agent 名定位槽位；未见过的 agent 回退占用首个未关联空槽并登记
+   *  （同步 fan-out 的 Spawned 列表不发、agent 名首现于结果回执）。 */
+  private fanoutSlotForAgent(slots: TaskFanoutSlot[], agent: string): TaskFanoutSlot | undefined {
+    const hit = slots.find((s) => s.agent === agent);
+    if (hit) return hit;
+    const free = slots.find((s) => s.agent === undefined && !s.settled);
+    if (free) free.agent = agent;
+    return free;
+  }
+
+  /** 子代理槽位落终态：登记防回退并发独立子卡 upsert。 */
+  private settleFanoutSlot(
+    turnId: number,
+    slot: TaskFanoutSlot,
+    status: 'completed' | 'failed' | 'canceled',
+    text: string,
+  ): void {
+    slot.settled = true;
+    this.settledTools.set(slot.toolCallId, status);
+    this.emit({
+      type: 'tool.upsert',
+      turnId,
+      toolCallId: slot.toolCallId,
+      title: slot.title,
+      toolKind: 'task',
+      toolName: 'task',
+      status,
+      content: { autoApproved: true, background: true, text: text.slice(0, 4000) },
+    });
   }
 
   /** 收账：bgAlive 清零并广播 timeout 兜底快照。omp 无独立 terminated 事件

@@ -58,7 +58,7 @@ describe('OmpAdapter task（子代理）卡识别', () => {
     await adapter.dispose();
   });
 
-  it('批量并行 task（rawInput.tasks 数组）同样识别', async () => {
+  it('批量并行 task（rawInput.tasks 数组）拆成独立子卡（toolCallId 后缀 ::i）', async () => {
     const { adapter, as, events } = makeAdapter();
     as.onSessionUpdate({
       update: {
@@ -70,9 +70,13 @@ describe('OmpAdapter task（子代理）卡识别', () => {
         rawInput: { context: '大重构', tasks: [{ task: '子任务A' }, { task: '子任务B' }] },
       },
     });
-    const up = upserts(events).find((e) => e.toolCallId === 'tc-2');
-    expect(up?.toolName).toBe('task');
-    expect(up?.content?.autoApproved).toBe(true);
+    const ups = upserts(events);
+    expect(ups.find((e) => e.toolCallId === 'tc-2')).toBeUndefined(); // 原始 id 不再出父卡
+    const a = ups.find((e) => e.toolCallId === 'tc-2::0');
+    const b = ups.find((e) => e.toolCallId === 'tc-2::1');
+    expect(a).toMatchObject({ toolName: 'task', toolKind: 'task', title: '子任务A', status: 'in_progress' });
+    expect(b).toMatchObject({ toolName: 'task', toolKind: 'task', title: '子任务B', status: 'in_progress' });
+    expect(a?.content).toMatchObject({ autoApproved: true, background: true });
     await adapter.dispose();
   });
 
@@ -113,22 +117,6 @@ describe('OmpAdapter task（子代理）卡识别', () => {
 });
 
 describe('OmpAdapter task 卡标题与摘要', () => {
-  it('批量并行：标题带子代理数量与 context', async () => {
-    const { adapter, as, events } = makeAdapter();
-    as.onSessionUpdate({
-      update: {
-        sessionUpdate: 'tool_call',
-        toolCallId: 'tc-10',
-        title: 'task',
-        kind: 'other',
-        status: 'in_progress',
-        rawInput: { context: '多会话并发能力完善', tasks: [{ task: 'A' }, { task: 'B' }] },
-      },
-    });
-    expect(upserts(events).find((e) => e.toolCallId === 'tc-10')?.title).toBe('并行子代理 ×2：多会话并发能力完善');
-    await adapter.dispose();
-  });
-
   it('单发带实例名且标题无信息时用实例名', async () => {
     const { adapter, as, events } = makeAdapter();
     as.onSessionUpdate({
@@ -189,6 +177,119 @@ describe('OmpAdapter task 卡标题与摘要', () => {
     });
     const up = upserts(events).find((e) => e.toolCallId === 'tc-14');
     expect(up?.status).toBeUndefined(); // status 缺失 → 渲染层保持原 in_progress
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 批量 task（fan-out）拆卡与逐 agent 回执分派回归锚点（oh-my-pi task/index.ts
+ * 源码实证的回执形态）—— ① Spawned 列表（"- `X` (job `Y`)"）依序关联槽位；
+ * ② "Background task X complete/failed." 驱动对应子卡独立终态，其余子卡不受
+ * 牵连；③ 同步 fan-out 的 end content 逐 agent <task-result> 各自收卡；
+ * ④ 整卡 failed → 未收终态子卡全标失败；⑤ 单发 task 终态不被迟到的
+ * in_progress update 打回（mapper 硬编码，实测「结束后永远 Delegating」）。
+ */
+describe('OmpAdapter 批量 task 拆卡回执分派', () => {
+  const fanoutStart = (toolCallId: string): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: 'task',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { tasks: [{ task: '调查A' }, { task: '调查B' }] },
+    },
+  });
+  const spawnedList =
+    'Spawned 2 background agents using default.\n- `RefProjects` (job `j1`)\n- `BraveFox` (job `j2`)';
+
+  it('Spawned 列表关联 agent；逐 agent 完成回执只收敛对应子卡', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-f1'));
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f1', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: spawnedList } }] },
+    });
+    // 整卡 end（后台模式：spawn 即返回 completed），子代理仍在跑 → 子卡不误收敛。
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: spawnedList } }] },
+    });
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f1', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Background task RefProjects complete.' } }] },
+    });
+    const last = (id: string) =>
+      upserts(events).filter((e) => e.toolCallId === id).at(-1);
+    expect(last('tc-f1::0')).toMatchObject({ status: 'completed', toolName: 'task' });
+    expect(last('tc-f1::1')?.status).toBe('in_progress'); // BraveFox 仍在跑
+    await adapter.dispose();
+  });
+
+  it('"Background task X failed." → 对应子卡 failed', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-f2'));
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f2', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: spawnedList } }] },
+    });
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f2', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Background task BraveFox failed.' } }] },
+    });
+    const last = (id: string) => upserts(events).filter((e) => e.toolCallId === id).at(-1);
+    expect(last('tc-f2::1')).toMatchObject({ status: 'failed' });
+    expect(last('tc-f2::0')?.status).toBe('in_progress');
+    await adapter.dispose();
+  });
+
+  it('同步 fan-out：end content 逐 agent <task-result> 各自收卡（无 Spawned 列表时按序关联）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-f3'));
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-f3',
+        status: 'completed',
+        content: [
+          {
+            type: 'content',
+            content: {
+              type: 'text',
+              text: '<task-result id="a1" agent="Alpha" status="completed" duration="12s">\n<output>\nA 的结论\n</output>\n</task-result>\n\n<task-result id="a2" agent="Beta" status="failed" duration="8s">\n<output>\nB 失败了\n</output>\n</task-result>',
+            },
+          },
+        ],
+      },
+    });
+    const last = (id: string) => upserts(events).filter((e) => e.toolCallId === id).at(-1);
+    expect(last('tc-f3::0')).toMatchObject({ status: 'completed' });
+    expect(last('tc-f3::0')?.content?.text).toContain('A 的结论');
+    expect(last('tc-f3::1')).toMatchObject({ status: 'failed' });
+    await adapter.dispose();
+  });
+
+  it('整卡 failed → 未收终态的子卡全标失败', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-f4'));
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f4', status: 'failed', content: [{ type: 'content', content: { type: 'text', text: 'engine blew up' } }] },
+    });
+    const last = (id: string) => upserts(events).filter((e) => e.toolCallId === id).at(-1);
+    expect(last('tc-f4::0')).toMatchObject({ status: 'failed' });
+    expect(last('tc-f4::1')).toMatchObject({ status: 'failed' });
+    await adapter.dispose();
+  });
+
+  it('单发 task 终态不被迟到的 in_progress 回执打回（防 Delegating 挂死）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-f5', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'scout', task: '跑侦察' } },
+    });
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f5', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Spawned agent `Lynx` (job `j9`).' } }] },
+    });
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-f5', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Background task Lynx complete.' } }] },
+    });
+    const last = upserts(events).filter((e) => e.toolCallId === 'tc-f5').at(-1);
+    expect(last).toMatchObject({ status: 'completed' });
+    expect(last?.content?.text).toBe('Background task Lynx complete.'); // 内容照常更新
     await adapter.dispose();
   });
 });
@@ -412,7 +513,7 @@ describe('OmpAdapter 回合请求次数估算', () => {
     await adapter.dispose();
   });
 
-  it('无 res.usage 走 usage_update 快照分支仍带估算值', async () => {
+  it('无 res.usage 走 usage_update 快照分支仍带估算值及 outputTokens', async () => {
     const { adapter, as, events } = makeAdapter();
     as.lastUsage = { used: 50, size: 200 };
     as.client = { prompt: async () => ({ stopReason: 'end_turn' }) };
@@ -420,6 +521,7 @@ describe('OmpAdapter 回合请求次数估算', () => {
     await adapter.prompt('继续');
     const end = events.find((e) => e.type === 'turn.ended');
     expect(end?.usage).toMatchObject({
+      outputTokens: 1, // estimateTokens(0 chars) = max(1, 0) = 1
       contextUsed: 50,
       contextMax: 200,
       apiCalls: 1,

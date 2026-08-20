@@ -143,11 +143,16 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
     s.turns += 1;
     const row = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
     if (!row) continue;
-    // 仅 contextUsed 快照的行（kimi ACP）不算有 token 数据，但仍计入 turns。
-    if (row.input + row.output + row.cached === 0) continue;
+    // 仅 contextUsed 快照的行（kimi ACP 无 token 亦无 apiCalls）不算有数据，
+    // 但 apiCalls 明确存在（omp fallback 路径只有上下文窗口 + 调用计数、无
+    // token 数据）时仍须计入请求次数——否则重启后该回合的 calls 丢失。
+    const hasTokens = row.input + row.output + row.cached > 0;
+    const hasExplicitCalls = m.usage?.apiCalls != null;
+    if (!hasTokens && !hasExplicitCalls) continue;
     s.countableTurns += 1;
     if (row.estimatedCalls) s.fallbackCallsTurns += 1;
     s.calls += row.calls;
+    if (!hasTokens) continue; // apiCalls 已计入，但 token/耗时/速率无数据可累加
     s.input += row.input;
     s.output += row.output;
     s.cached += row.cached;
