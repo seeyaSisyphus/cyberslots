@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Tip } from './Tip';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
@@ -299,6 +299,28 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setCollapseDraft(String(next));
     if (next !== collapseLines) commit({ codeCollapseThreshold: next });
   };
+  // 右侧面板宽度：设置页与面板左缘拖拽把手共用此值；非法/空输入回退默认 800。
+  const panelW = settings.panelDefaultWidth ?? 800;
+  const [panelWDraft, setPanelWDraft] = useState(String(panelW));
+  useEffect(() => setPanelWDraft(String(panelW)), [panelW]);
+  const savePanelW = (): void => {
+    const raw = panelWDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(200, Math.min(1140, n)) : 800;
+    setPanelWDraft(String(next));
+    if (next !== panelW) commit({ panelDefaultWidth: next });
+  };
+  // 文件树收起宽度：打开文件预览时文件树压缩到的宽度；非法/空输入回退默认 240。
+  const treeW = settings.treeMiniWidth ?? 240;
+  const [treeWDraft, setTreeWDraft] = useState(String(treeW));
+  useEffect(() => setTreeWDraft(String(treeW)), [treeW]);
+  const saveTreeW = (): void => {
+    const raw = treeWDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(180, Math.min(320, n)) : 240;
+    setTreeWDraft(String(next));
+    if (next !== treeW) commit({ treeMiniWidth: next });
+  };
   return (
     <div className="space-y-7">
       <Section title={t('language')}>
@@ -378,6 +400,44 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           </button>
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsZoomHint', { pct: Math.round(zoom * 100) })}</p>
+      </Section>
+      <Section title={t('settingsPanelWidth')}>
+        <div className="flex items-center gap-2">
+          <input
+            value={panelWDraft}
+            inputMode="numeric"
+            onChange={(e) => setPanelWDraft(e.target.value)}
+            onBlur={savePanelW}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+          />
+          <button
+            onClick={() => commit({ panelDefaultWidth: 800 })}
+            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            {t('settingsWidthReset')}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsPanelWidthHint')}</p>
+      </Section>
+      <Section title={t('settingsTreeMiniWidth')}>
+        <div className="flex items-center gap-2">
+          <input
+            value={treeWDraft}
+            inputMode="numeric"
+            onChange={(e) => setTreeWDraft(e.target.value)}
+            onBlur={saveTreeW}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+          />
+          <button
+            onClick={() => commit({ treeMiniWidth: 240 })}
+            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            {t('settingsWidthReset')}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsTreeMiniWidthHint')}</p>
       </Section>
       <Section title={t('sendKey')}>
         <Segmented
@@ -487,7 +547,7 @@ function ToolsOverviewPane({ onOpenTool }: { onOpenTool: (id: ToolId) => void })
             <button
               key={c.id}
               onClick={() => onOpenTool(c.id)}
-              className="flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel/50 px-4 py-3 text-left transition hover:bg-bg-hover"
+              className="flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel px-4 py-3 text-left transition hover:bg-bg-hover"
             >
               {c.icon}
               <span className="min-w-0 flex-1">
@@ -594,6 +654,21 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
             </div>
             <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} />
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('computerUseModeLabel')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseModeHint')}</div>
+            <select
+              value={settings.computerUseMode === 'background' ? 'background' : 'foreground'}
+              onChange={(e) => commit({ computerUseMode: e.target.value === 'background' ? 'background' : 'foreground' })}
+              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="foreground">{t('computerUseModeForeground')}</option>
+              <option value="background">{t('computerUseModeBackground')}</option>
+            </select>
+            {settings.computerUseMode === 'background' && (
+              <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('computerUseModeBgHint')}</p>
+            )}
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
@@ -1701,7 +1776,9 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
 
 /** 数据目录卡 — 自定义 userData 落盘位置。选目录后弹确认框：「迁移数据并重启」
  *  （主进程全量复制，跳过 Chromium 缓存）或「仅切换」写指针；指针写入后重启生效，
- *  目录不存在时主进程会在下次启动自动创建。 */
+ *  目录不存在时主进程会在下次启动自动创建。
+ *  迁移弹窗三态：confirm（选择）→ migrating（不可关闭，进度条 + 总百分比）→
+ *  done（复制完成、指针已写，选删/留原目录后重启）。 */
 function DataDirCard(): JSX.Element {
   const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
@@ -1713,9 +1790,16 @@ function DataDirCard(): JSX.Element {
   const [migrating, setMigrating] = useState(false);
   const [migFailed, setMigFailed] = useState(false);
   const [migProgress, setMigProgress] = useState<DataDirMigrateProgress | null>(null);
-  const { mounted, stage } = useOverlayTransition(migPath !== null, MODAL_DURATION);
-  useEscClose(migPath !== null, () => {
-    if (!migrating) setMigPath(null);
+  // 前置检查不通过的业务提示（有任务进行中）；与 migFailed（IPC 异常）分开呈现。
+  const [busyMsg, setBusyMsg] = useState<string | null>(null);
+  // 迁移完成态：sourceDir = 原数据目录（删除确认）；removing = 删除进行中。
+  const [migDone, setMigDone] = useState<{ target: string; sourceDir: string } | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [removeFail, setRemoveFail] = useState(false);
+  const modalOpen = migPath !== null || migDone !== null;
+  const { mounted, stage } = useOverlayTransition(modalOpen, MODAL_DURATION);
+  useEscClose(modalOpen, () => {
+    if (!migrating && !migDone) setMigPath(null);
   });
   useEffect(() => {
     void window.cyberslots.dataDirGet().then(setCurrent).catch(() => undefined);
@@ -1753,22 +1837,60 @@ function DataDirCard(): JSX.Element {
     setMigrating(true);
     setMigFailed(false);
     setMigProgress(null);
+    // 前置闸口：主进程拒绝（运行中会话/赛马/定时任务）→ 弹窗内提示，不进入复制。
+    try {
+      const busyNow = await window.cyberslots.dataDirMigrateCheck();
+      const total = busyNow.runningSessions + busyNow.activeRaces + busyNow.runningCrons;
+      if (total > 0) {
+        const parts: string[] = [];
+        if (busyNow.runningSessions > 0) parts.push(t('dataDirMigrateBusySessions', { n: busyNow.runningSessions }));
+        if (busyNow.activeRaces > 0) parts.push(t('dataDirMigrateBusyRaces', { n: busyNow.activeRaces }));
+        if (busyNow.runningCrons > 0) parts.push(t('dataDirMigrateBusyCrons', { n: busyNow.runningCrons }));
+        setMigFailed(false);
+        setBusyMsg(t('dataDirMigrateBusy', { desc: parts.join('、') }));
+        setMigrating(false);
+        return;
+      }
+    } catch {
+      /* 检查失败不阻断 —— 主进程 migrate 内还会再拦一道 */
+    }
     const offProgress = window.cyberslots.onDataDirMigrateProgress(setMigProgress);
     try {
-      await window.cyberslots.dataDirMigrate(path);
+      const res = await window.cyberslots.dataDirMigrate(path);
+      offProgress();
+      // 复制完成、指针已写：切换到 done 态（删除/保留原目录二选一后重启）。
+      setMigPath(null);
+      setMigDone({ target: res.target, sourceDir: res.sourceDir });
+      return;
     } catch {
       setMigFailed(true);
-      setMigrating(false);
+    } finally {
       offProgress();
-      return;
+      setMigrating(false);
     }
-    offProgress();
-    // 迁移完成、指针已写；重启失败则退回手动重启提示。
+  };
+  // done 态收尾：remove = 删原目录（回收站）再重启；否则直接重启。
+  const finishMigrate = async (remove: boolean): Promise<void> => {
+    if (!migDone || removing) return;
+    const { sourceDir } = migDone;
+    setRemoving(true);
+    setRemoveFail(false);
+    if (remove) {
+      try {
+        await window.cyberslots.dataDirRemoveOld(sourceDir);
+      } catch {
+        setRemoveFail(true);
+        setRemoving(false);
+        return;
+      }
+    }
     try {
       await window.cyberslots.appRelaunch();
     } catch {
-      setMigPath(null);
-      void apply(path);
+      /* relaunch 失败：关弹窗退回手动重启提示（迁移本身已成功，指针已写，
+         pending 变更在外层卡上以 dataDirRestart 呈现）。 */
+      setMigDone(null);
+      setRemoving(false);
     }
   };
   const switchOnly = (): void => {
@@ -1808,95 +1930,157 @@ function DataDirCard(): JSX.Element {
         </button>
       </div>
       {changed && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirRestart')}</div>}
-      {mounted && migInfo && (
-        <div
-          className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
-          onClick={() => {
-            if (!migrating) setMigPath(null);
-          }}
-        >
+      {mounted && (migInfo || migDone) && (
+        <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
           <div
-            onClick={(e) => e.stopPropagation()}
             className={`w-[440px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
           >
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-2 text-sm font-semibold">
-                <FolderInput size={15} />
-                {t('dataDirModalTitle')}
-              </span>
-              <button
-                onClick={() => {
-                  if (!migrating) setMigPath(null);
-                }}
-                className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <div className="mt-3 space-y-1 rounded-lg border border-line bg-bg-panel/50 px-3 py-2">
-              <div className="flex items-baseline gap-2">
-                <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirCurrent')}</span>
-                <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={current ?? ''}>
-                  {current}
-                </span>
-              </div>
-              <div className="flex items-baseline gap-2">
-                <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirModalTarget')}</span>
-                <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={migInfo.target}>
-                  {migInfo.target}
-                </span>
-              </div>
-            </div>
-            {migInfo.nonEmpty && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirModalNonEmpty')}</div>}
-            {migFailed && <div className="mt-2 text-[11px] leading-5 text-err">{t('dataDirMigrateFail')}</div>}
-
-            <div className="mt-4 space-y-1.5">
-              <button
-                onClick={() => void migrate()}
-                disabled={migrating}
-                className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
-              >
-                {migrating ? (
-                  <BrandSpinner size={13} />
-                ) : (
-                  <FolderInput size={13} className="shrink-0 self-center text-accent" />
-                )}
-                <span className="min-w-0">
-                  <span className="block text-[12.5px] font-medium text-ink">
-                    {migrating ? t('dataDirMigrating') : t('dataDirModalMigrate')}
-                  </span>
-                  {migrating && migProgress ? (
-                    <span className="block truncate text-[11px] leading-4 text-ink-faint">
-                      {t('dataDirMigrateProgress', { name: migProgress.current, items: migProgress.items })}
+            {migDone ? (
+              /* ---------- done 态：迁移完成，删除/保留原目录二选一 ---------- */
+              <div className="view-enter">
+                <div className="flex items-center gap-2 text-sm font-semibold">
+                  <CircleCheck size={15} className="text-ok" />
+                  {t('dataDirMigrateDoneTitle')}
+                </div>
+                <div className="mt-3 space-y-1 rounded-lg border border-line bg-bg-panel px-3 py-2">
+                  <div className="flex items-baseline gap-2">
+                    <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirModalTarget')}</span>
+                    <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={migDone.target}>
+                      {migDone.target}
                     </span>
-                  ) : (
-                    <span className="block text-[11px] leading-4 text-ink-faint">{t('dataDirModalMigrateHint')}</span>
+                  </div>
+                </div>
+                <div className="mt-2 text-[11px] leading-5 text-ink-faint">{t('dataDirMigrateDoneHint')}</div>
+                <div className="mt-1 flex items-baseline gap-2">
+                  <span className="min-w-0 flex-1 truncate rounded-lg bg-bg-panel px-2 py-1.5 font-mono text-[10.5px] text-ink-faint" title={migDone.sourceDir}>
+                    {migDone.sourceDir}
+                  </span>
+                </div>
+                {removeFail && <div className="mt-2 text-[11px] leading-5 text-err">{t('dataDirMigrateRemoveFail')}</div>}
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  <button
+                    onClick={() => void finishMigrate(false)}
+                    disabled={removing}
+                    className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                  >
+                    {t('dataDirMigrateDoneKeep')}
+                  </button>
+                  <button
+                    onClick={() => void finishMigrate(true)}
+                    disabled={removing}
+                    className="flex items-center gap-2 rounded-lg bg-err px-3 py-1.5 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+                  >
+                    {removing ? <BrandSpinner size={12} /> : <Trash2 size={13} className="self-center" />}
+                    {t('dataDirMigrateDoneRemove')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              /* ---------- confirm / migrating 态 ---------- */
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-2 text-sm font-semibold">
+                    <FolderInput size={15} />
+                    {t('dataDirModalTitle')}
+                  </span>
+                  {/* 迁移进行中不可关闭 —— 关窗不中止主进程复制，半途而废毫无收益 */}
+                  {!migrating && (
+                    <button onClick={() => setMigPath(null)} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+                      <X size={16} />
+                    </button>
                   )}
-                </span>
-              </button>
-              <button
-                onClick={switchOnly}
-                disabled={migrating}
-                className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
-              >
-                <ChevronRight size={13} className="shrink-0 self-center text-ink-soft" />
-                <span className="min-w-0">
-                  <span className="block text-[12.5px] font-medium text-ink">{t('dataDirModalSwitchOnly')}</span>
-                  <span className="block text-[11px] leading-4 text-ink-faint">{t('dataDirModalSwitchOnlyHint')}</span>
-                </span>
-              </button>
-            </div>
+                </div>
 
-            <div className="mt-4 flex items-center justify-end">
-              <button
-                onClick={() => setMigPath(null)}
-                disabled={migrating}
-                className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
-              >
-                {t('cancel')}
-              </button>
-            </div>
+                <div className="mt-3 space-y-1 rounded-lg border border-line bg-bg-panel px-3 py-2">
+                  <div className="flex items-baseline gap-2">
+                    <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirCurrent')}</span>
+                    <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={current ?? ''}>
+                      {current}
+                    </span>
+                  </div>
+                  <div className="flex items-baseline gap-2">
+                    <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirModalTarget')}</span>
+                    <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={migInfo?.target ?? ''}>
+                      {migInfo?.target}
+                    </span>
+                  </div>
+                </div>
+                {migInfo?.nonEmpty && !migrating && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirModalNonEmpty')}</div>}
+                {migFailed && <div className="mt-2 text-[11px] leading-5 text-err">{t('dataDirMigrateFail')}</div>}
+                {busyMsg && !migrating && <div className="mt-2 text-[11px] leading-5 text-warn">{busyMsg}</div>}
+
+                {migrating ? (
+                  /* 迁移中：进度条 + 百分比 + 活性行。percent=null（预扫失败）→ 不定进度动画。 */
+                  <div className="mt-4">
+                    <div className="flex items-baseline gap-2">
+                      <span className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
+                        <BrandSpinner size={13} />
+                        {t('dataDirMigrating')}
+                      </span>
+                      <span className="flex-1" />
+                      {migProgress?.percent != null && (
+                        <span className="font-mono text-[13px] font-semibold tabular-nums text-accent">{migProgress.percent}%</span>
+                      )}
+                    </div>
+                    <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-bg-hover">
+                      {migProgress?.percent != null ? (
+                        <div
+                          className="h-full rounded-full bg-accent transition-[width] duration-300 ease-out"
+                          style={{ width: `${Math.max(migProgress.percent, 1)}%` }}
+                        />
+                      ) : (
+                        <div className="progress-indeterminate h-full rounded-full bg-accent" />
+                      )}
+                    </div>
+                    <div className="mt-1.5 truncate font-mono text-[10.5px] leading-4 text-ink-faint">
+                      {migProgress
+                        ? migProgress.percent != null
+                          ? t('dataDirMigrateProgress', { name: migProgress.current || '…', percent: migProgress.percent, items: migProgress.items })
+                          : t('dataDirMigrateIndeterminate', { name: migProgress.current || '…', items: migProgress.items })
+                        : t('dataDirMigrateCounting')}
+                    </div>
+                    <div className="mt-3 text-[11px] leading-5 text-ink-faint">{t('dataDirMigratingLockHint')}</div>
+                    {/* 迁移中无任何按钮 —— 唯一路径是等完成进 done 态 */}
+                  </div>
+                ) : (
+                  <div className="mt-4 space-y-1.5">
+                    <button
+                      onClick={() => void migrate()}
+                      disabled={migrating}
+                      className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
+                    >
+                      <FolderInput size={13} className="shrink-0 self-center text-accent" />
+                      <span className="min-w-0">
+                        <span className="block text-[12.5px] font-medium text-ink">{t('dataDirModalMigrate')}</span>
+                        <span className="block text-[11px] leading-4 text-ink-faint">{t('dataDirModalMigrateHint')}</span>
+                      </span>
+                    </button>
+                    <button
+                      onClick={switchOnly}
+                      disabled={migrating}
+                      className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
+                    >
+                      <ChevronRight size={13} className="shrink-0 self-center text-ink-soft" />
+                      <span className="min-w-0">
+                        <span className="block text-[12.5px] font-medium text-ink">{t('dataDirModalSwitchOnly')}</span>
+                        <span className="block text-[11px] leading-4 text-ink-faint">{t('dataDirModalSwitchOnlyHint')}</span>
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {!migrating && (
+                  <div className="mt-4 flex items-center justify-end">
+                    <button
+                      onClick={() => setMigPath(null)}
+                      className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('cancel')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -1969,7 +2153,7 @@ function StorageUsageCard(): JSX.Element {
   // 文本行 leading 跟随 26、items-baseline 锚定；按钮/色点/spinner 一律 self-center。
   const actionBtn = 'inline-flex shrink-0 items-center justify-center self-center rounded-lg border border-line px-2.5 text-[11px] leading-[24px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50';
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-baseline gap-3">
         <span className="text-[13px] font-semibold leading-[26px]">{t('storageUsage')}</span>
         <span className="flex-1" />
@@ -1990,7 +2174,13 @@ function StorageUsageCard(): JSX.Element {
       )}
       {usage && usage.total > 0 && (
         <>
-          <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-bg-hover">
+          <div className="mt-2 flex items-baseline gap-3">
+            {/* 总占用 = 各分类之和；右侧数值用 mono + accent 提层级 */}
+            <span className="text-[11px] leading-5 text-ink-faint">{t('storageUsageTotal')}</span>
+            <span className="flex-1" />
+            <span className="font-mono text-[12px] font-semibold tabular-nums text-ink">{fmtBytes(usage.total)}</span>
+          </div>
+          <div className="mt-1.5 flex h-2 w-full overflow-hidden rounded-full bg-bg-hover">
             {usage.categories.map((c, i) => (
               <div
                 key={c.id}
@@ -2135,7 +2325,7 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
                 key={id}
                 onClick={() => onOpenEngine(id)}
                 title={off ? t('engineNotInstalledHint') : undefined}
-                className={`flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel/50 px-4 py-3 text-left transition hover:bg-bg-hover ${off ? 'opacity-55' : ''}`}
+                className={`flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel px-4 py-3 text-left transition hover:bg-bg-hover ${off ? 'opacity-55' : ''}`}
               >
                 <EngineIcon engine={id} size={18} />
                 <span className="min-w-0 flex-1">
@@ -2252,7 +2442,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-start gap-2 rounded-xl border border-line bg-bg-panel/50 px-4 py-3">
+      <div className="flex items-start gap-2 rounded-xl border border-line bg-bg-panel px-4 py-3">
         <FileLock2 size={15} className="mt-0.5 shrink-0 text-ink-faint" />
         <p className="text-[12px] leading-5 text-ink-faint">{t('modelsReadonlyHint')}</p>
         <button title={t('cfgReload')} onClick={() => reload(true)} disabled={reloadBusy} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:hover:bg-transparent">
@@ -2332,7 +2522,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
         ? t('engineSystemPromptContextSeed')
         : t('engineSystemPromptAppend');
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
       <div className="mb-1 flex items-center gap-2">
         <Settings2 size={14} className="shrink-0 text-ink-faint" />
         <span className="text-[13px] font-semibold">{t('engineDefaultTitle')}</span>
@@ -2406,7 +2596,7 @@ function CardShell({
 }): JSX.Element {
   const t = useT();
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">{title}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={configPath}>
@@ -2549,7 +2739,7 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
     }
   };
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">opencode</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={snap.configPath}>
@@ -2611,7 +2801,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
   };
   const versionDrift = snap.installed && snap.version && snap.version !== OMP_PINNED_VERSION;
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">Oh My Pi</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={snap.configPath}>
@@ -2697,7 +2887,7 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
     void saveSettings({ claudeCliPath: next }).then(() => void refreshEngineConfigs(true));
   };
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">Claude Code</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={snap.cliPath}>
@@ -2933,7 +3123,7 @@ function AntigravityAccountsCard(): JSX.Element {
   }, [sessions, sending, races]);
 
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">{t('agyAccountsTitle')}</span>
         <span className="min-w-0 flex-1" />
@@ -3129,7 +3319,7 @@ function AntigravityAccountsCard(): JSX.Element {
                         <X size={12} />
                       </button>
                     </div>
-                    <div className="flex-1 rounded-lg bg-bg-panel/60 px-2.5 py-2">
+                    <div className="flex-1 rounded-lg bg-bg-panel px-2.5 py-2">
                       {q && q.ok && q.groups.length > 0 ? (
                         <div className="grid grid-cols-2 gap-x-3 gap-y-2">
                           {q.groups.map((g) => {
@@ -3280,7 +3470,7 @@ function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element {
   );
   const hasIssues = engines.some(([, list]) => (list?.length ?? 0) > 0);
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">{t('auditTitle')}</span>
         <span className="min-w-0 flex-1" />
@@ -3348,7 +3538,7 @@ function LogsCard({ settings, commit }: PaneProps): JSX.Element {
     if (next !== retention) commit({ logRetentionDays: next });
   };
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-3">
         <span className="text-[13px] font-semibold">{t('logsTitle')}</span>
       </div>
@@ -3921,7 +4111,7 @@ function ShortcutsPane(): JSX.Element {
     <div className="space-y-6">
       {SHORTCUT_GROUPS.map((g) => (
         <Section key={g.titleKey} title={t(g.titleKey)}>
-          <div className="overflow-hidden rounded-xl border border-line bg-bg-panel/50">
+          <div className="overflow-hidden rounded-xl border border-line bg-bg-panel">
             {g.items.map((it, i) => (
               <div
                 key={it.key}

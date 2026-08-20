@@ -149,6 +149,13 @@ export interface SessionMeta {
    */
   forkSeedCount?: number;
   /**
+   * Fork 锚点：分叉时种子历史中最后一条 user 消息的 id 与摘要文本。
+   * 供 SideChatPanel seam 行展示分叉位置、Tab tooltip 区分多分支、
+   * 以及「在主对话中定位」跳转。fork() 时一次性计算，不随后续变化。
+   */
+  forkAnchorId?: string;
+  forkAnchorText?: string;
+  /**
    * 引擎切换分支（forkToEngine 产物）：数据上仍是新会话（干净的分支模型，
    * 父会话原生上下文完整保留可无损回切），但视觉上接管父会话 —— 侧栏沿
    * parentId 链折叠，同一条对话永远只显示链上最新叶子。
@@ -201,6 +208,10 @@ export interface ToolCallContent {
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
    *  其他引擎的子代理走同一审批通道，不置此标，TaskCard 不显该标。 */
   autoApproved?: boolean;
+  /** 后台子代理标记（omp 批量 task 拆卡）：子代理跨回合在引擎侧后台运行，
+   *  主回合 turn.ended 兜底不得提前收敛为完成 —— 真实终态由逐 agent 回执
+   *  （Background task X complete/failed）驱动。 */
+  background?: boolean;
   /** Claude Code Workflow / 动态工作流聚合视图。 */
   workflow?: WorkflowRunView;
   /** 工具输出图片（generate_image / inspect_image）：data URI 或文件路径。 */
@@ -553,6 +564,11 @@ export type BrowserServiceStatus = 'off' | 'starting' | 'running' | 'error';
  *  共享登录态与已开标签页）；builtin = 内置浏览器（agent 操作调用方会话内置
  *  浏览器的活动标签页，CDP 桥平移，用户可实时观看）。 */
 export type BrowserUseMode = 'managed' | 'everyday' | 'builtin';
+
+/** Computer use 操作模式（settings.computerUseMode）：
+ *  foreground = 激活目标窗口 + 真实键鼠注入（现状默认）；
+ *  background = 不移动鼠标、不抢占焦点：UIA 模式级联 + PostMessage 窗口消息投递。 */
+export type ComputerUseMode = 'foreground' | 'background';
 
 /** 桌面萌宠显示模式（settings.pet）：
  *  overlay = 覆盖模式：置顶，可盖在其他程序之上（默认，保持现有行为）；
@@ -1773,6 +1789,9 @@ export interface AppSettings {
   /** Computer use 全局开关（默认关）：UIA 侧车 + SendInput 桌面操作 +
    *  桌面工具以 MCP server 形式喂给各引擎；写动作逐次审批、锁屏拒绝由该模块自带。 */
   computerUse: boolean;
+  /** Computer use 操作模式：foreground = 激活窗口 + 真实键鼠注入（现状默认）；
+   *  background = 不移动鼠标、不抢占焦点，经 UIA 模式与窗口消息投递动作。新会话生效。 */
+  computerUseMode: ComputerUseMode;
   /** 桌面萌宠显示模式（overlay 置顶覆盖 / desktop 仅桌面 / off 关闭）。 */
   pet: PetMode;
   /** 萌宠窗上次拖动/吸附的位置（绝对屏幕坐标；undefined = 用默认右下角）。 */
@@ -1852,6 +1871,10 @@ export interface AppSettings {
   logRetentionDays: number;
   /** AI 回答中代码块自动折叠的行数阈值：代码超过该行数时默认折叠；0 = 不折叠。默认 20。 */
   codeCollapseThreshold: number;
+  /** 右侧辅助面板默认宽度（px）：设置页与面板左缘拖拽把手共用此值。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
+  panelDefaultWidth: number;
+  /** 打开文件预览/diff 时文件树收窄到的宽度（px）。默认 240，范围 180–320。 */
+  treeMiniWidth: number;
   /** 主窗口上次正常尺寸/位置（undefined = 首启用默认）。 */
   windowBounds?: WindowBounds;
   /** 全局界面缩放（Ctrl/Cmd +/-/0 调整；undefined = 100%）。 */

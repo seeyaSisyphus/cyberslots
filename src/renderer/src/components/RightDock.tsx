@@ -11,7 +11,7 @@
  * 宽度，切换 tab 不跳宽、拖拽后所有 tab 处处生效）。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, SquareTerminal, X } from 'lucide-react';
 
@@ -36,24 +36,18 @@ export const SIDE_PREFIX = 'side:';
 /** sidechat fork 进行中的占位 tab id（乐观先开面板，fork 完成后替换）。 */
 export const SIDE_PENDING = `${SIDE_PREFIX}pending`;
 
-/** 面板宽度全局统一（localStorage）：所有 tab（文件/变更/终端/侧聊/计划/浏览器/电脑）
- *  共用同一份宽度——切换 tab 宽度不跳变；左缘把手拖拽调整后所有 tab 同步生效。 */
-const PANEL_LS_KEY = 'cs.panelWidth';
+/** 面板宽度全局统一（settings.panelDefaultWidth）：所有 tab（文件/变更/终端/侧聊/计划/浏览器/电脑）
+ *  共用同一份宽度——切换 tab 宽度不跳变；左缘把手拖拽调整后所有 tab 同步生效，
+ *  松手写穿回 settings（设置页同一真值源）。 */
 const PANEL_MIN = 200;
-/** 存储/迁移校验上限（硬顶）；拖拽钳制走 clampPanelWidth —— 随窗口宽动态收紧。 */
-const PANEL_MAX = 2000;
-const PANEL_DEF = 480;
+/** 存储/迁移校验上限（硬顶，与可拖动最大宽度一致）；拖拽钳制走
+ *  clampPanelWidth —— 随窗口宽动态收紧（窗口宽-420 与本上限取小），
+ *  小窗口不会把对话区挤没。 */
+const PANEL_MAX = 1140;
+/** settings 未加载到时的兜底默认（正常恒有 settings）。 */
+const PANEL_DEF = 800;
 /** 放大模式进入前宽度（模块级，跨 RightDock 卸载/重建仍能恢复）。 */
 let dockFocusRestoreWidth: number | null = null;
-const readPanelWidth = (): number => {
-  const saved = Number(localStorage.getItem(PANEL_LS_KEY));
-  if (Number.isFinite(saved) && saved >= PANEL_MIN && saved <= PANEL_MAX) return saved;
-  // 迁移：旧版按 tab 类型分组记忆（dock/side/plan/browser/computer）→ 取已保存的最宽值统一。
-  const legacy = ['cs.dockWidth', 'cs.sidechatWidth', 'cs.planWidth', 'cs.browserWidth', 'cs.computerWidth', 'cs.termWidth', 'cs.wsTreeWidth']
-    .map((k) => Number(localStorage.getItem(k)))
-    .filter((v) => Number.isFinite(v) && v >= PANEL_MIN && v <= PANEL_MAX);
-  return legacy.length ? Math.max(...legacy) : PANEL_DEF;
-};
 
 /** 面板宽度动态钳制：下限 PANEL_MIN；上限取存储上限与「窗口宽 - 420」的较小值
  *  —— 给中间对话区留 340 保底宽 + rail/边距，窄窗口不把对话列挤没。 */
@@ -171,26 +165,30 @@ export default function RightDock({
 
   const isPanelTab = activeTab === 'files' || activeTab === 'changes';
 
-  // 面板宽度状态（所有 tab 统一）：拖动中直接改 state（无过渡），松手持久化。
-  const [panelWidth, setPanelWidth] = useState<number>(readPanelWidth);
+  // 面板宽度状态（所有 tab 统一）：拖动中直接改 state（无过渡），松手写穿 settings。
+  const [panelWidth, setPanelWidth] = useState<number>(() =>
+    clampPanelWidth(useChatStore.getState().settings?.panelDefaultWidth ?? PANEL_DEF));
   const drag = useRef<{ startX: number; startW: number } | null>(null);
-  // 预览面板打开时 WorkspacePanel 通知 RightDock，让 dock 额外加宽 PREVIEW_BONUS，
-  // 给预览面板更多显示空间；关闭时恢复。对话区只临时少让 PREVIEW_BONUS 的宽度。
-  const PREVIEW_BONUS = 200;
-  const [wsHasPreview, setWsHasPreview] = useState(false);
-  const handlePreviewOpen = useCallback((open: boolean) => setWsHasPreview(open), []);
-  // 传给 WorkspacePanel 的有效树宽：预览打开时在 panelWidth 基础上加 PREVIEW_BONUS，
-  // WorkspacePanel 内部计算 effectiveTreeWidth + effectivePreviewWidth = 此值。
-  const wsPanelWidth = isPanelTab && wsHasPreview ? panelWidth + PREVIEW_BONUS : panelWidth;
+  // WorkspacePanel 的树宽就是面板宽度：打开文件预览/diff 时只在其内部收窄
+  // 文件树/变更清单，面板总宽始终不变；宽度不够时详情变小，由用户自行拖宽面板。
 
   // 网页调试模式（chatStore.dockFocus）：进入时记住当前面板宽度并拉到「窗口宽 - 420」，
-  // 退出时按记忆恢复；localStorage 里的用户宽度全程不动。
+  // 退出时按记忆恢复；settings 里的用户宽度全程不动。
   // 放大期间用户手动展开侧栏时，必须把侧栏 256px 从可用宽度里扣掉：否则 panel 仍按
   // 侧栏收起时的宽布局，DockReveal 只能裁边，面板看起来像被对话区盖住。
   const dockFocus = useChatStore((s) => s.dockFocus);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const panelWidthRef = useRef(panelWidth);
   panelWidthRef.current = panelWidth;
+
+  // 设置页改 panelDefaultWidth → 面板实时跟随（拖拽写穿后回流同值即 no-op）。
+  // dockFocus（网页调试放大）期间跳过：该模式临时拉宽，退出走 dockFocusRestoreWidth 恢复。
+  const settingsPanelWidth = useChatStore((s) => s.settings?.panelDefaultWidth);
+  useEffect(() => {
+    if (dockFocus) return;
+    if (settingsPanelWidth !== undefined) setPanelWidth(clampPanelWidth(settingsPanelWidth));
+  }, [settingsPanelWidth, dockFocus]);
+
   useEffect(() => {
     if (!dockFocus) {
       if (dockFocusRestoreWidth !== null) {
@@ -223,11 +221,17 @@ export default function RightDock({
     tabs.push({ id: `${TERM_PREFIX}${tm.id}`, icon: <SquareTerminal size={13} />, label: basename(tm.cwd), title: tm.cwd, closable: true });
   }
   sidechatIds.forEach((sid, i) => {
+    const branchMeta = useChatStore.getState().sessions.find((m) => m.id === sid);
+    const anchor = branchMeta?.forkAnchorText;
+    const hint = t('sidechatHint');
+    const tip = anchor
+      ? `${hint}\n\n⑂ ${anchor.length > 40 ? anchor.slice(0, 40) + '…' : anchor}`
+      : hint;
     tabs.push({
       id: `${SIDE_PREFIX}${sid}`,
       icon: <MessagesSquare size={13} />,
       label: sidechatIds.length > 1 ? `${t('sidechatTab')} ${i + 1}` : t('sidechatTab'),
-      title: t('sidechatHint'),
+      title: tip,
       closable: true,
     });
   });
@@ -304,7 +308,7 @@ export default function RightDock({
         }}
         onPointerUp={() => {
           drag.current = null;
-          localStorage.setItem(PANEL_LS_KEY, String(panelWidth));
+          void useChatStore.getState().saveSettings({ panelDefaultWidth: panelWidthRef.current });
         }}
         className="absolute inset-y-0 left-0 z-30 w-1 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
       />
@@ -314,13 +318,12 @@ export default function RightDock({
           h-12 与左侧会话头部（ChatView header）同高：tab 文字/按钮中线
           与对话标题、执行中指示同落 y=24，栏内不再自设 py（父级 items-center 居中） */}
       <div className="flex h-12 w-0 min-w-full shrink-0 items-center border-b border-line">
-        <div
-          ref={stripRef}
-          className={`no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-2 ${
-            fade.l ? (fade.r ? 'strip-fade-lr' : 'strip-fade-l') : fade.r ? 'strip-fade-r' : ''
-          }`}
-        >
-          {tabs.map((tb) => (
+        <div className="relative flex min-w-0 flex-1 items-center">
+          <div
+            ref={stripRef}
+            className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-2"
+          >
+            {tabs.map((tb) => (
             <DockTab
               key={tb.id}
               active={activeTab === tb.id}
@@ -331,7 +334,16 @@ export default function RightDock({
               onClick={() => onSelectTab(tb.id)}
               onClose={tb.closable ? () => requestCloseTab(tb.id) : undefined}
             />
-          ))}
+            ))}
+          </div>
+          {/* tab 溢出渐隐：覆盖式渐变，不再 mask 整个 tab 条（mask 会让
+              tab 小字失去 ClearType，表现为右侧顶部文字发虚）。 */}
+          {fade.l && (
+            <div className="pointer-events-none absolute inset-y-1 left-0 z-10 w-4 bg-gradient-to-r from-bg-panel to-transparent" />
+          )}
+          {fade.r && (
+            <div className="pointer-events-none absolute inset-y-1 right-0 z-10 w-4 bg-gradient-to-l from-bg-panel to-transparent" />
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5 pr-2">
@@ -448,13 +460,12 @@ export default function RightDock({
             roots={sessionRoots.length ? sessionRoots : [meta.cwd]}
             activeRoot={meta.cwd}
             tab={activeTab as PanelTab}
-            treeWidth={wsPanelWidth}
+            treeWidth={panelWidth}
             changes={changes}
             changesLoading={changesLoading}
             changesNonce={changesNonce}
             onRefreshChanges={() => setChangesNonce((n) => n + 1)}
             onAddTerminal={onAddTerminal}
-            onPreviewOpen={handlePreviewOpen}
           />
         )}
         {terms.map((tm) => (

@@ -30,13 +30,13 @@ import { FileLabel } from '../changedFilePath';
 import { Tip } from '../Tip';
 import { changeStatCh, DiffStat } from '../changeStats';
 
-/** 预览打开时文件树的最小可见宽度（px）。 */
-const TREE_MINI_MIN = 120;
+/** 预览打开时文件树的最小可见宽度（px）——与变更清单下限同口径：
+ *  再窄扣除 padding/箭头/图标后文件名不可读。 */
+const TREE_MINI_MIN = 180;
 /** 预览打开时文件树的最大可接受宽度（px）。 */
 const TREE_MINI_MAX = 320;
-/** 预览打开时文件树宽度的默认值（px）——给预览面板多让一些宽度。 */
-const TREE_MINI_DEF = 160;
-const TREE_MINI_LS_KEY = 'cs.treeWidthPreview';
+/** 预览打开时文件树宽度的兜底默认（px）——正常恒从 settings.treeMiniWidth 取。 */
+const TREE_MINI_DEF = 240;
 
 /** diff 打开时变更清单的最小宽度（px）——文件名 + 状态 + 统计不能挤在一起。 */
 const CHANGES_MINI_MIN = 180;
@@ -56,10 +56,6 @@ const DIFF_MIN = 220;
 
 const clampPane = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
 
-const readTreeMiniWidth = (): number => {
-  const v = parseInt(localStorage.getItem(TREE_MINI_LS_KEY) ?? '', 10);
-  return isNaN(v) ? TREE_MINI_DEF : clampPane(v, TREE_MINI_MIN, TREE_MINI_MAX);
-};
 
 const readChangesMiniWidth = (): number => {
   const v = parseInt(localStorage.getItem(CHANGES_MINI_LS_KEY) ?? '', 10);
@@ -83,8 +79,6 @@ interface Props {
   onRefreshChanges: () => void;
   /** 新开终端 tab（文件树右键「通过终端打开」）。 */
   onAddTerminal?: (cwd: string) => void;
-  /** 详情视图打开/关闭时通知 RightDock 额外加宽 dock（给预览更多空间）。 */
-  onPreviewOpen?: (open: boolean) => void;
   /** 非 files/changes tab 时隐藏但保持挂载（保留预览/编辑与 diff 状态）。 */
   hidden?: boolean;
 }
@@ -93,7 +87,7 @@ export type PanelTab = 'files' | 'changes';
 
 // 变更清单改由主进程台账（ChangeTracker）驱动，条目类型 = SessionChangeEntry。
 
-export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, treeWidth, hidden = false, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal, onPreviewOpen }: Props): JSX.Element {
+export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, treeWidth, hidden = false, changes, changesLoading, changesNonce, onRefreshChanges, onAddTerminal }: Props): JSX.Element {
   // 文件预览 / 变更 diff 的打开状态提升到 chatStore（按会话隔离）：
   // 切到其他 tab、折叠 dock、切到其他对话再回来时，视图与明细原样恢复。
   const workspaceView = useChatStore((s) => s.workspaceViews[sessionId]);
@@ -103,8 +97,12 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
   const openDiff = workspaceView?.diff ?? null;
 
-  // 预览打开时文件树 / 变更清单的收窄宽度（分别持久化，中间把手按当前 tab 调整对应项）。
-  const [treePreviewWidth, setTreePreviewWidth] = useState<number>(readTreeMiniWidth);
+  // 预览打开时文件树收窄宽度 = settings.treeMiniWidth（设置页与中间把手同一真值源）；
+  // 变更清单收窄宽度仍走 localStorage（cs.changesWidthPreview）。
+  const [treePreviewWidth, setTreePreviewWidth] = useState<number>(() => {
+    const v = useChatStore.getState().settings?.treeMiniWidth;
+    return clampPane(v ?? TREE_MINI_DEF, TREE_MINI_MIN, TREE_MINI_MAX);
+  });
   const [changesPreviewWidth, setChangesPreviewWidth] = useState<number>(readChangesMiniWidth);
   const treePreviewWidthRef = useRef(treePreviewWidth);
   treePreviewWidthRef.current = treePreviewWidth;
@@ -113,15 +111,16 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   // 拖拽状态：中间把手控制当前 tab 的左侧栏宽。
   const treeDrag = useRef<{ startX: number; startW: number } | null>(null);
 
+  // 设置页改 treeMiniWidth → 收窄宽度实时跟随（拖拽写穿后回流同值即 no-op）。
+  const settingsTreeMiniWidth = useChatStore((s) => s.settings?.treeMiniWidth);
+  useEffect(() => {
+    if (settingsTreeMiniWidth !== undefined) setTreePreviewWidth(clampPane(settingsTreeMiniWidth, TREE_MINI_MIN, TREE_MINI_MAX));
+  }, [settingsTreeMiniWidth]);
+
   // files / changes 各自只显示自己的详情视图；状态分别保留，切回时恢复。
   const filePreview = tab === 'files' ? openFile : null;
   const activeDiff = tab === 'changes' ? openDiff : null;
   const hasPreview = !!(filePreview || activeDiff);
-
-  // 详情打开时让 RightDock 额外加宽面板（PREVIEW_BONUS），关闭时恢复。
-  useEffect(() => {
-    onPreviewOpen?.(hasPreview);
-  }, [hasPreview, onPreviewOpen]);
 
   const paneMin = tab === 'files' ? TREE_MINI_MIN : CHANGES_MINI_MIN;
   const paneMax = tab === 'files' ? TREE_MINI_MAX : CHANGES_MINI_MAX;
@@ -236,9 +235,8 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             }}
             onPointerUp={() => {
               treeDrag.current = null;
-              const key = tab === 'files' ? TREE_MINI_LS_KEY : CHANGES_MINI_LS_KEY;
-              const value = tab === 'files' ? treePreviewWidthRef.current : changesPreviewWidthRef.current;
-              localStorage.setItem(key, String(value));
+              if (tab === 'files') void useChatStore.getState().saveSettings({ treeMiniWidth: treePreviewWidthRef.current });
+              else localStorage.setItem(CHANGES_MINI_LS_KEY, String(changesPreviewWidthRef.current));
             }}
             className="w-1 shrink-0 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
           />

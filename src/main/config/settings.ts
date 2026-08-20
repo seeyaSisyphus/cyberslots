@@ -306,6 +306,7 @@ const DEFAULTS: AppSettings = {
   browserUseMode: 'managed',
   browserUseWarmStart: true,
   computerUse: false,
+  computerUseMode: 'foreground',
   pet: 'overlay',
   vision: defaultVisionSettings(),
   documentAttachments: {
@@ -377,6 +378,8 @@ const DEFAULTS: AppSettings = {
   terminalScrollback: false,
   logRetentionDays: 14,
   codeCollapseThreshold: 20,
+  panelDefaultWidth: 800,
+  treeMiniWidth: 240,
 };
 
 /** 0–100 百分比取整消毒；非数值返回 undefined，由调用侧决定回退。 */
@@ -535,6 +538,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     browserUseMode: s.browserUseMode === 'everyday' ? 'everyday' : s.browserUseMode === 'builtin' ? 'builtin' : DEFAULTS.browserUseMode,
     browserUseWarmStart: typeof s.browserUseWarmStart === 'boolean' ? s.browserUseWarmStart : DEFAULTS.browserUseWarmStart,
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
+    computerUseMode: s.computerUseMode === 'background' ? 'background' : DEFAULTS.computerUseMode,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
     vision: sanitizeVision(s.vision),
@@ -585,6 +589,14 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       typeof s.codeCollapseThreshold === 'number' && Number.isFinite(s.codeCollapseThreshold)
         ? Math.max(0, Math.min(200, Math.round(s.codeCollapseThreshold)))
         : DEFAULTS.codeCollapseThreshold,
+    panelDefaultWidth:
+      typeof s.panelDefaultWidth === 'number' && Number.isFinite(s.panelDefaultWidth)
+        ? Math.max(200, Math.min(1140, Math.round(s.panelDefaultWidth)))
+        : DEFAULTS.panelDefaultWidth,
+    treeMiniWidth:
+      typeof s.treeMiniWidth === 'number' && Number.isFinite(s.treeMiniWidth)
+        ? Math.max(180, Math.min(320, Math.round(s.treeMiniWidth)))
+        : DEFAULTS.treeMiniWidth,
     windowBounds: sanitizeWindowBounds(s.windowBounds),
     zoomFactor: sanitizeZoomFactor(s.zoomFactor),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
