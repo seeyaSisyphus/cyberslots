@@ -58,7 +58,7 @@ import AtFileMenu from './AtFileMenu';
 import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { activeFirstRoots } from '../workspaceContext';
-import { modelDisplayLabel } from './race/modelCatalogs';
+import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from './planVisibility';
@@ -111,19 +111,6 @@ const EFFORT_LABEL_KEYS: Record<string, MsgKey> = {
 
 /** omp 魔法关键词（独立小写词触发，代码块/路径内不算 — 这里只做宽松提示）。 */
 const MAGIC_KEYWORD_RE = /(^|\s)(ultrathink|orchestrate|workflowz)(\s|$)/;
-
-/** omp provider id → 选择器分组标题友好名（normalizeCatalog 的 providerName 在
- *  omp 实测数据里恒为空，provider 是技术 id 如 'google-antigravity'/'ai-server'）。
- *  未命中回落 providerName ?? provider（新增 provider 无需改这里）。 */
-const OMP_PROVIDER_LABELS: Record<string, string> = {
-  'google-antigravity': 'Antigravity',
-  trae: 'Trae',
-  minimax: 'MiniMax',
-  'ai-server': 'AI Server',
-  deepseek: 'DeepSeek',
-  kimi: 'Kimi',
-  codebuddy: 'CodeBuddy',
-};
 
 type Attachment = DraftAttachment;
 
@@ -1181,7 +1168,7 @@ function TopRails({
   const visibleChanges = resolveVisibleChanges(changeEntries, changesDismissed);
   if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges) return null;
   return (
-    <div className="mx-4 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel/70">
+    <div className="mx-4 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} />
       <PlanWidget sessionId={sessionId} />
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
@@ -1233,7 +1220,7 @@ function QueuePanel({
   if (queue.length === 0) return null;
 
   return (
-    <div className="border-b border-line bg-bg-panel/70">
+    <div className="border-b border-line bg-bg-panel">
       <button
         key={bump}
         onClick={() => setOpen(!open)}
@@ -2479,7 +2466,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
           : `${t('goal')} · ${goal.status}`;
 
   return (
-    <div className="border-b border-line bg-bg-panel/70">
+    <div className="border-b border-line bg-bg-panel">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         <Target size={12} className={`shrink-0 self-center ${goal.status === 'active' ? 'text-accent' : 'text-ink-faint'}`} />
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>

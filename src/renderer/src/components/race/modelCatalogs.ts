@@ -88,6 +88,39 @@ export const CLAUDE_LABELS: Record<string, string> = {
   custom: 'Custom',
 };
 
+/** omp provider id → 选择器分组标题友好名（normalizeCatalog 的 providerName 在
+ *  omp 实测数据里恒为空，provider 是技术 id 如 'google-antigravity'/'ai-server'）。
+ *  未命中回落 providerName ?? provider（新增 provider 无需改这里）。同时被
+ *  Composer（分组标题）与 useRoleCatalogs（omp 选择器行 label 前缀）共用
+ *  ——「同一 provider 同一展示名」是全局一致约束。 */
+export const OMP_PROVIDER_LABELS: Record<string, string> = {
+  'google-antigravity': 'Antigravity',
+  trae: 'Trae',
+  minimax: 'MiniMax',
+  'ai-server': 'AI Server',
+  deepseek: 'DeepSeek',
+  kimi: 'Kimi',
+  codebuddy: 'CodeBuddy',
+};
+
+/** omp 模型选择器行 label — provider 友好名 / 展示名。
+ *  选器是平铺列表（无 grouping），重名模型必须靠前缀区分；与 Composer
+ *  ompGroupLabel 的 provider 名解析保持一致。 */
+const ompModelLabel = (m: { provider: string; providerName?: string; displayName?: string; modelID: string }): string => {
+  const provider = OMP_PROVIDER_LABELS[m.provider] ?? m.providerName ?? m.provider;
+  const name = m.displayName ?? m.modelID;
+  return `${provider} / ${name}`;
+};
+
+/** opencode 选择器行 label — provider 展示名 / 展示名。同样是平铺 <select>，
+ *  与 omp 同问题：重名模型无前缀不可区分。opencode catalog providerName
+ *  始终存在（与 omp 不同），直接用；缺失时退回 providerID（技术 id）。 */
+const opencodeModelLabel = (m: { providerName?: string; providerID: string; displayName?: string; modelID: string }): string => {
+  const provider = m.providerName ?? m.providerID;
+  const name = m.displayName ?? m.modelID;
+  return `${provider} / ${name}`;
+};
+
 /** 模型 slug → 展示名的统一解析链（Composer 选择器与回答信息 tooltip 共用）：
  *  claude 自定义映射（第三方网关 env）→ codex 目录 displayName → omp 目录
  *  displayName → antigravity/claude 静态表 → 原始 slug。 */
@@ -168,7 +201,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       return [...new Set(aliases)].map((a) => ({ value: a, label: a }));
     }
     if (engine === 'omp') {
-      return ompVisible.map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }));
+      // 平铺 <select> 无 grouping，重名模型必须靠前缀区分；与 Composer ompGroupLabel 同解析链。
+      return ompVisible.map((m) => ({ value: m.slug, label: ompModelLabel(m) }));
     }
     if (engine === 'antigravity') {
       return ANTIGRAVITY_MODELS.filter((m) => !agyHidden.has(m.value));
@@ -180,7 +214,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       if (labels?.custom) opts.push({ value: 'custom', label: claudeModelLabel('custom', labels.custom, lang) });
       return opts;
     }
-    return ocVisible.map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }));
+    // 默认 fallthrough = opencode：同上，加 provider 前缀防重名混淆。
+    return ocVisible.map((m) => ({ value: m.slug, label: opencodeModelLabel(m) }));
   };
 
   const defaultModel = (engine: EngineId): string => {
