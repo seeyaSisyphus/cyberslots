@@ -15,6 +15,7 @@ import type {
   ComputerPanelState,
   CompatAuditSnapshot,
   CronTask,
+  DshCatalog,
   EngineConfigsSnapshot,
   EngineEventEnvelope,
   EngineId,
@@ -27,9 +28,12 @@ import type {
   PromptOrigin,
   ProviderQuotaInfo,
   QueuedMessage,
+  ResolvedMode,
   SessionMeta,
   SessionUsageCost,
   SlashCommandInfo,
+  TurnUsageCost,
+  TurnUsageCostRequest,
   UnifiedMessage,
   ManagedSkillEntry,
   McpServerEntry,
@@ -73,6 +77,8 @@ export const IPC = {
   sessionChangesDiff: 'session:changes-diff',
   sessionChangesRevert: 'session:changes-revert',
   sessionChangesAccept: 'session:changes-accept',
+  sessionChangesRevertSafety: 'session:changes-revert-safety',
+  sessionChangesUndoRevert: 'session:changes-undo-revert',
   sessionUndoPreview: 'session:undo-preview',
   sessionUndo: 'session:undo',
   sessionSteer: 'session:steer',
@@ -94,8 +100,13 @@ export const IPC = {
   dataDirSet: 'data-dir:set',
   dataDirInspect: 'data-dir:inspect',
   dataDirMigrate: 'data-dir:migrate',
+  /** 迁移前置检查：有无运行中会话/赛马/定时任务（迁移要求全空闲）。 */
+  dataDirMigrateCheck: 'data-dir:migrate-check',
   /** 迁移进度推送（主 → 渲染，复制期间节流 ~120ms）。 */
   dataDirMigrateProgress: 'data-dir:migrate-progress',
+  /** 调度删除迁移后的原数据目录：写待删标记，重启后从新目录启动时
+   *  才真正进回收站（彼时旧目录无 Chromium 句柄）。 */
+  dataDirRemoveOld: 'data-dir:remove-old',
   /** 迁移完成后的整 app 重启（relaunch + exit）。 */
   appRelaunch: 'app:relaunch',
   /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
@@ -112,12 +123,15 @@ export const IPC = {
   titleGenerate: 'title:generate',
   usageStats: 'usage:stats',
   sessionUsageCost: 'usage:session-cost',
+  turnUsageCosts: 'usage:turn-costs',
   providerQuota: 'usage:provider-quota',
   pricingTable: 'pricing:table',
   engineConfigsGet: 'engine-configs:get',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
+  dshCatalogGet: 'dsh:catalog-get',
+  dshCatalogUpdated: 'dsh:catalog-updated',
   agyAccountsList: 'agy:accounts-list',
   agyImportCandidates: 'agy:import-candidates',
   agyAccountsImport: 'agy:accounts-import',
@@ -145,6 +159,8 @@ export const IPC = {
   fsIsDir: 'fs:is-dir',
   fsResolve: 'fs:resolve',
   fsRename: 'fs:rename',
+  fsMove: 'fs:move',
+  fsCopy: 'fs:copy',
   fsDelete: 'fs:delete',
   openIn: 'sys:open-in',
   openersDetect: 'sys:openers-detect',
@@ -259,6 +275,7 @@ export const IPC = {
   webPasswordClear: 'web:password-clear',
   webPasswordBlacklistRemove: 'web:password-blacklist-remove',
   webEvent: 'web:event',
+  webTheme: 'web:theme',
   webAnnotation: 'web:annotation',
   webShortcut: 'web:shortcut',
   webDebugEvent: 'web:debug-event',
@@ -408,6 +425,13 @@ export interface DataDirMigrateResult {
   /** 跳过的易失条目数（Chromium 缓存/锁文件等）。 */
   skipped: number;
   durationMs: number;
+  /** 迁移前的原数据目录（删除旧目录确认用）。 */
+  sourceDir: string;
+  /** 路径 rebase 改写的持久化文件数（消息附件/任务附件/scratch cwd 等）。 */
+  rebased: number;
+  /** 原目录是否含兜底指引（= 默认目录且打包版）：手动整删会丢失免安装版
+   *  换文件夹后的数据找回能力，渲染层据此显示防误删提示。 */
+  beaconAtSource: boolean;
 }
 
 /** 数据目录迁移进度（data-dir:migrate-progress 推送负载）。 */
@@ -420,6 +444,18 @@ export interface DataDirMigrateProgress {
   entries: number;
   /** 顶级条目总数（含跳过项）。 */
   totalEntries: number;
+  /** 复制阶段预扫字节数总占比估算（0–100；预扫失败 → null = 不可知，渲染层退化为不定进度）。 */
+  percent: number | null;
+}
+
+/** 迁移前置检查结果（data-dir:migrate-check）。 */
+export interface DataDirMigrateCheck {
+  /** 存在 running/starting/awaiting 状态的会话数（渲染层提示先停止再迁移）。 */
+  runningSessions: number;
+  /** 进行中的赛马数（编排在跑 = 会迁移中途写数据）。 */
+  activeRaces: number;
+  /** 运行中的定时任务数（cron 触发瞬态）。 */
+  runningCrons: number;
 }
 
 // ------------------------------------------------------------- storage usage
@@ -619,10 +655,13 @@ export interface SessionChangeDiff {
   after: string | null;
 }
 
-/** 「回退到某提问」预览：files = 将撤销的本会话变更（diff ∩ 本会话台账）；
- *  unattributed = 快照后存在但不归属于本对话的变更数（仅提示，不会被回退）。 */
-/** 回退结果：reverted = 已还原的文件；conflicts = 与其他会话改动交织（或二进制
- *  不可合并/旧台账无回合归因）而跳过的文件 —— 可用 force 整文件恢复到基线。 */
+/** 「回退到某提问」预览：files = 将撤销的本会话变更（diff ∩ 本会话台账，剔除
+ *  不安全项后实际会还原文档）；unattributed = 快照后存在但不会被回退的变更数
+ *  （不归属于本对话的 + 纯兜底误挂且别会话持有的 + 无回合归因而别会话持有的，
+ *  仅提示，不会被回退）。 */
+/** 回退结果：reverted = 已还原的文件；conflicts = 回合 changeset 与现状位置交叉
+ *  （或纯兜底误挂且别会话持有/二进制不可合并/旧台账无回合归因且共编）而跳过
+ *  的文件 —— 可用 force 整文件恢复到基线。 */
 export interface SessionRevertResult {
   reverted: string[];
   conflicts: string[];
@@ -729,6 +768,11 @@ export interface CyberSlotsApi {
   sessionChangesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult>;
   /** 接受：保留改动并停止跟踪（不动磁盘）；path 省略 = 全部接受。 */
   sessionChangesAccept(sessionId: string, path?: string): Promise<void>;
+  /** 「撤销回退」入口可用性：上次回退实际还原的文件清单 + 快照时刻；null = 不可撤销。 */
+  sessionChangesRevertSafety(sessionId: string): Promise<{ files: string[]; ts: number } | null>;
+  /** 撤销上次回退：把上次还原的文件恢复到回退前内容并重新挂账（整文件覆盖式恢复，
+   *  回退之后对该文件的新编辑会被顶替）；返回实际恢复的文件。 */
+  sessionChangesUndoRevert(sessionId: string): Promise<string[]>;
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填。 */
@@ -763,9 +807,14 @@ export interface CyberSlotsApi {
   dataDirSet(path: string): Promise<DataDirResult>;
   /** 预览迁移目标（'' = 默认目录）：解析后路径 / 是否当前目录 / 是否非空。 */
   dataDirInspect(path: string): Promise<DataDirInspect>;
+  /** 迁移前置检查：running 会话 / 进行中赛马 / 运行中定时任务计数。 */
+  dataDirMigrateCheck(): Promise<DataDirMigrateCheck>;
   /** 把当前数据目录全量复制到新目录并写指针（'' = 迁回默认目录）；
-   *  Chromium 缓存/锁文件跳过，旧目录保留不删。 */
+   *  Chromium 缓存/锁文件跳过；主进程先拒绝有运行中任务的迁移。 */
   dataDirMigrate(path: string): Promise<DataDirMigrateResult>;
+  /** 调度删除迁移后的原数据目录（写待删标记；实际删除在下次重启后执行，
+   *  旧目录无 Chromium 句柄时进回收站才可靠）。 */
+  dataDirRemoveOld(path: string): Promise<void>;
   /** 迁移完成后整 app 重启（relaunch + exit）。 */
   appRelaunch(): Promise<void>;
   /** 订阅托盘「新建会话」动作。 */
@@ -789,11 +838,15 @@ export interface CyberSlotsApi {
   /** AI 生成会话标题（主进程调用设置里的 OpenAI 兼容接口）；
    *  未配置/失败返回 null，渲染层回退截取式标题。 */
   titleGenerate(text: string): Promise<string | null>;
-  /** 用量统计：主进程扫描各会话 turn_end 统计行按时间桶聚合。 */
+  /** 用量统计：主进程扫描各会话 turn_end 统计行（含删除/回退台账）按时间桶聚合，
+   *  提问次数按提问发起时刻入桶。 */
   usageStats(query: UsageStatsQuery): Promise<UsageStatsResult>;
   /** 单个会话累计估算费用：与 usageStats 同费率口径；fork / 切引擎复制的
    *  历史 turn_end 行一并计入，因此历史费用不会丢。 */
   sessionUsageCost(sessionId: string): Promise<SessionUsageCost>;
+  /** 按渲染层给出的 turn_end 快照批量计算单条回答费用（费率原币）；
+   *  与 usageStats 同费率表/归一/错峰口径，但不依赖消息文件落盘时序。 */
+  turnUsageCosts(sessionId: string, turns: TurnUsageCostRequest[]): Promise<TurnUsageCost[]>;
   /** 供应商余量/余额（kimi/minimax token plan、deepseek 余额）；只返回
    *  本地配置里探到 key 的供应商，主进程代查带缓存（force = 跳过缓存）。 */
   providerQuota(force?: boolean): Promise<ProviderQuotaInfo[]>;
@@ -808,6 +861,10 @@ export interface CyberSlotsApi {
   ompCatalogGet(force?: boolean): Promise<OmpCatalog>;
   /** antigravity 模型目录（主进程代理 `agy models`，带缓存）。 */
   antigravityCatalogGet(force?: boolean): Promise<AntigravityCatalog>;
+  /** dsh 模型目录（主进程代理 `llm.models`，按 server 代次缓存 + 失效信号重拉）。 */
+  dshCatalogGet(force?: boolean): Promise<DshCatalog>;
+  /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */
+  onDshCatalogUpdated(listener: (catalog: DshCatalog) => void): () => void;
   /** Antigravity 导入池快照（仅已导入账号 + 当前活动邮箱）。只读。 */
   agyAccountsList(): Promise<AgyAccountsSnapshot>;
   /** 扫描 cockpit 账号库生成导入候选（只读，仅供导入弹层展示）。 */
@@ -855,6 +912,10 @@ export interface CyberSlotsApi {
   fsResolve(root: string, rawPath: string): Promise<string | null>;
   /** Rename/move a file or directory within the workspace boundary. */
   fsRename(root: string, oldPath: string, newName: string): Promise<string>;
+  /** Move a file or directory to another directory within the workspace boundary. Returns the new absolute path. */
+  fsMove(root: string, oldPath: string, destDir: string): Promise<string>;
+  /** Copy a file or directory into another directory within the workspace boundary. Returns the new absolute path. */
+  fsCopy(root: string, oldPath: string, destDir: string): Promise<string>;
   /** Delete a file or empty directory within the workspace boundary. Returns true if deleted. */
   fsDelete(root: string, path: string): Promise<boolean>;
   openIn(target: OpenTarget, path: string): Promise<void>;
@@ -991,7 +1052,7 @@ export interface CyberSlotsApi {
   webBookmarkAdd(url: string, title: string): Promise<WebBookmark[]>;
   webBookmarkRemove(id: string): Promise<WebBookmark[]>;
   /** 主题背景色同步（view 加载前/导航中空白区跟随主题）。 */
-  webThemeSync(mode: 'light' | 'dark'): Promise<void>;
+  webThemeSync(mode: ResolvedMode): Promise<void>;
   /** 调试抽屉：console/network 全量缓冲快照。 */
   webDebugSnapshot(sessionId: string): Promise<WebDebugSnapshot>;
   /** 调试增量推送开关（开 = 新增条目 300ms 节流推 webDebugEvent；preserve 见 F12 preserve log）。 */
@@ -1029,6 +1090,8 @@ export interface CyberSlotsApi {
   onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[]; reset?: boolean }) => void): () => void;
   /** 订阅视图状态推送（main → renderer，按 sessionId 分桶全量）。 */
   onWebEvent(listener: (state: WebViewState) => void): () => void;
+  /** 订阅内置浏览器弹出窗主题同步（main → popup chrome 页）。 */
+  onWebTheme(listener: (mode: ResolvedMode) => void): () => void;
   /** 订阅批注提交（注入层点选 + 指令输入完成，含裁剪图附件路径）。 */
   onWebAnnotation(listener: (e: WebAnnotationEvent) => void): () => void;
   /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */

@@ -13,7 +13,7 @@ import type { WebBrowserSettings } from './webBrowser';
 
 // ---------------------------------------------------------------- engines
 
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -30,6 +30,7 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   omp: 'Oh My Pi',
   antigravity: 'Antigravity',
   claude: 'Claude Code',
+  dsh: 'DeepSeek Harness',
 };
 
 /** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
@@ -45,6 +46,20 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   omp: 'supported',
   antigravity: 'unsupported',
   claude: 'supported',
+  dsh: 'unsupported',
+};
+
+/** 引擎是否支持 Plan 模式独立开关。dsh 只对接 minimal preset —— 该预设仅组合
+ *  bash + str_replace_editor，不挂 plan-mode 插件 —— 因此 dsh 会话不提供、
+ *  不落盘、也不接受 Plan 切换；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
+export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
+  codex: true,
+  kimi: true,
+  opencode: true,
+  omp: true,
+  antigravity: true,
+  claude: true,
+  dsh: false,
 };
 
 /** Session permission mode — 纯审批轴；plan 已拆为独立开关 SessionMeta.planMode（两轴正交，修复进/出 plan 丢权限档）。 */
@@ -329,6 +344,8 @@ export interface QueuedMessage {
   /** 来源标记：'cron' = 定时任务在会话忙碌时插入（队列项显示 ⏰ 角标）；
    *  'auto' = 程序代发的自动续跑等被安全门转入排队；缺省 = 用户手打。 */
   source?: 'cron' | 'auto';
+    /** 该队列项按 Goal 提交（而不是普通对话回合）。 */
+    goal?: boolean;
   /** source='cron' 时的任务名（角标 chip / tooltip 展示）。 */
   cronTaskName?: string;
 }
@@ -694,6 +711,9 @@ export interface UsageStatsQuery {
 export interface UsageBucket {
   /** 桶起始时刻（ms）。 */
   ts: number;
+  /** 该桶内发起的提问次数（按提问消息 createdAt 聚合；旧台账无提问时刻时
+   *  按 turn_end 时刻兜底）。 */
+  questions: number;
   requests: number;
   /** 上行 token 总量（含缓存命中部分，语义同 UsageInfo.inputTokens）。 */
   inputTokens: number;
@@ -736,6 +756,8 @@ export interface UsageStatsResult {
   bucketMs: number;
   buckets: UsageBucket[];
   totals: {
+    /** 选中时间段内发起的提问次数（按提问消息 createdAt 聚合）。 */
+    questions: number;
     requests: number;
     inputTokens: number;
     outputTokens: number;
@@ -771,6 +793,28 @@ export interface SessionModelCost {
   input: number;
   output: number;
   cached: number;
+}
+
+/** 单条回答（turn_end 统计行）的费用计算请求。渲染层把当前消息里的
+ *  回合快照交给主进程，按当前生效费率表计算，避免依赖消息文件落盘时序。 */
+export interface TurnUsageCostRequest {
+  /** turn_end 消息 id（结果按它回填）。 */
+  messageId: string;
+  /** 回合结束时刻（错峰计费按该时刻判断窗口）。 */
+  createdAt: number;
+  usage?: UsageInfo;
+  /** turn_end 上的引擎/模型快照；缺省由主进程用会话当前模型兜底。 */
+  modelId?: string;
+  resolvedModel?: string;
+}
+
+/** 单条回答的估算费用（按命中费率条目的原币返回：¥ = CNY，$ = USD）。 */
+export interface TurnUsageCost {
+  messageId: string;
+  /** 原币金额（单位与 currency 一致）。 */
+  cost: number;
+  /** 费率条目原币。 */
+  currency: PricingCurrency;
 }
 
 // -------------------------------------------------------- model pricing
@@ -1399,6 +1443,37 @@ export interface OpencodeConfigSnapshot {
   error?: string;
 }
 
+/** DSH (deepseek-harness) 模型目录条目 —— 由 host 级 `llm.providers/models`
+ *  归一化而来。slug = `provider/model`（cyberslots modelId 编码，opencode/omp
+ *  先例）；reasoningEffort 走 SessionMeta.effort 独立轴。 */
+export interface DshModelEntry {
+  slug: string;
+  provider: string;
+  model: string;
+  displayName?: string;
+  contextWindow?: number;
+  /** 该模型可用思考档（DeepSeek adapter：off/low/high/max）。 */
+  efforts?: string[];
+  /** 目录声明的默认思考档（deepseek-official 组有声明，my-gateway 组无）。 */
+  defaultEffort?: string;
+}
+
+/** DSH 模型目录拉取结果（dshCatalogGet IPC 返回体）。 */
+export interface DshCatalog {
+  models: DshModelEntry[];
+  error?: string;
+}
+
+/** DSH CLI 只读快照（静态探测，不进会话）。永不写入 DSH_HOME。 */
+export interface DshConfigSnapshot {
+  installed: boolean;
+  version?: string;
+  cliPath?: string;
+  /** 解析到的 DSH_HOME（env DSH_HOME > ~/.dsh）— 仅展示。 */
+  home?: string;
+  error?: string;
+}
+
 /** omp (oh-my-pi) `omp models --json` 归一化后的单个模型条目。
  *  slug = `provider/modelID`（spawn --model 参数值）；ACP 面思考档只有
  *  off/auto（probe-omp-findings §3），精细档经 spawn --thinking 承载。 */
@@ -1595,6 +1670,7 @@ export interface EngineConfigsSnapshot {
   omp: OmpConfigSnapshot;
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
+  dsh: DshConfigSnapshot;
   routeSupport: { kimi: RouteSupport; codex: RouteSupport };
 }
 
@@ -1676,11 +1752,12 @@ export interface RaceSettings {
 
 export type AppLanguage = 'zh' | 'en';
 
-export type ThemeMode = 'light' | 'dark' | 'system';
-/** system 解析后的实际明暗值。 */
-export type ResolvedMode = 'light' | 'dark';
+export type ThemeMode = 'light' | 'white' | 'dark' | 'system';
+/** system 解析后的实际外观值；'white' = 纯白中性浅色（与米色浅色并存，用户显式选择，
+ *  system 只解析出 light/dark，永不到 white）。 */
+export type ResolvedMode = 'light' | 'white' | 'dark';
 
-/** 渲染进程推给主进程的已解析外观（原生标题栏/窗口底色联动）。皮肤已收敛为单一 notion 主题，只剩明暗一维。 */
+/** 渲染进程推给主进程的已解析外观（原生标题栏/窗口底色联动）。 */
 export interface WindowAppearance {
   mode: ResolvedMode;
 }
@@ -1708,7 +1785,7 @@ export interface TitleGenSettings {
 }
 
 export interface AppSettings {
-  /** 明暗模式：浅色 / 深色 / 跟随系统。 */
+  /** 明暗模式：浅色（米色护眼）/ 白色（纯白中性）/ 深色 / 跟随系统（只解析出浅色/深色）。 */
   themeMode: ThemeMode;
   language: AppLanguage;
   /** 点击窗口关闭按钮时的行为（Windows）：'tray' = 缩到系统托盘（默认）/
@@ -1773,6 +1850,15 @@ export interface AppSettings {
    *  可填完整路径（cli.js/.cmd/.exe）或 PATH 上的命令名（如 cc）；
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
+  /** DSH (deepseek-harness) 预览引擎总开关（默认关）：关闭时新建会话/赛马等
+   *  引擎入口不展示 dsh。DSH 仍在 rc 期、web 协议无版本协商，故作预览引擎处理。 */
+  dshEnabled?: boolean;
+  /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
+  dshCliPath?: string;
+  /** DSH 源码树目录（从源码运行的开发形态）：目录下存在 apps/cli/src/bin.ts 时
+   *  经 `node --import tsx/esm <dir>/apps/cli/src/bin.ts --profile web` 启动。
+   *  空 = 不使用源码树。 */
+  dshSourceDir?: string;
   /** 回合活性看门狗（分钟，全引擎）：回合内连续 N 分钟零协议事件判僵死，
    *  先 interrupt/abort 唤回、唤不回杀进程（下次提问自动重开/续接，上下文不丢）。
    *  活跃长回合不触发（任何协议事件都重置计时）；0 = 关闭。默认 30。 */
@@ -1935,6 +2021,11 @@ export interface CronTask {
   /** 一次性任务触发后的去向：disable=自动停用保留记录（默认）；delete=自动删除。 */
   onceAfter?: 'disable' | 'delete';
   enabled: boolean;
+  /**
+   * 绑定会话归档时自动暂停调度（不删除任务）。还原会话时仅恢复带此标记的
+   * 任务；用户原本就关闭的任务保持关闭。
+   */
+  pausedByArchive?: boolean;
   createdAt: number;
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';

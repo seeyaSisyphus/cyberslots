@@ -1,15 +1,17 @@
 /**
- * UsageLedger — 已删除会话的用量台账。
+ * UsageLedger — 已删除 / 已回退会话的用量台账。
  *
- * 会话删除时，SessionManager 把该会话消息文件里抽取的 turn_end 用量行
- * （UsageRow）沉淀到独立的台账文件（默认 userData/usage-ledger.json），
- * usageStats 聚合时叠加台账 —— 删除会话不再抹掉已发生的 token/请求消耗，
- * 归档/删除统一保留统计（归档会话仍留在 sessions 内、消息文件仍在，走
- * 原有聚合路径）。
+ * 删除：SessionManager.delete 在删消息文件前把其中抽取的 turn_end 用量行
+ * 沉淀到独立台账（默认 userData/usage-ledger.json）。回退：undoToMessage
+ * 在截断消息前把被移除回合的用量行以 merge 模式沉淀到
+ * userData/usage-rollback-ledger.json。usageStats 聚合时叠加两份台账 ——
+ * 删除 / 回退都不再抹掉已发生的提问 / 请求 / token / 费用；归档会话仍留在
+ * sessions 内、消息文件仍在，走原有聚合路径。
  *
- * 追加语义：append 串行化（读-改-写整文件，防并发删除丢失更新），同名
- * sessionId 覆盖式去重（幂等）；rows 为空时 no-op。entries() 带 mtime
- * 缓存，台账写入后自动失效。文件损坏时按空表对待并告警（不阻塞删除）。
+ * 追加语义：append 串行化（读-改-写整文件，防并发删除/回退丢失更新），同名
+ * sessionId 覆盖式去重（幂等）；merge 模式按行标识（turnId/questionId/内容指纹）
+ * 合并，同一 session 多次回退不互相覆盖。rows 为空时 no-op。entries() 带 mtime
+ * 缓存，台账写入后自动失效。文件损坏时按空表对待并告警（不阻塞删除/回退）。
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -21,6 +23,8 @@ import { log } from '../log/logger';
 /** 从消息文件抽取的单回合用量行（turn_end 折叠）。 */
 export interface UsageRow {
   ts: number;
+  /** 回合号。用于跨来源（消息文件 / 回退台账）按会话去重。旧台账可能缺省。 */
+  turnId?: number;
   /** 回合内真实 API 调用次数；无逐调用信号（omp/老数据）按 1 回合兜底。 */
   calls: number;
   input: number;
@@ -30,39 +34,76 @@ export interface UsageRow {
   contextUsed?: number;
   /** 模型名（turn_end 快照 modelId，回退会话 meta.modelId；空 = 引擎默认）。 */
   model: string;
+  /** 该回合对应提问的发起时刻（ms）。无对应提问的引擎自发回合缺省。 */
+  questionTs?: number;
+  /** 该回合对应提问的消息 id（回退台账幂等合并用）。 */
+  questionId?: string;
+  /** 是否计 1 次提问：1 = 有用户提问；0 = 引擎自发/自动续跑且无用户提问；
+   *  缺省 = 旧台账无此字段，usageStats 读取时按 1 兜底以保持历史口径。 */
+  questions?: number;
 }
 
-/** 台账条目：一个已删除会话的全部用量行（附引擎供筛选）。 */
+/** 台账条目：一个已删除/已回退会话的用量行（附引擎供筛选）。 */
 export interface UsageLedgerEntry {
   sessionId: string;
   engine: EngineId;
   rows: UsageRow[];
 }
 
+/** 单行标识：新行优先用 turnId；无 turnId 时退 questionId / 内容指纹。 */
+function usageRowKey(r: UsageRow): string {
+  if (r.turnId !== undefined) return `turn:${r.turnId}`;
+  if (r.questionId) return `question:${r.questionId}`;
+  return `legacy:${r.ts}|${r.model}|${r.calls}|${r.input}|${r.output}|${r.cached}|${r.contextUsed ?? ''}`;
+}
+
+/** merge 模式合并：同标识行取新值（重试/重复回退幂等），按时间排序。 */
+function mergeUsageRows(existing: UsageRow[], incoming: UsageRow[]): UsageRow[] {
+  const byKey = new Map<string, UsageRow>();
+  for (const r of existing) byKey.set(usageRowKey(r), r);
+  for (const r of incoming) byKey.set(usageRowKey(r), r);
+  return [...byKey.values()].sort((a, b) => a.ts - b.ts);
+}
+
 export class UsageLedger {
-  /** 台账异步写串行链：读-改-写整文件，防并发删除丢失更新。 */
+  /** 台账异步写串行链：读-改-写整文件，防并发删除/回退丢失更新。 */
   private writeChain: Promise<void> = Promise.resolve();
   private cache: { mtimeMs: number; entries: UsageLedgerEntry[] } | null = null;
 
   constructor(private readonly file: string) {}
 
-  /** 追加（或覆盖同名会话）一个已删除会话的用量行；rows 为空时 no-op。 */
-  append(sessionId: string, engine: EngineId, rows: UsageRow[]): Promise<void> {
+  /** 追加（默认覆盖同名会话）用量行；merge=true 时与同名条目合并去重。
+   *  rows 为空时 no-op。 */
+  append(
+    sessionId: string,
+    engine: EngineId,
+    rows: UsageRow[],
+    opts: { merge?: boolean } = {},
+  ): Promise<void> {
     if (rows.length === 0) return Promise.resolve();
     const file = this.file;
     const run = async (): Promise<void> => {
       try {
         let entries = this.readEntries(file);
-        // 幂等：同名会话去重（异常重试/重复删除不双计）。
+        // 幂等：同名会话去重（异常重试/重复删除不双计）；merge 模式先取下旧行合并。
+        const existing = opts.merge ? entries.find((e) => e.sessionId === sessionId) : undefined;
         entries = entries.filter((e) => e.sessionId !== sessionId);
-        entries.push({ sessionId, engine, rows });
+        const existingRows = existing && Array.isArray(existing.rows) ? existing.rows : [];
+        const mergedRows = opts.merge ? mergeUsageRows(existingRows, rows) : rows;
+        entries.push({ sessionId, engine, rows: mergedRows });
         const tmp = `${file}.tmp`;
         await writeFileAsync(tmp, JSON.stringify(entries), 'utf8');
         await renameAsync(tmp, file);
         this.cache = null;
-        log.info('session', 'usage ledger appended', { sessionId, rows: rows.length, entries: entries.length });
+        log.info('session', 'usage ledger appended', {
+          file,
+          sessionId,
+          rows: mergedRows.length,
+          entries: entries.length,
+          merge: opts.merge === true,
+        });
       } catch (err) {
-        log.error('session', 'usage ledger append failed', { sessionId, rows: rows.length }, err);
+        log.error('session', 'usage ledger append failed', { file, sessionId, rows: rows.length }, err);
       }
     };
     this.writeChain = this.writeChain.then(run, run);

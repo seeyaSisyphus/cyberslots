@@ -1,10 +1,11 @@
 /**
  * UsageView — 用量统计全屏覆盖层（侧栏左下角入口）。数据来自主进程对
  * messages/*.json 中 turn_end 统计行的聚合（usageStats IPC）+ 已删除会话
- * 的用量台账（usage-ledger.json，删除时沉淀、统计叠加——归档/删除统一
- * 保留已发生消耗）：上行/下行 token、请求次数与估算费用（官方
- * pay-as-you-go 名义价折算，Token Plan 用户同样按此口径；费率表见
- * src/main/usage/pricing.ts，DeepSeek 含高峰/错峰分段）。
+ * 的用量台账（usage-ledger.json）与已回退回合台账
+ * （usage-rollback-ledger.json，undo 截断前沉淀）——归档/删除/回退统一
+ * 保留已发生的提问/请求/token/费用：汇总卡展示提问次数、请求次数与
+ * 估算费用（官方 pay-as-you-go 名义价折算，Token Plan 用户同样按此口径；
+ * 费率表见 src/main/usage/pricing.ts，DeepSeek 含高峰/错峰分段）。
  * 顶部支持按引擎筛选与时间范围选择（预设 + 日历自定义），下方为汇总
  * 卡片 + 按引擎/按模型聚合 + 自绘 SVG 趋势图。
  */
@@ -26,6 +27,7 @@ import {
   Coins,
   Gauge,
   LayoutGrid,
+  MessageCircle,
   RefreshCw,
   Sparkles,
   Zap,
@@ -219,7 +221,7 @@ export default function UsageView(): JSX.Element | null {
             </div>
             <div className="flex items-center gap-2">
               {/* 引擎筛选 — 全部 / 单引擎 */}
-              <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-input p-0.5">
+              <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg p-0.5">
                 <Tip content={t('usageAllEngines')}>
                   <button onClick={() => setEngine('all')} className={segCls(engine === 'all')}>
                     <LayoutGrid size={14} />
@@ -254,8 +256,20 @@ export default function UsageView(): JSX.Element | null {
                 </div>
               </div>
               <div className="flex gap-3">
+                <div className="rounded-xl border border-line bg-bg px-4 py-2.5 text-right">
+                  <div className="text-[11px] text-ink-faint">{t('usageTotalQuestions')}</div>
+                  <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-ink">
+                    <MessageCircle size={14} className="text-accent" /> {fmtInt(totals?.questions ?? 0)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-line bg-bg px-4 py-2.5 text-right">
+                  <div className="text-[11px] text-ink-faint">{t('usageTotalRequests')}</div>
+                  <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-ink">
+                    <Activity size={14} className="text-info" /> {fmtInt(totals?.requests ?? 0)}
+                  </div>
+                </div>
                 <Tip content={totals?.costPartial ? t('usageCostPartial') : t('usageCostHint')} side="bottom">
-                  <div className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right">
+                  <div className="rounded-xl border border-line bg-bg px-4 py-2.5 text-right">
                     <div className="text-[11px] text-ink-faint">{t('usageCost')}</div>
                     <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-accent">
                       <Coins size={14} className="self-center" />
@@ -264,12 +278,6 @@ export default function UsageView(): JSX.Element | null {
                     </div>
                   </div>
                 </Tip>
-                <div className="rounded-xl border border-line bg-bg-input px-4 py-2.5 text-right">
-                  <div className="text-[11px] text-ink-faint">{t('usageTotalRequests')}</div>
-                  <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[17px] font-semibold tabular-nums text-ink">
-                    <Activity size={14} className="text-info" /> {fmtInt(totals?.requests ?? 0)}
-                  </div>
-                </div>
               </div>
             </div>
 
@@ -277,7 +285,7 @@ export default function UsageView(): JSX.Element | null {
               <MiniStat icon={<ArrowDownToLine size={13} />} label={t('usageFreshInput')} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
               <MiniStat icon={<ArrowUpFromLine size={13} />} label={t('usageOutput')} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
               <MiniStat icon={<Sparkles size={13} />} label={t('usageCacheRead')} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
-              <div className="rounded-xl border border-line bg-bg-input p-3.5">
+              <div className="rounded-xl border border-line bg-bg p-3.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-ink-faint">{t('usageCacheHitRate')}</span>
                   <span className="font-semibold tabular-nums text-ok">{hitPercent.toFixed(hitPercent >= 99.95 ? 0 : 1)}%</span>
@@ -377,7 +385,7 @@ export default function UsageView(): JSX.Element | null {
 
 function MiniStat({ icon, label, value, color }: { icon: React.ReactNode; label: string; value: string; color: string }): JSX.Element {
   return (
-    <div className="rounded-xl border border-line bg-bg-input p-3.5">
+    <div className="rounded-xl border border-line bg-bg p-3.5">
       <div className="flex items-center gap-1.5 text-[11px] text-ink-faint">
         <span style={{ color }}>{icon}</span> {label}
       </div>
@@ -602,7 +610,7 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
 
   return (
     <div className="overflow-hidden rounded-xl border border-line">
-      <div className={`${grid} border-b border-line bg-bg-input px-4 py-2 text-[11px]`}>
+      <div className={`${grid} border-b border-line bg-bg px-4 py-2 text-[11px]`}>
         {head(t('usageColModel'), 'model', false)}
         {head(t('usageColRequests'), 'requests')}
         {head(t('usageColInput'), 'input')}
@@ -749,7 +757,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
 
   const hovered = hover != null ? buckets[hover] : undefined;
   const hoverPt = hover != null ? points[hover] : undefined;
-  const empty = result.totals.requests === 0;
+  const empty = result.totals.requests === 0 && result.totals.questions === 0;
 
   return (
     <div ref={wrapRef} className="relative w-full select-none">
@@ -951,7 +959,7 @@ function RangePicker({ sel, label, onApply }: { sel: RangeSel; label: string; on
       <Tip content={label}>
         <button
           onClick={() => setOpen(!open)}
-          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-ui transition ${sel.preset === 'custom' ? 'border-accent bg-accent-soft text-accent' : 'border-line bg-bg-input text-ink-soft hover:text-ink'
+          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-ui transition ${sel.preset === 'custom' ? 'border-accent bg-accent-soft text-accent' : 'border-line bg-bg text-ink-soft hover:text-ink'
             }`}
         >
           <CalendarDays size={14} />

@@ -12,8 +12,8 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
-import { ENGINE_LABELS } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import { ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
@@ -30,7 +30,7 @@ import { ChangeTracker } from './changeTracker';
 import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
-import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
+import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { UsageLedger, type UsageRow } from '../usage/usageLedger';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
@@ -39,6 +39,9 @@ import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { resolveClaudeActualModelId } from './claude/resolveClaude';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
+import { DshAdapter } from './dsh/DshAdapter';
+import type { DshServerHost } from './dsh/DshServerHost';
+import type { DshCatalogService } from './dsh/DshCatalog';
 import {
   buildKimiRouteMirror,
   codexRouteOverrideArgs,
@@ -241,6 +244,8 @@ export class SessionManager {
   private readonly messageWriteChains = new Map<string, Promise<void>>();
   /** 已删除会话的用量台账（删除时沉淀 turn_end 行，统计叠加 — 不受会话删除影响）。 */
   private readonly usageLedger: UsageLedger;
+  /** 已回退回合的用量台账（undo 截断消息前沉淀，统计叠加 — 回退不缩水）。 */
+  private readonly usageRollbackLedger: UsageLedger;
   /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
@@ -251,8 +256,11 @@ export class SessionManager {
     private readonly opencodeHost: OpencodeServerHost,
     private readonly opencodeHub: OpencodeEventHub,
     private readonly kapHost: KapServerHost,
+    private readonly dshHost: DshServerHost,
+    private readonly dshCatalog: DshCatalogService,
   ) {
     this.usageLedger = new UsageLedger(join(app.getPath('userData'), 'usage-ledger.json'));
+    this.usageRollbackLedger = new UsageLedger(join(app.getPath('userData'), 'usage-rollback-ledger.json'));
     this.loadPersistedMetas();
     this.idleAdapterSweep = setInterval(() => this.sweepIdleAdapters(), this.ADAPTER_SWEEP_INTERVAL_MS);
     this.idleAdapterSweep.unref?.();
@@ -699,7 +707,9 @@ export class SessionManager {
       effort: req.effort || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
       permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
-      planMode: req.planMode ?? settings.defaultPlanMode,
+      // dsh 只对接 minimal preset（无 plan-mode 插件）：无论全局默认还是请求
+      // 显式指定，dsh 会话都不进入 Plan。
+      planMode: PLAN_MODE_SUPPORT[req.engine] ? (req.planMode ?? settings.defaultPlanMode) : false,
       status: 'starting',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -874,6 +884,11 @@ export class SessionManager {
   ): Promise<void> {
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
+    }
+    const live = this.sessions.get(sessionId);
+    // 已归档会话只读：用户侧输入全部拦截；cron/auto 等自动化来源仍可运行。
+    if (live?.meta.archived && origin === 'user') {
+      throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'));
     }
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl);
@@ -1462,6 +1477,11 @@ export class SessionManager {
     return this.sessions.has(sessionId);
   }
 
+  /** 会话是否已归档（归档 = 只读查看态，定时任务应暂停调度）。 */
+  isArchived(sessionId: string): boolean {
+    return !!this.sessions.get(sessionId)?.meta.archived;
+  }
+
   /** 会话是否正在接收/执行消息 — cron 任务在对话里继续时跳过忙会话，
    *  避免并发插话打断正在进行的回合。 */
   isSessionBusy(sessionId: string): boolean {
@@ -1515,6 +1535,11 @@ export class SessionManager {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
       if (ok.length) this.textedImages.set(id, new Set(ok));
     }
+    // Fork 锚点：种子历史中最后一条 user 消息——供渲染层 seam 行与 tab tooltip
+    // 展示分叉位置及「在主对话中定位」跳转，fork 时一次性快照。
+    const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
+      | { id: string; text: string }
+      | undefined;
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread, which leaked
       // archived/unread/raceId/capabilities/kimiChannel onto the branch).
@@ -1528,7 +1553,7 @@ export class SessionManager {
       modelId: src.meta.modelId,
       effort: src.meta.effort,
       permissionMode: src.meta.permissionMode,
-      planMode: src.meta.planMode,
+      planMode: PLAN_MODE_SUPPORT[src.meta.engine] ? src.meta.planMode : false,
       engineSessionId: claudeForkNewId ?? native?.engineSessionId, // undefined → fresh session on revive
       forkPendingFromId: claudeForkPending,
       title: `⑂ ${src.meta.title.replace(/^⑂ /, '')}`,
@@ -1538,6 +1563,8 @@ export class SessionManager {
       // 原生分叉（native 或 claudeFork）无需重放种子；否则注入历史。
       contextSeed: useSeed ? serializeHistory(history, seedImages) : undefined,
       forkSeedCount: history.length, // 面板隐藏这段继承历史，仅显示分支内新问答
+      forkAnchorId: forkAnchor?.id,
+      forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
       status: 'closed', // revived lazily on first prompt
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1645,7 +1672,7 @@ export class SessionManager {
       effort: engineChanged ? defaultsEffort : src.meta.effort,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
-      planMode: src.meta.planMode,
+      planMode: PLAN_MODE_SUPPORT[engine] ? src.meta.planMode : false,
       status: 'closed',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1696,9 +1723,13 @@ export class SessionManager {
     return s ? this.changes.diffMerged(sessionId, s.meta.cwd, path) : Promise.resolve({ path, before: null, after: null });
   }
 
-  /** 回退（默认只撤销实际归属会话的改动；force = 整文件恢复到基线）；path 省略 = 全部。 */
+  /** 回退（默认只撤销实际归属会话的改动；force = 整文件恢复到基线）；path 省略 = 全部。
+   *  已归档会话是只读查看态：不允许回退文件。 */
   changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.sessions.get(sessionId);
+    if (s?.meta.archived) {
+      return Promise.reject(new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes')));
+    }
     return s ? this.changes.revertMerged(sessionId, s.meta.cwd, path, force) : Promise.resolve({ reverted: [], conflicts: [] });
   }
 
@@ -1706,6 +1737,20 @@ export class SessionManager {
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.sessions.get(sessionId);
     if (s) await this.changes.acceptMerged(sessionId, s.meta.cwd, path);
+  }
+
+  /** 变更面板「撤销回退」入口的可用性（上次回退的反悔快照文件清单）。 */
+  changesRevertSafety(sessionId: string): { files: string[]; ts: number } | null {
+    return this.sessions.has(sessionId) ? this.changes.revertSafety(sessionId) : null;
+  }
+
+  /** 撤销上次回退：恢复回退前内容并重新挂账（单槽消费）。已归档会话只读，不可撤销回退。 */
+  async changesUndoRevert(sessionId: string): Promise<string[]> {
+    const s = this.sessions.get(sessionId);
+    if (s?.meta.archived) {
+      throw new Error(L('已归档会话不能撤销回退', 'Archived sessions cannot undo a revert'));
+    }
+    return s ? this.changes.undoLastRevert(sessionId, s.meta.cwd) : Promise.resolve([]);
   }
 
   /** 把赛马 Builder 会话挂到主对话的变更台账（同 cwd 才挂接；幂等）。
@@ -1727,9 +1772,11 @@ export class SessionManager {
     this.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
   }
 
-  /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（旧消息/cron 注入）。 */
+  /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（旧消息/cron 注入）。
+   *  已归档会话只读：不提供回退预览。 */
   undoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null> {
     const s = this.sessions.get(sessionId);
+    if (s?.meta.archived) return Promise.resolve(null);
     return s ? this.changes.undoPreview(sessionId, s.meta.cwd, messageId) : Promise.resolve(null);
   }
 
@@ -1740,6 +1787,9 @@ export class SessionManager {
    */
   async undoToMessage(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[] }> {
     const s = this.require(sessionId);
+    if (s.meta.archived) {
+      throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
+    }
     if (s.meta.status === 'running' || s.meta.status === 'awaiting') {
       throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
     }
@@ -1775,7 +1825,17 @@ export class SessionManager {
       } catch {
         /* best effort */
       }
+      // 回退用量沉淀：把将被截断移除的回合统计行以 merge 模式写入回退台账。
+      // 提问次数 / 请求次数 / token / 费用均不随消息截断丢失；与删除台账分离，
+      // 会话仍存活时 usageStats 也会叠加回退台账。
+      const removedUsageRows = SessionManager.extractUsageRows(messages, s.meta.modelId, idx);
+      if (removedUsageRows.length > 0) {
+        await this.usageRollbackLedger.append(sessionId, s.meta.engine, removedUsageRows, { merge: true });
+      }
       const truncated = messages.slice(0, idx);
+      // 文件写链完成前后都可能被 usageStats 读到：缓存立即失效，跨来源按
+      // turnId 去重兜底写链窗口，避免旧行与回退台账短暂双计。
+      this.usageRowCache.delete(sessionId);
       this.saveMessages(sessionId, truncated);
 
       // 3. 重置引擎绑定 — 引擎侧历史无法截断（codex/kimi 无 rollback API），
@@ -1990,6 +2050,9 @@ export class SessionManager {
    * （view_image 类工具）——此前渲染层静默丢弃附件，图片发不出去。 */
   async setGoal(sessionId: string, objective: string, attachments?: string[]): Promise<void> {
     const s = this.require(sessionId);
+    if (s.meta.archived) {
+      throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before setting goals'));
+    }
     // 全程在途：冷启动 start() 会推 goal.update null 冲残留，此标记让
     // onEngineEvent 抑制该 null，保护渲染层乐观 GoalBar。必须在 ensureRuntime
     // 之前置位（start() 发生在 ensureRuntime 内部，晚置位等于没保护）。
@@ -2141,10 +2204,13 @@ export class SessionManager {
   async setPlanMode(sessionId: string, active: boolean): Promise<boolean> {
     const s = this.require(sessionId);
     if (s.starting) await s.starting;
-    await s.adapter?.setPlanMode(active);
-    s.meta.planMode = active;
+    // dsh minimal preset 无 plan-mode 插件：请求 true 也只回落 false（UI 已
+    // 禁用开关，这里是旧会话/外部 IPC 的兜底），并让适配器复位权限断言。
+    const effective = active && PLAN_MODE_SUPPORT[s.meta.engine];
+    await s.adapter?.setPlanMode(effective);
+    s.meta.planMode = effective;
     this.touch(s.meta);
-    return active;
+    return effective;
   }
 
   answerPermission(sessionId: string, requestId: string, optionId?: string | string[], note?: string): void {
@@ -2614,6 +2680,9 @@ export class SessionManager {
         const tmp = `${file}.tmp`;
         await writeFileAsync(tmp, JSON.stringify(messages), 'utf8');
         await renameWithRetry(tmp, file);
+        // turn_end 抽取行按 mtime 缓存：本会话消息已变，下一份 usageStats
+        // 必须重扫（undo 截断/普通落盘都不允许旧行缓存继续参与聚合）。
+        this.usageRowCache.delete(sessionId);
       } catch (err) {
         log.error('session', 'save messages failed', { sessionId }, err);
       }
@@ -2758,10 +2827,35 @@ export class SessionManager {
     return out;
   }
 
+  /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，
+   *  因此新回合无需等消息文件落盘，历史行也能按当前费率表即时重算。
+   *  返回命中费率条目的原币金额（国际模型 USD / 国内模型 CNY）；
+   *  未匹配费率的行不返回（该条统计行不显示费用）。 */
+  turnUsageCosts(sessionId: string, turns: TurnUsageCostRequest[]): TurnUsageCost[] {
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta || !Array.isArray(turns) || turns.length === 0) return [];
+    const out: TurnUsageCost[] = [];
+    for (const turn of turns) {
+      if (!turn || typeof turn.messageId !== 'string') continue;
+      const u = normalizeTurnUsage(turn.usage);
+      if (!u || u.input + u.output + u.cached <= 0) continue;
+      const model = SessionManager.normalizeModelName(turn.resolvedModel || turn.modelId || meta.modelId || '');
+      const entry = findPricing(model, pricingTable());
+      if (!entry) continue;
+      out.push({
+        messageId: turn.messageId,
+        cost: estimateRowCost(entry, turn.createdAt, u.input, u.output, u.cached, u.contextUsed),
+        currency: entryCurrency(entry),
+      });
+    }
+    return out;
+  }
+
   /** 聚合各会话消息文件里的 turn_end 用量（含统一折算 USD 的费用估算）：requests 口径为
-   *  真实 API 调用次数（usage.apiCalls 累加，缺失时按 1 回合兜底）。
-   *  已删除会话的用量从独立台账叠加（删除时沉淀，见 delete/UsageLedger），
-   *  归档/删除统一保留已发生消耗。
+   *  真实 API 调用次数（usage.apiCalls 累加，缺失时按 1 回合兜底）；questions 口径为
+   *  该时间段内发起的提问次数（按回合最早用户消息 createdAt 入桶）。
+   *  已删除会话与已回退回合分别从独立台账叠加（delete/undo 时沉淀），
+   *  归档/删除/回退统一保留已发生的提问、请求、token 与费用。
    *  跨度 ≤24h 按小时桶（起点对齐），否则按本地日历天分桶，空桶补零。
    *  字符数估算行（usage.approx，kimi ACP 降级 / claude 兜底）不参与统计；
    *  kimi KAP 通道有 turn.step.completed 真实 usage，照常计入。 */
@@ -2785,6 +2879,7 @@ export class SessionManager {
     }
     const buckets: UsageBucket[] = bucketStarts.map((ts) => ({
       ts,
+      questions: 0,
       requests: 0,
       inputTokens: 0,
       outputTokens: 0,
@@ -2795,26 +2890,54 @@ export class SessionManager {
     const dayIndex = new Map<number, number>();
     if (!hourly) bucketStarts.forEach((ts, i) => dayIndex.set(ts, i));
 
-    const totals = { requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, totalTokens: 0, costUsd: 0, costPartial: false };
+    const totals = {
+      questions: 0,
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cachedTokens: 0,
+      totalTokens: 0,
+      costUsd: 0,
+      costPartial: false,
+    };
     // 人民币原价模型折算 USD 的汇率（与设置页/用量页共用；主进程即时读设置）。
     const cnyRate = this.settings.get().cnyRate;
     // 按模型名聚合（跨引擎同名合并）：key = 模型名（空串 = 引擎默认）。
     const byModelMap = new Map<string, ModelUsageRow>();
     // 按引擎聚合（活会话行挂会话引擎，台账行自带引擎）。
     const byEngineMap = new Map<EngineId, EngineUsageRow>();
-    const accum = (r: UsageRow, engine: EngineId): void => {
-      if (r.ts < startTs || r.ts > endTs) return;
-      let idx: number;
+    // 跨来源去重：undo 写链窗口内，消息文件旧行可能与回退台账同回合并存。
+    const seenRows = new Set<string>();
+
+    const bucketIndex = (ts: number): number | undefined => {
       if (hourly) {
-        idx = Math.min(buckets.length - 1, Math.floor((r.ts - startTs) / HOUR));
-      } else {
-        const d = new Date(r.ts);
-        d.setHours(0, 0, 0, 0);
-        const found = dayIndex.get(d.getTime());
-        if (found === undefined) return;
-        idx = found;
+        const idx = Math.floor((ts - startTs) / HOUR);
+        return idx >= 0 && idx < buckets.length ? idx : undefined;
       }
-      const b = buckets[idx];
+      const d = new Date(ts);
+      d.setHours(0, 0, 0, 0);
+      return dayIndex.get(d.getTime());
+    };
+
+    const accum = (r: UsageRow, engine: EngineId): void => {
+      // 请求/token/费用沿用 turn_end 时刻入桶；提问次数按提问消息发起时刻
+      // 独立入桶 —— 因此提问落在所选区间但回合在区间外结束时，提问仍计入。
+      const rowInRange = r.ts >= startTs && r.ts <= endTs;
+      const questionCount = r.questions ?? 1; // 旧台账无提问字段：按 1 次兜底
+      const questionTs = r.questionTs ?? r.ts;
+      const questionInRange = questionCount > 0 && questionTs >= startTs && questionTs <= endTs;
+      if (!rowInRange && !questionInRange) return;
+
+      if (questionInRange) {
+        totals.questions += questionCount;
+        const qIdx = bucketIndex(questionTs);
+        const qb = qIdx !== undefined ? buckets[qIdx] : undefined;
+        if (qb) qb.questions += questionCount;
+      }
+      if (!rowInRange) return;
+
+      const idx = bucketIndex(r.ts);
+      const b = idx !== undefined ? buckets[idx] : undefined;
       if (!b) return;
       // 费用估算（官方 pay-as-you-go 名义价，统一折算 USD 汇总；
       // deepseek 含高峰/错峰分段，CNY 原价条目按设置汇率折算）。
@@ -2865,10 +2988,28 @@ export class SessionManager {
       eb.costUsd += cost;
     };
 
+    /** 同 session + turnId 只计一次；旧台账行无 turnId 时保持原行为。 */
+    const accumUnique = (r: UsageRow, engine: EngineId, sessionId: string): void => {
+      if (r.turnId !== undefined) {
+        const dedupeKey = `${sessionId}:turn:${r.turnId}`;
+        if (seenRows.has(dedupeKey)) return;
+        seenRows.add(dedupeKey);
+      }
+      accum(r, engine);
+    };
+
     // 活会话（含已归档）：消息文件 turn_end 行。
     for (const s of this.sessions.values()) {
       if (query.engine && s.meta.engine !== query.engine) continue;
-      for (const r of this.usageRows(s.meta.id, s.meta.modelId)) accum(r, s.meta.engine);
+      for (const r of this.usageRows(s.meta.id, s.meta.modelId)) accumUnique(r, s.meta.engine, s.meta.id);
+    }
+    // 已回退回合：回退台账叠加（undo 截断消息前沉淀，不受回退缩水影响）。
+    // 台账行是回退时刻冻结的模型名，读时重归一，与活会话同一口径合桶。
+    for (const e of this.usageRollbackLedger.entries()) {
+      if (query.engine && e.engine !== query.engine) continue;
+      for (const r of e.rows) {
+        accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
+      }
     }
     // 已删除会话：用量台账叠加（删除时沉淀，不受会话删除影响）。
     // 台账行是删除时刻冻结的模型名（可能归一规则上线前的旧名/别名），
@@ -2877,7 +3018,7 @@ export class SessionManager {
       if (this.sessions.has(e.sessionId)) continue; // 防御：同名会话复活不重复计
       if (query.engine && e.engine !== query.engine) continue;
       for (const r of e.rows) {
-        accum({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine);
+        accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
       }
     }
     totals.totalTokens = totals.inputTokens + totals.outputTokens;
@@ -2888,6 +3029,54 @@ export class SessionManager {
       (a, b) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
     );
     return { bucketMs: hourly ? HOUR : DAY, buckets, totals, byModel, byEngine };
+  }
+  /** 从消息数组抽取 turn_end 用量行（含提问时刻/回合号）。
+   *  live usageRows 与 undo 回退台账共用，保证回退保留口径与正常统计一致。
+   *  fromIndex 仅回退提取用：只收 fromIndex 起被截断移除的 turn_end，
+   *  但提问/工具调用映射仍看全量消息，避免 steer 等半回合截断丢提问时刻。 */
+  private static extractUsageRows(messages: readonly UnifiedMessage[], fallbackModel?: string, fromIndex = 0): UsageRow[] {
+    // 工具调用消息按 turnId 计数 —— 存量 omp 行无逐调用信号时
+    // normalizeTurnUsage 用 1 + 工具调用数回填 calls（与运行时估算同口径）。
+    const toolCallsByTurn = new Map<number, number>();
+    // 提问发起时刻：每个回合取最早一条用户消息（steer 补充消息不顶掉原始提问）。
+    const questionByTurn = new Map<number, { id: string; createdAt: number }>();
+    for (const m of messages) {
+      if (m.kind === 'tool_call') {
+        toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
+      } else if (m.kind === 'user') {
+        const prev = questionByTurn.get(m.turnId);
+        if (prev === undefined || m.createdAt < prev.createdAt) {
+          questionByTurn.set(m.turnId, { id: m.id, createdAt: m.createdAt });
+        }
+      }
+    }
+    return messages.flatMap((m, index) => {
+      if (index < fromIndex || m.kind !== 'turn_end') return [];
+      // 归一口径（approx 剔除 / omp·antigravity 原始语义修正 / calls 兜底）
+      // 收敛在 src/shared/usageSummary.ts —— 会话顶栏累计同口径 SSOT。
+      const u = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
+      if (!u) return [];
+      // 模型名：优先回合实际后端模型（claude 的 init.model 快照），回退选择器
+      // 快照/会话 meta；归一 = claude 别名解析 + 全引擎去 provider 前缀 +
+      // 剥方括号 + 转小写（见 normalizeModelName），两者皆空 = 引擎默认。
+      const model = SessionManager.normalizeModelName(m.resolvedModel || m.modelId || fallbackModel || '');
+      const question = questionByTurn.get(m.turnId);
+      return [
+        {
+          ts: m.createdAt,
+          turnId: m.turnId,
+          calls: u.calls,
+          input: u.input,
+          output: u.output,
+          cached: u.cached,
+          contextUsed: u.contextUsed,
+          model,
+          questionTs: question?.createdAt,
+          questionId: question?.id,
+          questions: question ? 1 : 0,
+        },
+      ];
+    });
   }
 
   private usageRows(sessionId: string, fallbackModel?: string): UsageRow[] {
@@ -2903,42 +3092,13 @@ export class SessionManager {
     let rows: UsageRow[] = [];
     try {
       const raw = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
-      // 工具调用消息按 turnId 计数 —— 存量 omp 行无逐调用信号时
-      // normalizeTurnUsage 用 1 + 工具调用数回填 calls（与运行时估算同口径）。
-      const toolCallsByTurn = new Map<number, number>();
-      for (const m of raw) {
-        if (m.kind !== 'tool_call') continue;
-        toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
-      }
-      rows = raw.flatMap((m) => {
-        if (m.kind !== 'turn_end') return [];
-        // 归一口径（approx 剔除 / omp·antigravity 原始语义修正 / calls 兜底）
-        // 收敛在 src/shared/usageSummary.ts —— 会话顶栏累计同口径 SSOT。
-        const u = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
-        if (!u) return [];
-        // 模型名：优先回合实际后端模型（claude 的 init.model 快照），回退选择器
-        // 快照/会话 meta；归一 = claude 别名解析 + 全引擎去 provider 前缀 +
-        // 剥方括号 + 转小写（见 normalizeModelName），两者皆空 = 引擎默认。
-        const model = SessionManager.normalizeModelName(m.resolvedModel || m.modelId || fallbackModel || '');
-        return [
-          {
-            ts: m.createdAt,
-            calls: u.calls,
-            input: u.input,
-            output: u.output,
-            cached: u.cached,
-            contextUsed: u.contextUsed,
-            model,
-          },
-        ];
-      });
+      rows = SessionManager.extractUsageRows(raw, fallbackModel);
     } catch {
       rows = [];
     }
     this.usageRowCache.set(sessionId, { mtimeMs, fallbackModel, rows });
     return rows;
   }
-
 
   /** Kill every child process — called on app quit (anti-orphan). */
   async disposeAll(): Promise<void> {
@@ -2957,9 +3117,10 @@ export class SessionManager {
     const results = await Promise.allSettled([...this.sessions.values()].map((s) => s.adapter?.dispose()));
     const failed = results.filter((r) => r.status === 'rejected');
     if (failed.length) log.warn('session', 'disposeAll: some engines failed to dispose', { failed: failed.length });
-    // 等消息链、用量台账与 sessions.json 全部写盘完成，避免退出丢尾部数据。
+    // 等消息链、两份用量台账与 sessions.json 全部写盘完成，避免退出丢尾部数据。
     await Promise.allSettled([...this.messageWriteChains.values()]);
     await this.usageLedger.flush();
+    await this.usageRollbackLedger.flush();
     await this.persistMetasNow();
   }
 
@@ -3156,6 +3317,36 @@ export class SessionManager {
         this.opencodeHost,
         this.opencodeHub,
         (event) => this.onEngineEvent(meta.id, event),
+      );
+    }
+    if (meta.engine === 'dsh') {
+      // 共享单例 `dsh web`（host 级单进程多会话，懒启动 ensure 驱动）；
+      // 模型/凭据完全委托 DSH 自身配置，无协议路由。dsh 为共享 server
+      // 进程：无 per-session MCP 注入面 → 浏览器/桌面/视觉工具对该引擎降级关闭。
+      browserTools?.logDegraded('dsh');
+      computerTools?.logDegraded('dsh');
+      visionTools?.logDegraded('dsh');
+      // dsh 专用解析输入（CLI 路径/源码树）随会话构建注入 —— 设置变更后
+      // 下次 ensure 按 inputKey 自动换代重启共享 server（host 内建逻辑）。
+      await this.dshHost.ensure({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir });
+      return new DshAdapter(
+        {
+          cwd: meta.cwd,
+          // cyberslots 会话 id 预分配为 DSH sessionId（新建/重启续接同一路径）。
+          sessionId: meta.id,
+          modelId: meta.modelId,
+          effort: meta.effort,
+          permissionMode: meta.permissionMode,
+          resumeSessionId,
+          quietResumeFallback,
+          // 赛马角色会话无人值守（对齐 claude unattended）。
+          unattended: !!meta.raceId,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+        },
+        this.dshHost,
+        (event) => this.onEngineEvent(meta.id, event),
+        this.dshCatalog,
       );
     }
     if (meta.engine === 'omp') {
@@ -3437,7 +3628,7 @@ export class SessionManager {
         }
       } else if (event.type === 'modes.update' && event.current) {
         s.meta.permissionMode = event.current;
-        s.meta.planMode = event.planMode === true;
+        s.meta.planMode = event.planMode === true && PLAN_MODE_SUPPORT[s.meta.engine];
       } else if (event.type === 'turn.ended') {
         s.meta.unread = true;
         if (event.backgroundPending === true) {
@@ -3850,7 +4041,7 @@ export class SessionManager {
           meta.permissionMode = 'default';
           meta.planMode = true;
         }
-        meta.planMode = meta.planMode === true;
+        meta.planMode = meta.planMode === true && PLAN_MODE_SUPPORT[meta.engine];
         // 旧数据迁移：无会话级目录快照时，从工作区实体 / cwd 回填。
         if (meta.chatMode === 'work' && !meta.workspaceRoots?.length) {
           const ws = meta.workspaceId
