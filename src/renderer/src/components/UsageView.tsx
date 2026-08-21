@@ -961,7 +961,7 @@ function RangePicker({ sel, label, onApply }: { sel: RangeSel; label: string; on
       </Tip>
       {open && (
         <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <div className="fixed inset-0 z-10" />
           <div className="absolute right-0 top-full z-20 mt-1.5 w-[540px] rounded-xl border border-line bg-bg-input p-3.5 shadow-lg">
             {/* 预设快捷键 */}
             <div className="flex flex-wrap gap-1.5 border-b border-line pb-2.5">

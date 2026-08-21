@@ -10,7 +10,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
@@ -338,6 +338,7 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           value={settings.themeMode}
           options={[
             { id: 'light', label: t('modeLight') },
+            { id: 'white', label: t('modeWhite') },
             { id: 'dark', label: t('modeDark') },
             { id: 'system', label: t('modeSystem') },
           ]}
@@ -857,12 +858,10 @@ interface PricingEditDraft {
   /** 错峰时段窗口草稿（按 windowsTimezone 显示的小时字符串对）。 */
   windows: Array<{ start: string; end: string }>;
 }
-
-/** 错峰预填默认（DeepSeek 官方窗口；仅编辑草稿初始值，用户可改）。 */
+/** 错峰预填默认（DeepSeek 官方窗口 UTC；仅编辑草稿初始值，用户可改）。 */
 const OFFPEAK_WINDOWS_PRESET = [
-  { start: '0', end: '1' },
+  { start: '10', end: '1' },
   { start: '4', end: '6' },
-  { start: '10', end: '24' },
 ];
 
 /** UTC 小时显示：8 → `08:00`、8.5 → `08:30`。 */
@@ -951,10 +950,14 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
   // CNY 原价条目折算成 USD 汇总。
   const [table, setTable] = useState<PricingSourceEntry[] | null>(null);
   const [query, setQuery] = useState('');
-  /** 正在编辑的行：模型 key；'__add__' = 新增行。 */
+  /** 正在编辑的行：模型 key；'__add__' = 新增行（弹窗）。 */
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState<PricingEditDraft | null>(null);
   const [err, setErr] = useState('');
+  const [addOpen, setAddOpen] = useState(false);
+  const addTransition = useOverlayTransition(addOpen, MODAL_DURATION);
+  const closeAddModal = (): void => { setAddOpen(false); setErr(''); setEditing(null); setDraft(null); };
+  useEscClose(addOpen, closeAddModal);
   const userPricing = settings.userPricing ?? [];
   const excluded = settings.pricingExcluded ?? [];
 
@@ -1015,11 +1018,13 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
       windowsTimezone: 'utc',
       windows: OFFPEAK_WINDOWS_PRESET.map((w) => ({ ...w })),
     });
+    setAddOpen(true);
   };
   const cancelEdit = (): void => {
     setErr('');
     setEditing(null);
     setDraft(null);
+    setAddOpen(false);
   };
 
   const saveDraft = (): void => {
@@ -1114,7 +1119,6 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
     }
     commit({
       userPricing: [...userPricing.filter((e) => e.model !== model), entry],
-      // 同名用户覆盖优先于排除：新增/编辑后自动把该模型从排除列表复活。
       pricingExcluded: excluded.filter((m) => m !== model),
     });
     cancelEdit();
@@ -1244,12 +1248,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
           {sortHead(t('pricingColSource'), 'source', 'center')}
           <span />
         </div>
-        {/* 新增行（未保存前只存在于本地草稿） */}
-        {editing === '__add__' && draft && (
-          <div className="border-b border-line px-4 py-2.5">
-            <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew onSave={saveDraft} onCancel={cancelEdit} inputCls={inputCls} />
-          </div>
-        )}
+        {/* 新增弹窗（见下方 portal）；这里不再行内渲染 */}
         {table === null ? (
           <div className="flex items-center gap-2 px-4 py-4 text-ui text-ink-faint">
             <BrandSpinner size={13} /> …
@@ -1438,6 +1437,23 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
         </>,
         document.body,
       )}
+
+      {/* 新增费率弹窗 */}
+      {addTransition.mounted && createPortal(
+        <div
+          className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${addTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+        >
+          <div
+            className={`w-[640px] max-h-[80vh] overflow-y-auto rounded-2xl border border-line bg-bg p-5 shadow-2xl ${addTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+          >
+            <h3 className="mb-4 text-base font-medium text-ink">{t('pricingAdd')}</h3>
+            {draft && (
+              <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew onSave={saveDraft} onCancel={closeAddModal} inputCls={inputCls} />
+            )}
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }
@@ -1481,7 +1497,7 @@ function PricingEditRow({
           value={draft.model}
           placeholder={t('pricingModelPlaceholder')}
           onChange={(e) => patch({ model: e.target.value })}
-          className="w-56 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
         />
         <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
           <span>{t('pricingEntryCurrency')}</span>
@@ -1494,6 +1510,8 @@ function PricingEditRow({
             <option value="cny">¥ CNY</option>
           </select>
         </label>
+      </div>
+      <div className="flex items-center gap-2">
         <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
           {t('pricingColRateInput')}
           <input value={draft.input} onChange={(e) => patch({ input: e.target.value })} className={inputCls} />
@@ -1544,6 +1562,7 @@ function PricingEditRow({
                   className="w-24 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent"
                 />
                 <span className="text-[10px] text-ink-faint">tokens</span>
+                <span className="text-[11px] text-ink-faint">{t('pricingColRateInput')}</span>
                 <input
                   value={tier.input}
                   onChange={(e) =>
@@ -1551,9 +1570,9 @@ function PricingEditRow({
                       contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)),
                     })
                   }
-                  title={t('pricingColRateInput')}
                   className={inputCls}
                 />
+                <span className="text-[11px] text-ink-faint">{t('pricingColRateOutput')}</span>
                 <input
                   value={tier.output}
                   onChange={(e) =>
@@ -1561,9 +1580,9 @@ function PricingEditRow({
                       contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)),
                     })
                   }
-                  title={t('pricingColRateOutput')}
                   className={inputCls}
                 />
+                <span className="text-[11px] text-ink-faint">{t('pricingColRateCache')}</span>
                 <input
                   value={tier.cacheRead}
                   onChange={(e) =>
@@ -1571,36 +1590,45 @@ function PricingEditRow({
                       contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, cacheRead: e.target.value } : x)),
                     })
                   }
-                  title={t('pricingColRateCache')}
                   className={inputCls}
                 />
+                <Tip content={t('remove')}>
                 <button
                   disabled={draft.contextTiers.length <= 1}
-                  title={t('remove')}
                   onClick={() => patch({ contextTiers: draft.contextTiers.filter((_, j) => j !== i) })}
-                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                  className="cursor-pointer rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
                 >
                   <X size={12} />
                 </button>
+                </Tip>
               </div>
             ))}
           </div>
           <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingContextTiersHint')}</p>
         </div>
       )}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex items-center gap-2">
         <label className="flex items-center gap-1.5 text-[11px] text-ink-soft">
           <input type="checkbox" checked={draft.offpeak} onChange={(e) => patch({ offpeak: e.target.checked })} className="accent-accent" />
           {t('pricingEnableOffpeak')}
         </label>
-        {draft.offpeak && (
-          <>
-            <input value={draft.opInput} onChange={(e) => patch({ opInput: e.target.value })} className={inputCls} title={t('pricingColRateInput')} />
-            <input value={draft.opOutput} onChange={(e) => patch({ opOutput: e.target.value })} className={inputCls} title={t('pricingColRateOutput')} />
-            <input value={draft.opCacheRead} onChange={(e) => patch({ opCacheRead: e.target.value })} className={inputCls} title={t('pricingColRateCache')} />
-          </>
-        )}
       </div>
+      {draft.offpeak && (
+        <div className="flex items-center gap-2">
+          <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+            {t('pricingColRateInput')}
+            <input value={draft.opInput} onChange={(e) => patch({ opInput: e.target.value })} className={inputCls} />
+          </label>
+          <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+            {t('pricingColRateOutput')}
+            <input value={draft.opOutput} onChange={(e) => patch({ opOutput: e.target.value })} className={inputCls} />
+          </label>
+          <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+            {t('pricingColRateCache')}
+            <input value={draft.opCacheRead} onChange={(e) => patch({ opCacheRead: e.target.value })} className={inputCls} />
+          </label>
+        </div>
+      )}
       {draft.offpeak && (
         <div className="rounded-lg border border-line bg-bg-panel px-2.5 py-2">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
@@ -1619,19 +1647,6 @@ function PricingEditRow({
               className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               <Plus size={12} /> {t('pricingAddWindow')}
-            </button>
-            <button
-              onClick={() =>
-                patch({
-                  windows: OFFPEAK_WINDOWS_PRESET.map((w) => {
-                    const d = windowToDisplay({ start: Number(w.start), end: Number(w.end) }, draft.windowsTimezone);
-                    return { start: String(d.start), end: String(d.end) };
-                  }),
-                })
-              }
-              className="rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            >
-              {t('pricingWindowsReset')}
             </button>
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -1668,28 +1683,29 @@ function PricingEditRow({
                   }
                   className="w-14 rounded border-0 bg-transparent px-1 text-right text-ui tabular-nums outline-none focus:ring-1 focus:ring-accent"
                 />
+                <Tip content={t('remove')}>
                 <button
                   disabled={draft.windows.length <= 1}
-                  title={t('remove')}
                   onClick={() => patch({ windows: draft.windows.filter((_, j) => j !== i) })}
-                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                  className="cursor-pointer rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
                 >
                   <X size={12} />
                 </button>
+                </Tip>
               </div>
             ))}
           </div>
           <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingWindowsHint')}</p>
         </div>
       )}
-      <div className="flex items-center gap-2">
-        <button onClick={onSave} className="rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90">
-          {isNew ? t('pricingAdd') : t('save')}
-        </button>
+      <div className="flex items-center justify-end gap-2">
+        {err && <span className="mr-auto text-[11px] text-err">{err}</span>}
         <button onClick={onCancel} className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
           {t('cancel')}
         </button>
-        {err && <span className="text-[11px] text-err">{err}</span>}
+        <button onClick={onSave} className="rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90">
+          {isNew ? t('pricingAdd') : t('save')}
+        </button>
       </div>
     </div>
   );
@@ -1792,8 +1808,9 @@ function DataDirCard(): JSX.Element {
   const [migProgress, setMigProgress] = useState<DataDirMigrateProgress | null>(null);
   // 前置检查不通过的业务提示（有任务进行中）；与 migFailed（IPC 异常）分开呈现。
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
-  // 迁移完成态：sourceDir = 原数据目录（删除确认）；removing = 删除进行中。
-  const [migDone, setMigDone] = useState<{ target: string; sourceDir: string } | null>(null);
+  // 迁移完成态：sourceDir = 原数据目录（删除确认）；beaconAtSource = 原目录
+  // 含兜底指引（默认目录+打包版），提示用户勿手动整删。
+  const [migDone, setMigDone] = useState<{ target: string; sourceDir: string; beaconAtSource: boolean } | null>(null);
   const [removing, setRemoving] = useState(false);
   const [removeFail, setRemoveFail] = useState(false);
   const modalOpen = migPath !== null || migDone !== null;
@@ -1859,8 +1876,7 @@ function DataDirCard(): JSX.Element {
       const res = await window.cyberslots.dataDirMigrate(path);
       offProgress();
       // 复制完成、指针已写：切换到 done 态（删除/保留原目录二选一后重启）。
-      setMigPath(null);
-      setMigDone({ target: res.target, sourceDir: res.sourceDir });
+      setMigDone({ target: res.target, sourceDir: res.sourceDir, beaconAtSource: res.beaconAtSource });
       return;
     } catch {
       setMigFailed(true);
@@ -1869,7 +1885,8 @@ function DataDirCard(): JSX.Element {
       setMigrating(false);
     }
   };
-  // done 态收尾：remove = 删原目录（回收站）再重启；否则直接重启。
+  // done 态收尾：remove = 安排删除原目录（写待删标记，重启后从新目录启动时
+  // 才真正进回收站——彼时旧目录无 Chromium 句柄）；随后重启。
   const finishMigrate = async (remove: boolean): Promise<void> => {
     if (!migDone || removing) return;
     const { sourceDir } = migDone;
@@ -1956,6 +1973,9 @@ function DataDirCard(): JSX.Element {
                     {migDone.sourceDir}
                   </span>
                 </div>
+                {migDone.beaconAtSource && (
+                  <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirMigrateDoneBeacon')}</div>
+                )}
                 {removeFail && <div className="mt-2 text-[11px] leading-5 text-err">{t('dataDirMigrateRemoveFail')}</div>}
                 <div className="mt-4 flex items-center justify-end gap-2">
                   <button
@@ -2310,6 +2330,9 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
         return { installed: snap.antigravity.installed, version: snap.antigravity.version };
       case 'claude':
         return { installed: snap.claude.installed, version: snap.claude.version };
+      case 'dsh':
+        // 主进程 dsh 探测尚未填充时 snap.dsh 可能为 undefined — 防御性可选链。
+        return { installed: snap.dsh?.installed, version: snap.dsh?.version };
     }
   };
 
@@ -2481,6 +2504,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'opencode' && <OpencodeConfigCard snap={snap.opencode} />}
           {engine === 'omp' && <OmpConfigCard snap={snap.omp} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
+          {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
         </>
       )}
       <CompatAuditCard engine={engine} />
@@ -2943,6 +2967,89 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
               className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
             />
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** DSH (deepseek-harness) 区块 — 预览引擎：dshEnabled 总开关 + CLI 路径/源码目录
+ *  覆盖（本程序侧 settings，仅对新开会话生效）；凭据/模型完全委托 DSH 自身
+ * （host 配置 llm.providers/models），本程序只读不写 DSH_HOME。
+ *  snap 对 undefined 防御 — 主进程 dsh 探测未填充时不炸。 */
+function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.Element {
+  const t = useT();
+  const settings = useChatStore((s) => s.settings);
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
+  const dshEnabled = settings?.dshEnabled ?? false;
+  const cliPath = settings?.dshCliPath ?? '';
+  const sourceDir = settings?.dshSourceDir ?? '';
+  const [cliDraft, setCliDraft] = useState(cliPath);
+  const [srcDraft, setSrcDraft] = useState(sourceDir);
+  useEffect(() => setCliDraft(cliPath), [cliPath]);
+  useEffect(() => setSrcDraft(sourceDir), [sourceDir]);
+  // 路径/开关变更 → 存盘后重拉快照（探测缓存按入口 keying；可用性里的
+  // dshEnabled 门控也靠这次刷新重建）。
+  const saveCliPath = (): void => {
+    const next = cliDraft.trim();
+    if (next === cliPath) return;
+    void saveSettings({ dshCliPath: next }).then(() => void refreshEngineConfigs(true));
+  };
+  const saveSourceDir = (): void => {
+    const next = srcDraft.trim();
+    if (next === sourceDir) return;
+    void saveSettings({ dshSourceDir: next }).then(() => void refreshEngineConfigs(true));
+  };
+  return (
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
+      <div className="mb-1 flex items-center gap-3">
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">DeepSeek Harness</span>
+        <span className={`rounded-md px-1.5 text-[10px] ${snap?.installed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
+          {snap?.installed ? `${t('setInstalled')} ${snap.version ?? ''}` : t('engineNotInstalled')}
+        </span>
+      </div>
+      <div className="mb-3 text-[11px] leading-5 text-ink-faint">{t('dshHint')}</div>
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <div>
+          <div className="text-ui font-medium">{t('dshEnableLabel')}</div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('dshEnableHint')}</div>
+        </div>
+        <Toggle
+          checked={dshEnabled}
+          onChange={(v) => void saveSettings({ dshEnabled: v }).then(() => void refreshEngineConfigs(true))}
+        />
+      </div>
+      {/* CLI 路径 / 源码目录覆盖：始终可见（自动探测失败时，设它正是修复手段）。 */}
+      <div className="mb-2 flex items-center gap-2">
+        <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('dshCliPath')}</span>
+        <input
+          value={cliDraft}
+          placeholder={t('dshCliPathPlaceholder')}
+          onChange={(e) => setCliDraft(e.target.value)}
+          onBlur={saveCliPath}
+          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+        />
+      </div>
+      <div className="mb-3 flex items-center gap-2">
+        <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('dshSourceDir')}</span>
+        <input
+          value={srcDraft}
+          placeholder={t('dshSourceDirPlaceholder')}
+          onChange={(e) => setSrcDraft(e.target.value)}
+          onBlur={saveSourceDir}
+          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+        />
+      </div>
+      {!snap?.installed ? (
+        <div className="text-ui text-ink-faint">{t('dshNotFound')}</div>
+      ) : (
+        <div className="space-y-1.5 text-[12px]">
+          {snap.cliPath && <ReadonlyRow label="CLI" value={snap.cliPath} />}
+          {snap.home && <ReadonlyRow label="DSH_HOME" value={snap.home} />}
+          {snap.error && <div className="text-ui text-err">{snap.error}</div>}
         </div>
       )}
     </div>
@@ -3884,18 +3991,21 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
             return (
               <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey('preJudge'))}</span>
-                <select
-                  value={d.engine}
-                  onChange={(e) => patchRole('preJudge', { engine: e.target.value as EngineId, modelId: '', effort: '' })}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </select>
+                {/* dsh 仅 Builder 角色可选 — preJudge 是只读角色，一律禁选。 */}
+                <Tip content={t('raceDshBuilderOnlyTip')}>
+                  <select
+                    value={d.engine}
+                    onChange={(e) => patchRole('preJudge', { engine: e.target.value as EngineId, modelId: '', effort: '' })}
+                    className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                  >
+                    {engineOrder.map((eng) => (
+                      <option key={eng} value={eng} disabled={eng === 'dsh' ? true : raceAvailability ? !raceAvailability[eng] : false}>
+                        {ENGINE_LABELS[eng]}
+                        {eng === 'dsh' ? t('raceDshBuilderOnly') : raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
+                      </option>
+                    ))}
+                  </select>
+                </Tip>
                 <select
                   value={d.modelId}
                   onChange={(e) => patchRole('preJudge', { modelId: e.target.value, effort: '' })}
@@ -3964,21 +4074,25 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
           const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
           const mOpts = modelOptions(d.engine);
           const effOpts = effortOptions(d.engine, d.modelId);
+          // dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱，只读角色约束不住）。
+          const dshBlocked = role !== 'builder';
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              <select
-                value={d.engine}
-                onChange={(e) => patchRole(role, { engine: e.target.value as EngineId, modelId: '', effort: '' })}
-                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {engineOrder.map((eng) => (
-                  <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
-                    {ENGINE_LABELS[eng]}
-                    {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                  </option>
-                ))}
-              </select>
+              <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
+                <select
+                  value={d.engine}
+                  onChange={(e) => patchRole(role, { engine: e.target.value as EngineId, modelId: '', effort: '' })}
+                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                >
+                  {engineOrder.map((eng) => (
+                    <option key={eng} value={eng} disabled={eng === 'dsh' && dshBlocked ? true : raceAvailability ? !raceAvailability[eng] : false}>
+                      {ENGINE_LABELS[eng]}
+                      {eng === 'dsh' && dshBlocked ? t('raceDshBuilderOnly') : raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
+                    </option>
+                  ))}
+                </select>
+              </Tip>
               <select
                 value={d.modelId}
                 onChange={(e) => patchRole(role, { modelId: e.target.value, effort: '' })}

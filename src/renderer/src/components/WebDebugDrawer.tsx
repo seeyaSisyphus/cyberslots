@@ -771,7 +771,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
 
       {/* DOM 拾取确认卡（Design Mode）：截图 + 定位/样式摘要 + 修改意图 */}
       {pickResult && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30" onClick={() => { if (!pickSending) setPickResult(null); }}>
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30">
           <div
             onClick={(e) => e.stopPropagation()}
             className="flex max-h-[min(560px,calc(100%-24px))] w-[min(560px,calc(100%-24px))] flex-col gap-2 overflow-hidden rounded-xl border border-line bg-bg p-3 shadow-2xl"
@@ -835,7 +835,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
 
       {/* 发送前提示词输入框（勾选 console/network 后点发送触发） */}
       {composeOpen && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30" onClick={() => setComposeOpen(false)}>
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30">
           <div
             onClick={(e) => e.stopPropagation()}
             className="flex w-[min(520px,calc(100%-24px))] flex-col gap-2 rounded-xl border border-line bg-bg p-3 shadow-2xl"
