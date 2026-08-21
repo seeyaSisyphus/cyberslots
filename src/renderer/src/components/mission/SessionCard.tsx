@@ -8,7 +8,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CircleHelp,
-  CircleDollarSign,
   CornerDownLeft,
   FileDiff,
   Folder,
@@ -359,9 +358,10 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         </Tip>
       )}
 
-      {/* 「正在做什么」实时行（运行中 shimmer；出错/完成列不显示避免噪音） */}
+      {/* 「正在做什么」实时行（运行中 activity-text 双层流光——正文实色保 LCD 抗锯齿，
+          ::after 高光层走 background-clip:text 遮罩；出错/完成列不显示避免噪音） */}
       {live && activity && (
-        <div className={`mt-1.5 truncate text-[12px] text-ink-soft ${meta.status !== 'awaiting' ? 'shimmer-text' : ''}`}>
+        <div className={`mt-1.5 truncate text-[12px] ${meta.status !== 'awaiting' ? 'activity-text' : 'text-ink-soft'}`} data-text={activity}>
           {activity}
         </div>
       )}
@@ -382,12 +382,6 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
               +{queueLen}
             </span>
             </Tip>
-          )}
-          {ui?.usage?.costUsd != null && ui.usage.costUsd > 0 && (
-            <span className="flex shrink-0 items-center gap-0.5 text-[10.5px] tabular-nums text-ink-faint">
-              <CircleDollarSign size={10} />
-              {ui.usage.costUsd.toFixed(2)}
-            </span>
           )}
         </div>
       )}
@@ -489,7 +483,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
                 {stats.files}
               </span>
               {stats.add > 0 && <span className="text-ok">+{stats.add}</span>}
-              {stats.del > 0 && <span className="text-err">-{stats.del}</span>}
+              {stats.del > 0 && <span className="relative top-[0.2px] text-err">-{stats.del}</span>}
             </div>
           )}
         </div>
@@ -509,7 +503,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
                 if (e.key === 'Escape') setSteerOpen(false);
               }}
               placeholder={t('mcSteerPlaceholder')}
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-faint"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-soft"
             />
             <CornerDownLeft size={12} className="shrink-0 text-ink-faint" />
           </div>
