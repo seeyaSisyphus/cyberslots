@@ -9,7 +9,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
-import { BuiltinCdpBridge, builtinTargetId, type BuiltinBridgeTarget } from './builtinCdpBridge';
+import { BuiltinCdpBridge, type BuiltinBridgeTarget } from './builtinCdpBridge';
+
+/** 测试用 targetId（真实环境 = tab 主 frame 的 CDP frame id；桥对 id 不透明，任意串即可）。 */
+const tid = (wc: number) => `frame-${wc}`;
 
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -53,7 +56,7 @@ function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
 }
 
 function target(wc: number, sessionId = 's1', url = 'https://a.example/'): BuiltinBridgeTarget {
-  return { targetId: builtinTargetId(wc), sessionId, webContentsId: wc, url, title: `tab-${wc}` };
+  return { targetId: tid(wc), sessionId, webContentsId: wc, url, title: `tab-${wc}` };
 }
 
 /** 最小 CDP 客户端：id 自增 + 应答等待 + 事件收集。 */
@@ -153,7 +156,7 @@ describe('BuiltinCdpBridge 协议面', () => {
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
       const ev = client.events.find((e) => e.method === 'Target.attachedToTarget')!;
       const info = ev.params.targetInfo as { targetId: string; type: string; browserContextId?: string };
-      expect(info.targetId).toBe(builtinTargetId(42));
+      expect(info.targetId).toBe(tid(42));
       expect(info.type).toBe('page');
       expect(info.browserContextId).toBeTruthy(); // playwright 有断言，缺了直接炸
       expect(typeof ev.params.sessionId).toBe('string');
@@ -163,9 +166,9 @@ describe('BuiltinCdpBridge 协议面', () => {
   it('页面会话：命令转发到对应 webContents，事件按 sessionId 扇出，getTargetInfo 回读桥 targetId', async () => {
     await withBridge([target(42), target(77, 's2', 'https://b.example/')], async ({ client, fb }) => {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
-      await client.waitEvent((e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === builtinTargetId(77));
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === tid(77));
       const ses42 = client.events.find(
-        (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === builtinTargetId(42),
+        (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === tid(42),
       )!.params.sessionId as string;
 
       // 命令转发 + id 应答
@@ -179,7 +182,7 @@ describe('BuiltinCdpBridge 协议面', () => {
 
       // 页面级 Target.getTargetInfo = BrowserService 的 Page↔tab 映射通道
       const info = (await client.send('Target.getTargetInfo', {}, ses42)) as { targetInfo: { targetId: string } };
-      expect(info.targetInfo.targetId).toBe(builtinTargetId(42));
+      expect(info.targetInfo.targetId).toBe(tid(42));
 
       // 页面会话上的 Target.* 容错 ack（playwright 页面初始化发 setAutoAttach）
       await expect(client.send('Target.setAutoAttach', { autoAttach: true, flatten: true }, ses42)).resolves.toEqual({});
@@ -193,7 +196,7 @@ describe('BuiltinCdpBridge 协议面', () => {
 
       bridge.notifyTargetsChanged(); // 目标集没有变化，不应把重放过的既有目标再播一次（WS send 同步）
       const attached42 = client.events.filter(
-        (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === builtinTargetId(42),
+        (e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === tid(42),
       );
       expect(attached42).toHaveLength(1);
     });
@@ -212,14 +215,14 @@ describe('BuiltinCdpBridge 协议面', () => {
       // browser 子会话上 attachToTarget 的应答带 browser 会话 id
       const { sessionId: browserSes } = (await client.send('Target.attachToBrowserTarget')) as { sessionId: string };
       expect(client.responses.at(-1)?.sessionId).toBeUndefined(); // 根会话命令无 sessionId
-      const { sessionId: pageSes } = (await client.send('Target.attachToTarget', { targetId: builtinTargetId(42), flatten: true }, browserSes)) as {
+      const { sessionId: pageSes } = (await client.send('Target.attachToTarget', { targetId: tid(42), flatten: true }, browserSes)) as {
         sessionId: string;
       };
       expect(client.responses.at(-1)?.sessionId).toBe(browserSes);
 
       // 手动 page 会话的 getTargetInfo 应答带 page 会话 id
       const attachReply = (await client.send('Target.getTargetInfo', {}, pageSes)) as { targetInfo: { targetId: string } };
-      expect(attachReply.targetInfo.targetId).toBe(builtinTargetId(42));
+      expect(attachReply.targetInfo.targetId).toBe(tid(42));
       expect(client.responses.at(-1)?.sessionId).toBe(pageSes);
     });
   });
@@ -232,7 +235,7 @@ describe('BuiltinCdpBridge 协议面', () => {
 
       // attachToBrowserTarget → browser 子会话；再经它 attachToTarget
       const { sessionId: browserSes } = (await client.send('Target.attachToBrowserTarget')) as { sessionId: string };
-      const { sessionId: pageSes } = (await client.send('Target.attachToTarget', { targetId: builtinTargetId(42), flatten: true }, browserSes)) as {
+      const { sessionId: pageSes } = (await client.send('Target.attachToTarget', { targetId: tid(42), flatten: true }, browserSes)) as {
         sessionId: string;
       };
       expect(pageSes).toBeTruthy();
@@ -262,9 +265,24 @@ describe('BuiltinCdpBridge 协议面', () => {
     });
   });
 
+  it('Runtime.enable 拦截：先 disable 再 enable 强制 Chromium 重报执行上下文（共享通道幂等坑）', async () => {
+    await withBridge([target(42)], async ({ client, fb }) => {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = client.events[0]!.params.sessionId as string;
+
+      const before = fb.state.sent.length;
+      await client.send('Runtime.enable', {}, ses);
+      const calls = fb.state.sent.slice(before).map((c) => c.method);
+      // 必须严格成序：disable → enable（重报的 executionContextCreated 经订阅扇出，
+      // 新会话才能学到既有上下文；否则 playwright 的 page.evaluate 挂起 —— p22 实测）。
+      expect(calls).toEqual(['Runtime.disable', 'Runtime.enable']);
+    });
+  });
+
   it('红线：Target.closeTarget 恒拒（agent 永不关内置 tab）；createTarget 明确报错', async () => {
     await withBridge([target(42)], async ({ client }) => {
-      const r = (await client.send('Target.closeTarget', { targetId: builtinTargetId(42) })) as { success: boolean };
+      const r = (await client.send('Target.closeTarget', { targetId: tid(42) })) as { success: boolean };
       expect(r.success).toBe(false);
       await expect(client.send('Target.createTarget', { url: 'about:blank' })).rejects.toThrow(/unsupported/i);
     });
@@ -275,14 +293,14 @@ describe('BuiltinCdpBridge 协议面', () => {
       await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
       const autoSes = client.events[0]!.params.sessionId as string;
-      const { sessionId: manualSes } = (await client.send('Target.attachToTarget', { targetId: builtinTargetId(42), flatten: true })) as {
+      const { sessionId: manualSes } = (await client.send('Target.attachToTarget', { targetId: tid(42), flatten: true })) as {
         sessionId: string;
       };
 
       // 新目标出现 → attachedToTarget
       fb.state.targets.push(target(88, 's2', 'https://c.example/'));
       bridge.notifyTargetsChanged();
-      await client.waitEvent((e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === builtinTargetId(88));
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget' && (e.params.targetInfo as { targetId: string }).targetId === tid(88));
 
       // url 变化 → targetInfoChanged
       fb.state.targets = fb.state.targets.map((t) => (t.webContentsId === 42 ? { ...t, url: 'https://a.example/new' } : t));

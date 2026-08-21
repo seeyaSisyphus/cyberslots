@@ -35,6 +35,7 @@
 
 ### 可靠性
 - **MCP 转发超时**：stdio 脚本 `fetch` 加 `AbortSignal.timeout(180_000)`（审批 120s + 工具 30s 再留余量），主进程卡死/审批挂起时引擎侧不再无限等待。
+- **evaluate_script 硬预算（2026-08-21，写工具执行收口）**：`page.evaluate` 既无协议层超时也不吃 default timeout——页内脚本 `await` 一个永不 settle 的 promise（轮询条件永不成立等）让本次执行永不返回；而会话串行锁是纯 promise 链（`withLock` 无放弃机制），后续全部工具跟着排队挂死（实测 2026-08-21 jira 会话：evaluate 未回 → navigate 排队 126s 被用户打断）。现 `case 'evaluate_script'` 用 `withTimeout(page.evaluate(script), TOOL_TIMEOUT_MS)`（`TOOL_TIMEOUT_MS=30s`）包一层——超时按失败收口、锁链放行，被放弃的求值留在页面侧自生自灭（CDP 并发，不阻塞后续命令）。回归测试 `BrowserService.test.ts`（fake timers + 永不 settle 脚本 + 锁链放行断言）。
 - **会话临时文件清理**：`BrowserService.releaseSession` 删除 `browser-mcp/claude-mcp-<sessionId>.json`；`SessionManager.close` 删除合并后的 `claude-mcp/claude-mcp-<sessionId>.json`。
 - **敏感 uid 补齐**：snapshot 全量遍历时把 password/受保护输入（AX protected 或 DOM type=password）写入 `PageRef.sensitiveUids`（每轮重建）；`fill/fill_form` 的 `uid` 路径与 selector 路径一样进入 `probeActionSensitive`，敏感目标不吃 auto/yolo 与「本会话允许」记忆。
 - **截图预算失败后清理**：`PageRef.screenshot`/`screenshotAt`/`shotScale` 在 resetRef / bindRefPage / repointAppPage / runSelectPage 时统一清空，不再把旧页截图挂到新页面板。

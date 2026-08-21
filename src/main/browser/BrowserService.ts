@@ -586,9 +586,11 @@ export class BrowserService {
    * 内置浏览器模式的会话页解析：工具固定操作「本会话内置浏览器的活动 tab」——
    * 用户能在右侧面板实时看着 agent 操作（V2 核心体验）。
    * - 无 view/tab：经宿主 ensureAgentTab 建组（navigate 等首个工具调用触发）；
-   * - 映射：桥 targetId = builtin-wc-<webContentsId>。playwright 不公包 Page 的
-   *   targetId，这里经页面级 CDP 会话的 Target.getTargetInfo 逐个比对（桥应答
-   *   该命令），这是唯一可靠的 Page ↔ tab 映射通道；
+   * - 映射：桥 targetId = tab 当前主 frame 的真实 CDP frame id（playwright 的
+   *   targetId==frameId 硬性要求，见 WebBrowserService.agentListTargets 注释）。
+   *   playwright 不公包 Page 的 targetId，这里经页面级 CDP 会话的
+   *   Target.getTargetInfo 逐个比对（桥应答该命令），这是唯一可靠的
+   *   Page ↔ tab 映射通道；
    * - 多 tab 不实现 agent 切 tab：用户切走活动 tab 时桥发 detachedFromTarget
    *   （page close → onPageGone 清桶），下次调用重解析到新活动 tab；
    * - ownsPage 恒 false（红线）：内置 tab 是用户资产，回收/换页一律不关
@@ -1183,7 +1185,10 @@ export class BrowserService {
               if (!root) return null;
               const clone = root.cloneNode(true);
               for (const el of clone.querySelectorAll('script,style,noscript,svg,path')) el.remove();
-              return (clone.innerText || clone.textContent || '').replace(/\r/g, '').replace(/\n{3,}/g, '\n\n').trim();
+              // 注意：这是 TS 模板串注入的脚本源码，\\r/\\n 必须双写——单写会被 TS 编译成
+              // 字面 CR/LF 落进正则/字符串字面量（行终止符），整段脚本 SyntaxError
+              // 「Invalid regular expression: missing /」（extract_content 全量必现）。
+              return (clone.innerText || clone.textContent || '').replace(/\\r/g, '').replace(/\\n{3,}/g, '\\n\\n').trim();
             }`,
             [selector],
           );
@@ -1434,7 +1439,17 @@ export class BrowserService {
       }
       case 'evaluate_script': {
         const script = String(args.script ?? '');
-        const value: unknown = await page.evaluate(script);
+        // 硬预算：page.evaluate 没有协议层超时（也不吃 default timeout）——脚本里
+        // await 一个永不 settle 的 promise（页内轮询条件永不成立等）会让本次执行
+        // 永不返回；而会话串行锁是纯 promise 链（withLock 无放弃机制），后续全部
+        // 工具跟着排队挂死（2026-08-21 jira 会话实测：evaluate 未回 → navigate
+        // 排队 126s 被用户打断）。超时按失败收口、锁链放行；被放弃的求值留在页面
+        // 侧自生自灭（CDP 并发，不阻塞后续命令）——withTimeout 的既定用途。
+        const value: unknown = await withTimeout(
+          page.evaluate(script),
+          TOOL_TIMEOUT_MS,
+          `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`,
+        );
         await this.waitAfterAction(ref, page, sessionId, args.includeSnapshot === true);
         const text = typeof value === 'string' ? value : JSON.stringify(value ?? null);
         return textResult(await this.maybeAppendSnapshot(ref, page, truncate(text, BUDGET.evalResultMaxChars), args));

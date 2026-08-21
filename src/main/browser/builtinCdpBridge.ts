@@ -15,10 +15,13 @@
  *   （flatten 会话模型；targetInfo 必带 browserContextId —— playwright 有断言）。
  * - 页面级会话：除下方拦截项外全部转发 WebBrowserService 的共享 debugger 通道
  *   （tab.dbg 单连接多路复用：批注/调试捕获与 agent 会话共存，事件按会话扇出）。
- * - 两个桥层拦截（都是实测驱动的兼容处置，见各分支注释）：
- *   1) Page.captureScreenshot → 改走 webContents.capturePage（P12 实测：CDP
+ * - 三个桥层拦截（都是实测驱动的兼容处置，见各分支注释）：
+ *   1) Runtime.enable → 先 disable 再 enable（共享通道上 Runtime 已被批注层
+ *      enable 过，Chromium 对重复 enable 不重报 executionContextCreated，新会话
+ *      的 page.evaluate 会挂起 —— p22 实测；弹跳强制全量重报上下文）；
+ *   2) Page.captureScreenshot → 改走 webContents.capturePage（P12 实测：CDP
  *      captureScreenshot 在 WCV 上挂起不回包；capturePage 是批注层已验证链路）；
- *   2) Target.closeTarget → 恒 {success:false}（红线：agent 永不关闭内置 tab，
+ *   3) Target.closeTarget → 恒 {success:false}（红线：agent 永不关闭内置 tab，
  *      tab 是用户资产，生命周期归 WebBrowserService/用户）。
  *
  * 安全红线（prompt-injection 威胁评估落点之一）：桥只转发协议帧，不读页面内容；
@@ -33,9 +36,15 @@ import { createServer, type Server } from 'node:http';
 
 import { WebSocketServer, type WebSocket } from 'ws';
 
-/** 桥暴露的单个 CDP 目标 = 某会话内置浏览器的活动 tab（targetId 稳定绑定 view 实例）。 */
+/** 桥暴露的单个 CDP 目标 = 某会话内置浏览器的活动 tab（targetId 稳定绑定当前主 frame）。 */
 export interface BuiltinBridgeTarget {
-  /** 桥 targetId（`builtin-wc-<webContentsId>`；playwright 侧经 Target.getTargetInfo 回读比对）。 */
+  /** 桥 targetId = 该 tab 当前主 frame 的真实 CDP frame id（playwright 侧经
+   *  Target.getTargetInfo 回读比对）。必须用真实 frame id 而非合成 id——
+   *  playwright 要求「页面 target 的 targetId == Page.getFrameTree 主 frame id」，
+   *  合成 id 会让 CRPage 初始化抛 "Frame has been detached."（页面带 dummy frame
+   *  出现但 evaluate 永不回包，p21 探针实测）。跨进程导航换 renderer 时 id 变化
+   *  经 notifyTargetsChanged 以「旧 target detached + 新 target attached」广播，
+   *  等价真实 Chrome 的跨进程 target swap。 */
   targetId: string;
   /** 归属的聊天会话（审计/映射用；不进入 CDP 协议面）。 */
   sessionId: string;
@@ -55,11 +64,6 @@ export interface BuiltinBridgeBackend {
   onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void;
   /** 整视口 JPEG 截图（base64；视图隐藏/已销毁时抛错）。 */
   captureJpeg(webContentsId: number, quality: number): Promise<string>;
-}
-
-/** 内置 tab 的桥 targetId 命名（webContentsId 全局唯一且随 view 重建而变，天然满足「换 view = 换目标」）。 */
-export function builtinTargetId(webContentsId: number): string {
-  return `builtin-wc-${webContentsId}`;
 }
 
 /** CDP 错误回包（code 沿用 Chromium 惯例：-32601 方法不存在 / -32000 通用服务错误）。 */
@@ -247,6 +251,25 @@ class BridgeConn {
       // 页面会话上的 Target 域（playwright 页面初始化会发 setAutoAttach 用于 OOPIF；
       // 单目标桥没有子目标可挂）容错 ack —— P12 实测 Electron 侧也接受该命令。
       this.respond(id, {}, undefined, ses.id);
+      return;
+    }
+    if (method === 'Runtime.enable') {
+      // 桥层拦截③：共享 debugger 通道上 Runtime 通常已被 WebBrowserService 的批注层
+      // enable 过 —— Chromium 对同一会话内重复 enable 幂等、不重报既有执行上下文
+      // （executionContextCreated 只在首次 enable 时回放）。新挂接的 playwright 页面
+      // 会话因此永远不知道当前页的 execution context，page.evaluate 挂起直到下一次
+      // 导航（p22 探针实测：goto 后的 evaluate 正常、goto 前恒超时）。绕行：先
+      // disable 再 enable，让 Chromium 全量重报上下文 —— 事件经 attachTarget 时已
+      // 挂好的订阅扇出进本会话。副作用可控：executionContextsCleared→重新 Created
+      // 对批注层是可恢复的状态重建（layerContexts/isoContextId 随之重播回填），
+      // 且本命令只在 playwright CRPage 初始化时来一次。
+      try {
+        await this.bridge.forward(target.webContentsId, 'Runtime.disable', {});
+        const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
+        this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
+      } catch (err) {
+        this.respond(id, undefined, { code: -32000, message: errMessage(err) }, ses.id);
+      }
       return;
     }
     if (method === 'Page.captureScreenshot') {

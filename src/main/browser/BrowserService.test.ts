@@ -221,6 +221,70 @@ describe('免审批档直通（auto/yolo）', () => {
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
   });
+
+  it('evaluate_script 页内脚本永不 settle：30s 硬预算收口并释放会话串行锁', async () => {
+    vi.useFakeTimers();
+    try {
+      const { svc } = harness();
+      svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+      const anySvc = svc as unknown as Record<string, unknown>;
+      // harness 把 run 整体 stub 了；本用例要测真实执行体的 evaluate 预算，换回原型实现。
+      anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
+      const page = {
+        evaluate: vi
+          .fn()
+          .mockImplementationOnce(() => new Promise(() => undefined)) // 永不 settle（页内轮询条件永不成立类脚本）
+          .mockImplementationOnce(async () => 'done'),
+        url: () => 'https://a.example/',
+      };
+      anySvc.sessionPage = vi.fn(async () => page);
+      anySvc.waitAfterAction = vi.fn(async () => undefined);
+      anySvc.maybeAppendSnapshot = vi.fn(async (_ref: unknown, _page: unknown, base: string) => base);
+
+      const first = svc.execute('s1', 'evaluate_script', { script: 'await new Promise(()=>{})' });
+      await vi.advanceTimersByTimeAsync(31_000);
+      const r1 = await first;
+      const t1 = r1.content[0];
+      expect(r1.isError).toBe(true);
+      expect(t1?.type === 'text' ? t1.text : '').toContain('脚本执行超时');
+
+      // 关键回归点：会话串行锁随超时收口放行，同会话后续调用不再排队挂死
+      // （2026-08-21 jira 会话：evaluate 未回 → navigate 排队 126s 被用户打断）。
+      const r2 = await svc.execute('s1', 'evaluate_script', { script: '1+1' });
+      const t2 = r2.content[0];
+      expect(r2.isError).toBeUndefined();
+      expect(t2?.type === 'text' ? t2.text : '').toContain('done');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('extract_content 注入脚本可被真实 JS 解析器解析执行（模板串转义回归）', async () => {
+    const { svc } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
+    // 假页面：捕获注入的脚本源码，交给真实 JS 引擎解析 + 最小 DOM 桩执行。
+    // 转义回退（模板串里 \\n 写成 \n → 字面换行落进正则/字符串字面量）时
+    // new Function 直接抛 SyntaxError —— 与页面侧 page.evaluate 的失败方式一致。
+    const fakeClone: Record<string, unknown> = { querySelectorAll: () => [], innerText: '标题\n\n\n\n正文\r\n末行', textContent: '' };
+    fakeClone.cloneNode = () => fakeClone;
+    const page = {
+      evaluate: vi.fn((src: string, [selector]: [string]) => {
+        const factory = new Function('document', `return (${src})`) as (d: unknown) => (s: string) => unknown;
+        return factory({ querySelector: () => fakeClone, body: fakeClone })(selector);
+      }),
+      url: () => 'https://a.example/',
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'extract_content', {});
+    const t = r.content[0];
+    expect(r.isError).toBeUndefined();
+    const text = t?.type === 'text' ? t.text : '';
+    expect(text).toContain('标题\n\n正文\n末行'); // \r 剥离、\n{3,} 折叠为 \n\n
+    expect(text).not.toContain('\n\n\n');
+  });
 });
 
 describe('answerPermission optionId 路径', () => {
