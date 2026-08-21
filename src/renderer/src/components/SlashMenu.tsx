@@ -17,17 +17,20 @@ import { useEffect, useRef } from 'react';
 
 import type { SlashItem } from '@shared/ipc';
 import { useT } from '../i18n';
+import { BrandSpinner } from './brand';
 
 interface Props {
   /** 已过滤 + 排序的展示列表（命令组在前，技能组在后）。 */
   items: SlashItem[];
   /** 当前激活行下标（父组件已按列表长度钳制）。 */
   active: number;
+  /** 引擎启动中：空结果时展示「引擎启动中」等待态，而不是误报无匹配。 */
+  starting: boolean;
   onActiveChange: (i: number) => void;
   onPick: (item: SlashItem) => void;
 }
 
-export default function SlashMenu({ items, active, onActiveChange, onPick }: Props): JSX.Element {
+export default function SlashMenu({ items, active, starting, onActiveChange, onPick }: Props): JSX.Element {
   const t = useT();
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -42,7 +45,15 @@ export default function SlashMenu({ items, active, onActiveChange, onPick }: Pro
   return (
     <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-2xl border border-line bg-bg-input shadow-lg">
       <div ref={listRef} className="no-scrollbar max-h-72 overflow-y-auto py-1">
-        {items.length === 0 && <div className="px-3 py-2 text-ui text-ink-faint">{t('slashNoMatch')}</div>}
+        {items.length === 0 &&
+          (starting ? (
+            <div className="flex items-center gap-2 px-3 py-2.5 text-ui text-ink-faint">
+              <BrandSpinner size={12} />
+              <span>{t('slashStarting')}</span>
+            </div>
+          ) : (
+            <div className="px-3 py-2 text-ui text-ink-faint">{t('slashNoMatch')}</div>
+          ))}
         {items.map((item, i) => {
           const showHeader = item.kind !== lastKind;
           lastKind = item.kind;
@@ -86,7 +97,9 @@ export default function SlashMenu({ items, active, onActiveChange, onPick }: Pro
           );
         })}
       </div>
-      <div className="border-t border-line px-3 py-1 text-[10.5px] text-ink-faint">{t('slashHint')}</div>
+      <div className="border-t border-line px-3 py-1 text-[10.5px] text-ink-faint">
+        {starting && items.length === 0 ? t('slashStartingHint') : t('slashHint')}
+      </div>
     </div>
   );
 }
