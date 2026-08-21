@@ -48,11 +48,12 @@ export const ANNOTATION_LAYER_SRC = `
   let lang = 'zh';
   const t = (k) => (STR[lang] && STR[lang][k]) || STR.en[k] || k;
 
-  // 主题：主进程经 opts.theme 同步（resolveMode 的明暗解析值）。色板 1:1 取自渲染层
-  // index.css 的 notion 暖色 token（奶油浅色 / 暖黑深色 + 品牌金），注入页内复刻应用观感。
+  // 主题：主进程经 opts.theme 同步（resolveMode 的外观解析值）。色板 1:1 取自渲染层
+  // index.css 的 token（奶油浅色 / 纯白浅色 / 暖黑深色 + 品牌金），注入页内复刻应用观感。
   let theme = 'light';
   const PALETTE = {
     light: { panel: '#f9f6ea', input: '#fffef8', line: '#e9e4d3', ink: '#37352f', soft: '#6f6c64', faint: '#9b978c', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(55,53,47,.14),0 2px 8px rgba(55,53,47,.08)' },
+    white: { panel: '#f7f7f7', input: '#ffffff', line: '#e2e2e2', ink: '#2b2c30', soft: '#5a5c63', faint: '#75787f', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(43,44,48,.14),0 2px 8px rgba(43,44,48,.08)' },
     dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#cecdc3', soft: '#a8a49b', faint: '#84817a', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
   };
   function applyTheme() {
@@ -61,7 +62,7 @@ export const ANNOTATION_LAYER_SRC = `
     for (const k in p) host.style.setProperty('--cs-' + k, p[k]);
   }
   function setTheme(m) {
-    if (m !== 'dark' && m !== 'light') return;
+    if (m !== 'dark' && m !== 'light' && m !== 'white') return;
     theme = m;
     applyTheme();
   }

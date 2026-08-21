@@ -1,6 +1,6 @@
 /**
  * 弹出窗 chrome 工具条页脚本（原生 TS，不引 React）。
- * 参数经 query string 下发：sessionId / lang（zh|en）/ theme（dark|light）。
+ * 参数经 query string 下发：sessionId / lang（zh|en）/ theme（dark|light|white）。
  * 通信全部走 preload 暴露的 window.cyberslots.* API（仅置顶 pin 新增 webPopupPin IPC）。
  */
 import type { WebViewState } from '@shared/webBrowser';
@@ -8,7 +8,8 @@ import type { WebViewState } from '@shared/webBrowser';
 const query = new URLSearchParams(location.search);
 const sessionId = query.get('sessionId') ?? '';
 const lang = query.get('lang') === 'en' ? 'en' : 'zh';
-const theme = query.get('theme') === 'light' ? 'light' : 'dark';
+const themeQuery = query.get('theme');
+const theme = themeQuery === 'light' || themeQuery === 'white' ? themeQuery : 'dark';
 
 // 内置小字典（不进渲染层 i18n.ts）：chrome 页与主窗渲染层生命周期独立
 const I18N = {
@@ -118,6 +119,10 @@ addr.addEventListener('keydown', (e) => {
 // 状态同步：主进程全量推送（含本 popup 的 webContents），按 sessionId 过滤
 window.cyberslots.onWebEvent((s) => {
   if (s.sessionId === sessionId) applyState(s);
+});
+// 主题同步：主窗切换明暗模式时，已打开的弹出窗 chrome 条实时跟随。
+window.cyberslots.onWebTheme((mode) => {
+  document.documentElement.dataset.theme = mode;
 });
 // 首帧：推送可能先于页面加载完成，主动拉一次当前态
 void window.cyberslots.webGetState(sessionId).then(applyState);

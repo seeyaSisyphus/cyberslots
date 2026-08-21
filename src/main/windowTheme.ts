@@ -16,9 +16,10 @@ interface ChromeColors {
 
 // 顶栏/侧栏 = 画布色（--bg-canvas），原生右上角窗口控制按钮区同色 →
 // 整条顶栏无缝；主内容浮层（--bg）带左上大圆角浮在画布上。
-// 皮肤已收敛为单一 notion 主题，只按明暗一维映射。
+// 浅色有两肤：light = 米色护眼（奶油暖调），white = 纯白中性；深色单一。
 export const THEME_CHROME: Record<ResolvedMode, ChromeColors> = {
   light: { bg: '#F0ECDF', symbol: '#37352F' },
+  white: { bg: '#ECECEC', symbol: '#2B2C30' },
   dark: { bg: '#0F0E0E', symbol: '#CECDC3' },
 };
 

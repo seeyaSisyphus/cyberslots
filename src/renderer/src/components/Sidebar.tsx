@@ -1343,6 +1343,7 @@ function MenuCheck({ label, checked, onClick }: { label: string; checked: boolea
 
 const MODE_ITEMS: Array<{ id: AppSettings['themeMode']; key: MsgKey }> = [
   { id: 'light', key: 'modeLight' },
+  { id: 'white', key: 'modeWhite' },
   { id: 'dark', key: 'modeDark' },
   { id: 'system', key: 'modeSystem' },
 ];

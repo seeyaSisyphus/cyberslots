@@ -12,7 +12,7 @@ import { BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { app } from 'electron';
 
-import type { NotificationCenterItem } from '@shared/types';
+import type { NotificationCenterItem, ResolvedMode } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import { resolveMode } from '../windowTheme';
 import { log } from '../log/logger';
@@ -24,8 +24,9 @@ const POPUP_W = 360;
 const POPUP_H = 124;
 const MARGIN = 16;
 /** 与 notify-popup.html 的 --bg-panel 保持一致；不透明底是子像素文字渲染的前提。 */
-const POPUP_BG: Record<'light' | 'dark', string> = {
+const POPUP_BG: Record<ResolvedMode, string> = {
   light: '#f9f6ea',
+  white: '#f7f7f7',
   dark: '#242220',
 };
 /**
