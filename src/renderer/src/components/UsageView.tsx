@@ -610,7 +610,7 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
 
   return (
     <div className="overflow-hidden rounded-xl border border-line">
-      <div className={`${grid} border-b border-line bg-bg px-4 py-2 text-[11px]`}>
+      <div className={`${grid} border-b border-line px-4 py-2 text-[11px]`}>
         {head(t('usageColModel'), 'model', false)}
         {head(t('usageColRequests'), 'requests')}
         {head(t('usageColInput'), 'input')}
