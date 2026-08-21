@@ -223,6 +223,35 @@ describe('CodexAdapter 子代理用量并入与级联中断', () => {
     void adapter.dispose();
   });
 
+  it('第三方兼容端点（inputTokens 不含缓存）→ 上行归一为 raw + cached，totalTokens 为回合合计', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => {};
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 50 },
+        last: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+    });
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 1500, cachedInputTokens: 1200, outputTokens: 80 },
+        last: { inputTokens: 500, cachedInputTokens: 1200, outputTokens: 30, totalTokens: 1730 },
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+
+    const ended = events.find((e) => e.type === 'turn.ended') as
+      | { usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; totalTokens?: number } }
+      | undefined;
+    expect(ended?.usage?.inputTokens).toBe(1700);
+    expect(ended?.usage?.cachedInputTokens).toBe(1200);
+    expect(ended?.usage?.outputTokens).toBe(30);
+    expect(ended?.usage?.totalTokens).toBe(1730);
+    void adapter.dispose();
+  });
+
   it('cancel 级联：父线程中断之外逐个补发活子代理线程的 turn/interrupt', async () => {
     const { adapter, as } = makeAdapter();
     const calls: { method: string; params: Json }[] = [];

@@ -104,6 +104,9 @@ export class KimiAdapter implements EngineAdapter {
   /** 本回合流出的正文字符数 — kimi ACP 实测不推 usage_update
    *  （scripts/probe-usage.mjs），下行 token 只能估算（UI 带 ~）。 */
   private turnOutputChars = 0;
+  /** 本回合去重工具调用 id 集：ACP 面无逐 API 调用信号，请求次数按
+   *  1 + 去重工具调用数估算（与 omp 同口径）。仅 prompt 主回合收账。 */
+  private readonly turnToolCallIds = new Set<string>();
   /** ACP initialize 声明的图片 prompt 能力（promptCapabilities.image）。
    *  仅在显式 true 时内联 image 块；未声明/旧版保持 resource_link 路径引用。 */
   private imagePromptCap = false;
@@ -306,6 +309,7 @@ export class KimiAdapter implements EngineAdapter {
     this.promptActive = true;
     this.turnWatchdog.arm();
     this.turnOutputChars = 0;
+    this.turnToolCallIds.clear();
     this.emit({ type: 'turn.started', turnId });
     // ACP 收账：新回合起跑即对 bgAlive 归零（引擎串行保证此前后台结果已被
     // 不可见的接续回合消费；仍活着的任务也只能放弃跟踪——永久挂起会把完成
@@ -342,9 +346,16 @@ export class KimiAdapter implements EngineAdapter {
         this.emit({ type: part.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId, text: part.text });
       }
       // 真实 usage 优先；没有就给字符数估算的下行 token（approx 标记）。
-      const usage: UsageInfo = this.lastUsage
-        ? { contextUsed: this.lastUsage.used, contextMax: this.lastUsage.size || undefined }
-        : { outputTokens: estimateTokens(this.turnOutputChars), approx: true };
+      // ACP 面无逐 API 调用信号：请求次数按 1 + 去重工具调用数估算，保证
+      // 有 usage_update（只有 context 水位）时请求数仍进入统计。
+      const turnApiCalls = Math.max(1, 1 + this.turnToolCallIds.size);
+      const usage: UsageInfo = {
+        ...(this.lastUsage
+          ? { contextUsed: this.lastUsage.used, contextMax: this.lastUsage.size || undefined }
+          : { outputTokens: estimateTokens(this.turnOutputChars), approx: true }),
+        apiCalls: turnApiCalls,
+        apiCallsEstimated: true,
+      };
       this.emit({
         type: 'turn.ended',
         turnId,
@@ -554,6 +565,8 @@ export class KimiAdapter implements EngineAdapter {
       case 'tool_call_update': {
         // 后台任务降级嗅探（rawInput 可见 run_in_background 入参）。
         this.sniffBackgroundToolCall(u);
+        const toolCallId = String(u.toolCallId ?? '');
+        if (toolCallId) this.turnToolCallIds.add(toolCallId);
         // TodoList 识别（rawInput.todos 入参 / v1 描述标题如 "Updating todo
         // list"）→ 补 toolName：渲染层按 'todo' 隐藏工具卡，避免与 acp-adapter
         // 额外投射的 'plan' 面板双显（acp-adapter 对 TodoList 两张都发）。
@@ -562,7 +575,7 @@ export class KimiAdapter implements EngineAdapter {
         this.emit({
           type: 'tool.upsert',
           turnId,
-          toolCallId: String(u.toolCallId ?? ''),
+          toolCallId,
           title: u.title == null ? undefined : String(u.title),
           toolKind: u.kind == null ? undefined : String(u.kind),
           toolName: isTodoList ? 'TodoList' : undefined,

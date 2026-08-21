@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { OpencodeConfigSnapshot } from '@shared/types';
+import { newestNpmPackage, npmNodeModulesRoots } from '../npmGlobal';
 
 export interface OpencodeSpawnSpec {
   command: string;
@@ -23,21 +24,24 @@ export interface OpencodeSpawnSpec {
   shell?: boolean;
 }
 
-/** 全局 npm 安装的原生 exe 候选路径（Windows）。 */
+const OPENCODE_BIN = process.platform === 'win32' ? 'opencode.exe' : 'opencode';
+
+/** 所有已知 npm 全局根里的 opencode 原生 exe 候选路径。 */
 function globalExeCandidates(): string[] {
-  const out: string[] = [];
-  if (process.env.APPDATA) {
-    out.push(join(process.env.APPDATA, 'npm', 'node_modules', 'opencode-ai', 'bin', 'opencode.exe'));
-  }
-  return out;
+  return npmNodeModulesRoots().map((root) => join(root, 'opencode-ai', 'bin', OPENCODE_BIN));
 }
 
 export function resolveOpencodeCli(extraArgs: string[], explicitEntry?: string): OpencodeSpawnSpec {
-  const candidates = [explicitEntry, ...globalExeCandidates()].filter((p): p is string => !!p);
-  for (const exe of candidates) {
-    if (existsSync(exe)) {
-      return { command: exe, args: extraArgs, label: exe };
-    }
+  const explicit = explicitEntry?.trim();
+  if (explicit && existsSync(explicit)) {
+    return { command: explicit, args: extraArgs, label: explicit };
+  }
+
+  // Pick the highest-version global npm install across every known npm root.
+  const managed = newestNpmPackage('opencode-ai');
+  const exe = managed ? join(managed.packageRoot, 'bin', OPENCODE_BIN) : undefined;
+  if (exe && existsSync(exe)) {
+    return { command: exe, args: extraArgs, label: `${exe} (${managed!.version})` };
   }
   // PATH 兜底（shell 解析 opencode / opencode.cmd）。
   return { command: 'opencode', args: extraArgs, label: 'opencode (PATH)', shell: true };

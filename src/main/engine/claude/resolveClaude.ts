@@ -21,6 +21,7 @@ import { join } from 'node:path';
 
 import type { ClaudeConfigSnapshot } from '@shared/types';
 import type { SpawnSpec } from '../kimi/resolveKimi';
+import { newestNpmPackage } from '../npmGlobal';
 
 /** 判定入口是否为 JS 脚本（需用 Node 直跑）。 */
 function isJsEntry(p: string): boolean {
@@ -28,12 +29,6 @@ function isJsEntry(p: string): boolean {
 }
 
 export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): SpawnSpec {
-  // npm 全局包入口（用自带 Electron/Node 作为 Node 跑，避开 .cmd shim 的
-  // 控制台闪窗与 PATH 依赖）。
-  const npmCli = process.env.APPDATA
-    ? join(process.env.APPDATA, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'cli.js')
-    : undefined;
-
   // 用户自定义启动命令/路径（设置页）— 一旦非空就优先且始终采纳，
   // 不再回落自动探测（否则用户会困惑为何设了却没生效）。
   const custom = explicitEntry?.trim();
@@ -52,17 +47,19 @@ export function resolveClaudeCli(extraArgs: string[], explicitEntry?: string): S
     return { command: custom, args: extraArgs, label: `${custom} (custom)`, shell: true };
   }
 
-  if (npmCli && existsSync(npmCli)) {
-    return { command: process.execPath, args: [npmCli, ...extraArgs], label: `node ${npmCli}` };
-  }
-
-  // npm 全局 native 可执行（2.x 起 cli.js 不存在，包内真身是 bin/claude.exe；
-  //  实测 2.1.220 即此形态）。直接跑 exe —— 无 Node 依赖、无 .cmd 闪窗。
-  const npmNative = process.env.APPDATA
-    ? join(process.env.APPDATA, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')
-    : undefined;
-  if (npmNative && existsSync(npmNative)) {
-    return { command: npmNative, args: extraArgs, label: npmNative };
+  // 在所有 npm 全局根中挑最高版本的 @anthropic-ai/claude-code。
+  // 1.x 是 cli.js；2.x 起原生包真身是 bin/claude.exe。
+  const managed = newestNpmPackage('@anthropic-ai/claude-code');
+  if (managed) {
+    const cliJs = join(managed.packageRoot, 'cli.js');
+    if (existsSync(cliJs)) {
+      return { command: process.execPath, args: [cliJs, ...extraArgs], label: `node ${cliJs} (${managed.version})` };
+    }
+    const nativeExe =
+      process.platform === 'win32' ? join(managed.packageRoot, 'bin', 'claude.exe') : undefined;
+    if (nativeExe && existsSync(nativeExe)) {
+      return { command: nativeExe, args: extraArgs, label: `${nativeExe} (${managed.version})` };
+    }
   }
 
   // native 安装的常见落点（用户级）。

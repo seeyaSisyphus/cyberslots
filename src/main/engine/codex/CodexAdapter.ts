@@ -959,7 +959,7 @@ export class CodexAdapter implements EngineAdapter {
             ? diffBreakdown(this.latestTotalUsage, this.turnUsageBaseline)
             : undefined;
         const usage: UsageInfo | undefined = summed
-          ? { ...this.lastTurnUsage, ...summed, apiCalls: this.turnApiCalls || undefined }
+          ? usageFromBreakdown(summed, this.lastTurnUsage, this.turnApiCalls)
           : this.lastTurnUsage
             ? { ...this.lastTurnUsage, apiCalls: this.turnApiCalls || undefined }
             : undefined;
@@ -1149,7 +1149,7 @@ export class CodexAdapter implements EngineAdapter {
     if (card.pending) clearTimeout(card.pending);
     // 子代理用量并入待结算池：下一个回合统计行（prompt 或 background）统一加上。
     if (card.usageAccum) {
-      const acc = card.usageAccum;
+      const acc = normalizeBreakdown(card.usageAccum);
       const prev = this.pendingSubagentUsage;
       this.pendingSubagentUsage = prev
         ? {
@@ -1200,7 +1200,7 @@ export class CodexAdapter implements EngineAdapter {
       this.latestTotalUsage && this.bgUsageBaseline ? diffBreakdown(this.latestTotalUsage, this.bgUsageBaseline) : undefined;
     this.bgUsageBaseline = undefined;
     const usage: UsageInfo | undefined = summed
-      ? { ...this.lastTurnUsage, ...summed, apiCalls: this.bgApiCalls || undefined }
+      ? usageFromBreakdown(summed, this.lastTurnUsage, this.bgApiCalls)
       : this.lastTurnUsage
         ? { ...this.lastTurnUsage, apiCalls: this.bgApiCalls || undefined }
         : undefined;
@@ -1685,6 +1685,28 @@ function diffBreakdown(a: UsageBreakdown, b: UsageBreakdown): UsageBreakdown {
     inputTokens: Math.max(0, a.inputTokens - b.inputTokens),
     cachedInputTokens: Math.max(0, a.cachedInputTokens - b.cachedInputTokens),
     outputTokens: Math.max(0, a.outputTokens - b.outputTokens),
+  };
+}
+
+/** 把 thread 级差值归一成 codex 语义：官方 codex 的 inputTokens 已含缓存；
+ *  部分第三方兼容端点把缓存单列（inputTokens 不含 cacheRead），此时
+ *  cached > input，须把两者相加才是总上行。 */
+function normalizeBreakdown(b: UsageBreakdown): UsageBreakdown {
+  const inputTokens = b.cachedInputTokens > b.inputTokens ? b.inputTokens + b.cachedInputTokens : b.inputTokens;
+  return { inputTokens, cachedInputTokens: b.cachedInputTokens, outputTokens: b.outputTokens };
+}
+
+/** 由归一后的回合差值生成 UsageInfo；totalTokens 用本回合真实合计，
+ *  不再沿用 `last` 单次调用的 totalTokens。 */
+function usageFromBreakdown(b: UsageBreakdown, last: UsageInfo | undefined, apiCalls: number): UsageInfo {
+  const n = normalizeBreakdown(b);
+  return {
+    ...last,
+    inputTokens: n.inputTokens,
+    cachedInputTokens: n.cachedInputTokens,
+    outputTokens: n.outputTokens,
+    totalTokens: n.inputTokens + n.outputTokens,
+    apiCalls: apiCalls || undefined,
   };
 }
 

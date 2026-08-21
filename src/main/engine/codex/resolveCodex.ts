@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { SpawnSpec } from '../kimi/resolveKimi';
+import { newestNpmPackage } from '../npmGlobal';
 
 export interface CodexSpawnSpec extends SpawnSpec {
   /** npm 托管包根（…/@openai/codex）— 直启 vendor exe 时回写 env，与 codex.js 启动器行为对齐。 */
@@ -35,20 +36,29 @@ function resolveVendorExe(entry: string): { exe: string; managedRoot: string } |
 }
 
 export function resolveCodexCli(extraArgs: string[], explicitEntry?: string): CodexSpawnSpec {
-  const candidates = [
-    explicitEntry,
-    process.env.APPDATA
-      ? join(process.env.APPDATA, 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js')
-      : undefined,
-  ].filter((p): p is string => !!p);
-
-  for (const entry of candidates) {
-    if (!existsSync(entry)) continue;
-    const vendor = resolveVendorExe(entry);
+  const explicit = explicitEntry?.trim();
+  if (explicit && existsSync(explicit)) {
+    const vendor = resolveVendorExe(explicit);
     if (vendor) {
       return { command: vendor.exe, args: extraArgs, label: vendor.exe, managedRoot: vendor.managedRoot };
     }
-    return { command: process.execPath, args: [entry, ...extraArgs], label: `node ${entry}` };
+    return { command: process.execPath, args: [explicit, ...extraArgs], label: `node ${explicit}` };
+  }
+
+  // Pick the highest-version global npm install across every known npm root.
+  const managed = newestNpmPackage('@openai/codex');
+  const entry = managed ? join(managed.packageRoot, 'bin', 'codex.js') : undefined;
+  if (entry && existsSync(entry)) {
+    const vendor = resolveVendorExe(entry);
+    if (vendor) {
+      return {
+        command: vendor.exe,
+        args: extraArgs,
+        label: `${vendor.exe} (${managed!.version})`,
+        managedRoot: vendor.managedRoot,
+      };
+    }
+    return { command: process.execPath, args: [entry, ...extraArgs], label: `node ${entry} (${managed!.version})` };
   }
   return { command: 'codex', args: extraArgs, label: 'codex (PATH)', shell: true };
 }

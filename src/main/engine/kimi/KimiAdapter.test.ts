@@ -100,6 +100,24 @@ describe('KimiAdapter ACP 后台任务降级嗅探', () => {
     await adapter.dispose();
   });
 
+  it('turn.ended 按 1 + 去重工具调用数估算 apiCalls（ACP 无逐调用信号）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate(toolCall({}));
+        as.onSessionUpdate(toolCall({ toolCallId: 'tc-2' }));
+        as.onSessionUpdate(toolCall({})); // 同 id 更新，不重复计
+        return { stopReason: 'end_turn' };
+      },
+    };
+    await adapter.prompt('hi');
+    const ended = events.find((e) => e.type === 'turn.ended') as
+      | { usage?: { apiCalls?: number; apiCallsEstimated?: boolean } }
+      | undefined;
+    expect(ended?.usage).toMatchObject({ apiCalls: 3, apiCallsEstimated: true });
+    await adapter.dispose();
+  });
+
   it('reset 归零并广播（引擎重启自愈点）', () => {
     const { as, events } = makeAdapter();
     as.onSessionUpdate(toolCall({ rawInput: { run_in_background: true } }));

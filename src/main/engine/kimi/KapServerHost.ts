@@ -22,6 +22,7 @@ import type { KapDetection } from '@shared/types';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
+import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 
 const READY_TIMEOUT_MS = 30_000;
@@ -90,22 +91,10 @@ function readServerToken(home: string): string | undefined {
  */
 export function detectKap(explicitHome?: string): KapDetection {
   const home = kimiHomeOf(explicitHome);
-  const entry = process.env.APPDATA
-    ? join(process.env.APPDATA, 'npm', 'node_modules', '@moonshot-ai', 'kimi-code', 'dist', 'main.mjs')
-    : undefined;
+  const managed = newestNpmPackage('@moonshot-ai/kimi-code');
+  const entry = managed ? join(managed.packageRoot, 'dist', 'main.mjs') : undefined;
   const installed = !!entry && existsSync(entry);
-  let version: string | undefined;
-  if (installed && entry) {
-    try {
-      const pkg = JSON.parse(
-        readFileSync(join(entry, '..', '..', 'package.json'), 'utf8'),
-      ) as { version?: string };
-      version = pkg.version;
-    } catch {
-      /* 版本读不到不阻断 */
-    }
-  }
-  return { installed, version, running: !!scanLiveInstance(home) };
+  return { installed, version: installed ? managed?.version : undefined, running: !!scanLiveInstance(home) };
 }
 
 export class KapServerHost {

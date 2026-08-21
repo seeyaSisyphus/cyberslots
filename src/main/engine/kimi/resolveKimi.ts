@@ -10,6 +10,8 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { newestNpmPackage } from '../npmGlobal';
+
 export interface SpawnSpec {
   command: string;
   args: string[];
@@ -22,17 +24,17 @@ export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): Spa
   // ELECTRON_RUN_AS_NODE lets the Electron binary act as plain Node for
   // child entrypoints; process.execPath works both in dev (node) and
   // packaged (electron.exe) contexts.
-  const candidates = [
-    explicitEntry,
-    process.env.APPDATA
-      ? join(process.env.APPDATA, 'npm', 'node_modules', '@moonshot-ai', 'kimi-code', 'dist', 'main.mjs')
-      : undefined,
-  ].filter((p): p is string => !!p);
+  const explicit = explicitEntry?.trim();
+  if (explicit && existsSync(explicit)) {
+    return { command: process.execPath, args: [explicit, ...extraArgs], label: `node ${explicit}` };
+  }
 
-  for (const entry of candidates) {
-    if (existsSync(entry)) {
-      return { command: process.execPath, args: [entry, ...extraArgs], label: `node ${entry}` };
-    }
+  // Pick the highest-version global npm install across every known npm root
+  // (%APPDATA%\npm, %LOCALAPPDATA%\nodejs, %ProgramFiles%\nodejs, PATH…).
+  const managed = newestNpmPackage('@moonshot-ai/kimi-code');
+  const entry = managed ? join(managed.packageRoot, 'dist', 'main.mjs') : undefined;
+  if (entry && existsSync(entry)) {
+    return { command: process.execPath, args: [entry, ...extraArgs], label: `node ${entry} (${managed!.version})` };
   }
   // Last resort — PATH shim via shell (works when npm bin dir is on PATH).
   return { command: 'kimi', args: extraArgs, label: 'kimi (PATH)', shell: true };

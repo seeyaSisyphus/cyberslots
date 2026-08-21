@@ -26,6 +26,16 @@ describe('normalizeTurnUsage', () => {
     expect(normalizeTurnUsage(u)).toMatchObject({ calls: 3, estimatedCalls: true });
   });
 
+  it('omp/antigravity 原始语义（inputTokens 不含缓存）→ input 归一为 raw + cached', () => {
+    const u: UsageInfo = { inputTokens: 8669, outputTokens: 656, cachedInputTokens: 88320 };
+    expect(normalizeTurnUsage(u)).toMatchObject({ input: 96989, cached: 88320, output: 656 });
+  });
+
+  it('codex 语义（inputTokens 已含缓存）→ 不重复累加', () => {
+    const u: UsageInfo = { inputTokens: 1000, outputTokens: 120, cachedInputTokens: 300 };
+    expect(normalizeTurnUsage(u)).toMatchObject({ input: 1000, cached: 300, output: 120 });
+  });
+
   it('approx 行（字符估算）剔除不入统计', () => {
     expect(normalizeTurnUsage({ outputTokens: 120, approx: true })).toBeNull();
   });
