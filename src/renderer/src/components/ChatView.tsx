@@ -55,6 +55,24 @@ import { Tip } from './Tip';
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
 
+// ── 切会话滚动位置记忆 ──────────────────────────────────────
+// 模块级 LRU Map：记住每个会话离开时的滚动位置，切回时恢复。
+// 只保留最近 50 个会话的位置，防止内存无限增长。
+const SCROLL_CACHE_MAX = 50;
+interface ScrollSnapshot { ratio: number; wasAtBottom: boolean }
+const scrollCache = new Map<string, ScrollSnapshot>();
+function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
+  const maxScroll = el.scrollHeight - el.clientHeight;
+  const ratio = maxScroll > 0 ? el.scrollTop / maxScroll : 1;
+  scrollCache.delete(id); // 重新插入以刷新 insertion order（LRU）
+  scrollCache.set(id, { ratio, wasAtBottom: atBottom });
+  // 淘汰最旧条目
+  if (scrollCache.size > SCROLL_CACHE_MAX) {
+    const oldest = scrollCache.keys().next().value!;
+    scrollCache.delete(oldest);
+  }
+}
+
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -150,12 +168,42 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     setWorkspaceDialog(null);
   }, [sessionId]);
 
+  // ── 切会话时恢复滚动位置 ──
+  // 位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
+  // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
   // 切会话时复位贴底状态 — 组件实例跨会话复用，避免上个会话的离底状态泄漏到新会话。
   // switchGuard 短暂屏蔽 onScroll 对 stickToBottom 的置 false：切会话后消息列表
   // 重渲染期间 scrollHeight 分帧变化，程序化设 scrollTop 触发的 onScroll 可能在
   // 中间帧误判 near=false，之后 ResizeObserver 不再贴底 → 最终停在中间位置。
   const switchGuard = useRef(false);
   useEffect(() => {
+    // 恢复新会话的滚动位置
+    const cached = scrollCache.get(sessionId);
+    if (cached && !cached.wasAtBottom) {
+      // 之前不在底部 → 恢复比例位置
+      stickToBottom.current = false;
+      setAtBottom(false);
+      switchGuard.current = true;
+      const el = scrollRef.current;
+      if (el) {
+        const maxScroll = el.scrollHeight - el.clientHeight;
+        el.scrollTop = cached.ratio * maxScroll;
+      }
+      // 500ms 后二次校准：水合期间 scrollHeight 可能分帧变化，
+      // 首帧恢复的绝对值在内容完全渲染后可能偏移。
+      const ratio = cached.ratio;
+      const timer = setTimeout(() => {
+        switchGuard.current = false;
+        const el2 = scrollRef.current;
+        if (el2 && !stickToBottom.current) {
+          const maxScroll2 = el2.scrollHeight - el2.clientHeight;
+          el2.scrollTop = ratio * maxScroll2;
+        }
+      }, 500);
+      return () => clearTimeout(timer);
+    }
+
+    // 无缓存 / 之前贴底 → 走原有贴底逻辑
     stickToBottom.current = true;
     setAtBottom(true);
     switchGuard.current = true;
@@ -297,6 +345,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     if (!near && switchGuard.current) return;
     stickToBottom.current = near;
     setAtBottom(near);
+    // 实时保存当前会话的滚动位置到 LRU 缓存，供切回时恢复。
+    // 不在 sessionId effect 里保存——effect 执行时 DOM 已是新会话内容，读到的是垃圾值。
+    saveScrollPos(sessionId, el, near);
   };
 
   const scrollToBottom = (): void => {
