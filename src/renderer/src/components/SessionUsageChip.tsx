@@ -10,12 +10,16 @@
  * 费用经 IPC 从主进程查询（含缓存的高峰/错峰分段计费）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
-import { EMPTY_SESSION_USAGE, summarizeMessages } from '@shared/usageSummary';
+import {
+  EMPTY_SESSION_USAGE,
+  summarizeMessages,
+  type SessionUsageSummary,
+} from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
-import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { MENU_SWAP_MS, useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useT } from '../i18n';
 import { fmtCost, fmtInt, fmtShort } from './UsageQuota';
 import { RollingNumber } from './RollingNumber';
@@ -23,6 +27,17 @@ import type { SessionUsageCost } from '@shared/types';
 
 /** 回合完成后明细卡自动停留时长（ms）。 */
 const AUTO_POP_MS = 20_000;
+
+/** 数字滚动等浮层 pop-in 结束再起滚（160ms 入场 + 40ms 余量）。 */
+const ROLL_START_DELAY_MS = MENU_SWAP_MS + 40;
+
+/** 回合完成弹卡时的滚动起点：上一回合累计值 + 当时已显示的费用。 */
+interface UsageRollFrom {
+  summary: SessionUsageSummary | null;
+  cost: SessionUsageCost | null;
+}
+
+const EMPTY_ROLL_FROM: UsageRollFrom = { summary: null, cost: null };
 
 /** 性能行的紧凑时长：1m43s / 43s（与 Claude Code 用量展示同形）。 */
 function fmtDurationCompact(ms: number): string {
@@ -68,6 +83,8 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const openTimer = useRef(0);
   const closeTimer = useRef(0);
   const prevRef = useRef<{ sid: string; turns: number } | null>(null);
+  const prevSummaryRef = useRef<SessionUsageSummary | null>(null);
+  const [rollFrom, setRollFrom] = useState<UsageRollFrom>(EMPTY_ROLL_FROM);
 
   // 预估费用：主进程按 turn_end 行计算（含高峰/错峰分段、CNY 折算），
   // 回合结束时重新拉取。
@@ -79,11 +96,30 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
       .catch(() => undefined);
   }, [sessionId]);
 
-  // 会话切换时清空旧费用。
+  // 会话切换时清空旧费用与上一份滚动起点。
   useEffect(() => {
     setCost(null);
+    setRollFrom(EMPTY_ROLL_FROM);
     fetchCost();
   }, [sessionId, fetchCost]);
+
+  // 右侧 dock 展开/折叠（含网页调试模式拉宽）或左侧会话侧栏折叠都会平移
+  // 顶栏 chip，浮层 fixed 锚点随即失效错位——直接收起小窗，等用户重新悬浮
+  // 再按新位置弹出。
+  const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
+  const panelOpen = useChatStore((s) => s.rightPanels[sessionId]?.open ?? false);
+  const dockFocus = useChatStore((s) => s.dockFocus);
+  useEffect(() => {
+    setOpen(false);
+  }, [panelOpen, dockFocus, sidebarCollapsed]);
+
+  // 收起一开始就清掉滚动起点：pop-out 期间 useMenuAnimation 会先卸载再
+  // 以 leaving 态重挂浮层，若此时仍带 fromText，金额会从旧值重播滚动，
+  // 视觉上就是「收起时金额又滚回变小了」。用 layout effect 保证在
+  // pop-out 重挂帧之前清空，展开/收起都显示当前值。
+  useLayoutEffect(() => {
+    if (!open) setRollFrom(EMPTY_ROLL_FROM);
+  }, [open]);
 
   useEffect(
     () => () => {
@@ -106,7 +142,9 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   useEffect(() => {
     if (!hydrated) return;
     const prev = prevRef.current;
+    const prevSummary = prevSummaryRef.current;
     prevRef.current = { sid: sessionId, turns: summary.turns };
+    prevSummaryRef.current = summary;
     if (!prev || prev.sid !== sessionId || summary.turns <= prev.turns) return;
     // 回合结束时刷新费用。
     fetchCost();
@@ -114,9 +152,11 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     const st = useChatStore.getState();
     if (st.usageOpen || st.settingsOpen || st.archivedOpen || st.cronOpen) return;
     if (!document.hasFocus()) return;
+    // 记录上一回合累计值与旧费用：浮层里的数字从旧值滚到新值（而非挂载即终值）。
+    setRollFrom({ summary: prevSummary, cost });
     setOpen(true);
     scheduleClose(AUTO_POP_MS);
-  }, [summary, sessionId, hydrated, fetchCost]);
+  }, [summary, sessionId, hydrated, fetchCost, cost]);
 
   const onEnter = (): void => {
     hovering.current = true;
@@ -147,11 +187,48 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
 
   const hasCost = cost != null && (cost.costUsd > 0 || cost.costPartial);
 
-  const row = (label: string, value: string): JSX.Element => (
+  // 回合完成自动弹卡时，把上一回合的格式化结果作为各数字行的滚动起点。
+  const prev = rollFrom.summary;
+  const prevCost = rollFrom.cost;
+  const costText = hasCost
+    ? `${cost.costPartial ? '≥ ' : ''}${fmtCost(cost.costUsd, currency, cnyRate)}`
+    : '';
+  const prevCostText =
+    prevCost != null && (prevCost.costUsd > 0 || prevCost.costPartial)
+      ? `${prevCost.costPartial ? '≥ ' : ''}${fmtCost(prevCost.costUsd, currency, cnyRate)}`
+      : undefined;
+  const prevCountable = prev != null && prev.countableTurns > 0;
+  const fromValues = {
+    requests: prevCountable ? fmtInt(prev.calls) : undefined,
+    input: prevCountable ? fmtShort(prev.input, lang) : undefined,
+    fresh: prevCountable ? fmtShort(Math.max(0, prev.input - prev.cached), lang) : undefined,
+    output: prevCountable ? fmtShort(prev.output, lang) : undefined,
+    cacheRate:
+      prevCountable && prev.input > 0
+        ? `${((prev.cached / prev.input) * 100).toFixed(1)}%`
+        : undefined,
+    llm: prevCountable && prev.llmMs > 0 ? fmtDurationCompact(prev.llmMs) : undefined,
+    tool: prevCountable && prev.toolMs > 0 ? fmtDurationCompact(prev.toolMs) : undefined,
+    firstTokenAvg:
+      prevCountable && prev.firstTokenAvgMs != null
+        ? fmtSecondsCompact(prev.firstTokenAvgMs)
+        : undefined,
+    tokensPerSec:
+      prevCountable && prev.tokensPerSec != null
+        ? `${Math.round(prev.tokensPerSec)} tok/s`
+        : undefined,
+  };
+
+  const row = (label: string, value: string, fromValue?: string): JSX.Element => (
     <div className="flex items-center justify-between text-[11.5px] leading-6">
       <span className="text-ink-faint">{label}</span>
       <span className="font-medium tabular-nums text-ink">
-        <RollingNumber key={sessionId} text={value} />
+        <RollingNumber
+          key={sessionId}
+          text={value}
+          fromText={fromValue}
+          startDelayMs={ROLL_START_DELAY_MS}
+        />
       </span>
     </div>
   );
@@ -166,7 +243,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
         {noData ? (
           <span className="font-mono">—</span>
         ) : (
-          <RollingNumber key={sessionId} text={fmtShort(total, lang)} />
+          <RollingNumber key={sessionId} text={fmtShort(total, lang)} startDelayMs={ROLL_START_DELAY_MS} />
         )}
       </button>
       {menuOpen &&
@@ -179,11 +256,11 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
             onMouseLeave={onLeave}
           >
             <div className="mb-2 text-[11px] font-semibold text-ink">{t('sessUsageTitle')}</div>
-            {row(t('sessUsageRequests'), noData ? '—' : fmtInt(summary.calls))}
-            {row(`↑ ${t('usageColInput')}`, noData ? '—' : fmtShort(summary.input, lang))}
-            {row(t('usageColFreshInput'), noData ? '—' : fmtShort(fresh, lang))}
-            {row(`↓ ${t('usageColOutput')}`, noData ? '—' : fmtShort(summary.output, lang))}
-            {row(t('usageColCacheRate'), cacheRate)}
+            {row(t('sessUsageRequests'), noData ? '—' : fmtInt(summary.calls), fromValues.requests)}
+            {row(`↑ ${t('usageColInput')}`, noData ? '—' : fmtShort(summary.input, lang), fromValues.input)}
+            {row(t('usageColFreshInput'), noData ? '—' : fmtShort(fresh, lang), fromValues.fresh)}
+            {row(`↓ ${t('usageColOutput')}`, noData ? '—' : fmtShort(summary.output, lang), fromValues.output)}
+            {row(t('usageColCacheRate'), cacheRate, fromValues.cacheRate)}
             {noData ? (
               <div className="mt-2 border-t border-line pt-2 text-[10.5px] leading-4 text-ink-faint">
                 {t('sessUsageNoData')}
@@ -194,14 +271,14 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                   <div className="mt-2 border-t border-line pt-2">
                     {hasTiming && (
                       <>
-                        {row('LLM', fmtDurationCompact(summary.llmMs))}
-                        {row(t('sessUsageToolTime'), fmtDurationCompact(summary.toolMs))}
+                        {row('LLM', fmtDurationCompact(summary.llmMs), fromValues.llm)}
+                        {row(t('sessUsageToolTime'), fmtDurationCompact(summary.toolMs), fromValues.tool)}
                       </>
                     )}
                     {hasLatency && (
                       <>
-                        {row(t('sessUsageFirstTokenAvg'), firstTokenAvg)}
-                        {tokensPerSec && row(t('sessUsageTokPerSec'), tokensPerSec)}
+                        {row(t('sessUsageFirstTokenAvg'), firstTokenAvg, fromValues.firstTokenAvg)}
+                        {tokensPerSec && row(t('sessUsageTokPerSec'), tokensPerSec, fromValues.tokensPerSec)}
                       </>
                     )}
                   </div>
@@ -213,7 +290,9 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                       <span className="font-medium tabular-nums text-accent">
                         <RollingNumber
                           key={sessionId}
-                          text={`${cost.costPartial ? '≥ ' : ''}${fmtCost(cost.costUsd, currency, cnyRate)}`}
+                          text={costText}
+                          fromText={prevCostText}
+                          startDelayMs={ROLL_START_DELAY_MS}
                         />
                       </span>
                     </div>
