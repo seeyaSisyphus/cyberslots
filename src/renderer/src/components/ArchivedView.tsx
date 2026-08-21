@@ -8,7 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArchiveRestore, CalendarX2, Check, Folder, Layers, MessageCircle, Search, Trash2, X } from 'lucide-react';
+import { Archive, ArchiveRestore, CalendarX2, Check, Eye, Folder, Layers, MessageCircle, Search, Trash2, X } from 'lucide-react';
 
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -37,35 +37,75 @@ export default function ArchivedView(): JSX.Element | null {
   // 标题过滤（客户端子串匹配，与分组同源）：内容搜索走侧栏全局搜索
   // （Ctrl+F），主进程 search() 本就不排除归档会话，这里不重复造轮子。
   const [query, setQuery] = useState('');
-  const q = query.trim().toLowerCase();
-  const filtered = useMemo(
-    () => (q ? archived.filter((s) => s.title.toLowerCase().includes(q)) : archived),
-    [archived, q],
-  );
-  const groups = useMemo(() => groupArchived(filtered, workspaces), [filtered, workspaces]);
   // 按天清理：手动触发（无自动删除——归档的承诺是「数据全保留」）。
   // days 默认 30；cutoff 以 updatedAt（最近活跃）为准。
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  // 预览模式：列表只看「将被删除的会话」，搜索在此子集内继续 AND 过滤；
+  // 但实际删除范围始终是 matchCount 全集，搜索词不会缩小删除范围。
+  const [preview, setPreview] = useState(false);
+  // 二次确认弹窗（方案 A：物理删除，不可撤销，无 undo）。
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [confirmCount, setConfirmCount] = useState(0);
   const [days, setDays] = useState(30);
   const [cleaning, setCleaning] = useState(false);
-  const [cleaned, setCleaned] = useState<number | null>(null);
-  const matchCount = useMemo(
-    () => archived.filter((s) => s.updatedAt < Date.now() - days * 86_400_000).length,
-    [archived, days],
+  const [cleanupResult, setCleanupResult] = useState<{ deleted: number; failed: number } | null>(null);
+  // Soft keep-alive：组件本身常驻在 App 树里，关闭弹窗只是 return null，
+  // 所有 useState 都还在。这里额外保存列表滚动位置，重开时恢复。
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const savedScrollTop = useRef(0);
+
+  const cutoff = Date.now() - days * 86_400_000;
+  const cleanupMatches = useMemo(
+    () => archived.filter((s) => s.updatedAt < cutoff),
+    [archived, cutoff],
   );
-  // 每次重新打开弹窗时复位搜索/清理面板，避免残留过滤让人以为列表缺数据。
+  const matchCount = cleanupMatches.length;
+  const q = query.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    const base = preview ? cleanupMatches : archived;
+    return q ? base.filter((s) => s.title.toLowerCase().includes(q)) : base;
+  }, [archived, cleanupMatches, preview, q]);
+  const groups = useMemo(() => groupArchived(filtered, workspaces), [filtered, workspaces]);
+  // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
+  // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
+  // 重开时突然弹出一个旧确认框。
   useEffect(() => {
     if (open) {
-      setQuery('');
-      setCleanupOpen(false);
-      setCleaned(null);
+      // 列表 DOM 已重新挂载，恢复上次滚动位置（soft keep-alive）。
+      const el = listRef.current;
+      if (el) el.scrollTop = savedScrollTop.current;
+    } else {
+      if (listRef.current) savedScrollTop.current = listRef.current.scrollTop;
+      setConfirmOpen(false);
     }
   }, [open]);
-  useEscClose(open, () => useChatStore.setState({ archivedOpen: false }));
+
+  // 编辑/输入类弹窗策略：归档弹窗禁止 click-outside 关闭，只允许
+  // 关闭按钮或 Esc。删除进行中连 Esc/关闭按钮也一并拦截。
+  const closeModal = (): void => {
+    if (cleaning) return;
+    useChatStore.setState({ archivedOpen: false });
+  };
+  const close = (): void => {
+    if (cleaning) return;
+    if (confirmOpen) {
+      setConfirmOpen(false);
+      return;
+    }
+    closeModal();
+  };
+  useEscClose(open, close);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+  const confirmTransition = useOverlayTransition(confirmOpen, MODAL_DURATION);
 
   if (!mounted) return null;
-  const close = (): void => useChatStore.setState({ archivedOpen: false });
+
+  const openConfirm = (): void => {
+    if (cleaning || matchCount === 0) return;
+    setCleanupResult(null);
+    setConfirmCount(matchCount);
+    setConfirmOpen(true);
+  };
 
   /** 一键清空全部已归档 —— 取全量快照重过滤，逐条走 store 删除（与逐行删同路径）。 */
   const clearAll = async (): Promise<void> => {
@@ -78,191 +118,349 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-  /** 清理 N 天前的归档会话 —— 与 clearAll 同路径（快照重过滤 + 逐条 store 删除）。 */
+  /** 清理 N 天前的归档会话 —— 物理删除，逐条执行；失败项汇总后可重试剩余。
+   *  loading（删除中）保持到整个删除流程结束（全部成功/全部失败/部分失败），
+   *  中途不允许关闭弹窗或 Esc 中断。 */
   const runCleanup = async (): Promise<void> => {
+    if (cleaning) return;
     setCleaning(true);
+    setCleanupResult(null);
+    // 重试时确认弹窗标题同步到剩余数量；首次执行 matchCount 与 confirmCount 一致。
+    setConfirmCount(matchCount);
+    let deleted = 0;
     try {
-      const cutoff = Date.now() - days * 86_400_000;
-      const list = useChatStore.getState().sessions.filter((s) => s.archived && s.updatedAt < cutoff);
-      for (const s of list) await useChatStore.getState().deleteSession(s.id);
-      setCleaned(list.length);
+      const deadline = Date.now() - days * 86_400_000;
+      const list = useChatStore.getState().sessions.filter((s) => s.archived && s.updatedAt < deadline);
+      for (const s of list) {
+        try {
+          await useChatStore.getState().deleteSession(s.id);
+          deleted += 1;
+        } catch {
+          // deleteSession 内部已落 rlog；这里继续删除剩余项，最后统一汇总失败。
+        }
+      }
+      const failed = list.length - deleted;
+      setCleanupResult({ deleted, failed });
+      if (failed === 0) {
+        setPreview(false);
+        setConfirmOpen(false);
+      } else {
+        // 保留弹窗展示失败明细；标题数量同步为剩余可重试项。
+        setConfirmCount(failed);
+      }
     } finally {
       setCleaning(false);
     }
   };
 
-  return createPortal(
-    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={close}>
-      {/* 固定 80vh 高（不用 max-h）——搜索/过滤时结果数变化不再引起弹窗高度跳动；
-          列表区 flex-1 吸收剩余空间自行滚动。 */}
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
-      >
-        <div className="flex items-center justify-between px-5 pb-1 pt-4">
-          <span className="flex items-center gap-2 text-sm font-semibold">
-            <Archive size={15} /> {t('archivedTitle')}
-            {archived.length > 0 && <span className="text-[11px] font-normal text-ink-faint">{archived.length}</span>}
-          </span>
-          <span className="flex items-center gap-1">
-            {archived.length > 0 && (
-              <>
-                <ConfirmTrashButton
-                  label={t('archivedClearAll')}
-                  title={t('archivedClearAll')}
-                  confirmTitle={t('confirmDelete')}
-                  busy={clearingAll}
-                  onConfirm={() => void clearAll()}
-                />
-                <Tip content={t('archivedCleanup')}>
-                  <button
-                    onClick={() => {
-                      setCleanupOpen(!cleanupOpen);
-                      setCleaned(null);
-                    }}
-                    className={`rounded-md p-1 transition hover:bg-bg-hover ${cleanupOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
-                  >
-                    <CalendarX2 size={15} />
-                  </button>
-                </Tip>
-              </>
-            )}
-            <button onClick={close} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
-              <X size={16} />
-            </button>
-          </span>
-        </div>
-        <div className="px-5 pb-2 text-[11.5px] leading-5 text-ink-faint">{t('archivedHint')}</div>
-
-        {archived.length > 0 && (
-          <div className="px-5 pb-2">
-            <div className="flex items-center gap-2 rounded-lg bg-bg-input px-2.5 py-1.5">
-              <Search size={13} className="shrink-0 self-center text-ink-faint" />
-              <input
-                autoFocus
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  // 有关键词时 Esc 先清空过滤（阻止冒泡，以免直接关掉整个弹窗）。
-                  if (e.key === 'Escape' && query) {
-                    e.stopPropagation();
-                    setQuery('');
-                  }
-                }}
-                placeholder={t('searchPlaceholder')}
-                className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-faint"
-              />
-              {query && (
+  return (
+    <>
+      {createPortal(
+        <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+          {/* 固定 80vh 高（不用 max-h）——搜索/过滤时结果数变化不再引起弹窗高度跳动；
+              列表区 flex-1 吸收剩余空间自行滚动。
+              编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
+          <div
+            className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+          >
+            <div className="flex items-center justify-between px-5 pb-1 pt-4">
+              <span className="flex items-center gap-2 text-sm font-semibold">
+                <Archive size={15} /> {t('archivedTitle')}
+                {archived.length > 0 && <span className="text-[11px] font-normal text-ink-faint">{archived.length}</span>}
+              </span>
+              <span className="flex items-center gap-1">
+                {archived.length > 0 && (
+                  <>
+                    <ConfirmTrashButton
+                      label={t('archivedClearAll')}
+                      title={t('archivedClearAll')}
+                      confirmTitle={t('confirmDelete')}
+                      busy={clearingAll}
+                      onConfirm={() => void clearAll()}
+                    />
+                    <Tip content={t('archivedCleanup')}>
+                      <button
+                        onClick={() => {
+                          setCleanupOpen(!cleanupOpen);
+                          setCleanupResult(null);
+                          if (cleanupOpen) setPreview(false);
+                        }}
+                        className={`rounded-md p-1 transition hover:bg-bg-hover ${cleanupOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
+                      >
+                        <CalendarX2 size={15} />
+                      </button>
+                    </Tip>
+                  </>
+                )}
                 <button
-                  onClick={() => setQuery('')}
-                  className="shrink-0 self-center rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                  onClick={closeModal}
+                  disabled={cleaning}
+                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                 >
-                  <X size={12} />
+                  <X size={16} />
                 </button>
+              </span>
+            </div>
+            <div className="px-5 pb-2 text-[11.5px] leading-5 text-ink-faint">{t('archivedHint')}</div>
+
+            {archived.length > 0 && (
+              <div className="px-5 pb-2">
+                <div className="flex items-center gap-2 rounded-lg bg-bg-input px-2.5 py-1.5">
+                  <Search size={13} className="shrink-0 self-center text-ink-faint" />
+                  <input
+                    autoFocus
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      // 有关键词时 Esc 先清空过滤（阻止冒泡，以免直接关掉整个弹窗）。
+                      if (e.key === 'Escape' && query) {
+                        e.stopPropagation();
+                        setQuery('');
+                      }
+                    }}
+                    placeholder={preview ? t('archivedCleanupSearch') : t('searchPlaceholder')}
+                    className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-soft"
+                  />
+                  {query && (
+                    <button
+                      onClick={() => setQuery('')}
+                      className="shrink-0 self-center rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {archived.length > 0 && (
+              <CollapsibleGroup expanded={cleanupOpen}>
+                {/* 行内混排对齐（规范配方）：行内容高定死 24px —— 输入框 h-[24px]、
+                    删除按钮内在高 ≈24px（py-1 + 11px 文字）；文本 spans 一律
+                    leading-[24px] 让文本盒填满行（最高项不是文字时必须显式行高，
+                    否则 baseline 文本组顶格打包、self-center 控件居中，二者错位）。
+                    非文本项（输入框 / 按钮wrapper）挂 self-center。 */}
+                <div className="flex items-baseline gap-1.5 px-5 pb-1 text-[11.5px] text-ink-soft">
+                  <span className="shrink-0 leading-[24px]">{t('archivedCleanupPrefix')}</span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={days}
+                    onChange={(e) => {
+                      setDays(Math.max(1, Math.floor(Number(e.target.value)) || 30));
+                      setCleanupResult(null);
+                    }}
+                    className="h-[24px] w-14 shrink-0 self-center rounded-md border border-line bg-bg-input px-1.5 text-center text-[11.5px] tabular-nums leading-none text-ink outline-none"
+                  />
+                  <span className="shrink-0 leading-[24px]">{t('archivedCleanupSuffix')}</span>
+                  <span className="min-w-0 flex-1 truncate text-right leading-[24px] text-ink-faint">
+                    {cleanupResult !== null
+                      ? t('archivedCleanupDone', { n: cleanupResult.deleted })
+                      : t('archivedCleanupMatch', { n: matchCount })}
+                  </span>
+                  {cleanupResult === null && matchCount > 0 && (
+                    <button
+                      onClick={openConfirm}
+                      disabled={cleaning}
+                      className="flex h-[24px] shrink-0 items-center gap-1 self-center rounded-md px-1.5 py-1 text-[11px] text-ink-faint transition hover:bg-bg-active hover:text-err disabled:opacity-50"
+                    >
+                      <Trash2 size={14} />
+                      <span>{t('archivedCleanupRun')}</span>
+                    </button>
+                  )}
+                </div>
+                {cleanupResult?.failed ? (
+                  <div className="flex items-center gap-2 px-5 pb-2">
+                    <span className="min-w-0 flex-1 truncate text-[11px] leading-4 text-err">
+                      {t('archivedCleanupFailedPartial', { deleted: cleanupResult.deleted, failed: cleanupResult.failed })}
+                    </span>
+                    <button
+                      onClick={openConfirm}
+                      disabled={cleaning || matchCount === 0}
+                      className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-err transition hover:bg-bg-active disabled:opacity-50"
+                    >
+                      {t('archivedCleanupRetry', { n: matchCount })}
+                    </button>
+                  </div>
+                ) : cleanupResult === null && matchCount > 0 && !preview && !cleaning ? (
+                  <div className="px-5 pb-2">
+                    <button
+                      onClick={() => setPreview(true)}
+                      className="flex h-[24px] items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-accent transition hover:bg-bg-hover"
+                    >
+                      <Eye size={13} />
+                      {t('archivedCleanupPreview', { n: matchCount })}
+                    </button>
+                  </div>
+                ) : null}
+              </CollapsibleGroup>
+            )}
+
+            {archived.length > 0 && preview && (
+              <div className="mx-5 mb-2 rounded-lg border border-warn/30 bg-warn/10 px-3 py-2">
+                <div className="flex items-center gap-1.5">
+                  <CalendarX2 size={13} className="shrink-0 text-warn" />
+                  <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-warn">
+                    {matchCount > 0
+                      ? t('archivedCleanupPreviewTitle', { n: matchCount })
+                      : t('archivedCleanupPreviewEmpty', { n: days })}
+                  </span>
+                  <button
+                    onClick={() => setPreview(false)}
+                    className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-warn transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    {t('archivedCleanupPreviewExit')}
+                  </button>
+                </div>
+                {matchCount > 0 && (
+                  <>
+                    <div className="mt-1 text-[11px] leading-4 text-ink-soft">
+                      {t('archivedCleanupCutoff', { cutoff: formatCutoff(cutoff) })}
+                    </div>
+                    {q && filtered.length !== matchCount && (
+                      <div className="mt-0.5 text-[11px] leading-4 text-ink-soft">
+                        {t('archivedCleanupPreviewFiltered', { shown: filtered.length, total: matchCount })}
+                      </div>
+                    )}
+                    <div className="mt-1 text-[11px] leading-4 text-ink-faint">
+                      {t('archivedCleanupScope', { n: matchCount })}
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
+            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+              {archived.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('archivedEmpty')}</div>
+              ) : preview && cleanupMatches.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-ui text-ink-faint">
+                  {t('archivedCleanupPreviewEmpty', { n: days })}
+                </div>
+              ) : filtered.length === 0 ? (
+                <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
+              ) : (
+                <>
+                  {groups.workspaces.map(({ workspace, sessions: list }) => (
+                    <GroupBlock
+                      key={workspace.id}
+                      icon={<Layers size={12} />}
+                      label={workspace.name}
+                      hint={t('workspaces')}
+                      sessions={list}
+                      collect={() =>
+                        useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
+                      }
+                      onOpen={closeModal}
+                    />
+                  ))}
+                  {groups.projects.map(({ cwd, name, sessions: list }) => (
+                    <GroupBlock
+                      key={cwd}
+                      icon={<Folder size={12} />}
+                      label={name}
+                      hint={cwd}
+                      sessions={list}
+                      collect={() => {
+                        // 谓词与 groupArchived 的项目分组规则一致：无 workspaceId
+                        // 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员。
+                        const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
+                        return useChatStore
+                          .getState()
+                          .sessions.filter(
+                            (s) =>
+                              s.archived && s.chatMode === 'work' && s.cwd === cwd && (!s.workspaceId || !wsIds.has(s.workspaceId)),
+                          );
+                      }}
+                      onOpen={closeModal}
+                    />
+                  ))}
+                  {groups.chats.length > 0 && (
+                    <GroupBlock
+                      icon={<MessageCircle size={12} />}
+                      label={t('chats')}
+                      sessions={groups.chats}
+                      collect={() => {
+                        const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
+                        return useChatStore
+                          .getState()
+                          .sessions.filter((s) => s.archived && s.chatMode !== 'work' && !(s.workspaceId && wsIds.has(s.workspaceId)));
+                      }}
+                      onOpen={closeModal}
+                    />
+                  )}
+                </>
               )}
             </div>
           </div>
-        )}
-
-        {archived.length > 0 && (
-          <CollapsibleGroup expanded={cleanupOpen}>
-            {/* 行内混排对齐（规范配方）：行内容高定死 24px —— 输入框 h-[24px]、
-                删除按钮内在高 ≈24px（py-1 + 11px 文字）；文本 spans 一律
-                leading-[24px] 让文本盒填满行（最高项不是文字时必须显式行高，
-                否则 baseline 文本组顶格打包、self-center 控件居中，二者错位）。
-                非文本项（输入框 / 按钮wrapper）挂 self-center。 */}
-            <div className="flex items-baseline gap-1.5 px-5 pb-2 text-[11.5px] text-ink-soft">
-              <span className="shrink-0 leading-[24px]">{t('archivedCleanupPrefix')}</span>
-              <input
-                type="number"
-                min={1}
-                value={days}
-                onChange={(e) => {
-                  setDays(Math.max(1, Math.floor(Number(e.target.value)) || 30));
-                  setCleaned(null);
-                }}
-                className="h-[24px] w-14 shrink-0 self-center rounded-md border border-line bg-bg-input px-1.5 text-center text-[11.5px] tabular-nums leading-none text-ink outline-none"
-              />
-              <span className="shrink-0 leading-[24px]">{t('archivedCleanupSuffix')}</span>
-              <span className="min-w-0 flex-1 truncate text-right leading-[24px] text-ink-faint">
-                {cleaned !== null ? t('archivedCleanupDone', { n: cleaned }) : t('archivedCleanupMatch', { n: matchCount })}
-              </span>
-              {cleaned === null && matchCount > 0 && (
-                <span className="flex shrink-0 self-center">
-                  <ConfirmTrashButton
-                    label={t('archivedCleanupRun')}
-                    title={t('archivedCleanupRun')}
-                    confirmTitle={t('confirmDelete')}
-                    busy={cleaning}
-                    onConfirm={() => void runCleanup()}
-                  />
+        </div>,
+        document.body,
+      )}
+      {confirmTransition.mounted &&
+        createPortal(
+          <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+            <div
+              className={`w-[420px] overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+            >
+              <div className="flex items-start gap-3 px-5 pt-4">
+                <span className="mt-0.5 shrink-0 rounded-lg bg-err/15 p-1.5 text-err">
+                  <Trash2 size={15} />
                 </span>
-              )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold text-ink">
+                    {t('archivedCleanupConfirmTitle', { n: confirmCount })}
+                  </div>
+                  <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedCleanupConfirmBody')}</div>
+                  {cleanupResult?.failed ? (
+                    <div className="mt-2 text-[11px] leading-4 text-err">
+                      {t('archivedCleanupFailedPartial', { deleted: cleanupResult.deleted, failed: cleanupResult.failed })}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 px-5 pb-4 pt-4">
+                {cleaning ? (
+                  <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
+                    <BrandSpinner size={13} />
+                    <span>{t('deleting')}</span>
+                  </span>
+                ) : cleanupResult?.failed ? (
+                  <>
+                    <button
+                      onClick={() => setConfirmOpen(false)}
+                      className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('archivedCleanupCancel')}
+                    </button>
+                    <button
+                      onClick={() => void runCleanup()}
+                      className="rounded-lg bg-err px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                    >
+                      {t('archivedCleanupRetry', { n: matchCount })}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      onClick={() => setConfirmOpen(false)}
+                      className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('archivedCleanupCancel')}
+                    </button>
+                    <button
+                      onClick={() => void runCleanup()}
+                      className="rounded-lg bg-err px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                    >
+                      {t('archivedCleanupConfirmRun')}
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
-          </CollapsibleGroup>
+          </div>,
+          document.body,
         )}
-
-        <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
-          {archived.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('archivedEmpty')}</div>
-          ) : filtered.length === 0 ? (
-            <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
-          ) : (
-            <>
-              {groups.workspaces.map(({ workspace, sessions: list }) => (
-                <GroupBlock
-                  key={workspace.id}
-                  icon={<Layers size={12} />}
-                  label={workspace.name}
-                  hint={t('workspaces')}
-                  sessions={list}
-                  collect={() =>
-                    useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
-                  }
-                  onOpen={close}
-                />
-              ))}
-              {groups.projects.map(({ cwd, name, sessions: list }) => (
-                <GroupBlock
-                  key={cwd}
-                  icon={<Folder size={12} />}
-                  label={name}
-                  hint={cwd}
-                  sessions={list}
-                  collect={() => {
-                    // 谓词与 groupArchived 的项目分组规则一致：无 workspaceId
-                    // 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员。
-                    const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
-                    return useChatStore
-                      .getState()
-                      .sessions.filter(
-                        (s) =>
-                          s.archived && s.chatMode === 'work' && s.cwd === cwd && (!s.workspaceId || !wsIds.has(s.workspaceId)),
-                      );
-                  }}
-                  onOpen={close}
-                />
-              ))}
-              {groups.chats.length > 0 && (
-                <GroupBlock
-                  icon={<MessageCircle size={12} />}
-                  label={t('chats')}
-                  sessions={groups.chats}
-                  collect={() => {
-                    const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
-                    return useChatStore
-                      .getState()
-                      .sessions.filter((s) => s.archived && s.chatMode !== 'work' && !(s.workspaceId && wsIds.has(s.workspaceId)));
-                  }}
-                  onOpen={close}
-                />
-              )}
-            </>
-          )}
-        </div>
-      </div>
-    </div>,
-    document.body,
+    </>
   );
 }
 
@@ -473,6 +671,11 @@ function ConfirmTrashButton({
       </button>
     </Tip>
   );
+}
+
+function formatCutoff(ts: number): string {
+  const lang = useChatStore.getState().settings?.language ?? 'zh';
+  return new Date(ts).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US');
 }
 
 function timeAgo(ts: number): string {
