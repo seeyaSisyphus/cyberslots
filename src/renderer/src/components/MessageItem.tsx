@@ -2,7 +2,7 @@
  * MessageItem — renders each UnifiedMessage kind in the conversation
  * stream, codex-desktop style: right-aligned gray user bubbles, clean
  * left-aligned AI markdown, compact tool rows, collapsible thinking,
- * and a per-answer stats footer (上行/缓存/下行/tts/用时).
+ * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -46,8 +46,9 @@ import {
 } from 'lucide-react';
 
 import { ENGINE_LABELS } from '@shared/types';
-import type { PlanEntry, ToolCallContent, UnifiedMessage, WebDebugCard } from '@shared/types';
+import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebugCard } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
+import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
 import { isAnnotationSelection } from '../selections';
@@ -56,21 +57,26 @@ import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
+import ColumnOverlay from './ColumnOverlay';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath } from './MdLink';
 import MdPre from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { effortLabel, modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
+import { fmtCostNative } from './UsageQuota';
 
 function MessageItem({
   msg,
   sessionId,
   conclusionText,
+  turnCost,
 }: {
   msg: UnifiedMessage;
   sessionId: string;
   conclusionText?: string;
+  /** 该 turn_end 统计行的估算费用（未匹配费率/不可计算时缺省）。 */
+  turnCost?: TurnUsageCost;
 }): JSX.Element | null {
   switch (msg.kind) {
     case 'user':
@@ -123,7 +129,7 @@ function MessageItem({
       );
 
     case 'turn_end':
-      return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} />;
+      return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} />;
 
     case 'system':
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
@@ -148,7 +154,10 @@ function MessageItem({
 const MessageItemMemo = memo(
   MessageItem,
   (prev, next) =>
-    prev.msg === next.msg && prev.sessionId === next.sessionId && prev.conclusionText === next.conclusionText,
+    prev.msg === next.msg &&
+    prev.sessionId === next.sessionId &&
+    prev.conclusionText === next.conclusionText &&
+    prev.turnCost === next.turnCost,
 );
 export default MessageItemMemo;
 
@@ -300,12 +309,13 @@ function UserAttachments({ attachments }: { attachments: string[] }): JSX.Elemen
         <AttachmentThumb key={path} path={path} onOpen={(src) => { if (!controlActive) setZoom(src); }} />
       ))}
       {zoom && (
-        <div
-          className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70"
+        <ColumnOverlay
+          z="z-50"
+          className="flex cursor-zoom-out items-center justify-center bg-black/70"
           onClick={() => setZoom(null)}
         >
-          <img src={zoom} className="max-h-[88vh] max-w-[90vw] rounded-lg object-contain shadow-2xl" />
-        </div>
+          <img src={zoom} className="max-h-[88vh] max-w-full rounded-lg object-contain shadow-2xl" />
+        </ColumnOverlay>
       )}
     </div>
   );
@@ -393,7 +403,7 @@ export async function buildQuestionCopyHtml(
       } else if (seg.type === 'sel') {
         body += `<span data-chip="1" data-name="${escapeAttr(seg.name + seg.rangeLabel)}" data-path="${escapeAttr(seg.path)}" data-selid="${escapeAttr(seg.id)}"><span>${escapeHtml(seg.name)}</span><span class="oc-sel-range">${escapeHtml(seg.rangeLabel)}</span></span>`;
       } else {
-        body += `<span data-chip="1" data-name="${escapeAttr(`批注：${seg.name}`)}" data-path="${escapeAttr(seg.path)}" data-annid="${escapeAttr(seg.id)}">🔖 ${escapeHtml(seg.name)}</span>`;
+        body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}" data-annid="${escapeAttr(seg.id)}">🔖 ${escapeHtml(seg.name)}</span>`;
       }
     }
   } else {
@@ -473,9 +483,14 @@ function AnnotationSelectionCard({ sel }: { sel: Extract<ChatSelection, { kind: 
 function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'user' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
+  const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   const undoing = useChatStore((s) => !!s.undoing[sessionId]);
   const [undoOpen, setUndoOpen] = useState(false);
+  useEffect(() => {
+    // 归档后立即收起已打开的回退确认框（双保险；入口本身已隐藏）。
+    if (archived) setUndoOpen(false);
+  }, [archived]);
   const [copied, setCopied] = useState(false);
   // 超长提问折叠（codex 同款）：默认限高约 10 行，确实溢出才显展开/收起。
   const [textExpanded, setTextExpanded] = useState(false);
@@ -494,10 +509,11 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   );
   const busy = status === 'running' || status === 'awaiting' || sending;
   // steer 注入前主进程已拍快照（changeTracker markPrompt），可完整回退；
-  // Goal 提交没有快照与回合边界，仍不提供回退。
-  const canUndo = !busy && !undoing && !msg.sentAsGoal && !isRaceRole;
+  // Goal 提交没有快照与回合边界，仍不提供回退。已归档会话为只读，不提供回退。
+  const canUndo = !archived && !busy && !undoing && !msg.sentAsGoal && !isRaceRole;
 
   const openUndo = (): void => {
+    if (archived) return;
     setPreview(undefined);
     setUndoOpen(true);
     void window.cyberslots.sessionUndoPreview(sessionId, msg.id).then(setPreview).catch(() => setPreview(null));
@@ -537,7 +553,9 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   return (
     <div className="group/user flex flex-col items-end">
       <div className="max-w-[80%]">
-        <div className="whitespace-pre-wrap rounded-2xl bg-bg-active px-4 py-2.5 text-body">
+        {/* bg-hover 而非 bg-active：气泡文字与底色对比高一档；探针证实二者同为
+            LCD 渲染路径，用户实拍「气泡提问不清晰」是对比度问题而非文字栅格化模糊。 */}
+        <div className="whitespace-pre-wrap rounded-2xl bg-bg-hover px-4 py-2.5 text-body">
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
@@ -558,7 +576,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
               {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t)}
             </div>
             {overflowing && !textExpanded && (
-              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-active to-transparent" />
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-hover to-transparent" />
             )}
           </div>
           {overflowing && (
@@ -616,17 +634,20 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
 /** 用户气泡折叠阈值：text-body 15px × 1.7 行高 × 约 10 行。 */
 const USER_TEXT_CLAMP_PX = 255;
 
-/** 回合结束统计行（取代分隔线）：↑上行（缓存比例） · ↓下行 · tts · 用时。
+/** 回合结束统计行（取代分隔线）：↑上行（缓存比例） · ↓下行 · tts · 用时 · 费用。
  *  复制按钮是纯图标，在统计行行首常驻显示。
  *  字符数估算（approx，kimi ACP 降级）不展示 token 数，只留用时。 */
 function TurnStats({
   msg,
   sessionId,
   conclusionText,
+  turnCost,
 }: {
   msg: Extract<UnifiedMessage, { kind: 'turn_end' }>;
   sessionId: string;
   conclusionText: string;
+  /** 该统计行的估算费用（主进程按当前费率表计算；未匹配时缺省）。 */
+  turnCost?: TurnUsageCost;
 }): JSX.Element | null {
   const t = useT();
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
@@ -637,6 +658,7 @@ function TurnStats({
   const codexDefaultEffort = useChatStore((s) => s.codexDefaultEffort);
   const opencodeCatalog = useChatStore((s) => s.opencodeCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
@@ -645,17 +667,22 @@ function TurnStats({
   const [conclusionCopied, setConclusionCopied] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const u = msg.usage;
+  // omp/antigravity 透传 API 原始语义：inputTokens 不含缓存命中，
+  // cachedInputTokens 单列。回合统计行也必须走 usageSummary 的归一
+  // 口径（cached > rawInput 时 input = rawInput + cached），否则会出现
+  // 缓存率 >100%（例：cached 88320 / rawInput 8669 = 1018.8%）。
+  const normalized = u ? normalizeTurnUsage(u) : undefined;
   const parts: string[] = [];
   // kimi 仅 ACP 降级会话隐藏 token 数（字符估算带 approx 标）；KAP 通道
   // 有 turn.step.completed 真实 usage，照常展示。
   const showTokens = engine !== 'kimi' || !u?.approx;
 
-  if (showTokens && u?.inputTokens != null && u.inputTokens > 0) {
+  if (showTokens && normalized && normalized.input > 0) {
     const cachePct =
-      u.cachedInputTokens != null && u.inputTokens > 0
-        ? ` (${((u.cachedInputTokens / u.inputTokens) * 100).toFixed(1)}%)`
+      normalized.cached > 0
+        ? ` (${((normalized.cached / normalized.input) * 100).toFixed(1)}%)`
         : '';
-    parts.push(`↑ ${fmtK(u.inputTokens)}${cachePct}`);
+    parts.push(`↑ ${fmtK(normalized.input)}${cachePct}`);
   } else if (showTokens && u?.contextUsed != null && u.contextUsed > 0) {
     parts.push(`↑ ${fmtK(u.contextUsed)}`);
   }
@@ -669,13 +696,14 @@ function TurnStats({
     }
   }
   if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
+  if (turnCost && turnCost.cost > 0) parts.push(fmtCostNative(turnCost.cost, turnCost.currency));
   if (msg.stopReason === 'cancelled') parts.unshift(t('msgStopped'));
   if (parts.length === 0) return null;
   // 统计行 tooltip：↑ 段两种口径易误读（累计上行+缓存命中率 vs 上下文占用），
   // 悬浮说明消除歧义（2026-08-13 用户实测把缓存率当成上下文占用百分比）。
   const statsTitle = !showTokens
     ? undefined
-    : u?.inputTokens != null && u.inputTokens > 0
+    : normalized != null && normalized.input > 0
       ? t('turnStatsHintTokens')
       : u?.contextUsed != null && u.contextUsed > 0
         ? t('turnStatsHintCtx')
@@ -684,7 +712,7 @@ function TurnStats({
   // 回合快照优先（turn_end 创建时盖章），旧消息回退会话当前引擎/模型/思考深度。
   const infoEngine = msg.engine ?? engine;
   const infoModelId = msg.modelId ?? sessionModelId ?? '';
-  const infoModel = modelDisplayLabel(infoEngine, infoModelId, { codexCatalog, ompCatalog, claudeLabels, lang });
+  const infoModel = modelDisplayLabel(infoEngine, infoModelId, { codexCatalog, ompCatalog, dshCatalog, claudeLabels, lang });
   // 思考深度回退：按会话当前状态重算生效档（与 EffortPicker/sendPromptTo 同一解析）。
   const currentEffort = resolveEffectiveEffort({
     engine: infoEngine,
@@ -695,6 +723,7 @@ function TurnStats({
     codexDefaultEffort,
     opencodeCatalog,
     ompCatalog,
+    dshCatalog,
     ompThinking,
   });
   // explicit=false（opencode 未显选且目录无默认档）→ 不展示具体档，与发送侧一致。
@@ -864,7 +893,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   if (previewing && !msg.streaming && !isRaceRole) {
     return (
       <div>
-        <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-panel/60 px-3.5 py-2 shadow-sm">
+        <div className="flex items-center gap-2.5 rounded-xl border border-line bg-bg-panel px-3.5 py-2 shadow-sm">
           <Lightbulb size={14} className="shrink-0 text-ink-faint" />
           <span className="min-w-0 flex-1 truncate text-ui text-ink-soft">Plan</span>
           {implementButton}
@@ -892,7 +921,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
     <div>
       <div
         onClick={() => !msg.streaming && (isRaceRole ? setModalOpen(true) : setPlanPreview(sessionId, msg.id))}
-        className={`overflow-hidden rounded-2xl border border-line bg-bg-panel/60 shadow-sm transition ${msg.streaming ? '' : 'cursor-pointer hover:shadow-md'
+        className={`overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-sm transition ${msg.streaming ? '' : 'cursor-pointer hover:shadow-md'
           }`}
       >
         {/* 头部：💡 Plan + 右上角操作图标 */}
@@ -957,10 +986,10 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
 
       {/* 赛马角色会话的弹窗预览（无右侧面板可用）：完整 md + 下载 */}
       {modalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40" onClick={() => setModalOpen(false)}>
+        <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/40" onClick={() => setModalOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[82vh] w-[780px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl"
           >
             <div className="mb-3 flex items-center justify-between">
               <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">
@@ -990,7 +1019,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
               </div>
             </div>
           </div>
-        </div>
+        </ColumnOverlay>
       )}
     </div>
   );
@@ -1039,7 +1068,7 @@ export function Collapsible({ open, children }: { open: boolean; children: React
   );
 }
 
-/** 思考块 — 无边框。流式中：图标 + "Thinking" 流光，正文默认展开限高
+/** 思考块 — 无边框。流式中：图标 + `activity-text` 双层流光 "Thinking"，正文默认展开限高
  *  8 行自动滚底；结束后自动折叠成 "Thought for Ns"，点击展开全文。
  *  也作为 Explore 组内的 Thought 明细行复用（MessageList）。 */
 export function ThinkingBlock({
@@ -1064,12 +1093,10 @@ export function ThinkingBlock({
   // 顶部渐隐遮罩仅在内容超出可视高度（顶部确有被吞的行）时启用——
   // 刚输出第一行时无溢出，遮罩会把唯一的行也淡掉。
   const bodyRef = useRef<HTMLDivElement>(null);
-  const [overflowing, setOverflowing] = useState(false);
   useEffect(() => {
     const el = bodyRef.current;
     if (streaming && open && el) {
       el.scrollTop = el.scrollHeight;
-      setOverflowing(el.scrollHeight > el.clientHeight + 1);
     }
   }, [text, streaming, open]);
 
@@ -1085,11 +1112,11 @@ export function ThinkingBlock({
   return (
     <div>
       <button onClick={() => setUserOpen(!open)} className="group flex items-baseline gap-1.5 text-ui">
-        <Brain size={13} className={`shrink-0 self-center ${streaming ? 'text-accent' : 'text-ink-faint group-hover:text-ink-soft'}`} />
+        <Brain size={13} className={`shrink-0 self-center ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
         {streaming ? (
-          <span className="shimmer-text font-medium">Thinking</span>
+          <span className="activity-text font-medium" data-text="Thinking">Thinking</span>
         ) : (
-          <span className="text-ink-faint transition group-hover:text-ink-soft">
+          <span className="text-ink-soft transition group-hover:text-ink">
             Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}
           </span>
         )}
@@ -1103,8 +1130,8 @@ export function ThinkingBlock({
       <Collapsible open={open && !!text}>
         <div
           ref={bodyRef}
-          className={`ml-[5px] mt-1.5 whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere] ${streaming
-            ? `max-h-[192px] overflow-hidden ${overflowing ? '[mask-image:linear-gradient(to_bottom,transparent,black_22px)]' : ''}`
+          className={`ml-[5px] mt-1.5 whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[13px] leading-6 text-ink-soft [overflow-wrap:anywhere] ${streaming
+            ? 'max-h-[192px] overflow-hidden'
             : 'max-h-72 overflow-y-auto'
             }`}
         >
@@ -1118,14 +1145,15 @@ export function ThinkingBlock({
 /**
  * 授权交换的进行态提示。用户明确：授权结果不需展示 —— 已作答
  * 不留痕（已在 buildStream 过滤，这里再兵底一道）。仅在等待中给一行
- * 知情提示（品牌 spinner + 流光），真正的作答入口在底部 PermissionSheet。
+ * 知情提示（品牌 spinner + activity-text 双层流光——正文实色保 LCD 抗锯齿，
+ * ::after 高光层走 background-clip:text 遮罩），真正的作答入口在底部 PermissionSheet。
  */
 function DecisionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'permission' }> }): JSX.Element | null {
   if (msg.answeredOptionId !== undefined) return null;
   return (
     <div className="flex items-baseline gap-2 text-ui" style={{ minHeight: 20 }}>
       <BrandSpinner size={12} className="shrink-0 self-center text-warn" />
-      <span className="shimmer-text shrink-0 text-[12px] font-medium">Waiting for approval</span>
+      <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Waiting for approval">Waiting for approval</span>
       <span className="min-w-0 truncate font-mono text-[11.5px] text-ink-faint">{msg.title}</span>
     </div>
   );
@@ -1148,7 +1176,7 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
   const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
   return (
     <div className="overflow-hidden rounded-lg border border-line">
-      <div className="flex items-center gap-2 border-b border-line bg-bg-panel/60 px-3 py-2 text-ui">
+      <div className="flex items-center gap-2 border-b border-line bg-bg-panel px-3 py-2 text-ui">
         <MessageCircleQuestion size={13} className="shrink-0 text-ink-faint" />
         <span className="font-medium text-ink-soft">{t('modelQuestion')}</span>
         <span className="ml-auto shrink-0">
@@ -1164,7 +1192,7 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
       <div className="space-y-1.5 px-3 py-2.5">
         <div className="text-ui font-semibold leading-snug">{msg.question}</div>
         {!answered ? (
-          <div className="shimmer-text text-ui">{t('awaitingAnswer')}</div>
+          <div className="activity-text text-ui" data-text={t('awaitingAnswer')}>{t('awaitingAnswer')}</div>
         ) : msg.answeredNote ? (
           <div className="text-ui leading-snug text-ink-soft [overflow-wrap:anywhere]">
             <span className="text-ink-faint">Other: </span>
@@ -1192,10 +1220,10 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
   const done = entries.filter((e) => e.status === 'completed').length;
   return (
     <div className="overflow-hidden rounded-lg border border-line">
-      <div className="flex items-baseline gap-2 border-b border-line bg-bg-panel/60 px-3 py-2 text-ui">
-        <ListTodo size={13} className="shrink-0 self-center text-ink-faint" />
-        <span className="font-medium text-ink-soft">To-dos</span>
-        <span className="ml-auto font-mono text-[11px] tabular-nums text-ink-faint">
+      <div className="flex items-baseline gap-2 border-b border-line bg-bg-panel px-3 py-2 text-ui">
+        <ListTodo size={13} className="shrink-0 self-center text-ink-soft" />
+        <span className="font-medium text-ink">To-dos</span>
+        <span className="ml-auto font-mono text-[11px] tabular-nums text-ink-soft">
           {done}/{entries.length} done
         </span>
       </div>
@@ -1209,7 +1237,7 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
             ) : (
               <Circle size={11} className="shrink-0 self-center text-ink-faint" />
             )}
-            <span className="text-ink-soft">{e.content}</span>
+            <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? 'font-medium text-ink' : 'text-ink'}>{e.content}</span>
           </div>
         ))}
       </div>
@@ -1278,8 +1306,8 @@ export function toolLabel(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
 }
 
 /** 无框工具明细行（20px 紧凑态）：左侧 3px 状态刻度 + 动词 + 对象 +
- *  命中数；进行中用 BrandSpinner + 动词流光（单独渲染时无组级 spinner，
- *  这里自带），点击展开输出。既是摘要展开区的明细，也是 mcp/其它工具的兑底行。 */
+ *  命中数；进行中用 BrandSpinner + `activity-text` 双层流光动词（单独渲染时无组级
+ *  spinner，这里自带），点击展开输出。既是摘要展开区的明细，也是 mcp/其它工具的兑底行。 */
 export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
@@ -1303,7 +1331,7 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         ) : (
           <span className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
         )}
-        <span className={`shrink-0 text-[12px] ${active ? 'shimmer-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`}>
+        <span className={`shrink-0 text-[12px] ${active ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>
           {verb}
         </span>
         {object && object !== verb && (
@@ -1362,7 +1390,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           </Tip>
         )}
         {active ? (
-          <span className="shimmer-text shrink-0 text-[11.5px] font-medium">Delegating…</span>
+          <span className="shrink-0 text-[11.5px] font-medium activity-text" data-text="Delegating…">Delegating…</span>
         ) : msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
@@ -1379,13 +1407,13 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
       </button>
       {/* 运行中：卡内最新进度行（节流合并的进度流，就地刷新不叠消息）；行首 accent 尖括号作“正在跑”的轻提示。 */}
       {active && c?.progress?.line && (
-        <div className="truncate border-t border-line bg-bg-panel/40 px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
+        <div className="truncate border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
           <span className="mr-2 text-accent/60">›</span>
           {c.progress.line}
         </div>
       )}
       <Collapsible open={open && hasDetail}>
-        <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel/60 px-3 py-2">
+        <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {tail?.length ? (
             <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
           ) : null}
@@ -1442,7 +1470,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
           {t('workflowPhases', { n: phases.length })}
         </span>
         {active ? (
-          <span className="shimmer-text shrink-0 text-[11.5px] font-medium">{statusText}</span>
+          <span className="shrink-0 text-[11.5px] font-medium activity-text" data-text={statusText}>{statusText}</span>
         ) : (
           <span className="shrink-0 text-[11.5px] text-ink-faint">{statusText}</span>
         )}
@@ -1454,7 +1482,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
       </button>
 
       {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
-        <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel/40 px-3 py-1.5 font-mono text-[11px] text-ink-faint">
+        <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11px] text-ink-faint">
           {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtInt(usage.totalTokens) })}</span>}
           {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
           {usage.durationMs > 0 && <span>{fmtDuration(usage.durationMs)}</span>}
@@ -1462,7 +1490,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
       )}
 
       <Collapsible open={open}>
-        <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel/60 px-3 py-2">
+        <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {phases.length === 0 && (
             <div className="py-1 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>
           )}
@@ -1575,9 +1603,9 @@ function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
         />
       ))}
       {zoom && (
-        <div className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-black/70" onClick={() => setZoom(null)}>
-          <img src={zoom} className="max-h-[88vh] max-w-[90vw] rounded-lg object-contain shadow-2xl" />
-        </div>
+        <ColumnOverlay z="z-50" className="flex cursor-zoom-out items-center justify-center bg-black/70" onClick={() => setZoom(null)}>
+          <img src={zoom} className="max-h-[88vh] max-w-full rounded-lg object-contain shadow-2xl" />
+        </ColumnOverlay>
       )}
     </div>
   );
@@ -1659,7 +1687,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         <FileTypeIcon name={file} />
         <span className="min-w-0 flex-1 truncate font-mono text-ink">{file}</span>
         {active ? (
-          <span className="shrink-0 shimmer-text text-[12px] font-medium">Generating…</span>
+          <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
         ) : proposed ? (
           <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[12px] font-medium leading-none text-warn">{t('previewPending')}</span>
         ) : msg.status === 'failed' ? (
@@ -1669,7 +1697,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         ) : (
           <span className="flex shrink-0 items-baseline gap-1 self-center">
             {counts && counts.adds > 0 && <span className="font-mono text-[12px] tabular-nums text-ok">+{counts.adds}</span>}
-            {counts && counts.dels > 0 && <span className="font-mono text-[12px] tabular-nums text-err">-{counts.dels}</span>}
+            {counts && counts.dels > 0 && <span className="relative top-[0.2px] font-mono text-[12px] tabular-nums text-err">-{counts.dels}</span>}
             <span className={`font-mono text-[12px] tabular-nums ${letterTone}`}>{letter}</span>
           </span>
         )}
@@ -1683,7 +1711,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
       </button>
       </Tip>
       <Collapsible open={open && hasDetail && !canOpenPanel}>
-        <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel/60 px-3 py-2">
+        <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {c?.patch ? (
             <PatchView patch={c.patch} />
           ) : c?.diff ? (
@@ -1749,7 +1777,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   }, [out, open, active]);
 
   const label = active ? (
-    <span className="shimmer-text shrink-0 text-[11.5px] font-medium leading-none">Running…</span>
+    <span className="activity-text shrink-0 text-[11.5px] font-medium leading-none" data-text="Running…">Running…</span>
   ) : msg.status === 'failed' ? (
     <span className="shrink-0 text-[11.5px] font-medium leading-none text-err">Failed</span>
   ) : msg.status === 'canceled' ? (
@@ -1780,7 +1808,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
       <Collapsible open={open && !!out}>
         <pre
           ref={outRef}
-          className="max-h-64 overflow-auto whitespace-pre-wrap border-t border-line bg-bg-panel/60 px-3 py-2 font-mono text-[11.5px] leading-5 text-ink-soft"
+          className="max-h-64 overflow-auto whitespace-pre-wrap border-t border-line bg-bg-panel px-3 py-2 font-mono text-[11.5px] leading-5 text-ink-soft"
         >
           {out}
         </pre>
@@ -1857,7 +1885,7 @@ function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kin
       ? <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[11px] font-medium text-ok">{t('raceResultDelivered')}</span>
       : <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] font-medium text-err">{t('raceResultNotDelivered')}</span>;
   return (
-    <div className="overflow-hidden rounded-2xl border border-line bg-bg-panel/60 shadow-sm">
+    <div className="overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-sm">
       {/* 标题行：点击折叠/展开 */}
       <button
         onClick={() => setOpen(!open)}

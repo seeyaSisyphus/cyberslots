@@ -41,6 +41,12 @@ export function fmtShort(n: number, lang: 'zh' | 'en'): string {
   return fmtInt(n);
 }
 
+function fmtMoney(v: number, sym: string, eps: number): string {
+  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= eps) return `${sym}${v.toFixed(2)}`;
+  return `<${sym}${eps.toFixed(2)}`;
+}
+
 /** 估算费用格式：costUsd 汇总值按显示币种折算（CNY 显示时按汇率换算）。
  *  USD: $1,234 / $12.34 / $0.05 / <$0.01；CNY: ¥8,856 / ¥88.56 / ¥0.36 / <¥0.07。 */
 export function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
@@ -48,9 +54,14 @@ export function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2
   const v = currency === 'cny' ? usd * rate : usd;
   const sym = currency === 'cny' ? '¥' : '$';
   const eps = currency === 'cny' ? 0.07 : 0.01; // 极小额阈值（CNY 按汇率放大）
-  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
-  if (v >= eps) return `${sym}${v.toFixed(2)}`;
-  return `<${sym}${eps.toFixed(2)}`;
+  return fmtMoney(v, sym, eps);
+}
+
+/** 原币金额格式（单条回答费用用）：¥/CNY 与 $/USD 都精确到 0.01。
+ *  USD: $1,234 / $0.05 / <$0.01；CNY: ¥8,856 / ¥0.36 / <¥0.01。 */
+export function fmtCostNative(value: number, currency: 'usd' | 'cny'): string {
+  if (!Number.isFinite(value) || value <= 0) return currency === 'cny' ? '¥0' : '$0';
+  return fmtMoney(value, currency === 'cny' ? '¥' : '$', 0.01);
 }
 
 /** 重置倒计时（cc-switch 同款）：>24h 显示 Nd Nh，否则 Nh Nm / Nm。 */
@@ -215,7 +226,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                           <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
                           {remain}%
                         </span>
-                        {cd && <span className="ml-2 flex items-center gap-0.5 text-ink-faint"><Clock size={12} />{cd}</span>}
+                        {cd && <span className="ml-2 flex items-center gap-0.5 text-ink-faint"><Clock size={12} className="shrink-0 translate-y-[1.5px] self-center" />{cd}</span>}
                       </span>
                     ) : (
                       <span key={w.windowId} className="flex items-center whitespace-nowrap">
@@ -227,7 +238,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                           <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
                           {remain}%
                         </span>
-                        {cd && <span className="ml-1.5 flex items-center gap-0.5 text-ink-faint"><Clock size={10} />{cd}</span>}
+                        {cd && <span className="ml-1.5 flex items-center gap-0.5 text-ink-faint"><Clock size={10} className="shrink-0 translate-y-[1.5px] self-center" />{cd}</span>}
                       </span>
                     );
                   })}
@@ -263,14 +274,14 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
         return (
           <div
             key={account.email ?? i}
-            className={`flex flex-col rounded-xl border p-2.5 ${hasRemain ? 'border-accent/50 bg-accent/5' : 'border-line bg-bg-input'}`}
+            className={`flex flex-col rounded-xl border p-2.5 ${hasRemain ? 'border-accent/50 bg-accent/5' : 'border-line bg-bg'}`}
           >
             <Tip content={account.email} side="bottom">
               <div className="mb-1.5 min-w-0 truncate text-[12px] font-semibold">
                 {account.email ?? '—'}
               </div>
             </Tip>
-            <div className="flex-1 rounded-lg bg-bg-panel/60 px-2.5 py-2">
+            <div className="flex-1 rounded-lg bg-bg-panel px-2.5 py-2">
               {account.windows.length > 0 ? (
                 <div className={`grid ${cols} gap-x-3 gap-y-2`}>
                   {account.windows.map((w) => {
@@ -370,7 +381,7 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
                 </span>
                 {cd && (
                   <span className="ml-2 flex items-center gap-0.5 text-ink-faint">
-                    <Clock size={12} />
+                    <Clock size={12} className="shrink-0 translate-y-[1.5px] self-center" />
                     {cd}
                   </span>
                 )}
@@ -385,7 +396,7 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
                 </span>
                 {cd && (
                   <span className="ml-1.5 flex items-center gap-0.5 text-ink-faint">
-                    <Clock size={10} />
+                    <Clock size={10} className="shrink-0 translate-y-[1.5px] self-center" />
                     {cd}
                   </span>
                 )}
@@ -443,7 +454,7 @@ export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boo
                   </span>
                   {cd && (
                     <span className="ml-2 flex items-center gap-0.5 text-ink-faint">
-                      <Clock size={12} />
+                      <Clock size={12} className="shrink-0 translate-y-[1.5px] self-center" />
                       {cd}
                     </span>
                   )}
@@ -458,7 +469,7 @@ export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boo
                   </span>
                   {cd && (
                     <span className="ml-1.5 flex items-center gap-0.5 text-ink-faint">
-                      <Clock size={10} />
+                      <Clock size={10} className="shrink-0 translate-y-[1.5px] self-center" />
                       {cd}
                     </span>
                   )}

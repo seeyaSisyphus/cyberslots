@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
@@ -23,19 +23,21 @@ import { exportSessionToMarkdown } from './engine/sessionExport';
 import type { SettingsStore } from './config/settings';
 import type { CronService } from './cron/CronService';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
+import type { DshCatalogService } from './engine/dsh/DshCatalog';
 import type { TerminalService } from './terminal/TerminalService';
 import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
-import { inspectDataDir, migrateDataDir, setDataDir } from './config/dataDir';
+import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
+import { isRaceActive } from '@shared/race';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
 import { fetchOmpCatalog } from './engine/omp/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
-import { deleteEntry, detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, listTree, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
+import { copyEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, listTree, moveEntry, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
@@ -44,7 +46,7 @@ import { getProviderQuotas } from './usage/providerQuota';
 import { effectivePricingTable, setPricingExcluded, setUserPricing } from './usage/pricing';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
-import { setMainLang } from './i18n';
+import { L, setMainLang } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
@@ -68,37 +70,42 @@ function handle(channel: string, fn: IpcHandler): void {
 
 /** engineConfigsGet 的短 TTL 结果缓存 — 配置读取 + CLI 版本探测改走异步
  *  spawn（见 readEngineConfigs），主进程事件循环不再被 spawnSync 占住。 */
-let engineConfigsCache: { at: number; claudeCliPath: string; snap: EngineConfigsSnapshot } | null = null;
+let engineConfigsCache: { at: number; key: string; snap: EngineConfigsSnapshot } | null = null;
 let engineConfigsLoading: Promise<EngineConfigsSnapshot> | null = null;
-let engineConfigsLoadingPath = '';
+let engineConfigsLoadingKey = '';
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
 
-function readEngineConfigsCached(force: boolean, claudeCliPath: string): Promise<EngineConfigsSnapshot> {
+function readEngineConfigsCached(
+  force: boolean,
+  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string },
+): Promise<EngineConfigsSnapshot> {
+  // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
+  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}`;
   const now = Date.now();
   if (
     !force &&
     engineConfigsCache &&
-    engineConfigsCache.claudeCliPath === claudeCliPath &&
+    engineConfigsCache.key === key &&
     now - engineConfigsCache.at < ENGINE_CONFIGS_CACHE_TTL
   ) {
     return Promise.resolve(engineConfigsCache.snap);
   }
   // 非 force 的并发请求汇合到同一次读取；force（设置页「刷新」）始终新读。
-  if (!force && engineConfigsLoading && engineConfigsLoadingPath === claudeCliPath) {
+  if (!force && engineConfigsLoading && engineConfigsLoadingKey === key) {
     return engineConfigsLoading;
   }
-  const loaded = readEngineConfigs({ claudeCliPath }).then((snap) => {
-    engineConfigsCache = { at: Date.now(), claudeCliPath, snap };
+  const loaded = readEngineConfigs(opts).then((snap) => {
+    engineConfigsCache = { at: Date.now(), key, snap };
     return snap;
   });
   if (!force) {
     engineConfigsLoading = loaded;
-    engineConfigsLoadingPath = claudeCliPath;
+    engineConfigsLoadingKey = key;
   }
   return loaded.finally(() => {
     if (engineConfigsLoading === loaded) {
       engineConfigsLoading = null;
-      engineConfigsLoadingPath = '';
+      engineConfigsLoadingKey = '';
     }
   });
 }
@@ -108,6 +115,7 @@ export function registerIpc(
   settings: SettingsStore,
   cron: CronService,
   opencodeHost: OpencodeServerHost,
+  dshCatalog: DshCatalogService,
   terminal: TerminalService,
   race: RaceManager,
   browser: BrowserService,
@@ -193,6 +201,8 @@ export function registerIpc(
   handle(IPC.sessionChangesAccept, (_e, sessionId: string, path?: string) =>
     sessions.changesAccept(sessionId, path),
   );
+  handle(IPC.sessionChangesRevertSafety, (_e, sessionId: string) => sessions.changesRevertSafety(sessionId));
+  handle(IPC.sessionChangesUndoRevert, (_e, sessionId: string) => sessions.changesUndoRevert(sessionId));
   handle(IPC.sessionUndoPreview, (_e, sessionId: string, messageId: string) =>
     sessions.undoPreview(sessionId, messageId),
   );
@@ -212,9 +222,11 @@ export function registerIpc(
     sessions.setSwarm(sessionId, active),
   );
   handle(IPC.sessionMarkRead, (_e, sessionId: string) => sessions.markRead(sessionId));
-  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
-    sessions.setArchived(sessionId, archived),
-  );
+  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) => {
+    sessions.setArchived(sessionId, archived);
+    // 归档不删任务：只暂停/恢复绑定到该会话的定时任务调度。
+    cron.setSessionArchived(sessionId, archived);
+  });
   handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
     sessions.setPinned(sessionId, pinned),
   );
@@ -254,14 +266,32 @@ export function registerIpc(
   // 目录不存在由主进程在下次启动时自动创建。
   handle(IPC.dataDirGet, () => app.getPath('userData'));
   handle(IPC.dataDirSet, (_e, path: string) => setDataDir(path));
-  // 迁移：inspect 预览目标（路径/非空警告）；migrate 复制完全量数据才写指针，
-  // 进度经 data-dir:migrate-progress 节流推送（窗口已销毁则丢弃）。
+  // 迁移：inspect 预览目标（路径/非空警告）；migrate-check 前置闸口
+  //（运行中会话/赛马/定时任务 → 渲染层提示先停止再迁移，主进程 migrate 同样拒绝）；
+  // migrate 复制完全量数据才写指针，进度经 data-dir:migrate-progress 节流推送
+  //（含总百分比，窗口已销毁则丢弃）。
   handle(IPC.dataDirInspect, (_e, path: string) => inspectDataDir(path));
-  handle(IPC.dataDirMigrate, (e, path: string) =>
-    migrateDataDir(path, (p) => {
+  handle(IPC.dataDirMigrateCheck, () => {
+    const runningSessions = sessions.list().filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting').length;
+    const activeRaces = race.list().filter(isRaceActive).length;
+    const runningCrons = cron.runningCount();
+    return { runningSessions, activeRaces, runningCrons };
+  });
+  handle(IPC.dataDirMigrate, (e, path: string) => {
+    // 双保险：渲染层 migrate-check 通过后用户仍可能抢跑（赛马刚好到点），
+    // 主进程再拦一道 —— 复制期间写数据会把半成品落进新目录。
+    const running = sessions.list().filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting').length;
+    const races = race.list().filter(isRaceActive).length;
+    const crons = cron.runningCount();
+    if (running + races + crons > 0) {
+      throw new Error(L('有任务正在进行，请先停止后再迁移', 'Tasks are running; stop them before migrating'));
+    }
+    return migrateDataDir(path, (p) => {
       if (!e.sender.isDestroyed()) e.sender.send(IPC.dataDirMigrateProgress, p);
-    }),
-  );
+    });
+  });
+  // 删除原目录 = 写待删标记，实际删除延迟到重启后（Chromium 句柄释放）。
+  handle(IPC.dataDirRemoveOld, (_e, path: string) => scheduleOldDataDirRemoval(path));
   handle(IPC.appRelaunch, () => {
     app.relaunch();
     app.exit(0);
@@ -288,6 +318,8 @@ export function registerIpc(
   handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStats(query));
   // 会话顶栏累计费用：与该会话 usageRows 同口径（fork/切引擎历史自然保留）。
   handle(IPC.sessionUsageCost, (_e, sessionId: string) => sessions.sessionUsageCost(sessionId));
+  // 单条回答费用：渲染层传 turn_end 快照批量计算（同费率表/归一/错峰口径）。
+  handle(IPC.turnUsageCosts, (_e, sessionId: string, turns: TurnUsageCostRequest[]) => sessions.turnUsageCosts(sessionId, turns));
   // 供应商套餐余量/余额 — key 只在主进程使用，结果不含任何密钥。
   handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force));
   // 当前生效费率表（含来源标记）— 设置页费率管理展示。
@@ -295,12 +327,18 @@ export function registerIpc(
   // CLI 配置只读快照 — key 从不跨进 renderer（只有 hasKey 标记）。
   // 短 TTL 结果缓存：选择器每次展开都会调这里；版本/auth 探测走异步 spawn，
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
-  handle(IPC.engineConfigsGet, (_e, force?: boolean) => readEngineConfigsCached(!!force, settings.get().claudeCliPath ?? ''));
+  handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
+    const s = settings.get();
+    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir });
+  });
   // 引擎兼容性审计快照（设置页诊断卡首次打开时拉取；增量走推送）。
   handle(IPC.compatAuditGet, () => compatAudit.snapshot());
   // opencode 模型目录 — 主进程代理 /config/providers（renderer 不直连
   // serve 端口，server 密码不出主进程）；按需启动 server。
   handle(IPC.opencodeCatalogGet, (_e, force?: boolean) => opencodeHost.getCatalog(force));
+  // dsh 模型目录 — 主进程代理 llm.models（renderer 不直连 server 端口）；
+  // 按 server 代次缓存（force = 重拉），按需启动 server。
+  handle(IPC.dshCatalogGet, (_e, force?: boolean) => dshCatalog.get(force));
   // omp 模型目录 — 主进程代理 `omp models --json`，进程级缓存（force = 重拉）。
   // 注意：fast 路径（--no-extensions）只含静态模型，会丢 codebuddy 等运行时扩展。
   // 如果 renderer 端发现"已知运行时 provider 缺失"，应 force=true 重拉一次 full 路径。
@@ -377,6 +415,8 @@ export function registerIpc(
   handle(IPC.fsIsDir, (_e, path: string) => isDirectory(path));
   handle(IPC.fsResolve, (_e, root: string, rawPath: string) => resolveWorkspaceFile(root, rawPath));
   handle(IPC.fsRename, (_e, root: string, oldPath: string, newName: string) => renameEntry(root, oldPath, newName));
+  handle(IPC.fsMove, (_e, root: string, oldPath: string, destDir: string) => moveEntry(root, oldPath, destDir));
+  handle(IPC.fsCopy, (_e, root: string, oldPath: string, destDir: string) => copyEntry(root, oldPath, destDir));
   handle(IPC.fsDelete, (_e, root: string, path: string) => deleteEntry(root, path));
   handle(IPC.openIn, (_e, target: OpenTarget, path: string) => openIn(target, path));
   handle(IPC.openersDetect, (_e, force?: boolean) => detectOpeners(force));

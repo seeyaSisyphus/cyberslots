@@ -14,7 +14,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
 
-import type { UnifiedMessage } from '@shared/types';
+import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
@@ -198,6 +198,53 @@ function MessageList({
   // 视觉转写进行态（主进程 vision.progress）：独立于通用 Working… 指示 —
   // 转写期发送在途/steer 期流仍活动，两种场景都要能看到转写进度。
   const vision = useChatStore((s) => s.visionProgress[sessionId]);
+  // 单条回答费用：收集当前消息流里的 turn_end 快照，交给主进程按当前
+  // 费率表批量计算。version 用请求快照序列化值 —— 仅回合统计行的
+  // usage/模型快照变化（含 kimi 迟到的 usage.update 回填）才重算，
+  // 普通流式 text.delta 不触发 IPC。
+  const turnCostRequests = useMemo<TurnUsageCostRequest[]>(
+    () =>
+      messages.flatMap((m) =>
+        m.kind === 'turn_end'
+          ? [
+              {
+                messageId: m.id,
+                createdAt: m.createdAt,
+                usage: m.usage,
+                modelId: m.modelId,
+                resolvedModel: m.resolvedModel,
+              },
+            ]
+          : [],
+      ),
+    [messages],
+  );
+  const turnCostVersion = useMemo(() => JSON.stringify(turnCostRequests), [turnCostRequests]);
+  const userPricing = useChatStore((s) => s.settings?.userPricing);
+  const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
+  const [turnCosts, setTurnCosts] = useState<Record<string, TurnUsageCost>>({});
+  useEffect(() => {
+    let alive = true;
+    if (turnCostRequests.length === 0) {
+      setTurnCosts({});
+      return () => {
+        alive = false;
+      };
+    }
+    void window.cyberslots
+      .turnUsageCosts(sessionId, turnCostRequests)
+      .then((list) => {
+        if (!alive) return;
+        const next: Record<string, TurnUsageCost> = {};
+        for (const item of list) next[item.messageId] = item;
+        setTurnCosts(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, turnCostVersion, userPricing, pricingExcluded]);
+
   // 流式热路径：buildStream / 回合折叠 / 结论提取 / 活动判定都是 O(n)
   // 遍历，只在 messages 引用变化（尾替换/边界折叠）时重算；否则每次无关
   // store 更新（usage/models/草稿等）都会整段重扫长历史。
@@ -213,6 +260,7 @@ function MessageList({
               msg={it.msg}
               sessionId={sessionId}
               conclusionText={it.msg.kind === 'turn_end' ? (turnConclusions.get(it.msg.id) ?? '') : undefined}
+              turnCost={it.msg.kind === 'turn_end' ? turnCosts[it.msg.id] : undefined}
             />
           </div>
         ) : it.type === 'tools' ? (
@@ -326,7 +374,7 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
   return <ToolSummary Icon={gkind === 'shell' ? TerminalSquare : Telescope} summary={summary} failed={failed} entries={entries} gkind={gkind} />;
 }
 
-/** 进行中的活动窗：状态行（品牌 spinner + 动词流光 + 步数·用时）
+/** 进行中的活动窗：状态行（品牌 spinner + `activity-text` 双层流光动词 + 步数·用时）
  *  + 扫描线 + 历史视窗。视窗按可见行数 20/40/60px 渐进——1~2 行时收紧
  *  不留空档（早先固定 60px，仅 1 行时该行被钉在视窗底部，扫描线与明细
  *  行之间空出 40px 大缝）；3 行后定高不再增长。内容底部对齐。
@@ -365,7 +413,7 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
     <div className="text-ui">
       <div className="flex items-baseline gap-2" style={{ height: 22 }}>
         <BrandSpinner size={14} className="shrink-0 self-center text-accent" />
-        <span className="shimmer-text text-[12.5px] font-medium leading-[22px]">{gkind === 'shell' ? 'Running' : 'Exploring'}</span>
+        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={gkind === 'shell' ? 'Running' : 'Exploring'}>{gkind === 'shell' ? 'Running' : 'Exploring'}</span>
         <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums text-ink-faint">
           {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
           {fmtElapsed(now - start)}
@@ -419,7 +467,7 @@ function CompactRow({
   if (entry.kind === 'thinking') {
     const running = entry.streaming;
     const hasText = !!entry.text;
-    // 流式中 = "Thinking"（shimmer）；落幕 = "Thought for Xs"（对齐 codex
+    // 流式中 = "Thinking"（`activity-text` 双层流光）；落幕 = "Thought for Xs"（对齐 codex
     // 桌面版）。折叠态堆叠多条 thinking 时，已结束条目用静态文字 + 时长区分，
     // 避免「最下面在思考，上一条也长『Thinking』」的错觉。无 durationMs
     // 的历史数据退回单 "Thought"。
@@ -431,7 +479,7 @@ function CompactRow({
         style={{ height: 20 }}
       >
         <span className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
-        <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'shimmer-text font-medium' : 'text-ink-soft'}`}>{verb}</span>
+        <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
         {hasText &&
           (expanded ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
@@ -451,7 +499,7 @@ function CompactRow({
   return (
     <div className="flex items-baseline gap-2" style={{ height: 20 }}>
       <span className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'bg-accent tool-tick-run' : failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
-      <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'shimmer-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`}>{verb}</span>
+      <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
       {object && object !== verb && (
         <span className="min-w-0 truncate font-mono text-[11.5px] leading-[1.2] text-ink-faint">{object}</span>
       )}
@@ -571,7 +619,7 @@ function ActivityIndicator(): JSX.Element {
     <div className="flex items-baseline gap-1.5 text-ui">
       {/* 全局进行态指示 — 规范要求品牌 spinner，不用 lucide 图标旋转 */}
       <BrandSpinner size={14} className="self-center" />
-      <span className="shimmer-text font-medium">Working…</span>
+      <span className="font-medium activity-text" data-text="Working…">Working…</span>
     </div>
   );
 }
@@ -649,12 +697,13 @@ function VisionIndicator({
     setSkipping(true);
     void skipHistoryVision(sessionId).finally(() => setSkipping(false));
   };
+  const label = t(labelKey, { done: labelDone, total: labelTotal, sec });
   return (
     <div className="flex flex-col gap-1">
       <div className="flex items-center gap-1.5 text-ui">
-        {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ shimmer 文案 */}
+        {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ activity-text 双层流光文案 */}
         <BrandSpinner size={14} className="self-center shrink-0" />
-        <span className="shimmer-text font-medium">{t(labelKey, { done: labelDone, total: labelTotal, sec })}</span>
+        <span className="font-medium activity-text" data-text={label}>{label}</span>
         {showSkipHistory ? (
           <button
             onClick={onSkipHistory}

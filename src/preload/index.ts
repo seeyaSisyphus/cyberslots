@@ -7,17 +7,17 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem } from '@shared/types';
+import type { CompatAuditSnapshot, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
-// 首帧主题注入：主进程建窗时已解析出实际明暗（light/dark），经
+// 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
 // additionalArguments 传到这里。必须在页面脚本执行前同步设置
 // <html data-mode>，否则首帧会按 index.css 的 :root 浅色兜底绘制，
-// 深色用户会看到「先浅后深」的启动闪烁。
+// 深色/白色用户会看到「先米后深 / 先米后白」的启动闪烁。
 const csThemeArg = process.argv.find((a) => a.startsWith('--cs-theme='));
 const csTheme = csThemeArg?.slice('--cs-theme='.length);
-if (csTheme === 'dark' || csTheme === 'light') {
+if (csTheme === 'dark' || csTheme === 'light' || csTheme === 'white') {
   // preload tsconfig 不含 DOM lib，这里用最小结构类型访问 document，
   // 避免为整段 preload 引入浏览器全局类型。
   interface ThemeDocument {
@@ -31,7 +31,12 @@ if (csTheme === 'dark' || csTheme === 'light') {
   const themeDoc = (globalThis as unknown as { document?: ThemeDocument }).document;
   const applyTheme = (): void => {
     const el = themeDoc?.documentElement;
-    if (el) el.dataset.mode = csTheme;
+    if (el) {
+      el.dataset.mode = csTheme;
+      // 内置浏览器弹出窗（popup.html）用 data-theme 做自绘 chrome 条配色；
+      // 主窗无此选择器，多写一个属性无副作用。
+      el.dataset.theme = csTheme;
+    }
   };
   // preload 启动时 documentElement 通常已就绪；万一未就绪则挂在
   // DOMContentLoaded（仍在任何页面脚本之前），不影响首帧正确性。
@@ -71,6 +76,8 @@ const api: CyberSlotsApi = {
   sessionChangesDiff: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesDiff, sessionId, path),
   sessionChangesRevert: (sessionId, path, force) => ipcRenderer.invoke(IPC.sessionChangesRevert, sessionId, path, force),
   sessionChangesAccept: (sessionId, path) => ipcRenderer.invoke(IPC.sessionChangesAccept, sessionId, path),
+  sessionChangesRevertSafety: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesRevertSafety, sessionId),
+  sessionChangesUndoRevert: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesUndoRevert, sessionId),
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
   sessionSteer: (sessionId, text, attachments, messageId) =>
@@ -91,7 +98,9 @@ const api: CyberSlotsApi = {
   dataDirGet: () => ipcRenderer.invoke(IPC.dataDirGet),
   dataDirSet: (path) => ipcRenderer.invoke(IPC.dataDirSet, path),
   dataDirInspect: (path) => ipcRenderer.invoke(IPC.dataDirInspect, path),
+  dataDirMigrateCheck: () => ipcRenderer.invoke(IPC.dataDirMigrateCheck),
   dataDirMigrate: (path) => ipcRenderer.invoke(IPC.dataDirMigrate, path),
+  dataDirRemoveOld: (path) => ipcRenderer.invoke(IPC.dataDirRemoveOld, path),
   appRelaunch: () => ipcRenderer.invoke(IPC.appRelaunch),
   onAppNewChat: (listener) => {
     const wrapped = (): void => listener();
@@ -113,11 +122,18 @@ const api: CyberSlotsApi = {
   titleGenerate: (text) => ipcRenderer.invoke(IPC.titleGenerate, text),
   usageStats: (query) => ipcRenderer.invoke(IPC.usageStats, query),
   sessionUsageCost: (sessionId) => ipcRenderer.invoke(IPC.sessionUsageCost, sessionId),
+  turnUsageCosts: (sessionId, turns) => ipcRenderer.invoke(IPC.turnUsageCosts, sessionId, turns),
   providerQuota: (force) => ipcRenderer.invoke(IPC.providerQuota, force),
   pricingTable: () => ipcRenderer.invoke(IPC.pricingTable),
   engineConfigsGet: (force) => ipcRenderer.invoke(IPC.engineConfigsGet, force),
   opencodeCatalogGet: (force) => ipcRenderer.invoke(IPC.opencodeCatalogGet, force),
   ompCatalogGet: (force) => ipcRenderer.invoke(IPC.ompCatalogGet, force),
+  dshCatalogGet: (force) => ipcRenderer.invoke(IPC.dshCatalogGet, force),
+  onDshCatalogUpdated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);
+    ipcRenderer.on(IPC.dshCatalogUpdated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.dshCatalogUpdated, wrapped);
+  },
     antigravityCatalogGet: (force) => ipcRenderer.invoke(IPC.antigravityCatalogGet, force),
     agyAccountsList: () => ipcRenderer.invoke(IPC.agyAccountsList),
     agyImportCandidates: () => ipcRenderer.invoke(IPC.agyImportCandidates),
@@ -144,6 +160,8 @@ const api: CyberSlotsApi = {
   fsIsDir: (path) => ipcRenderer.invoke(IPC.fsIsDir, path),
   fsResolve: (root, rawPath) => ipcRenderer.invoke(IPC.fsResolve, root, rawPath),
   fsRename: (root, oldPath, newName) => ipcRenderer.invoke(IPC.fsRename, root, oldPath, newName),
+  fsMove: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsMove, root, oldPath, destDir),
+  fsCopy: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsCopy, root, oldPath, destDir),
   fsDelete: (root, path) => ipcRenderer.invoke(IPC.fsDelete, root, path),
   openIn: (target, path) => ipcRenderer.invoke(IPC.openIn, target, path),
   openersDetect: (force) => ipcRenderer.invoke(IPC.openersDetect, force),
@@ -273,6 +291,11 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, state: WebViewState): void => listener(state);
     ipcRenderer.on(IPC.webEvent, wrapped);
     return () => ipcRenderer.removeListener(IPC.webEvent, wrapped);
+  },
+  onWebTheme: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, mode: ResolvedMode): void => listener(mode);
+    ipcRenderer.on(IPC.webTheme, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webTheme, wrapped);
   },
   onWebAnnotation: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebAnnotationEvent): void => listener(evt);
