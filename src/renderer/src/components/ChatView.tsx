@@ -6,9 +6,10 @@
  * dock (item 3/4/8).
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArchiveRestore,
   ArrowDown,
   Bot,
   CalendarClock,
@@ -51,6 +52,7 @@ import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
+import { useOverlayHostStore } from '../store/overlayHostStore';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -76,6 +78,7 @@ function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const archived = !!meta?.archived;
   // 名下有进行中赛马的宿主不可归档（与侧栏行内归档/Sidebar archiveBlocked 同口径）。
   const raceBusy = useRaceStore((s) =>
     Object.values(s.races).some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
@@ -123,8 +126,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const nextCronAt = useMemo(() => {
     let best: number | null = null;
     for (const task of myCrons) {
+      // 归档会自动停用绑定任务；统一不把已停用任务算进「下次运行」。
+      if (!task.enabled) continue;
       // 一次性任务看 onceAt（已触发自动停用的不再参与最近触发计算）；周期任务扫 cron。
-      const n = task.onceAt != null ? (task.enabled ? task.onceAt : null) : nextRunAtAny(task.crons?.length ? task.crons : [task.cron]);
+      const n = task.onceAt != null ? task.onceAt : nextRunAtAny(task.crons?.length ? task.crons : [task.cron]);
       if (n != null && (best === null || n < best)) best = n;
     }
     return best;
@@ -465,6 +470,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     if (meta) await addSidechatTab();
   };
 
+  // sidechat rail 提示：禁用态要给出原因（引擎启动中 / 分支创建中），
+  // 避免按钮不可点时仍只显示「新建 Sidechat」造成误读。
+  const sidechatRailTip =
+    meta?.status === 'starting'
+      ? t('railBranchStarting')
+      : sidechatOpening || creating
+        ? t('sidechatPending')
+        : t('railBranch');
+
   // 右侧图标 rail 按钮分区（顺序 = 从上到下）：
   // ① 面板控制（开合 dock）② 工作区（文件/变更）③ 开发环境（终端/外部打开）
   // ④ 会话分支（sidechat）⑤ AI 工具（内置浏览器 → 受管浏览器 → 桌面控制）。
@@ -477,7 +491,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         active={panelOpen}
         onClick={() => void toggleRightPanel()}
       >
-        {panelOpen ? <PanelRightClose size={15} /> : <PanelRightOpen size={15} />}
+        {panelOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
       </RailButton>
       <RailSeparator />
 
@@ -521,7 +535,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       {/* ④ 会话分支：sidechat（所有会话可用） */}
       {meta && (
         <RailButton
-          title={t('railBranch')}
+          title={sidechatRailTip}
           active={panelOpen && activeTab.startsWith(SIDE_PREFIX)}
           disabled={creating || sidechatOpening || meta.status === 'starting'}
           onClick={() => void onRailSidechat()}
@@ -561,10 +575,17 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     </>
   );
 
+  // 会话列登记为浮层宿主（ColumnOverlay portal 目标）：dock「网页」tab 的
+  // WebContentsView 恒在 HTML 之上（airspace），浮层收敛进会话列物理避开。
+  // ref 回调在卸载时收到 null，自动清宿主。
+  const columnHostRef = useCallback((el: HTMLDivElement | null) => {
+    useOverlayHostStore.getState().setHost(el);
+  }, []);
+
   return (
     <div className="view-enter relative flex h-full min-w-0">
       {/* 中间列保底宽度 — 防右侧 dock 把会话流/Composer 挤成条（溢出时由 dock 一侧收缩） */}
-      <div className="flex h-full min-w-[340px] flex-1 flex-col">
+      <div ref={columnHostRef} className="relative flex h-full min-w-[340px] flex-1 flex-col">
         <header className="flex h-12 shrink-0 items-center gap-3 px-5">
           {renaming ? (
             <input
@@ -583,13 +604,14 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           )}
           {!renaming && myCrons.length > 0 && (
             // 定时任务徽标：只读指示本对话挂了 N 个定时任务；hover 看数量与最近触发，
-            // 点击打开「查看本会话定时任务」。translate-y-px 与右侧 ⋯ 菜单同款光学校正。
+            // 点击打开「查看本会话定时任务」。下移 1px 与右侧 ⋯ 菜单同款光学校正
+            // （relative top-px 而非 translate-y-px：避免常驻 transform 合成层丢 LCD 抗锯齿）。
             // 图标 -translate-y-px 反向补偿：真实窗口原生分辨率截屏软质心实测（dpr=1，
             // scripts/_real-analyze.cjs）图标墨迹带 21..33 比标题 20..33 整体低 ~1px
             // （质心 +0.98），外层 translate-y-px 对图标是过头校正，回移 1px 后≈标题质心；
             // 数字不做位移：实测 num-title=-0.10 已居中（10.5px mono 数字在 items-center
             // 下天然抵消外层 +1px），动 0.5px 会被 dpr=1 栅格化吸附、1px 直接过头。
-            <span className="flex translate-y-px items-center">
+            <span className="relative top-px flex items-center">
               <button
                 onClick={() => useChatStore.getState().openCronListForSession(sessionId)}
                 title={`${t('cronTitleBadge', { count: myCrons.length })}${nextCronAt ? ` · ${t('cronTitleNext', { time: new Date(nextCronAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}` : ''}`}
@@ -601,10 +623,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             </span>
           )}
           {meta && (
-            // translate-y-px 光学校正：⋯ 圆点在图标几何中心 = 标题 em 盒心；
+            // 下移 1px 光学校正：⋯ 圆点在图标几何中心 = 标题 em 盒心；
             // 拉丁小写墨迹心比 em 盒心低 ~1.6px（CJK 墨迹填满 em 盒无此偏差），
-            // 下移 1px 两种文字都落在 ±1px 内（FileChip 同款校正，见品牌规范）
-            <span className="flex translate-y-px items-center">
+            // 下移 1px 两种文字都落在 ±1px 内（FileChip 同款校正，见品牌规范）；
+            // relative top-px 而非 translate-y-px：避免常驻 transform 合成层丢 LCD 抗锯齿。
+            <span className="relative top-px flex items-center">
               <DotMenu
                 hoverReveal={false}
                 align="left"
@@ -622,8 +645,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       {
                         icon: workspaceRoots.length > 1 ? <Layers size={13} /> : <FolderPlus size={13} />,
                         label: workspaceRoots.length > 1 ? t('menuWorkspaceManage') : t('menuWorkspaceAdd'),
-                        disabled: workspaceBusy,
-                        title: workspaceBusyTitle,
+                        disabled: archived || workspaceBusy,
+                        title: archived ? t('archivedActionDisabled') : workspaceBusyTitle,
                         onClick: () =>
                           setWorkspaceDialog({
                             open: true,
@@ -635,6 +658,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 {
                   icon: meta.pinned ? <PinOff size={13} /> : <Pin size={13} />,
                   label: meta.pinned ? t('unpinChat') : t('pinChat'),
+                  disabled: archived,
+                  title: archived ? t('archivedActionDisabled') : undefined,
                   onClick: () => void useChatStore.getState().pinSession(sessionId, !meta.pinned),
                 },
                 {
@@ -644,12 +669,12 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   onClick: () => void useChatStore.getState().forkSession(sessionId),
                 },
                 {
-                  icon: <Archive size={13} />,
-                  label: t('archiveChat'),
-                  confirmLabel: t('confirmArchive'),
-                  disabled: archiveBlocked,
-                  title: archiveBlockedTitle,
-                  onClick: () => void useChatStore.getState().archiveSession(sessionId, true),
+                  icon: archived ? <ArchiveRestore size={13} /> : <Archive size={13} />,
+                  label: archived ? t('unarchiveChat') : t('archiveChat'),
+                  confirmLabel: archived ? undefined : t('confirmArchive'),
+                  disabled: archived ? false : archiveBlocked,
+                  title: archived ? undefined : archiveBlockedTitle,
+                  onClick: () => void useChatStore.getState().archiveSession(sessionId, !archived),
                 },
                 {
                   icon: <FileDown size={13} />,
@@ -671,6 +696,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 {
                   icon: <CalendarPlus size={13} />,
                   label: t('cronStripAdd'),
+                  disabled: archived,
+                  title: archived ? t('archivedActionDisabled') : undefined,
                   onClick: () => useChatStore.getState().openCronForSession(sessionId),
                 },
                 {
@@ -802,7 +829,7 @@ function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {
   const selectSession = useChatStore((s) => s.selectSession);
   if (!race) return null;
   return (
-    <div className="mx-5 mb-1 flex shrink-0 items-center gap-2 rounded-lg border border-line bg-bg-panel/70 px-3 py-1.5 text-[12px] text-ink-soft">
+    <div className="mx-5 mb-1 flex shrink-0 items-center gap-2 rounded-lg border border-line bg-bg-panel px-3 py-1.5 text-[12px] text-ink-soft">
       <RaceHorse size={16} className="shrink-0" />
       <span className="min-w-0 flex-1 truncate" title={race.prompt}>
         {t('chatRaceRoleBanner', { prompt: race.prompt })}
@@ -935,7 +962,7 @@ function RailButton({
   onHover,
   children,
 }: {
-  title: string;
+  title: React.ReactNode;
   active?: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -944,16 +971,17 @@ function RailButton({
   children: React.ReactNode;
 }): JSX.Element {
   return (
-    <button
-      title={title}
-      disabled={disabled}
-      onClick={onClick}
-      onPointerEnter={onHover}
-      className={`flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-        }`}
-    >
-      {children}
-    </button>
+    <Tip content={title} side="left">
+      <button
+        disabled={disabled}
+        onClick={onClick}
+        onPointerEnter={onHover}
+        className={`flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'bg-accent-soft text-accent' : 'text-ink hover:bg-bg-hover hover:text-accent'
+          }`}
+      >
+        {children}
+      </button>
+    </Tip>
   );
 }
 
@@ -1000,19 +1028,20 @@ function TermRailButton({
 
   return (
     <div className="relative">
+      <Tip content={title} side="left">
       <button
         ref={btnRef}
-        title={title}
         onClick={() => {
           if (open) setOpen(false);
           else if (onClick() === 'menu') setOpen(true);
         }}
         className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-          active || open ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+          active || open ? 'bg-accent-soft text-accent' : 'text-ink hover:bg-bg-hover hover:text-accent'
         }`}
       >
         <SquareTerminal size={16} />
       </button>
+      </Tip>
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />

@@ -98,9 +98,12 @@ export default function ScheduledView(): JSX.Element | null {
 
   // 「查看本会话定时任务」：列表只显示绑定到该会话的任务（无任务也弹窗，空态告知）。
   const listSession = listSessionId ? sessions.find((m) => m.id === listSessionId) ?? null : null;
+  const archivedListSession = !!listSession?.archived;
   const visibleTasks = listSession ? tasks.filter((x) => x.sessionId === listSession.id) : tasks;
   const startNew = listSession
     ? (): void => {
+        // 已归档会话不允许新增定时任务（菜单入口已禁用；这里兜底）。
+        if (archivedListSession) return;
         useChatStore.setState({ cronListSessionId: null });
         setEditing({
           ...EMPTY,
@@ -198,7 +201,7 @@ export default function ScheduledView(): JSX.Element | null {
                 <br />
                 {t('cronEmptyHint')}
               </div>
-              <NewTaskButton onCreate={startNew} />
+              {!archivedListSession && <NewTaskButton onCreate={startNew} />}
             </div>
           ) : (
             <div className="space-y-2">
@@ -219,7 +222,7 @@ export default function ScheduledView(): JSX.Element | null {
                   }}
                 />
               ))}
-              <NewTaskButton onCreate={startNew} />
+              {!archivedListSession && <NewTaskButton onCreate={startNew} />}
             </div>
           )}
         </div>
@@ -249,6 +252,7 @@ function TaskRow({
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const ws = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === task.workspaceId));
   const boundSession = useChatStore((s) => (task.sessionId ? s.sessions.find((m) => m.id === task.sessionId) : undefined));
+  const archivedBound = !!boundSession?.archived;
   const modelLabel = useChatStore((s) =>
     task.modelId
       ? modelDisplayLabel(task.engine, task.modelId, {
@@ -264,12 +268,13 @@ function TaskRow({
   const isOnce = task.onceAt != null;
 
   return (
-    <div className={`rounded-xl border border-line px-4 py-3 ${task.enabled ? 'bg-bg' : 'bg-bg-panel/50 opacity-70'}`}>
+    <div className={`rounded-xl border border-line px-4 py-3 ${task.enabled ? 'bg-bg' : 'bg-bg-panel opacity-70'}`}>
       <div className="flex items-center gap-2">
         <button
-          title={task.enabled ? t('cronToggleOff') : isOnce && task.onceAt! < Date.now() ? t('cronOnceRefire') : t('cronToggleOn')}
+          title={archivedBound ? t('cronArchivedPaused') : task.enabled ? t('cronToggleOff') : isOnce && task.onceAt! < Date.now() ? t('cronOnceRefire') : t('cronToggleOn')}
           onClick={onToggle}
-          className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'}`}
+          disabled={archivedBound}
+          className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'} ${archivedBound ? 'cursor-not-allowed opacity-50' : ''}`}
         >
           <span className={`block h-3 w-3 rounded-full bg-white transition ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
         </button>
@@ -291,8 +296,8 @@ function TaskRow({
           {isOnce ? describeOnce(task.onceAt!, lang) : describeCrons(effectiveCrons, lang)}
         </span>
         <button
-          title={t('mcCronRunNow')}
-          disabled={running}
+          title={archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}
+          disabled={running || archivedBound}
           onClick={() => {
             setRunning(true);
             void onRun().finally(() => setTimeout(() => setRunning(false), 1500));
@@ -521,7 +526,7 @@ function TaskForm({
       {/* 会话内定时任务：只配计划本身；引擎/模型/思考/目录继承自绑定对话 */}
       {bound && (
         <Field label={t('cronBoundToChat')}>
-          <div className="flex items-center gap-2 rounded-lg border border-line bg-bg-panel/50 px-3 py-2">
+          <div className="flex items-center gap-2 rounded-lg border border-line bg-bg-panel px-3 py-2">
             <MessageSquare size={12} className="shrink-0 self-center text-ink-faint" />
             <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
               {boundMeta?.title ?? task.sessionId}
@@ -532,6 +537,9 @@ function TaskForm({
             </span>
           </div>
           <div className="mt-1 text-[11px] text-ink-faint">{t('cronInheritHint')}</div>
+          {boundMeta?.archived && (
+            <div className="mt-1 text-[11px] text-warn">{t('cronArchivedPaused')}</div>
+          )}
         </Field>
       )}
 
@@ -728,7 +736,7 @@ function TaskForm({
             onPaste={onPasteImages}
             rows={4}
             placeholder={t('cronPromptPlaceholder')}
-            className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-ui outline-none placeholder:text-ink-faint"
+            className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-ui outline-none placeholder:text-ink-soft"
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
             <span className="pl-1 text-[11px] leading-none text-ink-faint">

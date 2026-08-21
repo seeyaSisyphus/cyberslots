@@ -10,7 +10,7 @@
  *   store 单独跟踪，文件/文件夹胶囊由 onFileChipsChange 回报给父组件、
  *   同步进 attachments —— 发送/排队/草稿/回退都以附件列表为准，避免
  *   chip 被序列化跳过而丢失。
- * - chip 只由 insertSelectionChip / insertFileChip 以命令式插入，绝不从
+ * - chip 只由 insertSelectionChip / insertAnnotationChip / insertFileChip 以命令式插入，绝不从
  *   字符串反解析回 chip —— value 外部变更（清空 / 普通回填）只作纯文本
  *   渲染，并把当前存活的文件胶囊重新插回末尾（不丢失文件引用）；回退/
  *   队列编辑这类需要还原发送前位置的场景走 setSegments 原位重建。
@@ -23,7 +23,7 @@
  */
 
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import type { ChatSelection } from '@shared/types';
+import type { AnnotationSelection, ChatSelection } from '@shared/types';
 
 import { dataUrlToBlob, type ChipSegment } from '../chipMarkers';
 
@@ -31,6 +31,8 @@ export interface ChipInputHandle {
   focus(): void;
   /** 在当前光标处插入代码选区引用胶囊（显示 `文件名 #L起-止`，序列化为 `名#L…(路径)`）。 */
   insertSelectionChip(sel: { id: string; fileName: string; rangeLabel: string; path: string }): void;
+    /** 在当前光标处插入页面批注引用胶囊（🔖 前缀 + i18n 名称，序列化为 `名称(url)`）。 */
+    insertAnnotationChip(sel: AnnotationSelection, name: string): void;
   /** 在当前光标处插入文件/文件夹引用胶囊（显示文件名，序列化为 `名(路径)`）。
    *  silent=true 时不触发 emit（恢复草稿/回退时用，父组件已同步 attachments）。 */
   insertFileChip(name: string, path: string, dir?: boolean, silent?: boolean): void;
@@ -75,6 +77,8 @@ interface Props {
   ) => void;
   placeholder?: string;
   className?: string;
+  /** 只读态（已归档会话）：禁止编辑/粘贴/插入芯片，保留文本选择与复制。 */
+  disabled?: boolean;
 }
 
 /** DOM → 纯文本：chip → `名(路径)`，<br> → 换行，其余取文本。 */
@@ -148,8 +152,26 @@ function createSelectionChipElement(id: string, name: string, rangeLabel: string
   return chip;
 }
 
+/** 创建页面批注引用胶囊（与 insertAnnotationChip 同款 DOM 契约）。 */
+function createAnnotationChipElement(id: string, name: string, path: string): HTMLElement {
+  const chip = document.createElement('span');
+  chip.dataset.chip = '1';
+  chip.dataset.name = name;
+  chip.dataset.path = path;
+  chip.dataset.annid = id;
+  chip.contentEditable = 'false';
+  chip.className = 'oc-file-chip oc-ann-chip';
+  chip.title = `${name} — ${path}`;
+  const iconEl = document.createElement('span');
+  iconEl.textContent = '🔖';
+  const nameEl = document.createElement('span');
+  nameEl.textContent = name;
+  chip.append(iconEl, document.createTextNode('\u00A0'), nameEl);
+  return chip;
+}
+
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
-  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, placeholder, className },
+  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, placeholder, className, disabled },
   ref,
 ) {
   const elRef = useRef<HTMLDivElement>(null);
@@ -168,8 +190,10 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     onChange(serialize(el, false));
     syncEmpty();
     onSelChipsChange?.(
-      Array.from(el.querySelectorAll<HTMLElement>('[data-selid]')).map((n) => n.dataset.selid!),
-    );
+        Array.from(el.querySelectorAll<HTMLElement>('[data-selid],[data-annid]')).map(
+          (n) => n.dataset.selid ?? n.dataset.annid ?? '',
+        ),
+      );
     onFileChipsChange?.(
       Array.from(el.querySelectorAll<HTMLElement>('[data-filepath]')).map((n) => ({
         name: n.dataset.name ?? '',
@@ -210,7 +234,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   /** 把胶囊插到插入点，光标落在胶囊后的空格之后。 */
   const insertChipNode = (chip: HTMLElement, silent = false): void => {
     const el = elRef.current;
-    if (!el) return;
+    if (!el || disabled) return;
     // 先解析插入点再 focus — focus 可能把光标重置到开头。
     const range = resolveInsertRange();
     el.focus();
@@ -268,13 +292,21 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   }, [value]);
 
   useImperativeHandle(ref, () => ({
-    focus: () => elRef.current?.focus(),
+    focus: () => {
+      if (disabled) return;
+      elRef.current?.focus();
+    },
     insertSelectionChip: ({ id, fileName, rangeLabel, path }) => {
+      if (disabled) return;
       insertChipNode(createSelectionChipElement(id, fileName, rangeLabel, path));
     },
+      insertAnnotationChip: (sel, name) => {
+        if (disabled) return;
+        insertChipNode(createAnnotationChipElement(sel.id, name, sel.url));
+      },
     insertFileChip: (name, path, dir, silent) => {
       const el = elRef.current;
-      if (!el) return;
+      if (!el || disabled) return;
       // 同路径只插一个（附件列表按路径去重，避免发送重复引用）。
       if (Array.from(el.querySelectorAll<HTMLElement>('[data-filepath]')).some((n) => n.dataset.path === path)) return;
       insertChipNode(createFileChipElement(name, path, dir), silent);
@@ -286,7 +318,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
      *  场景）。末尾胶囊补一个 nbsp，与手动插入后的待输入状态一致。 */
     setSegments: (segments) => {
       const el = elRef.current;
-      if (!el) return;
+      if (!el || disabled) return;
       const parts = segments.map((seg) => (seg.type === 'text' ? { ...seg } : seg));
       el.textContent = '';
       for (let i = 0; i < parts.length; i += 1) {
@@ -298,7 +330,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
         const chip =
           seg.type === 'file'
             ? createFileChipElement(seg.name, seg.path)
-            : createSelectionChipElement(seg.id, seg.name, seg.rangeLabel, seg.path);
+            : seg.type === 'ann'
+              ? createAnnotationChipElement(seg.id, seg.name, seg.path)
+              : createSelectionChipElement(seg.id, seg.name, seg.rangeLabel, seg.path);
         el.appendChild(chip);
         const next = parts[i + 1];
         if (next?.type === 'text' && next.text && (next.text[0] === ' ' || next.text[0] === '\u00A0')) {
@@ -320,7 +354,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     },
     setPlainText: (v) => {
       const el = elRef.current;
-      if (!el) return;
+      if (!el || disabled) return;
       el.textContent = v;
       el.focus();
       const sel = window.getSelection();
@@ -334,7 +368,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     atMentionQuery: () => {
       const el = elRef.current;
       const sel = window.getSelection();
-      if (!el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return null;
+      if (disabled || !el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return null;
       const node = sel.anchorNode;
       if (!node || node.nodeType !== Node.TEXT_NODE) return null;
       const data = node.textContent ?? '';
@@ -348,7 +382,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     completeAtMentionText: (replacement) => {
       const el = elRef.current;
       const sel = window.getSelection();
-      if (!el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
+      if (disabled || !el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
       const node = sel.anchorNode;
       if (!node || node.nodeType !== Node.TEXT_NODE) return false;
       const data = node.textContent ?? '';
@@ -376,7 +410,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     completeAtMentionFile: (name, path, dir) => {
       const el = elRef.current;
       const sel = window.getSelection();
-      if (!el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
+      if (disabled || !el || !sel || sel.rangeCount === 0 || !el.contains(sel.anchorNode)) return false;
       const node = sel.anchorNode;
       if (!node || node.nodeType !== Node.TEXT_NODE) return false;
       const data = node.textContent ?? '';
@@ -400,7 +434,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     },
     insertTextAtCaret: (s) => {
       const el = elRef.current;
-      if (!el) return;
+      if (!el || disabled) return;
       // 与 insertChipNode 同序：先解析插入点再 focus — focus 可能重置光标。
       const range = resolveInsertRange();
       el.focus();
@@ -421,6 +455,11 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     const el = elRef.current;
     const sel = window.getSelection();
     if (!el || !sel || sel.rangeCount === 0) return;
+    // 只读态允许复制，但禁止剪切（剪切会修改输入框 DOM）。
+    if (disabled && e.type === 'cut') {
+      e.preventDefault();
+      return;
+    }
     // 输入框无文本/胶囊内容（只有上方图片缩略图）时，Ctrl+A 选不中任何
     // 文本 —— 视作「全选」，让图片也随复制/剪切带走。有内容时按选区是否
     // 覆盖整个 editable 判定全选。两种情形都交父组件异步写剪贴板。
@@ -429,8 +468,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       if (onFullCopyCut) {
         const holder = document.createElement('div');
         holder.appendChild(sel.getRangeAt(0).cloneContents());
-        const selids = Array.from(holder.querySelectorAll<HTMLElement>('[data-selid]')).map(
-          (n) => n.dataset.selid!,
+        const selids = Array.from(holder.querySelectorAll<HTMLElement>('[data-selid],[data-annid]')).map(
+          (n) => n.dataset.selid ?? n.dataset.annid ?? '',
         );
         onFullCopyCut(e, { text: serialize(holder, true), html: holder.innerHTML, selids, cut: e.type === 'cut' });
       }
@@ -468,8 +507,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       return;
     }
     const selid = src.dataset.selid;
+    const annid = src.dataset.annid;
     // 与 insertFileChip 同规则：同路径文件胶囊只留一个，重复粘贴退回序列化文本。
-    if (!selid && elRef.current?.querySelector(`[data-filepath="${CSS.escape(path)}"]`)) {
+    if (!selid && !annid && elRef.current?.querySelector(`[data-filepath="${CSS.escape(path)}"]`)) {
       putText(`${name}(${path})`);
       return;
     }
@@ -479,7 +519,15 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     chip.dataset.path = path;
     chip.contentEditable = 'false';
     chip.title = src.title || path;
-    if (selid) {
+    if (annid) {
+      chip.dataset.annid = annid;
+      chip.className = 'oc-file-chip oc-ann-chip';
+      const iconEl = document.createElement('span');
+      iconEl.textContent = '🔖';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = name;
+      chip.append(iconEl, document.createTextNode('\u00A0'), nameEl);
+    } else if (selid) {
       chip.dataset.selid = selid;
       chip.className = 'oc-file-chip oc-sel-chip';
       // dataset.name 是「文件名 + 范围标签」拼接，按源节点的范围子节点拆回。
@@ -536,6 +584,10 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   };
 
   const onPaste = (e: React.ClipboardEvent<HTMLDivElement>): void => {
+    if (disabled) {
+      e.preventDefault();
+      return;
+    }
     const html = e.clipboardData.getData('text/html');
     // 应用内「复制提问」容器（data-cyberslots-copy：图片 + 胶囊 + 选区快照）
     // → 结构化还原：图片转附件、选区快照回注册、文本/胶囊走既有还原通道。
@@ -607,7 +659,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       ref={elRef}
       role="textbox"
       aria-multiline="true"
-      contentEditable
+      aria-disabled={disabled || undefined}
+      contentEditable={!disabled}
       suppressContentEditableWarning
       data-composer-input=""
       data-empty="true"
@@ -617,7 +670,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       onPaste={onPaste}
       onCopy={onCopyCut}
       onCut={onCopyCut}
-      className={`oc-chip-input whitespace-pre-wrap break-words outline-none ${className ?? ''}`}
+      className={`oc-chip-input whitespace-pre-wrap break-words outline-none ${disabled ? 'cursor-not-allowed' : ''} ${className ?? ''}`}
     />
   );
 });

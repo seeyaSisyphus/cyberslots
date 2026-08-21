@@ -77,6 +77,12 @@ export class CronService {
       onceAt: isOnce ? Math.round(task.onceAt!) : undefined,
       onceAfter: isOnce ? (task.onceAfter === 'delete' ? 'delete' : 'disable') : undefined,
     };
+    // 已归档会话的定时任务不允许打开调度开关：无论 UI 传入什么，主进程一律
+    // 强制 enabled=false。保留原 pausedByArchive 标记 —— 还原归档时只恢复
+    // 原本因归档而暂停的任务；用户原本就关闭的任务不会被误开。
+    if (normalized.sessionId && this.sessions.isArchived(normalized.sessionId)) {
+      normalized.enabled = false;
+    }
     // 附件先复制出持久副本（任务延迟到未来才触发，原始路径可能已失效）。
     const attachments = this.materializeAttachments(normalized.id, normalized.attachments);
     normalized.attachments = attachments.length ? attachments : undefined;
@@ -103,10 +109,18 @@ export class CronService {
     return this.list();
   }
 
+  /** 当前正在执行的定时任务数（迁移前置检查用：>0 说明有 cron 正在写数据）。 */
+  runningCount(): number {
+    return this.running.size;
+  }
+
   /** Manual "run now" from the UI — fires in the background. */
   runNow(id: string): void {
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error(`unknown cron task: ${id}`);
+    if (task.sessionId && this.sessions.isArchived(task.sessionId)) {
+      throw new Error(L('已归档会话的定时任务已暂停，请先还原归档', 'Scheduled tasks for this archived chat are paused — restore the chat first'));
+    }
     // 手动试跑不消耗一次性任务的计划（到点仍会触发），与重复任务语义一致。
     void this.run(task, { manual: true });
   }
@@ -120,6 +134,8 @@ export class CronService {
     this.lastMinuteKey = key;
     for (const task of this.tasks) {
       if (!task.enabled || this.running.has(task.id)) continue;
+      // 绑定会话已归档：调度暂停（任务保留，还原会话后由 setSessionArchived 恢复）。
+      if (task.sessionId && this.sessions.isArchived(task.sessionId)) continue;
       // 一次性任务：到点即触发（含应用关闭错过时刻的补触发），触发一次后
       // 按 onceAfter 停用/删除（见 run 收尾）。
       if (task.onceAt != null) {
@@ -146,6 +162,11 @@ export class CronService {
 
   private async run(task: CronTask, opts: { manual?: boolean } = {}): Promise<void> {
     if (this.running.has(task.id)) return;
+    // 绑定会话已归档：调度已暂停，兜底跳过任何迟到/手动触发的执行。
+    if (task.sessionId && this.sessions.isArchived(task.sessionId)) {
+      log.warn('cron', 'skipped task bound to archived session', { taskId: task.id, name: task.name, sessionId: task.sessionId });
+      return;
+    }
     this.running.add(task.id);
     log.info('cron', 'task fired', {
       taskId: task.id,
@@ -232,6 +253,31 @@ export class CronService {
         log.info('cron', 'once task consumed, auto-disabled', { taskId: task.id, name: task.name });
       }
       this.persist();
+    }
+  }
+
+  /** 会话归档/还原时暂停/恢复其绑定任务的调度。
+   *  只停用归档前 enabled 的任务并标记 pausedByArchive；还原时只恢复这些任务，
+   *  用户原本就关闭的任务保持关闭。 */
+  setSessionArchived(sessionId: string, archived: boolean): void {
+    let changed = false;
+    for (const task of this.tasks) {
+      if (task.sessionId !== sessionId) continue;
+      if (archived) {
+        if (task.enabled) {
+          task.enabled = false;
+          task.pausedByArchive = true;
+          changed = true;
+        }
+      } else if (task.pausedByArchive) {
+        task.enabled = true;
+        task.pausedByArchive = false;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persist();
+      log.info('cron', archived ? 'paused tasks for archived session' : 'resumed tasks for restored session', { sessionId });
     }
   }
 

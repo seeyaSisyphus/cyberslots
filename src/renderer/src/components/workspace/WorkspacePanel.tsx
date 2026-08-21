@@ -15,7 +15,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Info, RotateCcw } from 'lucide-react';
+import { Check, Info, RotateCcw, X } from 'lucide-react';
 
 import type { DiffComment, UnifiedMessage } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
@@ -92,6 +92,8 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   // 切到其他 tab、折叠 dock、切到其他对话再回来时，视图与明细原样恢复。
   const workspaceView = useChatStore((s) => s.workspaceViews[sessionId]);
   const setWorkspaceView = useChatStore((s) => s.setWorkspaceView);
+  // 已归档会话只读：变更面板仍可查看 diff，但不允许回退文件或撤销回退。
+  const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
   const openFile = workspaceView?.file ?? null;
   // external = 编辑工具卡点击打开的 diff：文件可能尚未进变更清单（拉取延迟），
   // 不参与「从清单消失即自动关闭」——其关闭走 DiffView 自身的回退/关闭按钮。
@@ -180,12 +182,14 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   // 会话级精准回退：conflicts = 与其他会话改动交织、无法只撤销本会话部分的
   // 文件（主进程已跳过、未动盘），ChangesList 横幅只作说明，可关闭。
   const [revertConflicts, setRevertConflicts] = useState<string[]>([]);
-  const doRevert = (path: string | undefined, force = false, after?: () => void): void =>
+  const doRevert = (path: string | undefined, force = false, after?: () => void): void => {
+    if (archived) return;
     void window.cyberslots.sessionChangesRevert(sessionId, path, force).then((r) => {
       setRevertConflicts(r.conflicts);
       onRefreshChanges();
       after?.();
     });
+  };
 
   return (
     <>
@@ -209,7 +213,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
             sessionId={sessionId}
             path={openDiff.path}
             nonce={changesNonce}
-            canRevert={!openDiff.accepted}
+            canRevert={!archived && !openDiff.accepted}
             root={ownerRoot(openDiff.path, roots)}
             showRootName={roots.length > 1}
             onClose={() => setWorkspaceView(sessionId, { diff: null })}
@@ -252,7 +256,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
       >
         {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画
             （FileTree/ChangesList 本就随三元切换卸载重挂，动画不引入额外状态损失） */}
-        <div key={tab} className="panel-in h-full min-h-0">
+        <div key={tab} className="panel-in flex h-full min-h-0 flex-col">
           {tab === 'files' ? (
             <FileTree roots={roots} activeRoot={activeRoot ?? roots[0] ?? ''} activePath={activePath} onOpenFile={(p) => { setWorkspaceView(sessionId, { file: { path: p } }); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
           ) : (
@@ -269,6 +273,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               }}
               onRefresh={onRefreshChanges}
               detailOpen={hasPreview}
+              readOnly={archived}
             />
           )}
         </div>
@@ -398,6 +403,7 @@ function ChangesList({
   onOpen,
   onRefresh,
   detailOpen = false,
+  readOnly = false,
 }: {
   changes: SessionChangeEntry[];
   loading: boolean;
@@ -413,17 +419,50 @@ function ChangesList({
   onRefresh: () => void;
   /** diff 明细已打开：列表收窄，隐藏行尾接受/回退与头部批量接受/回退以省宽度。 */
   detailOpen?: boolean;
+  /** 已归档会话：保留查看与接受，隐藏一切回退/撤销回退操作。 */
+  readOnly?: boolean;
 }): JSX.Element {
   const t = useT();
   // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销）。
   const [confirmAll, setConfirmAll] = useState(false);
   // 批注只做计数徽标（行内批注在 DiffView 内查看/编辑）。
   const diffComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_WORKSPACE_COMMENTS);
+  // 撤销回退：上次回退的反悔快照（主进程台账）。清单每次重取后顺带重查——
+  // 回退/撤销后清单变化即驱动这里刷新，横幅自动出现/消失。
+  const [revertSafety, setRevertSafety] = useState<{ files: string[]; ts: number } | null>(null);
+  // 横幅关闭只按快照 ts 本地隐藏（不清主进程快照，下次新回退带来新 ts 会再出现）。
+  const [safetyDismissedTs, setSafetyDismissedTs] = useState(0);
+  // 撤销回退是整文件覆盖式恢复（回退后的新编辑会被顶替），同样两次点击确认。
+  const [confirmUndo, setConfirmUndo] = useState(false);
   useEffect(() => {
-    if (!confirmAll) return;
-    const timer = setTimeout(() => setConfirmAll(false), 3000);
+    let alive = true;
+    void window.cyberslots
+      .sessionChangesRevertSafety(sessionId)
+      .then((v) => {
+        if (alive) setRevertSafety(v);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, changes]);
+  useEffect(() => {
+    if (!confirmAll && !confirmUndo) return;
+    const timer = setTimeout(() => {
+      setConfirmAll(false);
+      setConfirmUndo(false);
+    }, 3000);
     return () => clearTimeout(timer);
-  }, [confirmAll]);
+  }, [confirmAll, confirmUndo]);
+  const undoRevert = (): void => {
+    if (readOnly) return;
+    if (!confirmUndo) {
+      setConfirmUndo(true);
+      return;
+    }
+    setConfirmUndo(false);
+    void window.cyberslots.sessionChangesUndoRevert(sessionId).then(onRefresh);
+  };
 
   if (changes.length === 0) {
     if (loading) {
@@ -467,15 +506,17 @@ function ChangesList({
                 {t('wsAcceptAll')}
               </button>
             </Tip>
-            <Tip content={t('wsRevertAllTitle')}>
-              <button
-                onClick={() => (confirmAll ? onRevert() : setConfirmAll(true))}
-                className={`rounded-md px-2 py-0.5 text-[11px] transition ${confirmAll ? 'bg-err/10 font-medium text-err' : 'text-ink-soft hover:bg-bg-hover'
-                  }`}
-              >
-                {confirmAll ? t('wsConfirmRevertAll') : t('wsRevertAll')}
-              </button>
-            </Tip>
+            {!readOnly && (
+              <Tip content={t('wsRevertAllTitle')}>
+                <button
+                  onClick={() => (confirmAll ? onRevert() : setConfirmAll(true))}
+                  className={`rounded-md px-2 py-0.5 text-[11px] transition ${confirmAll ? 'bg-err/10 font-medium text-err' : 'text-ink-soft hover:bg-bg-hover'
+                    }`}
+                >
+                  {confirmAll ? t('wsConfirmRevertAll') : t('wsRevertAll')}
+                </button>
+              </Tip>
+            )}
           </div>
         )}
       </div>
@@ -488,6 +529,30 @@ function ChangesList({
           </Tip>
           <button onClick={onDismissConflicts} className="shrink-0 self-center rounded-md px-2 py-0.5 text-ink-soft transition hover:bg-bg-hover">
             {t('wsRevertConflictsDismiss')}
+          </button>
+        </div>
+      )}
+      {/* 撤销回退横幅：纵向叠放不占头部操作组宽度——diff 明细展开、清单被压缩
+          时依然可用（头部批量按钮此时是隐藏的）。 */}
+      {!readOnly && revertSafety && safetyDismissedTs !== revertSafety.ts && (
+        <div className="flex shrink-0 items-baseline gap-2 border-b border-line bg-accent/10 px-3 py-2 text-[11.5px] text-ink-soft">
+          <Tip content={revertSafety.files.join('\n')}>
+            <span className="min-w-0 flex-1">{t('wsUndoRevertHint', { n: revertSafety.files.length })}</span>
+          </Tip>
+          <button
+            onClick={undoRevert}
+            className={`shrink-0 self-center rounded-md px-2 py-0.5 transition ${
+              confirmUndo ? 'bg-accent/15 font-medium text-accent' : 'text-ink-soft hover:bg-bg-hover'
+            }`}
+          >
+            {confirmUndo ? t('wsUndoRevertConfirm') : t('wsUndoRevert')}
+          </button>
+          <button
+            onClick={() => setSafetyDismissedTs(revertSafety.ts)}
+            aria-label={t('wsUndoRevertDismiss')}
+            className="shrink-0 self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <X size={12} />
           </button>
         </div>
       )}
@@ -561,7 +626,7 @@ function ChangesList({
                       <Check size={13} />
                     </button>
                   </Tip>
-                  {!untracked && (
+                  {!readOnly && !untracked && (
                     <Tip content={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}>
                       <button
                         onClick={() => onRevert(c.path)}
