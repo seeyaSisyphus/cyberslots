@@ -296,9 +296,9 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     ? t('statusBgRunning')
     : meta.interrupted
       ? t('interrupted')
-      : meta.status === 'running' || meta.status === 'starting'
+      : meta.status === 'running'
         ? t('running')
-        : dispatching
+        : meta.status === 'starting' || dispatching
           ? t('startingEngine')
         : meta.status === 'awaiting'
           ? t('awaiting')
