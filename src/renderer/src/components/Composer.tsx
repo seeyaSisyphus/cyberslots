@@ -8,6 +8,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import ColumnOverlay from './ColumnOverlay';
 import {
   ArrowUp,
   ChevronDown,
@@ -36,7 +37,7 @@ import {
 
 import type { FsNode, SlashItem } from '@shared/ipc';
 import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode } from '@shared/types';
-import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS } from '@shared/types';
+import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -137,6 +138,9 @@ function stripChipRefs(text: string, paths: string[]): string {
 
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
+  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  // 已归档会话是只读查看态：输入/发送/回退全部冻结，仅允许阅读与复制。
+  const archived = !!meta?.archived;
   // 初值取会话草稿 — 切会话时 ChatView 按 key 整树重建，本地 state 会丢；
   // 未发送文本 + 图片附件靠 store 按会话保留（卸载时写回，见下方 effect）。
   const [text, setText] = useState(() => useChatStore.getState().drafts[sessionId] ?? '');
@@ -144,6 +148,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     () => useChatStore.getState().draftAttachments?.[sessionId] ?? [],
   );
   const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    if (archived) setExpanded(false);
+  }, [archived]);
   const [ctxFullOpen, setCtxFullOpen] = useState(false);
   const [goalMode, setGoalMode] = useState(false);
   // 不支持 Goal 的引擎（opencode）点 goal 图标 → 瞬态提示条（自动消失）。
@@ -171,7 +178,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   //   → >=5 隐 Agent/Plan（权限选择器恒为图标态，不参与宽→窄降级）。
   const cardRef = useRef<HTMLDivElement>(null);
   const [level, setLevel] = useState(0);
-  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const ui = useChatStore((s) => s.ui[sessionId]);
   const goalActive = useChatStore((s) => !!s.goals[sessionId]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
@@ -197,7 +203,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 回合收尾但引擎后台任务仍存活/待接续：不拦输入，占位提示后台在跑。
   const bg = ui?.bgPending;
   const bgRunning = !inFlight && !starting && !!bg && bg.alive + bg.pending > 0;
-  const isPlan = ui?.modes.planMode === true;
+  // dsh 只对接 minimal preset（无 plan-mode 插件）：Plan 开关禁用，且
+  // 旧会话可能残留的 planMode 快照也按 Agent 呈现（主进程已兜底落 false）。
+  const planSupported = meta ? PLAN_MODE_SUPPORT[meta.engine] !== false : false;
+  const isPlan = planSupported && ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
 
@@ -219,32 +228,40 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const undoDraft = useChatStore((s) => s.composerDrafts[sessionId]);
   useEffect(() => {
     if (!undoDraft) return;
+    // 归档态不回填：undo 事务入口已禁止，这里仅消费掉竞态窗口的残留信号。
+    if (archived) {
+      useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
+      return;
+    }
     restoreMessage(undoDraft.text, undoDraft.attachments);
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
-  }, [undoDraft, sessionId]);
+  }, [undoDraft, sessionId, archived]);
 
   // 快捷键体系（shortcuts.ts）：注册输入框聚焦/插字能力；切会话挂载即自动聚焦
   //（ChatView 按 key 整树重建 → 每次切会话聚焦一次），读消息用 Esc 乒乓切焦点。
   useEffect(() => {
-    chipRef.current?.focus();
+    if (!archived) chipRef.current?.focus();
     return registerComposerHandler({
       focus: () => chipRef.current?.focus(),
       insertText: (s) => chipRef.current?.insertTextAtCaret(s),
     });
-  }, [sessionId]);
+  }, [sessionId, archived]);
 
   // 会话挂载后：把草稿里的非图片附件重新插成行内胶囊（图片走缩略图区，
   // 不需要 DOM chip）。silent 插入避免 emit 在正文渲染前回写清掉文本。
   const restoredFileChips = useRef(false);
   useEffect(() => {
     if (restoredFileChips.current) return;
+    // 归档期先不插芯片，也不消耗 restored 标记；还原后该 effect 会随
+    // archived 变化重跑，再把草稿里的文件胶囊原位补回输入框。
+    if (archived) return;
     restoredFileChips.current = true;
     const files = useChatStore.getState().draftAttachments?.[sessionId] ?? [];
     for (const f of files) {
       if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, f.dir, true);
     }
-  }, [sessionId]);
+  }, [sessionId, archived]);
 
   // 卸载时把未发送内容存为会话草稿（纯内存，重启不保留）。
   const textRef = useRef(text);
@@ -272,6 +289,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   const send = (opts?: { force?: boolean }): void => {
+    if (archived) return;
     // text state 不含胶囊文本（chip 走 attachments 独立通道）；发送时取
     // DOM 的完整序列化（含 `name(path)`），供 UserBubble 解析回行内 chip。
     const fullText = chipRef.current?.getSerializedText()?.trim() ?? text.trim();
@@ -334,6 +352,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
    *  显式告知而非隐藏）。 */
   const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
   const toggleGoalMode = (): void => {
+    if (archived) return;
     if (!goalCapable) {
       setGoalNotice(true);
       return;
@@ -344,6 +363,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   const cycleMode = (): void => {
+    if (archived || !planSupported) return;
     const setPlanMode = useChatStore.getState().setPlanMode;
     if (!isPlan) setGoalMode(false); // 进入 Plan → 退出目标模式（二者互斥）
     void setPlanMode(!isPlan);
@@ -353,6 +373,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 输入框时浏览器默认的 Tab 导航会把焦点跳到其它按钮（黄色 focus 框）。
   useEffect(() => {
     const togglePlanMode = (): void => {
+      const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
+      if (meta?.archived || (meta && !PLAN_MODE_SUPPORT[meta.engine])) return;
       const next = !(useChatStore.getState().ui[sessionId]?.modes.planMode === true);
       if (next) setGoalMode(false); // 进入 Plan → 退出目标模式
       void useChatStore.getState().setPlanMode(next);
@@ -376,7 +398,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     const cycleModel = (dir: 1 | -1): void => {
       const s = useChatStore.getState();
       const meta = s.sessions.find((m) => m.id === sessionId);
-      if (!meta) return;
+      if (!meta || meta.archived) return;
       const uiModels = s.ui[sessionId]?.models;
       const current = uiModels?.current || meta.modelId || '';
       // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / current）。
@@ -421,7 +443,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     const cycleEffort = (dir: 1 | -1): void => {
       const s = useChatStore.getState();
       const meta = s.sessions.find((m) => m.id === sessionId);
-      if (!meta) return;
+      if (!meta || meta.archived) return;
       const ui = s.ui[sessionId];
       const activeModel = ui?.models?.current || ui?.models?.available[0] || meta.modelId || '';
       const resolved = resolveEffectiveEffort({
@@ -472,7 +494,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // Esc 关闭 = 记住关闭时的文本，文本不变不再弹出（继续输入即恢复）。
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashQuery = !goalMode && /^\/[^\s]*$/.test(text) ? text.slice(1) : null;
-  const slashOpen = slashQuery !== null && slashDismissed !== text;
+  const slashOpen = !archived && slashQuery !== null && slashDismissed !== text;
 
   // ------------------------------------------------------------ @ 文件补全
   // 触发来自 ChipInput 光标上下文（而非 text 全串）：仅 work 会话 + 光标前
@@ -485,7 +507,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const workspace = meta?.workspaceId ? settings?.workspaces.find((w) => w.id === meta.workspaceId) : undefined;
   // 候选 = 会话级 roots；active 目录优先（命中排序与默认路径基准一致）。
   const atRoots = meta?.chatMode === 'work' ? activeFirstRoots(meta, workspace) : [];
-  const atOpen = !slashOpen && !goalMode && atQuery !== null && atRoots.length > 0;
+  const atOpen = !archived && !slashOpen && !goalMode && atQuery !== null && atRoots.length > 0;
 
   // text/选区变化后重读光标上下文（ChipInput 的 onChange 同步回调里选区仍有效）。
   useEffect(() => {
@@ -537,6 +559,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
   // 每次唤起都重新扫描（目录扫描很轻；用户可能刚装了新 skill/command），
   // 并带上引擎推送命令交主进程合并、回贴来源后回传完整候选池。
+  // 引擎从 starting 转 ready 也重扫：启动期空结果只显示「引擎启动中」，
+  // ready 后引擎命令清单才可能到齐（部分引擎不推 commands.update）。
   useEffect(() => {
     if (!slashOpen) return;
     let live = true;
@@ -548,7 +572,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       live = false;
     };
     // 只依赖真正影响扫描范围/时机的字段（meta 引用每轮渲染都变）。
-  }, [slashOpen, meta?.cwd, meta?.engine, engineCmds]);
+  }, [slashOpen, starting, meta?.cwd, meta?.engine, engineCmds]);
 
   // 实时过滤：名称精确 > 前缀 > 子串 > 描述命中；组内相关度+字母序，
   // 展示顺序 命令组 → 技能组 → 引擎命令组。slashItems 已是主进程合并
@@ -615,7 +639,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     }
     for (const s of added) {
       if (isAnnotationSelection(s)) {
-        chipRef.current?.insertAnnotationChip(s);
+        chipRef.current?.insertAnnotationChip(s, t('annChipLabel', { text: s.instruction }));
         continue;
       }
       chipRef.current?.insertSelectionChip({
@@ -635,6 +659,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
+    if (archived) return;
     // Shift+Tab 由上面的 window 监听统一处理（避免双重触发）。
     // @ 文件菜单优先于斜线菜单（两者不会同时打开）。
     if (atOpen && !e.nativeEvent.isComposing) {
@@ -763,11 +788,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const pendingComposerFiles = useChatStore((s) => s.pendingComposerFiles[sessionId]);
   useEffect(() => {
     if (!pendingComposerFiles?.length) return;
+    if (archived) {
+      // 归档后丢弃插入信号：输入框只读，不能把文件胶囊塞进 DOM。
+      useChatStore.setState((s) => ({ pendingComposerFiles: { ...s.pendingComposerFiles, [sessionId]: [] } }));
+      return;
+    }
     for (const it of pendingComposerFiles) chipRef.current?.insertFileChip(it.name, it.path, it.dir);
     useChatStore.setState((s) => ({ pendingComposerFiles: { ...s.pendingComposerFiles, [sessionId]: [] } }));
-  }, [pendingComposerFiles, sessionId]);
+  }, [pendingComposerFiles, sessionId, archived]);
 
   const addFiles = (fileList: File[]): void => {
+    if (archived) return;
     const imgs: Attachment[] = [];
     const refs: Array<{ name: string; path: string }> = [];
     for (const file of fileList) {
@@ -788,6 +819,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
   const onDrop = (e: React.DragEvent): void => {
     e.preventDefault();
+    if (archived) return;
     // 右侧文件树内部拖拽 → 没有 File 对象，读自定义 MIME（自带目录标记）。
     const rawNode = e.dataTransfer.getData(TREE_NODE_MIME);
     if (rawNode) {
@@ -823,6 +855,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 文件拿到路径再当附件加入；预览直接用 File 生成 object URL。
   // 返回 true = 含图片已处理（ChipInput 据此阻止默认粘贴）。
   const handleImagePaste = (items: DataTransferItem[]): boolean => {
+    if (archived) return true;
     const imageItems = items.filter((it) => it.type.startsWith('image/'));
     if (imageItems.length === 0) return false;
     for (const item of imageItems) {
@@ -907,6 +940,19 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   };
 
   const images = attachments.filter((a) => a.isImage);
+  const composerPlaceholder = archived
+    ? t('inputArchived')
+    : goalMode
+      ? t('goalPlaceholder')
+      : starting && !inFlight
+        ? t('inputStarting')
+        : inFlight
+          ? t('inputBusy')
+          : bgRunning
+            ? t('inputBgRunning')
+            : sendKey === 'ctrl-enter'
+              ? t('inputPlaceholderCtrl')
+              : t('inputPlaceholder');
 
   return (
     <div className="shrink-0 px-6 pb-5 pt-1">
@@ -914,12 +960,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         <TopRails
           sessionId={sessionId}
           onEditGoal={(goalText) => {
+            if (archived) return;
             // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
             setText(goalText);
             setGoalMode(true);
             chipRef.current?.focus();
           }}
           onEditItem={(item) => {
+            if (archived) return;
             restoreMessage(item.text, item.attachments, item.selections);
             if (item.goal) setGoalMode(true); // goal 队列项编辑后仍以 goal 提交
             useChatStore.getState().removeQueued(sessionId, item.id);
@@ -930,7 +978,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           onDrop={onDrop}
           onDragOver={(e) => {
             e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
+            e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
           }}
           className="relative rounded-2xl border border-line bg-bg-input shadow-sm"
         >
@@ -950,6 +998,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <SlashMenu
               items={slashMatches}
               active={slashActiveClamped}
+              starting={starting}
               onActiveChange={setSlashActive}
               onPick={acceptSlash}
             />
@@ -962,7 +1011,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                   key={a.path}
                   att={a}
                   onOpen={() => a.preview && setLightbox(a.preview)}
-                  onRemove={() => removeAttachment(a.path)}
+                  onRemove={() => {
+                    if (!archived) removeAttachment(a.path);
+                  }}
                 />
               ))}
             </div>
@@ -974,11 +1025,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             ref={chipRef}
             value={text}
             onChange={setText}
+            disabled={archived}
             onKeyDown={onKeyDown}
             onImagePaste={handleImagePaste}
             onSelChipsChange={syncSelChips}
             onFileChipsChange={syncFileChips}
             onSelectionsPaste={(sels) => {
+              if (archived) return;
               // 「复制提问」粘贴还原：快照回注册目标会话 store；胶囊已由
               // ChipInput 插进 DOM，用 skipSelInsert 跳过自动插入（与队列
               // 回填同款防重，避免同一选区出现两颗胶囊）。
@@ -986,7 +1039,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               for (const sel of sels) useChatStore.getState().addSelection(sessionId, sel);
             }}
             onFullCopyCut={onFullCopyCut}
-            placeholder={goalMode ? t('goalPlaceholder') : starting && !inFlight ? t('inputStarting') : inFlight ? t('inputBusy') : bgRunning ? t('inputBgRunning') : sendKey === 'ctrl-enter' ? t('inputPlaceholderCtrl') : t('inputPlaceholder')}
+            placeholder={composerPlaceholder}
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
           />
 
@@ -1012,16 +1065,17 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </div>
           )}
 
-          <div className="flex items-center gap-1.5 px-3 pb-2.5">
+          <div className={`flex items-center gap-1.5 px-3 pb-2.5 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框。承接了原右侧
                 独立放大按钮的功能，与引擎图标同为永不退避项（引擎仍最左）。 */}
-            <AddMenu sessionId={sessionId} onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
+            <AddMenu sessionId={sessionId} disabled={archived} onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
             {/* 隐藏的系统文件选择器 — 选中后走与拖拽同一条 addFiles 链路 */}
             <input
               ref={fileInputRef}
               type="file"
               multiple
+              disabled={archived}
               className="hidden"
               onChange={(e) => {
                 const list = Array.from(e.target.files ?? []);
@@ -1029,7 +1083,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 e.target.value = '';
               }}
             />
-            {level < 5 && <ModeSwitch isPlan={isPlan} onCycle={cycleMode} compact={level >= 1} />}
+            {level < 5 && <ModeSwitch isPlan={isPlan} onCycle={cycleMode} compact={level >= 1} planSupported={planSupported} />}
             {!isPlan && level < 4 && <PermissionPicker sessionId={sessionId} />}
             <SwarmToggle sessionId={sessionId} />
             <RaceToggle sessionId={sessionId} />
@@ -1057,7 +1111,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               ) : (
                 <ModelPicker sessionId={sessionId} />
               ))}
-            {level < 2 && (meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'omp' || meta?.engine === 'kimi' || meta?.engine === 'claude') && <EffortPicker sessionId={sessionId} />}
+            {level < 2 && (meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'omp' || meta?.engine === 'kimi' || meta?.engine === 'claude' || meta?.engine === 'dsh') && <EffortPicker sessionId={sessionId} />}
             <ContextRing sessionId={sessionId} />
             {inFlight ? (
               text.trim() || attachments.length > 0 || selections.length > 0 ? (
@@ -1097,7 +1151,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               <Tip content={goalMode ? t('goalSet') : t('send')}>
                 <button
                   onClick={() => send()}
-                  disabled={!text.trim() && attachments.length === 0 && selections.length === 0}
+                  disabled={archived || (!text.trim() && attachments.length === 0 && selections.length === 0)}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
                 >
                   {goalMode ? <Target size={14} /> : <ArrowUp size={15} />}
@@ -1350,17 +1404,31 @@ function QueuePanel({
 
 // ------------------------------------------------------------ mode/engine
 
-function ModeSwitch({ isPlan, onCycle, compact }: { isPlan: boolean; onCycle: () => void; compact?: boolean }): JSX.Element {
+function ModeSwitch({
+  isPlan,
+  onCycle,
+  compact,
+  planSupported,
+}: {
+  isPlan: boolean;
+  onCycle: () => void;
+  compact?: boolean;
+  planSupported: boolean;
+}): JSX.Element {
   const t = useT();
   const setPlanMode = useChatStore((s) => s.setPlanMode);
+  const tooltip = planSupported ? t('shiftTabToggle') : t('planUnsupportedDsh');
   // 窄宽只显当前激活模式（codex 小窗同款），点击在两模式间循环。
   if (compact) {
     return (
-      <Tip content={t('shiftTabToggle')} side="bottom">
+      <Tip content={tooltip} side="bottom">
         <div className="flex shrink-0 items-center rounded-lg border border-line bg-bg-panel p-0.5">
           <button
             onClick={onCycle}
-            className="whitespace-nowrap rounded-md bg-bg px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm"
+            disabled={!planSupported}
+            className={`whitespace-nowrap rounded-md bg-bg px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm ${
+              planSupported ? '' : 'cursor-not-allowed opacity-50'
+            }`}
           >
             {isPlan ? t('modePlan') : t('modeAgent')}
           </button>
@@ -1369,7 +1437,7 @@ function ModeSwitch({ isPlan, onCycle, compact }: { isPlan: boolean; onCycle: ()
     );
   }
   return (
-    <Tip content={t('shiftTabToggle')} side="bottom">
+    <Tip content={tooltip} side="bottom">
       <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5">
         <button
           onClick={() => void setPlanMode(false)}
@@ -1379,7 +1447,14 @@ function ModeSwitch({ isPlan, onCycle, compact }: { isPlan: boolean; onCycle: ()
         </button>
         <button
           onClick={() => void setPlanMode(true)}
-          className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
+          disabled={!planSupported}
+          className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${
+            planSupported
+              ? isPlan
+                ? 'bg-bg font-medium text-ink shadow-sm'
+                : 'text-ink-faint hover:text-ink'
+              : 'cursor-not-allowed text-ink-faint/40'
+          }`}
         >
           {t('modePlan')}
         </button>
@@ -1821,6 +1896,10 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
     let defaultEffort: string | undefined;
     if (isOmp) {
       efforts = ompEntryOf(id)?.efforts; // omp 目录无默认档字段 → 重置取末档
+    } else if (meta?.engine === 'dsh') {
+      const dEntry = dshCatalog?.models.find((m) => m.slug === id);
+      efforts = dEntry?.efforts;
+      defaultEffort = dEntry?.defaultEffort;
     } else if (meta?.engine === 'kimi') {
       const kEntry = kimiModels.find((m) => m.alias === id);
       efforts = kEntry?.efforts;
@@ -1845,7 +1924,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
 
   return (
     <div className="relative min-w-0">
-      <Tip content={`${labelFor(activeId)} · ${t('modelCycleHint')}`}>
+      <>
         <button
           ref={btnRef}
           onClick={() => {
@@ -1861,7 +1940,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
         </span>
         <ChevronDown size={12} className="shrink-0" />
         </button>
-      </Tip>
+      </>
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
           {(() => {
@@ -1944,6 +2023,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
   // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
   const effectBusy = useChatStore((s) => {
@@ -1978,6 +2058,12 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   }, [isOmp, loadOmpCatalog]);
   const isKimi = meta?.engine === 'kimi';
   const isClaude = meta?.engine === 'claude';
+  const isDsh = meta?.engine === 'dsh';
+  // dsh：思考档值域 = llm.models 目录 reasoning.efforts；目录是懒加载的，
+  // 启动预拉未完成的窗口期挂载即补拉（in-flight 去重 + 主进程按代次缓存）。
+  useEffect(() => {
+    if (isDsh) void loadDshCatalog();
+  }, [isDsh, loadDshCatalog]);
   // claude：思考档 = /effort 斜杠命令的档位（low/medium/high/xhigh/max），
   // 运行时回合间热切（scripts/probe-claude-effort.mjs 实测）。未显选时展示
   // 默认 max 但不写 override（sendPromptTo 以该默认档显式下发）。
@@ -2021,7 +2107,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     };
     return (
       <div className="relative">
-        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+        <>
           <button
             ref={btnRef}
             onClick={() => {
@@ -2030,16 +2116,16 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             }}
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={kEffort === 'max' ? 'effort-max-label' : ''}>{kLabel(kEffort)}</span>
+            <span className={kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''} data-text={kLabel(kEffort)}>{kLabel(kEffort)}</span>
             <ChevronDown size={11} />
           </button>
-        </Tip>
+        </>
         {menuOpen && (
           <>
-            <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${kEffort === 'max' ? 'effort-max-label' : ''}`}>{kLabel(kEffort)}</span>
+                <span className={`text-ui font-medium ${kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''}`} data-text={kLabel(kEffort)}>{kLabel(kEffort)}</span>
               </div>
               <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2059,11 +2145,11 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     // 避免先展示 off/auto 假两档误导选择；ACP 已推送时跳过等待。
     if (!ompCatalog && !ompThinking?.available.length) {
       return (
-        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+        <>
           <span className="flex items-center px-2 py-1 text-ink-faint">
             <BrandSpinner size={12} />
           </span>
-        </Tip>
+        </>
       );
     }
     if (!resolved) return null;
@@ -2076,22 +2162,22 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     };
     return (
       <div className="relative">
-        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+        <>
           <button
             ref={btnRef}
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span>{ompLabel(ompEffort)}</span>
+            <span className={ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
             <ChevronDown size={11} />
           </button>
-        </Tip>
+        </>
         {menuOpen && (
           <>
-            <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className="text-ui font-medium">{ompLabel(ompEffort)}</span>
+                <span className={`text-ui font-medium ${ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}`} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
               </div>
               <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2118,22 +2204,22 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     };
     return (
       <div className="relative">
-        <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+        <>
           <button
             ref={btnRef}
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={cEffort === 'max' ? 'effort-max-label' : ''}>{cLabel(cEffort)}</span>
+            <span className={cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
             <ChevronDown size={11} />
           </button>
-        </Tip>
+        </>
         {menuOpen && (
           <>
-            <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${cEffort === 'max' ? 'effort-max-label' : ''}`}>{cLabel(cEffort)}</span>
+                <span className={`text-ui font-medium ${cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}`} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
               </div>
               <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2164,7 +2250,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
 
   return (
     <div className="relative">
-      <Tip content={`${t('effort')} · ${t('effortCycleHint')}`}>
+      <>
         <button
           ref={btnRef}
           onClick={() => {
@@ -2174,18 +2260,18 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           }}
           className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
-          <span className={effort === 'xhigh' ? 'effort-max-label' : ''}>
+          <span className={!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
             {showFollowDefault ? t('effortFollowDefault') : label(effort)}
           </span>
           <ChevronDown size={11} />
         </button>
-      </Tip>
+      </>
       {menuOpen && (
         <>
-          <div className={`fixed inset-0 z-10 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-          <div style={popupStyle()} className={`z-20 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+          <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+          <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${effort === 'xhigh' ? 'effort-max-label' : ''}`}>
+                <span className={`text-ui font-medium ${!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}`} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
                   {showFollowDefault ? t('effortFollowDefault') : label(effort)}
                 </span>
             </div>
@@ -2294,8 +2380,8 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
       </Tip>
       {open && (
         <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-9 right-0 z-20 w-72 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
+          <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
+          <div className="absolute bottom-9 right-0 z-40 w-72 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
             {/* 标题行：占用百分比大字 + 状态色点 */}
             <div className="mb-3 flex items-baseline justify-between">
               <span className="text-ui font-semibold">{t('ctxTitle')}</span>
@@ -2363,8 +2449,8 @@ function CtxFullDialog({
   const t = useT();
   useEscClose(true, onClose);
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <CircleAlert size={16} className="text-err" />
           {t('ctxFullTitle')}
@@ -2389,7 +2475,7 @@ function CtxFullDialog({
           )}
         </div>
       </div>
-    </div>
+    </ColumnOverlay>
   );
 }
 
@@ -2556,9 +2642,9 @@ function GoalDeleteDialog({
     })();
   };
 
-  return createPortal(
-    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+  return (
+    <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Target size={15} className="text-accent" />
           {t('goalDeleteTitle')}
@@ -2589,8 +2675,7 @@ function GoalDeleteDialog({
           </button>
         </div>
       </div>
-    </div>,
-    document.body,
+    </ColumnOverlay>
   );
 }
 
@@ -2598,9 +2683,12 @@ function GoalDeleteDialog({
 
 /** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
  *  位置固定在引擎图标之后，不参与响应式退避。 */
-function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
+function AddMenu({ sessionId, disabled = false, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; disabled?: boolean; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (disabled) setOpen(false);
+  }, [disabled]);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
@@ -2626,6 +2714,7 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
   // tooltip）；开关未开 → 跳设置页引导开启（项目无全局 toast，用设置跳转代替
   // 提示）；已开 → ensure 懒启动（幂等）+ dock 切到对应 tab。
   const openControl = (kind: 'browser' | 'computer'): void => {
+    if (disabled) return;
     setOpen(false);
     if (toolSupport !== 'supported') {
       onToolBlocked(toolSupport);
@@ -2644,12 +2733,13 @@ function AddMenu({ sessionId, onExpand, onPickFiles, onToolBlocked }: { sessionI
       <Tip content={t('addMenu')}>
         <button
           onClick={() => setOpen(!open)}
-          className={`shrink-0 rounded-lg p-1.5 transition ${open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+          disabled={disabled}
+          className={`shrink-0 rounded-lg p-1.5 transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
         >
           <Plus size={14} />
         </button>
       </Tip>
-      {menuOpen && (
+      {menuOpen && !disabled && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
           <button
             onClick={() => {
@@ -2705,8 +2795,8 @@ function ExpandDialog({
   const t = useT();
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
-      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
+      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>
           <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
@@ -2732,7 +2822,7 @@ function ExpandDialog({
           </button>
         </div>
       </div>
-    </div>
+    </ColumnOverlay>
   );
 }
 
@@ -2782,10 +2872,10 @@ function Dropdown({
   };
   const body = (
     <>
-      <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={onClose} />
+      <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={onClose} />
       <div
         style={anchor ? anchorStyle() : undefined}
-        className={`z-20 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
+        className={`z-40 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
       >
         {children}
       </div>

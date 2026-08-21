@@ -6,6 +6,8 @@
    单一 notion 主题 × 明暗模式（data-mode）；:root = 浅色兜底，仅当主题
    注入失败时使用（真实主题由 preload 在首帧前挂到 <html data-mode>，
    深浅用户都不会再经历「先浅后深 / 先深后浅」的启动闪烁）。
+   浅色有两肤：:root 米色（护眼暖调）与 [data-mode='white'] 纯白中性，
+   后者只覆盖暖相阶梯 token，品牌金/代码 token 色沿用 :root。
    深浅两模式的 accent/warn 均对齐品牌黑金体系（brand.tsx）。 */
 
 :root {
@@ -22,6 +24,10 @@
   --ink-soft: #605e56;
   --ink-faint: #6f6b62;
   --line: #e9e4d3;
+  /* 流光高光端点（activity-text/effort-max-label）：浅色取 ink-faint↔ink
+   *  中点附近——流光是「墨色加深柔波」而非「黑带闪过」（ink 近纯黑太硬）；
+   *  暗色反向取 ink 亮扫（见 dark 块）。 */
+  --shimmer-hi: #55524a;
   /* 浅色深金（品牌金压深适配奶油底），与暗色香槟金同属黑金体系 */
   --accent: #96721f;
   --accent-soft: #f1e8cf;
@@ -58,6 +64,8 @@
   --ink: #cecdc3;
   --ink-soft: #bcb8af;
   --ink-faint: #969188;
+  /* 流光高光端点：亮扫（浅色为柔波，见 :root 注释）。 */
+  --shimmer-hi: var(--ink);
   --line: #34312e;
   /* accent/warn 对齐品牌香槟金（brand.tsx 星芒 #cea54b），不再用高饱和芥末黄 #d0a215 */
   --accent-soft: #352e20;
@@ -79,6 +87,25 @@
   --code-attr: #d1837a;
   /* Claude 珊瑚橙暗色档：深底上提亮增暖，保证放射星芒醒目且不刺眼 */
   --claude-brand: #e0785a;
+}
+
+[data-mode='white'] {
+  /* 纯白中性肤：与米色浅色同构的「无彩色单明度阶梯」——全部取中性灰，
+     不掺暖相。:root 米色阶梯内部「禁纯白」的约束只管米色自身成色；
+     本肤自成体系， accent/品牌金/代码 token 色沿用 :root 不变。 */
+  --bg-canvas: #ececec;
+  /* 窗口画布（标题栏+侧栏）：比内容浮层深一档，让左上大圆角可辨 */
+  --bg: #ffffff;
+  --bg-panel: #f7f7f7;
+  --bg-hover: #f0f0f0;
+  --bg-active: #e4e4e4;
+  --bg-input: #ffffff;
+  --ink: #2b2c30;
+  --ink-soft: #5a5c63;
+  --ink-faint: #75787f;
+  --line: #e2e2e2;
+  /* 流光高光端点：米色肤同策略（ink-faint #75787f ↔ ink #2b2c30 中点）。 */
+  --shimmer-hi: #53555c;
 }
 
 html,
@@ -107,6 +134,14 @@ body {
      不改变字体族、字号、字重。 */
   @apply bg-bg text-ink font-sans subpixel-antialiased;
   font-size: 14px;
+}
+
+/* 原生输入框占位符统一用 ink-soft：浏览器默认 gray-400 与旧 ink-faint
+   在 12–13px 小字号下对比不足、笔画显虚；ink-soft 仍与正文 ink 分层，
+   但可读性明显更实。 */
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-soft);
 }
 
 /* 原生控件跟随主题明暗 —— color-scheme 告知 Chromium 按当前模式渲染
@@ -171,35 +206,9 @@ input[type='number']::-webkit-inner-spin-button {
   display: none;
 }
 
-/* tab 条溢出渐隐 — 被截断的 tab 以渐隐淡出而非硬切边（硬切会留
-   1–3px 残影竖线），同时暗示这一侧还有更多 tab。宽度与 RightDock 的
-   STRIP_FADE 常量保持一致（激活 tab 对齐时会避开渐隐区）。 */
-.strip-fade-r {
-  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 16px), transparent 100%);
-}
-
-.strip-fade-l {
-  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 100%);
-}
-
-.strip-fade-lr {
-  mask-image: linear-gradient(to right, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
-}
-
-/* 纵向滚动区边缘渐隐 — 列表被上下相邻区块截断时以淡出过渡，代替硬切边，
-   同时暗示该方向还有更多内容；滚到尽头的一侧恢复实边（不虚化首/末行）。
-   类名由使用方按滚动位置动态切换（见 Sidebar 的 useEdgeFade）。 */
-.scroll-fade-t {
-  mask-image: linear-gradient(to bottom, transparent 0, #000 28px, #000 100%);
-}
-
-.scroll-fade-b {
-  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 28px), transparent 100%);
-}
-
-.scroll-fade-tb {
-  mask-image: linear-gradient(to bottom, transparent 0, #000 28px, #000 calc(100% - 28px), transparent 100%);
-}
+/* 边缘渐隐已统一改为「覆盖式渐变遮罩」，不再提供 mask-image 工具类：
+   mask 会把整棵文本子树提成合成层，小字号会丢失 ClearType 而发糊。
+   新场景请按渐变覆盖实现。 */
 
 /* ChipInput（contenteditable 输入框）的文件/文件夹引用胶囊 — 行内显示，
    普通主题描边（不用 accent 高亮），复制时序列化为“名(路径)”纯文本
@@ -235,12 +244,16 @@ input[type='number']::-webkit-inner-spin-button {
      同心——Consolas </> 与数字徽标的字形墨迹心高于 em 盒心（+0.3/+0.85px），
      而 12.5px 纯小写文件名（app-ui/main.ts，Noto Sans SC x 高带）墨迹心低于
      盒心 ~0.9px，两两差 1.2~1.9px 破 1px 契约（用户实拍「app-ui 偏低」）。
-     故 ::before 与 .oc-sel-range 一并 translateY(1px) 向文件名收敛：两两差
+     故 ::before 与 .oc-sel-range 一并下移 1px 向文件名收敛：两两差
      ≤0.75px，整簇相对盒心仅低 ~0.6px（亚像素行，不可辨）。文件夹图标（11px
      盒几何居中）随动后与名字墨迹心差 0.1px，优于不动的 0.9px。
-     （lh1 仍保留：10px 继承 1.5 行高会让字形相对行盒再下沉 ~2px。） */
+     （lh1 仍保留：10px 继承 1.5 行高会让字形相对行盒再下沉 ~2px。）
+     实现用 relative top 而非 translateY：dpr=1 整数档视觉位移相同，但
+     transform 会让元素进合成层、文字丢掉 LCD 亚像素抗锯齿变灰阶 AA
+     （发虚），relative 不产生合成层、保留 ClearType（2026-08-20 排查定案）。 */
   line-height: 1;
-  transform: translateY(1px);
+  position: relative;
+  top: 1px;
   opacity: 0.7;
 }
 
@@ -262,7 +275,10 @@ input[type='number']::-webkit-inner-spin-button {
   font-family: Iosevka, 'Cascadia Code', Consolas, monospace;
   font-size: 10px;
   line-height: 1; /* 同 ::before — 小字 lh1.5 会让字形相对文件名下沉 */
-  transform: translateY(1px); /* 同 ::before（见其上实测注释）— 墨迹心高于文件名，+1px 收敛 */
+  /* 同 ::before（见其上实测注释）— 墨迹心高于文件名，+1px 收敛；
+     relative 而非 translateY：不产合成层，保留 LCD 文字抗锯齿（2026-08-20）。 */
+  position: relative;
+  top: 1px;
   color: var(--accent);
   opacity: 0.9;
 }
@@ -300,7 +316,9 @@ input[type='number']::-webkit-inner-spin-button {
 .oc-chip-input[data-empty='true']::before {
   content: attr(data-placeholder);
   position: absolute;
-  color: var(--ink-faint);
+  /* 占位符用 ink-soft 而非 ink-faint：主输入框 15px 尚可，但 12–13px
+     小字号下 faint 对比不足、视觉发虚（与原生 ::placeholder 同步收口）。 */
+  color: var(--ink-soft);
   pointer-events: none;
 }
 
@@ -418,17 +436,23 @@ input[type='number']::-webkit-inner-spin-button {
    吸附成整 1px；relative top 0.5px 更糟（按各行 y 坐标小数部分随机
    吸附 0 或 1px，行级不一致）。0 与 1px 之间只有这两档可选，0px 已被
    用户实拍判为偏高，故取 1px（纯小写路径场景质心 +0.93~+0.99 贴 ±1px
-   契约上限，混合字形 +0.49~+1.10）。 */
+   契约上限，混合字形 +0.49~+1.10）。
+   实现用 relative top 而非 translateY（2026-08-20 文字模糊排查定案）：
+   1px 整数档二者视觉位移相同，但常驻 transform 会让胶囊进合成层、
+   文字丢 LCD 亚像素抗锯齿变灰阶 AA（发虚），relative 不产合成层。 */
 .file-chip {
-  transform: translateY(1px);
+  position: relative;
+  top: 1px;
 }
 
 /* 纯拉丁上下文（rehypeCodeContext 注入 code-latin-ctx，MdCode 透传到
    button）——同值 1px 覆盖 .file-chip（勿加成 2px：latin 场景只需
    补拉丁视心天然低 ~1px 的差额，实测 −0.21px 已收敛）；
-   transform 只移墨迹不动布局锚点；用户气泡无 md-body，不命中此规则。 */
+   relative 只移墨迹不动布局锚点，且不产合成层（保 LCD 抗锯齿）；
+   用户气泡无 md-body，不命中此规则。 */
 .md-body button.code-latin-ctx {
-  transform: translateY(1px);
+  position: relative;
+  top: 1px;
 }
 
 .md-body pre {
@@ -512,17 +536,43 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 /* ============ activity shimmer ============
-   Thinking / Exploring / Generating 等进行态文字：从左到右的流光扫过
-   （claude code 同款）。用渐变剪切文字实现，颜色跟随主题 ink 变量。 */
-.shimmer-text {
-  /* background-clip: text 的绘制区域被 line box 裁剪，leading-none 时 g/j/y
-     等下伸笔画会被切掉；留出少量底部内边距保住 descender */
-  padding-bottom: 0.08em;
-  background: linear-gradient(90deg, var(--ink-faint) 0%, var(--ink) 50%, var(--ink-faint) 100%);
-  background-size: 200% 100%;
+   2026-08-21 双层流光定案：旧 shimmer-text 直接给正文挂 background-clip:text，
+   遮罩路径丢 LCD 亚像素抗锯齿变灰阶 AA（blur8 实测 soft 0.576/fringe 5.8）。
+   现在底层始终是 ink-faint 实色文字（保 LCD、静止观感同旧版 shimmer-text 的
+   淡档），::after 复制一份文字只承担流光高光（ramp 到 --shimmer-hi）；遮罩
+   只影响高光层，正文全程清晰。使用处必须带 data-text=正文。
+   高光端点语义 token：浅色 = ink-faint↔ink 中点柔波（避免近纯黑 ink 闪黑带）、
+   暗色 = ink 亮扫，见 :root/--shimmer-hi 注释。 */
+.activity-text,
+.effort-max-label {
+  position: relative;
+  display: inline-block;
+  color: var(--ink-faint);
+}
+
+/* truncate 场景必须回到 block：inline-block 会按内容最大宽度撑开，
+   总控台长命令因此穿出卡片右边界；ellipsis 仍由 Tailwind truncate 提供。 */
+.activity-text.truncate {
+  display: block;
+}
+
+.activity-text::after,
+.effort-max-label::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  text-overflow: inherit;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  pointer-events: none;
+  background: linear-gradient(100deg,
+      transparent 20%,
+      var(--shimmer-hi) 50%,
+      transparent 80%);
+  background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  color: transparent;
   animation: shimmer-slide 1.8s linear infinite;
 }
 
@@ -532,7 +582,25 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
-/* 编辑中的文件卡片头部：一道柔和的 accent 光带持续扫过卡面 */
+/* 数据目录迁移的不定进度条（预扫失败、总量未知时）：一段 accent 光带
+   左右往返。只用 transform（合成器可处理），不动 layout 属性。 */
+.progress-indeterminate {
+  width: 33%;
+  animation: progress-slide 1.4s ease-in-out infinite alternate;
+}
+
+@keyframes progress-slide {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(200%);
+  }
+}
+
+/* 进行中工具卡的活动提示：改为底缘 1px 扫描线，不再让半透明光带
+   扫过整张卡面 —— 全卡扫光会让文字在光带经过时发糊，todo 等长时间
+   running 的卡尤其明显。 */
 .card-sweep {
   position: relative;
   overflow: hidden;
@@ -541,12 +609,15 @@ input[type='number']::-webkit-inner-spin-button {
 .card-sweep::after {
   content: '';
   position: absolute;
-  inset: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
   pointer-events: none;
-  background: linear-gradient(100deg,
-      transparent 30%,
-      color-mix(in srgb, var(--accent) 14%, transparent) 50%,
-      transparent 70%);
+  background: linear-gradient(90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--accent) 55%, transparent) 50%,
+      transparent 100%);
   background-size: 200% 100%;
   animation: shimmer-slide 1.6s linear infinite;
 }
@@ -963,7 +1034,8 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 /* ============ effort maxed (xhigh) — 拉满档的骰子就要发光 ============
-   轨道金色流光扫过 + 滑块脉冲光环 + 档位文字渐变流光。 */
+   轨道金色流光扫过 + 滑块脉冲光环；档位文字与 activity-text 同款中性墨
+   双层流光（2026-08-21 定案，定义在上方选择器组），仅 font-weight 600 区分。 */
 .effort-max-fill {
   background: linear-gradient(90deg, var(--accent) 0%, #f6e2a4 25%, var(--accent) 50%, #f6e2a4 75%, var(--accent) 100%);
   background-size: 200% 100%;
@@ -974,14 +1046,11 @@ input[type='number']::-webkit-inner-spin-button {
   animation: effort-thumb-pulse 1.2s ease-in-out infinite;
 }
 
+/* 拉满档档位文字：与 activity-text 同款中性墨双层流光（2026-08-21 用户定案：
+   金色收回，进行态文字统一中性墨；拉满档仅以 font-weight 600 区分重量）。
+   色值/时长/keyframes 与 activity-text 单点共享，见下方选择器组。 */
 .effort-max-label {
-  background: linear-gradient(90deg, var(--accent), #f6e2a4, var(--accent));
-  background-size: 200% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
   font-weight: 600;
-  animation: effort-shimmer 1.6s linear infinite;
 }
 
 @keyframes effort-shimmer {
@@ -1333,6 +1402,188 @@ input[type='number']::-webkit-inner-spin-button {
 /* ============ 当前行行号高亮（VS Code 风格）============ */
 .cm-lineNumbers .cm-activeLineGutter {
   color: var(--ink);
+}
+
+/* ============ VS Code 风格查找/替换面板（.cm-vsf-*）============
+   编辑态 cmFindPanel（CodeMirror panel 内）与预览态 PreviewFindBar
+   （FilePreview 直接渲染）共用同一套类名与样式——两态唯一区别是
+   预览态没有替换行与展开钮。尺寸/布局对照 VS Code findWidget.css：
+   行 margin 3px 25px 0 17px（左让展开钮、右让关闭钮）、图标钮 16px
+   + 3px padding、面板右上角浮动 + 大圆角 + 阴影，深浅主题全走 CSS 变量。 */
+
+/* 面板根：右上角浮动。编辑态位于 .cm-panels-top（absolute、pointer-events:none）
+   内，需恢复 pointer-events；预览态位于 relative 容器内，定位规则同样成立。
+   入场动画只用 transform/opacity（规范红线）。 */
+.cm-vsfind {
+  position: absolute;
+  top: 0;
+  right: 14px;
+  z-index: 35;
+  max-width: calc(100% - 28px);
+  box-sizing: border-box;
+  padding: 0 4px 3px 9px;
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink);
+  background-color: var(--bg-input);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 20%);
+  pointer-events: auto;
+  animation: cm-vsfind-in 0.14s ease-out;
+}
+@keyframes cm-vsfind-in {
+  from { opacity: 0; transform: translateY(-6px); }
+}
+
+.cm-vsf-body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 单行（查找 / 替换行）：左 17px 让位展开钮、右 25px 让位关闭钮（VS Code find-part margin）。 */
+.cm-vsf-row {
+  display: flex;
+  align-items: center;
+  min-height: 25px;
+  margin: 3px 25px 0 17px;
+}
+
+/* 输入框组：输入 + Aa/ab/.* 内嵌切换（VS Code monaco-inputbox）。 */
+.cm-vsf-inputbox {
+  display: flex;
+  align-items: center;
+  width: 236px;
+  flex-shrink: 1;
+  min-height: 25px;
+  box-sizing: border-box;
+  padding: 1px 2px 1px 6px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  transition: border-color 0.12s;
+}
+.cm-vsf-inputbox:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+/* 无结果：输入组红边（VS Code findInput validation；no-match 挂在 input 上，经 :has 上溯）。 */
+.cm-vsf-inputbox:has(> .cm-vsf-no-match) {
+  border-color: var(--err);
+}
+
+.cm-vsf-input {
+  flex: 1;
+  min-width: 0;
+  height: 21px;
+  padding: 0;
+  font-size: 13px;
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  outline: none;
+}
+
+/* Aa / ab / .* 切换钮：默认弱化，激活走品牌金（VS Code 走 focusBorder 蓝）。 */
+.cm-vsf-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  margin-left: 2px;
+  padding: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ink-faint);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.cm-vsf-toggle:hover {
+  color: var(--ink);
+  background: var(--bg-hover);
+}
+.cm-vsf-toggle.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+/* 匹配计数（VS Code matchesCount）。 */
+.cm-vsf-count {
+  display: flex;
+  align-items: center;
+  flex: initial;
+  min-height: 25px;
+  box-sizing: border-box;
+  margin-left: 3px;
+  padding: 2px 0 0 2px;
+  font-size: 11px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+.cm-vsf-no-results {
+  color: var(--err);
+}
+
+/* ↑ ↓ × 图标钮：16px 图标 + 3px padding = 22px 点击区（VS Code button）。 */
+.cm-vsf-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  margin-left: 3px;
+  padding: 3px;
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.cm-vsf-icon-btn:hover {
+  background: var(--bg-hover);
+}
+.cm-vsf-icon-btn:disabled {
+  color: var(--ink-faint);
+  cursor: default;
+}
+.cm-vsf-icon-btn:disabled:hover {
+  background: transparent;
+}
+
+/* 关闭钮：面板右上角固定（VS Code codicon-widget-close），脱离行 flex 流。 */
+.cm-vsf-close {
+  position: absolute;
+  top: 5px;
+  right: 4px;
+  margin-left: 0;
+}
+
+/* 替换行展开/折叠钮：面板左侧整高（VS Code button.toggle），仅编辑态存在。 */
+.cm-vsf-expand {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 18px;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  border-radius: 5px 0 0 5px;
+  cursor: pointer;
+}
+.cm-vsf-expand:hover {
+  background: var(--bg-hover);
 }
 
 /* ============ Search flash highlight ============
