@@ -53,12 +53,20 @@ const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
  * 进行中泳道的稳定排序：只有「新成员」置顶，已在列内的会话保持相对顺序不动。
  * 并行会话每回合开始的 updatedAt 抖动不再让列内卡片反复换位（滚动阅读不受惊扰）。
  * 新成员（首次进入本列 / 离开后重新进入）按 updatedAt 降序排在最前，老成员沿用上一次顺序。
+ * 老成员返回的是 `next` 里的最新 meta 快照 —— 只借 prev 记顺序，不沿用旧状态，
+ * 否则卡片进入本列后 status/标题等变化会一直被旧对象冻结（如续跑卡永远显示「启动中」）。
  * 纯函数，prev 取自组件 ref，导出供单测。
  */
 export function stableRunningOrder(prev: SessionMeta[], next: SessionMeta[]): SessionMeta[] {
-  const nextIds = new Set(next.map((s) => s.id));
-  const kept = prev.filter((s) => nextIds.has(s.id));
-  const keptIds = new Set(kept.map((s) => s.id));
+  const nextById = new Map(next.map((s) => [s.id, s]));
+  const keptIds = new Set<string>();
+  const kept: SessionMeta[] = [];
+  for (const s of prev) {
+    const fresh = nextById.get(s.id);
+    if (!fresh) continue;
+    keptIds.add(s.id);
+    kept.push(fresh);
+  }
   const fresh = next
     .filter((s) => !keptIds.has(s.id))
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -90,6 +98,7 @@ export default function MissionControl(): JSX.Element {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [confirmStopAll, setConfirmStopAll] = useState(false);
   useEscClose(confirmStopAll, () => setConfirmStopAll(false));
+  const [resumeAllBusy, setResumeAllBusy] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
 
   // ------------------------------------------------------------ grouping
@@ -150,12 +159,25 @@ export default function MissionControl(): JSX.Element {
     interrupted.sort(byUpdated);
     done.sort(byCompletionDesc);
     return { running, inbox, interrupted, done: done.slice(0, 30) };
-  }, [filtered, sending]);
+  }, [filtered, sending, dispatching]);
   // 任一 running 会话的中止请求在途 → 全部停止按钮进入进行中态。
   const stopAllBusy = useMemo(
     () => columns.running.some((s) => cancelling[s.id]),
     [columns.running, cancelling],
   );
+
+  /** 一键续跑所有被打断的会话。 */
+  const resumeAll = async (): Promise<void> => {
+    if (resumeAllBusy || columns.interrupted.length === 0) return;
+    setResumeAllBusy(true);
+    try {
+      const store = useChatStore.getState();
+      const prompt = t('mcInterruptedResumePrompt');
+      await Promise.all(columns.interrupted.map((s) => store.sendPromptTo(s.id, prompt)));
+    } finally {
+      setResumeAllBusy(false);
+    }
+  };
 
   /** 等你决策的赛马（judging 且未选采纳策略）→ 进待办列头部。 */
   const decisionRaces = useMemo(
@@ -321,6 +343,20 @@ export default function MissionControl(): JSX.Element {
           title={t('mcColInbox')}
           count={columns.inbox.length + columns.interrupted.length + decisionRaces.length}
           highlight={columns.inbox.length + columns.interrupted.length + decisionRaces.length > 0}
+          headerExtra={
+            columns.interrupted.length > 1 ? (
+              <Tip content={t('mcResumeAll')} side="bottom">
+                <button
+                  disabled={resumeAllBusy}
+                  onClick={resumeAll}
+                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-ok/15 hover:text-ok disabled:opacity-40"
+                >
+                  {resumeAllBusy ? <BrandSpinner size={11} /> : <Play size={11} />}
+                  {t('mcResumeAll')}
+                </button>
+              </Tip>
+            ) : undefined
+          }
           empty={t('mcEmptyInbox')}
         >
           {decisionRaces.map((g) => (
@@ -638,12 +674,10 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
           {t('mcCronNext')} {task.onceAt != null && next <= now ? t('cronOnceDue') : fmtEta(next, now)}
         </span>
       </Tip>
-      {task.lastResult && (
-        <span className={`shrink-0 text-[11px] leading-[19px] ${task.lastResult === 'ok' ? 'text-ok' : 'text-err'}`}>
-          {task.lastResult === 'ok' ? '✓' : '✗'}
-        </span>
-      )}
-      <span className="flex shrink-0 items-center gap-0.5 self-center opacity-0 transition group-hover:opacity-100">
+      <span className={`w-3 shrink-0 text-center text-[11px] leading-[19px] ${task.lastResult === 'ok' ? 'text-ok' : task.lastResult === 'error' ? 'text-err' : 'text-transparent'}`}>
+        {task.lastResult === 'ok' ? '✓' : task.lastResult === 'error' ? '✗' : '\u00A0'}
+      </span>
+      <span className="flex w-[61px] shrink-0 items-center justify-end gap-0.5 self-center opacity-0 transition group-hover:opacity-100">
         {task.lastSessionId && (
           <Tip content={t('mcCronLastSession')}>
             <button
