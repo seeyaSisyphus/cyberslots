@@ -34,6 +34,18 @@ describe('stableRunningOrder · 进行中泳道稳定排序', () => {
     expect(stableRunningOrder(prev, [b2, a, c]).map((s) => s.id)).toEqual(['a', 'b', 'c']);
   });
 
+  it('老成员始终引用最新 meta 快照（状态从 starting 变 running 时卡片不冻结）', () => {
+    const a = meta('a', 100);
+    const b = meta('b', 200);
+    const prev = [a, b];
+    // 同一会话对象已更新（如 session.status running 事件），旧 prev 快照仍是旧对象。
+    const bRunning = meta('b', 300);
+    bRunning.status = 'running';
+    const next = stableRunningOrder(prev, [a, bRunning]);
+    expect(next.map((s) => s.id)).toEqual(['a', 'b']);
+    expect(next.find((s) => s.id === 'b')).toBe(bRunning);
+  });
+
   it('新成员置顶（按 updatedAt 降序），老成员保持原位', () => {
     const a = meta('a', 100);
     const b = meta('b', 200);
