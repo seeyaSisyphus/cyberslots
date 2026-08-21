@@ -12,19 +12,20 @@ import { rehypeCodeContext } from '../../rehypeCodeContext';
 import hljs from 'highlight.js';
 import CodeMirror from '@uiw/react-codemirror';
 import { languages } from '@codemirror/language-data';
-import { foldable, foldEffect, foldService, foldedRanges, HighlightStyle, LanguageDescription, syntaxHighlighting, unfoldEffect, type LanguageSupport } from '@codemirror/language';
+import { codeFolding, foldable, foldEffect, foldService, foldedRanges, HighlightStyle, LanguageDescription, syntaxHighlighting, unfoldEffect, type LanguageSupport } from '@codemirror/language';
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from '@codemirror/search';
 import { Compartment, RangeSet, RangeSetBuilder, StateEffect, StateField, type EditorState, type Text as CmText } from '@codemirror/state';
 import { VS_FIND_ICON_PATHS, vsFindSearch } from './cmFindPanel';
-import { Decoration, EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
+import { Decoration, EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, lineNumbers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, WrapText, X } from 'lucide-react';
 
+import type { CodeSelection } from '@shared/types';
 import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
-import { useT } from '../../i18n';
+import { useT, type MsgKey, type TParams } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
@@ -108,8 +109,9 @@ const EMPTY_PREVIEW_FIND: PreviewFindData = {
 };
 
 /** Sticky scroll 父链（VS Code indentation 模型同款语义）：从首个可见行向上找
- *  「缩进严格更小」的非空行递归成链（最多 max 级）。基线取首个可见行自身缩进，
- *  因此已经 dedent 结束的块不会被误收进链。上扫预算兜底超深嵌套文件。 */
+ *  「缩进严格更小」的非空行递归成链。基线取首个可见行自身缩进，
+ *  因此已经 dedent 结束的块不会被误收进链。链超 max 时保留【最外层】max 级
+ *  （VS Code 候选按外→内收集、收满即停 = 保外层），不是最内层。上扫预算兜底超深嵌套文件。 */
 function computeStickyChain(doc: CmText, firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
   const indentOf = (ln: number): number | null => {
     const s = doc.line(ln).text;
@@ -119,14 +121,15 @@ function computeStickyChain(doc: CmText, firstVisible: number, max = 3): Array<{
   const chain: Array<{ ln: number; text: string }> = [];
   let cur = indentOf(firstVisible) ?? Number.POSITIVE_INFINITY;
   let budget = 2000;
-  for (let ln = firstVisible - 1; ln >= 1 && chain.length < max && budget-- > 0; ln--) {
+  for (let ln = firstVisible - 1; ln >= 1 && budget-- > 0; ln--) {
     const ind = indentOf(ln);
     if (ind === null || ind >= cur) continue;
     chain.unshift({ ln, text: doc.line(ln).text });
     cur = ind;
     if (ind === 0) break;
   }
-  return chain;
+  // chain[0] = 最外层（unshift 累积），截断方向与 VS Code 一致：保外不保内。
+  return chain.slice(0, max);
 }
 
 interface Props {
@@ -156,7 +159,9 @@ const CM_THEME = EditorView.theme({
   // 编辑态若 padding 大于预览态，切到编辑模式后内容会向右下「挪」一点，跟预览态对不齐。
   '.cm-content': { padding: '8px 0', caretColor: 'var(--ink)' },
   '.cm-line': { padding: '0 12px' },
-  '.cm-gutters': { backgroundColor: 'transparent', borderRight: 'none', color: 'var(--ink-faint)' },
+  // gutter 底色必须不透明：横向滚动时 .cm-gutters 是 sticky 钉在左侧（zIndex 200），
+  // 透明背景会让代码内容滑到行号列底下透出来（行号与代码重叠）。用 bg-input 与容器同色。
+  '.cm-gutters': { backgroundColor: 'var(--bg-input)', borderRight: 'none', color: 'var(--ink-faint)' },
   // 行号列：每行由 LineGutterMarker 渲染「行号 + 14px 图标槽」，flex 居右，
   // padding/gap 与预览态 NumberedSource 的 px-2（左右 8px）+ w-3.5 图标槽完全一致，
   // 切换编辑/预览模式行号列宽度恒定不跳动。minWidth 兜底 1-2 位数。
@@ -164,13 +169,15 @@ const CM_THEME = EditorView.theme({
   '.cm-line-gutter-inner': { display: 'flex', alignItems: 'center', justifyContent: 'flex-end' },
   '.cm-line-gutter-num': { fontVariantNumeric: 'tabular-nums', whiteSpace: 'pre' },
   '.cm-foldSlot': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '14px', flexShrink: '0' },
-  // 选区：隐藏 CM 默认的字符级矩形层，改用行级装饰（SELECTION_LINE_HIGHLIGHT）。
+  // 选区：隐藏 CM 默认的字符级矩形层，改用 mark 装饰（SELECTION_LINE_HIGHLIGHT）。
   // 必须匹配 CM 基础主题 `.cm-scroller .cm-selectionLayer` 的选择器深度，
   // 否则基础主题特异性更高会覆盖。用 background 短属性覆盖基础主题的 background。
   '&.cm-focused .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
   '& .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
-  // brand-hi 18%：暗色 #f6e2a4 → 淡雅奶金；浅色 #c99d3f → 柔暖金。
-  '.cm-selected-line': { backgroundColor: 'color-mix(in srgb, var(--brand-hi) 18%, transparent)' },
+  // brand-hi 18%：mark 装饰仅覆盖有效字符区域，背景宽度 = 内容宽度（不延伸到行末空白）。
+  '.cm-selected-mark': { backgroundColor: 'color-mix(in srgb, var(--brand-hi) 18%, transparent)' },
+  // 当光标行落在选区内时，左侧 inset 阴影标明光标位置；与选区背景叠加可见。
+  '.cm-cursor-in-selection': { boxShadow: 'inset 2px 0 0 color-mix(in srgb, var(--brand-hi) 70%, transparent)' },
   // 光标所在行（非选区）— 暖调中性提亮，bg-hover 比容器 bg-input 亮一级，
   // 深浅主题自动切换（暗=#2c2a27，亮=#f4f0e1），不用 alpha 混合避免 CM 底色渗透。
   '.cm-activeLine': { backgroundColor: 'var(--bg-hover)' },
@@ -293,8 +300,10 @@ const CM_HIGHLIGHT = HighlightStyle.define([
 /** 稳定的 basicSetup 配置：对象引用必须恒定，否则 @uiw/react-codemirror 每次渲染
  *  都会重建整套扩展（折叠状态/选区装饰被无谓重置）。 */
 const CM_BASIC_SETUP = {
-  lineNumbers: true,
-  // fold 图标已合并进行号列（LineGutterMarker，见 FOLD_CLICK / foldedLinesField），不再有独立折叠列。
+  // lineNumbers 由下方 FOLD_GUTTER 独家提供（带 fold 点击 handler 的 lineNumbers 配置），
+  // basicSetup 的同选项关掉，避免两套 gutter 合并出意外行为。
+  lineNumbers: false,
+  // fold 图标已合并进行号列（LineGutterMarker，见 FOLD_GUTTER / foldedLinesField），不再有独立折叠列。
   foldGutter: false,
   highlightActiveLineGutter: true,
   highlightActiveLine: true,
@@ -639,68 +648,84 @@ const INDENT_FOLD = foldService.of((state, lineStart) => {
   return end > line.to ? { from: lineStart, to: end } : null;
 });
 
-/** fold marker 点击处理：行号 gutter 的 .cm-foldMarker mousedown 时按已折叠/可折叠
- *  判定派 unfoldEffect / foldEffect（自动开关）。用 EditorView.domEventHandlers 拿到
- *  view 引用；通过 gutterElement index 反查 lineNo，避免 marker 自己持 view ref。 */
-const FOLD_CLICK = EditorView.domEventHandlers({
-  mousedown(e, view) {
-    const target = e.target as HTMLElement;
-    if (!target.closest('.cm-foldMarker')) return;
-    const gutterEl = target.closest('.cm-lineNumbers .cm-gutterElement') as HTMLElement | null;
-    if (!gutterEl) return;
-    const all = Array.from(view.dom.querySelectorAll('.cm-lineNumbers .cm-gutterElement'));
-    const idx = all.indexOf(gutterEl);
-    if (idx < 0) return;
-    const lineNo = idx + 1;
-    if (lineNo > view.state.doc.lines) return;
-    const line = view.state.doc.line(lineNo);
-    e.preventDefault();
-    // foldedRanges 返回所有 fold 的 hidden 段（不含 header），是 DecorationSet。
-    // 用 line.to 查 fold：line.to 落在 fold 区间内表示该行后续被隐藏（即已折叠）；
-    // 否则未折叠，dispatch foldEffect.of(foldable(...)) 折叠。
-    const set = foldedRanges(view.state);
-    let cur: { from: number; to: number } | null = null;
-    set.between(line.to, line.to, (from, to) => {
-      cur = { from, to };
-      return false;
-    });
-    if (cur) view.dispatch({ effects: unfoldEffect.of(cur) });
-    else {
-      const r = foldable(view.state, line.from, line.to);
-      if (r) view.dispatch({ effects: foldEffect.of(r) });
-    }
+/** fold marker 点击处理：走 lineNumbers(config) 的 gutter domEventHandlers 通道 ——
+ *  handler 直接绑定在 gutter DOM 上，且回调第二参就是点击行 line: BlockInfo
+ *  （line.from 即可拿到行号，无需 DOM 反查）。不能用 EditorView.domEventHandlers：
+ *  那套 handler 绑在 contentDOM 上，而 gutter 挂在 scrollDOM（contentDOM 之外），
+ *  gutter 上的 mousedown 根本冒泡不到它 —— 旧实现因此从未生效过（此前用 DOM 序号
+ *  反推行号还被 gutter 内隐藏 spacer 顶偏，双保险地错）。 */
+const FOLD_GUTTER = lineNumbers({
+  domEventHandlers: {
+    mousedown(view, line, event) {
+      const target = event.target as HTMLElement | null;
+      if (!target?.closest('.cm-foldMarker')) return false;
+      const docLine = view.state.doc.lineAt(line.from);
+      // foldedRanges 返回所有 fold 的 hidden 段（不含 header）。line.to 落在
+      // fold 区间内 = 该行后续被隐藏（已折叠）→ unfold；否则 foldable() 试折叠。
+      const set = foldedRanges(view.state);
+      let cur: { from: number; to: number } | null = null;
+      set.between(docLine.to, docLine.to, (from, to) => {
+        cur = { from, to };
+        return false;
+      });
+      if (cur) view.dispatch({ effects: unfoldEffect.of(cur) });
+      else {
+        const r = foldable(view.state, docLine.from, docLine.to);
+        if (r) view.dispatch({ effects: foldEffect.of(r) });
+      }
+      return true; // 返回 true → CM 自动 preventDefault
+    },
   },
 });
 
-/** 选中行高亮：给选区覆盖的每一行加 .cm-selected-line 行级装饰，
- *  背景色由 CM_THEME 的 `.cm-selected-line` 控制，
- *  宽度自然等于 `.cm-line` 内容宽度（替代 CM 默认的字符级矩形层）。 */
-const selLineDeco = Decoration.line({ class: 'cm-selected-line' });
+/** 选中行高亮 + 光标在选区内的边框指示器。
+ *  - selMarkDeco：mark 装饰，仅覆盖行内有效字符（去除行末空白），背景宽度 = 内容宽度。
+ *  - selCursorLineDeco：line 装饰，当光标行落在选区内时加左侧 inset 边框，让光标行可区分。
+ *  两类装饰同在一个 plugin 里，按 CM 要求同一 position 先添 line deco 再添 mark deco。 */
+const selMarkDeco = Decoration.mark({ class: 'cm-selected-mark' });
+const selCursorLineDeco = Decoration.line({ class: 'cm-cursor-in-selection' });
+
+/** 由选区计算行级高亮装饰集合（纯函数，供单测）：
+ *  每个选中行生成 [from, from+contentEnd] 的 mark（去行末空白），
+ *  光标所在选中行额外生成 line deco。 */
+export function buildSelectionHighlight(state: EditorState): DecorationSet {
+  const headLine = state.doc.lineAt(state.selection.main.head).number;
+  // 收集所有选中行，去重后按行号升序排列（多光标可能乱序）。
+  const seenLines = new Set<number>();
+  type LI = { ln: number; from: number; contentEnd: number; isCursor: boolean };
+  const lineInfos: LI[] = [];
+  for (const range of state.selection.ranges) {
+    if (range.empty) continue;
+    const sl = state.doc.lineAt(range.from).number;
+    const el = state.doc.lineAt(range.to).number;
+    for (let n = sl; n <= el; n++) {
+      if (seenLines.has(n)) continue;
+      seenLines.add(n);
+      const line = state.doc.line(n);
+      // 去掉行末空白：mark 背景只覆盖有效字符区域，不延伸到行末空白列。
+      let ce = line.text.length;
+      while (ce > 0 && (line.text[ce - 1] === ' ' || line.text[ce - 1] === '\t')) ce--;
+      lineInfos.push({ ln: n, from: line.from, contentEnd: ce, isCursor: n === headLine });
+    }
+  }
+  lineInfos.sort((a, b) => a.ln - b.ln);
+  const builder = new RangeSetBuilder<Decoration>();
+  for (const li of lineInfos) {
+    // CM 要求：同一 pos 先添 line deco，再添 mark deco。
+    if (li.isCursor) builder.add(li.from, li.from, selCursorLineDeco);
+    if (li.contentEnd > 0) builder.add(li.from, li.from + li.contentEnd, selMarkDeco);
+  }
+  return builder.finish();
+}
+
 const SELECTION_LINE_HIGHLIGHT = ViewPlugin.fromClass(
   class {
     decorations: DecorationSet;
     constructor(view: EditorView) {
-      this.decorations = this.build(view);
+      this.decorations = buildSelectionHighlight(view.state);
     }
     update(vu: ViewUpdate) {
-      if (vu.selectionSet || vu.docChanged) this.decorations = this.build(vu.view);
-    }
-    build(view: EditorView): DecorationSet {
-      const { state } = view;
-      const builder = new RangeSetBuilder<Decoration>();
-      const seen = new Set<number>();
-      for (const range of state.selection.ranges) {
-        if (range.empty) continue; // 光标无选区时不高亮
-        const startLine = state.doc.lineAt(range.from).number;
-        const endLine = state.doc.lineAt(range.to).number;
-        for (let n = startLine; n <= endLine; n++) {
-          if (seen.has(n)) continue;
-          seen.add(n);
-          const line = state.doc.line(n);
-          builder.add(line.from, line.from, selLineDeco);
-        }
-      }
-      return builder.finish();
+      if (vu.selectionSet || vu.docChanged) this.decorations = buildSelectionHighlight(vu.view.state);
     }
   },
   { decorations: (v) => v.decorations },
@@ -1110,7 +1135,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   /** 保存；无改动时短路不写盘。返回是否成功（供「保存并关闭」决定是否真的关）。 */
   const save = useCallback(async (): Promise<boolean> => {
     if (draft === text) return true;
-    setSaving(true);
+    // 保存后切回查看态，先记录编辑态纵向滚动位置供还原。
+    const sd = editorViewRef.current?.scrollDOM;
+    previewScrollSaveRef.current = sd?.scrollTop ?? 0;
     setError(null);
     try {
       await window.cyberslots.fsWrite(path, draft, root);
@@ -1210,6 +1237,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   /** 进入编辑：截断预览的大文件先读全量——截断草稿一旦保存会半个文件覆盖整个文件。 */
   const enterEdit = useCallback(async (): Promise<void> => {
     setFindOpen(false);
+    // 切换前保存预览态纵向滚动位置，进入编辑后在 handleCreate 里按像素还原。
+    editScrollSaveRef.current = contentScrollRef.current?.scrollTop ?? 0;
     if (!truncated || fullLoadedRef.current) {
       setMode('edit');
       return;
@@ -1231,6 +1260,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   /** 退出编辑回查看态；有未保存改动先弹确认（保存并退出 / 放弃修改 / 取消）。 */
   const exitEdit = useCallback((): void => {
+    // 切换前保存编辑态纵向滚动位置，退出后在 useEffect 里还原 contentScrollRef。
+    previewScrollSaveRef.current = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
+    setEditSelBtn(null);
     if (!dirty) {
       setMode(isMd ? 'preview' : 'source');
       return;
@@ -1253,7 +1285,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const [stickyPad, setStickyPad] = useState(12);
   const stickyKeyRef = useRef('');
   const updateSticky = useCallback((view: EditorView): void => {
-    const firstLn = view.state.doc.lineAt(view.lineBlockAtHeight(view.scrollDOM.scrollTop + 1).from).number;
+    // lineBlockAtHeight 的 height 相对 documentTop（= contentDOM.top + paddingTop），
+    // 首个可见像素的文档坐标 = scrollTop − paddingTop，不是 scrollTop 本身——
+    // 不减会把首行取低一个 padding（8px ≈ 半行，近半数滚动位置取错基准行）。+1 落进行内。
+    const firstLn = view.state.doc.lineAt(
+      view.lineBlockAtHeight(Math.max(0, view.scrollDOM.scrollTop - view.documentPadding.top) + 1).from,
+    ).number;
     const chain = computeStickyChain(view.state.doc, firstLn);
     const key = chain.length === 0 ? '' : chain.map((c) => c.ln).join(',');
     if (key !== stickyKeyRef.current) {
@@ -1266,6 +1303,29 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     const pad = Math.round(view.scrollDOM.querySelector('.cm-gutters')?.getBoundingClientRect().width ?? 0) + 12;
     setStickyPad((prev) => (prev === pad ? prev : pad));
   }, []);
+
+  /** sticky 兜底重算：CM6 的 ViewUpdate 只在 viewport 实际重算时才置 viewportChanged
+   *  （上下各留 margin），margin 内的小步滚动不触发任何 flag → updateSticky 冻结，
+   *  表现为「滚回顶部 sticky 条不消失」。直接监听 scrollDOM 的 scroll 事件补算
+   *  （横向滚动也顺带同步 stickyX）。走 ViewPlugin 而非 handleCreate+卸载 effect：
+   *  @uiw 复用同一 view 重配扩展时 plugin destroy/重建会自动换绑监听，无泄漏无重复；
+   *  handleCreate 只在建 view 时跑一次，mode 切换不会重跑，清理时机对不上。 */
+  const stickyScrollExt = useMemo(
+    () =>
+      ViewPlugin.fromClass(
+        class {
+          private handler: () => void;
+          constructor(private view: EditorView) {
+            this.handler = () => updateSticky(view);
+            view.scrollDOM.addEventListener('scroll', this.handler, { passive: true });
+          }
+          destroy(): void {
+            this.view.scrollDOM.removeEventListener('scroll', this.handler);
+          }
+        },
+      ),
+    [updateSticky],
+  );
 
   // git 行级标记：StateField 固定配置 + 显式 StateEffect 重建。
   // 关键：不能只靠 docChanged 时才更新 —— git 基准到达 / 切文件时文档没变，
@@ -1312,6 +1372,13 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   /** 源码/预览态的滚动容器（编辑态由 CodeMirror 内部自滚动）。 */
   const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  /** 切换 preview↔edit 时保存滚动位置（仅纵向）：preview/source → editScrollSaveRef，edit → previewScrollSaveRef。
+   *  横向滚动跨容器硬还原会破坏 CM6 布局（cm-gutters 透明背景下与 cm-content 重叠），按纵向一维即可。 */
+  const editScrollSaveRef = useRef(0);
+  const previewScrollSaveRef = useRef(0);
+  /** 编辑态选区「添加到对话」浮动按钮位置与内容。 */
+  const [editSelBtn, setEditSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
+  const addSelection = useChatStore((s) => s.addSelection);
   /** 当前文档行数（编辑中随草稿实时变），供 DiffOverview 比例映射。 */
   const totalLines = useMemo(() => countTextLines(draft), [draft]);
   const showDiffOverview =
@@ -1346,8 +1413,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const editExtensions = useMemo(
     () => [
       CM_THEME,
+      // codeFolding 提供 foldState（真正隐藏行 + 渲染 foldPlaceholder 的 StateField）。
+      // foldEffect/unfoldEffect 只有在该 field 存在时才生效；foldKeymap 只是键绑定，
+      // 不注册 foldState（本版 @uiw basicSetup 不含 codeFolding，验证过源码）。
+      codeFolding(),
       INDENT_FOLD,
-      FOLD_CLICK,
+      FOLD_GUTTER,
       vsFindSearch(),
       SELECTION_LINE_HIGHLIGHT,
       INDENT_GUIDES,
@@ -1361,9 +1432,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       wrapCompartment.of([]),
       foldedLinesField,
       diffCompartment.of(diffField),
+      stickyScrollExt,
       ...(editLang ? [editLang] : []),
     ],
-    [editLang, diffCompartment, diffField, wrapCompartment, toggleWrap],
+    [editLang, diffCompartment, diffField, wrapCompartment, toggleWrap, stickyScrollExt],
   );
 
   // 标记表变化（git 基准到达 / 每次编辑）→ 派发重建 effect，让新行号表生效。
@@ -1390,7 +1462,32 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   }, []);
   const handleUpdate = useCallback(
     (vu: ViewUpdate) => {
-      if (vu.selectionSet || vu.docChanged) updateStat(vu.view);
+      if (vu.selectionSet || vu.docChanged) {
+        updateStat(vu.view);
+        // 编辑态选区「添加到对话」按钮：有非空选区时计算位置，无选区时收起。
+        const sel = vu.view.state.selection.main;
+        if (!sel.empty) {
+          const coords = vu.view.coordsAtPos(sel.to);
+          const scrollerRect = vu.view.scrollDOM.getBoundingClientRect();
+          if (coords) {
+            const fromLine = vu.view.state.doc.lineAt(sel.from).number;
+            const toLine = vu.view.state.doc.lineAt(sel.to).number;
+            const selText = vu.view.state.sliceDoc(sel.from, sel.to);
+            setEditSelBtn({
+              // coordsAtPos 返回 viewport 坐标，portal 用 position:fixed 直接使用。
+              top: coords.bottom + 6,
+              left: Math.min(coords.right, scrollerRect.right - 160),
+              startLine: fromLine,
+              endLine: toLine,
+              text: selText,
+            });
+          }
+        } else {
+          setEditSelBtn(null);
+        }
+      }
+      // 滚动（viewportChanged 无 selectionSet）时收起选区按钮，防止按钮位置错乱。
+      if (vu.viewportChanged && !vu.selectionSet && !vu.docChanged) setEditSelBtn(null);
       // sticky scroll：滚动（视口变化）/ 几何变化 / 编辑后重算父链。
       if (vu.viewportChanged || vu.docChanged || vu.geometryChanged) updateSticky(vu.view);
     },
@@ -1406,12 +1503,31 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       // 一旦 gitBase 就绪就立刻派一次 diffRebuild，避免「git 标识必须改一行才出来」。
       const g = lineDiffRef.current.rows.size > 0 || lineDiffRef.current.dels.size > 0;
       if (g) view.dispatch({ effects: diffRebuild.of(lineDiffRef.current) });
+      // 还原从预览态切入编辑态前保存的纵向滚动位置（按像素直接设）。
+      const saved = editScrollSaveRef.current;
+      if (saved > 0) {
+        requestAnimationFrame(() => { view.scrollDOM.scrollTop = saved; });
+      }
     },
     [updateStat, updateSticky, diffRebuild],
   );
+  // 从编辑态退出后（mode 变为 preview/source）还原到进编辑前的预览滚动位置。
+  // 仅在真正离开 edit 时还原：preview↔source 切换共用同一滚动容器，DOM 天然
+  // 保位，误还原会用陈旧快照覆盖当前位置。
+  const prevModeRef = useRef(mode);
+  useEffect(() => {
+    const wasEdit = prevModeRef.current === 'edit';
+    prevModeRef.current = mode;
+    if (mode === 'edit' || !wasEdit) return;
+    const saved = previewScrollSaveRef.current;
+    if (saved <= 0) return;
+    requestAnimationFrame(() => {
+      if (contentScrollRef.current) contentScrollRef.current.scrollTop = saved;
+    });
+  }, [mode]);
 
   return (
-    <div data-file-preview-ready={!hidden && text !== null && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <div data-file-preview-ready={!hidden && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-3 pb-1 pt-2">
         {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
         <span className="min-w-0 flex-1 font-mono text-[12.5px] text-ink">
@@ -1435,7 +1551,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         )}
         {!imageUrl && !binary &&
           (mode !== 'edit' ? (
-            <IconBtn title={t('fpEdit')} onClick={() => void enterEdit()}>
+            <IconBtn data-action="edit" title={t('fpEdit')} onClick={() => void enterEdit()}>
               {loadingFull ? <BrandSpinner size={13} /> : <Pencil size={13} />}
             </IconBtn>
           ) : (
@@ -1555,7 +1671,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
                 {/* Sticky scroll：缩进父链吸附在顶部（VS Code 同款语义），点击行跳转；
                     横向 transform 与编辑器 scrollLeft 同步，paddingLeft 对齐代码区左缘。 */}
                 {sticky.length > 0 && (
-                  <div className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/70 bg-bg-input">
+                  <div data-sticky-bar="" className="absolute left-0 right-0 top-0 z-10 overflow-hidden border-b border-line/70 bg-bg-input">
                     {sticky.map((s) => (
                       <Tip content={`L${s.ln}`}>
                         <button
@@ -1571,15 +1687,51 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
                     ))}
                   </div>
                 )}
-                {/* 状态栏浮在内容底部（不占 flex 高度），与预览态内容区上下沿对齐，
-                    避免切换 mode 后内容相对位置跳动。 */}
-                <EditorStatusBar className="absolute bottom-0 left-0 right-0 z-10 border-t border-line/70 bg-bg-panel" stat={stat} ext={ext} gitBase={gitBase} />
+                {/* 编辑态选区「添加到对话」浮动按钮：portal 到 body，position:fixed，
+                    坐标直接用 coordsAtPos 的 viewport 坐标，不受父级 transform 干扰。 */}
+                {editSelBtn && createPortal(
+                  <button
+                    style={{ position: 'fixed', top: editSelBtn.top, left: editSelBtn.left, zIndex: 9999 }}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      addSelection(sessionId, {
+                        id: crypto.randomUUID(),
+                        path,
+                        fileName,
+                        ext,
+                        startLine: editSelBtn.startLine,
+                        endLine: editSelBtn.endLine,
+                        text: editSelBtn.text,
+                      });
+                      editorViewRef.current?.dispatch({
+                        selection: { anchor: editorViewRef.current.state.selection.main.to },
+                      });
+                      setEditSelBtn(null);
+                    }}
+                    className="flex animate-[sel-pop_.14s_ease-out] items-center gap-1.5 rounded-full bg-accent py-1 pl-2.5 pr-1.5 text-[11px] font-medium text-white shadow-lg shadow-accent/25 transition hover:brightness-110 active:scale-95"
+                  >
+                    <MessageSquarePlus size={12} />
+                    {t('addToChat')}
+                    <span className="rounded-full bg-white/20 px-1.5 font-mono text-[10px] leading-4 tabular-nums">
+                      {editSelBtn.startLine === editSelBtn.endLine ? `L${editSelBtn.startLine}` : `L${editSelBtn.startLine}-${editSelBtn.endLine}`}
+                    </span>
+                  </button>,
+                  document.body,
+                )}
               </div>
+              {/* 状态栏：作为 flex-col 的独立行（不再 absolute），cm-scroller 横向滚动条不被覆盖。 */}
+              <EditorStatusBar stat={stat} ext={ext} gitBase={gitBase} />
             </div>
           ) : isMd && mode === 'preview' ? (
-            <div className="md-body px-4 py-3">
-              <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{text ?? ''}</ReactMarkdown>
-            </div>
+            <MdSelectionArea
+              text={text ?? ''}
+              path={path}
+              fileName={fileName}
+              ext={ext}
+              sessionId={sessionId}
+              addSelection={addSelection}
+              t={t}
+            />
           ) : (
             <NumberedSource
               text={text ?? ''}
@@ -1607,6 +1759,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         onDiscard={() => {
           const v = unsavedAsk;
           setUnsavedAsk(null);
+          // 放弃修改切回查看态：同步记录编辑态纵向滚动位置供还原。
+          previewScrollSaveRef.current = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
+          setEditSelBtn(null);
           if (v === 'close') {
             clearPersistedView();
             onClose();
@@ -1772,6 +1927,109 @@ function visualCols(line: string): number {
   }
   return col;
 }
+
+/** Markdown 渲染预览的选区「添加到对话」包装层。
+ *  复用与 NumberedSource 相同的 evalSelection 逻辑：
+ *  - 把 DOM 选区钳制到渲染区内，换算为源文本行号（indexOf 反查）。
+ *  - 弹出「添加到对话」按钮（与源码视图同款外观）。 */
+function MdSelectionArea({
+  text,
+  path,
+  fileName,
+  ext,
+  sessionId,
+  addSelection,
+  t,
+}: {
+  text: string;
+  path: string;
+  fileName: string;
+  ext: string;
+  sessionId: string;
+  addSelection: (sessionId: string, sel: CodeSelection) => void;
+  t: (key: MsgKey, params?: TParams) => string;
+}): JSX.Element {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [selBtn, setSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
+
+  const evalSelection = (): void => {
+    const root = rootRef.current;
+    const sel = window.getSelection();
+    if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0) { setSelBtn(null); return; }
+    const range = sel.getRangeAt(0);
+    if (!range.intersectsNode(root)) { setSelBtn(null); return; }
+    const r = range.cloneRange();
+    if (!root.contains(r.startContainer)) r.setStart(root, 0);
+    if (!root.contains(r.endContainer)) r.setEnd(root, root.childNodes.length);
+    const snapshot = r.toString().replace(/\r\n/g, '\n').replace(/\n+$/, '');
+    if (!snapshot.trim()) { setSelBtn(null); return; }
+    const srcIdx = text.indexOf(snapshot);
+    const startLine = srcIdx >= 0 ? text.slice(0, srcIdx).split('\n').length : 1;
+    const endLine = startLine + snapshot.split('\n').length - 1;
+    const rects = r.getClientRects();
+    if (rects.length === 0) { setSelBtn(null); return; }
+    const last = rects[rects.length - 1]!;
+    const rootRect = root.getBoundingClientRect();
+    setSelBtn({
+      top: last.bottom - rootRect.top + 6,
+      left: Math.min(last.right - rootRect.left, rootRect.width - 160),
+      startLine,
+      endLine,
+      text: snapshot,
+    });
+  };
+
+  useEffect(() => {
+    const onSelChange = (): void => {
+      const sel = window.getSelection();
+      if (!rootRef.current || !sel || sel.isCollapsed || sel.rangeCount === 0 || !sel.getRangeAt(0).intersectsNode(rootRef.current)) setSelBtn(null);
+    };
+    document.addEventListener('selectionchange', onSelChange);
+    return () => document.removeEventListener('selectionchange', onSelChange);
+  }, []);
+
+  useEffect(() => { setSelBtn(null); }, [text]);
+
+  return (
+    <div
+      ref={rootRef}
+      className="relative"
+      onMouseUp={evalSelection}
+      onKeyUp={(e) => { if (e.shiftKey) evalSelection(); }}
+    >
+      <div className="md-body px-4 py-3">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{text}</ReactMarkdown>
+      </div>
+      {selBtn && (
+        <button
+          style={{ top: selBtn.top, left: selBtn.left }}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            addSelection(sessionId, {
+              id: crypto.randomUUID(),
+              path,
+              fileName,
+              ext,
+              startLine: selBtn.startLine,
+              endLine: selBtn.endLine,
+              text: selBtn.text,
+            });
+            window.getSelection()?.removeAllRanges();
+            setSelBtn(null);
+          }}
+          className="absolute z-20 flex animate-[sel-pop_.14s_ease-out] items-center gap-1.5 rounded-full bg-accent py-1 pl-2.5 pr-1.5 text-[11px] font-medium text-white shadow-lg shadow-accent/25 transition hover:brightness-110 active:scale-95"
+        >
+          <MessageSquarePlus size={12} />
+          {t('addToChat')}
+          <span className="rounded-full bg-white/20 px-1.5 font-mono text-[10px] leading-4 tabular-nums">
+            {selBtn.startLine === selBtn.endLine ? `L${selBtn.startLine}` : `L${selBtn.startLine}-${selBtn.endLine}`}
+          </span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 
 /** 带行号的代码视图 — highlight.js 整块着色后按行切分（跨行 token 颜色连续），
  *  gutter 悬停出折叠箭头（花括号/缩进块），行号列与代码共享行高，滚动同步。 */
@@ -1992,8 +2250,9 @@ function NumberedSource({
     if (!virtual) return 0;
     let max = 0;
     for (const r of rows) {
-      if (r.kind !== 'line') continue;
-      const len = visualCols(lines[r.n - 1] ?? '');
+      // 折叠行渲染的是块头原文 + 行尾「⋯ N」胶囊（~6 视觉列），一并计入列宽，
+      // 否则虚拟化下横向滚动宽度不含长块头、滚动比例失真。
+      const len = visualCols(lines[r.n - 1] ?? '') + (r.kind === 'fold' ? 6 : 0);
       if (len > max) max = len;
     }
     return max;
@@ -2073,16 +2332,33 @@ function NumberedSource({
         {topSpacer > 0 && <div style={{ height: topSpacer }} />}
         {slice.map((r) => {
           if (r.kind === 'fold') {
+            // VS Code 同款：折叠不吞块头——头行原文照常上屏（高亮/搜索标记/diff 底色
+            // 与普通行同一管线），行尾缀一枚「⋯ N」展开胶囊替代被隐藏的块体，
+            // 折叠后对象/函数名仍可读。
+            const raw = lines[r.n - 1]!;
+            const ranges = findByLine.get(r.n);
+            let html: string;
+            if (highlighted.ok) {
+              html = injectIndentGuides(highlighted.rows[r.n - 1]!, raw);
+              if (ranges) html = markFindInHtml(html, raw, ranges, findActiveIndex);
+            } else {
+              html = plainHtmlWithFind(raw, ranges, findActiveIndex);
+            }
+            const kind = lineDiff.rows.get(r.n) ?? (lineDiff.dels.has(r.n) ? 'del' : null);
+            const bgCls = kind === 'add' ? 'pv-diff-line-add' : kind === 'mod' ? 'pv-diff-line-mod' : '';
             return (
-              <Tip key={`fc${r.n}`} content={t('fpExpandRegion')}>
-                <button
-                  onClick={() => toggleFold(r.n)}
-                  className="flex h-5 items-center gap-1 pr-2 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                >
-                  <ChevronRight size={10} className="shrink-0" />
-                  <span>⋯ {r.hidden}</span>
-                </button>
-              </Tip>
+              <div key={`fc${r.n}`} className={`flex min-h-5 items-baseline whitespace-pre ${bgCls}`}>
+                <span dangerouslySetInnerHTML={{ __html: html }} />
+                <Tip content={t('fpExpandRegion')}>
+                  <button
+                    onClick={() => toggleFold(r.n)}
+                    className="ml-1 flex shrink-0 select-none items-center gap-0.5 self-center rounded px-1 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    <ChevronRight size={10} className="shrink-0" />
+                    <span className="tabular-nums">⋯ {r.hidden}</span>
+                  </button>
+                </Tip>
+              </div>
             );
           }
           const kind = lineDiff.rows.get(r.n) ?? (lineDiff.dels.has(r.n) ? 'del' : null);
@@ -2314,6 +2590,7 @@ function IconBtn({
   disabled,
   accent,
   children,
+  'data-action': dataAction,
 }: {
   title: string;
   onClick: () => void;
@@ -2322,12 +2599,15 @@ function IconBtn({
   /** 高亮态：accent 色（用于「有未保存改动」的保存按钮）。 */
   accent?: boolean;
   children: React.ReactNode;
+  /** 探针/测试定位锚点（编辑按钮）。 */
+  'data-action'?: string;
 }): JSX.Element {
   return (
     <Tip content={title}>
       <button
         onClick={onClick}
         disabled={disabled}
+        data-action={dataAction}
         className={`rounded-md p-1 ${
           disabled
             ? 'cursor-default text-ink-faint/40'
