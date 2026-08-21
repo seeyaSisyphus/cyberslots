@@ -8,7 +8,7 @@ import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
 
-import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -19,6 +19,7 @@ import type {
   ContextFallbackRule,
   CronTask,
   DiffComment,
+  DshCatalog,
   KimiConfigModel,
   EngineConfigsSnapshot,
   EngineEvent,
@@ -55,7 +56,7 @@ import {
   recordRateWindowHit,
   type RateWindow,
 } from '@shared/agyPolicy';
-import { isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
+import { isAnnotationSelection, isCodeSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { collapsePlanDocsPerTurn, planStreamsAsText } from '../planDoc';
 import { rlog } from '../log/logger';
@@ -268,6 +269,9 @@ interface ChatState {
   /** omp 模型目录（懒加载 — `omp models --json`，无凭据时为空目录）。 */
   ompCatalog: OmpCatalog | null;
   loadOmpCatalog(force?: boolean): Promise<void>;
+  /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
+  dshCatalog: DshCatalog | null;
+  loadDshCatalog(force?: boolean): Promise<void>;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败）— 齿轮小黄点
    *  与设置页诊断卡的数据源；null = 尚未拉取。 */
   compatAudit: CompatAuditSnapshot | null;
@@ -281,6 +285,10 @@ interface ChatState {
   webAnnotations: Record<string, WebAnnotation[] | undefined>;
   /** view 内白名单快捷键（nonce 驱动 WebBrowserPanel 消费：地址栏聚焦/查找条/Esc）。 */
   webShortcut: (WebShortcutEvent & { nonce: number }) | null;
+  /** 弹出窗「调试数据」按钮的待处理请求（nonce 驱动 WebBrowserPanel 回嵌后打开抽屉）。 */
+  webDebugDrawerRequests: Record<string, number | undefined>;
+  /** 消费并清除某会话的弹出窗调试抽屉请求。 */
+  consumeWebDebugDrawerRequest(sessionId: string): void;
   /** 打开内置浏览器面板并（可选）导航；视图惰性创建。 */
   /** expand = Ctrl+Shift+点击终端链接：打开内置浏览器并同时进入放大模式。 */
   webOpenInPanel(sessionId: string, url?: string, expand?: boolean): void;
@@ -439,7 +447,7 @@ interface ChatState {
     text: string,
     attachments?: string[],
     selections?: ChatSelection[],
-    extra?: Pick<QueuedMessage, 'source' | 'cronTaskName' | 'goal'>,
+    extra?: Partial<Pick<QueuedMessage, 'source' | 'cronTaskName' | 'goal'>>,
   ): void;
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;
@@ -669,6 +677,7 @@ let webShortcutUnsubscribe: (() => void) | undefined;
 let webPanelRequestUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
+let dshCatalogUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let opencodeCatalogLoading = false;
@@ -693,6 +702,9 @@ async function withIpcTimeout<T>(p: Promise<T>, label: string, ms: number = SESS
 
 /** loadOmpCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let ompCatalogLoading = false;
+
+/** loadDshCatalog 的 in-flight 标记（模块级，不入 store）。 */
+let dshCatalogLoading = false;
 
 /** refreshEngineConfigs 的 in-flight 去重（并发调用汇合到同一次 IPC）。 */
 let engineConfigsRefresh: Promise<EngineConfigsSnapshot> | null = null;
@@ -1033,6 +1045,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   claudeModelLabels: null,
   opencodeCatalog: null,
   ompCatalog: null,
+  dshCatalog: null,
   engineAvailability: null,
   openerAvailability: null,
   agySwitchFor: null,
@@ -1042,6 +1055,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   webViews: {},
   webAnnotations: {},
   webShortcut: null,
+  webDebugDrawerRequests: {},
 
   /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
   async loadOpencodeCatalog(force) {
@@ -1086,6 +1100,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  /** 懒加载 dsh 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
+  async loadDshCatalog(force) {
+    if (!force && (get().dshCatalog || dshCatalogLoading)) return;
+    dshCatalogLoading = true;
+    try {
+      const catalog = await window.cyberslots.dshCatalogGet(force);
+      set({ dshCatalog: catalog });
+    } catch (err) {
+      set({ dshCatalog: { models: [], error: err instanceof Error ? err.message : String(err) } });
+    } finally {
+      dshCatalogLoading = false;
+    }
+  },
+
   /** 配置文件是磁盘上的活物（主进程带短 TTL 缓存现读）— 这里是渲染层唯一的重读入口。 */
   async refreshEngineConfigs(force) {
     const applySnapshot = (snap: EngineConfigsSnapshot): EngineConfigsSnapshot => {
@@ -1107,6 +1135,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           omp: snap.omp.installed,
           antigravity: snap.antigravity.installed,
           claude: snap.claude.installed,
+          // dsh 预览引擎：总开关（settings.dshEnabled，默认关）折叠进可用性，
+          // 新建会话/赛马等入口统一置灰，无需逐入口判开关。
+          dsh: !!get().settings?.dshEnabled && snap.dsh.installed,
         },
       });
       return snap;
@@ -1173,6 +1204,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       .refreshEngineConfigs()
       .then(() => {
         if (get().engineAvailability?.opencode) void get().loadOpencodeCatalog();
+        // dsh 目录走主进程 server 代理（懒启动；预热后设置页/选择器免等首拉），
+        // 同为预览引擎，跟随可用性门控。
+        if (get().engineAvailability?.dsh) void get().loadDshCatalog();
       })
       .catch(() => undefined);
     // 「外部打开」程序可用性 — 启动后探测一次，菜单据此隐藏未安装项。
@@ -1193,6 +1227,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     activateUnsubscribe = window.cyberslots.onSessionActivate((sessionId) => {
       void get().activateSessionFromNotification(sessionId);
     });
+    // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
+    // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
+    dshCatalogUnsubscribe?.();
+    dshCatalogUnsubscribe = window.cyberslots.onDshCatalogUpdated((catalog) => set({ dshCatalog: catalog }));
     // 兼容性审计：启动时拉一次存量（主进程内存态），后续增量走推送。
     void window.cyberslots.compatAuditGet().then((snap) => set({ compatAudit: snap })).catch(() => undefined);
     unsubscribeCompat?.();
@@ -1233,6 +1271,35 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
     webShortcutUnsubscribe?.();
     webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
+      // 「发送报错给 Agent」在 store 层直接执行：弹出浏览器时右侧面板已自动收起，
+      // WebBrowserPanel 不挂载，不能等组件本地 effect 消费 webShortcut。
+      if (e.key === 'weberrorreport') {
+        void get().sendWebErrorReport(e.sessionId).catch(() => undefined);
+        return;
+      }
+      // 「调试数据」同理：弹出态面板已收起、WebBrowserPanel 未挂载，等组件消费会落空。
+      // 网页不回嵌——登记抽屉请求并展开右侧「网页」面板，面板重挂后消费打开调试抽屉。
+      if (e.key === 'debugdrawer' && get().webViews[e.sessionId]?.popped) {
+        // 主窗停在别的会话时先切过去（不恢复停驻的赛马页），否则面板开了用户也看不见。
+        if (get().activeSessionId !== e.sessionId) get().selectSession(e.sessionId, { restoreRace: false });
+        set((s) => ({
+          webDebugDrawerRequests: {
+            ...s.webDebugDrawerRequests,
+            [e.sessionId]: (s.webDebugDrawerRequests[e.sessionId] ?? 0) + 1,
+          },
+          // 无论当前 rightPanels 记录停在哪个 tab，都确保「网页」面板展开，
+          // WebBrowserPanel 才有机会挂载并消费上面的抽屉请求。
+          rightPanels: {
+            ...s.rightPanels,
+            [e.sessionId]: {
+              ...(s.rightPanels[e.sessionId] ?? { open: false, activeTab: 'files' as const }),
+              open: true,
+              activeTab: 'web',
+            },
+          },
+        }));
+        return;
+      }
       set({ webShortcut: { ...e, nonce: Date.now() } });
     });
     // agent browser use 面板展开请求：视图未挂载（view 0×0 → renderer 惰性 → CDP
@@ -1681,6 +1748,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     void window.cyberslots.webOpen(sessionId, url).catch(() => undefined);
   },
 
+  consumeWebDebugDrawerRequest(sessionId) {
+    set((s) => {
+      if (s.webDebugDrawerRequests[sessionId] === undefined) return s;
+      const webDebugDrawerRequests = { ...s.webDebugDrawerRequests };
+      delete webDebugDrawerRequests[sessionId];
+      return { webDebugDrawerRequests };
+    });
+  },
+
   removeWebAnnotation(sessionId, annotationId) {
     set((s) => ({
       webAnnotations: {
@@ -2026,6 +2102,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 原生 swarm 会话（kimi KAP）不叠加提示词前缀 — swarm_mode 由引擎
     // 强制，再拼引导语只会污染提问。
     const sessionMeta = get().sessions.find((m) => m.id === sessionId);
+    // 已归档会话只读：渲染层兜底拦截用户来源发送（不插乐观气泡，直接抛错），
+    // cron/auto 等自动化来源仍走原链路。
+    if (sessionMeta?.archived && origin === 'user') {
+      throw new Error(
+        (get().settings?.language ?? 'zh') === 'zh'
+          ? '已归档不能继续输入，若需要输入请还原归档'
+          : 'This chat is archived — restore it before sending messages',
+      );
+    }
     const nativeSwarm = !!sessionMeta?.capabilities?.swarm;
     const sessionEngine = sessionMeta?.engine;
     // codex：先按 config feature/agents、会话粘性、当前模型目录解析出实际
@@ -2084,7 +2169,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const selTitle = sel0
         ? isTerminalSelection(sel0)
           ? sel0.fileName
-          : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
+          : isAnnotationSelection(sel0)
+            ? sel0.instruction
+            : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
         : '';
       const title = typedText.slice(0, 24) || selTitle || session.title;
       autoTitleSession(get, set, sessionId, typedText, title);
@@ -2105,6 +2192,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       codexDefaultEffort: get().codexDefaultEffort,
       opencodeCatalog: get().opencodeCatalog,
       ompCatalog: get().ompCatalog,
+      dshCatalog: get().dshCatalog,
       ompThinking: get().ui[sessionId]?.thinking,
     });
     // 步骤4：新会话首条消息前，agy 账号起跑预检（当前账号 blocked 或落后
@@ -2257,11 +2345,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => {
       const list = s.selections[sessionId] ?? [];
       // 同出处同内容不重复添加（文件按路径+行号，终端按 tab+快照；避免卡片刷屏）。
-      const dup = list.some((x) =>
-        'termId' in sel && 'termId' in x
-          ? x.termId === sel.termId && x.text === sel.text
-          : !('termId' in sel) && !('termId' in x) && x.path === sel.path && x.startLine === sel.startLine && x.endLine === sel.endLine,
-      );
+      const dup = list.some((x) => {
+        if (isAnnotationSelection(sel) || isAnnotationSelection(x)) {
+          return isAnnotationSelection(sel) && isAnnotationSelection(x)
+            ? x.id === sel.id || (x.instruction === sel.instruction && x.url === sel.url)
+            : false;
+        }
+        if (isTerminalSelection(sel) && isTerminalSelection(x)) {
+          return x.termId === sel.termId && x.text === sel.text;
+        }
+        if (isCodeSelection(sel) && isCodeSelection(x)) {
+          return x.path === sel.path && x.startLine === sel.startLine && x.endLine === sel.endLine;
+        }
+        return false;
+      });
       if (dup) return {};
       return { selections: { ...s.selections, [sessionId]: [...list, sel] } };
     });
@@ -2356,6 +2453,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   async undoToMessage(sessionId, messageId) {
     if (get().undoing[sessionId]) return;
+    // 已归档会话只读：回退入口已在 UI 隐藏，这里兜底拦截竞态/直接调用。
+    if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
     set((s) => ({ undoing: { ...s.undoing, [sessionId]: true } }));
     let completed = false;
     try {
@@ -2456,9 +2555,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async setPlanMode(active) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
+    // dsh minimal preset 无 plan-mode 插件：渲染层在任何调用点都不把
+    // 请求 true 发往主进程（UI 按钮已禁用，这里是未来调用点的兜底）。
+    const meta = get().sessions.find((m) => m.id === activeSessionId);
+    const requested = meta && !PLAN_MODE_SUPPORT[meta.engine] ? false : active;
     try {
       // Main returns the effective plan toggle; sync meta and UI directly.
-      const effective = await window.cyberslots.sessionSetPlanMode(activeSessionId, active);
+      const effective = await window.cyberslots.sessionSetPlanMode(activeSessionId, requested);
       set((s) => ({
         sessions: s.sessions.map((m) =>
           m.id === activeSessionId ? { ...m, planMode: effective } : m,
@@ -2531,6 +2634,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async retryLast(sessionId) {
+    // 已归档会话只读：错误卡重试不发送。
+    if (get().sessions.find((m) => m.id === sessionId)?.archived) return false;
     // 未水合时直接读持久化历史（只读，不触碰落盘路径）。
     const ui = get().ui[sessionId];
     const msgs = ui?.hydrated ? ui.messages : await window.cyberslots.sessionMessagesGet(sessionId);
@@ -2602,6 +2707,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  codex 注入成功只代表 RPC 被接受 —— 队列项标 steering 保持「引导中」，
    *  等引擎真正消费（user.echo 回显）才移出队列，与官方客户端观感对齐。 */
   async steerQueued(sessionId, id) {
+    // 已归档会话只读：不发送/不引导排队消息（保留在队列中，还原后继续）。
+    if (get().sessions.find((m) => m.id === sessionId)?.archived) return 'none';
     const list = get().queues[sessionId] ?? [];
     const idx = list.findIndex((q) => q.id === id);
     const item = idx >= 0 ? list[idx] : undefined;
@@ -2767,6 +2874,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async pinSession(id, pinned) {
+    // 已归档会话只读：不改变固定状态（菜单已禁用，这里兜底）。
+    if (get().sessions.find((m) => m.id === id)?.archived) return;
     await window.cyberslots.sessionSetPinned(id, pinned);
     set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, pinned } : m)) }));
   },
@@ -2785,11 +2894,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (busy) return;
     }
     await window.cyberslots.sessionSetArchived(id, archived);
+    // 主进程已暂停/恢复绑定到本会话的定时任务；刷新本地任务态（开关、下次运行）。
+    let cronTasks = get().cronTasks;
+    try {
+      cronTasks = await window.cyberslots.cronList();
+    } catch (err) {
+      rlog.warn('chat', 'archiveSession cronList refresh failed', { sessionId: id });
+    }
+    if (archived) {
+      // 归档后不再派发该会话队列；已排的派发定时器一并摘掉（队列原样保留）。
+      const timer = queueDispatchTimers.get(id);
+      if (timer) clearTimeout(timer);
+      queueDispatchTimers.delete(id);
+    }
     set((s) => ({
       sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, unread: archived ? false : m.unread } : m)),
       // 归档当前正打开的会话 → 退回新会话页（它已从侧栏消失）。
       activeSessionId: archived && s.activeSessionId === id ? null : s.activeSessionId,
+      cronTasks,
     }));
+    // 还原归档后恢复队列派发；归档时也会调用 —— 仅放行 cron/auto 队首，
+    // 普通用户排队消息保持原样，等还原后继续（dispatchNextQueued 内过滤）。
+    dispatchNextQueued(get, set, id);
   },
 
   async deleteSession(id) {
@@ -2874,6 +3000,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
   openCronForSession(sessionId) {
+    // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
+    if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
     set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
   },
 
@@ -3237,7 +3365,7 @@ function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => Ses
 /** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
  *  窗口时返回 undefined（保持原值，等引擎 usage 回推）。 */
 export function contextWindowForModel(
-  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog'>,
+  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog'>,
   engine: EngineId | undefined,
   modelId: string,
 ): number | undefined {
@@ -3249,6 +3377,8 @@ export function contextWindowForModel(
       return snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
     case 'opencode':
       return snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
+    case 'dsh':
+      return snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
     default:
       // codex/antigravity/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
       return snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow;
@@ -3550,11 +3680,15 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       syncUsageContextWindow(get, set, sessionId, event.current);
       return;
     case 'modes.update':
+      // dsh minimal preset 无 plan-mode 插件：即使未来适配器误报 true，
+      // 渲染层也按 false 收敛，避免 Plan 状态/开关复活。
+      const engine = get().sessions.find((m) => m.id === sessionId)?.engine;
+      const planMode = engine && !PLAN_MODE_SUPPORT[engine] ? false : event.planMode;
       mutateUi(set, sessionId, (ui) => {
         let { messages } = ui;
         // plan→build 切换（plan_exit approved / 用户发消息触发）：
         // 自动标记有 planExitRequestId 的 planDoc 卡为已实施（按钮消失）。
-        if (!event.planMode && ui.modes.planMode) {
+        if (!planMode && ui.modes.planMode) {
           const needMark = messages.some(
             (m) => m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented,
           );
@@ -3573,14 +3707,14 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
           modes: {
             current: event.current,
             available: event.available.length ? event.available : ui.modes.available,
-            planMode: event.planMode,
+            planMode,
           },
         };
       });
       set((s) => ({
         sessions: s.sessions.map((m) =>
           m.id === sessionId
-            ? { ...m, permissionMode: event.current, planMode: event.planMode }
+            ? { ...m, permissionMode: event.current, planMode }
             : m,
         ),
       }));
@@ -3704,6 +3838,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         codexDefaultEffort: get().codexDefaultEffort,
         opencodeCatalog: get().opencodeCatalog,
         ompCatalog: get().ompCatalog,
+        dshCatalog: get().dshCatalog,
         ompThinking: get().ui[sessionId]?.thinking,
       });
       const turnEffort = turnEffortResolved && turnEffortResolved.explicit ? turnEffortResolved.value : undefined;
@@ -4150,6 +4285,10 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
   const queue = [...(get().queues[sessionId] ?? [])];
   const idx = queue.findIndex((q) => !q.steering);
   if (idx < 0) return;
+  const nextMeta = get().sessions.find((m) => m.id === sessionId);
+  // 已归档会话只读：普通用户排队消息保持原样不派发（不重试），还原归档时
+  // archiveSession 会重新触发 dispatchNextQueued；cron/auto 自动化来源仍可运行。
+  if (nextMeta?.archived && queue[idx]!.source !== 'cron' && queue[idx]!.source !== 'auto') return;
   if (!canDispatchQueuedNow(get, sessionId)) {
     queueDispatchTimers.set(
       sessionId,
@@ -4504,6 +4643,10 @@ export function foldMessage(
         if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
           const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
           if (stamp?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
+          // 后台子代理豁免（omp 批量 task 拆卡 content.background）：子代理
+          // 跨回合在引擎侧后台运行，真实终态由逐 agent 回执驱动 —— 此处按
+          // 「派发即完成」收敛会把仍在跑的子卡误标 Done（语义同 claude 豁免）。
+          if (m.content?.background) return m;
           // claude 豁免：其子代理（Task/Agent）卡生命周期完全由引擎事件驱动 ——
           // 异步 Agent 跨回合在跑是常态（主回合 result 不扣留），真实终态走
           // task_notification 收卡；此处按「派发即完成」收敛会把仍在跑的卡误标 Done。

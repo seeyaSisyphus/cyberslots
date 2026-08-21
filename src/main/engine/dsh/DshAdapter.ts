@@ -1,0 +1,943 @@
+/**
+ * DshAdapter — 每会话一个实例，驱动共享的 `dsh web` 宿主（HTTP RPC + mux
+ * WebSocket 事件流），把归一化事件（protocol.ts）翻译为引擎无关的
+ * EngineEvent。协议事实全部隔离在 protocol.ts；本文件不含 wire 字段名。
+ *
+ * 关键契约（rc8 源码实读，详见 protocol.ts 文件头）：
+ * - 回合结束权威信号 = 会话事件 `turn/end`（session.prompt 的 RPC 响应只作
+ *   准入/错误通道，回合异步跑，事件流经 mux 推送）。
+ * - 会话创建幂等：session.create 预分配 sessionId = cyberslots 会话 id，
+ *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）。
+ * - 权限档经 Typert Remote `commands/execute` 发 `/permission <preset>`
+ *  （rc8 的 session.prompt 不分发斜杠命令）；映射：default/auto →
+ *   workspace-write（auto 由适配器对 approval 自动应答 allowed-once ——
+ *   rc8 preset 表没有 workspace-write+never 组合），yolo →
+ *   danger-full-access（approval=never，无审批帧）。
+ * - cyberslots 对 dsh 固定创建 minimal preset 会话：该预设只组合
+ *   bash + str_replace_editor，不挂 plan-mode 插件 —— 适配器不提供
+ *   Plan 轴（始终 planMode:false），/permission 仅由权限档映射。
+ * - steer 确认：prompt 的 rpcId 经 MessageSource 透传进 user/message 事件，
+ *   据此发 steer.confirmed（steerConfirmable = true）。
+ */
+
+import { basename } from 'node:path';
+
+import type {
+  EngineEvent,
+  PermissionMode,
+  PermissionOptionView,
+  ToolCallContent,
+  ToolCallStatus,
+  UsageInfo,
+} from '@shared/types';
+import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import { readInlineImage } from '../attachments';
+import { compatAudit } from '../compatAudit';
+import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
+import { DshCatalogService } from './DshCatalog';
+import type { DshServerHost } from './DshServerHost';
+import {
+  COMMANDS_EXECUTE_METHOD,
+  approvalAnswerValue,
+  buildClientCancel,
+  buildClientRequest,
+  buildClientResponse,
+  dshRespond,
+  dshRpc,
+  dshRpcEnvelope,
+  parseCommandExecution,
+  parseSessionCreated,
+  parseSessionForked,
+  parseSessionModels,
+  questionAnswerValue,
+  remoteCallPayload,
+  sessionCancelPayload,
+  sessionCreatePayload,
+  sessionForkPayload,
+  sessionModelsPayload,
+  sessionPromptPayload,
+  sessionSelectModelPayload,
+  type DshNormalizedEvent,
+  type DshQuestion,
+  type DshTokenUsage,
+  type DshToolView,
+} from './protocol';
+
+export interface DshAdapterOptions {
+  cwd: string;
+  /** cyberslots 会话 id — 预分配为 DSH sessionId（新建与重连续接同一路径）。 */
+  sessionId: string;
+  /** 恢复既存 DSH 会话（fork 出的 sidechat 等携引擎侧 id）— 优先于 sessionId。 */
+  resumeSessionId?: string;
+  /** 恢复失败静默降级（不弹引擎报错卡）。 */
+  quietResumeFallback?: boolean;
+  /** 复合模型 id：`provider/model`（空 = 引擎侧当前/默认模型）。 */
+  modelId?: string;
+  /** 思考档（reasoningEffort 独立轴，随 selectModel 下发）。 */
+  effort?: string;
+  permissionMode?: PermissionMode;
+  /** 兼容旧调用：dsh minimal preset 不挂 plan-mode 插件，该值被忽略。 */
+  planMode?: boolean;
+  /** 无人值守（赛马角色会话）：approval 自动 allowed-once；minimal preset
+   *  只用于 Builder，写盘本就合法。ask_user 提问整批 cancel（不造假答案、
+   *  防死锁，opencode 先例）。 */
+  unattended?: boolean;
+  /** 回合活性看门狗（分钟）：连续无 mux 事件判僵死并中止；0 = 关。 */
+  turnTimeoutMin?: number;
+}
+
+/** 权限选项现用现算 — DSH 应答面只有 allowed-once/rejected（无 always）。 */
+function permissionOptions(): PermissionOptionView[] {
+  return [
+    { optionId: 'once', name: L('允许一次', 'Allow once'), kind: 'allow_once' },
+    { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
+  ];
+}
+
+interface DshQuestionFlow {
+  /** server-request 的稳定 rpcId（应答时回显）。 */
+  rpcId: string;
+  questions: DshQuestion[];
+  answers: Array<{ id: string; selected: string[]; custom?: string }>;
+  uiId: string;
+}
+
+export class DshAdapter implements EngineAdapter {
+  /** steer 可确认：user/message 事件的 source.rpcId 回显注入 rpcId。 */
+  readonly steerConfirmable = true;
+
+  private sessionID = '';
+  private turnId = 0;
+  private disposed = false;
+  private modelId: string;
+  private effort: string | undefined;
+  private mode: PermissionMode;
+  /** server 代次绑定 — 进程更替后 prompt 前重建会话/重订阅。 */
+  private boundGen = -1;
+  private muxUnsub: (() => void) | undefined;
+  private hostExitUnsub: (() => void) | undefined;
+  private catalogUnsub: (() => void) | undefined;
+  private turnDone: (() => void) | undefined;
+  private readonly turnWatchdog: TurnWatchdog;
+  private turnHadError = false;
+  /** 用户主动点停止 → cancel() 置 true，turnEnd aborted 据此报 cancelled。 */
+  private cancelRequested = false;
+  private turnStartedAt = 0;
+  /** 引擎自发回合包络标记（无 prompt 在途时出现的 turn/start）。 */
+  private spontaneous = false;
+
+  /** 本回合 token 聚合（usage chunk 每条 = 一次真实 API 调用；reasoning 不单列——
+   *  dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数）。 */
+  private turnTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  private turnApiCalls = 0;
+  /** 最后一次 API 调用的总量（≈ 当前上下文占用；output 已含 reasoning）。 */
+  private lastCallTotal = 0;
+  /** request/context 事件的上下文上限（0 = 未知）。 */
+  private contextMax = 0;
+  /** request/context 事件的实际路由（turn.ended 的 resolvedModel）。 */
+  private routed: { provider: string; model: string } | undefined;
+
+  /** approvalId → server-request rpcId（应答回显用）。 */
+  private readonly pendingApprovals = new Map<string, string>();
+  /** ask_user 提问流（uiId → flow；minimal preset 无 ask_user，防御性处理）。 */
+  private readonly questionFlows = new Map<string, DshQuestionFlow>();
+  private readonly questionSteps = new Map<string, { flow: DshQuestionFlow; idx: number }>();
+  /** 待确认的 steer 注入（rpcId → SessionManager 预登记的 messageId）。 */
+  private pendingSteer: { rpcId: string; messageId: string; turnId: number } | undefined;
+  private readonly catalog: DshCatalogService;
+  private catalogModels: string[] = [];
+
+  constructor(
+    private readonly opts: DshAdapterOptions,
+    private readonly host: DshServerHost,
+    private readonly emit: EngineEventSink,
+    catalog?: DshCatalogService,
+  ) {
+    this.modelId = opts.modelId ?? '';
+    this.effort = opts.effort;
+    this.mode = opts.permissionMode ?? 'default';
+    this.catalog = catalog ?? new DshCatalogService(host);
+    this.turnWatchdog = new TurnWatchdog(
+      () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
+      (min) => this.onTurnWatchdogFire(min),
+      () => this.onTurnWatchdogKill(),
+    );
+  }
+
+  // ------------------------------------------------------------ lifecycle
+
+  async start(): Promise<{ engineSessionId: string }> {
+    this.emit({ type: 'session.status', status: 'starting' });
+    // 外层 deadline 兜底：host.ensure / 建会话 / 目录拉取任一挂起不永卡（超时
+    // 杀宿主进程，下次操作懒重启 — opencode 先例）。
+    return withDeadline(
+      this.startInner(),
+      DSH_START_DEADLINE_MS,
+      () => {
+        this.host.stop();
+        return new Error(
+          L(
+            `dsh 启动超时（${DSH_START_DEADLINE_MS / 1000}s），已重启服务，请重试`,
+            `dsh startup timed out (${DSH_START_DEADLINE_MS / 1000}s), server restarted - please retry`,
+          ),
+        );
+      },
+    );
+  }
+
+  private async startInner(): Promise<{ engineSessionId: string }> {
+    await this.host.ensure();
+    this.hostExitUnsub = this.host.onExit(() => {
+      if (this.disposed) return;
+      if (this.turnDone) {
+        this.emit({ type: 'error', source: 'engine', message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)') });
+        this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
+        this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
+      } else {
+        this.emit({ type: 'session.status', status: 'closed', detail: 'server-stopped' });
+      }
+    });
+
+    // 模型目录 best effort（只服务选择器列表，不阻断启动）。rc8 首拉可能是
+    // provider 未落位的残版 —— 订阅目录失效重拉广播，落位后自动补全。
+    this.catalog.get().then((c) => {
+      this.catalogModels = c.models.map((m) => m.slug);
+      this.emitModels();
+    }).catch(() => undefined);
+    this.catalogUnsub?.();
+    this.catalogUnsub = this.catalog.onUpdated((c) => {
+      if (this.disposed) return;
+      this.catalogModels = c.models.map((m) => m.slug);
+      this.emitModels();
+    });
+
+    // 建会话（幂等）：resumeSessionId 优先（fork/恢复），否则预分配 cyberslots
+    // 会话 id —— 同 id 同 cwd 重复 create 返回同一会话，重启续接同一路径。
+    const wanted = this.opts.resumeSessionId ?? this.opts.sessionId;
+    let sid = await this.createSession(wanted, true);
+    if (!sid && this.opts.resumeSessionId) {
+      // 恢复目标不在服务端（宿主数据目录已换等）：回退全新会话。
+      if (!this.opts.quietResumeFallback) {
+        this.emit({ type: 'error', source: 'engine', message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)') });
+      }
+      sid = await this.createSession(this.opts.sessionId, false);
+    }
+    if (!sid) throw new Error(L('dsh 建会话失败', 'dsh session creation failed'));
+    this.sessionID = sid;
+    this.subscribe();
+
+    // 模型绑定：显式 slug → selectModel（effort 随绑）；否则读会话当前路由。
+    if (this.modelId.includes('/')) {
+      await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
+    } else {
+      await this.adoptCurrentModel().catch(() => undefined);
+    }
+    this.emitModels();
+
+    // 权限档断言：失败留痕不阻断（兜底 = 权限卡照弹）。
+    await this.assertPermissionPreset();
+
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: false });
+    this.emit({ type: 'session.status', status: 'idle' });
+    return { engineSessionId: this.sessionID };
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    this.muxUnsub?.();
+    this.muxUnsub = undefined;
+    this.hostExitUnsub?.();
+    this.hostExitUnsub = undefined;
+    this.catalogUnsub?.();
+    this.catalogUnsub = undefined;
+    this.pendingApprovals.clear();
+    this.questionFlows.clear();
+    this.questionSteps.clear();
+    this.turnWatchdog.disarm();
+    this.turnDone?.();
+    this.turnDone = undefined;
+    // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
+  }
+
+  // ------------------------------------------------------------- actions
+
+  async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
+    await this.ensureLive();
+    if (effort && effort !== this.effort) {
+      // effort 是 DSH 的 selectModel 独立轴：先热切换再发（失败不阻断 ——
+      // 适配器按旧档继续，引擎侧会用路由默认档）。
+      await this.applyEffort(effort).catch(() => undefined);
+    }
+    const content = this.buildContent(text, attachments);
+    await this.runTurn('queue', content);
+  }
+
+  /** steer 注入在途回合；无在途回合返回 false（SessionManager 改走排队）。 */
+  async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    if (!this.turnDone || !this.sessionID) return false;
+    const content = this.buildContent(text, attachments);
+    // 自带信封：steer 确认靠 user/message 事件回显的 rpcId 对上预登记。
+    const envelope = buildClientRequest('session.prompt', sessionPromptPayload(this.sessionID, 'steer', content));
+    if (messageId) this.pendingSteer = { rpcId: envelope.rpcId, messageId, turnId: this.turnId };
+    const call = await dshRpcEnvelope(this.host.origin, envelope, DSH_CONTROL_TIMEOUT_MS);
+    if (!call.ok) {
+      this.pendingSteer = undefined;
+      const message = 'transport' in call ? call.transport : call.error.message;
+      log.warn('dsh', 'steer rejected', { sessionId: this.sessionID, message });
+      return false;
+    }
+    return true;
+  }
+
+  async cancel(): Promise<void> {
+    if (!this.sessionID) return;
+    this.cancelRequested = true;
+    // 挂起审批/提问先拒掉：取消后引擎不再等待应答（opencode 先例）。
+    for (const approvalId of [...this.pendingApprovals.keys()]) this.answerPermission(approvalId);
+    for (const requestId of [...this.questionSteps.keys()]) this.answerPermission(requestId);
+    await dshRpc(this.host.origin, 'session.cancel', sessionCancelPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
+      .catch(() => undefined);
+  }
+
+  async setModel(modelId: string): Promise<void> {
+    // DSH 有会话级热切换端点（opencode 无 —— 那里只记档等下条 prompt）。
+    this.modelId = modelId;
+    this.emitModels();
+    if (this.sessionID && modelId.includes('/')) {
+      await this.applySelectModel(modelId, this.effort).catch((err) => {
+        log.warn('dsh', 'setModel failed', { sessionId: this.sessionID, modelId, err: errMsg(err) });
+      });
+    }
+  }
+
+  async setMode(mode: PermissionMode): Promise<void> {
+    this.mode = mode;
+    this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: false });
+    await this.assertPermissionPreset();
+    // auto/yolo 自动应答全部挂起审批（yolo 的 never 策略下本不会有新审批帧）。
+    if (mode === 'auto' || mode === 'yolo') {
+      for (const id of [...this.pendingApprovals.keys()]) this.answerPermission(id, 'once');
+    }
+  }
+
+  /** Plan 轴在 dsh minimal preset 下不存在：忽略入参，永远保持 false，
+   *  并复位权限断言（旧会话/外部 IPC 绕过 UI 的兜底）。 */
+  async setPlanMode(active: boolean): Promise<void> {
+    void active;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: false });
+    await this.assertPermissionPreset();
+  }
+
+  /** Native fork（服务端复制历史前缀）— sidechat 直接续接。 */
+  async fork(): Promise<{ engineSessionId: string } | null> {
+    try {
+      const call = await dshRpc(this.host.origin, 'session.fork', sessionForkPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS);
+      if (!call.ok) {
+        compatAudit.record('dsh', 'rejected-method', 'session.fork', 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`);
+        return null;
+      }
+      const id = parseSessionForked(call.value);
+      return id ? { engineSessionId: id } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时（opencode 同规）。
+    this.turnWatchdog.resume();
+
+    // ask_user 提问流。
+    const step = this.questionSteps.get(requestId);
+    if (step) {
+      this.answerQuestionStep(step, optionId, note);
+      return;
+    }
+    // 审批应答：optionId 'once' → allowed-once，其余（含缺省）→ rejected。
+    const rpcId = this.pendingApprovals.get(requestId);
+    if (rpcId === undefined) return;
+    this.pendingApprovals.delete(requestId);
+    const outcome = optionId === 'once' ? 'allowed-once' as const : 'rejected' as const;
+    void dshRespond(this.host.origin, buildClientResponse(rpcId, approvalAnswerValue(this.sessionID, requestId, outcome)))
+      .then((receipt) => {
+        if (!receipt.accepted) compatAudit.record('dsh', 'rejected-method', 'respond(approval)', receipt.reason ?? receipt.transport ?? 'unknown');
+      })
+      .catch(() => undefined);
+    this.emit({ type: 'permission.resolved', requestId, optionId });
+    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+  }
+
+  // -------------------------------------------------------------- events
+
+  private subscribe(): void {
+    this.muxUnsub?.();
+    this.muxUnsub = this.host.subscribeMux(this.sessionID, (evt) => this.onEvent(evt));
+    this.boundGen = this.host.gen;
+  }
+
+  /** prompt 前置：server 代次变了（崩溃重启）→ 重建会话 + 重订阅 + 重断言。 */
+  private async ensureLive(): Promise<void> {
+    await this.host.ensure();
+    if (this.host.gen === this.boundGen) return;
+    const sid = await this.createSession(this.sessionID, false);
+    if (sid && sid !== this.sessionID) {
+      this.sessionID = sid;
+      this.emit({ type: 'session.meta', patch: { engineSessionId: sid } });
+    }
+    this.subscribe();
+    if (this.modelId.includes('/')) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
+    await this.assertPermissionPreset();
+  }
+
+  private onEvent(evt: DshNormalizedEvent): void {
+    if (this.disposed) return;
+    this.turnWatchdog.feed();
+    switch (evt.kind) {
+      case 'turnStart':
+        // 无 prompt 在途的回合 = 引擎自发（队列里的 followup 起跑 / 他端驱动）
+        // —— 合成回合包络，UI 不装死（opencode/kimi 同族处理）。
+        if (!this.turnDone) this.openSpontaneousTurn();
+        return;
+      case 'turnEnd': {
+        if (evt.errorMessage) {
+          this.turnHadError = true;
+          this.emit({ type: 'error', turnId: this.turnId, source: 'provider', message: evt.errorMessage });
+        }
+        if (this.spontaneous) {
+          this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'background', 'task');
+          if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+          return;
+        }
+        this.finishTurn(this.stopReasonOf(evt));
+        return;
+      }
+      case 'textDelta':
+        if (!this.turnDone || this.cancelRequested) return;
+        this.emit({ type: 'text.delta', turnId: this.turnId, text: evt.text });
+        return;
+      case 'thinkingDelta':
+        if (!this.turnDone || this.cancelRequested) return;
+        this.emit({ type: 'thinking.delta', turnId: this.turnId, text: evt.text });
+        return;
+      case 'userMessage': {
+        // steer 确认：引擎真正消费（落库）了注入 —— rpcId 对上预登记。
+        const pending = this.pendingSteer;
+        if (pending && evt.rpcId && evt.rpcId === pending.rpcId) {
+          this.pendingSteer = undefined;
+          this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
+        }
+        return;
+      }
+      case 'toolCall': {
+        if (!this.turnDone || this.cancelRequested) return;
+        const view = evt.view;
+        this.emit({
+          type: 'tool.upsert',
+          turnId: this.turnId,
+          toolCallId: evt.callId || `call-${this.turnId}-${evt.name}`,
+          title: view?.title ?? evt.name,
+          toolKind: mapToolKind(view?.kind, evt.name),
+          toolName: evt.name,
+          status: 'in_progress',
+          content: callContent(view, evt.argumentsText),
+          locations: view?.locations?.length ? view.locations : undefined,
+        });
+        return;
+      }
+      case 'toolResult': {
+        if (!this.turnDone || this.cancelRequested) return;
+        const view = evt.view;
+        this.emit({
+          type: 'tool.upsert',
+          turnId: this.turnId,
+          toolCallId: evt.callId || `result-${this.turnId}`,
+          title: view?.title,
+          status: evt.isError ? 'failed' : 'completed',
+          content: resultContent(view, evt.text),
+        });
+        return;
+      }
+      case 'usage': {
+        // 每条 usage chunk = 一次真实 API 调用（三 input 字段互斥计数；
+        // reasoning 是 output 的子集明细，不参与累加 —— 累加会重复计数）。
+        const u = evt.usage;
+        this.turnApiCalls += 1;
+        this.turnTokens.input += u.input;
+        this.turnTokens.output += u.output;
+        this.turnTokens.cacheRead += u.cacheRead;
+        this.turnTokens.cacheWrite += u.cacheWrite;
+        this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
+        if (this.lastCallTotal > 0) this.emit({ type: 'usage.update', used: this.lastCallTotal, size: this.contextMax });
+        return;
+      }
+      case 'requestContext':
+        this.routed = { provider: evt.provider, model: evt.model };
+        if (evt.contextWindow) this.contextMax = evt.contextWindow;
+        return;
+      case 'approvalRequested': {
+        if (!evt.approvalId || !evt.rpcId) return;
+        this.pendingApprovals.set(evt.approvalId, evt.rpcId);
+        // auto/yolo/无人值守：自动 allowed-once（minimal 只用于 Builder，
+        // 写盘本就合法）。
+        if (this.mode === 'auto' || this.mode === 'yolo' || this.opts.unattended) {
+          this.answerPermission(evt.approvalId, 'once');
+          return;
+        }
+        this.emit({
+          type: 'permission.request',
+          turnId: this.turnId,
+          requestId: evt.approvalId,
+          isQuestion: false,
+          title: evt.reason ? `${evt.toolName} — ${evt.reason}` : evt.toolName,
+          toolCallId: evt.callId,
+          options: permissionOptions(),
+        });
+        this.emit({ type: 'session.status', status: 'awaiting' });
+        this.turnWatchdog.pause();
+        return;
+      }
+      case 'approvalResolved': {
+        // 他端应答回声 — 本端挂起的同单清账收卡。
+        if (this.pendingApprovals.delete(evt.approvalId)) {
+          this.emit({ type: 'permission.resolved', requestId: evt.approvalId, optionId: evt.outcome });
+          if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+        }
+        return;
+      }
+      case 'questionRequested':
+        this.surfaceQuestionFlow(evt.rpcId, evt.questions);
+        return;
+      case 'questionResolved': {
+        // 他端已了结 — 本端同单流清账收卡。
+        for (const flow of [...this.questionFlows.values()]) {
+          if (flow.rpcId !== evt.questionRpcId) continue;
+          for (const [id, s] of [...this.questionSteps]) {
+            if (s.flow === flow) {
+              this.questionSteps.delete(id);
+              this.emit({ type: 'permission.resolved', requestId: id });
+            }
+          }
+          this.questionFlows.delete(flow.uiId);
+        }
+        return;
+      }
+      case 'streamError':
+        this.emit({ type: 'error', turnId: this.turnDone ? this.turnId : undefined, source: 'engine', message: `dsh event stream error: ${evt.message}` });
+        return;
+      case 'subscribed':
+        return;
+    }
+  }
+
+  /** turn/end 的 reason → cyberslots stopReason（cancelRequested 优先 —
+   *  用户主动中止统一报 cancelled，赛马编排器据此不自动重试）。 */
+  private stopReasonOf(evt: Extract<DshNormalizedEvent, { kind: 'turnEnd' }>): string {
+    if (this.cancelRequested) return 'cancelled';
+    switch (evt.reason) {
+      case 'completed':
+        return this.turnHadError ? 'error' : 'end_turn';
+      case 'aborted':
+        return 'cancelled';
+      case 'error':
+        return 'error';
+      case 'max-tokens':
+        return 'max_tokens';
+      case 'blocked':
+      case 'interrupted':
+        return 'error';
+      default:
+        // 未知终止原因（协议漂移）：按正常收尾，证据入账。
+        compatAudit.record('dsh', 'unknown-event', 'turn/end:unknown-reason', evt);
+        return this.turnHadError ? 'error' : 'end_turn';
+    }
+  }
+
+  // --------------------------------------------------------- question flow
+  // minimal preset 无 ask_user 工具 —— 以下是纯防御性处理（协议层要求应答，
+  // 否则引擎侧永久挂起）。交互模式逐问出卡、收齐整批应答；无人值守整批
+  // cancel（不造假答案、防死锁）。
+
+  private surfaceQuestionFlow(rpcId: string, questions: DshQuestion[]): void {
+    if (!rpcId || questions.length === 0) {
+      compatAudit.record('dsh', 'parse-error', 'question/requested:empty', questions);
+      return;
+    }
+    if (this.opts.unattended) {
+      void dshRespond(this.host.origin, buildClientCancel(rpcId)).catch(() => undefined);
+      return;
+    }
+    const flow: DshQuestionFlow = { rpcId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${this.turnId}-${this.questionFlows.size}` };
+    this.questionFlows.set(flow.uiId, flow);
+    this.surfaceQuestionStep(flow, 0);
+  }
+
+  /** 逐问出提问卡（多问时标题带 (n/N) 进度）。 */
+  private surfaceQuestionStep(flow: DshQuestionFlow, idx: number): void {
+    const q = flow.questions[idx]!;
+    const requestId = `${flow.uiId}#${idx}`;
+    this.questionSteps.set(requestId, { flow, idx });
+    const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
+    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    const detail = [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+      .filter(Boolean)
+      .join('\n');
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: true,
+      multiSelect: q.multiSelect,
+      title: `${prefix}${q.question}`,
+      body: detail || undefined,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
+  }
+
+  /** 单问作答记账；跳过/取消 = 整批 cancel（不造假答案）；收齐整批应答。 */
+  private answerQuestionStep(step: { flow: DshQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
+    const { flow, idx } = step;
+    const requestId = `${flow.uiId}#${idx}`;
+    const noteText = note?.trim();
+    this.questionSteps.delete(requestId);
+    if (!noteText && (!optionId || optionId === 'skip')) {
+      // 取消整批（含未出卡步骤）：client-response 的 cancelled 错误支。
+      for (const [id, s] of [...this.questionSteps]) {
+        if (s.flow === flow) this.questionSteps.delete(id);
+      }
+      this.questionFlows.delete(flow.uiId);
+      void dshRespond(this.host.origin, buildClientCancel(flow.rpcId)).catch(() => undefined);
+      this.emit({ type: 'permission.resolved', requestId, optionId });
+      if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+      return;
+    }
+    flow.answers[idx] = {
+      id: flow.questions[idx]!.id,
+      selected: noteText ? [] : Array.isArray(optionId) ? optionId : [String(optionId)],
+      ...(noteText ? { custom: noteText } : {}),
+    };
+    this.emit({ type: 'permission.resolved', requestId, optionId });
+    if (idx + 1 < flow.questions.length) {
+      this.surfaceQuestionStep(flow, idx + 1);
+      return;
+    }
+    this.questionFlows.delete(flow.uiId);
+    void dshRespond(this.host.origin, buildClientResponse(flow.rpcId, questionAnswerValue(this.sessionID, flow.answers.filter(Boolean))))
+      .then((receipt) => {
+        if (!receipt.accepted) compatAudit.record('dsh', 'rejected-method', 'respond(question)', receipt.reason ?? receipt.transport ?? 'unknown');
+      })
+      .catch(() => undefined);
+    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+  }
+
+  // --------------------------------------------------------- turn plumbing
+
+  /** 共享回合生命周期：RPC 响应只作准入/错误通道 — resolve 以 mux 的
+   *  turn/end 为准（防时序卡死队列，opencode 同构）。 */
+  private async runTurn(mode: 'queue', content: Array<Record<string, unknown>>): Promise<void> {
+    if (this.spontaneous) this.finishTurn('background', 'task');
+    const turnId = ++this.turnId;
+    this.turnHadError = false;
+    this.cancelRequested = false;
+    this.turnTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    this.turnApiCalls = 0;
+    this.lastCallTotal = 0;
+    this.turnStartedAt = Date.now();
+    this.emit({ type: 'turn.started', turnId });
+    this.emit({ type: 'session.status', status: 'running' });
+
+    try {
+      const done = new Promise<void>((resolve) => {
+        this.turnDone = resolve;
+      });
+      this.turnWatchdog.arm();
+      void dshRpc(this.host.origin, 'session.prompt', sessionPromptPayload(this.sessionID, mode, content), DSH_CONTROL_TIMEOUT_MS)
+        .then((call) => {
+          if (call.ok) return;
+          // 准入失败（agent-busy/session-not-found/attachment-error 等）：
+          // 没有回合会起跑 —— 立即报错收尾（不等看门狗）。
+          const message = 'transport' in call ? call.transport : call.error.message;
+          this.turnHadError = true;
+          this.emit({ type: 'error', turnId, source: 'engine', message: L(`发送失败: ${message}`, `Send failed: ${message}`) });
+          this.finishTurn('error');
+        })
+        .catch((err) => {
+          this.turnHadError = true;
+          this.emit({ type: 'error', turnId, source: 'client', message: `${L('发送失败', 'Send failed')}: ${errMsg(err)}` });
+          this.finishTurn('error');
+        });
+      await done;
+    } finally {
+      this.turnWatchdog.disarm();
+      this.turnDone = undefined;
+      this.pendingSteer = undefined;
+      if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+    }
+  }
+
+  /** 看门狗火灾 = 连续 min 分钟无本会话 mux 事件。尽力 session.cancel 唤回
+   * （不设 cancelRequested —— 看门狗中止 ≠ 用户停止，赛马可自动重试）。 */
+  private onTurnWatchdogFire(min: number): void {
+    if (!this.turnDone) return;
+    log.warn('dsh', 'turn watchdog fired — no mux activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L(`dsh 回合无响应（${min} 分钟无活动），已中止`, `dsh turn unresponsive (no activity for ${min} min) — aborted`),
+    });
+    void dshRpc(this.host.origin, 'session.cancel', sessionCancelPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
+  }
+
+  /** 宽限期满仍不收尾 → 重启共享 server（onExit 广播自动收尾本回合）。 */
+  private onTurnWatchdogKill(): void {
+    if (!this.turnDone) return;
+    log.warn('dsh', 'cancel failed to recover the turn — restarting shared dsh server', { sessionId: this.sessionID });
+    this.host.stop();
+  }
+
+  /** 引擎自发回合（无 prompt 在途的 turn/start）：合成回合包络。 */
+  private openSpontaneousTurn(): void {
+    if (this.turnDone || this.disposed) return;
+    this.turnHadError = false;
+    this.cancelRequested = false;
+    this.turnTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+    this.turnApiCalls = 0;
+    this.lastCallTotal = 0;
+    this.turnStartedAt = Date.now();
+    this.spontaneous = true;
+    const turnId = ++this.turnId;
+    this.emit({ type: 'turn.started', turnId });
+    this.emit({ type: 'session.status', status: 'running' });
+    this.turnWatchdog.arm();
+    // finishTurn 的收尾回调 = runTurn finally 的等价物（回收看门狗）。
+    this.turnDone = () => this.turnWatchdog.disarm();
+  }
+
+  private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
+    const done = this.turnDone;
+    if (!done) return;
+    this.turnDone = undefined;
+    this.spontaneous = false;
+    const t = this.turnTokens;
+    const hadUsage = this.turnApiCalls > 0;
+    // DSH TokenUsage：input 三桶互斥（billed input = 三者之和），reasoning 已
+    // 折进 output（deepseek completion_tokens ⊇ reasoning_tokens；pi-ai 同样
+    // folded —— dsh 自身 token-meter 投影也只加四桶）——归一成 codex 语义：
+    // inputTokens = 总输入（含缓存），cachedInputTokens 为其子集，outputTokens
+    // 原样透传（含 reasoning，与费用层按 output 价计费的口径一致）。
+    const totalInput = t.input + t.cacheRead + t.cacheWrite;
+    const usage: UsageInfo | undefined = hadUsage
+      ? {
+          inputTokens: totalInput,
+          outputTokens: t.output,
+          totalTokens: totalInput + t.output,
+          cachedInputTokens: t.cacheRead || undefined,
+          apiCalls: this.turnApiCalls || undefined,
+          contextUsed: this.lastCallTotal || undefined,
+          contextMax: this.contextMax || undefined,
+        }
+      : undefined;
+    this.emit({
+      type: 'turn.ended',
+      turnId: this.turnId,
+      stopReason,
+      backgroundKind,
+      usage,
+      durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
+      resolvedModel: this.routed ? `${this.routed.provider}/${this.routed.model}` : undefined,
+    });
+    done();
+  }
+
+  // -------------------------------------------------------------- helpers
+
+  /** 建会话（幂等预分配 id）。agent-preset-conflict（既存会话preset不同）
+   *  退化为不带 preset 收养；session-conflict（cwd 不符）等其余失败返回 ''。 */
+  private async createSession(sessionId: string, withPreset: boolean): Promise<string> {
+    const payload = sessionCreatePayload({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? 'minimal' : undefined });
+    let call = await dshRpc(this.host.origin, 'session.create', payload, DSH_CONTROL_TIMEOUT_MS);
+    if (!call.ok && 'error' in call && call.error.code === 'agent-preset-conflict') {
+      call = await dshRpc(this.host.origin, 'session.create', sessionCreatePayload({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
+    }
+    if (!call.ok) {
+      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+      log.warn('dsh', 'session.create failed', { sessionId, message });
+      return '';
+    }
+    const created = parseSessionCreated(call.value);
+    if (!created) {
+      compatAudit.record('dsh', 'parse-error', 'session.create:value', call.value);
+      return '';
+    }
+    return created.sessionId;
+  }
+
+  /** 权限档断言：/permission <preset> 经 Typert commands/execute 下发。 */
+  private async assertPermissionPreset(): Promise<void> {
+    const preset = this.mode === 'yolo' ? 'danger-full-access' : 'workspace-write';
+    const call = await dshRpc(
+      this.host.origin,
+      COMMANDS_EXECUTE_METHOD,
+      remoteCallPayload({ agentId: this.sessionID, line: `/permission ${preset}`, images: [] }),
+      DSH_CONTROL_TIMEOUT_MS,
+    );
+    if (!call.ok) {
+      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+      log.warn('dsh', 'permission preset assert failed', { sessionId: this.sessionID, preset, message });
+      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/permission)', message);
+      return;
+    }
+    const exec = parseCommandExecution(call.value);
+    if (!exec.matched) {
+      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/permission)', 'command not registered');
+    } else if (!exec.ok) {
+      log.warn('dsh', 'permission preset refused', { sessionId: this.sessionID, preset, text: exec.text });
+    }
+  }
+
+  /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。 */
+  private async applySelectModel(slug: string, effort?: string): Promise<void> {
+    const idx = slug.indexOf('/');
+    if (idx <= 0) return;
+    const provider = slug.slice(0, idx);
+    const model = slug.slice(idx + 1);
+    const call = await dshRpc(
+      this.host.origin,
+      'session.selectModel',
+      sessionSelectModelPayload(this.sessionID, provider, model, effort),
+      DSH_CONTROL_TIMEOUT_MS,
+    );
+    if (!call.ok) {
+      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+      log.warn('dsh', 'session.selectModel failed', { sessionId: this.sessionID, slug, message });
+      compatAudit.record('dsh', 'rejected-method', 'session.selectModel', message);
+      return;
+    }
+    this.routed = { provider, model };
+    this.effort = effort;
+  }
+
+  /** effort 轴热切换：沿当前路由重发 selectModel（只换 reasoningEffort）。 */
+  private async applyEffort(effort: string): Promise<void> {
+    const slug = this.modelId.includes('/') ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
+    if (!slug) return;
+    await this.applySelectModel(slug, effort);
+  }
+
+  /** 启动时读会话当前路由（session.models）→ 本地模型态。 */
+  private async adoptCurrentModel(): Promise<void> {
+    const call = await dshRpc(this.host.origin, 'session.models', sessionModelsPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS);
+    if (!call.ok) return;
+    const models = parseSessionModels(call.value);
+    if (!models?.current) return;
+    this.routed = { provider: models.current.provider, model: models.current.model };
+    this.modelId = `${models.current.provider}/${models.current.model}`;
+    this.effort = models.current.reasoningEffort ?? this.effort;
+  }
+
+  /** 附件装配：图片转 base64 image part（白名单与 DSH 四种 mediaType 一致），
+   *  其余退化路径文本注记（DSH prompt 无 file part 形态）。 */
+  private buildContent(text: string, attachments?: string[]): Array<Record<string, unknown>> {
+    const parts: Array<Record<string, unknown>> = [];
+    const pathNotes: string[] = [];
+    for (const path of attachments ?? []) {
+      const img = readInlineImage(path);
+      if (img) parts.push({ type: 'image', mediaType: img.mediaType, data: img.data, name: basename(path) });
+      else pathNotes.push(path);
+    }
+    let full = text;
+    if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
+    if (full.trim() || parts.length === 0) parts.unshift({ type: 'text', text: full });
+    return parts;
+  }
+
+  private emitModels(): void {
+    this.emit({ type: 'models.update', current: this.modelId, available: this.catalogModels });
+  }
+}
+
+// ------------------------------------------------------------------ utils
+
+// 启动外层 deadline：必须 > host READY_TIMEOUT_MS（75s，覆盖源码树形态 tsx
+// 冷编译首跑），否则外层先杀导致「刚编译完就被重启」。
+const DSH_START_DEADLINE_MS = 90_000;
+const DSH_CONTROL_TIMEOUT_MS = 15_000;
+
+/** 给 Promise 加硬性 deadline：超时执行 onTimeout 生成错误并拒绝，防止调用方永久挂起。 */
+function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(onTimeout()), ms);
+    p.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** view.kind（ToolCallKind 词表）直接可用；缺失时按工具名兜底。 */
+function mapToolKind(kind: string | undefined, name: string): string {
+  if (kind) return kind;
+  const t = name.toLowerCase();
+  if (t.includes('bash') || t.includes('shell') || t.includes('pwsh')) return 'execute';
+  if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';
+  if (t.includes('grep') || t.includes('glob')) return 'search';
+  if (t.includes('read') || t.includes('list')) return 'read';
+  if (t.includes('fetch') || t.includes('web')) return 'fetch';
+  if (t.includes('todo')) return 'think';
+  return 'other';
+}
+
+/** tool/call 卡内容：diff 卡转结构化 diff + changeKind；rawInput 兜底文本。 */
+function callContent(view: DshToolView | undefined, argumentsText: string): ToolCallContent | undefined {
+  if (!view) return undefined;
+  const c: ToolCallContent = {};
+  const diff = view.diffs?.[0];
+  if (diff) {
+    c.diff = { path: diff.path, oldText: diff.oldText ?? undefined, newText: diff.newText ?? '' };
+    c.changeKind = diff.oldText == null ? 'add' : 'modify';
+  }
+  if (view.contentText) c.text = view.contentText.slice(0, 20_000);
+  else if (typeof view.rawInput === 'string' && view.rawInput) c.text = view.rawInput.slice(0, 20_000);
+  return Object.keys(c).length > 0 ? c : undefined;
+}
+
+/** tool/result 卡内容：终末输出/退出码、diff 结果、搜索命中数、正文兜底。 */
+function resultContent(view: DshToolView | undefined, text: string): ToolCallContent | undefined {
+  const c: ToolCallContent = {};
+  if (view?.output) c.text = view.output.slice(0, 20_000);
+  else if (view?.contentText) c.text = view.contentText.slice(0, 20_000);
+  else if (text) c.text = text.slice(0, 20_000);
+  if (view?.exitCode != null) c.exitCode = view.exitCode;
+  const diff = view?.diffs?.[0];
+  if (diff) {
+    c.diff = { path: diff.path, oldText: diff.oldText ?? undefined, newText: diff.newText ?? '' };
+    c.changeKind = diff.oldText == null ? 'add' : 'modify';
+  }
+  if (view?.matches != null) c.matches = view.matches;
+  return Object.keys(c).length > 0 ? c : undefined;
+}
+
+function errMsg(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  // undici 网络层错误只报 "fetch failed"，真实原因藏在 err.cause — 逐层展开。
+  const parts: string[] = [];
+  let cur: unknown = err;
+  const seen = new Set<unknown>();
+  while (cur instanceof Error && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur.message) parts.push(cur.message);
+    cur = cur.cause;
+  }
+  return parts.join(' ← ') || err.message;
+}
