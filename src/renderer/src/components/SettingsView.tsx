@@ -220,7 +220,11 @@ export default function SettingsView(): JSX.Element | null {
 
       {/* 内容区 — 与主界面同款左上大圆角浮层 */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[20px] bg-bg shadow-sm">
-        <div className="flex-1 overflow-y-auto">
+        {/* overflow-anchor:none — 引擎卡片「模型展示」列表向下展开时，Chromium 滚动
+            锚定可能选中展开区下方的元素做补偿（scrollTop 上调），把鼠标点击的
+            provider 组头往上推（opencode 卡实测、omp 卡因锚点落点不同无此现象）。
+            关掉锚定后展开只向下生长，点击行位置稳定。 */}
+        <div className="flex-1 overflow-y-auto [overflow-anchor:none]">
           <div className="mx-auto max-w-4xl px-8 py-8">
             <h1 className="mb-6 text-xl font-semibold">
               {category === 'engines'
