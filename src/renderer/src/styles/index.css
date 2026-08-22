@@ -325,6 +325,11 @@ input[type='number']::-webkit-inner-spin-button {
 /* Markdown body (chat stream) */
 .md-body {
   @apply text-body;
+  /* URL/长 token 无空格串默认几乎没有断行机会（query 里 = & _ 均不可断，
+     只在 ? 处断一次后剩余整段溢出容器），任意点强制断行兜底；
+     anywhere 同时修正 min-content，flex 链上容器可正常收缩。
+     pre（white-space:pre）不受影响，代码块仍横向滚动。 */
+  overflow-wrap: anywhere;
 }
 
 /* 首/末子元素外边距清零 — 块间距由消息流容器的 gap 统一管理，
@@ -566,14 +571,28 @@ input[type='number']::-webkit-inner-spin-button {
   color: transparent;
   -webkit-text-fill-color: transparent;
   pointer-events: none;
-  background: linear-gradient(100deg,
-      transparent 20%,
+  /* 窄光点扫过：非透明区 18% × 220% tile ≈ 40% 文字宽，接近 claude code
+   * 的 3 列字符光点；100deg 的斜切会让短文本光带宽而糊，改横向 90deg。
+   * 文字层单独用 activity-shimmer-slide，保证光点从两侧离屏进出场；
+   * shimmer-slide 仍供 card/tool 的 background-size:200% 扫描线共用。 */
+  background: linear-gradient(90deg,
+      transparent 41%,
       var(--shimmer-hi) 50%,
-      transparent 80%);
+      transparent 59%);
   background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  animation: shimmer-slide 1.8s linear infinite;
+  animation: activity-shimmer-slide 1.8s linear infinite;
+}
+
+@keyframes activity-shimmer-slide {
+  from {
+    background-position: 140% 0;
+  }
+
+  to {
+    background-position: -40% 0;
+  }
 }
 
 @keyframes shimmer-slide {
