@@ -121,6 +121,8 @@ export interface WebViewState {
   annotateSupported: boolean;
   /** DevTools 已打开。 */
   devtoolsOpen: boolean;
+  /** 当前 DevTools 停靠模式（全局设置快照；弹出窗工具条的模式图标据此切换）。 */
+  devtoolsMode: WebBrowserSettings['devtoolsMode'];
   /** 组内 tab 列表（§4 多 tab；创建序；顶部字段恒等于活动 tab 的同名状态）。 */
   tabs: WebTabInfo[];
   /** 当前活动 tab id（tabs 非空时必有对应项）。 */
@@ -143,6 +145,7 @@ export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
   ownership: 'external',
   annotateSupported: false,
   devtoolsOpen: false,
+  devtoolsMode: 'detach',
   tabs: [],
   activeTabId: '',
 };

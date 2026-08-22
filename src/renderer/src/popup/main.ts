@@ -23,8 +23,12 @@ const I18N = {
     unpin: '取消置顶',
     addrPlaceholder: '输入网址，回车访问',
     devtools: 'DevTools',
-    devtoolsMode: 'DevTools 位置（底部 / 右侧 / 独立窗口）',
+    devtoolsMode: 'DevTools 位置',
+    modeBottom: '底部停靠',
+    modeRight: '右侧停靠',
+    modeDetach: '独立窗口',
     debug: '调试数据（Console/Network）',
+    debugOpened: '调试数据面板已在主窗「网页」面板打开',
     reportError: '发送报错给 Agent',
   },
   en: {
@@ -37,8 +41,12 @@ const I18N = {
     unpin: 'Disable always on top',
     addrPlaceholder: 'Enter a URL and press Enter',
     devtools: 'DevTools',
-    devtoolsMode: 'DevTools placement (bottom / right / detached)',
+    devtoolsMode: 'DevTools placement',
+    modeBottom: 'Dock to bottom',
+    modeRight: 'Dock to right',
+    modeDetach: 'Detached window',
     debug: 'Debug data (Console/Network)',
+    debugOpened: "Debug panel opened in the main window's web panel",
     reportError: 'Report errors to Agent',
   },
 } as const;
@@ -64,6 +72,7 @@ const btnError = el<HTMLButtonElement>('btn-error');
 const btnPin = el<HTMLButtonElement>('btn-pin');
 const btnDock = el<HTMLButtonElement>('btn-dock');
 const addr = el<HTMLInputElement>('addr');
+const hint = el<HTMLDivElement>('hint');
 
 btnBack.title = t.back;
 btnForward.title = t.forward;
@@ -77,6 +86,35 @@ btnPin.title = t.pin;
 btnDock.title = t.dock;
 addr.placeholder = t.addrPlaceholder;
 
+// DevTools 位置图标 = Chrome「Dock side」同款语义（实心块 = DevTools 停靠的一侧），
+// 跟随 settings.browser.devtoolsMode 经状态推送切换；初始 HTML 内联的是 detach 图标。
+const DEVTOOLS_MODE_SVG: Record<WebViewState['devtoolsMode'], string> = {
+  bottom: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="5" y="13.5" width="14" height="4.5" rx="1" fill="currentColor" stroke="none"/></svg>',
+  right: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="14.5" y="6" width="4.5" height="12" rx="1" fill="currentColor" stroke="none"/></svg>',
+  detach: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="9" width="11" height="9" rx="2"/><path d="M8 9V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"/></svg>',
+};
+let devtoolsMode: WebViewState['devtoolsMode'] | null = null;
+
+function applyDevtoolsMode(mode: WebViewState['devtoolsMode']): void {
+  if (mode === devtoolsMode) return;
+  devtoolsMode = mode;
+  btnDevtoolsMode.innerHTML = DEVTOOLS_MODE_SVG[mode];
+  const name = mode === 'bottom' ? t.modeBottom : mode === 'right' ? t.modeRight : t.modeDetach;
+  btnDevtoolsMode.title = t.devtoolsMode + (lang === 'en' ? ': ' : '：') + name;
+}
+
+// 轻提示（2.4s 自动消失）：锚定触发按钮下方，横向钳制在窗口内。
+let hintTimer = 0;
+function showHint(text: string, anchor: HTMLElement): void {
+  hint.textContent = text;
+  const r = anchor.getBoundingClientRect();
+  const cx = r.left + r.width / 2;
+  hint.style.left = `${Math.max(90, Math.min(window.innerWidth - 90, cx))}px`;
+  hint.classList.add('show');
+  window.clearTimeout(hintTimer);
+  hintTimer = window.setTimeout(() => hint.classList.remove('show'), 2400);
+}
+
 // 本地批注态镜像：以主进程推送为准，点击时用镜像取反发指令
 let annotating = false;
 
@@ -86,6 +124,9 @@ function applyState(s: WebViewState): void {
   annotating = s.annotating;
   btnAnnotate.classList.toggle('active', s.annotating);
   btnAnnotate.disabled = !s.annotateSupported;
+  // 无 console/network 错误时「发送报错给 Agent」无内容可发，与主窗面板按钮同口径禁用。
+  btnError.disabled = s.consoleErrorCount === 0 && s.netErrorCount === 0;
+  applyDevtoolsMode(s.devtoolsMode);
   // 地址栏聚焦输入时不回写，避免覆盖用户正在敲的内容
   if (document.activeElement !== addr && addr.value !== s.url) addr.value = s.url;
 }
@@ -96,7 +137,11 @@ btnReload.addEventListener('click', () => void window.cyberslots.webReload(sessi
 btnAnnotate.addEventListener('click', () => void window.cyberslots.webAnnotate(sessionId, !annotating));
 btnDevtools.addEventListener('click', () => void window.cyberslots.webOpenDevtools(sessionId));
 btnDevtoolsMode.addEventListener('click', () => void window.cyberslots.webDevtoolsModeMenu(sessionId));
-btnDebug.addEventListener('click', () => void window.cyberslots.webDebugDrawerToggle(sessionId));
+btnDebug.addEventListener('click', () => {
+  void window.cyberslots.webDebugDrawerToggle(sessionId);
+  // 抽屉开在主窗右侧「网页」面板（网页保持弹出，不回嵌）——给用户一个去向提示。
+  showHint(t.debugOpened, btnDebug);
+});
 btnError.addEventListener('click', () => void window.cyberslots.webErrorReportSend(sessionId));
 // 置顶 pin（V1.5）：状态存主进程 BrowserWindow 实例（isAlwaysOnTop），默认关、关窗即丢；
 // 激活换 PinOff 图标 + .active 底色，沿用工具条既有按钮风格

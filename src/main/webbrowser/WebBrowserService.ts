@@ -285,6 +285,7 @@ export class WebBrowserService {
       ownership: tab.ownership,
       annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
       devtoolsOpen: tab.devtoolsOpen,
+      devtoolsMode: this.cfg().devtoolsMode,
       tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen })),
       activeTabId: g.activeTabId,
     };

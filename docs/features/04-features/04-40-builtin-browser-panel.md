@@ -47,3 +47,12 @@
   - 中英文混排对齐：输入框胶囊沿用 `oc-file-chip` 体系（🔖 前缀 + 指令摘要）；对话区卡片采用中性 `bg-panel + border-line`，文字统一 `leading-5/leading-4` + `items-start`，中文指令与英文 selector/URL 混排不上跳。
 - **深度定位**：Open Shadow DOM 生成 shadow host 链；iframe（含跨域）通过 CDP frame owner / box model 计算顶层坐标并生成 frame path；探活和复验按 frame/shadow 路径逐层进入；micro-app 宿主自动附带 `MicroApp: name(url)`。
 - **企业与安全**：mTLS 唯一客户端证书自动选择；OAuth 拒绝 Electron UA 时提示用系统浏览器打开；内置浏览器权限默认按 settings.browser.permissions 处理。
+
+## 本对话新增 / 完善的内置浏览器能力（弹出窗工具条六点收口，2026-08-21）
+
+- **DevTools 位置图标 = Chrome「Dock side」同款，跟随当前停靠模式**：`WebViewState` 新增 `devtoolsMode` 字段（`src/shared/webBrowser.ts`），主进程 `buildState` 推送设置快照（`WebBrowserService.ts`，`setDevtoolsMode` 本就 `pushState`、弹出窗实时收到）；`popup/main.ts` 新增 `DEVTOOLS_MODE_SVG` 三态图标——底部停靠 = 方框 + 底部实心块、右侧停靠 = 方框 + 右侧实心块、独立窗口 = 两个交叠窗口（实心块 = DevTools 停靠的一侧，与 Chrome 菜单该排同款语义），`applyDevtoolsMode` 按当前模式换图标 + tooltip 同步显示当前位置（如「DevTools 位置：右侧停靠」）；`popup.html` 初始内联独立窗口图标，等状态推送后由 main.ts 替换。
+- **「调试数据」图标纵向对齐**：旧字形内容偏上（rect y4–18，质心约偏高 0.5px 且比邻居图标矮），重绘为 y5–19 居中；实测探针 `scripts/_popup-icon-align.cjs`（真实编译产物离屏截屏 + 墨迹质心分离）修后 dy = **+0.12px**，为整条工具条最居中的图标之一。
+- **批注卡片「Esc 取消」可点击**：`annotationLayer.ts` 里原来那只是个纯文本 `<span class="hint">` 提示、点了没反应；改为 `<button type="button" class="hint">`，点击 = 与 Esc 同义（关掉当前批注卡，批注模式保持激活），带 hover 态。
+- **点「调试数据」不再强制回嵌**：`chatStore.ts` 的拦截逻辑去掉 `webPopToggle` 回嵌调用——现为「登记抽屉请求（`webDebugDrawerRequests` nonce）+ 展开右侧『网页』面板」，主窗停在别的会话会先 `selectSession(…, { restoreRace: false })` 切过去（不恢复停驻的赛马页），否则面板开了也看不见；`WebBrowserPanel` 重挂后消费请求开抽屉（弹出占位上方、抽屉在下）。抽屉数据走 CDP、与 view 挂在哪个窗口无关，弹出态采集正常。弹出窗侧点击后会在调试按钮下方浮出轻提示「调试数据面板已在主窗『网页』面板打开」（2.4s 自动消失，`showHint` 锚定按钮下方、横向钳制在窗口内）。
+- **地址栏限宽 + 拖拽空白**：弹出窗 `titleBarStyle: hidden` 无系统标题栏，拖窗口主要靠工具条空白区；`#addr` 从 `flex: 1` 改为 `flex: 0 1 640px`、右侧新增 `#drag-spacer` 留白区（整条工具条 `-webkit-app-region: drag`，按钮/地址栏 `no-drag`）。实测三种窗宽：700px 窄窗地址栏收缩到 288px、拖拽区保底 48px；1120px → 640+116；1600px → 640+596。
+- **窗口置顶 pin**：`webPopupPin` IPC，状态存主进程 `BrowserWindow.isAlwaysOnTop`——默认关、只存在该窗口实例上、关窗即丢、不写设置；再点取消，激活时图标变划掉的图钉 + 高亮底色。作用 = 弹出浏览器**始终浮在所有窗口之上**（包括主窗与其他应用），关闭文件对照浏览器/盯监控大盘/挂相关文档时不切换窗口。[→ 返回总览](../index.md)

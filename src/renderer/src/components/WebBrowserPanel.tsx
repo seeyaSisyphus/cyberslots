@@ -85,6 +85,13 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   // 布局同步通道的唤起源之一：侧栏收展是 300ms 纯位移动画（ResizeObserver 接不住），
   // 仅作 effect 依赖触发重跑，组件体内不直接消费。
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
+  // 右侧 panel 开合：DockReveal 收窄/展开期间子树仍挂载，但 WebBrowserPanel
+  // 自身 width 不变、ResizeObserver 不触发 —— 把 open 作为唤起源，逐帧跟上
+  // 裁剪矩形，WCV 才能与 panel 动画同步收放（否则动画结束卸载时才突然消失）。
+  const panelOpen = useChatStore((s) => !!s.rightPanels[sessionId]?.open);
+  // 弹出窗「调试数据」按钮：store 在弹出态登记请求并展开本面板（网页不回嵌），挂载后消费开抽屉。
+  const debugDrawerRequest = useChatStore((s) => s.webDebugDrawerRequests[sessionId]);
+  const consumeWebDebugDrawerRequest = useChatStore((s) => s.consumeWebDebugDrawerRequest);
   // airspace：任何 HTML overlay 打开时 view 必须隐藏（附录 E/P1：WCV 恒在 HTML 之上）。
   // 注意：dashboardOpen 不算 overlay——它是主视图兜底标记（selectSession 不清，
   // 有 activeSessionId 时仪表盘根本不渲染），计入会导致 view 永远隐藏。
@@ -217,19 +224,20 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     if (webShortcut.key === 'addressbar') addrRef.current?.focus();
     else if (webShortcut.key === 'settings') useChatStore.setState({ settingsOpen: true });
     else if (webShortcut.key === 'debugdrawer') {
-      // 弹出态：调试抽屉在嵌入面板里，先从弹出窗回嵌再开抽屉，避免在用户看不到的主窗里空开。
-      if (useChatStore.getState().webViews[sessionId]?.popped) {
-        void window.cyberslots.webPopToggle(sessionId).catch(() => undefined);
-        setDrawerOpen(true);
-      } else {
-        setDrawerOpen((v) => !v);
-      }
-    } else if (webShortcut.key === 'weberrorreport') void sendWebErrorReport(sessionId);
-    else if (webShortcut.key === 'find') {
+      // 弹出态由 store 层拦截（登记请求 + 展开本面板，网页不回嵌），到这里必是内嵌态。
+      setDrawerOpen((v) => !v);
+    } else if (webShortcut.key === 'find') {
       setFindOpen(true);
       setTimeout(() => findRef.current?.focus(), 0);
     }
-  }, [webShortcut, sessionId, sendWebErrorReport]);
+  }, [webShortcut, sessionId]);
+
+  // 弹出窗「调试数据」：store 已在弹出态登记请求并展开本面板（网页不回嵌）；重挂后消费并开抽屉。
+  useEffect(() => {
+    if (debugDrawerRequest === undefined) return;
+    consumeWebDebugDrawerRequest(sessionId);
+    setDrawerOpen(true);
+  }, [debugDrawerRequest, sessionId, consumeWebDebugDrawerRequest]);
 
   // ---------- 地址栏 ----------
   const openUrl = useCallback((raw: string): void => {

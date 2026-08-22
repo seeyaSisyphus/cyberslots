@@ -55,11 +55,21 @@
       align-items: center;
       gap: 4px;
       padding: 0 8px;
+      /* titleBarOverlay 的原生窗口控制按钮叠在右上角；右侧让出控制按钮区。
+         env(titlebar-area-width) = 控件左侧的可用安全区宽度，因此
+         padding-right = 100% - 安全区宽 + 8px 恰好等于「控件宽 + 常规右留白」。 */
+      padding-right: calc(100% - env(titlebar-area-width, 100%) + 8px);
       background: var(--bar-bg);
       color: var(--bar-fg);
       border-bottom: 1px solid var(--bar-border);
       user-select: none;
+      -webkit-app-region: drag;
       font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+
+    #bar button,
+    #addr {
+      -webkit-app-region: no-drag;
     }
 
     #bar button {
@@ -96,7 +106,8 @@
     }
 
     #addr {
-      flex: 1;
+      /* 不占满整行：给窗口拖拽留空白区（#drag-spacer 吃掉剩余宽度）。 */
+      flex: 0 1 640px;
       min-width: 0;
       height: 26px;
       box-sizing: border-box;
@@ -112,6 +123,43 @@
 
     #addr:focus {
       border-color: var(--bar-fg);
+    }
+
+    #addr::placeholder {
+      opacity: 1;
+      color: var(--input-placeholder);
+    }
+
+    /* 地址栏右侧的留白拖拽区（继承 #bar 的 drag 区域属性，拖这里移动窗口）。 */
+    #drag-spacer {
+      flex: 1;
+      min-width: 48px;
+      align-self: stretch;
+    }
+
+    /* 轻提示（锚定触发按钮下方，2.4s 自动消失）：如「调试面板已在主窗打开」。 */
+    #hint {
+      position: fixed;
+      top: 40px;
+      left: 50%;
+      transform: translateX(-50%) translateY(-4px);
+      background: var(--input-bg);
+      color: var(--bar-fg);
+      border: 1px solid var(--bar-border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      line-height: 1.5;
+      white-space: nowrap;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity .16s ease, transform .16s ease;
+      z-index: 10;
+    }
+
+    #hint.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
     }
   </style>
 </head>
@@ -142,7 +190,8 @@
       </svg>
     </button>
     <input id="addr" type="text" spellcheck="false" autocomplete="off" />
-<button id="btn-annotate" type="button">
+    <div id="drag-spacer" aria-hidden="true"></div>
+    <button id="btn-annotate" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
         <path d="M12 20h9" />
@@ -158,19 +207,19 @@
       </svg>
     </button>
     <button id="btn-devtools-mode" type="button" title="DevTools placement">
+      <!-- 初始 = 独立窗口（设置默认 detach）；状态推送后由 main.ts 换成当前停靠位置的同款图标 -->
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
-        <rect x="3" y="3" width="18" height="18" rx="2" />
-        <path d="M3 10h18" />
-        <path d="M12 10v11" />
+        <rect x="3" y="9" width="11" height="9" rx="2" />
+        <path d="M8 9V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3" />
       </svg>
     </button>
     <button id="btn-debug" type="button" title="Debug data">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
-        <rect x="2" y="4" width="20" height="14" rx="2" />
-        <path d="M9 14h6" />
-        <path d="M9 10h.01" />
+        <rect x="2" y="5" width="20" height="14" rx="2" />
+        <path d="M9 15h6" />
+        <path d="M9 11h.01" />
       </svg>
     </button>
     <button id="btn-error" type="button" title="Report errors to Agent">
@@ -197,6 +246,7 @@
       </svg>
     </button>
   </div>
+  <div id="hint" role="status"></div>
   <script type="module" src="/src/popup/main.ts"></script>
 </body>
 

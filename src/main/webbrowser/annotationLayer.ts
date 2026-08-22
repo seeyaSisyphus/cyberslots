@@ -310,7 +310,8 @@ export const ANNOTATION_LAYER_SRC = `
     '.primary:hover{filter:brightness(1.07)}',
     '.ghost{background:transparent;color:var(--cs-soft);border-color:var(--cs-line)}',
     '.ghost:hover{background:var(--cs-accentSoft)}',
-    '.hint{margin-left:auto;font-size:11px;color:var(--cs-faint)}',
+    '.hint{margin-left:auto;font-size:11px;color:var(--cs-faint);background:none;border:none;padding:2px 4px;cursor:pointer;font-family:inherit;border-radius:4px;transition:color .12s,background .12s}',
+    '.hint:hover{color:var(--cs-ink);background:var(--cs-accentSoft)}',
   ].join('\\n');
 
   function ensureHost() {
@@ -342,7 +343,7 @@ export const ANNOTATION_LAYER_SRC = `
       '<textarea rows="3"></textarea>' +
       '<label class="ce"><input type="checkbox" /><span></span></label>' +
       '<label class="di"><input type="checkbox" /><span></span></label>' +
-      '<div class="row"><button class="primary"></button><button class="ghost"></button><span class="hint"></span></div>';
+      '<div class="row"><button class="primary"></button><button class="ghost"></button><button type="button" class="hint"></button></div>';
     shadow.appendChild(card);
     // 卡片内事件不透传页面（卡片是我们的 UI，页面不该看到）
     card.addEventListener('click', (e) => e.stopPropagation());
@@ -354,6 +355,8 @@ export const ANNOTATION_LAYER_SRC = `
     });
     card.querySelector('.primary').addEventListener('click', () => submitCard('send'));
     card.querySelector('.ghost').addEventListener('click', () => submitCard('collect'));
+    // 「Esc 取消」同时也是可点按钮：与按键同义 = 关掉当前批注卡（批注模式保持激活）
+    card.querySelector('.hint').addEventListener('click', () => closeCard());
     document.documentElement.appendChild(host);
     return true;
   }
