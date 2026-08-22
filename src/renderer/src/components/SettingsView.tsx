@@ -1012,7 +1012,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
     setErr('');
     setEditing('__add__');
     setDraft({
-      model: '', currency: 'usd', input: '', output: '', cacheRead: '0',
+      model: '', currency: 'usd', input: '', output: '', cacheRead: '',
       contextTiers: [],
       offpeak: false, opInput: '', opOutput: '', opCacheRead: '',
       windowsTimezone: 'utc',
@@ -1040,7 +1040,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
     }
     const i = num(draft.input);
     const o = num(draft.output);
-    const c = num(draft.cacheRead);
+    const c = draft.cacheRead.trim() === '' ? 0 : num(draft.cacheRead);
     if (i === null || o === null || c === null) {
       setErr(t('pricingInvalid'));
       return;
@@ -1478,6 +1478,12 @@ function PricingEditRow({
 }): JSX.Element {
   const t = useT();
   const patch = (p: Partial<PricingEditDraft>): void => setDraft({ ...draft, ...p });
+  /** 费率输入只放行数字与一个小数点，非法字符直接滤掉。 */
+  const numText = (v: string): string => {
+    const s = v.replace(/[^\d.]/g, '');
+    const dot = s.indexOf('.');
+    return dot === -1 ? s : s.slice(0, dot + 1) + s.slice(dot + 1).replace(/\./g, '');
+  };
   /** 切换编辑时区时把窗口数值一并换算，保持同一段绝对时间不漂移。 */
   const changeTimezone = (next: OffpeakTimezone): void => {
     const converted = draft.windows.map((w) => {
@@ -1514,15 +1520,15 @@ function PricingEditRow({
       <div className="flex items-center gap-2">
         <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
           {t('pricingColRateInput')}
-          <input value={draft.input} onChange={(e) => patch({ input: e.target.value })} className={inputCls} />
+          <input value={draft.input} onChange={(e) => patch({ input: numText(e.target.value) })} className={inputCls} />
         </label>
         <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
           {t('pricingColRateOutput')}
-          <input value={draft.output} onChange={(e) => patch({ output: e.target.value })} className={inputCls} />
+          <input value={draft.output} onChange={(e) => patch({ output: numText(e.target.value) })} className={inputCls} />
         </label>
         <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
           {t('pricingColRateCache')}
-          <input value={draft.cacheRead} onChange={(e) => patch({ cacheRead: e.target.value })} className={inputCls} />
+          <input value={draft.cacheRead} onChange={(e) => patch({ cacheRead: numText(e.target.value) })} className={inputCls} />
         </label>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -1554,7 +1560,7 @@ function PricingEditRow({
                   value={tier.max}
                   onChange={(e) =>
                     patch({
-                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, max: e.target.value } : x)),
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, max: numText(e.target.value) } : x)),
                     })
                   }
                   placeholder="∞"
@@ -1567,7 +1573,7 @@ function PricingEditRow({
                   value={tier.input}
                   onChange={(e) =>
                     patch({
-                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, input: e.target.value } : x)),
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, input: numText(e.target.value) } : x)),
                     })
                   }
                   className={inputCls}
@@ -1577,7 +1583,7 @@ function PricingEditRow({
                   value={tier.output}
                   onChange={(e) =>
                     patch({
-                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, output: e.target.value } : x)),
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, output: numText(e.target.value) } : x)),
                     })
                   }
                   className={inputCls}
@@ -1587,7 +1593,7 @@ function PricingEditRow({
                   value={tier.cacheRead}
                   onChange={(e) =>
                     patch({
-                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, cacheRead: e.target.value } : x)),
+                      contextTiers: draft.contextTiers.map((x, j) => (j === i ? { ...x, cacheRead: numText(e.target.value) } : x)),
                     })
                   }
                   className={inputCls}
@@ -1617,15 +1623,15 @@ function PricingEditRow({
         <div className="flex items-center gap-2">
           <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
             {t('pricingColRateInput')}
-            <input value={draft.opInput} onChange={(e) => patch({ opInput: e.target.value })} className={inputCls} />
+            <input value={draft.opInput} onChange={(e) => patch({ opInput: numText(e.target.value) })} className={inputCls} />
           </label>
           <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
             {t('pricingColRateOutput')}
-            <input value={draft.opOutput} onChange={(e) => patch({ opOutput: e.target.value })} className={inputCls} />
+            <input value={draft.opOutput} onChange={(e) => patch({ opOutput: numText(e.target.value) })} className={inputCls} />
           </label>
           <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
             {t('pricingColRateCache')}
-            <input value={draft.opCacheRead} onChange={(e) => patch({ opCacheRead: e.target.value })} className={inputCls} />
+            <input value={draft.opCacheRead} onChange={(e) => patch({ opCacheRead: numText(e.target.value) })} className={inputCls} />
           </label>
         </div>
       )}
