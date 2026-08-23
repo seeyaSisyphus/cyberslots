@@ -18,6 +18,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import { Tip } from './Tip';
 import { CronBuilder } from './cron/CronBuilder';
 import { describeCrons, describeOnce } from './cron/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
@@ -53,33 +54,36 @@ export default function ScheduledView(): JSX.Element | null {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    if (open) {
-      const st = useChatStore.getState();
-      // 优先：编辑既有任务；次选：从对话菜单「添加定时任务」— 预填绑定该会话的新建草稿。
-      const editTask = st.cronEditTask;
-      const attachId = st.cronAttachSessionId;
-      if (editTask) {
-        useChatStore.setState({ cronEditTask: null, cronListSessionId: null });
-        setEditing({ ...editTask });
-      } else if (attachId) {
-        useChatStore.setState({ cronAttachSessionId: null, cronListSessionId: null });
-        const sess = sessions.find((m) => m.id === attachId);
-        setEditing({
-          ...EMPTY,
-          sessionId: attachId,
-          engine: sess?.engine ?? 'codex',
-          cwd: sess?.cwd ?? '',
-          workspaceId: sess?.workspaceId,
-        });
-      } else {
-        // 「查看本会话定时任务」/侧栏入口：停留在列表（cronListSessionId 保留作为过滤）。
-        setEditing(null);
-      }
-      setError('');
-      setLoaded(false);
-      void loadCron().finally(() => setLoaded(true));
+    if (!open) return;
+    // 只在 cronOpen false→true 跳变时初始化。禁止把 sessions 等易变数据放进依赖：
+    // 首次运行已清空 cronEditTask/cronAttachSessionId，重跑会落进 else 分支
+    // setEditing(null)，把填了一半的新建表单静默打回总览列表（通知弹出/
+    // 其他会话状态变更等任何 sessions 引用更新都会触发）。会话查找改走 getState。
+    const st = useChatStore.getState();
+    // 优先：编辑既有任务；次选：从对话菜单「添加定时任务」— 预填绑定该会话的新建草稿。
+    const editTask = st.cronEditTask;
+    const attachId = st.cronAttachSessionId;
+    if (editTask) {
+      useChatStore.setState({ cronEditTask: null, cronListSessionId: null });
+      setEditing({ ...editTask });
+    } else if (attachId) {
+      useChatStore.setState({ cronAttachSessionId: null, cronListSessionId: null });
+      const sess = st.sessions.find((m) => m.id === attachId);
+      setEditing({
+        ...EMPTY,
+        sessionId: attachId,
+        engine: sess?.engine ?? 'codex',
+        cwd: sess?.cwd ?? '',
+        workspaceId: sess?.workspaceId,
+      });
+    } else {
+      // 「查看本会话定时任务」/侧栏入口：停留在列表（cronListSessionId 保留作为过滤）。
+      setEditing(null);
     }
-  }, [open, loadCron, sessions]);
+    setError('');
+    setLoaded(false);
+    void st.loadCron().finally(() => setLoaded(true));
+  }, [open]);
 
   // Esc：编辑既有任务时退回列表（保草稿）；新建（无 id）或列表态直接关闭面板。
   useEscClose(open, () => {
@@ -270,48 +274,54 @@ function TaskRow({
   return (
     <div className={`rounded-xl border border-line px-4 py-3 ${task.enabled ? 'bg-bg' : 'bg-bg-panel opacity-70'}`}>
       <div className="flex items-center gap-2">
-        <button
-          title={archivedBound ? t('cronArchivedPaused') : task.enabled ? t('cronToggleOff') : isOnce && task.onceAt! < Date.now() ? t('cronOnceRefire') : t('cronToggleOn')}
-          onClick={onToggle}
-          disabled={archivedBound}
-          className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'} ${archivedBound ? 'cursor-not-allowed opacity-50' : ''}`}
-        >
-          <span className={`block h-3 w-3 rounded-full bg-white transition ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
-        </button>
+        <Tip content={archivedBound ? t('cronArchivedPaused') : task.enabled ? t('cronToggleOff') : isOnce && task.onceAt! < Date.now() ? t('cronOnceRefire') : t('cronToggleOn')}>
+          <button
+            onClick={onToggle}
+            disabled={archivedBound}
+            className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'} ${archivedBound ? 'cursor-not-allowed opacity-50' : ''}`}
+          >
+            <span className={`block h-3 w-3 rounded-full bg-white transition ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+          </button>
+        </Tip>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{task.name}</span>
         {task.sessionId && (
-          <button
-            title={t('cronBoundToChat')}
-            onClick={onNavigate}
-            className="flex max-w-48 shrink-0 items-center gap-1 truncate rounded-md bg-bg-active px-1.5 py-0.5 text-[11px] text-ink-soft hover:text-accent"
-          >
-            <MessageSquare size={11} className="shrink-0 self-center" />
-            <span className="truncate">{boundSession?.title ?? task.sessionId}</span>
-          </button>
+          <Tip content={t('cronBoundToChat')}>
+            <button
+              onClick={onNavigate}
+              className="flex max-w-48 shrink-0 items-center gap-1 truncate rounded-md bg-bg-active px-1.5 py-0.5 text-[11px] text-ink-soft hover:text-accent"
+            >
+              <MessageSquare size={11} className="shrink-0 self-center" />
+              <span className="truncate">{boundSession?.title ?? task.sessionId}</span>
+            </button>
+          </Tip>
         )}
-        <span
-          title={isOnce ? `${new Date(task.onceAt!).toLocaleString()} · ${t('cronKindOnce')}` : `${effectiveCrons.join(' | ')} · ${t('cronFieldSchedule')}`}
-          className="shrink-0 max-w-72 truncate rounded-md bg-bg-active px-1.5 py-0.5 text-[11px] text-ink-soft"
-        >
-          {isOnce ? describeOnce(task.onceAt!, lang) : describeCrons(effectiveCrons, lang)}
-        </span>
-        <button
-          title={archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}
-          disabled={running || archivedBound}
-          onClick={() => {
-            setRunning(true);
-            void onRun().finally(() => setTimeout(() => setRunning(false), 1500));
-          }}
-          className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-accent disabled:opacity-50"
-        >
-          {running ? <BrandSpinner size={13} /> : <Play size={13} />}
-        </button>
-        <button title={t('cronEdit')} onClick={onEdit} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
-          <Pencil size={13} />
-        </button>
-        <button title={t('cronDelete')} onClick={onDelete} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-err">
-          <Trash2 size={13} />
-        </button>
+        <Tip content={isOnce ? `${new Date(task.onceAt!).toLocaleString()} · ${t('cronKindOnce')}` : `${effectiveCrons.join(' | ')} · ${t('cronFieldSchedule')}`}>
+          <span className="shrink-0 max-w-72 truncate rounded-md bg-bg-active px-1.5 py-0.5 text-[11px] text-ink-soft">
+            {isOnce ? describeOnce(task.onceAt!, lang) : describeCrons(effectiveCrons, lang)}
+          </span>
+        </Tip>
+        <Tip content={archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}>
+          <button
+            disabled={running || archivedBound}
+            onClick={() => {
+              setRunning(true);
+              void onRun().finally(() => setTimeout(() => setRunning(false), 1500));
+            }}
+            className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-accent disabled:opacity-50"
+          >
+            {running ? <BrandSpinner size={13} /> : <Play size={13} />}
+          </button>
+        </Tip>
+        <Tip content={t('cronEdit')}>
+          <button onClick={onEdit} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+            <Pencil size={13} />
+          </button>
+        </Tip>
+        <Tip content={t('cronDelete')}>
+          <button onClick={onDelete} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-err">
+            <Trash2 size={13} />
+          </button>
+        </Tip>
       </div>
 
       {hasMeta && (
@@ -551,20 +561,20 @@ function TaskForm({
           {engines.map((engine) => {
             const unavailable = availability ? !availability[engine] : false;
             return (
-              <button
-                key={engine}
-                title={`${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`}
-                disabled={unavailable}
-                onClick={() => switchEngine(engine)}
-                className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] transition ${
-                  task.engine === engine
-                    ? 'border-accent bg-accent-soft font-medium text-accent'
-                    : 'border-line bg-bg-hover text-ink-soft hover:text-ink'
-                } ${unavailable ? 'cursor-not-allowed opacity-40' : ''}`}
-              >
-                <EngineIcon engine={engine} size={13} />
-                {ENGINE_LABELS[engine]}
-              </button>
+              <Tip key={engine} content={`${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`}>
+                <button
+                  disabled={unavailable}
+                  onClick={() => switchEngine(engine)}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] transition ${
+                    task.engine === engine
+                      ? 'border-accent bg-accent-soft font-medium text-accent'
+                      : 'border-line bg-bg-hover text-ink-soft hover:text-ink'
+                  } ${unavailable ? 'cursor-not-allowed opacity-40' : ''}`}
+                >
+                  <EngineIcon engine={engine} size={13} />
+                  {ENGINE_LABELS[engine]}
+                </button>
+              </Tip>
             );
           })}
         </div>
@@ -715,17 +725,15 @@ function TaskForm({
             <div className="flex flex-wrap items-center gap-1.5 px-3 pb-1 pt-2">
               {atts.map((a) =>
                 a.isImage ? null : (
-                  <span
-                    key={a.path}
-                    title={a.path}
-                    className="flex items-center gap-1.5 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[11.5px] text-ink-soft"
-                  >
-                    <File size={11} className="shrink-0 self-center text-ink-faint" />
-                    <span className="max-w-44 truncate">{a.name}</span>
-                    <button onClick={() => removeAtt(a.path)} className="rounded p-0.5 text-ink-faint hover:text-err">
-                      <X size={10} />
-                    </button>
-                  </span>
+                  <Tip key={a.path} content={a.path} side="top">
+                    <span className="flex items-center gap-1.5 rounded-md border border-line bg-bg-panel px-2 py-0.5 text-[11.5px] text-ink-soft">
+                      <File size={11} className="shrink-0 self-center text-ink-faint" />
+                      <span className="max-w-44 truncate">{a.name}</span>
+                      <button onClick={() => removeAtt(a.path)} className="rounded p-0.5 text-ink-faint hover:text-err">
+                        <X size={10} />
+                      </button>
+                    </span>
+                  </Tip>
                 ),
               )}
             </div>
@@ -739,16 +747,14 @@ function TaskForm({
             className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-ui outline-none placeholder:text-ink-soft"
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
-            <span className="pl-1 text-[11px] leading-none text-ink-faint">
-              {atts.length ? `${atts.length} ${t('attachments')}` : t('cronDropHint')}
-            </span>
-            <button
-              title={t('addFiles')}
-              onClick={() => fileInputRef.current?.click()}
-              className="shrink-0 rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <Paperclip size={14} />
-            </button>
+            <Tip content={t('addFiles')}>
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="shrink-0 rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <Paperclip size={14} />
+              </button>
+            </Tip>
           </div>
         </div>
         <input
@@ -781,15 +787,16 @@ function TaskForm({
           <button onClick={onCancel} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft hover:bg-bg-hover">
             {t('cancel')}
           </button>
-          <button
-            onClick={() => onSubmit(submitPayload())}
-            disabled={saving || onceInvalid}
-            title={onceInvalid ? t('cronOncePast') : undefined}
-            className="flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90 disabled:opacity-60"
-          >
-            {saving && <BrandSpinner size={12} />}
-            {t('cronSave')}
-          </button>
+          <Tip content={onceInvalid ? t('cronOncePast') : undefined}>
+            <button
+              onClick={() => onSubmit(submitPayload())}
+              disabled={saving || onceInvalid}
+              className="flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90 disabled:opacity-60"
+            >
+              {saving && <BrandSpinner size={12} />}
+              {t('cronSave')}
+            </button>
+          </Tip>
         </div>
       </div>
 
