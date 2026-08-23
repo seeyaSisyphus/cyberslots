@@ -197,8 +197,8 @@ export default function SessionWorkspaceDialog({
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : stage === 'entering' ? 'overlay-fade-in' : '';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : stage === 'entering' ? 'modal-scale-in' : '';
 
+  // 操作/编辑类弹窗：点击空白处不关闭（防误触丢失已选文件夹与搜索草稿）；仅 Esc / 关闭按钮可关
   return (
-    {/* 操作/编辑类弹窗：点击空白处不关闭（防误触丢失已选文件夹与搜索草稿）；仅 Esc / 关闭按钮可关 */}
     <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${backdropCls}`}>
       <div
         className={`flex w-[480px] max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}

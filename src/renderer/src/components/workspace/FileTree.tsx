@@ -245,11 +245,17 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       ? destNode.dir ? destNode.path : destNode.path.replace(/[\\/][^\\/]+$/, '')
       : primary;
     const root = ownerRoot(clipboard.node.path, roots);
-    if (clipboard.op === 'cut') {
-      await window.cyberslots.fsMove(root, clipboard.node.path, destDir);
-      setClipboard(null); // 剪切后清空（VS Code：粘贴一次即消）
-    } else {
-      await window.cyberslots.fsCopy(root, clipboard.node.path, destDir);
+    try {
+      if (clipboard.op === 'cut') {
+        await window.cyberslots.fsMove(root, clipboard.node.path, destDir);
+        setClipboard(null); // 剪切后清空（VS Code：粘贴一次即消）
+      } else {
+        await window.cyberslots.fsCopy(root, clipboard.node.path, destDir);
+      }
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
     }
     void refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -454,7 +460,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t('treeSearch')}
-            className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+            className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-soft focus:border-accent focus:outline-none"
           />
           {filter && (
             <Tip content={t('treeSearchClear')}>

@@ -177,7 +177,7 @@ export default function DiffView({
           <FileLabel path={path} name={name} root={root} showRootName={showRootName} />
         </span>
         <span className="font-mono text-[11px] text-ok">+{adds}</span>
-        <span className="font-mono text-[11px] text-err">-{dels}</span>
+        <span className="relative top-[0.2px] font-mono text-[11px] text-err">-{dels}</span>
         {/* 文件级批注（line=0）：对整份改动写总评 */}
         <Tip content={t('diffCommentAddFile')}>
           <button

@@ -462,6 +462,46 @@ export async function renameEntry(root: string, oldPath: string, newName: string
   return newPath;
 }
 
+/** Resolve a target path inside destDir, keeping the source basename.
+ *  Throws a localized error when the target already exists. */
+async function targetPathFor(root: string, source: string, destDir: string): Promise<{ resolvedSource: string; resolvedDest: string; target: string }> {
+  const resolvedSource = resolve(source);
+  assertInside(root, resolvedSource);
+  const resolvedDest = resolve(destDir);
+  assertInside(root, resolvedDest);
+  const destInfo = await stat(resolvedDest).catch(() => null);
+  if (!destInfo?.isDirectory()) {
+    throw new Error(L('目标不是目录', 'Target is not a directory'));
+  }
+  const target = join(resolvedDest, basename(resolvedSource));
+  const exists = await stat(target).then(
+    () => true,
+    (e: unknown) => ((e as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(e)),
+  );
+  if (exists) {
+    throw new Error(L(`目标已存在：${basename(target)}`, `Target already exists: ${basename(target)}`));
+  }
+  return { resolvedSource, resolvedDest, target };
+}
+
+/** Move a file/directory into another directory inside the workspace boundary.
+ *  Returns the new absolute path. */
+export async function moveEntry(root: string, oldPath: string, destDir: string): Promise<string> {
+  const { resolvedSource, target } = await targetPathFor(root, oldPath, destDir);
+  await rename(resolvedSource, target);
+  log.info('fs', 'moved', { from: resolvedSource, to: target });
+  return target;
+}
+
+/** Copy a file/directory into another directory inside the workspace boundary.
+ *  Returns the new absolute path. */
+export async function copyEntry(root: string, oldPath: string, destDir: string): Promise<string> {
+  const { resolvedSource, target } = await targetPathFor(root, oldPath, destDir);
+  await cp(resolvedSource, target, { recursive: true, errorOnExist: true });
+  log.info('fs', 'copied', { from: resolvedSource, to: target });
+  return target;
+}
+
 /** Delete a file or directory (recursive). Boundary-checked to root. */
 export async function deleteEntry(root: string, path: string): Promise<boolean> {
   const resolved = resolve(path);
