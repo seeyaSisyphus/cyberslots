@@ -21,7 +21,7 @@ import {
 
 import type { CronTask, SessionMeta, WorkspaceInfo } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
-import { RACE_STAGE_ORDER, raceHostArchived } from '@shared/race';
+import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { raceStageKey, useT } from '../../i18n';
@@ -183,7 +183,7 @@ export default function MissionControl(): JSX.Element {
   const decisionRaces = useMemo(
     () =>
       Object.values(races)
-        .filter((g) => g.stage === 'judging' && !g.adopt && !raceHostArchived(g, archivedIds))
+        .filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds))
         .sort((a, b) => b.updatedAt - a.updatedAt),
     [races, archivedIds],
   );
@@ -261,9 +261,9 @@ export default function MissionControl(): JSX.Element {
       {/* 头部：标题 + 键盘提示 + 搜索 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
           与侧栏新会话行按钮中线（pt-[5px] + 38/2）对齐；图标 18px 与侧栏入口图标同尺寸。 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
-        <LayoutDashboard size={18} className="text-accent" />
-        <h1 className="text-[16px] font-semibold text-ink">{t('mcTitle')}</h1>
-        <span className="hidden text-[11px] text-ink-faint xl:block">{t('mcKeysHint')}</span>
+        <LayoutDashboard size={18} className="self-center text-accent" />
+        <h1 className="self-center text-[16px] font-semibold leading-[19px] text-ink">{t('mcTitle')}</h1>
+        <span className="hidden self-center text-[11px] text-ink-faint xl:block">{t('mcKeysHint')}</span>
         <span className="flex-1" />
         <div className="flex w-64 items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 transition focus-within:border-accent/60">
           <Search size={13} className="shrink-0 text-ink-faint" />
@@ -278,7 +278,7 @@ export default function MissionControl(): JSX.Element {
               }
             }}
             placeholder={t('mcSearch')}
-            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-faint"
+            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-soft"
           />
         </div>
       </div>
@@ -507,7 +507,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
       <div className="flex flex-col gap-1.5">
         {races.map((g) => {
           const idx = stageIndex(g.stage);
-          const waiting = g.stage === 'judging' && !g.adopt;
+          const waiting = raceAwaitingDecision(g);
           return (
             <button
               key={g.id}
