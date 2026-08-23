@@ -12,7 +12,7 @@
 import type { ChatSelection } from '@shared/types';
 
 import type { MsgKey } from './i18n';
-import { isTerminalSelection, selectionLineCount, selectionRangeLabel } from './selections';
+import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from './selections';
 
 /** 图片附件判定白名单（png/jpg/gif/webp）——与主进程内联白名单对齐。 */
 export const ATTACHMENT_IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
@@ -20,7 +20,8 @@ export const ATTACHMENT_IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
 export type ChipSegment =
   | { type: 'text'; text: string }
   | { type: 'file'; name: string; path: string }
-  | { type: 'sel'; id: string; name: string; rangeLabel: string; path: string };
+  | { type: 'sel'; id: string; name: string; rangeLabel: string; path: string }
+  | { type: 'ann'; id: string; name: string; path: string };
 
 type TFunc = (key: MsgKey, params?: Record<string, string | number>) => string;
 
@@ -45,15 +46,23 @@ export function splitChipMarkers(
     markers.push({ marker: `${name}(${p})`, seg: { type: 'file', name, path: p } });
   }
   // 选区引用 markers：复现 Composer insertSelectionChip → serialize 的 `name+rangeLabel(path)` 格式。
-  for (const s of selections ?? []) {
-    const isTerm = isTerminalSelection(s);
-    const rangeLabel = isTerm ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s);
-    const path = isTerm ? s.cwd : s.path;
-    markers.push({
-      marker: `${s.fileName}${rangeLabel}(${path})`,
-      seg: { type: 'sel', id: s.id, name: s.fileName, rangeLabel, path },
-    });
-  }
+    for (const s of selections ?? []) {
+      if (isAnnotationSelection(s)) {
+        const name = t('annChipLabel', { text: s.instruction });
+        markers.push({
+          marker: `${name}(${s.url})`,
+          seg: { type: 'ann', id: s.id, name, path: s.url },
+        });
+        continue;
+      }
+      const isTerm = isTerminalSelection(s);
+      const rangeLabel = isTerm ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s);
+      const path = isTerm ? s.cwd : s.path;
+      markers.push({
+        marker: `${s.fileName}${rangeLabel}(${path})`,
+        seg: { type: 'sel', id: s.id, name: s.fileName, rangeLabel, path },
+      });
+    }
   if (!markers.length) return null;
 
   // 贪心前向扫描，命中 marker 就切分（与气泡渲染原有算法一致）。

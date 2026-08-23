@@ -21,6 +21,10 @@ export const MAX_SELECTION_CHARS = 2000;
 export function isTerminalSelection(sel: ChatSelection): sel is TerminalSelection {
   return 'termId' in sel;
 }
+/** 文件选区判别：携带 path + 行号范围（终端/批注选区都没有 startLine）。 */
+export function isCodeSelection(sel: ChatSelection): sel is CodeSelection {
+  return 'path' in sel && 'startLine' in sel;
+}
 
 /** 浏览器批注引用判别：kind 字段唯一标识（发送时走附件+定位信息序列化）。 */
 export function isAnnotationSelection(sel: ChatSelection): sel is AnnotationSelection {
