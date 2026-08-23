@@ -235,6 +235,58 @@ describe('OpencodeAdapter POST message 通道失败：纯静默（SSE 拥有回�
   });
 });
 
+describe('OpencodeAdapter 用户中止：abort 尾巴不渲染', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const textDeltas = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'text.delta' }> => e.type === 'text.delta');
+  const errors = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error');
+  const turnEnded = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+
+  it('abort 实测顺序 error → idle → 迟到 part 快照：不落 Aborted 错误卡，尾巴文本不渲染', async () => {
+    const { adapter, as, events, calls } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    // message.updated 先到，让 m1 有 assistant role —— 迟到 part 才可能被翻译。
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+
+    const cancel = adapter.cancel();
+    await vi.advanceTimersByTimeAsync(0);
+    await cancel;
+
+    // 用户中止后：opencode 仍可能把已生成的 part 快照排在 error 前后补发。
+    as.onSse({ type: 'session.error', properties: { error: { name: 'MessageAbortedError', data: { message: 'Aborted' } } } });
+    as.onSse({
+      type: 'message.part.updated',
+      properties: { part: { id: 'p1', messageID: 'm1', type: 'text', text: '中止前的尾巴' } },
+    });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    // 实测 1.18.16：最终全量 part 快照甚至排在 session.idle 之后。
+    as.onSse({
+      type: 'message.part.updated',
+      properties: { part: { id: 'p1', messageID: 'm1', type: 'text', text: '中止后的尾巴' } },
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await run;
+
+    expect(errors(events)).toHaveLength(0);
+    expect(textDeltas(events)).toHaveLength(0);
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.stopReason).toBe('cancelled');
+    expect(calls.some((c) => c.path === '/session/s1/abort')).toBe(true);
+    await adapter.dispose();
+  });
+});
+
 describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => {
@@ -447,6 +499,76 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     const bg = bgEvents(events);
     expect(bg.map((e) => e.change)).toEqual(['reset', 'started', 'reset']);
     expect(bg[2]).toMatchObject({ alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+});
+
+
+describe('OpencodeAdapter 回合 token 逐步累计（1.18.x 消息级快照每步覆盖）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const stepMsg = (tokens: Json, cost: number): OpencodeSseEvent => ({
+    type: 'message.updated',
+    properties: { info: { id: 'm1', role: 'assistant', tokens, cost } },
+  });
+  const stepFinish = (id: string, tokens: Json): OpencodeSseEvent => ({
+    type: 'message.part.updated',
+    properties: { part: { id, messageID: 'm1', type: 'step-finish', tokens } },
+  });
+
+  it('工具循环两步回合：统计 = 两步之和，contextUsed = 最后一步全量', async () => {
+    const { adapter, as, events } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    // 第 1 步（含一次工具调用后接第 2 步）：消息快照 + step-finish。
+    const t1 = { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } };
+    as.onSse(stepMsg(t1, 0.01));
+    as.onSse(stepFinish('f1', t1));
+    // 第 2 步：消息级 tokens 被覆盖成第 2 步的值（1.18.x 语义），快照口径只剩本步。
+    const t2 = { input: 150, output: 30, reasoning: 10, cache: { read: 40, write: 5 } };
+    as.onSse(stepMsg(t2, 0.03));
+    as.onSse(stepFinish('f2', t2));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    await run;
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.usage).toMatchObject({
+      inputTokens: 315, // (100+20+0) + (150+40+5)
+      outputTokens: 55, // (10+5) + (30+10)
+      totalTokens: 370,
+      cachedInputTokens: 60,
+      apiCalls: 2,
+      contextUsed: 235, // 最后一步全量 150+30+10+40+5（非两步总和）
+    });
+    await adapter.dispose();
+  });
+
+  it('无 step-finish 的异常回合：退回消息级快照兜底', async () => {
+    const { adapter, as, events } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    as.onSse(stepMsg({ input: 80, output: 12, reasoning: 3, cache: { read: 10, write: 0 } }, 0.01));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    await run;
+
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.usage).toMatchObject({
+      inputTokens: 90,
+      outputTokens: 15,
+      cachedInputTokens: 10,
+      contextUsed: 105,
+    });
+    expect(ended[0]!.usage?.apiCalls).toBeUndefined();
     await adapter.dispose();
   });
 });

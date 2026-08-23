@@ -582,7 +582,7 @@ function ToolSummary({
 
 /** 活动窗计时：秒级一位小数，整秒去掉 .0（7s / 7.5s / 1m 2s）。
  *  直接取整会丢 <500ms，快速思考会误导成「Thought for 0s」。 */
-function fmtElapsed(ms: number): string {
+export function fmtElapsed(ms: number): string {
   const s = Math.max(0, ms) / 1000;
   if (s < 60) return `${fmtSeconds(s)}s`;
   return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;

@@ -832,9 +832,18 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   const previewing = useChatStore((s) => s.planPreview[sessionId] === msg.id);
   const setPlanMode = useChatStore((s) => s.setPlanMode);
   // 会话在途（含在途发送与主进程投递期）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
+  // 例外：opencode plan_exit 挂起导致的 awaiting —— 本按钮正是该状态唯一的解铃途径
+  // （plan_exit 不出普通审批卡，靠它答 Yes 才能进 build），若因 awaiting 禁用会永久
+  // 死锁（按钮永远悬浮「执行中」）。判据：awaiting 且没有任何未答 permission/ask_user
+  // 卡时放行；running / 在途投递 / 仍有别的待答卡时保持禁用。
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
+    if (st === 'awaiting') {
+      return (s.ui[sessionId]?.messages ?? []).some(
+        (m) => (m.kind === 'permission' || m.kind === 'ask_user') && !m.answeredOptionId,
+      );
+    }
+    return st === 'running' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
   // 赛马角色会话：实施走赛马自己的「定稿→Builder」链路，隐藏旁路
   // 「按此计划实施」按钮；赛马视图无右侧预览面板，点卡改开弹窗预览。

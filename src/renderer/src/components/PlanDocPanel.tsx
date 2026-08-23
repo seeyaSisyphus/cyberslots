@@ -140,9 +140,19 @@ export default function PlanDocPanel({
   const t = useT();
   const setPlanMode = useChatStore((s) => s.setPlanMode);
   // 会话在途（含在途发送与主进程投递期）时禁用「按此计划实施」，防止重复点击反复投喂同一 prompt。
+  // 例外：opencode plan_exit 挂起导致的 awaiting —— 本按钮正是该状态唯一的解铃途径
+  // （plan_exit 不出普通审批卡，靠它答 Yes 才能进 build），若因 awaiting 禁用会永久
+  // 死锁（按钮永远悬浮「执行中」）。判据：awaiting 且没有任何未答 permission/ask_user
+  // 卡时放行；running / 在途投递 / 仍有别的待答卡时保持禁用。（与 MessageItem
+  // PlanDocCard 同款判定，两处必须同步。）
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
+    if (st === 'awaiting') {
+      return (s.ui[sessionId]?.messages ?? []).some(
+        (m) => (m.kind === 'permission' || m.kind === 'ask_user') && !m.answeredOptionId,
+      );
+    }
+    return st === 'running' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
   // plan tab 预览的是 planPreview 指向的消息（SSOT）— 读出一次性实施标记。
   const previewMsgId = useChatStore((s) => s.planPreview[sessionId]);
@@ -453,7 +463,7 @@ export default function PlanDocPanel({
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveAnnotation(); }
               }}
               placeholder={t('planAnnotatePlaceholder')}
-              className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint/60 focus:border-accent"
+              className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-soft focus:border-accent"
               rows={2}
             />
             <div className="flex items-center gap-1.5">
