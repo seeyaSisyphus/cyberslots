@@ -6,13 +6,14 @@
  */
 
 import type { TitleGenSettings } from '@shared/types';
+import type { DirectUsageRecorder } from './usage/directUsage';
 import { log } from './log/logger';
 
 const TIMEOUT_MS = 15_000;
 /** 标题最长字符数 — 与截取式标题上限一致，超长强截。 */
 const MAX_LEN = 24;
 
-export async function generateTitle(cfg: TitleGenSettings, text: string): Promise<string | null> {
+export async function generateTitle(cfg: TitleGenSettings, text: string, directUsage: DirectUsageRecorder): Promise<string | null> {
   const baseUrl = cfg.baseUrl.trim().replace(/\/+$/, '');
   const model = cfg.model.trim();
   if (cfg.mode !== 'ai' || !baseUrl || !model) return null;
@@ -40,7 +41,7 @@ export async function generateTitle(cfg: TitleGenSettings, text: string): Promis
           {
             role: 'system',
             content:
-              '你是会话标题生成器。根据用户消息生成一个简短标题概括其意图，' +
+              '你是会话标题生成器。根据用户第一条消息生成一个简洁标题，' +
               '不超过12个字（英文不超过6个单词），与消息同语言，' +
               '不要标点、引号、句号或任何解释，只输出标题本身。',
           },
@@ -52,18 +53,15 @@ export async function generateTitle(cfg: TitleGenSettings, text: string): Promis
       log.warn('titlegen', 'title generate HTTP error', { baseUrl, status: res.status });
       return null;
     }
-    const data = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    const raw = data.choices?.[0]?.message?.content ?? '';
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
+    };
+    // API 调用已发生，内容校验前先入账（失败/清洗结果不影响记账）。
+    void directUsage.record('titlegen', model, data.usage).catch((err: unknown) => log.warn('titlegen', 'direct usage record failed', { model }, err instanceof Error ? err : undefined));
     // 清洗：去 think 段（部分推理模型会带）、引号、换行，只留首行。
-    const title = raw
-      .replace(/<think>[\s\S]*?<\/think>/g, '')
-      .replace(/["'“”‘’「」《》]/g, '')
-      .trim()
-      .split('\n')[0]!
-      .trim()
-      .slice(0, MAX_LEN);
-    return title || null;
-  } catch (err) {
+    const title = (data.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/["'“”‘’「」《》]/g, '').trim().split('\n')[0]!.trim().slice(0, MAX_LEN);
+    return title || null;  } catch (err) {
     log.warn('titlegen', 'title generate failed, renderer falls back', undefined, err);
     return null;
   } finally {

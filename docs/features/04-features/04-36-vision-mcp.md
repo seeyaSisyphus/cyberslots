@@ -60,4 +60,8 @@
 - 设置 UI：`src/renderer/src/components/SettingsVision.tsx`（queryConditioned 开关）
 - 代码：`src/main/vision/`（VisionService/color/measure/geometry/limiter）、`src/main/engine/visionBridge.ts`、`src/shared/visionQuery.ts`、`src/main/engine/claude/resolveClaude.ts`
 
+
+## 直连 API 调用记账（视觉转写 / 标题生成进用量页 + 按模型聚合）
+
+视觉转写（`VisionService.doFetch`：transcribe / measure / compare 三场景共用内核，单图/多图均经此调用户配置的视觉端点）走 OpenAI 兼容 `/chat/completions`，**每次成功返回都会顺手沉淀到 `usage-direct-ledger.json` 直连台账**（详见 §4.16「直连 API 调用记账 `usage-direct-ledger.json`」）——用量页总额 / 按模型聚合卡因此能含视觉模型调用次数与 token；缓存命中 / 401 / 端点失败 / 重试 attempt 失败不记账（无 usage 数据可取），记账失败仅 `log.warn('vision')` 不影响转写主链路。SSE 流式路径由 `readChatCompletionStream` 改返回 `{ text, usage? }`（`extractStreamUsage` 解析端点自发回报的 usage 帧，不主动加 `stream_options.include_usage`，与三方兼容端点对未知字段的容忍度达成妥协）。
 [← 返回总览](../index.md)

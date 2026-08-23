@@ -7,7 +7,7 @@ import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, sh
 import { existsSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
-import { resolveUserDataDir } from './config/dataDir';
+import { processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 
 import { SettingsStore } from './config/settings';
 import { L, setMainLang } from './i18n';
@@ -19,12 +19,15 @@ import { AiServerHost } from './proxy/AiServerHost';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
+import { DshServerHost } from './engine/dsh/DshServerHost';
+import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { TerminalService } from './terminal/TerminalService';
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
 import { VisionService } from './vision/VisionService';
 import { SkillService } from './extension/skillService';
 import { refreshModelPricing } from './usage/pricing';
+import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter } from './notify/NotificationCenter';
 import { PetWindow } from './pet/PetWindow';
@@ -57,6 +60,9 @@ if (isDev) {
 // 目标目录不存在会自动创建。必须在 app ready 之前设置（否则 userData
 // 已被锁定到默认 userData）。
 resolveUserDataDir();
+// 数据目录待删标记执行（迁移后选「删除原目录」的延迟清理：从新目录启动
+// 后旧目录已无 Chromium/LevelDB 句柄，此时进回收站才可靠）。失败留痕不阻断。
+void processPendingOldDataDir().catch((err) => log.warn('app.startup', 'pending old data dir removal failed', undefined, err));
 
 // 内置浏览器 NTLM/Kerberos 静默 SSO 白名单（方案 §6.5）：Chromium 命令行
 // 开关，必须在 app ready 前追加；改动后需重启生效（设置页已注明）。
@@ -74,6 +80,7 @@ let cron: CronService | undefined;
 let proxy: AiServerHost | undefined;
 let opencodeHost: OpencodeServerHost | undefined;
 let kapHost: KapServerHost | undefined;
+let dshHost: DshServerHost | undefined;
 let terminal: TerminalService | undefined;
 let race: RaceManager | undefined;
 let browser: BrowserService | undefined;
@@ -350,11 +357,20 @@ function startApp(): void {
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost();
+    // dsh 共享 server 宿主（懒启动 ensure 驱动；解析输入变化下次 ensure 自动换代）。
+    dshHost = new DshServerHost({ cliPath: settings.get().dshCliPath, sourceDir: settings.get().dshSourceDir });
+    const dshCatalog = new DshCatalogService(dshHost, () => ({ cliPath: settings.get().dshCliPath, sourceDir: settings.get().dshSourceDir }));
+    // 目录失效信号重拉成功后推全量给渲染层（设置页下拉 / 模型选择器自动补全）。
+    dshCatalog.onUpdated((catalog) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.dshCatalogUpdated, catalog);
+    });
     // 启动期引擎能力检测（只发现不拉起）：KAP 通道可用性入缓存 +
     // 日志；server spawn 留到首个 kimi KAP 会话按需进行。
     void kapHost.detectAtStartup().catch(() => undefined);
     terminal = new TerminalService();
-    sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost);
+    // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
+    const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
+    sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     cron = new CronService(sessions, settings);
     race = new RaceManager(sessions, settings);
     webBrowser = new WebBrowserService(settings);
@@ -374,7 +390,7 @@ function startApp(): void {
     // builtin 宿主依赖内置浏览器内核（构造顺序：webBrowser 先于 browser 建好）。
     browser = new BrowserService(settings, webBrowser);
     computer = new ComputerService(settings);
-    vision = new VisionService(settings);
+    vision = new VisionService(settings, directUsage);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
     const skillService = new SkillService(settings);
     // browser/computer use 工具服务接线：引擎 MCP 注册面 + 审批应答路由（requestId
@@ -424,8 +440,7 @@ function startApp(): void {
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
     cron.start();
-    pet = new PetWindow(() => mainWindow, settings);
-    registerIpc(sessions, settings, cron, opencodeHost, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
+    registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
     createWindow(settings.get());
     // 系统托盘（Windows）：缩到托盘后的恢复/退出入口。
     ensureTray();
@@ -468,6 +483,7 @@ function startApp(): void {
     proxy?.stop();
     opencodeHost?.stop();
     kapHost?.stop();
+    dshHost?.stop();
     terminal?.disposeAll();
     // 受管 Chrome/桌面侧车同步树杀（prod 路径还会在下方 await 链里再停一次，幂等）。
     void browser?.stop();

@@ -48,7 +48,8 @@ import {
   sizeOf,
 } from './measure';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
-import { readChatCompletionStream } from './stream';
+import { extractStreamUsage, readChatCompletionStream } from './stream';
+import type { CompletionUsage, DirectUsageRecorder } from '../usage/directUsage';
 
 /** 测试连接用内置 1x1 PNG（透明像素）：不依赖用户文件，验证端点/key/模型。 */
 const TEST_IMAGE_DATA_URL =
@@ -165,7 +166,7 @@ export class VisionService {
   private static readonly TRANSCRIBE_CACHE_TTL_MS = 30 * 60_000;
   private static readonly TRANSCRIBE_CACHE_MAX = 256;
 
-  constructor(private readonly settings: SettingsStore) {}
+  constructor(private readonly settings: SettingsStore, private readonly directUsage: DirectUsageRecorder) {}
 
   /** 会话 cwd 解析器（main 接线时由 SessionManager 注入）：MCP 工具收到的
    *  相对路径按该会话工作目录解析 —— 引擎子进程的 cwd 就是会话 cwd，模型
@@ -448,10 +449,11 @@ export class VisionService {
           }
           const ct = res.headers.get('content-type') ?? '';
           if (onDelta && res.body && ct.includes('text/event-stream')) {
-            const content = await race(readChatCompletionStream(res.body, onDelta));
-            if (content.trim()) {
-              log.info('vision', 'image transcribed', { label, ms: Date.now() - t0, chars: content.trim().length });
-              return content.trim();
+            const { text: streamed, usage } = await race(readChatCompletionStream(res.body, onDelta));
+            if (streamed.trim()) {
+              this.recordVisionUsage(body.model, usage);
+              log.info('vision', 'image transcribed', { label, ms: Date.now() - t0, chars: streamed.trim().length });
+              return streamed.trim();
             }
             lastErr = new Error('视觉模型返回空描述');
             continue;
@@ -465,6 +467,7 @@ export class VisionService {
             lastErr = new Error('视觉模型返回非法 JSON');
             continue;
           }
+          const usage = extractStreamUsage(text);
           const choices = json && typeof json === 'object' && 'choices' in json && Array.isArray((json as { choices: unknown }).choices)
             ? (json as { choices: Array<unknown> }).choices
             : [];
@@ -472,6 +475,7 @@ export class VisionService {
           const msg = first && typeof first === 'object' && 'message' in first ? (first as { message: unknown }).message : undefined;
           const content = msg && typeof msg === 'object' && 'content' in msg ? (msg as { content: unknown }).content : undefined;
           if (typeof content === 'string' && content.trim()) {
+            this.recordVisionUsage(body.model, usage);
             log.info('vision', 'image transcribed', { label, ms: Date.now() - t0, chars: content.trim().length });
             return content.trim();
           }
@@ -488,6 +492,14 @@ export class VisionService {
       }
       throw new Error(`图片转写失败：${lastErr instanceof Error ? lastErr.message : String(lastErr)}`);
     }, signal);
+  }
+
+  /** 直连视觉模型调用的用量入账（fire-and-forget，记账失败绝不影响转写链路）。
+   *  只在请求成功返回时调用；端点未回 usage 时 token 记 0、次数照记。 */
+  private recordVisionUsage(model: string, usage: CompletionUsage | undefined): void {
+    this.directUsage.record('vision', model, usage).catch((err: unknown) => {
+      log.warn('vision', 'direct usage record failed', { model }, err instanceof Error ? err : undefined);
+    });
   }
 
   /** 单块（或整图）的一次转写请求：构造单图 body 后走 doFetch 内核。

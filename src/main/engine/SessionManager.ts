@@ -31,7 +31,8 @@ import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
 import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
-import { UsageLedger, type UsageRow } from '../usage/usageLedger';
+import { UsageLedger, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
+import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
@@ -240,12 +241,29 @@ export class SessionManager {
   private readonly ADAPTER_SWEEP_INTERVAL_MS = 30 * 1000;
   private idleAdapterSweep: ReturnType<typeof setInterval> | null = null;
 
+  /** 在途用量检查点周期：纯闪退兜底（强杀最多丢最后一个间隔），低频且仅在
+   *  快照值有变化时写盘。 */
+  private readonly USAGE_CHECKPOINT_SWEEP_MS = 30 * 1000;
+  private usageCheckpointSweep: ReturnType<typeof setInterval> | null = null;
+
   /** 消息文件异步写串行链（sessionId → promise）：保顺序、防并发覆盖。 */
   private readonly messageWriteChains = new Map<string, Promise<void>>();
   /** 已删除会话的用量台账（删除时沉淀 turn_end 行，统计叠加 — 不受会话删除影响）。 */
   private readonly usageLedger: UsageLedger;
   /** 已回退回合的用量台账（undo 截断消息前沉淀，统计叠加 — 回退不缩水）。 */
   private readonly usageRollbackLedger: UsageLedger;
+  /** 在途回合兜底台账（error/background 收尾终账、退出冲账、周期检查点）。
+   *  渲染层对 error/background（无 showStats）不出 turn_end 统计行 —— 这三类
+   *  已烧掉的 token 否则永不入账；聚合按 ${sessionId}:turn:${turnId} 去重补缺，
+   *  消息文件正式行优先。 */
+  private readonly usageCheckpointLedger: UsageLedger;
+  /** 在途兜底记账：sessionId → 当前回合（引擎 / 模型 / 上次写入指纹）。
+   *  turn.started 登记、turn.ended 收口；周期 sweep 与 disposeAll 冲账据此抓
+   *  adapter 的 snapshotInFlightUsage 快照。 */
+  private readonly inFlightTurn = new Map<
+    string,
+    { turnId: number; engine: EngineId; model: string; lastWritten?: { calls: number; input: number; output: number; cached: number } }
+  >();
   /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
@@ -258,12 +276,16 @@ export class SessionManager {
     private readonly kapHost: KapServerHost,
     private readonly dshHost: DshServerHost,
     private readonly dshCatalog: DshCatalogService,
+    private readonly directUsage: DirectUsageRecorder,
   ) {
     this.usageLedger = new UsageLedger(join(app.getPath('userData'), 'usage-ledger.json'));
     this.usageRollbackLedger = new UsageLedger(join(app.getPath('userData'), 'usage-rollback-ledger.json'));
+    this.usageCheckpointLedger = new UsageLedger(join(app.getPath('userData'), 'usage-checkpoint-ledger.json'));
     this.loadPersistedMetas();
     this.idleAdapterSweep = setInterval(() => this.sweepIdleAdapters(), this.ADAPTER_SWEEP_INTERVAL_MS);
     this.idleAdapterSweep.unref?.();
+    this.usageCheckpointSweep = setInterval(() => this.sweepUsageCheckpoints(), this.USAGE_CHECKPOINT_SWEEP_MS);
+    this.usageCheckpointSweep.unref?.();
     // kimi 引擎原生信任桥（KAP REST）：trustService 统一卡口经此读写 kimi home
     // 的 workspace-trust 记录（ACP 每次新进程启动读同一记录，两个通道一并覆盖）。
     trustService.setKimiTrustBridge({
@@ -1277,6 +1299,7 @@ export class SessionManager {
 
   private async startRuntimeInner(s: LiveSession): Promise<void> {
     const wasResume = !!s.meta.engineSessionId;
+    const priorEngineSessionId = s.meta.engineSessionId;
     const adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
     s.adapter = adapter;
     // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
@@ -1312,6 +1335,30 @@ export class SessionManager {
         return;
       }
       s.meta.engineSessionId = engineSessionId;
+      // 恢复静默降级兜底：adapter 内部 resume 失败会自降级新建引擎会话并返回
+      // 全新 id（kimi KAP/ACP openSession catch 兜底、omp/dsh 同族）——此刻
+      // 上一轮 prompt 早已清掉 contextSeed，引擎侧又是白纸，用户感知即「突然
+      // 失忆」。命中判定（曾 resume + id 变了 + 无种子 + 本地有历史 + 非分支
+      // 会话）就把当前历史序列化进 contextSeed，下一条 prompt 自动附带重播。
+      if (
+        wasResume &&
+        priorEngineSessionId &&
+        priorEngineSessionId !== engineSessionId &&
+        !s.meta.contextSeed &&
+        !s.meta.parentId &&
+        !s.meta.chained &&
+        this.getMessages(s.meta.id).length > 0
+      ) {
+        const seed = serializeHistory(this.getMessages(s.meta.id));
+        s.meta.contextSeed = seed;
+        log.warn('session', 'engine resume silently downgraded to a fresh session — history serialized into contextSeed', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+          priorEngineSessionId,
+          engineSessionId,
+          contextSeedChars: seed.length,
+        });
+      }
       s.meta.status = 'idle';
       this.persistMetas();
       log.info('session', 'engine runtime ready', {
@@ -1831,6 +1878,13 @@ export class SessionManager {
       const removedUsageRows = SessionManager.extractUsageRows(messages, s.meta.modelId, idx);
       if (removedUsageRows.length > 0) {
         await this.usageRollbackLedger.append(sessionId, s.meta.engine, removedUsageRows, { merge: true });
+        // 卫生清理：本次回退覆盖到的回合若残留作废检查点（同 turnId），顺手
+        // 移除 —— 回退台账行已接管其统计，扫描顺序也保证不双计，这里只防残行
+        // 常年滞留台账文件。error 回合的检查点行不在 removedUsageRows 内，保留。
+        await this.usageCheckpointLedger.removeTurns(
+          sessionId,
+          removedUsageRows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
+        );
       }
       const truncated = messages.slice(0, idx);
       // 文件写链完成前后都可能被 usageStats 读到：缓存立即失效，跨来源按
@@ -2571,6 +2625,13 @@ export class SessionManager {
     this.usageRowCache.delete(sessionId);
     if (rows.length > 0) {
       await this.usageLedger.append(sessionId, engine, rows);
+      // 卫生清理：被删消息文件覆盖到的回合若残留作废检查点（同 turnId），
+      // 顺手移除 —— 删除台账行已接管其统计，扫描顺序也保证不双计。error 回合
+      // 的检查点行不在 rows 内，保留（已发生的用量不因删除而抹掉）。
+      await this.usageCheckpointLedger.removeTurns(
+        sessionId,
+        rows.map((r) => r.turnId).filter((t): t is number => t !== undefined),
+      );
     }
     try {
       rmSync(this.messagesFile(sessionId), { force: true });
@@ -2774,7 +2835,7 @@ export class SessionManager {
    *  `provider/modelID` 前缀（opencode/omp 的 slug 及 kimi 等透传上游名）；剥离方括号
    *  后缀（上下文窗口/档位标记，如 `deepseek-v4-pro[1M]`、`minimax-m3[1m]`）；最终转小写
    *  （`MiniMax-M3`/`minimax-m3` 合桶）。 */
-  private static normalizeModelName(model: string): string {
+  static normalizeModelName(model: string): string {
     let name = model.trim();
     if (!name) return '';
     // claude 别名槽位（sonnet/opus/haiku/fable/default/custom）→ 实际后端模型。
@@ -2919,7 +2980,7 @@ export class SessionManager {
       return dayIndex.get(d.getTime());
     };
 
-    const accum = (r: UsageRow, engine: EngineId): void => {
+    const accum = (r: UsageRow, engine: LedgerEngineId): void => {
       // 请求/token/费用沿用 turn_end 时刻入桶；提问次数按提问消息发起时刻
       // 独立入桶 —— 因此提问落在所选区间但回合在区间外结束时，提问仍计入。
       const rowInRange = r.ts >= startTs && r.ts <= endTs;
@@ -2976,20 +3037,21 @@ export class SessionManager {
       mb.costUsd += cost;
       // 同模型聚合行挂实际命中的费率条目，供渲染层悬浮展示费率详情。
       if (pricing && !mb.pricing) mb.pricing = pricing;
-      let eb = byEngineMap.get(engine);
-      if (!eb) {
-        eb = { engine, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
-        byEngineMap.set(engine, eb);
+      if (engine !== 'vision' && engine !== 'titlegen') {
+        let eb = byEngineMap.get(engine);
+        if (!eb) {
+          eb = { engine, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
+          byEngineMap.set(engine, eb);
+        }
+        eb.requests += r.calls;
+        eb.inputTokens += r.input;
+        eb.outputTokens += r.output;
+        eb.cachedTokens += r.cached;
+        eb.costUsd += cost;
       }
-      eb.requests += r.calls;
-      eb.inputTokens += r.input;
-      eb.outputTokens += r.output;
-      eb.cachedTokens += r.cached;
-      eb.costUsd += cost;
     };
-
     /** 同 session + turnId 只计一次；旧台账行无 turnId 时保持原行为。 */
-    const accumUnique = (r: UsageRow, engine: EngineId, sessionId: string): void => {
+    const accumUnique = (r: UsageRow, engine: LedgerEngineId, sessionId: string): void => {
       if (r.turnId !== undefined) {
         const dedupeKey = `${sessionId}:turn:${r.turnId}`;
         if (seenRows.has(dedupeKey)) return;
@@ -3016,6 +3078,27 @@ export class SessionManager {
     // 读时重归一，与活会话同一口径合桶。
     for (const e of this.usageLedger.entries()) {
       if (this.sessions.has(e.sessionId)) continue; // 防御：同名会话复活不重复计
+      if (query.engine && e.engine !== query.engine) continue;
+      for (const r of e.rows) {
+        accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
+      }
+    }
+    // 直连 API 调用（视觉转写/标题生成）台账叠加：计入时间桶/总量/按模型，
+    // 不进按引擎聚合（accum 内按源标识排除）；按引擎筛选时整体跳过。
+    // 读时重归一模型名，与其它来源合桶。
+    if (!query.engine) {
+      for (const e of this.directUsage.entries()) {
+        for (const r of e.rows) {
+          accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
+        }
+      }
+    }
+    // 在途回合兜底台账：error/background 收尾终账、退出冲账、周期检查点。
+    // **必须保持在扫描链最后** —— 消息文件/回退/删除行先入 seenRows 占据
+    // ${sessionId}:turn:${turnId}，残存的同回合作废检查点才不会复活双计
+    // （删除/回退后尤其如此）。会话存活是常态，不加删除台账那种 sessions.has
+    // 守卫。读时重归一模型名，与其它来源同口径合桶。
+    for (const e of this.usageCheckpointLedger.entries()) {
       if (query.engine && e.engine !== query.engine) continue;
       for (const r of e.rows) {
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
@@ -3106,6 +3189,19 @@ export class SessionManager {
       clearInterval(this.idleAdapterSweep);
       this.idleAdapterSweep = null;
     }
+    if (this.usageCheckpointSweep) {
+      clearInterval(this.usageCheckpointSweep);
+      this.usageCheckpointSweep = null;
+    }
+    // 优雅退出冲账：适配器树杀之前抓所有在途回合快照入兜底台账（append 进
+    // writeChain，由下方 flush 落盘 —— prod 路径 before-quit 会 await 本方法）。
+    for (const [sessionId, inflight] of this.inFlightTurn) {
+      const snap = this.sessions.get(sessionId)?.adapter?.snapshotInFlightUsage?.();
+      if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed);
+      void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
+    }
+    this.inFlightTurn.clear();
     // 合批队列尾部事件直接冲刷；防抖元数据改为强制落盘。
     this.flushBatch();
     if (this.persistMetasTimer) {
@@ -3121,6 +3217,7 @@ export class SessionManager {
     await Promise.allSettled([...this.messageWriteChains.values()]);
     await this.usageLedger.flush();
     await this.usageRollbackLedger.flush();
+    await this.usageCheckpointLedger.flush();
     await this.persistMetasNow();
   }
 
@@ -3134,7 +3231,7 @@ export class SessionManager {
     // 建会快照 — 会话懒唤醒/重启时新设置自然生效。
     const engineSysPrompt = settings.engineDefaults?.[meta.engine]?.systemPrompt;
     // browser use 工具服务：flag + provider 双门（flag 关掉后新会话即不注册 MCP）。
-    const browserTools = settings.browserUse ? this.browserTools : undefined;
+    const browserTools = settings.browserUse.enabled ? this.browserTools : undefined;
     // computer use 工具服务：同双门；与 browser 独立/可同时开启，引擎侧并列注入。
     const computerTools = settings.computerUse ? this.computerTools : undefined;
     // 视觉 MCP 工具服务：三门（settings.vision.enabled + 引擎在 targets 名单 +
@@ -3287,7 +3384,7 @@ export class SessionManager {
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
-        (event) => this.onEngineEvent(meta.id, event),
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'opencode') {
@@ -3316,7 +3413,7 @@ export class SessionManager {
         },
         this.opencodeHost,
         this.opencodeHub,
-        (event) => this.onEngineEvent(meta.id, event),
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'dsh') {
@@ -3345,7 +3442,7 @@ export class SessionManager {
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         this.dshHost,
-        (event) => this.onEngineEvent(meta.id, event),
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
         this.dshCatalog,
       );
     }
@@ -3379,7 +3476,7 @@ export class SessionManager {
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
-        (event) => this.onEngineEvent(meta.id, event),
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'antigravity') {
@@ -3404,7 +3501,7 @@ export class SessionManager {
           quietResumeFallback,
           workDir: meta.chatMode === 'work' ? meta.cwd : undefined,
         },
-        (event) => this.onEngineEvent(meta.id, event),
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'claude') {
@@ -3446,7 +3543,7 @@ export class SessionManager {
           // 回合活性看门狗分钟数（0 = 关）——读当前 settings，新会话/懒唤醒自然生效。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
-        (event) => this.onEngineEvent(meta.id, event),
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     throw new Error(L(`未知引擎: ${meta.engine}`, `Unknown engine: ${meta.engine}`));
@@ -3577,11 +3674,101 @@ export class SessionManager {
   private sessionMaxTurnId(sessionId: string): number {
     let max = this.maxSessionTurnId.get(sessionId) ?? 0;
     for (const m of this.getMessages(sessionId)) if (m.turnId > max) max = m.turnId;
+    // 兜底台账可能持有上进程崩溃回合的检查点行 —— 其全局号不在消息文件里，
+    // 不折入取大则重启后新回合会复用同号，把台账行的去重键顶掉（闪退部分漏计）。
+    for (const e of this.usageCheckpointLedger.entries()) {
+      if (e.sessionId !== sessionId) continue;
+      for (const r of e.rows) if (r.turnId !== undefined && r.turnId > max) max = r.turnId;
+    }
     return max;
+  }
+
+  // ------------------------------------------------ 在途兜底记账（checkpoint ledger）
+
+  /** 构造兜底台账行。questions 显式 0 —— 聚合侧 `r.questions ?? 1` 会把缺省
+   *  当 1 次提问，漏写会虚增提问数（提问口径仍由消息文件统计，台账只补缺）。 */
+  private checkpointRow(
+    turnId: number,
+    model: string,
+    calls: number,
+    input: number,
+    output: number,
+    cached: number,
+    contextUsed: number | undefined,
+    ts = Date.now(),
+  ): UsageRow {
+    return { ts, turnId, calls, input, output, cached, contextUsed, model, questions: 0 };
+  }
+
+  /** 引擎事件中枢的兜底记账钩子（onEngineEvent 在 withSessionTurnId 之后调用 ——
+   *  event.turnId 已是会话全局号，与渲染层 turn_end 行同空间，去重键天然对齐）。
+   *
+   *  - turn.started：登记在途回合（周期 sweep / 退出冲账据此抓快照）；
+   *  - turn.ended：镜像渲染层 chatStore 的统计行生成条件 —— error/background
+   *    （无 showStats）渲染层不出 turn_end，这里终账：event.usage 有真数据用之
+   *    （approx 字符估算视同无数据），否则适配器 snapshotInFlightUsage 兜底，
+   *    皆空则保留既有周期检查点行；其余 stopReason 渲染层会出正式统计行，这里
+   *    只清理该回合的在途检查点（聚合侧去重是双保险）。 */
+  private trackUsageCheckpoint(sessionId: string, event: EngineEvent): void {
+    if (event.type !== 'turn.started' && event.type !== 'turn.ended') return;
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    if (event.type === 'turn.started') {
+      // turnId<=0 是「无回合」哨兵（system / steer·cron 的 user.echo），不登记。
+      if (event.turnId > 0) {
+        this.inFlightTurn.set(sessionId, { turnId: event.turnId, engine: s.meta.engine, model: s.meta.modelId || '' });
+      }
+      return;
+    }
+    // turn.ended：与 chatStore「error/background 且无 showStats 跳过统计行」逐字
+    // 镜像（两处互为锚点，改动需同步）。
+    const lossy = (event.stopReason === 'error' || event.stopReason === 'background') && event.showStats !== true;
+    if (!lossy) {
+      // 正常收尾：渲染层会出正式 turn_end 行 → 作废该回合的检查点残行。
+      void this.usageCheckpointLedger.removeTurns(sessionId, [event.turnId]);
+      this.inFlightTurn.delete(sessionId);
+      return;
+    }
+    // turnId<=0 无法归属回合（引擎死亡等哨兵收尾），不记账。
+    if (event.turnId <= 0) return;
+    // lossy 终账。在途登记缺失（如主进程起动晚于回合起跑）→ 用事件合成，别漏账。
+    const inflight = this.inFlightTurn.get(sessionId) ?? { turnId: event.turnId, engine: s.meta.engine, model: s.meta.modelId || '' };
+    const u = event.usage;
+    const usable = u != null && u.approx !== true && (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0;
+    let row: UsageRow | null = null;
+    if (usable && u) {
+      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed);
+    } else {
+      const snap = s.adapter?.snapshotInFlightUsage?.();
+      if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
+        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed);
+      }
+    }
+    // row 为 null = 事件与快照皆无真数据 → 保留既有检查点行（它是最好数据），
+    // 不写也不删。
+    if (row) void this.usageCheckpointLedger.append(sessionId, s.meta.engine, [row], { merge: true });
+    this.inFlightTurn.delete(sessionId);
+  }
+
+  /** 周期检查点（纯闪退兜底）：在途回合快照值有变化才 merge 写盘；同回合键
+   *  覆盖为最新累计值（非增量，永不叠加），强杀最多丢最后一个间隔。 */
+  private sweepUsageCheckpoints(): void {
+    if (this.inFlightTurn.size === 0) return;
+    for (const [sessionId, inflight] of this.inFlightTurn) {
+      const snap = this.sessions.get(sessionId)?.adapter?.snapshotInFlightUsage?.();
+      if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
+      const last = inflight.lastWritten;
+      if (last && last.calls === snap.apiCalls && last.input === snap.inputTokens && last.output === snap.outputTokens && last.cached === snap.cachedInputTokens) continue;
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed);
+      void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
+      inflight.lastWritten = { calls: snap.apiCalls, input: snap.inputTokens, output: snap.outputTokens, cached: snap.cachedInputTokens };
+    }
   }
 
   private onEngineEvent(sessionId: string, event: EngineEvent): void {
     event = this.withSessionTurnId(sessionId, event);
+    // 在途兜底记账（error/background 收尾终账 / 正常收尾清理检查点残行）。
+    this.trackUsageCheckpoint(sessionId, event);
     const s = this.sessions.get(sessionId);
     if (s) {
       // 引擎有事件产出即视为近期使用；后台任务状态等周期性事件也会因此
@@ -3736,6 +3923,24 @@ export class SessionManager {
             this.changes.noteEdit(s.meta.id, p, s.meta.cwd);
           }
         }
+      } else if (event.type === 'session.contextLost') {
+        // 引擎侧上下文已不可信（omp 上游「会话已在用」假回合 / 同族静默降级）：
+        // 把当前消息历史序列化进 contextSeed，下一条 prompt 自动附带历史重播
+        // （promptInner 前缀注入，成功后清空、失败保留 —— 复用既有种子机制）。
+        // 不转发渲染层：用户可见提示由伴随的 error 事件承载。
+        if (!s.meta.contextSeed && this.getMessages(s.meta.id).length > 0) {
+          const seed = serializeHistory(this.getMessages(s.meta.id));
+          s.meta.contextSeed = seed;
+          this.persistMetas();
+          log.warn('session', 'engine context lost — history serialized into contextSeed', {
+            sessionId,
+            engine: s.meta.engine,
+            reason: event.reason,
+            contextSeedChars: seed.length,
+            transcript: event.transcript,
+          });
+        }
+        return;
       }
       if (event.type === 'error') {
         // 引擎/供应商侧错误全量留痕（UI 通知可能关闭或被错过）。
@@ -3953,6 +4158,12 @@ export class SessionManager {
   engineRef(sessionId: string): { engine: EngineId; engineSessionId?: string } | undefined {
     const m = this.sessions.get(sessionId)?.meta;
     return m ? { engine: m.engine, engineSessionId: m.engineSessionId } : undefined;
+  }
+
+  /** 赛马费用估算用的会话模型名（用户选择值，可能为 claude 别名槽位，
+   *  调用方须经 SessionManager.normalizeModelName 归一）；会话不存在 → undefined。 */
+  sessionModelOf(sessionId: string): string | undefined {
+    return this.sessions.get(sessionId)?.meta.modelId;
   }
 
   /** Builder 改动的文本摘要（供审计角色对照 diff）；无改动返回空串，
@@ -4226,3 +4437,4 @@ function readMcpServersFile(path: string, sessionId: string): Record<string, unk
     return undefined;
   }
 }
+

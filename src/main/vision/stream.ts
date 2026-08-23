@@ -6,6 +6,10 @@
  * 「当前已累计的完整快照」（非增量片），调用方无需处理重试/分帧。
  */
 
+import type { CompletionUsage } from '../usage/directUsage';
+
+export type { CompletionUsage };
+
 /** 从一条 SSE data 负载（JSON 字符串）提取增量文本 choices[0].delta.content。
  *  非增量负载（role 帧 / usage 帧 / 非法 JSON）返回空串。 */
 export function extractStreamDelta(payload: string): string {
@@ -16,28 +20,61 @@ export function extractStreamDelta(payload: string): string {
     return '';
   }
   if (!json || typeof json !== 'object' || !('choices' in json)) return '';
-  const choices = (json as { choices: unknown }).choices;
+  const choices = json.choices;
   if (!Array.isArray(choices) || !choices.length) return '';
   const first = choices[0];
   if (!first || typeof first !== 'object' || !('delta' in first)) return '';
-  const delta = (first as { delta: unknown }).delta;
+  const delta = first.delta;
   if (!delta || typeof delta !== 'object' || !('content' in delta)) return '';
-  const content = (delta as { content: unknown }).content;
+  const content = delta.content;
   return typeof content === 'string' ? content : '';
 }
 
+/** 从一条 SSE data 负载提取顶层 OpenAI 兼容 usage 对象（端点自发回的计量
+ *  帧 / 尾帧）。不主动请求 include_usage —— 三方端点对未知字段容忍度不可控，
+ *  只解析端点自发回的计量。非法 JSON 或无合法 usage 字段返回 undefined。 */
+export function extractStreamUsage(payload: string): CompletionUsage | undefined {
+  let json: unknown;
+  try {
+    json = JSON.parse(payload);
+  } catch {
+    return undefined;
+  }
+  if (!json || typeof json !== 'object' || !('usage' in json)) return undefined;
+  const u = json.usage;
+  if (!u || typeof u !== 'object') return undefined;
+  const usage = u as Record<string, unknown>;
+  const num = (v: unknown): number | undefined =>
+    typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  const details = usage.prompt_tokens_details && typeof usage.prompt_tokens_details === 'object'
+    ? (usage.prompt_tokens_details as Record<string, unknown>)
+    : undefined;
+  const out: CompletionUsage = {};
+  const input = num(usage.prompt_tokens);
+  const output = num(usage.completion_tokens);
+  if (input !== undefined) out.prompt_tokens = input;
+  if (output !== undefined) out.completion_tokens = output;
+  if (details && details !== null && 'cached_tokens' in details) {
+    const cached = num(details.cached_tokens);
+    if (cached !== undefined) out.prompt_tokens_details = { cached_tokens: cached };
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** 读取 OpenAI 兼容 SSE 流（chat/completions stream:true）：逐条 delta.content
- *  累积，每收到一段即回调「当前完整快照」onDelta(accumulated)；返回全文。
- *  行缓冲跨 chunk 拼接，兼容 \n / \r\n 与 [DONE] 终止帧；流自然结束时
- *  冲刷尾部残行（部分端点末帧不带换行）。正文绝不入日志（调用方约束）。 */
+ *  累积，每收到一段即回调「当前完整快照」onDelta(accumulated)；返回全文与
+ *  端点自发回的 usage 计量（无则缺省，后到覆盖先到 —— OpenAI 约定末帧带全量
+ *  usage）。行缓冲跨 chunk 拼接，兼容 \n / \r\n 与 [DONE] 终止帧；流自然结束
+ *  时冲刷尾部残行（部分端点末帧不带换行）。正文绝不入日志（调用方约束）。 */
 export async function readChatCompletionStream(
   body: ReadableStream<Uint8Array>,
   onDelta: (accumulated: string) => void,
-): Promise<string> {
+): Promise<{ text: string; usage?: CompletionUsage }> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = '';
   let acc = '';
+  let usage: CompletionUsage | undefined;
   const drainLine = (raw: string): void => {
     const line = raw.trim();
     if (!line.startsWith('data:')) return;
@@ -48,6 +85,8 @@ export async function readChatCompletionStream(
       acc += delta;
       onDelta(acc);
     }
+    const u = extractStreamUsage(payload);
+    if (u) usage = u;
   };
   try {
     for (;;) {
@@ -65,5 +104,5 @@ export async function readChatCompletionStream(
   } finally {
     reader.releaseLock();
   }
-  return acc;
+  return { text: acc, usage };
 }

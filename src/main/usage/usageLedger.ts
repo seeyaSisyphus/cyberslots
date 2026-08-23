@@ -12,6 +12,10 @@
  * sessionId 覆盖式去重（幂等）；merge 模式按行标识（turnId/questionId/内容指纹）
  * 合并，同一 session 多次回退不互相覆盖。rows 为空时 no-op。entries() 带 mtime
  * 缓存，台账写入后自动失效。文件损坏时按空表对待并告警（不阻塞删除/回退）。
+ *
+ * 本类共三个实例：usage-ledger / usage-rollback-ledger 之外还有
+ * usage-checkpoint-ledger（在途回合兜底台账，error/background 收尾终账、
+ * 退出冲账、周期检查点；见 SessionManager.trackUsageCheckpoint）。
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
@@ -19,6 +23,10 @@ import { rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/prom
 
 import type { EngineId } from '@shared/types';
 import { log } from '../log/logger';
+
+/** 台账 engine 维度：真引擎 + 主进程直连 API 调用源（视觉转写/标题生成）。 */
+export type LedgerEngineId = EngineId | 'vision' | 'titlegen';
+
 
 /** 从消息文件抽取的单回合用量行（turn_end 折叠）。 */
 export interface UsageRow {
@@ -46,7 +54,7 @@ export interface UsageRow {
 /** 台账条目：一个已删除/已回退会话的用量行（附引擎供筛选）。 */
 export interface UsageLedgerEntry {
   sessionId: string;
-  engine: EngineId;
+  engine: LedgerEngineId;
   rows: UsageRow[];
 }
 
@@ -76,7 +84,7 @@ export class UsageLedger {
    *  rows 为空时 no-op。 */
   append(
     sessionId: string,
-    engine: EngineId,
+    engine: LedgerEngineId,
     rows: UsageRow[],
     opts: { merge?: boolean } = {},
   ): Promise<void> {
@@ -127,6 +135,44 @@ export class UsageLedger {
 
   /** 等待在途写入完成（app 退出前 flush，防丢尾部沉淀）。 */
   flush(): Promise<void> {
+    return this.writeChain;
+  }
+
+  /** 移除指定回合的台账行。两个既有调用方不使用本方法；第三实例
+   *  usage-checkpoint-ledger（在途兜底台账，见 SessionManager.trackUsageCheckpoint）
+   *  用它清理「正常收尾后已被消息文件正式 turn_end 行覆盖」的作废检查点。
+   *  进同一 writeChain 串行；条目不存在 / 无命中行时不写盘（no-op，防无谓
+   *  mtime 抖动）；过滤后 rows 为空则删除整个条目；无 turnId 的 legacy 行
+   *  不受影响。失败仅 log.error 不抛（同 append）。 */
+  removeTurns(sessionId: string, turnIds: number[]): Promise<void> {
+    if (turnIds.length === 0) return Promise.resolve();
+    const file = this.file;
+    const run = async (): Promise<void> => {
+      try {
+        const entries = this.readEntries(file);
+        const entry = entries.find((e) => e.sessionId === sessionId);
+        if (!entry || !Array.isArray(entry.rows)) return;
+        const rows = entry.rows.filter((r) => !(r.turnId !== undefined && turnIds.includes(r.turnId)));
+        if (rows.length === entry.rows.length) return;
+        const next =
+          rows.length > 0
+            ? entries.map((e) => (e.sessionId === sessionId ? { ...e, rows } : e))
+            : entries.filter((e) => e.sessionId !== sessionId);
+        const tmp = `${file}.tmp`;
+        await writeFileAsync(tmp, JSON.stringify(next), 'utf8');
+        await renameAsync(tmp, file);
+        this.cache = null;
+        log.info('session', 'usage ledger turns removed', {
+          file,
+          sessionId,
+          removed: entry.rows.length - rows.length,
+          entries: next.length,
+        });
+      } catch (err) {
+        log.error('session', 'usage ledger removeTurns failed', { file, sessionId }, err);
+      }
+    };
+    this.writeChain = this.writeChain.then(run, run);
     return this.writeChain;
   }
 

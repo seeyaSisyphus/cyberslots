@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
@@ -112,6 +113,7 @@ function readEngineConfigsCached(
 
 export function registerIpc(
   sessions: SessionManager,
+  directUsage: DirectUsageRecorder,
   settings: SettingsStore,
   cron: CronService,
   opencodeHost: OpencodeServerHost,
@@ -313,7 +315,7 @@ export function registerIpc(
     return r.gc;
   });
   // AI 生成会话标题 — key 只在主进程使用；失败返回 null 由渲染层回退。
-  handle(IPC.titleGenerate, (_e, text: string) => generateTitle(settings.get().titleGen, text));
+  handle(IPC.titleGenerate, (_e, text: string) => generateTitle(settings.get().titleGen, text, directUsage));
   // 用量统计 — 扫描各会话消息文件的 turn_end 统计行按时间桶聚合。
   handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStats(query));
   // 会话顶栏累计费用：与该会话 usageRows 同口径（fork/切引擎历史自然保留）。
