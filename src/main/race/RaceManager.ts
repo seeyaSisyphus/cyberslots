@@ -167,10 +167,9 @@ export class RaceManager implements RaceSessionHost {
     // prompt —— 先回显后拒绝会把未送达指令留成气泡。
     const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
     if (blocked) throw automatedPromptBlockedError(blocked, sessionId);
-    // 编排器直发的 prompt 在会话历史里回显为用户气泡（仅预览截断，
-    // 完整内容照常发给引擎），否则重启后打开角色会话只见独白。
-    const echo =
-      text.length > 2000 ? `${text.slice(0, 2000)}\n${L('…（预览截断 · 完整指令已完整发送给引擎）', '… (preview truncated · the full instruction was sent to the engine)')}` : text;
+    // 编排器直发的 prompt 在会话历史里回显为用户气泡（全文回显；超长由
+    // 渲染层消息折叠统一收纳），否则重启后打开角色会话只见独白。
+    const echo = text;
     // 同回合重试（中止/报错后重跑）：与上一条用户回显完全相同时，
     // 重复堆大段指令没有阅读价值 → 改发一行重试标记（历史只增不减，
     // 失败回合的诊断信息保留；指令仍完整发给引擎）。
