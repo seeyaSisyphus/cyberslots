@@ -60,8 +60,8 @@ describe('buildInitialContextSeed（kimi/opencode 降级 contextSeed 前缀）',
 });
 
 describe('CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 集合', () => {
-  it('仅 kimi / opencode（claude/omp/codex/antigravity 不在）', () => {
-    expect([...CONTEXT_SEED_SYSTEM_PROMPT_ENGINES].sort()).toEqual(['kimi', 'opencode']);
+  it('仅 kimi / opencode / dsh（claude/omp/codex/antigravity 不在）', () => {
+    expect([...CONTEXT_SEED_SYSTEM_PROMPT_ENGINES].sort()).toEqual(['dsh', 'kimi', 'opencode']);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('claude')).toBe(false);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('omp')).toBe(false);
     expect(CONTEXT_SEED_SYSTEM_PROMPT_ENGINES.has('codex')).toBe(false);

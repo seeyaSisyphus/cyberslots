@@ -3,14 +3,15 @@
  * RaceSetup（发起面板）与 RoleTuneDialog（重试前调参）共用：
  * codex ← catalog + config.toml 默认；kimi ← providers 别名 + default_model；
  * opencode ← catalog + defaults；omp ← `omp models --json` 目录（无凭据时
- * 空目录 → 引擎默认，思考档固定 off/auto — probe-omp-findings §3/§4）。
+ * 空目录 → 引擎默认，思考档固定 off/auto — probe-omp-findings §3/§4）；
+ * dsh ← host 配置归一化目录（思考档取 DshModelEntry.efforts 声明）。
  * 激活时经 chatStore.refreshEngineConfigs 重读快照（一次 IPC 两处受益）
- * + 懒加载 opencode/omp 目录。
+ * + 懒加载 opencode/omp/dsh 目录。
  */
 
 import { useEffect, useState } from 'react';
 
-import type { CodexCatalogModel, EngineConfigsSnapshot, EngineId, OmpCatalog, OpencodeCatalog } from '@shared/types';
+import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 
 export interface ModelOption {
@@ -121,6 +122,11 @@ const opencodeModelLabel = (m: { providerName?: string; providerID: string; disp
   return `${provider} / ${name}`;
 };
 
+/** dsh 选择器行 label — provider / 展示名（同 opencode 平铺防重名前缀）。 */
+const dshModelLabel = (m: { provider: string; displayName?: string; model: string }): string => {
+  return `${m.provider} / ${m.displayName ?? m.model}`;
+};
+
 /** 模型 slug → 展示名的统一解析链（Composer 选择器与回答信息 tooltip 共用）：
  *  claude 自定义映射（第三方网关 env）→ codex 目录 displayName → omp 目录
  *  displayName → antigravity/claude 静态表 → 原始 slug。 */
@@ -130,6 +136,7 @@ export function modelDisplayLabel(
   ctx: {
     codexCatalog?: CodexCatalogModel[];
     ompCatalog?: OmpCatalog | null;
+    dshCatalog?: DshCatalog | null;
     claudeLabels?: Record<string, string> | null;
     lang: 'zh' | 'en';
   },
@@ -143,6 +150,13 @@ export function modelDisplayLabel(
 		if (ompName) return ompName;
 		// 目录缺条目（如扩展模型超时未拉全）→ 去掉 provider/ 前缀显示裸模型 id，
 		// 避免选择器里出现 codebuddy/glm-5.2 这种「假 provider」前缀。
+		const slash = id.indexOf('/');
+		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
+	}
+	if (engine === 'dsh') {
+		const dshName = ctx.dshCatalog?.models.find((m) => m.slug === id)?.displayName;
+		if (dshName) return dshName;
+		// 目录缺条目 → 去 provider/ 前缀显示裸模型 id（omp 同款兜底）。
 		const slash = id.indexOf('/');
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
 	}
@@ -160,6 +174,7 @@ export interface RoleCatalogs {
   snap: EngineConfigsSnapshot | null;
   ocCatalog: OpencodeCatalog | null;
   ompCatalog: OmpCatalog | null;
+  dshCatalog: DshCatalog | null;
   modelOptions(engine: EngineId): ModelOption[];
   defaultModel(engine: EngineId): string;
   /** 该引擎+模型支持的思考档位（无声明 → 空数组 = 控件禁用）。 */
@@ -170,8 +185,10 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const hiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
@@ -183,7 +200,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     void refreshEngineConfigs().then(setSnap);
     void loadOpencodeCatalog();
     void loadOmpCatalog();
-  }, [active, loadOpencodeCatalog, loadOmpCatalog, refreshEngineConfigs]);
+    void loadDshCatalog();
+  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigs]);
 
   // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp/antigravity 模型。
   const hidden = new Set(hiddenList ?? []);
@@ -214,6 +232,10 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       if (labels?.custom) opts.push({ value: 'custom', label: claudeModelLabel('custom', labels.custom, lang) });
       return opts;
     }
+    if (engine === 'dsh') {
+      // 同 opencode/omp 平铺 <select>：provider 前缀防重名混淆。
+      return (dshCatalog?.models ?? []).map((m) => ({ value: m.slug, label: dshModelLabel(m) }));
+    }
     // 默认 fallthrough = opencode：同上，加 provider 前缀防重名混淆。
     return ocVisible.map((m) => ({ value: m.slug, label: opencodeModelLabel(m) }));
   };
@@ -224,6 +246,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     if (engine === 'omp') return ompVisible[0]?.slug ?? '';
     if (engine === 'antigravity') return 'claude-sonnet-4-6';
     if (engine === 'claude') return 'default';
+    // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
+    if (engine === 'dsh') return dshCatalog?.models[0]?.slug ?? '';
     if (ocCatalog) {
       const def = ocVisible.find((m) => ocCatalog.defaults[m.providerID] === m.modelID);
       return def?.slug ?? ocVisible[0]?.slug ?? '';
@@ -245,6 +269,11 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     if (engine === 'opencode') {
       return ocCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
     }
+    if (engine === 'dsh') {
+      // 值域来自 DshModelEntry.efforts 声明（DeepSeek adapter：off/low/high/max）；
+      // 无声明的模型禁用控件。
+      return dshCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
+    }
     if (engine === 'omp') {
       // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。
       const entry = ompCatalog?.models.find((m) => m.slug === modelId);
@@ -264,5 +293,5 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     return [];
   };
 
-  return { snap, ocCatalog, ompCatalog, modelOptions, defaultModel, effortOptions };
+  return { snap, ocCatalog, ompCatalog, dshCatalog, modelOptions, defaultModel, effortOptions };
 }

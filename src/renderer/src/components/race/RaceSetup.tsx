@@ -23,6 +23,7 @@ import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
+import { Tip } from '../Tip';
 import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -68,7 +69,7 @@ export default function RaceSetup(): JSX.Element | null {
   const raceDefaults = useChatStore((s) => s.settings?.race);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
-  const { snap, ocCatalog, modelOptions, defaultModel, effortOptions } = useRoleCatalogs(open);
+  const { snap, ocCatalog, dshCatalog, modelOptions, defaultModel, effortOptions } = useRoleCatalogs(open);
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);
@@ -128,7 +129,7 @@ export default function RaceSetup(): JSX.Element | null {
       return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, snap, ocCatalog]);
+  }, [open, snap, ocCatalog, dshCatalog]);
 
   useEscClose(open, closeSetup);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
@@ -293,7 +294,7 @@ export default function RaceSetup(): JSX.Element | null {
             onChange={(e) => setPrompt(e.target.value)}
             onPaste={onPaste}
             placeholder={t('raceSetupPromptPlaceholder')}
-            className="mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+            className="mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
           />
         </div>
 
@@ -308,21 +309,25 @@ export default function RaceSetup(): JSX.Element | null {
             const d = roles[role];
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
+            // dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱，只读角色约束不住）。
+            const dshBlocked = role !== 'builder';
             return (
               <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-                <select
-                  value={d.engine}
-                  onChange={(e) => onEngine(role, e.target.value as EngineId)}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </select>
+                <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
+                  <select
+                    value={d.engine}
+                    onChange={(e) => onEngine(role, e.target.value as EngineId)}
+                    className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                  >
+                    {engineOrder.map((eng) => (
+                      <option key={eng} value={eng} disabled={eng === 'dsh' && dshBlocked ? true : availability ? !availability[eng] : false}>
+                        {ENGINE_LABELS[eng]}
+                        {eng === 'dsh' && dshBlocked ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                      </option>
+                    ))}
+                  </select>
+                </Tip>
                 <select
                   value={d.modelId}
                   onChange={(e) => onModel(role, e.target.value)}
@@ -417,18 +422,21 @@ export default function RaceSetup(): JSX.Element | null {
           {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
             <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t('raceRolePreJudge')}</span>
-              <select
-                value={roles.preJudge.engine}
-                onChange={(e) => onEngine('preJudge', e.target.value as EngineId)}
-                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {engineOrder.map((eng) => (
-                  <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                    {ENGINE_LABELS[eng]}
-                    {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                  </option>
-                ))}
-              </select>
+              {/* dsh 仅 Builder 角色可选 — preJudge 是只读角色，一律禁选。 */}
+              <Tip content={t('raceDshBuilderOnlyTip')}>
+                <select
+                  value={roles.preJudge.engine}
+                  onChange={(e) => onEngine('preJudge', e.target.value as EngineId)}
+                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                >
+                  {engineOrder.map((eng) => (
+                    <option key={eng} value={eng} disabled={eng === 'dsh' ? true : availability ? !availability[eng] : false}>
+                      {ENGINE_LABELS[eng]}
+                      {eng === 'dsh' ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                    </option>
+                  ))}
+                </select>
+              </Tip>
               <select
                 value={roles.preJudge.modelId}
                 onChange={(e) => onModel('preJudge', e.target.value)}
@@ -497,7 +505,7 @@ export default function RaceSetup(): JSX.Element | null {
                 value={designateComment}
                 onChange={e => setDesignateComment(e.target.value)}
                 placeholder={t('raceDesignateCommentPlaceholder')}
-                className="min-h-12 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+                className="min-h-12 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
               />
             </div>
           )}

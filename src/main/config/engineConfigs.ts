@@ -29,9 +29,11 @@ import { log } from '../log/logger';
 import { readOmpSnapshotAsync } from '../engine/omp/resolveOmp';
 import { readAntigravitySnapshotAsync } from '../engine/antigravity/resolveAntigravity';
 import { readClaudeSnapshotAsync } from '../engine/claude/resolveClaude';
+import { readDshSnapshotAsync } from '../engine/dsh/resolveDsh';
 import { detectKap } from '../engine/kimi/KapServerHost';
 import { codexSpawnEnv, resolveCodexCli } from '../engine/codex/resolveCodex';
 import { kimiSpawnEnv, resolveKimiCli } from '../engine/kimi/resolveKimi';
+import { newestNpmPackage } from '../engine/npmGlobal';
 
 type Json = Record<string, unknown>;
 
@@ -45,17 +47,9 @@ const versionCache = new Map<string, { value?: string; failedAt?: number }>();
 const versionProbes = new Map<string, Promise<string | undefined>>();
 const VERSION_FAIL_TTL = 300_000;
 
-/** npm 全局包 package.json 的版本快路径；不存在/解不动返回 undefined。 */
+/** npm 全局包 package.json 的版本快路径；在所有 npm 根里取最高版本。 */
 function npmPkgVersion(...segments: string[]): string | undefined {
-  if (!process.env.APPDATA) return undefined;
-  try {
-    const p = join(process.env.APPDATA, 'npm', 'node_modules', ...segments, 'package.json');
-    if (!existsSync(p)) return undefined;
-    const v = (JSON.parse(readFileSync(p, 'utf8')) as Json).version;
-    return typeof v === 'string' ? v : undefined;
-  } catch {
-    return undefined;
-  }
+  return newestNpmPackage(segments.join('/'))?.version;
 }
 
 function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
@@ -336,14 +330,15 @@ function readCodexCatalog(home: string, ref: string): CodexCatalogModel[] | unde
 
 /** 读全部引擎的只读快照。所有 CLI 版本/auth 探测均走异步 spawn，绝不
  *  在 Electron 主进程事件循环里 spawnSync；设置页打开/选择器展开走此路径。 */
-export async function readEngineConfigs(opts?: { claudeCliPath?: string }): Promise<EngineConfigsSnapshot> {
-  const [kimi, codex, opencode, omp, antigravity, claude] = await Promise.all([
+export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string }): Promise<EngineConfigsSnapshot> {
+  const [kimi, codex, opencode, omp, antigravity, claude, dsh] = await Promise.all([
     readKimiConfigAsync(),
     readCodexConfigAsync(),
     readOpencodeSnapshotAsync(),
     readOmpSnapshotAsync(),
     readAntigravitySnapshotAsync(),
     readClaudeSnapshotAsync(opts?.claudeCliPath),
+    readDshSnapshotAsync({ cliPath: opts?.dshCliPath, sourceDir: opts?.dshSourceDir }),
   ]);
   return {
     kimi,
@@ -352,6 +347,7 @@ export async function readEngineConfigs(opts?: { claudeCliPath?: string }): Prom
     omp,
     antigravity,
     claude,
+    dsh,
     routeSupport: {
       kimi: kimiRouteSupport(kimi),
       codex: codexRouteSupport(codex, kimi),

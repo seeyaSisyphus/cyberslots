@@ -16,9 +16,9 @@
  * 解析失败 / 未知帧在这里记 compatAudit。
  *
  * host 事件枢纽：events.host 是宿主级广播流（host/remote-event 转发 cordis
- * 事件）；当前只取目录失效信号（onCatalogSignal）——rc8 的 provider 注册
- * 落位晚于就绪应答，llm.models 首拉可能是残版，靠 llm/adapters-updated
- * 宣告收敛后重拉，不轮询。
+ * 事件）；取目录失效信号（onCatalogSignal）与 host/agent-error（按 sessionId
+ * 路由回会话适配器，rc.1 新增帧）——rc8 起 provider 注册落位晚于就绪应答，
+ * llm.models 首拉可能是残版，靠 llm/adapters-updated 宣告收敛后重拉，不轮询。
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -420,6 +420,13 @@ export class DshServerHost {
         return;
       }
       if (event.kind === 'streamError') log.warn('dsh.host', 'host events stream error frame', { message: event.message });
+      if (event.kind === 'agentError') {
+        // 无回合位置的活体失败（rc.1 新增 host/agent-error）：转投对应会话的
+        // mux 监听器（无订阅者 = 非本客户端会话，丢弃）。
+        log.warn('dsh.host', 'agent error frame', { sessionId: event.sessionId, message: event.message });
+        const set = this.muxListeners.get(event.sessionId);
+        for (const fn of [...(set ?? [])]) fn(event);
+      }
     });
     ws.on('close', () => {
       if (this.hostEvents !== ws) return;

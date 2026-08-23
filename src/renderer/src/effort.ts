@@ -13,7 +13,7 @@
  * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
-import type { CodexCatalogModel, EngineId, KimiConfigModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
+import type { CodexCatalogModel, DshCatalog, EngineId, KimiConfigModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
 
 /** codex 系通用四档（无 catalog 声明时的兜底值域）。 */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
@@ -48,6 +48,7 @@ export interface EffortResolveContext {
   codexDefaultEffort: string | undefined;
   opencodeCatalog: OpencodeCatalog | null | undefined;
   ompCatalog: OmpCatalog | null | undefined;
+  dshCatalog: DshCatalog | null | undefined;
   /** omp ACP 运行时推送的 thinking 配置选项值域（优先于静态目录）。 */
   ompThinking?: { current: string; available: string[] };
 }
@@ -93,6 +94,18 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       }
       // 目录没有默认档字段（/config/providers 未提供）：未显选时展示首个
       // variant 仅作预览；explicit=false → 发送不下发，跟随服务端默认。
+      return finalize(undefined, options, options[0]!, false);
+    }
+    case 'dsh': {
+      // 值域 = llm.models 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。
+      const entry = ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel);
+      const options = entry?.efforts ?? [];
+      if (!options.length) return undefined; // 无思考档声明 → 控件隐藏，不下发
+      if (ctx.override && options.includes(ctx.override)) return finalize(ctx.override, options, ctx.override);
+      if (entry?.defaultEffort && options.includes(entry.defaultEffort)) {
+        return finalize(undefined, options, entry.defaultEffort);
+      }
+      // 目录无默认档声明：展示首档仅作预览，不下发，跟随引擎侧当前档。
       return finalize(undefined, options, options[0]!, false);
     }
     case 'codex': {

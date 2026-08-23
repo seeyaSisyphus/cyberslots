@@ -30,6 +30,11 @@ const snap = {
       { slug: 'deepseek/deepseek-v4', provider: 'deepseek', modelID: 'deepseek-v4', contextWindow: 1_000_000 },
     ],
   },
+  dshCatalog: {
+    models: [
+      { slug: 'deepseek/deepseek-chat', provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128_000 },
+    ],
+  },
 };
 
 describe('contextWindowForModel', () => {
@@ -48,6 +53,11 @@ describe('contextWindowForModel', () => {
 
   it('resolves the opencode catalog context window', () => {
     expect(contextWindowForModel(snap, 'opencode', 'openai/gpt-5')).toBe(400_000);
+  });
+
+  it('resolves the dsh catalog context window', () => {
+    expect(contextWindowForModel(snap, 'dsh', 'deepseek/deepseek-chat')).toBe(128_000);
+    expect(contextWindowForModel(snap, 'dsh', 'deepseek/nope')).toBeUndefined();
   });
 
   it('returns undefined for unknown models / engines without catalog info', () => {

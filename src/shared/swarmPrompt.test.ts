@@ -55,4 +55,8 @@ describe('buildSwarmPrompt', () => {
   it('antigravity 行为冻结不变', () => {
     expect(buildSwarmPrompt('antigravity', 'TASK')).toContain('AgentSwarm');
   });
+
+  it('dsh minimal 无子代理工具，不注入任何委派提示词', () => {
+    expect(buildSwarmPrompt('dsh', 'TASK')).toBe('TASK');
+  });
 });

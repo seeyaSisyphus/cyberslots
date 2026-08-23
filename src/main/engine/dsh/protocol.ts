@@ -19,9 +19,11 @@
  *  （稳定 rpcId），应答 = POST /api/respond，body = client-response
  *   `{type:'client-response', rpcId:<回显>, result:{ok:true, value}}`，
  *   回执为 RpcReceipt `{accepted:true|false, reason}`。
- * - 斜杠命令：rc8 的 session.prompt 不分发斜杠（契约注释超前于实现）；
- *   真实路径是 Typert Remote `commands/execute`（POST /api/commands/execute，
- *   payload = `{args:{agentId, line, images}}`，与同信封）。
+ *   斜杠命令：rc.1 起 session.prompt 对「恰好一个以 / 开头的文本块」直接执行
+ *   宿主命令注册表（mode 无关、不发给模型；未知名 → unknown-command 准入错
+ *   误）——用户消息首字符为 '/' 会命中该语义（与官方 Web UI 一致）。本程序
+ *   的 /permission 断言仍走 Typert Remote `commands/execute`（POST
+ *   /api/commands/execute，payload = `{args:{agentId, line, images}}`，同信封）。
  *
  * 宽容解析约定：未知字段跳过、缺字段给默认、未知帧/事件/chunk 类型归一为
  * {kind:'unknown'}、整体解析失败返回 null —— 调用方（host/adapter）据此记
@@ -195,6 +197,9 @@ export type DshNormalizedEvent =
   | { kind: 'questionResolved'; sessionId: string; questionRpcId: string; outcome: string }
   /** 流自身的错误帧（stream/error：impl 中途崩溃的信号，随后流关闭）。 */
   | { kind: 'streamError'; message: string }
+  /** 宿主级 agent 错误帧（host/agent-error：无回合位置的活体失败，rc.1 新增，
+   *  随 host 流推送）。按 sessionId 路由，不终结当前回合。 */
+  | { kind: 'agentError'; sessionId: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
   | { kind: 'unknown'; frameType: string; raw: unknown };
 
@@ -202,8 +207,9 @@ export type DshNormalizedEvent =
  * 已知且刻意静默的 mux 帧类型（normalizeMuxFrame 返回 null，不进审计）：
  * session/queue 与 session/jobs 是收件箱/后台任务全量快照（本客户端不自建
  * 队列镜像 — 回合外发送由 SessionManager outbox 串行化承载）；session/projection
- * 是投影推送（标题/权限选择器等，客户端按需另拉）；host 流仅取目录失效信号
- * （catalogSignalOf），其余宿主帧按 normalizeHostFrame 静默/审计。
+ * 是投影推送（标题/权限选择器等，客户端按需另拉）；host 流取目录失效信号
+ * （catalogSignalOf）与 agent-error（路由回会话），其余宿主帧按
+ * normalizeHostFrame 静默/审计。
  */
 const KNOWN_IGNORED_FRAMES = new Set(['session/queue', 'session/jobs', 'session/projection']);
 /** 已知且刻意静默的会话事件类型（SessionEventMap 中本客户端不消费的分支）。 */
@@ -255,7 +261,7 @@ export function normalizeMuxFrame(frame: DshServerRequestFrame): DshNormalizedEv
   }
 }
 
-/** host 帧 → 归一化事件（宿主帧当前无消费分支：静默名单或审计；目录失效信号由 catalogSignalOf 先行提取）。 */
+/** host 帧 → 归一化事件（消费分支：stream/error 与 agent-error；目录失效信号由 catalogSignalOf 先行提取，其余静默或审计）。 */
 export function normalizeHostFrame(frame: DshServerRequestFrame): DshNormalizedEvent | null {
   const p = frame.payload;
   const type = typeof p.type === 'string' ? p.type : frame.method;
@@ -273,6 +279,8 @@ export function normalizeHostFrame(frame: DshServerRequestFrame): DshNormalizedE
     case 'host/archived-sessions-changed':
     case 'host/remote-event':
       return null;
+    case 'host/agent-error':
+      return { kind: 'agentError', sessionId: strOr(p.sessionId) ?? '', message: strOr(p.message) ?? 'agent error' };
     default:
       return { kind: 'unknown', frameType: `host:${type}`, raw: p };
   }

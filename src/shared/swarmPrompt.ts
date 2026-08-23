@@ -9,6 +9,7 @@ import type { CodexMultiAgentVersion, EngineId } from './types';
  *  - omp:      task（默认 task.batch=true → {context,tasks[]}）
  *  - opencode: task（无 batch，并行 = 同一消息多个 task 调用）
  *  - kimi ACP / antigravity: 维持 AgentSwarm 语义（antigravity 冻结不动）
+ *  - dsh:      minimal preset 无子代理工具，不注入（原文直发）
  */
 export function buildSwarmPrompt(
   engine: EngineId,
@@ -32,5 +33,8 @@ export function buildSwarmPrompt(
     case 'antigravity':
       // 冻结引擎：维持既有行为，不做任何 swarm 改造。
       return `请优先使用 AgentSwarm 并行子代理拆解与执行以下任务（可并行的子任务尽量委派给子代理）：\n${text}`;
+    case 'dsh':
+      // minimal preset 无子代理/task 工具可指，swarm 软引导无意义，原文直发。
+      return text;
   }
 }

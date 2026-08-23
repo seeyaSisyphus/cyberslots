@@ -127,6 +127,18 @@ export function isRaceActive(g: RaceGroup): boolean {
   return g.stage !== 'done' && g.stage !== 'config' && !g.interrupted;
 }
 
+/**
+ * 赛马是否在等用户选采纳策略：judging 且未采纳，且不在 AI 初审评审中窗口。
+ * 初审评审中 = preJudgeMode 开启 && 未收场（preJudgeSettled）&& 无推荐 —— 初审会话还在跑，
+ * 此时侧栏问号 / 总控台待办卡 / 系统角标应继续按「进行中」表达，不得催决策。
+ * 侧栏（问号 + 角标）、总控台（待办卡 + 泳道 chip）共 5 处依赖此判定保持一致，勿内联散写。
+ */
+export function raceAwaitingDecision(g: RaceGroup): boolean {
+  if (g.stage !== 'judging' || g.adopt) return false;
+  const preJudging = !!g.preJudgeMode && g.preJudgeMode !== 'off' && !g.preJudgeSettled && !g.preJudgeRecommendation;
+  return !preJudging;
+}
+
 /** 角色档位的两轴表达：审批轴（PermissionMode）× 计划开关（planMode）。 */
 export interface RaceRoleMode {
   permissionMode: PermissionMode;
@@ -143,9 +155,12 @@ export interface RaceRoleMode {
  * 两者都强制 `auto` 自动批准，只读约束由 READONLY_GUARD 提示词护栏兑底。
  * claude 的 plan 是引擎级真只读沙箱（且适配器在 plan 下自动放行 can_use_tool
  * 的只读项，不会死锁），故与 codex 同走 planMode:true。
+ * dsh 当前仅对接 minimal preset：str_replace_editor 挂 fs-local（非沙箱），
+ * 没有真只读约束 —— 与 kimi 同组强制 `auto`；且 UI 层只放行 Builder 角色
+ * 选 dsh（只读角色置灰），此处是误配兜底。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
-  return engine === 'kimi' || engine === 'antigravity'
+  return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh'
     ? { permissionMode: 'auto', planMode: false }
     : { permissionMode: 'default', planMode: true };
 }
@@ -246,6 +261,11 @@ export interface RaceStageStats {
   inputTokens: number;
   /** 下行 token。 */
   outputTokens: number;
+  /** 命中 provider 缓存的上行子集（旧持久化数据缺省 = 未统计）。 */
+  cachedTokens?: number;
+  /** 估算费用（USD，官方名义价折算；未匹配费率的回合不计入，
+   *  缺省 = 该阶段尚无费用数据）。 */
+  costUsd?: number;
 }
 
 export type RaceStats = Partial<Record<RaceWorkStage, RaceStageStats>>;
@@ -281,6 +301,9 @@ export interface RaceGroup {
   cwd: string;
   roles: RaceRoleConfigs;
   stage: RaceStage;
+  /** 当前工作阶段进入时刻（ms epoch）；非工作阶段 undefined。随组持久化
+   *  （重启续跑可续算），审计卡等「阶段进行中用时」显示的数据源。 */
+  stageAt?: number;
   /** App-level session id per role (filled as the role's session is created). */
   sessions: Partial<Record<RaceRole, string>>;
   /** 用户的采纳决策；undefined = judging 阶段仍在等用户选策略。 */
@@ -320,6 +343,10 @@ export interface RaceGroup {
   /** AI 初审推荐结果；undefined = 尚未产出或已被忽略/降级。
    *  auto 模式下产出后会立即自动采纳（写入 adopt），此字段仍保留供回看。 */
   preJudgeRecommendation?: RacePreJudgeRecommendation;
+  /** AI 初审已收场（推荐产出或降级失败后置位；重跑初审时复位）。
+   *  与 preJudgeMode 组合判断「评审中窗口」：mode 开启 && 未收场 && 无推荐 && 未采纳 = 初审仍在跑，
+   *  此时不属于「等你决策」——侧栏问号 / 总控台待办 / 角标都应继续按进行中表达。 */
+  preJudgeSettled?: boolean;
   /** designate 模式下用户预置的采纳策略；选手完赛后自动采纳，跳过 AI 初审和人工选择。 */
   designateStrategy?: RaceAdoptStrategy;
   /** designate 模式下的评语（指导裁判出方案）。 */
@@ -379,8 +406,8 @@ export interface RaceCreateRequest {
 // engine events (chatStore) and renders them in the lanes.
 
 export type RaceEvent =
-  /** Stage machine advanced. */
-  | { type: 'race.stage'; stage: RaceStage }
+  /** Stage machine advanced. `stageAt` = 当前工作阶段进入时刻（用时显示用）。 */
+  | { type: 'race.stage'; stage: RaceStage; stageAt?: number }
   /** A role's engine session was created/assigned (lane can now subscribe). */
   | { type: 'race.role'; role: RaceRole; sessionId: string }
   | { type: 'race.eliminated'; role: RacerRole }

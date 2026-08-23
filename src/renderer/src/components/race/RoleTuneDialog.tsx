@@ -18,6 +18,7 @@ import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
+import { Tip } from '../Tip';
 import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 
@@ -123,18 +124,22 @@ export default function RoleTuneDialog(): JSX.Element | null {
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              <select
-                value={d.engine}
-                onChange={(e) => onEngine(role, e.target.value as EngineId)}
-                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {engineOrder.map((eng) => (
-                  <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                    {ENGINE_LABELS[eng]}
-                    {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                  </option>
-                ))}
-              </select>
+              {/* dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱）—— 本弹窗
+                  可调角色 = 选手 + 裁判，全是只读角色，dsh 一律禁选。 */}
+              <Tip content={t('raceDshBuilderOnlyTip')}>
+                <select
+                  value={d.engine}
+                  onChange={(e) => onEngine(role, e.target.value as EngineId)}
+                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                >
+                  {engineOrder.map((eng) => (
+                    <option key={eng} value={eng} disabled={eng === 'dsh' ? true : availability ? !availability[eng] : false}>
+                      {ENGINE_LABELS[eng]}
+                      {eng === 'dsh' ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
+                    </option>
+                  ))}
+                </select>
+              </Tip>
               <select
                 value={d.modelId}
                 onChange={(e) => onModel(role, e.target.value)}
