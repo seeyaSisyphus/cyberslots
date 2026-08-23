@@ -28,7 +28,7 @@ const I18N = {
     modeRight: '右侧停靠',
     modeDetach: '独立窗口',
     debug: '调试数据（Console/Network）',
-    debugOpened: '调试数据面板已在主窗「网页」面板打开',
+    debugOpened: '调试数据面板已在主窗「浏览器」面板打开',
     reportError: '发送报错给 Agent',
   },
   en: {
