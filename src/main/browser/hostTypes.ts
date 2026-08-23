@@ -22,9 +22,30 @@ export interface BrowserHostLike {
  * 经 ensureAgentTab 让「调用方会话的活动 tab」就位并拿到桥 targetId（随后经
  * playwright 页面级 CDP 会话的 Target.getTargetInfo 比对出对应 Page）。
  */
+export interface BuiltinAgentTabTarget {
+  targetId: string;
+  tabId: string;
+  sessionId: string;
+  webContentsId: number;
+  url: string;
+  title: string;
+  owner: 'user' | 'agent';
+  active: boolean;
+}
+
 export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 无 view/tab 时建组；返回 null = 建不了（tab 上限等）。 */
   ensureAgentTab(sessionId: string, root: string): Promise<{ targetId: string } | null>;
+  /** 当前桥暴露给该会话的目标：agent tabs + 当前用户活动 tab。 */
+  agentListTabs(sessionId: string): BuiltinAgentTabTarget[];
+  /** 新建后台 agent tab（不激活、不抢用户焦点）；返回 null = 建不了。 */
+  agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null>;
+  /** 关闭指定 agent tab（只允许 owner='agent'）。 */
+  agentCloseTab(sessionId: string, tabId: string): Promise<boolean>;
+  /** 关闭该会话全部 agent tab（releaseSession / 回合结束调用）。 */
+  closeAgentTabs(sessionId: string): void;
+  /** 后台 tab 保活降级：把未挂载 WCV 挂到零 bounds 视口区。 */
+  agentMountZeroBounds(sessionId: string, tabId: string): void;
   /** 该会话活动 tab 的 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
    *  renderer 惰性、页面级 CDP 命令挂死，builtin 会话页解析必须先等本判定通过。 */
   agentViewReady(sessionId: string): boolean;

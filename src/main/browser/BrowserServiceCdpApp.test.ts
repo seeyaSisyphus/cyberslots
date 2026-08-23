@@ -242,7 +242,7 @@ interface Harness {
 
 /** yolo 免审批直通；受管 Chrome 侧以一个空 context 占位（isConnected=true）。 */
 function harness(): Harness {
-  const store = { get: () => ({ browserUse: true, browserNavWhitelist: [], claudeMcpConfig: '' }) };
+  const store = { get: () => ({ browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' }, claudeMcpConfig: '' }) };
   const svc = new BrowserService(store as never);
   (svc as unknown as { status: string }).status = 'running';
   const managedPages: FakePage[] = [];
@@ -429,7 +429,7 @@ describe('attachCdpApp 接管', () => {
     expect(await svc.attachCdpApp({ port: 9922, label: 'a', sessionId: '' })).toMatchObject({ ok: false });
     expect(connectOverCDP).not.toHaveBeenCalled();
 
-    const offSvc = new BrowserService({ get: () => ({ browserUse: false }) } as never);
+    const offSvc = new BrowserService({ get: () => ({ browserUse: { enabled: false, mode: 'managed', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' } }) } as never);
     const res = await offSvc.attachCdpApp({ port: 9922, label: 'a', sessionId: 's1' });
     expect(res).toMatchObject({ ok: false });
     expect((res as { error: string }).error).toContain('browser use 未开启');

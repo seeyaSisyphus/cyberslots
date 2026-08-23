@@ -52,6 +52,10 @@ export interface BuiltinBridgeTarget {
   webContentsId: number;
   url: string;
   title: string;
+  /** builtin 多页签元数据：tabId/owner/active 不进入 CDP 协议面，仅供 BrowserService 映射。 */
+  tabId: string;
+  owner: 'user' | 'agent';
+  active: boolean;
 }
 
 /** 桥的后端能力（生产实现 = WebBrowserService 的 agent* 方法组；测试 = fake）。 */

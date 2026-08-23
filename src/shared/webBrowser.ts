@@ -80,6 +80,8 @@ export interface WebBrowserSettings {
   popupBounds: { x: number; y: number; width: number; height: number } | null;
 }
 
+export type WebTabOwner = 'user' | 'agent';
+
 /** tab rail 展示用的单 tab 摘要（WebViewState.tabs 元素；§4 多 tab）。 */
 export interface WebTabInfo {
   id: string;
@@ -87,6 +89,10 @@ export interface WebTabInfo {
   url: string;
   /** 已冻结（view 已销毁释放内存，激活时惰性重建并加载 url）。 */
   frozen: boolean;
+  /** tab 归属：agent tab 由 browser use 会话创建并随会话回收。 */
+  owner: WebTabOwner;
+  /** 创建/归属会话 id。 */
+  sessionId: string;
 }
 
 /** 内置浏览器视图状态（main → renderer 全量推送，按 sessionId 分桶）。 */
@@ -195,8 +201,8 @@ export interface WebAnnotation {
 /** main → renderer：批注提交事件（注入层 binding → 主进程补全后推送）。 */
 export interface WebAnnotationEvent {
   sessionId: string;
-  /** send = 立即进发送队列；collect = 加入批注清单。 */
-  action: 'send' | 'collect';
+  /** send = 立即进发送队列；collect = 加入批注清单；tochat = 作为批注引用进当前会话输入框。 */
+  action: 'send' | 'collect' | 'tochat';
   annotation: WebAnnotation;
 }
 
@@ -271,6 +277,7 @@ export interface WebDomPickResult {
 /** view 内白名单快捷键触发（main → renderer；地址栏聚焦/查找条等渲染层 UI 动作）。 */
 export interface WebShortcutEvent {
   sessionId: string;
+
   key: 'addressbar' | 'settings' | 'debugdrawer' | 'weberrorreport' | 'find';
 }
 

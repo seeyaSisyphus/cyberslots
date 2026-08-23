@@ -22,7 +22,7 @@ import type { BrowserUseMode } from '@shared/types';
 import { log } from '../log/logger';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
 import { BuiltinCdpBridge, type BuiltinBridgeBackend } from './builtinCdpBridge';
-import type { BuiltinBrowserHostLike } from './hostTypes';
+import type { BuiltinAgentTabTarget, BuiltinBrowserHostLike } from './hostTypes';
 
 export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   readonly mode: BrowserUseMode = 'builtin';
@@ -80,6 +80,34 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     return { targetId: tab.targetId };
   }
 
+  /** 当前桥暴露给该会话的目标：agent tabs + 当前用户活动 tab。 */
+  agentListTabs(sessionId: string): BuiltinAgentTabTarget[] {
+    return this.webBrowser?.agentListTabs(sessionId) ?? [];
+  }
+
+  /** 新建后台 agent tab（WebBrowserService 创建 WCV + about:blank + debugger，不激活）。 */
+  async agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null> {
+    if (!this.webBrowser) return null;
+    const tab = await this.webBrowser.agentNewTab(sessionId, root);
+    if (!tab) return null;
+    this.bridge?.notifyTargetsChanged();
+    return tab;
+  }
+
+  /** 关闭 agent tab；用户 tab 恒拒。 */
+  async agentCloseTab(sessionId: string, tabId: string): Promise<boolean> {
+    return this.webBrowser?.agentCloseTab(sessionId, tabId) ?? false;
+  }
+
+  /** 关闭该会话全部 agent tab（幂等；用户 tab 永不触碰）。 */
+  closeAgentTabs(sessionId: string): void {
+    this.webBrowser?.closeAgentTabs(sessionId);
+  }
+
+  /** 后台 agent tab 保活降级：未挂载 WCV 挂到零 bounds 视口区。 */
+  agentMountZeroBounds(sessionId: string, tabId: string): void {
+    this.webBrowser?.agentMountZeroBounds(sessionId, tabId);
+  }
   /** 活动 tab view bounds 非零判定（面板未展开 = renderer 惰性 = CDP 挂死，见
    *  WebBrowserService.agentViewReady）。 */
   agentViewReady(sessionId: string): boolean {
@@ -112,3 +140,4 @@ class WebBridgeBackend implements BuiltinBridgeBackend {
     return this.webBrowser.agentCaptureJpeg(webContentsId, quality);
   }
 }
+

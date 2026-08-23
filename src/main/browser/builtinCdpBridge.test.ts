@@ -56,7 +56,7 @@ function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
 }
 
 function target(wc: number, sessionId = 's1', url = 'https://a.example/'): BuiltinBridgeTarget {
-  return { targetId: tid(wc), sessionId, webContentsId: wc, url, title: `tab-${wc}` };
+  return { targetId: tid(wc), sessionId, webContentsId: wc, url, title: `tab-${wc}`, tabId: `tab-${wc}`, owner: 'agent', active: true };
 }
 
 /** 最小 CDP 客户端：id 自增 + 应答等待 + 事件收集。 */

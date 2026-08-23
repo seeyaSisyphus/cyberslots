@@ -52,9 +52,9 @@ export const ANNOTATION_LAYER_SRC = `
   // index.css 的 token（奶油浅色 / 纯白浅色 / 暖黑深色 + 品牌金），注入页内复刻应用观感。
   let theme = 'light';
   const PALETTE = {
-    light: { panel: '#f9f6ea', input: '#fffef8', line: '#e9e4d3', ink: '#37352f', soft: '#6f6c64', faint: '#9b978c', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(55,53,47,.14),0 2px 8px rgba(55,53,47,.08)' },
+    light: { panel: '#f9f6ea', input: '#fffef8', line: '#e9e4d3', ink: '#37352f', soft: '#605e56', faint: '#6f6b62', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(55,53,47,.14),0 2px 8px rgba(55,53,47,.08)' },
     white: { panel: '#f7f7f7', input: '#ffffff', line: '#e2e2e2', ink: '#2b2c30', soft: '#5a5c63', faint: '#75787f', accent: '#96721f', accentText: '#ffffff', accentSoft: '#f1e8cf', err: '#c5493f', gold: '#96721f', goldFill: 'rgba(150,114,31,.10)', goldFillSoft: 'rgba(150,114,31,.06)', shadow: '0 10px 30px rgba(43,44,48,.14),0 2px 8px rgba(43,44,48,.08)' },
-    dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#cecdc3', soft: '#a8a49b', faint: '#84817a', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
+    dark: { panel: '#242220', input: '#211f1e', line: '#34312e', ink: '#cecdc3', soft: '#bcb8af', faint: '#969188', accent: '#cea54b', accentText: '#1a1918', accentSoft: '#352e20', err: '#d14d41', gold: '#cea54b', goldFill: 'rgba(206,165,75,.12)', goldFillSoft: 'rgba(206,165,75,.07)', shadow: '0 12px 32px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.4)' },
   };
   function applyTheme() {
     if (!host) return;
@@ -301,7 +301,7 @@ export const ANNOTATION_LAYER_SRC = `
     '.warn{font-size:11px;color:var(--cs-err);margin-bottom:8px;display:none}',
     'textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:56px;background:var(--cs-input);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:8px;padding:7px 10px;font:12.5px/1.5 system-ui;outline:none;transition:border-color .12s,box-shadow .12s}',
     'textarea:focus{border-color:var(--cs-accent);box-shadow:0 0 0 2px var(--cs-accentSoft)}',
-    'textarea::placeholder{color:var(--cs-faint)}',
+    'textarea::placeholder{color:var(--cs-soft)}',
     '.ce,.di{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--cs-soft);margin:6px 0;cursor:pointer;user-select:none}',
     '.ce input,.di input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px}',
     '.row{display:flex;align-items:center;gap:8px;margin-top:8px}',

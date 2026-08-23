@@ -12,7 +12,7 @@ import { EverydayBrowserHost } from './EverydayBrowserHost';
 import type { BrowserHostLike } from './hostTypes';
 
 export function createBrowserHost(settings: SettingsStore, webBrowser?: WebBrowserService): BrowserHostLike {
-  const mode = settings.get().browserUseMode;
+  const mode = settings.get().browserUse.mode;
   if (mode === 'everyday') return new EverydayBrowserHost();
   if (mode === 'builtin') return new BuiltinBrowserHost(webBrowser);
   return new BrowserHost();

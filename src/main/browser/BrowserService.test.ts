@@ -46,7 +46,7 @@ interface PermRequest {
 }
 
 function harness(settings?: Record<string, unknown>): { svc: BrowserService; send: Send } {
-  const store = { get: () => ({ browserUse: true, browserNavWhitelist: [], claudeMcpConfig: '', ...settings }) };
+  const store = { get: () => ({ browserUse: { enabled: true, mode: 'managed', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' }, claudeMcpConfig: '', ...settings }) };
   const svc = new BrowserService(store as never);
   (svc as unknown as { status: string }).status = 'running';
   // execute() 的 CDP 活性检查：测试不拉真实浏览器，假装连接健康。
@@ -75,7 +75,7 @@ describe('本会话允许（allow_session）', () => {
     await waitRequests(send, 1);
     const req = requests(send)[0]!;
     expect(req.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
-    expect(req.options[1]).toMatchObject({ name: '本会话允许', kind: 'allow_always' });
+    expect(req.options[1]).toMatchObject({ name: '本会话允许该域', kind: 'allow_always' });
     svc.answerPermission(req.requestId, 'reject');
     expect((await p).isError).toBe(true);
   });
@@ -193,6 +193,81 @@ describe('uid 敏感目标（password/支付字段）', () => {
     expect((await p2).isError).toBeUndefined();
   });
 });
+
+describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
+  it('default：本次允许 → 再次弹卡 → 本会话允许该域 → 同域直通 → stop 后重弹', async () => {
+    const { svc, send } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.sessionPage = vi.fn(async () => ({ url: () => 'https://a.example/' }));
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+
+    const p1 = svc.execute('s1', 'get_console', { limit: 10 });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await p1).isError).toBeUndefined();
+
+    const p2 = svc.execute('s1', 'get_console', { limit: 10 });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow_session');
+    expect((await p2).isError).toBeUndefined();
+
+    const p3 = svc.execute('s1', 'get_console', { limit: 10 });
+    expect((await p3).isError).toBeUndefined();
+    expect(requests(send).length).toBe(2);
+
+    await svc.stop();
+    (svc as unknown as { status: string }).status = 'running';
+    (svc as unknown as { pwBrowser: unknown }).pwBrowser = { isConnected: () => true };
+
+    const p4 = svc.execute('s1', 'get_console', { limit: 10 });
+    await waitRequests(send, 3);
+    svc.answerPermission(requests(send)[2]!.requestId, 'allow');
+    expect((await p4).isError).toBeUndefined();
+  });
+
+  it('auto：get_console 直通；get_storage(values+keys) 与 get_network(includeBody) 仍逐次弹卡', async () => {
+    const { svc, send } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'auto' })) as never);
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.sessionPage = vi.fn(async () => ({ url: () => 'https://a.example/' }));
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+
+    expect((await svc.execute('s1', 'get_console', { limit: 10 })).isError).toBeUndefined();
+    expect(requests(send).length).toBe(0);
+
+    const p1 = svc.execute('s1', 'get_storage', { values: true, keys: ['token'] });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await p1).isError).toBeUndefined();
+
+    const p2 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
+    await waitRequests(send, 2);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await p2).isError).toBeUndefined();
+  });
+
+  it("devtoolsReadPolicy='off'：inspect 工具不在 MCP manifest，read 错误摘要仍在", () => {
+    const store = {
+      get: () => ({
+        browserUse: { enabled: true, mode: 'builtin', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'off' },
+        claudeMcpConfig: '',
+      }),
+    };
+    const svc = new BrowserService(store as never);
+    const manifest = JSON.parse((svc as unknown as { manifestJson: () => string }).manifestJson()) as Array<{ name: string }>;
+    const names = manifest.map((t) => t.name);
+    expect(names).not.toContain('get_console');
+    expect(names).not.toContain('get_network');
+    expect(names).not.toContain('get_storage');
+    expect(names).toContain('get_console_errors');
+    expect(names).toContain('get_network_errors');
+  });
+});
+
 
 describe('免审批档直通（auto/yolo）', () => {
   it('yolo：write 与白名单外 navigate 免审批直接执行', async () => {

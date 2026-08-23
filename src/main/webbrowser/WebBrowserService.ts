@@ -24,17 +24,17 @@ import type {
   WebAnnotation, WebAnnotationEvent, WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
   WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebPermission,
   WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
-  WebShortcutEvent, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
+  WebShortcutEvent, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
 } from '../../shared/webBrowser';
 import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
+import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { chromeFor, resolveMode } from '../windowTheme';
+import { applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
-import { builtinTargetId } from '../browser/builtinCdpBridge';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
 import { removeChromeHistory } from './chromeHistoryStore';
@@ -44,8 +44,14 @@ import { WebPasswordStore } from './passwordStore';
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
 interface WebTab {
   id: string;
+  /** tab 归属：user = 用户手动打开（agent 永不触碰）；agent = builtin browser use 创建（随会话回收）。 */
+  owner: WebTabOwner;
+  /** 创建/归属会话 id（组内所有 tab 与 g.sessionId 同源；保留字段便于将来跨组投影）。 */
+  sessionId: string;
   view: WebContentsView | null;
   frozen: boolean;
+  /** 保活降级：后台 agent tab 被挂到零 bounds 视口区（区别于用户可视挂载）。 */
+  zeroMounted: boolean;
   status: WebViewState['status'];
   url: string;
   title: string;
@@ -286,7 +292,7 @@ export class WebBrowserService {
       annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
       devtoolsOpen: tab.devtoolsOpen,
       devtoolsMode: this.cfg().devtoolsMode,
-      tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen })),
+        tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, owner: t.owner, sessionId: t.sessionId })),
       activeTabId: g.activeTabId,
     };
   }
@@ -384,7 +390,7 @@ export class WebBrowserService {
       return null;
     }
     const tab: WebTab = {
-      id: `tab-${++g.tabSeq}`, view: null, frozen: false,
+        id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, consoleErrors: [], netErrors: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
@@ -476,6 +482,8 @@ export class WebBrowserService {
     const g = this.groups.get(sessionId);
     const tab = g?.tabs.find((t) => t.id === tabId);
     if (!g || !tab) return;
+      // agent tab 禁止 freeze（后台 WCV 必须对象存活，CDP 才有附着点）。
+      if (tab.owner === 'agent') return;
     if (!frozen) { this.activateTab(sessionId, tabId); return; }
     if (tab.frozen) return;
     if (tab.id === g.activeTabId) {
@@ -488,7 +496,7 @@ export class WebBrowserService {
 
   /** 销毁 view 保留 tab 条目（url/title 留作 rail 展示与重建加载）。永不冻活动 tab。 */
   private freezeTab(g: WebGroup, tab: WebTab): void {
-    if (tab.id === g.activeTabId || tab.frozen) return;
+    if (tab.id === g.activeTabId || tab.frozen || tab.owner === 'agent') return;
     tab.annotating = false;
     tab.devtoolsOpen = false;
     tab.dead = false;
@@ -502,7 +510,7 @@ export class WebBrowserService {
   private enforceTabLru(g: WebGroup): void {
     const limit = this.cfg().viewLruLimit || 3;
     for (;;) {
-      const alive = g.tabs.filter((t) => !t.frozen);
+        const alive = g.tabs.filter((t) => !t.frozen && t.owner === 'user');
       if (alive.length <= limit) return;
       const victim = alive
         .filter((t) => t.id !== g.activeTabId)
@@ -516,6 +524,11 @@ export class WebBrowserService {
   private mountTab(g: WebGroup, tab: WebTab): void {
     const view = tab.view;
     if (!view) return;
+    if (tab.zeroMounted) {
+      try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
+      try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
+      tab.zeroMounted = false;
+    }
     if (g.popped && g.popup && !g.popup.isDestroyed()) {
       g.popup.contentView.addChildView(view);
       this.fitPopup(g); // P3 实证①：迁移后必须立即 setBounds
@@ -537,6 +550,7 @@ export class WebBrowserService {
     try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.contentView.removeChildView(view); } catch { /* noop */ }
     view.webContents.setBackgroundThrottling(true);
+    tab.zeroMounted = false;
   }
 
   /** 销毁 tab 的 view（冻结/关 tab/崩溃重建/组销毁共用）：
@@ -551,6 +565,7 @@ export class WebBrowserService {
     this.resolveDomPick(tab, null); // 挂起中的 DOM 拾取随视图销毁兑现 null
     const view = tab.view;
     tab.view = null;
+    tab.zeroMounted = false;
     if (!view) return;
     try { view.webContents.close(); } catch { /* noop */ }
     try { if (this.win && !this.win.isDestroyed()) this.win.contentView.removeChildView(view); } catch { /* noop */ }
@@ -884,6 +899,26 @@ export class WebBrowserService {
     return next;
   }
 
+  /** 把主窗唤回前台：popup 回嵌 / 发送报错确认框需要用户在主窗操作。 */
+  private focusMainWindow(): void {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    if (!win.isVisible()) win.show();
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  }
+
+  /** 主题联动（主窗 App 每次 themeSync 都会同步调用）：
+   *  已弹出的 BrowserWindow 原生标题栏 overlay + 自绘 chrome 条一起切主题。 */
+  syncTheme(mode: ResolvedMode): void {
+    for (const g of this.groups.values()) {
+      const popup = g.popup;
+      if (!popup || popup.isDestroyed()) continue;
+      applyWindowTheme(popup, { mode }, POPUP_CHROME_H);
+      popup.webContents.send(IPC.webTheme, mode);
+    }
+  }
+
   /** popup 内 view 铺满工具条以下区域（顶部 36px 留给自绘 chrome 条）。 */
   private fitPopup(g: WebGroup): void {
     const popup = g.popup;
@@ -903,20 +938,29 @@ export class WebBrowserService {
     // chrome 工具条页参数：语言/主题取设置快照（chrome 页内置小字典，不走渲染层 i18n）
     const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
     const mode = resolveMode(this.settings.get().themeMode);
+    const chrome = chromeFor({ mode });
     const popup = new BrowserWindow({
       ...(clamped ?? { width: 1120, height: 800 }),
       autoHideMenuBar: true,
-      backgroundColor: chromeFor({ mode }).bg,
+      backgroundColor: chrome.bg,
+      // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区由 titleBarOverlay
+      // 按主题上色（顶部 36px 自绘 chrome 条正好作为拖拽标题区）。
+      titleBarStyle: 'hidden',
+      titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: POPUP_CHROME_H },
       title: title?.trim() || tab.title || 'CyberSlots Browser',
       show: false,
       webPreferences: {
         // 与主窗同款 preload / 隔离配置：chrome 页直接用 window.cyberslots.* 既有 API
         preload: join(import.meta.dirname, '../preload/index.cjs'),
+        // 首帧主题：preload 会在页面脚本前挂 <html data-theme>，避免 popup.html
+        // 默认深色占位在浅色/白色主题下闪一帧。
+        additionalArguments: [`--cs-theme=${mode}`],
         sandbox: false,
         contextIsolation: true,
         nodeIntegration: false,
       },
     });
+    applyWindowTheme(popup, { mode }, POPUP_CHROME_H);
     this.win.contentView.removeChildView(view);
     // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时
     // 有概率连带 view 不再出新帧（弹窗全黑）。故先摘出待命，等 chrome 页 did-finish-load
@@ -968,6 +1012,7 @@ export class WebBrowserService {
     g.visible = false;
     if (popup && !popup.isDestroyed() && !closing) popup.destroy();
     this.pushState(g);
+    this.focusMainWindow();
     log.info('web.pop', 'docked back', { sessionId: g.sessionId });
   }
 
@@ -1231,6 +1276,12 @@ export class WebBrowserService {
     try { await dbg.sendCommand('Network.enable'); } catch { /* noop */ }
     const tree = await dbg.sendCommand('Page.getFrameTree') as { frameTree: { frame: { id: string } } };
     tab.mainFrameId = tree.frameTree.frame.id;
+    // mainFrameId null→值 的唯一落点（已加载页面补挂 debugger 时不会再有
+    // frameNavigated 事件，下方 onDebuggerMessage 的变更通知覆盖不到）：必须立刻
+    // 让桥重 diff 广播 attachedToTarget，否则 playwright 永远看不到该目标 ——
+    // 实测「内置浏览器标签页接入超时」连挂 5 次就是这个缺口（pushState 通知全都
+    // 早于 mainFrameId 落盘，diff 恒为空；p22 探针阴性对照复现）。
+    this.agentTargetsNotify?.();
     await dbg.sendCommand('Runtime.addBinding', { name: '__cyberAnnotateSend', executionContextName: 'cyber-annotate' });
     await dbg.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
       source: ANNOTATION_LAYER_SRC,
@@ -1264,8 +1315,13 @@ export class WebBrowserService {
       const frame = (params as { frame?: { id?: string; parentId?: string } }).frame;
       if (frame) tab.layerContexts.delete(frame.id ?? '');
       if (frame && !frame.parentId) {
+        const prevMainFrameId = tab.mainFrameId;
         tab.mainFrameId = frame.id ?? tab.mainFrameId;
         tab.isoContextId = null; // 等 executionContextCreated 重建
+        // 主 frame id 变化（跨进程换 renderer）= 桥 targetId 变了：立刻触发目标集
+        // 重 diff（旧 target detached/新 target attached，等价真实 Chrome 的跨进程
+        // target swap），不等下一次 pushState 消除时序窗。
+        if (tab.mainFrameId !== prevMainFrameId) this.agentTargetsNotify?.();
       }
       return;
     }
@@ -1322,24 +1378,41 @@ export class WebBrowserService {
     this.send(IPC.webPanelRequest, { sessionId });
   }
 
-  /** 当前暴露给 agent 的 CDP 目标集：每会话活动 tab 各一（view 存活才暴露）。 */
-  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string }> {
-    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string }> = [];
+  /** 当前暴露给 agent 的 CDP 目标集：该会话全部 agent tabs + 当前用户活动 tab
+   *  （view 存活 + mainFrameId 就绪才暴露）。agent tab 不入用户活动 tab 展示
+   *  焦点，但用户点击 rail 后它就是活动 tab（active=true）。 */
+  agentListTargets(): Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; owner: WebTabOwner; active: boolean }> {
+    const out: Array<{ targetId: string; sessionId: string; webContentsId: number; url: string; title: string; tabId: string; owner: WebTabOwner; active: boolean }> = [];
     for (const g of this.groups.values()) {
-      const tab = g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0];
-      const wc = tab?.view?.webContents;
-      if (!tab || !wc || wc.isDestroyed()) continue;
-      out.push({ targetId: builtinTargetId(wc.id), sessionId: g.sessionId, webContentsId: wc.id, url: tab.url, title: tab.title });
+      for (const tab of g.tabs) {
+        if (tab.owner !== 'agent' && tab.id !== g.activeTabId) continue;
+        const wc = tab.view?.webContents;
+        if (!wc || wc.isDestroyed() || !tab.mainFrameId) continue;
+        out.push({
+          targetId: tab.mainFrameId,
+          sessionId: g.sessionId,
+          webContentsId: wc.id,
+          url: tab.url,
+          title: tab.title,
+          tabId: tab.id,
+          owner: tab.owner,
+          active: tab.id === g.activeTabId,
+        });
+      }
     }
     return out;
   }
 
+  /** BrowserService 多页桶视角：仅该会话目标（agent tabs + 用户活动 tab）。 */
+  agentListTabs(sessionId: string): ReturnType<WebBrowserService['agentListTargets']> {
+    return this.agentListTargets().filter((t) => t.sessionId === sessionId);
+  }
   /** agent 目标 tab 就位：无组 → 按 root 建组（空白 tab）；活动 tab 冻结 → 惰性
    *  重建；崩溃 → 原地重建。空白 tab（从未导航 → 无 renderer 进程/主 frame）必须
    *  先导航 about:blank —— 无 renderer 时 debugger 页面级命令挂死不回包（实测
    *  Page.enable 永久 pending），buildView 悬死的 ensureDebugger 初始化也要
    *  detach 后重跑（批注绑定/脚本注入只在 init 序列里装）。返回 null = 建不了。 */
-  async agentEnsureActiveTab(sessionId: string, root: string): Promise<{ targetId: string; webContentsId: number } | null> {
+  async agentEnsureActiveTab(sessionId: string, root: string): Promise<{ targetId: string; webContentsId: number; tabId: string } | null> {
     let g = this.groups.get(sessionId);
     if (!g) g = this.createGroup(sessionId, '', root);
     let tab = this.activeTab(g);
@@ -1364,7 +1437,19 @@ export class WebBrowserService {
     }
     const wc = tab.view?.webContents;
     if (!wc || wc.isDestroyed()) return null;
-    return { targetId: builtinTargetId(wc.id), webContentsId: wc.id };
+    // 桥 targetId = 真实主 frame CDP id（playwright 的 targetId==frameId 硬性要求，
+    // 见 agentListTargets 注释）。mainFrameId 缺失 = debugger 尚未初始化（空白 tab
+    // 延后/初始化在途），补上并短轮询等在途初始化落盘；仍拿不到说明 tab 真的坏了。
+    if (!tab.mainFrameId) {
+      await this.ensureDebugger(g, tab).catch(() => undefined);
+      const deadline = Date.now() + 2_000;
+      while (!tab.mainFrameId && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!tab.mainFrameId) {
+      log.warn('web.view', 'agentEnsureActiveTab: main frame id unavailable', { sessionId, tabId: tab.id });
+      return null;
+    }
+    return { targetId: tab.mainFrameId, webContentsId: wc.id, tabId: tab.id };
   }
 
   /** 桥命令转发：目标 tab 的共享 debugger 通道（与批注/调试捕获同一条 tab.dbg）。 */
@@ -1407,7 +1492,164 @@ export class WebBrowserService {
     return out.toJPEG(Math.max(0, Math.min(100, Math.round(quality)))).toString('base64');
   }
 
-  /** 该 webContents 是否属于内置浏览器（mTLS/证书等 app 级事件过滤用）。 */
+
+  /** 新建后台 agent tab：WCV 对象存活但不挂载（不抢用户焦点）。先 about:blank
+   *  激活 renderer 并挂 debugger；可选 URL 由 BrowserService 用 Playwright goto。 */
+  async agentNewTab(sessionId: string, root: string): Promise<{ targetId: string; tabId: string } | null> {
+    let g = this.groups.get(sessionId);
+    if (!g) g = this.createGroup(sessionId, '', root);
+    const tab = this.createAgentTab(g);
+    if (!tab) return null;
+    try {
+      const view = tab.view;
+      if (view) await view.webContents.loadURL('about:blank');
+      tab.debuggerDeferred = false;
+      await this.ensureDebugger(g, tab);
+    } catch (err) {
+      log.warn('web.view', 'agentNewTab: background tab renderer/debugger init failed', { sessionId, tabId: tab.id }, err);
+    }
+    const wc = tab.view?.webContents;
+    if (!wc || wc.isDestroyed() || !tab.mainFrameId) {
+      log.warn('web.view', 'agentNewTab: main frame id unavailable', { sessionId, tabId: tab.id });
+      return null;
+    }
+    this.pushState(g);
+    return { targetId: tab.mainFrameId, tabId: tab.id };
+  }
+
+  /** 创建 agent tab（不激活、不挂载、不入用户焦点；rail 可见）。 */
+  private createAgentTab(g: WebGroup): WebTab | null {
+    if (g.tabs.length >= (this.cfg().tabLimit || 8)) {
+      log.warn('web.tab', 'tab limit reached (agent tab)', { sessionId: g.sessionId, limit: this.cfg().tabLimit });
+      return null;
+    }
+    const tab: WebTab = {
+      id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
+      status: 'ready', url: '', title: '', ownership: 'external',
+      annotating: false, consoleErrors: [], netErrors: [],
+      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
+      debugWatch: false, debugPreserve: false,
+      debugPending: { console: [], network: [] }, debugFlushTimer: null,
+      domPickPending: null, domPickTimer: null,
+      dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
+      dbg: null, debuggerDeferred: true, mainFrameId: null, isoContextId: null,
+      layerContexts: new Map(),
+    };
+    g.tabs.push(tab);
+    tab.view = this.buildView(g, tab, false);
+    log.info('web.tab', 'agent tab created', { sessionId: g.sessionId, tabId: tab.id });
+    this.pushState(g);
+    return tab;
+  }
+
+  /** 关闭 agent tab（用户 tab 恒拒）。 */
+  async agentCloseTab(sessionId: string, tabId: string): Promise<boolean> {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab || tab.owner !== 'agent') return false;
+    this.tabClose(sessionId, tabId);
+    return true;
+  }
+
+  /** 会话回收/回合结束：关闭该会话全部 agent tab（用户 tab 永不触碰）。 */
+  closeAgentTabs(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const agentTabs = g.tabs.filter((t) => t.owner === 'agent');
+    let closed = 0;
+    for (const tab of agentTabs) {
+      if (!g.tabs.includes(tab)) continue;
+      this.tabClose(sessionId, tab.id);
+      closed++;
+    }
+    if (closed > 0) log.info('web.tab', 'agent tabs closed for session', { sessionId, closed });
+  }
+
+  /** 后台 tab 保活降级：未挂载的 WCV 挂到零 bounds 视口区（不改变可视活动 tab）。 */
+  agentMountZeroBounds(sessionId: string, tabId: string): void {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    const view = tab?.view;
+    if (!g || !tab || !view || tab.id === g.activeTabId || tab.zeroMounted) return;
+    try {
+      if (this.win && !this.win.isDestroyed() && !view.webContents.isDestroyed()) {
+        this.win.contentView.addChildView(view);
+        view.setBounds(OFF);
+        view.webContents.setBackgroundThrottling(false);
+        tab.zeroMounted = true;
+      }
+    } catch (err) {
+      log.warn('web.view', 'agentMountZeroBounds failed', { sessionId, tabId }, err);
+    }
+  }
+
+  /** agent 数据工具只读出口：指定 tab 的采集缓冲快照（原样返回，脱敏在 BrowserService）。 */
+  async agentDebugSnapshot(sessionId: string, tabId: string): Promise<{
+    url: string;
+    title: string;
+    consoleErrors: string[];
+    netErrors: string[];
+    console: WebConsoleEntry[];
+    network: WebNetworkEntry[];
+  } | null> {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab) return null;
+    try {
+      if (tab.view && !tab.dead) await this.ensureDebugger(g, tab);
+    } catch {
+      /* 返回已捕获缓冲 */
+    }
+    return {
+      url: tab.url,
+      title: tab.title,
+      consoleErrors: [...tab.consoleErrors],
+      netErrors: [...tab.netErrors],
+      console: [...tab.consoleLog],
+      network: tab.netLog.map((e) => ({ ...e })),
+    };
+  }
+
+  /** includeBody 现取：仅在缓冲窗口内可调（requestId 已滑出时 BrowserService 明示取不到）。 */
+  async agentNetworkBody(sessionId: string, tabId: string, requestId: string): Promise<{ body: string; base64Encoded: boolean } | null> {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab || !tab.netLog.some((e) => e.id === requestId)) return null;
+    const dbg = await this.ensureDebugger(g, tab);
+    const res = await dbg.sendCommand('Network.getResponseBody', { requestId }) as { body?: string; base64Encoded?: boolean } | undefined;
+    if (typeof res?.body !== 'string') return null;
+    return { body: res.body, base64Encoded: res.base64Encoded === true };
+  }
+
+  /** localStorage 读取走 CDP DOMStorage 域（按当前页 origin）。values=false 时不返回 value。 */
+  async agentStorageSnapshot(sessionId: string, tabId: string, values: boolean, keys?: string[]): Promise<{
+    origin: string;
+    entries: Array<[key: string, value: string, chars: number]>;
+  } | null> {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    if (!g || !tab || tab.dead || !tab.view || !/^https?:/.test(tab.url)) return null;
+    try {
+      const dbg = await this.ensureDebugger(g, tab);
+      await dbg.sendCommand('DOMStorage.enable');
+      const origin = new URL(tab.url).origin;
+      const res = await dbg.sendCommand('DOMStorage.getDOMStorageItems', {
+        storageId: { securityOrigin: origin, isLocalStorage: true },
+      }) as { entries?: Array<[string, string]> } | undefined;
+      const wanted = keys && keys.length > 0 ? new Set(keys) : undefined;
+      const entries = (res?.entries ?? [])
+        .filter(([key]) => !wanted || wanted.has(key))
+        .map(([key, value]) => [key, String(value).slice(0, 8192), String(value).length] as [string, string, number]);
+      log.info('web.debug', 'localStorage snapshot for agent tool', { sessionId, tabId, origin, count: entries.length, values, keys: keys?.length ?? 0 });
+      return {
+        origin,
+        entries: values ? entries : entries.map(([key, , chars]) => [key, '', chars] as [string, string, number]),
+      };
+    } catch (err) {
+      log.warn('web.debug', 'agent DOMStorage snapshot failed', { sessionId, tabId }, err);
+      return null;
+    }
+  }  /** 该 webContents 是否属于内置浏览器（mTLS/证书等 app 级事件过滤用）。 */
   ownsWebContents(webContentsId: number): boolean {
     for (const g of this.groups.values()) {
       for (const tab of g.tabs) {
@@ -1669,6 +1911,11 @@ export class WebBrowserService {
 
   /** 弹出窗工具条：请求主窗渲染层执行「一键反馈报错」。 */
   errorReportSend(sessionId: string): void {
+    const g = this.groups.get(sessionId);
+    const tab = g ? this.activeTab(g) : undefined;
+    if (!tab || (tab.consoleErrors.length === 0 && tab.netErrors.length === 0)) return;
+    // 确认闸/发送结果都在主窗渲染层：先把主窗唤到前台，避免弹窗挡在 popup 后面像「没反应」。
+    this.focusMainWindow();
     this.send(IPC.webShortcut, { sessionId, key: 'weberrorreport' });
   }
 
@@ -2314,8 +2561,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webBookmarkList, () => service.bookmarks());
   ipcMain.handle(IPC.webBookmarkAdd, (_e, a: { url: string; title: string }) => service.bookmarkAdd(a.url, a.title));
   ipcMain.handle(IPC.webBookmarkRemove, (_e, a: { id: string }) => service.bookmarkRemove(a.id));
-  // 主题同步：view 背景已透明（叠加在渲染层占位上），当前无需主进程动作；预留契约。
-  ipcMain.handle(IPC.webThemeSync, () => undefined);
+  // 主题同步：弹出窗原生 titleBarOverlay + popup chrome 页 data-theme 一起跟随。
+  ipcMain.handle(IPC.webThemeSync, (_e, a: { mode: ResolvedMode }) => service.syncTheme(a.mode));
   ipcMain.handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));
   ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean; preserve?: boolean }) => service.debugWatch(a.sessionId, a.on, a.preserve));
   ipcMain.handle(IPC.webDebugDrawerToggle, (_e, a: { sessionId: string }) => service.debugDrawerToggle(a.sessionId));
@@ -2353,3 +2600,4 @@ function frameOriginOf(e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent): 
     return '';
   }
 }
+

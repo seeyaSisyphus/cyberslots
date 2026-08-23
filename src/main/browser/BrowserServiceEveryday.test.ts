@@ -99,7 +99,7 @@ interface Harness {
 }
 
 function harness(initial: FakePage[] = []): Harness {
-  const store = { get: () => ({ browserUse: true, browserNavWhitelist: [], claudeMcpConfig: '' }) };
+  const store = { get: () => ({ browserUse: { enabled: true, mode: 'everyday', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' }, claudeMcpConfig: '' }) };
   const svc = new BrowserService(store as never);
   (svc as unknown as { status: string }).status = 'running';
   const pages = [...initial];
