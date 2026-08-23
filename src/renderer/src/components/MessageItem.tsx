@@ -58,6 +58,7 @@ import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
 import ColumnOverlay from './ColumnOverlay';
+import { Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath } from './MdLink';
 import MdPre from './MdCodeBlock';
@@ -308,15 +309,7 @@ function UserAttachments({ attachments }: { attachments: string[] }): JSX.Elemen
       {images.map((path) => (
         <AttachmentThumb key={path} path={path} onOpen={(src) => { if (!controlActive) setZoom(src); }} />
       ))}
-      {zoom && (
-        <ColumnOverlay
-          z="z-50"
-          className="flex cursor-zoom-out items-center justify-center bg-black/70"
-          onClick={() => setZoom(null)}
-        >
-          <img src={zoom} className="max-h-[88vh] max-w-full rounded-lg object-contain shadow-2xl" />
-        </ColumnOverlay>
-      )}
+      <Lightbox src={zoom} onClose={() => setZoom(null)} />
     </div>
   );
 }
@@ -555,7 +548,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       <div className="max-w-[80%]">
         {/* bg-hover 而非 bg-active：气泡文字与底色对比高一档；探针证实二者同为
             LCD 渲染路径，用户实拍「气泡提问不清晰」是对比度问题而非文字栅格化模糊。 */}
-        <div className="whitespace-pre-wrap rounded-2xl bg-bg-hover px-4 py-2.5 text-body">
+        <div className="whitespace-pre-wrap rounded-2xl bg-bg-hover px-4 py-2.5 text-body [overflow-wrap:anywhere]">
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
@@ -1586,7 +1579,7 @@ function fmtAgentDuration(ms: number | undefined): string {
 }
 
 /** 工具输出图片（generate_image / inspect_image）：卡内缩略图，
- *  点击全屏灯箱预览（复用图片附件的交互范式）。 */
+ *  点击灯箱预览（与输入框图片附件同一 Lightbox）。 */
 function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
   const [zoom, setZoom] = useState<string | null>(null);
   // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
@@ -1602,11 +1595,7 @@ function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
           className="h-20 w-20 cursor-zoom-in rounded-md border border-line object-cover"
         />
       ))}
-      {zoom && (
-        <ColumnOverlay z="z-50" className="flex cursor-zoom-out items-center justify-center bg-black/70" onClick={() => setZoom(null)}>
-          <img src={zoom} className="max-h-[88vh] max-w-full rounded-lg object-contain shadow-2xl" />
-        </ColumnOverlay>
-      )}
+      <Lightbox src={zoom} onClose={() => setZoom(null)} />
     </div>
   );
 }
