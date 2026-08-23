@@ -3,21 +3,25 @@
  *
  * userData 必须在 app ready 之前决定，因此「自定义数据路径」不能存在
  * userData/settings.json 里（鸡生蛋）。这里用独立的指针文件：
- *   - 打包版：exe 同级 data-path.json
+ *   - 打包版：exe 同级 data-path.json（权威，读写都走它）
  *   - dev：项目根 .data-path.json
  * 指针文件只放一个字段 `dataDir`（'' 或缺失 = 默认目录）。
  *
- * 优先级：指针文件 → 默认目录（%APPDATA%\CyberSlots）。
+ * 优先级：exe 旁指针 → 默认目录里的兜底指引（仅打包版）→ 默认目录
+ * （%APPDATA%\CyberSlots）。兜底指引解决免安装版换文件夹更新后新 exe
+ * 身旁无指针的问题：默认目录是唯一跨 exe 位置不变的锚点。
  * 目标目录不存在时启动阶段自动创建；创建失败回退默认目录并记日志。
  */
 
-import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { cp, readdir } from 'node:fs/promises';
+import { app, shell } from 'electron';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cp, readdir, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
 
 import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } from '@shared/ipc';
+import { dirSize } from '../fs/dirSize';
 import { log } from '../log/logger';
+import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 
 /** 指针文件绝对路径（随运行形态切换，保证 dev/打包各自独立）。 */
 function pointerFile(): string {
@@ -26,9 +30,68 @@ function pointerFile(): string {
     : join(app.getAppPath(), '.data-path.json');
 }
 
+/** 默认目录里的兜底指引文件（仅打包版启用：exe 旁指针缺失/非法时才读它，
+ *  免安装版换文件夹更新后新 exe 由此找回迁移后的数据目录）。 */
+function fallbackPointerFile(): string {
+  return join(defaultDataDir(), 'data-path.json');
+}
+
 /** 未配置时的默认数据目录。 */
 export function defaultDataDir(): string {
   return join(app.getPath('appData'), 'CyberSlots');
+}
+
+/** 解析单个指针文件（BOM 容忍；'' / 非字符串 / 非绝对路径 → undefined）。 */
+function readPointerFile(f: string): string | undefined {
+  try {
+    if (!existsSync(f)) return undefined;
+    // BOM 容忍：外部工具（如 PowerShell）重写过的文件可能带 UTF-8 BOM。
+    const raw = readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw) as { dataDir?: unknown };
+    const p = typeof parsed.dataDir === 'string' ? parsed.dataDir.trim() : '';
+    return p && isAbsolute(p) ? normalize(p) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 读用户配置的数据目录：exe 旁指针优先；打包版且其缺失/非法/置空时穿透
+ *  读默认目录里的兜底指引；再无 → undefined（用默认目录）。 */
+function readPointer(): string | undefined {
+  const beside = readPointerFile(pointerFile());
+  if (beside !== undefined) return beside;
+  // exe 旁文件不存在才查兜底；存在但值为空串 = 用户显式置空（非缺失），
+  // 视为「无指针」但不穿透兜底（防止老迁移残留的兜底劫持显式默认配置）。
+  if (existsSync(pointerFile())) return undefined;
+  if (!app.isPackaged) return undefined;
+  return readPointerFile(fallbackPointerFile());
+}
+
+/** 尽力而为写/清兜底指引（失败只留痕）。value '' = 删除文件。 */
+function writeFallbackPointer(value: string): void {
+  if (!app.isPackaged) return;
+  const f = fallbackPointerFile();
+  try {
+    if (value) {
+      mkdirSync(dirname(f), { recursive: true });
+      writeFileSync(f, JSON.stringify({ dataDir: value }, null, 2), 'utf8');
+    } else if (existsSync(f)) {
+      unlinkSync(f);
+    }
+  } catch (err) {
+    log.warn('settings', 'failed to sync fallback data path pointer', { file: f }, err);
+  }
+}
+
+/** 启动时把 exe 旁指针同步进兜底（last-launched-wins：内容有变才写）。
+ *  只在有 exe 旁值时同步——不把「新 exe 文件夹刚解压无指针」pin 进兜底，
+ *  避免兜底反过来覆盖更早的权威值。 */
+function syncFallbackPointer(): void {
+  if (!app.isPackaged) return;
+  const beside = readPointerFile(pointerFile());
+  if (!beside) return;
+  if (readPointerFile(fallbackPointerFile()) === beside) return;
+  writeFallbackPointer(beside);
 }
 
 /**
@@ -37,25 +100,7 @@ export function defaultDataDir(): string {
  */
 export function resolveUserDataDir(): string {
   const fallback = defaultDataDir();
-  let override: string | undefined;
-  try {
-    const f = pointerFile();
-    if (existsSync(f)) {
-      // BOM 容忍：外部工具（如 PowerShell）重写过的文件可能带 UTF-8 BOM。
-      const raw = readFileSync(f, 'utf8').replace(/^\uFEFF/, '');
-      const parsed = JSON.parse(raw) as { dataDir?: unknown };
-      const p = typeof parsed.dataDir === 'string' ? parsed.dataDir.trim() : '';
-      if (p) {
-        if (isAbsolute(p)) {
-          override = normalize(p);
-        } else {
-          log.warn('app.startup', 'data-path.json contains non-absolute path, ignoring', { path: p });
-        }
-      }
-    }
-  } catch (err) {
-    log.error('app.startup', 'failed to read data path pointer, using default', { fallback }, err);
-  }
+  const override = readPointer();
 
   const target = override ?? fallback;
   try {
@@ -70,6 +115,7 @@ export function resolveUserDataDir(): string {
       log.error('app.startup', 'default data dir unavailable', { fallback }, err2);
     }
   }
+  syncFallbackPointer();
   return app.getPath('userData');
 }
 
@@ -82,7 +128,8 @@ export interface DataDirResult {
   applied: boolean;
 }
 
-/** 写入数据目录指针（'' = 清除指针恢复默认）。目录本身在下次启动时自动创建。 */
+/** 写入数据目录指针（'' = 清除指针恢复默认）。目录本身在下次启动时自动创建。
+ *  exe 旁是权威写（失败 throw）；打包版兜底指引尽力而为同步。 */
 export function setDataDir(path: string): DataDirResult {
   const pending = path.trim();
   const f = pointerFile();
@@ -102,6 +149,7 @@ export function setDataDir(path: string): DataDirResult {
     log.error('settings', 'failed to persist data path pointer', { file: f, pending }, err);
     throw err;
   }
+  writeFallbackPointer(pending);
   const current = app.getPath('userData');
   return { current, pending, applied: pending === current };
 }
@@ -110,7 +158,9 @@ export function setDataDir(path: string): DataDirResult {
 
 /** 迁移时跳过的 userData 顶级条目：Chromium 缓存/锁文件/崩溃转储等纯易失物，
  *  新目录让 Chromium 自建；站点存储（Local Storage / IndexedDB / Cookies…）
- *  可能承载渲染层持久化状态，照样复制（活库拷贝最坏是略旧，可接受）。 */
+ *  可能承载渲染层持久化状态，照样复制（活库拷贝最坏是略旧，可接受）。
+ *  data-path.json = 默认目录里的兜底指引：迁移后由 setDataDir 重写新值，
+ *  复制旧值只会成为误导性残留（新目录的指引由权威指针推导）。 */
 const MIGRATE_SKIP = new Set([
   'Cache',
   'Code Cache',
@@ -126,6 +176,7 @@ const MIGRATE_SKIP = new Set([
   'SingletonCookie',
   'SingletonSocket',
   'lockfile',
+  'data-path.json',
 ]);
 
 /** 预览迁移目标（供渲染层弹窗展示路径与非空警告）。path '' = 默认目录。 */
@@ -145,10 +196,28 @@ export async function inspectDataDir(path: string): Promise<DataDirInspect> {
  *  不节流会把 IPC 通道刷爆。 */
 const PROGRESS_THROTTLE_MS = 120;
 
+/** 复制前预扫当前 userData 字节数（用于总进度百分比）。
+ *  扫描失败按 0 返回 —— percent 退化为 null（不定进度），复制照常。 */
+async function prescanBytes(entries: { name: string; isDirectory(): boolean }[], base: string): Promise<number> {
+  let total = 0;
+  await Promise.all(
+    entries.map(async (e) => {
+      try {
+        total += e.isDirectory() ? await dirSize(join(base, e.name)) : (await stat(join(base, e.name))).size;
+      } catch {
+        /* 单点失败按 0 —— 概率极低（readdir 刚成功），总量略小无害 */
+      }
+    }),
+  );
+  return total;
+}
+
 /** 把当前 userData 全量复制到新目录并写入指针（'' = 迁回默认目录）。
  *  复制完成后才写指针——失败/中断则维持原目录，目标目录可能留有半成品，
  *  重试会覆盖同名文件收敛。旧目录内容保留不删（用户确认无误后手动清理）。
- *  onProgress 可选：条目级边界必发，条目内部按 PROGRESS_THROTTLE_MS 节流。 */
+ *  进度带总百分比：复制前预扫源目录字节数，cp filter 逐条 stat 累加已复制
+ *  字节（元数据近似，非严格字节级）；预扫失败 → percent = null 渲染层退化
+ *  为不定进度。onProgress 可选：条目级边界必发，条目内部按节流推送。 */
 export async function migrateDataDir(
   path: string,
   onProgress?: (p: DataDirMigrateProgress) => void,
@@ -174,8 +243,13 @@ export async function migrateDataDir(
 
   mkdirSync(target, { recursive: true });
   const entries = await readdir(current, { withFileTypes: true });
+  // 预扫待复制条目字节数（跳过项不计）。GB 级目录秒级耗时，一次性成本。
+  const copyable = entries.filter((e) => !MIGRATE_SKIP.has(e.name));
+  const totalBytes = await prescanBytes(copyable, current);
+  const hasBytes = totalBytes > 0;
+  const skipped = entries.length - copyable.length;
   let copied = 0;
-  let skipped = 0;
+  let copiedBytes = 0;
   let items = 0;
   let lastEmit = 0;
   const emit = (name: string, force = false): void => {
@@ -183,17 +257,14 @@ export async function migrateDataDir(
     const now = Date.now();
     if (!force && now - lastEmit < PROGRESS_THROTTLE_MS) return;
     lastEmit = now;
+    const percent = hasBytes ? Math.min(99, Math.floor((copiedBytes / totalBytes) * 100)) : null;
     try {
-      onProgress({ current: name, items, entries: copied, totalEntries: entries.length });
+      onProgress({ current: name, items, entries: copied, totalEntries: entries.length, percent });
     } catch {
       /* 进度回调异常不阻断复制 */
     }
   };
-  for (const e of entries) {
-    if (MIGRATE_SKIP.has(e.name)) {
-      skipped += 1;
-      continue;
-    }
+  for (const e of copyable) {
     emit(e.name, true);
     // preserveTimestamps：vision 缓存按 path+size+mtime 指纹去重，
     // 保留 mtime 避免迁移后整库重转写（白烧 API）。
@@ -201,9 +272,15 @@ export async function migrateDataDir(
       recursive: true,
       force: true,
       preserveTimestamps: true,
-      // filter 逐条经过（目录+文件）：计数并节流推送，大目录期间证明活性。
-      filter: () => {
+      // filter 逐条经过（目录+文件）：累计字节并节流推送，大目录期间证明活性。
+      filter: async (src) => {
         items += 1;
+        try {
+          const s = await stat(src);
+          if (s.isFile()) copiedBytes += s.size;
+        } catch {
+          /* stat 失败不计数 */
+        }
         emit(e.name);
         return true;
       },
@@ -211,8 +288,187 @@ export async function migrateDataDir(
     copied += 1;
     emit(e.name, true);
   }
+  // 全部条目完成：百分比显式置 100（emit 内钳在 99 防止字节近似越过）。
+  if (onProgress) {
+    try {
+      onProgress({ current: '', items, entries: copied, totalEntries: entries.length, percent: hasBytes ? 100 : null });
+    } catch {
+      /* 同上 */
+    }
+  }
+  // 路径 rebase：复制刚完成、指针未写 —— 把新目录下持久化数据里的旧前缀
+  // 统一改写为新前缀（消息 attachments/魔法贴标记、cron/赛马附件、scratch
+  // 会话 cwd、outbox 排队消息）。源目录保持原样（待删除的备份，不做双写）。
+  // 失败只记日志绝不抛出 —— rebase 是尽力而为的修复，不能阻断迁移本身。
+  let rebased = 0;
+  try {
+    rebased = rebaseTargetDir(target, current);
+  } catch (err) {
+    log.warn('settings', 'data dir path rebase failed', { target }, err);
+  }
   setDataDir(path);
-  const result: DataDirMigrateResult = { target, entries: copied, skipped, durationMs: Date.now() - started };
-  log.info('settings', 'data dir migrated', { target, entries: copied, skipped, durationMs: result.durationMs });
+  const result: DataDirMigrateResult = {
+    target,
+    entries: copied,
+    skipped,
+    durationMs: Date.now() - started,
+    sourceDir: current,
+    rebased,
+    // 原目录 = 默认目录（打包版）时，兜底指引就落在里面：渲染层据此提示
+    // 用户勿手动整删（程序删除路径会自动重建指引，手动删不会）。
+    beaconAtSource: app.isPackaged && normalize(current) === normalize(defaultDataDir()),
+  };
+  log.info('settings', 'data dir migrated', { target, entries: copied, skipped, durationMs: result.durationMs, rebased });
   return result;
+}
+
+/** 对新目录下的持久化数据做路径前缀改写；返回改写文件数。
+ *  单文件失败 warn 后继续；无文件/解析失败按 0 跳过。 */
+function rebaseTargetDir(target: string, oldRoot: string): number {
+  let count = 0;
+  // rebase 函数统一返回 { changed, value } —— 调用方写回 value，规避按
+  // 字段名猜测取值的脆弱写法。
+  const rewrite = (file: string, fn: (parsed: unknown) => { changed: boolean; value: unknown }): void => {
+    try {
+      if (!existsSync(file)) return;
+      const r = fn(JSON.parse(readFileSync(file, 'utf8')) as unknown);
+      if (!r.changed) return;
+      const tmp = `${file}.rebase-tmp`;
+      writeFileSync(tmp, JSON.stringify(r.value), 'utf8');
+      renameSync(tmp, file);
+      count += 1;
+    } catch (err) {
+      log.warn('settings', 'path rebase file skipped', { file }, err);
+    }
+  };
+  // messages/*.json（含 *.undo-bak.json 全量备份，结构同款）。
+  const msgsDir = join(target, 'messages');
+  try {
+    for (const name of readdirSync(msgsDir)) {
+      if (!name.endsWith('.json')) continue;
+      rewrite(join(msgsDir, name), (p) => {
+        const r = rebaseMessages(p, oldRoot, target);
+        return { changed: r.changed, value: r.msgs };
+      });
+    }
+  } catch {
+    /* 目录不存在 = 无消息，跳过 */
+  }
+  rewrite(join(target, 'sessions.json'), (p) => {
+    const r = rebaseSessionMetas(p, oldRoot, target);
+    return { changed: r.changed, value: r.metas };
+  });
+  rewrite(join(target, 'cron-tasks.json'), (p) => {
+    const r = rebaseCronTasks(p, oldRoot, target);
+    return { changed: r.changed, value: r.tasks };
+  });
+  rewrite(join(target, 'races.json'), (p) => {
+    const r = rebaseRaces(p, oldRoot, target);
+    return { changed: r.changed, value: r.groups };
+  });
+  rewrite(join(target, 'outbox.json'), (p) => {
+    const r = rebaseOutbox(p, oldRoot, target);
+    return { changed: r.changed, value: r.outbox };
+  });
+  if (count > 0) log.info('settings', 'data dir path rebase done', { target, files: count });
+  return count;
+}
+
+/** 待删标记文件：记在「重启后生效目录」（指针指向或默认）里，下次启动时执行。
+ *  立即删在 Windows 上必然失败——Chromium/LevelDB 句柄要到进程退出才释放；
+ *  延迟到从新目录启动后删，彼时旧目录无任何句柄。 */
+function pendingRemoveFile(): string {
+  return join(readPointer() ?? defaultDataDir(), 'pending-remove.json');
+}
+
+/** 目录「曾经是本程序 userData」的合法性：白名单（默认目录/当前指针）∪
+ *  签名检查（顶层有 settings.json / sessions.json / cron-tasks.json /
+ *  races.json 之一）。覆盖自定义→自定义迁移：旧 custom 目录不在白名单，
+ *  但签名足以证明它确实是本程序的数据目录（防误删任意目录的底线不变）。 */
+function isKnownDataDir(p: string): boolean {
+  const n = normalize(p);
+  const pointer = readPointer();
+  if (n === normalize(defaultDataDir()) || (pointer && n === normalize(pointer))) return true;
+  try {
+    const names = readdirSync(p);
+    return ['settings.json', 'sessions.json', 'cron-tasks.json', 'races.json'].some((f) => names.includes(f));
+  } catch {
+    return false;
+  }
+}
+
+/** 调度删除迁移后的原数据目录（dataDirRemoveOld IPC）：校验后写待删标记，
+ *  实际删除延迟到下次启动（processPendingOldDataDir）。重启是迁移收尾的
+ *  必经步骤（settings/渲染层都要换目录），标记文件随指针一起落在新目录。 */
+export function scheduleOldDataDirRemoval(path: string): void {
+  const p = path.trim();
+  if (!p || !isAbsolute(p)) throw new Error(`invalid path: ${path}`);
+  // 拒删「重启后将生效的目录」而非进程内当前目录——迁移完成但未重启时
+  // 进程内 userData 仍是旧目录（sourceDir 恰好就是它），按当前判必误拒。
+  const next = readPointer() ?? defaultDataDir();
+  if (normalize(p) === normalize(next)) {
+    throw new Error('refusing to delete the next data directory');
+  }
+  if (!isKnownDataDir(p)) throw new Error('path is not a known data directory of this app');
+  const f = pendingRemoveFile();
+  mkdirSync(dirname(f), { recursive: true });
+  writeFileSync(f, JSON.stringify({ removeOld: p }, null, 2), 'utf8');
+  log.info('settings', 'old data dir removal scheduled', { path: p, marker: f });
+}
+
+/** 启动时执行待删标记（从新目录运行，旧目录已无句柄）：MIGRATE_SKIP 逐项
+ *  摘锁（Chromium 锁文件删不掉的瞬态）后整目录进回收站。失败保留标记
+ *  下次重试；标记非法（非本程序数据目录/内容损坏）直接清除。
+ *  删除的是默认目录时重建兜底指引（它随目录进了回收站，而 exe 旁指针
+ *  仍指向新目录——按 last-launched-wins 语义应保持）。 */
+export async function processPendingOldDataDir(): Promise<void> {
+  const f = pendingRemoveFile();
+  let p: string | undefined;
+  try {
+    if (!existsSync(f)) return;
+    const parsed = JSON.parse(readFileSync(f, 'utf8').replace(/^\uFEFF/, '')) as { removeOld?: unknown };
+    const v = typeof parsed.removeOld === 'string' ? parsed.removeOld.trim() : '';
+    p = v && isAbsolute(v) ? normalize(v) : undefined;
+  } catch {
+    p = undefined;
+  }
+  if (!p) {
+    try {
+      unlinkSync(f);
+    } catch { /* 摘不掉也无害：内容已判非法，下次再清 */ }
+    log.warn('settings', 'invalid pending-remove marker cleared', { file: f });
+    return;
+  }
+  const next = readPointer() ?? defaultDataDir();
+  if (normalize(p) === normalize(next) || !isKnownDataDir(p)) {
+    try {
+      unlinkSync(f);
+    } catch { /* 同上 */ }
+    log.warn('settings', 'stale pending-remove marker cleared', { file: f, path: p });
+    return;
+  }
+  if (!existsSync(p)) {
+    try {
+      unlinkSync(f);
+    } catch { /* 同上 */ }
+    log.info('settings', 'pending old data dir already gone', { path: p });
+    return;
+  }
+  // Chromium 锁文件（删不掉的瞬态）先摘除，剩余目录进回收站。
+  for (const name of MIGRATE_SKIP) {
+    try {
+      rmSync(join(p, name), { recursive: true, force: true, maxRetries: 1 });
+    } catch { /* 单项失败不阻断：trashItem 整目录兜底 */ }
+  }
+  try {
+    await shell.trashItem(p);
+  } catch (err) {
+    log.warn('settings', 'trash old data dir failed, will retry next launch', { path: p }, err);
+    return; // 保留标记，下次启动重试
+  }
+  log.info('settings', 'old data dir removed', { path: p });
+  try {
+    unlinkSync(f);
+  } catch { /* 摘不掉也无害：目录已删，标记成孤儿下次启动清 */ }
+  if (normalize(p) === normalize(defaultDataDir())) writeFallbackPointer(readPointer() ?? '');
 }

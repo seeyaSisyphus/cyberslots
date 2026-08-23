@@ -1,0 +1,274 @@
+/**
+ * pathRebase — 数据目录迁移后的持久化数据路径改写（纯函数，不 import electron）。
+ *
+ * 迁移把整个 userData 复制到新目录，文件本体都在，但持久化数据里嵌的是
+ * 旧绝对路径（消息 attachments / 魔法贴标记、cron 任务附件、赛马附件、
+ * scratch 会话 cwd、outbox 排队消息）。本模块在复制完成后、指针写入前，
+ * 把新目录下这些文件里的旧前缀统一改写为新前缀，一次性根治路径失效。
+ *
+ * 全量输入注入（oldRoot/newRoot 参数化），可直接 vitest —— 与 skillStore.ts
+ * 同款约定。任何文件级失败由调用方（dataDir.migrateDataDir）兜底：warn 后
+ * 继续，绝不阻断迁移。
+ */
+
+import type { CronTask, QueuedMessage, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { RaceGroup } from '@shared/race';
+
+/** 路径比较键：分隔符统一；Windows 大小写不敏感（与 changeTracker.dirKey 同规则）。 */
+function pathKey(p: string): string {
+  const key = p.split('/').join('\\');
+  return process.platform === 'win32' ? key.toLowerCase() : key;
+}
+
+/** 前缀命中时替换目录段，保留余下部分原分隔符形态；非命中原样返回。 */
+export function rebasePath(p: string, oldRoot: string, newRoot: string): string {
+  if (!p || !oldRoot || !newRoot) return p;
+  const oldKey = pathKey(oldRoot);
+  if (pathKey(p) !== oldKey && !pathKey(p).startsWith(oldKey + '\\')) return p;
+  if (pathKey(p) === oldKey) return newRoot;
+  // 余下部分从原路径截取（含前缀后的分隔符，保留原分隔符形态）。
+  const end = findPrefixEnd(p, oldRoot);
+  const rest = p.slice(end);
+  const root = newRoot.replace(/[\\/]+$/, '');
+  // 前缀后紧跟分隔符（end 已跳过分隔符）→ 补回一个；rest 以分隔符开头（异常形态）直接拼。
+  const sep = rest.startsWith('\\') || rest.startsWith('/') ? '' : '\\';
+  return root + sep + rest;
+}
+
+/** 在原路径上定位「oldRoot 前缀结束」的下标（含尾分隔符）。
+ *  逐字符按比较键语义扫描，兼容大小写与正反斜杠混用。 */
+function findPrefixEnd(p: string, oldRoot: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < p.length && j < oldRoot.length) {
+    const a = p[i]!;
+    const b = oldRoot[j]!;
+    const same =
+      a === b ||
+      (a === '\\' && b === '/') ||
+      (a === '/' && b === '\\') ||
+      (process.platform === 'win32' && a.toLowerCase() === b.toLowerCase());
+    if (!same) break;
+    i += 1;
+    j += 1;
+  }
+  // 跳过紧接着的路径分隔符（前缀后的 \ 或 /）。
+  while (i < p.length && (p[i] === '\\' || p[i] === '/')) i += 1;
+  return i;
+}
+
+/** 批量改写字符串数组；返回新数组（任一命中）或原引用（全部未命中）。 */
+function rebaseList(list: string[] | undefined, oldRoot: string, newRoot: string): { changed: boolean; list: string[] | undefined } {
+  if (!list?.length) return { changed: false, list };
+  let changed = false;
+  const next = list.map((p) => {
+    const r = rebasePath(p, oldRoot, newRoot);
+    if (r !== p) changed = true;
+    return r;
+  });
+  return { changed, list: changed ? next : list };
+}
+
+/** 正文里魔法贴标记 `名(旧路径)` 的路径段同步改写：只在对应 attachment
+ *  实际命中前缀时做字面量替换，防误伤正文普通文本。 */
+function rebaseTextMarkers(text: string, attachments: string[] | undefined, oldRoot: string, newRoot: string): { changed: boolean; text: string } {
+  if (!text) return { changed: false, text };
+  let out = text;
+  let changed = false;
+  for (const p of attachments ?? []) {
+    const r = rebasePath(p, oldRoot, newRoot);
+    if (r !== p && out.includes(p)) {
+      out = out.split(p).join(r);
+      changed = true;
+    }
+  }
+  return { changed, text: out };
+}
+
+/** messages/<id>.json（含 *.undo-bak.json 全量备份，结构同款）：改写 user 消息
+ *  attachments[]、selections[]（CodeSelection.path / TerminalSelection.cwd）
+ *  与 text 里魔法贴标记的路径段。非数组输入原样返回。 */
+export function rebaseMessages(
+  msgs: unknown,
+  oldRoot: string,
+  newRoot: string,
+): { changed: boolean; msgs: UnifiedMessage[] } {
+  if (!Array.isArray(msgs)) return { changed: false, msgs: msgs as UnifiedMessage[] };
+  let changed = false;
+  const next = msgs.map((m) => {
+    if (!m || typeof m !== 'object' || (m as { kind?: unknown }).kind !== 'user') return m;
+    const u = m as UnifiedMessage & { attachments?: string[]; selections?: unknown[]; text?: string };
+    const att = rebaseList(u.attachments, oldRoot, newRoot);
+    let msgChanged = att.changed;
+    const out: Record<string, unknown> = { ...u };
+    if (att.changed) out.attachments = att.list;
+    // selections 三型：CodeSelection.path / TerminalSelection.cwd；AnnotationSelection 无路径。
+    if (Array.isArray(u.selections)) {
+      const sels = u.selections.map((s) => {
+        if (!s || typeof s !== 'object') return s;
+        const sel = s as Record<string, unknown>;
+        if (typeof sel.path === 'string') {
+          const r = rebasePath(sel.path, oldRoot, newRoot);
+          if (r !== sel.path) {
+            msgChanged = true;
+            return { ...sel, path: r };
+          }
+        }
+        if (typeof sel.cwd === 'string') {
+          const r = rebasePath(sel.cwd, oldRoot, newRoot);
+          if (r !== sel.cwd) {
+            msgChanged = true;
+            return { ...sel, cwd: r };
+          }
+        }
+        return sel;
+      });
+      if (msgChanged || sels !== u.selections) out.selections = sels;
+    }
+    if (typeof u.text === 'string') {
+      const t = rebaseTextMarkers(u.text, u.attachments, oldRoot, newRoot);
+      if (t.changed) {
+        out.text = t.text;
+        msgChanged = true;
+      }
+    }
+    if (!msgChanged) return m;
+    changed = true;
+    return out;
+  });
+  return { changed, msgs: changed ? (next as UnifiedMessage[]) : (msgs as UnifiedMessage[]) };
+}
+
+/** sessions.json：SessionMeta.cwd / workspaceRoots[] 命中前缀才改写。 */
+export function rebaseSessionMetas(
+  metas: unknown,
+  oldRoot: string,
+  newRoot: string,
+): { changed: boolean; metas: SessionMeta[] } {
+  if (!Array.isArray(metas)) return { changed: false, metas: metas as SessionMeta[] };
+  let changed = false;
+  const next = metas.map((m) => {
+    if (!m || typeof m !== 'object') return m;
+    const meta = m as Record<string, unknown>;
+    const out: Record<string, unknown> = { ...meta };
+    let hit = false;
+    if (typeof meta.cwd === 'string') {
+      const r = rebasePath(meta.cwd, oldRoot, newRoot);
+      if (r !== meta.cwd) {
+        out.cwd = r;
+        hit = true;
+      }
+    }
+    if (Array.isArray(meta.workspaceRoots)) {
+      const roots = rebaseList(meta.workspaceRoots as string[], oldRoot, newRoot);
+      if (roots.changed) {
+        out.workspaceRoots = roots.list;
+        hit = true;
+      }
+    }
+    if (!hit) return m;
+    changed = true;
+    return out;
+  });
+  return { changed, metas: changed ? (next as SessionMeta[]) : (metas as SessionMeta[]) };
+}
+
+/** cron-tasks.json：CronTask[].attachments[]。 */
+export function rebaseCronTasks(
+  tasks: unknown,
+  oldRoot: string,
+  newRoot: string,
+): { changed: boolean; tasks: CronTask[] } {
+  if (!Array.isArray(tasks)) return { changed: false, tasks: tasks as CronTask[] };
+  let changed = false;
+  const next = tasks.map((task) => {
+    if (!task || typeof task !== 'object') return task;
+    const t = task as Record<string, unknown>;
+    const att = rebaseList(t.attachments as string[] | undefined, oldRoot, newRoot);
+    if (!att.changed) return task;
+    changed = true;
+    return { ...t, attachments: att.list };
+  });
+  return { changed, tasks: changed ? (next as CronTask[]) : (tasks as CronTask[]) };
+}
+
+/** races.json：RaceGroup[].attachments[]。 */
+export function rebaseRaces(
+  groups: unknown,
+  oldRoot: string,
+  newRoot: string,
+): { changed: boolean; groups: RaceGroup[] } {
+  if (!Array.isArray(groups)) return { changed: false, groups: groups as RaceGroup[] };
+  let changed = false;
+  const next = groups.map((g) => {
+    if (!g || typeof g !== 'object') return g;
+    const grp = g as Record<string, unknown>;
+    const att = rebaseList(grp.attachments as string[] | undefined, oldRoot, newRoot);
+    if (!att.changed) return g;
+    changed = true;
+    return { ...grp, attachments: att.list };
+  });
+  return { changed, groups: changed ? (next as RaceGroup[]) : (groups as RaceGroup[]) };
+}
+
+/** outbox.json：Record<sessionId, QueuedMessage[]>，每条 attachments[]/selections[]。 */
+export function rebaseOutbox(
+  outbox: unknown,
+  oldRoot: string,
+  newRoot: string,
+): { changed: boolean; outbox: Record<string, QueuedMessage[]> } {
+  if (!outbox || typeof outbox !== 'object' || Array.isArray(outbox)) {
+    return { changed: false, outbox: outbox as Record<string, QueuedMessage[]> };
+  }
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [sessionId, queue] of Object.entries(outbox as Record<string, unknown>)) {
+    if (!Array.isArray(queue)) {
+      next[sessionId] = queue;
+      continue;
+    }
+    let queueChanged = false;
+    const newQueue = queue.map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const q = item as Record<string, unknown>;
+      const out: Record<string, unknown> = { ...q };
+      let hit = false;
+      const att = rebaseList(q.attachments as string[] | undefined, oldRoot, newRoot);
+      if (att.changed) {
+        out.attachments = att.list;
+        hit = true;
+      }
+      if (Array.isArray(q.selections)) {
+        const sels = q.selections.map((s) => {
+          if (!s || typeof s !== 'object') return s;
+          const sel = s as Record<string, unknown>;
+          if (typeof sel.path === 'string') {
+            const r = rebasePath(sel.path, oldRoot, newRoot);
+            if (r !== sel.path) {
+              hit = true;
+              return { ...sel, path: r };
+            }
+          }
+          if (typeof sel.cwd === 'string') {
+            const r = rebasePath(sel.cwd, oldRoot, newRoot);
+            if (r !== sel.cwd) {
+              hit = true;
+              return { ...sel, cwd: r };
+            }
+          }
+          return sel;
+        });
+        if (hit) out.selections = sels;
+      }
+      if (!hit) return item;
+      queueChanged = true;
+      return out;
+    });
+    next[sessionId] = queueChanged ? newQueue : queue;
+    if (queueChanged) changed = true;
+  }
+  return {
+    changed,
+    outbox: changed ? (next as Record<string, QueuedMessage[]>) : (outbox as Record<string, QueuedMessage[]>),
+  };
+}

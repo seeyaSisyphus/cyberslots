@@ -593,7 +593,7 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
 function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   // navigate 白名单草稿：输入过程不落盘，blur/Enter 时 trim + 转小写后提交（同 claudeMcpConfig 模式）。
-  const navWhitelist = (settings.browserNavWhitelist ?? []).join(', ');
+    const navWhitelist = (settings.browserUse.navWhitelist ?? []).join(', ');
   const [navDraft, setNavDraft] = useState(navWhitelist);
   useEffect(() => setNavDraft(navWhitelist), [navWhitelist]);
   // 引擎支持矩阵说明：点击置灰/警示 chip 展开原因（再点收起）。
@@ -602,8 +602,9 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
   const commitNavWhitelist = (): void => {
     const next = navDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (next.join(', ') === navWhitelist) return;
-    commit({ browserNavWhitelist: next });
+      commit({ browserUse: { ...settings.browserUse, navWhitelist: next } });
   };
+    const bu = settings.browserUse;
   return (
     <div className="space-y-7">
       <Section title={t('browserUseSection')}>
@@ -613,33 +614,57 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               <div className="text-ui font-medium">{t('browserUseLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
             </div>
-            <Toggle checked={settings.browserUse} onChange={(v) => commit({ browserUse: v })} />
+              <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseModeHint')}</div>
             <select
-              value={settings.browserUseMode === 'everyday' ? 'everyday' : settings.browserUseMode === 'builtin' ? 'builtin' : 'managed'}
-              onChange={(e) => commit({ browserUseMode: e.target.value === 'everyday' ? 'everyday' : e.target.value === 'builtin' ? 'builtin' : 'managed' })}
+                value={settings.browserUse.mode === 'everyday' ? 'everyday' : settings.browserUse.mode === 'builtin' ? 'builtin' : 'managed'}
+                onChange={(e) => commit({ browserUse: { ...settings.browserUse, mode: e.target.value === 'everyday' ? 'everyday' : e.target.value === 'builtin' ? 'builtin' : 'managed' } })}
               className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="managed">{t('browserUseModeManaged')}</option>
               <option value="everyday">{t('browserUseModeEveryday')}</option>
               <option value="builtin">{t('browserUseModeBuiltin')}</option>
             </select>
-            {settings.browserUseMode === 'builtin' && (
+              {settings.browserUse.mode === 'builtin' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeBuiltinHint')}</p>
             )}
-            {settings.browserUseMode === 'everyday' && (
+              {settings.browserUse.mode === 'everyday' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
             )}
           </div>
+            {bu.mode === 'builtin' && (
+              <>
+                <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
+                  <div>
+                    <div className="text-ui font-medium">{t('browserUseAgentTabsLabel')}</div>
+                    <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseAgentTabsHint')}</div>
+                  </div>
+                  <Toggle checked={bu.agentTabs} onChange={(v) => commit({ browserUse: { ...bu, agentTabs: v } })} />
+                </div>
+                <div className="rounded-xl border border-line px-4 py-3">
+                  <div className="text-ui font-medium">{t('browserUseDevtoolsReadPolicyLabel')}</div>
+                  <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseDevtoolsReadPolicyHint')}</div>
+                  <select
+                    value={bu.devtoolsReadPolicy}
+                    onChange={(e) => commit({ browserUse: { ...bu, devtoolsReadPolicy: e.target.value === 'session' ? 'session' : e.target.value === 'off' ? 'off' : 'ask' } })}
+                    className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+                  >
+                    <option value="ask">{t('browserUseDevtoolsReadAsk')}</option>
+                    <option value="session">{t('browserUseDevtoolsReadSession')}</option>
+                    <option value="off">{t('browserUseDevtoolsReadOff')}</option>
+                  </select>
+                </div>
+              </>
+            )}
           <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
             <div>
               <div className="text-ui font-medium">{t('browserUseWarmStartLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseWarmStartHint')}</div>
             </div>
-            <Toggle checked={settings.browserUseWarmStart} onChange={(v) => commit({ browserUseWarmStart: v })} />
+              <Toggle checked={settings.browserUse.warmStart} onChange={(v) => commit({ browserUse: { ...settings.browserUse, warmStart: v } })} />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
@@ -650,7 +675,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               onChange={(e) => setNavDraft(e.target.value)}
               onBlur={commitNavWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
             />
           </div>
           <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
@@ -755,20 +780,20 @@ function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
               value={titleGen.baseUrl}
               placeholder={t('titleGenBaseUrl')}
               onChange={(e) => patchTitleGen({ baseUrl: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
             />
             <input
               type="password"
               value={titleGen.apiKey}
               placeholder={t('titleGenApiKey')}
               onChange={(e) => patchTitleGen({ apiKey: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
             />
             <input
               value={titleGen.model}
               placeholder={t('titleGenModel')}
               onChange={(e) => patchTitleGen({ model: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
             />
           </div>
         )}
@@ -809,14 +834,14 @@ function ContextPane({ settings, commit }: PaneProps): JSX.Element {
                 value={r.match}
                 placeholder={t('contextFallbackMatch')}
                 onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, match: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
+                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
               />
               <span className="text-ink-faint">→</span>
               <input
                 value={r.to}
                 placeholder={t('contextFallbackTo')}
                 onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
+                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
               />
               <Tip content={t('remove')}>
               <button
@@ -1145,7 +1170,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
   };
 
   const grid = 'grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem_6rem_4.5rem_4.5rem_6.5rem] items-center gap-x-2';
-  const inputCls = 'w-20 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent';
+  const inputCls = 'w-20 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-soft focus:border-accent';
   const tzLabel = (tz: OffpeakTimezone): string => (tz === 'beijing' ? t('pricingTimezoneBeijing') : t('pricingTimezoneUtc'));
   const sortHead = (label: string, key: PricingSortKey, align: 'left' | 'center' | 'right' = 'right'): JSX.Element => {
     const active = sort.key === key;
@@ -1217,7 +1242,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
               value={query}
               placeholder={t('pricingSearchPlaceholder')}
               onChange={(e) => setQuery(e.target.value)}
-              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-7 pr-2.5 text-ui outline-none placeholder:text-ink-faint"
+              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-7 pr-2.5 text-ui outline-none placeholder:text-ink-soft"
             />
           </div>
           {userPricing.length > 0 && (
@@ -1569,7 +1594,7 @@ function PricingEditRow({
                   }
                   placeholder="∞"
                   title={t('pricingContextMax')}
-                  className="w-24 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent"
+                  className="w-24 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-soft focus:border-accent"
                 />
                 <span className="text-[10px] text-ink-faint">tokens</span>
                 <span className="text-[11px] text-ink-faint">{t('pricingColRateInput')}</span>
@@ -1761,7 +1786,7 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
               onChange={(e) => setDraft(patchRow(r.id, { pattern: e.target.value }))}
               onBlur={() => commitPattern(r)}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
             />
             <label className="flex cursor-pointer items-center gap-1 text-ui text-ink-soft">
               <input type="checkbox" checked={r.ops.includes('edit')} onChange={() => toggleOp(r, 'edit')} />
@@ -2603,7 +2628,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
               onBlur={() => patch({ systemPrompt: sysPromptDraft })}
               placeholder={t('engineSystemPromptPlaceholder')}
               rows={3}
-              className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-faint"
+              className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-soft"
             />
             <p className="text-[11px] leading-5 text-ink-faint">{sysPromptHint}</p>
           </div>
@@ -2946,7 +2971,7 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
           onChange={(e) => setCliDraft(e.target.value)}
           onBlur={saveCliPath}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
         />
       </div>
       {!snap.installed ? (
@@ -2974,7 +2999,7 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
               placeholder={t('clMcpPlaceholder')}
               onChange={(e) => setMcpDraft(e.target.value)}
               onBlur={() => mcpDraft !== mcpConfig && void saveSettings({ claudeMcpConfig: mcpDraft.trim() })}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
             />
           </div>
         </div>
@@ -3039,7 +3064,7 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
           onChange={(e) => setCliDraft(e.target.value)}
           onBlur={saveCliPath}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
         />
       </div>
       <div className="mb-3 flex items-center gap-2">
@@ -3050,7 +3075,7 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
           onChange={(e) => setSrcDraft(e.target.value)}
           onBlur={saveSourceDir}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
         />
       </div>
       {!snap?.installed ? (
@@ -3836,7 +3861,7 @@ function ModelVisibility({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('ocSearchModel')}
-            className="w-44 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+            className="w-44 bg-transparent text-ui outline-none placeholder:text-ink-soft"
           />
         </div>
       </div>
@@ -4181,6 +4206,23 @@ function AboutPane(): JSX.Element {
       </div>
       <div>{t('aboutText')}</div>
       <div className="font-mono text-[11.5px] text-ink-faint">v0.1.0</div>
+      {/* 重看新手引导（04-48）：重开欢迎层并强刷引擎探测（force 绕过 TTL 缓存）。
+          不预清 onboardingCompleted —— 关闭欢迎层时幂等重写已完成标记。 */}
+      <div className="pt-2">
+        <button
+          onClick={() => {
+            void useChatStore
+              .getState()
+              .refreshEngineConfigs(true)
+              .catch(() => undefined);
+            useChatStore.setState({ settingsOpen: false, onboardingOpen: true });
+          }}
+          className="flex items-center gap-1.5 rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <RotateCcw size={13} />
+          {t('onboardingReplay')}
+        </button>
+      </div>
     </div>
   );
 }
