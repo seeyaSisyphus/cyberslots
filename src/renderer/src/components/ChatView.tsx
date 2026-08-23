@@ -102,7 +102,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta?.workspaceId));
   // browser use 开关：关时浏览器 tab / rail 钮不显示；持久化的 activeTab='browser'
   // 残留由下方 activeTab 合法性 effect 兜底回退到首个可用 tab。
-  const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
+  const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   // computer use 开关：同 browser — 关时电脑 tab / rail 钮不显示。
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const panelOpen = rightPanel?.open ?? false;
@@ -764,13 +764,14 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           <QuestionPin sessionId={sessionId} scrollRef={scrollRef} />
           {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方，与 QuestionPin 同款胶囊样式） */}
           {!atBottom && (
-            <button
-              onClick={scrollToBottom}
-              title={t('scrollToBottom')}
-              className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-bg-active p-2 text-ink-soft shadow-md transition-colors hover:text-ink"
-            >
-              <ArrowDown size={14} />
-            </button>
+            <Tip content={t('scrollToBottom')}>
+              <button
+                onClick={scrollToBottom}
+                className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-bg-active p-2 text-ink-soft shadow-md transition-colors hover:text-ink"
+              >
+                <ArrowDown size={14} />
+              </button>
+            </Tip>
           )}
         </div>
 

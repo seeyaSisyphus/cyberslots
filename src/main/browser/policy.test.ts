@@ -14,14 +14,22 @@ import {
   grantKey,
   hostMatchesWhitelist,
   isAutoApproveMode,
+  isSensitiveStorageKey,
   isSensitiveTarget,
+  maskSensitiveInlineText,
+  maskSensitiveStorageValue,
+  redactErrorEntry,
+  redactHeaders,
+  redactUrlForTool,
+  stripUrlSensitive,
   summarizeArgs,
   toolDef,
   truncate,
+  validateArgs,
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-  it('二十二个原语齐备且每个都带 tier', () => {
+    it('二十八个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
       'click',
@@ -32,6 +40,11 @@ describe('工具清单与分级元数据', () => {
       'fill',
       'fill_form',
       'find',
+      'get_console',
+      'get_console_errors',
+      'get_network',
+      'get_network_errors',
+      'get_storage',
       'go_back',
       'go_forward',
       'hover',
@@ -48,10 +61,10 @@ describe('工具清单与分级元数据', () => {
       'upload_file',
       'wait_for',
     ]);
-    for (const t of BROWSER_TOOLS) expect(['read', 'navigate', 'write']).toContain(t.tier);
+      for (const t of BROWSER_TOOLS) expect(['read', 'navigate', 'inspect', 'write']).toContain(t.tier);
   });
 
-  it('分级符合方案：只读=快照/查找/截图/列表，navigate 单列，其余为写', () => {
+    it('分级符合方案：read/inspect/navigate/write 四档', () => {
     expect(toolDef('snapshot')!.tier).toBe('read');
     expect(toolDef('find')!.tier).toBe('read');
     expect(toolDef('take_screenshot')!.tier).toBe('read');
@@ -61,6 +74,9 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('hover')!.tier).toBe('read');
     expect(toolDef('wait_for')!.tier).toBe('read');
     expect(toolDef('extract_content')!.tier).toBe('read');
+      expect(toolDef('get_console_errors')!.tier).toBe('read');
+      expect(toolDef('get_network_errors')!.tier).toBe('read');
+      for (const n of ['get_console', 'get_network', 'get_storage']) expect(toolDef(n)!.tier).toBe('inspect');
     for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key', 'upload_file']) {
       expect(toolDef(n)!.tier).toBe('write');
     }
@@ -86,6 +102,14 @@ describe('工具清单与分级元数据', () => {
   });
 });
 
+  it('get_storage values=true 必须显式 keys；keys 必须为非空字符串数组', () => {
+    expect(validateArgs(toolDef('get_storage')!, { values: true })).toContain('keys');
+    expect(validateArgs(toolDef('get_storage')!, { values: true, keys: [] })).toContain('keys');
+    expect(validateArgs(toolDef('get_storage')!, { values: true, keys: ['token'] })).toBeUndefined();
+    expect(validateArgs(toolDef('get_storage')!, { keys: ['token'] })).toBeUndefined();
+  });
+
+
 describe('navigate 域名白名单', () => {
   const wl = ['example.com', '*.foo.bar'];
 
@@ -110,6 +134,38 @@ describe('出口闸口 decideGate', () => {
       expect(decideGate(toolDef(n)!, {}, []).decision).toBe('allow');
     }
   });
+
+    it('inspect 档：default/plan 审批，auto/yolo 放行', () => {
+      for (const mode of ['default', undefined] as const) {
+        expect(decideGate(toolDef('get_console')!, {}, [], mode).decision).toBe('approve');
+        expect(decideGate(toolDef('get_network')!, {}, [], mode).decision).toBe('approve');
+        expect(decideGate(toolDef('get_storage')!, {}, [], mode).decision).toBe('approve');
+      }
+      expect(decideGate(toolDef('get_console')!, {}, [], 'auto').decision).toBe('allow');
+      expect(decideGate(toolDef('get_console')!, {}, [], 'yolo').decision).toBe('allow');
+      expect(decideGate(toolDef('get_console')!, {}, [], 'auto', true).decision).toBe('approve');
+    });
+
+    it('inspect(storage values) 恒审批：不吃 auto/yolo 直通', () => {
+      for (const mode of ['default', 'auto', 'yolo', undefined] as const) {
+        expect(decideGate(toolDef('get_storage')!, { values: true }, [], mode).decision).toBe('approve');
+      }
+    });
+
+    it('inspect(network includeBody) 恒审批：不吃 auto/yolo 直通', () => {
+      for (const mode of ['default', 'auto', 'yolo', undefined] as const) {
+        expect(decideGate(toolDef('get_network')!, { includeBody: true }, [], mode).decision).toBe('approve');
+      }
+    });
+
+
+    it('write 在 auto/yolo 下由 decideGate 放行（敏感目标由执行层拉回审批）', () => {
+      expect(decideGate(toolDef('click')!, {}, [], 'default').decision).toBe('approve');
+      expect(decideGate(toolDef('click')!, {}, [], 'auto').decision).toBe('allow');
+      expect(decideGate(toolDef('click')!, {}, [], 'yolo').decision).toBe('allow');
+      expect(decideGate(toolDef('click')!, {}, [], 'auto', true).decision).toBe('approve');
+    });
+
 
   it('write 必须审批', () => {
     expect(decideGate(toolDef('fill_form')!, { fields: [{ selector: '#a', value: 'x' }] }, ['example.com']).decision).toBe('approve');
@@ -143,6 +199,45 @@ describe('敏感字段识别（password/支付）', () => {
     expect(isSensitiveTarget({ type: 'email', name: 'email' })).toBe(false);
   });
 });
+
+describe('数据出口脱敏（先于授权的硬约束）', () => {
+  it('错误摘要 URL 剥 query/hash；inspect URL 只对敏感 query 打码', () => {
+    expect(stripUrlSensitive('https://a.example/x?a=1&token=s#frag')).toBe('https://a.example/x');
+    expect(redactUrlForTool('https://a.example/x?token=s&q=1')).toContain('token=***');
+    expect(redactUrlForTool('https://a.example/x?token=s&q=1')).toContain('q=1');
+  });
+
+  it('Authorization/Cookie/Set-Cookie header 恒打码', () => {
+    expect(redactHeaders({ Authorization: 'Bearer x', Cookie: 'a=b', 'X-Trace': 'ok' })).toEqual({
+      Authorization: '***',
+      Cookie: '***',
+      'X-Trace': 'ok',
+    });
+  });
+
+  it('敏感 localStorage key 命中并掩码（保留长度 + 首四位）', () => {
+    expect(isSensitiveStorageKey('accessToken')).toBe(true);
+    expect(isSensitiveStorageKey('user_name')).toBe(false);
+    expect(maskSensitiveStorageValue('sessionKey', 'abcdefghij')).toBe('abcd******');
+  });
+
+  it('错误条目出口截断并剥 URL 敏感信息', () => {
+    const s = redactErrorEntry('boom https://a.example/x?token=s&q=1');
+    expect(s).not.toContain('token=s');
+    expect(s).toContain('https://a.example/x');
+    expect(s.length).toBeLessThanOrEqual(500);
+  });
+
+  it('行内 token/auth/secret/session/key 等敏感值按长度+首四位打码', () => {
+    const s = maskSensitiveInlineText('error token=abcdefghij session: xyzw123 Bearer ABCDEFGH');
+    expect(s).toContain('token=abcd******');
+    expect(s).toContain('session: xyzw***');
+    expect(s).toContain('Bearer ABCD****');
+    expect(s).not.toContain('abcdefghij');
+  });
+
+});
+
 
 describe('摘要防泄漏与预算', () => {
   it('fill 摘要只带字符数，绝不携带输入内容', () => {
@@ -210,11 +305,19 @@ describe('本会话允许：记忆键 grantKey', () => {
     expect(grantKey('s1', toolDef('navigate_page')!, { url: 'https://sub.example.com:8443/' })).toBe('s1|nav:sub.example.com');
   });
 
-  it('非法 URL / read 工具不可归键（永不记忆，逐次审批）', () => {
-    expect(grantKey('s1', toolDef('navigate_page')!, { url: 'not-a-url' })).toBeUndefined();
-    expect(grantKey('s1', toolDef('navigate_page')!, {})).toBeUndefined();
-    expect(grantKey('s1', toolDef('snapshot')!, {})).toBeUndefined();
-  });
+    it('inspect 按 `${sessionId}|inspect:${tool}:${host}` 精确归键；values/includeBody 不可归键', () => {
+      expect(grantKey('s1', toolDef('get_console')!, {}, 'Example.COM')).toBe('s1|inspect:get_console:example.com');
+      expect(grantKey('s1', toolDef('get_network')!, {}, 'api.example.com')).toBe('s1|inspect:get_network:api.example.com');
+      expect(grantKey('s1', toolDef('get_storage')!, { values: true, keys: ['token'] }, 'a.example.com')).toBeUndefined();
+      expect(grantKey('s1', toolDef('get_network')!, { includeBody: true }, 'a.example.com')).toBeUndefined();
+      expect(grantKey('s1', toolDef('get_console')!, {})).toBeUndefined();
+    });
+
+    it('非法 URL / read 工具不可归键（永不记忆，逐次审批）', () => {
+      expect(grantKey('s1', toolDef('navigate_page')!, { url: 'not-a-url' })).toBeUndefined();
+      expect(grantKey('s1', toolDef('navigate_page')!, {})).toBeUndefined();
+      expect(grantKey('s1', toolDef('snapshot')!, {})).toBeUndefined();
+    });
 });
 
 describe('免审批档判定 isAutoApproveMode', () => {

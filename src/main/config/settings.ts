@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, VisionTarget, WindowBounds } from '@shared/types';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
@@ -17,7 +17,7 @@ import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { log } from '../log/logger';
 
-const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude'];
+const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh'];
 
 /** 引擎顺序消毒：剔非法 id + 去重 + 把缺失引擎补到末尾（新版本
  *  加引擎后老配置自动补全，不会掉项）。 */
@@ -278,6 +278,47 @@ function sanitizeBrowserSettings(raw: unknown): WebBrowserSettings {
   };
 }
 
+/** browser use 设置组消毒。兼容旧版扁平字段（browserUse: boolean /
+ *  browserUseMode / browserUseWarmStart / browserNavWhitelist）迁移。 */
+function sanitizeBrowserUseSettings(
+  raw: unknown,
+  legacy: { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown },
+): BrowserUseSettings {
+  const d = DEFAULTS.browserUse;
+  if (typeof raw === 'boolean') {
+    const legacyMode = legacy.browserUseMode === 'everyday' ? 'everyday' : legacy.browserUseMode === 'builtin' ? 'builtin' : d.mode;
+    const legacyWarm = typeof legacy.browserUseWarmStart === 'boolean' ? legacy.browserUseWarmStart : d.warmStart;
+    const legacyNav = Array.isArray(legacy.browserNavWhitelist)
+      ? legacy.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
+      : d.navWhitelist;
+    return { ...d, enabled: raw, mode: legacyMode, warmStart: legacyWarm, navWhitelist: legacyNav };
+  }
+  const s = (raw && typeof raw === 'object' ? raw : {}) as Partial<BrowserUseSettings> & {
+    enabled?: unknown;
+    mode?: unknown;
+    warmStart?: unknown;
+    navWhitelist?: unknown;
+    agentTabs?: unknown;
+    devtoolsReadPolicy?: unknown;
+  };
+  const legacyEnabled = typeof legacy.browserUse === 'boolean' ? legacy.browserUse : undefined;
+  const mode = s.mode === 'everyday' ? 'everyday' : s.mode === 'builtin' ? 'builtin' : s.mode === 'managed' ? 'managed'
+    : legacy.browserUseMode === 'everyday' ? 'everyday' : legacy.browserUseMode === 'builtin' ? 'builtin' : d.mode;
+  const warmStart = typeof s.warmStart === 'boolean' ? s.warmStart
+    : typeof legacy.browserUseWarmStart === 'boolean' ? legacy.browserUseWarmStart : d.warmStart;
+  const navRaw = Array.isArray(s.navWhitelist) ? s.navWhitelist : legacy.browserNavWhitelist;
+  return {
+    enabled: typeof s.enabled === 'boolean' ? s.enabled : legacyEnabled ?? d.enabled,
+    mode,
+    warmStart,
+    navWhitelist: Array.isArray(navRaw)
+      ? navRaw.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
+      : d.navWhitelist,
+    agentTabs: typeof s.agentTabs === 'boolean' ? s.agentTabs : d.agentTabs,
+    devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : d.devtoolsReadPolicy,
+  };
+}
+
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
   language: 'zh',
@@ -301,10 +342,18 @@ const DEFAULTS: AppSettings = {
   engineOrder: [...ENGINE_IDS],
   engineTurnTimeoutMin: 30,
   kimiPreferKap: true,
+  dshEnabled: false,
+  dshCliPath: '',
+  dshSourceDir: '',
   workspaceAutoTrust: false,
-  browserUse: false,
-  browserUseMode: 'managed',
-  browserUseWarmStart: true,
+  browserUse: {
+    enabled: false,
+    mode: 'managed',
+    warmStart: true,
+    navWhitelist: [],
+    agentTabs: false,
+    devtoolsReadPolicy: 'ask',
+  },
   computerUse: false,
   computerUseMode: 'foreground',
   pet: 'overlay',
@@ -314,7 +363,6 @@ const DEFAULTS: AppSettings = {
     opencodePdf: 'auto',
     overrides: [],
   },
-  browserNavWhitelist: [],
   browser: {
     urlOpenPreference: 'ask',
     partitionScope: 'project',
@@ -376,6 +424,7 @@ const DEFAULTS: AppSettings = {
   notifyCenter: false,
   agentStatus: false,
   terminalScrollback: false,
+  onboardingCompleted: false,
   logRetentionDays: 14,
   codeCollapseThreshold: 20,
   panelDefaultWidth: 800,
@@ -530,22 +579,20 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     engineOrder: sanitizeEngineOrder(s.engineOrder),
     claudeMcpConfig: typeof s.claudeMcpConfig === 'string' ? s.claudeMcpConfig : DEFAULTS.claudeMcpConfig,
     claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
+    dshEnabled: typeof s.dshEnabled === 'boolean' ? s.dshEnabled : DEFAULTS.dshEnabled,
+    dshCliPath: typeof s.dshCliPath === 'string' ? s.dshCliPath : DEFAULTS.dshCliPath,
+    dshSourceDir: typeof s.dshSourceDir === 'string' ? s.dshSourceDir : DEFAULTS.dshSourceDir,
     // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
     engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
     kimiPreferKap: typeof s.kimiPreferKap === 'boolean' ? s.kimiPreferKap : DEFAULTS.kimiPreferKap,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
-    browserUse: typeof s.browserUse === 'boolean' ? s.browserUse : DEFAULTS.browserUse,
-    browserUseMode: s.browserUseMode === 'everyday' ? 'everyday' : s.browserUseMode === 'builtin' ? 'builtin' : DEFAULTS.browserUseMode,
-    browserUseWarmStart: typeof s.browserUseWarmStart === 'boolean' ? s.browserUseWarmStart : DEFAULTS.browserUseWarmStart,
+    browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
     computerUseMode: s.computerUseMode === 'background' ? 'background' : DEFAULTS.computerUseMode,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
     vision: sanitizeVision(s.vision),
     documentAttachments: sanitizeDocumentAttachments(s.documentAttachments),
-    browserNavWhitelist: Array.isArray(s.browserNavWhitelist)
-      ? s.browserNavWhitelist.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
-      : [],
     browser: sanitizeBrowserSettings(s.browser),
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
     mcpServers: sanitizeMcpServers(s.mcpServers),
@@ -584,6 +631,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     agentStatus: typeof s.agentStatus === 'boolean' ? s.agentStatus : DEFAULTS.agentStatus,
     terminalScrollback:
       typeof s.terminalScrollback === 'boolean' ? s.terminalScrollback : DEFAULTS.terminalScrollback,
+    onboardingCompleted:
+      typeof s.onboardingCompleted === 'boolean' ? s.onboardingCompleted : DEFAULTS.onboardingCompleted,
     logRetentionDays: retentionDays(s.logRetentionDays),
     codeCollapseThreshold:
       typeof s.codeCollapseThreshold === 'number' && Number.isFinite(s.codeCollapseThreshold)
@@ -641,6 +690,7 @@ export class SettingsStore {
     if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
     if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
+    if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;
@@ -657,3 +707,4 @@ export class SettingsStore {
     writeFileSync(this.file, JSON.stringify(settings, null, 2), 'utf8');
   }
 }
+

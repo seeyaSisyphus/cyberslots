@@ -18,6 +18,7 @@ import { changesSignature } from './changesVisibility';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { Tip } from './Tip';
 
 export default function ChangesBar({ sessionId, entries }: { sessionId: string; entries: SessionChangeEntry[] }): JSX.Element {
   const t = useT();
@@ -32,8 +33,8 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
   const statCh = changeStatCh([...tracked, { adds, dels }]);
 
   return (
-    <div className="group border-b border-line bg-bg-panel/70">
-      <div className="flex items-center py-1.5 pr-3">
+    <div className="group border-b border-line bg-bg-panel">
+      <div className="relative flex items-center py-1.5 pr-8">
         <button
           onClick={() => setOpen(!open)}
           className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition"
@@ -43,17 +44,18 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
           <span className="flex-1" />
           <DiffStat adds={adds} dels={dels} ch={statCh} />
         </button>
-        <button
-          onClick={() => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries))}
-          title={t('changesDismissHint')}
-          aria-label={t('changesDismissHint')}
-          className="grid h-6 w-6 shrink-0 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-        >
-          <X size={12} />
-        </button>
+        <Tip content={t('changesDismissHint')}>
+          <button
+            onClick={() => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries))}
+            aria-label={t('changesDismissHint')}
+            className="absolute right-1 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+          >
+            <X size={12} />
+          </button>
+        </Tip>
       </div>
       <CollapsibleGroup expanded={open}>
-        <ul className="max-h-44 space-y-1 overflow-y-auto px-3 pb-2 pt-0.5">
+        <ul className="no-scrollbar max-h-44 space-y-1 overflow-y-auto pl-3 pr-8 pb-2 pt-0.5">
           {entries.map((e) => {
             const untracked = e.tracked === false;
             return (
@@ -62,15 +64,16 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
                   // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
                   <>
                     <FileLabel path={e.path} name={e.name} root={cwd} faint />
-                    <span title={t('wsUntrackedFileTitle')} className="shrink-0 self-center text-ink-faint">
-                      <Info size={12} />
-                    </span>
+                    <Tip content={t('wsUntrackedFileTitle')}>
+                      <span className="shrink-0 self-center text-ink-faint">
+                        <Info size={12} />
+                      </span>
+                    </Tip>
                   </>
                 ) : (
-                  <>
+                  <Tip content={e.path}>
                     <button
                       onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
-                      title={e.path}
                       className="flex min-w-0 flex-1 items-baseline gap-2 text-left"
                     >
                       <FileLabel path={e.path} name={e.name} root={cwd} />
@@ -79,10 +82,7 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
                       )}
                       <DiffStat adds={e.adds} dels={e.dels} ch={statCh} />
                     </button>
-                    {/* 与表头 × 关闭钮同宽（w-6）的不可见占位（-ml-2 抵掉 li 的 gap-2）：
-                        行统计右缘 = px-3 + 占位 = 表头统计右缘 = pr-3 + ×，二者同 x。 */}
-                    <span aria-hidden="true" className="-ml-2 w-6 shrink-0" />
-                  </>
+                  </Tip>
                 )}
               </li>
             );

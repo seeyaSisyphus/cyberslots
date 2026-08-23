@@ -2,18 +2,19 @@
  * SelectionChip —— 「添加到对话」选区引用的统一卡片外观。
  * Composer（可移除）与历史气泡（只读）共用。
  *
- * 卡片只是句柄：类型徽标 + 文件名 + 行号/行数范围；真正的 payload
+ * 代码/终端选区是句柄：类型徽标 + 文件名 + 行号/行数范围；真正的 payload
  * （代码快照 + 绝对路径，或终端输出快照 + cwd）藏在 sel 里。
- * 点击卡片展开快照预览浮层（opencode/VS Code 悬停预览同款：
- * 卡片背后的内容对用户可检查）。
+ * 页面批注没有快照/行号，展示为 🔖 + 指令摘要（来源 URL 放 tooltip）。
+ * 点击代码/终端卡片展开快照预览浮层（opencode/VS Code 悬停预览同款）。
  */
 
 import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 
-import type { ChatSelection } from '@shared/types';
-import { isTerminalSelection, MAX_SELECTION_CHARS, selectionLineCount, selectionRangeLabel } from '../selections';
+import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
+import { isAnnotationSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionLineCount, selectionRangeLabel } from '../selections';
 import { useT } from '../i18n';
+import { Tip } from './Tip';
 
 interface Props {
   sel: ChatSelection;
@@ -22,6 +23,53 @@ interface Props {
 }
 
 export default function SelectionChip({ sel, onRemove }: Props): JSX.Element {
+  if (isAnnotationSelection(sel)) {
+    return <AnnotationChip sel={sel} onRemove={onRemove} />;
+  }
+  return <CodeOrTerminalChip sel={sel} onRemove={onRemove} />;
+}
+
+function AnnotationChip({
+  sel,
+  onRemove,
+}: {
+  sel: AnnotationSelection;
+  onRemove?: () => void;
+}): JSX.Element {
+  const t = useT();
+  const label = t('annChipLabel', { text: sel.instruction });
+  return (
+    <span className="relative">
+      <Tip content={`${label} — ${sel.url}`}>
+        <span
+          className="inline-flex max-w-64 cursor-default items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1.5 text-[11.5px] leading-none"
+        >
+        <span className="shrink-0 text-[10px] leading-none text-accent">🔖</span>
+        <span className="min-w-0 truncate font-medium leading-[1.2] text-ink">{label}</span>
+        {onRemove && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemove();
+            }}
+            className="shrink-0 rounded-md text-ink-faint transition hover:text-ink"
+          >
+            <X size={11} />
+          </button>
+        )}
+      </span>
+      </Tip>
+    </span>
+  );
+}
+
+function CodeOrTerminalChip({
+  sel,
+  onRemove,
+}: {
+  sel: CodeSelection | TerminalSelection;
+  onRemove?: () => void;
+}): JSX.Element {
   const t = useT();
   const isTerm = isTerminalSelection(sel);
   const lineCount = selectionLineCount(sel);
@@ -32,16 +80,27 @@ export default function SelectionChip({ sel, onRemove }: Props): JSX.Element {
   const willTruncate = sel.text.length > MAX_SELECTION_CHARS;
   return (
     <span className="relative">
-      <span
-        role="button"
-        tabIndex={0}
-        title={`${sourcePath}\n${isTerm ? `${t('termSel')} · ` : ''}${t('selLineCount', { n: lineCount })}${willTruncate ? `\n${t('selTruncateNote')}` : ''}`}
-        onClick={() => setPreview((v) => !v)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') setPreview((v) => !v);
-        }}
-        className="inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1.5 text-[11.5px] leading-none transition hover:bg-bg-hover"
+      <Tip
+        content={
+          <>
+            <div className="font-mono">{sourcePath}</div>
+            <div>
+              {isTerm ? `${t('termSel')} · ` : ''}
+              {t('selLineCount', { n: lineCount })}
+            </div>
+            {willTruncate && <div className="text-warn">{t('selTruncateNote')}</div>}
+          </>
+        }
       >
+        <span
+          role="button"
+          tabIndex={0}
+          onClick={() => setPreview((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') setPreview((v) => !v);
+          }}
+          className="inline-flex max-w-64 cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-bg-panel px-2 py-1.5 text-[11.5px] leading-none transition hover:bg-bg-hover"
+        >
         {isTerm ? (
           <span className="shrink-0 font-mono text-[10px] font-semibold uppercase leading-none text-accent">{t('termSel')}</span>
         ) : (
@@ -63,6 +122,7 @@ export default function SelectionChip({ sel, onRemove }: Props): JSX.Element {
           </button>
         )}
       </span>
+      </Tip>
       {preview && <SelectionPreview sel={sel} onClose={() => setPreview(false)} />}
     </span>
   );
@@ -70,7 +130,13 @@ export default function SelectionChip({ sel, onRemove }: Props): JSX.Element {
 
 /** 快照预览浮层：带行号的只读文本（不高亮，速度优先）；
  *  点外侧/Escape 关闭。 */
-function SelectionPreview({ sel, onClose }: { sel: ChatSelection; onClose: () => void }): JSX.Element {
+function SelectionPreview({
+  sel,
+  onClose,
+}: {
+  sel: CodeSelection | TerminalSelection;
+  onClose: () => void;
+}): JSX.Element {
   const t = useT();
   const isTerm = isTerminalSelection(sel);
   const lines = useMemo(() => {

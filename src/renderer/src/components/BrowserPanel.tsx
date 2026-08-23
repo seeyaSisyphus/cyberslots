@@ -8,12 +8,14 @@
 
 import { useState } from 'react';
 
-import { Globe, Info } from 'lucide-react';
+import { ArrowDown, Globe, Info } from 'lucide-react';
 
 import type { BrowserActionRecord, BrowserPanelState } from '@shared/types';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 import { useChatStore } from '../store/chatStore';
 import { useT, type MsgKey, type TParams } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
+import { Tip } from './Tip';
 
 /** 状态文案 i18n 键与状态点配色（off 灰 / starting 黄脉冲 / running 绿 / error 红）。 */
 const STATUS_KEY: Record<BrowserPanelState['status'], MsgKey> = {
@@ -56,6 +58,8 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
   const sessions = useChatStore((s) => s.sessions);
   // 服务是全局单例、历史跨会话共享：默认只显示当前会话触发的动作，可切「全部」。
   const [showAll, setShowAll] = useState(false);
+  // 动作流自动贴底（同对话区）：新记录到达时跟随滚底，用户上滚即停；切范围/会话复位。
+  const stick = useStickToBottom(state.actions, `${showAll}|${activeSessionId}`);
   const starting = state.status === 'starting';
   const visibleActions = showAll
     ? state.actions
@@ -150,7 +154,7 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
         </div>
       )}
 
-      {/* 动作历史：新→旧，占满剩余高度滚动（行样式对齐工作区 Files 面板小字） */}
+      {/* 动作历史：旧→新（最新在底部），自动贴底跟随（行样式对齐工作区 Files 面板小字） */}
       <div className="mt-2 flex min-h-0 flex-1 flex-col border-t border-line">
         {/* 范围开关：默认本会话；有跨会话记录时才需要切（无记录时隐藏避免噪音） */}
         {state.actions.length > 0 && (
@@ -172,10 +176,25 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
         {visibleActions.length === 0 ? (
           <div className="px-3 py-6 text-center text-[12px] text-ink-faint">{t('browserNoActions')}</div>
         ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto py-1">
-            {[...visibleActions].reverse().map((a) => (
-              <ActionRow key={a.id} action={a} t={t} />
-            ))}
+          <div className="relative min-h-0 flex-1">
+            <div ref={stick.scrollRef} onScroll={stick.onScroll} className="h-full overflow-y-auto py-1">
+              <div ref={stick.contentRef} className="flex flex-col">
+                {visibleActions.map((a) => (
+                  <ActionRow key={a.id} action={a} t={t} />
+                ))}
+              </div>
+            </div>
+            {/* 离底时悬浮在列表底缘中央的「回到底部」（与对话区同款胶囊样式） */}
+            {!stick.atBottom && (
+              <Tip content={t('scrollToBottom')}>
+                <button
+                  onClick={stick.scrollToBottom}
+                  className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-bg-active p-2 text-ink-soft shadow-md transition-colors hover:text-ink"
+                >
+                  <ArrowDown size={14} />
+                </button>
+              </Tip>
+            )}
           </div>
         )}
       </div>

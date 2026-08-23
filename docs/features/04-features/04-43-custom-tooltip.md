@@ -39,6 +39,18 @@
   - **`confirmTitle` / `windowTitle` / `tooltipText`** 等其他 prop 名 —— 不属于本模块范围；
   - **拖拽手柄**（`WebDebugDrawer.tsx` 顶部 `cursor-ns-resize`）—— 拖动手柄保留原生 title（拖动期与原生 hover 行为一致，避免 portal 浮层干扰拖拽手感）。
 
+
+## 2026-08-23 原生 title 推广收口（5 个文件 7 处替换）
+
+- **背景**：[§4.43](#组件形态与-api) 落地后全应用已覆盖 ≈ 30 个文件 ~100 处，但仍有 7 处散落原生 `title=` —— 审计 + 全量 `grep title=` 实测定位：
+  - **`src/renderer/src/components/BrowserPanel.tsx` 188 行 `scrollToBottom` 按钮**：原 `title="..."` 替换为 `<Tip content="...">`，导入同步去重（重复 Tip 行已合并）。
+  - **`src/renderer/src/components/ComputerPanel.tsx` 166 行 `scrollToBottom` 按钮**：同款，导入同步去重。
+  - **`src/renderer/src/components/ChatView.tsx` 767 行 `scrollToBottom` 按钮**：同款，Tip 导入早已就绪（54 行），无需新增。
+  - **`src/renderer/src/components/ChangesBar.tsx` 三处**：① 48 行 dismiss 按钮（`title` → `<Tip>`，`aria-label` 保留以满足可访问性）② 65 行 untracked Info `<span>`（纯图标，外层 `<span>` 包裹挂 Tip）③ 72 行 tracked 按钮 `<Tip content={e.path}>`（路径直接走 content）。同步补 `CollapsibleGroup` 导入（审计发现历史丢失）。
+  - **`src/renderer/src/components/SelectionChip.tsx` 两处**：① AnnotationChip 42 行 `<Tip content={\`${label} — ${sel.url}\`}>` 单字符串 content ② CodeOrTerminalChip 84 行多行 title 转 **ReactNode** —— 原 title 拼接「路径 + 行数 + 截断警告」三段以 `\n` 分隔，AGENTS.md「Tip 不做 pre-line 处理、换行会被折叠成空格」故改用 ReactNode 渲染 `<div className="font-mono">{sourcePath}</div>` + 行数 div + truncate warn div。同步补 `useT` / `../selections` 导入（编辑时重 PUT 覆盖缺失）。
+- **设计要点**：多行内容一律 ReactNode —— `<Tip content={string}>` 与 `<Tip content={<div>...</div>}>` 共存于 §4.43「content 支持 string | ReactNode」定义，本次推广是首次大规模在生产组件中落地 ReactNode 形态。
+- **验证**：`npm run typecheck` 双配置通过、`npx vitest run` 全量 1074/1074 通过（policy.test 排序修复 + 6 项审计修复一并落回归）。
+
 ## 触发范围收口（设计决策）
 
 - **触发元素必须单一意图**：trigger 元素 = 单一可 hover 目标；同一元素承载「按钮 + 浮层」两套交互时，Tip 应只包裹真正需要悬浮提示的部分，**不裹整行**——否则「点 A 按钮」也会弹「B 元素」的 tip，串台。
