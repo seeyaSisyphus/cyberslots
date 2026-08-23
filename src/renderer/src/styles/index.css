@@ -571,18 +571,21 @@ input[type='number']::-webkit-inner-spin-button {
   color: transparent;
   -webkit-text-fill-color: transparent;
   pointer-events: none;
-  /* 窄光点扫过：非透明区 18% × 220% tile ≈ 40% 文字宽，接近 claude code
+  /* 窄光点扫过：非透明区 16% × 220% tile ≈ 35% 文字宽，接近 claude code
    * 的 3 列字符光点；100deg 的斜切会让短文本光带宽而糊，改横向 90deg。
    * 文字层单独用 activity-shimmer-slide，保证光点从两侧离屏进出场；
-   * shimmer-slide 仍供 card/tool 的 background-size:200% 扫描线共用。 */
+   * shimmer-slide 仍供 card/tool 的 background-size:200% 扫描线共用。
+   * 节奏按同类实现
+   * 列离屏行程，"Thinking" 一轮 ≈6s、扫过本体 ~2.6s）：3.6s 周期 = 光带
+   * 扫过文字 ~2.3s（比 CC 略快）+ 离屏空档 ~1.3s（比 CC 短，保留连贯感）。 */
   background: linear-gradient(90deg,
-      transparent 41%,
+      transparent 42%,
       var(--shimmer-hi) 50%,
-      transparent 59%);
+      transparent 58%);
   background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  animation: activity-shimmer-slide 1.8s linear infinite;
+  animation: activity-shimmer-slide 3.6s linear infinite;
 }
 
 @keyframes activity-shimmer-slide {
