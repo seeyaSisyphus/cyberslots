@@ -103,7 +103,7 @@ function RacerArtifact({
 
       {/* 📋 Plan 文档（markdown 预览，可下载）：fill 下占满弹性高度；
           min-h-9 兜底——空间紧张时标题栏不被反驳区挤没（溢出即重叠） */}
-      <div className={`rounded-xl border border-line bg-bg-panel/70 ${fill && planOpen ? 'flex min-h-9 flex-1 flex-col' : ''}`}>
+      <div className={`rounded-xl border border-line bg-bg-panel ${fill && planOpen ? 'flex min-h-9 flex-1 flex-col' : ''}`}>
         <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-3 py-1.5">
           <button
             onClick={() => setPlanOpen(!planOpen)}
@@ -148,7 +148,7 @@ function RacerArtifact({
       {/* ⚔ 反驳 / 🤝 吸纳 / 🛡 辩护（同一回合产物，默认收起）。
           fill 下展开时是可压缩弹性区（内容内滚，36vh 仅为上限），
           空间紧张时自身收缩让位 —— 不再把上方「方案文档」标题栏挤出重叠。 */}
-      <div className={`rounded-xl border border-line bg-bg-panel/70 ${fill && rebutOpen ? 'flex max-h-[36vh] min-h-9 flex-col' : ''}`}>
+      <div className={`rounded-xl border border-line bg-bg-panel ${fill && rebutOpen ? 'flex max-h-[36vh] min-h-9 flex-col' : ''}`}>
         <div className="flex shrink-0 items-center gap-1.5 px-3 py-1.5">
           <button
             onClick={() => setRebutOpen(!rebutOpen)}

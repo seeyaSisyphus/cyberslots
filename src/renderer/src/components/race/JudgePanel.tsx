@@ -38,7 +38,7 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
   if (readOnly) {
     if (race.finalPlan) return <ReviewStep race={race} readOnly />;
     return (
-      <div className="mx-auto w-full max-w-2xl rounded-2xl border border-line bg-bg-panel/70 p-5 text-center text-[12px] text-ink-faint">
+      <div className="mx-auto w-full max-w-2xl rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
         {t('raceJudgeNoFinal')}
       </div>
     );
@@ -108,7 +108,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   }, [preJudgePreview]);
   if (preJudgeActive && isPreJudging) {
     return (
-      <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel/70 py-6">
+      <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
         <BrandHero size={48} />
         <span className="text-[12.5px] text-ink-soft">{t('racePreJudgeReviewing')}</span>
         {preJudgePreview && (
@@ -133,7 +133,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   // auto 模式下 banner 为只读（不可采纳/忽略，AI 已自动采纳）。
   const isAutoMode = race.preJudgeMode === 'auto';
   return (
-    <div className="mx-auto min-h-0 w-full max-w-2xl overflow-y-auto rounded-2xl border border-line bg-bg-panel/70 p-5">
+    <div className="mx-auto min-h-0 w-full max-w-2xl overflow-y-auto rounded-2xl border border-line bg-bg-panel p-5">
       <div className="mb-1 flex items-baseline gap-2 text-[14px] font-semibold">
         {t('raceAdoptTitle')}
         {judge && (
@@ -212,7 +212,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
         value={comment}
         onChange={(e) => setComment(e.target.value)}
         placeholder={t('raceAdoptCommentPlaceholder')}
-        className="mb-3 min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+        className="mb-3 min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
       />
       <div className="flex items-center justify-between">
         <div className="flex gap-2">
@@ -275,7 +275,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           重新出方案（rework）期间隐藏——新方案将 v+1 整体覆盖，旧内容
           此时已过期，留着只会误导（批注修订 revise 是增量改，保留作基准）。 */}
       {pending !== 'rework' && (
-      <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel/70 p-5">
+      <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-5">
         <div className="mb-2 flex shrink-0 items-center gap-2">
           <span className="text-[14px] font-semibold">{t('raceFinalPlan')}</span>
           <span className="rounded-md border border-line px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint">
@@ -332,7 +332,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder={t('raceReviseCommentPlaceholder')}
-            className="min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+            className="min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
           />
           <div className="mt-2 flex items-center gap-2">
             <Tip content={t('raceTuneJudgeTitle')}>
@@ -401,7 +401,7 @@ function Working({
     : '';
   return (
     <div className="mx-auto mt-4 flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-1">
-      <div className="flex shrink-0 items-center justify-center gap-3 rounded-2xl border border-line bg-bg-panel/70 px-4 py-2.5 text-[13px] text-ink-soft">
+      <div className="flex shrink-0 items-center justify-center gap-3 rounded-2xl border border-line bg-bg-panel px-4 py-2.5 text-[13px] text-ink-soft">
         <BrandSpinner size={13} />
         {label}
         {onRevoke && (
@@ -440,7 +440,7 @@ function Working({
           finished={false}
         />
       ) : (
-        <div className="flex flex-col items-center gap-2 rounded-xl border border-line bg-bg-panel/70 py-8 text-[12px] text-ink-faint">
+        <div className="flex flex-col items-center gap-2 rounded-xl border border-line bg-bg-panel py-8 text-[12px] text-ink-faint">
           <BrandHero size={48} />
           {t('raceJudgeCreating')}
         </div>
