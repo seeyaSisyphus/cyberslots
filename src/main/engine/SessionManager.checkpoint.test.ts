@@ -1,0 +1,291 @@
+/**
+ * SessionManager 在途兜底记账集成测试 —— 不启动 Electron，直接实例化
+ * SessionManager（tmp userData）并驱动事件中枢，模拟验证：
+ * error/background 收尾终账、快照兜底、approx 排除、正常收尾清理与消息文件
+ * 优先去重、周期检查点（fake timers）、「闪退」（弃置实例 + 同目录新实例重读）、
+ * disposeAll 冲账、引擎过滤、questions 不虚增。
+ *
+ * 钩子语义用 trackUsageCheckpoint 直灌（onEngineEvent 的 turn.ended 分支会连带
+ * scanTurnEnd/persistMetas 等重副作用，与本功能无关）；接线本身由 wiring 用例
+ * 以 spy 验证。所有台账断言前必须 await flush（append 走异步 writeChain）。
+ */
+
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
+import type { EngineEvent, EngineId, SessionMeta, UsageStatsQuery } from '@shared/types';
+import { SessionManager } from './SessionManager';
+
+// vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+
+const dirs: string[] = [];
+afterEach(() => {
+  vi.useRealTimers();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'sm-checkpoint-'));
+  dirs.push(state.dir);
+});
+
+/** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可。 */
+function makeSM(): SessionManager {
+  const sm = new SessionManager(
+    { get: () => ({ cnyRate: 7.2 }) } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    { entries: () => [], record: () => undefined } as never,
+  );
+  return sm;
+}
+
+function metaOf(id: string, engine: EngineId, modelId = 'deepseek-chat'): SessionMeta {
+  return {
+    id,
+    engine,
+    title: id,
+    cwd: '',
+    chatMode: 'chat',
+    modelId,
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+  } as SessionMeta;
+}
+
+/** 可控快照的 stub adapter（快照值经 holder 运行时可换；dispose 供既有
+ *  idleAdapterSweep / disposeAll 树杀路径安全调用）。 */
+function stubAdapter(holder: { value: InFlightUsageSnapshot | null }): EngineAdapter {
+  return { snapshotInFlightUsage: () => holder.value, dispose: async () => {} } as unknown as EngineAdapter;
+}
+
+function injectSession(sm: SessionManager, id: string, engine: EngineId, adapter?: EngineAdapter): void {
+  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+    meta: metaOf(id, engine),
+    adapter: adapter ?? null,
+    // 直灌钩子不经 noteAdapterUse，取当前时刻防 fake timers 下被误判闲置挂起。
+    adapterLastUsedAt: Date.now(),
+    bgAlive: 0,
+    bgPending: 0,
+  });
+}
+
+const track = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
+  (sm as unknown as { trackUsageCheckpoint: (s: string, e: EngineEvent) => void }).trackUsageCheckpoint(sessionId, event);
+
+async function flushLedger(sm: SessionManager): Promise<void> {
+  await (sm as unknown as { usageCheckpointLedger: { flush(): Promise<void> } }).usageCheckpointLedger.flush();
+}
+
+function checkpointRows(sm: SessionManager, sessionId: string): Array<Record<string, unknown>> {
+  const ledger = (sm as unknown as { usageCheckpointLedger: { entries(): Array<{ sessionId: string; rows: Array<Record<string, unknown>> }> } }).usageCheckpointLedger;
+  return ledger.entries().find((e) => e.sessionId === sessionId)?.rows ?? [];
+}
+
+function statsOf(sm: SessionManager, query?: Partial<UsageStatsQuery>) {
+  const now = Date.now();
+  return sm.usageStats({ startTs: now - 3_600_000, endTs: now + 3_600_000, ...query });
+}
+
+describe('SessionManager 在途兜底记账', () => {
+  it('wiring:onEngineEvent 会调用兜底记账钩子（turnId 已映射为会话全局号）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh', stubAdapter({ value: null }));
+    const spy = vi.spyOn(sm as unknown as { trackUsageCheckpoint: () => void }, 'trackUsageCheckpoint');
+    (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent('s1', { type: 'turn.started', turnId: 3 });
+    expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  it('error 收尾终账：event.usage 入账，requests 按 apiCalls，questions 不虚增', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    track(sm, 's1', { type: 'turn.started', turnId: 7 });
+    track(sm, 's1', {
+      type: 'turn.ended',
+      turnId: 7,
+      stopReason: 'error',
+      usage: { inputTokens: 300, outputTokens: 100, cachedInputTokens: 50, apiCalls: 4 },
+      resolvedModel: 'gateway/deepseek-v4-pro',
+    });
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ turnId: 7, calls: 4, input: 300, output: 100, cached: 50, model: 'gateway/deepseek-v4-pro', questions: 0 });
+    // 聚合：token/请求入账；模型名归一剥掉 provider 前缀；提问数保持 0。
+    const stats = statsOf(sm);
+    expect(stats.totals.questions).toBe(0);
+    expect(stats.totals.requests).toBe(4);
+    expect(stats.totals.inputTokens).toBe(300);
+    expect(stats.totals.outputTokens).toBe(100);
+    expect(stats.byModel.find((m) => m.model === 'deepseek-v4-pro')?.inputTokens).toBe(300);
+    expect(stats.byEngine.find((e) => e.engine === 'dsh')?.outputTokens).toBe(100);
+  });
+
+  it('error 收尾且 event 无 usage：适配器快照兜底', async () => {
+    const holder = { value: { inputTokens: 1200, outputTokens: 340, cachedInputTokens: 800, apiCalls: 6 } as InFlightUsageSnapshot | null };
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex', stubAdapter(holder));
+    track(sm, 's1', { type: 'turn.started', turnId: 2 });
+    holder.value = null; // 终账时刻快照槽已清（模拟收尾前最后一次取样即兜底源）
+    track(sm, 's1', { type: 'turn.started', turnId: 3 });
+    holder.value = { inputTokens: 55, outputTokens: 66, cachedInputTokens: 0, apiCalls: 2 };
+    track(sm, 's1', { type: 'turn.ended', turnId: 3, stopReason: 'error' });
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ turnId: 3, input: 55, output: 66, calls: 2 });
+  });
+
+  it('approx 估算视同无数据：不入账且不覆盖既有检查点行', async () => {
+    const holder = { value: null as InFlightUsageSnapshot | null };
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude', stubAdapter(holder));
+    // 先有周期检查点行（input 50）。
+    track(sm, 's1', { type: 'turn.started', turnId: 9 });
+    holder.value = { inputTokens: 50, outputTokens: 0, cachedInputTokens: 0, apiCalls: 1 };
+    await (sm as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    await flushLedger(sm);
+    // 收尾只有字符估算（approx），且此刻无快照可得 → 保留既有行。
+    track(sm, 's1', { type: 'turn.ended', turnId: 9, stopReason: 'error', usage: { outputTokens: 777, approx: true } });
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ turnId: 9, input: 50 });
+    const stats = statsOf(sm);
+    expect(stats.totals.outputTokens).toBe(0); // 估算值绝不当真数据入账
+  });
+
+  it('正常收尾：清理该回合检查点；消息文件正式行恰好计一次', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    // 周期检查点先行落盘（回合进行中）。
+    const holder = { value: { inputTokens: 10, outputTokens: 5, cachedInputTokens: 0, apiCalls: 1 } as InFlightUsageSnapshot | null };
+    injectSession(sm, 's1', 'dsh', stubAdapter(holder));
+    track(sm, 's1', { type: 'turn.started', turnId: 11 });
+    await (sm as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+    // 正常收尾 → 检查点残行作废。
+    track(sm, 's1', { type: 'turn.ended', turnId: 11, stopReason: 'cancelled' });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(0);
+    // 渲染层照常落盘正式 turn_end 行（写消息文件模拟）→ 统计只此一份。
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(msgDir, 's1.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 11, text: 'hi', createdAt: now - 1_000 },
+        { kind: 'turn_end', id: 't1', turnId: 11, stopReason: 'cancelled', createdAt: now, usage: { inputTokens: 900, outputTokens: 30 }, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+    const stats = statsOf(sm);
+    expect(stats.totals.requests).toBe(1);
+    expect(stats.totals.inputTokens).toBe(900);
+    expect(stats.totals.outputTokens).toBe(30);
+    expect(stats.totals.questions).toBe(1); // 提问口径仍由消息文件统计
+  });
+
+  it('周期检查点（fake timers）：值变才写盘、同键替换不追加', async () => {
+    vi.useFakeTimers();
+    const holder = { value: { inputTokens: 100, outputTokens: 50, cachedInputTokens: 0, apiCalls: 3 } as InFlightUsageSnapshot | null };
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh', stubAdapter(holder));
+    track(sm, 's1', { type: 'turn.started', turnId: 21 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toMatchObject([{ turnId: 21, input: 100 }]);
+    const file = join(state.dir, 'usage-checkpoint-ledger.json');
+    const before = readFileSync(file, 'utf8');
+    await vi.advanceTimersByTimeAsync(30_000); // 快照未变 → 不写盘
+    expect(readFileSync(file, 'utf8')).toBe(before);
+    holder.value = { inputTokens: 250, outputTokens: 90, cachedInputTokens: 40, apiCalls: 5 };
+    await vi.advanceTimersByTimeAsync(30_000); // 快照变化 → 同键替换
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ turnId: 21, input: 250, output: 90, cached: 40, calls: 5 });
+  });
+
+  it('「闪退」：弃置实例后同目录新实例重读，检查点行入账且回合号防碰撞', async () => {
+    const holder = { value: { inputTokens: 4000, outputTokens: 1500, cachedInputTokens: 0, apiCalls: 12 } as InFlightUsageSnapshot | null };
+    const sm1 = makeSM();
+    injectSession(sm1, 's1', 'dsh', stubAdapter(holder));
+    track(sm1, 's1', { type: 'turn.started', turnId: 42 }); // 消息文件里永远不会有 turn 42
+    await (sm1 as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    await flushLedger(sm1);
+    // 弃置 sm1（不发 turn.ended、不 disposeAll —— 即闪退），新实例从磁盘恢复。
+    const sm2 = makeSM();
+    injectSession(sm2, 's1', 'dsh'); // 重启后会话仍在（消息文件缺 turn_end 行）
+    const stats = statsOf(sm2);
+    expect(stats.totals.inputTokens).toBe(4000);
+    expect(stats.totals.outputTokens).toBe(1500);
+    expect(stats.totals.requests).toBe(12);
+    // 新进程续号必须跳过崩溃回合号，否则下个真实回合复用 42 会顶掉台账行的去重键。
+    expect((sm2 as unknown as { sessionMaxTurnId: (s: string) => number }).sessionMaxTurnId('s1')).toBeGreaterThanOrEqual(42);
+  });
+
+  it('disposeAll 冲账：在途回合快照在树杀前入账并 flush', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh', stubAdapter({ value: { inputTokens: 70, outputTokens: 80, cachedInputTokens: 0, apiCalls: 2 } }));
+    track(sm, 's1', { type: 'turn.started', turnId: 33 });
+    await sm.disposeAll();
+    expect(checkpointRows(sm, 's1')).toMatchObject([{ turnId: 33, input: 70, output: 80 }]);
+  });
+
+  it('引擎过滤：checkpoint 来源受 query.engine 约束', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    injectSession(sm, 's2', 'claude');
+    track(sm, 's1', { type: 'turn.started', turnId: 1 });
+    track(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'error', usage: { inputTokens: 100, outputTokens: 10 } });
+    track(sm, 's2', { type: 'turn.started', turnId: 1 });
+    track(sm, 's2', { type: 'turn.ended', turnId: 1, stopReason: 'error', usage: { inputTokens: 200, outputTokens: 20 } });
+    await flushLedger(sm);
+    const filtered = statsOf(sm, { engine: 'dsh' });
+    expect(filtered.totals.inputTokens).toBe(100);
+    expect(filtered.byEngine.map((e) => e.engine)).toEqual(['dsh']);
+    const all = statsOf(sm);
+    expect(all.totals.inputTokens).toBe(300);
+  });
+
+  it('backgroundPending 两段式：先 background 写行，真完成 end_turn 后移除', async () => {
+    const holder = { value: { inputTokens: 60, outputTokens: 0, cachedInputTokens: 0, apiCalls: 1 } as InFlightUsageSnapshot | null };
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp', stubAdapter(holder));
+    track(sm, 's1', { type: 'turn.started', turnId: 5 });
+    track(sm, 's1', { type: 'turn.ended', turnId: 5, stopReason: 'background', backgroundPending: true });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+    track(sm, 's1', { type: 'turn.started', turnId: 5 }); // 同一全局号的真实收尾（渲染层将出统计行）
+    track(sm, 's1', { type: 'turn.ended', turnId: 5, stopReason: 'end_turn', showStats: true, usage: { inputTokens: 600, outputTokens: 60 } });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(0);
+    // 主进程对 end_turn 不记账（渲染层照常出统计行 —— 本设计不动），台账已让位
+    // 且无消息文件 → 统计为 0 即正确（不与 background 检查点行的 60 叠加）。
+    const stats = statsOf(sm);
+    expect(stats.totals.inputTokens).toBe(0);
+  });
+
+  it('在途登记缺失时直接来 lossy turn.ended：合成登记照常终账', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    track(sm, 's1', { type: 'turn.ended', turnId: 8, stopReason: 'error', usage: { inputTokens: 15, outputTokens: 25 } });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toMatchObject([{ turnId: 8, input: 15, output: 25 }]);
+  });
+});

@@ -23,7 +23,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
@@ -1139,6 +1139,30 @@ export class CodexAdapter implements EngineAdapter {
       outputTokens: (base.outputTokens ?? 0) + (sub?.outputTokens ?? 0),
       totalTokens: (base.totalTokens ?? 0) + (sub ? sub.inputTokens + sub.outputTokens : 0),
       apiCalls: apiCalls || undefined,
+    };
+  }
+
+  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与两条真实收尾
+   *  路径逐字段同口径：prompt 回合（turn/completed 的 diffBreakdown 差值 +
+   *  usageFromBreakdown 归一）、后台回合（endBackgroundTurn 的 bgUsageBaseline
+   *  口径）。子代理用量按 mergeSubagentUsage 的算术**只读**并入 —— 严禁调用它
+   *  本身（会清空 pendingSubagentUsage 槽）。纯只读；零累计返回 null。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    const baseline = this.backgroundTurnActive ? this.bgUsageBaseline : this.turnUsageBaseline;
+    if (!this.latestTotalUsage || !baseline) return null;
+    const n = normalizeBreakdown(diffBreakdown(this.latestTotalUsage, baseline));
+    const sub = this.pendingSubagentUsage;
+    const inputTokens = n.inputTokens + (sub?.inputTokens ?? 0);
+    const cachedInputTokens = n.cachedInputTokens + (sub?.cachedInputTokens ?? 0);
+    const outputTokens = n.outputTokens + (sub?.outputTokens ?? 0);
+    const apiCalls = (this.backgroundTurnActive ? this.bgApiCalls : this.turnApiCalls) + this.pendingSubagentApiCalls;
+    if (inputTokens + outputTokens + cachedInputTokens === 0 && apiCalls === 0) return null;
+    return {
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      apiCalls,
+      contextUsed: this.lastTurnUsage?.contextUsed,
     };
   }
 

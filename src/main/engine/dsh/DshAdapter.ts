@@ -9,7 +9,8 @@
  * - 会话创建幂等：session.create 预分配 sessionId = cyberslots 会话 id，
  *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）。
  * - 权限档经 Typert Remote `commands/execute` 发 `/permission <preset>`
- *  （rc8 的 session.prompt 不分发斜杠命令）；映射：default/auto →
+ *  （不经 session.prompt —— rc.1 起 prompt 通道里 '/' 开头的单文本块会被
+ *   宿主直接当命令执行）；映射：default/auto →
  *   workspace-write（auto 由适配器对 approval 自动应答 allowed-once ——
  *   rc8 preset 表没有 workspace-write+never 组合），yolo →
  *   danger-full-access（approval=never，无审批帧）。
@@ -30,7 +31,7 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { readInlineImage } from '../attachments';
@@ -526,6 +527,10 @@ export class DshAdapter implements EngineAdapter {
       case 'streamError':
         this.emit({ type: 'error', turnId: this.turnDone ? this.turnId : undefined, source: 'engine', message: `dsh event stream error: ${evt.message}` });
         return;
+      case 'agentError':
+        // 无回合位置的活体失败（host/agent-error）：公告但不终结当前回合。
+        this.emit({ type: 'error', source: 'engine', message: evt.message });
+        return;
       case 'subscribed':
         return;
     }
@@ -716,6 +721,21 @@ export class DshAdapter implements EngineAdapter {
     this.turnWatchdog.arm();
     // finishTurn 的收尾回调 = runTurn finally 的等价物（回收看门狗）。
     this.turnDone = () => this.turnWatchdog.disarm();
+  }
+
+  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与下方 finishTurn
+   *  的 UsageInfo 构造逐字段同口径：inputTokens = 三桶之和（含缓存），
+   *  cachedInputTokens 为其子集。纯只读；零累计返回 null。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    const t = this.turnTokens;
+    if (this.turnApiCalls === 0 && t.input + t.output + t.cacheRead + t.cacheWrite === 0) return null;
+    return {
+      inputTokens: t.input + t.cacheRead + t.cacheWrite,
+      outputTokens: t.output,
+      cachedInputTokens: t.cacheRead,
+      apiCalls: this.turnApiCalls,
+      contextUsed: this.lastCallTotal || undefined,
+    };
   }
 
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {

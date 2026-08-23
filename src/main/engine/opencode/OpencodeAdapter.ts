@@ -35,7 +35,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime, isTextLikePath } from '../attachments';
 import { ThinkSplitter } from '../thinkSplitter';
@@ -161,8 +161,13 @@ export class OpencodeAdapter implements EngineAdapter {
     if (!map.has(id) && map.size >= 512) map.delete(map.keys().next().value!);
     map.set(id, value);
   }
-  /** 本回合 assistant 消息的 token/cost 快照（message.updated 持续刷新）。 */
+  /** 本回合 assistant 消息的 token/cost 快照（message.updated 持续刷新）——
+   *  1.18.x 起消息级 tokens 每 step 覆盖（cost 才跨步累加，处理器
+   *  `assistantMessage.tokens = $.tokens` vs `cost += $.cost`），只能当
+   *  「最后一次调用 / 当前上下文占用」用；回合统计走 turnTokensAccum。 */
   private turnTokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
+  /** 本回合 token 逐步累计（step-finish part 每条 = 一次真实 API 调用）。 */
+  private turnTokensAccum: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
   private turnCost = 0;
   /** 本回合 API 调用计数 — 每个 step-finish = 一次 LLM 请求完成。 */
   private turnApiCalls = 0;
@@ -464,6 +469,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.cancelRequested = false;
     this.splitter.reset();
     this.turnTokens = undefined;
+    this.turnTokensAccum = undefined;
     this.turnCost = 0;
     this.turnApiCalls = 0;
     this.turnStartedAt = Date.now();
@@ -946,6 +952,13 @@ export class OpencodeAdapter implements EngineAdapter {
         const data = (error?.data ?? {}) as Json;
         const message = String(data.message ?? error?.name ?? L('未知引擎错误', 'Unknown engine error'));
         this.turnHadError = true;
+        // 用户主动中止时，abort 端点内部会把中止本身报成
+        // MessageAbortedError/Aborted（探针 1.18.16 实测）——这不是供应商
+        // 错误，不应落一张 "Aborted" 错误卡；真正的 stop 提示由随后的
+        // session.idle → turn.ended(cancelled) 统一呈现。
+        if (this.cancelRequested && (String(error?.name ?? '') === 'MessageAbortedError' || /abort/i.test(message))) {
+          return;
+        }
         this.emit({ type: 'error', turnId: this.turnId, source: 'provider', message });
         return;
       }
@@ -1039,6 +1052,14 @@ export class OpencodeAdapter implements EngineAdapter {
     // 后台任务结果注入的收账嗅探先于 role 过滤：synthetic user 文本 part
     // 是「任务完成」在协议面的唯一可达信号（无任务生命周期 SSE 事件）。
     if (part.type === 'text' && part.synthetic === true) this.settleBackgroundOnTaskInject(part);
+    // 用户主动中止后不再渲染任何 part：opencode 的 abort 不会立刻截断已生成
+    // 的 part 快照，若继续翻译会看到「已显示 Aborted/Stopped，后面又冒出
+    // 一段输出」。这些尾巴统一丢弃。
+    if (this.cancelRequested) return;
+    // 回合已收尾（turnDone 已清空）后的迟到 part 快照同样丢弃。实测 abort
+    // 顺序是 session.error → session.idle → message.part.updated（最终全量
+    // 快照排在 idle 之后）；若不拦，渲染层会把这段文本追加到 turn_end 之后。
+    if (!this.turnDone) return;
     const mid = String(part.messageID ?? '');
     const role = this.messageRoles.get(mid);
     if (role !== 'assistant') return; // user echo 或 role 未知（实测 message.updated 先于 part）
@@ -1111,10 +1132,18 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'step-finish': {
-        // 消息级 tokens 由 message.updated 提供；这里计 API 调用次数并刷上下文占用。
+        // 每个 step-finish = 一次真实 LLM 请求完成：计 API 调用次数并刷上下文占用。
         this.turnApiCalls += 1;
         const tokens = (part.tokens ?? {}) as Json;
         const cache = (tokens.cache ?? {}) as Json;
+        // 1.18.x 的消息级 tokens 每 step 覆盖（成本才累加），回合统计必须在
+        // 这里逐步累计，否则工具循环多步回合只记到最后一步的用量。
+        const acc = (this.turnTokensAccum ??= { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
+        acc.input += num(tokens.input);
+        acc.output += num(tokens.output);
+        acc.reasoning += num(tokens.reasoning);
+        acc.cacheRead += num(cache.read);
+        acc.cacheWrite += num(cache.write);
         const used = num(tokens.input) + num(tokens.output) + num(tokens.reasoning) + num(cache.read) + num(cache.write);
         const max = this.entryOf(this.modelId)?.contextWindow ?? 0;
         if (used > 0) this.emit({ type: 'usage.update', used, size: max });
@@ -1129,6 +1158,24 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
+  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与下方 finishTurn
+   *  的 UsageInfo 构造逐字段同口径：优先 step-finish 逐步累计（turnTokensAccum），
+   *  inputTokens = 总输入（含缓存），outputTokens 含 reasoning，contextUsed =
+   *  最后一次调用的全量（消息级快照口径）。纯只读；零累计返回 null。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    const t = this.turnTokens;
+    const stat = this.turnTokensAccum ?? t;
+    if (!stat) return null;
+    const totalInput = stat.input + stat.cacheRead + stat.cacheWrite;
+    const output = stat.output + stat.reasoning;
+    const contextUsed = t
+      ? t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
+      : totalInput + output;
+    const apiCalls = this.turnApiCalls;
+    if (totalInput + output + stat.cacheRead === 0 && apiCalls === 0) return null;
+    return { inputTokens: totalInput, outputTokens: output, cachedInputTokens: stat.cacheRead, apiCalls, contextUsed };
+  }
+
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     const done = this.turnDone;
     if (!done) return;
@@ -1139,17 +1186,24 @@ export class OpencodeAdapter implements EngineAdapter {
       this.emit({ type: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }
     const t = this.turnTokens;
+    // 回合统计优先 step-finish 逐步累计（消息级 tokens 每步覆盖，拿快照只会
+    // 记到最后一步）；无 step-finish 的异常回合退回消息级快照兜底。
+    const stat = this.turnTokensAccum ?? t;
     // opencode 的 tokens.input 不含缓存部分（cache.read/write 单列），这里归一成
     // codex 语义：inputTokens = 总输入（含缓存），cachedInputTokens 为其子集。
-    const totalInput = t ? t.input + t.cacheRead + t.cacheWrite : 0;
-    const usage: UsageInfo | undefined = t
+    const totalInput = stat ? stat.input + stat.cacheRead + stat.cacheWrite : 0;
+    // 上下文占用 = 最后一次调用的全量（消息级快照口径），不是逐步累计总和。
+    const contextUsed = t
+      ? t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
+      : totalInput + (stat?.output ?? 0) + (stat?.reasoning ?? 0);
+    const usage: UsageInfo | undefined = stat
       ? {
           inputTokens: totalInput,
-          outputTokens: t.output + t.reasoning,
-          totalTokens: totalInput + t.output + t.reasoning,
-          cachedInputTokens: t.cacheRead || undefined,
+          outputTokens: stat.output + stat.reasoning,
+          totalTokens: totalInput + stat.output + stat.reasoning,
+          cachedInputTokens: stat.cacheRead || undefined,
           apiCalls: this.turnApiCalls || undefined,
-          contextUsed: totalInput + t.output + t.reasoning,
+          contextUsed,
           contextMax: this.entryOf(this.modelId)?.contextWindow,
         }
       : undefined;
@@ -1251,6 +1305,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.cancelRequested = false;
     this.splitter.reset();
     this.turnTokens = undefined;
+    this.turnTokensAccum = undefined;
     this.turnCost = 0;
     this.turnApiCalls = 0;
     this.turnStartedAt = Date.now();

@@ -35,7 +35,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
 import { compatAudit } from '../compatAudit';
@@ -362,6 +362,21 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   // ------------------------------------------------------------- actions
+
+  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与 prompt 收尾处
+   *  的 UsageInfo 构造逐字段同口径（stats 逐步进账 = 真实 API 调用粒度；
+   *  KAP 的 error 路径 turn.ended 不带 usage，本快照是该引擎唯一的兜底数据源）。
+   *  纯只读；零累计返回 null。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    if (this.stats.calls === 0 && this.stats.input + this.stats.output + this.stats.cached === 0) return null;
+    return {
+      inputTokens: this.stats.input,
+      outputTokens: this.stats.output,
+      cachedInputTokens: this.stats.cached,
+      apiCalls: this.stats.calls,
+      contextUsed: this.lastCtx?.used,
+    };
+  }
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     // 斜杠命令拦截 — KAP 的 prompts 路由不解析斜杠（与 ACP 不同，CLI

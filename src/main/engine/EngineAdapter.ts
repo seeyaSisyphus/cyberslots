@@ -8,6 +8,15 @@
 
 import type { EngineEvent, GoalControlAction, PermissionMode } from '@shared/types';
 
+/** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
+export interface InFlightUsageSnapshot {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  apiCalls: number;
+  contextUsed?: number;
+}
+
 export interface EngineAdapter {
   /** Spawn/connect and create the underlying engine session. */
   start(): Promise<{ engineSessionId: string }>;
@@ -86,6 +95,14 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 无原生面的引擎缺省 — UI 退回提示词引导（swarmBoost 前缀）。
    */
   setSwarm?(active: boolean): Promise<void>;
+  /**
+   * 在途回合用量快照（error/background 收尾终账兜底、优雅退出冲账、周期检查点；
+   * 见 SessionManager.trackUsageCheckpoint）。必须与该适配器 finishTurn 构造
+   * UsageInfo 的口径逐字段一致（codex 语义：inputTokens 含 cachedInputTokens
+   * 子集）；纯只读——不得清空/消费任何累计槽；无可靠中途累计时返回 null
+   * 或不实现（omp / kimi ACP / antigravity 缺席）。
+   */
+  snapshotInFlightUsage?(): InFlightUsageSnapshot | null;
   /** Kill the engine process and release resources. */
   dispose(): Promise<void>;
 }

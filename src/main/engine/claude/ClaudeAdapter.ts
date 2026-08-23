@@ -61,7 +61,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { readInlineImage } from '../attachments';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
@@ -124,7 +124,8 @@ export interface ClaudeAdapterOptions {
   /** effort（reasoning 深度）；空 = 引擎默认。 */
   effort?: string;
   /** 无人值守（赛马角色会话）：自动放行一切 can_use_tool（含 ExitPlanMode），
-   *  防因无人应答权限/计划审批而死锁。 */
+   *  防因无人应答权限/计划审批而死锁。交互会话的 ExitPlanMode 恒走计划审批门
+   *  （auto/yolo 也不例外 —— yolo 是工具权限档，不是计划工作流审批）。 */
   unattended?: boolean;
   /** 原生分叉：从此父会话 id 以 --fork-session 分叉（首个 prompt 处生新 id）。 */
   forkFromSessionId?: string;
@@ -2107,10 +2108,10 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /** control_request(can_use_tool)：权限询问。
    *  优先级：
-   *   - yolo / unattended(赛马) → 一律自动放行（防无人值守死锁）；
-   *   - ExitPlanMode 且 default 档 → 弹「计划审批」卡（允许=批准并执行）；
+   *   - unattended(赛马) → 一律自动放行（防无人值守死锁）；
+   *   - ExitPlanMode（任意交互权限档）→ 弹「计划审批」卡（允许=批准并执行）；
    *   - default → 弹普通权限卡；
-   *   - auto(交互) → 自动放行（acceptEdits 编辑自动接受）。 */
+   *   - auto/yolo(交互) → 普通工具自动放行（acceptEdits / bypassPermissions）。 */
   private handleControlRequest(ev: Record<string, unknown>): void {
     const request = ev.request as Record<string, unknown> | undefined;
     const requestId = String(ev.request_id ?? '');
@@ -2136,19 +2137,26 @@ export class ClaudeAdapter implements EngineAdapter {
       this.surfaceQuestionFlow(requestId, input);
       return;
     }
-    // 无人值守（赛马）或 yolo：一律自动放行（含计划审批）。
-    if (this.mode === 'yolo' || this.opts.unattended) {
+    // 无人值守（赛马）：普通工具与计划审批都自动放行，防死锁。
+    if (this.opts.unattended) {
       this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
       return;
     }
-    // ExitPlanMode 在 default 档（plan 开）= 计划审批门：弹专门卡让用户拍板后
-    // 才退出 plan 模式执行（允许=批准，拒绝=继续停在 plan）。plan+auto/yolo
-    // 落下方非 default 自动放行分支 —— 与旧 auto 档行为一致。
-    if (isExitPlan && this.mode === 'default') {
-      this.surfacePermission(requestId, toolName, input, L('批准计划并开始执行？', 'Approve the plan and start executing?'));
+    // ExitPlanMode = 计划审批门，不随 auto/yolo 自动放行 —— yolo 管的是
+    // 文件/命令权限，不是「计划是否可以进入执行」这一工作流决策。
+    // 弹专门卡并附计划全文（允许=批准并执行；拒绝=继续停在 plan）。
+    if (isExitPlan) {
+      const plan =
+        input && typeof input === 'object'
+          ? (str((input as Record<string, unknown>).plan) ?? str((input as Record<string, unknown>).planText))
+          : undefined;
+      this.surfacePermission(requestId, toolName, input, L('批准计划并开始执行？', 'Approve the plan and start executing?'), {
+        body: plan,
+        planReview: true,
+      });
       return;
     }
-    // 非 default（auto 档）且非 ExitPlanMode 审批门：自动放行
+    // 非 default（auto/yolo 交互）：普通工具自动放行
     //（plan 开启时只读工具无写入风险 / acceptEdits 编辑自动接受）。
     if (this.mode !== 'default') {
       this.respondPermission(requestId, { behavior: 'allow', updatedInput: input });
@@ -2159,7 +2167,13 @@ export class ClaudeAdapter implements EngineAdapter {
   }
 
   /** 推一条 permission.request 并挂起等用户裁决。 */
-  private surfacePermission(requestId: string, toolName: string, input: unknown, title: string): void {
+  private surfacePermission(
+    requestId: string,
+    toolName: string,
+    input: unknown,
+    title: string,
+    enrich?: { body?: string; planReview?: boolean },
+  ): void {
     const uiId = randomUUID();
     this.pendingPermissions.set(uiId, {
       resolve: (decision) => this.respondPermission(requestId, decision),
@@ -2176,6 +2190,8 @@ export class ClaudeAdapter implements EngineAdapter {
       requestId: uiId,
       isQuestion: false,
       title,
+      body: enrich?.body,
+      planReview: enrich?.planReview === true,
       options,
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
@@ -2439,6 +2455,17 @@ export class ClaudeAdapter implements EngineAdapter {
       killEngineTree(this.child);
     }, WATCHDOG_KILL_GRACE_MS);
     this.watchdogKillTimer.unref?.();
+  }
+
+  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 仅挂起期
+   *  （异步任务窗口）的 heldUsage 累计可信（accumulateHeldResult 逐笔进账，
+   *  与 mergeHeldUsage 的合并口径同源）；普通回合中途无逐调用累计，返回 null。
+   *  严禁读 lastUsage —— 它是跨回合残留值，会把上一回合用量记到本回合。
+   *  纯只读。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    const h = this.heldUsage;
+    if (!h || h.input + h.output + h.cached === 0) return null;
+    return { inputTokens: h.input, outputTokens: h.output, cachedInputTokens: h.cached, apiCalls: h.apiCalls };
   }
 
   /** 统一的回合收尾：看门狗清理 + turn.ended + 兑现等待方。
