@@ -105,7 +105,13 @@ export default function QuestionPin({
     // 滚动条宽，与客户区的居中基准对齐。胶囊右对齐呼应用户气泡位置。
     // overflow-hidden 裁掉上推时露出顶缘的部分（推出 = 滑出视口）。
     <div style={{ right: sbw }} className="pointer-events-none absolute left-0 top-0 z-10 flex justify-center overflow-hidden">
-      <div className="flex w-full max-w-3xl justify-end px-6" style={{ transform: `translateY(${push}px)` }}>
+      {/* push===0（常态钉住）不输出 transform——常驻 transform 会让胶囊进合成层、
+          文字丢 LCD 亚像素抗锯齿发虚（dpr=1）；上推接棒是瞬态，保留 transform 并取整
+          （scrollTop/offsetTop 本即整数，round 仅防平滑滚动中途的分数位移残影）。 */}
+      <div
+        className="flex w-full max-w-3xl justify-end px-6"
+        style={push ? { transform: `translateY(${Math.round(push)}px)` } : undefined}
+      >
         <button
           key={pinned.id}
           ref={pinRef}

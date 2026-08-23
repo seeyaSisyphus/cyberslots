@@ -168,12 +168,10 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
   if (!phase) return null;
   const sendDisabled = !regions.length || regions.some((r) => !r.instruction.trim()) || sending;
 
+  // 编辑类弹窗：点击空白处不关闭（防误触丢失未保存的标注草稿）；仅 Esc / 关闭按钮可关
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={sending ? undefined : close}>
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="flex h-[86vh] w-[min(1100px,94vw)] flex-col rounded-2xl border border-line bg-bg shadow-2xl"
-      >
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30">
+      <div className="flex h-[86vh] w-[min(1100px,94vw)] flex-col rounded-2xl border border-line bg-bg shadow-2xl">
         {/* 头行：标题 + 窗口名 + 操作 */}
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-4 py-2.5">
           <AppWindow size={15} className="shrink-0 text-accent" />

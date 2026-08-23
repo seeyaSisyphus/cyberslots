@@ -97,7 +97,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t('workspaceName')}
-              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-soft"
             />
           </div>
 
@@ -136,7 +136,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                 ))}
                 <button
                   onClick={() => void pickFolder()}
-                  className="flex w-full items-center gap-2.5 bg-bg-panel/70 px-3.5 py-2.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                  className="flex w-full items-center gap-2.5 bg-bg-panel px-3.5 py-2.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                 >
                   <FolderPlus size={14} /> {t('addFolder')}
                 </button>

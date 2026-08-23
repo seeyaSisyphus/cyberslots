@@ -35,11 +35,11 @@ export function chromeFor(appearance: WindowAppearance): ChromeColors {
   return THEME_CHROME[appearance.mode] ?? THEME_CHROME.light;
 }
 
-export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearance): void {
+export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearance, overlayHeight = TITLEBAR_HEIGHT): void {
   const colors = chromeFor(appearance);
   win.setBackgroundColor(colors.bg);
   try {
-    win.setTitleBarOverlay({ color: colors.bg, symbolColor: colors.symbol, height: TITLEBAR_HEIGHT });
+    win.setTitleBarOverlay({ color: colors.bg, symbolColor: colors.symbol, height: overlayHeight });
   } catch {
     /* overlay not enabled on this window (e.g. legacy frame) */
   }

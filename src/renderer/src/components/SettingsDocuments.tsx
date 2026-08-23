@@ -23,7 +23,7 @@ interface DocumentsSectionProps {
 const OVERRIDE_ENGINES: EngineId[] = ['kimi', 'opencode'];
 
 const SELECT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none';
-const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
+const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
 
 function modeLabelKey(mode: DocumentAttachmentSettings['kimiKap']): 'docModeAuto' | 'docModeNative' | 'docModeExtract' {
   return mode === 'native' ? 'docModeNative' : mode === 'extract' ? 'docModeExtract' : 'docModeAuto';
@@ -66,7 +66,7 @@ export function DocumentsSection({ settings, commit }: DocumentsSectionProps): J
   return (
     <Section title={t('docSection')}>
       <div className="space-y-3">
-        <p className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3 text-[11.5px] leading-5 text-ink-faint">
+        <p className="rounded-xl border border-line bg-bg-panel px-4 py-3 text-[11.5px] leading-5 text-ink-faint">
           {t('docEngineAbilityHint')}
         </p>
 

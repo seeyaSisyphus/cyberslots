@@ -42,7 +42,9 @@ export function DiffStat({ adds, dels, ch }: { adds: number; dels: number; ch: C
       {/* 负号用 U+2212 真减号：U+002D 连字符墨迹质心比数字低 1px（+ 号则对齐），
           U+2212 与数字同中带（探针实测 Δ=−0.05px，scripts/_stat-align.cjs）；
           宽度同为 1ch / 1 字符，changeStatCh 列宽计算不受影响。 */}
-      <span className="text-right text-err">−{dels}</span>
+      {/* 下移 0.3px 用 relative 而非 translate-y：分数 transform 会进合成层并按
+          亚像素重采样（dpr=1 真发虚），relative 由文本栅格吸附、不产合成层。 */}
+      <span className="relative top-[0.3px] text-right text-err">−{dels}</span>
     </span>
   );
 }

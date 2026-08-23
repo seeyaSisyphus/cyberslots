@@ -19,6 +19,7 @@ import type { OpenerId, OpenTarget } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
+import { Tip } from './Tip';
 
 /** 打开目标（含图标）— 与 FilePreview 的 OpenInMenu 选型对齐，另加 Antigravity。
  *  explorer 的显示名走 i18n（fileManager），渲染处按 labelKey 查译文。 */
@@ -103,16 +104,17 @@ export default function OpenInRail({ folders, active }: { folders: string[]; act
 
   return (
     <div className="relative">
+      <Tip content={t('railOpenIn')} side="left">
       <button
         ref={btnRef}
-        title={t('railOpenIn')}
         onClick={() => setOpen((v) => !v)}
         className={`flex h-8 w-8 items-center justify-center rounded-lg transition ${
-          active || open ? 'bg-accent-soft text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+          active || open ? 'bg-accent-soft text-accent' : 'text-ink hover:bg-bg-hover hover:text-accent'
         }`}
       >
         <ExternalLink size={16} />
       </button>
+      </Tip>
       {open && (
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />

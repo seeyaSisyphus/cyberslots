@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { FolderGit2, FolderOpen, MessageCircle, Layers } from 'lucide-react';
+import { FolderGit2, FolderOpen, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -81,9 +81,25 @@ export default function NewSessionView(): JSX.Element {
   };
 
   const projects = useProjects();
+  // 全引擎未装（04-48）：跳过了首启引导的用户在落地页仍有常驻出口 ——
+  // 探测未返回（null）不算，避免探测慢时误报。
+  const allMissing = !!availability && !engineOrder.some((id) => availability[id]);
 
   return (
     <div className="view-enter flex h-full flex-col items-center justify-center gap-4 px-8">
+      {/* 全引擎未装兜底横幅（04-48）：唤起欢迎层的 EngineReadyPanel 看安装指引。 */}
+      {allMissing && (
+        <div className="flex w-full max-w-[520px] items-center gap-2.5 rounded-xl border border-warn/40 bg-warn/10 px-4 py-2.5">
+          <TriangleAlert size={15} className="shrink-0 text-warn" />
+          <span className="min-w-0 flex-1 text-ui text-ink-soft">{t('onboardingAllMissingBanner')}</span>
+          <button
+            onClick={() => useChatStore.setState({ onboardingOpen: true })}
+            className="shrink-0 rounded-lg border border-warn/50 px-3 py-1 text-[11.5px] font-medium text-warn transition hover:bg-warn/10"
+          >
+            {t('onboardingAllMissingAction')}
+          </button>
+        </div>
+      )}
       <div className="flex flex-col items-center gap-1">
         <BrandHero size={56} />
         <h1 className="text-lg font-semibold">{t('newSessionTitle')}</h1>

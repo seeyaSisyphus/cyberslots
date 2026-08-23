@@ -133,7 +133,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             onKeyDown={onKeyDown}
             rows={Math.min(5, Math.max(1, text.split('\n').length))}
             placeholder={t('sidechatPlaceholder')}
-            className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-faint"
+            className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-soft"
           />
           <div className="flex items-center gap-1.5 px-3 pb-2.5">
             <div className="flex-1" />
@@ -142,7 +142,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             ) : (
               <ModelPicker sessionId={sessionId} portal />
             )}
-            {(meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'kimi' || meta?.engine === 'omp' || meta?.engine === 'claude') && <EffortPicker sessionId={sessionId} align="right" />}
+            {(meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'kimi' || meta?.engine === 'omp' || meta?.engine === 'claude' || meta?.engine === 'dsh') && <EffortPicker sessionId={sessionId} align="right" />}
             {busy ? (
               <button
                 onClick={() => void useChatStore.getState().cancelSession(sessionId)}

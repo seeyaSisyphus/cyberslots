@@ -121,7 +121,7 @@ export default function SearchPanel({ onClose }: { onClose: () => void }): JSX.E
             }
           }}
           placeholder={t('searchPlaceholder')}
-          className="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-ink-faint"
+          className="min-w-0 flex-1 bg-transparent text-sm text-ink outline-none placeholder:text-ink-soft"
         />
         {query && (
           <button

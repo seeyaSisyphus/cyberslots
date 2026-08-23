@@ -30,8 +30,8 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
   const signature = planSignature(plan);
 
   return (
-    <div className="group border-b border-line bg-bg-panel/70">
-      <div className="flex items-center py-1.5 pr-1.5">
+    <div className="group border-b border-line bg-bg-panel">
+      <div className="relative flex items-center py-1.5 pr-8">
         <button
           onClick={() => setOpen(!open)}
           className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition"
@@ -48,7 +48,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
           onClick={() => useChatStore.getState().dismissPlan(sessionId, signature)}
           title={t('todoDismissHint')}
           aria-label={t('todoDismissHint')}
-          className="grid h-6 w-6 shrink-0 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+          className="absolute right-1 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
         >
           <X size={12} />
         </button>
@@ -71,7 +71,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
                   <span className="block h-3 w-3 rounded-full border border-ink-faint/50" />
                 )}
               </span>
-              <span className={e.status === 'completed' ? 'text-ink-faint' : e.status === 'in_progress' ? (running ? 'font-medium' : 'text-ink-soft') : ''}>
+              <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? (running ? 'font-medium text-ink' : 'text-ink') : 'text-ink'}>
                 {e.content}
               </span>
             </li>

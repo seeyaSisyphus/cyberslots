@@ -142,7 +142,7 @@ export function CronBuilder({
   );
 
   return (
-    <div className="space-y-2 rounded-xl border border-line bg-bg-panel/50 p-3">
+    <div className="space-y-2 rounded-xl border border-line bg-bg-panel p-3">
       {rawTab ? (
         <RawEditor crons={crons} onChange={onChange} onBack={backToVisual} />
       ) : (

@@ -109,7 +109,7 @@ export default function RightDock({
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta.workspaceId));
   const sessionRoots = isWork ? sessionWorkspaceRoots(meta, workspace) : [];
   // browser use 开关：关时浏览器 tab 不进入 tab 栏（UI 入口按开关显隐）。
-  const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
+  const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   // computer use 开关：同 browser — 关时电脑 tab 不进入 tab 栏。
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const termFolders = isWork ? activeFirstRoots(meta, workspace) : [];

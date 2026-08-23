@@ -29,6 +29,7 @@ import {
 
 import type { UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { Tip } from './Tip';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 
@@ -292,7 +293,7 @@ function QuestionCard({
               if (e.key === 'Enter') submitNote();
             }}
             placeholder={t('askNotePlaceholder')}
-            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-soft"
           />
           {note.trim() ? (
             <button
@@ -380,6 +381,38 @@ function ApprovalCard({
           {msg.browserAction.sensitive && (
             <div className="rounded-md bg-warn/10 px-2 py-1 text-[11.5px] text-warn">{t('browserPermSensitive')}</div>
           )}
+            {msg.browserAction.dataAccess && (
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-medium text-accent">
+                    {msg.browserAction.dataAccess.category}
+                  </span>
+                    {msg.browserAction.dataAccess.includeBody && (
+                      <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">{t('browserDataAccessIncludeBody')}</span>
+                    )}
+                  <span className="min-w-0 truncate text-[11px] text-ink-soft">
+                    {msg.browserAction.dataAccess.title}
+                  </span>
+                </div>
+                <div className="truncate font-mono text-[10.5px] text-ink-faint">{msg.browserAction.dataAccess.url}</div>
+                {msg.browserAction.dataAccess.count !== undefined && (
+                  <div className="text-[11px] text-ink-faint">{t('browserDataAccessCount', { n: msg.browserAction.dataAccess.count })}</div>
+                )}
+                {msg.browserAction.dataAccess.keys && msg.browserAction.dataAccess.keys.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {msg.browserAction.dataAccess.keys.map((key) => (
+                      <span key={key} className="max-w-44 truncate rounded border border-line px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">{key}</span>
+                    ))}
+                    {msg.browserAction.dataAccess.count !== undefined && msg.browserAction.dataAccess.count > msg.browserAction.dataAccess.keys.length && (
+                      <span className="text-[10px] text-ink-faint">+{msg.browserAction.dataAccess.count - msg.browserAction.dataAccess.keys.length}</span>
+                    )}
+                  </div>
+                )}
+                  {msg.browserAction.dataAccess.category === 'localStorage' && msg.browserAction.dataAccess.values === true && (
+                  <div className="rounded-md bg-warn/10 px-2 py-1 text-[11px] leading-4 text-warn">{t('browserDataAccessStorageWarning')}</div>
+                )}
+              </div>
+            )}
           {msg.browserAction.outbound && (
             <div className="text-[11px] leading-4 text-ink-faint">
               {t('browserPermOutbound', { captures: msg.browserAction.outbound.captures, endpoint: msg.browserAction.outbound.endpoint })}
@@ -438,15 +471,16 @@ function ApprovalCard({
           );
         })}
         {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待） */}
-        <button
-          onClick={onSnooze}
-          title={t('decideLaterHint')}
-          className="ml-auto flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-        >
-          <ChevronDown size={14} />
-          {t('decideLater')}
-        </button>
-      </div>
+          <Tip content={t('decideLaterHint')} side="top">
+            <button
+              onClick={onSnooze}
+              className="ml-auto flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ChevronDown size={14} />
+              {t('decideLater')}
+            </button>
+          </Tip>
+        </div>
     </div>
   );
 }

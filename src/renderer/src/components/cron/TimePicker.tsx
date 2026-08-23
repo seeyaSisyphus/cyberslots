@@ -20,7 +20,7 @@ function Column({ current, count, onSet }: { current: number; count: number; onS
     selRef.current?.scrollIntoView({ block: 'center' });
   }, []);
   return (
-    <div ref={listRef} className="no-scrollbar h-36 w-12 overflow-y-auto rounded-lg border border-line bg-bg-panel/40">
+    <div ref={listRef} className="no-scrollbar h-36 w-12 overflow-y-auto rounded-lg border border-line bg-bg-panel">
       {values.map((n) => {
         const on = n === current;
         return (

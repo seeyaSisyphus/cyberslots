@@ -82,7 +82,7 @@ export function OncePicker({
   };
 
   return (
-    <div className="space-y-2 rounded-xl border border-line bg-bg-panel/50 p-3">
+    <div className="space-y-2 rounded-xl border border-line bg-bg-panel p-3">
       {/* 快捷 chips */}
       <div className="flex flex-wrap items-center gap-1">
         <button

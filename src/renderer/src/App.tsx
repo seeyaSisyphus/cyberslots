@@ -5,7 +5,7 @@ import { useChatStore } from './store/chatStore';
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
-import { raceHostArchived } from '@shared/race';
+import { raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import { useT } from './i18n';
 import Sidebar from './components/Sidebar';
 import { BrandHero, BrandMark } from './components/brand';
@@ -30,7 +30,8 @@ import NotificationCenterButton from './components/NotificationCenterButton';
 import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
 import ControlGlow from './components/ControlGlow';
-import { installGlobalShortcuts } from './shortcuts';
+import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
+import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
 
 /** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
 function useResolvedMode(mode: ThemeMode): ResolvedMode {
@@ -53,7 +54,7 @@ function useTaskbarBadge(): void {
     const archivedIds = new Set(sessions.filter((m) => m.archived).map((m) => m.id));
     const count =
       sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
-      Object.values(races).filter((g) => g.stage === 'judging' && !g.adopt && !raceHostArchived(g, archivedIds)).length;
+      Object.values(races).filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds)).length;
     if (count === 0) {
       void window.cyberslots.badgeSet(null, '');
       return;
@@ -109,6 +110,13 @@ export default function App(): JSX.Element {
       dismissed = true;
       setBootPhase('leaving');
       fadeTimer = setTimeout(() => setBootPhase('done'), 280);
+      // 首启引导判定（04-48）：此刻 settings/sessions 已随 init 就绪（init
+      // 失败时 settings 为 null 由守卫挡住）——「从未完成过引导 && 无任何
+      // 历史会话」才弹欢迎层；老用户升级必有会话，天然免打扰。
+      const s = useChatStore.getState();
+      if (s.settings && !s.settings.onboardingCompleted && s.sessions.length === 0) {
+        useChatStore.setState({ onboardingOpen: true });
+      }
     };
     const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
     void Promise.all([
@@ -152,6 +160,10 @@ export default function App(): JSX.Element {
       const key = e.key.toLowerCase();
       // 文件编辑器 CodeMirror 有自己的 Ctrl+F 搜索面板，不拦截。
       if (key === 'f' && el?.closest?.('.cm-editor')) return;
+      // 文件预览（含编辑/预览态，文本已就绪）同样让路：FilePreview 自带
+      // Ctrl+F 文件内搜索兜底（含焦点在文件树行上的场景），不误开侧栏会话搜索。
+      // 焦点在其他可编辑区（如聊天输入框）时维持全局行为不动。
+      if (key === 'f' && !isEditableTarget(el) && document.querySelector('[data-file-preview-ready]')) return;
       if (key === 'd') {
         e.preventDefault();
         void useChatStore.getState().openDashboard();
@@ -319,6 +331,7 @@ export default function App(): JSX.Element {
       <ControlGlow />
       <NotificationBanner />
       <SettingEffectToast />
+      <WelcomeOverlay />
 
       {/* 启动蒙层：全屏品牌拉霸仪式，盖住首帧未就绪的主界面；主题由 preload
           在首帧前注入，深浅两色下都从第一帧就是正确外观，无二次切换。
