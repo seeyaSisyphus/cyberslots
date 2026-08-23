@@ -24,7 +24,8 @@ export function withGuard(text: string, needsGuard: boolean): string {
 export function planPrompt(task: string): string {
   return [
     '你正在参加一场"方案赛马"：请针对下面的任务，独立产出一份**简洁、可执行的实施方案**。',
-    '要求：分点列出关键步骤；标注风险与回滚考量；不要写代码，只给方案。',
+    '要求：关键步骤分点列出，并给出可验证的验收标准；标注风险与回滚考量；改动范围列到模块/文件级即可，不要写代码，只给方案。',
+    '方案立场：给出单一明确主张，不罗列互斥备选；任务模糊处按最合理假设作答并注明假设，不要反问等澄清。',
     '交卷方式：完整方案直接作为回复正文输出；不要写入任何文件，也不要只给文件路径或「见报告」式的摘要。',
     '',
     '【任务】',
@@ -155,6 +156,7 @@ export function judgePlanFixPrompt(plan: string, problems: string[]): string {
 export function builderPrompt(finalPlan: string): string {
   return [
     '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
+    '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
     '',
     '【最终方案】',
     finalPlan,
@@ -169,6 +171,7 @@ export function builderPrompt(finalPlan: string): string {
 export function auditPrompt(finalPlan: string, diffDigest: string): string {
   return [
     '你是独立审计员。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。',
+    '重点核对方案中的验收标准：能从改动摘要验证的必须真正满足，未满足不得判 PASS；无法从摘要验证的（如运行效果、需人工确认项），依据实现方式与方案描述判断其合理性。',
     '',
     '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
     '`VERDICT: PASS` 或 `VERDICT: FAIL`',
