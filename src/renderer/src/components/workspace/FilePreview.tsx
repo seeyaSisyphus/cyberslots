@@ -25,7 +25,7 @@ import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
-import { useT, type MsgKey, type TParams } from '../../i18n';
+import { translate, useT, type MsgKey, type TParams } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
@@ -111,10 +111,12 @@ const EMPTY_PREVIEW_FIND: PreviewFindData = {
 /** Sticky scroll 父链（VS Code indentation 模型同款语义）：从首个可见行向上找
  *  「缩进严格更小」的非空行递归成链。基线取首个可见行自身缩进，
  *  因此已经 dedent 结束的块不会被误收进链。链超 max 时保留【最外层】max 级
- *  （VS Code 候选按外→内收集、收满即停 = 保外层），不是最内层。上扫预算兜底超深嵌套文件。 */
-function computeStickyChain(doc: CmText, firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
+ *  （VS Code 候选按外→内收集、收满即停 = 保外层），不是最内层。上扫预算兜底超深嵌套文件。
+ *  doc 支持两种载体：编辑态传 CM Text，预览态传按行切好的 string[]（NumberedSource）。 */
+function computeStickyChain(doc: CmText | readonly string[], firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
+  const lineText = (ln: number): string => (Array.isArray(doc) ? (doc[ln - 1] ?? '') : (doc as CmText).line(ln).text);
   const indentOf = (ln: number): number | null => {
-    const s = doc.line(ln).text;
+    const s = lineText(ln);
     if (!s.trim()) return null; // 空行不做锚点
     return (/^[ \t]*/.exec(s)?.[0] ?? '').replace(/\t/g, '  ').length;
   };
@@ -124,7 +126,7 @@ function computeStickyChain(doc: CmText, firstVisible: number, max = 3): Array<{
   for (let ln = firstVisible - 1; ln >= 1 && budget-- > 0; ln--) {
     const ind = indentOf(ln);
     if (ind === null || ind >= cur) continue;
-    chain.unshift({ ln, text: doc.line(ln).text });
+    chain.unshift({ ln, text: lineText(ln) });
     cur = ind;
     if (ind === 0) break;
   }
@@ -168,7 +170,7 @@ const CM_THEME = EditorView.theme({
   '.cm-lineNumbers .cm-gutterElement': { minWidth: '30px', padding: '0 8px', display: 'flex', alignItems: 'center', justifyContent: 'flex-end' },
   '.cm-line-gutter-inner': { display: 'flex', alignItems: 'center', justifyContent: 'flex-end' },
   '.cm-line-gutter-num': { fontVariantNumeric: 'tabular-nums', whiteSpace: 'pre' },
-  '.cm-foldSlot': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '14px', flexShrink: '0' },
+  '.cm-foldSlot': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '18px', flexShrink: '0' },
   // 选区：隐藏 CM 默认的字符级矩形层，改用 mark 装饰（SELECTION_LINE_HIGHLIGHT）。
   // 必须匹配 CM 基础主题 `.cm-scroller .cm-selectionLayer` 的选择器深度，
   // 否则基础主题特异性更高会覆盖。用 background 短属性覆盖基础主题的 background。
@@ -250,13 +252,39 @@ const CM_THEME = EditorView.theme({
   '.cm-completionDetail': { color: 'var(--ink-faint)', marginLeft: '6px', fontSize: '10.5px' },
   '.cm-tooltip.cm-tooltip-autocomplete > ul': { fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace', fontSize: '12px', maxHeight: '220px' },
   // ── 代码折叠（foldGutter 扩展已移除，折叠图标合并到行号列，详见 LineGutterMarker） ──
-  '.cm-foldMarker': { display: 'flex', alignItems: 'center', justifyContent: 'center', width: '14px', height: '20px', cursor: 'pointer', borderRadius: '3px', color: 'var(--ink-faint)', '&:hover': { color: 'var(--ink)', backgroundColor: 'var(--bg-hover)' } },
-  '.cm-foldPlaceholder': {
-    backgroundColor: 'var(--bg-active)',
-    color: 'var(--ink-soft)',
-    border: '1px solid var(--line)',
+  '.cm-foldMarker': {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: '18px',
+    height: '20px',
+    cursor: 'pointer',
     borderRadius: '3px',
-    margin: '0 2px',
+    color: 'var(--ink-faint)',
+    position: 'relative',
+    // 热区向左扩到整个行号列、上下各溢出 2px——11px 箭头本身太小不好点。
+    '&::before': { content: '""', position: 'absolute', left: '-26px', right: '-2px', top: '-2px', bottom: '-2px' },
+    '&:hover': { color: 'var(--ink)', backgroundColor: 'var(--bg-hover)' },
+  },
+  // 编辑态折叠占位胶囊（FOLD_PILL_CONFIG 渲染）：与预览态「⋯ N」同款，点击展开。
+  '.cm-foldPlaceholder': {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: '2px',
+    fontFamily: 'Iosevka, "Cascadia Code", Consolas, monospace',
+    fontSize: '11px',
+    lineHeight: '16px',
+    color: 'var(--ink-faint)',
+    backgroundColor: 'transparent',
+    border: 'none',
+    borderRadius: '4px',
+    margin: '0 4px',
+    padding: '0 5px',
+    cursor: 'pointer',
+    verticalAlign: 'baseline',
+    position: 'relative',
+    '&::before': { content: '""', position: 'absolute', inset: '-3px -2px' },
+    '&:hover': { color: 'var(--ink)', backgroundColor: 'var(--bg-hover)' },
   },
   // ── 匹配高亮（搜索命中 / 选中词 / 括号）──
   '.cm-searchMatch': {
@@ -370,7 +398,8 @@ function injectIndentGuides(html: string, raw: string): string {
 
 /** 只读预览的折叠点（1-based {start,end}，end 为隐藏范围的最后一行）：
  *  块起始行（`xxx {` / `(` / `[` / 冒号分块如 Python `def f():`）优先 → 可折叠顶层的
- *  函数、类、if、对象、def 等；无块起始符时退回缩进启发式（与编辑模式 INDENT_FOLD 同口径）。 */
+ *  函数、类、if、对象、def 等；无块起始符时退回缩进启发式 —— 编辑态 FOLD_HEURISTIC
+ *  用的是同一套规则，两模式折叠点一致。 */
 function buildPreviewFoldRanges(lines: string[]): Array<{ start: number; end: number }> {
   if (lines.length > PREVIEW_FOLD_MAX_LINES) return []; // 超大文件先纯文本上屏，不花数百 ms 扫折叠点
   const ranges: Array<{ start: number; end: number }> = [];
@@ -411,19 +440,65 @@ function buildPreviewFoldRanges(lines: string[]): Array<{ start: number; end: nu
   return ranges;
 }
 
-/** 括号深度归零匹配 line[openIdx] 行尾开出的 `{(` 对应的闭合行；不闭合返回 -1。 */
-function findClosingBrace(lines: string[], openIdx: number): number {
+/** 括号深度归零匹配第 openIdx(0-based) 行尾开出的 `{(` 对应的闭合行；不闭合返回 -1。
+ *  与 VS Code（jsonc-parser Scanner / bracket folding）同口径：字符串与注释内的
+ *  括号不参与配对 —— 否则 JSON 长字符串值里正文出现的 `{`/`}` 会把深度提前打穿，
+ *  折叠范围被截断（cc-switch-model-catalog.json 第 3 行只折到第 5 行的根因）。
+ *  行访问抽象成 read(i)，预览态（行数组）与编辑态（CM Text 惰性取行）共用一套扫描。 */
+function scanClosingBrace(read: (i: number) => string, lineCount: number, openIdx: number): number {
+  const OPEN = '{([';
+  const CLOSE = '})]';
   let depth = 1;
-  for (let n = openIdx + 1; n < lines.length; n++) {
-    for (const ch of lines[n]!) {
-      if (ch === '{' || ch === '(' || ch === '[') depth++;
-      else if (ch === '}' || ch === ')' || ch === ']') {
+  let inStr: string | null = null; // 当前所处引号（" ' `），字符串内括号一律跳过
+  let blockComment = false;
+  // 从 header 行尾那个开括号之后起扫：行内更早的成对括号（如 `function f() {`
+  // 的 `()`）不算深度，否则会把深度提前归零、误判闭合就在本行。
+  const head = read(openIdx);
+  let begin = head.length;
+  for (let i = head.length - 1; i >= 0; i--) {
+    if (OPEN.includes(head[i]!)) {
+      begin = i + 1;
+      break;
+    }
+  }
+  for (let n = openIdx; n < lineCount; n++) {
+    const text = read(n);
+    for (let i = n === openIdx ? begin : 0; i < text.length; i++) {
+      const c = text[i]!;
+      if (inStr) {
+        if (c === '\\') i++; // 转义：跳过下一字符（\" 不算闭引号）
+        else if (c === inStr) inStr = null;
+      } else if (blockComment) {
+        if (c === '*' && text[i + 1] === '/') {
+          blockComment = false;
+          i++;
+        }
+      } else if (c === '"' || c === "'" || c === '`') {
+        inStr = c;
+      } else if (c === '/' && text[i + 1] === '/') {
+        break; // 行注释：本行剩余字符不参与配对
+      } else if (c === '/' && text[i + 1] === '*') {
+        blockComment = true;
+        i++;
+      } else if (OPEN.includes(c)) {
+        depth++;
+      } else if (CLOSE.includes(c)) {
         depth--;
         if (depth === 0) return n;
       }
     }
   }
   return -1;
+}
+
+function findClosingBrace(lines: string[], openIdx: number): number {
+  return scanClosingBrace((i) => lines[i]!, lines.length, openIdx);
+}
+
+/** 编辑态版：doc 行号 1-based（scanClosingBrace 收发都是 0-based，这里出入各偏移 1），
+ *  惰性行访问不复制整份文档。 */
+function findClosingBraceInDoc(doc: CmText, openLn: number): number {
+  return scanClosingBrace((i) => doc.line(i + 1).text, doc.lines, openLn - 1) + 1;
 }
 
 /** 把整块 highlight.js 输出切分为「每行一段、标签自平衡」的 HTML 行段：
@@ -626,27 +701,65 @@ function probeStartLine(pre: HTMLElement, node: Node, offset: number): number {
   return Math.max(1, probe.toString().split('\n').length);
 }
 
-/** 缩进折叠兜底：语法树无可折叠节点（纯文本 / 未知扩展名 / 语法折叠失效）时，
- *  按「子行缩进更深」折叠，让任意文本文件都有折叠能力。 */
-const INDENT_FOLD = foldService.of((state, lineStart) => {
+/** 编辑态折叠点 —— 与预览态 buildPreviewFoldRanges 完全同口径的启发式，保证两模式
+ *  「能折的行」一致（旧 INDENT_FOLD 只认缩进>0，顶层 `{`/冒号块在编辑态没箭头、
+ *  预览态却有 —— 用户可见的不一致）：
+ *  1. 行尾 `{`/`(`/`[`（任意缩进，含顶层）：括号深度配对定位闭合行；范围取
+ *     头部行尾 → 闭合行前一行的行尾，头部代码与 `}` 收尾行都保持可见、只藏中间体。
+ *     旧实现 from=行首，foldState 的 replace 装饰会把整个头部行换成胶囊
+ *     （_badge-align.cjs 的 rects 行折后「rects 就没了」的根因）。
+ *  2. 行尾 `:` 冒号分块（python/yaml/toml 等，顶层也能折）：缩进法。
+ *  3. 其余缩进 > 0 的行退回「子行缩进更深」缩进法。
+ *  4. 都不命中返回 null，落到语法树折叠兜底（JS 块注释 / markdown 列表等）。
+ *  结果按 doc 版本缓存（CM Text 不可变，WeakMap 以 doc 为 key）：buildLineMarkers
+ *  每次重建都对每行调 foldable()，无缓存时中等文件每敲一键都要重扫全部括号。 */
+const foldRangeCache = new WeakMap<CmText, Map<number, { from: number; to: number } | null>>();
+
+function heuristicFoldRange(state: EditorState, lineStart: number): { from: number; to: number } | null {
   const line = state.doc.lineAt(lineStart);
-  const indent = countIndent(line.text);
-  if (indent === 0 || line.length === 0) return null;
-  let end = line.to;
-  for (let n = line.number + 1; n <= state.doc.lines; n++) {
-    const next = state.doc.line(n);
-    if (next.length === 0) {
-      end = next.to;
-      continue;
-    }
-    if (countIndent(next.text) > indent) {
-      end = next.to;
-      continue;
-    }
-    break;
+  let memo = foldRangeCache.get(state.doc);
+  if (!memo) {
+    memo = new Map();
+    foldRangeCache.set(state.doc, memo);
   }
-  return end > line.to ? { from: lineStart, to: end } : null;
-});
+  const hit = memo.get(line.number);
+  if (memo.has(line.number)) return hit ?? null;
+  const compute = (): { from: number; to: number } | null => {
+    const trimmed = line.text.trim();
+    if (!trimmed) return null;
+    const indent = countIndent(line.text);
+    if (/[\{([]$/.test(trimmed)) {
+      // 至少藏一行才值得折（`{}` 空块落回缩进法后自然返回 null），与预览 `end > i` 同判。
+      // 终点取闭合行【前一行】行尾：CM 多行 inline replace 会把范围后的文本并进同一
+      // 视觉行，收在闭合行首会把 `}` 拼到头部胶囊后面；收到前一行行尾则闭合行独立成行，
+      // 与预览态「隐藏 header+1..闭合行-1、闭合行保留」完全同观感。
+      const close = findClosingBraceInDoc(state.doc, line.number);
+      if (close > line.number + 1) return { from: line.to, to: state.doc.line(close - 1).to };
+    } else if (!/:$/.test(trimmed) && indent === 0) {
+      return null;
+    }
+    // 冒号分块 / 括号未闭合兜底：藏到首个缩进 <= 本行的非空行之前（空行跟随归入）。
+    let endLn = line.number;
+    for (let n = line.number + 1; n <= state.doc.lines; n++) {
+      const next = state.doc.line(n);
+      if (!next.text.trim()) {
+        endLn = n;
+        continue;
+      }
+      if (countIndent(next.text) > indent) {
+        endLn = n;
+        continue;
+      }
+      break;
+    }
+    return endLn > line.number ? { from: line.to, to: state.doc.line(endLn).to } : null;
+  };
+  const range = compute();
+  memo.set(line.number, range);
+  return range;
+}
+
+const FOLD_HEURISTIC = foldService.of((state, lineStart) => heuristicFoldRange(state, lineStart));
 
 /** fold marker 点击处理：走 lineNumbers(config) 的 gutter domEventHandlers 通道 ——
  *  handler 直接绑定在 gutter DOM 上，且回调第二参就是点击行 line: BlockInfo
@@ -677,6 +790,34 @@ const FOLD_GUTTER = lineNumbers({
     },
   },
 });
+
+/** 编辑态折叠占位胶囊：与预览态同款「▸ ⋯ N」可点胶囊。preparePlaceholder 在折叠
+ *  生效那一刻算好隐藏行数存进 widget，placeholderDOM 拿它渲染；onclick 由 CM 注入，
+ *  调用即展开该折叠（unfoldEffect），无需自己反查范围。 */
+const FOLD_PILL_CONFIG = {
+  preparePlaceholder: (state: EditorState, range: { from: number; to: number }): number => {
+    // N = 被 replace 范围【完全】吞掉的整行数（与预览态「⋯ N」同口径）。
+    // 不用 lineAt 推头/尾行号：位置恰压在行界时 lineAt 归属有歧义（归后一行），
+    // 会差 1。逐行判「整行都落在 [from,to] 内」与边界表示法无关，精确。
+    let hidden = 0;
+    for (let ln = state.doc.lineAt(range.from).number; ln <= state.doc.lines; ln++) {
+      const l = state.doc.line(ln);
+      if (l.from >= range.from && l.to <= range.to) hidden++;
+      else if (l.from > range.to) break; // 已扫过整个范围
+    }
+    return hidden;
+  },
+  placeholderDOM: (_view: EditorView, onclick: (e: Event) => void, hiddenLines: number): HTMLElement => {
+    const btn = document.createElement('button');
+    btn.className = 'cm-foldPlaceholder';
+    btn.setAttribute('aria-label', translate('fpExpandRegion'));
+    btn.innerHTML =
+      '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>' +
+      `<span class="tabular-nums">⋯ ${hiddenLines}</span>`;
+    btn.onclick = onclick;
+    return btn;
+  },
+};
 
 /** 选中行高亮 + 光标在选区内的边框指示器。
  *  - selMarkDeco：mark 装饰，仅覆盖行内有效字符（去除行末空白），背景宽度 = 内容宽度。
@@ -750,31 +891,38 @@ const INDENT_GUIDES = ViewPlugin.fromClass(
         let pos = from;
         while (pos <= to) {
           const line = view.state.doc.lineAt(pos);
-          const text = line.text;
-          // 计算行首空白列数（tab 按 tabSize 展开）
-          let col = 0;
-          let i = 0;
-          while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
-            col += text[i] === '\t' ? tabSize - (col % tabSize) : 1;
-            i++;
-          }
-          // 非空行才画基准线（空行不画，与 VS Code 一致）
-          if (i < text.length && col >= tabSize) {
-            const guides = Math.floor(col / tabSize);
-            // 从行首逐级标记：每个 tab stop 对应一个字符宽 mark
-            let ci = 0;
-            let cc = 0;
-            for (let g = 0; g < guides && ci < i; g++) {
-              const guideStart = line.from + ci;
-              // 跳到下一个 tab stop
-              const target = (g + 1) * tabSize;
-              while (ci < i && cc < target) {
-                cc += text[ci] === '\t' ? tabSize - (cc % tabSize) : 1;
-                ci++;
-              }
-              // mark 宽 1 字符（只需要 border-left）
-              if (guideStart < line.from + ci) {
-                builder.add(guideStart, guideStart + 1, Decoration.mark({ class: 'cm-indent-guide' }));
+          // 可视区边界会把超长行从中间切开（range.from 落在行内）：
+          // 只在行首处处理，否则会用整行缩进在切开位置再画一遍基准线，
+          // 标记位置错乱 + 与下一行的标记乱序，RangeSetBuilder 直接抛
+          // 「Ranges must be added sorted」→ 插件崩溃（长行 JSON/压缩 JS 必现，
+          // 表现为编辑态缩进基准线消失、后续 update 全被污染）。
+          if (pos === line.from) {
+            const text = line.text;
+            // 计算行首空白列数（tab 按 tabSize 展开）
+            let col = 0;
+            let i = 0;
+            while (i < text.length && (text[i] === ' ' || text[i] === '\t')) {
+              col += text[i] === '\t' ? tabSize - (col % tabSize) : 1;
+              i++;
+            }
+            // 非空行才画基准线（空行不画，与 VS Code 一致）
+            if (i < text.length && col >= tabSize) {
+              const guides = Math.floor(col / tabSize);
+              // 从行首逐级标记：每个 tab stop 对应一个字符宽 mark
+              let ci = 0;
+              let cc = 0;
+              for (let g = 0; g < guides && ci < i; g++) {
+                const guideStart = line.from + ci;
+                // 跳到下一个 tab stop
+                const target = (g + 1) * tabSize;
+                while (ci < i && cc < target) {
+                  cc += text[ci] === '\t' ? tabSize - (cc % tabSize) : 1;
+                  ci++;
+                }
+                // mark 宽 1 字符（只需要 border-left）
+                if (guideStart < line.from + ci) {
+                  builder.add(guideStart, guideStart + 1, Decoration.mark({ class: 'cm-indent-guide' }));
+                }
               }
             }
           }
@@ -846,14 +994,14 @@ class LineGutterMarker extends GutterMarker {
 }
 
 /** 整段：行号表 → 装饰（背景高亮 add/mod）+ gutter 标记（diff 标识 + fold 图标）。
- *  foldable(state, from, to) 查 foldService（已注册的 INDENT_FOLD）拿 fold 范围；
- *  foldedLinesField 拿当前已折叠的 header 行号集合，二者一起决定 fold marker 状态。 */
+ *  foldable(state, from, to) 先查 foldService（FOLD_HEURISTIC，预览同口径启发式）、
+ *  再落语法树折叠兜底；foldedLinesField 拿当前已折叠的 header 行号集合，
+ *  二者一起决定 fold marker 状态。 */
 function buildLineMarkers(
   state: EditorState,
   d: LineDiff,
 ): { deco: DecorationSet; markers: RangeSet<GutterMarker> } {
-  const decoAdd = Decoration.line({ class: 'cm-diff-line-add' });
-  const decoMod = Decoration.line({ class: 'cm-diff-line-mod' });
+  const decoFold = Decoration.line({ class: 'cm-folded-line' });
   const deco = new RangeSetBuilder<Decoration>();
   const markers = new RangeSetBuilder<GutterMarker>();
   // 超大文档不逐行造 gutter marker：CM 的 lineNumber gutter 对缺 marker 的行
@@ -868,10 +1016,11 @@ function buildLineMarkers(
     const kind = d.rows.get(ln) ?? (d.dels.has(ln) ? 'del' : null);
     const diffClass =
       kind === 'add' ? 'cm-diff-gutter-add' : kind === 'mod' ? 'cm-diff-gutter-mod' : kind === 'del' ? 'cm-diff-gutter-del' : null;
-    if (kind === 'add') deco.add(line.from, line.from, decoAdd);
-    else if (kind === 'mod') deco.add(line.from, line.from, decoMod);
     const fold = foldable(state, line.from, line.to);
-    const canFold = fold !== null && fold.from === line.from;
+    if (folded.has(ln)) deco.add(line.from, line.from, decoFold);
+    // 折叠头判定：范围起点落在本行内（启发式 from=头部行尾、语法 foldInside from=`{`
+    // 之后 —— 都是行中某处，不能要求 === line.from，否则一个箭头都画不出来）。
+    const canFold = fold !== null && fold.from >= line.from && fold.from <= line.to;
     markers.add(line.from, line.from, new LineGutterMarker(ln, diffClass, canFold ? folded.has(ln) : null));
   }
   return { deco: deco.finish(), markers: markers.finish() };
@@ -951,10 +1100,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   // 始终持有最新标记表：CodeMirror StateField 的 create/update 从 ref 读取，
   // 避免扩展重建与 React 渲染的时序竞态。
   // 行级变更标记：随 git 基准 / 草稿实时重算（未保存编辑也参与，效果同 VS Code）。
-  // 非 git、无变更（status 空）或二进制（base null 且非新增）→ 无标记。
+  // 非 git、无变更（status 空）或新增/未跟踪文件（base null，VS Code 同款：
+  // 没有「旧版本」就不做行级对比，不给整文件绿底）→ 无标记。
   const lineDiff = useMemo(() => {
-    if (!gitBase || !gitBase.status) return EMPTY_LINE_DIFF;
-    if (gitBase.base == null && gitBase.status !== 'U' && gitBase.status !== 'A') return EMPTY_LINE_DIFF;
+    if (!gitBase || !gitBase.status || gitBase.base == null) return EMPTY_LINE_DIFF;
     return computeLineDiff(gitBase.base, draft);
   }, [gitBase, draft]);
   const lineDiffRef = useRef(lineDiff);
@@ -1413,11 +1562,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const editExtensions = useMemo(
     () => [
       CM_THEME,
-      // codeFolding 提供 foldState（真正隐藏行 + 渲染 foldPlaceholder 的 StateField）。
+      // codeFolding 提供 foldState（真正隐藏行 + 渲染折叠占位胶囊）。
       // foldEffect/unfoldEffect 只有在该 field 存在时才生效；foldKeymap 只是键绑定，
       // 不注册 foldState（本版 @uiw basicSetup 不含 codeFolding，验证过源码）。
-      codeFolding(),
-      INDENT_FOLD,
+      // FOLD_PILL_CONFIG：占位渲染成「▸ ⋯ N」胶囊，点击展开（默认只有一个孤零零的 …）。
+      codeFolding(FOLD_PILL_CONFIG),
+      FOLD_HEURISTIC,
       FOLD_GUTTER,
       vsFindSearch(),
       SELECTION_LINE_HIGHLIGHT,
@@ -2031,6 +2181,14 @@ function MdSelectionArea({
 }
 
 
+/** 从选区端点向上找最近的预览行元素（data-ln），返回其 1-based 行号；
+ *  找不到（选区不在代码行内 / 停在 spacer）返回 null。 */
+function previewLineOf(pre: HTMLElement, node: Node | null): number | null {
+  let el: Element | null = node instanceof Element ? node : (node?.parentElement ?? null);
+  while (el && el !== pre && !el.hasAttribute('data-ln')) el = el.parentElement;
+  return el && el !== pre ? Number(el.getAttribute('data-ln')) : null;
+}
+
 /** 带行号的代码视图 — highlight.js 整块着色后按行切分（跨行 token 颜色连续），
  *  gutter 悬停出折叠箭头（花括号/缩进块），行号列与代码共享行高，滚动同步。 */
 function NumberedSource({
@@ -2071,6 +2229,11 @@ function NumberedSource({
   /** 视口虚拟化状态：行高/上下 padding 恒定，可以直接按 scrollTop 换算首行。 */
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportH, setViewportH] = useState(600);
+  // Sticky scroll 附属：横向滚动偏移（文本反向平移）、滚动容器/行号列宽度（吸附条尺寸与对齐）。
+  const [scrollLeft, setScrollLeft] = useState(0);
+  const [viewportW, setViewportW] = useState(800);
+  const [gutterW, setGutterW] = useState(40);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
   const toggleFold = (ln: number): void =>
     setFolds((prev) => {
       const next = new Set(prev);
@@ -2080,17 +2243,27 @@ function NumberedSource({
     });
 
   useEffect(() => {
-    if (lines.length <= PV_VIRTUAL_MIN_ROWS) return;
     const scroller = scrollRef.current;
     if (!scroller) return;
-    const onScroll = (): void => setScrollTop(scroller.scrollTop);
-    const ro = new ResizeObserver(() => setViewportH(scroller.clientHeight));
+    const onScroll = (): void => {
+      setScrollTop(scroller.scrollTop);
+      // 取整：亚像素 scrollLeft 每帧都变，不取整会多渲染。
+      const x = Math.floor(scroller.scrollLeft);
+      setScrollLeft((prev) => (prev === x ? prev : x));
+    };
+    const ro = new ResizeObserver(() => {
+      setViewportH(scroller.clientHeight);
+      setViewportW(scroller.clientWidth);
+    });
+    const roGutter = new ResizeObserver(() => setGutterW(gutterRef.current?.offsetWidth ?? 40));
     onScroll();
     ro.observe(scroller);
+    if (gutterRef.current) roGutter.observe(gutterRef.current);
     scroller.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       scroller.removeEventListener('scroll', onScroll);
       ro.disconnect();
+      roGutter.disconnect();
     };
   }, [scrollRef, lines.length]);
 
@@ -2194,11 +2367,26 @@ function NumberedSource({
       setSelBtn(null);
       return;
     }
-    // 起始行号：优先按快照在原文中的位置反推（折叠后 DOM 行数会漂移），
-    // 快照必为原文连续子串；跨折叠区块等极端情况退回 DOM 行数（近似）。
+    // 起始行号：优先按快照在原文中的位置反推（折叠后 DOM 行数会漂移）。
+    // 跨折叠块的选区快照含隐藏缺口、不再是原文连续子串——此时按行元素
+    // data-ln 锚点取**原文整行段**（含被折叠隐藏的行；VS Code 同语义：
+    // 折叠纯视觉，选区/复制都按全文算）。
     const srcIdx = text.indexOf(snapshot);
-    const startLine = srcIdx >= 0 ? text.slice(0, srcIdx).split('\n').length : probeStartLine(pre, r.startContainer, r.startOffset);
-    const endLine = startLine + snapshot.split('\n').length - 1;
+    let startLine: number;
+    let snapText = snapshot;
+    if (srcIdx >= 0) {
+      startLine = text.slice(0, srcIdx).split('\n').length;
+    } else {
+      const sLn = previewLineOf(pre, r.startContainer);
+      const eLn = previewLineOf(pre, r.endContainer);
+      if (sLn != null && eLn != null && eLn >= sLn) {
+        startLine = sLn;
+        snapText = lines.slice(sLn - 1, eLn).join('\n');
+      } else {
+        startLine = probeStartLine(pre, r.startContainer, r.startOffset);
+      }
+    }
+    const endLine = startLine + snapText.split('\n').length - 1;
     // 按钮定位到选区末端右下角（相对 root，随内容一起滚动）。
     const rects = r.getClientRects();
     if (rects.length === 0) {
@@ -2212,7 +2400,7 @@ function NumberedSource({
       left: Math.max(8, Math.min(last.right - rootRect.left, rootRect.width - 150)),
       startLine,
       endLine,
-      text: snapshot,
+      text: snapText,
     });
   };
 
@@ -2267,22 +2455,46 @@ function NumberedSource({
   const topSpacer = firstRow * PV_ROW_H;
   const bottomSpacer = Math.max(0, (rows.length - lastRow) * PV_ROW_H);
 
+  // Sticky scroll（预览态）：首可视行的缩进父链。锚点取 slice[0] 的行号——
+  // rows 已含折叠收缩，滚动位置 → 可视行的换算天然精确。
+  const anchorLn = slice[0]?.n ?? 1;
+  const stickyChain = useMemo(() => computeStickyChain(lines, anchorLn), [lines, anchorLn]);
+  // 复制兜底（VS Code 同语义：折叠纯视觉，跨折叠块复制拿到完整内容）。
+  // 仅当选区确实跨过「正折叠着」的块头时才拦截重写剪贴板——普通跨行选区
+  // 保持浏览器默认行为，部分行选择的保真度不变。
+  const handleCopy = (e: React.ClipboardEvent<HTMLDivElement>): void => {
+    const pre = preRef.current;
+    const sel = window.getSelection();
+    if (!pre || !sel || sel.isCollapsed || sel.rangeCount === 0) return;
+    const range = sel.getRangeAt(0);
+    if (!range.intersectsNode(pre)) return;
+    const sLn = previewLineOf(pre, range.startContainer);
+    const eLn = previewLineOf(pre, range.endContainer);
+    if (sLn == null || eLn == null || eLn < sLn) return;
+    const spansFolded = rows.some((rr) => rr.kind === 'fold' && rr.n >= sLn && rr.n <= eLn);
+    if (!spansFolded) return;
+    e.preventDefault();
+    e.clipboardData.setData('text/plain', lines.slice(sLn - 1, eLn).join('\n'));
+  };
+
+
   return (
     <div
       ref={rootRef}
       className="relative flex w-max min-w-full font-mono text-[13px] leading-5"
       onMouseUp={evalSelection}
+      onCopy={handleCopy}
       onKeyUp={(e) => {
         // 键盘 Shift+方向键选择也能触发。
         if (e.shiftKey) evalSelection();
       }}
     >
-      <div className="sticky left-0 z-10 shrink-0 select-none bg-bg-panel pb-2 pt-2 text-right text-ink-faint">
+      <div ref={gutterRef} className="pv-gutter-col sticky left-0 z-10 shrink-0 select-none bg-bg-panel pb-2 pt-2 text-right text-ink-faint">
         {topSpacer > 0 && <div style={{ height: topSpacer }} />}
         {slice.map((r) => {
           if (r.kind === 'fold') {
             return (
-              <div key={`f${r.n}`} className="group relative px-2">
+              <div key={`f${r.n}`} className="pv-fold-line-bg group relative px-2">
                 <Tip content={t('fpExpandRegion')}>
                   <button
                     onClick={() => toggleFold(r.n)}
@@ -2311,7 +2523,7 @@ function NumberedSource({
                     <Tip content={t('fpFoldRegion')}>
                       <button
                         onClick={() => toggleFold(r.n)}
-                        className="pv-fold-btn flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition hover:bg-bg-hover hover:text-ink"
+                        className="pv-fold-btn relative flex h-5 w-3.5 items-center justify-center rounded text-ink-faint/70 transition after:absolute after:-inset-y-1 after:-left-7 after:-right-1 after:content-[''] hover:bg-bg-hover hover:text-ink"
                       >
                         <ChevronDown size={11} />
                       </button>
@@ -2344,15 +2556,13 @@ function NumberedSource({
             } else {
               html = plainHtmlWithFind(raw, ranges, findActiveIndex);
             }
-            const kind = lineDiff.rows.get(r.n) ?? (lineDiff.dels.has(r.n) ? 'del' : null);
-            const bgCls = kind === 'add' ? 'pv-diff-line-add' : kind === 'mod' ? 'pv-diff-line-mod' : '';
             return (
-              <div key={`fc${r.n}`} className={`flex min-h-5 items-baseline whitespace-pre ${bgCls}`}>
+              <div key={`fc${r.n}`} data-ln={r.n} className="pv-fold-line-bg flex min-h-5 items-baseline whitespace-pre">
                 <span dangerouslySetInnerHTML={{ __html: html }} />
                 <Tip content={t('fpExpandRegion')}>
                   <button
                     onClick={() => toggleFold(r.n)}
-                    className="ml-1 flex shrink-0 select-none items-center gap-0.5 self-center rounded px-1 font-mono text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    className="relative ml-1 flex shrink-0 select-none items-center gap-0.5 self-center rounded px-1.5 font-mono text-[11px] leading-5 text-ink-faint transition after:absolute after:-inset-y-1 after:-inset-x-0.5 after:content-[''] hover:bg-bg-hover hover:text-ink"
                   >
                     <ChevronRight size={10} className="shrink-0" />
                     <span className="tabular-nums">⋯ {r.hidden}</span>
@@ -2361,8 +2571,6 @@ function NumberedSource({
               </div>
             );
           }
-          const kind = lineDiff.rows.get(r.n) ?? (lineDiff.dels.has(r.n) ? 'del' : null);
-          const bgCls = kind === 'add' ? 'pv-diff-line-add' : kind === 'mod' ? 'pv-diff-line-mod' : '';
           const raw = lines[r.n - 1]!;
           const ranges = findByLine.get(r.n);
           let html: string;
@@ -2372,10 +2580,35 @@ function NumberedSource({
           } else {
             html = plainHtmlWithFind(raw, ranges, findActiveIndex);
           }
-          return <div key={r.n} className={`min-h-5 whitespace-pre ${bgCls}`} dangerouslySetInnerHTML={{ __html: html }} />;
+          return <div key={r.n} data-ln={r.n} className="min-h-5 whitespace-pre" dangerouslySetInnerHTML={{ __html: html }} />;
         })}
         {bottomSpacer > 0 && <div style={{ height: bottomSpacer }} />}
       </div>
+      {/* Sticky scroll（预览态，VS Code 同款语义）：首可视行的缩进父链吸附顶部，
+          点击行跳转。第三个 flex 项 sticky top-0 + h-0 钉在外层滚动容器视口顶、
+          不占布局；宽度取滚动容器 clientWidth（覆盖行号列+代码区），文本
+          translateX(-scrollLeft) 与横向滚动同步，paddingLeft 对齐代码区左缘。 */}
+      {stickyChain.length > 0 && (
+        <div className="sticky top-0 z-20 h-0 self-start" style={{ width: viewportW }}>
+          <div data-sticky-bar="" className="absolute inset-x-0 top-0 overflow-hidden border-b border-line/70 bg-bg-input">
+            {stickyChain.map((s) => (
+              <Tip key={s.ln} content={`L${s.ln}`}>
+                <button
+                  onClick={() => {
+                    const el = scrollRef.current;
+                    if (el) el.scrollTo({ top: Math.max(0, (s.ln - 1) * PV_ROW_H + PV_TOP_PAD - el.clientHeight / 2), behavior: 'smooth' });
+                  }}
+                  className="block h-5 w-full overflow-hidden text-left font-mono text-[13px] leading-5 text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
+                >
+                  <span className="inline-block whitespace-pre" style={{ paddingLeft: gutterW + 12, transform: `translateX(${-scrollLeft}px)` }}>
+                    {s.text}
+                  </span>
+                </button>
+              </Tip>
+            ))}
+          </div>
+        </div>
+      )}
       {selBtn && (
         <button
           style={{ top: selBtn.top, left: selBtn.left }}
