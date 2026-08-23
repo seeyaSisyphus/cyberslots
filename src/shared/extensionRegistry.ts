@@ -18,6 +18,7 @@ import type {
   SkillEngineFlags,
   SkillProjectionRecord,
   SkillTargetId,
+  VisionSettings,
 } from './types';
 
 /** MCP 可投影引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP 通道）。 */
@@ -230,7 +231,7 @@ export function sanitizeManagedSkillEntries(raw: unknown): SanitizeResult<Manage
  *  永不落盘。engines 全量四引擎徽标仅作展示（实际注入面与 MCP_TOOL_SUPPORT
  *  一致；kimi 仅 ACP 通道）。 */
 export function builtinMcpEntries(
-  settings: Pick<AppSettings, 'browserUse' | 'computerUse' | 'vision'>,
+  settings: { browserUse?: unknown; computerUse: boolean; vision: VisionSettings },
 ): McpServerEntry[] {
   const engines: McpEngineFlags = { codex: true, kimi: true, omp: true, claude: true };
   const mk = (kind: 'browser' | 'computer' | 'vision', name: string): McpServerEntry => ({

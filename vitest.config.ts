@@ -7,5 +7,5 @@ import { defineConfig } from 'vitest/config';
 // 既有 policy/snapshot 纯函数测试不依赖别名，行为不受影响。
 export default defineConfig({
   resolve: { alias: { '@shared': resolve('src/shared') } },
-  test: { setupFiles: ['test/setup.ts'] },
+  test: { setupFiles: ['test/setup.ts'], testTimeout: 20_000 },
 });

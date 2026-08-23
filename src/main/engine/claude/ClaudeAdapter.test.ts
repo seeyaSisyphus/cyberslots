@@ -379,6 +379,75 @@ describe('effectiveClaudeMode（权限档 × plan 开关）', () => {
 });
 
 
+
+/**
+ * ExitPlanMode 计划审批门回归锚点：plan 审批是工作流决策，不随 auto/yolo
+ * 自动放行（与 omp xd://propose 自批事故同族）。仅赛马无人值守自动批准。
+ */
+describe('ClaudeAdapter ExitPlanMode 计划审批门', () => {
+  const exitPlanControl = (requestId: string): Json => ({
+    type: 'control_request',
+    request_id: requestId,
+    request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: '# 完整计划\n\n步骤正文' } },
+  });
+
+  it('yolo 交互会话仍弹计划审批卡，且带计划全文 body', async () => {
+    const events: EngineEvent[] = [];
+    const written: Json[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'yolo' }, (e) => events.push(e));
+    (adapter as unknown as { child: unknown }).child = {
+      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
+    };
+    const as = adapter as unknown as AdapterInternals;
+    as.handleLine(line(exitPlanControl('r-yolo-plan')));
+    const req = events.find((e) => e.type === 'permission.request');
+    expect(req).toMatchObject({
+      type: 'permission.request',
+      title: '批准计划并开始执行？',
+      body: '# 完整计划\n\n步骤正文',
+      planReview: true,
+    });
+    expect(written.some((w) => w.type === 'control_response')).toBe(false); // 等用户拍板
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    adapter.answerPermission(req.requestId, 'allow_once');
+    expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('yolo 普通工具仍自动放行（不因计划审批门退化）', async () => {
+    const events: EngineEvent[] = [];
+    const written: Json[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'yolo' }, (e) => events.push(e));
+    (adapter as unknown as { child: unknown }).child = {
+      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
+    };
+    const as = adapter as unknown as AdapterInternals;
+    as.handleLine(line({
+      type: 'control_request',
+      request_id: 'r-yolo-bash',
+      request: { subtype: 'can_use_tool', tool_name: 'Bash', input: { command: 'ls' } },
+    }));
+    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+    expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('无人值守（赛马）ExitPlanMode 自动批准，不挂审批卡', async () => {
+    const events: EngineEvent[] = [];
+    const written: Json[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.', unattended: true }, (e) => events.push(e));
+    (adapter as unknown as { child: unknown }).child = {
+      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
+    };
+    const as = adapter as unknown as AdapterInternals;
+    as.handleLine(line(exitPlanControl('r-unattended-plan')));
+    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+    expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await adapter.dispose();
+  });
+});
+
+
 // ---------------------------------------------------------------- AskUserQuestion
 
 /**
