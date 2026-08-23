@@ -16,13 +16,26 @@
  *
  * 会话级精准回退（按 patch part 思路，但归因到回合）：
  * 每个回合开始/结束各拍一张快照存入 turns[]（before/after tree hash + 归属
- * 到本会话的变更文件清单）。整文件恢复会把同一文件上其他会话/手改的内容一起
- * 抹掉 —— 改为按回合倒序做三方合并（git merge-file：current=磁盘现状，
- * base=本会话回合后，other=回合前），逐回合撤销本会话的改动、保留他人的；
- * 合并冲突或无回合归因（旧台账）且文件被多会话共编 → 跳过并返回 conflicts，
- * 由 UI 提供 force 整文件恢复。
+ * 到本会话的变更文件清单 + 其中事件直报的子集 eventFiles）。整文件恢复会把
+ * 同一文件上其他会话/手改的内容一起抹掉 —— 改为按回合倒序做三方合并
+ * （git merge-file：current=磁盘现状，base=本会话回合后，other=回合前），
+ * 逐回合撤销本会话的改动、保留他人的：位置不同 → 干净合并（可回退），
+ * 位置交叉 → 冲突跳过进 conflicts（**不回退**），由 UI 提供 force 整文件恢复
+ * 作显式逃生门。合并路径的破坏面被钉死在本会话回合窗口内的 changeset 上，
+ * 窗口外的任何内容（外部编辑器/手改/别会话后续编辑）都碰不到。
+ * 两道守卫（均为「仅回退本对话改动」服务）：
+ *   - 纯兜底归因（无事件直报铁证）且被别会话台账持有的文件 → 直接拒动进
+ *     conflicts（窗口误挂的别会话/外部改动不能合并了事）；
+ *   - 合并冲突**不再**对单会话文件兜底整文件恢复到基线——「单会话」不排除
+ *     外部编辑器写入，整恢复会把回合窗口外的手改一起抹掉；一律 conflicts。
+ * 无回合归因（旧台账）的文件：被别会话持有/多会话共编 → conflicts，否则整
+ * 文件恢复到基线。
  * 归属仲裁：回合内树间 diff 的文件，编辑事件直报（noteEdit）优先归自己；
  * 无事件的（shell 改动）若被并行会话认领则让出 —— 宁可不归因，不错抢。
+ * 兜底认领另有避让闸口（ledgeredByOther）：只要其他会话台账（turns/touched/
+ * accepted，不问时间窗）已持有该文件就不抢——claimedByOther 只挡本回合窗口
+ * 内的并发认领，挡不住「文件早归别会话、本回合工具窗口内又被改了一次」
+ * （共享 cwd 并行会话的典型误挂）。
  * 多会话：各持自己的不可变基线 hash 与回合台账，回退互不干扰。
  *
  * 「赛马 Builder 归并」：主对话通过 link() 只记 Builder 会话引用（同 cwd），
@@ -32,11 +45,16 @@
  * 「回退到某个提问」（undoPreview/undoRevert）的回退集 = diffStat(mark.hash)
  * ∩（touched ∪ accepted），口径与变更面板 list() 一致 —— 只还原本会话动过
  * 的文件；用户手改、构建/依赖副作用、共享 cwd 的其他会话写入一律不动（未
- * 归属变更数经 preview.unattributed 透出给用户）。
- * undoRevert 动手改盘前会先拍一张反悔快照（undo-the-undo）存入台账
- * lastUndoSafety（单槽覆盖）并写日志 —— 回退会丢弃 ts ≥ mark.ts 的 marks，
- * 被还原文件的「回退前内容」自此失去可查询引用，这张快照是误确认后的恢复
- * 能力。手动恢复路径（影子仓库内容寻址，hash 即全部文件全文）：
+ * 归属 + 不安全跳过数经 preview.unattributed 透出给用户）。还原文式按
+ * undoSet 计划：mark 后有回合归因的文件逐回合三方合并（只撤本会话 hunk，
+ * 保留他人不同位置编辑；位置交叉冲突跳过），无回合归因的整文件还原（别
+ * 会话持有时跳过）。
+ * undoRevert/revert 动手改盘前会先拍一张反悔快照（undo-the-undo）存入台账
+ * lastUndoSafety（单槽覆盖，含本次实际还原文档清单）并写日志 —— 回退会
+ * 丢弃 ts ≥ mark.ts 的 marks，被还原文件的「回退前内容」自此失去可查询
+ * 引用，这张快照是误确认后的恢复能力。变更面板「撤销回退」入口
+ * （undoLastRevert）一键把上次还原文档恢复到回退前内容并重新挂账；手动
+ * 恢复路径（影子仓库内容寻址，hash 即全部文件全文）：
  *   git --git-dir "<userData>/shadow-git/<sha1(root)>" --work-tree "<root>" \
  *       checkout <lastUndoSafety.hash> -- <相对路径>
  * （hash 同时见日志 scope=changes 的「undo safety snapshot」行。）
@@ -63,8 +81,9 @@ interface SessionState {
   marks: PromptMark[];
   /** 逐回合快照对 + 归属文件清单 —— 会话级精准回退的归因依据。 */
   turns: TurnRecord[];
-  /** 反悔快照（undoRevert/revert 动手前的全 tree hash，单槽覆盖）——误确认手动恢复用。 */
-  lastUndoSafety?: { hash: string; ts: number };
+  /** 反悔快照（undoRevert/revert 动手前的全 tree hash + 本次实际还原文档清单，
+   *  单槽覆盖）——误确认恢复用；files 供变更面板「撤销回退」入口（undoLastRevert）。 */
+  lastUndoSafety?: { hash: string; ts: number; files?: string[] };
   /** 最近/当前回合是否出现过可能写工作区文件的工具。仅 true 时才允许
    *  把无编辑事件的树间 diff 归因给本会话；旧台账缺省 undefined 按 true
    *  兼容（不改变历史数据语义）。 */
@@ -91,6 +110,9 @@ interface TurnRecord {
   after: string;
   /** 该回合内归属到本会话的变更文件（相对 posix 路径；归属仲裁见模块头注释）。 */
   files: string[];
+  /** files 中经编辑事件直报（铁证）的子集；其余为工具窗口兜底归因。
+   *  旧台账无此字段 = 全部按兜底归因对待（保守：回退守卫会拒动别会话持有的文件）。 */
+  eventFiles?: string[];
   /** 回合结束 ts（undo 修剪/归属仲裁的时间窗口径）。 */
   ts: number;
 }
@@ -244,11 +266,13 @@ export class ChangeTracker {
             if (this.isRepoBookkeepingFile(rel)) return false; // 外部 git/编辑器常写的版本库元数据不猜归因
             if (!allowUnattributed) return false; // 纯只读回合：并发 diff 不归本会话
             if (!this.changedInFileToolWindow(root, rel, fileToolWindows)) return false; // 外部并发写入不认领
-            return !this.claimedByOther(sessionId, rel, pending.ts); // 无人认领才归自己
+            if (this.ledgeredByOther(sessionId, root, rel)) return false; // 别会话台账已持有（不问时间窗）：不抢
+            return !this.claimedByOther(sessionId, rel, pending.ts); // 本回合窗口内无人认领才归自己
           });
           for (const rel of mine) attributed.add(rel);
           if (mine.length > 0) {
-            s.turns.push({ before: pending.hash, after, files: mine, ts: Date.now() });
+            const eventFiles = mine.filter((rel) => pending.files.has(rel));
+            s.turns.push({ before: pending.hash, after, files: mine, eventFiles, ts: Date.now() });
             if (s.turns.length > MAX_TURNS) s.turns.splice(0, s.turns.length - MAX_TURNS);
             dirty = true;
           }
@@ -427,9 +451,10 @@ export class ChangeTracker {
     if (!s.baselineHash) return result;
     const targets = path ? [path] : [...s.touched.keys()];
     if (targets.length === 0) return result;
-    // 反悔快照（undo-the-undo）：动手改盘前先拍全 tree hash，hash 留台账。
+    // 反悔快照（undo-the-undo）：动手改盘前先拍全 tree hash，实际还原完成后
+    // 连同还原文档清单落台账（空回退不覆盖旧槽，见方法尾）。
     const safety = await this.shadow.snapshot(root);
-    if (safety) s.lastUndoSafety = { hash: safety, ts: Date.now() };
+    const safetyTs = Date.now();
     for (const abs of targets) {
       // 影子 git 不可见（嵌套仓库/会话目录之外）的文件硬跳过：revertFile 会把它
       // 当「快照里没有的新建文件」误删 —— 不进 reverted 也不进 conflicts。
@@ -442,6 +467,16 @@ export class ChangeTracker {
       const turns = s.turns.filter((t) => t.files.includes(rel));
       let done = false;
       if (!force && turns.length > 0) {
+        // 回退守卫：全部回合均为兜底归因（无事件直报铁证）且别会话台账已持有
+        // → 很可能是工具窗口误挂的别会话/外部改动，拒动进 conflicts（force 除
+        // 外）。合并只能撤销本会话回合窗口内的 changeset，而误挂文件的窗口
+        // changeset 恰是别人的工作，不能合并了事。
+        const eventful = turns.some((t) => t.eventFiles?.includes(rel));
+        if (!eventful && this.ledgeredByOther(sessionId, root, rel)) {
+          log.info('changes', 'revert refused: fallback-only attribution held by other session', { sessionId, path: abs });
+          result.conflicts.push(abs);
+          continue;
+        }
         const merged = await this.mergeTurnsOut(root, abs, s.baselineHash, turns);
         if (merged.kind === 'noop') {
           done = true; // 本会话改动已无净残留（如已被他人还原），只摘账
@@ -461,11 +496,9 @@ export class ChangeTracker {
             log.warn('changes', 'scoped revert write failed', { sessionId, path: abs }, err);
           }
         }
-        // conflict：单会话文件兜底整文件恢复；共编文件跳过等用户 force
-        if (!done && !shared) {
-          await this.shadow.revertFile(root, s.baselineHash, abs);
-          done = true;
-        }
+        // conflict = 回合 changeset 与现状在相同位置分叉（位置交叉）→ 一律跳过
+        // 进 conflicts 等用户 force；不再对单会话文件兜底整文件恢复：「单会话」
+        // 不排除外部编辑器/手改，整恢复会把回合窗口外的内容一起抹掉。
       } else if (force || !shared) {
         await this.shadow.revertFile(root, s.baselineHash, abs);
         done = true;
@@ -479,6 +512,8 @@ export class ChangeTracker {
       s.accepted.delete(abs);
       this.dropTurnFiles(s, rel);
     }
+    // 反悔快照落台账：只记本次实际还原的文件（供「撤销回退」恢复）；空回退不覆盖旧槽。
+    if (safety && result.reverted.length > 0) s.lastUndoSafety = { hash: safety, ts: safetyTs, files: [...result.reverted] };
     log.info('changes', 'revert applied', { sessionId, force, scoped: !force, reverted: result.reverted.length, conflicts: result.conflicts.length });
     this.persist(sessionId);
     return result;
@@ -533,36 +568,105 @@ export class ChangeTracker {
     return { files, unattributed };
   }
 
-  /** 执行回退：还原回退集内的文件（不在快照 = 删除），并丢弃该时点及之后的
-   *  marks/turns。回退集在执行时**重新计算** —— TOCTOU 硬约束：禁止缓存/复用
-   *  undoPreview 的结果，预览→点击确认之间磁盘与台账可能已再变。 */
+  /** 执行回退：还原回退集内的文件，并丢弃该时点及之后的 marks/turns。
+   *  回退集在执行时**重新计算** —— TOCTOU 硬约束：禁止缓存/复用 undoPreview
+   *  的结果，预览→点击确认之间磁盘与台账可能已再变。
+   *  处置方式按 undoSet 计划：有回合归因的文件走逐回合三方合并（只撤销 mark
+   *  之后本会话回合的 changeset，保留他人/外部在不同位置的后续编辑；位置
+   *  交叉冲突 → 跳过不动，宁留不毁）；无回合归因的文件整文件还原到 mark
+   *  快照（不在快照 = 删除）。 */
   async undoRevert(sessionId: string, root: string, messageId: string): Promise<void> {
     this.ensureLoaded(sessionId);
     const s = this.state(sessionId);
     const mark = s.marks.find((m) => m.messageId === messageId);
     if (!mark) return;
-    const { targets, unattributed } = await this.undoSet(s, sessionId, root, mark); // 重算，勿复用预览（见上）
+    const { targets, merges, unattributed } = await this.undoSet(s, sessionId, root, mark); // 重算，勿复用预览（见上）
     // 反悔快照（undo-the-undo）：动手改盘前先拍全树快照，hash 留台账 + 日志。
     // 回退会丢弃 ts ≥ mark.ts 的 marks，被还原文件的「回退前内容」自此失去
     // 可查询引用 —— 误确认后的手动恢复路径见模块头注释。
     const safety = await this.shadow.snapshot(root);
+    const safetyTs = Date.now();
     if (safety) {
-      s.lastUndoSafety = { hash: safety, ts: Date.now() };
       log.info('changes', 'undo safety snapshot', { sessionId, hash: safety.slice(0, 12) });
     }
+    const reverted = new Set<string>();
+    let mergeConflicts = 0;
     for (const rel of targets.keys()) {
-      await this.shadow.revertFile(root, mark.hash, join(root, rel));
+      const abs = join(root, rel);
+      const turns = merges.get(rel);
+      if (!turns) {
+        await this.shadow.revertFile(root, mark.hash, abs);
+        reverted.add(rel);
+        continue;
+      }
+      const merged = await this.mergeTurnsOut(root, abs, mark.hash, turns);
+      if (merged.kind === 'conflict') {
+        mergeConflicts++;
+        log.warn('changes', 'undo merge conflict, file left untouched', { sessionId, path: abs });
+        continue;
+      }
+      if (merged.kind === 'delete') {
+        try {
+          rmSync(abs, { force: true });
+        } catch {
+          /* ignore */
+        }
+      } else if (merged.kind === 'write') {
+        try {
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, merged.content, 'utf8');
+        } catch (err) {
+          log.warn('changes', 'undo scoped write failed', { sessionId, path: abs }, err);
+          continue;
+        }
+      }
+      // noop = 本会话改动已无净残留，无需动手但照常摘账
+      reverted.add(rel);
     }
+    // 反悔快照落台账：只记本次实际还原的文件（供「撤销回退」恢复）；空回退不覆盖旧槽。
+    if (safety && reverted.size > 0) s.lastUndoSafety = { hash: safety, ts: safetyTs, files: [...reverted].map((rel) => join(root, rel)) };
     // accepted 精确清理：只删被实际还原文件的记录（mark 之前已 accepted 的
     // 改动本就在快照里，不受影响），不再全清。
     for (const abs of [...s.accepted.keys()]) {
-      if (targets.has(normRel(root, abs))) s.accepted.delete(abs);
+      if (reverted.has(normRel(root, abs))) s.accepted.delete(abs);
     }
     // 该提问及其后的消息已被移除 — 对应还原点/回合归因一并作废。
     s.marks = s.marks.filter((m) => m.ts < mark.ts);
     s.turns = s.turns.filter((t) => t.ts < mark.ts);
-    log.info('changes', 'undo revert applied', { sessionId, reverted: targets.size, skipped: unattributed });
+    log.info('changes', 'undo revert applied', { sessionId, reverted: reverted.size, mergeConflicts, skipped: unattributed });
     this.persist(sessionId);
+  }
+
+  /** 上次回退的反悔快照信息（「撤销回退」入口的可用性 + 文件数）；null = 不可撤销
+   *  （无快照 / 旧台账无文件清单 / 已消费）。 */
+  revertSafety(sessionId: string): { files: string[]; ts: number } | null {
+    this.ensureLoaded(sessionId);
+    const safety = this.sessions.get(sessionId)?.lastUndoSafety;
+    return safety?.files && safety.files.length > 0 ? { files: [...safety.files], ts: safety.ts } : null;
+  }
+
+  /** 撤销上次回退：把上次实际还原的文件恢复到回退前快照内容，并重新挂账
+   *  （与基线重新有差异 → 回到变更清单待接受；accepted 记录不恢复，用户需重新
+   *  接受）。单槽消费：成功后清空反悔快照。注意是整文件覆盖式恢复——回退之后
+   *  对该文件的新编辑会被回退前内容顶替（UI 二次确认文案需言明）。恢复后的
+   *  文件回合归因不重建，再次回退走「无回合记录」路径。 */
+  async undoLastRevert(sessionId: string, root: string): Promise<string[]> {
+    this.ensureLoaded(sessionId);
+    const s = this.state(sessionId);
+    const safety = s.lastUndoSafety;
+    if (!safety?.files?.length) return [];
+    const restored: string[] = [];
+    for (const abs of safety.files) {
+      // 影子 git 不可见路径硬跳过（同 revert 的保护）。
+      if (this.isGitInvisible(root, abs)) continue;
+      await this.shadow.revertFile(root, safety.hash, abs);
+      restored.push(abs);
+      s.touched.set(abs, Date.now());
+    }
+    s.lastUndoSafety = undefined;
+    log.info('changes', 'undo-last-revert applied', { sessionId, restored: restored.length });
+    this.persist(sessionId);
+    return restored;
   }
 
   /** 接受（保留改动、标记已接受，不动磁盘）；path 省略 = 全部。 */
@@ -785,6 +889,29 @@ export class ChangeTracker {
     return windows.some((w) => mtimeMs >= w.start - FILE_TOOL_WINDOW_PAD_MS && mtimeMs <= w.end + FILE_TOOL_WINDOW_PAD_MS);
   }
 
+  /** 兜底归因避让：其他会话台账已持有该文件（turns/touched/accepted，不问
+   *  时间窗）→ 不把无事件 diff 归因给本会话。claimedByOther 只挡本回合窗口
+   *  内的并发认领，挡不住「文件早归别会话、本回合工具窗口内又被改了一次」
+   *  （共享 cwd 并行会话的典型误挂：B 会话编辑的文件 mtime 落进 A 会话的
+   *  shell 工具窗口，被 A 的回合末扫描错挂）。宁可不归因，也不错挂。
+   *  touched/accepted 混有正/反斜杠绝对路径，统一按 root 规范化再比（同
+   *  sessionCount 的既有口径）。 */
+  private ledgeredByOther(sessionId: string, root: string, rel: string): boolean {
+    for (const [id, st] of this.sessions) {
+      if (id === sessionId) continue;
+      for (const t of st.turns) {
+        if (t.files.includes(rel)) return true;
+      }
+      for (const p of st.touched.keys()) {
+        if (normRel(root, p) === rel) return true;
+      }
+      for (const p of st.accepted.keys()) {
+        if (normRel(root, p) === rel) return true;
+      }
+    }
+    return false;
+  }
+
   /** 该文件是否已被其他会话认领（进行中回合的事件直报 / 时间窗内已落账的
    *  回合记录）—— 并行会话无事件 shell 改动的归属仲裁：宁可不归因也不错抢。 */
   private claimedByOther(sessionId: string, rel: string, sinceTs: number): boolean {
@@ -817,8 +944,18 @@ export class ChangeTracker {
    * touched 追加 ts ≥ mark.ts（只认「该提问之后本会话动过」的文件，剔除 mark
    * 之前的历史编辑残留；ts=0 旧格式视为恒有效）；accepted 不参与 ts 比较
    * （无编辑时刻语义，且被接受的文件本就是本会话确认的变更），视为恒有效。
+   * 每个目标文件的处置计划（merges）：mark 之后有回合归因 → 逐回合三方合并
+   * （位置感知，保留他人不同位置编辑）；无回合归因 → 整文件还原到 mark 快照。
+   * 跳过（计入 unattributed，不动盘）：纯兜底归因且别会话台账持有的文件
+   * （同 revert() 守卫），以及无回合归因却被别会话持有的文件（整文件还原会
+   * 抹掉他人内容）。
    */
-  private async undoSet(s: SessionState, sessionId: string, root: string, mark: PromptMark): Promise<{ targets: Map<string, DiffEntry>; unattributed: number }> {
+  private async undoSet(
+    s: SessionState,
+    sessionId: string,
+    root: string,
+    mark: PromptMark,
+  ): Promise<{ targets: Map<string, DiffEntry>; merges: Map<string, TurnRecord[]>; unattributed: number }> {
     const eligible = new Set<string>();
     for (const [abs, ts] of s.touched) {
       if (ts !== 0 && ts < mark.ts) continue;
@@ -829,8 +966,21 @@ export class ChangeTracker {
     for (const abs of s.accepted.keys()) eligible.add(normRel(root, abs));
     const stat = await this.shadow.diffStat(root, mark.hash);
     const targets = new Map<string, DiffEntry>();
-    for (const [rel, st] of stat) if (eligible.has(rel)) targets.set(rel, st);
-    return { targets, unattributed: stat.size - targets.size };
+    const merges = new Map<string, TurnRecord[]>();
+    for (const [rel, st] of stat) {
+      if (!eligible.has(rel)) continue;
+      const turns = s.turns.filter((t) => t.ts >= mark.ts && t.files.includes(rel));
+      if (turns.length > 0) {
+        // 与 revert() 同款守卫：纯兜底归因且别会话持有 → 不动。
+        const eventful = turns.some((t) => t.eventFiles?.includes(rel));
+        if (!eventful && this.ledgeredByOther(sessionId, root, rel)) continue;
+        merges.set(rel, turns);
+      } else if (this.ledgeredByOther(sessionId, root, rel)) {
+        continue; // 无回合归因只能整文件还原，会抹掉别会话持有的内容 → 不动
+      }
+      targets.set(rel, st);
+    }
+    return { targets, merges, unattributed: stat.size - targets.size };
   }
 
   /** 当前内存中有多少个会话编辑过该文件（>1 = 多会话共编）。路径按相对 posix
@@ -883,16 +1033,14 @@ export class ChangeTracker {
             )
           : [];
         const turns = Array.isArray(raw.turns)
-          ? raw.turns.filter(
-              (t): t is TurnRecord =>
-                !!t &&
-                typeof t === 'object' &&
-                typeof (t as TurnRecord).before === 'string' &&
-                typeof (t as TurnRecord).after === 'string' &&
-                Array.isArray((t as TurnRecord).files) &&
-                (t as TurnRecord).files.every((x) => typeof x === 'string') &&
-                typeof (t as TurnRecord).ts === 'number',
-            )
+          ? raw.turns.filter((t): t is TurnRecord => {
+              if (!t || typeof t !== 'object') return false;
+              const r = t as TurnRecord;
+              if (typeof r.before !== 'string' || typeof r.after !== 'string' || typeof r.ts !== 'number') return false;
+              if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
+              if (r.eventFiles !== undefined && (!Array.isArray(r.eventFiles) || !r.eventFiles.every((x) => typeof x === 'string'))) return false;
+              return true;
+            })
           : [];
         const accepted = new Map<string, AcceptedChange>();
         if (raw.accepted && typeof raw.accepted === 'object' && !Array.isArray(raw.accepted)) {
@@ -919,10 +1067,17 @@ export class ChangeTracker {
             if (typeof ts === 'number') touched.set(p, ts);
           }
         }
-        const rawSafety = raw.lastUndoSafety as Partial<{ hash: unknown; ts: unknown }> | null;
+        const rawSafety = raw.lastUndoSafety as Partial<{ hash: unknown; ts: unknown; files: unknown }> | null;
         const lastUndoSafety =
           rawSafety && typeof rawSafety === 'object' && typeof rawSafety.hash === 'string' && typeof rawSafety.ts === 'number'
-            ? { hash: rawSafety.hash, ts: rawSafety.ts }
+            ? {
+                hash: rawSafety.hash,
+                ts: rawSafety.ts,
+                // files 缺省（旧台账）= 不可一键撤销，但快照本身仍在，手动恢复路径不受影响。
+                ...(Array.isArray(rawSafety.files) && rawSafety.files.every((x) => typeof x === 'string')
+                  ? { files: rawSafety.files as string[] }
+                  : {}),
+              }
             : undefined;
         const linked = new Map<string, string>();
         if (raw.linked && typeof raw.linked === 'object' && !Array.isArray(raw.linked)) {

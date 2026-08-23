@@ -12,6 +12,7 @@ import type { EngineId } from '@shared/types';
 import type { MsgKey } from '../i18n';
 import { useT } from '../i18n';
 import { useChatStore, type SettingEffectItem } from '../store/chatStore';
+import { useDockWebInset } from '../hooks/useDockWebInset';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandMark } from './brand';
 
@@ -76,11 +77,16 @@ export default function SettingEffectToast(): JSX.Element | null {
   const shown = notice ?? lastNotice.current;
   if (!shown) return null;
 
+  // airspace 避让：dock「网页」tab 在屏时右缘左移一个面板宽，避免整个角标
+  // 落进原生 WebContentsView 区域被盖住（view 不在屏时 inset=0 原位不动）。
+  const dockInset = useDockWebInset();
+
   return (
     <div
       role="status"
       aria-live="polite"
-      className={`pointer-events-auto group fixed bottom-20 right-5 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl ${
+      style={{ right: 20 + dockInset }}
+      className={`pointer-events-auto group fixed bottom-20 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl ${
         leaving ? 'pop-out pointer-events-none' : 'pop-in'
       }`}
     >

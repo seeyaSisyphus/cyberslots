@@ -1136,9 +1136,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                   </button>
                 </Tip>
               ) : (
-                // 投递在途（转写/引擎启动中）且输入为空 → 只读进行中指示：
-                // 尚无回合可停，不显示中止按钮（点了也停不下任何东西，纯误导）。
-                <Tip content={t('promptDispatching')}>
+                // 广义在途且无可停对象（投递在途/回退事务/…来源只增不减）且输入为空
+                // → 只读进行中指示：尚无回合可停，不显示中止按钮（点了也停不下任何
+                // 东西，纯误导）。文案统一「正在处理」—— 在途来源枚举不完（回退事务
+                // 就曾漏标），不按来源写 tip。
+                <Tip content={t('working')}>
                   <button
                     disabled
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white"
@@ -2690,7 +2692,7 @@ function AddMenu({ sessionId, disabled = false, onExpand, onPickFiles, onToolBlo
     if (disabled) setOpen(false);
   }, [disabled]);
   const { menuOpen, leaving } = useMenuAnimation(open);
-  const browserUse = useChatStore((s) => s.settings?.browserUse ?? false);
+  const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：

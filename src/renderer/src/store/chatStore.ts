@@ -123,6 +123,9 @@ interface ChatState {
   engineSwitch: { sessionId: string; engine: EngineId } | null;
   settings: AppSettings | null;
   settingsOpen: boolean;
+  /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
+   *  自动打开判定在 App.tsx 启动蒙层淡出处：!onboardingCompleted && 无会话。 */
+  onboardingOpen: boolean;
   swarmBoost: boolean;
   cronOpen: boolean;
   /** 「从对话菜单进入新建绑定任务」时记录的会话 id；关闭面板后清空。 */
@@ -990,6 +993,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   engineSwitch: null,
   settings: null,
   settingsOpen: false,
+  onboardingOpen: false,
   swarmBoost: false,
   cronOpen: false,
   cronAttachSessionId: null,
@@ -1238,7 +1242,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 受管浏览器：订阅主进程全量推送；开关开着时补拉一次初始快照。
     browserUnsubscribe?.();
     browserUnsubscribe = window.cyberslots.onBrowserEvent((state) => set({ browser: state }));
-    if (settings.browserUse) {
+    if (settings.browserUse.enabled) {
       void window.cyberslots.browserGetState().then((state) => set({ browser: state })).catch(() => undefined);
     }
     // 受管桌面：同 browser 模式 — computerEvent 全量推送 + 开关开着时补拉快照。
@@ -1325,7 +1329,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const settings = await window.cyberslots.settingsSet(patch);
     set({ settings });
     // browserUse 刚由关转开 → 立刻补拉一次受管浏览器快照（面板不必等下一次推送）。
-    if (!prev?.browserUse && settings.browserUse) {
+    if (!prev?.browserUse.enabled && settings.browserUse.enabled) {
       void window.cyberslots.browserGetState().then((state) => set({ browser: state })).catch(() => undefined);
     }
     // computerUse 同理：变化才推的模式下，刚开启时补拉一次受管桌面快照。

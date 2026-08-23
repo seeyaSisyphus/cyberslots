@@ -9,7 +9,8 @@
  */
 
 import { useLayoutEffect, useMemo, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { useEscClose } from '../../hooks/useEscClose';
+import ColumnOverlay from '../ColumnOverlay';
 import { Check, ChevronLeft, Folder, FolderPlus, Layers, Search, X } from 'lucide-react';
 
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
@@ -44,6 +45,7 @@ export default function SessionWorkspaceDialog({
 }: Props): JSX.Element | null {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
+  useEscClose(open, onClose);
   const settings = useChatStore((s) => s.settings);
   const dispatching = useChatStore((s) => !!(s.sending[sessionId] || s.dispatching[sessionId]));
   const sessionWorkspaceUpdate = useChatStore((s) => s.sessionWorkspaceUpdate);
@@ -195,11 +197,11 @@ export default function SessionWorkspaceDialog({
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : stage === 'entering' ? 'overlay-fade-in' : '';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : stage === 'entering' ? 'modal-scale-in' : '';
 
-  return createPortal(
-    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${backdropCls}`} onMouseDown={onClose}>
+  return (
+    {/* 操作/编辑类弹窗：点击空白处不关闭（防误触丢失已选文件夹与搜索草稿）；仅 Esc / 关闭按钮可关 */}
+    <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${backdropCls}`}>
       <div
-        onMouseDown={(e) => e.stopPropagation()}
-        className={`flex w-[480px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
+        className={`flex w-[480px] max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
         style={{ height: 'min(78vh, 720px)' }}
       >
         {/* header */}
@@ -256,7 +258,7 @@ export default function SessionWorkspaceDialog({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={t('slotSearchProjects')}
-                  className="h-8 w-full rounded-lg border border-line bg-bg-input px-6 text-[12.5px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+                  className="h-8 w-full rounded-lg border border-line bg-bg-input px-6 text-[12.5px] text-ink outline-none placeholder:text-ink-soft focus:border-accent"
                 />
                 {query && (
                   <button onClick={() => setQuery('')} className="absolute right-1.5 rounded p-0.5 text-ink-faint hover:text-ink">
@@ -415,7 +417,6 @@ export default function SessionWorkspaceDialog({
           </>
         )}
       </div>
-    </div>,
-    document.body,
+    </ColumnOverlay>
   );
 }

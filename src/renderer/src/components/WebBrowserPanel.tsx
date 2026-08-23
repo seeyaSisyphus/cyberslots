@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
+  ArrowLeft, ArrowRight, Bookmark, Bot, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
   Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Star, Trash2, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
@@ -207,7 +207,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       window.removeEventListener('resize', wake);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [sessionId, hasView, hidden, popped, sidebarCollapsed]);
+  }, [sessionId, hasView, hidden, popped, sidebarCollapsed, panelOpen]);
 
   // 卸载/切走：确保 view 归零（单可见不变量由主进程兜底，这里主动报 null 更干净）。
   useEffect(() => () => {
@@ -353,10 +353,11 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                     onClick={() => void window.cyberslots.webTabActivate(sessionId, tab.id)}
                   >
                     {tab.frozen && <Snowflake size={10} className="shrink-0" />}
+                      {tab.owner === 'agent' && <Bot size={10} className="shrink-0 text-accent" />}
                     <span className="truncate">{tab.title || tab.url || t('webTabUntitled')}</span>
                   </button>
                 </Tip>
-                {!tab.frozen && (
+                {!tab.frozen && tab.owner !== 'agent' && (
                   <Tip content={t('webTabFreeze')} side="bottom">
                     <button
                       className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:opacity-100 disabled:opacity-25"

@@ -3,6 +3,7 @@ import { Copy, Move, X } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
+import ColumnOverlay from './ColumnOverlay';
 
 /** fork / 切引擎产生新分支时，源对话若挂着绑定定时任务 → 弹确认框：
  *  不迁移（默认）/ 复制到新对话 / 移动到新对话；20 秒未操作自动采用默认（不迁移）。 */
@@ -43,10 +44,10 @@ export default function CronMigrateDialog(): JSX.Element | null {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={close}>
+    <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/30" onClick={close}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-[420px] rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+        className="w-[420px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl"
       >
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-2 text-sm font-semibold">
@@ -94,6 +95,6 @@ export default function CronMigrateDialog(): JSX.Element | null {
           <span className="text-[10.5px] text-ink-faint">{t('cronMigrateCountdown', { s: left })}</span>
         </div>
       </div>
-    </div>
+    </ColumnOverlay>
   );
 }

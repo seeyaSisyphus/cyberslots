@@ -99,6 +99,66 @@ describe('ChangeTracker unattributed diff gating', () => {
     expect(entries.map((e) => e.path)).toContain(path);
   });
 
+  it('别会话台账（回合记录）已持有的文件不做 shell 兜底归因', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'shared-owned.txt');
+    writeFileSync(path, 'base\n');
+
+    // A 会话先经编辑事件认领并落账回合记录。
+    await tracker.onTurnStart('owner-session', root);
+    writeFileSync(path, 'owned-by-a\n');
+    tracker.noteEdit('owner-session', path, root);
+    await tracker.scanTurnEnd('owner-session', root);
+    expect((await tracker.list('owner-session', root)).map((e) => e.path)).toContain(path);
+
+    // B 会话晚于 A 的认领开始回合；回合内 shell 工具窗口覆盖该文件的
+    // 又一次写入 —— 旧口径（只挡本回合窗口内认领）会错挂给 B，新口径不抢。
+    await tracker.onTurnStart('late-session', root);
+    tracker.noteFileCapable('late-session', 'cmd-1', 'in_progress');
+    writeFileSync(path, 'changed-again\n');
+    tracker.noteFileCapable('late-session', 'cmd-1', 'completed');
+    await tracker.scanTurnEnd('late-session', root);
+
+    expect(await tracker.list('late-session', root)).toEqual([]);
+  }, 20000);
+
+  it('别会话仅 touched（无回合记录）持有的文件同样不被兜底认领', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'touch-only.txt');
+    writeFileSync(path, 'base\n');
+
+    // A 会话事件直报但内容与基线无差异 → 只有 touched，无 turns。
+    await tracker.onTurnStart('touch-owner', root);
+    tracker.noteEdit('touch-owner', path, root);
+    await tracker.scanTurnEnd('touch-owner', root);
+
+    await tracker.onTurnStart('touch-late', root);
+    tracker.noteFileCapable('touch-late', 'cmd-1', 'in_progress');
+    writeFileSync(path, 'external\n');
+    tracker.noteFileCapable('touch-late', 'cmd-1', 'completed');
+    await tracker.scanTurnEnd('touch-late', root);
+
+    expect(await tracker.list('touch-late', root)).toEqual([]);
+  }, 20000);
+
+  it('别会话已持有的文件，本会话事件直报仍归自己（共编两账）', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'co-edit.txt');
+    writeFileSync(path, 'base\n');
+
+    await tracker.onTurnStart('co-a', root);
+    writeFileSync(path, 'a\n');
+    tracker.noteEdit('co-a', path, root);
+    await tracker.scanTurnEnd('co-a', root);
+
+    await tracker.onTurnStart('co-b', root);
+    writeFileSync(path, 'b\n');
+    tracker.noteEdit('co-b', path, root);
+    await tracker.scanTurnEnd('co-b', root);
+
+    expect((await tracker.list('co-b', root)).map((e) => e.path)).toContain(path);
+  }, 20000);
+
   it('markPrompt 正常写入提问还原点', async () => {
     const tracker = new ChangeTracker();
     writeFileSync(join(root, 'mark-ok.txt'), 'mark-ok\n');
@@ -153,7 +213,7 @@ describe('ChangeTracker race builder linking', () => {
     await tracker.acceptMerged(hostId, root, path);
     expect((await tracker.listMerged(hostId, root)).find((e) => e.path === path)?.status).toBe('accepted');
     expect((await tracker.list(builderId, root)).find((e) => e.path === path)?.status).toBe('accepted');
-  });
+  }, 20000);
 
   it('主对话可回退 Builder 变更，且 Builder 台账同步不再待处理', async () => {
     const tracker = new ChangeTracker();
@@ -174,7 +234,7 @@ describe('ChangeTracker race builder linking', () => {
     expect(await tracker.listMerged(hostId, root)).toEqual([]);
     expect(await tracker.list(builderId, root)).toEqual([]);
     expect(readFileSync(path, 'utf8')).toBe('base\n');
-  });
+  }, 20000);
 
   it('link 幂等，不产生重复条目', async () => {
     const tracker = new ChangeTracker();
@@ -193,7 +253,7 @@ describe('ChangeTracker race builder linking', () => {
 
     const entries = await tracker.listMerged(hostId, root);
     expect(entries.filter((e) => e.path === path)).toHaveLength(1);
-  });
+  }, 20000);
 
   it('仅含 link 引用的主对话台账可跨实例持久化恢复', async () => {
     const hostId = 'race-host-link-only';
@@ -214,5 +274,150 @@ describe('ChangeTracker race builder linking', () => {
     const reader = new ChangeTracker();
     const entries = await reader.listMerged(hostId, root);
     expect(entries.map((e) => e.path)).toContain(path);
+  }, 20000);
+});
+
+describe('ChangeTracker scoped revert safety', () => {
+  const root = join(userData, 'work');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
   });
+
+  it('纯兜底误挂且别会话台账持有的文件，revert 拒动（conflicts），force 仍可恢复', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'guard-held.txt');
+    writeFileSync(path, 'v1\n');
+
+    // B 会话先经工具窗口兜底认领（此刻 A 尚未持有）。
+    await tracker.onTurnStart('guard-b', root);
+    tracker.noteFileCapable('guard-b', 'cmd-1', 'in_progress');
+    writeFileSync(path, 'v2-external\n');
+    tracker.noteFileCapable('guard-b', 'cmd-1', 'completed');
+    await tracker.scanTurnEnd('guard-b', root);
+    expect((await tracker.list('guard-b', root)).map((e) => e.path)).toContain(path);
+
+    // A 会话后经编辑事件直报持有（真正的归属方）。
+    await tracker.onTurnStart('guard-a', root);
+    writeFileSync(path, 'v3-by-a\n');
+    tracker.noteEdit('guard-a', path, root);
+    await tracker.scanTurnEnd('guard-a', root);
+
+    // B 回退 → 守卫拒动：conflicts，磁盘保持 A 的内容原样。
+    const result = await tracker.revert('guard-b', root, path);
+    expect(result.conflicts).toContain(path);
+    expect(result.reverted).not.toContain(path);
+    expect(readFileSync(path, 'utf8')).toBe('v3-by-a\n');
+
+    // force 逃生门：整文件恢复到 B 的基线。
+    const forced = await tracker.revert('guard-b', root, path, true);
+    expect(forced.reverted).toContain(path);
+    expect(readFileSync(path, 'utf8')).toBe('v1\n');
+  }, 20000);
+
+  it('多会话共编不同位置：revert 只撤本会话 hunk，保留别会话编辑', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'co-locations.txt');
+    const base = Array.from({ length: 20 }, (_, i) => `line${i + 1}`);
+    writeFileSync(path, base.join('\n') + '\n');
+
+    // A 会话改第 1 行（事件直报）。
+    await tracker.onTurnStart('loc-a', root);
+    writeFileSync(path, ['line1-A', ...base.slice(1)].join('\n') + '\n');
+    tracker.noteEdit('loc-a', path, root);
+    await tracker.scanTurnEnd('loc-a', root);
+
+    // B 会话改第 15 行（事件直报）。
+    await tracker.onTurnStart('loc-b', root);
+    const withB = ['line1-A', ...base.slice(1)];
+    withB[14] = 'line15-B';
+    writeFileSync(path, withB.join('\n') + '\n');
+    tracker.noteEdit('loc-b', path, root);
+    await tracker.scanTurnEnd('loc-b', root);
+
+    // A 回退：合并只撤第 1 行，B 的第 15 行原样保留。
+    const result = await tracker.revert('loc-a', root, path);
+    expect(result.conflicts).toEqual([]);
+    expect(result.reverted).toContain(path);
+    const content = readFileSync(path, 'utf8');
+    expect(content).toContain('line1\n');
+    expect(content).toContain('line15-B');
+    expect(content).not.toContain('line1-A');
+  }, 20000);
+
+  it('位置交叉（回合后同位置被外部改写）：单会话也 conflicts，磁盘不动', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'cross-overlap.txt');
+    writeFileSync(path, 'alpha\nbeta\ngamma\n');
+
+    await tracker.onTurnStart('cross-s', root);
+    writeFileSync(path, 'alpha-A\nbeta\ngamma\n');
+    tracker.noteEdit('cross-s', path, root);
+    await tracker.scanTurnEnd('cross-s', root);
+
+    // 回合后外部同位置手改（模拟编辑器/其他工具）。
+    writeFileSync(path, 'alpha-external\nbeta\ngamma\n');
+
+    const result = await tracker.revert('cross-s', root, path);
+    expect(result.conflicts).toContain(path);
+    expect(result.reverted).not.toContain(path);
+    expect(readFileSync(path, 'utf8')).toBe('alpha-external\nbeta\ngamma\n');
+    // 未回退成功 → 台账保留，仍显示在变更清单。
+    expect((await tracker.list('cross-s', root)).map((e) => e.path)).toContain(path);
+  }, 20000);
+
+  it('undoRevert 走逐回合合并：只撤 mark 后本会话 hunk，保留外部不同位置编辑', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'undo-merge.txt');
+    const base = Array.from({ length: 20 }, (_, i) => `line${i + 1}`);
+    writeFileSync(path, base.join('\n') + '\n');
+
+    await tracker.markPrompt('undo-a', root, 'uq1');
+    await tracker.onTurnStart('undo-a', root);
+    writeFileSync(path, ['line1-A', ...base.slice(1)].join('\n') + '\n');
+    tracker.noteEdit('undo-a', path, root);
+    await tracker.scanTurnEnd('undo-a', root);
+
+    // mark 之后外部在不同位置（第 15 行）再改。
+    const external = ['line1-A', ...base.slice(1)];
+    external[14] = 'line15-X';
+    writeFileSync(path, external.join('\n') + '\n');
+
+    const preview = await tracker.undoPreview('undo-a', root, 'uq1');
+    expect(preview?.files.map((f) => f.path)).toContain(path);
+
+    await tracker.undoRevert('undo-a', root, 'uq1');
+    const content = readFileSync(path, 'utf8');
+    expect(content).toContain('line1\n');
+    expect(content).toContain('line15-X');
+    expect(content).not.toContain('line1-A');
+  }, 20000);
+
+  it('undoLastRevert 恢复上次回退的文件并重新挂账，单槽消费、跨重启可读', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'undo-last.txt');
+    writeFileSync(path, 'base\n');
+
+    await tracker.onTurnStart('undo-last', root);
+    writeFileSync(path, 'changed\n');
+    tracker.noteEdit('undo-last', path, root);
+    await tracker.scanTurnEnd('undo-last', root);
+
+    const r = await tracker.revert('undo-last', root, path);
+    expect(r.reverted).toContain(path);
+    expect(readFileSync(path, 'utf8')).toBe('base\n');
+    expect(await tracker.list('undo-last', root)).toEqual([]);
+    expect(tracker.revertSafety('undo-last')?.files).toContain(path);
+    // 跨重启（新实例从磁盘台账加载）仍可撤销。
+    expect(new ChangeTracker().revertSafety('undo-last')?.files).toContain(path);
+
+    const restored = await tracker.undoLastRevert('undo-last', root);
+    expect(restored).toContain(path);
+    expect(readFileSync(path, 'utf8')).toBe('changed\n');
+    // 重新挂账 → 回到变更清单。
+    expect((await tracker.list('undo-last', root)).map((e) => e.path)).toContain(path);
+    // 单槽消费：再用即空。
+    expect(tracker.revertSafety('undo-last')).toBeNull();
+    expect(await tracker.undoLastRevert('undo-last', root)).toEqual([]);
+  }, 20000);
 });

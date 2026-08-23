@@ -5,7 +5,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import ColumnOverlay from './ColumnOverlay';
 import { Image as ImageIcon, X } from 'lucide-react';
 
 import { useT } from '../i18n';
@@ -132,13 +132,14 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
 
   if (!mounted || !lastSrc.current) return null;
   const leaving = stage === 'leaving';
-  return createPortal(
-    <div
-      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/60 ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+  return (
+    <ColumnOverlay
+      z="z-50"
+      className={`flex items-center justify-center bg-black/60 ${leaving ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={onClose}
     >
       <div
-        className={`flex h-[72vh] w-[76vw] flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 工具条：缩放百分比 / 重置 / 关闭 */}
@@ -177,7 +178,6 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
           />
         </div>
       </div>
-    </div>,
-    document.body,
+    </ColumnOverlay>
   );
 }

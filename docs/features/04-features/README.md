@@ -1,6 +1,6 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 47 个功能模块已按模块拆分为独立文件：
+本章 49 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -51,6 +51,8 @@
 | 4.45 引擎后台任务挂起交互（启动嗅探 → 主回合挂起 → 完成通知 → 接续回合；跨引擎一致；BrandSpinner 徽章 + SessionManager deferral + RaceManager 挂起门） | [04-45-background-task-hang.md](04-45-background-task-hang.md) |
 | 4.46 shadow-git 存储自动维护 + 用户数据占用卡（启动延迟 20s 单飞：孤儿清扫 + 陈旧 tmp_pack 清扫 + 安全 gc；设置→存储 11 类归并桶卡 + 影子快照清理/压缩按钮） | [04-46-shadow-git-storage-maintenance.md](04-46-shadow-git-storage-maintenance.md) |
 | 4.47 DSH 引擎（DeepSeek Harness，统一 web profile：共享单例 server + HTTP RPC/mux WS 协议 + 固定 minimal preset 会话 + 模型目录事件驱动重拉 + Plan 轴全链路禁切） | [04-47-dsh-engine.md](04-47-dsh-engine.md) |
+| 4.48 新用户首启引导（Onboarding：欢迎层 + 引擎就绪检查 EngineReadyPanel + 全引擎未装落地兜底横幅 + 关于页重放，状态驱动三层漏斗） | [04-48-onboarding.md](04-48-onboarding.md) |
+| 4.49 浮层 airspace 避让（ColumnOverlay 会话列底座 + 右下角角标 dock 避让：dock「网页」tab 原生 WebContentsView 恒在 HTML 之上，全屏浮层收敛进会话列、fixed 角标左移避让） | [04-49-overlay-airspace-escape.md](04-49-overlay-airspace-escape.md) |
 
 
 > [← 返回总览](../index.md)

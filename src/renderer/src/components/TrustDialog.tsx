@@ -11,6 +11,7 @@ import { ShieldAlert } from 'lucide-react';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT, type MsgKey } from '../i18n';
 import { useTrustStore } from '../store/trustStore';
+import ColumnOverlay from './ColumnOverlay';
 import { ENGINE_LABELS } from './EngineIcon';
 
 export default function TrustDialog(): JSX.Element | null {
@@ -22,8 +23,8 @@ export default function TrustDialog(): JSX.Element | null {
   if (!pending) return null;
   const consequenceKey = `trustConsequence${pending.engine.charAt(0).toUpperCase()}${pending.engine.slice(1)}` as MsgKey;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/30" onClick={cancelTrust}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[520px] rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/30" onClick={cancelTrust}>
+      <div onClick={(e) => e.stopPropagation()} className="w-[520px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center gap-2">
           <ShieldAlert size={17} className="shrink-0 text-warn" />
           <span className="text-sm font-semibold">{t('trustDialogTitle')}</span>
@@ -45,6 +46,6 @@ export default function TrustDialog(): JSX.Element | null {
           </button>
         </div>
       </div>
-    </div>
+    </ColumnOverlay>
   );
 }

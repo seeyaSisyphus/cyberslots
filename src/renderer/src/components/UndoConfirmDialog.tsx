@@ -15,6 +15,8 @@ import type { SessionChangeEntry, UndoPreview } from '@shared/ipc';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import ColumnOverlay from './ColumnOverlay';
+import { useDockWebInset } from '../hooks/useDockWebInset';
 
 const STATUS_BADGE: Record<SessionChangeEntry['status'], { label: string; cls: string }> = {
   modified: { label: 'M', cls: 'text-warn' },
@@ -46,6 +48,9 @@ export default function UndoConfirmDialog({
     onClose();
   };
   useEscClose(true, close);
+  // airspace 避让：右下角进度/失败角标在 dock「网页」tab 在屏时左移一个面板宽，
+  // 否则整个角标落进原生 WebContentsView 区域被盖住。
+  const dockInset = useDockWebInset();
 
   const confirm = (): void => {
     if (busyRef.current) return;
@@ -69,7 +74,8 @@ export default function UndoConfirmDialog({
       <div
         role="status"
         aria-live="polite"
-        className="pointer-events-auto fixed bottom-20 right-5 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl pop-in"
+        style={{ right: 20 + dockInset }}
+        className="pointer-events-auto fixed bottom-20 z-50 w-[380px] rounded-2xl border border-line bg-bg-panel shadow-xl pop-in"
       >
         <div className="flex items-center gap-1.5 border-b border-line/50 px-3 py-2">
           <BrandSpinner size={14} className="shrink-0 self-center text-accent" />
@@ -92,8 +98,8 @@ export default function UndoConfirmDialog({
   }
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30" onClick={close}>
-      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={close}>
+      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button
@@ -134,7 +140,7 @@ export default function UndoConfirmDialog({
                     </span>
                   )}
                   <span className="font-mono text-[11px] text-ok">+{c.adds}</span>
-                  <span className="font-mono text-[11px] text-err">-{c.dels}</span>
+                  <span className="relative top-[0.2px] font-mono text-[11px] text-err">-{c.dels}</span>
                 </div>
               ))}
             </div>
@@ -161,6 +167,6 @@ export default function UndoConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </ColumnOverlay>
   );
 }
