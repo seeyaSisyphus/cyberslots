@@ -493,7 +493,7 @@ describe('launch 契约（path/name 二选一 + cdp 委托）', () => {
     vi.useFakeTimers();
     try {
       const { svc } = harness();
-      const hostCall = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ resolvedPath: 'D:\\apps\\demo.exe', pid: 777 }));
+      const hostCall = vi.fn(async (_method: string, _params: Record<string, unknown>) => ({ resolvedPath: 'D:\\apps\\demo.exe', pid: process.pid }));
       realRun(svc, hostCall);
       const attach = vi.fn(async (): Promise<{ ok: true } | { ok: false; error: string }> => ({ ok: true }));
       attach.mockRejectedValueOnce(new Error('connection refused')); // 首试 reject：与 resolve {ok:false} 同权重试
@@ -756,5 +756,88 @@ describe('HTTP 调用审计（X-Cyberslots-Client）', () => {
     } finally {
       await svc.stop();
     }
+  });
+});
+
+describe('后台模式路由（computerUseMode=background）', () => {
+  /** bg 模式 harness：settings 带 computerUseMode，恢复真实 run + host.call 打桩。 */
+  function bgHarness(): { svc: ComputerService; hostCall: ReturnType<typeof vi.fn> } {
+    const { svc } = harness({ computerUseMode: 'background' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    // harness 桩掉了 run —— 恢复真实实现，打桩侧车出口 host.call。
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
+    const hostCall = vi.fn(async () => 'ok');
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    return { svc, hostCall };
+  }
+
+  it('click 无 id/handle → isError 且文案含「后台模式」', async () => {
+    const { svc, hostCall } = bgHarness();
+    const r = await svc.execute('s1', 'click', { x: 10, y: 20 });
+    expect(r.isError).toBe(true);
+    expect((r.content[0] as { text: string }).text).toContain('后台模式');
+    expect(hostCall).not.toHaveBeenCalled();
+  });
+
+  it('click {id} → host.call("click", {id, bg:true})', async () => {
+    const { svc, hostCall } = bgHarness();
+    const r = await svc.execute('s1', 'click', { id: 1 });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('click', { id: 1, bg: true });
+  });
+
+  it('click {handle,x,y} 未先 screenshot(handle) → isError 提示先取图', async () => {
+    const { svc } = bgHarness();
+    const r = await svc.execute('s1', 'click', { handle: 5, x: 100, y: 50 });
+    expect(r.isError).toBe(true);
+    expect((r.content[0] as { text: string }).text).toContain('screenshot(handle)');
+  });
+
+  it('screenshot {handle} 存坐标映射；随后 click {handle,x,y} 换算 wx/wy 透传', async () => {
+    const { svc, hostCall } = bgHarness();
+    hostCall.mockResolvedValueOnce({ image: 'aGk=', handle: 5, w: 800, h: 600, imgW: 400, imgH: 300 });
+    const shot = await svc.execute('s1', 'screenshot', { handle: 5 });
+    expect(shot.isError).toBeUndefined();
+    const note = (shot.content.find((c) => c.type === 'text') as { text: string }).text;
+    expect(note).toContain('handle=5');
+    expect(hostCall).toHaveBeenCalledWith('capture_window', { handle: 5 }, 10_000);
+
+    const r = await svc.execute('s1', 'click', { handle: 5, x: 200, y: 150 });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('click', { bg: true, handle: 5, wx: 400, wy: 300 });
+  });
+
+  it('hotkey 无目标 → isError；{keys,handle} → host.call 带 bg:true + handle', async () => {
+    const { svc, hostCall } = bgHarness();
+    const r1 = await svc.execute('s1', 'hotkey', { keys: 'ctrl+a' });
+    expect(r1.isError).toBe(true);
+    expect((r1.content[0] as { text: string }).text).toContain('后台模式');
+
+    const r2 = await svc.execute('s1', 'hotkey', { keys: 'ctrl+a', handle: 5 });
+    expect(r2.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('hotkey', { keys: 'ctrl+a', bg: true, handle: 5 });
+  });
+
+  it('activate bg → host.call 带 bg:true', async () => {
+    const { svc, hostCall } = bgHarness();
+    hostCall.mockResolvedValueOnce({ ok: true, mode: 'no-activate', window: { title: 'X' } });
+    const r = await svc.execute('s1', 'activate', { title: 'X' });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('activate', { title: 'X', bg: true });
+    expect((r.content[0] as { text: string }).text).toContain('不改变焦点与层级');
+  });
+
+  it('scroll bg 无 handle → isError；带 handle+坐标走换算', async () => {
+    const { svc, hostCall } = bgHarness();
+    const r1 = await svc.execute('s1', 'scroll', { x: 10, y: 10, delta: -120 });
+    expect(r1.isError).toBe(true);
+    expect((r1.content[0] as { text: string }).text).toContain('后台模式');
+
+    hostCall.mockResolvedValueOnce({ image: 'aGk=', handle: 7, w: 800, h: 600, imgW: 800, imgH: 600 });
+    await svc.execute('s1', 'screenshot', { handle: 7 });
+    const r2 = await svc.execute('s1', 'scroll', { handle: 7, x: 400, y: 300, delta: -120 });
+    expect(r2.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('scroll', { bg: true, handle: 7, wx: 400, wy: 300, delta: -120 });
   });
 });

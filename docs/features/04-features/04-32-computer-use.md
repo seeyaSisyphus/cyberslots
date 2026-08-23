@@ -60,3 +60,58 @@
 - `vision.measure` 的 `origin:"screen"` 屏幕坐标输出同步提示「computer click 请传 space:"screen"」，与 computer 侧 space 契约对齐。
 
 > [← 返回总览](../index.md)
+
+
+## 2026-08-23 后台模式（不抢焦点 / 不抢鼠标）
+
+> 配合设置页新增「Computer use 操作模式」选择（`settings.computerUseMode: 'foreground' | 'background'`，默认 `foreground`）。MCP manifest 在会话创建时按模式烘焙（`ComputerService.manifestJson → toolsForMode(mode)` 派生 13 工具变体，工具名不变、只改 description 与 `handle/wx,wy` 必要参数）；切模式新会话生效。后台模式硬保证「不动鼠标/不抢焦点」，做不到就报错让用户切前台 —— 绝不在 bg 模式下静默回退前台注入。
+
+### 协议分层降级
+- **元素 id 路径**（首选 / 最稳）：click(id) 扩 UIA 模式级联 `Invoke → Toggle → SelectionItem → ExpandCollapse`（侧车 `ClickBg` 内 try/catch 单模式），type(id) 原 `ValuePattern.SetValue` 失败时 **WM_SETTEXT 整段写入**（侧车 `SendMessageTimeout` 2s + `SMTO_ABORTIFHUNG` 防目标进程卡死拖垮侧车）→ 失败再退逐字符 `WM_CHAR`（只追加，依赖目标维护键盘状态机），scroll(id) 新增 id 走 `ScrollPattern.Scroll`，hotkey 仅友好语法 + `{WIN}` 子集走 `PostMessage WM_KEYDOWN/UP`（绝不全局 `SendInput`）。
+- **坐标路径必带 handle**：后台裸坐标会被 `WindowFromPoint` 解析到遮挡在最上层的用户窗口、静默点错对象；故坐标动作强制 `handle`（先 `screenshot(handle)` 取窗口图）。
+  - 侧车 `capture_window {handle}` —— `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` 抓 DWM 合成内容（DWM / Chrome / Edge 都能截，被遮挡不影响），最小化 `IsIconic` 报错；`Bitmap` 等比缩到 ≤1568px、JPEG q75 走 GDI+ `EncoderParameters(quality=75)`、`Convert.ToBase64String` 回 `{image, handle, w, h, imgW, imgH}`。
+  - 主进程 `screenshot {handle}` case 走 `host.call('capture_window', {handle}, WINDOW_CAPTURE_TIMEOUT_MS=10_000)`，把 `handle + imgW/imgH + winW/winH + windowTitle` 存进 `lastWinShot`，回执 note 告诉模型「传 handle + 本图像素坐标」。
+  - `routeBgTarget` 校验：id 直接透传（`{id, bg:true}`）；handle 必须命中 `lastWinShot.handle`（否则报错「使用 handle 坐标前需先对该窗口 `screenshot(handle)` 取图」），按 `winW/imgW × winH/imgH` 把 `args.x/y` 换算成窗口矩形坐标 `wx/wy`。
+  - 侧车收到 `{handle, wx, wy}` 后现算 `GetWindowRect` + `ClientToScreen(hwnd, 0,0)`（**动作时计算让窗口移动/缩放后仍按客户区相对坐标命中**），`DeepestChildAt(top, client)` 沿窗口句柄树 `ChildWindowFromPointEx(CWP_SKIPINVISIBLE)` 下钻到最深子窗口（深度优先收敛：循环中 `ScreenToClient` 换算到子窗口客户区继续下钻直到无更深层），再 `PostMessage`：
+    - 单击：`WM_LBUTTONDOWN`（`MK_LBUTTON` + `MAKELPARAM` 客户区坐标）→ `WM_LBUTTONUP`（`wParam=0`）
+    - 双击：`down/up/dblclk/up`（`WM_LBUTTONDBLCLK`，CS_DBLCLKS 窗口才会处理）
+    - 右键：`WM_CONTEXTMENU`（`wParam = 窗口 hwnd`，`lParam = MAKELPARAM(屏幕坐标)`）—— `WM_CONTEXTMENU` 比 `WM_RBUTTONDOWN` 更可靠触发应用自定义菜单处理
+    - 滚轮：`WM_MOUSEWHEEL`（`wParam = delta<<16`，`lParam = MAKELPARAM(屏幕坐标)`）—— `lParam` 用屏幕坐标而非客户区坐标（WM_MOUSEWHEEL 特殊）
+    - 键击：`WM_KEYDOWN(wParam=VK, lParam=扩展键标志)` → `WM_KEYUP(wParam=VK, lParam=扩展键标志|0x40000000|1)`，通过 `PostKey/PostKeyDown/PostKeyUp` 三个 helper + `IsExtendedKey` 标志位处理
+    - 文本：`WM_CHAR(wParam=char, lParam=0)` 逐字符投递
+    - 写文本：`WM_SETTEXT(wParam=0, lParam=Marshal.StringToHGlobalUni(text))` 整段 —— 跨进程安全、不依赖键盘状态机
+
+### activate 后台化
+- 侧车 `Activate(p)` 在 `bg:true` 分支中只 `ShowWindow(SW_SHOWNOACTIVATE)` 恢复最小化（不改 z 序、不抢焦点），未最小化时什么都不做并回执 `mode:"no-activate"`；**绝不再调用** `SetForegroundWindow` / `BringWindowToTop` / `AttachThreadInput`。主进程 activate case 按 `result.mode` 分两态文案：`"已恢复窗口（后台模式：不抢占焦点）：{title}"` / `"窗口未最小化，后台模式不改变焦点与层级：{title}"`。
+
+### 写后验证跟随窗口
+- 主屏 diff 在被遮挡目标上必然误报「几乎无变化」；`verifyScreenChange()` 在 `isBg() && lastWinShot` 时改走 `captureWindowSample(handle)`：再次 `host.call('capture_window', {handle})` 取回 base64，`nativeImage.createFromBuffer(Buffer.from(b64,'base64')).toBitmap()` 解码，复用既有 `sampleBitmap/diffPercent` 采样管线做窗口级 diff，回执 `[verify] 窗口像素变化 N%`；截不到（窗口已关）清空 `lastWinShot` 回退主屏路径。
+
+### 关键约束（探测实测）
+- **侧车保持 DPI-unaware**：未声明 awareness 的侧车进程虚拟化坐标空间 == Electron DIP 空间（`pointerCoords` 在 `Electron screen.getPrimaryDisplay().size` DIP × `desktopCapturer.getSources thumbnailSize` 物理 比例映射下自洽）；**严禁**加 `SetProcessDpiAwareness`，否则 125%/150% 缩放下点击偏移 1.25/1.5 倍。这是本任务最重要的环境依赖发现。
+- **GetClientRect 出参是 RECT 不是 POINT**：早期误传 POINT 类型导致读到 `left/top=0`、客户区尺寸永远为 0。修复：单独 P/Invoke 别名 `GetClientRectRECT(IntPtr, out RECT)` 强制 RECT 出参；侧车 `TryGetClientSize` helper 走正确类型并返回 `(int w, int h)`。
+- **Win10 22H2 记事本正文 Edit UIA 模式 `patterns=0`**：ValuePattern 不可用，WM_SETTEXT 是可靠兜底（PowerShell `WM_SETTEXT` 实测 `textlen 0→22`）；记事本标题=首行文本让回执「`bg settext → 「hello bg」`」成为写入成功的客观证据（无需做视觉验证）。
+- **跨进程焦点控制不可靠**：bg hotkey 修饰键组合在多数应用上 `GetKeyState` 读不到键盘状态（PostMessage 不修改 async key state）；单非修饰键 enter/esc/tab/F5 较可靠，文档显式记下此约束。
+
+### 文件
+- `src/shared/types.ts` — `ComputerUseMode` 类型 + `AppSettings.computerUseMode` 字段
+- `src/main/config/settings.ts` — 默认值 `'foreground'` + sanitize
+- `src/main/computer/policy.ts` — `toolsForMode(mode)` 导出 + `bgVariant` 内部实现 + `schemaProps` 类型守卫
+- `resources/computer-sidecar/DesktopSidecar.cs` — `capture_window` + `ClickBg/HotkeyBg` + 14 个新方法 + POINT + WM_SETTEXT/SMTO_ABORTIFHUNG + 6 个 P/Invoke
+- `src/main/computer/ComputerService.ts` — `isBg()` + `routeBgTarget` + `lastWinShot` + `captureWindowSample` + `WINDOW_CAPTURE_TIMEOUT_MS=10_000` + 各分支 bg 路由 + activate bg 文案分支
+- `src/renderer/src/i18n.ts` — zh+en 各 5 个键（`computerUseModeLabel/Hint/Foreground/Background/BgHint`）
+- `src/renderer/src/components/SettingsView.tsx` — computerUse Toggle 行后插入模式选择卡（照 browserUseMode select 写法）
+- `scripts/probe-computer-bg.mjs` — 真实侧车 E2E 探针（esbuild + csc + 端到端 launch/capture/tree/bg type/bg click/bg activate/bg hotkey）
+
+### 已知限制（写入 description 与设置页 hint）
+- Electron/Chromium 目标对 PostMessage 鼠标/键盘可能不响应（引导 `launch cdp:true` 切 browser 工具集）
+- DirectX/UWP/某些硬件加速窗口 `PrintWindow` 可能黑图或失败（侧车回执报错让模型重试）
+- bg hotkey 修饰键组合在多数应用上 `GetKeyState` 读不到键盘状态（单非修饰键 enter/esc/tab/F5 较可靠）
+- bg type 的 `WM_CHAR` 只追加不清空（ValuePattern / WM_SETTEXT 是整段替换）
+- 最小化窗口 `PrintWindow` 多半失败（IsIconic 走错误路径，引导 activate 后台模式只恢复不抢焦点）
+- 带 RDP 断开 / 无输入站连接环境下 `SendInput` / `SetCursorPos` 被系统拒绝（probe 验证的是协议层与语义层，前台模式行为不受影响）
+
+### 验证
+- `npm run typecheck` 双配置通过（`historySeed.ts` / `WebBrowserService.ts` 两处报错为仓库预存问题，git diff HEAD 确认本对话未碰）
+- `npx vitest run src/main/computer` 75/75 通过（policy 25 + ComputerService 44 + mcpServerScript 6，其中 bg 变体 4 例 + bg 路由 7 例为新增）
+- `node scripts/probe-computer-bg.mjs` ALL PASS —— 真实 csc 编译侧车 + 真实 notepad 端到端：capture_window b64 image 36756 字节非平凡、bg type 文本落盘（窗口标题变化作为客观证据）、bg click 回执含 `bg`、bg activate `mode:"no-activate"`、bg hotkey 回执含 `bg posted hotkey`

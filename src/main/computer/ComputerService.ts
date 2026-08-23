@@ -38,7 +38,7 @@ import { createServer, type Server } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { join } from 'node:path';
 
-import { app, desktopCapturer, screen, type NativeImage, type WebContents } from 'electron';
+import { app, desktopCapturer, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 
 import { IPC } from '@shared/ipc';
@@ -71,6 +71,7 @@ import {
   isAutoApproveMode,
   summarizeArgs,
   toolDef,
+  toolsForMode,
   truncate,
   type ComputerToolDef,
 } from './policy';
@@ -85,6 +86,9 @@ const CALL_BODY_MAX = 64 * 1024;
 /** CDP 接管轮询参数：启动后首等 500ms 首试，失败每 500ms 重试，总预算 10s。 */
 const CDP_FIRST_DELAY_MS = 500;
 const CDP_RETRY_INTERVAL_MS = 500;
+
+/** capture_window 专用超时（JPEG 编码大窗口可超 3s 动作预算）。 */
+const WINDOW_CAPTURE_TIMEOUT_MS = 10_000;
 const CDP_ATTACH_BUDGET_MS = 10_000;
 /** Chromium 系浏览器主程序名（basename 去 .exe 小写）。launch cdp 时识别浏览器
  *  目标 —— 只有浏览器才追加独立 --user-data-dir（Electron 应用有自己的 userData
@@ -144,6 +148,9 @@ export class ComputerService {
   private lastTreeText: string | undefined;
   private lastTreeIncludeShell: boolean | undefined;
   private lastTreeAt = 0;
+  /** 最近一次窗口截图的坐标映射（后台模式 handle 坐标动作换算用）。 */
+  private lastWinShot: { handle: number; winW: number; winH: number; imgW: number; imgH: number } | undefined;
+
 
   /** CDP 接管委托（launch cdp:true 时调用，返回注入 browser 工具集的成败；
    *  由 index.ts 启动时接线 BrowserService 侧；未接线则降级提示，不影响启动）。 */
@@ -166,6 +173,7 @@ export class ComputerService {
     this.releaseOwner('侧车退出');
     this.acting.clear();
     this.lastVerifySample = undefined;
+    this.lastWinShot = undefined;
     if (this.status === 'running') this.status = 'error';
     this.error = '桌面侧车已退出，下一次调用将自动重启';
     this.pushState();
@@ -231,7 +239,40 @@ export class ComputerService {
     this.ownerLastActionAt = Date.now();
   }
 
-  /** 释放 write 占用（幂等）。 */
+
+  /**
+   * 后台模式坐标/目标路由：id 直接透传（侧车 UIA 模式级联）；
+   * handle 坐标动作要求先对该窗口 screenshot(handle) 取图（lastWinShot 命中），
+   * 再把「模型图像素坐标」按比例换算成侧车窗口矩形坐标 wx/wy。
+   * 裸 x/y（无 id/handle）在后台模式拒绝——会被解析到遮挡在顶层的用户窗口。
+   */
+  private routeBgTarget(
+    args: Record<string, unknown>,
+    target: Record<string, unknown>,
+  ): { params: Record<string, unknown>; error?: string } {
+    if (target.id !== undefined) return { params: { id: target.id, bg: true } };
+    const handle = target.handle;
+    if (handle === undefined)
+      return { params: {}, error: '后台模式：坐标动作需要元素 id 或窗口 handle（先 tree 或 screenshot(handle) 取图）' };
+    if (this.lastWinShot?.handle !== handle)
+      return { params: {}, error: '后台模式：使用 handle 坐标前需先对该窗口 screenshot(handle) 取图' };
+    if (typeof args.x !== 'number' || typeof args.y !== 'number')
+      return { params: {}, error: 'handle 动作需要 x/y（取自该窗口截图）' };
+    const s = this.lastWinShot;
+    return {
+      params: {
+        bg: true,
+        handle,
+        wx: Math.round((args.x * s.winW) / s.imgW),
+        wy: Math.round((args.y * s.winH) / s.imgH),
+      },
+    };
+  }
+  private isBg(): boolean {
+    return this.settings.get().computerUseMode === 'background';
+  }
+
+  /** 失效 UIA 树短 TTL 缓存（任何 write 动作前调用）。 */
   private invalidateTreeCache(): void {
     this.lastTreeText = undefined;
     this.lastTreeIncludeShell = undefined;
@@ -246,6 +287,7 @@ export class ComputerService {
     // 占用释放即丢弃上一帧采样：跨会话/长时间间隔后的首帧只存不比对，
     // 避免拿旧屏幕对比产生「变化 N%」的误导。
     this.lastVerifySample = undefined;
+    this.lastWinShot = undefined;
   }
 
   /**
@@ -342,6 +384,7 @@ export class ComputerService {
     this.grants.clear();
     this.releaseOwner('服务停止');
     this.lastVerifySample = undefined;
+    this.lastWinShot = undefined;
     this.invalidateTreeCache();
     await new Promise<void>((r) => (this.http ? this.http.close(() => r()) : r()));
     this.http = undefined;
@@ -426,7 +469,9 @@ export class ComputerService {
 
   private manifestJson(): string {
     return JSON.stringify(
-      COMPUTER_TOOLS.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+      toolsForMode(this.settings.get().computerUseMode ?? 'foreground').map(
+        (t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }),
+      ),
     );
   }
 
@@ -603,6 +648,39 @@ export class ComputerService {
   private async run(def: ComputerToolDef, args: Record<string, unknown>, sessionId: string): Promise<ToolResult> {
     switch (def.name) {
       case 'screenshot': {
+        // 后台模式 + handle：PrintWindow 单窗口截图（被遮挡可截），并存
+        // 坐标映射供后续 handle 坐标动作换算。无 handle = 主屏全屏（现状）。
+        const handle = typeof args.handle === 'number' ? args.handle : undefined;
+        if (handle !== undefined) {
+          const win = (await this.host.call('capture_window', { handle }, WINDOW_CAPTURE_TIMEOUT_MS)) as
+            | { image?: string; handle?: number; w?: number; h?: number; imgW?: number; imgH?: number; blank?: boolean }
+            | undefined;
+          if (!win?.image || !win.w || !win.h || !win.imgW || !win.imgH) {
+            return textResult('窗口截图失败（handle 无效 / 窗口已最小化 / 目标不支持）', true);
+          }
+          if (win.image.length > BUDGET.screenshotDataUrlMaxChars) {
+            log.warn('computer', 'window screenshot exceeds budget, dropped', { handle, chars: win.image.length });
+            return textResult('窗口截图超出预算上限，已丢弃', true);
+          }
+          this.screenshot = `data:image/jpeg;base64,${win.image}`;
+          this.screenshotAt = Date.now();
+          this.lastWinShot = { handle, winW: win.w, winH: win.h, imgW: win.imgW, imgH: win.imgH };
+          // blank = 侧车判定近纯色空图（GPU 直出/被遮挡时 PrintWindow「成功」返回灰图，
+          // 实测 Firefox 被遮挡即如此）——必须明示模型不要据废图操作。
+          const blankWarn = win.blank
+            ? '⚠ 本图近乎纯色：目标窗口内容未真实绘制（被遮挡/GPU 直出时抓不到），不要据本图判断页面内容或坐标；可 activate 恢复后用主屏截图（不带 handle）。'
+            : '（遮挡不影响，最小化不可）。';
+          const note =
+            `[screenshot] 已捕获窗口 handle=${handle}${blankWarn}` +
+            `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}）。` +
+            '后台坐标动作：传 handle=' + handle + ' + 本图像素坐标 x/y。';
+          return {
+            content: [
+              { type: 'image', data: win.image, mimeType: 'image/jpeg' },
+              { type: 'text', text: note },
+            ],
+          };
+        }
         const data = await this.captureScreenJpeg();
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
         this.screenshot = `data:image/jpeg;base64,${data}`;
@@ -660,14 +738,31 @@ export class ComputerService {
         else if (typeof args.pid === 'number') params.pid = args.pid;
         else if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
         else return textResult('activate 需要 handle/pid/title 之一', true);
-        const result = (await this.host.call('activate', params)) as { ok?: boolean; window?: { title?: string } } | undefined;
+        if (this.isBg()) params.bg = true;
+        const result = (await this.host.call('activate', params)) as
+          | { ok?: boolean; mode?: string; window?: { title?: string } }
+          | undefined;
         if (!result?.ok) return textResult('activate 失败：未找到目标窗口或无法置前', true);
+        if (this.isBg()) {
+          const title = result.window?.title || '(无标题)';
+          const msg =
+            result.mode === 'restored'
+              ? `已恢复窗口（后台模式：不抢占焦点）：${title}`
+              : `窗口未最小化，后台模式不改变焦点与层级：${title}`;
+          return textResult(truncate(msg, BUDGET.confirmMaxChars));
+        }
         return textResult(truncate(`已激活窗口：${result.window?.title || '(无标题)'}`, BUDGET.confirmMaxChars));
       }
       case 'click':
       case 'double_click':
       case 'right_click': {
         const target = clickParams(args);
+        if (this.isBg()) {
+          const routed = this.routeBgTarget(args, target);
+          if (routed.error) return textResult(routed.error, true);
+          const receipt = await this.host.call(def.name, routed.params);
+          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        }
         if (!target.id) {
           const p = this.pointerCoords(args);
           target.x = p.x;
@@ -679,7 +774,21 @@ export class ComputerService {
       case 'type': {
         if (typeof args.text !== 'string') return textResult('type 需要 text 参数', true);
         const target = clickParams(args);
+        if (this.isBg()) {
+          const routed = this.routeBgTarget(args, target);
+          if (routed.error) return textResult(routed.error, true);
+          const receipt = await this.host.call('type', { ...routed.params, text: args.text });
+          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        }
         if (!target.id) {
+          // 无目标 type（模型省略 id/x,y）= 「输入到当前焦点」（如 Ctrl+L 进地址栏
+          // 后直接输入）：传 focused 让侧车跳过点击直接粘贴；缺坐标兜底成 (0,0)
+          // 会点中屏幕左上角什么都输不进（实测事故）。前台模式 handle 本就不参与
+          // 坐标换算（bg 概念），仅有 handle 没有 x/y 同样走 focused。
+          if (typeof args.x !== 'number' && typeof args.y !== 'number') {
+            const receipt = await this.host.call('type', { focused: true, text: args.text });
+            return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+          }
           const p = this.pointerCoords(args);
           target.x = p.x;
           target.y = p.y;
@@ -688,6 +797,13 @@ export class ComputerService {
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
       case 'scroll': {
+        if (this.isBg()) {
+          const target = clickParams(args);
+          const routed = this.routeBgTarget(args, target);
+          if (routed.error) return textResult(routed.error, true);
+          const receipt = await this.host.call('scroll', { ...routed.params, delta: num(args.delta, 0) });
+          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        }
         const p = this.pointerCoords(args);
         const receipt = await this.host.call('scroll', { x: p.x, y: p.y, delta: num(args.delta, 0) });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
@@ -695,6 +811,17 @@ export class ComputerService {
       case 'hotkey': {
         const keys = String(args.keys ?? '');
         if (!keys) return textResult('hotkey 需要 keys 参数', true);
+        if (this.isBg()) {
+          const handle = typeof args.handle === 'number' ? args.handle : undefined;
+          const id = typeof args.id === 'number' ? args.id : undefined;
+          if (handle === undefined && id === undefined)
+            return textResult('后台模式：hotkey 需要目标窗口（handle 或元素 id）', true);
+          const params: Record<string, unknown> = { keys, bg: true };
+          if (handle !== undefined) params.handle = handle;
+          if (id !== undefined) params.id = id;
+          const receipt = await this.host.call('hotkey', params);
+          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        }
         const receipt = await this.host.call('hotkey', { keys });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
@@ -994,6 +1121,25 @@ export class ComputerService {
     return sampleBitmap(bmp, size.width, size.height, channels);
   }
 
+  /** 写后验证取帧（后台窗口模式）：capture_window 重拍该窗口 → b64 解码 →
+   *  toBitmap → 同一采样管线。窗口关闭等失败返回 undefined（回退主屏 diff）。 */
+  private async captureWindowSample(handle: number): Promise<Uint8Array | undefined> {
+    const win = (await this.host.call('capture_window', { handle }, WINDOW_CAPTURE_TIMEOUT_MS)) as
+      | { image?: string; imgW?: number; imgH?: number }
+      | undefined;
+    if (!win?.image || !win.imgW || !win.imgH) return undefined;
+    const buf = Buffer.from(win.image, 'base64');
+    const img = nativeImage.createFromBuffer(buf);
+    const size = img.getSize();
+    if (size.width <= 0 || size.height <= 0) return undefined;
+    const bmp = img.toBitmap();
+    const pixels = size.width * size.height;
+    const channels = bmp.length / pixels;
+    if (!Number.isInteger(channels) || channels < 3) return undefined;
+    return sampleBitmap(bmp, size.width, size.height, channels);
+  }
+
+
   /**
    * 写后自动验证：取最新帧采样并与上一帧比对，产出 `[verify] 屏幕像素变化 N%`
    * 摘要（<2% 追加「几乎无变化」提示）。首帧/分辨率变化/取帧失败 → 不产生摘要
@@ -1001,6 +1147,23 @@ export class ComputerService {
    */
   private async verifyScreenChange(): Promise<string> {
     try {
+      // 后台模式且存在最近窗口截图 → 用窗口 diff（被遮挡目标的主屏 diff 会
+      // 误报「无变化」）；窗口取帧失败回退主屏路径。
+      if (this.isBg() && this.lastWinShot) {
+        const handle = this.lastWinShot.handle;
+        const sample = await this.captureWindowSample(handle);
+        if (!sample) {
+          // 窗口大概率已关闭：丢弃映射，后续动作自然要求重新 screenshot(handle)。
+          this.lastWinShot = undefined;
+        } else {
+          const prev = this.lastVerifySample;
+          this.lastVerifySample = sample;
+          if (!prev || prev.length !== sample.length) return '';
+          const pct = diffPercent(prev, sample);
+          const line = `[verify] 窗口像素变化 ${pct.toFixed(1)}%`;
+          return pct < 2 ? `${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）` : line;
+        }
+      }
       const sample = await this.captureScreenSample();
       if (!sample) return '';
       const prev = this.lastVerifySample;
@@ -1089,9 +1252,11 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-/** 点击族参数归一：id 优先，其次 x/y。 */
+/** 点击族参数归一：id 优先，其次 handle，最后 x/y（bg 模式 handle 坐标换算另见
+ *  ComputerService.routeBgTarget）。 */
 function clickParams(args: Record<string, unknown>): Record<string, unknown> {
   if (typeof args.id === 'number') return { id: args.id };
+  if (typeof args.handle === 'number') return { handle: args.handle, x: num(args.x, 0), y: num(args.y, 0) };
   return { x: num(args.x, 0), y: num(args.y, 0) };
 }
 

@@ -538,7 +538,29 @@ export const ASK_BACK_OPTION_ID = '__back__';
  *  navigate = 导航单列（改变页面状态且有钓鱼风险）——域名白名单内按
  *  PermissionMode 放行，白名单外强制审批；
  *  write = 写动作（click / type / scroll / eval）——必须走审批。 */
-export type BrowserToolTier = 'read' | 'navigate' | 'write';
+export type BrowserToolTier = 'read' | 'navigate' | 'inspect' | 'write';
+
+/** 数据采集工具读取策略（settings.browserUse.devToolsReadPolicy）：
+ *  ask = inspect 档逐次审批（可经「本会话允许该域」手工记域）；
+ *  session = 首次审批后同 host 本会话免批（localStorage values 除外）；
+ *  off = inspect 档工具不进 MCP 清单，引擎不可见（最小暴露面）。 */
+export type DevtoolsReadPolicy = 'ask' | 'session' | 'off';
+
+/** browser use 设置组（settings.browserUse）。 */
+export interface BrowserUseSettings {
+  /** 全局开关（默认关）。 */
+  enabled: boolean;
+  /** 宿主模式。 */
+  mode: BrowserUseMode;
+  /** 会话创建时后台预热受管 Chrome。 */
+  warmStart: boolean;
+  /** navigate 域名白名单。 */
+  navWhitelist: string[];
+  /** builtin 多页签能力开关：关闭 = 恢复 new_page 拒绝分支。 */
+  agentTabs: boolean;
+  /** 数据采集工具读取策略。 */
+  devtoolsReadPolicy: DevtoolsReadPolicy;
+}
 
 /** 浏览器工具审批卡片上的动作回放/知悉信息（origin='browser' 时随
  *  permission.request 下发）。 */
@@ -556,6 +578,20 @@ export interface BrowserActionPreview {
   previewImage?: string;
   /** 截图/结果外发知悉：将捕获什么、发往哪个模型端点。 */
   outbound?: { captures: string; endpoint: string };
+  /** inspect 档数据访问卡：目标 tab + 数据类别 + 预算/键名预览（只名不值）。 */
+  dataAccess?: {
+    category: 'console' | 'network' | 'localStorage';
+    title: string;
+    url: string;
+    /** 预计读取条数（console/network 的 limit；localStorage 为键数）。 */
+    count?: number;
+    /** localStorage 键名 chips（只名不值）。 */
+    keys?: string[];
+    /** true = get_storage(values=true)，恒审批且不提供「本会话允许」。 */
+    values?: boolean;
+      /** true = get_network(includeBody=true)，恒审批且不提供「本会话允许」。 */
+      includeBody?: boolean;
+  };
 }
 
 /** 受管浏览器动作历史记录（摘要-only：动作类型、目标选择器/坐标、耗时、
@@ -1072,7 +1108,12 @@ export type EngineEvent =
       /** 坐实耗尽的账号邮箱与最长重置秒数（probe 坐实耗尽时随事件下发）——
        *  渲染层无需再为拿 resetTime/邮箱补一次真实 Google 查询。仅
        *  quotaExhausted=true 时可能出现；缺省即退回现状（无字段不解读）。 */
-      quotaEmail?: string; quotaResetsInSeconds?: number };
+      quotaEmail?: string; quotaResetsInSeconds?: number }
+  /** 引擎侧对话上下文已不可信（典型信号：上游把「会话已在用」冲突以正常文本
+   *  流回、或 adapter 静默降级新建了引擎会话）——主进程据此把当前消息历史
+   *  序列化进 contextSeed，下一条 prompt 自动附带历史重播种子。仅主进程消费，
+   *  渲染层不渲染本事件（用户可见提示由伴随的 error 事件承载）。 */
+  | { type: 'session.contextLost'; turnId?: number; reason: 'provider-session-conflict' | string; transcript: string };
 
 export interface SlashCommandInfo {
   name: string;
@@ -1863,15 +1904,10 @@ export interface AppSettings {
    *  先 interrupt/abort 唤回、唤不回杀进程（下次提问自动重开/续接，上下文不丢）。
    *  活跃长回合不触发（任何协议事件都重置计时）；0 = 关闭。默认 30。 */
   engineTurnTimeoutMin: number;
-  /** Browser use 全局开关（默认关）：受管 Chrome（独立 user-data-dir）+
-   *  浏览器工具以 MCP server 形式喂给各引擎；UI 入口按此开关显隐。 */
-  browserUse: boolean;
-  /** browser use 宿主模式（默认受管）：everyday = 复用日常浏览器
-   *  （附加正在运行的 Chrome/Edge，或以其真实 profile 启动）。 */
-  browserUseMode: BrowserUseMode;
-  /** 会话创建时后台预热受管 Chrome（默认开）：首个浏览器工具调用免等
-   *  Chrome 启动（通常省 1–3s）。everyday/builtin 模式不适用。 */
-  browserUseWarmStart: boolean;
+  /** Browser use 设置组（默认关）：受管 Chrome（独立 user-data-dir）+
+   *  浏览器工具以 MCP server 形式喂给各引擎；UI 入口按 enabled 显隐。
+   *  agentTabs / devtoolsReadPolicy 为 builtin 模式能力级开关。 */
+  browserUse: BrowserUseSettings;
   /** Computer use 全局开关（默认关）：UIA 侧车 + SendInput 桌面操作 +
    *  桌面工具以 MCP server 形式喂给各引擎；写动作逐次审批、锁屏拒绝由该模块自带。 */
   computerUse: boolean;
@@ -1890,9 +1926,6 @@ export interface AppSettings {
    *  供模型主动看图。baseUrl/apiKey 显式用户配置；apiKey 明文存本机
    *  settings.json（留空回退环境变量 MINIMAX_API_KEY）。全按用户配置执行。 */
   vision: VisionSettings;
-  /** navigate 域名白名单（小写主机名，支持 `*.example.com` 后缀匹配）：
-   *  名单内导航按当前 PermissionMode 放行，名单外强制审批。 */
-  browserNavWhitelist: string[];
   /** 内置浏览器（WebContentsView dock + 页面批注）设置组（§11 设置页「浏览器」分类）。 */
   browser: WebBrowserSettings;
   /** 敏感目录权限控制表：命中规则的编辑/删除按 effect 处理（deny 直接拒绝 /
@@ -1952,6 +1985,10 @@ export interface AppSettings {
   /** [P4-4.1] 终端滚动历史落盘（轻量，默认关）：xterm 滚动缓冲增量落盘 userData，重开还原；
    *  WebGL / daemon 常驻 PTY 属大架构改造，不随此开关推进。 */
   terminalScrollback: boolean;
+  /** 新用户首启引导已完成标记（默认 false）：启动后按「未完成 && 无任何历史
+   *  会话」判定弹出欢迎层（引擎就绪检查 + 能力速览），完成/跳过即置 true
+   *  永不再自动弹 —— 老用户升级必有会话，天然免打扰。「关于」页可重放。 */
+  onboardingCompleted?: boolean;
   /** 程序日志保留时长（天）：早于该时长的 main-/renderer- 分片在启动与
    *  设置变更时自动清理，避免占用过多磁盘空间。默认 14，范围 1–365。 */
   logRetentionDays: number;

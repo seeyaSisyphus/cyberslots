@@ -17,6 +17,7 @@ import {
   isAutoApproveMode,
   summarizeArgs,
   toolDef,
+  toolsForMode,
   truncate,
 } from './policy';
 
@@ -69,6 +70,35 @@ describe('工具清单与分级元数据', () => {
     expect(props.includeShell).toMatchObject({ type: 'boolean' });
   });
 });
+
+describe('后台模式工具变体（toolsForMode）', () => {
+  it('foreground 原样返回 COMPUTER_TOOLS（同一引用）', () => {
+    expect(toolsForMode('foreground')).toBe(COMPUTER_TOOLS);
+  });
+
+  it('background 十三个名字不变、tier 不变', () => {
+    const bg = toolsForMode('background');
+    expect(bg.map((t) => t.name).sort()).toEqual(COMPUTER_TOOLS.map((t) => t.name).sort());
+    expect(bg.map((t) => t.tier).sort()).toEqual(COMPUTER_TOOLS.map((t) => t.tier).sort());
+  });
+
+  it('background 坐标动作 schema 带 handle；screenshot 亦带 handle', () => {
+    const bg = toolsForMode('background');
+    for (const n of ['screenshot', 'click', 'double_click', 'right_click', 'type', 'scroll', 'hotkey']) {
+      const props = (bg.find((t) => t.name === n)!.inputSchema.properties ?? {}) as Record<string, unknown>;
+      expect(props.handle, n).toMatchObject({ type: 'number' });
+    }
+  });
+
+  it('background hotkey 带 id（投递目标）；activate 描述声明不抢焦点', () => {
+    const bg = toolsForMode('background');
+    const hotkeyProps = (bg.find((t) => t.name === 'hotkey')!.inputSchema.properties ?? {}) as Record<string, unknown>;
+    expect(hotkeyProps.id).toMatchObject({ type: 'number' });
+    expect(bg.find((t) => t.name === 'activate')!.description).toContain('never steals focus');
+    expect(bg.find((t) => t.name === 'click')!.description).toContain('handle');
+  });
+});
+
 
 describe('出口闸口 decideGate', () => {
   it('read 无条件放行（含锁屏）', () => {

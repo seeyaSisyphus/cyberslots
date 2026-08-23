@@ -16,7 +16,7 @@
  * - 摘要防泄漏：输入文本只记长度，绝不携带内容（日志/审批卡/历史共用）。
  */
 
-import type { ComputerToolTier, PermissionMode } from '@shared/types';
+import type { ComputerToolTier, ComputerUseMode, PermissionMode } from '@shared/types';
 
 // ---------------------------------------------------------- 上下文预算
 
@@ -49,6 +49,15 @@ export interface ComputerToolDef {
   /** JSON Schema（MCP inputSchema 原样下发）。 */
   inputSchema: Record<string, unknown>;
 }
+
+/** 后台模式（不抢焦点/不动鼠标）的窗口 handle 属性：坐标动作的目标窗口。 */
+const HANDLE_PROP: Record<string, unknown> = {
+  handle: {
+    type: 'number',
+    description:
+      'Window handle from list_windows / screenshot(handle). Background mode: required for coordinate actions; scoped to that window.',
+  },
+};
 
 const TARGET_PROPS: Record<string, unknown> = {
   id: { type: 'number', description: 'Element id from tree (preferred over coordinates).' },
@@ -135,8 +144,9 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'type',
     tier: 'write',
     description:
-      'Type text into an element (by id: UIA ValuePattern.SetValue preferred, clipboard paste fallback) ' +
-      'or at screen coordinates (click to focus, then paste). ' +
+      'Type text into an element (by id: UIA ValuePattern.SetValue preferred, clipboard paste fallback), ' +
+      'or at screen coordinates (click to focus, then paste), or with NO target to type into the currently ' +
+      'focused element (e.g. right after hotkey ctrl+l focuses the address bar). ' +
       'Activate the target window first; verify the typed result with a screenshot afterwards.',
     inputSchema: {
       type: 'object',
@@ -226,6 +236,106 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
 
 export function toolDef(name: string): ComputerToolDef | undefined {
   return COMPUTER_TOOLS.find((t) => t.name === name);
+}
+
+// ---------------------------------------------------------- 后台模式工具变体
+
+/** inputSchema 的 properties 读取（schema 形状由本文件字面量保证；窄化取值）。 */
+function schemaProps(schema: unknown): Record<string, unknown> {
+  if (schema && typeof schema === 'object' && 'properties' in schema) {
+    const p = (schema as { properties: unknown }).properties;
+    if (p && typeof p === 'object' && !Array.isArray(p)) return p as Record<string, unknown>;
+  }
+  return {};
+}
+
+/**
+ * 后台模式（不抢焦点/不动鼠标）的工具清单变体：工具名不变（13 原语照旧），
+ * 只改 description / inputSchema —— 坐标动作要求 handle、引导优先元素 id。
+ * 前台模式原样返回 COMPUTER_TOOLS（同一引用）。
+ */
+export function toolsForMode(mode: ComputerUseMode): ComputerToolDef[] {
+  if (mode !== 'background') return COMPUTER_TOOLS;
+  return COMPUTER_TOOLS.map((t) => bgVariant(t));
+}
+
+function bgVariant(t: ComputerToolDef): ComputerToolDef {
+  switch (t.name) {
+    case 'screenshot':
+      return {
+        ...t,
+        description:
+          t.description +
+          ' In background mode pass handle (from list_windows) to capture that single window via PrintWindow even when occluded (not when minimized); ' +
+          'the receipt tells you the window size — use handle + this image pixel coords for coordinate actions.',
+        inputSchema: {
+          ...t.inputSchema,
+          properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
+        },
+      };
+    case 'click':
+    case 'double_click':
+    case 'right_click':
+      return {
+        ...t,
+        description:
+          'In background mode: prefer element id (UIA pattern cascade, most reliable). Coordinate actions require handle — ' +
+          'first screenshot(handle), then pass x/y in that image pixels plus handle. Electron/Chromium targets often ignore posted input; ' +
+          'prefer launch cdp:true or foreground mode.',
+        inputSchema: { type: 'object', properties: { ...TARGET_PROPS, ...HANDLE_PROP } },
+      };
+    case 'type':
+      return {
+        ...t,
+        description:
+          'In background mode: prefer element id (UIA ValuePattern.SetValue). Coordinate actions require handle + screenshot(handle) image pixels; ' +
+          'posted chars only append, never clear existing text. Electron/Chromium targets often ignore posted input.',
+        inputSchema: {
+          ...t.inputSchema,
+          properties: {
+            ...TARGET_PROPS,
+            ...HANDLE_PROP,
+            text: { type: 'string', description: 'Text to enter.' },
+          },
+          required: ['text'],
+        },
+      };
+    case 'scroll':
+      return {
+        ...t,
+        description:
+          t.description +
+          ' In background mode: handle + window-image coords required (screenshot(handle) first); the wheel is posted to the deepest child at that point.',
+        inputSchema: {
+          ...t.inputSchema,
+          properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
+        },
+      };
+    case 'hotkey':
+      return {
+        ...t,
+        description:
+          t.description +
+          " In background mode a target window is required: pass handle (or element id) — keys are posted to that window, never globally injected. Friendly syntax only.",
+        inputSchema: {
+          ...t.inputSchema,
+          properties: {
+            ...schemaProps(t.inputSchema),
+            ...HANDLE_PROP,
+            id: { type: 'number', description: "Element id from tree; posts keys to that element's window (background mode)." },
+          },
+        },
+      };
+    case 'activate':
+      return {
+        ...t,
+        description:
+          'Foreground mode: bring a window to front. Background mode: only restores a minimized window via SW_SHOWNOACTIVATE — ' +
+          'never steals focus or changes z-order.',
+      };
+    default:
+      return t;
+  }
 }
 
 // ---------------------------------------------------------- 审批分级

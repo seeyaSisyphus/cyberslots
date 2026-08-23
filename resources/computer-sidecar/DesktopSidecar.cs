@@ -19,8 +19,10 @@
 //                    不抢焦点），不支持则 SetCursorPos+SendInput 点到元素中心。
 //   double_click     {id} 或 {x,y}
 //   right_click      {id} 或 {x,y}
-//   type             {text, id} 或 {text, x, y}：优先 ValuePattern.SetValue，
-//                    否则聚焦后写剪贴板 + Ctrl+V（保存/还原剪贴板）。
+//   type             {text, id} 或 {text, x, y} 或 {text}（无目标 = 输入到当前
+//                    焦点，如 Ctrl+L 进地址栏后直接输入，不点任何坐标）：
+//                    优先 ValuePattern.SetValue，否则聚焦后写剪贴板 + Ctrl+V
+//                    （保存/还原剪贴板）。
 //   scroll           {x, y, delta}：MOUSEEVENTF_WHEEL。
 //   hotkey           {keys}：SendInput（KEYBDINPUT）注入，支持 Win 键；
 //                    时序：修饰键按下 → 主键按下 → 主键抬起 → 修饰键逆序抬起。
@@ -32,23 +34,35 @@
 //                    capslock、printscreen/prtsc。如 "win+r"、"ctrl+shift+esc"。
 //                    兼容 SendKeys 旧语法（"^c"、"%{F4}"、"+{TAB}"、"{ENTER}"
 //                    原样交 SendKeys），并新增 {WIN} 令牌（含 {WIN} 的整串改由
-//                    内置子集解析器走 SendInput）。非法键名/空串返回 error。
+//                    内置子集解析器走 SendInput）。非法键名/空串返回 error——
+//                    不含 SendKeys 记号（^ % + ~ { } ( ) [ ]）的裸词一律拒绝，
+//                    绝不原样交 SendKeys（否则 "Return" 之类会被当字面文本
+//                    逐字打进前台窗口，实测事故）。
 //   list_windows     → {windows:[{handle,pid,title,x,y,w,h,minimized}]}：
 //                    EnumWindows 可见顶层窗口，按 z 序；取不到标题给空串。
-//   activate         {handle} 或 {pid} 或 {title}（三选一；title 大小写不敏感
-//                    子串，z 序首个命中）：最小化先 SW_RESTORE，再
-//                    SetForegroundWindow（失败时 AttachThreadInput 附加前台
-//                    线程后重试）→ {ok:true, window:{handle,pid,title,x,y,w,h}}。
-//   launch           {command} 或 {path} 或 {name}（三选一）+ 可选
-//                    {args:["--foo","bar"]}（按 CommandLineToArgvW 规则转义拼接）。
-//                    name 解析顺序：App Paths 注册表（HKLM→HKCU 的
-//                    App Paths\<name>.exe 默认值）→ 开始菜单快捷方式
-//                    （%ProgramData%/%AppData% 的 Start Menu\Programs 下递归找
-//                    <name>.lnk，WScript.Shell COM 解析 TargetPath）→ 找不到
-//                    返回 error（文案含已尝试路径）。
-//                    result {ok:true, resolvedPath, pid}；command/path 调用也
-//                    回填绝对路径 resolvedPath。
-//   get_screen_size  → {width, height}（主屏物理像素）。
+//   activate         {handle|pid|title} + 可选 {bg:true}：前台（默认）最小化先
+//                    SW_RESTORE 再 SetForegroundWindow（AttachThreadInput 重试）；
+//                    bg=true 只 SW_SHOWNOACTIVATE 恢复最小化窗口，绝不抢焦点、
+//                    不改 z 序。→ {ok:true, window, mode:"no-activate"|"restored"}。
+//   capture_window   {handle}：PrintWindow(PW_RENDERFULLCONTENT) 单窗口截图
+//                    （被遮挡可截、最小化不可），等比缩到 ≤1568px、JPEG q75、
+//                    base64 返回 {image, handle, w, h, imgW, imgH}（w/h = 窗口
+//                    侧车空间尺寸，imgW/imgH = 送出图尺寸）。失败回退 flag 0，
+//                    仍失败报错（DirectX/UWP 目标可能不支持）。
+//   click/double_click/right_click {id|x,y} + 可选 {bg:true, handle, wx, wy}：
+//                    bg 模式 = 不移动鼠标不抢焦点：id 走 UIA 模式级联
+//                    （Invoke→Toggle→SelectionItem→ExpandCollapse），不支持则
+//                    PostMessage 投递到元素 hwnd；handle+wx,wy（窗口矩形空间
+//                    坐标）先 DeepestChildAt 下钻到最深子窗口再投递
+//                    （WM_LBUTTONDOWN/UP、WM_LBUTTONDBLCLK、WM_CONTEXTMENU）。
+//   type             {text, id|x,y} + 可选 {bg:true, handle, wx, wy}：bg 模式
+//                    id 优先 ValuePattern.SetValue，失败逐字符 WM_CHAR 投递
+//                    （只追加不清空，不碰剪贴板不聚焦）；handle 路径同样 WM_CHAR。
+//   scroll           {x, y, delta} + 可选 {bg:true, id|handle, wx, wy}：bg 模式
+//                    WM_MOUSEWHEEL 投递到最深子窗口。
+//   hotkey           {keys} + 可选 {bg:true, handle|id}：bg 模式键击经
+//                    PostMessage WM_KEYDOWN/UP 投递到目标窗口（绝不全局注入）；
+//                    仅支持友好语法 / {WIN} 子集。
 //
 // 隐私：type 的文本内容只用于 SetValue/剪贴板，回执只带字符数；
 // get_tree 对 password 元素剥离 value。
@@ -71,6 +85,8 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using System.Drawing;
+using System.Drawing.Imaging;
 
 internal static class DesktopSidecar
 {
@@ -116,6 +132,7 @@ internal static class DesktopSidecar
     {
         switch (method)
         {
+            case "capture_window": return CaptureWindow(p);
             case "get_tree":
             case "tree": return GetTree(p);
             case "click": return Click(p, 1, false);
@@ -376,12 +393,245 @@ internal static class DesktopSidecar
         return el;
     }
 
+    // ------------------------------------------------------------ 后台模式（bg）基建
+
+    /// <summary>后台截图：PrintWindow(PW_RENDERFULLCONTENT) 抓单窗口（被遮挡
+    /// 可截、最小化不可），失败回退 flag 0。等比缩到 ≤1568px、JPEG q75、b64。</summary>
+    private static object CaptureWindow(Dictionary<string, object> p)
+    {
+        int? handleOpt = GetIntOpt(p, "handle");
+        if (!handleOpt.HasValue) throw new Exception("capture_window 需要 handle 参数");
+        IntPtr hwnd = new IntPtr(handleOpt.Value);
+        if (!IsWindow(hwnd)) throw new Exception("无效的窗口 handle：" + handleOpt.Value);
+        if (IsIconic(hwnd)) throw new Exception("窗口已最小化，无法后台截图；可先 activate 恢复（后台模式只恢复不抢焦点）");
+
+        RECT wr;
+        if (!GetWindowRect(hwnd, out wr) || wr.Right <= wr.Left || wr.Bottom <= wr.Top)
+            throw new Exception("无法获取窗口矩形（handle=" + handleOpt.Value + "）");
+        int w = wr.Right - wr.Left;
+        int h = wr.Bottom - wr.Top;
+
+        bool ok;
+        using (var bmp = new Bitmap(w, h))
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                IntPtr hdc = g.GetHdc();
+                try
+                {
+                    ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
+                    if (!ok) ok = PrintWindow(hwnd, hdc, 0);
+                }
+                finally
+                {
+                    g.ReleaseHdc(hdc);
+                }
+            }
+            if (!ok) throw new Exception("后台截图失败（目标窗口可能不支持：DirectX/UWP）");
+
+            // 空图检测：PrintWindow 对 GPU 直出/被遮挡的窗口会"成功"返回纯色灰图
+            // （实测 Firefox 被遮挡时拿到全灰），调用方若不知情会拿废图操作。
+            // 16x16 网格采样，通道极差 ≤4 判定为近纯色，打 blank 标记由主进程告警。
+            bool blank = IsNearlySolid(bmp);
+
+            // 等比缩放 ≤1568px（与主进程 desktopCapturer 侧预算一致）。
+            double scale = Math.Min(1.0, 1568.0 / Math.Max(w, h));
+            int imgW = Math.Max(1, (int)Math.Round(w * scale));
+            int imgH = Math.Max(1, (int)Math.Round(h * scale));
+            byte[] bytes;
+            if (scale >= 1.0)
+            {
+                bytes = JpegBytes(bmp);
+            }
+            else
+            {
+                using (var small = new Bitmap(imgW, imgH))
+                {
+                    using (Graphics g2 = Graphics.FromImage(small))
+                    {
+                        g2.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g2.DrawImage(bmp, new Rectangle(0, 0, imgW, imgH));
+                    }
+                    bytes = JpegBytes(small);
+                }
+            }
+            return new Dictionary<string, object>
+            {
+                { "image", Convert.ToBase64String(bytes) },
+                { "handle", handleOpt.Value },
+                { "w", w },
+                { "h", h },
+                { "imgW", imgW },
+                { "imgH", imgH },
+                { "blank", blank },
+            };
+        }
+    }
+
+    /// <summary>近纯色判定：16x16 网格采样 RGB，全通道极差 ≤4 视为空图
+    /// （真实窗口内容几乎不可能整幅单一色；纯色灰正是 PrintWindow 空图特征）。</summary>
+    private static bool IsNearlySolid(Bitmap bmp)
+    {
+        int minR = 255, minG = 255, minB = 255, maxR = 0, maxG = 0, maxB = 0;
+        for (int gy = 0; gy < 16; gy++)
+        {
+            int y = Math.Min(bmp.Height - 1, gy * bmp.Height / 16);
+            for (int gx = 0; gx < 16; gx++)
+            {
+                int x = Math.Min(bmp.Width - 1, gx * bmp.Width / 16);
+                Color c = bmp.GetPixel(x, y);
+                if (c.R < minR) minR = c.R; if (c.R > maxR) maxR = c.R;
+                if (c.G < minG) minG = c.G; if (c.G > maxG) maxG = c.G;
+                if (c.B < minB) minB = c.B; if (c.B > maxB) maxB = c.B;
+            }
+        }
+        return (maxR - minR) <= 4 && (maxG - minG) <= 4 && (maxB - minB) <= 4;
+    }
+
+    /// <summary>Bitmap → JPEG q75 字节（GDI+ Encoder 显式质量）。</summary>
+    private static byte[] JpegBytes(Bitmap bmp)
+    {
+        var codec = FindJpegCodec();
+        var eps = new EncoderParameters(1);
+        eps.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 75L);
+        using (var ms = new MemoryStream())
+        {
+            if (codec != null) bmp.Save(ms, codec, eps);
+            else bmp.Save(ms, ImageFormat.Jpeg);
+            return ms.ToArray();
+        }
+    }
+
+    private static ImageCodecInfo FindJpegCodec()
+    {
+        foreach (ImageCodecInfo c in ImageCodecInfo.GetImageEncoders())
+            if (string.Compare(c.MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase) == 0)
+                return c;
+        return null;
+    }
+
+    /// <summary>取元素所属子窗口（元素自身 NativeWindowHandle；0 则回退所属
+    /// 顶层窗口 Entry.Hwnd）。返回 Zero 表示连顶层窗口都拿不到。</summary>
+    private static IntPtr ElementHwnd(AutomationElement el, int id)
+    {
+        try
+        {
+            int h = el.Current.NativeWindowHandle;
+            if (h != 0) return new IntPtr(h);
+        }
+        catch { /* 元素失效等异常走回退 */ }
+        Entry e;
+        if (IdMap.TryGetValue(id, out e) && e.Hwnd != 0) return new IntPtr(e.Hwnd);
+        return IntPtr.Zero;
+    }
+
+    /// <summary>handle+窗口矩形坐标 → 最深子窗口 + 该子窗口客户区坐标。
+    /// 坐标越界客户区 → child=top 但标记 outside；调用方校验。</summary>
+    private static void ResolveWindowPoint(int handle, int wx, int wy, out IntPtr child, out POINT client, out bool outside)
+    {
+        IntPtr top = new IntPtr(handle);
+        if (!IsWindow(top)) throw new Exception("无效的窗口 handle：" + handle);
+        RECT wr;
+        if (!GetWindowRect(top, out wr)) throw new Exception("无法获取窗口矩形（handle=" + handle + "）");
+        int cw, ch;
+        if (!TryGetClientSize(top, out cw, out ch)) { cw = 0; ch = 0; }
+        POINT origin = new POINT { X = 0, Y = 0 };
+        ClientToScreen(top, ref origin);
+        // 窗口矩形空间 → 顶层客户区空间
+        client = new POINT { X = wx - (origin.X - wr.Left), Y = wy - (origin.Y - wr.Top) };
+        outside = client.X < 0 || client.Y < 0 || client.X >= Math.Max(1, cw) || client.Y >= Math.Max(1, ch);
+        child = top;
+        if (outside) return;
+        // 下钻：屏幕坐标 → 子窗口客户坐标，直到无更深子窗口
+        POINT screen = new POINT { X = client.X + origin.X, Y = client.Y + origin.Y };
+        for (;;)
+        {
+            IntPtr next = ChildWindowFromPointEx(child, screen, CWP_SKIPINVISIBLE);
+            if (next == IntPtr.Zero || next == child) break;
+            // screen 点换算成 next 的客户坐标，继续下钻
+            POINT local = screen;
+            if (!ScreenToClient(next, ref local)) break;
+            child = next;
+            // 用 local 的屏幕等价点继续找更深的子窗口
+            POINT back = local;
+            ClientToScreen(child, ref back);
+            screen = back;
+        }
+        // 最终坐标 = screen 相对 child 客户区原点
+        POINT fin = screen;
+        ScreenToClient(child, ref fin);
+        client = fin;
+    }
+
+    /// <summary>坐标点是否在窗口客户区内（bg 坐标动作前置校验）。</summary>
+    private static void EnsureClientPoint(IntPtr hwnd, POINT client)
+    {
+        int cw, ch;
+        if (!TryGetClientSize(hwnd, out cw, out ch)) return;
+        if (client.X < 0 || client.Y < 0 || client.X >= Math.Max(1, cw) || client.Y >= Math.Max(1, ch))
+            throw new Exception("坐标在窗口客户区外");
+    }
+
+    /// <summary>PostMessage 投递鼠标动作到 hwnd（客户区坐标）：
+    /// 单击 = WM_LBUTTONDOWN/UP；双击 = down/up/DBLCLK/up；右键 = WM_CONTEXTMENU。
+    /// 全部同步 SendMessage（PostMessage 排队语义对跨进程目标更安全，
+    /// 但 Send 保证消息处理完再返回 —— 用 Post 避免侧车被目标进程卡死，
+    /// 时序由系统消息队列保证）。</summary>
+    private static void PostClick(IntPtr hwnd, POINT client, int count, bool right)
+    {
+        IntPtr lParam = (IntPtr)((client.Y << 16) | (client.X & 0xFFFF));
+        if (right)
+        {
+            // WM_CONTEXTMENU 的 lParam 是屏幕坐标（wParam = 客户区窗口）
+            POINT screen = client;
+            ClientToScreen(hwnd, ref screen);
+            IntPtr lParamScreen = (IntPtr)((screen.Y << 16) | (screen.X & 0xFFFF));
+            PostMessage(hwnd, WM_CONTEXTMENU, hwnd, lParamScreen);
+            return;
+        }
+        for (int i = 0; i < count; i++)
+        {
+            if (count > 1 && i == 1)
+            {
+                PostMessage(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lParam);
+                PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+                PostMessage(hwnd, WM_LBUTTONDBLCLK, (IntPtr)MK_LBUTTON, lParam);
+                PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+                break; // 双击序列一次完成
+            }
+            PostMessage(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lParam);
+            PostMessage(hwnd, WM_LBUTTONUP, IntPtr.Zero, lParam);
+        }
+    }
+
+    /// <summary>后台键击：WM_KEYDOWN/UP PostMessage 投递到目标窗口。
+    /// lParam 构造：高位 = 扩展键标志，低位 = 重复计数（DOWN=0 / UP=1）。</summary>
+    private static void PostKey(IntPtr hwnd, ushort vk)
+    {
+        PostKeyDown(hwnd, vk);
+        PostKeyUp(hwnd, vk);
+    }
+
+    private static void PostKeyDown(IntPtr hwnd, ushort vk)
+    {
+        uint ext = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
+        PostMessage(hwnd, WM_KEYDOWN, (IntPtr)vk, (IntPtr)((int)(ext << 16)));
+    }
+
+    private static void PostKeyUp(IntPtr hwnd, ushort vk)
+    {
+        uint ext = IsExtendedKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0;
+        PostMessage(hwnd, WM_KEYUP, (IntPtr)vk, (IntPtr)(((int)((ext | KC_UP) << 16)) | 1));
+    }
+
     // ------------------------------------------------------------ click 族
 
     private static object Click(Dictionary<string, object> p, int count, bool right)
     {
         int? id = GetIntOpt(p, "id");
+        bool bg = GetBool(p, "bg", false);
         string label = right ? "right_click" : count == 2 ? "double_click" : "click";
+        if (bg) return ClickBg(p, id, count, right, label);
         if (id.HasValue)
         {
             var el = ResolveElement(id.Value);
@@ -408,6 +658,93 @@ internal static class DesktopSidecar
         return label + " (" + x + "," + y + ")";
     }
 
+    /// <summary>后台点击：id 走 UIA 模式级联（Invoke→Toggle→SelectionItem→
+    /// ExpandCollapse，任一成功即返回；右键/双击不走级联——无对应模式），
+    /// 不支持则/坐标路径（handle+wx,wy）PostMessage 投递。绝不移动鼠标、
+    /// 绝不抢焦点。</summary>
+    private static object ClickBg(Dictionary<string, object> p, int? id, int count, bool right, string label)
+    {
+        string title = null;
+        if (id.HasValue)
+        {
+            var el = ResolveElement(id.Value);
+            // 左键单击：UIA 模式级联（比 PostMessage 可靠——语义级触发）。
+            if (!right && count == 1)
+            {
+                try
+                {
+                    var inv = el.GetCurrentPattern(InvokePattern.Pattern) as InvokePattern;
+                    if (inv != null) return "bg invoked id=" + id.Value;
+                }
+                catch { /* 逐模式尝试 */ }
+                try
+                {
+                    var tog = el.GetCurrentPattern(TogglePattern.Pattern) as TogglePattern;
+                    if (tog != null) { tog.Toggle(); return "bg toggled id=" + id.Value; }
+                }
+                catch { /* 逐模式尝试 */ }
+                try
+                {
+                    var sel = el.GetCurrentPattern(SelectionItemPattern.Pattern) as SelectionItemPattern;
+                    if (sel != null) { sel.Select(); return "bg selected id=" + id.Value; }
+                }
+                catch { /* 逐模式尝试 */ }
+                try
+                {
+                    var exp = el.GetCurrentPattern(ExpandCollapsePattern.Pattern) as ExpandCollapsePattern;
+                    if (exp != null)
+                    {
+                        var st = exp.Current.ExpandCollapseState;
+                        if (st == ExpandCollapseState.Collapsed) { exp.Expand(); return "bg expanded id=" + id.Value; }
+                        if (st == ExpandCollapseState.Expanded) { exp.Collapse(); return "bg collapsed id=" + id.Value; }
+                    }
+                }
+                catch { /* 逐模式尝试 */ }
+            }
+            // 级联不支持（或右键/双击）→ 元素中心点投递到元素 hwnd。
+            Rect r = el.Current.BoundingRectangle;
+            if (r.IsEmpty || r.Width < 1 || r.Height < 1) throw new Exception("元素无可见区域（id=" + id.Value + "）");
+            IntPtr hwnd = ElementHwnd(el, id.Value);
+            if (hwnd == IntPtr.Zero) throw new Exception("后台模式：元素 " + id.Value + " 无所属窗口，无法投递消息");
+            title = WindowTitleOf(hwnd);
+            POINT centerClient;
+            ScreenToClientAny(hwnd, (int)(r.X + r.Width / 2), (int)(r.Y + r.Height / 2), out centerClient);
+            PostClick(hwnd, centerClient, count, right);
+            return "bg posted " + label + " → " + Quote(title) + " client(" + centerClient.X + "," + centerClient.Y + ")";
+        }
+        int? handle = GetIntOpt(p, "handle");
+        if (!handle.HasValue) throw new Exception("后台模式：click 需要 id 或 handle+wx,wy（先 tree 或 screenshot(handle) 取图）");
+        IntPtr child;
+        POINT client;
+        bool outside;
+        ResolveWindowPoint(handle.Value, GetInt(p, "wx"), GetInt(p, "wy"), out child, out client, out outside);
+        if (outside) throw new Exception("坐标在窗口客户区外");
+        title = WindowTitleOf(child);
+        PostClick(child, client, count, right);
+        return "bg posted " + label + " → " + Quote(title) + " client(" + client.X + "," + client.Y + ")";
+    }
+
+    /// <summary>屏幕坐标 → hwnd 客户区坐标。</summary>
+    private static void ScreenToClientAny(IntPtr hwnd, int screenX, int screenY, out POINT client)
+    {
+        POINT pt = new POINT { X = screenX, Y = screenY };
+        ScreenToClient(hwnd, ref pt);
+        client = pt;
+    }
+
+    /// <summary>窗口标题（空安全）。</summary>
+    private static string WindowTitleOf(IntPtr hwnd)
+    {
+        var sb = new StringBuilder(256);
+        return GetWindowText(hwnd, sb, sb.Capacity) > 0 ? sb.ToString() : string.Empty;
+    }
+
+    /// <summary>回执标题引用（空给占位）。</summary>
+    private static string Quote(string title)
+    {
+        return string.IsNullOrEmpty(title) ? "(无标题)" : "「" + title + "」";
+    }
+
     private static void ClickAt(int x, int y, int count, bool right)
     {
         SetCursorPos(x, y);
@@ -425,12 +762,55 @@ internal static class DesktopSidecar
     }
 
     // ------------------------------------------------------------ type
-
     private static object TypeText(Dictionary<string, object> p)
     {
         string text = GetStr(p, "text");
         if (text == null) throw new Exception("type 需要 text 参数");
         int? id = GetIntOpt(p, "id");
+        if (GetBool(p, "bg", false))
+        {
+            IntPtr hwnd;
+            if (id.HasValue)
+            {
+                var el = ResolveElement(id.Value);
+                // 优先 ValuePattern.SetValue：不经键盘、不经过剪贴板。
+                try
+                {
+                    var vp = el.GetCurrentPattern(ValuePattern.Pattern) as ValuePattern;
+                    if (vp != null) { vp.SetValue(text); return "bg value set id=" + id.Value + "（" + text.Length + " 字符）"; }
+                }
+                catch { /* 只读/不支持 → 逐字符投递 */ }
+                hwnd = ElementHwnd(el, id.Value);
+                if (hwnd == IntPtr.Zero) throw new Exception("后台模式：元素 " + id.Value + " 无所属窗口，无法投递消息");
+            }
+            else
+            {
+                int? handle = GetIntOpt(p, "handle");
+                if (!handle.HasValue) throw new Exception("后台模式：type 需要 id 或 handle+wx,wy");
+                IntPtr child;
+                POINT client;
+                bool outside;
+                ResolveWindowPoint(handle.Value, GetInt(p, "wx"), GetInt(p, "wy"), out child, out client, out outside);
+                if (outside) throw new Exception("坐标在窗口客户区外");
+                hwnd = child;
+            }
+            // WM_SETTEXT 整段写入（跨进程安全、不依赖键盘状态机——Chromium 除外）；
+            // 失败再逐字符 WM_CHAR（只追加，仅对维护完整键盘状态机的 Win32 EDIT 可靠）。
+            // 不碰剪贴板、不聚焦。SendMessageTimeout 防目标进程卡死拖垮侧车。
+            IntPtr res;
+            IntPtr buf = Marshal.StringToHGlobalUni(text);
+            try
+            {
+                if (SendMessageTimeout(hwnd, WM_SETTEXT, IntPtr.Zero, buf, SMTO_ABORTIFHUNG, 2000, out res) && res != IntPtr.Zero)
+                    return "bg settext → " + Quote(WindowTitleOf(hwnd)) + "（" + text.Length + " 字符）";
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buf);
+            }
+            foreach (char c in text) PostMessage(hwnd, WM_CHAR, (IntPtr)c, IntPtr.Zero);
+            return "bg posted " + text.Length + " chars → " + Quote(WindowTitleOf(hwnd));
+        }
         if (id.HasValue)
         {
             var el = ResolveElement(id.Value);
@@ -450,6 +830,14 @@ internal static class DesktopSidecar
             Thread.Sleep(80);
             PasteText(text);
             return "typed id=" + id.Value + "（" + text.Length + " 字符）";
+        }
+        // focused=true：无目标 type（模型省略 id/x,y = 「输入到当前焦点」，常见于
+        // Ctrl+L 进地址栏后直接输入）——不点任何坐标，直接粘贴到现有焦点元素；
+        // 缺坐标兜底成 (0,0) 会点中屏幕左上角什么都输不进（实测事故）。
+        if (GetBool(p, "focused", false))
+        {
+            PasteText(text);
+            return "typed → 当前焦点（" + text.Length + " 字符）";
         }
         int x = GetInt(p, "x");
         int y = GetInt(p, "y");
@@ -483,9 +871,38 @@ internal static class DesktopSidecar
 
     private static object Scroll(Dictionary<string, object> p)
     {
+        int delta = GetInt(p, "delta");
+        if (GetBool(p, "bg", false))
+        {
+            IntPtr hwnd;
+            int? id = GetIntOpt(p, "id");
+            if (id.HasValue)
+            {
+                var el = ResolveElement(id.Value);
+                hwnd = ElementHwnd(el, id.Value);
+                if (hwnd == IntPtr.Zero) throw new Exception("后台模式：元素 " + id.Value + " 无所属窗口，无法投递消息");
+            }
+            else
+            {
+                int? handle = GetIntOpt(p, "handle");
+                if (!handle.HasValue) throw new Exception("后台模式：scroll 需要 handle+wx,wy（screenshot(handle) 先取图）");
+                IntPtr child;
+                POINT client;
+                bool outside;
+                ResolveWindowPoint(handle.Value, GetInt(p, "wx"), GetInt(p, "wy"), out child, out client, out outside);
+                if (outside) throw new Exception("坐标在窗口客户区外");
+                hwnd = child;
+            }
+            // WM_MOUSEWHEEL：wParam 高字 = delta，lParam = 屏幕坐标。
+            POINT origin = new POINT { X = 0, Y = 0 };
+            ClientToScreen(hwnd, ref origin);
+            IntPtr wParam = (IntPtr)(((delta & 0xFFFF) << 16));
+            IntPtr lParam = (IntPtr)((origin.Y << 16) | (origin.X & 0xFFFF));
+            PostMessage(hwnd, WM_MOUSEWHEEL, wParam, lParam);
+            return "bg posted wheel delta=" + delta + " → " + Quote(WindowTitleOf(hwnd));
+        }
         int x = GetInt(p, "x");
         int y = GetInt(p, "y");
-        int delta = GetInt(p, "delta");
         SetCursorPos(x, y);
         Thread.Sleep(20);
         SendInputs(new[] { MouseInput(0, 0, delta, MOUSEEVENTF_WHEEL) });
@@ -501,6 +918,7 @@ internal static class DesktopSidecar
         if (string.IsNullOrWhiteSpace(keys))
             throw new Exception("hotkey 需要 keys 参数（如 \"win+r\"、\"ctrl+shift+esc\"、\"^c\"、\"%{F4}\"）");
         string text = keys.Trim();
+        if (GetBool(p, "bg", false)) return HotkeyBg(p, text, keys);
 
         // 友好语法：'+' 分隔 token；多 token 且首 token 是修饰键别名，或单 token 本身就是键名。
         if (text.IndexOf('{') < 0)
@@ -524,8 +942,67 @@ internal static class DesktopSidecar
             SendStrokes(strokes);
             return "hotkey " + keys;
         }
+        // 未识别键名闸口：不含任何 SendKeys 记号的裸词（模型把 "Return"/"Enter" 之类当
+        // 键名发来）原样交 SendKeys 会被当字面文本逐字打进前台窗口（实测事故），拒绝并
+        // 报可用语法，绝不把键名打进页面。
+        if (text.IndexOfAny(SendKeysMarks) < 0)
+            throw new Exception("hotkey 无法识别的键名：" + keys + "（单键用友好键名 enter/esc/tab/delete/backspace/home/end/pageup/pagedown/方向键/f1..f24，组合用 ctrl+a 友好语法，SendKeys 旧语法需带 ^ % + ~ { } 记号）");
         SendKeys.SendWait(text);
         return "hotkey " + keys;
+    }
+
+    /// <summary>SendKeys 语法记号字符：裸词不含这些字符时不可能是合法 SendKeys 串。</summary>
+    private static readonly char[] SendKeysMarks = new[] { '^', '%', '+', '~', '{', '}', '(', ')', '[', ']' };
+
+    /// <summary>后台 hotkey：键击 PostMessage 投递到目标窗口（handle 或元素
+    /// id 解析出的 hwnd），绝不全局注入。仅支持友好语法 / {WIN} 子集——
+    /// SendKeys 串在后台无法定向投递。</summary>
+    private static object HotkeyBg(Dictionary<string, object> p, string text, string keys)
+    {
+        IntPtr hwnd;
+        int? handle = GetIntOpt(p, "handle");
+        int? id = GetIntOpt(p, "id");
+        if (handle.HasValue)
+        {
+            hwnd = new IntPtr(handle.Value);
+            if (!IsWindow(hwnd)) throw new Exception("无效的窗口 handle：" + handle.Value);
+        }
+        else if (id.HasValue)
+        {
+            var el = ResolveElement(id.Value);
+            hwnd = ElementHwnd(el, id.Value);
+            if (hwnd == IntPtr.Zero) throw new Exception("后台模式：元素 " + id.Value + " 无所属窗口，无法投递消息");
+        }
+        else throw new Exception("后台模式：hotkey 需要目标窗口（handle 或元素 id）");
+
+        // 解析为笔画序列（友好语法或 {WIN} 子集），再逐键 WM_KEYDOWN/UP 投递。
+        List<KeyStroke> strokes = null;
+        if (text.IndexOf('{') < 0)
+        {
+            string[] tokens = text.Split('+');
+            bool friendly = tokens.Length == 1
+                ? LookupFriendlyKey(tokens[0]) != 0
+                : ModifierAliasBits(tokens[0]) != 0;
+            if (friendly) strokes = new List<KeyStroke> { ParseFriendlyStroke(tokens) };
+        }
+        if (strokes == null && text.IndexOf("{win}", StringComparison.OrdinalIgnoreCase) >= 0)
+            strokes = new LegacyKeysParser(text).Parse();
+        if (strokes == null || strokes.Count == 0)
+            throw new Exception("后台模式 hotkey 仅支持友好语法（如 ctrl+a）或 {WIN} 子集：" + keys);
+
+        foreach (KeyStroke st in strokes)
+        {
+            if (st.Ctrl) PostKey(hwnd, VK_LCONTROL);
+            if (st.Alt) PostKey(hwnd, VK_LMENU);
+            if (st.Shift) PostKey(hwnd, VK_LSHIFT);
+            if (st.Win) PostKey(hwnd, VK_LWIN);
+            for (int n = 0; n < st.Count; n++) PostKey(hwnd, st.Vk);
+            if (st.Win) PostKeyUp(hwnd, VK_LWIN);
+            if (st.Shift) PostKeyUp(hwnd, VK_LSHIFT);
+            if (st.Alt) PostKeyUp(hwnd, VK_LMENU);
+            if (st.Ctrl) PostKeyUp(hwnd, VK_LCONTROL);
+        }
+        return "bg posted hotkey " + keys + " → " + Quote(WindowTitleOf(hwnd));
     }
 
     private const int ModCtrl = 1;
@@ -583,7 +1060,9 @@ internal static class DesktopSidecar
         }
     }
 
-    /// <summary>友好语法键名 → 虚拟键码（0 = 未识别）。</summary>
+    /// <summary>友好语法键名 → 虚拟键码（0 = 未识别）。覆盖模型最常发的编辑/导航键
+    /// 全名与常见别名（enter/return、esc/escape、delete/del…）——键名表太窄时未识别
+    /// 输入会落到 SendKeys 兼容层被当字面文本打进页面（实测 "Return"/"Escape" 事故）。</summary>
     private static ushort LookupFriendlyKey(string name)
     {
         string k = (name ?? string.Empty).Trim().ToLowerInvariant();
@@ -602,12 +1081,16 @@ internal static class DesktopSidecar
         }
         switch (k)
         {
-            case "enter": return 0x0D;
+            case "enter":
+            case "return": return 0x0D;
             case "esc":
             case "escape": return 0x1B;
             case "tab": return 0x09;
-            case "space": return 0x20;
-            case "backspace": return 0x08;
+            case "space":
+            case "spacebar": return 0x20;
+            case "backspace":
+            case "bs":
+            case "bksp": return 0x08;
             case "delete":
             case "del": return 0x2E;
             case "insert":
@@ -618,13 +1101,28 @@ internal static class DesktopSidecar
             case "pgup": return 0x21;
             case "pagedown":
             case "pgdn": return 0x22;
-            case "up": return 0x26;
-            case "down": return 0x28;
-            case "left": return 0x25;
-            case "right": return 0x27;
+            case "up":
+            case "arrowup": return 0x26;
+            case "down":
+            case "arrowdown": return 0x28;
+            case "left":
+            case "arrowleft": return 0x25;
+            case "right":
+            case "arrowright": return 0x27;
             case "capslock": return 0x14;
+            case "numlock": return 0x90;
+            case "scrolllock": return 0x91;
+            case "pause":
+            case "break": return 0x13;
             case "printscreen":
             case "prtsc": return 0x2C;
+            case "apps":
+            case "menu": return 0x5D;
+            case "add": return 0x6B;
+            case "subtract": return 0x6D;
+            case "multiply": return 0x6A;
+            case "divide": return 0x6F;
+            case "decimal": return 0x6E;
             default: return 0;
         }
     }
@@ -967,6 +1465,24 @@ internal static class DesktopSidecar
         }
         else throw new Exception("activate 需要 handle / pid / title 参数之一");
 
+        // 后台模式：只恢复最小化（SW_SHOWNOACTIVATE 不抢焦点），不改 z 序、
+        // 绝不 SetForegroundWindow；未最小化时什么都不做。
+        if (GetBool(p, "bg", false))
+        {
+            string mode = "no-activate";
+            if (IsIconic(hwnd))
+            {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                Thread.Sleep(60); // 等还原后再取窗口信息
+                mode = "restored";
+            }
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "mode", mode },
+                { "window", WinInfoToJson(BuildWinInfo(hwnd), false) },
+            };
+        }
         if (IsIconic(hwnd))
         {
             ShowWindow(hwnd, SW_RESTORE);
@@ -1220,7 +1736,52 @@ internal static class DesktopSidecar
         };
     }
 
-    // ------------------------------------------------------------ Win32
+    private const int WM_SETTEXT = 0x000C;
+    private const int SMTO_ABORTIFHUNG = 0x0002;
+    private const int SW_SHOWNOACTIVATE = 4;
+    private const int PW_RENDERFULLCONTENT = 2;
+    private const int WM_LBUTTONDOWN = 0x0201;
+    private const int WM_LBUTTONUP = 0x0202;
+    private const int WM_LBUTTONDBLCLK = 0x0203;
+    private const int WM_CONTEXTMENU = 0x007B;
+    private const int WM_CHAR = 0x0102;
+    private const int WM_KEYDOWN = 0x0100;
+
+    private const int WM_KEYUP = 0x0101;
+    private const int WM_MOUSEWHEEL = 0x020A;
+    private const int MK_LBUTTON = 0x0001;
+    private const uint KC_UP = 0x40000000;
+    private const uint CWP_SKIPINVISIBLE = 0x0001;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SendMessageTimeout(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam, int fuFlags, int uTimeout, out IntPtr lpdwResult);
+    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll")] private static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+    [DllImport("user32.dll")] private static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint uFlags);
+
+    /// <summary>客户区尺寸（RECT → 宽高；GetClientRect 的 out 是 RECT，
+    /// 伪装 POINT 只会读到 left/top=0 的脏值）。</summary>
+    private static bool TryGetClientSize(IntPtr hwnd, out int w, out int h)
+    {
+        RECT rc;
+        if (!GetClientRectRECT(hwnd, out rc)) { w = 0; h = 0; return false; }
+        w = rc.Right - rc.Left;
+        h = rc.Bottom - rc.Top;
+        return true;
+    }
+
+    // user32 导出名是 GetClientRect；托管名保留 GetClientRectRECT 以标注 out 形状，
+    // 缺 EntryPoint 会按托管名找导出 → 运行时 EntryPointNotFoundException（实测踩坑）。
+    [DllImport("user32.dll", EntryPoint = "GetClientRect")] private static extern bool GetClientRectRECT(IntPtr hWnd, out RECT lpRect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
 
     private const int SM_CXSCREEN = 0;
     private const int SM_CYSCREEN = 1;
