@@ -83,6 +83,7 @@ export class NotifyPopupWindow {
       x,
       y,
       frame: false,
+      roundedCorners: false,
       // 透明窗口在 Windows/Chromium 下必定退化为灰阶文字渲染（CSS 无法补救），
       // 必须用不透明窗口 + 随主题背景色才能拿到 ClearType 子像素渲染。
       transparent: false,
@@ -103,6 +104,16 @@ export class NotifyPopupWindow {
         nodeIntegration: false,
       },
     });
+
+    // Win11 DWM 会给无边框窗口自动加圆角；用户要求通知窗为直角。
+    // 显式设置整窗矩形 region，让四角按窗口矩形硬裁（Win10 下为幂等操作）。
+    if (process.platform === 'win32') {
+      try {
+        this.win.setShape([{ x: 0, y: 0, width: POPUP_W, height: POPUP_H }]);
+      } catch (err) {
+        log.warn(SCOPE, 'notify popup setShape failed', undefined, err);
+      }
+    }
 
     this.win.on('closed', () => {
       this.win = undefined;
