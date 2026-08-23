@@ -4,8 +4,7 @@
  * thinking 动效与折叠、shell/explore 分组进行中展开·结束自动折叠、
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
-
-import { RotateCcw, Square } from 'lucide-react';
+import { Maximize2, RotateCcw, Square } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
@@ -14,7 +13,7 @@ import { BrandHero, BrandSpinner } from '../brand';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import EliminateButton from './EliminateButton';
-import MessageList from '../MessageList';
+import MessageList, { fmtElapsed } from '../MessageList';
 import { findPendingRequest } from '../mission/SessionCard';
 
 export default function RaceLane({
@@ -29,6 +28,7 @@ export default function RaceLane({
   onRetry,
   onEliminate,
   finished,
+  onZoom,
 }: {
   title: string;
   subtitle: string;
@@ -50,6 +50,8 @@ export default function RaceLane({
   onEliminate?: () => void;
   /** 本阶段产物已落盘 = 真冲线（缺省：!running 视为已冲线，兼容对照区/执行道）。 */
   finished?: boolean;
+  /** 提供则在头部显示 ⤢ 放大按钮（父层挂 LaneZoom 弹层）；不传零影响。 */
+  onZoom?: () => void;
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
@@ -109,6 +111,22 @@ export default function RaceLane({
     return () => window.clearTimeout(t);
   }, [settling]);
   const showBusy = busy || graceBusy;
+  // 当前回合实时用时：起点 = 最后一个 turn_end 之后首条消息的 createdAt
+  // （与 MessageList 活动窗同口径）；本地每秒走针，仅忙碌期走表。
+  const turnStart = useMemo(() => {
+    if (!messages?.length) return undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.kind === 'turn_end') return messages[i + 1]?.createdAt;
+    }
+    return messages[0]?.createdAt;
+  }, [messages]);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!showBusy) return;
+    setNow(Date.now());
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [showBusy]);
   // 选手徽章统一品牌金（--warn === --accent），靠字母区分；neutral 留给裁判/执行等非选手道。
   const toneText = tone === 'b' ? 'text-warn' : tone === 'neutral' ? 'text-ink-soft' : 'text-accent';
   const toneBorder = tone === 'b' ? 'border-warn' : tone === 'neutral' ? 'border-line' : 'border-accent';
@@ -131,7 +149,11 @@ export default function RaceLane({
         </span>
         <div className="min-w-0 flex-1">
           <div className="truncate text-[13px] font-semibold text-ink">{title}</div>
-          <div className="truncate font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
+          {/* 引擎/模型/effort 副标题在三人泳道窄道下截断深（右侧状态簇挤压），
+              悬浮给全文兜底 */}
+          <Tip content={subtitle}>
+            <div className="truncate font-mono text-[10.5px] text-ink-faint">{subtitle}</div>
+          </Tip>
         </div>
         {/* 右侧状态区 shrink-0 + nowrap：长型号名时由左侧副标题截断让步，
             状态/中止/剔除按钮永不被挤压换行（CJK 可按字断行，不设防会被压成竖排） */}
@@ -141,6 +163,9 @@ export default function RaceLane({
           ) : showBusy ? (
             <>
               <BrandSpinner size={11} /> {t('raceLaneRunning')}
+              {turnStart !== undefined && (
+                <span className="tabular-nums">· {fmtElapsed(now - turnStart)}</span>
+              )}
               {onStop && sessionId && (
                 <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>
                   <button
@@ -169,6 +194,16 @@ export default function RaceLane({
             </>
           )}
           {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
+          {onZoom && (
+            <Tip content={t('raceZoom')}>
+              <button
+                onClick={onZoom}
+                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <Maximize2 size={13} />
+              </button>
+            </Tip>
+          )}
         </div>
       </div>
       {pending && sessionId && (
@@ -204,7 +239,7 @@ export default function RaceLane({
           const el = scrollRef.current;
           if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
         }}
-        className={`overflow-y-auto overflow-x-hidden rounded-xl border border-line bg-bg-panel/70 ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
+        className={`overflow-y-auto overflow-x-hidden rounded-xl border border-line bg-bg-panel ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
           }`}
       >
         {!sessionId || !visible?.length ? (

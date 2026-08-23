@@ -1,6 +1,6 @@
 /**
- * RaceCircuit — 赛程电路 HUD：五个阶段节点 + 连线，随 RaceStage 点亮，
- * 修复回环时在审计节点下方显示回环轮次。中性配色，进行中节点脉冲。
+ * RaceCircuit — 赛程电路 HUD：六个节点（五阶段 + 📊「统计」终点）+ 连线，
+ * 随 RaceStage 点亮；修复回环时在审计节点下方显示回环轮次。中性配色，进行中节点脉冲。
  */
 
 import { Check } from 'lucide-react';
@@ -15,6 +15,7 @@ const NODES: { labelKey: MsgKey; icon: string; stage: RaceStage }[] = [
   { labelKey: 'raceRoleJudge', icon: '⚖', stage: 'judging' },
   { labelKey: 'raceStageBuilding', icon: '🔨', stage: 'building' },
   { labelKey: 'raceRoleAuditor', icon: '🛡', stage: 'auditing' },
+  { labelKey: 'raceStageStats', icon: '📊', stage: 'done' },
 ];
 
 /** 进度秩：repairing 视作已到审计段（修复意味着审计发生过）。
@@ -67,8 +68,9 @@ export default function RaceCircuit({
     <div className="mx-auto flex w-full max-w-3xl items-start px-6 py-4">
       {NODES.map((n, i) => {
         const label = t(n.labelKey);
-        const done = active > i;
-        const isActive = active === i;
+        const finished = stage === 'done';
+        const done = finished || active > i;
+        const isActive = !finished && active === i;
         const reached = progress >= stageRank(n.stage);
         const clickable = !!onPick && reached;
         // 回看态：正在看的节点与实际进行节点不同时，给它一道环高亮。
@@ -94,7 +96,7 @@ export default function RaceCircuit({
                 {label}
               </span>
               {/* 修复回环：审计节点下方标注轮次 */}
-              {i === 4 && stage === 'repairing' && (
+              {n.stage === 'auditing' && stage === 'repairing' && (
                 <span className="text-[10px] text-err">{t('raceRepairRound', { n: repairRound })}</span>
               )}
             </div>

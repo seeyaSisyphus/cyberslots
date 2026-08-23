@@ -86,10 +86,11 @@ export interface RaceSessionHost {
   /** A textual digest of the builder's file changes (for the auditor). */
   changesDigest(sessionId: string): Promise<string>;
   /** Subscribe to one turn completion on a session; returns unsubscribe.
-   *  usage 为本次交卷所含全部内部回合的 token 用量累计（可缺省）；
-   *  quotaExhausted 标记本次失败是否坐实为额度耗尽（引擎在 turn.ended
-   *  前完成核实）。 */
-  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean) => void): () => void;
+   *  usage 为本次交卷所含全部内部回合的 token 用量累计（可缺省，cachedInputTokens
+   *  为其中命中 provider 缓存的上行子集）；quotaExhausted 标记本次失败是否
+   *  坐实为额度耗尽（引擎在 turn.ended 前完成核实）。costUsd 为本次交卷的
+   *  估算费用合计（USD，官方名义价；未匹配费率的回合不计，undefined = 无数据）。 */
+  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void): () => void;
   /** Push a race-level event to the renderer. */
   emit(raceId: string, event: RaceEvent): void;
   /** Persist the current set of race groups. */
@@ -329,7 +330,7 @@ export class RaceOrchestrator {
     g.adopt = undefined;
     this.touch(g);
     // 复播阶段事件：前端顺带清错误横幅；快照由 store 动作 refresh。
-    this.host.emit(g.id, { type: 'race.stage', stage: 'judging' });
+    this.host.emit(g.id, { type: 'race.stage', stage: 'judging', stageAt: g.stageAt });
   }
 
   /** User approved the final plan → hand off to the Builder. */
@@ -618,7 +619,7 @@ export class RaceOrchestrator {
           if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
             return this.runRevise(g, g.annotations[g.annotations.length - 1]!);
           }
-          this.host.emit(g.id, { type: 'race.stage', stage: g.stage });
+          this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
           if (g.finalPlan) {
             this.host.emit(g.id, { type: 'race.finalPlan', version: g.finalPlanVersion, text: g.finalPlan });
           }
@@ -877,6 +878,8 @@ export class RaceOrchestrator {
    */
   private async runPreJudge(g: RaceGroup): Promise<void> {
     if (g.preJudgeRecommendation || g.adopt) return; // 已有推荐或已采纳 → 跳过
+    g.preJudgeSettled = false; // 恢复重跑时复位收场标记，评审中窗口重新打开
+    this.touch(g);
     this.host.emit(g.id, { type: 'race.preJudgeReviewing' });
     const cfg = g.roles.judge;
     const sessionId = await this.ensurePreJudgeSession(g);
@@ -908,6 +911,7 @@ export class RaceOrchestrator {
       return;
     }
     g.preJudgeRecommendation = parsed;
+    g.preJudgeSettled = true;
     this.touch(g);
     this.host.emit(g.id, { type: 'race.preJudgeRecommendation', recommendation: parsed });
     // auto 模式：自动采纳 → runFuse → autoFinalize（链式推进）。
@@ -920,6 +924,8 @@ export class RaceOrchestrator {
 
   /** AI 初审失败/降级：记日志、emit 事件、不阻塞（回到纯人工 4 选 1）。 */
   private fallBackFromPreJudge(g: RaceGroup, reason: string): void {
+    g.preJudgeSettled = true; // 降级收场：评审中窗口关闭，回到纯人工 4 选 1（等决策）
+    this.touch(g);
     log.warn('race', 'pre-judge unavailable, falling back to manual', { raceId: g.id, reason });
     this.host.emit(g.id, { type: 'race.preJudgeUnavailable', reason });
   }
@@ -1111,11 +1117,11 @@ export class RaceOrchestrator {
    *  否则阶段链会永远挂在一个不再产生任何事件的会话上。 */
   private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, attachments?: string[]): Promise<string> {
     return new Promise<string>((resolve, reject) => {
-      const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted) => {
+      const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd) => {
         this.pendingTurns.delete(sessionId);
         off();
         // 成败失败都记账 —— 异常收束的回合 token 也真实烧掉了。
-        this.recordUsage(g, cfg.engine, usage);
+        this.recordUsage(g, cfg.engine, usage, costUsd);
         // 出错/被中止的回合不算产出 —— 阻断阶段推进，交给用户重试。
         if (stopReason === 'error' || stopReason === 'cancelled' || stopReason === 'interrupted') {
           reject(new Error(
@@ -1142,10 +1148,11 @@ export class RaceOrchestrator {
     });
   }
 
-  /** kimi/agy 的只读角色需要提示词护栏（两者都没有只读沙箱，
-   *  赛马里以 auto 自动批准跑，靠 READONLY_GUARD 兑底）。 */
+  /** kimi/agy/dsh 的只读角色需要提示词护栏（三者都没有只读沙箱——dsh minimal
+   *  的 str_replace_editor 挂 fs-local，赛马里以 auto 自动批准跑，靠
+   *  READONLY_GUARD 兑底；dsh 另有 UI 层只放行 Builder 的前置闸）。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
-    return role !== 'builder' && (cfg.engine === 'kimi' || cfg.engine === 'antigravity');
+    return role !== 'builder' && (cfg.engine === 'kimi' || cfg.engine === 'antigravity' || cfg.engine === 'dsh');
   }
 
   private setStage(g: RaceGroup, stage: RaceStage): void {
@@ -1155,10 +1162,16 @@ export class RaceOrchestrator {
     // 阶段被编排器驱动 = 本进程已在实际运行 —— 打断标记随之失效（剔除
     // 选手/调参自动重跑等旁路拉活链条时也能自愈，不留假横幅）。
     g.interrupted = false;
-    if (this.isWorkStage(stage)) this.stageEnteredAt.set(g.id, Date.now());
-    else this.stageEnteredAt.delete(g.id);
+    const now = Date.now();
+    if (this.isWorkStage(stage)) {
+      this.stageEnteredAt.set(g.id, now);
+      g.stageAt = now;
+    } else {
+      this.stageEnteredAt.delete(g.id);
+      g.stageAt = undefined;
+    }
     this.touch(g);
-    this.host.emit(g.id, { type: 'race.stage', stage });
+    this.host.emit(g.id, { type: 'race.stage', stage, stageAt: g.stageAt });
   }
 
   // ------------------------------------------------------ stats bookkeeping
@@ -1175,22 +1188,24 @@ export class RaceOrchestrator {
     this.bumpStats(g, g.stage, { durationMs: Date.now() - started });
   }
 
-  /** 角色回合 token 记账。字符数估算（approx，kimi ACP 降级）不参与统计，
-   *  与主进程用量统计同口径；kimi KAP 通道的真实 usage 照常计入。 */
-  private recordUsage(g: RaceGroup, engine: EngineId, usage?: UsageInfo): void {
+  /** 角色回合 token/费用记账。字符数估算（approx，kimi ACP 降级）不参与统计，
+   *  与主进程用量统计同口径；kimi KAP 通道的真实 usage 照常计入。costUsd
+   *  由 host 按费率表估算（undefined = 未匹配费率，不计）。 */
+  private recordUsage(g: RaceGroup, engine: EngineId, usage?: UsageInfo, costUsd?: number): void {
     if (!usage || usage.approx) return;
     if (!this.isWorkStage(g.stage)) return;
     const inputTokens = usage.inputTokens ?? 0;
     const outputTokens = usage.outputTokens ?? 0;
+    const cachedTokens = Math.min(usage.cachedInputTokens ?? 0, inputTokens);
     if (!inputTokens && !outputTokens) return;
-    this.bumpStats(g, g.stage, { inputTokens, outputTokens });
+    this.bumpStats(g, g.stage, { inputTokens, outputTokens, cachedTokens, costUsd });
   }
 
   /** 往某阶段的累计桶加增量，随后持久化并推 race.stats。 */
   private bumpStats(
     g: RaceGroup,
     stage: RaceWorkStage,
-    delta: { durationMs?: number; inputTokens?: number; outputTokens?: number },
+    delta: { durationMs?: number; inputTokens?: number; outputTokens?: number; cachedTokens?: number; costUsd?: number },
   ): void {
     const prev = g.stats?.[stage] ?? { durationMs: 0, inputTokens: 0, outputTokens: 0 };
     g.stats = {
@@ -1199,6 +1214,8 @@ export class RaceOrchestrator {
         durationMs: prev.durationMs + (delta.durationMs ?? 0),
         inputTokens: prev.inputTokens + (delta.inputTokens ?? 0),
         outputTokens: prev.outputTokens + (delta.outputTokens ?? 0),
+        cachedTokens: (prev.cachedTokens ?? 0) + (delta.cachedTokens ?? 0),
+        costUsd: (prev.costUsd ?? 0) + (delta.costUsd ?? 0),
       },
     };
     this.touch(g);

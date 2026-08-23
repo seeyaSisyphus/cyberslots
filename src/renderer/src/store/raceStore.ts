@@ -131,6 +131,7 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         // 阶段推进 = 上一个错误已翻篇，顺手清掉错误横幅。
         if (g.stage !== event.stage) entered = event.stage;
         next.stage = event.stage;
+        next.stageAt = event.stageAt;
         return { races: { ...s.races, [raceId]: next }, errors: { ...s.errors, [raceId]: undefined } };
       case 'race.role': {
         next.sessions = { ...next.sessions, [event.role]: event.sessionId };

@@ -1,15 +1,17 @@
 /**
- * RaceStatsCard — 赛后统计卡：总用时 / 总上下行 token + 逐阶段明细
- * （用时、↑上行、↓下行）。数据来自 RaceGroup.stats（主进程编排器
- * 按阶段累计并持久化）。
+ * RaceStatsCard — 赛后统计卡：总用时 / 总上下行 token / 估算费用 +
+ * 逐阶段明细（用时、↑上行、其中缓存、实际上行、↓下行、≈费用）。
+ * 数据来自 RaceGroup.stats（主进程编排器按阶段累计并持久化）。
  *
  * 口径备注：kimi code 会话无真实 token 上报（仅字符数估算），一律
- * 不参与 token 统计（与「用量」页同口径）；用时照常计入。
+ * 不参与 token 统计（与「用量」页同口径）；用时照常计入。费用为官方
+ * 名义价折算 USD 的估算值，未匹配费率的模型不计入。
  */
 
 import type { RaceGroup, RaceStageStats } from '@shared/race';
-import { RACE_WORK_STAGES } from '@shared/race';
 import { raceStageKey, useT } from '../../i18n';
+import { RACE_WORK_STAGES } from '@shared/race';
+import { fmtCost } from '../UsageQuota';
 
 /** 毫秒 → 人话时长（1h 02m / 4m 32s / 45s）。 */
 function fmtDuration(ms: number): string {
@@ -42,17 +44,19 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
       durationMs: acc.durationMs + s.durationMs,
       inputTokens: acc.inputTokens + s.inputTokens,
       outputTokens: acc.outputTokens + s.outputTokens,
+      cachedTokens: (acc.cachedTokens ?? 0) + (s.cachedTokens ?? 0),
+      costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
     }),
     { durationMs: 0, inputTokens: 0, outputTokens: 0 },
   );
 
   return (
-    <div className="shrink-0 rounded-2xl border border-line bg-bg-panel/70 p-4">
+    <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4">
       <div className="mb-2 flex items-baseline gap-3 text-[13px] font-semibold text-ink">
         {t('raceStatsTitle')}
         <span className="font-mono text-[11px] font-normal text-ink-soft">
           {t('raceStatsTotalTime')} {fmtDuration(total.durationMs)} · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
-          （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）
+          （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')} {fmtCost(total.costUsd ?? 0)}
         </span>
       </div>
       <table className="w-full text-[11.5px]">
@@ -62,7 +66,10 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
             <th className="py-1 text-right font-normal">{t('raceStatsColTime')}</th>
             <th className="py-1 text-right font-normal">Σ token</th>
             <th className="py-1 text-right font-normal">{t('raceStatsUp')}</th>
+            <th className="py-1 text-right font-normal">{t('raceStatsCached')}</th>
+            <th className="py-1 text-right font-normal">{t('raceStatsActualUp')}</th>
             <th className="py-1 text-right font-normal">{t('raceStatsDown')}</th>
+            <th className="py-1 text-right font-normal">{t('raceStatsCost')}</th>
           </tr>
         </thead>
         <tbody className="font-mono text-ink-soft">
@@ -72,7 +79,10 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
               <td className="py-1 text-right">{fmtDuration(s.durationMs)}</td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens + s.outputTokens)}</td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens)}</td>
+              <td className="py-1 text-right">{fmtTokens(s.cachedTokens ?? 0)}</td>
+              <td className="py-1 text-right">{fmtTokens(s.inputTokens - (s.cachedTokens ?? 0))}</td>
               <td className="py-1 text-right">{fmtTokens(s.outputTokens)}</td>
+              <td className="py-1 text-right tabular-nums">{fmtCost(s.costUsd ?? 0)}</td>
             </tr>
           ))}
         </tbody>

@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, CircleAlert, OctagonX, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, Maximize2, OctagonX, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -22,6 +22,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
 import MdLink from '../MdLink';
 import MdPre from '../MdCodeBlock';
+import ArtifactZoom from './ArtifactZoom';
 import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
@@ -59,7 +60,7 @@ function StageToast({ raceId }: { raceId: string }): JSX.Element | null {
     <div className="pointer-events-none absolute inset-x-0 bottom-10 z-30 flex justify-center">
       <div
         key={flash.seq}
-        className="race-stage-toast flex items-center gap-2 rounded-full border border-accent bg-bg-panel/95 px-5 py-2 text-[13.5px] font-semibold text-accent shadow-lg shadow-accent/25"
+        className="race-stage-toast flex items-center gap-2 rounded-full border border-accent bg-bg-panel px-5 py-2 text-[13.5px] font-semibold text-accent shadow-lg shadow-accent/25"
       >
         {flash.stage === 'done'
           ? t('raceToastDone')
@@ -271,6 +272,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
  *  会话与产物仍持久化保留。 */
 function DualLanes({ race, running, fill = false }: { race: RaceGroup; running: boolean; fill?: boolean }): JSX.Element {
   const t = useT();
+  const [zoomIdx, setZoomIdx] = useState<number | null>(null);
   const retryRacer = useRaceStore((s) => s.retryRacer);
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
   const art = race.artifacts ?? {};
@@ -302,7 +304,18 @@ function DualLanes({ race, running, fill = false }: { race: RaceGroup; running: 
               onStop={id ? () => void useChatStore.getState().cancelSession(id) : undefined}
               onRetry={() => void retryRacer(r)}
               onEliminate={canEliminate ? () => void eliminateRacer(r) : undefined}
+              onZoom={() => setZoomIdx(i)}
             />
+            {zoomIdx === i && (
+              <LaneZoom
+                title={t(raceRoleKey(r))}
+                subtitle={roleSubtitle(t, race, r)}
+                sessionId={id}
+                tone={toneOf(r)}
+                running={running}
+                onClose={() => setZoomIdx(null)}
+              />
+            )}
           </div>
         );
       })}
@@ -312,7 +325,9 @@ function DualLanes({ race, running, fill = false }: { race: RaceGroup; running: 
 
 /** 回看某个已完成阶段的内容（均只读，不提供任何可变操作）：
  *  双规划/交叉反驳 → 产物干净预览（各选手方案 + 反驳）；
- *  裁判 → 最终方案只读；执行/修复/审计 → 执行泳道 + 审计结果。 */
+ *  裁判 → 最终方案只读；
+ *  执行/修复 → 执行泳道满屏（带 ⤢）；独立审计 → 审计卡全高正文。
+ *  两阶段彻底分流 —— 此前共用 BuilderSection 导致回看内容一致。 */
 function ReviewStageView({ race, stage }: { race: RaceGroup; stage: RaceStage }): JSX.Element {
   if (stage === 'planning' || stage === 'rebuttal') {
     return (
@@ -328,9 +343,74 @@ function ReviewStageView({ race, stage }: { race: RaceGroup; stage: RaceStage })
       </div>
     );
   }
-  // building / repairing / auditing
-  return <BuilderSection race={race} review />;
+  if (stage === 'building' || stage === 'repairing') {
+    return <BuilderSection race={race} review hideAudit />;
+  }
+  return (
+    <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
+      <AuditCard race={race} review layout="full" />
+    </div>
+  );
 }
+
+/** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
+ *  数据源 race.stageAt（编排器 setStage 维护，随组持久化，重启续跑可续算）。 */
+function AuditElapsed({ since }: { since: number }): JSX.Element {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const s = Math.max(0, Math.floor((now - since) / 1000));
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  const mm = String(m % 60).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
+  const text = h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  return <span className="ml-auto font-mono text-[10.5px] font-normal tabular-nums text-ink-faint">{text}</span>;
+}
+
+/** 泳道放大弹层：ArtifactZoom 同款遮罩壳，body 复用 RaceLane 实时流。
+ *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
+function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClose }: {
+  title: string;
+  subtitle: string;
+  sessionId?: string;
+  tone?: 'a' | 'b' | 'c' | 'neutral';
+  running: boolean;
+  onClose: () => void;
+}): JSX.Element {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8" onClick={onClose}>
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
+      >
+        <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-3">
+          <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
+          <button
+            title="关闭"
+            onClick={onClose}
+            className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-hidden px-4 py-3">
+          <RaceLane title={title} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 
 /** 打开 Builder 会话（先刷新会话列表 —— 角色会话由主进程创建，
  *  renderer 列表未必已收录）；selectSession 会自动退出赛马视图。 */
@@ -340,97 +420,172 @@ async function openBuilderSession(sessionId: string): Promise<void> {
   useChatStore.getState().selectSession(sessionId);
 }
 
-/** Builder 执行 + 独立审计 + 完成横幅。锁滞布局：执行泳道占满弹性
- *  高度内滚；审计卡/操作行固定下部，问题清单超长时自身内滚。
- *  review=回看只读：泳道不当作运行中（无中止按钮），不重复展示完成横幅/统计。 */
-function BuilderSection({ race, review = false }: { race: RaceGroup; review?: boolean }): JSX.Element {
+/** 审计正文：完整 markdown 报告，缺省退化为 issue 列表。 */
+function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.Element {
+  if (audit.body) {
+    return (
+      <div className="md-body pr-1 text-[13px]">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown>
+      </div>
+    );
+  }
+  return (
+    <ul className="space-y-1 text-[12px] text-ink-soft">
+      {audit.issues.map((it, i) => (
+        <li key={i}>· {it}</li>
+      ))}
+    </ul>
+  );
+}
+
+/** 独立审计卡。layout 三态：
+ *  dock = 现场（执行/审计进行中）底部停靠卡，60vh 上限内滚（现状行为）；
+ *  done = 完成页 —— 通过退化为单行标识；未通过弹性占据剩余高度、正文卡内滚动；
+ *  full = 回看「独立审计」主区全高，正文直接内滚。
+ *  出结果后头部带 ⤢ 放大按钮 → ArtifactZoom 看全文（issues 兜底为 md 列表）。
+ *  review=回看只读：无冲线放行按钮、无计时。 */
+export function AuditCard({ race, review = false, layout }: { race: RaceGroup; review?: boolean; layout: 'dock' | 'done' | 'full' }): JSX.Element {
   const t = useT();
   const overrideAudit = useRaceStore((s) => s.overrideAudit);
-  const building = !review && (race.stage === 'building' || race.stage === 'repairing');
+  const [zoomed, setZoomed] = useState(false);
+  const audit = race.audit;
+  // 放大按钮：有结果且（未通过 或 回看全高）时可用；通过的一行卡没东西可放大。
+  const zoomable = !!audit && race.stage !== 'auditing' && (!audit.passed || layout === 'full');
+  const shell =
+    layout === 'full' || (layout === 'done' && !!audit && !audit.passed)
+      ? 'flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-4'
+      : layout === 'dock'
+        ? 'flex max-h-[60vh] shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4'
+        : 'flex shrink-0 flex-col rounded-2xl border border-line bg-bg-panel p-4';
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
-      <RaceLane
-        title={t('raceRoleBuilder')}
-        badge="🔨"
-        subtitle={roleSubtitle(t, race, 'builder')}
-        sessionId={race.sessions.builder}
-        tone="neutral"
-        running={building}
-        fill
-        onStop={
-          race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
-        }
-      />
-
-      {race.sessions.builder && (
-        <button
-          onClick={() => void openBuilderSession(race.sessions.builder!)}
-          className="shrink-0 self-start text-[12px] text-accent transition hover:underline"
-        >
-          {t('raceOpenBuilder')}
-        </button>
-      )}
-
-      {(race.audit || race.stage === 'auditing') && (
-        <div className="flex max-h-[60vh] shrink-0 flex-col rounded-2xl border border-line bg-bg-panel/70 p-4">
-          <div className="mb-2 flex shrink-0 items-center gap-2 text-[13px] font-semibold text-ink">
-            🛡 {t('raceStageAuditing')}
-            <span className="font-mono text-[10.5px] font-normal text-ink-faint">{roleSubtitle(t, race, 'auditor')}</span>
+    <div className={shell}>
+      <div className="mb-2 flex shrink-0 items-baseline gap-2 text-[13px] font-semibold text-ink">
+        🛡 {t('raceStageAuditing')}
+        <span className="font-mono text-[10.5px] font-normal text-ink-faint">{roleSubtitle(t, race, 'auditor')}</span>
+        {!review && race.stage === 'auditing' && race.stageAt != null && <AuditElapsed since={race.stageAt} />}
+        {zoomable && (
+          <Tip content={t('raceZoom')}>
+            <button
+              onClick={() => setZoomed(true)}
+              className="ml-auto self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <Maximize2 size={13} />
+            </button>
+          </Tip>
+        )}
+      </div>
+      {race.stage === 'auditing' ? (
+        <div className="flex flex-col items-center gap-2 py-3 text-[12px] text-ink-soft">
+          {/* 面板横幅按规范用 BrandHero — 13px 三星在此场景退化成"横着动的三个点"，无品牌辨识度 */}
+          <BrandHero size={48} />
+          {t('raceAuditingBody')}
+        </div>
+      ) : audit ? (
+        <>
+          <div className={`shrink-0 text-[13px] font-semibold ${audit.passed ? 'text-accent' : 'text-err'}`}>
+            {audit.passed ? t('raceAuditPassed') : t('raceAuditFailed', { n: audit.issues.length })}
           </div>
-          {race.stage === 'auditing' ? (
-            <div className="flex flex-col items-center gap-2 py-3 text-[12px] text-ink-soft">
-              {/* 面板横幅按规范用 BrandHero — 13px 三星在此场景退化成"横着动的三个点"，无品牌辨识度 */}
-              <BrandHero size={48} />
-              {t('raceAuditingBody')}
-            </div>
-          ) : race.audit?.passed ? (
-            <div className="text-[13px] font-semibold text-accent">{t('raceAuditPassed')}</div>
-          ) : race.audit ? (
-            <>
-              <div className="shrink-0 text-[13px] font-semibold text-err">{t('raceAuditFailed', { n: race.audit.issues.length })}</div>
-              <div className="mt-2 min-h-0 flex-1 overflow-y-auto">
-                {race.audit.body ? (
-                  <div className="md-body pr-1 text-[13px]">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{race.audit.body}</ReactMarkdown>
-                  </div>
-                ) : (
-                  <ul className="space-y-1 text-[12px] text-ink-soft">
-                    {race.audit.issues.map((it, i) => (
-                      <li key={i}>· {it}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </>
-          ) : null}
-          {!review && race.audit && !race.audit.passed && race.stage !== 'done' && !race.delivered && (
-            <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
-              <Tip content={t('raceOverrideAuditTitle')}>
-                <button
-                  onClick={() => void overrideAudit()}
-                  className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
-                >
-                  {t('raceOverrideAudit')}
-                </button>
-              </Tip>
+          {/* 正文：未通过一律展示（dock/done/full 都卡内滚动）；通过仅在回看全高时展示 */}
+          {(!audit.passed || layout === 'full') && (
+            <div className="mt-2 min-h-0 flex-1 overflow-y-auto">
+              <AuditBody audit={audit} />
             </div>
           )}
+        </>
+      ) : null}
+      {!review && audit && !audit.passed && race.stage !== 'done' && !race.delivered && (
+        <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
+          <Tip content={t('raceOverrideAuditTitle')}>
+            <button
+              onClick={() => void overrideAudit()}
+              className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90"
+            >
+              {t('raceOverrideAudit')}
+            </button>
+          </Tip>
         </div>
       )}
-
-      {race.stage === 'done' && !review && (
-        <>
-          <div className="shrink-0 rounded-2xl border border-line bg-bg-panel/70 p-4 text-[13px] text-ink">
-            {race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
-              ? t('raceDoneDeliveredOverride')
-              : race.delivered
-                ? t('raceDoneDelivered')
-                : t('raceDoneEnded')}
-            <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
-          </div>
-          <RaceStatsCard race={race} />
-        </>
+      {zoomed && audit && (
+        <ArtifactZoom
+          title={t('raceStageAuditing')}
+          text={audit.body ?? audit.issues.map((i) => `- ${i}`).join('\n\n')}
+          onClose={() => setZoomed(false)}
+        />
       )}
+    </div>
+  );
+}
+
+/** Builder 执行 + 独立审计 + 完成页。现场锁滞布局：执行泳道占满弹性高度
+ *  内滚，审计卡固定下部内滚。完成页同样锁滞、无页面滚动条：泳道与审计卡
+ *  平分剩余高度（审计通过退化为单行，泳道独占），横幅/统计贴底完整可见，
+ *  审计长文走卡内滚动或 ⤢ 放大弹窗。
+ *  review=回看只读：泳道不当作运行中，不重复展示完成横幅/统计；
+ *  hideAudit=回看执行/修复阶段时只看泳道。 */
+function BuilderSection({ race, review = false, hideAudit = false }: { race: RaceGroup; review?: boolean; hideAudit?: boolean }): JSX.Element {
+  const t = useT();
+  const [zoomed, setZoomed] = useState(false);
+  const building = !review && (race.stage === 'building' || race.stage === 'repairing');
+  const lane = (
+    <RaceLane
+      title={t('raceRoleBuilder')}
+      badge="🔨"
+      subtitle={roleSubtitle(t, race, 'builder')}
+      sessionId={race.sessions.builder}
+      tone="neutral"
+      running={building}
+      fill
+      onStop={
+        race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
+      }
+      onZoom={() => setZoomed(true)}
+    />
+  );
+  const openLink = race.sessions.builder && (
+    <button
+      onClick={() => void openBuilderSession(race.sessions.builder!)}
+      className="shrink-0 self-start text-[12px] text-accent transition hover:underline"
+    >
+      {t('raceOpenBuilder')}
+    </button>
+  );
+  const laneZoom = zoomed && (
+    <LaneZoom
+      title={t('raceRoleBuilder')}
+      subtitle={roleSubtitle(t, race, 'builder')}
+      sessionId={race.sessions.builder}
+      running={building}
+      onClose={() => setZoomed(false)}
+    />
+  );
+
+  if (race.stage === 'done' && !review) {
+    // 完成页锁滞：无页面级滚动条 —— 泳道/审计平分剩余高度，横幅/统计贴底。
+    return (
+      <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
+        <div className="flex min-h-0 flex-1">{lane}</div>
+        {openLink}
+        {race.audit && <AuditCard race={race} layout="done" />}
+        <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4 text-[13px] text-ink">
+          {race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
+            ? t('raceDoneDeliveredOverride')
+            : race.delivered
+              ? t('raceDoneDelivered')
+              : t('raceDoneEnded')}
+          <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
+        </div>
+        <RaceStatsCard race={race} />
+        {laneZoom}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
+      {lane}
+      {openLink}
+      {!hideAudit && (race.audit || race.stage === 'auditing') && <AuditCard race={race} review={review} layout="dock" />}
+      {laneZoom}
     </div>
   );
 }
