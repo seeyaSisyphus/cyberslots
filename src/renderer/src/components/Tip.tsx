@@ -180,6 +180,11 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   const tipRef = useRef<HTMLDivElement>(null);
   const enterTimer = useRef<ReturnType<typeof setTimeout>>();
   const leaveTimer = useRef<ReturnType<typeof setTimeout>>();
+  /** 指针当前是否仍停留在触发元素上：滚动/窗口变化时若仍在触发元素上则只重定位，
+   *  不立即关闭——否则任何滚动（触控板惯性、内容收缩导致的 scrollTop 钳制等）都会让
+   *  正在悬停读内容的 tip「出现一下就消失」。真正离开触发元素由 pointerleave 交付。 */
+  const hoveredRef = useRef(false);
+  const rafRef = useRef<number>();
 
   const show = useCallback(() => {
     clearTimeout(leaveTimer.current);
@@ -206,28 +211,42 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     setLeaving(false);
   }, []);
 
+  /** 按触发元素当前 rect 重算 tip 位置（滚动/窗口变化时保持锚定，避免旧坐标漂移）。 */
+  const evaluatePosition = useCallback(() => {
+    const el = triggerRef.current;
+    const tip = tipRef.current;
+    if (!el || !tip) return;
+    const rect = el.getBoundingClientRect();
+    const tipW = tip.offsetWidth;
+    const tipH = tip.offsetHeight;
+    setPos(calcPosition(rect, tipW, tipH, side, align));
+  }, [side, align]);
+
   // 定位计算
   useEffect(() => {
     if (!visible || !triggerRef.current) return;
-    const measure = (): void => {
-      const el = triggerRef.current;
-      const tip = tipRef.current;
-      if (!el || !tip) return;
-      const rect = el.getBoundingClientRect();
-      const tipW = tip.offsetWidth;
-      const tipH = tip.offsetHeight;
-      setPos(calcPosition(rect, tipW, tipH, side, align));
+    evaluatePosition();
+    const onDismiss = (): void => {
+      if (hoveredRef.current) {
+        // 指针仍停在触发元素上：只重定位，不关闭——微滚动/内容收缩钳制不打断悬停阅读。
+        if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+        rafRef.current = requestAnimationFrame(() => {
+          rafRef.current = undefined;
+          evaluatePosition();
+        });
+      } else {
+        hideImmediate();
+      }
     };
-    // 首次 + resize/scroll 关闭
-    measure();
-    const onDismiss = (): void => hideImmediate();
     window.addEventListener('scroll', onDismiss, true);
     window.addEventListener('resize', onDismiss);
     return () => {
       window.removeEventListener('scroll', onDismiss, true);
       window.removeEventListener('resize', onDismiss);
+      if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+      rafRef.current = undefined;
     };
-  }, [visible, side, align, hideImmediate]);
+  }, [visible, evaluatePosition, hideImmediate]);
 
   // 清理定时器
   useEffect(() => () => {
@@ -251,10 +270,12 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   const trigger = cloneElement(child as ReactElement<Record<string, unknown>>, {
     ref: mergedRef,
     onPointerEnter: (e: PointerEvent) => {
+      hoveredRef.current = true;
       show();
       if (typeof childProps.onPointerEnter === 'function') (childProps.onPointerEnter as (e: PointerEvent) => void)(e);
     },
     onPointerLeave: (e: PointerEvent) => {
+      hoveredRef.current = false;
       hide();
       if (typeof childProps.onPointerLeave === 'function') (childProps.onPointerLeave as (e: PointerEvent) => void)(e);
     },
