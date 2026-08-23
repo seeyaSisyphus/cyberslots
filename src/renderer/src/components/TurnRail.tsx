@@ -162,7 +162,10 @@ export default function TurnRail({
   const hoveredTurn = hoverTick != null ? ticks[hoverTick]?.turn : undefined;
 
   return (
-    <div className="pointer-events-none absolute left-0 top-1/2 z-20 -translate-y-1/2 pl-1.5">
+    // 0 高 flex 居中替代 -translate-y-1/2：常驻 transform 会让整列（含悬浮卡文字）
+    // 进合成层、丢 LCD 亚像素抗锯齿发虚（dpr=1）；0 高容器 items-center 让子列
+    // 上下对称溢出，视觉等同垂直居中，且不产生合成层（2026-08-20 文字模糊排查）。
+    <div className="pointer-events-none absolute left-0 top-1/2 z-20 flex h-0 items-center pl-1.5">
       <div className="relative flex flex-col" onMouseLeave={leave}>
         {ticks.map(({ turn }, i) => {
           const ratio = focus < 0 ? 0 : follow(Math.abs(i - focus));
@@ -196,23 +199,28 @@ export default function TurnRail({
           );
         })}
         {hoveredTurn && hoverTick != null && (
+          // 0 高 flex 居中锚点替代卡面 -translate-y-1/2（同外层：不产合成层，保文字 LCD）
           <div
-            onMouseEnter={enter(hoverTick)}
-            onClick={jump(hoveredTurn.id)}
-            className="pointer-events-auto absolute left-9 z-30 w-64 -translate-y-1/2 cursor-pointer rounded-xl border border-line bg-bg-panel p-3 shadow-lg"
-            style={{ top: hoverTick * TICK_STEP + TICK_STEP / 2 }}
+            className="pointer-events-none absolute left-9 z-30 flex items-center"
+            style={{ top: hoverTick * TICK_STEP, height: TICK_STEP }}
           >
-            <div className="line-clamp-2 text-[12px] leading-[18px] text-ink-faint">{hoveredTurn.question}</div>
-            {/* Question / answer 之间的虚线分隔 —— dashed 让边线有呼吸感而非硬切割，1px 不抢外边框 */}
-            <div className="my-2 border-t border-dashed border-line" />
-            {hoveredTurn.heading && (
-              <div className="line-clamp-1 text-[13px] font-semibold leading-5 text-ink">{hoveredTurn.heading}</div>
-            )}
-            {hoveredTurn.snippet ? (
-              <div className="mt-0.5 line-clamp-3 text-[12px] leading-[18px] text-ink-soft">{hoveredTurn.snippet}</div>
-            ) : (
-              !hoveredTurn.heading && <div className="text-[12px] text-ink-faint">{t('turnRailPending')}</div>
-            )}
+            <div
+              onMouseEnter={enter(hoverTick)}
+              onClick={jump(hoveredTurn.id)}
+              className="pointer-events-auto w-64 cursor-pointer rounded-xl border border-line bg-bg-panel p-3 shadow-lg"
+            >
+              <div className="line-clamp-2 text-[12px] leading-[18px] text-ink-faint">{hoveredTurn.question}</div>
+              {/* Question / answer 之间的虚线分隔 —— dashed 让边线有呼吸感而非硬切割，1px 不抢外边框 */}
+              <div className="my-2 border-t border-dashed border-line" />
+              {hoveredTurn.heading && (
+                <div className="line-clamp-1 text-[13px] font-semibold leading-5 text-ink">{hoveredTurn.heading}</div>
+              )}
+              {hoveredTurn.snippet ? (
+                <div className="mt-0.5 line-clamp-3 text-[12px] leading-[18px] text-ink-soft">{hoveredTurn.snippet}</div>
+              ) : (
+                !hoveredTurn.heading && <div className="text-[12px] text-ink-faint">{t('turnRailPending')}</div>
+              )}
+            </div>
           </div>
         )}
       </div>

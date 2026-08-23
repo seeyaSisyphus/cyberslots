@@ -1364,8 +1364,9 @@ input[type='number']::-webkit-inner-spin-button {
    故不随 prefers-reduced-motion 降级，否则系统开启减动效时无法分辨任务是否在跑 */
 
 /* ============ Git 行级变更标记 ============
-   编辑模式（CodeMirror）：行号 gutter 色条 + 行淡色背景；
-   源码预览（NumberedSource）：行号列同款色条（pv- 前缀）。
+   编辑模式（CodeMirror）：行号 gutter 色条；源码预览（NumberedSource）：
+   行号列同款色条（pv- 前缀）。对标 VS Code 普通编辑器 —— 只有左缘色条，
+   不加整行背景（整行底色是并排 Diff 视图的语义；且会与选区高亮、折叠行底叠加）。
    用 inset box-shadow 画色条，不占布局宽度，不会挤动行号/代码。 */
 .cm-diff-gutter-add,
 .pv-diff-gutter-add {
@@ -1378,14 +1379,6 @@ input[type='number']::-webkit-inner-spin-button {
 .cm-diff-gutter-del,
 .pv-diff-gutter-del {
   box-shadow: inset 2px 0 0 color-mix(in srgb, var(--err) 55%, transparent);
-}
-.cm-diff-line-add,
-.pv-diff-line-add {
-  background-color: color-mix(in srgb, var(--ok) 12%, transparent);
-}
-.cm-diff-line-mod,
-.pv-diff-line-mod {
-  background-color: color-mix(in srgb, var(--warn) 12%, transparent);
 }
 
 /* ============ 缩进基准线（VS Code Indentation Guides） ============
@@ -1401,24 +1394,36 @@ input[type='number']::-webkit-inner-spin-button {
   border-left-color: color-mix(in srgb, var(--ink-faint) 45%, transparent);
 }
 
-/* ============ 折叠箭头仅 hover 显示（VS Code 风格）============
-   默认隐藏，鼠标悬停行号列时淡入；已折叠块头始终显示展开箭头。
-   编辑模式：.cm-foldSlot 内的 .cm-foldMarker
-   预览模式：.pv-fold-btn */
+/* ============ 折叠箭头 hover 整列浮现（VS Code 行为）============
+   默认整列隐藏，鼠标悬停行号列【区域】时全部浮现（不是逐行 hover）；
+   已折叠块头箭头常显（否则没有展开入口）。隐藏期一并禁用点击，
+   避免透明按钮截获行号列的点击。
+   编辑模式：.cm-gutters:hover 浮现 .cm-foldSlot 内的 .cm-foldMarker
+   预览模式：.pv-gutter-col:hover 浮现 .pv-fold-btn */
 .cm-foldSlot .cm-foldMarker {
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.15s;
 }
-.cm-gutterElement:hover .cm-foldSlot .cm-foldMarker,
+.cm-gutters:hover .cm-foldSlot .cm-foldMarker,
 .cm-foldSlot .cm-foldMarker.cm-fold-folded {
   opacity: 1;
+  pointer-events: auto;
 }
 .pv-fold-btn {
   opacity: 0;
+  pointer-events: none;
   transition: opacity 0.15s;
 }
-.group:hover .pv-fold-btn {
+.pv-gutter-col:hover .pv-fold-btn {
   opacity: 1;
+  pointer-events: auto;
+}
+
+/* 折叠块头行整行背景（VS Code 同款，编辑/预览、行号列+代码区全覆盖） */
+.cm-folded-line,
+.pv-fold-line-bg {
+  background-color: color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
 /* ============ 当前行行号高亮（VS Code 风格）============ */

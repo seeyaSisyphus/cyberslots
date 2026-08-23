@@ -34,7 +34,7 @@ import {
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
-import { isRaceActive, raceHostArchived } from '@shared/race';
+import { isRaceActive, raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
 import { OpenInList } from './OpenInRail';
@@ -147,10 +147,11 @@ function ArchiveAllSummary({ result }: { result: ArchiveAllResult }): JSX.Elemen
   );
 }
 
-/** 滚动区边缘渐隐 — 按滚动位置返回 mask 类名：某方向还有内容才淡出，
- *  滚到尽头恢复实边（不虚化首/末行）。同时监听滚动、容器尺寸与
- *  子节点增删（展开/收起分组也会改变可滚高度）。 */
-function useEdgeFade(): { ref: React.RefObject<HTMLElement>; cls: string } {
+/** 滚动区边缘状态 — 某方向还有内容才淡出，滚到尽头恢复实边。
+ *  只返回布尔状态，不再用 mask-image：mask 会把整个会话列表提成独立
+ *  合成层，左侧菜单小字因此长期失去 ClearType、看起来比中间对话区糊。
+ *  渐隐改由容器外的 bg-canvas 渐变遮罩绘制（见 SessionListPane 调用处）。 */
+function useEdgeFade(): { ref: React.RefObject<HTMLElement>; top: boolean; bottom: boolean } {
   const ref = useRef<HTMLElement>(null);
   const [edges, setEdges] = useState({ top: false, bottom: false });
   useEffect(() => {
@@ -174,9 +175,7 @@ function useEdgeFade(): { ref: React.RefObject<HTMLElement>; cls: string } {
       mo.disconnect();
     };
   }, []);
-  const cls =
-    edges.top && edges.bottom ? 'scroll-fade-tb' : edges.top ? 'scroll-fade-t' : edges.bottom ? 'scroll-fade-b' : '';
-  return { ref, cls };
+  return { ref, top: edges.top, bottom: edges.bottom };
 }
 
 /** 搜索面板 ↔ 会话列表 交叉切换状态机：目标面板立即上屏（pane-in），离开的
@@ -224,7 +223,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
     return (
       sessions.filter((m) => !m.archived && !m.raceId && !m.sidechat && (m.status === 'awaiting' || m.status === 'error')).length +
-      Object.values(races).filter((g) => g.stage === 'judging' && !g.adopt && !raceHostArchived(g, archivedIds)).length
+      Object.values(races).filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds)).length
     );
   }, [sessions, races]);
 
@@ -315,7 +314,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       {/* SESSIONS 标题行 + 搜索/筛选 — pr-2 与上方新会话行同右边距，
           gap-1 使搜索按钮右缘与新会话按钮右缘纵向对齐（8+22+4=34px = 总控台偏移量）。 */}
       <div className="flex items-center justify-between pl-4 pr-2 pb-1 pt-2.5">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Sessions</span>
+        <span className="text-[11.5px] font-semibold uppercase tracking-wider text-ink-soft">Sessions</span>
         <div className="flex items-center gap-1">
           <Tip content={`${t('search')} (Ctrl+F)`}>
             <button
@@ -336,7 +335,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         {(panel === 'nav' || leaving === 'nav') && (
           <nav
             ref={listFade.ref}
-            className={`absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2 ${listFade.cls} ${
+            className={`absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2 ${
               leaving === 'nav' ? 'pane-out pointer-events-none' : leaving !== null ? 'pane-in' : ''
             }`}
           >
@@ -395,6 +394,14 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           >
             <SearchPanel onClose={() => setSearchOpen(false)} />
           </div>
+        )}
+        {/* 边缘渐隐遮罩：覆盖在滚动容器之上，只淡出首/末 28px，不再 mask 整个列表。
+            pointer-events-none 不挡行点击；背景色与侧栏画布一致，深浅主题自动跟随。 */}
+        {(panel === 'nav' || leaving === 'nav') && listFade.top && (
+          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-7 bg-gradient-to-b from-bg-canvas to-transparent" />
+        )}
+        {(panel === 'nav' || leaving === 'nav') && listFade.bottom && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-7 bg-gradient-to-t from-bg-canvas to-transparent" />
         )}
       </div>
 
@@ -657,7 +664,7 @@ function GroupHeader({
   return (
     <div className="group/head flex min-h-[34px] items-center justify-between px-2 pb-1 pt-3">
       <div className="flex items-center gap-0.5">
-        <span className="text-[11px] font-semibold text-ink-faint">{label}</span>
+        <span className="text-[11.5px] font-semibold text-ink-soft">{label}</span>
         {onToggle && (
           <button
             onClick={onToggle}
@@ -1108,7 +1115,7 @@ function SessionRow({
     for (const g of Object.values(s.races)) {
       if (g.parentSessionId !== meta.id) continue;
       if (g.interrupted && g.stage !== 'done') return 'awaiting' as const;
-      if (g.stage === 'judging' && (!g.adopt || g.finalPlan)) return 'awaiting' as const;
+      if (raceAwaitingDecision(g) || (g.stage === 'judging' && !!g.finalPlan)) return 'awaiting' as const;
       if (isRaceActive(g)) running = true;
     }
     return running ? ('running' as const) : null;
