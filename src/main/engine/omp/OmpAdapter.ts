@@ -31,6 +31,8 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { basename } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 
@@ -38,6 +40,8 @@ import {
   ClientSideConnection,
   ndJsonStream,
   type Client,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   type McpServer,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
@@ -67,6 +71,12 @@ import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 const INIT_TIMEOUT_MS = 30_000;
 /** 后台自发回合的静默收尾窗口（无更多事件即判定该 background 回合结束）。 */
 const BACKGROUND_QUIET_MS = 1_500;
+/** 上游「会话已在用」冲突签名（实测 omp/codebuddy 在上游会话被残留占用时，
+ *  把这句错误当正常文本流回、prompt 正常 resolve —— 协议层无 error 信号，
+ *  只能做文本后置识别；配合 detectUpstreamSessionConflict 的护栏防误伤）。 */
+const UPSTREAM_SESSION_CONFLICT_RE = /^session\s+\S+\s+is already in use\b/i;
+/** 错误签名检测的文本缓冲封顶（正常错误回执远小于此；防超大回复白占内存）。 */
+const TURN_TEXT_BUFFER_CAP = 8 * 1024;
 
 /** GUI 语境下不适用/危险的斜杠命令（probe-omp-findings §6）。 */
 const COMMAND_BLACKLIST = new Set([
@@ -160,6 +170,19 @@ interface PendingPermission {
   resolve: (r: RequestPermissionResponse) => void;
 }
 
+/** ACP elicitation（表单）挂起项：OMP 在 plan 提案等交互上走此通道。 */
+interface PendingElicitation {
+  resolve: (r: CreateElicitationResponse) => void;
+  /** requestedSchema.properties.value.type — 应答时把 optionId 还原成协议值。 */
+  valueKind: 'string' | 'boolean' | 'number' | 'integer';
+}
+
+/** `local://<slug>-plan.md` 计划制品缓存：write 入参原文 + 结果中的真实路径。 */
+interface PlanArtifact {
+  content?: string;
+  fsPath?: string;
+}
+
 /** 批量 task（rawInput.tasks）拆卡的一个子代理槽位。 */
 interface TaskFanoutSlot {
   /** 子卡 toolCallId：`<原 toolCallId>::<tasks 下标>`。 */
@@ -204,6 +227,9 @@ export class OmpAdapter implements EngineAdapter {
   private resumeSessionId: string | undefined;
   private lastUsage: { used: number; size: number } | undefined;
   private turnOutputChars = 0;
+  /** 回合内主文本流缓冲（== text.delta 原文拼接，截顶防超大回复占内存）——
+   *  回合结束时做上游错误签名检测用（见 UPSTREAM_SESSION_CONFLICT_RE）。 */
+  private turnTextBuffer = '';
   /** 本回合去重工具调用 id 集：omp ACP 面无逐 API 调用信号，请求次数按
    *  1 + 去重工具调用数估算（子代理内部循环漏计与同响应多工具调用超计
    *  大体抵消，幅度级准确）；仅 prompt 主回合收账（background/error 回合
@@ -241,6 +267,8 @@ export class OmpAdapter implements EngineAdapter {
   private imagePromptCap = false;
   private readonly splitter = new ThinkSplitter();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
+  private readonly pendingElicitations = new Map<string, PendingElicitation>();
+  private readonly planArtifacts = new Map<string, PlanArtifact>();
   private readonly stderrTail: string[] = [];
 
   constructor(
@@ -347,7 +375,7 @@ export class OmpAdapter implements EngineAdapter {
     const initRes = await withTimeout(
       this.client.initialize({
         protocolVersion: 1,
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false } },
+        clientCapabilities: this.buildClientCapabilities(),
       }),
       INIT_TIMEOUT_MS,
       'ACP initialize',
@@ -443,6 +471,10 @@ export class OmpAdapter implements EngineAdapter {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
       this.pendingPermissions.delete(id);
     }
+    for (const [id, pending] of this.pendingElicitations) {
+      pending.resolve({ action: 'cancel' });
+      this.pendingElicitations.delete(id);
+    }
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
     this.client = undefined;
@@ -469,6 +501,7 @@ export class OmpAdapter implements EngineAdapter {
     this.promptActive = true;
     this.turnWatchdog.arm();
     this.turnOutputChars = 0;
+    this.turnTextBuffer = '';
     this.emit({ type: 'turn.started', turnId });
     // 收账点②：注入若恰落在上一活跃回合内被折进主回合（不开自发回合），
     // bg-turn 路径收不到账 —— 新回合起点兜底清零（同 kimi ACP；刻意排在
@@ -527,6 +560,37 @@ export class OmpAdapter implements EngineAdapter {
               apiCallsEstimated: true,
             }
           : { outputTokens: estimateTokens(this.turnOutputChars), approx: true };
+      // 上游会话冲突假回合检测（UPSTREAM_SESSION_CONFLICT_RE）：错误以正常
+      // 文本流回时协议层无 error 信号，命中签名则按失败回合收尾，并通知上层
+      // 重建上下文种子（SessionManager 据此把本地历史序列化进 contextSeed）。
+      const conflictText = this.detectUpstreamSessionConflict(Date.now() - started);
+      if (conflictText) {
+        log.warn('engine.omp', 'upstream session-conflict signature detected', {
+          turnId,
+          elapsedMs: Date.now() - started,
+          text: conflictText,
+        });
+        compatAudit.record('omp', 'rejected-method', 'upstream-session-conflict', conflictText);
+        this.emit({
+          type: 'error',
+          turnId,
+          source: 'provider',
+          message: L(
+            `上游返回「会话已在使用」（${conflictText}），本回合未产生有效回答；引擎侧上下文已不可信，下一条消息将自动附带历史重播。`,
+            `Upstream reported "session already in use" (${conflictText}); the turn produced no answer and engine-side context is no longer trusted. The next message will automatically replay history.`,
+          ),
+        });
+        this.emit({ type: 'session.contextLost', turnId, reason: 'provider-session-conflict', transcript: conflictText });
+        this.emit({
+          type: 'turn.ended',
+          turnId,
+          stopReason: 'error',
+          usage,
+          durationMs: Date.now() - started,
+          backgroundPending: this.bgAlive > 0,
+        });
+        return;
+      }
       this.emit({
         type: 'turn.ended',
         turnId,
@@ -539,12 +603,32 @@ export class OmpAdapter implements EngineAdapter {
       });
     } catch (err) {
       this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
+      // 上游以 JSON-RPC 抛错形态报会话冲突时，同样通知上层重建上下文种子。
+      if (/already in use/i.test(errorMessage(err))) {
+        this.emit({
+          type: 'session.contextLost',
+          turnId,
+          reason: 'provider-session-conflict',
+          transcript: errorMessage(err).slice(0, 4000),
+        });
+      }
       this.emit({ type: 'turn.ended', turnId, stopReason: 'error', backgroundPending: this.bgAlive > 0 });
     } finally {
       this.turnWatchdog.disarm();
       this.promptActive = false;
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
+  }
+
+  /** 上游会话冲突假回合识别：文本命中签名且同时满足「瞬时完成、零工具调用、
+   *  极短正文」三重护栏才认定 —— 正常回复几乎不可能同时命中，防误伤。
+   *  命中返回签名词元（trim 后全文），否则 undefined。 */
+  private detectUpstreamSessionConflict(elapsedMs: number): string | undefined {
+    if (elapsedMs >= 5_000) return undefined;
+    if (this.turnToolCallIds.size > 0) return undefined;
+    const text = this.turnTextBuffer.trim();
+    if (!text || text.length >= 200) return undefined;
+    return UPSTREAM_SESSION_CONFLICT_RE.test(text) ? text : undefined;
   }
 
   /** 看门狗火灾 = 引擎连续 min 分钟零协议输出。session/cancel 是通知
@@ -571,8 +655,9 @@ export class OmpAdapter implements EngineAdapter {
 
   async cancel(): Promise<void> {
     if (!this.promptActive) return;
-    // 同 kimi ACP：挂起权限一并取消，避免引擎停在等待授权上。
+    // 同 kimi ACP：挂起权限/elicitation 一并取消，避免引擎停在等待授权上。
     for (const requestId of [...this.pendingPermissions.keys()]) this.answerPermission(requestId);
+    for (const requestId of [...this.pendingElicitations.keys()]) this.answerPermission(requestId);
     await this.requireClient().cancel({ sessionId: this.sessionId });
   }
 
@@ -629,10 +714,14 @@ export class OmpAdapter implements EngineAdapter {
   private async respawnForApproval(): Promise<void> {
     // 回合进行中先中断 —— 重启进程回合必丢，主动 cancel 给个干净收尾。
     if (this.promptActive) await this.cancel().catch(() => undefined);
-    // 挂起的审批卡随旧进程一起作废。
+    // 挂起的审批卡/elicitation 随旧进程一起作废。
     for (const [id, pending] of this.pendingPermissions) {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
       this.pendingPermissions.delete(id);
+    }
+    for (const [id, pending] of this.pendingElicitations) {
+      pending.resolve({ action: 'cancel' });
+      this.pendingElicitations.delete(id);
     }
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     this.closeBackgroundTurn();
@@ -714,27 +803,53 @@ export class OmpAdapter implements EngineAdapter {
     }
   }
 
-  answerPermission(requestId: string, optionId?: string): void {
+  answerPermission(requestId: string, optionId?: string | string[], _note?: string): void {
     // 用户应答 = 离开等待态：恢复看门狗计时。
     this.turnWatchdog.resume();
+    const selected = Array.isArray(optionId) ? optionId[0] : optionId;
+
+    // ACP elicitation（omp plan 审批等）优先于普通 request_permission。
+    const elicitation = this.pendingElicitations.get(requestId);
+    if (elicitation) {
+      this.pendingElicitations.delete(requestId);
+      const value = toElicitationValue(elicitation.valueKind, selected);
+      elicitation.resolve(value === undefined ? { action: 'cancel' } : { action: 'accept', content: { value } });
+      this.emit({ type: 'permission.resolved', requestId, optionId: selected });
+      if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
+      return;
+    }
+
     const pending = this.pendingPermissions.get(requestId);
     if (!pending) return;
     this.pendingPermissions.delete(requestId);
     pending.resolve(
-      optionId === undefined
+      selected === undefined
         ? { outcome: { outcome: 'cancelled' } }
-        : { outcome: { outcome: 'selected', optionId } },
+        : { outcome: { outcome: 'selected', optionId: selected } },
     );
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId: selected });
     if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
   }
 
   // ------------------------------------------------------- ACP callbacks
 
+  /** ACP initialize 能力声明。elicitation.form 缺失时 omp 的 xd://propose
+   *  在 ACP 面没有审批 UI 可用，会直接自批并退出 plan —— 必须显式声明。 */
+  private buildClientCapabilities(): {
+    fs: { readTextFile: false; writeTextFile: false };
+    elicitation: { form: Record<string, never> };
+  } {
+    return {
+      fs: { readTextFile: false, writeTextFile: false },
+      elicitation: { form: {} },
+    };
+  }
+
   private buildClient(): Client {
     return {
       sessionUpdate: async (n: SessionNotification) => this.onSessionUpdate(n),
       requestPermission: async (p: RequestPermissionRequest) => this.onRequestPermission(p),
+      unstable_createElicitation: async (p: CreateElicitationRequest) => this.onElicitation(p),
       readTextFile: async () => {
         throw new Error('fs.readTextFile capability not enabled');
       },
@@ -760,6 +875,9 @@ export class OmpAdapter implements EngineAdapter {
         const text = contentText(u);
         if (!text) return;
         this.turnOutputChars += text.length;
+        if (this.turnTextBuffer.length < TURN_TEXT_BUFFER_CAP) {
+          this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, TURN_TEXT_BUFFER_CAP);
+        }
         if (this.promptActive) {
           for (const part of this.splitter.push(text)) {
             this.emit({ type: part.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId, text: part.text });
@@ -789,6 +907,9 @@ export class OmpAdapter implements EngineAdapter {
         // 实例名而非工具名 —— 旧逻辑误读它，isTask 对真实 task 调用几乎永不成立
         // （盲写死代码，17.1.8 源码/exe 核实修正）。
         const rawIn = u.rawInput as Record<string, unknown> | undefined;
+          // 捕获 `local://<slug>-plan.md` 计划正文与真实路径：ACP elicitation
+          // 的 plan 审批消息只带前 12 行摘要，全文需从这里取。
+          this.capturePlanArtifact(u, content);
         const isTask =
           (toolName ?? '').toLowerCase() === 'task' ||
           (!!rawIn && (typeof rawIn.agent === 'string' || typeof rawIn.task === 'string' || Array.isArray(rawIn.tasks)));
@@ -1136,6 +1257,116 @@ export class OmpAdapter implements EngineAdapter {
     });
   }
 
+  // ------------------------------------------------------ ACP elicitation
+
+  /** 缓存 omp `local://<slug>-plan.md` 制品：write 入参有全文；结果回执
+   *  带真实文件路径（后续经 edit 增补时读盘拿最新全文）。 */
+  private capturePlanArtifact(u: Record<string, unknown>, content: ToolCallContent | undefined): void {
+    const rawIn = u.rawInput as { path?: unknown; content?: unknown } | undefined;
+    const virtualPath = typeof rawIn?.path === 'string' && rawIn.path.startsWith('local://') ? rawIn.path : undefined;
+    const fsPath = extractPlanFsPath(u, content);
+    if (!virtualPath && !fsPath) return;
+    let key = virtualPath ? planArtifactKeyFromUrl(virtualPath) : undefined;
+    if (!key && fsPath) key = planArtifactKeyFromFsPath(fsPath);
+    if (!key) return;
+    const entry = this.planArtifacts.get(key) ?? {};
+    const rawContent = typeof rawIn?.content === 'string' ? rawIn.content : '';
+    // 迟到 update 可能带 partialArgs 片段 —— 只在首次写入或新文本更长时覆盖。
+    if (rawContent.trim() && (!entry.content || rawContent.length >= entry.content.length)) {
+      entry.content = rawContent;
+    }
+    if (fsPath) entry.fsPath = fsPath;
+    this.planArtifacts.set(key, entry);
+  }
+
+  /** ACP form elicitation：omp 的 plan 审批（xd://propose）在客户端声明
+   *  `elicitation.form` 后走这里，而不是引擎内部自批。其他 select/confirm
+   *  也复用同一审批卡通道。 */
+  private async onElicitation(p: CreateElicitationRequest): Promise<CreateElicitationResponse> {
+    this.turnWatchdog.feed();
+    if (p.mode !== 'form') return { action: 'cancel' };
+    const prop = p.requestedSchema.properties?.value;
+    if (!prop || typeof prop !== 'object') {
+      compatAudit.record('omp', 'parse-error', 'elicitation:missing-value-property', p);
+      return { action: 'cancel' };
+    }
+    const valueKind = prop.type;
+    if (valueKind !== 'string' && valueKind !== 'boolean' && valueKind !== 'number' && valueKind !== 'integer') {
+      compatAudit.record('omp', 'parse-error', `elicitation:unsupported-value-type:${valueKind}`, p);
+      return { action: 'cancel' };
+    }
+
+    const enumValues = valueKind === 'string' && Array.isArray(prop.enum) ? prop.enum.map((v) => String(v)) : [];
+    const planSlug = parsePlanApprovalSlug(p.message);
+    const planBody = planSlug === undefined ? undefined : await this.planBodyForSlug(planSlug);
+
+    // 赛马无人值守：计划审批/表单选择按默认正向选项自动应答，防死锁。
+    if (this.opts.unattended) {
+      const auto = autoElicitationValue(valueKind, enumValues, prop.default, planSlug !== undefined);
+      return auto === undefined ? { action: 'cancel' } : { action: 'accept', content: { value: auto } };
+    }
+
+    if (valueKind === 'string' && enumValues.length === 0) {
+      // 自由文本表单没有选项可挂审批卡；cancel 让引擎侧走原降级路径。
+      compatAudit.record('omp', 'rejected-method', 'elicitation:free-text-input', p);
+      return { action: 'cancel' };
+    }
+    if (valueKind === 'number' || valueKind === 'integer') {
+      compatAudit.record('omp', 'rejected-method', `elicitation:${valueKind}-input`, p);
+      return { action: 'cancel' };
+    }
+
+    const isPlanApproval = planSlug !== undefined;
+    const options: PermissionOptionView[] =
+      valueKind === 'boolean'
+        ? [
+            { optionId: 'true', name: L('是', 'Yes'), kind: 'allow_once' },
+            { optionId: 'false', name: L('否', 'No'), kind: 'reject_once' },
+          ]
+        : enumValues.map((value) => ({
+            optionId: value,
+            name: elicitationChoiceName(value),
+            kind: isPlanApproval && !/^Approve and execute$/i.test(value) ? 'reject_once' : 'allow_once',
+          }));
+
+    const requestId = randomUUID();
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: false,
+      title: isPlanApproval ? L('批准计划并开始执行？', 'Approve the plan and start executing?') : p.message,
+      body: planBody ?? (p.message || undefined),
+      planReview: isPlanApproval,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
+    return new Promise<CreateElicitationResponse>((resolve) => {
+      this.pendingElicitations.set(requestId, { resolve, valueKind });
+    });
+  }
+
+  /** 从已缓存的计划 write 入参 / omp 会话 local 目录读计划全文。 */
+  private async planBodyForSlug(slug: string): Promise<string | undefined> {
+    const wanted = `local://${slug}-plan.md`;
+    const entry =
+      this.planArtifacts.get(wanted) ??
+      [...this.planArtifacts.entries()].find(([url]) => planArtifactBasename(url).toLowerCase() === `${slug}-plan.md`.toLowerCase())?.[1];
+    if (!entry) return undefined;
+    if (entry.fsPath) {
+      try {
+        const text = await readFile(stripHashSuffix(entry.fsPath), 'utf8');
+        if (text.trim()) return text;
+      } catch (err) {
+        log.warn('engine.omp', 'failed to read plan artifact for elicitation preview', { fsPath: entry.fsPath, detail: errorMessage(err) });
+      }
+    }
+    return entry.content?.trim() || undefined;
+  }
+
+
+
   // -------------------------------------------------------------- helpers
 
   private applyConfigOptions(raw: unknown): void {
@@ -1166,6 +1397,95 @@ export class OmpAdapter implements EngineAdapter {
     return this.client;
   }
 }
+
+/** `Approve plan "slug" and start implementation?...` → slug。 */
+function parsePlanApprovalSlug(message: string): string | undefined {
+  const m = /^Approve plan "([^"]+)" and start implementation\?/.exec(message);
+  return m?.[1]?.trim() || undefined;
+}
+
+/** `local://race-done-page-fixes-plan.md` → 文件名（不含 local:// 前缀）。 */
+function planArtifactBasename(url: string): string {
+  return url.split('://').at(-1) ?? url;
+}
+
+function planArtifactKeyFromUrl(url: string): string | undefined {
+  const trimmed = url.trim();
+  return trimmed.startsWith('local://') && /\.md$/i.test(trimmed) ? trimmed : undefined;
+}
+
+function planArtifactKeyFromFsPath(fsPath: string): string | undefined {
+  const base = basename(stripHashSuffix(fsPath));
+  return /plan\.md$/i.test(base) ? `local://${base}` : undefined;
+}
+
+function stripHashSuffix(p: string): string {
+  return p.split(/[#?]/)[0] ?? p;
+}
+
+/** 从工具结果回执里解析 omp local 制品的真实文件路径（正文/rawOutput 两路）。 */
+function extractPlanFsPath(u: Record<string, unknown>, content: ToolCallContent | undefined): string | undefined {
+  const rawOut = u.rawOutput as { resolvedPath?: unknown; details?: { resolvedPath?: unknown } } | undefined;
+  const fromRaw = rawOut?.resolvedPath ?? rawOut?.details?.resolvedPath;
+  if (typeof fromRaw === 'string' && fromRaw.trim()) return stripHashSuffix(fromRaw.trim());
+  const text = content?.text;
+  if (!text) return undefined;
+  const bracket = /^\[([A-Za-z]:[^\]\n]+\.md)(?:#[^\]]*)?\]/m.exec(text);
+  if (bracket?.[1]) return stripHashSuffix(bracket[1]);
+  const wrote = /Successfully wrote [\d,]+ bytes? to ([^\r\n]+\.md)/.exec(text);
+  if (wrote?.[1]) return stripHashSuffix(wrote[1]);
+  const updated = /Updated ([^\r\n]+\.md)$/m.exec(text);
+  return updated?.[1] ? stripHashSuffix(updated[1]) : undefined;
+}
+
+/** 无人值守自动应答值：计划审批恒选 Approve and execute；其余选默认/首项。 */
+function autoElicitationValue(
+  valueKind: PendingElicitation['valueKind'],
+  enumValues: string[],
+  defaultValue: unknown,
+  planApproval: boolean,
+): string | number | boolean | undefined {
+  if (valueKind === 'boolean') return true;
+  if (valueKind === 'number' || valueKind === 'integer') {
+    const n = Number(defaultValue);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  if (planApproval) {
+    return enumValues.find((v) => /^Approve and execute$/i.test(v)) ?? enumValues[0];
+  }
+  if (typeof defaultValue === 'string' && defaultValue) return defaultValue;
+  return enumValues[0];
+}
+
+/** optionId → ACP elicitation content value。 */
+function toElicitationValue(
+  valueKind: PendingElicitation['valueKind'],
+  optionId: string | undefined,
+): string | number | boolean | undefined {
+  if (optionId === undefined) return undefined;
+  switch (valueKind) {
+    case 'boolean':
+      if (optionId === 'true') return true;
+      if (optionId === 'false') return false;
+      return undefined;
+    case 'number':
+    case 'integer': {
+      const n = Number(optionId);
+      return Number.isFinite(n) ? n : undefined;
+    }
+    default:
+      return optionId;
+  }
+}
+
+/** 已知 omp plan 审批选项的中文名；未知选项原样透传。 */
+function elicitationChoiceName(value: string): string {
+  if (/^Approve and execute$/i.test(value)) return L('批准并执行', 'Approve and execute');
+  if (/^Refine plan$/i.test(value)) return L('修改计划', 'Refine plan');
+  return value;
+}
+
+
 
 // ------------------------------------------------------------------ utils
 

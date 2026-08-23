@@ -7,6 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
+import type { CreateElicitationRequest, Client } from '@agentclientprotocol/sdk';
 import type { EngineEvent } from '@shared/types';
 import { OmpAdapter, approvalBucket } from './OmpAdapter';
 
@@ -25,6 +26,8 @@ type AdapterInternals = {
   respawnForApproval(): Promise<void>;
   closeBackgroundTurn(): void;
   resetBackgroundSniff(): void;
+  buildClient(): Client;
+  buildClientCapabilities(): { fs: { readTextFile: false; writeTextFile: false }; elicitation: { form: Record<string, never> } };
 };
 
 function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: EngineEvent[] } {
@@ -551,6 +554,218 @@ describe('OmpAdapter 回合请求次数估算', () => {
     await adapter.prompt('第二问');
     const secondEnd = events.find((e) => e.type === 'turn.ended');
     expect(secondEnd?.usage).toMatchObject({ apiCalls: 1, apiCallsEstimated: true });
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 上游会话冲突假回合检测回归锚点（2026-08-22「kimi 报 session already in use
+ * 后丢上下文」事故）—— 上游把「会话已在用」错误当正常文本流回、prompt 正常
+ * resolve，协议层无 error 信号。适配器在回合收尾做签名检测（四重护栏：签名 +
+ * 瞬时完成 + 零工具调用 + 极短正文），命中则按失败回合收尾并补发
+ * session.contextLost，供 SessionManager 把本地历史序列化进 contextSeed 自愈。
+ */
+describe('OmpAdapter 上游会话冲突假回合检测', () => {
+  /** 事故原样签名（上游原文，无句号）。 */
+  const CONFLICT_TEXT = 'Session 7c5fa88d-30d7-47e8-a430-5821b8345f13 is already in use';
+  /** 在 prompt 回合内流一段 agent_message_chunk 后正常收尾。 */
+  const mockTurnWith = (as: AdapterInternals, text: string): void => {
+    as.client = {
+      prompt: async () => {
+        if (text) as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 36, totalTokens: 46 } };
+      },
+    };
+  };
+
+  it('签名 + 极短 + 无工具 + 快速回合 → 转 provider 错误 + contextLost + 失败收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurnWith(as, CONFLICT_TEXT);
+    events.length = 0;
+    await adapter.prompt('kimi你的意见');
+    const err = events.find((e) => e.type === 'error');
+    expect(err).toMatchObject({ source: 'provider' });
+    const lost = events.find((e) => e.type === 'session.contextLost');
+    expect(lost).toMatchObject({ reason: 'provider-session-conflict', transcript: CONFLICT_TEXT });
+    const ends = events.filter((e) => e.type === 'turn.ended');
+    expect(ends).toHaveLength(1); // 只发一次收尾（失败版），不再走常规 end_turn
+    expect(ends[0]).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('非签名的极短正常回复不误判', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurnWith(as, '好');
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('命中签名但正文超长（>200 字符）不误判（护栏）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurnWith(as, `${CONFLICT_TEXT}。${'补充说明。'.repeat(60)}`);
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('有工具调用的回合即便短且匹配签名也不误判（护栏）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-c1', status: 'in_progress', rawInput: {} } });
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: CONFLICT_TEXT } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('client.prompt 直接抛错的路径同样补发 contextLost（JSON-RPC 形态）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        throw new Error('Session 7c5fa88d-30d7-47e8-a430-5821b8345f13 is already in use');
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    const lost = events.find((e) => e.type === 'session.contextLost');
+    expect(lost).toMatchObject({ reason: 'provider-session-conflict' });
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('跨回合重置：上一回合的冲突文本不泄漏进下一回合判定', async () => {
+    const { adapter, as, events } = makeAdapter();
+    let first = true;
+    as.client = {
+      prompt: async () => {
+        if (first) {
+          first = false;
+          as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: CONFLICT_TEXT } } });
+          return { stopReason: 'end_turn' };
+        }
+        // 第二回合正常短回复：若回合起点未清缓冲，残留签名会拼接成误判源。
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好' } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    await adapter.prompt('第一问'); // 命中检测的回合
+    events.length = 0;
+    await adapter.prompt('第二问');
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+});
+
+
+/**
+ * omp plan 审批（xd://propose）经 ACP elicitation 的回归锚点 ——
+ * ① 必须声明 elicitation.form 能力，否则 omp ACP 面直接自批计划；
+ * ② `local://<slug>-plan.md` write 入参全文被缓存进审批卡 body/planDoc；
+ * ③ 交互会话即使 yolo 也弹计划审批卡；④ 无人值守（赛马）自动批 Approve。
+ */
+describe('OmpAdapter plan 审批 elicitation 通道', () => {
+  const planElicitation = (message = 'Approve plan "race-done-page-fixes" and start implementation?\n\n# Plan\n\nFirst 12 lines…'): CreateElicitationRequest => ({
+    mode: 'form',
+    sessionId: 'sess-1',
+    message,
+    requestedSchema: {
+      type: 'object',
+      properties: { value: { type: 'string', enum: ['Approve and execute', 'Refine plan'] } },
+      required: ['value'],
+    },
+  });
+
+  it('initialize 声明 elicitation.form（缺失会让 omp 自动批准计划）', async () => {
+    const { adapter, as } = makeAdapter();
+    expect(as.buildClientCapabilities()).toMatchObject({ fs: { readTextFile: false, writeTextFile: false }, elicitation: { form: {} } });
+    await adapter.dispose();
+  });
+
+  it('计划 write 后 xd://propose elicitation 弹计划审批卡并带全文', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const fullPlan = '# 赛马完成页修复\n\n## Step 1\n\n完整实施步骤正文';
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'plan-write',
+        title: '写计划文件',
+        kind: 'edit',
+        status: 'in_progress',
+        rawInput: { path: 'local://race-done-page-fixes-plan.md', content: fullPlan },
+      },
+    });
+
+    const elicitation = as.buildClient().unstable_createElicitation;
+    expect(elicitation).toBeTypeOf('function');
+    const answerP = elicitation!(planElicitation());
+    // onElicitation 内 await 了计划制品读取；等微任务/事件循环让卡落地。
+    await new Promise((r) => setTimeout(r, 0));
+
+    const req = events.find((e) => e.type === 'permission.request');
+    expect(req).toMatchObject({
+      type: 'permission.request',
+      isQuestion: false,
+      title: '批准计划并开始执行？',
+      planReview: true,
+      options: [
+        { optionId: 'Approve and execute', name: '批准并执行', kind: 'allow_once' },
+        { optionId: 'Refine plan', name: '修改计划', kind: 'reject_once' },
+      ],
+    });
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    expect(req.body).toBe(fullPlan);
+
+    adapter.answerPermission(req.requestId, 'Approve and execute');
+    await expect(answerP).resolves.toEqual({ action: 'accept', content: { value: 'Approve and execute' } });
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === req.requestId)).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('Refine plan 回传原值，计划模式继续等待修改', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const elicitation = as.buildClient().unstable_createElicitation;
+    const answerP = elicitation!(planElicitation());
+    await new Promise((r) => setTimeout(r, 0));
+    const req = events.find((e) => e.type === 'permission.request');
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    adapter.answerPermission(req.requestId, 'Refine plan');
+    await expect(answerP).resolves.toEqual({ action: 'accept', content: { value: 'Refine plan' } });
+    await adapter.dispose();
+  });
+
+  it('交互会话 yolo 档也弹计划审批卡（计划审批不是工具权限）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new OmpAdapter({ cwd: '.', permissionMode: 'yolo' }, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    as.promptActive = true;
+    as.turnId = 1;
+    const answerP = as.buildClient().unstable_createElicitation!(planElicitation());
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events.some((e) => e.type === 'permission.request' && e.planReview === true)).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('无人值守（赛马角色）自动批准计划，不挂审批卡', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new OmpAdapter({ cwd: '.', unattended: true }, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    as.promptActive = true;
+    as.turnId = 1;
+    const res = await as.buildClient().unstable_createElicitation!(planElicitation());
+    expect(res).toEqual({ action: 'accept', content: { value: 'Approve and execute' } });
+    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
     await adapter.dispose();
   });
 });
