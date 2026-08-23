@@ -2295,7 +2295,11 @@ export class BrowserService {
     if (url) {
       if (!/^https?:\/\//i.test(url))
         return textResult("new_page 的 url 仅允许 http(s)", true);
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout });
+      // 与 navigate_page 同用「导航就绪探针」：内置桥在跨域重定向链上会丢
+      // Page.lifecycleEvent，raw page.goto 的 domcontentloaded 档位可能永远
+      // 不满足（2026-08-23 sample-web 会话实测：web.nav did-finish-load 已触发、
+      // goto 仍 30s 超时误报）。探针确认目标 host 新文档已 ready 即视为成功。
+      await this.gotoResolvingLostLifecycle(page, url, timeout);
     }
     await this.refreshPageInfo(ref, page);
     return textResult(
