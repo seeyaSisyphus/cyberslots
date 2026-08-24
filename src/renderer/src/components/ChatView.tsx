@@ -12,6 +12,7 @@ import {
   ArchiveRestore,
   ArrowDown,
   Bot,
+  Bug,
   CalendarClock,
   CalendarPlus,
   FileDiff,
@@ -688,6 +689,24 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                           : r.error
                             ? t('exportFailed', { msg: r.error })
                             : t('exportSuccess', { path: r.path ?? '' });
+                        if (text) announceSystem(sessionId, text);
+                      })
+                      .catch((err) => announceSystem(sessionId, t('exportFailed', { msg: err instanceof Error ? err.message : String(err) })));
+                  },
+                },
+                {
+                  icon: <Bug size={13} />,
+                  label: t('exportLogs'),
+                  title: t('exportLogsHint'),
+                  onClick: () => {
+                    void window.cyberslots
+                      .sessionExportLogs(sessionId)
+                      .then((r) => {
+                        const text = r.canceled
+                          ? null
+                          : r.error
+                            ? t('exportFailed', { msg: r.error })
+                            : t('exportLogsSuccess', { path: r.path ?? '' });
                         if (text) announceSystem(sessionId, text);
                       })
                       .catch((err) => announceSystem(sessionId, t('exportFailed', { msg: err instanceof Error ? err.message : String(err) })));

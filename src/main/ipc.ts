@@ -21,6 +21,7 @@ import type { PetWindow } from './pet/PetWindow';
 import { importEngineMcpConfig } from './extension/mcpImport';
 import { testMcpServer } from './extension/mcpTest';
 import { exportSessionToMarkdown } from './engine/sessionExport';
+import { exportSessionLogBundle } from './engine/sessionLogExport';
 import type { SettingsStore } from './config/settings';
 import type { CronService } from './cron/CronService';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
@@ -182,6 +183,16 @@ export function registerIpc(
     const meta = sessions.list().find((m) => m.id === sessionId);
     if (!meta) throw new Error('Session not found');
     return exportSessionToMarkdown(BrowserWindow.fromWebContents(e.sender) ?? undefined, meta, sessions.getMessages(sessionId));
+  });
+  handle(IPC.sessionExportLogs, async (e, sessionId: string) => {
+    const meta = sessions.list().find((m) => m.id === sessionId);
+    if (!meta) throw new Error('Session not found');
+    return exportSessionLogBundle(
+      BrowserWindow.fromWebContents(e.sender) ?? undefined,
+      meta,
+      sessions.getMessages(sessionId),
+      settings.get(),
+    );
   });
   handle(IPC.sessionMessagesSave, (_e, sessionId: string, messages: UnifiedMessage[]) =>
     sessions.saveMessages(sessionId, messages),

@@ -28,7 +28,7 @@ const TOOL_KIND_LABEL: Record<string, string> = {
   other: 'Tool',
 };
 
-function safeFileName(name: string): string {
+export function safeFileName(name: string): string {
   const cleaned = name.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/\s+/g, ' ').trim();
   return (cleaned || 'cyberslots-chat').slice(0, 80);
 }

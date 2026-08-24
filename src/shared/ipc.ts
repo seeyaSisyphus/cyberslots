@@ -69,6 +69,7 @@ export const IPC = {
   sessionMessagesGet: 'session:messages-get',
   sessionSearch: 'session:search',
   sessionExport: 'session:export',
+  sessionExportLogs: 'session:export-logs',
   sessionMessagesSave: 'session:messages-save',
   sessionFork: 'session:fork',
   sessionForkEngine: 'session:fork-engine',
@@ -756,6 +757,8 @@ export interface CyberSlotsApi {
   sessionSearch(req: SessionSearchRequest): Promise<SearchHit[]>;
   /** 导出单个会话为 Markdown（主进程弹保存对话框）。 */
   sessionExport(sessionId: string): Promise<SessionExportResult>;
+  /** 导出单会话诊断日志包（消息 + 相关程序日志 + 环境/脱敏设置，问题反馈用）。 */
+  sessionExportLogs(sessionId: string): Promise<SessionExportResult>;
   sessionFork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
   sessionForkEngine(sessionId: string, engine: EngineId): Promise<SessionMeta>;
   sessionCompact(sessionId: string): Promise<void>;
