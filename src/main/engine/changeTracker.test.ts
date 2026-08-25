@@ -15,6 +15,7 @@ vi.mock('electron', () => ({
 }));
 
 import { ChangeTracker } from './changeTracker';
+import { ShadowGit } from './shadowGit';
 
 describe('ChangeTracker unattributed diff gating', () => {
   const root = join(userData, 'work');
@@ -419,5 +420,103 @@ describe('ChangeTracker scoped revert safety', () => {
     // 单槽消费：再用即空。
     expect(tracker.revertSafety('undo-last')).toBeNull();
     expect(await tracker.undoLastRevert('undo-last', root)).toEqual([]);
+  }, 20000);
+});
+
+describe('ShadowGit diffStat 行尾内容口径', () => {
+  const root = join(userData, 'eol-ws');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('纯行尾翻转（M + 0/0）不进变更统计', async () => {
+    const sg = new ShadowGit();
+    const p = join(root, 'flip-only.txt');
+    writeFileSync(p, 'a\nb\nc\n');
+    const h = await sg.snapshot(root);
+    writeFileSync(p, 'a\r\nb\r\nc\r\n');
+    const stat = await sg.diffStat(root, h!);
+    expect(stat.has('flip-only.txt')).toBe(false);
+  }, 20000);
+
+  it('混合内容 + 全文件行尾翻转只记真实内容行', async () => {
+    const sg = new ShadowGit();
+    const p = join(root, 'mixed.txt');
+    writeFileSync(p, 'l1\nl2\nl3\nl4\nl5\nl6\n');
+    const h = await sg.snapshot(root);
+    writeFileSync(p, 'l1\r\nl2\r\nl3X\r\nl4\r\nl5\r\nl6\r\n');
+    const stat = await sg.diffStat(root, h!);
+    expect(stat.get('mixed.txt')).toEqual({ adds: 1, dels: 1, status: 'modified' });
+  }, 20000);
+
+  it('空文件新增（A + 0/0）是真实变更，保留', async () => {
+    const sg = new ShadowGit();
+    const h = await sg.snapshot(root);
+    writeFileSync(join(root, 'empty-new.txt'), '');
+    const stat = await sg.diffStat(root, h!);
+    expect(stat.get('empty-new.txt')).toEqual({ adds: 0, dels: 0, status: 'added' });
+  }, 20000);
+
+  it('空文件删除（D + 0/0）是真实变更，保留', async () => {
+    const sg = new ShadowGit();
+    const p = join(root, 'empty-gone.txt');
+    writeFileSync(p, '');
+    const h = await sg.snapshot(root);
+    rmSync(p);
+    const stat = await sg.diffStat(root, h!);
+    expect(stat.get('empty-gone.txt')).toEqual({ adds: 0, dels: 0, status: 'deleted' });
+  }, 20000);
+
+  it('二进制变更保持记账（-/-）', async () => {
+    const sg = new ShadowGit();
+    const p = join(root, 'data.bin');
+    writeFileSync(p, Buffer.from([0x00, 0x01, 0x02]));
+    const h = await sg.snapshot(root);
+    writeFileSync(p, Buffer.from([0x00, 0x01, 0x03]));
+    const stat = await sg.diffStat(root, h!);
+    expect(stat.get('data.bin')).toEqual({ adds: 0, dels: 0, status: 'modified' });
+  }, 20000);
+
+  it('仅补文件末尾换行（M + 0/0 连带范围）不计入', async () => {
+    const sg = new ShadowGit();
+    const p = join(root, 'nonl.txt');
+    writeFileSync(p, 'abc');
+    const h = await sg.snapshot(root);
+    writeFileSync(p, 'abc\n');
+    const stat = await sg.diffStat(root, h!);
+    expect(stat.has('nonl.txt')).toBe(false);
+  }, 20000);
+
+  it('旧 git 不识别 flag 时降级裸口径，真实变更仍可见', async () => {
+    const sg = new ShadowGit();
+    const flip = join(root, 'degraded-flip.txt');
+    const real = join(root, 'degraded-real.txt');
+    writeFileSync(flip, 'x\n');
+    writeFileSync(real, 'old\n');
+    const h = await sg.snapshot(root);
+    writeFileSync(flip, 'x\r\n');
+    writeFileSync(real, 'new\n');
+
+    // 模拟 git <2.14：带 flag 的 numstat 报 usage 错误，其余命令照常透传。
+    const inner = sg as unknown as {
+      git: (gitdir: string, wt: string, args: string[]) => Promise<{ code: number; stdout: string; stderr: string }>;
+    };
+    const orig = inner.git.bind(sg);
+    const spy = vi.spyOn(inner, 'git').mockImplementation(async (gitdir, wt, args) => {
+      if (args.includes('--ignore-cr-at-eol')) {
+        return { code: 129, stdout: '', stderr: "error: unknown option `ignore-cr-at-eol'\nusage: git diff [<options>]" };
+      }
+      return orig(gitdir, wt, args);
+    });
+
+    try {
+      const stat = await sg.diffStat(root, h!);
+      // 降级 = 回到补丁前口径：纯行尾翻转重新可见（可接受的多报），真实变更绝不丢。
+      expect(stat.get('degraded-real.txt')).toMatchObject({ adds: 1, dels: 1, status: 'modified' });
+      expect(stat.has('degraded-flip.txt')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   }, 20000);
 });

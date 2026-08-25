@@ -6,7 +6,7 @@
  * （不污染、也不依赖用户仓库是不是 git）。
  *   - snapshot()  = `git add -A` + `git write-tree` → 内容寻址的 tree hash；
  *   - show()      = `git cat-file -p <hash>:<file>` 取快照里该文件内容；
- *   - diffStat()  = `git diff --cached --numstat/--name-status <hash>` 拿全部变更；
+ *   - diffStat()  = `git diff --cached --numstat/--name-status <hash>` 拿全部变更（--ignore-cr-at-eol 内容口径：纯行尾翻转不计入）；
  *   - diffNames() = `git diff --name-only <from> <to>` 两快照树间的变更文件清单；
  *   - merge3()    = `git merge-file -p` 三方合并（会话级精准回退的核心原语）；
  *   - revertFile()= `git checkout <hash> -- <file>`（不在快照 = 删除）。
@@ -163,24 +163,54 @@ export class ShadowGit {
           status.set(file, code.startsWith('A') ? 'added' : code.startsWith('D') ? 'deleted' : 'modified');
         }
       }
-      const num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', '.']);
-      if (num.code === 0) {
-        for (const line of num.stdout.split('\n')) {
-          const t = line.trim();
-          if (!t) continue;
-          const parts = t.split('\t');
-          if (parts.length < 3) continue;
-          const [a, d] = parts;
-          const file = parts.slice(2).join('\t');
-          out.set(file, {
-            adds: a === '-' ? 0 : parseInt(a!, 10) || 0,
-            dels: d === '-' ? 0 : parseInt(d!, 10) || 0,
-            status: status.get(file) ?? 'modified',
-          });
-        }
+      // --ignore-cr-at-eol：用户仓库 autocrlf 的 stash/checkout 往返会翻转磁盘行尾，
+      // 基线字节精确（core.autocrlf=false）时裸 numstat 把每行都记成增删。flag 后
+      // 0/0 的 M 文件即纯行尾翻转。git 2.14+ 支持；不识别（usage 错误）时回退裸命令。
+      let num = await this.git(gitdir, root, [
+        'diff',
+        '--cached',
+        '--numstat',
+        '--no-renames',
+        '--ignore-cr-at-eol',
+        hash,
+        '--',
+        '.',
+      ]);
+      if (num.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(num.stderr)) {
+        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', '.']);
       }
-      // 二进制文件 numstat 记 -，仍要显示（用 name-status 补齐）。
-      for (const [file, st] of status) if (!out.has(file)) out.set(file, { adds: 0, dels: 0, status: st });
+      for (const line of num.stdout.split('\n')) {
+        const t = line.trim();
+        if (!t) continue;
+        const parts = t.split('\t');
+        if (parts.length < 3) continue;
+        const [a, d] = parts;
+        const file = parts.slice(2).join('\t');
+        const binary = a === '-' || d === '-';
+        const st = status.get(file) ?? 'modified';
+        // M + 0/0（非二进制）= 纯行尾/文件末尾换行/mode 翻转，无内容变更 → 不进统计。
+        // A/D + 0/0 = 空文件增删（真实文件级变更），二进制（-）照常 —— 都必须保留。
+        // 注：T（typechange）在上方 name-status 解析处归并为 modified，极罕见；
+        // T+0/0 随 M 一并滤除，接受。
+        if (!binary && st === 'modified' && parseInt(a!, 10) === 0 && parseInt(d!, 10) === 0) continue;
+        out.set(file, {
+          adds: a === '-' ? 0 : parseInt(a!, 10) || 0,
+          dels: d === '-' ? 0 : parseInt(d!, 10) || 0,
+          status: st,
+        });
+      }
+      // numstat 成功时：name-status 不受 --ignore-cr-at-eol 影响，仍列出 EOL 文件，
+      // 照旧补回会以 +0/-0 混进面板 → 只补非 M 条目。
+      // numstat 整体失败（基线 hash 损坏、spawn 错误等非 usage 失败，stdout 为空）时：
+      // 若照旧收紧，真实 modified 文件会从面板静默消失 → 必须保持旧兜底（可见性优先）。
+      const numstatOk = num.code === 0;
+      if (!numstatOk)
+        log.warn('changes', 'diffStat numstat failed — keep name-status fallback entries visible', {
+          stderr: num.stderr.slice(0, 300),
+        });
+      for (const [file, st] of status)
+        if (!out.has(file) && !(numstatOk && st === 'modified'))
+          out.set(file, { adds: 0, dels: 0, status: st });
       return out;
     });
   }
