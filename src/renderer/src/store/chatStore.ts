@@ -34,6 +34,8 @@ import type {
   QueuedMessage,
   SessionMeta,
   SlashCommandInfo,
+  SubagentRole,
+  ToolCallContent,
   ToolCallStatus,
   UnifiedMessage,
   WebDebugCard,
@@ -41,6 +43,7 @@ import type {
 } from '@shared/types';
 import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
+import { subagentCapability } from '@shared/subagentCapabilities';
 import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
@@ -92,6 +95,9 @@ export interface SessionUiState {
    *  只落 messages；引擎重启发 change:'reset' 自愈，会话删除随 ui 条目清理）。 */
   bgPending?: { alive: number; pending: number };
   /** Timestamp of the latest engine event — drives the heartbeat indicator. */
+  /** 子代理配置下发状态：pendingKey 存在 = 有改动待回合边界重启生效。 */
+  subagents?: { pendingKey?: string; appliedKey?: string; degraded?: boolean; conflictEnv?: string; conflictActive?: boolean };
+
   lastActivityAt?: number;
   /** 持久化历史已加载。不能拿「ui 条目存在」当依据 — 任意 main 侧
    *  事件（如归档 meta patch）都会预先创建空 ui，曾导致打开归档会话
@@ -141,6 +147,11 @@ interface ChatState {
   archivedOpen: boolean;
   /** 用量统计视图（全屏覆盖层）。 */
   usageOpen: boolean;
+  /** airspace 计数器：会伸进 dock「网页」原生 WebContentsView 区域的下拉菜单
+   *  （rail 终端/外部打开、dock「+」/全部标签页）打开期间 +1，关闭/卸载 -1；
+   *  WebBrowserPanel 隐藏链消费（>0 → webSetBounds(null) 隐藏网页），否则菜单
+   *  被恒在 HTML 之上的原生 view 盖住（z-index 无救）。经 useAirspaceMenu 维护。 */
+  dockMenuCount: number;
   /** 总控制台（Mission Control）看板 — 无活动会话时的首页视图。 */
   dashboardOpen: boolean;
   /** 会话 → 「正在做什么」一行摘要（工具标题/正文首行/思考中），
@@ -418,7 +429,11 @@ interface ChatState {
   skipHistoryVision(sessionId: string): Promise<void>;
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
-  setModel(modelId: string): Promise<void>;
+  /** targetSessionId 缺省 = activeSessionId；sidechat 等非激活会话的面板必须显式传入，
+   *  否则会静默改到主会话（同 answerPermission 的 activeSessionId 陷阱）。 */
+  setModel(modelId: string, targetSessionId?: string): Promise<void>;
+  setSubagentModel(sessionId: string, slug: string, model: string): Promise<void>;
+
   setMode(mode: PermissionMode): Promise<void>;
   /** 计划模式独立开关 — 与权限档正交；生效值由主进程返回后回写 meta/ui。 */
   setPlanMode(active: boolean): Promise<void>;
@@ -427,8 +442,9 @@ interface ChatState {
   dismissSettingEffectNotice(): void;
   answerPermission(requestId: string, optionId?: string): Promise<void>;
   /** 看板卡面直批：对任意会话应答 permission/ask_user，不必先切入会话
-   *  （sessionAnswerPermission IPC 本就按 sessionId 寻址）。 */
-  answerPermissionTo(sessionId: string, requestId: string, optionId?: string | string[]): Promise<void>;
+   *  （sessionAnswerPermission IPC 本就按 sessionId 寻址）。note = 自定义
+   *  文本回答（claude 权限卡 deny message 消费，见 ClaudeAdapter.answerPermission）。 */
+  answerPermissionTo(sessionId: string, requestId: string, optionId?: string | string[], note?: string): Promise<void>;
   /** 提问卡自定义回答留档（Other: …）— 只在对应 ask_user 消息上补字段，不增删消息。 */
   noteAskUserAnswer(sessionId: string, requestId: string, note: string): void;
   /** planDoc 卡「按此计划实施」一次性落标：点过后按钮永久隐藏（随消息持久化）。 */
@@ -1002,6 +1018,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronMigrate: null,
   archivedOpen: false,
   usageOpen: false,
+  dockMenuCount: 0,
   dashboardOpen: true,
   lastActivity: {},
   cronTasks: [],
@@ -1899,6 +1916,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 验收闭环（§5.6）：报错反馈同属批注类批次（无图条目，只参与回合归因/待验收转换）。
     useWebAcceptStore.getState().recordErrorReport(sessionId, rep);
     const text = buildWebErrorReportMessage(rep, get().settings?.language !== 'en');
+    // 忙碌语义对齐普通输入框/steer：回合进行中（running/awaiting）或在途投递
+    // （sending）时不裸发 —— 并发 prompt 在 claude 下会被引擎拒收且静默丢失，
+    // 转排队等 turn.ended 后自动派发。starting 不拦（主进程会等启动完再投递，
+    // 排队反而滞留到下个 turn.ended）。归档会话只读：不排队不发送。
+    const meta = get().sessions.find((m) => m.id === sessionId);
+    if (!meta?.archived) {
+      const status = meta?.status;
+      if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
+        get().enqueueTo(sessionId, text);
+        return;
+      }
+    }
     void get()
       .sendPromptTo(sessionId, text)
       .catch(() => undefined);
@@ -2496,46 +2525,119 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  async setModel(modelId) {
+  async setModel(modelId, targetSessionId) {
     const { activeSessionId } = get();
-    if (!activeSessionId) return;
-    const prevModel = get().ui[activeSessionId]?.models.current ?? '';
-    const prevMetaModel = get().sessions.find((m) => m.id === activeSessionId)?.modelId;
+    // 显式目标优先 — sidechat 面板挂载时主会话仍是 activeSessionId，
+    // 不传会把模型切到主会话、分支永远收不到（「切了没反应」根因）。
+    const sessionId = targetSessionId ?? activeSessionId;
+    if (!sessionId) return;
+    const prevModel = get().ui[sessionId]?.models.current ?? '';
+    const prevMetaModel = get().sessions.find((m) => m.id === sessionId)?.modelId;
     // 乐观更新 — 引擎侧 models.update 未必即时回推，不先更新的话选择器按钮
     // 文字要等一轮 IPC + 事件回推才变（主进程忙时体感就是「点一下卡一下」）。
     if (modelId !== prevModel) {
-      mutateUi(set, activeSessionId, (ui) => ({ ...ui, models: { ...ui.models, current: modelId } }));
+      mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: modelId } }));
     }
     if (modelId !== prevMetaModel) {
       set((s) => ({
-        sessions: s.sessions.map((m) => (m.id === activeSessionId ? { ...m, modelId } : m)),
+        sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId } : m)),
       }));
     }
     try {
-      await window.cyberslots.sessionSetModel(activeSessionId, modelId);
+      await window.cyberslots.sessionSetModel(sessionId, modelId);
       // 引擎确认后立刻同步上下文窗口大小——乐观更新只改了选择器文字，
       // 圆圈占比不该等到下个回合 usage.update 才刷新。
-      syncUsageContextWindow(get, set, activeSessionId, modelId);
+      syncUsageContextWindow(get, set, sessionId, modelId);
     } catch (err) {
       // 失败回滚 — 仅当当前仍等于本次目标时回滚，避免快速连点 A→B 时
       // A 的失败把 B 的成功回滚掉。
       const st = get();
-      const uiCur = st.ui[activeSessionId]?.models.current;
-      const metaCur = st.sessions.find((m) => m.id === activeSessionId)?.modelId;
+      const uiCur = st.ui[sessionId]?.models.current;
+      const metaCur = st.sessions.find((m) => m.id === sessionId)?.modelId;
       if (uiCur === modelId) {
-        mutateUi(set, activeSessionId, (ui) => ({ ...ui, models: { ...ui.models, current: prevModel } }));
+        mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: prevModel } }));
       }
       if (metaCur === modelId) {
         set((s) => ({
           sessions: s.sessions.map((m) =>
-            m.id === activeSessionId ? { ...m, modelId: prevMetaModel ?? '' } : m,
+            m.id === sessionId ? { ...m, modelId: prevMetaModel ?? '' } : m,
           ),
         }));
       }
       // 引擎拒绝/请求失败必须显性化 — 静默吞掉的话「切模型没反应」无从排查。
-      announceSystem(activeSessionId, `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`);
+      announceSystem(sessionId, `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`);
     }
   },
+
+    async setSubagentModel(sessionId, slug, model) {
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      if (!meta) return;
+      const engine = meta.engine;
+      if (subagentCapability(engine)?.scope === 'global') {
+        try {
+          const current = get().settings?.subagentRoles?.[engine] ?? [];
+          const nextRoles = current.map((r) => (r.slug === slug ? { ...r, model } : r));
+          const next = { ...(get().settings?.subagentRoles ?? {}), [engine]: nextRoles };
+          const saved = await window.cyberslots.settingsSet({ subagentRoles: next });
+          set({ settings: saved });
+        } catch (err) {
+          announceSystem(sessionId, ' 设置子代理模型失败（' + slug + '）：' + (err instanceof Error ? err.message : String(err)));
+        }
+        return;
+      }
+      const prev = meta.subagentOverrides?.[engine]?.[slug];
+      const prevEngineOverrides = meta.subagentOverrides?.[engine] ?? {};
+      // 乐观更新会话覆盖：菜单行立即切到新值 + 待生效标记点亮。
+      set((s) => ({
+        sessions: s.sessions.map((m) =>
+          m.id === sessionId
+            ? {
+                ...m,
+                subagentOverrides: {
+                  ...(m.subagentOverrides ?? {}),
+                  [engine]: { ...prevEngineOverrides, [slug]: model },
+                },
+              }
+            : m,
+        ),
+        ui: {
+          ...s.ui,
+          [sessionId]: {
+            ...(s.ui[sessionId] ?? emptyUi()),
+            subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: 'pending' },
+          },
+        },
+      }));
+      try {
+        await window.cyberslots.sessionSetSubagentModel(sessionId, engine, slug, model);
+      } catch (err) {
+        const cur = get().sessions.find((m) => m.id === sessionId);
+        if (cur?.subagentOverrides?.[engine]?.[slug] === model) {
+          set((s) => ({
+            sessions: s.sessions.map((m) =>
+              m.id === sessionId
+                ? {
+                    ...m,
+                    subagentOverrides: {
+                      ...(m.subagentOverrides ?? {}),
+                      [engine]: { ...(m.subagentOverrides?.[engine] ?? {}), [slug]: prev ?? 'inherit' },
+                    },
+                  }
+                : m,
+            ),
+            ui: {
+              ...s.ui,
+              [sessionId]: {
+                ...(s.ui[sessionId] ?? emptyUi()),
+                subagents: { ...(s.ui[sessionId]?.subagents ?? {}), pendingKey: undefined },
+              },
+            },
+          }));
+        }
+        announceSystem(sessionId, `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`);
+      }
+    },
+
 
   async setMode(mode) {
     const { activeSessionId } = get();
@@ -2590,8 +2692,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  async answerPermissionTo(sessionId, requestId, optionId) {
-    await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId });
+  async answerPermissionTo(sessionId, requestId, optionId, note) {
+    await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
     mutateUi(set, sessionId, (ui) => ({
       ...ui,
@@ -3362,6 +3464,22 @@ async function maybePreCheckAgyAccount(get: GetFn, sessionId: string): Promise<v
 }
 
 
+
+export interface SubagentRow extends SubagentRole {
+  /** 会话覆盖 ⊕ 全局角色后的当前生效模型（'inherit' = 跟随主线程）。 */
+  effective: string;
+}
+
+/** 会话子代理角色行：capability 门控 + 全局角色表 ⊕ 会话覆盖合并。 */
+export function selectSubagentRows(s: ChatState, sessionId: string): SubagentRow[] {
+  const meta = s.sessions.find((m) => m.id === sessionId);
+  if (!meta || subagentCapability(meta.engine)?.level === 'none') return [];
+  const roles = s.settings?.subagentRoles?.[meta.engine] ?? [];
+  const cap = subagentCapability(meta.engine);
+  const overrides = cap?.scope === 'global' ? {} : (meta.subagentOverrides?.[meta.engine] ?? {});
+  return roles.map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
+}
+
 function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => SessionUiState): void {
   set((s) => ({ ui: { ...s.ui, [sessionId]: fn(s.ui[sessionId] ?? emptyUi()) } }));
 }
@@ -3672,6 +3790,24 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         return { dispatching: next };
       });
       return;
+      case 'subagents.update':
+        mutateUi(set, sessionId, (ui) => ({
+          ...ui,
+          subagents: {
+            ...(ui.subagents ?? {}),
+            pendingKey: event.applied ? undefined : (event.key ?? 'pending'),
+            appliedKey: event.applied ? event.key : ui.subagents?.appliedKey,
+            degraded: event.degraded || ui.subagents?.degraded,
+          },
+        }));
+        return;
+      case 'subagents.conflict':
+        mutateUi(set, sessionId, (ui) => ({
+          ...ui,
+          subagents: { ...(ui.subagents ?? {}), conflictEnv: event.env, conflictActive: event.active },
+        }));
+        return;
+
     case 'models.update':
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
@@ -4358,6 +4494,32 @@ function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
 }
 
+/** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
+ *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 40。 */
+function mergeToolContent(
+  prev: ToolCallContent | undefined,
+  next: ToolCallContent | undefined,
+  taskLike: boolean,
+): ToolCallContent | undefined {
+  if (!next) return prev;
+  if (!taskLike || !next.progress) {
+    return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
+  }
+  const tail = [...(prev?.progress?.tail ?? [])];
+  for (const line of next.progress.tail ?? []) {
+    if (tail[tail.length - 1] !== line) tail.push(line);
+  }
+  if (tail.length > 40) tail.splice(0, tail.length - 40);
+  const progress = {
+    ...(prev?.progress ?? {}),
+    ...next.progress,
+    tail,
+    events: next.progress.events ?? prev?.progress?.events,
+  };
+  return { ...prev, ...next, progress };
+}
+
+
 function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {
   return status === 'completed' || status === 'failed' || status === 'canceled';
 }
@@ -4481,7 +4643,7 @@ export function foldMessage(
           toolKind: event.toolKind ?? prev.toolKind,
           toolName: event.toolName ?? prev.toolName,
           status: event.status ?? prev.status,
-          content: event.content ?? prev.content,
+          content: mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev)),
           locations: event.locations ?? prev.locations,
           durationMs,
         };

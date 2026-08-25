@@ -60,3 +60,63 @@ describe('onboardingCompleted 迁移与消毒', () => {
     expect(new SettingsStore(dir).get().onboardingCompleted).toBe(true);
   });
 });
+
+describe('subagentRoles 消毒与默认', () => {
+  it('新装默认空表（零配置零入口）', () => {
+    expect(storeWith(undefined).get().subagentRoles).toEqual({});
+  });
+
+  it('合法 claude 角色保留，inherit 不落 model 字段以外的杂质', () => {
+    const s = storeWith({
+      subagentRoles: {
+        claude: [
+          { slug: 'explorer', displayName: '深度探索', description: '只读探索', prompt: 'p', tools: ['Read', 'Grep'], model: 'haiku' },
+          { slug: 'reviewer', displayName: '审查', description: '审查 diff', prompt: 'p', model: 'inherit' },
+        ],
+      },
+    }).get();
+    expect(s.subagentRoles.claude).toHaveLength(2);
+    expect(s.subagentRoles.claude?.[0]?.model).toBe('haiku');
+    expect(s.subagentRoles.claude?.[1]?.model).toBe('inherit');
+  });
+
+  it('非法 slug / 重复 / 空字段 / 非法模型逐条丢弃', () => {
+    const s = storeWith({
+      subagentRoles: {
+        claude: [
+          { slug: 'Bad', displayName: 'x', description: 'x', prompt: 'x', model: 'inherit' },
+          { slug: 'a', displayName: 'x', description: 'x', prompt: 'x', model: 'default' },
+          { slug: 'b', displayName: ' ', description: 'x', prompt: 'x', model: 'inherit' },
+          { slug: 'b', displayName: 'b', description: 'x', prompt: 'x', model: 'inherit' },
+          { slug: 'ok', displayName: 'ok', description: 'x', prompt: 'x', model: 'claude-fable-5' },
+        ],
+      },
+    }).get();
+    expect(s.subagentRoles.claude?.map((r) => r.slug)).toEqual(['b', 'ok']);
+    expect(s.subagentRoles.claude?.[1]?.model).toBe('claude-fable-5');
+  });
+
+  it('set() 全删光可持久化且不回填默认', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+    store.set({ subagentRoles: { claude: [{ slug: 'x', displayName: 'x', description: 'x', prompt: 'x', model: 'inherit' }] } });
+    store.set({ subagentRoles: { claude: [] } });
+    expect(store.get().subagentRoles).toEqual({});
+    expect(new SettingsStore(dir).get().subagentRoles).toEqual({});
+  });
+});
+
+describe('kimiSubagentModel 消毒', () => {
+  it('合法统一模型保留', () => {
+    expect(storeWith({ kimiSubagentModel: { model: 'kimi-k2', force: true } }).get().kimiSubagentModel).toEqual({ model: 'kimi-k2', force: true });
+  });
+  it('inherit 也保留（表示未启用）', () => {
+    expect(storeWith({ kimiSubagentModel: { model: 'inherit', force: false } }).get().kimiSubagentModel).toEqual({ model: 'inherit', force: false });
+  });
+  it('非法模型/结构丢弃', () => {
+    expect(storeWith({ kimiSubagentModel: { model: 'bad model', force: true } }).get().kimiSubagentModel).toBeUndefined();
+    expect(storeWith({ kimiSubagentModel: 'k3' }).get().kimiSubagentModel).toBeUndefined();
+  });
+});
+

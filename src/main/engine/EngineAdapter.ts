@@ -6,7 +6,7 @@
  * app-server JSON-RPC. Both translate into `EngineEvent`s.
  */
 
-import type { EngineEvent, GoalControlAction, PermissionMode } from '@shared/types';
+import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef } from '@shared/types';
 
 /** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
 export interface InFlightUsageSnapshot {
@@ -30,6 +30,9 @@ export interface EngineAdapter {
    *  原生能力；原生单枚举的引擎（claude / kimi ACP）由适配器记住权限档、
    *  退出 plan 时恢复断言，不得把权限档覆写为手动。 */
   setPlanMode(active: boolean): Promise<void>;
+  /** 更新子代理角色下发（合并后的最终态）；缺省 = 引擎不支持逐角色配置。 */
+  setSubagentModels?(defs: ResolvedSubagentDef[]): void;
+
   /** Answer a pending permission / ask-user request. note = ask_user 的自定义
    *  文本回答（仅支持自由文本答案的通道消费，如 kimi KAP kind:'other'）。
    *  optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */

@@ -66,6 +66,7 @@ import { resolveEffectiveEffort } from '../effort';
 import { effortLabel, modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
 import { fmtCostNative } from './UsageQuota';
+import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 
 function MessageItem({
   msg,
@@ -1371,19 +1372,21 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const c = msg.content;
   const tail = c?.progress?.tail;
+  const events = c?.progress?.events ?? [];
   const summary = c?.text;
-  const hasDetail = !!(tail?.length || summary);
+  const sub = c?.subagent;
+  const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
+  const stats = sub?.stats;
+  const hasDetail = !!(tail?.length || events.length || summary || stats);
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : msg.status === 'failed' ? 'border-err/30' : 'border-line'}`}>
       <button
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'
-          }`}
+        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
         <Bot size={13} className={`shrink-0 self-center ${active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}`} />
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('subagentTask')}</span>
-        {/* 免审批标：仅引擎真为 headless 子代理强制 yolo（omp）时显 —— 弱化为中性小字，
-            不与标题争焦（此前警示色对全引擎误显且刺眼）。 */}
+        {modelBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">[{modelBadge}]</span>}
         {c?.autoApproved && (
           <Tip content={t('subagentAutoApprovedTitle')}>
           <span className="shrink-0 text-[10.5px] text-ink-faint/70">
@@ -1392,7 +1395,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           </Tip>
         )}
         {active ? (
-          <span className="shrink-0 text-[11.5px] font-medium activity-text" data-text="Delegating…">Delegating…</span>
+          <span className="shrink-0 text-[11.5px] font-medium activity-text" data-text="Delegating">Delegating</span>
         ) : msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
@@ -1407,27 +1410,50 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
       </button>
-      {/* 运行中：卡内最新进度行（节流合并的进度流，就地刷新不叠消息）；行首 accent 尖括号作“正在跑”的轻提示。 */}
       {active && c?.progress?.line && (
         <div className="truncate border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
-          <span className="mr-2 text-accent/60">›</span>
+          <span className="mr-2 text-accent/60"></span>
           {c.progress.line}
         </div>
       )}
       <Collapsible open={open && hasDetail}>
-        <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+        <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+          {stats && (
+            <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
+              {stats.totalTokens != null && <span>{stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+              {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
+            </div>
+          )}
+            {events.length > 0 && (
+              <div className="mb-2 border-b border-line pb-2">
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentProcess')}</div>
+                <div className="space-y-0.5">
+                  {events.map((e, i) => (
+                    <div key={i} className={`flex gap-2 font-mono text-[11px] leading-5 ${e.kind === 'tool_call' || e.kind === 'tool_result' ? 'pl-3 text-ink-soft' : 'text-ink-faint'}`}>
+                        <span className="shrink-0 opacity-50">{e.kind === 'text' ? '·' : e.kind === 'think' ? '…' : e.kind === 'tool_call' ? '↳' : '↩'}</span>
+                        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{e.title}{e.detail ? ' — ' + e.detail : ''}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           {tail?.length ? (
             <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
           ) : null}
-          {summary && (
-            <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
-          )}
+            {summary && (
+              <>
+                <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentResult')}</div>
+                <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
+              </>
+            )}
         </div>
       </Collapsible>
       <ToolImages images={c?.images} />
     </div>
   );
 }
+
 
 /** Claude Code Workflow / 动态工作流聚合卡：
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */
@@ -1633,6 +1659,10 @@ const FILE_ICONS: Array<{ re: RegExp; Icon: typeof FileCode2; color?: string }> 
 ];
 
 export function FileTypeIcon({ name, size = 13 }: { name: string; size?: number }): JSX.Element {
+  // 常见框架/语言文件优先官方品牌 logo（.vue/.tsx/.py…，见 fileBrandLogos.tsx），
+  // 未命中回退 lucide 线稿 + 品牌色。
+  const brand = brandSpecFor(name);
+  if (brand) return <BrandLogoGlyph spec={brand.spec} size={size} className="shrink-0 self-center" />;
   const hit = FILE_ICONS.find((f) => f.re.test(name.toLowerCase()));
   const Icon = hit?.Icon ?? FileCode2;
   return (

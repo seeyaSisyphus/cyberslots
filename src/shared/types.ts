@@ -18,6 +18,39 @@ export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | '
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
 
+/** 自定义子代理角色定义（跨引擎通用；prompt 对 kimi 等无定义层的引擎忽略）。 */
+export interface SubagentRole {
+  /** agent 键名；claude Task subagent_type / codex agent role 等。 */
+  slug: string;
+  displayName: string;
+  icon?: string;
+  /** 何时使用 —— 会进入主模型工具目录（Claude AgentDefinition.description）。 */
+  description: string;
+  prompt: string;
+  /** 工具白名单；空/缺省 = 继承父线程全部工具。 */
+  tools?: string[];
+  /** 'inherit' 或引擎模型值域内的别名/ID。 */
+  model: string;
+}
+
+/** 合并会话覆盖后的最终下发形态。model=undefined 表示 inherit。 */
+export interface ResolvedSubagentDef {
+  slug: string;
+  description: string;
+  prompt?: string;
+  tools?: string[];
+  model?: string;
+}
+
+/** 子代理任务卡的过程事件（主进程环形缓冲，随 progress 下发）。 */
+export interface SubagentProgressEvent {
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result';
+  title: string;
+  detail?: string;
+  ts: number;
+}
+
+
 /** Omp 运行时扩展 provider 名单 —— 命中表示引擎启动后才被发现、目录默认不展示；
  *  选到该 provider 的模型时引擎需 respawn 去 --no-extensions。详见 §4.17。 */
 export const OMP_RUNTIME_PROVIDERS: readonly string[] = ['codebuddy'];
@@ -148,6 +181,9 @@ export interface SessionMeta {
    * 读取端回退 workspace.folders。详见 §4.1「会话级工作区」。 */
   workspaceRoots?: string[];
   workspaceId?: string;
+  /** 会话级子代理模型覆盖：engine → (roleSlug → model)。缺省 = 跟随全局角色表。 */
+  subagentOverrides?: Partial<Record<EngineId, Record<string, string>>>;
+
   /** Marks sessions that finished a turn while not being viewed. */
   unread?: boolean;
   /** 归档：不在侧栏展示，从「已归档」入口查看/还原；与删除（discard）不同，数据全保留。 */
@@ -218,8 +254,15 @@ export interface ToolCallContent {
   matches?: number;
   /** shell 退出码（非 0 显示 Exit N）。 */
   exitCode?: number;
-  /** omp 子代理（task）进度流：最新进度行 + 尾部输出（卡内滚动）。 */
-  progress?: { line: string; tail?: string[] };
+  /** 子代理（task）进度流：最新进度行 + 尾部输出 + 过程事件（卡内滚动/时间序）。 */
+  progress?: { line: string; tail?: string[]; events?: SubagentProgressEvent[] };
+  /** 子代理实际模型与执行统计（claude Task/Agent、kimi KAP、codex）。 */
+  subagent?: {
+    model?: string;
+    modelsUsed?: string[];
+    agentType?: string;
+    stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+  };
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
    *  其他引擎的子代理走同一审批通道，不置此标，TaskCard 不显该标。 */
   autoApproved?: boolean;
@@ -812,7 +855,9 @@ export interface UsageStatsResult {
 
 /** 单个会话的累计估算费用（会话顶栏「本对话累计用量」用）。
  *  主进程按该会话消息文件里的全部 turn_end 行计算 —— fork / 切引擎会把
- *  完整历史复制进新会话消息文件，因此历史费用随消息历史自然保留。 */
+ *  完整历史复制进新会话消息文件，因此历史费用随消息历史自然保留。
+ *  台账兜底回合（中断/在途检查点、已回退回合）无 turn_end 行，消息文件
+ *  口径看不到，但费用已并入 costUsd —— 它们同样是本对话内真实发生的消耗。 */
 export interface SessionUsageCost {
   /** 累计估算费用（USD；CNY 原价条目已按 settings.cnyRate 折算）。 */
   costUsd: number;
@@ -820,6 +865,9 @@ export interface SessionUsageCost {
   costPartial: boolean;
   /** 按模型聚合的费用明细（costUsd > 0 的模型）。 */
   byModel: SessionModelCost[];
+  /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
+   *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。 */
+  ledger: { calls: number; input: number; output: number; cached: number };
 }
 
 /** 单个模型在该会话中的累计费用。 */
@@ -1058,6 +1106,11 @@ export type EngineEvent =
   | { type: 'permission.resolved'; requestId: string; optionId?: string | string[] }
   | { type: 'commands.update'; commands: SlashCommandInfo[] }
   | { type: 'models.update'; current: string; available: string[] }
+  /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize。 */
+  | { type: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean }
+  /** 检测到全局 env 覆盖逐角色配置（如 CLAUDE_CODE_SUBAGENT_MODEL）。 */
+  | { type: 'subagents.conflict'; env?: string; active: boolean }
+
   | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
   /** omp ACP 推送的 thinking 配置选项值域（精细档动态扩展）。 */
   | { type: 'thinking.update'; current: string; available: string[] }
@@ -1935,6 +1988,11 @@ export interface AppSettings {
   /** 每引擎新会话默认（模型/思考深度）。空字段 = 跟随引擎自身配置默认；
    *  只影响新建会话 —— 历史对话继续使用会话里已选过的配置。 */
   engineDefaults?: Partial<Record<EngineId, EngineDefaults>>;
+  /** 子代理角色表（每引擎自定义 Task/SpawnAgent/task 角色）。 */
+  subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
+  /** kimi KAP 统一子代理模型（全局作用域；model='inherit' = 未启用）。 */
+  kimiSubagentModel?: { model: string; force: boolean };
+
   /** MCP 服务器注册表（统一扩展管理 SSOT）：buildAdapter 每会话投影注入，
    *  注册表变更对进行中会话不生效（UI 明示「新会话生效」，不做热重载）；
    *  永不改写引擎配置文件。 */
@@ -1998,6 +2056,10 @@ export interface AppSettings {
   panelDefaultWidth: number;
   /** 打开文件预览/diff 时文件树收窄到的宽度（px）。默认 240，范围 180–320。 */
   treeMiniWidth: number;
+  /** 远程控制（手机 PWA 经自建 relay 访问本机；docs/远程控制实施规格.md）。
+   *  undefined = 从未启用。磁盘永不落明文 deviceToken / hostSecret：
+   *  devices 只存 tokenHash，hostSecret 走 safeStorage 加密（hostSecretEncrypted）。 */
+  remote?: RemoteSettings;
   /** 主窗口上次正常尺寸/位置（undefined = 首启用默认）。 */
   windowBounds?: WindowBounds;
   /** 全局界面缩放（Ctrl/Cmd +/-/0 调整；undefined = 100%）。 */
@@ -2014,6 +2076,34 @@ export interface EngineDefaults {
    *  codex 合并进 developer_instructions；kimi/opencode 无真注入面 → 降级
    *  首条用户消息拼接，恢复会话不重复）。 */
   systemPrompt?: string;
+}
+
+// ------------------------------------------------------------ remote control
+
+/** 已配对设备的对外视图（设置页/状态推送；永不携带 tokenHash）。 */
+export interface PairedDevicePublic {
+  deviceId: string;
+  deviceName: string;
+  pairedAt: number;
+  lastSeenAt: number;
+}
+
+/** settings.json 内持久化形态；tokenHash 永不外传，明文 token 永不落盘。 */
+export interface RemoteDeviceRecord extends PairedDevicePublic {
+  /** sha256(deviceToken) hex */
+  tokenHash: string;
+}
+
+/** 远程控制设置组（settings.remote）。 */
+export interface RemoteSettings {
+  enabled: boolean;
+  /** 仅 wss://（生产）或 ws://（本机调试）；path 建议 /ws。 */
+  relayUrl: string;
+  /** 本机在 relay 侧的标识（首次启用 randomUUID()，非秘密；注册权在 hostSecret）。 */
+  hostId: string;
+  /** Electron safeStorage 加密后的 base64；解密失败 = 远程拒绝启用（fail closed）。 */
+  hostSecretEncrypted: string;
+  devices: RemoteDeviceRecord[];
 }
 
 // ------------------------------------------------------------ cron tasks

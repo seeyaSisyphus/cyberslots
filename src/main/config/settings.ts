@@ -9,15 +9,65 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
+import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { log } from '../log/logger';
 
 const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh'];
+
+/** 远程控制设置消毒（docs/远程控制实施规格.md §4.8）：migrate()/set() 两条
+ *  入口都走这里。结构非法整体回退 undefined；字段级非法丢弃/回默认并留痕。 */
+function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    log.warn('settings', 'remote settings invalid, dropped');
+    return undefined;
+  }
+  const r = raw as Record<string, unknown>;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const out: RemoteSettings = { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [] };
+  out.enabled = r.enabled === true; // 非布尔一律 false
+  if (typeof r.relayUrl === 'string') {
+    try {
+      const u = new URL(r.relayUrl);
+      if ((u.protocol === 'wss:' || u.protocol === 'ws:') && u.hostname) out.relayUrl = r.relayUrl;
+    } catch {
+      /* 非法 → 空串（启用时设置页会要求重填） */
+    }
+  }
+  if (typeof r.hostId === 'string' && UUID_RE.test(r.hostId)) out.hostId = r.hostId.toLowerCase();
+  if (typeof r.hostSecretEncrypted === 'string' && r.hostSecretEncrypted.length >= 64 && r.hostSecretEncrypted.length <= 4096) {
+    out.hostSecretEncrypted = r.hostSecretEncrypted;
+  }
+  if (Array.isArray(r.devices)) {
+    for (const d of r.devices.slice(0, 8) as unknown[]) {
+      if (!d || typeof d !== 'object') continue;
+      const rec = d as Record<string, unknown>;
+      if (
+        typeof rec.deviceId !== 'string' ||
+        !UUID_RE.test(rec.deviceId) ||
+        typeof rec.tokenHash !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(rec.tokenHash)
+      ) {
+        continue;
+      }
+      const name = typeof rec.deviceName === 'string' ? rec.deviceName.slice(0, 64) : 'device';
+      const pairedAt = typeof rec.pairedAt === 'number' && Number.isFinite(rec.pairedAt) ? rec.pairedAt : Date.now();
+      const lastSeenAt = typeof rec.lastSeenAt === 'number' && Number.isFinite(rec.lastSeenAt) ? rec.lastSeenAt : pairedAt;
+      out.devices.push({ deviceId: rec.deviceId, deviceName: name, tokenHash: rec.tokenHash, pairedAt, lastSeenAt } satisfies RemoteDeviceRecord);
+    }
+    if (Array.isArray(r.devices) && r.devices.length > 8) {
+      log.warn('settings', 'remote devices trimmed to cap', { count: r.devices.length });
+    }
+  }
+  return out;
+}
+
 
 /** 引擎顺序消毒：剔非法 id + 去重 + 把缺失引擎补到末尾（新版本
  *  加引擎后老配置自动补全，不会掉项）。 */
@@ -48,13 +98,73 @@ function sanitizeEngineDefaults(raw: unknown): Partial<Record<EngineId, EngineDe
   return Object.keys(out).length ? out : undefined;
 }
 
-/** 注册表（mcpServers/skills）非法条目丢弃计数 —— settings.json 可被手编，
- *  migrate()/set() 逐条校验丢弃后在此累计，供设置页 UI 计数提示。 */
-const registryDropped = { mcp: 0, skills: 0 };
+/** 注册表（mcpServers/skills/subagentRoles）非法条目丢弃计数 —— settings.json
+ *  可被手编，migrate()/set() 逐条校验丢弃后在此累计，供设置页 UI 计数提示。 */
+const registryDropped = { mcp: 0, skills: 0, subagentRoles: 0 };
 
 /** 注册表非法条目丢弃计数（启动 migrate + set 通道累计；IPC 经此取数）。 */
-export function registryDroppedCount(): { mcp: number; skills: number } {
+export function registryDroppedCount(): { mcp: number; skills: number; subagentRoles: number } {
   return { ...registryDropped };
+}
+
+
+/** 子代理角色表消毒：slug 格式 + 引擎内去重 + 非空字段 + 模型值域。 */
+function sanitizeSubagentRoles(raw: unknown): AppSettings['subagentRoles'] {
+  if (raw === undefined) return {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    registryDropped.subagentRoles += 1;
+    log.warn('settings', 'subagentRoles 字段非法（非对象），已回退为空角色表', {});
+    return {};
+  }
+  const src = raw as Record<string, unknown>;
+  const out: Partial<Record<EngineId, SubagentRole[]>> = {};
+  for (const id of ENGINE_IDS) {
+    const list = src[id];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) {
+      registryDropped.subagentRoles += 1;
+      log.warn('settings', 'subagentRoles 引擎角色表非法（非数组），已丢弃', { engine: id });
+      continue;
+    }
+    const seen = new Set<string>();
+    const roles: SubagentRole[] = [];
+    for (const item of list) {
+      if (!item || typeof item !== 'object') {
+        registryDropped.subagentRoles += 1;
+        continue;
+      }
+      const r = item as Record<string, unknown>;
+      const slug = typeof r.slug === 'string' ? r.slug.trim() : '';
+      const displayName = typeof r.displayName === 'string' ? r.displayName.trim() : '';
+      const description = typeof r.description === 'string' ? r.description.trim() : '';
+      const prompt = typeof r.prompt === 'string' ? r.prompt : '';
+      const model = typeof r.model === 'string' ? r.model.trim() : 'inherit';
+      const icon = typeof r.icon === 'string' && r.icon.trim() ? r.icon.slice(0, 16) : undefined;
+      const tools = Array.isArray(r.tools)
+        ? [...new Set(r.tools.filter((t): t is string => typeof t === 'string' && !!t.trim()).map((t) => t.trim()).slice(0, 64))]
+        : undefined;
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || seen.has(slug) || !displayName || !description || !prompt.trim() || !isValidSubagentModel(id, model)) {
+        registryDropped.subagentRoles += 1;
+        log.warn('settings', 'subagentRoles 存在非法角色，已丢弃', { engine: id, slug: slug || '(empty)' });
+        continue;
+      }
+      seen.add(slug);
+      roles.push({ slug, displayName, description, prompt, model, ...(icon ? { icon } : {}), ...(tools?.length ? { tools } : {}) });
+    }
+    if (roles.length) out[id] = roles;
+  }
+  return out;
+}
+
+
+/** kimi KAP 统一子代理模型（全局作用域）：'inherit' 或模型别名 + 可选 force。 */
+function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubagentModel'] {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const model = typeof r.model === 'string' ? r.model.trim() : '';
+  if (!model || !(model === 'inherit' || /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model))) return undefined;
+  return { model, force: r.force === true };
 }
 
 /** mcpServers 注册表消毒：与 validateMcpEntry 逐条校验，非法丢弃 + warn。 */
@@ -341,6 +451,9 @@ const DEFAULTS: AppSettings = {
   antigravityQuotaThreshold7d: 5,
   engineOrder: [...ENGINE_IDS],
   engineTurnTimeoutMin: 30,
+  /** 默认不预置角色：保持零配置零行为变化；模板经设置页「恢复出厂模板」写入。 */
+  subagentRoles: {},
+
   kimiPreferKap: true,
   dshEnabled: false,
   dshCliPath: '',
@@ -577,6 +690,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     antigravityQuotaThreshold7d:
       pct(s.antigravityQuotaThreshold7d) ?? pct(s.antigravityQuotaThreshold) ?? DEFAULTS.antigravityQuotaThreshold7d,
     engineOrder: sanitizeEngineOrder(s.engineOrder),
+      subagentRoles: sanitizeSubagentRoles(s.subagentRoles),
+
     claudeMcpConfig: typeof s.claudeMcpConfig === 'string' ? s.claudeMcpConfig : DEFAULTS.claudeMcpConfig,
     claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
     dshEnabled: typeof s.dshEnabled === 'boolean' ? s.dshEnabled : DEFAULTS.dshEnabled,
@@ -648,8 +763,11 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         : DEFAULTS.treeMiniWidth,
     windowBounds: sanitizeWindowBounds(s.windowBounds),
     zoomFactor: sanitizeZoomFactor(s.zoomFactor),
+    remote: sanitizeRemoteSettings(s.remote),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
     engineDefaults: sanitizeEngineDefaults(s.engineDefaults),
+      ...(sanitizeKimiSubagentModel(s.kimiSubagentModel) ? { kimiSubagentModel: sanitizeKimiSubagentModel(s.kimiSubagentModel) } : {}),
+
   };
 }
 
@@ -683,6 +801,9 @@ export class SettingsStore {
     const clean: Partial<AppSettings> = { ...patch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
+      if (patch.subagentRoles !== undefined) clean.subagentRoles = sanitizeSubagentRoles(patch.subagentRoles);
+      if (patch.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(patch.kimiSubagentModel);
+
     if (patch.userPricing !== undefined) clean.userPricing = sanitizeUserPricing(patch.userPricing);
     if (patch.pricingExcluded !== undefined) clean.pricingExcluded = sanitizePricingExcluded(patch.pricingExcluded);
     if (patch.displayCurrency !== undefined) clean.displayCurrency = patch.displayCurrency === 'cny' ? 'cny' : 'usd';
@@ -691,6 +812,7 @@ export class SettingsStore {
     if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
     if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
+    if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;
@@ -698,7 +820,7 @@ export class SettingsStore {
   }
 
   /** 注册表非法条目丢弃计数（设置页 UI 计数提示用）。 */
-  registryDropped(): { mcp: number; skills: number } {
+  registryDropped(): { mcp: number; skills: number; subagentRoles: number } {
     return registryDroppedCount();
   }
 
@@ -707,4 +829,3 @@ export class SettingsStore {
     writeFileSync(this.file, JSON.stringify(settings, null, 2), 'utf8');
   }
 }
-

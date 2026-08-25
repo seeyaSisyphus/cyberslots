@@ -85,12 +85,15 @@ export interface OpencodeAdapterOptions {
   unattended?: boolean;
   /** 回合活性看门狗（分钟）：连续无 SSE 事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
   turnTimeoutMin?: number;
-  /** 多根工作区的其余根目录。opencode 引擎侧无多根概念（单
-   *  directory/worktree 边界），根外访问走 external_directory 权限
-   *  审批（默认 ask）—— 这里通过会话级 permission ruleset 预放行，
-   *  免去每次访问额外目录都弹权限卡。 */
-  extraDirs?: string[];
-}
+    /** 多根工作区的其余根目录。opencode 引擎侧无多根概念（单
+     *  directory/worktree 边界），根外访问走 external_directory 权限
+     *  审批（默认 ask） 这里通过会话级 permission ruleset 预放行，
+     *  免去每次访问额外目录都弹权限卡。 */
+    extraDirs?: string[];
+    /** 全局子代理配置（OPENCODE_CONFIG_CONTENT 文本 + 指纹）；
+     *  opencode server 是共享单例，因此这是全局作用域、server 重启生效。 */
+    subagentConfig?: { content: string; key: string };
+  }
 
 /** plan 开关 → opencode agent（逐消息携带，与权限轴正交；auto/yolo 的自动应答另见 setMode/SSE 处理器）。 */
 function agentFor(plan: boolean): string {
@@ -241,7 +244,7 @@ export class OpencodeAdapter implements EngineAdapter {
   private async startInner(): Promise<{ engineSessionId: string }> {
     // （重）启动即归零并广播 —— 渲染层据此清掉可能残留的后台派生态。
     this.resetBackgroundLedger();
-    await this.host.ensure();
+    await this.host.ensure(this.opts.subagentConfig);
     this.hostExitUnsub = this.host.onExit(() => {
       if (this.disposed) return;
       // server 进程更替 = 后台 job 全灭（job 是 server 进程内 fiber，注入
@@ -523,7 +526,7 @@ export class OpencodeAdapter implements EngineAdapter {
       type: 'error',
       turnId: this.turnId,
       source: 'client',
-      message: L(`opencode 回合无响应（${min} 分钟无活动），已中止`, `opencode turn unresponsive (no activity for ${min} min) — aborted`),
+      message: L(`opencode 回合无响应（${min} 分钟无活动），已发送中断信号`, `opencode turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
     // 看门狗中止 ≠ 用户主动停止：直接 abort 不设 cancelRequested，
     // 赛马编排器可对此类瞬时错误自动重试。
@@ -535,6 +538,12 @@ export class OpencodeAdapter implements EngineAdapter {
   private onTurnWatchdogKill(): void {
     if (!this.turnDone) return;
     log.warn('engine.opencode', 'abort failed to recover the turn — restarting shared opencode server', { sessionId: this.sessionID });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L('opencode 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'opencode interrupt ineffective — engine killed (session auto-resumes on next message)'),
+    });
     this.host.stop();
   }
 

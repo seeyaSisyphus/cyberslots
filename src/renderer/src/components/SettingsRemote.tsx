@@ -1,0 +1,283 @@
+/**
+ * SettingsRemote — 设置页「远程连接」区块（docs/远程控制实施规格.md §4.9）。
+ *
+ * 订阅先于拉取（onRemoteStatus → remoteGetStatus）防缝隙丢状态；启用前检查
+ * safeStorage 可用性（fail closed）；QR 载荷由主进程生成（cyberslots-pair:v1:
+ * <base64url>），渲染层只负责 qrcode 渲染与倒计时，新码作废旧码。
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import QRCode from 'qrcode';
+
+import type { AppSettings } from '@shared/types';
+import type { RemoteStatusView } from '@shared/remote';
+import { useT } from '../i18n';
+import { rlog } from '../log/logger';
+import { BrandSpinner } from './brand';
+import { Tip } from './Tip';
+import { Section, Toggle } from './SettingsView';
+
+const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
+const BTN_GHOST_CLS = 'shrink-0 rounded-lg border border-line px-3 py-1.5 text-ui transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40';
+
+/** 连接状态点：连接中 BrandSpinner、已连绿点、离线灰点（会话状态图标统一映射）。 */
+function StatusDot({ status }: { status: RemoteStatusView }): JSX.Element {
+  if (status.enabled && !status.connected && !status.lastError) {
+    return <BrandSpinner size={13} />;
+  }
+  return <span className={`h-2 w-2 shrink-0 self-center rounded-full ${status.connected ? 'bg-ok' : 'bg-ink-faint'}`} />;
+}
+
+export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Element {
+  const t = useT();
+  const [status, setStatus] = useState<RemoteStatusView | null>(null);
+  // relayUrl 草稿：输入过程不落盘，Enter/blur 提交。
+  const [relayDraft, setRelayDraft] = useState('');
+  const draftTouched = useRef(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const qrExpiresAtRef = useRef(0);
+  const [qrCountdown, setQrCountdown] = useState(0);
+  const [secretShown, setSecretShown] = useState(false);
+  const [secretValue, setSecretValue] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    // 先订阅再拉取：订阅前的状态变更不会漏（规格 §4.9）。
+    const unsub = window.cyberslots.onRemoteStatus((s) => setStatus(s));
+    void window.cyberslots
+      .remoteGetStatus()
+      .then((s) => {
+        setStatus(s);
+        setRelayDraft((prev) => (draftTouched.current ? prev : s.relayUrl));
+      })
+      .catch(() => undefined);
+    return unsub;
+  }, []);
+
+  // QR 倒计时（10 分钟；新码作废旧码，过期自动隐藏）。
+  useEffect(() => {
+    if (!qrDataUrl) return;
+    const timer = setInterval(() => {
+      const left = Math.max(0, Math.ceil((qrExpiresAtRef.current - Date.now()) / 1000));
+      setQrCountdown(left);
+      if (left <= 0) setQrDataUrl(null);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [qrDataUrl]);
+
+  const configure = async (enabled: boolean): Promise<void> => {
+    try {
+      const next = await window.cyberslots.remoteConfigure({ enabled });
+      setStatus(next);
+      rlog.info('remote', 'configured', { enabled });
+    } catch (err) {
+      rlog.error('remote', 'configure failed', { enabled }, err);
+    }
+  };
+
+  const commitRelayUrl = (): void => {
+    const url = relayDraft.trim();
+    if (!url || url === status?.relayUrl) return;
+    void window.cyberslots
+      .remoteConfigure({ enabled: status?.enabled ?? false, relayUrl: url })
+      .then((next) => {
+        setStatus(next);
+        rlog.info('remote', 'relay url updated');
+      })
+      .catch((err) => rlog.error('remote', 'relay url update failed', undefined, err));
+  };
+
+  const generateQr = async (): Promise<void> => {
+    try {
+      const { pairingCode, expiresAt } = await window.cyberslots.remoteGeneratePairing();
+      qrExpiresAtRef.current = expiresAt;
+      setQrCountdown(Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000)));
+      const url = await QRCode.toDataURL(pairingCode, { width: 220, margin: 1 });
+      setQrDataUrl(url);
+      rlog.info('remote', 'pairing qr generated');
+    } catch (err) {
+      rlog.warn('remote', 'pairing qr failed');
+    }
+  };
+
+  const showSecret = async (): Promise<void> => {
+    try {
+      setSecretValue(await window.cyberslots.remoteGetHostSecret());
+      setSecretShown(true);
+    } catch (err) {
+      rlog.warn('remote', 'host secret read failed');
+    }
+  };
+
+  const copySecret = async (): Promise<void> => {
+    if (!secretValue) return;
+    await navigator.clipboard.writeText(secretValue).catch(() => undefined);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  /** hostSecret 轮换：显式 rotateSecret 生成新值（旧密钥立即失效），二次确认后
+   *  执行；桌面自动断开重连，用户必须同步 VPS env。 */
+  const regenerateSecret = async (): Promise<void> => {
+    if (!window.confirm(t('remoteRegenerateConfirm'))) return;
+    try {
+      const next = await window.cyberslots.remoteConfigure({ enabled: true, rotateSecret: true });
+      setStatus(next);
+      setSecretShown(false);
+      setSecretValue(null);
+      rlog.info('remote', 'host secret regenerated');
+    } catch (err) {
+      rlog.error('remote', 'host secret regenerate failed', undefined, err);
+    }
+  };
+
+  const revokeDevice = async (deviceId: string, name: string): Promise<void> => {
+    if (!window.confirm(t('remoteRevokeConfirm').replace('{name}', name))) return;
+    try {
+      setStatus(await window.cyberslots.remoteRevokeDevice(deviceId));
+      rlog.info('remote', 'device revoked');
+    } catch (err) {
+      rlog.warn('remote', 'revoke failed', { deviceId });
+    }
+  };
+
+  if (!status) {
+    return (
+      <Section title={t('settingsToolRemote')}>
+        <BrandSpinner size={14} />
+      </Section>
+    );
+  }
+
+  const relayInvalid = relayDraft.trim().length > 0 && !/^wss?:\/\/[^\s]+$/i.test(relayDraft.trim());
+  const isWs = /^ws:\/\//i.test(status.relayUrl);
+
+  return (
+    <Section title={t('settingsToolRemote')}>
+      <div className="space-y-3">
+        {/* 总开关 */}
+        <div className="flex items-center justify-between gap-4 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0">
+            <div className="text-ui font-medium">{t('remoteEnableLabel')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteEnableHint')}</div>
+          </div>
+          <Tip content={!status.safeStorageAvailable ? 'safeStorage unavailable' : undefined} disabled={status.safeStorageAvailable}>
+            <Toggle checked={status.enabled} disabled={!status.safeStorageAvailable} onChange={(v) => void configure(v)} />
+          </Tip>
+        </div>
+
+        {/* 中继地址 + 连接状态 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="mb-1.5 flex items-baseline gap-2 text-ui font-medium">
+            <StatusDot status={status} />
+            <span>
+              {!status.enabled
+                ? t('remoteStatusOffline')
+                : status.connected
+                  ? t('remoteStatusConnected')
+                  : `${t('remoteStatusConnecting')}${status.reconnectAttempt > 1 ? ` (#${status.reconnectAttempt})` : ''}`}
+            </span>
+          </div>
+          <input
+            value={relayDraft}
+            onChange={(e) => {
+              draftTouched.current = true;
+              setRelayDraft(e.target.value);
+            }}
+            onBlur={commitRelayUrl}
+            onKeyDown={(e) => e.key === 'Enter' && commitRelayUrl()}
+            placeholder="wss://relay.example.com/ws"
+            className={`${INPUT_CLS} w-full font-mono text-[12px]`}
+            spellCheck={false}
+          />
+          <div className="mt-1 text-[11px] text-ink-faint">{t('remoteRelayUrlHint')}</div>
+          {(relayInvalid || isWs) && <div className="mt-1 text-[11px] text-warn">{t('remoteRelayUrlHint')}</div>}
+          {status.lastError && <div className="mt-1 truncate text-[11px] text-err">{status.lastError}</div>}
+        </div>
+
+        {/* Host Secret */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('remoteHostSecret')}</div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteHostSecretHint')}</div>
+          <div className="mt-2 flex items-center gap-2">
+            <input
+              readOnly
+              value={secretShown && secretValue ? secretValue : '••••••••••••••••••••••••'}
+              className={`${INPUT_CLS} min-w-0 flex-1 font-mono text-[12px]`}
+              spellCheck={false}
+            />
+            {secretShown ? (
+              <>
+                <button onClick={() => void copySecret()} className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
+                  {copied ? t('remoteCopyOk') : t('remoteCopy')}
+                </button>
+                <button onClick={() => void regenerateSecret()} className={BTN_GHOST_CLS}>
+                  {t('remoteRegenerateSecret')}
+                </button>
+              </>
+            ) : (
+              <button onClick={() => void showSecret()} disabled={!status.hostId || !status.hostSecretPresent} className={BTN_GHOST_CLS}>
+                {t('remoteShowSecret')}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 配对二维码 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="text-ui font-medium">{t('remoteGenerateQr')}</div>
+              <div className="mt-0.5 truncate text-[11.5px] text-ink-faint">
+                {qrDataUrl ? t('remoteQrExpires').replace('{s}', String(qrCountdown)) : t('settingsToolRemoteHint')}
+              </div>
+            </div>
+            <button
+              onClick={() => void generateQr()}
+              disabled={!status.enabled}
+              className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {t('remoteGenerateQr')}
+            </button>
+          </div>
+          {qrDataUrl && (
+            <div className="mt-3 flex w-fit justify-center rounded-lg bg-white p-2" style={{ width: 236 }}>
+              <img src={qrDataUrl} alt="pairing QR" width={220} height={220} />
+            </div>
+          )}
+        </div>
+
+        {/* 已配对设备 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('remoteDevices')}</div>
+          {status.devices.length === 0 ? (
+            <div className="mt-2 text-[11.5px] text-ink-faint">{t('remoteNoDevices')}</div>
+          ) : (
+            <ul className="mt-2 divide-y divide-line">
+              {status.devices.map((d) => (
+                <li key={d.deviceId} className="flex items-baseline gap-3 py-2">
+                  <span className={`h-1.5 w-1.5 shrink-0 self-center rounded-full ${Date.now() - d.lastSeenAt < 120_000 ? 'bg-ok' : 'bg-ink-faint'}`} />
+                  <span className="min-w-0 flex-1 truncate text-ui leading-[19px]">{d.deviceName}</span>
+                  <span className="shrink-0 text-[11px] text-ink-faint leading-[19px]">
+                    {t('remoteLastSeen')} {new Date(d.lastSeenAt).toLocaleString()}
+                  </span>
+                  <button
+                    onClick={() => void revokeDevice(d.deviceId, d.deviceName)}
+                    className="shrink-0 self-center rounded-lg border border-line px-2 py-1 text-[11px] leading-[17px] text-err transition hover:bg-bg-hover"
+                  >
+                    {t('remoteRevoke')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {/* closeBehavior=quit 提醒：关窗即退出，远程不可用 */}
+        {status.enabled && settings.closeBehavior === 'quit' && (
+          <div className="rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-[12px] text-warn">{t('remoteQuitWarn')}</div>
+        )}
+      </div>
+    </Section>
+  );
+}

@@ -154,6 +154,10 @@ export function registerIpc(
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
   );
+  handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
+    sessions.setSubagentModel(sessionId, engine, slug, model),
+  );
+
   handle(IPC.sessionSetEffort, (_e, sessionId: string, effort: string | null) =>
     sessions.setEffort(sessionId, effort),
   );
@@ -262,6 +266,8 @@ export function registerIpc(
   handle(IPC.settingsSet, (_e, patch: Partial<AppSettings>) => {
     const next = settings.set(patch);
     setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
+      if (patch.subagentRoles !== undefined) sessions.refreshSubagentRoles();
+
     if (patch.userPricing !== undefined) setUserPricing(next.userPricing);
     if (patch.pricingExcluded !== undefined) setPricingExcluded(next.pricingExcluded);
     pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）

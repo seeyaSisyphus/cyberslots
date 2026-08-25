@@ -160,11 +160,13 @@ export interface OmpAdapterOptions {
   /** ACP newSession/resume/fork 的 MCP 服务器注册（browser use 工具服务；
    *  缺省 = []。仅在 settings.browserUse 开时由 SessionManager 注入）。 */
   mcpServers?: McpServer[];
-  /** 会话 system prompt 追加内容 → `omp acp --append-system-prompt`
-   *  （browser/computer MCP 工具使用提示；本适配器每会话一个进程，
-   *  进程级 flag 即会话级，resume 也重新生效）。空 = 不注入。 */
-  systemPrompt?: string;
-}
+    /** 额外 config overlay 文件（--config；子代理模型覆盖等）。 */
+    configFiles?: string[];
+    /** 会话 system prompt 追加内容  `omp acp --append-system-prompt`
+     *  （browser/computer MCP 工具使用提示；本适配器每会话一个进程，
+     *  进程级 flag 即会话级，resume 也重新生效）。空 = 不注入。 */
+    systemPrompt?: string;
+  }
 
 interface PendingPermission {
   resolve: (r: RequestPermissionResponse) => void;
@@ -292,7 +294,9 @@ export class OmpAdapter implements EngineAdapter {
    *  多根走可重复 --add-dir（omp 原生 multi-root；进程级即会话级 —
    *  本适配器每会话一个 omp 进程）。 */
   private buildSpawnArgs(): string[] {
-    const args = ['acp', ...approvalArgs(this.mode)];
+    const args: string[] = [];
+    for (const f of this.opts.configFiles ?? []) args.push('--config', f);
+    args.push('acp', ...approvalArgs(this.mode));
     if (this.currentModelId) args.push('--model', this.currentModelId);
     if (this.opts.thinking) args.push('--thinking', this.opts.thinking);
     if (this.opts.tools?.length) args.push('--tools', this.opts.tools.join(','));
@@ -641,7 +645,7 @@ export class OmpAdapter implements EngineAdapter {
       type: 'error',
       turnId: this.turnId,
       source: 'client',
-      message: L(`omp 回合无响应（${min} 分钟无活动），已中止`, `omp turn unresponsive (no activity for ${min} min) — aborted`),
+      message: L(`omp 回合无响应（${min} 分钟无活动），已发送中断信号`, `omp turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
     void this.cancel().catch(() => undefined);
   }
@@ -649,6 +653,12 @@ export class OmpAdapter implements EngineAdapter {
   private onTurnWatchdogKill(): void {
     if (!this.promptActive || !this.child) return;
     log.warn('engine.omp', 'cancel failed to recover the turn — killing engine tree', { pid: this.child.pid });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L('omp 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'omp interrupt ineffective — engine killed (session auto-resumes on next message)'),
+    });
     this.watchdogKilling = true;
     killEngineTree(this.child);
   }
@@ -1259,8 +1269,9 @@ export class OmpAdapter implements EngineAdapter {
 
   // ------------------------------------------------------ ACP elicitation
 
-  /** 缓存 omp `local://<slug>-plan.md` 制品：write 入参有全文；结果回执
-   *  带真实文件路径（后续经 edit 增补时读盘拿最新全文）。 */
+  /** 缓存 omp `local://<slug>-plan.md` 制品：write 入参有全文；edit 增补不回传
+   *  content，但回执 details.newText 是增补后的完整终稿（patch.ts:1992），一并
+   *  缓存；结果回执 details.resolvedPath / details.path 带真实文件路径（读盘兜底）。 */
   private capturePlanArtifact(u: Record<string, unknown>, content: ToolCallContent | undefined): void {
     const rawIn = u.rawInput as { path?: unknown; content?: unknown } | undefined;
     const virtualPath = typeof rawIn?.path === 'string' && rawIn.path.startsWith('local://') ? rawIn.path : undefined;
@@ -1271,9 +1282,14 @@ export class OmpAdapter implements EngineAdapter {
     if (!key) return;
     const entry = this.planArtifacts.get(key) ?? {};
     const rawContent = typeof rawIn?.content === 'string' ? rawIn.content : '';
+    // edit 回执的 newText 是整文件最新全文（非 diff 片段），与 write 入参同待遇。
+    const rawOut = u.rawOutput as { details?: { newText?: unknown } } | undefined;
+    const editedContent = typeof rawOut?.details?.newText === 'string' ? rawOut.details.newText : '';
     // 迟到 update 可能带 partialArgs 片段 —— 只在首次写入或新文本更长时覆盖。
-    if (rawContent.trim() && (!entry.content || rawContent.length >= entry.content.length)) {
-      entry.content = rawContent;
+    for (const candidate of [rawContent, editedContent]) {
+      if (candidate.trim() && (!entry.content || candidate.length >= entry.content.length)) {
+        entry.content = candidate;
+      }
     }
     if (fsPath) entry.fsPath = fsPath;
     this.planArtifacts.set(key, entry);
@@ -1330,13 +1346,19 @@ export class OmpAdapter implements EngineAdapter {
           }));
 
     const requestId = randomUUID();
+    // 全文恢复链（磁盘 → 缓存终稿）都失败时，审批卡只剩 elicitation 自带的
+    // 前 12 行摘要 —— 显式标注降级，避免用户把残缺预览当成完整计划静默批准。
+    let body: string | undefined = planBody ?? (p.message || undefined);
+    if (isPlanApproval && !planBody && body) {
+      body = `${body}\n\n${L('（以上为摘要预览，可能不完整——全文以计划文件为准）', '(Summary preview only and may be truncated — see the plan file for the full text)')}`;
+    }
     this.emit({
       type: 'permission.request',
       turnId: this.turnId,
       requestId,
       isQuestion: false,
       title: isPlanApproval ? L('批准计划并开始执行？', 'Approve the plan and start executing?') : p.message,
-      body: planBody ?? (p.message || undefined),
+      body,
       planReview: isPlanApproval,
       options,
     });
@@ -1349,12 +1371,19 @@ export class OmpAdapter implements EngineAdapter {
 
   /** 从已缓存的计划 write 入参 / omp 会话 local 目录读计划全文。 */
   private async planBodyForSlug(slug: string): Promise<string | undefined> {
-    const wanted = `local://${slug}-plan.md`;
+    // omp 的 slug 会剥掉 title 尾缀 -plan 再拼 -plan.md（approved-plan.ts
+    // planSlugFromSupplied），故审批消息里的 title 本身可能已带 -plan ——
+    // 两个候选名都试，避免 auth-plan → auth-plan-plan.md 空指。
+    const basenames = [`${slug}-plan.md`];
+    const stripped = slug.replace(/-plan$/i, '');
+    if (stripped && stripped !== slug) basenames.push(`${stripped}-plan.md`);
+    const wantedSet = new Set(basenames.map((b) => b.toLowerCase()));
     const entry =
-      this.planArtifacts.get(wanted) ??
-      [...this.planArtifacts.entries()].find(([url]) => planArtifactBasename(url).toLowerCase() === `${slug}-plan.md`.toLowerCase())?.[1];
+      this.planArtifacts.get(`local://${slug}-plan.md`) ??
+      [...this.planArtifacts.entries()].find(([url]) => wantedSet.has(planArtifactBasename(url).toLowerCase()))?.[1];
     if (!entry) return undefined;
-    if (entry.fsPath) {
+    // 防御：历史缓存/异常回执里混入的 scheme:// 伪路径不进 readFile。
+    if (entry.fsPath && looksLikeFsPath(entry.fsPath)) {
       try {
         const text = await readFile(stripHashSuffix(entry.fsPath), 'utf8');
         if (text.trim()) return text;
@@ -1423,19 +1452,29 @@ function stripHashSuffix(p: string): string {
   return p.split(/[#?]/)[0] ?? p;
 }
 
+/** 真实文件系统路径绝不带 scheme://（omp 同款规则）——edit 回执正文
+ *  「Updated local://x-plan.md」里的是用户入参虚拟路径，不是磁盘路径。 */
+function looksLikeFsPath(v: unknown): v is string {
+  return typeof v === 'string' && !!v.trim() && !/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(v.trim());
+}
+
 /** 从工具结果回执里解析 omp local 制品的真实文件路径（正文/rawOutput 两路）。 */
 function extractPlanFsPath(u: Record<string, unknown>, content: ToolCallContent | undefined): string | undefined {
-  const rawOut = u.rawOutput as { resolvedPath?: unknown; details?: { resolvedPath?: unknown } } | undefined;
-  const fromRaw = rawOut?.resolvedPath ?? rawOut?.details?.resolvedPath;
-  if (typeof fromRaw === 'string' && fromRaw.trim()) return stripHashSuffix(fromRaw.trim());
+  // write 回执 details.resolvedPath；edit（patch）回执 details.path（patch.ts:1984，
+  // 恒为解析后的绝对路径）——两条通道都接住，fsPath 才不会在「write 骨架 + edit
+  // 增补」流程里缺失或被回执正文的 local:// 虚拟路径污染。
+  const rawOut = u.rawOutput as { resolvedPath?: unknown; details?: { resolvedPath?: unknown; path?: unknown } } | undefined;
+  const fromRaw = rawOut?.resolvedPath ?? rawOut?.details?.resolvedPath ?? rawOut?.details?.path;
+  if (looksLikeFsPath(fromRaw)) return stripHashSuffix(fromRaw.trim());
   const text = content?.text;
   if (!text) return undefined;
   const bracket = /^\[([A-Za-z]:[^\]\n]+\.md)(?:#[^\]]*)?\]/m.exec(text);
   if (bracket?.[1]) return stripHashSuffix(bracket[1]);
   const wrote = /Successfully wrote [\d,]+ bytes? to ([^\r\n]+\.md)/.exec(text);
-  if (wrote?.[1]) return stripHashSuffix(wrote[1]);
+  if (wrote?.[1] && looksLikeFsPath(wrote[1])) return stripHashSuffix(wrote[1]);
   const updated = /Updated ([^\r\n]+\.md)$/m.exec(text);
-  return updated?.[1] ? stripHashSuffix(updated[1]) : undefined;
+  if (updated?.[1] && looksLikeFsPath(updated[1])) return stripHashSuffix(updated[1]);
+  return undefined;
 }
 
 /** 无人值守自动应答值：计划审批恒选 Approve and execute；其余选默认/首项。 */

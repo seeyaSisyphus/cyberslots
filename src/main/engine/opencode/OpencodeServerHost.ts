@@ -37,6 +37,9 @@ export class OpencodeServerHost {
   private catalogCache: { gen: number; catalog: OpencodeCatalog } | undefined;
   private readonly exitListeners = new Set<() => void>();
   private readonly stderrTail: string[] = [];
+  /** 当前/期望的 OPENCODE_CONFIG_CONTENT（全局作用域；key=JSON 指纹）。 */
+  private subagentConfig: { content: string; key: string } | undefined;
+  private runningSubagentKey = '';
 
   get running(): boolean {
     return !!this.child && !!this.baseUrl;
@@ -65,8 +68,13 @@ export class OpencodeServerHost {
     return () => this.exitListeners.delete(fn);
   }
 
-  /** 确保 server 在跑，返回 baseUrl（幂等；并发调用汇合到同一次启动）。 */
-  ensure(): Promise<string> {
+  /** 确保 server 在跑，返回 baseUrl（幂等；并发调用汇合到同一次启动）。
+   *  全局子代理配置指纹变化时，先重启共享 server（会话服务端持久化，无损）。 */
+  ensure(subagentConfig?: { content: string; key: string }): Promise<string> {
+    if (subagentConfig) this.subagentConfig = subagentConfig;
+    if (this.child && this.baseUrl && this.runningSubagentKey !== (this.subagentConfig?.key ?? '')) {
+      this.stop();
+    }
     if (this.child && this.baseUrl) return Promise.resolve(this.baseUrl);
     if (this.starting) return this.starting;
     this.starting = this.start().finally(() => {
@@ -86,9 +94,15 @@ export class OpencodeServerHost {
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, OPENCODE_SERVER_PASSWORD: this.password, OPENCODE_EXPERIMENTAL_PLAN_MODE: '1' },
+        env: {
+          ...process.env,
+          OPENCODE_SERVER_PASSWORD: this.password,
+          OPENCODE_EXPERIMENTAL_PLAN_MODE: '1',
+          ...(this.subagentConfig?.content ? { OPENCODE_CONFIG_CONTENT: this.subagentConfig.content } : {}),
+        },
     });
     this.child = child;
+      this.runningSubagentKey = this.subagentConfig?.key ?? '';
     this.stderrTail.length = 0;
     log.info('host.opencode', 'serve spawned', { command: spec.command, port, pid: child.pid });
 
@@ -194,6 +208,8 @@ export class OpencodeServerHost {
     const child = this.child;
     this.child = undefined;
     this.baseUrl = '';
+      this.runningSubagentKey = '';
+
     this.generation++;
     if (child) {
       killEngineTree(child);

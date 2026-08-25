@@ -107,6 +107,9 @@ export class KapServerHost {
   private generation = 0;
   private starting: Promise<KapServerInfo> | undefined;
   private readonly stderrTail: string[] = [];
+  /** kimi 统一子代理模型配置（全局作用域）。 */
+  private secondaryModel: { key: string; payload: Record<string, unknown> } | undefined;
+  private runningSecondaryKey = '';
 
   /** 启动检测缓存（app ready 后跑一次；设置页/日志展示）。 */
   private detection: KapDetection | undefined;
@@ -134,9 +137,15 @@ export class KapServerHost {
   }
 
   /** 确保 server 可用（幂等；并发汇合）。home 变化（路由镜像开关）时换代重启。 */
-  ensure(explicitHome?: string): Promise<KapServerInfo> {
+  ensure(explicitHome?: string, secondaryModel?: { key: string; payload: Record<string, unknown> }): Promise<KapServerInfo> {
     const home = kimiHomeOf(explicitHome);
+    if (secondaryModel) this.secondaryModel = secondaryModel;
     if (this.info && this.homeKey === home) {
+      // 配置指纹变化且是自有进程：重启换 env 并重新 PATCH；外部实例绝不改写。
+      if (!this.external && this.runningSecondaryKey !== (this.secondaryModel?.key ?? '')) this.stop();
+      else if (this.external && this.secondaryModel && this.runningSecondaryKey !== this.secondaryModel.key) {
+        log.warn('host.kap', 'external kimi web adopted  unified subagent model not applied (restart without external instance)');
+      }
       // 外来实例可能随时被用户 Ctrl+C — 轻量确认后返回。
       return this.confirmAlive().then((ok) => {
         if (ok && this.info) return this.info;
@@ -178,7 +187,11 @@ export class KapServerHost {
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: kimiSpawnEnv(explicitOrUndefined(home)),
+        env: (() => {
+          const env = kimiSpawnEnv(explicitOrUndefined(home));
+          if (this.secondaryModel) env.KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = '1';
+          return env;
+        })(),
     });
     this.child = child;
     this.external = false;
@@ -246,6 +259,9 @@ export class KapServerHost {
     this.generation++;
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
+      this.runningSecondaryKey = this.secondaryModel?.key ?? '';
+      if (this.secondaryModel) await this.patchSecondaryModel(this.info);
+
     log.info('host.kap', 'kimi web ready', { origin, external: this.external });
     return this.info;
   }
@@ -268,9 +284,36 @@ export class KapServerHost {
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
     this.external = true;
+      this.runningSecondaryKey = '';
+
+      if (this.secondaryModel) {
+        log.warn('host.kap', 'adopted external kimi web — secondary model config NOT applied', { origin });
+      }
+
     this.child = undefined;
     log.info('host.kap', 'adopted external kimi web', { origin });
     return this.info;
+  }
+
+  /** POST /api/v1/config 写 [secondary_model]；外部实例不写。 */
+  private async patchSecondaryModel(info: KapServerInfo): Promise<void> {
+    if (this.external || !this.secondaryModel) return;
+    try {
+      const res = await fetch(`${info.origin}/api/v1/config`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${info.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ secondary_model: this.secondaryModel.payload }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      const body = (await res.json()) as { code?: number; msg?: string };
+      if (!res.ok || body.code !== 0) {
+        log.warn('host.kap', 'secondary model PATCH rejected', { status: res.status, code: body.code, msg: body.msg });
+      } else {
+        log.info('host.kap', 'secondary model PATCH applied', { key: this.secondaryModel.key });
+      }
+    } catch (err) {
+      log.warn('host.kap', 'secondary model PATCH failed', { detail: err instanceof Error ? err.message : String(err) });
+    }
   }
 
   private async waitHealthy(origin: string): Promise<void> {
@@ -292,6 +335,8 @@ export class KapServerHost {
     this.info = undefined;
     this.homeKey = '';
     this.external = false;
+      this.runningSecondaryKey = '';
+
     this.generation++;
   }
 

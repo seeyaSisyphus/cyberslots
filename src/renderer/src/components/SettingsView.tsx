@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Tip } from './Tip';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
@@ -27,13 +27,15 @@ import { useEscClose } from '../hooks/useEscClose';
 import { createPortal } from 'react-dom';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
+import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { VisionSection } from './SettingsVision';
 import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
+import { RemoteSection } from './SettingsRemote';
 
 type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'tool-pet' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -63,6 +65,7 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
   { id: 'tool-title', key: 'settingsToolTitle', icon: <Sparkles size={15} />, hintKey: 'settingsToolTitleHint' },
+  { id: 'tool-remote', key: 'settingsToolRemote', icon: <Smartphone size={15} />, hintKey: 'settingsToolRemoteHint' },
 ];
 
 /** 透明 1px 拖影 — 隐藏系统默认的半透明行快照（拖拽重排的视觉反馈
@@ -586,6 +589,8 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
       return <SkillsSection settings={settings} commit={commit} />;
     case 'tool-title':
       return <TitleGenSection settings={settings} commit={commit} />;
+    case 'tool-remote':
+      return <RemoteSection settings={settings} />;
   }
 }
 
@@ -2511,6 +2516,11 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
       {/* 本程序侧每引擎新会话默认（模型/思考深度）— antigravity 分支已提前返回，
        *  其默认模型在账号专页设置。 */}
       <EngineDefaultsCard engine={engine} />
+        {engine === 'claude' && <SubagentRolesCard engine={engine} />}
+        {engine === 'opencode' && <SubagentRolesCard engine={engine} />}
+        {engine === 'codex' && <SubagentRolesCard engine={engine} />}
+        {engine === 'omp' && <SubagentRolesCard engine={engine} />}
+        {engine === 'kimi' && <KimiSubagentCard />}
 
       {!snap ? (
         <div className="flex flex-col items-center gap-2 py-8 text-ui text-ink-faint">

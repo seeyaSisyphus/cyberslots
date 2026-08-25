@@ -133,6 +133,17 @@ export function claudeSupportsGoalCommand(explicitEntry?: string): boolean {
   return maj > 2 || (maj === 2 && min >= 1);
 }
 
+/** --forward-subagent-text 版本门：项目以 2.1.220 校对，2.1.197 实测报
+ *  unknown option。未知版本保守放行（保持既有行为），已知旧版本剥掉 flag
+ *  让老 CLI 仍可正常对话（子代理过程流退化为仅 tool_result/终态）。 */
+export function claudeSupportsForwardSubagentText(explicitEntry?: string): boolean {
+  const v = probeVersion(explicitEntry);
+  if (!v) return true;
+  const [maj = 0, min = 0, patch = 0] = v.split('.').map((p) => Number(p) || 0);
+  return maj > 2 || (maj === 2 && (min > 1 || (min === 1 && patch >= 220)));
+}
+
+
 let versionProbe: Promise<string | undefined> | undefined;
 function probeVersionAsync(explicitEntry?: string): Promise<string | undefined> {
   const entryKey = explicitEntry?.trim() || '';
@@ -235,7 +246,7 @@ function pickEnv(env: Record<string, string | undefined>, key: string): string |
 let claudeEnvCache: { mtimeMs: number; env: Record<string, string | undefined> } | undefined;
 
 /** 读 ~/.claude/settings.json 的 env 段（settings env 覆盖进程环境变量，与 CLI 自身生效顺序一致）。 */
-function readClaudeEnv(): Record<string, string | undefined> {
+export function readClaudeEnv(): Record<string, string | undefined> {
   let settingsEnv: Record<string, string | undefined> = {};
   try {
     const file = join(homedir(), '.claude', 'settings.json');

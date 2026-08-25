@@ -36,8 +36,9 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode } from '@shared/types';
+import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode, SubagentRole } from '@shared/types';
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
+import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -437,7 +438,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       const idx = available.indexOf(current);
       const next =
         idx >= 0 ? available[(idx + dir + available.length) % available.length]! : available[dir === 1 ? 0 : available.length - 1]!;
-      if (next !== current) void s.setModel(next);
+      if (next !== current) void s.setModel(next, sessionId);
     };
 
     const cycleEffort = (dir: 1 | -1): void => {
@@ -1549,7 +1550,7 @@ function EngineBadge({
             );
           })}
         </Dropdown>
-      )}
+        )}
     </div>
   );
 }
@@ -1770,6 +1771,18 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
     return st === 'running' || st === 'awaiting';
   });
   const setModel = useChatStore((s) => s.setModel);
+    const setSubagentModel = useChatStore((s) => s.setSubagentModel);
+    const saveSettings = useChatStore((s) => s.saveSettings);
+    const kimiUnified = useChatStore((s) => s.settings?.kimiSubagentModel);
+    const subagentEngine = meta?.engine;
+    const subagentRoles = useChatStore((s): SubagentRole[] | undefined => (subagentEngine ? s.settings?.subagentRoles?.[subagentEngine] : undefined));
+    const subagentUi = useChatStore((s) => s.ui[sessionId]?.subagents);
+    const subagentRows = useMemo(() => {
+      const cap = subagentCapability(subagentEngine);
+      const overrides = subagentEngine && meta && cap?.scope !== 'global' ? (meta.subagentOverrides?.[subagentEngine] ?? {}) : {};
+      return (subagentRoles ?? []).map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
+    }, [subagentRoles, meta, subagentEngine]);
+
   const catalog = useChatStore((s) => s.codexCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
@@ -1858,6 +1871,9 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
   }, [isOmp, ompCatalog, available]);
 
   const [open, setOpen] = useState(false);
+    const [subagentView, setSubagentView] = useState(false);
+    const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+
   const btnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
   if (!current && !available.length) {
@@ -1883,13 +1899,22 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
   const labelFor = (id: string): string =>
     modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, dshCatalog, claudeLabels, lang });
   const activeId = current || available[0]!;
+    const subagentCap = subagentCapability(meta?.engine);
+    const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
+    const kimiUnifiedVisible = subagentCap?.level === 'unified';
+    const subagentSpecificCount = subagentRows.filter((r) => r.effective !== 'inherit').length;
+    const subagentPending = subagentUi?.pendingKey !== undefined;
+    const subagentConflict = subagentUi?.conflictActive === true && !!subagentUi?.conflictEnv;
+
 
   const pick = (id: string): void => {
     // 运行中切换模型 → 弹出生效说明（选当前模型不算切换，不弹）
     if (effectBusy && id !== activeId) {
       useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model');
     }
-    void setModel(id);
+    // 显式带 sessionId — sidechat 面板复用本选择器时主会话才是
+    // activeSessionId，缺省会把模型切到主会话、分支收不到。
+    void setModel(id, sessionId);
     // 换模型后若已显式选过的思考深度不在新模型支持列表里，重置为其
     // 默认档；未显式选过则继续跟随 codex 默认解析（不写入覆盖值）。
     const cur = useChatStore.getState().efforts[sessionId];
@@ -1917,6 +1942,23 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
     }
   };
 
+    /** Esc 分级退出：展开项 → 二级视图 → 关闭菜单；遮罩点击整单关闭。 */
+    const closeMenu = (): void => {
+      if (expandedSlug) setExpandedSlug(null);
+      else if (subagentView) setSubagentView(false);
+      else setOpen(false);
+    };
+      const claudeSubagentOptions: string[] =
+        meta?.engine === 'claude'
+          ? [
+              ...(uiModels?.available?.length
+                ? CLAUDE_SUBAGENT_MODEL_SLUGS.filter((m) => uiModels.available.includes(m))
+                : [...CLAUDE_SUBAGENT_MODEL_SLUGS]),
+              ...(uiModels?.available?.includes('custom') ? ['custom'] : []),
+            ]
+          : available.filter((m) => m !== 'default');
+      const subagentOptions = claudeSubagentOptions;
+
   /** omp 引擎：模型按 provider 分组（保持 available 顺序），其余引擎返回 null 走平铺。
    *  provider 标题优先 OMP_PROVIDER_LABELS，回落 catalog.providerName ?? provider。 */
   const ompGroupLabel = (pid: string): string => {
@@ -1943,60 +1985,139 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
         <ChevronDown size={12} className="shrink-0" />
         </button>
       </>
-      {menuOpen && (
-        <Dropdown onClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
-          {(() => {
-            // 单模型行的渲染（omp 分组与平铺共用）。
-            const modelRow = (m: string): JSX.Element => {
-              const entry = entryOf(m);
-              const oEntry = ompEntryOf(m);
-              return (
-                <DropdownItem
-                  key={m}
-                  active={m === activeId}
-                  onClick={() => {
-                    setOpen(false);
-                    pick(m);
-                  }}
-                >
-                  <span className="flex min-w-44 items-center gap-2">
-                    <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
-                    {entry && (
-                      <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
-                        {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
-                        {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                      </span>
-                    )}
-                    {!entry && oEntry?.contextWindow ? (
-                      <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
-                    ) : null}
-                  </span>
+        {menuOpen && (
+          <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
+            {subagentView ? (
+              <div className="min-w-60 max-h-80 overflow-y-auto py-1">
+                <DropdownItem active={false} onClick={() => { setSubagentView(false); setExpandedSlug(null); }}>
+                  <span className="flex items-center gap-2 text-ink-soft">{t('subagentBackToMain')}</span>
                 </DropdownItem>
-              );
-            };
-            // omp 引擎：按 provider 分组，每组带标题（provider 友好名）。
-            if (ompGroups) {
-              return [...ompGroups.entries()].map(([pid, slugs]) => (
-                <div key={pid}>
-                  <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                    {ompGroupLabel(pid)}
+                {subagentConflict && (
+                  <div className="mx-3 my-1 rounded-md bg-warn/10 px-2 py-1.5 text-[10.5px] leading-4 text-warn">
+                    {t('subagentEnvConflict', { env: String(subagentUi?.conflictEnv ?? '') })}
                   </div>
-                  {slugs.map(modelRow)}
-                </div>
-              ));
-            }
-            // 其余引擎：平铺列表。
-            return available.map(modelRow);
-          })()}
-          {/* omp 目录未就绪 / 引擎尚未推送 models.update → 列表尾部加载行（当前模型仍可选，全量选项稍后补齐）*/}
-          {ompLoading && (
-            <div className="flex items-center gap-2 px-3 py-2 text-[11px] text-ink-faint">
-              <BrandSpinner size={12} />
-              <span>{t('ocModelLoading')}</span>
-            </div>
-          )}
-        </Dropdown>
-      )}
+                )}
+                {kimiUnifiedVisible && (
+                  <div className="px-1 py-1">
+                    <div className="px-3 py-1.5">
+                      <span className="text-ui font-medium text-ink">{t('subagentModels')}</span>
+                      <span className="mt-0.5 block text-[10px] text-ink-faint">{t('kimiSubagentCardHint')}</span>
+                    </div>
+                    <DropdownItem active={(kimiUnified?.model ?? 'inherit') === 'inherit'} onClick={() => void saveSettings({ kimiSubagentModel: { model: 'inherit', force: false } })}>
+                      <span className="pl-6">{t('subagentFollowMain')}</span>
+                    </DropdownItem>
+                    {kimiModels.map((m) => (
+                      <DropdownItem key={m.alias} active={kimiUnified?.model === m.alias} onClick={() => void saveSettings({ kimiSubagentModel: { model: m.alias, force: false } })}>
+                        <span className="pl-6">{m.alias}</span>
+                      </DropdownItem>
+                    ))}
+                    <label className="mt-1 flex items-center gap-2 border-t border-line px-3 py-1.5">
+                      <input type="checkbox" disabled={(kimiUnified?.model ?? 'inherit') === 'inherit'} checked={kimiUnified?.force === true} onChange={(e) => void saveSettings({ kimiSubagentModel: { model: kimiUnified?.model ?? 'inherit', force: e.target.checked } })} />
+                      <span className="text-[11px] text-ink-soft">{t('kimiSubagentForce')}</span>
+                    </label>
+                  </div>
+                )}
+                {!kimiUnifiedVisible && subagentRows.map((row) => {
+                  const expanded = expandedSlug === row.slug;
+                  const value = row.effective === 'inherit' ? t('subagentFollowMain') : labelFor(row.effective);
+                  return (
+                    <div key={row.slug}>
+                      <button
+                        disabled={subagentConflict}
+                        onClick={() => setExpandedSlug(expanded ? null : row.slug)}
+                        className="block w-full px-3 py-1.5 text-left transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-50"
+                      >
+                        <span className="flex items-center gap-2">
+                          <span className="w-4 shrink-0 text-center text-[12px]">{row.icon ?? ''}</span>
+                          <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{row.displayName}</span>
+                          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-soft">
+                            {value}{subagentPending && row.effective !== 'inherit' ? ' ' + t('subagentPending') : ''}
+                          </span>
+                          {expanded ? <ChevronDown size={12} className="shrink-0 text-ink-faint" /> : <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
+                        </span>
+                        <span className="mt-0.5 block truncate pl-6 text-[10px] text-ink-faint">{row.description}</span>
+                      </button>
+                      {expanded && !subagentConflict && (
+                        <div className="pb-1">
+                          {subagentOptions.map((m) => (
+                            <DropdownItem key={m} active={m === row.effective} onClick={() => { if (m !== row.effective) void setSubagentModel(sessionId, row.slug, m); setExpandedSlug(null); }}>
+                              <span className="pl-6">{m === 'inherit' ? t('subagentFollowMain') : labelFor(m)}</span>
+                            </DropdownItem>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+                <div className="mt-1 border-t border-line px-3 pt-1.5 text-[10px] leading-4 text-ink-faint">{t('subagentBuiltinNote')}</div>
+                <DropdownItem active={false} onClick={() => { useChatStore.setState({ settingsOpen: true }); setOpen(false); setSubagentView(false); }}>
+                  <span className="text-ink-soft">{t('subagentManageSettings')}</span>
+                </DropdownItem>
+              </div>
+            ) : (
+              <>
+                {(() => {
+                  const modelRow = (m: string): JSX.Element => {
+                    const entry = entryOf(m);
+                    const oEntry = ompEntryOf(m);
+                    return (
+                      <DropdownItem
+                        key={m}
+                        active={m === activeId}
+                        onClick={() => {
+                          setOpen(false);
+                          pick(m);
+                        }}
+                      >
+                        <span className="flex min-w-44 items-center gap-2">
+                          <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
+                          {entry && (
+                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
+                              {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
+                              {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
+                            </span>
+                          )}
+                          {!entry && oEntry?.contextWindow ? (
+                            <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
+                          ) : null}
+                        </span>
+                      </DropdownItem>
+                    );
+                  };
+                  if (ompGroups) {
+                    return [...ompGroups.entries()].map(([pid, slugs]) => (
+                      <div key={pid}>
+                        <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                          {ompGroupLabel(pid)}
+                        </div>
+                        {slugs.map(modelRow)}
+                      </div>
+                    ));
+                  }
+                  return available.map(modelRow);
+                })()}
+                {(subagentEntryVisible || kimiUnifiedVisible) && (
+                  <>
+                    <div className="my-1 border-t border-line" />
+                    <DropdownItem active={false} onClick={() => { setSubagentView(true); setExpandedSlug(null); }}>
+                      <span className="flex min-w-44 items-center gap-2">
+                        <span className="min-w-0 flex-1 truncate">{t('subagentModels')}</span>
+                        <span className="shrink-0 rounded bg-bg-hover px-1.5 text-[10px] text-ink-faint">{kimiUnifiedVisible ? ((kimiUnified?.model ?? 'inherit') === 'inherit' ? '0' : '1') + '/1' : subagentSpecificCount + '/' + subagentRows.length}</span>
+                        {subagentPending && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />}
+                      </span>
+                    </DropdownItem>
+                  </>
+                )}
+              </>
+            )}
+            {ompLoading && (
+              <div className="flex items-center gap-2 px-3 py-2 text-[11px] text-ink-faint">
+                <BrandSpinner size={12} />
+                <span>{t('ocModelLoading')}</span>
+              </div>
+            )}
+          </Dropdown>
+        )}
     </div>
   );
 }
@@ -2488,6 +2609,12 @@ function fmtTokens(n: number): string {
 
 // ------------------------------------------------------------------ goal
 
+/** GoalBar 计时锚点台账（模块级，按 sessionId）—— 引擎只在结算点（回合边界/
+ *  goal 工具调用）推 timeUsedSeconds，两次推送间本地墙钟外推。放模块级而非
+ *  组件 ref：切会话回来组件重挂载时 ref 归零、基线被重置成最后一次快照旧值，
+ *  长回合（引擎中途不推送）表现为计时回跳「超过 N 分钟显示不出来」。 */
+const goalClockLedger = new Map<string, { objective: string; src: number; at: number; shown: number }>();
+
 /** Goal 状态行 —— 内嵌输入框顶部的一体行条（引擎真实 goal 状态，
  *  codex thread/goal/updated 推 objective/status/usage，无客户端伪造）。 */
 function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
@@ -2503,12 +2630,6 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
     return m?.status === 'running' || m?.status === 'awaiting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
   const [, tick] = useState(0);
-  // 引擎只在结算点（回合边界/goal 工具调用）推 timeUsedSeconds，两次
-  // 推送间本地外推秒针，否则计时长时间冻结再跳变；shownRef 单调保护。
-  // 快照到达时不回跳。
-  const baseRef = useRef({ src: -1, at: 0 });
-  const shownRef = useRef(0);
-  const keyRef = useRef('');
 
   // Local ticker so the elapsed display moves between engine pushes.
   useEffect(() => {
@@ -2517,23 +2638,28 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
     return () => clearInterval(timer);
   }, [goal]);
 
+  // goal 清掉后回收台账条目（complete / clear 后 GoalBar 消失）。
+  useEffect(() => {
+    if (!goal) goalClockLedger.delete(sessionId);
+  }, [sessionId, goal]);
+
   // codex 同款：plan 模式激活时隐藏 goal 状态（二者互斥）。
   if (!goal || isPlan) return null;
 
-  // 换了目标 = 新 goal，单调保护归零；快照值变小 → 重置外推基线。
-  if (keyRef.current !== goal.objective) {
-    keyRef.current = goal.objective;
-    shownRef.current = 0;
-    baseRef.current = { src: goal.timeUsedSeconds, at: Date.now() };
-  } else if (baseRef.current.src !== goal.timeUsedSeconds) {
-    baseRef.current = { src: goal.timeUsedSeconds, at: Date.now() };
+  // 换了目标 = 新 goal，单调保护归零；快照值变化 → 重置外推基线。
+  let clock = goalClockLedger.get(sessionId);
+  if (!clock || clock.objective !== goal.objective) {
+    clock = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0 };
+  } else if (clock.src !== goal.timeUsedSeconds) {
+    clock = { ...clock, src: goal.timeUsedSeconds, at: Date.now() };
   }
   const extrapolated =
     goal.status === 'active'
-      ? baseRef.current.src + Math.floor((Date.now() - baseRef.current.at) / 1000)
+      ? clock.src + Math.floor((Date.now() - clock.at) / 1000)
       : goal.timeUsedSeconds;
-  const displaySeconds = Math.max(shownRef.current, extrapolated);
-  shownRef.current = displaySeconds;
+  clock.shown = Math.max(clock.shown, extrapolated);
+  goalClockLedger.set(sessionId, clock);
+  const displaySeconds = clock.shown;
 
   const paused = goal.status === 'paused';
   // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
@@ -2562,20 +2688,23 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
   return (
     <div className="border-b border-line bg-bg-panel">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
-        <Target size={12} className={`shrink-0 self-center ${goal.status === 'active' ? 'text-accent' : 'text-ink-faint'}`} />
+        {/* tokens/预算是 goal 级统计 —— tip 挂目标图标；计时器自解释不挂 tip。 */}
+        <Tip content={`${t('goalTokensTitle', { n: goal.tokensUsed.toLocaleString() })}${goal.tokenBudget ? t('goalTokensBudget', { n: goal.tokenBudget.toLocaleString() }) : ''}`} side="bottom">
+          <span className="inline-flex shrink-0 self-center">
+            <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
+          </span>
+        </Tip>
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
         <Tip content={goal.objective} side="bottom">
           <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-soft">
             {goal.objective}
           </span>
         </Tip>
-        <Tip content={`${t('goalTokensTitle', { n: goal.tokensUsed.toLocaleString() })}${goal.tokenBudget ? t('goalTokensBudget', { n: goal.tokenBudget.toLocaleString() }) : ''}`} side="bottom">
-          <span
-            className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
-          >
-            {formatElapsed(displaySeconds * 1000)}
-          </span>
-        </Tip>
+        <span
+          className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
+        >
+          {formatElapsed(displaySeconds * 1000)}
+        </span>
         {!terminalGoal && (paused ? (
           <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
             <Play size={11} />
@@ -2845,16 +2974,15 @@ function Dropdown({
   onClose,
   align = 'left',
   leaving = false,
-  /** 锚点按钮：传入时弹层改为 fixed + portal 到 body —— sidechat 等嵌在
-   *  DockReveal overflow-clip 裁剪链里的场景，absolute 会被裁掉
-   *  （同 RightDock dropAt / EffortPicker popupStyle 的既有踩坑结论）。 */
   anchor,
+  overlayOnClose,
 }: {
   children: React.ReactNode;
   onClose: () => void;
   align?: 'left' | 'right';
   leaving?: boolean;
   anchor?: HTMLElement | null;
+  overlayOnClose?: () => void;
 }): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
@@ -2874,7 +3002,7 @@ function Dropdown({
   };
   const body = (
     <>
-      <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={onClose} />
+      <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={overlayOnClose ?? onClose} />
       <div
         style={anchor ? anchorStyle() : undefined}
         className={`z-40 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}

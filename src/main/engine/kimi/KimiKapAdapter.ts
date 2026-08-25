@@ -56,6 +56,10 @@ const KAP_INLINE_BUDGET = 900 * 1024;
 const BLOCK_OVERHEAD = 160;
 /** 超长正文落盘目录的保留期（文件名内嵌时间戳,清扫不依赖 stat）。 */
 const PAYLOAD_RETENTION_MS = 7 * 24 * 3600 * 1000;
+/** active goal 快照轮询间隔 —— kimi 的 goal.updated 只在生命周期点/回合边界
+ *  推送（agent-core-v2 accountTokenUsage 只记账不 emit），首回合内 tokens/
+ *  wallClock 不外发，GoalBar 会一直停在创建时的 0；active 期间周期拉取补齐。 */
+const GOAL_POLL_INTERVAL_MS = 30_000;
 
 /** 已知且刻意不渲染的 KAP 事件 — 不进兼容审计（不是协议漂移）。 */
 const KNOWN_IGNORED_EVENTS = new Set([
@@ -185,6 +189,8 @@ export class KimiKapAdapter implements EngineAdapter {
   private cancelRequested = false;
   /** 最近一次 goal.updated 的状态 — bgTurn 收尾判「引擎是否还会自起下一轮」用。 */
   private lastGoalStatus: string | undefined;
+  /** active goal 快照轮询定时器（见 GOAL_POLL_INTERVAL_MS 注释）。 */
+  private goalPollTimer: NodeJS.Timeout | undefined;
   /** 引擎自发回合（goal continuation / 压缩 / cron）— 不经 prompt() 发起，
    *  也要补全 turn 生命周期，否则 UI 状态装死（同 CodexAdapter 的教训）。 */
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
@@ -338,6 +344,7 @@ export class KimiKapAdapter implements EngineAdapter {
   async dispose(): Promise<void> {
     this.disposed = true;
     this.clearPendingTimer();
+    this.stopGoalPoll();
     for (const view of this.subagents.values()) {
       if (view.pending) clearTimeout(view.pending);
     }
@@ -466,7 +473,7 @@ export class KimiKapAdapter implements EngineAdapter {
       type: 'error',
       turnId: this.turnId,
       source: 'client',
-      message: L(`kimi 回合无响应（${min} 分钟无活动），已中止`, `kimi turn unresponsive (no activity for ${min} min) — aborted`),
+      message: L(`kimi 回合无响应（${min} 分钟无活动），已发送中断信号`, `kimi turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
     void this.cancel().catch(() => undefined);
   }
@@ -477,6 +484,12 @@ export class KimiKapAdapter implements EngineAdapter {
   private onTurnWatchdogKill(): void {
     if (!this.active) return;
     log.warn('engine.kimi', 'abort failed to recover the turn — restarting shared kap-server', { sessionId: this.sessionId });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L('kimi 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'kimi interrupt ineffective — engine killed (session auto-resumes on next message)'),
+    });
     this.opts.host.stop();
     this.active.resolve('cancelled');
   }
@@ -749,6 +762,7 @@ export class KimiKapAdapter implements EngineAdapter {
     if (action === 'resume' && this.curModel) cfg.model = this.curModel;
     await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: cfg });
     if (action === 'clear') {
+      this.stopGoalPoll();
       this.emit({ type: 'goal.update', goal: null });
       return;
     }
@@ -760,6 +774,7 @@ export class KimiKapAdapter implements EngineAdapter {
   private emitGoal(raw: Json | null | undefined): void {
     if (!raw) {
       this.lastGoalStatus = undefined;
+      this.stopGoalPoll();
       this.emit({ type: 'goal.update', goal: null });
       return;
     }
@@ -772,7 +787,34 @@ export class KimiKapAdapter implements EngineAdapter {
       tokenBudget: budget.tokenBudget == null ? undefined : Number(budget.tokenBudget),
     };
     this.lastGoalStatus = goal.status;
+    this.syncGoalPoll(goal.status);
     this.emit({ type: 'goal.update', goal });
+  }
+
+  private stopGoalPoll(): void {
+    if (this.goalPollTimer) {
+      clearInterval(this.goalPollTimer);
+      this.goalPollTimer = undefined;
+    }
+  }
+
+  /** goal active 时保证轮询在跑、非 active（paused/blocked/complete/无 goal）
+   *  停止 —— 每次快照落点调用，幂等。 */
+  private syncGoalPoll(status: string): void {
+    if (this.disposed || status !== 'active') {
+      this.stopGoalPoll();
+      return;
+    }
+    if (this.goalPollTimer) return;
+    log.debug('engine.kimi', 'goal snapshot polling on', { sessionId: this.sessionId, intervalMs: GOAL_POLL_INTERVAL_MS });
+    this.goalPollTimer = setInterval(() => {
+      void this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`)
+        .then((snap) => {
+          // 拉取失败（server 重启中/会话已清）静默跳过，下个周期重试。
+          if (snap) this.emitGoal(snap);
+        })
+        .catch(() => undefined);
+    }, GOAL_POLL_INTERVAL_MS);
   }
 
   // -------------------------------------------------- approvals/questions
@@ -1469,6 +1511,8 @@ export class KimiKapAdapter implements EngineAdapter {
         toolName: 'subagent',
         toolKind: 'task',
         status: 'in_progress',
+          content: p.model == null ? undefined : { subagent: { model: String(p.model) } },
+
       });
       return;
     }

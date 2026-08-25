@@ -45,8 +45,10 @@
     "highlight.js": "11.11.1",
     "lucide-react": "0.468.0",
     "mammoth": "1.12.1",
+    "mermaid": "^11.17.1",
     "pdfjs-dist": "5.4.296",
     "playwright-core": "1.62.1",
+    "qrcode": "^1.5.4",
     "react": "18.3.1",
     "react-dom": "18.3.1",
     "react-markdown": "9.0.1",
@@ -63,6 +65,7 @@
   "devDependencies": {
     "@nut-tree-fork/nut-js": "4.2.6",
     "@types/node": "20.17.10",
+    "@types/qrcode": "^1.5.5",
     "@types/react": "18.3.17",
     "@types/react-dom": "18.3.5",
     "@types/sql.js": "^1.4.11",

@@ -5,7 +5,10 @@
  * ② task 卡带免审批标注；③ 回执文本尾行映射为卡内进度行；④ 非 task 不受影响。
  * 不经真实子进程：直调私有 onSessionUpdate 驱动事件流。
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import type { CreateElicitationRequest, Client } from '@agentclientprotocol/sdk';
 import type { EngineEvent } from '@shared/types';
@@ -766,6 +769,132 @@ describe('OmpAdapter plan 审批 elicitation 通道', () => {
     const res = await as.buildClient().unstable_createElicitation!(planElicitation());
     expect(res).toEqual({ action: 'accept', content: { value: 'Approve and execute' } });
     expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+    await adapter.dispose();
+  });
+
+  /**
+   * 回归（审批卡预览残缺）：plan 规范鼓励 write 骨架 + edit 增量补全。edit 回执
+   * 正文是「Updated local://<slug>-plan.md」（用户入参虚拟路径），旧逻辑把它当
+   * 磁盘路径覆盖掉 write 回执的 fsPath → readFile 必败 → 退回首帧骨架缓存。
+   */
+  const planWrite = (content: string, url = 'local://race-done-page-fixes-plan.md'): Json => ({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'plan-write',
+    title: '写计划文件',
+    kind: 'edit',
+    status: 'in_progress',
+    rawInput: { path: url, content },
+  });
+
+  it('edit 增补后审批卡展示增补后全文（回执 newText 缓存）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const skeleton = '# 计划\n\n## Context\n\n骨架';
+    as.onSessionUpdate({ update: planWrite(skeleton) });
+    // edit 增补：start 带 rawInput.path（local://），end 回执 details.newText 是终稿全文
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'plan-edit',
+        kind: 'edit',
+        status: 'in_progress',
+        rawInput: { path: 'local://race-done-page-fixes-plan.md', op: 'update', diff: '...' },
+      },
+    });
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'plan-edit',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'Updated local://race-done-page-fixes-plan.md' } }],
+        rawOutput: {
+          content: [{ type: 'text', text: 'Updated local://race-done-page-fixes-plan.md' }],
+          details: {
+            path: 'C:\\omp\\artifacts\\local\\race-done-page-fixes-plan.md',
+            newText: '# 计划\n\n## Context\n\n骨架 + 增补的完整终稿',
+          },
+        },
+      },
+    });
+    const answerP = as.buildClient().unstable_createElicitation!(planElicitation());
+    await new Promise((r) => setTimeout(r, 0));
+    const req = events.find((e) => e.type === 'permission.request');
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    // fsPath 指向不存在的路径（测试无真实文件）→ 读盘失败退缓存，缓存必须是 newText 终稿而非骨架。
+    expect(req.body).toBe('# 计划\n\n## Context\n\n骨架 + 增补的完整终稿');
+    adapter.answerPermission(req.requestId, 'Approve and execute');
+    await answerP;
+    await adapter.dispose();
+  });
+
+  it('edit 回执正文的 local:// 不污染 fsPath，磁盘读兜底拿全文', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const dir = await mkdtemp(path.join(tmpdir(), 'omp-plan-'));
+    try {
+      const fsPath = path.join(dir, 'race-done-page-fixes-plan.md');
+      // omp 侧经 edit 已把磁盘文件补成全文；宿主只见过骨架 write 入参。
+      const diskFull = '# 计划\n\n## Approach\n\n磁盘上的完整终稿';
+      await writeFile(fsPath, diskFull, 'utf8');
+      as.onSessionUpdate({ update: planWrite('# 计划\n\n骨架') });
+      as.onSessionUpdate({
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'plan-write',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: `Successfully wrote 12 bytes to ${fsPath}` } }],
+          rawOutput: { content: [{ type: 'text', text: `Successfully wrote 12 bytes to ${fsPath}` }], details: { resolvedPath: fsPath } },
+        },
+      });
+      // 中毒场景：edit 回执只带「Updated local://…」正文、无 details —— 旧逻辑会把
+      // local:// 覆盖进 fsPath 导致读盘必败退残缺骨架。
+      as.onSessionUpdate({
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'plan-edit',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'Updated local://race-done-page-fixes-plan.md' } }],
+        },
+      });
+    const answerP = as.buildClient().unstable_createElicitation!(planElicitation());
+    // onElicitation 内 await 了计划制品读取；等微任务/事件循环让卡落地。
+    await vi.waitFor(() => {
+      if (!events.some((e) => e.type === 'permission.request')) throw new Error('waiting for plan card');
+    });
+    const req = events.find((e) => e.type === 'permission.request');
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    expect(req.body).toBe(diskFull);
+      adapter.answerPermission(req.requestId, 'Approve and execute');
+      await answerP;
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+    await adapter.dispose();
+  });
+
+  it('制品缺失时审批卡降级附注「全文以计划文件为准」，不再静默残缺', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const answerP = as.buildClient().unstable_createElicitation!(planElicitation());
+    await new Promise((r) => setTimeout(r, 0));
+    const req = events.find((e) => e.type === 'permission.request');
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    expect(req.body).toContain('First 12 lines…');
+    expect(req.body).toContain('全文以计划文件为准');
+    adapter.answerPermission(req.requestId, 'Refine plan');
+    await answerP;
+    await adapter.dispose();
+  });
+
+  it('审批消息 title 自带 -plan 尾缀时仍能命中计划制品', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // omp slug 剥尾缀 -plan：title "auth-plan" 对应文件 auth-plan.md（非 auth-plan-plan.md）。
+    as.onSessionUpdate({ update: planWrite('# Auth 计划', 'local://auth-plan.md') });
+    const msg = 'Approve plan "auth-plan" and start implementation?\n\n# Auth 计划…';
+    const answerP = as.buildClient().unstable_createElicitation!(planElicitation(msg));
+    await new Promise((r) => setTimeout(r, 0));
+    const req = events.find((e) => e.type === 'permission.request');
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    expect(req.body).toBe('# Auth 计划');
+    adapter.answerPermission(req.requestId, 'Approve and execute');
+    await answerP;
     await adapter.dispose();
   });
 });

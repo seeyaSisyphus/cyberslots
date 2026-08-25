@@ -19,11 +19,13 @@ import type {
   PermissionMode,
   PermissionOptionView,
   PlanEntry,
+  ResolvedSubagentDef,
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
@@ -565,7 +567,7 @@ export class CodexAdapter implements EngineAdapter {
       type: 'error',
       turnId: this.turnId,
       source: 'client',
-      message: L(`codex 回合无响应（${min} 分钟无活动），已中止`, `codex turn unresponsive (no activity for ${min} min) — aborted`),
+      message: L(`codex 回合无响应（${min} 分钟无活动），已发送中断信号`, `codex turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
     void this.cancel().catch(() => undefined);
   }
@@ -573,6 +575,12 @@ export class CodexAdapter implements EngineAdapter {
   private onTurnWatchdogKill(): void {
     if (!this.turnDone || !this.child) return;
     log.warn('engine.codex', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L('codex 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'codex interrupt ineffective — engine killed (session auto-resumes on next message)'),
+    });
     this.watchdogKilling = true;
     killEngineTree(this.child);
   }
@@ -606,6 +614,12 @@ export class CodexAdapter implements EngineAdapter {
     void this.cancel().catch((err) => {
       this.emit({ type: 'error', source: 'engine', message: `${L('中止失败：', 'Cancel failed: ')}${errorMessage(err)}` });
     });
+  }
+
+  /** codex 子代理角色是 spawn 级配置：只能标记 pending，新进程/新会话才生效。 */
+  setSubagentModels(defs: ResolvedSubagentDef[]): void {
+    const key = subagentDefsKey(defs);
+    this.emit({ type: 'subagents.update', applied: false, key });
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -1067,7 +1081,7 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   /** 开卡（幂等）：子代理线程首次活动 → 一张任务卡。 */
-  private subagentCard(thread: string): SubagentCard {
+  private subagentCard(thread: string, model?: string): SubagentCard {
     let card = this.subagentCards.get(thread);
     if (card) return card;
     card = { toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0 };
@@ -1365,7 +1379,7 @@ export class CodexAdapter implements EngineAdapter {
           // 每个接收线程 = 一个异步后台子代理：开卡 + 挂起账本计数（去重
           // 在 countBackgroundAgent 内，item/started 与 completed 双到无害）。
           for (const r of receivers) {
-            this.subagentCard(String(r));
+            this.subagentCard(String(r), item.model == null ? undefined : String(item.model));
             this.countBackgroundAgent(String(r));
           }
           return;

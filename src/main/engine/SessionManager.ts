@@ -5,16 +5,17 @@
  */
 
 import { app } from 'electron';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, SessionMeta, SessionUsageCost, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
+import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
@@ -58,7 +59,7 @@ import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustSer
 import { notifyWithSession } from '../notify';
 import type { AiServerHost } from '../proxy/AiServerHost';
 import { routeSlashPrompt } from '../slash/slashService';
-import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs } from '../extension/mcpProjection';
+import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs, tomlScalar } from '../extension/mcpProjection';
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
 import { buildInitialContextSeed, mergeSystemPrompt } from './systemPromptSeed';
 import {
@@ -205,6 +206,34 @@ export class SessionManager {
    *  避免渲染层切走后再切回时并发投递与消息截断/文件还原互相踩踏。 */
   private readonly undoingSessions = new Set<string>();
 
+  /** 远程控制 runtime 快照（sessionId → 引擎喂过的 models/thinking/modes 最新值）。
+   *  主进程自留一份，RemoteService 在手机打开会话时据此水合 available 列表 ——
+   *  否则引擎 init 早于远程启用的事件只存在于渲染层内存，手机端永远只见 current。 */
+  private readonly runtimeSnaps = new Map<
+    string,
+    {
+      models?: { current: string; available: string[] };
+      thinking?: { current: string; available: string[] };
+      modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
+    }
+  >();
+
+  /** 远程读取 runtime 快照；会话不存在返回 undefined（随删除清理）。 */
+  remoteRuntimeSnapshot(sessionId: string):
+    | { models?: { current: string; available: string[] }; thinking?: { current: string; available: string[] }; modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean } }
+    | undefined {
+    if (!this.sessions.has(sessionId)) return undefined;
+    return this.runtimeSnaps.get(sessionId);
+  }
+
+  private noteRuntimeSnap(
+    sessionId: string,
+    patch: Partial<NonNullable<ReturnType<SessionManager['remoteRuntimeSnapshot']>>>,
+  ): void {
+    const cur = this.runtimeSnaps.get(sessionId) ?? {};
+    this.runtimeSnaps.set(sessionId, { ...cur, ...patch });
+  }
+
   /** 历史图片转写结果缓存（sessionId → path → outcome）。
    *  引擎切换/fork 的种子序列化 + 模型切换补注共用：同一会话多次重建或
    *  多次补注不重复转写同一张图；随会话删除清理。undo 不再在事务内转写，
@@ -221,6 +250,26 @@ export class SessionManager {
   /** 逐 token IPC 合批（P0）：每帧（16ms）最多一次 webContents.send，
    *  多会话并发时把 IPC 唤醒从 N×token 频率降到 ~60 次/秒。 */
   private batchQueue: EngineEventEnvelope[] = [];
+
+  /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6）：flushBatch 取出批次后、
+   *  target 检查之前调用 —— 窗口 reload/托盘隐藏时远程仍能收到事件（审批不漏）。 */
+  private engineEventTap?: (batch: EngineEventEnvelope[]) => void;
+
+  /** 注册远程控制事件旁路回调（RemoteService；undefined = 取消）。 */
+  setEngineEventTap(cb: ((batch: EngineEventEnvelope[]) => void) | undefined): void {
+    this.engineEventTap = cb;
+  }
+
+  /** 会话是否有主进程来源的投递在途（cron/赛马/远端发送等 dispatching 计数 >0）。
+   *  远程 session.send 的 busy 预检用，避免投递窗口内重复插入消息。 */
+  isDispatching(sessionId: string): boolean {
+    return (this.dispatchingCount.get(sessionId) ?? 0) > 0;
+  }
+
+  /** 会话是否正在执行「回退到某个提问」事务（undo-to-prompt）。 */
+  isUndoing(sessionId: string): boolean {
+    return this.undoingSessions.has(sessionId);
+  }
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly BATCH_WINDOW_MS = 16;
 
@@ -1599,6 +1648,8 @@ export class SessionManager {
       workspaceRoots: src.meta.workspaceRoots,
       modelId: src.meta.modelId,
       effort: src.meta.effort,
+        subagentOverrides: src.meta.subagentOverrides,
+
       permissionMode: src.meta.permissionMode,
       planMode: PLAN_MODE_SUPPORT[src.meta.engine] ? src.meta.planMode : false,
       engineSessionId: claudeForkNewId ?? native?.engineSessionId, // undefined → fresh session on revive
@@ -1714,6 +1765,8 @@ export class SessionManager {
       contextSeed: serializeHistory(history, seedImages),
       // 切到不同引擎时重置模型（否则沿用上一个引擎的模型名）；空串 = 目标引擎用其默认。
       modelId: engineChanged ? defaultsModel : src.meta.modelId,
+        subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
+
       // effort 同 modelId：切引擎时丢弃旧引擎档，改接目标引擎配置默认
       //（未配置则清除，回落目标引擎默认解析链）。
       effort: engineChanged ? defaultsEffort : src.meta.effort,
@@ -2231,6 +2284,125 @@ export class SessionManager {
     this.touch(s.meta);
   }
 
+  /** 子代理模型会话覆盖：写 meta 并持久化，随后通知活跃 adapter（claude 会在
+   *  下一条消息回合边界重启生效）。模型值 'inherit' 会压过全局具体模型。 */
+  async setSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void> {
+    const s = this.require(sessionId);
+    if (subagentCapability(engine)?.scope === 'global') throw new Error(L('该引擎的子代理模型为全局作用域，请在设置页修改', 'This engine uses global subagent models  edit them in Settings'));
+    if (s.starting) await s.starting;
+    const roles = this.settings.get().subagentRoles?.[engine] ?? [];
+    if (!roles.some((r) => r.slug === slug)) throw new Error(L('子代理角色不存在：' + slug, 'Subagent role not found: ' + slug));
+    const prev = s.meta.subagentOverrides?.[engine]?.[slug];
+    const engineOverrides = { ...(s.meta.subagentOverrides?.[engine] ?? {}) };
+    engineOverrides[slug] = model;
+    s.meta.subagentOverrides = { ...(s.meta.subagentOverrides ?? {}), [engine]: engineOverrides };
+    this.forward(sessionId, { type: 'session.meta', patch: { subagentOverrides: s.meta.subagentOverrides } });
+    this.touch(s.meta);
+    const defs = this.resolveSubagentDefs(s.meta);
+    await s.adapter?.setSubagentModels?.(defs);
+    log.info('session', 'subagent model set', { sessionId, engine, slug, model, prev });
+  }
+
+  /** settings.subagentRoles 变更后刷新所有活跃会话的 adapter（defs 已是合并态）。 */
+  refreshSubagentRoles(): void {
+    for (const [sessionId, s] of this.sessions) {
+      if (!s.adapter?.setSubagentModels) continue;
+      s.adapter.setSubagentModels(this.resolveSubagentDefs(s.meta));
+      log.info('session', 'subagent roles refreshed', { sessionId, engine: s.meta.engine });
+    }
+  }
+
+  /** kimi KAP 统一子代理模型  host ensure 参数（全局作用域、server 重启生效）。
+   *  force=false: {default_model, models:{alias:''}}；force=true: {default_model,force}。 */
+  private kimiSecondaryModelConfig(settings: AppSettings): { key: string; payload: Record<string, unknown> } | undefined {
+    const cfg = settings.kimiSubagentModel;
+    if (!cfg || !cfg.model || cfg.model === 'inherit') return undefined;
+    const key = JSON.stringify(cfg);
+    const payload: Record<string, unknown> = cfg.force
+      ? { default_model: cfg.model, force: true }
+      : { default_model: cfg.model, models: { [cfg.model]: '' } };
+    return { key, payload };
+  }
+
+  /** codex 子代理角色 -> 临时 role toml + -c agents.*.config_file 覆盖。
+   *  文件按内容指纹写 userData/codex-agents（绝对路径，永不改写用户 ~/.codex）。 */
+  private codexSubagentOverrideArgs(): string[] {
+    const roles = this.settings.get().subagentRoles?.codex ?? [];
+    const args: string[] = [];
+    if (!roles.length) return args;
+    const dir = join(app.getPath('userData'), 'codex-agents');
+    mkdirSync(dir, { recursive: true });
+    for (const role of roles) {
+      const slug = 'cs-' + role.slug;
+      const lines = [
+        'name = ' + tomlScalar(slug),
+        'description = ' + tomlScalar(role.description),
+      ];
+      if (role.model && role.model !== 'inherit') lines.push('model = ' + tomlScalar(role.model));
+      lines.push('developer_instructions = ' + tomlScalar(role.prompt));
+        const key = createHash('sha1').update(lines.join('\n')).digest('hex').slice(0, 12);
+      const file = join(dir, slug + '-' + key + '.toml');
+        writeFileSync(file, lines.join('\n'), 'utf8');
+      args.push('-c', 'agents.' + slug + '.config_file=' + tomlScalar(file));
+    }
+    return args;
+  }
+
+  /** omp 子代理模型覆盖 -> 临时 config overlay（JSON 是 YAML 子集）。
+   *  只投影非 inherit 模型到 task.agentModelOverrides；文件按指纹复用。 */
+  private ompSubagentConfigFile(meta: SessionMeta): string | undefined {
+    const defs = this.resolveSubagentDefs(meta);
+    const overrides: Record<string, string> = {};
+    for (const def of defs) {
+      if (def.model && def.model !== 'inherit') overrides[def.slug] = def.model;
+    }
+    if (!Object.keys(overrides).length) return undefined;
+    const content = JSON.stringify({ task: { agentModelOverrides: overrides } }, null, 2);
+    const key = createHash('sha1').update(content).digest('hex').slice(0, 12);
+    const dir = join(app.getPath('userData'), 'omp-agents');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, key + '.json');
+    writeFileSync(file, content, 'utf8');
+    return file;
+  }
+
+  /** opencode 全局角色表  OPENCODE_CONFIG_CONTENT。共享 server 是全局作用域，
+   *  因此这里忽略会话覆盖；空表返回 undefined（零注入）。 */
+  private opencodeSubagentConfig(): { content: string; key: string } | undefined {
+    const roles = this.settings.get().subagentRoles?.opencode ?? [];
+    if (!roles.length) return undefined;
+    const agents: Record<string, Record<string, unknown>> = {};
+    for (const role of roles) {
+      const agent: Record<string, unknown> = {
+        description: role.description,
+        mode: 'subagent',
+        prompt: role.prompt,
+      };
+      if (role.model && role.model !== 'inherit') agent.model = role.model;
+      if (role.tools?.length) agent.tools = role.tools;
+      agents['cs-' + role.slug] = agent;
+    }
+    const content = JSON.stringify({ agent: agents });
+    return { content, key: content };
+  }
+
+  /** 全局角色表  会话覆盖  最终下发 defs（model='inherit' 折叠为 undefined）。 */
+  private resolveSubagentDefs(meta: SessionMeta): ResolvedSubagentDef[] {
+    const engine = meta.engine;
+    const roles = this.settings.get().subagentRoles?.[engine] ?? [];
+    const overrides = subagentCapability(engine)?.scope === 'global' ? {} : (meta.subagentOverrides?.[engine] ?? {});
+    return roles.map((role) => {
+      const model = overrides[role.slug] ?? role.model;
+      return {
+        slug: role.slug,
+        description: role.description,
+        prompt: role.prompt,
+        ...(role.tools?.length ? { tools: role.tools } : {}),
+        ...(model && model !== 'inherit' ? { model } : {}),
+      };
+    });
+  }
+
   /** 持久化会话级思考深度（渲染层 picker/新建默认写入；null = 清除，
    *  回落到引擎默认解析链）。只改 meta，不碰引擎 —— 生效值由 renderer
    *  在下一条 prompt 显式下发。 */
@@ -2274,9 +2446,11 @@ export class SessionManager {
     this.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
   }
 
-  /** Push a user-message echo to the renderer for prompts sent from main (cron/race). */
-  announceUser(sessionId: string, text: string, attachments?: string[]): void {
-    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments });
+  /** Push a user-message echo to the renderer for prompts sent from main (cron/race/remote).
+   *  messageId 可选：远端发送传与 prompt(...) 相同的 id，使 user.echo 落盘后
+   *  undo-to-prompt 链路完整（cron/race 老调用方不传，行为不变）。 */
+  announceUser(sessionId: string, text: string, attachments?: string[], messageId?: string): void {
+    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments, ...(messageId ? { messageId } : {}) });
   }
 
   /** 定时任务在绑定会话忙碌时改为插入渲染层排队队列（与用户手打排队同一
@@ -2611,6 +2785,7 @@ export class SessionManager {
     this.retiredPromptMarks.delete(sessionId);
     this.pendingDispatchAborts.delete(sessionId);
     this.historyVisionSkips.delete(sessionId);
+    this.runtimeSnaps.delete(sessionId);
     this.persistMetas();
     // 等该会话在途的异步写完成再删文件，否则写链后置的 rename 会把
     // 已删除的文件「复活」成孤儿（旧同步写不存在此窗口）。
@@ -2857,14 +3032,20 @@ export class SessionManager {
 
   /** 单个会话累计估算费用（会话顶栏「本对话累计用量」）：
    *  与该会话 usageRows 完全同口径；fork / 切引擎复制来的历史 turn_end 行
-   *  全部计入，因此切换引擎/分叉不会丢失历史费用。 */
+   *  全部计入，因此切换引擎/分叉不会丢失历史费用。
+   *  另叠加本会话的台账兜底行（回退台账 + 在途检查点台账 —— 中断/已回退
+   *  回合无 turn_end 行，消息文件口径看不到，但消耗真实发生），去重口径与
+   *  usageStats 一致：消息文件行先占 turnId 键，台账行同号让位（正常收尾
+   *  回合的检查点残行不双计）；回退台账先于检查点扫描。台账行 token/请求
+   *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。 */
   sessionUsageCost(sessionId: string): SessionUsageCost {
     const meta = this.sessions.get(sessionId)?.meta;
-    if (!meta) return { costUsd: 0, costPartial: false, byModel: [] };
+    if (!meta) return { costUsd: 0, costPartial: false, byModel: [], ledger: { calls: 0, input: 0, output: 0, cached: 0 } };
     const cnyRate = this.settings.get().cnyRate;
-    const out: SessionUsageCost = { costUsd: 0, costPartial: false, byModel: [] };
+    const out: SessionUsageCost = { costUsd: 0, costPartial: false, byModel: [], ledger: { calls: 0, input: 0, output: 0, cached: 0 } };
     const modelMap = new Map<string, { costUsd: number; input: number; output: number; cached: number }>();
-    for (const r of this.usageRows(sessionId, meta.modelId)) {
+    const liveRows = this.usageRows(sessionId, meta.modelId);
+    for (const r of liveRows) {
       if (r.input + r.output + r.cached <= 0) continue;
       const entry = findPricing(r.model, pricingTable());
       if (entry) {
@@ -2879,6 +3060,43 @@ export class SessionManager {
         m.cached += r.cached;
       } else {
         out.costPartial = true;
+      }
+    }
+    // 台账兜底行：回退（已截断回合）+ 检查点（中断/在途）。同 turnId 的
+    // 消息文件行已正式入账，台账残行让位；跨台账间同号（回退清理窗口）
+    // 回退行先占键，与 usageStats 扫描顺序一致。
+    const seenTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
+    for (const ledger of [this.usageRollbackLedger, this.usageCheckpointLedger]) {
+      for (const e of ledger.entries()) {
+        if (e.sessionId !== sessionId) continue;
+        for (const r0 of e.rows) {
+          if (r0.turnId !== undefined) {
+            if (seenTurnIds.has(r0.turnId)) continue;
+            seenTurnIds.add(r0.turnId);
+          }
+          // 台账行是落账时刻冻结的模型名（可能带 provider 前缀/旧别名），
+          // 与 usageStats 同样读时重归一再查费率。
+          const r = { ...r0, model: SessionManager.normalizeModelName(r0.model) };
+          out.ledger.calls += r.calls;
+          out.ledger.input += r.input;
+          out.ledger.output += r.output;
+          out.ledger.cached += r.cached;
+          if (r.input + r.output + r.cached <= 0) continue;
+          const entry = findPricing(r.model, pricingTable());
+          if (!entry) {
+            out.costPartial = true;
+            continue;
+          }
+          const cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
+          out.costUsd += cost;
+          const key = r.model || '';
+          let m = modelMap.get(key);
+          if (!m) { m = { costUsd: 0, input: 0, output: 0, cached: 0 }; modelMap.set(key, m); }
+          m.costUsd += cost;
+          m.input += r.input;
+          m.output += r.output;
+          m.cached += r.cached;
+        }
       }
     }
     for (const [model, v] of modelMap) {
@@ -3374,6 +3592,8 @@ export class SessionManager {
             ...mcpOverrideArgs,
             ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
             ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPrompt(engineSysPrompt, toolHint) ?? ''),
+              ...this.codexSubagentOverrideArgs(),
+
           ],
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
           // OS 沙盒会硬拦写的引擎）。
@@ -3410,6 +3630,10 @@ export class SessionManager {
           // opencode 引擎侧无多根概念 — 其余根目录经会话级
           // external_directory 规则预放行，免逐次弹权限卡。
           extraDirs: extraRoots,
+            // opencode 为共享 server，角色配置经 OPENCODE_CONFIG_CONTENT 全局注入；
+            // 指纹变化由 OpencodeServerHost.ensure 在下次 start/prompt 前重启生效。
+            subagentConfig: this.opencodeSubagentConfig(),
+
         },
         this.opencodeHost,
         this.opencodeHub,
@@ -3472,6 +3696,9 @@ export class SessionManager {
           // 其余根目录走 omp 原生 multi-root（spawn 级 --add-dir）。
           extraDirs: extraRoots,
           mcpServers: ompMcpServers.length ? ompMcpServers : undefined,
+            // 子代理模型覆盖 overlay（task.agentModelOverrides，进程启动读入）。
+            configFiles: (() => { const p = this.ompSubagentConfigFile(meta); return p ? [p] : undefined; })(),
+
           systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
@@ -3530,6 +3757,8 @@ export class SessionManager {
           extraDirs: extraRoots,
           // 赛马角色会话（meta.raceId）无人值守：自动放行权限/计划审批，防死锁。
           unattended: !!meta.raceId,
+            // 子代理角色（全局会话覆盖后的最终态）；空数组/undefined = 完全不下发。
+            subagentRoles: this.resolveSubagentDefs(meta),
           // claude 原生分叉：首个 prompt 以 --fork-session 从此父 id 分支。
           forkFromSessionId: meta.forkPendingFromId,
           // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser/computer
@@ -3813,9 +4042,13 @@ export class SessionManager {
         } else {
           s.meta.modelId = event.current;
         }
+        this.noteRuntimeSnap(sessionId, { models: { current: event.current, available: event.available } });
+      } else if (event.type === 'thinking.update') {
+        this.noteRuntimeSnap(sessionId, { thinking: { current: event.current, available: event.available } });
       } else if (event.type === 'modes.update' && event.current) {
         s.meta.permissionMode = event.current;
         s.meta.planMode = event.planMode === true && PLAN_MODE_SUPPORT[s.meta.engine];
+        this.noteRuntimeSnap(sessionId, { modes: { current: event.current, available: event.available, planMode: event.planMode } });
       } else if (event.type === 'turn.ended') {
         s.meta.unread = true;
         if (event.backgroundPending === true) {
@@ -3940,6 +4173,9 @@ export class SessionManager {
             transcript: event.transcript,
           });
         }
+        // 远程旁路：contextLost 按设计不 forward 渲染层，但不 tap 会让
+        // approvalTracker 漏清理该会话残留审批（规格 §4.6 #1）。
+        this.engineEventTap?.([{ sessionId, event, ts: Date.now() }]);
         return;
       }
       if (event.type === 'error') {
@@ -4029,14 +4265,20 @@ export class SessionManager {
   /** 合批窗口到点：一次性把积压事件发给渲染层；目标销毁/退出时清空。 */
   private flushBatch(): void {
     this.batchTimer = null;
-    if (!this.target || this.target.isDestroyed()) {
-      this.batchQueue = [];
-      return;
-    }
     const batch = this.batchQueue;
     this.batchQueue = [];
+    // 远程旁路先于 target 检查（规格 §4.6 #1）：窗口 reload/未就绪时事件不再丢，
+    // 托盘隐藏（target 仍在）时远程审批照常可达。
+    if (batch.length > 0) this.engineEventTap?.(batch);
+    if (!this.target || this.target.isDestroyed()) return;
     if (batch.length === 0) return;
-    this.target.send(IPC.engineEvent, batch);
+    // isDestroyed=false 但 render frame 已被回收（关窗/reload 竞态）时
+    // Electron 的 send 会抛 "Render frame was disposed"——尽力而为，吞掉即可。
+    try {
+      this.target.send(IPC.engineEvent, batch);
+    } catch {
+      /* 渲染层帧已失效，本批丢弃（远程旁路已兜底） */
+    }
   }
 
   /** 会话元数据变更监听（返回取消函数）；persistMetas 完成时触发。 */

@@ -5,7 +5,7 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { CompatAuditSnapshot, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
@@ -57,6 +57,9 @@ const api: CyberSlotsApi = {
   sessionVisionSkipHistory: (sessionId) => ipcRenderer.invoke(IPC.sessionVisionSkipHistory, sessionId),
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
+    sessionSetSubagentModel: (sessionId, engine, slug, model) =>
+      ipcRenderer.invoke(IPC.sessionSetSubagentModel, sessionId, engine, slug, model),
+
   sessionSetEffort: (sessionId, effort) => ipcRenderer.invoke(IPC.sessionSetEffort, sessionId, effort),
   sessionSetMode: (sessionId, mode) => ipcRenderer.invoke(IPC.sessionSetMode, sessionId, mode),
   sessionSetPlanMode: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetPlanMode, sessionId, active),
@@ -354,6 +357,17 @@ const api: CyberSlotsApi = {
   },
   outboxLoad: () => ipcRenderer.invoke(IPC.outboxLoad),
   outboxSave: (outbox) => ipcRenderer.invoke(IPC.outboxSave, outbox),
+  // --- 远程控制（设置页「远程连接」区块） ---
+  remoteGetStatus: () => ipcRenderer.invoke(IPC.remoteGetStatus) as Promise<RemoteStatusView>,
+  remoteConfigure: (req: RemoteConfigureRequest) => ipcRenderer.invoke(IPC.remoteConfigure, req) as Promise<RemoteStatusView>,
+  remoteGetHostSecret: () => ipcRenderer.invoke(IPC.remoteGetHostSecret),
+  remoteGeneratePairing: () => ipcRenderer.invoke(IPC.remoteGeneratePairing),
+  remoteRevokeDevice: (deviceId) => ipcRenderer.invoke(IPC.remoteRevokeDevice, deviceId) as Promise<RemoteStatusView>,
+  onRemoteStatus: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, status: RemoteStatusView): void => listener(status);
+    ipcRenderer.on(IPC.remoteStatusChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.remoteStatusChanged, wrapped);
+  },
   // 日志：批量转发主进程落盘（send 不等待应答；失败静默，不能反过来影响业务）。
   logWrite: (entries) => {
     try {

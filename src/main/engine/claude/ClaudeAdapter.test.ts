@@ -142,7 +142,8 @@ describe('ClaudeAdapter 子代理（Task）聚卡', () => {
  * 回归锚点 —— ① Agent 名识别 + 标题取 description；② 派发回执不收卡（多
  * subagent「一发出就 Done」事故锚点）；③ result 到达时 Agent 在跑 → 挂起不判终
  * （「没执行完就出统计行/会话置闲」事故锚点）；④ task_notification 收卡；
- * ⑤ 挂起期多个 result 的 usage 合并成一行总账；⑥ 注入回合未跟随的静默兜底。
+ * ⑤ 挂起期多个 result 的 usage 合并成一行总账；⑥ 注入回合未跟随的静默兜底
+ * （有待应答权限/提问卡时让位重排，不强制收回合掐死提问卡）。
  * 直调 handleLine 驱动；手动 arm 回合进行态（不经 prompt() 的真实 spawn）。
  */
 type TurnInternals = AdapterInternals & {
@@ -237,6 +238,39 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       expect(ended[0]!.stopReason).toBe('end_turn');
       expect(ended[0]!.usage?.inputTokens).toBe(100);
       expect(t.promptActive).toBe(false);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('兜底收回合让位于待应答提问卡：清账后恢复兜底判定正常收尾', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-8', name: 'Agent', input: { description: '探索' } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-8', tool_use_id: 'agent-8' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-8', content: 'Async agent launched successfully.' }] } }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      // 收卡挂起 + AskUserQuestion 提问卡弹出（无人应答）。
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-8', tool_use_id: 'agent-8', status: 'completed', summary: '报告' }));
+      driveAskUser(as);
+      expect(permRequests(events)).toHaveLength(1);
+      // 静默满窗也不强制收尾 —— 收回合会把挂起中的提问卡标 __cancelled__。
+      vi.advanceTimersByTime(16_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      // 重排轮询仍在走（防「return 不重排」回归）：再满一窗依旧让位。
+      vi.advanceTimersByTime(16_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      // 应答清账后：下一轮兜底恢复正常判定并收尾。
+      (as as unknown as { questionFlows: Map<string, unknown> }).questionFlows.clear();
+      vi.advanceTimersByTime(16_000);
+      const ended = turnEnded(events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.stopReason).toBe('end_turn');
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -443,6 +477,27 @@ describe('ClaudeAdapter ExitPlanMode 计划审批门', () => {
     as.handleLine(line(exitPlanControl('r-unattended-plan')));
     expect(events.some((e) => e.type === 'permission.request')).toBe(false);
     expect(written.some((w) => w.type === 'control_response' && (((w.response as Json).response as Json)?.behavior === 'allow'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('拒绝附 note（计划批注）→ deny message 用批注原文喂回模型', async () => {
+    const events: EngineEvent[] = [];
+    const written: Json[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.', permissionMode: 'default' }, (e) => events.push(e));
+    (adapter as unknown as { child: unknown }).child = {
+      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
+    };
+    const as = adapter as unknown as AdapterInternals;
+    as.handleLine(line(exitPlanControl('r-plan-note')));
+    const req = events.find((e) => e.type === 'permission.request');
+    if (!req || req.type !== 'permission.request') throw new Error('missing plan permission request');
+    adapter.answerPermission(req.requestId, 'reject_once', '请根据以下批注修改上述方案：1. 「X」— 改成 Y');
+    const resp = written.find((w) => w.type === 'control_response') as { response?: { response?: Json } } | undefined;
+    expect(resp?.response?.response).toMatchObject({
+      behavior: 'deny',
+      message: '请根据以下批注修改上述方案：1. 「X」— 改成 Y',
+    });
+    expect(events.some((e) => e.type === 'permission.resolved' && e.optionId === 'reject_once')).toBe(true);
     await adapter.dispose();
   });
 });
@@ -1031,7 +1086,8 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
  * pending。回归锚点 —— ① 嗅探去重与标题；② 收卡→pending；③ 注入回合消费后
  * turn.ended 不背挂起（drain 点）；④ error 提前收尾→迟到注入回合收账；⑤ pending
  * 30s 超时兜底（与 15s 兜底收回合定时器并存）；⑥ 拒绝/派发失败回滚 started 防泄漏；
- * ⑦ （重）spawn 归零 reset 自愈。
+ * ⑦ （重）spawn 归零 reset 自愈；⑧ 注入回合认领末个 pending 后必须补发归零
+ * 快照（不发则渲染层「后台运行中」永久滞留）；⑨ 用户中止收尾账本就地归零。
  */
 const bgStatus = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
@@ -1067,6 +1123,8 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     // 挂起回合内的 init = 注入接续回合开始（合并播报）：消费 pending，不另起回合。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
     expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(0);
+    // 末个 pending 被认领 = 账本清零：必须补发归零快照（否则渲染层「后台运行中」滞留）。
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     // 末次 result 收尾：backgroundPending=false —— 完成语义不再延迟。
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
     const ended = turnEnded(events);
@@ -1090,9 +1148,10 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     // 迟到收卡 = terminated：pending 1。
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '报告' }));
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
-    // 空闲 init = 注入回合开始：消费 pending（护 0）。
+    // 空闲 init = 注入回合开始：消费 pending（护 0）+ 补发归零快照。
     as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
     expect(t.injectedTurnActive).toBe(true);
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     const e2 = turnEnded(events);
     expect(e2).toHaveLength(2);
@@ -1167,6 +1226,27 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     const bg = bgStatus(events);
     expect(bg).toHaveLength(2);
     expect(bg[1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('用户中止收尾：interrupted 账本就地归零，turn.ended 不背挂起', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-7', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-7', tool_use_id: 'agent-7' }));
+    // Agent 在跑 → result 挂起不判终。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(0);
+    // 用户中止：CLI 回 error_during_execution → interrupted 收尾。被打断回合里的
+    // 后台任务陪葬（永无 task_notification）→ 账本就地归零，reset 快照先于
+    // turn.ended，徽章与主进程镜像同步熄灭。
+    as.handleLine(line({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: {} }));
+    const ended = turnEnded(events);
+    expect(ended).toHaveLength(1);
+    expect(ended[0]!.stopReason).toBe('interrupted');
+    expect(ended[0]!.backgroundPending).toBe(false);
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     await adapter.dispose();
   });
 });

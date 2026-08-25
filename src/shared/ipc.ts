@@ -47,6 +47,8 @@ import type {
   WorkspaceInfo,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
+import type { RemoteStatusView } from './remote';
+export type { RemoteStatusView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
@@ -59,6 +61,8 @@ export const IPC = {
   sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
+    sessionSetSubagentModel: 'session:set-subagent-model',
+
   sessionSetEffort: 'session:set-effort',
   sessionSetMode: 'session:set-mode',
   sessionSetPlanMode: 'session:set-plan-mode',
@@ -310,6 +314,18 @@ export const IPC = {
   notificationMarkRead: 'notification:mark-read',
   notificationMarkAllRead: 'notification:mark-all-read',
   notificationClearRead: 'notification:clear-read',
+  // --- 远程控制（手机 PWA 经 relay；docs/远程控制实施规格.md §4.9） ---
+  remoteGetStatus: 'remote:get-status',
+  /** → { relayUrl, enabled }；首次启用生成 hostId/secret */
+  remoteConfigure: 'remote:configure',
+  /** → string（仅本地设置页展示/复制给 VPS；日志与状态推送永不携带） */
+  remoteGetHostSecret: 'remote:get-host-secret',
+  /** → { pairingCode, expiresAt }；新码作废旧码 */
+  remoteGeneratePairing: 'remote:generate-pairing',
+  /** → (deviceId)；移除 + 在线则推 device.revoked 并 close */
+  remoteRevokeDevice: 'remote:revoke-device',
+  /** main → renderer 状态推送（订阅先于 getStatus 拉取，防缝隙丢状态） */
+  remoteStatusChanged: 'remote:status-changed',
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
   trustCheck: 'trust:check',
@@ -715,6 +731,21 @@ export interface TrustCheckResult {
   source: 'store' | 'engine' | 'exempt';
 }
 
+/** remoteConfigure 请求：启用/停用远程 + 可选更新 relay 地址。 */
+export interface RemoteConfigureRequest {
+  enabled: boolean;
+  /** 省略 = 保持当前值；仅接受 ws:// 或 wss://。 */
+  relayUrl?: string;
+  /** true = 强制生成新 hostSecret 覆盖旧值（旧密钥立即失效，需同步 VPS env）。 */
+  rotateSecret?: boolean;
+}
+
+/** remoteGeneratePairing 返回体：QR 载荷（PairingOffer JSON）+ 过期时刻。 */
+export interface RemotePairingResult {
+  pairingCode: string;
+  expiresAt: number;
+}
+
 /** workspaceTrust：用户确认信任（trust.confirm）——写本程序记录并传播到引擎原生状态。 */
 export interface TrustConfirmRequest {
   engine: EngineId;
@@ -741,6 +772,8 @@ export interface CyberSlotsApi {
   sessionVisionSkipHistory(sessionId: string): Promise<void>;
   /** 预热：选中会话时立即唤醒引擎进程（恢复态不再懒启动）。 */
   sessionWarmUp(sessionId: string): Promise<void>;
+  sessionSetSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void>;
+
   sessionSetModel(sessionId: string, modelId: string): Promise<void>;
   /** 持久化会话级思考深度；null = 清除（回落到引擎默认解析链）。 */
   sessionSetEffort(sessionId: string, effort: string | null): Promise<void>;
@@ -1162,6 +1195,19 @@ export interface CyberSlotsApi {
   notificationClearRead(): Promise<NotificationCenterItem[]>;
   /** ????????????/??/????????main ? renderer?? */
   onNotificationCenter(listener: (items: NotificationCenterItem[]) => void): () => void;
+  // --- 远程控制（设置页「远程连接」区块） ---
+  /** 当前远程状态快照（enabled/connected/devices 脱敏/lastError…）。 */
+  remoteGetStatus(): Promise<RemoteStatusView>;
+  /** 启用/停用 + 可选更新 relay 地址；首次启用生成 hostId 与 hostSecret。 */
+  remoteConfigure(req: RemoteConfigureRequest): Promise<RemoteStatusView>;
+  /** 解密后的 host secret（仅本地渲染层展示/复制给 VPS）。 */
+  remoteGetHostSecret(): Promise<string>;
+  /** 生成一次性配对 QR（PairingOffer JSON → cyberslots-pair:v1:<base64url>）；新码作废旧码。 */
+  remoteGeneratePairing(): Promise<RemotePairingResult>;
+  /** 撤销已配对设备（在线则立即 device.revoked + 关闭连接）。 */
+  remoteRevokeDevice(deviceId: string): Promise<RemoteStatusView>;
+  /** 订阅远程状态推送（main → renderer）。 */
+  onRemoteStatus(listener: (status: RemoteStatusView) => void): () => void;
   /** 读取持久化排队队列（userData/outbox.json；应用重启后恢复用）。 */
   outboxLoad(): Promise<Record<string, QueuedMessage[]>>;
   /** 保存排队队列快照（防抖落盘；空对象也保存以清空旧文件）。 */
