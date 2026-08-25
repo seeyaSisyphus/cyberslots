@@ -12,13 +12,14 @@
  * footer 分区并入「⋯」菜单（见 Sidebar）。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { useRef } from 'react';
 import { Code2, ExternalLink, FolderGit2, FolderOpen, Orbit } from 'lucide-react';
 
 import type { OpenerId, OpenTarget } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
+import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import { Tip } from './Tip';
 
 /** 打开目标（含图标）— 与 FilePreview 的 OpenInMenu 选型对齐，另加 Antigravity。
@@ -88,7 +89,9 @@ export function OpenInList({ folders, onPick }: { folders: string[]; onPick?: ()
 /** ChatView 图标 rail 的「用外部程序打开」按钮；菜单向左弹出。 */
 export default function OpenInRail({ folders, active }: { folders: string[]; active?: boolean }): JSX.Element | null {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  // airspace：菜单向左展开会盖住 dock「网页」原生 view 区域，走计数开关
+  // 让 WebBrowserPanel 在打开期间隐藏网页（useAirspaceMenu 详见其文件头）。
+  const [open, setOpen] = useAirspaceMenu();
   const btnRef = useRef<HTMLButtonElement>(null);
   useEscClose(open, () => setOpen(false));
 

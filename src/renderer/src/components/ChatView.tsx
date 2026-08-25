@@ -54,6 +54,7 @@ import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useOverlayHostStore } from '../store/overlayHostStore';
+import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -880,6 +881,17 @@ function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {
 function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boolean; awaiting?: boolean }): JSX.Element | null {
   const t = useT();
   const lastActivityAt = useChatStore((s) => s.ui[sessionId]?.lastActivityAt);
+  // 本轮计时起点：最后一个 turn_end 之后首条消息的 createdAt（与 RaceLane
+  // 泳道计时同口径）。乐观气泡在发送瞬间已落 messages，故 sending 在途窗口
+  // 也能立刻起表；引擎自发回合（cron/goal）等 user.echo 落地后起表。
+  const messages = useChatStore((s) => s.ui[sessionId]?.messages);
+  const turnStart = useMemo(() => {
+    if (!messages?.length) return undefined;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i]?.kind === 'turn_end') return messages[i + 1]?.createdAt;
+    }
+    return messages[0]?.createdAt;
+  }, [messages]);
   const [, tick] = useState(0);
 
   useEffect(() => {
@@ -904,6 +916,9 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
   let dot = 'bg-ok animate-pulse';
   let label = t('hbWorking');
   let tone = 'text-ink-faint';
+  // 正常执行中（未进入静默升级档）在「执行中」后附本轮实时用时；
+  // 等待/停滞档已有各自的静默秒数语义，不混排。
+  const showElapsed = idleSec < 12 && turnStart !== undefined;
   if (idleSec >= 45) {
     dot = 'bg-err';
     label = `${t('hbStalled')} ${idleSec}s`;
@@ -917,9 +932,21 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
   return (
     <div className="flex items-center gap-1.5" title={t('chatIdleSince', { s: idleSec })}>
       <span className={`h-1.5 w-1.5 translate-y-px rounded-full ${dot}`} />
-      <span className={`text-[11px] tabular-nums ${tone}`}>{label}</span>
+      <span className={`text-[11px] tabular-nums ${tone}`}>
+        {label}
+        {showElapsed && <span> · {fmtTurnElapsed(Date.now() - turnStart)}</span>}
+      </span>
     </div>
   );
+}
+
+/** 「执行中」旁的本轮计时：整数秒，满分钟走 1m05s 表款（补零稳宽）。
+ *  与 MessageList 的 fmtElapsed（活动窗一位小数、防「Thought for 0s」）
+ *  口径不同，独立成函数不改共享行为。 */
+function fmtTurnElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`;
 }
 
 /**
@@ -1027,7 +1054,9 @@ function TermRailButton({
   onPickFolder: (cwd: string) => void;
 }): JSX.Element {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  // airspace：多目录菜单向左展开会盖住 dock「网页」原生 view 区域，走计数开关
+  // 让 WebBrowserPanel 在打开期间隐藏网页（useAirspaceMenu 详见其文件头）。
+  const [open, setOpen] = useAirspaceMenu();
   const btnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {

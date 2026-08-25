@@ -21,6 +21,7 @@ import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useT } from '../i18n';
 import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import WorkspacePanel, { useChangedFiles, type ChangedFilesResult, type PanelTab } from './workspace/WorkspacePanel';
 import SideChatPanel from './SideChatPanel';
 import TerminalPanel from './TerminalPanel';
@@ -113,8 +114,11 @@ export default function RightDock({
   // computer use 开关：同 browser — 关时电脑 tab 不进入 tab 栏。
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const termFolders = isWork ? activeFirstRoots(meta, workspace) : [];
-  const [menuOpen, setMenuOpen] = useState(false);
-  const [listOpen, setListOpen] = useState(false);
+  // 两个下拉（「+」新终端菜单 / 全部标签页）都 portal 到 body、从 tab 条向下
+  // 展开，会伸进「网页」tab 的原生 WebContentsView 区域 —— 走 airspace 计数
+  // 开关，打开期间让 WebBrowserPanel 隐藏网页（否则被原生 view 盖住点不到）。
+  const [menuOpen, setMenuOpen] = useAirspaceMenu();
+  const [listOpen, setListOpen] = useAirspaceMenu();
   const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
   const { menuOpen: listShown, leaving: listLeaving } = useMenuAnimation(listOpen);
   // 关闭中的 tab id 集合：先播 tab-out 离场动画（160ms），动画结束后才真正

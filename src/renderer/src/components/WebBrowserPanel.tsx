@@ -108,6 +108,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const acceptBatches = useWebAcceptStore((s) => s.batches[sessionId]);
   const acceptCompareOpen = useWebAcceptStore((s) => !!s.compare);
   const raceOverlay = useRaceStore((s) => !!(s.setupOpen || s.tuneOpen || s.activeRaceId));
+  // dock 区下拉菜单（rail 终端/外部打开、dock「+」/全部标签页）打开中 ——
+  // 它们 fixed 向左/向下伸进本面板的原生 view 区域，必须让位（useAirspaceMenu 计数）。
+  const dockMenusOpen = useChatStore((s) => s.dockMenuCount > 0);
 
   const [address, setAddress] = useState('');
   const [addrFocused, setAddrFocused] = useState(false);
@@ -161,12 +164,12 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     };
   }, [pool, chromeHistory, sessionId]);
 
-  const hidden = overlayOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuOpen;
+  const hidden = overlayOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuOpen || dockMenusOpen;
 
   // ---------- 布局同步通道 ----------
   useEffect(() => {
     const el = boxRef.current;
-    rlog.debug('web.panel', 'bounds effect', { sessionId, hasEl: !!el, hasView, hidden, overlayOpen, raceOverlay, blocking, addrFocused, poolLen: pool.length, menuOpen });
+    rlog.debug('web.panel', 'bounds effect', { sessionId, hasEl: !!el, hasView, hidden, overlayOpen, raceOverlay, blocking, addrFocused, poolLen: pool.length, menuOpen, dockMenusOpen });
     if (!el || !hasView || popped) return;
     if (hidden) {
       void window.cyberslots.webSetBounds(sessionId, null).catch(() => undefined);
