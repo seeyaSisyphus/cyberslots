@@ -13,10 +13,11 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
 import type { EngineEvent, EngineId, SessionMeta, UsageStatsQuery } from '@shared/types';
+import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -287,5 +288,76 @@ describe('SessionManager 在途兜底记账', () => {
     track(sm, 's1', { type: 'turn.ended', turnId: 8, stopReason: 'error', usage: { inputTokens: 15, outputTokens: 25 } });
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toMatchObject([{ turnId: 8, input: 15, output: 25 }]);
+  });
+
+  it('sessionUsageCost：台账兜底行并入费用与 ledger 合计，同号消息文件行让位', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    // 中断回合：检查点终账（模型名带 provider 前缀，读时须归一再查费率）。
+    track(sm, 's1', { type: 'turn.started', turnId: 12 });
+    track(sm, 's1', {
+      type: 'turn.ended',
+      turnId: 12,
+      stopReason: 'error',
+      usage: { inputTokens: 300, outputTokens: 100, cachedInputTokens: 50, apiCalls: 4 },
+      resolvedModel: 'gateway/deepseek-v4-pro',
+    });
+    await flushLedger(sm);
+    // 已回退回合：回退台账沉淀（turnId 5 已从消息截断，不会与活行同号）。
+    const rbTs = Date.now() - 60_000;
+    const rollbackLedger = (sm as unknown as {
+      usageRollbackLedger: {
+        append(s: string, e: 'dsh', rows: unknown[], o?: { merge?: boolean }): Promise<void>;
+        flush(): Promise<void>;
+      };
+    }).usageRollbackLedger;
+    await rollbackLedger.append(
+      's1',
+      'dsh',
+      [{ ts: rbTs, turnId: 5, calls: 2, input: 1200, output: 340, cached: 800, model: 'deepseek-chat', questions: 0 }],
+      { merge: true },
+    );
+    await rollbackLedger.flush();
+    // 正常收尾回合：消息文件 turn_end 行 + 同号检查点残行（应让位不双计）。
+    const cpLedger = (sm as unknown as {
+      usageCheckpointLedger: {
+        append(s: string, e: 'dsh', rows: unknown[], o?: { merge?: boolean }): Promise<void>;
+        flush(): Promise<void>;
+      };
+    }).usageCheckpointLedger;
+    await cpLedger.append(
+      's1',
+      'dsh',
+      [{ ts: Date.now(), turnId: 11, calls: 99, input: 99_000, output: 990, cached: 0, model: 'deepseek-chat', questions: 0 }],
+      { merge: true },
+    );
+    await cpLedger.flush();
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const liveTs = Date.now();
+    writeFileSync(
+      join(msgDir, 's1.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 11, text: 'hi', createdAt: liveTs - 1_000 },
+        { kind: 'turn_end', id: 't1', turnId: 11, stopReason: 'end_turn', createdAt: liveTs, usage: { inputTokens: 900, outputTokens: 30 }, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+
+    const cost = sm.sessionUsageCost('s1');
+    const entryPro = findPricing('deepseek-v4-pro', pricingTable());
+    const entryChat = findPricing('deepseek-chat', pricingTable());
+    assert(entryPro != null && entryChat != null);
+    const cpRow = checkpointRows(sm, 's1').find((r) => r.turnId === 12) as { ts: number };
+    const cpCost = estimateRowCostUsd(entryPro, cpRow.ts, 300, 100, 50, 7.2);
+    const rbCost = estimateRowCostUsd(entryChat, rbTs, 1200, 340, 800, 7.2);
+    const liveCost = estimateRowCostUsd(entryChat, liveTs, 900, 30, 0, 7.2);
+    // 费用 = 消息行 + 检查点行（模型名归一后命中 deepseek-v4-pro）+ 回退行；
+    // 同号残行（calls 99）不双计。
+    expect(cost.costUsd).toBeCloseTo(cpCost + rbCost + liveCost, 12);
+    expect(cost.byModel.find((m) => m.model === 'deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
+    // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
+    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850 });
+    expect(cost.costPartial).toBe(false);
   });
 });

@@ -7,7 +7,8 @@
  * 完整历史复制进新会话消息文件，累计天然含切换前历史；归一口径与全局用量
  * 统计同 SSOT（@shared/usageSummary，approx 行不入统计、omp/antigravity
  * 原始语义修正）。引擎不上报（kimi ACP）时数字位显示 — 并文字说明。
- * 费用经 IPC 从主进程查询（含缓存的高峰/错峰分段计费）。
+ * 费用与台账兜底回合（中断/已回退，无 turn_end 行）经 IPC 从主进程查询
+ * （含高峰/错峰分段、CNY 折算），台账行的请求/token 并入合计数字。
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -103,6 +104,16 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     fetchCost();
   }, [sessionId, fetchCost]);
 
+  // 回合被中断/出错收尾时不产生 turn_end 行（token 求和口径不变），但主进程
+  // 会在检查点台账终账 —— 会话状态转入 error 时重拉，把兜底账目并进面板。
+  const sessStatus = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
+  const prevStatusRef = useRef(sessStatus);
+  useEffect(() => {
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = sessStatus;
+    if (sessStatus === 'error' && prev !== 'error') fetchCost();
+  }, [sessStatus, fetchCost]);
+
   // 右侧 dock 展开/折叠（含网页调试模式拉宽）或左侧会话侧栏折叠都会平移
   // 顶栏 chip，浮层 fixed 锚点随即失效错位——直接收起小窗，等用户重新悬浮
   // 再按新位置弹出。
@@ -170,13 +181,21 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     scheduleClose(160);
   };
 
-  if (summary.turns === 0) return null;
+  // 台账兜底回合（中断/已回退，无 turn_end 行）并入合计：请求/token 与全局
+  // 统计同口径；耗时/速率类无台账数据，仍只反映正常收尾回合。
+  const ledgerAgg = cost?.ledger;
+  const hasLedger =
+    ledgerAgg != null && ledgerAgg.calls + ledgerAgg.input + ledgerAgg.output + ledgerAgg.cached > 0;
+  if (summary.turns === 0 && !hasLedger) return null;
 
-  const noData = summary.countableTurns === 0;
-  const total = summary.input + summary.output;
-  const fresh = summary.input - summary.cached;
-  const cacheRate =
-    !noData && summary.input > 0 ? `${((summary.cached / summary.input) * 100).toFixed(1)}%` : '—';
+  const noData = summary.countableTurns === 0 && !hasLedger;
+  const calls = summary.calls + (ledgerAgg?.calls ?? 0);
+  const input = summary.input + (ledgerAgg?.input ?? 0);
+  const output = summary.output + (ledgerAgg?.output ?? 0);
+  const cached = summary.cached + (ledgerAgg?.cached ?? 0);
+  const total = input + output;
+  const fresh = Math.max(0, input - cached);
+  const cacheRate = !noData && input > 0 ? `${((cached / input) * 100).toFixed(1)}%` : '—';
   const hasTiming = summary.llmMs > 0 || summary.toolMs > 0;
   const firstTokenAvg = summary.firstTokenAvgMs != null ? fmtSecondsCompact(summary.firstTokenAvgMs) : '—';
   const tokensPerSec = summary.tokensPerSec != null ? `${Math.round(summary.tokensPerSec)} tok/s` : null;
@@ -197,16 +216,21 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     prevCost != null && (prevCost.costUsd > 0 || prevCost.costPartial)
       ? `${prevCost.costPartial ? '≥ ' : ''}${fmtCost(prevCost.costUsd, currency, cnyRate)}`
       : undefined;
+  const prevLedger = rollFrom.cost?.ledger;
+  const prevHas =
+    prev != null &&
+    (prev.countableTurns > 0 ||
+      (prevLedger != null && prevLedger.calls + prevLedger.input + prevLedger.output + prevLedger.cached > 0));
+  const prevInput = (prev?.input ?? 0) + (prevLedger?.input ?? 0);
+  const prevCached = (prev?.cached ?? 0) + (prevLedger?.cached ?? 0);
   const prevCountable = prev != null && prev.countableTurns > 0;
   const fromValues = {
-    requests: prevCountable ? fmtInt(prev.calls) : undefined,
-    input: prevCountable ? fmtShort(prev.input, lang) : undefined,
-    fresh: prevCountable ? fmtShort(Math.max(0, prev.input - prev.cached), lang) : undefined,
-    output: prevCountable ? fmtShort(prev.output, lang) : undefined,
+    requests: prevHas ? fmtInt((prev?.calls ?? 0) + (prevLedger?.calls ?? 0)) : undefined,
+    input: prevHas ? fmtShort(prevInput, lang) : undefined,
+    fresh: prevHas ? fmtShort(Math.max(0, prevInput - prevCached), lang) : undefined,
+    output: prevHas ? fmtShort((prev?.output ?? 0) + (prevLedger?.output ?? 0), lang) : undefined,
     cacheRate:
-      prevCountable && prev.input > 0
-        ? `${((prev.cached / prev.input) * 100).toFixed(1)}%`
-        : undefined,
+      prevHas && prevInput > 0 ? `${((prevCached / prevInput) * 100).toFixed(1)}%` : undefined,
     llm: prevCountable && prev.llmMs > 0 ? fmtDurationCompact(prev.llmMs) : undefined,
     tool: prevCountable && prev.toolMs > 0 ? fmtDurationCompact(prev.toolMs) : undefined,
     firstTokenAvg:
@@ -256,10 +280,10 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
             onMouseLeave={onLeave}
           >
             <div className="mb-2 text-[11px] font-semibold text-ink">{t('sessUsageTitle')}</div>
-            {row(t('sessUsageRequests'), noData ? '—' : fmtInt(summary.calls), fromValues.requests)}
-            {row(`↑ ${t('usageColInput')}`, noData ? '—' : fmtShort(summary.input, lang), fromValues.input)}
+            {row(t('sessUsageRequests'), noData ? '—' : fmtInt(calls), fromValues.requests)}
+            {row(`↑ ${t('usageColInput')}`, noData ? '—' : fmtShort(input, lang), fromValues.input)}
             {row(t('usageColFreshInput'), noData ? '—' : fmtShort(fresh, lang), fromValues.fresh)}
-            {row(`↓ ${t('usageColOutput')}`, noData ? '—' : fmtShort(summary.output, lang), fromValues.output)}
+            {row(`↓ ${t('usageColOutput')}`, noData ? '—' : fmtShort(output, lang), fromValues.output)}
             {row(t('usageColCacheRate'), cacheRate, fromValues.cacheRate)}
             {noData ? (
               <div className="mt-2 border-t border-line pt-2 text-[10.5px] leading-4 text-ink-faint">
