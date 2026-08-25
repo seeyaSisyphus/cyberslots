@@ -27,7 +27,7 @@ describe('buildSelectionHighlight（编辑态选区装饰）', () => {
     expect(toItems(state('abc\ndef', 0))).toEqual([]);
   });
 
-  it('单行选区 → mark 覆盖 [行首, 内容末尾]，不含行末空白；光标行加 cursor deco', () => {
+  it('单行选区（从行首拖选）→ mark 覆盖 [range.from, 内容末尾]，不含行末空白；光标行加 cursor deco', () => {
     // doc: 'abc\ndef   \nghi'，行 2 = 'def   '（4-10），选 [4,7)。
     // head=7 仍在行 2 → 行 2 是 cursor 行：先 line deco [4,4]，再 mark [4,7)。
     // 尾随 3 空格被裁剪：mark 只到 7 而非 10。
@@ -37,23 +37,32 @@ describe('buildSelectionHighlight（编辑态选区装饰）', () => {
     ]);
   });
 
-  it('选区内含 tab 尾随 → tab 同样被裁剪', () => {
-    // doc: 'ab\t\t\ncd'：行 1='ab\t\t'(0-4)，行 2='cd'(5-7)。选 [0,6)。
-    // head=6 → 行 2。装饰：行 1 mark [0,2)（tab 裁掉）、行 2 line deco + mark [5,7)。
-    expect(toItems(state('ab\t\t\ncd', 0, 6))).toEqual([
-      [0, 2, 'cm-selected-mark'],
-      [5, 5, 'cm-cursor-in-selection'],
-      [5, 7, 'cm-selected-mark'],
+  it('行内中段拖选 → 只高亮选中段，不整行变色（VSCode 式字符级选区，回归用例）', () => {
+    // doc: 'abcdef'，选 [2,5)（'cde'）。旧行为会整行 mark [0,6)；现在精确覆盖 [2,5)。
+    // head=5 在行 1 且行 1 在选区内 → 先 cursor line deco 再 mark。
+    expect(toItems(state('abcdef', 2, 5))).toEqual([
+      [0, 0, 'cm-cursor-in-selection'],
+      [2, 5, 'cm-selected-mark'],
     ]);
   });
 
-  it('整行选到换行符 → 换行后一行的行首也算选区终点行', () => {
-    // doc: 'abc\ndef'，选 [0,4)（'abc\n'）。lineAt(4)=行 2 → 行 2 被高亮。
-    // head=4 → 行 2 cursor 行。
+  it('多行选区末行 → mark 止于 range.to，而非行内容末尾', () => {
+    // doc: 'ab\t\t\ncd'：行 1='ab\t\t'(0-4)，行 2='cd'(5-7)。选 [0,6)。
+    // head=6 → 行 2。装饰：行 1 mark [0,2)（tab 裁掉）、行 2 line deco + mark [5,6)
+    // （末行止于 range.to=6，'d' 未选中不高亮）。
+    expect(toItems(state('ab\t\t\ncd', 0, 6))).toEqual([
+      [0, 2, 'cm-selected-mark'],
+      [5, 5, 'cm-cursor-in-selection'],
+      [5, 6, 'cm-selected-mark'],
+    ]);
+  });
+
+  it('整行选到换行符 → 换行后一行无字符被选中，不再出 mark（仅 cursor deco）', () => {
+    // doc: 'abc\ndef'，选 [0,4)（'abc\n'）。lineAt(4)=行 2，但 range.to=4 = 行 2 行首
+    // → 行 2 区间为空不出 mark；head=4 → 行 2 仅 cursor 行指示。
     expect(toItems(state('abc\ndef', 0, 4))).toEqual([
       [0, 3, 'cm-selected-mark'],
       [4, 4, 'cm-cursor-in-selection'],
-      [4, 7, 'cm-selected-mark'],
     ]);
   });
 
@@ -68,11 +77,11 @@ describe('buildSelectionHighlight（编辑态选区装饰）', () => {
   });
 
   it('光标行在选区内且非首行 → line deco 先于 mark（CM 顺序契约）', () => {
-    // doc: 'abc\ndef'，选 [0,5)。head=5 → 行 2。
+    // doc: 'abc\ndef'，选 [0,5)。head=5 → 行 2；末行 mark 止于 range.to=5。
     expect(toItems(state('abc\ndef', 0, 5))).toEqual([
       [0, 3, 'cm-selected-mark'],
       [4, 4, 'cm-cursor-in-selection'],
-      [4, 7, 'cm-selected-mark'],
+      [4, 5, 'cm-selected-mark'],
     ]);
   });
 
@@ -98,9 +107,10 @@ describe('buildSelectionHighlight（编辑态选区装饰）', () => {
     ]);
   });
 
-  it('多 range 重叠行去重 → 每行只一个 mark', () => {
+  it('多 range 重叠行去重 → 每行只一个 mark；末行无实际选中字符则无 mark', () => {
     // doc: 'abc\ndef\nghi'。main range [0,4) 覆盖行 1-2，range B [0,3) 覆盖行 1（重复）。
-    // head=4 → lineAt(4)=行 2 → cursor deco 在行 2。去重后行 1、行 2 各一个 mark。
+    // head=4 → lineAt(4)=行 2 → cursor deco 在行 2。main 的 range.to=4=行 2 行首 →
+    // 行 2 区间为空不出 mark（去重后 B 不触达行 2，无法补位）。
     const s = EditorState.create({
       doc: 'abc\ndef\nghi',
       extensions: EditorState.allowMultipleSelections.of(true),
@@ -109,7 +119,6 @@ describe('buildSelectionHighlight（编辑态选区装饰）', () => {
     expect(toItems(s)).toEqual([
       [0, 3, 'cm-selected-mark'],
       [4, 4, 'cm-cursor-in-selection'],
-      [4, 7, 'cm-selected-mark'],
     ]);
   });
 

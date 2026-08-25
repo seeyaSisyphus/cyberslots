@@ -176,7 +176,8 @@ const CM_THEME = EditorView.theme({
   // 否则基础主题特异性更高会覆盖。用 background 短属性覆盖基础主题的 background。
   '&.cm-focused .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
   '& .cm-scroller .cm-selectionLayer .cm-selectionBackground': { background: 'transparent' },
-  // brand-hi 18%：mark 装饰仅覆盖有效字符区域，背景宽度 = 内容宽度（不延伸到行末空白）。
+  // brand-hi 18%：mark 装饰按字符级精确区间覆盖（首行从 range.from 起、末行到 range.to 止），
+  // 拖选行内一段时只高亮选中段而非整行；去行末空白，背景宽度 = 选中内容宽度。
   '.cm-selected-mark': { backgroundColor: 'color-mix(in srgb, var(--brand-hi) 18%, transparent)' },
   // 当光标行落在选区内时，左侧 inset 阴影标明光标位置；与选区背景叠加可见。
   '.cm-cursor-in-selection': { boxShadow: 'inset 2px 0 0 color-mix(in srgb, var(--brand-hi) 70%, transparent)' },
@@ -819,21 +820,24 @@ const FOLD_PILL_CONFIG = {
   },
 };
 
-/** 选中行高亮 + 光标在选区内的边框指示器。
- *  - selMarkDeco：mark 装饰，仅覆盖行内有效字符（去除行末空白），背景宽度 = 内容宽度。
+/** 选区字符级高亮 + 光标在选区内的边框指示器。
+ *  - selMarkDeco：mark 装饰，只覆盖实际选中的字符区间（对齐 VSCode
+ *    selections.ts 的逐行 visibleRange 渲染：首行从 range.from 起、末行到 range.to 止，
+ *    中间行整行内容；均去行末空白），拖选行内一段时不再整行变色。
  *  - selCursorLineDeco：line 装饰，当光标行落在选区内时加左侧 inset 边框，让光标行可区分。
  *  两类装饰同在一个 plugin 里，按 CM 要求同一 position 先添 line deco 再添 mark deco。 */
 const selMarkDeco = Decoration.mark({ class: 'cm-selected-mark' });
 const selCursorLineDeco = Decoration.line({ class: 'cm-cursor-in-selection' });
 
-/** 由选区计算行级高亮装饰集合（纯函数，供单测）：
- *  每个选中行生成 [from, from+contentEnd] 的 mark（去行末空白），
- *  光标所在选中行额外生成 line deco。 */
+/** 由选区计算字符级高亮装饰集合（纯函数，供单测）：
+ *  首行 [max(行首, range.from), 内容末尾]，中间行整行内容，末行 [行首, min(内容末尾, range.to)]，
+ *  区间为空（如选区止于换行符后的下一行行首、或纯空白段）则该行不出 mark；
+ *  光标所在选中行额外生成 line deco。同一行被多个 range 触及时首个生效。 */
 export function buildSelectionHighlight(state: EditorState): DecorationSet {
   const headLine = state.doc.lineAt(state.selection.main.head).number;
   // 收集所有选中行，去重后按行号升序排列（多光标可能乱序）。
   const seenLines = new Set<number>();
-  type LI = { ln: number; from: number; contentEnd: number; isCursor: boolean };
+  type LI = { ln: number; from: number; start: number; end: number; isCursor: boolean };
   const lineInfos: LI[] = [];
   for (const range of state.selection.ranges) {
     if (range.empty) continue;
@@ -846,7 +850,11 @@ export function buildSelectionHighlight(state: EditorState): DecorationSet {
       // 去掉行末空白：mark 背景只覆盖有效字符区域，不延伸到行末空白列。
       let ce = line.text.length;
       while (ce > 0 && (line.text[ce - 1] === ' ' || line.text[ce - 1] === '\t')) ce--;
-      lineInfos.push({ ln: n, from: line.from, contentEnd: ce, isCursor: n === headLine });
+      // 字符级精确边界：首行从 range.from 起、末行到 range.to 止。
+      const start = n === sl ? Math.max(line.from, range.from) : line.from;
+      let end = line.from + ce;
+      if (n === el) end = Math.min(end, range.to);
+      lineInfos.push({ ln: n, from: line.from, start, end, isCursor: n === headLine });
     }
   }
   lineInfos.sort((a, b) => a.ln - b.ln);
@@ -854,7 +862,7 @@ export function buildSelectionHighlight(state: EditorState): DecorationSet {
   for (const li of lineInfos) {
     // CM 要求：同一 pos 先添 line deco，再添 mark deco。
     if (li.isCursor) builder.add(li.from, li.from, selCursorLineDeco);
-    if (li.contentEnd > 0) builder.add(li.from, li.from + li.contentEnd, selMarkDeco);
+    if (li.end > li.start) builder.add(li.start, li.end, selMarkDeco);
   }
   return builder.finish();
 }
