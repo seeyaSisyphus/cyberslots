@@ -9,6 +9,7 @@ import { Children, Fragment, isValidElement, useMemo, useRef, useState, type Rea
 import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import MdMermaid from './MdMermaid';
 
 /** 折叠后展示的行数（视觉预览行数，非阈值本身）。 */
 const PREVIEW_LINES = 4;
@@ -41,6 +42,9 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   const lines = useMemo(() => rawText.split('\n'), [rawText]);
   const threshold = useChatStore((s) => s.settings?.codeCollapseThreshold ?? 20);
   const canCollapse = threshold > 0 && lines.length > threshold;
+
+  // mermaid 围栏走图表渲染（解析失败/流式半截在组件内回退源码）
+  if (lang.toLowerCase() === 'mermaid' && rawText) return <MdMermaid code={rawText} />;
 
   const copy = (): void => {
     const text = preRef.current?.textContent ?? '';
