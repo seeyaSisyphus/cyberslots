@@ -139,7 +139,9 @@ export default function OpencodeModelPicker({
 
   const pick = (slug: string): void => {
     setOpen(false);
-    void setModel(slug);
+    // 显式带 sessionId — store.setModel 缺省走 activeSessionId，sidechat
+    // 面板里会静默切到主会话（同 PermissionSheet 应答的陷阱）。
+    void setModel(slug, sessionId);
     const nextRecent = [slug, ...recent.filter((s) => s !== slug)].slice(
       0,
       RECENT_MAX,
