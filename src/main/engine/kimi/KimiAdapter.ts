@@ -386,7 +386,7 @@ export class KimiAdapter implements EngineAdapter {
       type: 'error',
       turnId: this.turnId,
       source: 'client',
-      message: L(`kimi 回合无响应（${min} 分钟无活动），已中止`, `kimi turn unresponsive (no activity for ${min} min) — aborted`),
+      message: L(`kimi 回合无响应（${min} 分钟无活动），已发送中断信号`, `kimi turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
     void this.cancel().catch(() => undefined);
   }
@@ -394,6 +394,12 @@ export class KimiAdapter implements EngineAdapter {
   private onTurnWatchdogKill(): void {
     if (!this.promptActive || !this.child) return;
     log.warn('engine.kimi', 'cancel failed to recover the turn — killing engine tree', { pid: this.child.pid });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L('kimi 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'kimi interrupt ineffective — engine killed (session auto-resumes on next message)'),
+    });
     this.watchdogKilling = true;
     killEngineTree(this.child);
   }

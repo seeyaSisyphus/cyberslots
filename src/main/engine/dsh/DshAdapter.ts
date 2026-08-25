@@ -693,7 +693,7 @@ export class DshAdapter implements EngineAdapter {
       type: 'error',
       turnId: this.turnId,
       source: 'client',
-      message: L(`dsh 回合无响应（${min} 分钟无活动），已中止`, `dsh turn unresponsive (no activity for ${min} min) — aborted`),
+      message: L(`dsh 回合无响应（${min} 分钟无活动），已发送中断信号`, `dsh turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
     void dshRpc(this.host.origin, 'session.cancel', sessionCancelPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
   }
@@ -702,6 +702,12 @@ export class DshAdapter implements EngineAdapter {
   private onTurnWatchdogKill(): void {
     if (!this.turnDone) return;
     log.warn('dsh', 'cancel failed to recover the turn — restarting shared dsh server', { sessionId: this.sessionID });
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'client',
+      message: L('dsh 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'dsh interrupt ineffective — engine killed (session auto-resumes on next message)'),
+    });
     this.host.stop();
   }
 
