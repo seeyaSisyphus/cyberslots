@@ -27,20 +27,27 @@ export function resolveOmpCli(extraArgs: string[], explicitPath?: string): Spawn
     process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, 'omp', 'omp.exe') : undefined,
     process.env.HOME ? join(process.env.HOME, '.local', 'bin', 'omp') : undefined,
   ].filter((p): p is string => !!p);
-
   for (const bin of candidates) {
-    if (existsSync(bin)) {
-      return { command: bin, args: extraArgs, label: bin };
+    if (existsSync(bin)) return { command: bin, args: extraArgs, label: bin };
+  }
+  // npm 安装形态（本机实测）：omp.cmd 依赖 bun.exe，Electron 环境只解析到
+  // bun.cmd/bun.ps1；直接用 npm bun.cmd 启动 package 的 cli.js。
+  if (process.platform === 'win32' && process.env.APPDATA) {
+    const npmDir = join(process.env.APPDATA, 'npm');
+    const bunCmd = join(npmDir, 'bun.cmd');
+    const cliJs = join(npmDir, 'node_modules', '@oh-my-pi', 'pi-coding-agent', 'dist', 'cli.js');
+    if (existsSync(bunCmd) && existsSync(cliJs)) {
+      return { command: bunCmd, args: [cliJs, ...extraArgs], label: 'bun pi-coding-agent (npm)', shell: true };
     }
   }
-  // Last resort — PATH shim via shell.
   return { command: 'omp', args: extraArgs, label: 'omp (PATH)', shell: true };
 }
+
 
 /** omp CLI 安装位置探测（设置页快照用；找不到返回 undefined）。 */
 export function findOmpBinary(explicitPath?: string): string | undefined {
   const spec = resolveOmpCli([], explicitPath);
-  return spec.shell ? undefined : spec.command;
+  return spec.command === 'omp' && spec.shell ? undefined : spec.command;
 }
 
 /**
