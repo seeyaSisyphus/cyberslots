@@ -1,0 +1,152 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ===== 主题变量（拷贝自桌面 src/renderer/src/styles/index.css 明暗两段） ===== */
+:root {
+  --bg-canvas: #f0ecdf;
+  --bg: #fffcf0;
+  --bg-panel: #f9f6ea;
+  --bg-hover: #f4f0e1;
+  --bg-active: #ece8d7;
+  --bg-input: #fffef8;
+  --ink: #37352f;
+  --ink-soft: #605e56;
+  --ink-faint: #6f6b62;
+  --line: #e9e4d3;
+  --accent: #96721f;
+  --accent-soft: #f1e8cf;
+  --ok: #3a8f5f;
+  --warn: #b78a2c;
+  --err: #c5493f;
+  --brand-hi: #c99d3f;
+  --brand-mid: #96721f;
+  --brand-lo: #5f460f;
+  --brand-star: #a9832d;
+}
+
+[data-mode='dark'] {
+  --bg-canvas: #0f0e0e;
+  --bg: #1a1918;
+  --bg-panel: #242220;
+  --bg-hover: #2c2a27;
+  --bg-active: #363330;
+  --bg-input: #211f1e;
+  --ink: #cecdc3;
+  --ink-soft: #bcb8af;
+  --ink-faint: #969188;
+  --line: #34312e;
+  --accent-soft: #352e20;
+  --ok: #66a06b;
+  --warn: #cea54b;
+  --err: #d14d41;
+  --brand-hi: #f6e2a4;
+  --brand-mid: #c99d3f;
+  --brand-lo: #8f681e;
+  --brand-star: #cea54b;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  overflow-x: hidden;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family:
+    ui-sans-serif,
+    system-ui,
+    -apple-system,
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* 品牌星芒（BrandSpinner）—— 拷贝自桌面 index.css 同名 keyframes */
+@keyframes brand-sparkle-pulse {
+  0%,
+  70%,
+  100% {
+    opacity: 0.25;
+    transform: scale(0.68) rotate(0deg);
+  }
+  35% {
+    opacity: 1;
+    transform: scale(1) rotate(45deg);
+  }
+}
+
+.brand-sparkle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: brand-sparkle-pulse 1.2s ease-in-out infinite;
+}
+
+/* 等待操作黄问号呼吸（纯状态指示例外，非 loading） */
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.breathe {
+  animation: breathe 1.6s ease-in-out infinite;
+}
+
+/* markdown 正文（SessionPage 气泡内） */
+.md-body {
+  font-size: 14px;
+  line-height: 1.65;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.md-body p {
+  margin: 0.35em 0;
+}
+.md-body pre {
+  background: var(--bg-active);
+  border-radius: 8px;
+  padding: 10px;
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 12px;
+}
+.md-body code {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.92em;
+  background: var(--bg-active);
+  border-radius: 4px;
+  padding: 0.08em 0.3em;
+}
+.md-body pre code {
+  background: transparent;
+  padding: 0;
+}
+.md-body a {
+  color: var(--accent);
+}
+.md-body ul,
+.md-body ol {
+  padding-left: 1.3em;
+  margin: 0.3em 0;
+}
+.md-body table {
+  border-collapse: collapse;
+  display: block;
+  max-width: 100%;
+  overflow-x: auto; /* 宽表格在自身内部滚动，不撑破对话区 */
+}
+.md-body td,
+.md-body th {
+  border: 1px solid var(--line);
+  padding: 3px 7px;
+}

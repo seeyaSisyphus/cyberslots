@@ -1,0 +1,109 @@
+/**
+ * remoteIpc — 远程控制设置页 IPC（docs/远程控制实施规格.md §4.9）。
+ *
+ * 5 个 invoke + 1 个 renderer 状态推送。handler 抛错由统一包装记日志
+ * （与 main/ipc.ts 同款）。remoteGetHostSecret 只把解密值返回给本地渲染层
+ * 展示/复制给 VPS；日志与 remoteGetStatus 永不携带。
+ */
+
+import { randomUUID } from 'node:crypto';
+
+import { ipcMain } from 'electron';
+
+import type { RemoteStatusView } from '@shared/remote';
+import type { RemoteConfigureRequest, RemotePairingResult } from '@shared/ipc';
+import { IPC } from '@shared/ipc';
+import type { RemoteSettings } from '@shared/types';
+import type { SettingsStore } from '../config/settings';
+import { log } from '../log/logger';
+import { decryptSecret, encryptSecret, generateHostSecret, isSecretStorageAvailable } from './secretStore';
+import type { RemoteService } from './remoteService';
+
+const SCOPE = 'remote.ipc';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type IpcHandler = (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown;
+
+function handle(channel: string, fn: IpcHandler): void {
+  ipcMain.handle(channel, async (e, ...args) => {
+    try {
+      return await fn(e, ...args);
+    } catch (err) {
+      log.error(SCOPE, 'handler failed', { channel }, err instanceof Error ? err : undefined);
+      throw err;
+    }
+  });
+}
+
+/** 校验 relayUrl：仅 ws/wss、hostname 非空（path 建议 /ws 但不强制）。 */
+function sanitizeRelayUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  try {
+    const u = new URL(raw.trim());
+    if ((u.protocol !== 'wss:' && u.protocol !== 'ws:') || !u.hostname) return undefined;
+    return raw.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+function emptyRemote(): RemoteSettings {
+  return { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [] };
+}
+
+export function registerRemoteIpc(service: RemoteService, settings: SettingsStore): void {
+  handle(IPC.remoteGetStatus, (): RemoteStatusView => service.statusView());
+
+  handle(IPC.remoteConfigure, (_e, req: RemoteConfigureRequest): RemoteStatusView => {
+    if (!req || typeof req.enabled !== 'boolean') throw new Error('invalid request');
+    const cur = settings.get().remote;
+    // safeStorage 不可用：拒绝启用（fail closed），绝不回退明文。
+    if (req.enabled && !isSecretStorageAvailable()) {
+      log.warn(SCOPE, 'enable rejected: safeStorage unavailable');
+      throw new Error('safeStorage unavailable');
+    }
+    let next: RemoteSettings = cur ?? emptyRemote();
+    if (req.relayUrl !== undefined) {
+      const url = sanitizeRelayUrl(req.relayUrl);
+      if (!url) throw new Error('invalid relayUrl');
+      next = { ...next, relayUrl: url };
+    }
+    if (req.enabled) {
+      if (!next.hostId) next = { ...next, hostId: randomUUID() }; // 首次启用生成 hostId
+      if (!next.hostSecretEncrypted || req.rotateSecret === true) {
+        // 首次启用或显式轮换：生成 hostSecret 并 safeStorage 加密落盘；
+        // 明文只经 remoteGetHostSecret 给本地设置页复制（同步 VPS /etc/relay.env）。
+        next = { ...next, hostSecretEncrypted: encryptSecret(generateHostSecret()) };
+        log.info(SCOPE, 'host secret generated', { rotated: req.rotateSecret === true });
+      }
+    }
+    next = { ...next, enabled: req.enabled };
+    settings.set({ remote: next });
+    if (!req.enabled) service.pairing.invalidate(); // 停用时作废未消费的邀请码
+    service.updateConfig();
+    log.info(SCOPE, 'configured', { enabled: req.enabled, relayUrlChanged: req.relayUrl !== undefined });
+    return service.statusView();
+  });
+
+  handle(IPC.remoteGetHostSecret, (): string => {
+    const cfg = settings.get().remote;
+    if (!cfg?.hostSecretEncrypted) throw new Error('remote not configured');
+    return decryptSecret(cfg.hostSecretEncrypted); // 失败向上抛（提示重新生成）
+  });
+
+  handle(IPC.remoteGeneratePairing, (): RemotePairingResult => {
+    const cfg = settings.get().remote;
+    if (!cfg?.enabled) throw new Error('remote disabled');
+    if (!sanitizeRelayUrl(cfg.relayUrl)) throw new Error('relayUrl invalid');
+    const { pairingCode, expiresAt } = service.pairing.generateInvite(); // 新码作废旧码
+    return { pairingCode, expiresAt };
+  });
+
+  handle(IPC.remoteRevokeDevice, (_e, deviceId: unknown): RemoteStatusView => {
+    if (typeof deviceId !== 'string') throw new Error('invalid deviceId');
+    service.registry.revoke(deviceId);
+    service.notifyRevoked(deviceId); // 在线则立即单播 device.revoked 并关闭该 conn
+    log.info(SCOPE, 'device revoked via ipc', {});
+    return service.statusView();
+  });
+}

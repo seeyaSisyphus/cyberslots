@@ -1,0 +1,345 @@
+/**
+ * RpcClient — 浏览器 WebSocket 客户端（docs/远程控制实施规格.md §5.2）。
+ *
+ * 不感知 connId；断线/重连/重认证全部由 relay 控制帧驱动：
+ *  - relay.peerConnected(role='host') → 重新 auth（作废旧在途响应）→ 全量刷新
+ *  - relay.peerGone(role='host')     → 置 offline，主动 close 并进入重连
+ *  - 关闭码 4001/4004/4029 只触发重连，绝不清 token（仅 auth RPC 的 4001 才清）
+ */
+
+import type { AuthResult, Envelope } from './protocol';
+import { REMOTE_PROTOCOL_VERSION } from './protocol';
+
+export type ClientState = 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+const TIMEOUT_OVERRIDES: Record<string, number> = {
+  'session.send': 90_000,
+  'session.forkToEngine': 120_000,
+  'session.warmUp': 60_000,
+  'session.setModel': 60_000,
+  'session.setMode': 60_000,
+  'session.setPlanMode': 60_000,
+};
+
+interface Listeners {
+  state: Set<(state: ClientState) => void>;
+  refresh: Set<() => void>;
+  replaced: Set<() => void>;
+  revoked: Set<() => void>;
+  event: Set<(method: string, params: unknown) => void>;
+}
+
+function deviceNameFromUA(): string {
+  const ua = navigator.userAgent;
+  if (/iPhone/i.test(ua)) return 'iPhone';
+  if (/iPad/i.test(ua)) return 'iPad';
+  if (/Android/i.test(ua)) return /Mobile/i.test(ua) ? 'Android phone' : 'Android tablet';
+  return 'Browser';
+}
+
+export class RpcClient {
+  private ws: WebSocket | null = null;
+  private nextId = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set() };
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private backoffMs = 1000;
+  private pingTimer: ReturnType<typeof setInterval> | undefined;
+  private pingFailures = 0;
+  private authGeneration = 0;
+
+  state: ClientState = 'disconnected';
+  /** 连接目标（store 持久化值镜像）。 */
+  relayUrl = '';
+  hostId = '';
+  token = '';
+  deviceId = '';
+
+  // ---------------------------------------------------------------- events
+
+  onState(cb: (state: ClientState) => void): () => void {
+    this.listeners.state.add(cb);
+    return () => this.listeners.state.delete(cb);
+  }
+  onRefresh(cb: () => void): () => void {
+    this.listeners.refresh.add(cb);
+    return () => this.listeners.refresh.delete(cb);
+  }
+  onReplaced(cb: () => void): () => void {
+    this.listeners.replaced.add(cb);
+    return () => this.listeners.replaced.delete(cb);
+  }
+  onRevoked(cb: () => void): () => void {
+    this.listeners.revoked.add(cb);
+    return () => this.listeners.revoked.delete(cb);
+  }
+  /** 业务事件（approval.new / session.turnEnded / …）。 */
+  onEvent(cb: (method: string, params: unknown) => void): () => void {
+    this.listeners.event.add(cb);
+    return () => this.listeners.event.delete(cb);
+  }
+
+  private setState(s: ClientState): void {
+    if (this.state === s) return;
+    this.state = s;
+    for (const cb of this.listeners.state) cb(s);
+  }
+
+  // ------------------------------------------------------------ lifecycle
+
+  configure(relayUrl: string, hostId: string, token: string, deviceId?: string): void {
+    this.relayUrl = relayUrl.replace(/^http/, 'ws');
+    this.hostId = hostId;
+    this.token = token;
+    this.deviceId = deviceId ?? this.deviceId;
+  }
+
+  connect(): void {
+    if (!this.relayUrl || !this.hostId || this.ws) return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.setState(this.token ? 'authenticating' : 'connecting');
+    const sep = this.relayUrl.includes('?') ? '&' : '?';
+    const ws = new WebSocket(`${this.relayUrl}${sep}role=client&id=${encodeURIComponent(this.hostId)}`);
+    this.ws = ws;
+    ws.onopen = () => {
+      this.backoffMs = 1000;
+      this.pingFailures = 0;
+      if (this.token) void this.authenticate();
+      else this.setState('connecting'); // 配对页等用户提交 invite
+    };
+    ws.onmessage = (ev) => this.handleMessage(String(ev.data));
+    ws.onclose = (ev) => {
+      this.ws = null;
+      this.stopPing();
+      this.rejectAllPending('connection closed');
+      // 关闭码语义（规格 §3.8）：只触发重连，绝不清 token。
+      this.setState('reconnecting');
+      this.scheduleReconnect();
+      void ev.code;
+    };
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    };
+  }
+
+  disconnect(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+    this.stopPing();
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.onclose = null;
+      ws.onmessage = null;
+      ws.onopen = null;
+      ws.onerror = null;
+      try {
+        ws.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    this.rejectAllPending('client disconnected');
+    this.setState('disconnected');
+  }
+
+  isConnected(): boolean {
+    return !!this.ws && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer || !this.relayUrl) return;
+    const delay = Math.min(30_000, this.backoffMs);
+    this.backoffMs = Math.min(30_000, this.backoffMs * 2);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      this.connect();
+    }, delay);
+  }
+
+  /** 前台恢复三通道：visibilitychange / pageshow(bfcache) / online。 */
+  ensureForegroundConnection(): void {
+    if (this.isConnected() && this.state === 'ready') {
+      this.emitRefresh(); // 回前台即全量刷新兜底
+      return;
+    }
+    if (this.ws) return; // connecting/authenticating 中
+    this.backoffMs = 1000;
+    this.connect();
+  }
+
+  // ----------------------------------------------------------------- auth
+
+  /** 用 invite 配对：成功返回并落库 token/deviceId。 */
+  async pairWithInvite(invite: string, deviceName: string): Promise<AuthResult> {
+    if (!this.isConnected()) throw new Error('not connected');
+    const gen = ++this.authGeneration;
+    const res = (await this.call(
+      'auth',
+      { token: invite.trim(), type: 'invite', deviceName, protocolVersion: REMOTE_PROTOCOL_VERSION },
+      DEFAULT_TIMEOUT_MS,
+    )) as AuthResult;
+    if (gen !== this.authGeneration) throw new Error('stale auth response');
+    this.token = res.deviceToken!;
+    this.deviceId = res.deviceId;
+    this.setState('ready');
+    this.startPing();
+    return res;
+  }
+
+  private async authenticate(): Promise<void> {
+    const gen = ++this.authGeneration;
+    this.setState('authenticating');
+    try {
+      const res = (await this.call(
+        'auth',
+        { token: this.token, type: 'device', deviceName: deviceNameFromUA(), protocolVersion: REMOTE_PROTOCOL_VERSION },
+        DEFAULT_TIMEOUT_MS,
+      )) as AuthResult;
+      if (gen !== this.authGeneration) return; // 已被 peerConnected 作废
+      this.deviceId = res.deviceId;
+      this.setState('ready');
+      this.startPing();
+      this.emitRefresh();
+    } catch (err) {
+      const code = err instanceof RpcError ? err.code : 0;
+      if (code === 4001 || code === -32001) {
+        // token 失效/版本不匹配 → 清 token 回配对页（撤销后 socket 的 4001 close 不重复清）。
+        this.clearToken();
+        for (const cb of this.listeners.revoked) cb();
+        return;
+      }
+      // 其它错误走 close 重连路径。
+    }
+  }
+
+  clearToken(): void {
+    this.token = '';
+    this.deviceId = '';
+  }
+
+  private rejectAllPending(msg: string): void {
+    for (const [, p] of [...this.pending]) {
+      clearTimeout(p.timer);
+      p.reject(new Error(msg));
+    }
+    this.pending.clear();
+  }
+
+  // -------------------------------------------------------------- messages
+
+  private handleMessage(raw: string): void {
+    let frame: Envelope & { relay?: boolean };
+    try {
+      frame = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    // relay 控制帧（v1 + relay:true）。
+    if ((frame as { relay?: boolean }).relay === true) {
+      const rpc = frame.rpc as unknown as { method?: string; params?: Record<string, unknown> };
+      const method = rpc.method ?? '';
+      const params = rpc.params ?? {};
+      if (method === 'relay.peerConnected' && params.role === 'host') {
+        // host 重连：作废旧在途 auth 响应，重新认证后全量刷新。
+        this.setState('authenticating');
+        if (this.token) void this.authenticate();
+      } else if (method === 'relay.peerGone' && params.role === 'host') {
+        this.setState('reconnecting');
+        try {
+          this.ws?.close();
+        } catch {
+          /* ignore */
+        }
+      }
+      return;
+    }
+    const rpc = frame.rpc;
+    if (!rpc || rpc.jsonrpc !== '2.0') return;
+    if ('id' in rpc && typeof rpc.id === 'number') {
+      const p = this.pending.get(rpc.id);
+      if (!p) return;
+      this.pending.delete(rpc.id);
+      clearTimeout(p.timer);
+      const resp = rpc as Envelope['rpc'] extends infer _T ? { result?: unknown; error?: { code: number; message: string } } : never;
+      if (resp.error) p.reject(new RpcError(resp.error.code, resp.error.message));
+      else p.resolve(resp.result);
+      return;
+    }
+    if ('method' in rpc && typeof rpc.method === 'string') {
+      for (const cb of this.listeners.event) cb(rpc.method, rpc.params);
+    }
+  }
+
+  // ------------------------------------------------------------------ rpc
+
+  call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return Promise.reject(new RpcError(-32000, 'not connected'));
+    const id = this.nextId++;
+    const payload: Envelope = { v: 1, rpc: { jsonrpc: '2.0', id, method, params } };
+    return new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new RpcError(-32000, 'timeout'));
+      }, timeoutMs ?? TIMEOUT_OVERRIDES[method] ?? DEFAULT_TIMEOUT_MS);
+      this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, timer });
+      try {
+        ws.send(JSON.stringify(payload));
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error('send failed'));
+      }
+    });
+  }
+
+  // ----------------------------------------------------------- keepalive
+
+  private startPing(): void {
+    this.stopPing();
+    this.pingTimer = setInterval(() => {
+      void this.call('device.ping')
+        .then(() => {
+          this.pingFailures = 0;
+        })
+        .catch(() => {
+          this.pingFailures += 1;
+          if (this.pingFailures >= 3) {
+            // host 不可达：进入重连（不发业务请求由 ready 态判定兜底）。
+            this.setState('reconnecting');
+            try {
+              this.ws?.close();
+            } catch {
+              /* ignore */
+            }
+          }
+        });
+    }, 60_000);
+  }
+
+  private stopPing(): void {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = undefined;
+  }
+
+  private emitRefresh(): void {
+    for (const cb of this.listeners.refresh) cb();
+  }
+}
+
+export class RpcError extends Error {
+  constructor(
+    public readonly code: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'RpcError';
+  }
+}

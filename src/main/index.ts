@@ -29,7 +29,9 @@ import { SkillService } from './extension/skillService';
 import { refreshModelPricing } from './usage/pricing';
 import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
-import { initNotificationCenter } from './notify/NotificationCenter';
+import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
+import { initRemoteService, registerRemoteIpc } from './remote';
+import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerIpc } from './ipc';
@@ -90,6 +92,7 @@ let vision: VisionService | undefined;
 let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
+let remote: RemoteService | undefined;
 /** 真实退出路径标记：before-quit 一旦触发（托盘退出 / 系统关机 / quit 模式
  *  关窗）即置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
@@ -439,11 +442,24 @@ function startApp(): void {
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
+    // 远程控制（docs/远程控制实施规格.md §4.2）：browser/computer 构造完成、
+    // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
+    // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
+    // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
+    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, getMainWindow: () => mainWindow });
+    sessions.setEngineEventTap((batch) => remote!.ingestEngineEvents(batch));
+    browser.setActionTap((envelope) => remote!.ingestEngineEvents([envelope]));
+    computer.setActionTap((envelope) => remote!.ingestEngineEvents([envelope]));
+    notificationCenter().setOnChanged((items) => remote?.handleNotificationsChanged(items));
+    sessions.onMetasChanged(() => remote?.scheduleListChanged());
+    registerRemoteIpc(remote, settings);
     cron.start();
     registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
     createWindow(settings.get());
-    // 系统托盘（Windows）：缩到托盘后的恢复/退出入口。
     ensureTray();
+    // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
+    // 远端 send 的 user.echo 不会落在加载窗口。
+    mainWindow?.webContents.once('did-finish-load', () => remote?.start());
     // shadow-git 启动维护（延迟 20s 避开启动竞争）：孤儿仓库/陈旧 tmp 垃圾
     // 清扫 + 到期（>7 天）安全 gc；失败只留痕不阻断。
     setTimeout(() => {
@@ -479,6 +495,7 @@ function startApp(): void {
   app.on('before-quit', (event) => {
     quitting = true;
     log.info('app.shutdown', 'before-quit: disposing services', { cleanedUp, isDev });
+    remote?.dispose(); // 关闭 relay WSS + 退订回调
     cron?.stop();
     proxy?.stop();
     opencodeHost?.stop();

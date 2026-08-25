@@ -31,16 +31,24 @@ interface RecordInfo {
   sessionId?: string;
 }
 
-class NotificationCenter {
+export class NotificationCenter {
   private items: NotificationCenterItem[] = [];
   private loaded = false;
   private readonly popup: NotifyPopupWindow;
+  /** 远程控制旁路（docs/远程控制实施规格.md §4.6 #4）：push() 开头用最新
+   *  items 回调一次，RemoteService 据此向手机推 notification.updated。 */
+  private onChanged?: (items: NotificationCenterItem[]) => void;
 
   constructor(
     settings: SettingsStore,
     private readonly getMainWindow?: () => BrowserWindow | undefined,
   ) {
     this.popup = new NotifyPopupWindow(settings);
+  }
+
+  /** 注册全量变更回调（RemoteService；undefined = 取消）。 */
+  setOnChanged(cb: ((items: NotificationCenterItem[]) => void) | undefined): void {
+    this.onChanged = cb;
   }
 
   /** 记录一条通知：落库 + 推送渲染层 + 失焦时弹品牌化悬浮窗。 */
@@ -144,9 +152,14 @@ class NotificationCenter {
     }
   }
 
-  /** 全量推送渲染层（所有未销毁窗口）。 */
+  /** 全量推送渲染层（所有未销毁窗口）+ 远程旁路回调。 */
   private push(): void {
     const items = this.list();
+    try {
+      this.onChanged?.(items);
+    } catch {
+      /* 旁路异常隔离，不影响渲染层推送 */
+    }
     for (const w of BrowserWindow.getAllWindows()) {
       if (w.isDestroyed()) continue;
       const wc = w.webContents;

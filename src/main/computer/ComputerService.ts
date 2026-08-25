@@ -142,6 +142,16 @@ export class ComputerService {
   private ownerLastActionAt = 0;
   private sessionInfo: SessionInfoResolver | undefined;
   private lockResolver: (() => boolean) | undefined;
+
+  /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6 #3）：审批直发点在既有
+   *  target 路径上同步旁路 tap；!target 的 fail-closed 拒绝逻辑原样保留。 */
+  private actionTap?: (envelope: EngineEventEnvelope) => void;
+
+  /** 注册远程控制旁路回调（RemoteService；undefined = 取消）。 */
+  setActionTap(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
+    this.actionTap = cb;
+  }
+
   /** 写后自动验证：上一次写动作后的屏幕亮度采样（仅存内存最后一帧，stop 清空）。 */
   private lastVerifySample: Uint8Array | undefined;
   /** UIA 树短 TTL 缓存：模型常在同一状态连续调用 tree，避免重复全桌面遍历。 */
@@ -987,6 +997,7 @@ export class ComputerService {
       },
     };
     this.target.send(IPC.engineEvent, envelope);
+    this.actionTap?.(envelope); // 远程旁路：与渲染层直发同时发生
     log.info('computer', 'approval requested', { requestId, sessionId, tool: def.name, tier: def.tier });
 
     return new Promise<boolean>((resolve) => {
@@ -1029,6 +1040,7 @@ export class ComputerService {
         event: { type: 'permission.resolved', requestId, optionId },
       };
       this.target.send(IPC.engineEvent, envelope);
+      this.actionTap?.(envelope);
     }
   }
 

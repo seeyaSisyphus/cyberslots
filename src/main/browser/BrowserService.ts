@@ -290,6 +290,15 @@ export class BrowserService {
   private readonly grants = new GrantMemory();
   private sessionInfo: SessionInfoResolver | undefined;
 
+  /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6 #2）：审批直发点在既有
+   *  target 路径上同步旁路 tap；!target 的 fail-closed 拒绝逻辑原样保留。 */
+  private actionTap?: (envelope: EngineEventEnvelope) => void;
+
+  /** 注册远程控制旁路回调（RemoteService；undefined = 取消）。 */
+  setActionTap(cb: ((envelope: EngineEventEnvelope) => void) | undefined): void {
+    this.actionTap = cb;
+  }
+
   constructor(
     private readonly settings: SettingsStore,
     /** builtin 模式的宿主依赖（内置浏览器内核）；装配层注入，缺省时 builtin 不可用。 */
@@ -3257,6 +3266,8 @@ export class BrowserService {
       },
     };
     this.target.send(IPC.engineEvent, envelope);
+    // 远程旁路：与渲染层直发同时发生（不改 16ms 合批时序）。
+    this.actionTap?.(envelope);
     log.info("browser", "approval requested", {
       requestId,
       sessionId,
@@ -3324,6 +3335,7 @@ export class BrowserService {
         event: { type: "permission.resolved", requestId, optionId },
       };
       this.target.send(IPC.engineEvent, envelope);
+      this.actionTap?.(envelope);
     }
   }
 
