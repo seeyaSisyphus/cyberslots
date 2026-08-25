@@ -294,13 +294,16 @@ export default function DiffView({
 }
 
 function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: Row; hasComments: boolean; onAddComment?: () => void; addCommentTitle: string }): JSX.Element {
-  // 行号/标记 gutter 在横向滚动时固定，并用与当前行一致的背景盖住从下方穿过的代码。
-  const gutterBg = r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : 'bg-bg-panel';
+  // 行号/标记 gutter 在横向滚动时固定：先垫不透明 bg-bg-panel 挡住穿过的代码，
+  // 再叠一层与行色一致的半透明淡染（bg-ok/10 等）保持视觉连续——直接把淡染当
+  // gutter 背景是半透明的，代码会透出来与行号重叠。
+  const tint = r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : '';
   return (
     <div className={`group flex w-max min-w-full whitespace-pre ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
-      <span className={`sticky left-0 z-10 flex shrink-0 pl-2 ${gutterBg}`}>
-        <span className="w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
-        <span className="flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
+      <span className="sticky left-0 z-10 flex shrink-0 bg-bg-panel pl-2">
+        {tint && <span aria-hidden className={`pointer-events-none absolute inset-0 ${tint}`} />}
+        <span className="relative w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
+        <span className="relative flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
           <span>{r.newN ?? ''}</span>
           {onAddComment && (
             <Tip content={addCommentTitle}>
@@ -317,7 +320,7 @@ function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: 
             </Tip>
           )}
         </span>
-        <span className={`w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
+        <span className={`relative w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
           {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
         </span>
       </span>
