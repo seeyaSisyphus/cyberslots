@@ -30,11 +30,12 @@ import { log } from '../log/logger';
 export type { PricingEntry, PricingTier } from '@shared/types';
 
 /** DeepSeek 错峰窗口：官方 2026-08-16 起高峰为 UTC 01:00–04:00 与
- *  06:00–10:00（= 北京时间 09:00–12:00、14:00–18:00），错峰 = 其余时段半价。 */
+ *  06:00–10:00（= 北京时间 09:00–12:00、14:00–18:00），错峰 = 其余时段半价。
+ *  两段与设置页预填 OFFPEAK_WINDOWS_PRESET 同形；10→1 跨午夜环绕，
+ *  并集等价于旧三段写法（UTC 10–24 / 0–1 / 4–6）。 */
 const DEEPSEEK_OFFPEAK_WINDOWS = [
-  { start: 0, end: 1 },
+  { start: 10, end: 1 },
   { start: 4, end: 6 },
-  { start: 10, end: 24 },
 ];
 
 /** UTC 小时是否命中任一错峰窗口；start > end = 跨午夜环绕（如 22→6）。 */

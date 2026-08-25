@@ -58,7 +58,7 @@ describe('findPricing', () => {
 });
 
 describe('inOffpeakWindow', () => {
-  it('DeepSeek 内置窗口：UTC 00/04–06/10–24 为错峰', () => {
+  it('DeepSeek 内置窗口：UTC 10→1 环绕 + 04–06 为错峰', () => {
     const pro = findPricing('deepseek-v4-pro', BUILTIN_TABLE_FOR_TEST)!;
     const ws = pro.offpeak!.windows;
     expect(inOffpeakWindow(0, ws)).toBe(true);
