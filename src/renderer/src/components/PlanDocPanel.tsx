@@ -357,13 +357,33 @@ export default function PlanDocPanel({
     }
   };
 
-  const reviewWithAnnotations = (): void => {
+  const reviewWithAnnotations = async (): Promise<void> => {
     const list = annotations
       .map((a, i) => `${i + 1}. 「${a.selectedText}」— ${a.comment}`)
       .join('\n');
     const prompt = t('planReviewPrompt', { annotations: list });
     setAnnotations([]);
-    void useChatStore.getState().sendPromptTo(sessionId, prompt);
+    const store = useChatStore.getState();
+    // 批注重审 = 否决当前计划稿（留在 plan 模式）+ 发批注。挂着的计划审批卡
+    // 必须随作答结束 —— 不作答会一直占着待批弹层首位，新一轮审批卡到了也
+    // 先展旧计划。卡与本面板同源（permission.request 的 body 即面板全文），
+    // 按 body 精确配对；reject 类选项即「拒绝/修改计划」语义（claude
+    // reject_once / omp Refine plan / kimi reject）。claude 回合在途无法另投
+    // prompt（prompt() 拒绝并发），批注原文随 deny message 喂回模型（等同
+    // Claude Code 原生「拒绝并附反馈」，回合内直接修订）；其余引擎应答后
+    // 照常发批注 prompt。
+    const pendingCard = (store.ui[sessionId]?.messages ?? []).find(
+      (m) => m.kind === 'permission' && m.answeredOptionId === undefined && m.body === text,
+    );
+    if (pendingCard?.kind === 'permission') {
+      const rejectId = pendingCard.options.find((o) => o.kind.startsWith('reject'))?.optionId;
+      if (store.sessions.find((m) => m.id === sessionId)?.engine === 'claude') {
+        await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId, prompt);
+        return;
+      }
+      await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId);
+    }
+    void store.sendPromptTo(sessionId, prompt);
   };
 
   // ── Render ───────────────────────────────────────────────────
@@ -501,7 +521,7 @@ export default function PlanDocPanel({
         <div className="flex shrink-0 flex-col gap-2 p-2.5">
           {annotations.length > 0 && (
             <button
-              onClick={reviewWithAnnotations}
+              onClick={() => void reviewWithAnnotations()}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20"
             >
               <RefreshCw size={13} /> {t('planReviewAnnotations')}
