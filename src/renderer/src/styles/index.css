@@ -269,6 +269,25 @@ input[type='number']::-webkit-inner-spin-button {
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z'/%3E%3C/svg%3E") center / contain no-repeat;
 }
 
+/* 品牌文件 logo 胶囊（.vue/.tsx/.py 等常见框架文件，ChipInput.tsx
+   applyBrandLogo 注入 span.oc-chip-logo 并挂 oc-logo）——::before 的 `</>`
+   文字前缀换成内联 svg 品牌图形。对齐口径完全复用上方文件夹胶囊的实测
+   结论：11px 盒 + relative top 1px 与文件名墨迹心差 ~0.1px（见 ::before
+   主注释），svg 盒几何与 mask 盒一致故直接沿用；relative 不产合成层，
+   保 ClearType（2026-08-20 排查定案）。 */
+.oc-file-chip.oc-logo::before {
+  display: none;
+}
+
+.oc-file-chip .oc-chip-logo {
+  display: inline-flex;
+  width: 11px;
+  height: 11px;
+  flex-shrink: 0;
+  position: relative;
+  top: 1px;
+}
+
 /* 代码选区引用胶囊 — 文件胶囊基础上附行号徽标（accent 微高亮，
    与普通文件引用区分）；序列化为 `名#L起-止(路径)`（见 ChipInput）。 */
 .oc-sel-chip .oc-sel-range {
@@ -492,6 +511,58 @@ input[type='number']::-webkit-inner-spin-button {
   border-top: none;
   border-radius: 0 0 8px 8px;
   padding: 10px 12px;
+}
+
+/* Markdown mermaid 图表块（MdMermaid）— 与 .md-code-block 同构容器内渲染 SVG；
+   svg 等比缩放防溢出，横向超宽时滚动。 */
+.md-mermaid {
+  display: flex;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  padding: 12px;
+  overflow-x: auto;
+}
+
+.md-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.md-mermaid-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  padding: 18px 12px;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+
+/* 解析失败回退：提示行顶格 + 源码裸排（压过 .md-code-block pre 的边框 chrome） */
+.md-mermaid-failed {
+  align-items: stretch;
+  gap: 4px;
+}
+
+.md-mermaid-failed span {
+  text-align: center;
+}
+
+.md-mermaid-failed pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  padding: 0;
+  white-space: pre-wrap;
 }
 
 .md-code-block pre code > .md-diff-add {

@@ -26,6 +26,7 @@ import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import type { AnnotationSelection, ChatSelection } from '@shared/types';
 
 import { dataUrlToBlob, type ChipSegment } from '../chipMarkers';
+import { buildBrandLogoNode } from './fileBrandLogos';
 
 export interface ChipInputHandle {
   focus(): void;
@@ -118,6 +119,16 @@ export function isFullSelection(el: HTMLElement, sel: Selection): boolean {
   return !!full && norm(sel.toString()) === full;
 }
 
+/** 按文件名派生品牌 logo（.vue/.tsx 等）注入胶囊首格，并挂 oc-logo 类关掉
+ *  默认 ::before 的 `</>` 前缀；未命中不动。logo 盒几何复用文件夹胶囊的
+ *  实测口径（见 index.css `.oc-file-chip .oc-chip-logo`）。 */
+function applyBrandLogo(chip: HTMLElement, name: string): void {
+  const logo = buildBrandLogoNode(name);
+  if (!logo) return;
+  chip.classList.add('oc-logo');
+  chip.insertBefore(logo, chip.firstChild);
+}
+
 /** 创建文件/文件夹引用胶囊（与 insertFileChip 同款 DOM 契约）。 */
 function createFileChipElement(name: string, path: string, dir?: boolean): HTMLElement {
   const chip = document.createElement('span');
@@ -128,8 +139,9 @@ function createFileChipElement(name: string, path: string, dir?: boolean): HTMLE
   if (dir) chip.dataset.dir = '1';
   chip.contentEditable = 'false';
   chip.className = 'oc-file-chip';
+  if (!dir) applyBrandLogo(chip, name);
   chip.title = path;
-  chip.textContent = name;
+  chip.appendChild(document.createTextNode(name));
   return chip;
 }
 
@@ -143,6 +155,9 @@ function createSelectionChipElement(id: string, name: string, rangeLabel: string
   chip.contentEditable = 'false';
   chip.className = 'oc-file-chip oc-sel-chip';
   chip.title = `${path} ${rangeLabel}`;
+  // 选区引用的也是文件——品牌 logo 与文件胶囊同源（按路径 basename 派生，
+  // 未命中保持默认 `</>`）。
+  applyBrandLogo(chip, path.split(/[\\/]/).pop() ?? path);
   const nameEl = document.createElement('span');
   nameEl.textContent = name;
   const rangeEl = document.createElement('span');
@@ -268,16 +283,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       }));
       el.textContent = value;
       for (const c of chips) {
-        const chip = document.createElement('span');
-        chip.dataset.chip = '1';
-        chip.dataset.filepath = c.path;
-        chip.dataset.name = c.name;
-        chip.dataset.path = c.path;
-        if (c.dir) chip.dataset.dir = '1';
-        chip.contentEditable = 'false';
-        chip.className = 'oc-file-chip';
-        chip.title = c.path;
-        chip.textContent = c.name;
+        const chip = createFileChipElement(c.name, c.path, c.dir || undefined);
         el.appendChild(chip);
         el.appendChild(document.createTextNode('\u00A0'));
       }
@@ -530,6 +536,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     } else if (selid) {
       chip.dataset.selid = selid;
       chip.className = 'oc-file-chip oc-sel-chip';
+      // 选区引用的也是文件——品牌 logo 与文件胶囊同源（按路径 basename 派生）。
+      applyBrandLogo(chip, path.split(/[\\/]/).pop() ?? path);
       // dataset.name 是「文件名 + 范围标签」拼接，按源节点的范围子节点拆回。
       const rangeText = src.querySelector('.oc-sel-range')?.textContent ?? '';
       if (rangeText && name.endsWith(rangeText)) {
@@ -546,7 +554,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       chip.dataset.filepath = path;
       if (src.dataset.dir === '1') chip.dataset.dir = '1';
       chip.className = 'oc-file-chip';
-      chip.textContent = name;
+      if (!chip.dataset.dir) applyBrandLogo(chip, name);
+      chip.appendChild(document.createTextNode(name));
     }
     insertChipNode(chip);
   };

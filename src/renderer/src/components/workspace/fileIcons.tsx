@@ -2,16 +2,20 @@
  * FileIcon — 按文件类型派生图标 + 主题色，按文件图标识别体系。
  *
  * 设计取舍：
- * - 形状用 lucide-react 的 File* 系列（项目已依赖，零体积增长），覆盖 30+ 种
- *   常见类型；未命中的扩展名走兜底 FileText。
+ * - 常见框架/语言文件（.vue / .tsx / .py…）优先显示官方品牌 logo——数据在
+ *   ../fileBrandLogos.tsx（Simple Icons 内联，CC0）。仲裁顺序：品牌「精确
+ *   文件名」（package.json→npm、Dockerfile→docker…）> 本表语义精确文件名
+ *   （tsconfig 齿轮等）> 品牌扩展名 > 本表扩展名 > 兜底 FileText。
+ * - 其余形状用 lucide-react 的 File* 系列（项目已依赖，零体积增长），覆盖
+ *   30+ 种常见类型；未命中的扩展名走兜底 FileText。
  * - 配色限定在主题语义色板内（accent / ok / err / ink-soft / ink-faint），不引入
  *   独立硬编码十六进制——浅深两模式由 CSS 变量自动切换，与皮肤完全一致。
- *   （浅色 :root 未定义 --warn/--info，故不用这两档；只用两模式都有定义的色。）
- * - 优先按「精确文件名」匹配（package.json / tsconfig.json / vite.config.* 等
- *   有语义的配置文件），其次按扩展名，最后兜底。
+ *   （浅色 :root 未定义 --warn/--info，故不用这两档；只用两模式都有定义的色。
+ *   品牌 logo 的固定色不在此约束内，见 fileBrandLogos.tsx 的配色策略。）
  * - 目录图标不在本组件管辖——FileTree 继续用 Folder/FolderOpen，不分类型。
  */
 
+import { brandSpecFor, brandSpecForFilename, BrandLogoGlyph } from '../fileBrandLogos';
 import {
   FileText,
   FileCode,
@@ -259,15 +263,16 @@ const extOf = (name: string): string => {
 };
 
 /**
- * 按文件名派生图标规格。优先精确文件名 → 扩展名 → 兜底 FileText。
+ * 按文件名派生 lucide 图标规格。优先精确文件名 → 扩展名 → 兜底 FileText，
+ * 并带命中层级（供 FileIcon 与品牌层仲裁：语义精确文件名要压过品牌扩展名）。
  * 传入完整文件名（含扩展名），不是路径。
  */
-function specFor(name: string): IconSpec {
+function specFor(name: string): { spec: IconSpec; level: 'name' | 'ext' | 'none' } {
   const lower = name.toLowerCase();
-  if (FILENAME_MAP[lower]) return FILENAME_MAP[lower]!;
+  if (FILENAME_MAP[lower]) return { spec: FILENAME_MAP[lower]!, level: 'name' };
   const ext = extOf(name);
-  if (ext && EXT_MAP[ext]) return EXT_MAP[ext]!;
-  return FALLBACK;
+  if (ext && EXT_MAP[ext]) return { spec: EXT_MAP[ext]!, level: 'ext' };
+  return { spec: FALLBACK, level: 'none' };
 }
 
 interface FileIconProps {
@@ -279,8 +284,16 @@ interface FileIconProps {
   className?: string;
 }
 
-/** 文件类型图标——按扩展名/精确名派生 lucide 图标 + 主题语义色。 */
+/** 文件类型图标——品牌 logo（.vue/.tsx 等常见框架文件）→ lucide 图标 + 主题色。 */
 export default function FileIcon({ name, size = 13, className = '' }: FileIconProps): JSX.Element {
-  const { Icon, className: color } = specFor(name);
+  // 品牌仲裁顺序见本文件头部注释：品牌精确名 > 语义精确名 > 品牌扩展名 > lucide。
+  const brandName = brandSpecForFilename(name);
+  if (brandName) return <BrandLogoGlyph spec={brandName} size={size} className={className} />;
+  const { spec, level } = specFor(name);
+  if (level !== 'name') {
+    const brand = brandSpecFor(name);
+    if (brand) return <BrandLogoGlyph spec={brand.spec} size={size} className={className} />;
+  }
+  const { Icon, className: color } = spec;
   return <Icon size={size} className={`${color} ${className}`.trim()} />;
 }
