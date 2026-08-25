@@ -88,8 +88,13 @@ class CompatAudit {
     if (this.pushTimer) return;
     this.pushTimer = setTimeout(() => {
       this.pushTimer = undefined;
-      if (this.target && !this.target.isDestroyed()) {
-        this.target.send(IPC.compatAudit, this.snapshot());
+      // isDestroyed=false 但 render frame 已被回收时 send 会抛——审计推送尽力而为。
+      try {
+        if (this.target && !this.target.isDestroyed()) {
+          this.target.send(IPC.compatAudit, this.snapshot());
+        }
+      } catch {
+        /* 帧已失效，本批丢弃 */
       }
     }, PUSH_THROTTLE_MS);
   }
