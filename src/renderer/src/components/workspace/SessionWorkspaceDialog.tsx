@@ -18,7 +18,7 @@ import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { sessionWorkspaceRoots } from '../../workspaceContext';
-import { BrandSpinner } from '../brand';
+import { BrandHero, BrandSpinner } from '../brand';
 import { Tip } from '../Tip';
 
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -217,6 +217,8 @@ export default function SessionWorkspaceDialog({
 
         {error && <div className="mx-4 mt-2 rounded-lg bg-err/10 px-3 py-1.5 text-[11.5px] text-err">{error}</div>}
 
+        {/* 内容区包一层 relative：会话忙时整面盖老虎机等待幕（替代原先左下角的小字提示） */}
+        <div className="relative flex min-h-0 flex-1 flex-col">
         {ambiguous ? (
           <>
             <div className="px-5 pt-3 text-[11.5px] text-ink-faint">{t('slotAmbiguousHint')}</div>
@@ -408,7 +410,6 @@ export default function SessionWorkspaceDialog({
                 <FolderPlus size={13} />
                 {t('slotAddFromManage')}
               </button>
-              {busy && <span className="text-[10.5px] text-ink-faint">{busyTitle}</span>}
               <div className="flex-1" />
               <button onClick={onClose} className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
                 {t('close')}
@@ -416,6 +417,15 @@ export default function SessionWorkspaceDialog({
             </div>
           </>
         )}
+
+          {/* 会话忙（启动中/执行中/等待操作）：弹窗中央老虎机拉霸仪式 + 说明文字 */}
+          {busy && (
+            <div className="overlay-fade-in absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-bg/85">
+              <BrandHero size={56} />
+              <span className="px-8 text-center text-ui text-ink-soft">{busyTitle}</span>
+            </div>
+          )}
+        </div>
       </div>
     </ColumnOverlay>
   );
