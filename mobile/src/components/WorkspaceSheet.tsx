@@ -1,0 +1,296 @@
+/**
+ * WorkspaceSheet — 手机端会话级工作区调整（对应桌面 SessionWorkspaceDialog）。
+ *
+ * 查看/切换工作目录/移除目录/经 fs.browse 浏览添加；全部动作走
+ * session.workspaceUpdate 唯一入口（桌面侧含信任门、指纹绑定工作区实体、
+ * 引擎热重启续接）。ambiguous = 同集合命中多个工作区实体，选一个重试；
+ * untrusted = 新根未过信任门，确认后 trust.confirm 再重试原动作。
+ */
+
+import { useEffect, useRef, useState } from 'react';
+
+import type { RemoteSessionWorkspaceUpdateResult, RemoteWorkspaceEntry, SafeSessionMeta } from '../rpc/protocol';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
+import { FolderBrowser } from './FolderBrowser';
+import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useKeyboardInset } from '../hooks/useKeyboardInset';
+
+/** 与桌面 SessionWorkspaceDialog 同口径的路径比较键。 */
+const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+
+interface UpdateArgs {
+  members?: string[];
+  activeCwd?: string;
+  workspaceId?: string;
+}
+
+export function WorkspaceSheet({
+  open,
+  meta,
+  onClose,
+  onChanged,
+}: {
+  open: boolean;
+  meta: SafeSessionMeta;
+  onClose: () => void;
+  onChanged: (meta: SafeSessionMeta) => void;
+}): JSX.Element | null {
+  const showToast = useRemoteStore((s) => s.showToast);
+  // 进/离场动画：关闭先播滑出，播完才卸载（open 由父级驱动）
+  const { mounted, leaving } = useEnterLeave(open, 240);
+  const kbInset = useKeyboardInset();
+  const [roots, setRoots] = useState<string[]>(() =>
+    meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : [],
+  );
+  const [acting, setActing] = useState(false);
+  const [showAdd, setShowAdd] = useState(false);
+  const [ambiguous, setAmbiguous] = useState<RemoteWorkspaceEntry[] | null>(null);
+  const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string } | null>(null);
+  /** 最近一次提交的动作：ambiguous/untrusted 解决后原样重试。 */
+  const pendingRef = useRef<UpdateArgs | undefined>(undefined);
+
+  const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
+
+  // 组件常驻保活挂动画状态机：重开时按最新 meta 复位内部态
+  //（原先随关闭整体卸载自然复位，现只在 open 翻真时同步；onChanged 路径已自行 setRoots）。
+  useEffect(() => {
+    if (!open) return;
+    setRoots(meta.workspaceRoots?.length ? [...meta.workspaceRoots] : meta.cwd ? [meta.cwd] : []);
+    setShowAdd(false);
+    setAmbiguous(null);
+    setTrustAsk(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const apply = async (args: UpdateArgs): Promise<void> => {
+    if (acting) return;
+    setActing(true);
+    try {
+      pendingRef.current = args;
+      const r = await client.call<RemoteSessionWorkspaceUpdateResult>(
+        'session.workspaceUpdate',
+        { sessionId: meta.id, ...args },
+        60_000,
+      );
+      if (r.ambiguous && r.ambiguous.length > 0) {
+        setAmbiguous(r.ambiguous);
+        return;
+      }
+      if (r.untrusted) {
+        setTrustAsk({ engine: r.untrusted.engine, cwd: r.untrusted.cwd });
+        return;
+      }
+      setRoots(r.meta.workspaceRoots?.length ? [...r.meta.workspaceRoots] : r.meta.cwd ? [r.meta.cwd] : []);
+      onChanged(r.meta);
+      showToast('工作区已更新');
+    } catch (err) {
+      const code = (err as { code?: number }).code;
+      if (code === 4009) showToast('会话进行中，结束后才能调整');
+      else showToast((err instanceof Error ? err.message : '') || '调整失败，请重试');
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const confirmTrust = async (): Promise<void> => {
+    if (!trustAsk) return;
+    setActing(true);
+    try {
+      await client.call('trust.confirm', { engine: trustAsk.engine, cwd: trustAsk.cwd }, 30_000);
+      const args = pendingRef.current;
+      setTrustAsk(null);
+      if (args) await apply(args);
+    } catch {
+      showToast('信任确认失败，请重试');
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const switchActive = (root: string): void => {
+    if (!busy && normPath(root) !== normPath(meta.cwd)) void apply({ activeCwd: root });
+  };
+
+  const removeRoot = (root: string): void => {
+    if (busy || roots.length <= 1) return;
+    void apply({ members: roots.filter((r) => normPath(r) !== normPath(root)) });
+  };
+
+  const addToRoots = (dir: string): void => {
+    setShowAdd(false);
+    if (roots.some((r) => normPath(r) === normPath(dir))) {
+      showToast('该目录已在工作区内');
+      return;
+    }
+    void apply({ members: [...roots, dir] });
+  };
+
+  if (!mounted) return null;
+  return (
+    <div
+      className={`fixed inset-0 z-50 flex items-end justify-center bg-black/40 ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
+      style={leaving ? { pointerEvents: 'none' } : undefined}
+      onClick={onClose}
+    >
+      <div
+        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-2xl ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        style={{
+          background: 'var(--bg)',
+          marginBottom: kbInset || undefined,
+          maxHeight: kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
+        }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between px-4 pb-2 pt-3">
+          <span className="text-[13px] font-medium">工作区</span>
+          <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+            ✕
+          </button>
+        </div>
+
+        {ambiguous ? (
+          /* 同集合命中多个工作区实体：选择后带 workspaceId 重试 */
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5">
+            <p className="mb-2 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+              该目录集合命中多个工作区，请选择要绑定的：
+            </p>
+            <div className="space-y-1.5">
+              {ambiguous.map((w) => (
+                <button
+                  key={w.id}
+                  disabled={acting}
+                  onClick={() => {
+                    setAmbiguous(null);
+                    void apply({ ...(pendingRef.current ?? {}), workspaceId: w.id });
+                  }}
+                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                >
+                  <span className="text-[13px]">🗂</span>
+                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{w.name}</span>
+                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                    {w.folderCount} 目录
+                  </span>
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setAmbiguous(null)}
+              className="mt-3 w-full rounded-lg py-2 text-[12px]"
+              style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
+            >
+              取消
+            </button>
+          </div>
+        ) : trustAsk ? (
+          /* 新根未过信任门：确认后写信任记录并重试原动作 */
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-5">
+            <p className="text-[12px]" style={{ color: 'var(--ink)' }}>
+              以下目录尚未受信任：
+            </p>
+            <p className="mb-3 mt-1 break-all font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              {trustAsk.cwd}
+            </p>
+            <p className="mb-3 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+              信任后 AI 引擎将获得对该目录的读写授权（与桌面端信任确认等效）。
+            </p>
+            <div className="flex gap-2">
+              <button
+                onClick={() => setTrustAsk(null)}
+                className="flex-1 rounded-lg py-2 text-[12.5px]"
+                style={{ border: '1px solid var(--line)' }}
+                disabled={acting}
+              >
+                取消
+              </button>
+              <button
+                onClick={() => void confirmTrust()}
+                className="flex-1 rounded-lg py-2 text-[12.5px] font-medium text-white"
+                style={{ background: 'var(--accent)', opacity: acting ? 0.5 : 1 }}
+                disabled={acting}
+              >
+                信任并继续
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-2">
+              {roots.length === 0 && (
+                <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
+                  尚未绑定项目目录
+                </div>
+              )}
+              <div className="space-y-1.5">
+                {roots.map((r) => {
+                  const isActive = normPath(r) === normPath(meta.cwd);
+                  return (
+                    <div key={r} className="flex items-center gap-2 rounded-lg px-2.5 py-2" style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}>
+                      <span className="text-[13px]">📁</span>
+                      <button className="min-w-0 flex-1 text-left" onClick={() => switchActive(r)} disabled={busy || acting} title={r}>
+                        <span className="block truncate text-[12.5px] font-medium">{baseName(r)}</span>
+                        <span className="block truncate text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                          {isActive ? '当前工作目录' : r}
+                        </span>
+                      </button>
+                      {isActive ? (
+                        <span className="shrink-0 rounded-full px-2 py-0.5 text-[10px]" style={{ background: 'var(--accent)', color: '#fff' }}>
+                          工作中
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => switchActive(r)}
+                          disabled={busy || acting}
+                          className="shrink-0 rounded-lg px-2 py-1 text-[10.5px]"
+                          style={{ border: '1px solid var(--line)', opacity: busy || acting ? 0.4 : 1 }}
+                          title="设为工作目录（相对路径基准）"
+                        >
+                          切换
+                        </button>
+                      )}
+                      <button
+                        onClick={() => removeRoot(r)}
+                        disabled={busy || acting || roots.length <= 1}
+                        className="shrink-0 px-1 text-[13px]"
+                        style={{ color: 'var(--ink-faint)', opacity: busy || acting || roots.length <= 1 ? 0.35 : 1 }}
+                        title={roots.length <= 1 ? '至少保留一个目录' : '从本会话移除'}
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              <button
+                onClick={() => setShowAdd(true)}
+                disabled={busy || acting}
+                className="mt-1.5 flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-[12px]"
+              >
+                <span>➕</span>
+                <span className="flex-1">浏览电脑文件夹添加…</span>
+              </button>
+              {(busy || acting) && (
+                <div className="flex items-center justify-center gap-2 pt-2 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+                  {acting ? (
+                    <>
+                      <BrandSpinner size={12} /> 正在应用…
+                    </>
+                  ) : (
+                    '会话进行中，结束后才能调整'
+                  )}
+                </div>
+              )}
+              <p className="pt-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                只影响本会话；新增目录会触发引擎热重启并以原生会话续接。
+              </p>
+            </div>
+          </>
+        )}
+
+        <FolderBrowser open={showAdd} onClose={() => setShowAdd(false)} onPick={addToRoots} />
+      </div>
+    </div>
+  );
+}

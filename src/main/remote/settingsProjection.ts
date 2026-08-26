@@ -31,6 +31,7 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     engine: m.engine,
     title: m.title,
     cwd: m.cwd,
+    workspaceRoots: m.workspaceRoots ? [...m.workspaceRoots] : undefined,
     status: m.status,
     chatMode: m.chatMode,
     modelId: m.modelId,
@@ -51,6 +52,8 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     engine: m.engine,
     title: m.title,
     cwd: m.cwd,
+    workspaceId: m.workspaceId,
+    workspaceRoots: m.workspaceRoots ? [...m.workspaceRoots] : undefined,
     chatMode: m.chatMode,
     modelId: m.modelId,
     effort: m.effort,
@@ -86,6 +89,7 @@ function toPermissionRemote(raw: Extract<UnifiedMessage, { kind: 'permission' }>
     kind: 'permission',
     id: raw.id,
     turnId: raw.turnId,
+    requestId: raw.requestId,
     title: raw.title,
     body: raw.body,
     options: raw.options,
@@ -111,6 +115,10 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           createdAt: raw.createdAt,
           steer: raw.steer,
           sentAsGoal: raw.sentAsGoal,
+          // 附件本体不外发（体积大且含本地路径）；只给图片张数供手机端渲染 📷 徽标。
+          imageCount: (raw.attachments ?? []).some((p) => /\.(png|jpe?g|webp|gif)$/i.test(p))
+            ? (raw.attachments ?? []).filter((p) => /\.(png|jpe?g|webp|gif)$/i.test(p)).length
+            : undefined,
         });
         break;
       case 'text':
@@ -119,7 +127,12 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
       case 'thinking':
         out.push({ kind: 'thinking', id: raw.id, turnId: raw.turnId, text: raw.text, streaming: raw.streaming, createdAt: raw.createdAt, durationMs: raw.durationMs });
         break;
-      case 'tool_call':
+      case 'tool_call': {
+        // 展开明细投影（手机端 function-call 展开瀑布流，样式对齐桌面
+        // ToolLine/ShellCard）：输出正文尾截 4KB（shell 输出可达数百 KB，
+        // 手机只留尾部、截断加 … 前缀）；命中数/退出码原样；locations 供
+        // read 行对象位显示文件名（toolLabel 同桌面口径）。
+        const text = raw.content?.text;
         out.push({
           kind: 'tool_call',
           id: raw.id,
@@ -130,8 +143,13 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           status: raw.status,
           durationMs: raw.durationMs,
           createdAt: raw.createdAt,
+          detail: text == null ? undefined : text.length > 4096 ? `…${text.slice(-4096)}` : text,
+          matches: raw.content?.matches,
+          exitCode: raw.content?.exitCode,
+          locations: raw.locations,
         });
         break;
+      }
       case 'plan':
         out.push({ kind: 'plan', id: raw.id, turnId: raw.turnId, entries: raw.entries, createdAt: raw.createdAt });
         break;
@@ -143,6 +161,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           kind: 'ask_user',
           id: raw.id,
           turnId: raw.turnId,
+          requestId: raw.requestId,
           question: raw.question,
           body: raw.body,
           options: raw.options,
@@ -161,7 +180,8 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
         out.push({ kind: 'system', id: raw.id, turnId: raw.turnId, text: raw.text, createdAt: raw.createdAt });
         break;
       case 'turn_end':
-        // usage 不外发（手机端不渲染 token 统计）；保留耗时统计条。
+        // usage 白名单投影（手机端统计行同桌面 TurnStats 口径；费用计算依赖
+        // 本地费率表不外发，手机端不算钱）；engine/modelId/effort 快照供回答信息卡。
         out.push({
           kind: 'turn_end',
           id: raw.id,
@@ -170,6 +190,18 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           durationMs: raw.durationMs,
           apiDurationMs: raw.apiDurationMs,
           createdAt: raw.createdAt,
+          usage: raw.usage
+            ? {
+                inputTokens: raw.usage.inputTokens,
+                outputTokens: raw.usage.outputTokens,
+                cachedInputTokens: raw.usage.cachedInputTokens,
+                contextUsed: raw.usage.contextUsed,
+                approx: raw.usage.approx,
+              }
+            : undefined,
+          engine: raw.engine,
+          modelId: raw.modelId,
+          effort: raw.effort,
         });
         break;
     }

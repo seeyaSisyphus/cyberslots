@@ -178,11 +178,20 @@ export class RpcClient {
 
   /** 用 invite 配对：成功返回并落库 token/deviceId。 */
   async pairWithInvite(invite: string, deviceName: string): Promise<AuthResult> {
+    return this.pairWithAuthToken(invite.trim(), 'invite', deviceName);
+  }
+
+  /** 用一次性迁移票兑换新设备令牌（独立 PWA / 浏览器上下文导入）。 */
+  async pairWithTransfer(ticket: string, deviceName: string): Promise<AuthResult> {
+    return this.pairWithAuthToken(ticket.trim(), 'transfer', deviceName);
+  }
+
+  private async pairWithAuthToken(token: string, type: 'invite' | 'transfer', deviceName: string): Promise<AuthResult> {
     if (!this.isConnected()) throw new Error('not connected');
     const gen = ++this.authGeneration;
     const res = (await this.call(
       'auth',
-      { token: invite.trim(), type: 'invite', deviceName, protocolVersion: REMOTE_PROTOCOL_VERSION },
+      { token, type, deviceName, protocolVersion: REMOTE_PROTOCOL_VERSION },
       DEFAULT_TIMEOUT_MS,
     )) as AuthResult;
     if (gen !== this.authGeneration) throw new Error('stale auth response');
@@ -267,8 +276,8 @@ export class RpcClient {
       if (!p) return;
       this.pending.delete(rpc.id);
       clearTimeout(p.timer);
-      const resp = rpc as Envelope['rpc'] extends infer _T ? { result?: unknown; error?: { code: number; message: string } } : never;
-      if (resp.error) p.reject(new RpcError(resp.error.code, resp.error.message));
+      const resp = rpc as Envelope['rpc'] extends infer _T ? { result?: unknown; error?: { code: number; message: string; data?: unknown } } : never;
+      if (resp.error) p.reject(new RpcError(resp.error.code, resp.error.message, resp.error.data));
       else p.resolve(resp.result);
       return;
     }
@@ -338,6 +347,7 @@ export class RpcError extends Error {
   constructor(
     public readonly code: number,
     message: string,
+    public readonly data?: unknown,
   ) {
     super(message);
     this.name = 'RpcError';
