@@ -7,8 +7,9 @@
  */
 
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist } from 'zustand/middleware';
 
+import { dualStorage } from './storage';
 import type {
   EngineInfo,
   PendingApproval,
@@ -16,6 +17,7 @@ import type {
   RemoteCronTask,
   RemoteMessage,
   RemoteNotificationItem,
+  RemoteUserAttachment,
   SafeSessionMeta,
   SessionRuntimeView,
   SessionSummary,
@@ -24,12 +26,33 @@ import { RpcClient, RpcError } from '../rpc/client';
 
 export type HomeTab = 'sessions' | 'approvals' | 'notifications' | 'crons';
 
+/** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
+ *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
+ *  imageDatas 只存内存（base64 体积大，持久化会撑爆 localStorage）——
+ *  持久化时剥离并保留 imageCount 供 📷 徽标提示。 */
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  createdAt: number;
+  imageCount?: number;
+  imageDatas?: RemoteUserAttachment[];
+  /** 已委托桌面队列：回合结束由桌面派发；本地只展示，历史出现即撤镜像。 */
+  synced?: boolean;
+}
+
 interface PersistedState {
   relayUrl: string;
   hostId: string;
   deviceToken: string;
   deviceId: string;
   deviceName: string;
+  queues: Record<string, QueuedMessage[]>;
+  /** 输入框草稿（按会话记忆，切换/重开不丢；图片附件不持久化）。 */
+  drafts: Record<string, string>;
+  /** 本机已读账（sessionId → 已读到的桌面 updatedAt）：桌面 unread 只反映
+   *  桌面窗口焦点——手机正看着/刚看完的会话被失焦置未读时，用它压掉列表
+   *  黄点。比较的是桌面时间戳本身（同源时钟），不引入跨设备钟差。 */
+  locallyRead: Record<string, number>;
 }
 
 interface RemoteStore extends PersistedState {
@@ -57,6 +80,9 @@ interface RemoteStore extends PersistedState {
   streamBySession: Record<string, { turnId: number; text: string }>;
   metaBySession: Record<string, SafeSessionMeta>;
   messagesInvalidated: Record<string, number>; // sessionId → 递增序号，SessionPage 订阅后 refetch
+  /** 发送排队（busy 时入队，回合结束自动出队；同桌面 outbox 语义）。 */
+  queues: Record<string, QueuedMessage[]>;
+  drafts: Record<string, string>;
   toast: string | null;
   // actions
   init: () => void;
@@ -65,10 +91,20 @@ interface RemoteStore extends PersistedState {
   unpair: () => void;
   refreshAll: () => Promise<void>;
   refreshSessions: () => Promise<void>;
+  /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast。 */
+  archiveSession: (sessionId: string) => Promise<void>;
+  /** 重命名会话（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
+  renameSession: (sessionId: string, title: string) => Promise<void>;
   showToast: (msg: string) => void;
   setRuntime: (sessionId: string, view: SessionRuntimeView) => void;
   handleEvent: (method: string, params: unknown) => void;
   invalidateMessages: (sessionId: string) => void;
+  enqueueTo: (sessionId: string, item: QueuedMessage) => void;
+  removeQueued: (sessionId: string, id: string) => void;
+  moveQueued: (sessionId: string, from: number, to: number) => void;
+  setDraft: (sessionId: string, text: string) => void;
+  /** 记本机已读：打开/离开会话页及查看中 updatedAt 跳变时调用。 */
+  markLocallyRead: (sessionId: string, updatedAt: number) => void;
 }
 
 let seq = 1;
@@ -99,6 +135,9 @@ export const useRemoteStore = create<RemoteStore>()(
       streamBySession: {},
       metaBySession: {},
       messagesInvalidated: {},
+      queues: {},
+      drafts: {},
+      locallyRead: {},
       toast: null,
 
       init: () => {
@@ -148,6 +187,30 @@ export const useRemoteStore = create<RemoteStore>()(
           set({ sessions: await client.call<SessionSummary[]>('session.list'), sessionsLoaded: true });
         } catch {
           /* 静默 */
+        }
+      },
+
+      archiveSession: async (sessionId) => {
+        // 乐观移除：卡片离场动画由组件自己播完，这里只负责数据与 RPC。
+        set({ sessions: get().sessions.filter((s) => s.id !== sessionId) });
+        try {
+          await client.call('session.setArchived', { sessionId });
+        } catch (err) {
+          const code = err instanceof RpcError ? err.code : 0;
+          if (code === 4009) get().showToast('会话进行中，无法归档');
+          else get().showToast('归档失败');
+          void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
+        }
+      },
+
+      renameSession: async (sessionId, title) => {
+        // 乐观更新：列表与详情页标题即时生效；服务端 listChanged 推送随后对账。
+        set({ sessions: get().sessions.map((s) => (s.id === sessionId ? { ...s, title } : s)) });
+        try {
+          await client.call('session.rename', { sessionId, title });
+        } catch {
+          get().showToast('重命名失败');
+          void get().refreshSessions(); // 回滚乐观更新并与桌面对齐
         }
       },
 
@@ -202,6 +265,12 @@ export const useRemoteStore = create<RemoteStore>()(
             get().invalidateMessages(String(p.sessionId));
             break;
           }
+          case 'session.invalidate': {
+            // 执行过程可见性：桌面在 tool/plan/thinking 活动时节流推送，
+            // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
+            get().invalidateMessages(String(p.sessionId));
+            break;
+          }
           case 'session.stream': {
             const sid = String(p.sessionId);
             const cur = get().streamBySession[sid];
@@ -247,15 +316,72 @@ export const useRemoteStore = create<RemoteStore>()(
         const cur = get().messagesInvalidated[sessionId] ?? 0;
         set({ messagesInvalidated: { ...get().messagesInvalidated, [sessionId]: cur + 1 } });
       },
+
+      enqueueTo: (sessionId, item) => {
+        const list = get().queues[sessionId] ?? [];
+        if (list.length >= 10) {
+          get().showToast('队列已满（最多 10 条）');
+          return;
+        }
+        set({ queues: { ...get().queues, [sessionId]: [...list, item] } });
+      },
+
+      removeQueued: (sessionId, id) => {
+        set({ queues: { ...get().queues, [sessionId]: (get().queues[sessionId] ?? []).filter((q) => q.id !== id) } });
+      },
+
+      moveQueued: (sessionId, from, to) => {
+        const list = [...(get().queues[sessionId] ?? [])];
+        if (from < 0 || from >= list.length || to < 0 || to >= list.length || from === to) return;
+        const [it] = list.splice(from, 1);
+        list.splice(to, 0, it);
+        set({ queues: { ...get().queues, [sessionId]: list } });
+      },
+
+      setDraft: (sessionId, text) => {
+        set({ drafts: { ...get().drafts, [sessionId]: text } });
+      },
+
+      markLocallyRead: (sessionId, updatedAt) => {
+        if (!updatedAt || get().locallyRead[sessionId] === updatedAt) return;
+        const next = { ...get().locallyRead, [sessionId]: updatedAt };
+        // localStorage 配额保护：只留最近 ~300 个会话的已读账。
+        const keys = Object.keys(next);
+        if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete next[k];
+        set({ locallyRead: next });
+      },
     }),
     {
       name: 'cyberlots-remote',
+      storage: createJSONStorage(() => dualStorage),
       partialize: (s): PersistedState => ({
         relayUrl: s.relayUrl,
         hostId: s.hostId,
         deviceToken: s.deviceToken,
         deviceId: s.deviceId,
         deviceName: s.deviceName,
+        // 排队只持久化文本；base64 图片不入 localStorage（配额风险），留 📷 计数徽标。
+        queues: Object.fromEntries(
+          Object.entries(s.queues).map(([sid, list]) => [
+            sid,
+            list.map((q) => ({
+              id: q.id,
+              text: q.text,
+              createdAt: q.createdAt,
+              imageCount: q.imageDatas?.length || q.imageCount,
+              synced: q.synced,
+            })),
+          ]),
+        ),
+        // 草稿只留最近 10 个会话、单条上限 20k 字符（localStorage 配额保护）。
+        drafts: Object.fromEntries(
+          Object.entries(s.drafts)
+            .filter(([, t]) => t.trim())
+            .slice(-10)
+            .map(([sid, t]) => [sid, t.slice(0, 20_000)]),
+        ),
+        // 本机已读账原样持久化（纯数字映射，体积可忽略；上限裁剪在 action 里）。
+        locallyRead: s.locallyRead,
       }),
       onRehydrateStorage: () => () => {
         // 水合完成（微任务级）：置位标记并接线（ensureClientWiring 幂等，见模块尾部）。
@@ -317,16 +443,20 @@ queueMicrotask(() => {
 
 // ------------------------------------------------------------- 页面级 RPC 辅助
 
-/** 尾部消息拉取：先取首页拿 total，大会话再取尾部一页（渲染尾部 ≤100 条）。 */
+/** 尾部消息拉取：一次拉尾部 ≤400 条（服务端 clamp 500；total 更小则全量，
+ *  绝大多数会话初次即拉全，无需翻页）。 */
 export async function loadTail(sessionId: string): Promise<{ total: number; items: RemoteMessage[] }> {
-  const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 50 }, 30_000);
-  if (head.total <= head.items.length) return head;
+  const TAIL = 400;
+  const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);
+  const total = head.total;
+  if (total <= 0) return { total: 0, items: [] };
+  const tailCount = Math.min(TAIL, total);
   const tail = await client.call<{ total: number; items: RemoteMessage[] }>(
     'session.getMessages',
-    { sessionId, offset: Math.max(0, head.total - 50), limit: 50 },
+    { sessionId, offset: total - tailCount, limit: tailCount },
     30_000,
   );
-  return { total: head.total, items: tail.items };
+  return { total, items: tail.items };
 }
 
 export async function loadRuntime(sessionId: string): Promise<SessionRuntimeView> {

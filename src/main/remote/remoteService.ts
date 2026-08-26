@@ -9,7 +9,7 @@
  *  - push/pushTo 只遍历 authed conn；未认证 conn 只能收到自己的 auth 响应/错误
  *    与 relay 控制帧（防匿名连接监听会话/审批元数据）。
  *  - 未 auth conn 15s 内必须完成 auth，否则经 relay.closeClient 关闭。
- *  - 同一 deviceId 重复 auth：旧 conn 收 device.replaced 后由 relay 关闭。
+ *  - 同一 deviceId 可同时保持多条 auth conn（同一设备多个页签）；设备撤销时全部关闭。
  *  - 每个 conn 令牌桶限速：60 次/分钟持续、突发 30；超限回 4029，连续超限关连接。
  *  - 日志 scope remote / remote.rpc：只记连接/auth 结果/method 名/耗时/成败；
  *    禁止 token、invite、RPC params、消息正文。
@@ -26,6 +26,7 @@ import { ENGINE_LABELS } from '@shared/types';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteVisible,
+  sanitizeDeviceTrustHours,
   type EngineInfo,
   type RelayEnvelope,
   type RemoteNotificationItem,
@@ -38,13 +39,16 @@ import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
+import type { RaceManager } from '../race/RaceManager';
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
+import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
 import { ApprovalTracker } from './approvalTracker';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
+import type { DirectUsageRecorder } from '../usage/directUsage';
 
 const SCOPE = 'remote';
 
@@ -82,6 +86,32 @@ const HEALTHY_SESSION_MS = 60_000;
 const KEEPALIVE_INTERVAL_MS = 20_000;
 const KEEPALIVE_DEAD_MS = 60_000;
 
+/** 思考深度兜底值域（与桌面 src/renderer/src/effort.ts 保持同口径）。 */
+const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const OMP_BASE_EFFORTS = ['off', 'auto'];
+
+/** 目录水合后的思考档兜底：efforts = 选择器值域；defaultEffort = 未显选时
+ *  展示/下发的默认档（无默认声明的 opencode/dsh 保持 undefined → 跟随引擎）。 */
+interface EffortFallback {
+  efforts: string[];
+  defaultEffort?: string;
+}
+
+/** 流式回显缓冲：turnId 换代清零；sawDivider = 自上次 text 增量后出现过
+ *  段边界事件（thinking.delta / 新工具行 / 审批卡），下批 text 前补 \n\n。 */
+interface StreamBuffer {
+  turnId: number;
+  chunks: string[];
+  sawDivider: boolean;
+  /** 本回合是否产出过正文：段边界只在该标记为真时才生效（回合开头的事件不预留分隔）。 */
+  produced: boolean;
+  /** 本回合已见 toolCallId：tool.upsert 就地刷新（同 id）不切段，新 id 才切。 */
+  toolIds: Set<string>;
+  timer?: NodeJS.Timeout;
+}
+
+
 interface ConnState {
   connId: string;
   authed: boolean;
@@ -98,10 +128,15 @@ export interface RemoteServiceDeps {
   sessions: SessionManager;
   notifications: NotificationCenter;
   cron: CronService;
+  /** 可选：透传给 RpcHandler，手机首条消息 AI 生成标题的用量记账用。 */
+  directUsage?: DirectUsageRecorder;
+  /** 可选：透传给 RpcHandler，session.setArchived 的赛马 busy 拦截用。 */
+  race?: RaceManager;
 }
 
 export class RemoteService {
   readonly registry: DeviceRegistry;
+  readonly transfer: DeviceTransferManager;
   readonly pairing: PairingManager;
   readonly tracker = new ApprovalTracker();
   readonly rpc: RpcHandler;
@@ -135,14 +170,19 @@ export class RemoteService {
   /** powerMonitor 唤醒/解锁即时重连（dispose 时摘除）。 */
   private readonly onPowerWake = (): void => this.handlePowerWake();
 
-  /** 流式回显缓冲（sessionId → 回合增量批）：text.delta 攒批节流推送。 */
-  private streamBuffers = new Map<string, { turnId: number; chunks: string[]; timer?: NodeJS.Timeout }>();
+  /** 流式回显缓冲（sessionId → 回合增量批）：text.delta 攒批节流推送。
+   *  sawDivider/toolIds 服务段边界：同回合多个 text 碎段（工具/思考分隔）
+   *  在手机端共用一条流式气泡，边界处补 \n\n 让碎段落成独立段落而非
+   *  缝成一整块（桌面渲染层 foldMessage 按「尾部流式段」自然分段，手机
+   *  流通道只有 turnId + append，边界信号必须在这里重建）。 */
+  private streamBuffers = new Map<string, StreamBuffer>();
 
   constructor(
     private readonly deps: RemoteServiceDeps,
     private readonly getMainWindow: () => BrowserWindow | undefined,
   ) {
     this.registry = new DeviceRegistry(deps.settings);
+    this.transfer = new DeviceTransferManager(this.registry);
     this.pairing = new PairingManager(this.registry, () => ({
       relayUrl: this.settings().relayUrl,
       hostId: this.settings().hostId,
@@ -155,6 +195,8 @@ export class RemoteService {
       registry: this.registry,
       tracker: this.tracker,
       service: this,
+      ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
+      ...(deps.race ? { race: deps.race } : {}),
     });
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
@@ -206,6 +248,7 @@ export class RemoteService {
       hostId: r?.hostId ?? '',
       hostSecretEncrypted: r?.hostSecretEncrypted ?? '',
       devices: Array.isArray(r?.devices) ? r.devices : [],
+      deviceTrustHours: sanitizeDeviceTrustHours(r?.deviceTrustHours),
     };
   }
 
@@ -376,6 +419,8 @@ export class RemoteService {
     this.runtimePushedJson.clear();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
+    for (const t of this.activityTimers.values()) clearTimeout(t);
+    this.activityTimers.clear();
     if (!this.enabled()) {
       this.tracker.reconcile([]);
       this.reconnectAttempt = 0;
@@ -392,6 +437,9 @@ export class RemoteService {
     powerMonitor.off('unlock-screen', this.onPowerWake);
     for (const [sid, buf] of this.streamBuffers) clearTimeout(buf.timer);
     this.streamBuffers.clear();
+    for (const t of this.activityTimers.values()) clearTimeout(t);
+    this.activityTimers.clear();
+    this.activityLastPushAt.clear();
     this.clearConns();
     if (this.eventTimer) clearTimeout(this.eventTimer);
     if (this.updatedTimer) clearTimeout(this.updatedTimer);
@@ -588,7 +636,7 @@ export class RemoteService {
       return;
     }
     const token = typeof params.token === 'string' ? params.token : '';
-    const type = params.type === 'invite' ? 'invite' : params.type === 'device' ? 'device' : '';
+    const type = params.type === 'invite' ? 'invite' : params.type === 'device' ? 'device' : params.type === 'transfer' ? 'transfer' : '';
     const deviceName = typeof params.deviceName === 'string' ? params.deviceName.slice(0, 64) : '';
     const protocolVersion = typeof params.protocolVersion === 'number' ? params.protocolVersion : NaN;
     if (!token || !type) {
@@ -616,6 +664,16 @@ export class RemoteService {
         fail(4001, err instanceof Error && err.message === 'invalid_invite' ? 'invalid_invite' : 'invalid_invite');
         return;
       }
+    } else if (type === 'transfer') {
+      try {
+        const consumed = this.transfer.consume(token, deviceName || 'device');
+        deviceId = consumed.deviceId;
+        effectiveName = consumed.deviceName;
+        deviceToken = consumed.token;
+      } catch (err) {
+        fail(4001, err instanceof Error && err.message === 'invalid_transfer' ? 'invalid_transfer' : 'invalid_transfer');
+        return;
+      }
     } else {
       const dev = this.registry.authenticate(token);
       if (!dev) {
@@ -641,14 +699,7 @@ export class RemoteService {
     if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
     conn.unauthTimer = undefined;
     this.registry.touchLastSeen(deviceId);
-    // 同 deviceId 只保留最新 conn：旧 conn 收 device.replaced 后由 relay 关闭。
-    for (const other of [...this.conns.values()]) {
-      if (other !== conn && other.authed && other.deviceId === deviceId) {
-        log.info(SCOPE, 'replacing older conn of same device', { conn: other.connId });
-        this.pushTo(other.connId, 'device.replaced', {});
-        this.closeClient(other.connId);
-      }
-    }
+    // 同一设备允许并存的多个页签/连接（按 deviceId 信任，不再互踢）。
     log.info(SCOPE, 'auth ok', { conn: conn.connId, deviceId, invite: type === 'invite', tokenFp: tokenFingerprint(token) });
     this.respond(conn.connId, id, {
       ok: true,
@@ -754,6 +805,10 @@ export class RemoteService {
           clearTimeout(sb.timer);
           this.streamBuffers.delete(env.sessionId);
         }
+        // 收口在途 activity invalidate：turnEnded 已带全量 refetch，不再叠加。
+        const at = this.activityTimers.get(env.sessionId);
+        if (at) clearTimeout(at);
+        this.activityTimers.delete(env.sessionId);
         this.markUpdated(env.sessionId);
         this.scheduleTurnEnded(env.sessionId, ev.turnId);
         break;
@@ -768,6 +823,8 @@ export class RemoteService {
         this.markUpdated(env.sessionId);
         break;
       case 'permission.request': {
+        // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
+        this.noteStreamDivider(env.sessionId, ev.turnId);
         const card = this.tracker.add(meta, env);
         if (card) this.push('approval.new', card);
         break;
@@ -789,6 +846,34 @@ export class RemoteService {
       case 'text.delta':
         // 实时回显：仅可见会话、攒批节流推增量（规格 MVP 曾排除，应用户要求补充）。
         if (meta && isRemoteVisible(meta)) this.noteStreamDelta(env.sessionId, ev.turnId, ev.text);
+        break;
+      case 'thinking.delta':
+        // 思考流不单独转发（与正文共用 session.stream 通道会互相污染）；
+        // 但要触发一次节流 invalidate，让手机端 refetch 拉到思考卡，执行过程不再长时间静默。
+        // 同时思考流是 text 段边界（桌面 foldMessage 同规则收尾上一段）。
+        if (meta && isRemoteVisible(meta)) {
+          this.noteStreamDivider(env.sessionId, ev.turnId);
+          this.noteActivityInvalidate(env.sessionId);
+        }
+        break;
+      case 'tool.upsert':
+        // 执行过程可见性：工具行 → 节流 invalidate（手机端三段式 refetch 拉最新
+        // 消息）。此前这些事件被丢弃，长工具链期间手机一片死寂。新工具行同时是
+        // text 段边界（同 id 就地刷新不切，见 noteToolDivider）。
+        if (meta && isRemoteVisible(meta)) {
+          this.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
+          this.noteActivityInvalidate(env.sessionId);
+        }
+        break;
+      case 'plan.update':
+        if (meta && isRemoteVisible(meta)) this.noteActivityInvalidate(env.sessionId);
+        break;
+      case 'usage.update':
+        // 上下文占用（手机端 ContextRing 数据源）：进 runtime 缓存并推送。
+        if (meta) {
+          this.runtimeFor(meta).usage = { used: ev.used, size: ev.size };
+          this.pushRuntime(meta);
+        }
         break;
       case 'session.contextLost':
         // 不推给手机；只清审批残留。
@@ -820,19 +905,15 @@ export class RemoteService {
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
     const models = { ...rawModels, available: this.filterHiddenModels(meta, rawModels.available) };
     let thinking = c.thinking ?? snap?.thinking;
-    if (!thinking && meta.effort != null) {
-      // 目录兜底（codex/kimi 等不发 thinking.update 的引擎）：有档位才出选择器。
-      const efforts = this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
-      if (efforts?.length) {
-        thinking = { current: meta.effort, available: efforts.includes(meta.effort) ? efforts : [meta.effort, ...efforts] };
-      }
-    }
+    if (!thinking) thinking = this.fallbackThinking(meta);
     return {
       models,
       thinking,
       modes: c.modes ?? snap?.modes ?? { current: meta.permissionMode, available: [meta.permissionMode], planMode: meta.planMode },
       capabilities: c.capabilities ?? meta.capabilities,
       kimiChannel: c.kimiChannel ?? meta.kimiChannel,
+      // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存；首个事件前缺省。
+      usage: c.usage,
     };
   }
 
@@ -851,12 +932,77 @@ export class RemoteService {
     return available.filter((m) => m === meta.modelId || !hidden.includes(m));
   }
 
-  /** 引擎目录兜底的思考档位表（`${engine}|${modelId}` → efforts）。 */
-  private readonly thinkingFallbacks = new Map<string, string[]>();
+  /** 不发 thinking.update 的引擎的思考档兜底（口径对齐桌面 effort.ts）：
+   *  codex 无目录也出通用四档；claude 固定五档、默认 max；omp 至少 off/auto；
+   *  kimi/opencode/dsh 必须命中模型目录声明。current = 会话显式选档 →
+   *  目录默认档 → ''（opencode/dsh 无默认声明时手机显示「跟随默认」）；
+   *  值域外的陈旧档按未选处理（同桌面 resolveEffectiveEffort）。 */
+  private fallbackThinking(meta: SessionMeta): SessionRuntimeView['thinking'] {
+    const fb = this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
+    let efforts: string[] | undefined;
+    let defaultEffort: string | undefined;
+    switch (meta.engine) {
+      case 'claude':
+        efforts = CLAUDE_EFFORTS;
+        defaultEffort = 'max';
+        break;
+      case 'omp':
+        efforts = fb?.efforts?.length ? fb.efforts : OMP_BASE_EFFORTS;
+        defaultEffort = fb?.defaultEffort ?? efforts[efforts.length - 1];
+        break;
+      case 'codex':
+        efforts = fb?.efforts?.length ? fb.efforts : CODEX_EFFORTS;
+        defaultEffort = fb?.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : 'medium';
+        if (!efforts.includes(defaultEffort)) defaultEffort = efforts[efforts.length - 1];
+        break;
+      case 'kimi':
+        if (!meta.modelId || !fb?.efforts?.length || fb.efforts.length < 2) return undefined;
+        efforts = fb.efforts;
+        defaultEffort = fb.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : efforts[efforts.length - 1];
+        break;
+      case 'opencode':
+      case 'dsh':
+        if (!meta.modelId || !fb?.efforts?.length) return undefined;
+        efforts = fb.efforts;
+        defaultEffort = fb.defaultEffort;
+        break;
+      default:
+        return undefined;
+    }
+    if (!efforts || efforts.length === 0) return undefined;
+    const cur = meta.effort;
+    const current = cur && efforts.includes(cur) ? cur : defaultEffort && efforts.includes(defaultEffort) ? defaultEffort : '';
+    return {
+      current,
+      available: efforts,
+    };
+  }
+
+  /** 远程发送与桌面 sendPromptTo 同口径的思考档：
+   *  会话显式选档优先；未显选时，有可靠默认档（codex/kimi/claude/omp）下发
+   *  buildRuntimeView 解析出的 current，opencode/dsh 无默认声明时 current=''
+   *  不下发、跟随引擎当前档。 */
+  promptEffort(meta: SessionMeta): string | undefined {
+    const thinking = this.buildRuntimeView(meta).thinking;
+    if (!thinking?.available.length) return undefined;
+    const cur = meta.effort;
+    if (cur && thinking.available.includes(cur)) return cur;
+    const current = thinking.current;
+    return current && thinking.available.includes(current) ? current : undefined;
+  }
+
+  /** 引擎目录兜底的思考档位表（`${engine}|${modelId}` → 值域 + 默认档）。 */
+  private readonly thinkingFallbacks = new Map<string, EffortFallback>();
 
   /** rpcHandler 目录水合结果落位（sync 读取方为 buildRuntimeView）。 */
-  setThinkingFallback(engine: string, modelId: string, efforts: string[]): void {
-    if (efforts.length > 0) this.thinkingFallbacks.set(`${engine}|${modelId}`, efforts);
+  setThinkingFallback(engine: string, modelId: string, efforts: string[], defaultEffort?: string): void {
+    const clean = [...new Set(efforts.filter((e) => e))];
+    if (clean.length > 0) {
+      this.thinkingFallbacks.set(`${engine}|${modelId}`, {
+        efforts: clean,
+        defaultEffort: defaultEffort && clean.includes(defaultEffort) ? defaultEffort : undefined,
+      });
+    }
   }
 
   private pushRuntime(meta: SessionMeta): void {
@@ -890,13 +1036,18 @@ export class RemoteService {
     if (!text) return;
     let buf = this.streamBuffers.get(sessionId);
     if (!buf || buf.turnId !== turnId) {
-      // 新回合：冲刷上一回合尾巴后换新缓冲。
+      // 新回合：冲刷上一回合尾巴后换新缓冲（边界状态随缓冲换代清零）。
       if (buf && buf.chunks.length > 0) this.flushStream(sessionId, buf);
       if (buf?.timer) clearTimeout(buf.timer);
-      buf = { turnId, chunks: [], timer: undefined };
+      buf = { turnId, chunks: [], sawDivider: false, produced: false, toolIds: new Set(), timer: undefined };
       this.streamBuffers.set(sessionId, buf);
     }
+    // 段边界落成 markdown 段落分隔：手机端流式气泡按 \n\n 分段渲染，
+    // 同回合多个 text 碎段不再缝成一整块（桌面端 foldMessage 天然分段，无此问题）。
+    if (buf.sawDivider) buf.chunks.push('\n\n');
+    buf.sawDivider = false;
     buf.chunks.push(text);
+    buf.produced = true;
     buf.timer ??= setTimeout(() => {
       const cur = this.streamBuffers.get(sessionId);
       if (cur === buf && cur.chunks.length > 0) this.flushStream(sessionId, cur);
@@ -904,13 +1055,57 @@ export class RemoteService {
     if (buf.timer.unref) buf.timer.unref();
   }
 
-  private flushStream(sessionId: string, buf: { turnId: number; chunks: string[]; timer?: NodeJS.Timeout }): void {
+  /** 段边界登记：text.delta 之间出现过思考流 / 审批卡时，下一批正文前补段落分隔。
+   *  判据用 produced（本回合是否产出过正文）而非 chunks 非空 —— 缓冲每 600ms
+   *  冲刷一次，思考/工具事件几乎总落在冲刷后的空窗里。缓冲不存在或已换代
+   *  （新回合未产出正文）时为无害 no-op。 */
+  private noteStreamDivider(sessionId: string, turnId: number): void {
+    const buf = this.streamBuffers.get(sessionId);
+    if (buf && buf.turnId === turnId && buf.produced) buf.sawDivider = true;
+  }
+
+  /** 工具行边界：仅新 toolCallId 切段 —— kimi 等引擎会在正文流式途中对仍在跑的
+   *  工具高频推同 id 就地刷新（桌面 foldMessage 同规则不收尾流式段），误切会把
+   *  一段正文劈成多段。 */
+  private noteToolDivider(sessionId: string, turnId: number, toolCallId: string): void {
+    const buf = this.streamBuffers.get(sessionId);
+    if (!buf || buf.turnId !== turnId || buf.toolIds.has(toolCallId)) return;
+    buf.toolIds.add(toolCallId);
+    if (buf.produced) buf.sawDivider = true;
+  }
+
+  private flushStream(sessionId: string, buf: StreamBuffer): void {
     const append = buf.chunks.join('');
     buf.chunks = [];
     if (buf.timer) clearTimeout(buf.timer);
     buf.timer = undefined;
     if (!append) return;
     this.push('session.stream', { sessionId, turnId: buf.turnId, append });
+  }
+
+  // ------------------------------------------------- activity invalidate
+  // 执行过程可见性（tool.upsert / plan.update / thinking.delta）：按会话节流推
+  // session.invalidate，手机端收到后走既有三段式 refetch 拉最新消息（工具行、
+  // 计划卡、思考卡）。间隔取 2.5s：一次 refetch ≈ 1–2 个 RPC，稳态 < 1 req/s，
+  // 远低于 per-conn 限速；同时保证执行中的界面最多滞后 ~3s。
+
+  /** 同会话两次 invalidate 的最小间隔。 */
+  private static readonly ACTIVITY_MIN_INTERVAL_MS = 2_500;
+
+  private activityTimers = new Map<string, NodeJS.Timeout>();
+  private activityLastPushAt = new Map<string, number>();
+
+  private noteActivityInvalidate(sessionId: string): void {
+    if (this.activityTimers.has(sessionId)) return; // 已有在途定时器：合并
+    const last = this.activityLastPushAt.get(sessionId) ?? 0;
+    const wait = Math.max(0, RemoteService.ACTIVITY_MIN_INTERVAL_MS - (Date.now() - last));
+    const timer = setTimeout(() => {
+      this.activityTimers.delete(sessionId);
+      this.activityLastPushAt.set(sessionId, Date.now());
+      this.push('session.invalidate', { sessionId });
+    }, wait);
+    if (timer.unref) timer.unref();
+    this.activityTimers.set(sessionId, timer);
   }
 
   private markUpdated(sessionId: string): void {
@@ -982,6 +1177,7 @@ export class RemoteService {
       hostId: cfg.hostId,
       hostSecretPresent: !!cfg.hostSecretEncrypted,
       devices: this.registry.list(),
+      deviceTrustHours: cfg.deviceTrustHours,
       lastError: this.lastError,
       protocolVersion: REMOTE_PROTOCOL_VERSION,
       reconnectAttempt: this.connected ? 0 : this.reconnectAttempt,
@@ -1010,6 +1206,7 @@ function toSummary(m: SessionMeta): SessionSummary {
     engine: m.engine,
     title: m.title,
     cwd: m.cwd,
+    workspaceRoots: m.workspaceRoots ? [...m.workspaceRoots] : undefined,
     status: m.status,
     chatMode: m.chatMode,
     modelId: m.modelId,

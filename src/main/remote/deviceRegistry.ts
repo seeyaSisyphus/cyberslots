@@ -9,6 +9,7 @@
 import { createHash, randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 
 import type { PairedDevicePublic, RemoteDeviceRecord, RemoteSettings } from '@shared/types';
+import { sanitizeDeviceTrustHours } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 
@@ -45,9 +46,9 @@ export class RemoteError extends Error {
 export class DeviceRegistry {
   constructor(private readonly settings: SettingsStore) {}
 
-  /** 当前台账快照（脱敏视图，永不携带 tokenHash）。 */
+  /** 当前台账快照（脱敏视图，永不携带 tokenHash）。读取时顺手清掉过期设备。 */
   list(): PairedDevicePublic[] {
-    return this.raw().devices.map(({ deviceId, deviceName, pairedAt, lastSeenAt }) => ({
+    return this.pruneExpired(this.raw()).devices.map(({ deviceId, deviceName, pairedAt, lastSeenAt }) => ({
       deviceId,
       deviceName,
       pairedAt,
@@ -64,7 +65,7 @@ export class DeviceRegistry {
    * 设备满 8 台抛 RemoteError(4029)。
    */
   issueDeviceToken(deviceName: string): { device: PairedDevicePublic; token: string } {
-    const cur = this.raw();
+    const cur = this.pruneExpired(this.raw());
     if (cur.devices.length >= MAX_DEVICES) {
       throw new RemoteError(4029, 'too_many_devices');
     }
@@ -89,7 +90,8 @@ export class DeviceRegistry {
   authenticate(token: string): PairedDevicePublic | undefined {
     if (!token || typeof token !== 'string') return undefined;
     const tokenHash = sha256hex(token);
-    const hit = this.raw().devices.find((d) => typeof d.tokenHash === 'string' && safeEqual(tokenHash, d.tokenHash));
+    const cur = this.pruneExpired(this.raw());
+    const hit = cur.devices.find((d) => typeof d.tokenHash === 'string' && safeEqual(tokenHash, d.tokenHash));
     return hit
       ? { deviceId: hit.deviceId, deviceName: hit.deviceName, pairedAt: hit.pairedAt, lastSeenAt: hit.lastSeenAt }
       : undefined;
@@ -111,7 +113,24 @@ export class DeviceRegistry {
       hostId: r?.hostId ?? '',
       hostSecretEncrypted: r?.hostSecretEncrypted ?? '',
       devices: Array.isArray(r?.devices) ? [...r.devices] : [],
+      deviceTrustHours: sanitizeDeviceTrustHours(r?.deviceTrustHours),
     };
+  }
+
+
+  /** 移除超过信任窗口未活跃的设备，腾出 8 台名额并避免过期 token 长期占用。 */
+  private pruneExpired(cur: RemoteSettings): RemoteSettings {
+    const trustMs = sanitizeDeviceTrustHours(cur.deviceTrustHours) * 3_600_000;
+    const now = Date.now();
+    const devices = cur.devices.filter((d) => {
+      const seen = typeof d.lastSeenAt === 'number' && Number.isFinite(d.lastSeenAt) ? d.lastSeenAt : d.pairedAt;
+      return now - seen <= trustMs;
+    });
+    if (devices.length === cur.devices.length) return cur;
+    log.info(SCOPE, 'expired devices pruned', { removed: cur.devices.length - devices.length, trustHours: sanitizeDeviceTrustHours(cur.deviceTrustHours) });
+    const next = { ...cur, devices };
+    this.write(next);
+    return next;
   }
 
   private write(next: RemoteSettings): void {
@@ -134,5 +153,3 @@ export class DeviceRegistry {
     this.settings.set({ remote: cur });
   }
 }
-
-

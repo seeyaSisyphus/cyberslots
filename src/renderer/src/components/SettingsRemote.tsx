@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 
 import type { AppSettings } from '@shared/types';
-import type { RemoteStatusView } from '@shared/remote';
+import { DEVICE_TRUST_HOURS_MAX, DEVICE_TRUST_HOURS_MIN, type RemoteStatusView } from '@shared/remote';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
@@ -34,6 +34,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   // relayUrl 草稿：输入过程不落盘，Enter/blur 提交。
   const [relayDraft, setRelayDraft] = useState('');
   const draftTouched = useRef(false);
+  const [trustDraft, setTrustDraft] = useState('');
+  const trustTouched = useRef(false);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const qrExpiresAtRef = useRef(0);
   const [qrCountdown, setQrCountdown] = useState(0);
@@ -42,13 +44,17 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   const [copied, setCopied] = useState(false);
 
   useEffect(() => {
-    // 先订阅再拉取：订阅前的状态变更不会漏（规格 §4.9）。
-    const unsub = window.cyberslots.onRemoteStatus((s) => setStatus(s));
+    // 先订阅再拉取：订阅前的状态变更不会漏（规格 4.9）。
+    const unsub = window.cyberslots.onRemoteStatus((s) => {
+      setStatus(s);
+      setTrustDraft((prev) => (trustTouched.current ? prev : String(s.deviceTrustHours)));
+    });
     void window.cyberslots
       .remoteGetStatus()
       .then((s) => {
         setStatus(s);
         setRelayDraft((prev) => (draftTouched.current ? prev : s.relayUrl));
+        setTrustDraft((prev) => (trustTouched.current ? prev : String(s.deviceTrustHours)));
       })
       .catch(() => undefined);
     return unsub;
@@ -85,6 +91,19 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         rlog.info('remote', 'relay url updated');
       })
       .catch((err) => rlog.error('remote', 'relay url update failed', undefined, err));
+  };
+
+  const commitDeviceTrust = (): void => {
+    const n = Number(trustDraft);
+    if (!Number.isInteger(n) || n === status?.deviceTrustHours) return;
+    void window.cyberslots
+      .remoteConfigure({ enabled: status?.enabled ?? false, deviceTrustHours: n })
+      .then((next) => {
+        setStatus(next);
+        setTrustDraft(String(next.deviceTrustHours));
+        rlog.info('remote', 'device trust hours updated', { deviceTrustHours: next.deviceTrustHours });
+      })
+      .catch((err) => rlog.error('remote', 'device trust hours update failed', undefined, err));
   };
 
   const generateQr = async (): Promise<void> => {
@@ -195,6 +214,30 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           {status.lastError && <div className="mt-1 truncate text-[11px] text-err">{status.lastError}</div>}
         </div>
 
+
+        {/* 设备信任时长（小时） */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('remoteDeviceTrustLabel')}</div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteDeviceTrustHint')}</div>
+          <div className="mt-2 flex items-center gap-2">
+            <input
+              type="number"
+              min={DEVICE_TRUST_HOURS_MIN}
+              max={DEVICE_TRUST_HOURS_MAX}
+              step={1}
+              value={trustDraft}
+              onChange={(e) => {
+                trustTouched.current = true;
+                setTrustDraft(e.target.value);
+              }}
+              onBlur={commitDeviceTrust}
+              onKeyDown={(e) => e.key === 'Enter' && commitDeviceTrust()}
+              className={`${INPUT_CLS} w-28 font-mono text-[12px]`}
+              spellCheck={false}
+            />
+            <span className="text-[12px] text-ink-faint">{t('remoteDeviceTrustHours')}</span>
+          </div>
+        </div>
         {/* Host Secret */}
         <div className="rounded-xl border border-line px-4 py-3">
           <div className="text-ui font-medium">{t('remoteHostSecret')}</div>

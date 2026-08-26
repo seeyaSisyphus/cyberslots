@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 
 import { ipcMain } from 'electron';
 
-import type { RemoteStatusView } from '@shared/remote';
+import { sanitizeDeviceTrustHours, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings } from '@shared/types';
@@ -48,7 +48,7 @@ function sanitizeRelayUrl(raw: unknown): string | undefined {
 }
 
 function emptyRemote(): RemoteSettings {
-  return { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [] };
+  return { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: sanitizeDeviceTrustHours(undefined) };
 }
 
 export function registerRemoteIpc(service: RemoteService, settings: SettingsStore): void {
@@ -67,6 +67,9 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
       const url = sanitizeRelayUrl(req.relayUrl);
       if (!url) throw new Error('invalid relayUrl');
       next = { ...next, relayUrl: url };
+    }
+    if (req.deviceTrustHours !== undefined) {
+      next = { ...next, deviceTrustHours: sanitizeDeviceTrustHours(req.deviceTrustHours) };
     }
     if (req.enabled) {
       if (!next.hostId) next = { ...next, hostId: randomUUID() }; // 首次启用生成 hostId

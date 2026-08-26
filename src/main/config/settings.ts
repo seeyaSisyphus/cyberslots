@@ -16,6 +16,7 @@ import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/e
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
+import { sanitizeDeviceTrustHours } from '@shared/remote';
 import { log } from '../log/logger';
 
 const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh'];
@@ -30,7 +31,7 @@ function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
   }
   const r = raw as Record<string, unknown>;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const out: RemoteSettings = { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [] };
+  const out: RemoteSettings = { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: sanitizeDeviceTrustHours(r.deviceTrustHours) };
   out.enabled = r.enabled === true; // 非布尔一律 false
   if (typeof r.relayUrl === 'string') {
     try {
@@ -143,7 +144,7 @@ function sanitizeSubagentRoles(raw: unknown): AppSettings['subagentRoles'] {
       const tools = Array.isArray(r.tools)
         ? [...new Set(r.tools.filter((t): t is string => typeof t === 'string' && !!t.trim()).map((t) => t.trim()).slice(0, 64))]
         : undefined;
-      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || seen.has(slug) || !displayName || !description || !prompt.trim() || !isValidSubagentModel(id, model)) {
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug) || seen.has(slug) || !displayName || !description || (id === 'claude' && !prompt.trim()) || !isValidSubagentModel(id, model)) {
         registryDropped.subagentRoles += 1;
         log.warn('settings', 'subagentRoles 存在非法角色，已丢弃', { engine: id, slug: slug || '(empty)' });
         continue;
@@ -439,6 +440,7 @@ const DEFAULTS: AppSettings = {
   autoCompactRatio: 90,
   contextFallbackRules: [{ match: 'k3 256k', to: 'k3' }],
   notifications: { taskComplete: true, question: true, error: true },
+  errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 },
   titleGen: { mode: 'program', baseUrl: '', apiKey: '', model: '' },
   workspaces: [],
   routing: { kimi: false, codex: false },
@@ -552,6 +554,25 @@ function pct(v: unknown): number | undefined {
 /** 0–720 分钟取整消毒；非数值返回 undefined，由调用侧决定回退。 */
 function timeoutMin(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(720, Math.round(v))) : undefined;
+}
+
+/** 错误自动重试设置消毒：字段级非法回退 DEFAULTS.errorRetry。 */
+function sanitizeErrorRetry(raw: unknown): AppSettings['errorRetry'] {
+  const d = DEFAULTS.errorRetry;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return d;
+  const r = raw as Record<string, unknown>;
+  const num = (v: unknown, min: number, max: number, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fallback;
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : d.enabled,
+    maxAttempts: num(r.maxAttempts, 1, 20, d.maxAttempts),
+    initialDelayMs: num(r.initialDelayMs, 1_000, 300_000, d.initialDelayMs),
+    maxDelayMs: num(r.maxDelayMs, 1_000, 3_600_000, d.maxDelayMs),
+    jitterRatio:
+      typeof r.jitterRatio === 'number' && Number.isFinite(r.jitterRatio)
+        ? Math.max(0, Math.min(0.5, r.jitterRatio))
+        : d.jitterRatio,
+  };
 }
 
 /** 日志保留天数消毒：1–365 取整，非法/越界回退默认 14。 */
@@ -669,6 +690,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
           .filter((r) => r.match && r.to)
       : DEFAULTS.contextFallbackRules,
     notifications: { ...DEFAULTS.notifications, ...(s.notifications ?? {}) },
+    errorRetry: sanitizeErrorRetry(s.errorRetry),
     titleGen: { ...DEFAULTS.titleGen, ...(s.titleGen ?? {}) },
     workspaces: s.workspaces ?? [],
     routing: { ...DEFAULTS.routing, ...(s.routing ?? {}) },
@@ -813,6 +835,7 @@ export class SettingsStore {
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
     if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
+    if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;
