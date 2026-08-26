@@ -3,7 +3,7 @@ import { Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
 import type { EngineId, SubagentRole } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel } from '@shared/subagentCapabilities';
-import { restoreClaudeSubagentPresets } from '@shared/subagentPresets';
+import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
@@ -36,6 +36,11 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
     patch(roles.filter((r) => r.slug !== slug));
     setConfirmDelete(null);
   };
+  const builtins = engine ? (BUILTIN_SUBAGENT_ROLES[engine] ?? []) : [];
+  if (builtins.length > 0) {
+    return <BuiltinSubagentModelsCard engine={engine} />;
+  }
+
 
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
@@ -139,6 +144,62 @@ export function KimiSubagentCard(): JSX.Element {
           <span className="text-[12px] text-ink-soft">{t('kimiSubagentForce')}</span>
         </label>
         {cfg.model !== 'inherit' && cfg.force && <p className="text-[10.5px] leading-4 text-warn">{t('kimiSubagentForceHint')}</p>}
+      </div>
+    </div>
+  );
+}
+
+
+/** 内置角色卡：引擎已有这些角色，这里只设置每个内置角色的模型。 */
+function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Element {
+  const t = useT();
+  const settings = useChatStore((s) => s.settings);
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
+  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
+  const codexCatalog = useChatStore((s) => s.codexCatalog);
+  const ompCatalog = useChatStore((s) => s.ompCatalog);
+  const modelOptions =
+    engine === 'claude'
+      ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])]
+      : engine === 'opencode'
+        ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)]
+        : engine === 'codex'
+          ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
+          : ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)];
+  const stored = settings?.subagentRoles?.[engine] ?? [];
+  const rows = mergedSubagentRoles(engine, stored);
+  const setModel = (slug: string, model: string): void => {
+    const nextRows = rows.map((r) => (r.slug === slug ? { ...r, model } : r)).filter((r) => r.model !== 'inherit');
+    void saveSettings({ subagentRoles: { ...(settings?.subagentRoles ?? {}), [engine]: nextRows } });
+  };
+  return (
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
+      <div className="mb-1 flex items-center gap-2">
+        <Settings2 size={14} className="shrink-0 text-ink-faint" />
+        <span className="text-[13px] font-semibold">{t('subagentRoleSettingsTitle')}</span>
+      </div>
+      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentHint')}</p>
+      <div className="space-y-1.5">
+        {rows.map((r) => (
+          <div key={r.slug} className="flex items-center gap-2 rounded-lg border border-line/70 bg-bg-input/40 px-2.5 py-2">
+            <span className="w-5 text-center text-[14px]">{r.icon ?? '·'}</span>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-baseline gap-2">
+                <span className="truncate text-ui font-medium text-ink">{r.displayName}</span>
+                <span className="font-mono text-[10px] text-ink-faint">{r.slug}</span>
+              </div>
+              <div className="truncate text-[10px] text-ink-faint">{r.description}</div>
+            </div>
+            <select
+              value={r.model}
+              onChange={(e) => setModel(r.slug, e.target.value)}
+              className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-1 text-ui outline-none"
+            >
+              {modelOptions.map((m) => <option key={m} value={m}>{m === 'inherit' ? t('subagentFollowMain') : m}</option>)}
+            </select>
+          </div>
+        ))}
       </div>
     </div>
   );

@@ -39,6 +39,7 @@ import type { FsNode, SlashItem } from '@shared/ipc';
 import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode, SubagentRole } from '@shared/types';
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
+import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -1780,7 +1781,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
     const subagentRows = useMemo(() => {
       const cap = subagentCapability(subagentEngine);
       const overrides = subagentEngine && meta && cap?.scope !== 'global' ? (meta.subagentOverrides?.[subagentEngine] ?? {}) : {};
-      return (subagentRoles ?? []).map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
+      return mergedSubagentRoles(subagentEngine, subagentRoles).map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
     }, [subagentRoles, meta, subagentEngine]);
 
   const catalog = useChatStore((s) => s.codexCatalog);

@@ -1,4 +1,4 @@
-import type { SubagentRole } from './types';
+import type { EngineId, SubagentRole } from './types';
 
 /**
  * Claude 出厂子代理模板。默认设置不自动启用（保持「零配置零行为变化」）；
@@ -44,3 +44,36 @@ export function restoreClaudeSubagentPresets(existing: SubagentRole[]): Subagent
   for (const preset of CLAUDE_SUBAGENT_PRESETS) bySlug.set(preset.slug, { ...preset });
   return [...bySlug.values()];
 }
+
+/** 引擎内置子代理角色清单：这些角色引擎本身就有，Cyberslots 只补充模型覆盖。
+ *  prompt 留空 = 不覆盖引擎内置 system prompt/developer instructions。 */
+export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> = {
+  codex: [
+    { slug: 'default', displayName: 'Default', description: 'Codex 内置默认子代理。', prompt: '', model: 'inherit' },
+    { slug: 'explorer', displayName: 'Explorer', icon: '🔍', description: 'Codex 内置只读代码库探索者。', prompt: '', model: 'inherit' },
+    { slug: 'worker', displayName: 'Worker', icon: '🔧', description: 'Codex 内置执行工作员。', prompt: '', model: 'inherit' },
+  ],
+  opencode: [
+    { slug: 'general', displayName: 'general', description: 'opencode 内置通用子代理。', prompt: '', model: 'inherit' },
+    { slug: 'explore', displayName: 'explore', icon: '🔍', description: 'opencode 内置代码库探索者。', prompt: '', model: 'inherit' },
+  ],
+  omp: [
+    { slug: 'scout', displayName: 'Scout', icon: '🔍', description: 'omp 内置快速侦察代理。', prompt: '', model: 'inherit' },
+    { slug: 'sonic', displayName: 'Sonic', icon: '⚡', description: 'omp 内置极速代理。', prompt: '', model: 'inherit' },
+    { slug: 'task', displayName: 'Task', icon: '🛠', description: 'omp 内置任务执行代理。', prompt: '', model: 'inherit' },
+    { slug: 'librarian', displayName: 'Librarian', icon: '📚', description: 'omp 内置知识库代理。', prompt: '', model: 'inherit' },
+    { slug: 'reviewer', displayName: 'Reviewer', icon: '👁', description: 'omp 内置代码审查代理。', prompt: '', model: 'inherit' },
+    { slug: 'security-reviewer', displayName: 'Security Reviewer', icon: '🛡', description: 'omp 内置安全审查代理。', prompt: '', model: 'inherit' },
+    { slug: 'designer', displayName: 'Designer', icon: '🎨', description: 'omp 内置设计代理。', prompt: '', model: 'inherit' },
+  ],
+};
+
+/** 内置角色 ⊕ 用户已保存的角色（模型覆盖优先取保存值）；自定义角色追加在后。 */
+export function mergedSubagentRoles(engine: EngineId | undefined, stored: SubagentRole[] | undefined): SubagentRole[] {
+  const builtins = engine ? (BUILTIN_SUBAGENT_ROLES[engine] ?? []) : [];
+  const bySlug = new Map((stored ?? []).map((r) => [r.slug, r]));
+  const out: SubagentRole[] = builtins.map((b) => ({ ...b, model: bySlug.get(b.slug)?.model ?? b.model }));
+  for (const role of stored ?? []) if (!builtins.some((b) => b.slug === role.slug)) out.push(role);
+  return out;
+}
+
