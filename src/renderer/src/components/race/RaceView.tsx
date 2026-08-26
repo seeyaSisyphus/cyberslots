@@ -17,6 +17,7 @@ import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { raceRoleKey, raceStageKey, useT } from '../../i18n';
 import { rehypeCodeContext } from '../../rehypeCodeContext';
+import { MdFenceScope } from '../../mdFence';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
@@ -425,7 +426,7 @@ function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.E
   if (audit.body) {
     return (
       <div className="md-body pr-1 text-[13px]">
-        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown>
+        <MdFenceScope text={audit.body}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown></MdFenceScope>
       </div>
     );
   }

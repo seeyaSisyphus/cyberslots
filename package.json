@@ -45,7 +45,7 @@
     "highlight.js": "11.11.1",
     "lucide-react": "0.468.0",
     "mammoth": "1.12.1",
-    "mermaid": "^11.17.1",
+    "mermaid": "11.17.1",
     "pdfjs-dist": "5.4.296",
     "playwright-core": "1.62.1",
     "qrcode": "^1.5.4",
@@ -81,5 +81,8 @@
     "typescript": "5.7.2",
     "vite": "5.4.11",
     "vitest": "2.1.9"
+  },
+  "overrides": {
+    "@mermaid-js/parser": "1.2.1"
   }
 }

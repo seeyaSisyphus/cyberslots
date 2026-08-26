@@ -27,4 +27,18 @@
   - 阈值 20：≤20 行不折叠、>20 行默认折叠显示 4 行预览。
   - 阈值调整即时生效：设置 → 改 20 → 60 → 0，已渲染对话里的代码块同步切换折叠态。
 
+## 追加：未闭合围栏伪巨型块 → 折叠闸门（2026-08-25）
+
+- **问题**：用户反馈阈值设 20，「有时候可以，有时候代码超过 3 行就被折叠」。阈值判定与设置读取本身无错——根因是本节原设计只按「围栏平衡良好」规划：CommonMark 里**未闭合的 ``` 围栏会把其后所有内容（含后续正文段落）吞进同一个代码块直到文本末尾**。触发路径：① 流式输出中闭栏未到达；② 回合被打断停在代码块中间；③ 引擎中途出错截断；④ 模型漏写闭栏；⑤ 代码内容里出现 ``` 把外层围栏提前闭合引发级联错配。五种路径都产出「伪巨型块」——`MdPre` 统计到的行数是整个吞并块，远超阈值即自动折叠成 4 行预览，观感即「短代码被折叠、阈值时灵时不灵」。
+- **弯路记录**：曾尝试「渲染前给奇数围栏文本在文末补闭栏」，经 esbuild 编译真实实现 + remark-parse 解析探针证实为**解析等价空操作**（CommonMark 本来就把未闭合围栏吞到末尾，补的闭栏也在末尾，children 形状逐项相同），弃用。
+- **落地**：
+  - 新增 `src/renderer/src/mdFence.tsx`：`hasUnclosedFence(text)` 源级行扫描，扫完仍处于开栏状态即判真。规则对齐 CommonMark：只识别行首缩进 ≤3 空格的围栏行（≥4 空格是缩进代码块内容）；反引号围栏 info string 含反引号不算开栏；闭栏须同字符、长度 ≥ 开栏（```` 包住的 ``` 不构成闭栏）、后随仅空白；尾部容忍 CRLF 残留 `\r`（JS 正则 `.` 不匹配 `\r`，需显式 `[ \t]*\r?$`）。已知边界：列表项容器缩进 / blockquote 前缀（`"> ```"`）不做上下文分析，极端嵌套可能误报——误报方向是「多显示不折叠」，安全。
+  - `MdFenceScope` 组件按源文本计算结果经 context（`MdFenceUnclosedContext`）下发；`MdCodeBlock.MdPre` 消费：`canCollapse = !sourceUnclosed && threshold > 0 && lines.length > threshold`——源文本带未闭合围栏的消息整体禁用自动折叠（伪块的内容边界本就不可信，藏进 4 行预览只会放大错误）；已平衡消息计算恒为 false，行为零变化。
+  - 接线 5 处具备折叠能力的渲染点：`MessageItem.tsx` 三处（聊天正文 text / Plan 卡片内预览 / Plan 弹窗预览）、`PlanDocPanel.tsx` 右侧 Plan 文档、`RaceView.tsx` 审计报告正文。race 其余 md 渲染面（ArtifactsPreview / ArtifactZoom / JudgePanel）与赛马结果卡未挂 `pre: MdPre` 覆写、无折叠能力，不接闸门；`workspace/FilePreview.tsx` 渲染磁盘文件而非模型流式输出，不接。
+  - 附带收益：流式期间半截围栏不再中途触发「折叠→展开」跳动，闭栏到达后若真实超过阈值才折叠。
+- **验证**：
+  - `npx vitest run src/renderer/src/mdFence.test.ts` 12 例全绿：CRLF / 四反引号包三反引号 / 短于开栏的闭栏 / 缩进 ≥4 / info string 含反引号 / 波浪线围栏 / 空字符串等边界。
+  - `npm run typecheck` 双配置（node + web）通过。
+  - 解析器级对照：未闭合样本 `paragraph | code(4行)`（heading 与正文被吞进 code）且 `hasUnclosedFence === true`；平衡样本 `paragraph | code(1行) | heading | paragraph` 且判 false——闸门语义与现象一一对应。
+
 > [← 返回总览](../index.md)

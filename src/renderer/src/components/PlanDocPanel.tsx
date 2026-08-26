@@ -17,6 +17,7 @@ import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rehypeCodeContext } from '../rehypeCodeContext';
+import { MdFenceScope } from '../mdFence';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
@@ -445,7 +446,7 @@ export default function PlanDocPanel({
 
         {/* Markdown 内容（z-[1]：在高亮之上以保持可选中） */}
         <div className={`relative z-[1] md-body py-3 text-[13px] pl-4 ${highlights.length > 0 ? 'pr-8' : 'pr-4'}`}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown>
+          <MdFenceScope text={text}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown></MdFenceScope>
         </div>
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}
