@@ -446,12 +446,17 @@ function startApp(): void {
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
     // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
-    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, getMainWindow: () => mainWindow });
+    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, getMainWindow: () => mainWindow });
     sessions.setEngineEventTap((batch) => remote!.ingestEngineEvents(batch));
     browser.setActionTap((envelope) => remote!.ingestEngineEvents([envelope]));
     computer.setActionTap((envelope) => remote!.ingestEngineEvents([envelope]));
     notificationCenter().setOnChanged((items) => remote?.handleNotificationsChanged(items));
     sessions.onMetasChanged(() => remote?.scheduleListChanged());
+    // 会话台账变更（远程新建/归档、cron 无头会话等）→ 推渲染层重拉全量列表，
+    // 桌面侧栏与主进程台账保持同步（此前远程新建的对话要重启才出现在桌面侧栏）。
+    sessions.onMetasChanged(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.sessionMetasChanged);
+    });
     registerRemoteIpc(remote, settings);
     cron.start();
     registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
