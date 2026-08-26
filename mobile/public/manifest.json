@@ -2,7 +2,7 @@
   "name": "CyberSlots Remote",
   "short_name": "CyberSlots",
   "description": "CyberSlots 远程控制 — 手机查看会话、回答审批",
-  "start_url": "./",
+  "start_url": "./#home",
   "display": "standalone",
   "background_color": "#14161a",
   "theme_color": "#d4a853",

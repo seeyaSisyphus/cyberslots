@@ -1,8 +1,9 @@
 /** App — hash 路由：#pair / #home / #session/:id / #settings（规格 §5.1）。 */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import { useRemoteStore } from './store/remoteStore';
+import { useEnterLeave } from './hooks/useEnterLeave';
 import PairPage from './pages/PairPage';
 import HomePage from './pages/HomePage';
 import SessionPage from './pages/SessionPage';
@@ -23,6 +24,8 @@ export default function App(): JSX.Element {
   const init = useRemoteStore((s) => s.init);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
   const hydrated = useRemoteStore((s) => s.hydrated);
+  const relayUrl = useRemoteStore((s) => s.relayUrl);
+  const hostId = useRemoteStore((s) => s.hostId);
   const connState = useRemoteStore((s) => s.connState);
   const toast = useRemoteStore((s) => s.toast);
 
@@ -37,11 +40,22 @@ export default function App(): JSX.Element {
   // 未配对强制回 #pair —— 必须等 persist 水合完成再判定（F5 首帧 token 还是空）。
   useEffect(() => {
     if (!hydrated) return;
-    if (!deviceToken && route.page !== 'pair') {
+    const paired = Boolean(deviceToken && relayUrl && hostId);
+    if (paired) {
+      // 独立 PWA 冷启动从 manifest start_url 进入（通常没有 #hash，落在 #pair）。
+      // 此时 token 可能明明还在，背景也已完成认证，若不主动回 #home，用户看到
+      // 的就是「配对页」并误以为又要重连，继而反复使用迁移码制造新 device。
+      if (route.page === 'pair') {
+        setRoute({ page: 'home' });
+        location.hash = '#home';
+      }
+      return;
+    }
+    if (route.page !== 'pair') {
       setRoute({ page: 'pair' });
       location.hash = '#pair';
     }
-  }, [deviceToken, hydrated, route.page]);
+  }, [deviceToken, relayUrl, hostId, hydrated, route.page]);
 
   let body: JSX.Element;
   switch (route.page) {
@@ -59,14 +73,27 @@ export default function App(): JSX.Element {
   }
 
   const showBottomNav = route.page === 'home';
+  // 底部导航进/离场状态机：离开 home 先播滑出再卸载（防硬切）
+  const navBar = useEnterLeave(showBottomNav, 200);
+  // Toast 进/离场状态机：2.5s 定时清空后先播 pop-out 再卸载；离场期用
+  // 快照文本续显（store 里 toast 已是 null）。
+  const toastAnim = useEnterLeave(!!toast, 160);
+  const lastToastRef = useRef('');
+  if (toast) lastToastRef.current = toast;
 
   return (
     <div className="flex h-full flex-col" data-mode="dark">
-      <div className="min-h-0 flex-1">{body}</div>
+      {/* 页面级切换淡入：key=page 换页重挂重播；session→session 不换 key 不重播 */}
+      <div key={route.page} className="page-in min-h-0 flex-1">
+        {body}
+      </div>
 
-      {/* 底部导航（仅 home；会话页返回键即导航） */}
-      {showBottomNav && (
-        <div className="flex items-center justify-around px-6 pb-4 pt-1.5" style={{ borderTop: '1px solid var(--line)' }}>
+      {/* 底部导航（仅 home；会话页返回键即导航）—— navbar-in/out 滑入滑出 */}
+      {navBar.mounted && (
+        <div
+          className={`flex items-center justify-around px-6 pb-4 pt-1.5 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
+          style={{ borderTop: '1px solid var(--line)' }}
+        >
           <button onClick={() => (location.hash = '#settings')} className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
             设置
           </button>
@@ -76,14 +103,14 @@ export default function App(): JSX.Element {
         </div>
       )}
 
-      {/* Toast */}
-      {toast && (
-        <div className="pointer-events-none fixed left-0 right-0 top-3 z-50 flex justify-center px-6">
+      {/* Toast：进场 pop-in，离场 pop-out 播完才卸载 */}
+      {toastAnim.mounted && (
+        <div className={`pointer-events-none fixed left-0 right-0 top-3 z-50 flex justify-center px-6 ${toastAnim.leaving ? 'overlay-out' : 'overlay-in'}`}>
           <div
-            className="rounded-full px-4 py-1.5 text-[12px]"
+            className={`rounded-full px-4 py-1.5 text-[12px] ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
             style={{ background: 'var(--bg-active)', color: 'var(--ink)', boxShadow: '0 2px 12px rgba(0,0,0,.25)' }}
           >
-            {toast}
+            {lastToastRef.current}
           </div>
         </div>
       )}
