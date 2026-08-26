@@ -1,23 +1,58 @@
 import { useState } from 'react';
 
-import type { RemoteCronTask, RemoteNotificationItem } from '../rpc/protocol';
+import type { RemoteCronTask, RemoteNotificationItem, SessionLocateResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { relative } from './SessionCard';
 
-/** NotificationCard — 通知行：目标会话可见才可点跳转，否则 toast。 */
+/** 不可见原因 → 具体文案：把笼统的「不可在手机查看」换成可行动的原因
+ * （最常见是点击前会话刚被归档 —— 手机端无还原入口，需回电脑端操作）。 */
+function locateMessage(r: SessionLocateResult): string | null {
+  if (!r.found) return '该会话已删除';
+  switch (r.reason) {
+    case 'archived':
+      return '该会话已归档，请在电脑端还原后再查看';
+    case 'race':
+      return '赛马角色会话不在手机展示';
+    case 'sidechat':
+      return '分支会话不在手机展示';
+    default:
+      return null; // 桌面侧可见，仅本地列表滞后 —— 直接跳转
+  }
+}
+
+/** NotificationCard — 通知行：目标会话可见才可点跳转；本地列表没有时向
+ * 桌面查询具体原因再提示（已归档 / 已删除 / 赛马角色 / 分支），查询失败
+ * 才回落到笼统文案。 */
 export function NotificationCard({ item }: { item: RemoteNotificationItem }): JSX.Element {
   const sessions = useRemoteStore((s) => s.sessions);
   const showToast = useRemoteStore((s) => s.showToast);
-  const clickable = !!item.sessionId && sessions.some((x) => x.id === item.sessionId);
-  return (
-    <button
-      onClick={() => {
-        if (!clickable) {
-          showToast('该会话不可在手机查看');
+  const refreshSessions = useRemoteStore((s) => s.refreshSessions);
+  const onClick = (): void => {
+    if (!item.sessionId) {
+      showToast('该通知未关联会话');
+      return;
+    }
+    if (sessions.some((x) => x.id === item.sessionId)) {
+      location.hash = `#session/${item.sessionId}`;
+      return;
+    }
+    // 本地列表没有目标会话：查桌面拿具体原因（列表可能滞后 / 已归档 / 已删除）。
+    client
+      .call<SessionLocateResult>('session.locate', { sessionId: item.sessionId }, 10_000)
+      .then((r) => {
+        const msg = locateMessage(r);
+        if (msg) {
+          showToast(msg);
           return;
         }
+        void refreshSessions(); // 对账本地列表；桌面可见即可跳转
         location.hash = `#session/${item.sessionId}`;
-      }}
+      })
+      .catch(() => showToast('该会话不可在手机查看'));
+  };
+  return (
+    <button
+      onClick={onClick}
       className="w-full rounded-xl border p-3 text-left"
       style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', opacity: item.read ? 0.55 : 1 }}
     >
