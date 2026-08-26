@@ -30,6 +30,8 @@
 
 不动：下拉浮层（点空白遮罩只是防误触，不会被盖住时点不到）、总控台弹窗（dock 未挂载）、赛马产物放大（raceOverlay 在隐藏链）。
 
+> ⚠️ 上行「下拉浮层不会被盖住」的前提只对面板内部浮层成立——会伸进原生 view 区域的下拉菜单见文末「后续补充」节，已于 2026-08-25 接入隐藏链。
+
 ## 基建三件套
 
 ### `overlayHostStore`（zustand 单例，`src/renderer/src/store/overlayHostStore.ts`）
@@ -146,6 +148,25 @@ return (
 `WebBrowserPanel.tsx` 原有「任何 HTML overlay 打开 → webSetBounds(null) 隐藏 view」链**保留**——它用于覆盖层与 dock「网页」tab 同屏的 dock 内部组件（设置页全屏覆盖层 `settingsOpen` / 用量统计 `usageOpen` / 定时任务全屏 `cronOpen` / 归档 `archivedOpen` / 引擎切换 `agySwitchFor` / 脱敏发送闸 `sendGateOpen` / 外部窗口批注 `extAnnotateOpen` / 密码保存 `passwordAskOpen` / 验收对比 `acceptCompareOpen` / 赛马浮层 `raceOverlay` / 地址栏下拉 `addrFocused` / 「⋯」菜单 `menuOpen` 等）。本模块的 ColumnOverlay 是**不进入隐藏链的弹窗专用收口**——它本身就是修栈（不让弹窗落在 dock 区）。
 
 为什么不动这条链：dock 内部的全屏覆盖层（设置页/用量/归档/赛马）和下拉浮层确实是「打开就要求用户操作整个 app」的语义，隐藏 WebContentsView 是合理的；模态/灯箱是「焦点切到本会话具体事务」的语义，保持网页可见更合理。
+
+## 后续补充：dock 区下拉菜单接隐藏链（useAirspaceMenu，2026-08-25）
+
+用户实测反馈「打开内置浏览器后，点击右侧边栏的 terminal 和外部打开的小弹窗，会被网页挡住」——本文「不动：下拉浮层」的前提对**会伸进原生 view 区域的菜单**不成立：
+
+| 菜单 | 位置 | 展开方向 |
+|---|---|---|
+| `ChatView.TermRailButton`（多目录选文件夹开终端） | 最右图标 rail | fixed 向左展开，整个菜单落在 dock 区 |
+| `OpenInRail`（用外部程序打开） | 最右图标 rail | 同上（单文件夹也弹菜单） |
+| `RightDock`「+」新终端菜单 | dock tab 条 | portal 到 body 向下展开，伸进网页视口顶部 |
+| `RightDock`「全部标签页」下拉 | dock tab 条 | 同上 |
+
+这些区域正是 dock「网页」tab 的 WebContentsView 视口——重叠部分被原生视图盖住、点击落进网页。按上文「与 WebContentsView 隐藏链的关系」既定口径（下拉浮层走隐藏链），四处菜单统一接链：
+
+- **新增共享 hook `src/renderer/src/hooks/useAirspaceMenu.ts`** —— `const [open, setOpen] = useAirspaceMenu()`；open 为 true 期间给 `chatStore.dockMenuCount` 计数 +1、false/组件卸载经 effect 清理 -1，计数制保证多菜单并存与快速开关不串态
+- **四处菜单本地 open state 改由该 hook 托管**（Esc/遮罩关闭等交互零改动）
+- **`WebBrowserPanel.tsx` 隐藏链追加 `dockMenuCount > 0` 消费**（与 overlayOpen / addrFocused / menuOpen 同一口径）：菜单打开期间报 null bounds 隐藏网页，关闭后既有逐帧布局同步通道自动恢复 bounds
+
+验证：`npm run typecheck` 双配置通过；chatStore 相关 vitest 25/25 通过。
 
 ## 验证
 

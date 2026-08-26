@@ -41,8 +41,10 @@
 - `task_notification` 终态（`status=completed/failed/stopped` + summary 全文）= `terminated`，bgAlive 减 1 + pendingCont+1 +（重）arm 30s 超时；
 - CLI 自起「注入回合」（`beginInjectedTurn`）= 接续回合；
 - **拒绝回滚**：嗅探后被用户拒绝的调用即时回滚 `bgAlive`，防泄漏；
-- Agent 工具「缺省即后台」隐式派发刻意**不计** started（误计同步执行会永久泄漏）。
-- 单测 45 例全绿。
+- Agent 工具「缺省即后台」隐式派发刻意**不计** started（误计同步执行会永久泄漏）；
+- **末个 pending 消费归零补发快照**（`settleBackgroundOnContinuation`）：认领最后一个待接续结果 → `pendingCont===0` 时补发 `background.status{change:'reset'}` —— 渲染层 `bgPending` 与主进程镜像只认该事件，否则「后台运行中」徽章永久滞留、adapter 永不可挂起回收；选 `reset` 而非 `terminated` —— 后者会再触发 chatStore 「后台任务已完成」公告（task_notification 时已公告过，挂起回合内 init 消费时重复弹两条），`reset` 在三处消费者（chatStore / SessionManager 镜像+drain 排除 / RaceManager 忽略）按纯计数自愈、零副作用，延迟完成语义由本次接续回合自己的收尾（路径 A）自然兑现；
+- **用户中止收尾清账**（`finishTurn` interrupted 守卫）：`stopReason==='interrupted' && hasBackgroundPending()` → 先调 `resetBackgroundLedger('interrupted')` 再 `turn.ended` —— 被打断回合里的后台任务随回合陪葬、永等不到 `task_notification`；reset 快照先于 `turn.ended` 广播，徽章与镜像同步熄灭、`backgroundPending=false`、竞态下 plan 审批中点中止等场景不再死锁。
+- 单测 70 例全绿（账本相关 7 例 + 新增「用户中止归零」「兜底让位提问卡」两例）。
 
 ### codex（降级收账，`src/main/engine/codex/CodexAdapter.ts`）
 
@@ -93,6 +95,12 @@
 
 - 删除会话时级联清理 race 的 `awaitingBgDrain` 标记 + `pendingRaces` 等既有清理（与 `cron.deleteBySession` 同模式），避免孤儿标记指向已删会话。
 
+### 兜底收回合让位待应答交互态（`ClaudeAdapter.armAgentSettleFallback`，2026-08-25 补）
+
+- 后台 Agent 全部收卡后 15s 静默满窗兜底收回合（`AGENT_SETTLE_FALLBACK_MS`）此前**无条件** force-finish —— 但回合里挂着的 `pendingPermissions`（`can_use_tool` 未应答）/ `questionFlows`（AskUserQuestion 子问题未答完）若被强制收尾会一起被 `turn.ended` 标 `__cancelled__`（渲染层对未应答卡一律收口）。
+- 现状：静默满窗判定前插入守卫 —— `pendingPermissions.size>0 || questionFlows.size>0` 时**重排**定时器再 `return`（只 `return` 不重排会让清账后再无触发源、回合永久悬挂）；用户应答/取消清账后下一轮静默期自然恢复兜底判定。
+- 落地 = `ClaudeAdapter.armAgentSettleFallback` 单文件；新增单测「兜底让位提问卡：清账后恢复兜底判定正常收尾」（fake timers 两窗连续让位再自然收尾）。
+
 ## 渲染层
 
 ### `chatStore`（`src/renderer/src/store/chatStore.ts`）
@@ -113,12 +121,12 @@
 ## 验证
 
 - `npm run typecheck` 双配置（node + web）全绿。
-- `npx vitest run`：695 / 696 通过；唯一失败为既有 `resolveClaude.test.ts` 环境依赖测试（读本机 `~/.claude/settings.json` env 段，别名映射现指向 minimax 而断言停在 deepseek），与本模块无关。
+- `npx vitest run src/main/engine`：26 个测试文件 362 / 362 通过（含本模块相关覆盖）。
 - 新增 / 改动覆盖测试：
   - `KimiKapAdapter.test.ts` 25 例（含 9 例后台账本）
   - `KimiAdapter.test.ts` 7 例（新建，ACP 降级嗅探）
   - `OmpAdapter.test.ts` 21 例（含 prompt 起点收账时序用例）
-  - `ClaudeAdapter.test.ts` 45 例
+  - `ClaudeAdapter.test.ts` 70 例（账本相关 7 例含「用户中止归零」「兜底让位提问卡」两例 + 末个 pending 归零广播断言；生命周期相关含 fallback-yield 用例）
   - `CodexAdapter.test.ts` 22 例
   - `OpencodeAdapter.test.ts` 19 例
 
@@ -127,6 +135,37 @@
 - **降级通道（kimi ACP / codex / omp / opencode）的 `terminated` 公告体验只有 KAP / claude 精确通道有** —— 协议面无独立完成事件，最坏延迟一个回合（下回合起点收账）。
 - **opencode 接续事件序来自包源推断**（实验门默认关，未经 live 探针），双触发设计已兜底。
 - **claude 的 Agent 工具「缺省即后台」隐式派发刻意不计 started** —— 仅运行期徽章可能漏显，但完成通知走幽灵补偿，避免 `bgAlive` 永久泄漏。
+
+## 2026-08-25 补充（三处功能设计遗漏收口）
+
+> 上线后审计发现 claude 精确链路仍有三处设计契约在初版 spec 中漏规划、未补全 —— 落点都在 `ClaudeAdapter.ts`，但**契约层**遗漏（不仅是实现层 bug），故补为功能点收口。
+
+### 1. 末个 pending 消费归零广播补全（`settleBackgroundOnContinuation`）
+
+- **契约**：「账本变化 → 广播 `background.status` 快照」是渲染层 `bgPending` 与主进程镜像的**唯一**同步通道 —— 任何清账路径都必须广播，否则下游永远滞留。
+- **遗漏**：初版 `settleBackgroundOnContinuation` 末个 `pendingCont===0` 时直接 `return`，无任何事件 —— 注入回合认领完最后一个待接续结果后，渲染层徽章与主进程镜像都以为「后台运行中」依然在跑，adapter 永不可挂起回收（计划审批中点中止的连环表现之一）。
+- **落地**：清账路径补 `emitBackgroundStatus('reset')`；选 `reset` 而非 `terminated`（避免与 `task_notification` 时已发的「后台任务已完成」公告重复）；同时 `bgAlive > 0` 的清账本就发 `terminated`（路径独立、不冲突）。
+- **验证**：既有 ledger 测试追加「末个 pending 被认领后必须看到归零 `reset` 快照」断言；新测 1 例覆盖。
+
+### 2. 用户中止收尾账本陪葬清账（`finishTurn` interrupted 守卫 + `resetBackgroundLedger(reason)`）
+
+- **契约**：「后台任务随被打断的回合陪葬」是中断语义的自然外延 —— 引擎回合被掐死后，里面的后台任务在引擎进程层就死了、永等不到 `task_notification`，账本若不清就会永背 `backgroundPending=true`、徽章永亮。
+- **遗漏**：初版 `resetBackgroundLedger` 只在 (重)`spawn` 入口被调（`spawnProcess` / `start`），用户中止收尾路径直接进 `finishTurn` → `turn.ended` 而未清账；plan 审批中点中止、命令长跑点中止、AskUserQuestion 答一半点中止三处事故的根因都在此。
+- **落地**：`finishTurn` 入口加守卫 `stopReason==='interrupted' && hasBackgroundPending() → resetBackgroundLedger('interrupted')`；`resetBackgroundLedger` 加 `reason: 'spawn' | 'interrupted'` 参数（仅日志区分），逻辑不变；reset 快照先于 `turn.ended` 广播 —— 渲染层徽章与镜像在 `turn.ended` 到达前已归零。
+- **验证**：新增「用户中止归零」单测 —— 启动后台任务 → 中止收尾 → 断言账本清零 + 看到 `reset` 快照 + `turn.ended` 不背 `backgroundPending`。
+
+### 3. 兜底收回合让位待应答交互态（`armAgentSettleFallback` 守卫）
+
+- **契约**：15s 静默兜底收回合（`AGENT_SETTLE_FALLBACK_MS`）只应对「无新事件到达但确有后台 Agent 已收完卡」的工程失效场景，**不应**掐死正在等待用户应答的交互卡 —— 强制收尾会把挂着的 `permission.request` / AskUserQuestion 子问题标 `__cancelled__`，与「中断必须等用户回答」的交互直觉冲突。
+- **遗漏**：初版兜底只判 `turnHeld && promptActive && asyncTaskIds.size===0`，未与 `pendingPermissions` / `questionFlows` 协作 —— 一旦用户拒批权限或 AskUserQuestion 卡挂起未答，15s 后自动 force-finish 整个回合、连同未答卡一起「自动取消」。
+- **落地**：静默满窗判定前插入守卫 `pendingPermissions.size>0 || questionFlows.size>0` → 重排定时器 `return`（必须重排、否则清账后没人再触发兜底判定、回合永久悬挂）；活动事件持续到达的既有重排分支保留不变。
+- **验证**：新增「兜底让位提问卡」单测 —— fake timers 启动 Agent → 出 AskUserQuestion 卡 → 前进到兜底窗判定 → 守卫触发重排、不收尾 → 用户答完清账 → 下一窗静默期到 → 正常 force-finish 收尾。
+
+### 联动变更
+
+- `ClaudeAdapter.ts:1626`-`1638`、`1794`-`1818`、`1837`-`1846`、`1696`-`1720`、`2747`-`2752` 五处局部改动；
+- `ClaudeAdapter.test.ts` 锚点注释同步扩到 ⑨（账本补「末个 pending 归零广播」+「用户中止归零」）；生命周期锚点注释扩 ⑥「兜底让位待应答交互态」；新增 2 用例覆盖。
+- 主进程 / 渲染层 / IPC / 共享契约零改动 —— 三处修复都在适配器内收口，对 §4.3 对话流 / §4.4 Composer / §4.18 总控台 / §4.20 赛马的既有消费契约完全向后兼容。
 
 ## 相关
 

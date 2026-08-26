@@ -1,15 +1,15 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 49 个功能模块已按模块拆分为独立文件：
+本章 65 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
-| 4.1 会话与侧栏 | [04-01-session-sidebar.md](04-01-session-sidebar.md) |
+| 4.1 会话与侧栏（含外部台账变更主进程→渲染层实时同步通道） | [04-01-session-sidebar.md](04-01-session-sidebar.md) |
 | 4.2 新会话页 | [04-02-new-session.md](04-02-new-session.md) |
 | 4.3 对话流 | [04-03-conversation.md](04-03-conversation.md) |
 | 4.4 Composer（输入区） | [04-04-composer.md](04-04-composer.md) |
 | 4.5 发送队列与 steer | [04-05-send-queue-steer.md](04-05-send-queue-steer.md) |
-| 4.6 执行心跳（网络中断可观察） | [04-06-exec-heartbeat.md](04-06-exec-heartbeat.md) |
+| 4.6 执行心跳（网络中断可观察 · 本轮实时计时 · store 跳变盖章 · 重启续聊计时器残影修复） | [04-06-exec-heartbeat.md](04-06-exec-heartbeat.md) |
 | 4.7 右侧图标 rail + RightDock 统一 tab 面板 | [04-07-dock-panels.md](04-07-dock-panels.md) |
 | 4.8 sidechat / 分支 | [04-08-sidechat.md](04-08-sidechat.md) |
 | 4.9 定时任务（Cron） | [04-09-cron.md](04-09-cron.md) |
@@ -52,7 +52,25 @@
 | 4.46 shadow-git 存储自动维护 + 用户数据占用卡（启动延迟 20s 单飞：孤儿清扫 + 陈旧 tmp_pack 清扫 + 安全 gc；设置→存储 11 类归并桶卡 + 影子快照清理/压缩按钮） | [04-46-shadow-git-storage-maintenance.md](04-46-shadow-git-storage-maintenance.md) |
 | 4.47 DSH 引擎（DeepSeek Harness，统一 web profile：共享单例 server + HTTP RPC/mux WS 协议 + 固定 minimal preset 会话 + 模型目录事件驱动重拉 + Plan 轴全链路禁切） | [04-47-dsh-engine.md](04-47-dsh-engine.md) |
 | 4.48 新用户首启引导（Onboarding：欢迎层 + 引擎就绪检查 EngineReadyPanel + 全引擎未装落地兜底横幅 + 关于页重放，状态驱动三层漏斗） | [04-48-onboarding.md](04-48-onboarding.md) |
-| 4.49 浮层 airspace 避让（ColumnOverlay 会话列底座 + 右下角角标 dock 避让：dock「网页」tab 原生 WebContentsView 恒在 HTML 之上，全屏浮层收敛进会话列、fixed 角标左移避让） | [04-49-overlay-airspace-escape.md](04-49-overlay-airspace-escape.md) |
+| 4.49 浮层 airspace 避让（ColumnOverlay 会话列底座 + 右下角角标 dock 避让：dock「网页」tab 原生 WebContentsView 恒在 HTML 之上，全屏浮层收敛进会话列、fixed 角标左移避让；后续补充：rail 终端/外部打开与 dock「+」/全部标签页四下拉经 useAirspaceMenu 计数开关接入隐藏链） | [04-49-overlay-airspace-escape.md](04-49-overlay-airspace-escape.md) |
+| 4.50 手机端会话标题操作菜单 + 重命名（mobile SessionPage 头部 ⋯ 菜单首项；与桌面 ChatView 同款 `SessionManager.rename` 路径，乐观更新 + listChanged 推送对账；不拦 busy 同桌面口径；80 字硬上限仅 RPC 端，与手机 input `maxLength` 双向夹紧） | [04-50-mobile-session-rename.md](04-50-mobile-session-rename.md) |
+| 4.51 ShadowGit diffStat 行尾内容口径（`--ignore-cr-at-eol` 过滤纯行尾翻转；M+0/0 非二进制不入统计；A/D+0/0 空文件增删保留；numstat 失败时 name-status 兜底保可见性） | [04-51-shadow-git-diffstat-eol-content.md](04-51-shadow-git-diffstat-eol-content.md) |
+| 4.52 文件品牌 logo（常见框架/语言文件显示官方品牌图形 · Simple Icons 内联 CC0 · 跨工作区文件树 / 对话流文件魔法贴 / 输入框文件&选区胶囊三处一致；仲裁顺序 = 品牌精确名 > 语义精确名 > 品牌扩展名 > lucide；CSS 几何复用文件夹胶囊实测口径 11px + relative top 1px 保 LCD 抗锯齿） | [04-52-file-brand-logos.md](04-52-file-brand-logos.md) |
+| 4.54 手机端会话级工作区调整 + 远程信任闭环（`session.workspaceUpdate` + `trust.confirm` RPC + `WorkspaceSheet` 工作区弹层 + `HomePage` 信任并创建确认卡 + `RpcError.data` 透传 —— fs.browse 选任意文件夹 / 会话中途增删切 cwd 都可独立闭环） | [04-54-mobile-workspace-adjust-remote-trust.md](04-54-mobile-workspace-adjust-remote-trust.md) |
+| 4.60 手机端远程控制 UX 收口（连接态四点四色 + 会话胶囊 启动中/执行中 二分） | [04-60-mobile-remote-ux-polish.md](04-60-mobile-remote-ux-polish.md) |
+| 4.61 手机端新建对话弹窗（桌面 NewSessionView 同构：引擎 + Chat/Project/Workspace + fs.browse + trust.confirm） | [04-61-mobile-new-session-sheet.md](04-61-mobile-new-session-sheet.md) |
+| 4.62 手机端 Composer 四态按钮（桌面状态机同构：队列 / 停止 / 处理 / 发送，仅图标） | [04-62-mobile-composer-state-button.md](04-62-mobile-composer-state-button.md) |
+| 4.63 手机端 ContextRing（上下文占用圆环 + 信息卡，桌面 Composer 同款视觉） | [04-63-mobile-context-ring.md](04-63-mobile-context-ring.md) |
+| 4.64 手机端队列拖拽排序（触屏手柄 + 桌面 moveQueued 同语义） | [04-64-mobile-queue-drag-sort.md](04-64-mobile-queue-drag-sort.md) |
+| 4.65 手机端「加载更早消息」（按完整回合取 + 点击/上滑双通道） | [04-65-mobile-load-older.md](04-65-mobile-load-older.md) |
+| 4.66 手机端引擎品牌图标（桌面 EngineIcon 同源拷贝：codex/kimi/opencode/omp/claude/dsh/antigravity） | [04-66-mobile-engine-icons.md](04-66-mobile-engine-icons.md) |
+| 4.67 手机端图片附件 MIME 兼容（HEIC + Android 空 MIME 走 canvas 解码探测） | [04-67-mobile-image-mime-compat.md](04-67-mobile-image-mime-compat.md) |
+| 4.68 手机端 ＋ 菜单图片附件入口（系统相册唤起 + 多图发送） | [04-68-mobile-image-attachments.md](04-68-mobile-image-attachments.md) |
+| 4.69 手机端初始加载量提升（100 → 400）+ 渲染管线 memo 失效修复 | [04-69-mobile-perf-initial-load.md](04-69-mobile-perf-initial-load.md) |
+| 4.53 手机 PWA 远程控制主模块（架构 + 桌面九件套 + GCP 中继 + 协议 SSOT + 设备迁移票 + 附件上传 + 远程目录浏览 + 连接稳定性；与 04-54 / 04-60-04-69 各手机端 UX 模块配套） | [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) |
+| 4.70 手机端 Composer 同构（控件行瘦身 ＋菜单收纳权限/Plan + 一体化卡片结构 + 模型显示去 provider 前缀 + closed 非终态语义对齐桌面） | [04-70-mobile-composer-parity.md](04-70-mobile-composer-parity.md) |
+| 4.71 手机端会话列表左滑归档手势（方向锁 / 橡皮筋 / 过半归档 / busy 弹性墙 / flick 补判 + 桌面 `session.setArchived` RPC 含赛马 busy 拦截；store 乐观移除 + 失败两路 toast 回滚） | [04-71-mobile-swipe-to-archive.md](04-71-mobile-swipe-to-archive.md) |
+| 4.72 手机 PWA 冷启动落配对页路由收口（「有 token + #pair」反向守卫 + manifest `start_url` `./#home` + 迁移码设备名优先用填写名） | [04-72-mobile-pwa-coldstart-route.md](04-72-mobile-pwa-coldstart-route.md) |
 
 
 > [← 返回总览](../index.md)
