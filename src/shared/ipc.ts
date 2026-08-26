@@ -294,6 +294,7 @@ export const IPC = {
   // main → renderer (send/on)
   engineEvent: 'engine:event',
   sessionActivate: 'session:activate',
+  sessionMetasChanged: 'session:metas-changed',
   terminalData: 'terminal:data',
   raceEvent: 'race:event',
   compatAudit: 'compat:audit',
@@ -731,13 +732,15 @@ export interface TrustCheckResult {
   source: 'store' | 'engine' | 'exempt';
 }
 
-/** remoteConfigure 请求：启用/停用远程 + 可选更新 relay 地址。 */
+/** remoteConfigure 请求：启用/停用远程 + 可选更新 relay 地址与设备信任时长。 */
 export interface RemoteConfigureRequest {
   enabled: boolean;
   /** 省略 = 保持当前值；仅接受 ws:// 或 wss://。 */
   relayUrl?: string;
   /** true = 强制生成新 hostSecret 覆盖旧值（旧密钥立即失效，需同步 VPS env）。 */
   rotateSecret?: boolean;
+  /** 设备信任窗口（小时，1–8760）；省略 = 保持当前值。 */
+  deviceTrustHours?: number;
 }
 
 /** remoteGeneratePairing 返回体：QR 载荷（PairingOffer JSON）+ 过期时刻。 */
@@ -1138,6 +1141,8 @@ export interface CyberSlotsApi {
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */
   onSessionActivate(listener: (sessionId: string) => void): () => void;
+  /** 会话台账变更推送（手机远程新建/归档、cron 无头会话等）→ 渲染层重拉全量列表。 */
+  onSessionMetasChanged(listener: () => void): () => void;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败的聚合计数）。 */
   compatAuditGet(): Promise<CompatAuditSnapshot>;
   /** 订阅审计快照变更（新指纹出现/计数增长时节流推送）。 */

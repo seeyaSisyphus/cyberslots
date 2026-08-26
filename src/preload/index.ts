@@ -205,6 +205,11 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.sessionActivate, wrapped);
     return () => ipcRenderer.removeListener(IPC.sessionActivate, wrapped);
   },
+  onSessionMetasChanged: (listener) => {
+    const wrapped = (): void => listener();
+    ipcRenderer.on(IPC.sessionMetasChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.sessionMetasChanged, wrapped);
+  },
   // --- 受管浏览器（browser use） ---
   browserGetState: () => ipcRenderer.invoke(IPC.browserGetState),
   browserEnsure: () => ipcRenderer.invoke(IPC.browserEnsure),
