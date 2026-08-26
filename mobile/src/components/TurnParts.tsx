@@ -1,0 +1,744 @@
+/**
+ * TurnParts — 回合过程/统计的移动端渲染（桌面 MessageList / MessageItem 像素级移植）：
+ *  - ActivityWindow：BrandSpinner + activity-text 流光动词 + 步数·用时 + 扫描线 +
+ *    尾部 3 行渐隐视窗（底部行严格 = 最新条目，思考行手风琴展开）；
+ *  - ToolSummary：完成态单行摘要（Explored N files · M searches / Ran N commands），
+ *    点开完整明细（Thought 行 / 工具行）；
+ *  - ThinkingBlock：流式中正文默认展开限高自动滚底，结束自动折叠成 Thought for Ns；
+ *  - WorkedForRow：已结束回合总折叠行 + 通宽分隔线；
+ *  - TurnStats：复制结论/回答 + 信息卡 + ↑↓·t/s·用时统计。
+ */
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+import type { RemoteMessage } from '../rpc/protocol';
+import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
+import { fmtDuration, fmtElapsed, fmtK, toolLabel } from './turnFold';
+import { BrandSpinner } from './BrandSpinner';
+
+// ------------------------------------------------------------------ 图标
+
+/** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
+export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' | 'chevD' | 'chevR' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder'; size?: number }): JSX.Element {
+  const paths: Record<string, JSX.Element> = {
+    clock: (
+      <>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M12 7v5l3 2" />
+      </>
+    ),
+    search: (
+      <>
+        <circle cx="11" cy="11" r="7" />
+        <path d="m20 20-3.5-3.5" />
+      </>
+    ),
+    terminal: <path d="m4 17 6-5-6-5M12 19h8" />,
+    chevD: <path d="m6 9 6 6 6-6" />,
+    chevR: <path d="m9 6 6 6-6 6" />,
+    // lucide Folder 同路径
+    folder: (
+      <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+    ),
+    // lucide Copy / ClipboardCheck / Check / Info / ArrowUp / Square 同路径
+    //（手机字体缺字形，禁用 Unicode 字符当图标）
+    copy: (
+      <>
+        <rect width="14" height="14" x="8" y="8" rx="2" />
+        <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+      </>
+    ),
+    clipCheck: (
+      <>
+        <rect width="8" height="4" x="8" y="2" rx="1" />
+        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+        <path d="m9 14 2 2 4-4" />
+      </>
+    ),
+    check: <path d="M20 6 9 17l-5-5" />,
+    x: <path d="M18 6 6 18M6 6l12 12" />,
+    info: (
+      <>
+        <circle cx="12" cy="12" r="10" />
+        <path d="M12 16v-4M12 8h.01" />
+      </>
+    ),
+    send: <path d="M12 19V5M5 12l7-7 7 7" />,
+    stop: <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none" />,
+    grip: (
+      <>
+        {[3, 8.5, 14].map((cy) =>
+          [9, 15].map((cx) => <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r="1.6" fill="currentColor" stroke="none" />),
+        )}
+      </>
+    ),
+  };
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
+      {paths[name]}
+    </svg>
+  );
+}
+
+// ------------------------------------------------------------- 折叠容器
+
+/** 桌面 Collapsible 同款：grid-rows 0fr↔1fr 过渡，关闭动画后卸载。 */
+function Collapsible({ open, children }: { open: boolean; children: React.ReactNode }): JSX.Element | null {
+  const [mounted, setMounted] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      return;
+    }
+    const id = setTimeout(() => setMounted(false), 240);
+    return () => clearTimeout(id);
+  }, [open]);
+  if (!open && !mounted) return null;
+  return (
+    <div className={`collapsible ${open && mounted ? 'open' : ''}`}>
+      <div>{mounted ? children : null}</div>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------ 思考块
+
+/** 思考块 — 桌面同款时序：流式中正文默认展开限高 192px 自动滚底；结束自动
+ *  折叠成 "Thought for Ns"，点击展开全文（max-h-72 可滚）。用户点击覆盖默认态，
+ *  流式结束复位 null 触发自动折叠。 */
+export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'thinking' }> }): JSX.Element {
+  const { text, streaming, createdAt, durationMs } = msg;
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!streaming) setUserOpen(null);
+  }, [streaming]);
+  const open = userOpen ?? streaming;
+
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (streaming && open && el) el.scrollTop = el.scrollHeight;
+  }, [text, streaming, open]);
+
+  // 流式中每秒走表；结束后用定格的 durationMs
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!streaming) return;
+    const id = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [streaming]);
+  const elapsed = streaming ? nowTick - createdAt : durationMs;
+
+  return (
+    <div>
+      <button onClick={() => setUserOpen(!open)} className="flex items-center gap-1.5 py-0.5 text-left text-[13px]">
+        <span className="shrink-0 self-center" style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
+          ✻
+        </span>
+        {streaming ? (
+          <span className="activity-text font-medium" data-text="Thinking">
+            Thinking
+          </span>
+        ) : (
+          <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}</span>
+        )}
+        {!streaming && !!text && (
+          <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+          </span>
+        )}
+      </button>
+      <Collapsible open={open && !!text}>
+        <div
+          ref={bodyRef}
+          className={`ml-[5px] mt-1.5 whitespace-pre-wrap border-l-2 pl-3.5 text-[13px] leading-6 ${
+            streaming ? 'max-h-[192px] overflow-hidden' : 'max-h-72 overflow-y-auto'
+          }`}
+          style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+        >
+          {text}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------- 工具行
+
+/** 活动窗/明细内的工具紧凑行（20px）：3px 刻度（translate-y-[1.5px] 对齐修正）
+ *  + 动词（进行中 activity-text 流光）+ mono 对象 + failed/canceled 尾注。 */
+export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolean }): JSX.Element {
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const failed = msg.status === 'failed';
+  const { verb, object } = toolLabel(msg);
+  return (
+    <div className={`flex items-baseline gap-2 text-left ${inWindow ? '' : 'py-0.5'}`} style={{ minHeight: 20 }}>
+      <span
+        className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${active ? 'tool-tick-run' : ''}`}
+        style={{ background: failed ? 'var(--err)' : active ? 'var(--accent)' : 'var(--ink-faint)', opacity: active || failed ? 1 : 0.5 }}
+      />
+      <span className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}>
+        {verb}
+      </span>
+      {object && object !== verb && (
+        <span className="min-w-0 truncate font-mono text-[11.5px] leading-[1.2]" style={{ color: 'var(--ink-faint)' }}>
+          {object}
+        </span>
+      )}
+      {msg.matches != null && !active && (
+        <span className="ml-auto shrink-0 text-[10.5px] leading-none tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
+          {msg.matches}
+        </span>
+      )}
+      {failed && (
+        <span className="ml-auto shrink-0 text-[10.5px] leading-none" style={{ color: 'var(--err)' }}>
+          failed
+        </span>
+      )}
+      {msg.status === 'canceled' && (
+        <span className="ml-auto shrink-0 text-[10.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+          canceled
+        </span>
+      )}
+    </div>
+  );
+}
+
+// ------------------------------------------------- 独立工具明细（展开瀑布流）
+
+/** 独立工具分派（桌面 ToolCallItem 手机口径）：execute → ShellCard（命令卡
+ *  带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
+export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
+  return <ToolLine msg={msg} />;
+}
+
+/** 无框工具明细行（桌面 ToolLine 像素移植，摘要展开区/独立工具共用）：
+ *  进行中 BrandSpinner / 完成态 3px 刻度 + 动词 + mono 对象 + 命中数 +
+ *  failed/canceled 尾注；有输出正文时点击展开 `<pre>` 明细手风琴。 */
+export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const failed = msg.status === 'failed';
+  const { verb, object } = toolLabel(msg);
+  const detail = msg.detail;
+  const matches = msg.matches;
+  return (
+    <div className="text-[13px]">
+      <button
+        onClick={() => detail && setOpen(!open)}
+        className={`flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
+        style={{ minHeight: 20 }}
+      >
+        {active ? (
+          <span className="flex shrink-0 translate-y-[1.5px] self-center">
+            <BrandSpinner size={12} />
+          </span>
+        ) : (
+          <span
+            className="h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full"
+            style={{ background: failed ? 'var(--err)' : 'var(--ink-faint)', opacity: failed ? 1 : 0.5 }}
+          />
+        )}
+        <span
+          className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`}
+          data-text={verb}
+          style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}
+        >
+          {verb}
+        </span>
+        {object && object !== verb && (
+          <span className="min-w-0 truncate font-mono text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+            {object}
+          </span>
+        )}
+        {matches != null && !active && (
+          <span className="shrink-0 text-[10.5px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
+            {matches}
+          </span>
+        )}
+        {failed && (
+          <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--err)' }}>
+            failed
+          </span>
+        )}
+        {msg.status === 'canceled' && (
+          <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+            canceled
+          </span>
+        )}
+        {detail && (
+          <span className="shrink-0 translate-y-[1.5px] self-center" style={{ color: 'var(--ink-faint)' }}>
+            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+          </span>
+        )}
+      </button>
+      <Collapsible open={open && !!detail}>
+        <pre
+          className="ml-[3px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3 font-mono text-[11.5px] leading-5"
+          style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
+        >
+          {detail}
+        </pre>
+      </Collapsible>
+    </div>
+  );
+}
+
+/** shell 命令卡（桌面 ShellCard 像素移植）：边框圆角卡 = 终端图标 + mono 命令 +
+ *  状态标签（Running… 流光 / Failed / Canceled / Exit N / Ran）+ chevron；
+ *  有输出点击展开 `<pre>`（进行中自动贴底）。进行中卡缘 accent 35% +
+ *  card-sweep 底缘扫描线。 */
+function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const out = msg.detail;
+  const exit = msg.exitCode;
+  const outRef = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    const el = outRef.current;
+    if (open && active && el) el.scrollTop = el.scrollHeight;
+  }, [out, open, active]);
+  return (
+    <div
+      className="overflow-hidden rounded-lg border transition"
+      style={{ borderColor: active ? 'color-mix(in srgb, var(--accent) 35%, transparent)' : 'var(--line)' }}
+    >
+      <button
+        onClick={() => out && setOpen(!open)}
+        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${out ? '' : 'cursor-default'}`}
+      >
+        <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+          <Ic name="terminal" size={13} />
+        </span>
+        <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
+          {msg.title}
+        </span>
+        {active ? (
+          <span className="activity-text shrink-0 text-[11.5px] font-medium leading-none" data-text="Running…">
+            Running…
+          </span>
+        ) : msg.status === 'failed' ? (
+          <span className="shrink-0 text-[11.5px] font-medium leading-none" style={{ color: 'var(--err)' }}>
+            Failed
+          </span>
+        ) : msg.status === 'canceled' ? (
+          <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+            Canceled
+          </span>
+        ) : exit != null && exit !== 0 ? (
+          <span className="shrink-0 font-mono text-[11.5px] leading-none" style={{ color: 'var(--err)' }}>
+            Exit {exit}
+          </span>
+        ) : (
+          <span className="shrink-0 text-[11.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+            Ran
+          </span>
+        )}
+        {out && (
+          <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+          </span>
+        )}
+      </button>
+      <Collapsible open={open && !!out}>
+        <pre
+          ref={outRef}
+          className="max-h-64 overflow-auto whitespace-pre-wrap border-t px-3 py-2 font-mono text-[11.5px] leading-5"
+          style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+        >
+          {out}
+        </pre>
+      </Collapsible>
+    </div>
+  );
+}
+
+// ------------------------------------------------- 审批 / 提问（流内记录）
+
+/** 待审批流内行（桌面 DecisionRecord 同构）：品牌 spinner（warn 琥珀）+
+ *  流光 "Waiting for approval" + mono 标题，点击弹出审批卡。已作答的
+ *  permission 由 buildStream 跳过不留痕（同桌面）。 */
+export function PermissionWaitRow({ title, onOpen }: { title: string; onOpen: () => void }): JSX.Element {
+  return (
+    <button onClick={onOpen} className="flex w-full items-baseline gap-2 text-left" style={{ minHeight: 20 }}>
+      <span className="flex shrink-0 self-center">
+        <BrandSpinner size={12} color="var(--warn)" />
+      </span>
+      <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Waiting for approval">
+        Waiting for approval
+      </span>
+      <span className="min-w-0 truncate font-mono text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+        {title}
+      </span>
+    </button>
+  );
+}
+
+/** 提问记录卡（桌面 QuestionRecord 同构）：头部（图标 + 模型提问 + 状态）+
+ *  加粗问题 + 回答行（✓ 选项名 / Other: 原文 / 跳过灰字）。待答点击弹应答卡。 */
+export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage, { kind: 'ask_user' }>; onOpen: () => void }): JSX.Element {
+  const answered = msg.answeredOptionId !== undefined;
+  const chosen = msg.options.find((o) => o.optionId === msg.answeredOptionId);
+  // 多选作答：按选项顺序 join 展示名（缺名的兜底回 id）。
+  const chosenMulti =
+    msg.answeredOptionIds && msg.answeredOptionIds.length > 0
+      ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join('、')
+      : undefined;
+  const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
+  return (
+    <div className="overflow-hidden rounded-lg border" style={{ borderColor: 'var(--line)' }}>
+      <button
+        onClick={() => !answered && onOpen()}
+        className={`flex w-full items-center gap-2 border-b px-3 py-2 text-left ${answered ? 'cursor-default' : ''}`}
+        style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+      >
+        <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+          <Ic name="info" size={13} />
+        </span>
+        <span className="text-[13px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+          模型提问
+        </span>
+        <span className="ml-auto flex shrink-0 items-center">
+          {!answered ? (
+            <BrandSpinner size={13} color="var(--warn)" />
+          ) : skipped ? (
+            <span className="flex" style={{ color: 'var(--ink-faint)' }}>
+              <Ic name="x" size={13} />
+            </span>
+          ) : (
+            <span className="flex" style={{ color: 'var(--ok)' }}>
+              <Ic name="check" size={13} />
+            </span>
+          )}
+        </span>
+      </button>
+      <div className="space-y-1.5 px-3 py-2.5">
+        <div className="text-[13px] font-semibold leading-snug">{msg.question}</div>
+        {!answered ? (
+          <span className="activity-text block w-full text-left text-[13px]" data-text="等待回答">
+            等待回答
+          </span>
+        ) : msg.answeredNote ? (
+          <div className="text-[13px] leading-snug" style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}>
+            <span style={{ color: 'var(--ink-faint)' }}>Other: </span>
+            {msg.answeredNote}
+          </div>
+        ) : skipped ? (
+          <div className="text-[13px]" style={{ color: 'var(--ink-faint)' }}>
+            已跳过
+          </div>
+        ) : (
+          <div className="flex items-start gap-1.5 text-[13px] leading-snug" style={{ color: 'var(--ink-soft)' }}>
+            <span className="mt-[2.5px] flex shrink-0" style={{ color: 'var(--ok)' }}>
+              <Ic name="check" size={13} />
+            </span>
+            <span className="min-w-0">{chosenMulti ?? chosen?.name}</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** 活动窗内的思考紧凑行（20px）：可点击展开推理正文手风琴。 */
+function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { kind: 'thinking' }>; expanded: boolean; onToggle: () => void }): JSX.Element {
+  const running = msg.streaming;
+  const hasText = !!msg.text;
+  const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDuration(msg.durationMs)}` : ''}`;
+  return (
+    <>
+      <button onClick={() => hasText && onToggle()} className={`flex w-full items-center gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ height: 20 }}>
+        <span
+          className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${running ? 'tool-tick-run' : ''}`}
+          style={{ background: running ? 'var(--accent)' : 'var(--ink-faint)', opacity: running ? 1 : 0.5 }}
+        />
+        <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: running ? undefined : 'var(--ink-soft)' }}>
+          {verb}
+        </span>
+        {hasText && (
+          <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+            <Ic name={expanded ? 'chevD' : 'chevR'} size={12} />
+          </span>
+        )}
+      </button>
+      {expanded && !!msg.text && <ThinkReveal text={msg.text} streaming={running} />}
+    </>
+  );
+}
+
+/** 展开的思考正文（组内手风琴）：流式自动贴底。 */
+function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (streaming && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [text, streaming]);
+  return (
+    <div
+      ref={ref}
+      className="ml-[5px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 pl-3.5 text-[12.5px] leading-6"
+      style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
+    >
+      {text}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------- 工具活动组
+
+export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element {
+  const tools = group.entries.filter((e): e is ToolCallMsg => e.kind === 'tool_call');
+  const active = group.entries.some((e) =>
+    e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
+  );
+
+  if (active) return <ActivityWindow group={group} />;
+
+  // 已完成 → 单行摘要（桌面同款文案），点击展开完整历史。
+  const failed = tools.filter((m) => m.status === 'failed').length;
+  let summary: string;
+  if (group.gkind === 'shell') {
+    summary = `Ran ${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`;
+  } else {
+    const files = tools.filter((m) => m.toolKind === 'read').length;
+    const searches = tools.length - files;
+    const parts: string[] = [];
+    if (files > 0) parts.push(`${files} ${files === 1 ? 'file' : 'files'}`);
+    if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
+    summary = `Explored ${parts.join(' · ')}`;
+  }
+  return <ToolSummary gkind={group.gkind} summary={summary} failed={failed} entries={group.entries} />;
+}
+
+/** 进行中活动窗：状态行 + 扫描线 + 渐隐历史视窗（1~3 行渐进、3 行封顶、
+ *  底部对齐；折叠态只 render 最后 N 条 → 底部行严格 = 最新条目）。 */
+function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
+  const start = group.entries[0]?.createdAt ?? Date.now();
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, []);
+  const [openThink, setOpenThink] = useState<string | null>(null);
+  const steps = group.entries.filter((e) => e.kind === 'tool_call').length;
+  const tail = group.entries.slice(-8);
+  const openInTail = !!openThink && tail.some((e) => e.id === openThink);
+  const windowRows = Math.min(tail.length, 3);
+  const visibleTail = openInTail ? tail : tail.slice(-windowRows);
+  const rows = visibleTail.length;
+  const revealed = openThink
+    ? group.entries.find((e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.id === openThink && e.kind === 'thinking')
+    : undefined;
+
+  return (
+    <div className="text-[13px]">
+      <div className="flex items-center gap-2" style={{ height: 22 }}>
+        <BrandSpinner size={14} />
+        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={group.gkind === 'shell' ? 'Running' : 'Exploring'}>
+          {group.gkind === 'shell' ? 'Running' : 'Exploring'}
+        </span>
+        <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+          {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
+          {fmtElapsed(now - start)}
+        </span>
+      </div>
+      <div className="tool-scan my-[3px]" />
+      <div
+        className="overflow-hidden transition-[height] duration-150 ease-out"
+        style={{
+          height: openInTail ? undefined : rows * 20,
+          WebkitMaskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
+          maskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
+        }}
+      >
+        <div className="flex min-h-full flex-col justify-end">
+          {visibleTail.map((e) =>
+            e.kind === 'thinking' ? (
+              <div key={e.id}>
+                <ThinkRow msg={e} expanded={openThink === e.id} onToggle={() => setOpenThink((p) => (p === e.id ? null : e.id))} />
+              </div>
+            ) : (
+              <ToolRow key={e.id} msg={e} inWindow />
+            ),
+          )}
+        </div>
+      </div>
+      {/* 兜底：被展开的思考行滚出尾部视窗时，正文渲染到视窗下方 */}
+      {revealed && !openInTail && <ThinkReveal text={revealed.text} streaming={revealed.streaming} />}
+    </div>
+  );
+}
+
+/** 完成态摘要行 + 完整明细瀑布流（桌面 ToolSummary 像素移植）：
+ *  Thought 行用 ThinkingBlock、shell 用 ShellCard（输出查看）、其余用
+ *  ToolLine（可展开输出）—— 桌面同构，不再共用窗口紧凑行。 */
+function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | 'shell'; summary: string; failed: number; entries: ToolGroupItem['entries'] }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="text-[13px]">
+      <button onClick={() => setOpen(!open)} className="flex w-full items-center gap-1.5 text-left" style={{ color: 'var(--ink-faint)' }}>
+        <Ic name={gkind === 'shell' ? 'terminal' : 'search'} size={13} />
+        <span className="min-w-0 flex-1 truncate">{summary}</span>
+        {failed > 0 && (
+          <span className="shrink-0 text-[11.5px]" style={{ color: 'var(--err)' }}>
+            {failed} failed
+          </span>
+        )}
+        <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+          <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+        </span>
+      </button>
+      <Collapsible open={open}>
+        <div className="ml-[5px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+          {entries.map((e) =>
+            e.kind === 'thinking' ? <ThinkingBlock key={e.id} msg={e} /> : <ToolStandalone key={e.id} msg={e} />,
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------- Worked for
+
+/** 已结束回合的过程总折叠行：Worked for Xm Xs + 通宽分隔线（把过程折叠区
+ *  与回合结论正文分开），点开还原分组明细 —— 同桌面 WorkedFor。 */
+export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: number; items: StreamItem[]; renderItem: (it: StreamItem) => JSX.Element }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button onClick={() => setOpen(!open)} className="flex items-center gap-1.5 py-0.5 text-left text-[13px]" style={{ color: 'var(--ink-faint)' }}>
+        <Ic name="clock" size={13} />
+        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDuration(durationMs)}` : ''}</span>
+        <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
+          <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+        </span>
+      </button>
+      <div className="mt-2 border-t" style={{ borderColor: 'var(--line)' }} />
+      <Collapsible open={open}>
+        <div className="mt-2 flex flex-col gap-3">
+          {items.map((it) => renderItem(it))}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------ TurnStats
+
+/** 回合结束统计行（同桌面 TurnStats 口径）：复制结论/回答 + 信息卡 + ↑↓·t/s·用时。 */
+export function TurnStats({
+  msg,
+  turnTexts,
+  sessionEngine,
+  sessionModelId,
+  onToast,
+}: {
+  msg: Extract<RemoteMessage, { kind: 'turn_end' }>;
+  turnTexts: string[];
+  sessionEngine?: string;
+  sessionModelId?: string;
+  onToast: (s: string) => void;
+}): JSX.Element | null {
+  const [copied, setCopied] = useState<'answer' | 'conclusion' | null>(null);
+  const [infoOpen, setInfoOpen] = useState(false);
+  const u = msg.usage;
+
+  // 归一口径同桌面 normalizeTurnUsage：cached > rawInput 时 input = rawInput + cached。
+  let input = u?.inputTokens ?? 0;
+  const cached = u?.cachedInputTokens ?? 0;
+  if (cached > input) input += cached;
+  const parts: string[] = [];
+  const showTokens = !u?.approx;
+  if (showTokens && input > 0) {
+    const cachePct = cached > 0 ? ` (${((cached / input) * 100).toFixed(1)}%)` : '';
+    parts.push(`↑ ${fmtK(input)}${cachePct}`);
+  } else if (showTokens && (u?.contextUsed ?? 0) > 0) {
+    parts.push(`↑ ${fmtK(u!.contextUsed!)}`);
+  }
+  if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
+    parts.push(`↓ ${fmtK(u.outputTokens)}`);
+    const rateMs = msg.apiDurationMs ?? msg.durationMs;
+    if (rateMs != null && rateMs > 500) parts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
+  }
+  if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
+  if (msg.stopReason === 'cancelled') parts.unshift('已停止');
+  if (parts.length === 0 && msg.stopReason !== 'cancelled') return null;
+
+  const copy = async (text: string, tag: 'answer' | 'conclusion'): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(tag);
+      setTimeout(() => setCopied(null), 1500);
+    } catch {
+      onToast('复制失败');
+    }
+  };
+  const conclusionText = turnTexts[turnTexts.length - 1] ?? '';
+
+  return (
+    <div className="-my-1 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+      {/* 单行口径（同桌面）：按钮 + 统计永远同一行 —— flex-wrap 会把整段统计
+          （单个 span）在数字偏长时整体折到下一行；改为不换行 + 统计段
+          min-w-0 truncate 收缩省略。信息卡挂在行外层下方，不参与单行布局。 */}
+      <div className="flex items-center gap-x-1">
+        {!!conclusionText && (
+          <button onClick={() => void copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: copied === 'conclusion' ? 'var(--ok)' : undefined }} aria-label="复制结论">
+            <Ic name={copied === 'conclusion' ? 'check' : 'clipCheck'} size={11} />
+          </button>
+        )}
+        {turnTexts.length > 0 && (
+          <button onClick={() => void copy(turnTexts.join('\n\n'), 'answer')} className="shrink-0 rounded p-1" style={{ color: copied === 'answer' ? 'var(--ok)' : undefined }} aria-label="复制回答">
+            <Ic name={copied === 'answer' ? 'check' : 'copy'} size={11} />
+          </button>
+        )}
+        <button onClick={() => setInfoOpen((v) => !v)} className="shrink-0 rounded p-1" aria-label="回答信息">
+          <Ic name="info" size={11} />
+        </button>
+        {parts.length > 0 && <span className="min-w-0 flex-1 truncate">{parts.join(' · ')}</span>}
+      </div>
+      {infoOpen && (
+        <div className="mt-1 w-full rounded-xl px-3 py-2 font-sans text-[11.5px] leading-5" style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}>
+          <div className="grid grid-cols-[auto_1fr] gap-x-3">
+            <span style={{ color: 'var(--ink-faint)' }}>完成时间</span>
+            <span style={{ color: 'var(--ink-soft)' }}>{new Date(msg.createdAt).toLocaleString()}</span>
+            {(msg.engine ?? sessionEngine) && (
+              <>
+                <span style={{ color: 'var(--ink-faint)' }}>引擎</span>
+                <span style={{ color: 'var(--ink-soft)' }}>{msg.engine ?? sessionEngine}</span>
+              </>
+            )}
+            {(msg.modelId ?? sessionModelId) && (
+              <>
+                <span style={{ color: 'var(--ink-faint)' }}>模型</span>
+                <span className="break-all" style={{ color: 'var(--ink-soft)' }}>
+                  {msg.modelId ?? sessionModelId}
+                </span>
+              </>
+            )}
+            {msg.effort && (
+              <>
+                <span style={{ color: 'var(--ink-faint)' }}>思考深度</span>
+                <span style={{ color: 'var(--ink-soft)' }}>{msg.effort}</span>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 本回合全部正文段（复制回答数据源）：同 turnId 的 text 消息按序拼接。 */
+export function useTurnTexts(messages: RemoteMessage[]): Map<number, string[]> {
+  return useMemo(() => {
+    const map = new Map<number, string[]>();
+    for (const m of messages) {
+      if (m.kind !== 'text') continue;
+      const list = map.get(m.turnId) ?? [];
+      list.push(m.text);
+      map.set(m.turnId, list);
+    }
+    return map;
+  }, [messages]);
+}

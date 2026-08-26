@@ -14,14 +14,27 @@ const STATUS_LABEL: Record<string, string> = {
 
 /** MessageBubble — RemoteMessage 全类型渲染（规格 §5.4）：
  *  tool_call 只渲染标题+状态+耗时（不渲染 content/diff/patch）；
- *  历史 permission/ask_user 锁卡；markdown 走 react-markdown（默认转义 HTML）。 */
-export function MessageBubble({ msg }: { msg: RemoteMessage }): JSX.Element {
+ *  历史 permission/ask_user 锁卡；markdown 走 react-markdown（默认转义 HTML）；
+ *  user 消息可带本机预览图（乐观气泡）或 📷 计数徽标（历史投影只回传张数）。 */
+export function MessageBubble({ msg, previews }: { msg: RemoteMessage; previews?: string[] }): JSX.Element | null {
   switch (msg.kind) {
     case 'user':
       return (
         <div className="flex justify-end">
           <div className="max-w-[85%] rounded-2xl rounded-br-md px-3 py-2 text-[13.5px]" style={{ background: 'var(--accent-soft)', color: 'var(--ink)' }}>
             {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
+            {previews && previews.length > 0 && (
+              <div className="mb-1 flex flex-wrap gap-1">
+                {previews.map((u) => (
+                  <img key={u} src={u} alt="" className="h-16 w-16 rounded-lg object-cover" />
+                ))}
+              </div>
+            )}
+            {!previews?.length && !!msg.imageCount && (
+              <div className="mb-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                📷 {msg.imageCount} 张图片
+              </div>
+            )}
             <div className="whitespace-pre-wrap">{msg.text}</div>
           </div>
         </div>
@@ -68,23 +81,6 @@ export function MessageBubble({ msg }: { msg: RemoteMessage }): JSX.Element {
           ))}
         </div>
       );
-    case 'permission':
-    case 'ask_user': {
-      const answered = msg.kind === 'permission' ? msg.answeredOptionId : msg.answeredOptionId ?? (msg.answeredNote ? `✎ ${msg.answeredNote}` : undefined);
-      const title = msg.kind === 'permission' ? msg.title : msg.question;
-      const options = msg.options.map((o) => o.name).join(' / ');
-      return (
-        <div className="rounded-xl border px-3 py-2 text-[12px]" style={{ borderColor: 'var(--line)', opacity: 0.65 }}>
-          <div className="font-medium">🔒 {title}</div>
-          {options && <div style={{ color: 'var(--ink-faint)' }}>{options}</div>}
-          {answered && (
-            <div className="mt-0.5" style={{ color: 'var(--ok)' }}>
-              已回答：{answered}
-            </div>
-          )}
-        </div>
-      );
-    }
     case 'error':
       return (
         <div className="rounded-lg px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>
@@ -97,15 +93,9 @@ export function MessageBubble({ msg }: { msg: RemoteMessage }): JSX.Element {
           — {msg.text} —
         </div>
       );
-    case 'turn_end': {
-      const dur = msg.durationMs != null ? ` · ${(msg.durationMs / 1000).toFixed(1)}s` : '';
-      return (
-        <div className="text-center text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-          ── 回合结束（{msg.stopReason}
-          {dur}）──
-        </div>
-      );
-    }
+    default:
+      // turn_end 由 TurnStats 渲染（SessionPage 管线分流），不经过本组件。
+      return null;
   }
 }
 

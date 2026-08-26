@@ -23,11 +23,15 @@
   --brand-mid: #96721f;
   --brand-lo: #5f460f;
   --brand-star: #a9832d;
+  /* 流光高光端点（activity-text）：浅色取 ink-faint↔ink 中点柔波 —— 拷贝桌面 */
+  --shimmer-hi: #55524a;
 }
 
 [data-mode='dark'] {
-  --bg-canvas: #0f0e0e;
-  --bg: #1a1918;
+  /* 移动端暗色微调：在桌面 Onyx 拷贝基础上给画布/页面底色加极轻金相暖调
+     （蓝分量降、红微升），大面积深色不再发灰发闷 —— 其余阶梯保持与桌面一致。 */
+  --bg-canvas: #110f0b;
+  --bg: #1b1814;
   --bg-panel: #242220;
   --bg-hover: #2c2a27;
   --bg-active: #363330;
@@ -44,6 +48,7 @@
   --brand-mid: #c99d3f;
   --brand-lo: #8f681e;
   --brand-star: #cea54b;
+  --shimmer-hi: var(--ink);
 }
 
 html,
@@ -51,6 +56,16 @@ body,
 #root {
   height: 100%;
   overflow-x: hidden;
+}
+
+/* 浏览器边缘滑动兜底：滚到顶继续上滑不再触发整页下拉刷新（PWA 常见误触），
+   滚动链也被截断 —— 内容区滚动只影响内容区。 */
+html,
+body {
+  overscroll-behavior: none;
+}
+.session-scroll {
+  overscroll-behavior: contain;
 }
 
 body {
@@ -149,4 +164,572 @@ body {
 .md-body th {
   border: 1px solid var(--line);
   padding: 3px 7px;
+}
+
+/* ===== 桌面同款进行态动效（拷贝自桌面 index.css，像素级对齐）===== */
+
+/* activity-text 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
+   文字只承担高光（ramp 到 --shimmer-hi）。使用处必须带 data-text=正文。 */
+.activity-text {
+  position: relative;
+  display: inline-block;
+  color: var(--ink-faint);
+}
+
+.activity-text.truncate {
+  display: block;
+}
+
+.activity-text::after {
+  content: attr(data-text);
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  text-overflow: inherit;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 42%, var(--shimmer-hi) 50%, transparent 58%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: activity-shimmer-slide 3.6s linear infinite;
+}
+
+@keyframes activity-shimmer-slide {
+  from {
+    background-position: 140% 0;
+  }
+  to {
+    background-position: -40% 0;
+  }
+}
+
+@keyframes shimmer-slide {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+/* 工具活动窗状态行下缘的 1px 扫描线（accent 光点往复） */
+.tool-scan {
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--accent) 55%, transparent) 50%, transparent 100%);
+  background-size: 200% 100%;
+  animation: shimmer-slide 1.6s linear infinite;
+}
+
+/* 工具行左侧 3px 状态刻度的呼吸（纯状态指示，非 loading） */
+@keyframes tick-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.tool-tick-run {
+  animation: tick-breathe 1.2s ease-in-out infinite;
+}
+
+/* 进行中工具卡（ShellCard）底缘 1px 扫描线 —— 拷贝自桌面 index.css card-sweep：
+   一道 accent 光点沿卡底往复，不让半透明光带扫过整卡面（文字会发糊）。 */
+.card-sweep {
+  position: relative;
+  overflow: hidden;
+}
+
+.card-sweep::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--accent) 55%, transparent) 50%, transparent 100%);
+  background-size: 200% 100%;
+  animation: shimmer-slide 1.6s linear infinite;
+}
+
+/* 折叠容器：grid-rows 0fr↔1fr 过渡（完成态自动收起平滑合拢不跳变） */
+.collapsible {
+  display: grid;
+  transition:
+    grid-template-rows 200ms ease-out,
+    opacity 200ms ease-out;
+}
+
+.collapsible.open {
+  grid-template-rows: 1fr;
+}
+
+.collapsible:not(.open) {
+  grid-template-rows: 0fr;
+}
+
+.collapsible > div {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ===== 左滑归档手势（SessionCard）===== */
+
+/* 松手后的过渡态：回弹/离场统一由该类接管。拖拽期无任何 transition
+   （直写样式零延迟），松手时「同块加类 + 写目标值」触发 CSS 过渡。
+   曲线与桌面 house curve 一致：cubic-bezier(0.32, 0.72, 0, 1)。 */
+.swipe-settle .swipe-track {
+  transition:
+    transform 280ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 240ms ease-out;
+}
+
+/* 离场时背景提示层随卡片让位完整亮相，随行高合拢一起淡出 */
+.swipe-settle .swipe-hint,
+.swipe-settle .swipe-label {
+  transition: opacity 260ms ease-out;
+}
+
+.swipe-settle .swipe-disc {
+  transition:
+    transform 280ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 240ms ease-out,
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+/* 拖拽期圆钮只做颜色过渡（缩放/透明度由手势逐帧直写） */
+.swipe-disc {
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+/* 越过提交阈值的「就绪」态：金色实心 + 外圈光晕（松手即归档的视觉承诺） */
+.disc-armed {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+}
+
+
+/* ===== EffortPicker 思考深度滑轨（拷贝桌面 index.css，样式逐像素对齐）===== */
+
+/* 弹层与透明遮罩：160ms 缩放淡入；移动端只用进场动画（关闭立即卸载） */
+.pop-in {
+  animation: pop-in 160ms ease-out;
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.overlay-in {
+  animation: overlay-fade 160ms ease-out;
+}
+
+@keyframes overlay-fade {
+  from {
+    opacity: 0;
+  }
+
+  to {
+    opacity: 1;
+  }
+}
+
+/* 拉满档：轨道金色流光 + 拇指脉冲光环 + 档位文字加粗（同桌面定案） */
+.effort-max-fill {
+  background: linear-gradient(90deg, var(--accent) 0%, #f6e2a4 25%, var(--accent) 50%, #f6e2a4 75%, var(--accent) 100%);
+  background-size: 200% 100%;
+  animation: effort-shimmer 1.6s linear infinite;
+}
+
+.effort-max-thumb {
+  animation: effort-thumb-pulse 1.2s ease-in-out infinite;
+}
+
+.effort-max-label {
+  font-weight: 600;
+}
+
+@keyframes effort-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes effort-thumb-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgb(255 200 60 / 55%);
+  }
+
+  50% {
+    box-shadow: 0 0 0 8px rgb(255 200 60 / 0%);
+  }
+}
+
+/* 滑轨档位圆点：已选白点、未选弱墨点（桌面 bg-white/70 与 bg-ink-faint/40） */
+.effort-dot-on {
+  background: rgb(255 255 255 / 70%);
+}
+
+.effort-dot-off {
+  background: color-mix(in srgb, var(--ink-faint) 40%, transparent);
+}
+
+/* ===== 品牌大场面（BrandHero）—— 拷贝自桌面 index.css 同名段 ===== */
+
+@keyframes brand-lever-pull {
+  0%,
+  8%,
+  32%,
+  100% {
+    transform: rotate(0deg);
+  }
+  16% {
+    transform: rotate(100deg);
+  }
+  26% {
+    transform: rotate(-6deg);
+  }
+}
+
+.brand-lever {
+  transform-box: view-box;
+  transform-origin: 16.2px 12.3px;
+  animation: brand-lever-pull 3.2s cubic-bezier(0.5, 0, 0.3, 1.4) infinite;
+}
+
+@keyframes brand-body-shake {
+  0%,
+  16%,
+  30%,
+  100% {
+    transform: translate(0, 0);
+  }
+  19% {
+    transform: translate(0.12px, 0.1px);
+  }
+  22% {
+    transform: translate(-0.12px, -0.08px);
+  }
+  26% {
+    transform: translate(0.08px, 0.06px);
+  }
+}
+
+.brand-machine {
+  transform-box: view-box;
+  animation: brand-body-shake 3.2s ease-in-out infinite;
+}
+
+/* 中奖星芒：与拉杆严格时序关联——全暗待机 → 拉杆 8–16% → 机身抖 19–26%（滚轮转）
+   → 三星 31/37/43% 依次爆亮 → 常亮至 80% → 一起熄灭等下一把。
+   点亮错峰、熄灭同步无法用 delay 相位偏移实现（整条时间轴都会偏），故拆三组 keyframes */
+@keyframes brand-jackpot-1 {
+  0%,
+  26%,
+  90%,
+  100% {
+    opacity: 0.15;
+    transform: scale(0.55);
+  }
+  31% {
+    opacity: 1;
+    transform: scale(1.35);
+  }
+  36%,
+  80% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes brand-jackpot-2 {
+  0%,
+  32%,
+  90%,
+  100% {
+    opacity: 0.15;
+    transform: scale(0.55);
+  }
+  37% {
+    opacity: 1;
+    transform: scale(1.35);
+  }
+  42%,
+  80% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes brand-jackpot-3 {
+  0%,
+  38%,
+  90%,
+  100% {
+    opacity: 0.15;
+    transform: scale(0.55);
+  }
+  43% {
+    opacity: 1;
+    transform: scale(1.35);
+  }
+  48%,
+  80% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.brand-jack {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: 3.2s ease-out infinite;
+}
+
+.brand-jack-1 {
+  animation-name: brand-jackpot-1;
+}
+
+.brand-jack-2 {
+  animation-name: brand-jackpot-2;
+}
+
+.brand-jack-3 {
+  animation-name: brand-jackpot-3;
+}
+
+/* ===== 页面级过渡动画（进场/离场成对；只用 transform/opacity 两个
+   compositor 属性；离场类自带 pointer-events:none 与 fill:both）===== */
+
+/* 空状态品牌区入场：上浮 + 淡入（hero-in 配 animation-delay 做错峰） */
+@keyframes hero-rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.hero-in {
+  animation: hero-rise 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* tab 内容切换 / 列表首挂：轻微上浮淡入 */
+@keyframes view-swap {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.view-enter {
+  animation: view-swap 220ms ease-out;
+}
+
+/* 大标题随 tab 切换的换字过渡 */
+.title-swap {
+  animation: view-swap 200ms ease-out;
+}
+
+/* FAB：进场弹性冒出（back-out 过冲），离场缩回淡出 */
+@keyframes fab-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.4) translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* fab-in 不挂 fill:both：终帧与自然态相同，动画结束后交还 transform 给
+   active:scale 按压反馈（fill 会永久接管 transform，按压缩放失效） */
+.fab-in {
+  animation: fab-pop 320ms cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+.fab-out {
+  animation: fab-pop 170ms ease-in reverse both;
+  pointer-events: none;
+}
+
+/* 弹层遮罩：淡入淡出（离场期 pointer-events 由 Sheet 内联接管，这里兜底） */
+.sheet-overlay-in {
+  animation: overlay-fade 200ms ease-out;
+}
+
+@keyframes overlay-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+.sheet-overlay-out {
+  animation: overlay-fade-out 200ms ease-in both;
+  pointer-events: none;
+}
+
+/* 悬浮卡片弹层：下方轻浮上来 + 淡入（比 dock 短、幅度小） */
+@keyframes sheet-card-up {
+  from {
+    opacity: 0;
+    transform: translateY(18px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.sheet-card-in {
+  animation: sheet-card-up 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.sheet-card-out {
+  animation: sheet-card-up 170ms ease-in reverse both;
+}
+
+/* 贴底抽屉弹层：整程滑入/滑出（house 曲线进、ease-in 出） */
+@keyframes sheet-dock-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+.sheet-dock-in {
+  animation: sheet-dock-up 280ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.sheet-dock-out {
+  animation: sheet-dock-up 220ms ease-in reverse both;
+}
+
+/* 锚定弹出菜单（＋/⋯）：进场复用 .pop-in / .overlay-in，离场反向播放 */
+.pop-out {
+  animation: pop-in 140ms ease-in reverse both;
+  pointer-events: none;
+}
+
+.overlay-out {
+  animation: overlay-fade-out 160ms ease-in both;
+  pointer-events: none;
+}
+
+/* ===== 等待发送队列（桌面 QueuePanel 同款动效）===== */
+
+/* 新消息加入等待队列时，行从上方滑入淡入 */
+.queue-row-in {
+  animation: queue-row-in 180ms ease-out;
+}
+
+@keyframes queue-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 新消息入队时，头部条背景闪一下 accent 作为可见反馈（key 计数重挂重播） */
+.queue-bump {
+  animation: queue-bump 520ms ease-out;
+}
+
+@keyframes queue-bump {
+  from {
+    background-color: var(--accent-soft);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+/* 输入框上方行条卡（等待发送队列）：下方轻浮上来入场 / 缩回淡出离场 */
+@keyframes rail-up {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.rail-in {
+  animation: rail-up 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.rail-out {
+  animation: rail-up 170ms ease-in reverse both;
+  pointer-events: none;
+}
+
+/* 页面级路由切换：纯 opacity 淡入。刻意不用 transform —— 动画期的 transform
+   会把 fixed 后代（Sheet 遮罩/FAB/悬浮钮）变成相对动画元素定位而错位，
+   纯 opacity 不产生 containing block，浮层全程安全。 */
+@keyframes page-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.page-in {
+  animation: page-fade 240ms ease-out;
+}
+
+/* 底部导航条：滑入/滑出（随页面显隐，不再硬切） */
+@keyframes navbar-up {
+  from {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.navbar-in {
+  animation: navbar-up 240ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.navbar-out {
+  animation: navbar-up 200ms ease-in reverse both;
+  pointer-events: none;
 }

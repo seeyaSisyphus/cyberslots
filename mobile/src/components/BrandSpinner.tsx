@@ -1,5 +1,7 @@
-/** BrandSpinner — 三颗 AI 星芒错峰脉冲（拷贝桌面 brand.tsx 同款视觉）。 */
-export function BrandSpinner({ size = 14 }: { size?: number }): JSX.Element {
+/** BrandSpinner — 三颗 AI 星芒错峰脉冲（拷贝桌面 brand.tsx 同款视觉）。
+ *  color 缺省品牌金星芒；审批等待等场景可传 'var(--warn)' 等语义色
+ * （桌面 text-warn spinner 的手机等价物）。 */
+export function BrandSpinner({ size = 14, color }: { size?: number; color?: string }): JSX.Element {
   const stars = [0, 0.4, 0.8];
   const cx = size / 2;
   const r = size * 0.28;
@@ -16,7 +18,7 @@ export function BrandSpinner({ size = 14 }: { size?: number }): JSX.Element {
             className="brand-sparkle"
             style={{ animationDelay: `${delay}s` }}
             d={starPath(x, y, size * 0.16)}
-            fill="var(--brand-star)"
+            fill={color ?? 'var(--brand-star)'}
           />
         );
       })}
