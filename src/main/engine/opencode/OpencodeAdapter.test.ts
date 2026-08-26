@@ -572,3 +572,48 @@ describe('OpencodeAdapter 回合 token 逐步累计（1.18.x 消息级快照每�
     await adapter.dispose();
   });
 });
+describe('OpencodeAdapter 待办回填与 todo.updated（plan.update 口径）', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('resume 回填：plan.update 带 sessionLevel（会话级，不落内联卡）', async () => {
+    const { adapter, events } = makeAdapter();
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () =>
+          Promise.resolve([
+            { content: '任务A', status: 'completed', priority: 'high' },
+            { content: '任务B', status: 'in_progress' },
+            { content: '任务C', status: 'cancelled' },
+          ]),
+      }),
+    );
+    const as = adapter as unknown as { sessionID: string; backfillTodos(): Promise<void> };
+    as.sessionID = 's1';
+    await as.backfillTodos();
+    const plan = events.find((e): e is Extract<EngineEvent, { type: 'plan.update' }> => e.type === 'plan.update');
+    expect(plan).toMatchObject({
+      turnId: 0,
+      sessionLevel: true,
+      // cancelled 过滤 + status 映射 + priority 透传。
+      entries: [
+        { content: '任务A', status: 'completed', priority: 'high' },
+        { content: '任务B', status: 'in_progress' },
+      ],
+    });
+    await adapter.dispose();
+  });
+
+  it('回合内 todo.updated：plan.update 不带 sessionLevel（正常内联卡通道）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse({
+      type: 'todo.updated',
+      properties: { sessionID: 's1', todos: [{ content: '任务A', status: 'completed', priority: 'high' }] },
+    });
+    const plan = events.find((e): e is Extract<EngineEvent, { type: 'plan.update' }> => e.type === 'plan.update');
+    expect(plan).toMatchObject({ turnId: 0, entries: [{ content: '任务A', status: 'completed' }] });
+    expect(plan).not.toHaveProperty('sessionLevel');
+    void adapter.dispose();
+  });
+});

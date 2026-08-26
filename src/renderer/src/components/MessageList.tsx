@@ -42,8 +42,10 @@ type StreamItem =
 function buildStream(messages: UnifiedMessage[]): StreamItem[] {
   const items: StreamItem[] = [];
   for (const m of messages) {
-    // 空计划不渲染（避免空 wrapper 擑大 flex gap）。
-    if (m.kind === 'plan' && m.entries.length === 0) continue;
+    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办卡（引擎持久
+    // 待办的启动回填，turnId=0）不属于任何回合，只喂输入框上方 PlanWidget，
+    // 不落对话流 —— 否则恢复会话后卡片拖在最后一回合统计行后面。
+    if (m.kind === 'plan' && (m.entries.length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
     // 已定稿的空 text 段同理跳过（个别引擎回合里会留下空段，
     // 空 md-body 也会白占一个 gap 槽位）；流式中的保留——正在往里写。
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !m.text.trim()) continue;

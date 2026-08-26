@@ -486,7 +486,16 @@ export type UnifiedMessage =
       durationMs?: number;
       createdAt: number;
     }
-  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
+  | {
+      kind: 'plan';
+      id: string;
+      turnId: number;
+      entries: PlanEntry[];
+      createdAt: number;
+      /** 会话级待办卡（sessionLevel plan.update 落地，turnId=0）：不属于任何
+       *  对话回合，不进消息流渲染，只作输入框上方 PlanWidget 的数据源。 */
+      sessionLevel?: boolean;
+    }
   | {
       kind: 'permission';
       id: string;
@@ -533,7 +542,23 @@ export type UnifiedMessage =
       resolvedAt?: number;
       createdAt: number;
     }
-  | { kind: 'error'; id: string; turnId: number; message: string; createdAt: number }
+  | {
+      kind: 'error';
+      id: string;
+      turnId: number;
+      message: string;
+      createdAt: number;
+      /** 回合级自动重试状态（由 turn.retry.* 事件回填；旧消息缺省）。 */
+      retry?: {
+        attempt?: number;
+        maxAttempts?: number;
+        /** 下次尝试的墙钟时刻（waiting 阶段倒计时用）。 */
+        nextAt?: number;
+        exhausted?: boolean;
+        recovered?: boolean;
+        cancelled?: boolean;
+      };
+    }
   | { kind: 'system'; id: string; turnId: number; text: string; createdAt: number }
   | {
       kind: 'turn_end';
@@ -1060,6 +1085,7 @@ export type EngineEvent =
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
   | { type: 'cron.enqueue'; text: string; attachments?: string[]; taskName?: string }
+  | { type: 'remote.enqueue'; text: string; attachments?: string[] }
   | { type: 'text.delta'; turnId: number; text: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
   | {
@@ -1073,7 +1099,9 @@ export type EngineEvent =
       content?: ToolCallContent;
       locations?: string[];
     }
-  | { type: 'plan.update'; turnId: number; entries: PlanEntry[] }
+  /** sessionLevel：会话级待办回填（引擎持久待办的启动同步，如 opencode resume
+   *  GET /session/:id/todo）——不属于任何对话回合，渲染层不落内联卡片。 */
+  | { type: 'plan.update'; turnId: number; entries: PlanEntry[]; sessionLevel?: boolean }
   /** plan_exit 拦截后投递的计划文档（opencode 实验计划模式）——渲染层据此
    *  落 PlanDoc 正文卡；questionRequestId 供「按此计划实施」按钮回答 plan_exit
    *  question（答 Yes → opencode 内部切 build agent + 注入实施 prompt）。 */
@@ -1157,6 +1185,20 @@ export type EngineEvent =
        *  quotaExhausted error 分支不受影响。 */
       quotaExhausted?: boolean;
     }
+    | {
+        type: 'turn.retry.scheduled';
+        turnId: number;
+        retryId: string;
+        attempt: number;
+        maxAttempts: number;
+        delayMs: number;
+        nextAt: number;
+        message: string;
+      }
+    | { type: 'turn.retry.started'; turnId: number; retryId: string; attempt: number }
+    | { type: 'turn.retry.recovered'; turnId: number; retryId: string; attempts: number }
+    | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message: string }
+    | { type: 'turn.retry.cancelled'; turnId: number; retryId: string }
   | { type: 'error'; turnId?: number; message: string; source: 'client' | 'engine' | 'provider'; quotaExhausted?: boolean;
       /** 坐实耗尽的账号邮箱与最长重置秒数（probe 坐实耗尽时随事件下发）——
        *  渲染层无需再为拿 resetTime/邮箱补一次真实 Google 查询。仅
@@ -1786,6 +1828,33 @@ export interface NotificationSettings {
   error: boolean;
 }
 
+/** 回合级错误自动重试（客户端兜底）：引擎内部重试耗尽后，turn.ended(error)
+ *  仍会以「继续」重试若干次。队列在重试耗尽后保持不动，绝不自动派发。 */
+export interface ErrorRetrySettings {
+  /** 总开关。 */
+  enabled: boolean;
+  /** 首错之后的额外重试次数。 */
+  maxAttempts: number;
+  /** 首次退避（ms）。 */
+  initialDelayMs: number;
+  /** 退避上限（ms）。 */
+  maxDelayMs: number;
+  /** 对称抖动比例（0–0.5）。 */
+  jitterRatio: number;
+}
+
+/** 渲染层暂存的回合自动重试视图（turn.retry.* 事件驱动，纯内存）。 */
+export interface TurnRetryViewState {
+  retryId: string;
+  /** 触发重试链的失败回合。 */
+  turnId: number;
+  attempt: number;
+  maxAttempts: number;
+  phase: 'waiting' | 'running' | 'exhausted';
+  nextAt?: number;
+  message: string;
+}
+
 /** 通知事件类别（NotificationSettings 开关逐项控制 + 通知中心/悬浮窗共用） */
 export type NotificationKind = 'taskComplete' | 'question' | 'error' | 'goal' | 'cron';
 
@@ -1897,6 +1966,8 @@ export interface AppSettings {
    *  不压缩而是热切到命中 to 的可用模型继续任务。默认内置 k3 256k → k3。 */
   contextFallbackRules: ContextFallbackRule[];
   notifications: NotificationSettings;
+  /** 回合级错误自动重试（无人值守档默认）。 */
+  errorRetry: ErrorRetrySettings;
   /** 会话标题生成设置。 */
   titleGen: TitleGenSettings;
   workspaces: WorkspaceInfo[];
@@ -2104,6 +2175,8 @@ export interface RemoteSettings {
   /** Electron safeStorage 加密后的 base64；解密失败 = 远程拒绝启用（fail closed）。 */
   hostSecretEncrypted: string;
   devices: RemoteDeviceRecord[];
+  /** 设备信任窗口（小时）：距 lastSeenAt 超过该值后 device token 自动失效。 */
+  deviceTrustHours: number;
 }
 
 // ------------------------------------------------------------ cron tasks

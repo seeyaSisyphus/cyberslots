@@ -435,7 +435,10 @@ export class OpencodeAdapter implements EngineAdapter {
     return { fileParts, pathNotes };
   }
 
-  /** GET /session/{id}/todo → plan.update（与 todo.updated 同口径映射）。 */
+  /** GET /session/{id}/todo → plan.update（与 todo.updated 同口径映射）。
+   *  sessionLevel：引擎侧 todo 是会话级持久状态（SQLite），回填不属于任何
+   *  对话回合 —— 渲染层只拿它喂 PlanWidget，不落内联卡片（否则恢复会话
+   *  会在最后一回合统计行后面拖一条陈旧 To-dos 卡）。 */
   private async backfillTodos(): Promise<void> {
     const res = await this.api(`/session/${this.sessionID}/todo`);
     if (!res.ok || !Array.isArray(res.json)) return;
@@ -446,7 +449,7 @@ export class OpencodeAdapter implements EngineAdapter {
         status: mapTodoStatus(String(t.status ?? 'pending')),
         priority: t.priority ? String(t.priority) : undefined,
       }));
-    if (entries.length) this.emit({ type: 'plan.update', turnId: this.turnId, entries });
+    if (entries.length) this.emit({ type: 'plan.update', turnId: this.turnId, entries, sessionLevel: true });
   }
 
   /** 服务端命令清单：GET /command → commands.update（斜杠面板）+ 拦截表。 */
