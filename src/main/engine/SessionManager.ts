@@ -13,9 +13,10 @@ import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
 import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
-import { ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
@@ -76,6 +77,7 @@ import { inlineImageMime } from './attachments';
 import { documentExtension, enrichTextWithDocuments } from './documents';
 import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
+import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
 import { serializeHistory } from './historySeed';
 
@@ -133,6 +135,20 @@ export type ComputerToolProvider = BrowserToolProvider;
  *  同款 MCP 注册面外，还提供主进程直调的转写核心 —— 自动转写不 spawn 子进程。 */
 export interface VisionToolProvider extends BrowserToolProvider {
   describeImagePath(path: string, opts?: DescribeImageOptions): Promise<string>;
+}
+
+interface PendingTurnRetry {
+  retryId: string;
+  /** 触发重试链的失败回合（会话全局号）。 */
+  failedTurnId: number;
+  /** 当前要执行的是第几次重试（1-based；attempt-1 = 已重试次数）。 */
+  attempt: number;
+  maxAttempts: number;
+  phase: 'waiting' | 'running';
+  /** 重试 prompt 已派发后，实际新回合的会话全局号。 */
+  activeTurnId?: number;
+  message: string;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 export class SessionManager {
@@ -234,6 +250,27 @@ export class SessionManager {
     this.runtimeSnaps.set(sessionId, { ...cur, ...patch });
   }
 
+  /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
+   *  水合用）。opencode = /config/providers 的 reasoning variants 键名；
+   *  dsh = llm.models 的 reasoning.efforts。目录拉取失败/模型无声明/引擎
+   *  不适用 → undefined（手机端选择器保持隐藏）。 */
+  async engineEffortsFor(engine: EngineId, modelId: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
+    if (!modelId) return undefined;
+    try {
+      if (engine === 'opencode') {
+        const entry = (await this.opencodeHost.getCatalog(false)).models.find((m) => m.slug === modelId);
+        return entry?.efforts?.length ? { efforts: entry.efforts, defaultEffort: entry.defaultEffort } : undefined;
+      }
+      if (engine === 'dsh') {
+        const entry = (await this.dshCatalog.get(false)).models.find((m) => m.slug === modelId);
+        return entry?.efforts?.length ? { efforts: entry.efforts, defaultEffort: entry.defaultEffort } : undefined;
+      }
+    } catch {
+      /* 目录不可得静默（引擎未装/未启用等）：与 codex/kimi 分支同口径 */
+    }
+    return undefined;
+  }
+
   /** 历史图片转写结果缓存（sessionId → path → outcome）。
    *  引擎切换/fork 的种子序列化 + 模型切换补注共用：同一会话多次重建或
    *  多次补注不重复转写同一张图；随会话删除清理。undo 不再在事务内转写，
@@ -313,6 +350,12 @@ export class SessionManager {
     string,
     { turnId: number; engine: EngineId; model: string; lastWritten?: { calls: number; input: number; output: number; cached: number } }
   >();
+  /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
+  private readonly turnError = new Map<string, { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean }>();
+  /** 每会话进行中的回合级自动重试。 */
+  private readonly turnRetries = new Map<string, PendingTurnRetry>();
+  /** 重试协调器自己发出的 prompt 标记（避免 prompt() 入口把重试当成新消息取消）。 */
+  private readonly retryPromptMarkers = new Map<string, string>();
   /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
@@ -775,7 +818,12 @@ export class SessionManager {
         settings.engineDefaults?.[req.engine]?.modelId ??
         (req.engine === 'antigravity' ? settings.antigravityDefaultModel : '') ??
         '',
-      effort: req.effort || undefined,
+      // 思考深度同 modelId 回退链：请求显式指定 → 设置里每引擎默认思考深度。
+      // 桌面渲染层建会话时已自行注入（chatStore.createSession），这里兜底的是
+      // 不经渲染层的远端路径（手机 session.create）——否则 opencode 这类只在
+      // prompt 期收 effort 的引擎会一直「跟随默认」跑引擎侧档位。
+      // antigravity 冻结：远端行为保持现状，不套用该兜底。
+      effort: req.effort || (req.engine === 'antigravity' ? undefined : settings.engineDefaults?.[req.engine]?.effort) || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
       permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
       // dsh 只对接 minimal preset（无 plan-mode 插件）：无论全局默认还是请求
@@ -941,6 +989,237 @@ export class SessionManager {
     });
   }
 
+  // ---------------------------------------------------------- turn retry
+
+  private retryEnabledFor(s: LiveSession): boolean {
+    if (!this.settings.get().errorRetry.enabled) return false;
+    if (s.meta.raceId) return false;
+    if (s.meta.archived) return false;
+    return true;
+  }
+
+  private emitRetryEvent(sessionId: string, event: EngineEvent): void {
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (meta) this.maybeNotify(meta, event);
+    this.emitLocal(sessionId, event);
+    this.forward(sessionId, event);
+  }
+
+  /** 清掉定时器与登记态；emit=true 时同步一条 turn.retry.cancelled 给渲染层。 */
+  private cancelTurnRetry(sessionId: string, reason: 'user-cancel' | 'superseded' | 'closed' | 'engine-resumed', emit = true): void {
+    const retry = this.turnRetries.get(sessionId);
+    if (!retry) return;
+    if (retry.timer) clearTimeout(retry.timer);
+    this.turnRetries.delete(sessionId);
+    log.info('session', 'turn retry cancelled', { sessionId, retryId: retry.retryId, reason, attempt: retry.attempt });
+    if (emit) {
+      this.emitRetryEvent(sessionId, { type: 'turn.retry.cancelled', turnId: retry.failedTurnId, retryId: retry.retryId });
+    }
+  }
+
+  private retrySettings(): AppSettings['errorRetry'] {
+    return this.settings.get().errorRetry;
+  }
+
+  private takeTurnError(sessionId: string): { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean } | undefined {
+    const err = this.turnError.get(sessionId);
+    if (err) this.turnError.delete(sessionId);
+    return err;
+  }
+
+  private startTurnRetry(
+    sessionId: string,
+    failedTurnId: number,
+    error: { source: 'client' | 'engine' | 'provider'; message: string },
+  ): void {
+    const cfg = this.retrySettings();
+    const retryId = randomUUID();
+    const retry: PendingTurnRetry = {
+      retryId,
+      failedTurnId,
+      attempt: 1,
+      maxAttempts: cfg.maxAttempts,
+      phase: 'waiting',
+      message: error.message,
+    };
+    this.turnRetries.set(sessionId, retry);
+    const delayMs = retryDelayMs(retry.attempt, cfg.initialDelayMs, cfg.maxDelayMs, cfg.jitterRatio);
+    const nextAt = Date.now() + delayMs;
+    retry.timer = setTimeout(() => {
+      if (this.turnRetries.get(sessionId)?.retryId === retryId) void this.fireTurnRetry(sessionId);
+    }, delayMs);
+    log.info('session', 'turn retry scheduled', {
+      sessionId,
+      retryId,
+      failedTurnId,
+      attempt: retry.attempt,
+      maxAttempts: retry.maxAttempts,
+      delayMs,
+      message: error.message,
+    });
+    this.emitRetryEvent(sessionId, {
+      type: 'turn.retry.scheduled',
+      turnId: failedTurnId,
+      retryId,
+      attempt: retry.attempt,
+      maxAttempts: retry.maxAttempts,
+      delayMs,
+      nextAt,
+      message: error.message,
+    });
+  }
+
+  /** 重试回合再次失败：耗尽则收尾，否则递增退避后调度下一次。 */
+  private retryAttemptFailed(
+    sessionId: string,
+    error: { source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean },
+    retryable: boolean,
+  ): void {
+    const retry = this.turnRetries.get(sessionId);
+    if (!retry) return;
+    const exhausted = !retryable || retry.attempt >= retry.maxAttempts;
+    if (exhausted) {
+      const attempts = retry.attempt;
+      const retryId = retry.retryId;
+      const failedTurnId = retry.failedTurnId;
+      if (retry.timer) clearTimeout(retry.timer);
+      this.turnRetries.delete(sessionId);
+      log.warn('session', 'turn retry exhausted', { sessionId, retryId, attempts, message: error.message });
+      this.emitRetryEvent(sessionId, {
+        type: 'turn.retry.exhausted',
+        turnId: failedTurnId,
+        retryId,
+        attempts,
+        message: error.message,
+      });
+      return;
+    }
+    const cfg = this.retrySettings();
+    retry.attempt += 1;
+    retry.phase = 'waiting';
+    retry.activeTurnId = undefined;
+    retry.message = error.message;
+    const delayMs = retryDelayMs(retry.attempt, cfg.initialDelayMs, cfg.maxDelayMs, cfg.jitterRatio);
+    const nextAt = Date.now() + delayMs;
+    if (retry.timer) clearTimeout(retry.timer);
+    retry.timer = setTimeout(() => {
+      if (this.turnRetries.get(sessionId)?.retryId === retry.retryId) void this.fireTurnRetry(sessionId);
+    }, delayMs);
+    log.info('session', 'turn retry scheduled after failed attempt', {
+      sessionId,
+      retryId: retry.retryId,
+      attempt: retry.attempt,
+      maxAttempts: retry.maxAttempts,
+      delayMs,
+      message: error.message,
+    });
+    this.emitRetryEvent(sessionId, {
+      type: 'turn.retry.scheduled',
+      turnId: retry.failedTurnId,
+      retryId: retry.retryId,
+      attempt: retry.attempt,
+      maxAttempts: retry.maxAttempts,
+      delayMs,
+      nextAt,
+      message: error.message,
+    });
+  }
+
+  private async fireTurnRetry(sessionId: string): Promise<void> {
+    const retry = this.turnRetries.get(sessionId);
+    if (!retry || retry.phase !== 'waiting') return;
+    const s = this.sessions.get(sessionId);
+    if (!s) {
+      this.cancelTurnRetry(sessionId, 'closed', false);
+      return;
+    }
+    if (s.meta.raceId || s.meta.archived) {
+      this.cancelTurnRetry(sessionId, 'superseded');
+      return;
+    }
+    // 引擎自己先动起来了（goal/后台续跑/用户手动发送）→ 不抢跑，撤销本次重试。
+    if (s.meta.status === 'running' || s.meta.status === 'starting' || s.meta.status === 'awaiting') {
+      this.cancelTurnRetry(sessionId, 'engine-resumed');
+      return;
+    }
+    retry.phase = 'running';
+    retry.activeTurnId = undefined;
+    this.emitRetryEvent(sessionId, {
+      type: 'turn.retry.started',
+      turnId: retry.failedTurnId,
+      retryId: retry.retryId,
+      attempt: retry.attempt,
+    });
+    const marker = retry.retryId;
+    this.retryPromptMarkers.set(sessionId, marker);
+    try {
+      await this.prompt(sessionId, TURN_RETRY_TEXT, undefined, undefined, undefined, 'auto');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // 回合事件路径（turn.ended）已把重试链推进到下一步/耗尽/恢复，这里只是补漏。
+      if (this.turnRetries.get(sessionId)?.retryId !== marker) return;
+      if (msg.includes(AUTOMATED_PROMPT_BLOCKED) || msg.includes('superseded') || /cancel|interrupt/i.test(msg)) {
+        this.cancelTurnRetry(sessionId, 'superseded');
+        return;
+      }
+      const decision = classifyTurnError('client', msg, false);
+      this.retryAttemptFailed(
+        sessionId,
+        { source: 'client', message: msg },
+        decision.retryable,
+      );
+    } finally {
+      if (this.retryPromptMarkers.get(sessionId) === marker) this.retryPromptMarkers.delete(sessionId);
+    }
+  }
+
+  /** turn.ended 到达时推进重试状态机；只补发 retry 事件，不拦截原事件。 */
+  private handleTurnEndedRetry(sessionId: string, event: Extract<EngineEvent, { type: 'turn.ended' }>): void {
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    if (!this.retryEnabledFor(s)) {
+      if (event.stopReason !== 'error') this.turnError.delete(sessionId);
+      return;
+    }
+    const pending = this.turnRetries.get(sessionId);
+    if (event.stopReason !== 'error') this.turnError.delete(sessionId);
+    if (event.stopReason === 'error') {
+      const err = this.takeTurnError(sessionId) ?? {
+        turnId: event.turnId,
+        source: 'provider' as const,
+        message: '',
+      };
+      const quota = event.quotaExhausted === true || err.quotaExhausted === true;
+      if (quota) {
+        this.cancelTurnRetry(sessionId, 'superseded', pending !== undefined);
+        return;
+      }
+      const decision = classifyTurnError(err.source, err.message, quota);
+      if (pending) {
+        // 与重试链无关的并发错误回合不推进该链（保持原状态）。
+        if (pending.activeTurnId !== undefined && pending.activeTurnId !== event.turnId) return;
+        this.retryAttemptFailed(sessionId, err, decision.retryable);
+      } else if (decision.retryable && event.backgroundPending !== true) {
+        this.startTurnRetry(sessionId, event.turnId, err);
+      }
+      return;
+    }
+    if (!pending) return;
+    // 重试回合尚未真正 turn.started（dispatch 即失败的异常路径）时也接受收尾。
+    if (pending.activeTurnId !== undefined && pending.activeTurnId !== event.turnId) return;
+    if (event.stopReason === 'end_turn' || event.stopReason === 'background') {
+      const retryId = pending.retryId;
+      const failedTurnId = pending.failedTurnId;
+      const attempts = pending.attempt;
+      if (pending.timer) clearTimeout(pending.timer);
+      this.turnRetries.delete(sessionId);
+      log.info('session', 'turn retry recovered', { sessionId, retryId, attempts });
+      this.emitRetryEvent(sessionId, { type: 'turn.retry.recovered', turnId: failedTurnId, retryId, attempts });
+    } else if (event.stopReason === 'cancelled' || event.stopReason === 'interrupted') {
+      this.cancelTurnRetry(sessionId, 'user-cancel');
+    }
+  }
+
   /** 投递在途事件包装：cron/赛马/回退重放等主进程来源的 prompt 没有渲染层
    *  sending 标记 —— 收到消息到真正下发引擎之间隔着引擎启动与视觉转写
    *（数十秒），期间会话状态一片死寂（用户实测「还以为没触发 agent」）。
@@ -956,6 +1235,8 @@ export class SessionManager {
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
     }
+    // 任何非「重试协调器自己发出」的新 prompt 都视为用户/外部接管：撤销等待中的自动重试。
+    if (!this.retryPromptMarkers.has(sessionId)) this.cancelTurnRetry(sessionId, 'superseded');
     const live = this.sessions.get(sessionId);
     // 已归档会话只读：用户侧输入全部拦截；cron/auto 等自动化来源仍可运行。
     if (live?.meta.archived && origin === 'user') {
@@ -1512,6 +1793,7 @@ export class SessionManager {
   async cancel(sessionId: string): Promise<CancelSessionResult> {
     log.info('session', 'turn cancel requested', { sessionId });
     const s = this.require(sessionId);
+    this.cancelTurnRetry(sessionId, 'user-cancel');
     let goalPauseFailed = false;
     // 投递期点停止：先把还在视觉转写/引擎启动/斜杠路由展开里的 prompt
     // 或还在转写图片的 steer 叫停。此时尚无引擎回合（prompt）时，
@@ -2333,7 +2615,8 @@ export class SessionManager {
     const dir = join(app.getPath('userData'), 'codex-agents');
     mkdirSync(dir, { recursive: true });
     for (const role of roles) {
-      const slug = 'cs-' + role.slug;
+      const isBuiltin = (BUILTIN_SUBAGENT_ROLES.codex ?? []).some((b) => b.slug === role.slug);
+      const slug = isBuiltin ? role.slug : 'cs-' + role.slug;
       const lines = [
         'name = ' + tomlScalar(slug),
         'description = ' + tomlScalar(role.description),
@@ -2373,14 +2656,17 @@ export class SessionManager {
     if (!roles.length) return undefined;
     const agents: Record<string, Record<string, unknown>> = {};
     for (const role of roles) {
-      const agent: Record<string, unknown> = {
-        description: role.description,
-        mode: 'subagent',
-        prompt: role.prompt,
-      };
+      const isBuiltin = (BUILTIN_SUBAGENT_ROLES.opencode ?? []).some((b) => b.slug === role.slug);
+      const key = isBuiltin ? role.slug : 'cs-' + role.slug;
+      const agent: Record<string, unknown> = {};
       if (role.model && role.model !== 'inherit') agent.model = role.model;
-      if (role.tools?.length) agent.tools = role.tools;
-      agents['cs-' + role.slug] = agent;
+      if (!isBuiltin) {
+        agent.description = role.description;
+        agent.mode = 'subagent';
+        if (role.prompt) agent.prompt = role.prompt;
+        if (role.tools?.length) agent.tools = role.tools;
+      }
+      agents[key] = agent;
     }
     const content = JSON.stringify({ agent: agents });
     return { content, key: content };
@@ -2459,6 +2745,13 @@ export class SessionManager {
     this.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
   }
 
+  /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO
+   *  —— 桌面队列是唯一权威（桌面上可见、outbox.json 落盘、回合结束自动派发），
+   *  手机端只做镜像展示，不重复派发。缺省 source = 用户手打。 */
+  enqueueRemote(sessionId: string, text: string, attachments?: string[]): void {
+    this.forward(sessionId, { type: 'remote.enqueue', text, attachments });
+  }
+
   rename(sessionId: string, title: string): void {
     const s = this.require(sessionId);
     s.meta.title = title;
@@ -2477,8 +2770,10 @@ export class SessionManager {
   setArchived(sessionId: string, archived: boolean): void {
     const s = this.require(sessionId);
     s.meta.archived = archived;
-    // 归档顺手清未读 — 隐藏的会话不该继续亮红点。
-    if (archived) s.meta.unread = false;
+    if (archived) {
+      s.meta.unread = false;
+      this.cancelTurnRetry(sessionId, 'closed', false);
+    }
     this.touch(s.meta);
     this.forward(sessionId, { type: 'session.meta', patch: { archived, unread: s.meta.unread } });
   }
@@ -2732,6 +3027,7 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return;
     this.clearPendingSteerEcho(sessionId);
+    this.cancelTurnRetry(sessionId, 'closed', false);
     // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
     this.abortPendingDispatches(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
@@ -3411,6 +3707,10 @@ export class SessionManager {
       clearInterval(this.usageCheckpointSweep);
       this.usageCheckpointSweep = null;
     }
+    for (const retry of this.turnRetries.values()) if (retry.timer) clearTimeout(retry.timer);
+    this.turnRetries.clear();
+    this.retryPromptMarkers.clear();
+    this.turnError.clear();
     // 优雅退出冲账：适配器树杀之前抓所有在途回合快照入兜底台账（append 进
     // writeChain，由下方 flush 落盘 —— prod 路径 before-quit 会 await 本方法）。
     for (const [sessionId, inflight] of this.inFlightTurn) {
@@ -4050,6 +4350,7 @@ export class SessionManager {
         s.meta.planMode = event.planMode === true && PLAN_MODE_SUPPORT[s.meta.engine];
         this.noteRuntimeSnap(sessionId, { modes: { current: event.current, available: event.available, planMode: event.planMode } });
       } else if (event.type === 'turn.ended') {
+        this.handleTurnEndedRetry(sessionId, event);
         s.meta.unread = true;
         if (event.backgroundPending === true) {
           // 回合收尾时后台工作未完结（存活或待接续）→ 会话未「消停」：完成
@@ -4093,6 +4394,9 @@ export class SessionManager {
         this.browserTools?.turnEnded?.(s.meta.id);
         this.computerTools?.turnEnded?.(s.meta.id);
       } else if (event.type === 'turn.started') {
+        this.turnError.delete(sessionId);
+        const retry = this.turnRetries.get(sessionId);
+        if (retry?.phase === 'running' && retry.activeTurnId === undefined) retry.activeTurnId = event.turnId;
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);
       } else if (event.type === 'background.status') {
@@ -4179,6 +4483,12 @@ export class SessionManager {
         return;
       }
       if (event.type === 'error') {
+        this.turnError.set(sessionId, {
+          turnId: event.turnId ?? 0,
+          source: event.source,
+          message: event.message,
+          quotaExhausted: event.quotaExhausted,
+        });
         // 引擎/供应商侧错误全量留痕（UI 通知可能关闭或被错过）。
         log.warn('session', 'engine error event', {
           sessionId,
@@ -4245,9 +4555,19 @@ export class SessionManager {
         kind: 'question',
       });
     } else if (event.type === 'error' && prefs.error) {
+      // 自动重试链中的中间错误不再逐次弹窗；耗尽时由 turn.retry.exhausted 统一通知。
+      if (!this.turnRetries.has(meta.id)) {
+        notifyWithSession({
+          title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
+          body: event.message.slice(0, 120),
+          sessionId: meta.id,
+          kind: 'error',
+        });
+      }
+    } else if (event.type === 'turn.retry.exhausted' && prefs.error) {
       notifyWithSession({
-        title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
-        body: event.message.slice(0, 120),
+        title: L(`自动重试失败：${meta.title}`, `Auto-retry failed: ${meta.title}`),
+        body: `${event.attempts} 次自动重试后仍失败：${event.message}`.slice(0, 180),
         sessionId: meta.id,
         kind: 'error',
       });

@@ -881,17 +881,10 @@ function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {
 function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boolean; awaiting?: boolean }): JSX.Element | null {
   const t = useT();
   const lastActivityAt = useChatStore((s) => s.ui[sessionId]?.lastActivityAt);
-  // 本轮计时起点：最后一个 turn_end 之后首条消息的 createdAt（与 RaceLane
-  // 泳道计时同口径）。乐观气泡在发送瞬间已落 messages，故 sending 在途窗口
-  // 也能立刻起表；引擎自发回合（cron/goal）等 user.echo 落地后起表。
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages);
-  const turnStart = useMemo(() => {
-    if (!messages?.length) return undefined;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.kind === 'turn_end') return messages[i + 1]?.createdAt;
-    }
-    return messages[0]?.createdAt;
-  }, [messages]);
+  // 本轮计时起点：store 在 空闲→忙碌 跳变时盖章（sendPromptTo / goal / 赛马
+  // 回投 / dispatching / 引擎自发回合的状态兜底），turn.ended 或状态回落清除。
+  // 不按消息流推算 —— 被杀回合没有 turn_end，重启续聊会把旧消息误当本轮起点。
+  const turnStart = useChatStore((s) => s.ui[sessionId]?.turnStartedAt);
   const [, tick] = useState(0);
 
   useEffect(() => {

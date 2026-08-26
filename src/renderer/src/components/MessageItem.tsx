@@ -9,6 +9,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'reac
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { rehypeCodeContext } from '../rehypeCodeContext';
+import { MdFenceScope } from '../mdFence';
 import {
   Bot,
   Brain,
@@ -90,17 +91,19 @@ function MessageItem({
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
       return (
         <div className="md-body max-w-none">
-          <ReactMarkdown
-            remarkPlugins={[remarkGfm]}
-            rehypePlugins={[rehypeCodeContext]}
-            components={{
-              code: (props) => <MdCode {...props} sessionId={sessionId} />,
-              pre: MdPre,
-              a: (props) => <MdLink {...props} sessionId={sessionId} />,
-            }}
-          >
-            {msg.text}
-          </ReactMarkdown>
+          <MdFenceScope text={msg.text}>
+            <ReactMarkdown
+              remarkPlugins={[remarkGfm]}
+              rehypePlugins={[rehypeCodeContext]}
+              components={{
+                code: (props) => <MdCode {...props} sessionId={sessionId} />,
+                pre: MdPre,
+                a: (props) => <MdLink {...props} sessionId={sessionId} />,
+              }}
+            >
+              {msg.text}
+            </ReactMarkdown>
+          </MdFenceScope>
         </div>
       );
 
@@ -122,13 +125,7 @@ function MessageItem({
       return <QuestionRecord msg={msg} />;
 
     case 'error':
-      return (
-        <div className="flex items-start gap-2 rounded-lg border border-err/30 bg-err/5 px-4 py-2.5 text-ui text-err">
-          <CircleAlert size={15} className="mt-0.5 shrink-0" />
-          {/* 长 JSON/URL 无空格串强制任意点断行，否则撑破卡片边框 */}
-          <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.message}</span>
-        </div>
-      );
+      return <ErrorCard msg={msg} sessionId={sessionId} />;
 
     case 'turn_end':
       return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} />;
@@ -162,6 +159,62 @@ const MessageItemMemo = memo(
     prev.turnCost === next.turnCost,
 );
 export default MessageItemMemo;
+
+// ------------------------------------------------------------- error retry
+
+function useRetryCountdown(nextAt?: number): number {
+  const [left, setLeft] = useState(() => (nextAt ? Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)) : 0));
+  useEffect(() => {
+    if (!nextAt) return;
+    const tick = (): void => setLeft(Math.max(0, Math.ceil((nextAt - Date.now()) / 1000)));
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [nextAt]);
+  return left;
+}
+
+function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'error' }>; sessionId: string }): JSX.Element {
+  const t = useT();
+  const sendPromptTo = useChatStore((s) => s.sendPromptTo);
+  const retry = msg.retry;
+  const countdown = useRetryCountdown(retry?.nextAt);
+  const attempt = retry?.attempt;
+  const maxAttempts = retry?.maxAttempts ?? attempt ?? 0;
+  const waiting = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt !== undefined && attempt !== undefined;
+  const running = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt === undefined && attempt !== undefined;
+  return (
+    <div className="flex items-start gap-2 rounded-lg border border-err/30 bg-err/5 px-4 py-2.5 text-ui text-err">
+      <CircleAlert size={15} className="mt-0.5 shrink-0" />
+      <div className="min-w-0 flex-1">
+        {/* 长 JSON/URL 无空格串强制任意点断行，否则撑破卡片边框 */}
+        <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.message}</span>
+        {retry?.exhausted ? (
+          <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
+            <span>
+              {t('errorRetryExhausted', { n: String(maxAttempts) })}
+            </span>
+            <button
+              onClick={() => void sendPromptTo(sessionId, '继续').catch(() => undefined)}
+              className="inline-flex items-center gap-1 rounded-md border border-err/30 px-2 py-1 text-err transition hover:bg-err/10"
+            >
+              <RotateCcw size={12} />
+              {t('errorRetryCurrent')}
+            </button>
+          </div>
+        ) : waiting ? (
+          <div className="mt-2 text-[11px] text-ink-soft">
+            {t('errorRetryAttempt', { attempt: String(attempt), max: String(maxAttempts), seconds: String(countdown) })}
+          </div>
+        ) : running ? (
+          <div className="mt-2 text-[11px] text-ink-soft">
+            {t('errorRetryRunning', { attempt: String(attempt), max: String(maxAttempts) })}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 // ------------------------------------------------------------- sub-blocks
 
@@ -969,13 +1022,15 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         {/* md 内容预览 — 限高截断 + 底部渐隐 */}
         <div className="relative max-h-64 overflow-hidden px-4 pb-3 pt-1">
           <div className="md-body max-w-none">
-            <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeCodeContext]}
-              components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
-            >
-              {msg.text}
-            </ReactMarkdown>
+            <MdFenceScope text={msg.text}>
+              <ReactMarkdown
+                remarkPlugins={[remarkGfm]}
+                rehypePlugins={[rehypeCodeContext]}
+                components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
+              >
+                {msg.text}
+              </ReactMarkdown>
+            </MdFenceScope>
           </div>
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg-panel to-transparent" />
         </div>
@@ -1018,7 +1073,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown>
+                <MdFenceScope text={msg.text}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
               </div>
             </div>
           </div>

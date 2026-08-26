@@ -37,6 +37,7 @@ import type {
   SubagentRole,
   ToolCallContent,
   ToolCallStatus,
+  TurnRetryViewState,
   UnifiedMessage,
   WebDebugCard,
   WorkspaceInfo,
@@ -44,6 +45,7 @@ import type {
 import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
@@ -99,6 +101,11 @@ export interface SessionUiState {
   subagents?: { pendingKey?: string; appliedKey?: string; degraded?: boolean; conflictEnv?: string; conflictActive?: boolean };
 
   lastActivityAt?: number;
+  /** 本轮计时起点（「执行中 · Ns」用）：仅在 空闲→忙碌 跳变时由
+   *  stampTurnStart 盖章，turn.ended / 状态回落时清除。纯内存瞬态，
+   *  不参与消息持久化 —— 重启后自然为空，续聊从零起表（不能按消息流
+   *  推算：被杀回合没有 turn_end 收尾，会把旧消息误当本轮起点）。 */
+  turnStartedAt?: number;
   /** 持久化历史已加载。不能拿「ui 条目存在」当依据 — 任意 main 侧
    *  事件（如归档 meta patch）都会预先创建空 ui，曾导致打开归档会话
    *  时历史永远不加载（e2e 实测）。 */
@@ -176,6 +183,8 @@ interface ChatState {
    *  cron/赛马/回退重放等非渲染层来源的 prompt 没有 sending 标记，收到消息到
    *  下发引擎之间隔着引擎启动/视觉转写；此标记让这些来源同样显示「执行中」。 */
   dispatching: Record<string, boolean>;
+  /** 回合级自动重试状态（turn.retry.* 事件驱动，瞬态不落盘）。 */
+  turnRetry: Record<string, TurnRetryViewState | undefined>;
   /** 视觉转写进行中状态（主进程 vision.progress 事件驱动，瞬态不落盘）——
    *  消息流末尾据此显示「正在转写图片 done/total」而非干巴巴的 Working…。
    *  text/imageIndex：视觉模型流式输出的实时快照（第 imageIndex 张图已累计
@@ -697,6 +706,7 @@ let webPanelRequestUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
+let metasUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let opencodeCatalogLoading = false;
@@ -1030,6 +1040,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   selections: {},
   sending: {},
   dispatching: {},
+  turnRetry: {},
   visionProgress: {},
   cancelling: {},
   undoing: {},
@@ -1247,6 +1258,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
     activateUnsubscribe?.();
     activateUnsubscribe = window.cyberslots.onSessionActivate((sessionId) => {
       void get().activateSessionFromNotification(sessionId);
+    });
+    // 主进程会话台账变更（手机远程新建/归档、cron 无头会话等）→ 防抖重拉
+    // 全量列表。此前渲染层只在 init 拉一次，远程新建的对话要重启才出现在侧栏。
+    metasUnsubscribe?.();
+    let metasPullTimer: NodeJS.Timeout | undefined;
+    metasUnsubscribe = window.cyberslots.onSessionMetasChanged(() => {
+      if (metasPullTimer) return;
+      metasPullTimer = setTimeout(() => {
+        metasPullTimer = undefined;
+        void window.cyberslots.sessionList().then((list) => {
+          const prev = get().sessions;
+          // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。
+          const unchanged =
+            list.length === prev.length &&
+            list.every((m, i) => {
+              const p = prev[i];
+              return !!p && p.id === m.id && p.updatedAt === m.updatedAt;
+            });
+          if (unchanged) return;
+          set({ sessions: list });
+        });
+      }, 150);
     });
     // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
     // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
@@ -2127,6 +2160,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
     // 才点的停止残留标记，误伤下个正常回合的队列派发。
     stopRequested.delete(sessionId);
+    // 任何经渲染层的新发送都视为用户/队列接管：清掉重试终态（含 exhausted）。
+    set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
     const typedText = text;
     // 选区引用序列化后注在正文最前（上下文在前、提问在后；
     // 引擎前缀/机器人指令仍保持最前）。
@@ -2191,6 +2226,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
     schedulePersist(get, sessionId);
+    // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
+    stampTurnStart(set, get, sessionId);
     // 在途标记：引擎启动中也允许发送（主进程 prompt 会等启动完再投递），
     // 期间后续消息据此走排队，避免并发 prompt 打架。
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
@@ -2330,6 +2367,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     };
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
     schedulePersist(get, sessionId);
+    // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
+    stampTurnStart(set, get, sessionId);
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
     try {
       await window.cyberslots.sessionPrompt({
@@ -2915,6 +2954,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 到 working 出现前按钮一直是置灰「发送」，也无中止入口。claude 侧
     // sessionGoalSet 在首回合 init 认领后才兑现，此刻 status 已 running，
     // sending 清除与 busy 无缝衔接；期间点停止走 cancel 空窗记账补发 interrupt。
+    stampTurnStart(set, get, sessionId);
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
     try {
       await window.cyberslots.sessionGoalSet(sessionId, objective, attachments);
@@ -3049,6 +3089,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       goals: { ...s.goals, [id]: undefined },
       efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
       queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
+      turnRetry: Object.fromEntries(Object.entries(s.turnRetry).filter(([k]) => k !== id)),
       undoing: Object.fromEntries(Object.entries(s.undoing).filter(([k]) => k !== id)),
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
@@ -3077,11 +3118,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     queueDispatchTimers.delete(id);
     autoCompactGuard.delete(id);
     agyAutoSwitchSessionWins.delete(id);
-    const pendingAgyRetry = agyAutoRetryTimers.get(id);
-    if (pendingAgyRetry) clearTimeout(pendingAgyRetry);
-    agyAutoRetryTimers.delete(id);
-    agyLastErrorTurn.delete(id);
-    agyRetryRecoveryMark.delete(id);
   },
 
   async loadCron() {
@@ -3180,6 +3216,26 @@ function clearCancelling(set: SetFn, sessionId: string): void {
   set((s) => (s.cancelling[sessionId] ? { cancelling: { ...s.cancelling, [sessionId]: false } } : s));
 }
 
+// ---------------------------------------------- 本轮计时（Heartbeat「执行中 · Ns」）
+
+function isBusyStatus(status: SessionMeta['status'] | undefined): boolean {
+  return status === 'running' || status === 'awaiting' || status === 'starting';
+}
+
+/** 会话当前是否忙碌（含 sending/dispatching 在途）——本轮计时的跳变判定口径。 */
+function sessionTurnBusy(get: GetFn, sessionId: string): boolean {
+  if (isBusyStatus(get().sessions.find((m) => m.id === sessionId)?.status)) return true;
+  return !!get().sending[sessionId] || !!get().dispatching[sessionId];
+}
+
+/** 空闲→忙碌跳变时盖章本轮起点；已忙碌（steer 注入 / 排队续发 / 状态推进
+ *  starting→running）不重盖。调用方必须在置位 sending/dispatching/新状态
+ *  **之前**调用，否则内部守卫看到的已是忙碌态、永远盖不上。 */
+function stampTurnStart(set: SetFn, get: GetFn, sessionId: string): void {
+  if (sessionTurnBusy(get, sessionId)) return;
+  mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
+}
+
 // ---------------------------------------------- antigravity 额度自动切号
 
 /** 自动切号全局互斥：keyring 是全局唯一一条，多路触发（多个失败回合/
@@ -3224,25 +3280,7 @@ function clearAgyAutoSwitchHistory(sessionId: string): void {
   clearRateWindow(agySessionWin(sessionId));
 }
 
-// ---- 步骤5：普通会话非额度错误自动重试 ----
-
-/** 每会话仅自动重试一次（防无限循环）；正常回合收尾时清除。一次性标记只在
- *  回合真正以 error 终止（turn.ended error）时登记消耗 —— 中途 error_message
- *  步、superseded 不烧标记。 */
-const agyAutoRetriedSessions = new Map<string, boolean>();
-
-/** 未触发的重试定时器（sessionId → timer）：任何 turn.ended 到达即取消
- *  （取消 + 触发时校验双保险之「取消」）。 */
-const agyAutoRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-
-/** 触发时校验用：最近一个以 error 终止的回合号（turn.ended 处登记，非
- *  error 收尾即删）。定时器触发时须仍等于调度时回合号 —— 期间用户手动
- *  续跑/新回合已收尾则校验失败跳过（双保险之「校验」）。 */
-const agyLastErrorTurn = new Map<string, number>();
-
-/** 重试已发出、待成功收尾后在原错误消息上追加「已自动恢复」标记：
- *  sessionId → 原错误消息 id（接受首次错误可见，不假装无感）。 */
-const agyRetryRecoveryMark = new Map<string, string>();
+// ---- 步骤5：普通会话错误自动重试已上移到主进程（turn.retry.* 事件链）----
 
 /** 「继续」类自动补发的统一 catch：adapter 并发总闸的 superseded 拒绝静默
  *  （原回合收尾后由切号/补跑等正当路径接回），其余失败记 warn。防 void
@@ -3474,7 +3512,7 @@ export interface SubagentRow extends SubagentRole {
 export function selectSubagentRows(s: ChatState, sessionId: string): SubagentRow[] {
   const meta = s.sessions.find((m) => m.id === sessionId);
   if (!meta || subagentCapability(meta.engine)?.level === 'none') return [];
-  const roles = s.settings?.subagentRoles?.[meta.engine] ?? [];
+  const roles = mergedSubagentRoles(meta.engine, s.settings?.subagentRoles?.[meta.engine]);
   const cap = subagentCapability(meta.engine);
   const overrides = cap?.scope === 'global' ? {} : (meta.subagentOverrides?.[meta.engine] ?? {});
   return roles.map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
@@ -3662,6 +3700,79 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
   return out;
 }
 
+function patchTurnErrorRetry(
+  set: SetFn,
+  get: GetFn,
+  sessionId: string,
+  turnId: number,
+  patch: Partial<NonNullable<Extract<UnifiedMessage, { kind: 'error' }>['retry']>>,
+): void {
+  const msgs = get().ui[sessionId]?.messages;
+  if (!msgs) return;
+  let idx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m?.kind === 'error' && m.turnId === turnId) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    // 某些适配器的 error 事件不带 turnId（落 -1）：退化为最近一张错误卡。
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i]?.kind === 'error') {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx < 0) return;
+  mutateUi(set, sessionId, (ui) => ({
+    ...ui,
+    messages: ui.messages.map((m, i) =>
+      i === idx && m.kind === 'error' ? { ...m, retry: { ...m.retry, ...patch } } : m,
+    ),
+  }));
+  schedulePersist(get, sessionId);
+}
+
+function markTurnErrorRecovered(set: SetFn, get: GetFn, sessionId: string, turnId: number): void {
+  const lang = get().settings?.language ?? 'zh';
+  const suffix = lang === 'zh' ? '（已自动恢复）' : ' (auto-recovered)';
+  const msgs = get().ui[sessionId]?.messages;
+  if (!msgs) return;
+  let idx = -1;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (m?.kind === 'error' && m.turnId === turnId) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      if (msgs[i]?.kind === 'error') {
+        idx = i;
+        break;
+      }
+    }
+  }
+  if (idx < 0) return;
+  mutateUi(set, sessionId, (ui) => ({
+    ...ui,
+    messages: ui.messages.map((m, i) =>
+      i === idx && m.kind === 'error'
+        ? {
+            ...m,
+            message: m.message.includes(suffix) ? m.message : `${m.message}${suffix}`,
+            retry: { ...m.retry, recovered: true },
+          }
+        : m,
+    ),
+  }));
+  schedulePersist(get, sessionId);
+}
+
 function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
@@ -3673,16 +3784,25 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 不该把会话顶到侧栏顶部（曾致快速连点会话时列表顺序乱跳）。
       // 开跑即活动：整条祖先链（fork/切引擎 chained 分支的父会话）一并
       // 上浮 —— 侧栏以根锚点行定序。主进程侧同规则。
+      const wasTurnBusy = sessionTurnBusy(get, sessionId);
       set((s) => {
         const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
         return { sessions: event.status === 'running' ? bumpSessionChain(base, sessionId) : base };
       });
+      // 本轮计时：空闲→忙碌跳变在此兜底盖章 —— 覆盖引擎自发回合（goal 续跑/
+      // background）等没有 sending/dispatching 标记的起跑；用户发送路径已在
+      // sendPromptTo 盖过（sending 在途 → wasTurnBusy=true 自然跳过不重盖）。
+      if (!wasTurnBusy && isBusyStatus(event.status)) {
+        mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
+      }
       // 引擎回到非运行态 → 收敛仍标「进行中」的待办为 pending：模型常在
       // 收尾时忘记再推一次 plan 更新，不收敛的话第一项会永远停在 loading
       // （与重启恢复的 reconcilePersistedMessages 同语义；没人在跑 = 不存在
       // 进行中）。挂在这里而非 turn.ended，是为了连 background 自发回合收尾
       // 也一并覆盖。
       if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {
+        // 本轮计时收表（无 turn.ended 的收尾如 closed / background 回合也覆盖）。
+        mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
         let planChanged = false;
         mutateUi(set, sessionId, (ui) => {
           const messages = ui.messages.map((m) => {
@@ -3779,9 +3899,16 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 排队同一 FIFO，回合结束自动出队；source:'cron' 供队列项显示 ⏰ 角标。
       get().enqueueTo(sessionId, event.text, event.attachments, undefined, { source: 'cron', cronTaskName: event.taskName });
       return;
+    case 'remote.enqueue':
+      // 手机端在会话忙碌时排队（session.enqueue RPC 转发）—— 折进同一 FIFO，
+      // 桌面队列是唯一权威：此处可见/落盘/派发，手机端只镜像展示。
+      get().enqueueTo(sessionId, event.text, event.attachments);
+      return;
     case 'session.dispatching':
       // 主进程侧 prompt 投递在途（cron/赛马等非渲染层来源）——与 sending 同语义、
       // 不同来源；据此把会话显示为「执行中」（侧栏/总控台/输入框/流尾指示）。
+      // 本轮计时：置位前盖章（守卫按忙碌态跳过，见 stampTurnStart 注释）。
+      if (event.active) stampTurnStart(set, get, sessionId);
       set((s) => {
         if (event.active === !!s.dispatching[sessionId]) return {};
         const next = { ...s.dispatching };
@@ -3941,18 +4068,88 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       }
       return;
     }
+    case 'turn.retry.scheduled': {
+      set((s) => ({
+        turnRetry: {
+          ...s.turnRetry,
+          [sessionId]: {
+            retryId: event.retryId,
+            turnId: event.turnId,
+            attempt: event.attempt,
+            maxAttempts: event.maxAttempts,
+            phase: 'waiting',
+            nextAt: event.nextAt,
+            message: event.message,
+          },
+        },
+      }));
+      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
+        attempt: event.attempt,
+        maxAttempts: event.maxAttempts,
+        nextAt: event.nextAt,
+        exhausted: false,
+      });
+      return;
+    }
+    case 'turn.retry.started': {
+      set((s) => ({
+        turnRetry: {
+          ...s.turnRetry,
+          [sessionId]: s.turnRetry[sessionId]
+            ? { ...s.turnRetry[sessionId]!, attempt: event.attempt, phase: 'running', nextAt: undefined }
+            : undefined,
+        },
+      }));
+      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
+        attempt: event.attempt,
+        nextAt: undefined,
+        exhausted: false,
+      });
+      return;
+    }
+    case 'turn.retry.recovered': {
+      set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
+      markTurnErrorRecovered(set, get, sessionId, event.turnId);
+      return;
+    }
+    case 'turn.retry.exhausted': {
+      const maxAttempts = get().turnRetry[sessionId]?.maxAttempts ?? event.attempts;
+      set((s) => ({
+        turnRetry: {
+          ...s.turnRetry,
+          [sessionId]: {
+            retryId: event.retryId,
+            turnId: event.turnId,
+            attempt: event.attempts,
+            maxAttempts,
+            phase: 'exhausted',
+            message: event.message,
+          },
+        },
+      }));
+      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
+        attempt: event.attempts,
+        maxAttempts,
+        nextAt: undefined,
+        exhausted: true,
+      });
+      return;
+    }
+    case 'turn.retry.cancelled': {
+      set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
+      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
+        cancelled: true,
+        nextAt: undefined,
+      });
+      return;
+    }
     case 'turn.ended': {
       // 回合边界清掉活动摘要缓存与待发节流，下个回合重新扫描。
       clearActivityThrottle(sessionId);
       // 验收闭环（§5.6）：归因回合结束 → 结算锚定到本回合的批次（台账有改动转待验收）。
       useWebAcceptStore.getState().settleTurn(sessionId, event.turnId);
-      // 步骤5：任何 turn.ended 到达即取消该会话未触发的重试定时器（双保险之取消）。
+      // 步骤5：任何 turn.ended 到达即取消该会话未触发的停止定时器。
       clearCancelling(set, sessionId);
-      const pendingAgyRetry = agyAutoRetryTimers.get(sessionId);
-      if (pendingAgyRetry) {
-        clearTimeout(pendingAgyRetry);
-        agyAutoRetryTimers.delete(sessionId);
-      }
       // Unread bookkeeping: main marks every finished session unread; the
       // renderer immediately clears it for the session being viewed.
       const active = get().activeSessionId === sessionId;
@@ -3993,6 +4190,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         (event.stopReason !== 'end_turn' && event.stopReason !== 'background');
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
+        turnStartedAt: undefined,
         messages: foldMessage(ui.messages, event, {
           engine: turnMeta?.engine,
           modelId: turnMeta?.modelId,
@@ -4020,50 +4218,14 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 回合结束立即落盘（完成的产出必须持久化，不受防抖/崩溃影响）。
       flushPersist(get, sessionId);
       if (event.stopReason !== 'error') {
-        // 步骤3+5：正常收尾 → 清零自动切号熔断计数（仅 agy 引擎收尾才清；
-        // kimi/codex 等其它引擎的正常回合不清 agy 计数）+ 清除一次性重试
-        // 标记与 error 校验标记；重试后正常收尾 → 原错误消息追加「已自动
-        // 恢复」标记（接受首次错误可见，不假装无感）。
-        agyLastErrorTurn.delete(sessionId);
+        // 正常收尾 → 清零 agy 自动切号熔断计数（仅 agy 引擎收尾才清；
+        // 其它引擎的正常回合不清 agy 计数）。错误重试由主进程
+        // turn.retry.* 事件链负责，渲染层不再自己计时。
         if (get().sessions.find((m) => m.id === sessionId)?.engine === 'antigravity') clearAgyAutoSwitchHistory(sessionId);
-        agyAutoRetriedSessions.delete(sessionId);
-        const recoveryMsgId = agyRetryRecoveryMark.get(sessionId);
-        if (recoveryMsgId) {
-          agyRetryRecoveryMark.delete(sessionId);
-          const recovered = (get().settings?.language ?? 'zh') === 'zh' ? '（已自动恢复）' : ' (auto-recovered)';
-          mutateUi(set, sessionId, (ui) => ({
-            ...ui,
-            messages: ui.messages.map((m) => (m.id === recoveryMsgId && m.kind === 'error' ? { ...m, message: `${m.message}${recovered}` } : m)),
-          }));
-          schedulePersist(get, sessionId);
-        }
+      } else if (event.quotaExhausted) {
+        // 额度耗尽：主进程不重试；等待 error 分支的切号/弹窗路径。
       } else {
-        agyLastErrorTurn.set(sessionId, event.turnId);
-        // 步骤5：普通会话非额度错误 → 退避 1.5s（+0~1s jitter 防赛马并发惊群）
-        // 重试同账号一次。一次性标记只在回合真正以 error 终止时消耗（中途
-        // error_message 步、superseded 不烧标记）；赛马角色会话排除（由
-        // RaceOrchestrator.runTurnWithRetry 负责）；quotaExhausted 走切号
-        // 路径（error 事件分支），不重试。
-        const errMeta = get().sessions.find((m) => m.id === sessionId);
-        if (errMeta?.engine === 'antigravity' && !errMeta.raceId && !event.quotaExhausted && !agyAutoRetriedSessions.has(sessionId)) {
-          agyAutoRetriedSessions.set(sessionId, true);
-          const errTurnId = event.turnId;
-          const errMsg = [...(get().ui[sessionId]?.messages ?? [])].reverse().find((m) => m.kind === 'error' && m.turnId === errTurnId);
-          const timer = setTimeout(() => {
-            agyAutoRetryTimers.delete(sessionId);
-            // 触发前再校验该回合确以 error 终止且仍是最新收尾（双保险之
-            // 「校验」）：期间用户手动续跑/新回合收尾已顶掉标记 → 跳过；
-            // 会话已删或已有新回合在跑同样跳过。
-            if (agyLastErrorTurn.get(sessionId) !== errTurnId) return;
-            const cur = get().sessions.find((x) => x.id === sessionId);
-            if (!cur || cur.status === 'running' || cur.status === 'starting') return;
-            if (errMsg) agyRetryRecoveryMark.set(sessionId, errMsg.id);
-            // adapter 并发总闸可能拒掉这次「继续」（superseded）；静默吞掉 ——
-            // 原回合的正当路径（切号/补跑）会接回，不丢任务。
-            void get().sendPromptTo(sessionId, '继续', undefined, undefined, undefined, undefined, 'auto').catch(catchAutoResume(sessionId, 'non-quota-retry'));
-          }, 1500 + Math.floor(Math.random() * 1000));
-          agyAutoRetryTimers.set(sessionId, timer);
-        }
+        // 普通错误重试由主进程 turn.retry.* 事件链负责；额度耗尽等待 error 分支。
       }
       // Antigravity 主动阈值切号：回合【正常收尾】且开启自动切时，检测当前账号
       // 余量，任一时间窗低于阈值则预切到有 buffer 的账号（赛马有同场角色在跑
@@ -4175,10 +4337,16 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       return;
     }
     case 'error': {
-      // 先照常把错误落进消息流 + 持久化 + 活动摘要（与 default 同语义）。
-      mutateUi(set, sessionId, (ui) => ({ ...ui, messages: foldMessage(ui.messages, event) }));
-      schedulePersist(get, sessionId);
-      noteActivity(set, get, sessionId, event);
+      const retrying = get().turnRetry[sessionId];
+      if (retrying) {
+        // 重试链中间错误不新增错误卡：原错误卡已由 turn.retry.* 事件维护
+        // attempt/exhausted footer；这里只刷新活动摘要与通知链。
+        noteActivity(set, get, sessionId, event);
+      } else {
+        mutateUi(set, sessionId, (ui) => ({ ...ui, messages: foldMessage(ui.messages, event) }));
+        schedulePersist(get, sessionId);
+        noteActivity(set, get, sessionId, event);
+      }
       // 确认额度耗尽（adapter probe 坐实，事件自带 quotaEmail/resetSec；
       // 冷却标记已在 main 落表，渲染层零重查）→ 开启自动切则自动切号接回，
       // 否则兜底弹手动切号窗。仅此一条路径会弹切号窗 —— 非额度类错误不触发。
@@ -4187,11 +4355,6 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         if (get().settings?.antigravityAutoSwitch) void autoSwitchAgy(get, sessionId, 'exhausted');
         else set(() => ({ agySwitchFor: sessionId }));
       }
-      // 步骤5：非额度类错误的退避重试不挂在 error 事件 —— agy 中途的
-      // error_message 步同样 emit error 但回合仍在跑（赛马场景曾因此假冲线：
-      // 提前发「继续」，编排器误收新回合的 turn.ended 当交卷）。重试统一挂
-      // turn.ended(error)（见上方分支）：一次性标记只在回合真正以 error
-      // 终止时消耗，中途 error_message 步、superseded 不烧标记。
       return;
     }
     default:
@@ -4412,6 +4575,8 @@ function canDispatchQueuedNow(get: GetFn, sessionId: string): boolean {
   if (!meta) return false;
   if (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') return false;
   if (st.sending[sessionId] || st.dispatching[sessionId] || st.cancelling[sessionId] || st.undoing[sessionId]) return false;
+  // 自动重试未结束（含耗尽后等待用户处理）时不派发队列：当前任务尚未完成。
+  if (st.turnRetry[sessionId]) return false;
   const bg = st.ui[sessionId]?.bgPending;
   if (bg && bg.alive + bg.pending > 0) return false;
   return true;
@@ -4673,6 +4838,24 @@ export function foldMessage(
     }
 
     case 'plan.update': {
+      // 会话级待办回填（引擎持久待办的启动同步，如 opencode resume 拉账）：
+      // 不属于任何对话回合，不落内联卡片（MessageList.buildStream 跳过），
+      // 只作输入框上方 PlanWidget 的数据源。每次回填把卡片重挂到尾部 ——
+      // 引擎侧待办是 SSOT，回填即最新状态，而 PlanWidget 取「数组最后一条
+      // plan」，不重挂会拿到旧回合的陈旧卡。
+      if (event.sessionLevel) {
+        const hit = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
+        const prev = hit >= 0 ? (messages[hit] as Extract<UnifiedMessage, { kind: 'plan' }>) : undefined;
+        const card: UnifiedMessage = {
+          kind: 'plan',
+          id: prev?.id ?? crypto.randomUUID(),
+          turnId: event.turnId,
+          entries: event.entries,
+          sessionLevel: true,
+          createdAt: prev?.createdAt ?? now,
+        };
+        return [...messages.filter((_, i) => i !== hit), card];
+      }
       // 既有计划面板（同回合）的就地刷新不插入新块 —— 同 tool.upsert，不得
       // 误收尾尾部流式文本段。
       const idx = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);

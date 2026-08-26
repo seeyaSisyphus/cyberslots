@@ -295,6 +295,27 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setTimeoutDraft(String(next));
     if (next !== timeoutMin) commit({ engineTurnTimeoutMin: next });
   };
+  // 错误自动重试：额外次数 1–20；最大退避 1–60 分钟。
+  const retry = settings.errorRetry;
+  const [retryAttemptsDraft, setRetryAttemptsDraft] = useState(String(retry.maxAttempts));
+  useEffect(() => setRetryAttemptsDraft(String(retry.maxAttempts)), [retry.maxAttempts]);
+  const saveRetryAttempts = (): void => {
+    const raw = retryAttemptsDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : retry.maxAttempts;
+    setRetryAttemptsDraft(String(next));
+    if (next !== retry.maxAttempts) commit({ errorRetry: { ...retry, maxAttempts: next } });
+  };
+  const retryMaxDelayMin = Math.max(1, Math.min(60, Math.round(retry.maxDelayMs / 60_000)));
+  const [retryMaxDelayDraft, setRetryMaxDelayDraft] = useState(String(retryMaxDelayMin));
+  useEffect(() => setRetryMaxDelayDraft(String(retryMaxDelayMin)), [retryMaxDelayMin]);
+  const saveRetryMaxDelay = (): void => {
+    const raw = retryMaxDelayDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(60, n)) : retryMaxDelayMin;
+    setRetryMaxDelayDraft(String(next));
+    if (next !== retryMaxDelayMin) commit({ errorRetry: { ...retry, maxDelayMs: next * 60_000 } });
+  };
   // 代码折叠行数阈值：超过该行数的代码块自动折叠；0 = 不折叠。非法/空输入回退默认 20。
   const collapseLines = settings.codeCollapseThreshold ?? 20;
   const [collapseDraft, setCollapseDraft] = useState(String(collapseLines));
@@ -469,6 +490,36 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
+      </Section>
+      <Section title={t('errorRetry')}>
+        <div className="flex items-center justify-between">
+          <Toggle checked={retry.enabled} onChange={(enabled) => commit({ errorRetry: { ...retry, enabled } })} />
+        </div>
+        <div className="mt-3 grid max-w-md grid-cols-2 gap-3">
+          <label className="text-xs text-ink-soft">
+            {t('errorRetryAttempts')}
+            <input
+              value={retryAttemptsDraft}
+              inputMode="numeric"
+              onChange={(e) => setRetryAttemptsDraft(e.target.value)}
+              onBlur={saveRetryAttempts}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+            />
+          </label>
+          <label className="text-xs text-ink-soft">
+            {t('errorRetryMaxDelay')}
+            <input
+              value={retryMaxDelayDraft}
+              inputMode="numeric"
+              onChange={(e) => setRetryMaxDelayDraft(e.target.value)}
+              onBlur={saveRetryMaxDelay}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+            />
+          </label>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('errorRetryHint')}</p>
       </Section>
       <Section title={t('codeCollapseThreshold')}>
         <div className="flex items-center gap-2">
