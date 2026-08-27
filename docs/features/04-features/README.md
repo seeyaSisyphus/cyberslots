@@ -1,6 +1,6 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 78 个功能模块已按模块拆分为独立文件：
+本章 79 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -82,6 +82,7 @@
 | 4.83 手机端弹层系统输入法避让（resizes-content 视口声明 + useKeyboardInset 双层互补补偿） | [04-83-mobile-modal-keyboard-avoidance.md](04-83-mobile-modal-keyboard-avoidance.md) |
 | 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 会话标题栏边框与 Chromium Hairline 消线收口 | [04-84-mobile-pwa-statusbar-theme-and-header-polish.md](04-84-mobile-pwa-statusbar-theme-and-header-polish.md) |
 | 4.85 跨端排队队列双向权威快照推送与实时对账 · 桌面队列 SSOT · steering 引导瞬态同构 | [04-85-mobile-queue-snapshot-sync.md](04-85-mobile-queue-snapshot-sync.md) |
+| 4.86 手机端斜线命令补全 · 跨引擎推送命令主进程缓存与生命周期同步 · 桌面 SlashMenu 同构 | [04-86-mobile-slash-commands.md](04-86-mobile-slash-commands.md) |
 
 > [← 返回总览](../index.md)
 
