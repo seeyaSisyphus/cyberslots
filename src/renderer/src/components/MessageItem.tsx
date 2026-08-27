@@ -1283,26 +1283,43 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
 
 // ------------------------------------------------------------ tool calls
 
-/** 内联 To-dos 卡片（qoder 风格）：无 header，只有条目 body；条目行状态
+/** 内联 To-dos 卡片：折叠箭头 + 待办标题 + 进度计数 Header；条目行状态
  *  图标随 plan.update 就地刷新（待办圆圈 / 进行中旋转 / 完成划掉）。 */
 function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
+  const t = useT();
+  const [open, setOpen] = useState(true);
   if (entries.length === 0) return null;
+  const done = entries.filter((e) => e.status === 'completed').length;
+  const total = entries.length;
   return (
-    <div className="overflow-hidden rounded-lg border border-line">
-      <div className="flex flex-col gap-1.5 px-3 py-2.5">
-        {entries.map((e, i) => (
-          <div key={i} className="flex items-baseline gap-2 text-ui">
-            {e.status === 'completed' ? (
-              <CircleCheck size={13} className="shrink-0 self-center text-ink-faint" />
-            ) : e.status === 'in_progress' ? (
-              <BrandSpinner size={13} className="shrink-0 self-center text-accent" />
-            ) : (
-              <Circle size={11} className="shrink-0 self-center text-ink-faint" />
-            )}
-            <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? 'font-medium text-ink' : 'text-ink'}>{e.content}</span>
-          </div>
-        ))}
-      </div>
+    <div className="overflow-hidden rounded-lg border border-line bg-bg-panel text-ui transition">
+      <button
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-bg-hover"
+      >
+        <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
+        <span className="shrink-0 font-medium text-ink">{t('todoLabel')}</span>
+        <span className="flex-1" />
+        <span className="shrink-0 tabular-nums text-ink-faint">
+          {done}/{total}
+        </span>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-1.5 border-t border-line px-3 py-2.5">
+          {entries.map((e, i) => (
+            <div key={i} className="flex items-baseline gap-2 text-ui">
+              {e.status === 'completed' ? (
+                <CircleCheck size={13} className="shrink-0 self-center text-ink-faint" />
+              ) : e.status === 'in_progress' ? (
+                <BrandSpinner size={13} className="shrink-0 self-center text-accent" />
+              ) : (
+                <Circle size={11} className="shrink-0 self-center text-ink-faint" />
+              )}
+              <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? 'font-medium text-ink' : 'text-ink'}>{e.content}</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
