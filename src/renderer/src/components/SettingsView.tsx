@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, PawPrint, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Tip } from './Tip';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
@@ -33,7 +33,7 @@ import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
 
-type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'tool-pet' | 'about';
+type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
 type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
@@ -52,7 +52,6 @@ const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }
   { id: 'storage', key: 'settingsStorage', icon: <Database size={15} /> },
   // 费率（费用估算的模型费率表：查看生效值 + 用户自定义覆盖）。
   { id: 'pricing', key: 'settingsPricing', icon: <Coins size={15} /> },
-  { id: 'tool-pet', key: 'settingsToolPet', icon: <PawPrint size={15} /> },
   { id: 'about', key: 'settingsAbout', icon: <Info size={15} /> },
 ];
 
@@ -250,9 +249,13 @@ export default function SettingsView(): JSX.Element | null {
             {category === 'engines' && <EnginesOverviewPane settings={settings} commit={commit} onOpenEngine={setCategory} />}
             {isEngine(category) && <EnginePane engine={category} />}
             {category === 'race' && <RacePane settings={settings} commit={commit} />}
-            {category === 'notifications' && <NotificationsPane settings={settings} commit={commit} />}
+            {category === 'notifications' && (
+              <div className="space-y-7">
+                <NotificationsPane settings={settings} commit={commit} />
+                <PetSection settings={settings} commit={commit} />
+              </div>
+            )}
             {category === 'shortcuts' && <ShortcutsPane />}
-            {category === 'tool-pet' && <PetSection settings={settings} commit={commit} />}
             {category === 'about' && <AboutPane />}
           </div>
         </div>
@@ -791,7 +794,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
   );
 }
 
-/** 桌面萌宠（settings.pet）— 独立设置子页。 */
+/** 桌面萌宠（settings.pet）— 通知分类下的子区块。 */
 function PetSection({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   return (
