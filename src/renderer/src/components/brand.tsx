@@ -83,8 +83,8 @@ export function BrandSpinner({ size = 14, className = '', spinning = true }: Bra
   // 固定错峰 delay（配合上方 startTime 钉零实现全实例同相）；
   // 平移必须放外层 g：动画的 CSS transform 会覆盖 path 自身的 SVG transform 属性，
   // 若同层则 translate 被 scale/rotate 顶掉，星芒全部掉回左上角原点
-  const delays = ['0s', '-0.4s', '-0.8s']; // 与 index.css brand-sparkle-pulse 1.2s 周期的三等分
-  // 三星沿小圆弧三角分布（-90° / 30° / 150°），与手机版 BrandSpinner 同款排布；
+  // 顺时针错峰 delay（12点 0s → 4点 -0.8s → 8点 -0.4s，负 delay 相当于 +0.4s/+0.8s 顺时针依次亮起）；
+  const delays = ['0s', '-0.8s', '-0.4s']; // 与 index.css brand-sparkle-pulse 1.2s 周期的三等分
   // 星芒半径取 24 设计稿的 0.16（比旧横排 3.1 更大，小尺寸下辨识度更高）
   const cx = 12;
   const r = 24 * 0.28;

@@ -2,7 +2,8 @@
  *  color 缺省品牌金星芒；审批等待等场景可传 'var(--warn)' 等语义色
  * （桌面 text-warn spinner 的手机等价物）。 */
 export function BrandSpinner({ size = 14, color }: { size?: number; color?: string }): JSX.Element {
-  const stars = [0, 0.4, 0.8];
+  // 顺时针错峰负 delay（12点 0s → 4点 -0.8s → 8点 -0.4s，起始即错峰，顺时针旋转）
+  const stars = [0, -0.8, -0.4];
   const cx = size / 2;
   const r = size * 0.28;
   return (
