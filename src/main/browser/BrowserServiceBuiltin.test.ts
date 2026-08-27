@@ -120,12 +120,12 @@ class LostLifecyclePage extends FakePage {
   }
   override goto(url: string): Promise<void> {
     this.gotoCalls.push(url);
-    return Promise.withResolvers<void>().promise; // 永不 settle：domcontentloaded 档位永远不满足
+    return new Promise<void>(() => {}); // 永不 settle：domcontentloaded 档位永远不满足
   }
   override async evaluate(script?: string): Promise<unknown> {
     if (typeof script === 'string' && script.includes('readyState')) {
       // 文档就绪探针：新文档已落在目标 host 且 complete
-      return { href: 'https://slow.example/ui/', rs: 'complete', ageMs: 100 };
+      return { href: 'https://slow.example/ui/', rs: 'complete', ageMs: 0 };
     }
     return true; // builtin 页可用性探测（isPageOperational）
   }
@@ -383,7 +383,6 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     });
 
     const res = await svc.execute('s1', 'navigate_page', { url: 'https://slow.example/ui' });
-
     // 2026-08-22 sample-web 会话回归点：web.nav did-finish-load +1s、goto 却 30s 超时误报
     expect(res.isError).toBeUndefined();
     expect(textOf(res)).toContain('已导航到');

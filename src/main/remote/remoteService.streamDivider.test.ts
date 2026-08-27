@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({
-  app: { getName: () => 'CyberSlots', getVersion: () => '0.1.0' },
+  app: { getName: () => 'CyberSlots', getVersion: () => '0.1.0', getPath: () => 'C:/cyberslots-test-data' },
   BrowserWindow: class {},
   powerMonitor: { on: vi.fn(), off: vi.fn() },
 }));
