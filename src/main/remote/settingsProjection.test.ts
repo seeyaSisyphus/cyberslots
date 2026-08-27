@@ -1,0 +1,80 @@
+/**
+ * settingsProjection 子代理任务卡投影单测：UnifiedMessage(tool_call) →
+ * RemoteMessage.task（桌面 TaskCard 同构视图）。回归锚点 ——
+ * ① 仅 task 类调用投影（toolName 'task' / toolKind 'task' / 带 progress）；
+ * ② 进度事件只留尾部 50 条且逐条截断、tail 尾截预算；
+ * ③ 非 task 工具不带 task 视图；纯 Task 工具调用（无 content）也给卡壳。
+ */
+import { describe, expect, it } from 'vitest';
+import type { ToolCallContent, UnifiedMessage } from '@shared/types';
+import { toRemoteMessages } from './settingsProjection';
+
+function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> & { content?: ToolCallContent }): Extract<UnifiedMessage, { kind: 'tool_call' }> {
+  return {
+    kind: 'tool_call',
+    id: 't1',
+    turnId: 1,
+    toolCallId: 'tc-1',
+    title: '审计代码',
+    toolKind: 'task',
+    status: 'in_progress',
+    createdAt: 123,
+    ...partial,
+  } as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+}
+
+describe('toRemoteMessages 子代理任务卡投影', () => {
+  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {
+    const msg = toolMsg({
+      content: {
+        text: '审计结论：无重大问题',
+        autoApproved: true,
+        progress: { line: '正在读源码…', tail: ['a', 'b'], events: [{ kind: 'text', title: '开始', ts: 1 }, { kind: 'tool_call', title: 'Read', detail: 'src/a.ts', ts: 2 }] },
+        subagent: { model: 'haiku', modelsUsed: ['sonnet', 'haiku'], stats: { totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 } },
+      },
+    });
+    const out = toRemoteMessages([msg])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.detail).toBe('审计结论：无重大问题');
+    expect(out.task?.autoApproved).toBe(true);
+    expect(out.task?.progress?.line).toBe('正在读源码…');
+    expect(out.task?.progress?.tail).toEqual(['a', 'b']);
+    expect(out.task?.subagent?.model).toBe('haiku');
+    expect(out.task?.subagent?.modelsUsed).toEqual(['sonnet', 'haiku']);
+    expect(out.task?.subagent?.stats).toEqual({ totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 });
+  });
+
+  it('事件只留尾部 50 条，标题/详情逐条截断保行首', () => {
+    const events = Array.from({ length: 60 }, (_, i) => ({ kind: 'text' as const, title: `ev-${i}`, detail: 'x'.repeat(300), ts: i }));
+    const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', events } } })])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    const evs = out.task?.progress?.events ?? [];
+    expect(evs).toHaveLength(50);
+    expect(evs[0]?.title).toBe('ev-10');
+    expect(evs[0]?.detail?.endsWith('…')).toBe(true);
+    expect(evs[0]?.detail?.length).toBe(201);
+  });
+
+  it('tail 从最新行往回装，总预算 4KB、单行截 512', () => {
+    const lines = Array.from({ length: 100 }, (_, i) => `line-${i}-${'y'.repeat(600)}`);
+    const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', tail: lines } } })])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    const tail = out.task?.progress?.tail ?? [];
+    expect(tail.length).toBeLessThan(100);
+    for (const l of tail) expect(l.length).toBeLessThanOrEqual(513);
+    // 最新行必须保留在尾部
+    expect(tail[tail.length - 1]).toContain('line-99-');
+  });
+
+  it('非 task 工具不投影 task 视图；纯 Task 调用（无 content）仍给空卡壳', () => {
+    const plain = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'npm test', content: { text: 'ok' } })])[0];
+      if (!plain || plain.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(plain.task).toBeUndefined();
+
+    const bare = toRemoteMessages([{ ...toolMsg({}), content: undefined }])[0];
+      if (!bare || bare.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(bare.task).toBeDefined();
+    expect(bare.task?.progress).toBeUndefined();
+    expect(bare.task?.subagent).toBeUndefined();
+  });
+});

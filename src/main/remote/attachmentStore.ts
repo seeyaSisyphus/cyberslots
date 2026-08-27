@@ -39,13 +39,16 @@ export async function saveRemoteAttachments(rootDir: string, sessionId: string, 
   const dir = join(rootDir, sessionId);
   await mkdir(dir, { recursive: true });
   const started = Date.now();
-  const paths: string[] = [];
-  for (const item of items) {
-    const ext = MIME_EXT[item.mime] ?? 'bin';
-    const file = join(dir, `${randomUUID()}.${ext}`);
-    await writeFile(file, Buffer.from(item.dataBase64, 'base64'));
-    paths.push(file);
-  }
+  // 最多 6 张小图：并行落盘，避免串行 await 把 session.send/enqueue 的
+  // 应答时间线性拉长（移动端上传附件时仍要等全部写完才敢接单）。
+  const paths = await Promise.all(
+    items.map(async (item) => {
+      const ext = MIME_EXT[item.mime] ?? 'bin';
+      const file = join(dir, `${randomUUID()}.${ext}`);
+      await writeFile(file, Buffer.from(item.dataBase64, 'base64'));
+      return file;
+    }),
+  );
   log.info(SCOPE, 'attachments saved', { sessionId, count: paths.length, ms: Date.now() - started });
   return paths;
 }

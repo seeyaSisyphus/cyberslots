@@ -8,11 +8,13 @@
 
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
+import { join, relative, resolve } from 'node:path';
+import { stat } from 'node:fs/promises';
+import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
-import type { EngineConfigsSnapshot, EngineId, SessionMeta } from '@shared/types';
+import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
   isRemoteVisible,
@@ -20,30 +22,55 @@ import {
   type PublicSettings,
   type RemoteCronTask,
   type RemoteFsListing,
+    type RemoteFsNode,
+    type RemoteFsTreeResult,
+    type RemoteFileContent,
+    type RemoteGitStatusResult,
+    type RemoteGitBaseContent,
+    type RemoteSessionChangeDiff,
+    type RemoteSessionChangeEntry,
   type RemoteMessage,
   type RemoteProjectEntry,
+  type RemoteQueuedItem,
   type RemoteSessionWorkspaceUpdateResult,
   type RemoteWorkspaceEntry,
   type SafeSessionMeta,
+  type SessionDigest,
   type SessionSummary,
+  type RemotePushDeviceView,
+    type RemoteEngineModelOption,
+    type RemoteEngineSettingsCatalog,
+
+  type WebPushConfig,
+  type WebPushPayload,
 } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
+import { fetchOmpCatalog } from '../engine/omp/resolveOmp';
+import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
+import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
 import type { RaceManager } from '../race/RaceManager';
 import { isRaceActive } from '@shared/race';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log } from '../log/logger';
+import { setMainLang } from '../i18n';
 import { UntrustedWorkspaceError, trustService } from '../trust/trustService';
 import { DeviceRegistry, RemoteError } from './deviceRegistry';
 import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
+import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
+import { assertInside, gitBaseContent, gitStatus, listTree, readFilePreview } from '../fs/fsService';
+import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
-import { toPublicSettings, toRemoteCronTask, toRemoteMessages, toSafeMeta, toSessionSummary } from './settingsProjection';
+import { DIFF_REMOTE_MAX_CHARS, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
+import { toPublicSettings, toRemoteCronTask, toRemoteMessages, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
+import { getProviderQuotas } from '../usage/providerQuota';
+import { queryOmpQuota } from '../usage/ompQuota';
 
 const SCOPE = 'remote.rpc';
 
@@ -83,6 +110,124 @@ function str(v: unknown, name: string, max = 4096): string {
 
 const NONCE_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
+/** 手机端可修改的公开设置白名单消毒。只允许改 PublicSettings 投影出来的字段，
+ *  且嵌套对象必须与当前值合并，避免把 vision.apiKey / browserUse 内部字段冲掉。 */
+const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
+
+function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<AppSettings> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const p = raw as Record<string, unknown>;
+  const patch: Partial<AppSettings> = {};
+
+  if (p.language !== undefined) {
+    if (p.language === 'zh' || p.language === 'en') patch.language = p.language;
+  }
+  if (p.themeMode !== undefined) {
+    if (p.themeMode === 'light' || p.themeMode === 'white' || p.themeMode === 'dark' || p.themeMode === 'system') patch.themeMode = p.themeMode;
+  }
+  if (p.closeBehavior !== undefined) {
+    if (p.closeBehavior === 'quit' || p.closeBehavior === 'tray') patch.closeBehavior = p.closeBehavior;
+  }
+  if (p.defaultPermissionMode !== undefined) {
+    if (p.defaultPermissionMode === 'default' || p.defaultPermissionMode === 'auto' || p.defaultPermissionMode === 'yolo') {
+      patch.defaultPermissionMode = p.defaultPermissionMode;
+    }
+  }
+  if (p.defaultPlanMode !== undefined) {
+    if (typeof p.defaultPlanMode === 'boolean') patch.defaultPlanMode = p.defaultPlanMode;
+  }
+  if (p.engineOrder !== undefined) {
+    if (Array.isArray(p.engineOrder)) {
+      const order = [
+        ...new Set(
+          p.engineOrder.filter((x): x is EngineId => typeof x === 'string' && (REMOTE_ENGINE_IDS as string[]).includes(x)),
+        ),
+      ];
+      for (const id of REMOTE_ENGINE_IDS) {
+        if (!order.includes(id)) order.push(id);
+      }
+      patch.engineOrder = order;
+    }
+  }
+  if (p.notifications !== undefined) {
+    if (p.notifications && typeof p.notifications === 'object' && !Array.isArray(p.notifications)) {
+      const n = p.notifications as Record<string, unknown>;
+      const cur = current.notifications;
+      patch.notifications = {
+        taskComplete: typeof n.taskComplete === 'boolean' ? n.taskComplete : cur.taskComplete,
+        question: typeof n.question === 'boolean' ? n.question : cur.question,
+        error: typeof n.error === 'boolean' ? n.error : cur.error,
+      };
+    }
+  }
+  if (p.vision !== undefined) {
+    if (p.vision && typeof p.vision === 'object' && !Array.isArray(p.vision)) {
+      const v = p.vision as Record<string, unknown>;
+      patch.vision = {
+        ...current.vision,
+        enabled: typeof v.enabled === 'boolean' ? v.enabled : current.vision.enabled,
+      };
+    }
+  }
+  if (p.browserUse !== undefined) {
+    if (p.browserUse && typeof p.browserUse === 'object' && !Array.isArray(p.browserUse)) {
+      const b = p.browserUse as Record<string, unknown>;
+      const cur = current.browserUse;
+      patch.browserUse = {
+        ...cur,
+        enabled: typeof b.enabled === 'boolean' ? b.enabled : cur.enabled,
+        mode: b.mode === 'managed' || b.mode === 'everyday' || b.mode === 'builtin' ? b.mode : cur.mode,
+      };
+    }
+  }
+  if (p.computerUse !== undefined) {
+    if (typeof p.computerUse === 'boolean') patch.computerUse = p.computerUse;
+  }
+  if (p.computerUseMode !== undefined) {
+    if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
+  }
+  if (p.kimiPreferKap !== undefined) {
+    if (typeof p.kimiPreferKap === 'boolean') patch.kimiPreferKap = p.kimiPreferKap;
+  }
+  if (p.dshEnabled !== undefined) {
+    if (typeof p.dshEnabled === 'boolean') patch.dshEnabled = p.dshEnabled;
+  }
+  if (p.autoCompactRatio !== undefined) {
+    if (typeof p.autoCompactRatio === 'number' && Number.isFinite(p.autoCompactRatio)) {
+      patch.autoCompactRatio = Math.max(0, Math.min(100, Math.round(p.autoCompactRatio)));
+    }
+  }
+  if (p.engineTurnTimeoutMin !== undefined) {
+    if (typeof p.engineTurnTimeoutMin === 'number' && Number.isFinite(p.engineTurnTimeoutMin)) {
+      patch.engineTurnTimeoutMin = Math.max(0, Math.min(720, Math.round(p.engineTurnTimeoutMin)));
+    }
+  }
+
+  if (p.engineDefaults !== undefined) {
+    if (p.engineDefaults && typeof p.engineDefaults === 'object' && !Array.isArray(p.engineDefaults)) {
+      const src = p.engineDefaults as Record<string, unknown>;
+      const cur = current.engineDefaults ?? {};
+      const next: AppSettings['engineDefaults'] = { ...cur };
+      for (const id of REMOTE_ENGINE_IDS) {
+        const raw = src[id];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const e = raw as Record<string, unknown>;
+        const prev = cur[id] ?? {};
+        const entry: { modelId?: string; effort?: string; systemPrompt?: string } = { ...prev };
+        if (e.modelId !== undefined && typeof e.modelId === 'string') entry.modelId = e.modelId.slice(0, 200);
+        if (e.effort !== undefined && typeof e.effort === 'string') entry.effort = e.effort.slice(0, 100);
+        if (e.systemPrompt !== undefined && typeof e.systemPrompt === 'string') entry.systemPrompt = e.systemPrompt.slice(0, 20_000);
+        next[id] = entry;
+      }
+      patch.engineDefaults = next;
+    }
+  }
+
+
+  return patch;
+}
+
+
 /** 远程思考档水合兜底（与桌面 effort.ts / RemoteService.fallbackThinking 同口径）。 */
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -95,7 +240,13 @@ interface SendInFlightEntry {
 const sendInFlight = new Map<string, SendInFlightEntry>();
 const SEND_DEDUPE_TTL_MS = 120_000;
 
-/** 引擎目录快照缓存（engine.listAvailable；10s 本地缓存，force 绕过）。 */
+/** 引擎目录快照缓存（engine.listAvailable）。SWR 口径：
+ *  - 新鲜窗口（60s）内直接命中；
+ *  - 过期也**立即返回旧值**并单飞后台重探 —— 探测是 spawn CLI 的秒级重操作
+ *    （kimi/codex --version + 各引擎快照读取，Windows 上尤慢），手机「新建
+ *    对话」每次打开都现探会卡数秒；可用性属弱一致数据，旧值无害。
+ *  - force=true 才绕过缓存同步等全新结果。 */
+const ENGINES_SNAP_FRESH_MS = 60_000;
 let enginesCache: { at: number; snap: EngineConfigsSnapshot } | null = null;
 let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
 
@@ -113,9 +264,10 @@ function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapsh
   };
 }
 
-async function loadEngineSnap(force: boolean, settings: SettingsStore): Promise<EngineConfigsSnapshot> {
-  if (!force && enginesCache && Date.now() - enginesCache.at < 10_000) return enginesCache.snap;
-  if (!force && enginesLoading) return enginesLoading;
+/** 单飞重探：并发调用共享同一 Promise（失败同样传播，调用方各自兜）；
+ *  完成/失败都清在途标记。 */
+function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnapshot> {
+  if (enginesLoading) return enginesLoading;
   const opts = {
     claudeCliPath: settings.get().claudeCliPath,
     dshCliPath: settings.get().dshCliPath,
@@ -125,12 +277,21 @@ async function loadEngineSnap(force: boolean, settings: SettingsStore): Promise<
     enginesCache = { at: Date.now(), snap };
     return snap;
   });
-  if (!force) {
-    enginesLoading = p.finally(() => {
-      enginesLoading = null;
-    });
-  }
-  return p;
+  const chained = p.finally(() => {
+    enginesLoading = null;
+  });
+  enginesLoading = chained;
+  return chained;
+}
+
+async function loadEngineSnap(force: boolean, settings: SettingsStore): Promise<EngineConfigsSnapshot> {
+  // 强制刷新或首次：同步等一轮探测（单飞合并并发）。
+  if (force || !enginesCache) return startEngineSnapLoad(settings);
+  // 新鲜窗口内直接命中。
+  if (Date.now() - enginesCache.at < ENGINES_SNAP_FRESH_MS) return enginesCache.snap;
+  // 过期：立即回旧值，后台单飞刷新供下次使用（失败静默，保留旧缓存）。
+  void startEngineSnapLoad(settings).catch(() => undefined);
+  return enginesCache.snap;
 }
 
 export class RpcHandler {
@@ -143,10 +304,15 @@ export class RpcHandler {
       registry: DeviceRegistry;
       tracker: ApprovalTracker;
       service: RemoteService;
+      webPush: WebPushService;
       /** 可选：AI 标题生成的用量记账（缺省 = 跳过 AI 档，只落截取式标题）。 */
       directUsage?: DirectUsageRecorder;
       /** 可选：归档拦截要查宿主会话名下有无进行中赛马（同桌面口径）。 */
       race?: RaceManager;
+        /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
+        opencodeHost?: OpencodeServerHost;
+        dshCatalog?: DshCatalogService;
+
     },
   ) {}
 
@@ -158,39 +324,152 @@ export class RpcHandler {
     return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
   }
 
+  /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录。 */
+  async engineSettingsCatalog(force: boolean): Promise<RemoteEngineSettingsCatalog> {
+    const snap = await loadEngineSnap(force, this.deps.settings);
+    const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([
+      this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force) : Promise.resolve(null),
+      fetchOmpCatalog().catch(() => null),
+      this.deps.dshCatalog ? this.deps.dshCatalog.get(force).catch(() => null) : Promise.resolve(null),
+    ]);
+    const hidden = new Set<string>();
+    const ompHidden = new Set<string>();
+    const agyHidden = new Set<string>();
+    const out: RemoteEngineSettingsCatalog = {};
+
+    const modelOption = (value: string, label: string, efforts: string[]): RemoteEngineModelOption => ({ value, label, efforts });
+
+    for (const engine of REMOTE_ENGINE_IDS) {
+      let models: RemoteEngineModelOption[] = [];
+      if (engine === 'codex') {
+        models = (snap.codex.catalogModels ?? []).map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : ['low', 'medium', 'high', 'xhigh']));
+      } else if (engine === 'kimi') {
+        const aliases = [...new Set((snap.kimi.providers ?? []).flatMap((p) => p.models.map((m) => m.alias)))];
+        models = aliases.map((a) => {
+          const entry = (snap.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === a);
+          return modelOption(a, a, entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : []);
+        });
+      } else if (engine === 'opencode') {
+        models = (ocCatalog?.models ?? [])
+          .filter((m) => !hidden.has(m.slug))
+          .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? []));
+      } else if (engine === 'omp') {
+        models = (ompCatalog?.models ?? [])
+          .filter((m) => !ompHidden.has(m.slug))
+          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
+      } else if (engine === 'antigravity') {
+        const staticModels: RemoteEngineModelOption[] = [
+          modelOption('claude-sonnet-4-6', 'Claude Sonnet 4.6 (Thinking)', ['low', 'medium', 'high']),
+          modelOption('claude-opus-4-6-thinking', 'Claude Opus 4.6 (Thinking)', []),
+          modelOption('gemini-3.1-pro-high', 'Gemini 3.1 Pro (High)', []),
+          modelOption('gemini-3.6-flash-high', 'Gemini 3.6 Flash (High)', []),
+          modelOption('gemini-3.6-flash-medium', 'Gemini 3.6 Flash (Medium)', []),
+          modelOption('gemini-3.5-flash-medium', 'Gemini 3.5 Flash (Medium)', []),
+        ];
+        models = staticModels.filter((m) => !agyHidden.has(m.value));
+      } else if (engine === 'claude') {
+        const labels = snap.claude.modelLabels;
+        const base = [
+          { value: 'default', label: labels?.default ? `Default（${labels.default}）` : 'Default（跟随登录）' },
+          { value: 'sonnet', label: 'Claude Sonnet' },
+          { value: 'opus', label: 'Claude Opus' },
+          { value: 'haiku', label: 'Claude Haiku' },
+          { value: 'fable', label: 'Claude Fable' },
+        ];
+        if (labels?.custom) base.push({ value: 'custom', label: `Custom（${labels.custom}）` });
+        models = base.map((m) => modelOption(m.value, m.label, ['low', 'medium', 'high', 'xhigh', 'max']));
+      } else if (engine === 'dsh') {
+        models = (dshCatalog?.models ?? [])
+          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? []));
+      }
+      out[engine] = { models };
+    }
+    return out;
+  }
+
+
   async handle(method: string, params: Record<string, unknown>, ctx: RpcCtx): Promise<unknown> {
     switch (method) {
       // ---------------------------------------------------------- 查询
       case 'session.list':
         return this.sessionList();
+      case 'session.digests':
+        return this.sessionDigests();
       case 'session.getMeta':
         return this.sessionGetMeta(params);
       case 'session.getMessages':
         return this.sessionGetMessages(params);
+        case 'session.getMessagesTail':
+          return this.sessionGetMessagesTail(params);
+        case 'session.getUserImages':
+          return this.sessionGetUserImages(params);
       case 'session.getRuntime':
         return this.sessionGetRuntime(params);
+      case 'session.getQueued':
+        return this.sessionGetQueued(params);
       case 'session.locate':
         return this.sessionLocate(params);
       case 'engine.listAvailable':
         return this.engineList(params.force === true);
+        case 'engine.settingsCatalog':
+          return this.engineSettingsCatalog(params.force === true);
       case 'project.list':
         return this.projectList();
       case 'workspace.list':
         return this.workspaceList();
       case 'fs.browse':
         return this.fsBrowse(params);
+      case 'fs.tree':
+        return this.fsTree(params);
+      case 'fs.read':
+        return this.fsRead(params);
+      case 'fs.gitStatus':
+        return this.fsGitStatus(params);
+      case 'fs.gitBase':
+        return this.fsGitBase(params);
+      case 'session.changesList':
+        return this.sessionChangesList(params);
+      case 'session.changesDiff':
+        return this.sessionChangesDiff(params);
       case 'settings.getPublic':
         return this.publicSettings();
+        case 'settings.update':
+          return this.updateSettings(params);
+      case 'usage.stats':
+        return this.usageStats(params);
+      case 'usage.providerQuota':
+        return getProviderQuotas(params.force === true);
+      case 'usage.ompQuota':
+        return queryOmpQuota(params.force === true);
       case 'session.workspaceUpdate':
         return this.sessionWorkspaceUpdate(params);
       case 'trust.confirm':
         return this.trustConfirm(params);
       case 'notification.list':
         return this.deps.notifications.list();
+      // ------------------------------------------------------- 手机系统通知
+      case 'push.config':
+        return this.pushConfig();
+      case 'push.status':
+        return this.pushStatus(ctx);
+      case 'push.list':
+        return this.pushList();
+      case 'push.remove':
+        return this.pushRemove(params);
+      case 'push.register':
+        return this.pushRegister(params, ctx);
+      case 'push.unregister':
+        return this.pushUnregister(ctx);
+      case 'push.test':
+        return this.pushTest(ctx);
       case 'approval.list':
         return this.deps.tracker.list();
       case 'cron.list':
         return this.cronList();
+      case 'cron.save':
+        return this.cronSave(params);
+      case 'cron.delete':
+        return this.cronDelete(params);
       case 'device.ping': {
         this.deps.registry.touchLastSeen(ctx.deviceId);
         return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
@@ -202,6 +481,12 @@ export class RpcHandler {
         return this.sessionSend(params, ctx);
       case 'session.enqueue':
         return this.sessionEnqueue(params);
+      case 'session.steerQueued':
+        return this.sessionSteerQueued(params);
+      case 'session.removeQueued':
+        return this.sessionRemoveQueued(params);
+      case 'session.moveQueued':
+        return this.sessionMoveQueued(params);
       case 'session.create':
         return this.sessionCreate(params);
       case 'session.cancel':
@@ -248,6 +533,38 @@ export class RpcHandler {
       .map(toSessionSummary);
   }
 
+  /** 摘要缓存：key = `${sessionId}`，值带消息文件签名（mtimeMs:size）——
+   *  签名未变直接复用，避免每次 refreshAll 都整读+JSON.parse 全部历史。 */
+  private digestCache = new Map<string, { stamp: string; digest: SessionDigest }>();
+
+  /** session.digests — 手机首页卡片批量摘要（上下文占用/todo 进度/当前行）。
+   *  只读投影：消息经 getMessages 尾扫、usage 取 RemoteService runtime 缓存；
+   *  mtime 签名命中缓存时零磁盘读取。 */
+  private sessionDigests(): SessionDigest[] {
+    const out: SessionDigest[] = [];
+    for (const meta of this.deps.sessions.list()) {
+      if (!isRemoteVisible(meta)) continue;
+      const stamp = this.deps.sessions.messageStampForRemote(meta.id) ?? `${meta.updatedAt}`;
+      const hit = this.digestCache.get(meta.id);
+      let digest = hit && hit.stamp === stamp ? hit.digest : undefined;
+      if (!digest) {
+        digest = toSessionDigest(meta, this.deps.sessions.getMessages(meta.id), this.deps.service.buildRuntimeView(meta).usage);
+        this.digestCache.set(meta.id, { stamp, digest });
+        // 缓存上限兜底（会话删除后残留）：超 256 条按插入序淘汰最旧。
+        if (this.digestCache.size > 256) {
+          const oldest = this.digestCache.keys().next().value;
+          if (oldest) this.digestCache.delete(oldest);
+        }
+      } else {
+        // 命中缓存也要刷新 usage（runtime 缓存不走磁盘，代价为零且随回合更新）。
+        const usage = this.deps.service.buildRuntimeView(meta).usage;
+        digest = { ...digest, usage: usage && usage.size > 0 ? { used: usage.used, size: usage.size } : undefined };
+      }
+      out.push(digest);
+    }
+    return out;
+  }
+
   private sessionGetMeta(params: Record<string, unknown>): SafeSessionMeta {
     const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
     return toSafeMeta(meta);
@@ -288,6 +605,54 @@ export class RpcHandler {
     return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit)) };
   }
 
+  /** 手机端渐进式首屏专用：一次 RPC 同时返回 total 与尾部窗口。
+   *  等价于 getMessages(offset=total-limit) —— 省掉先拉 total 的第二个往返，
+   *  也避免把整个尾部窗口拆成两次全量 JSON 读盘。 */
+  private sessionGetMessagesTail(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    let limit = 80;
+    if (params.limit !== undefined) {
+      if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
+        throw new RemoteError(-32602, 'invalid_params: limit');
+      }
+      limit = params.limit;
+    }
+    const all = this.deps.sessions.getMessages(meta.id);
+    const count = Math.min(limit, all.length);
+    return { total: all.length, items: toRemoteMessages(all.slice(all.length - count)) };
+  }
+
+  /** session.getUserImages — 按 messageIds 批量回传用户消息中的图片 data URL，
+   *  供手机端历史消息缩略图/灯箱使用；只返回 2MB 内的白名单图片，不暴露附件路径。 */
+  private sessionGetUserImages(params: Record<string, unknown>): Record<string, string[]> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const rawIds = params.messageIds;
+    if (!Array.isArray(rawIds)) throw new RemoteError(-32602, 'invalid_params: messageIds');
+    const ids = rawIds.filter((x): x is string => typeof x === 'string');
+    if (ids.length > 100) throw new RemoteError(-32602, 'invalid_params: too many messageIds');
+    if (ids.length === 0) return {};
+    const wanted = new Set(ids);
+    const all = this.deps.sessions.getMessages(meta.id);
+    const out: Record<string, string[]> = {};
+    for (const m of all) {
+      if (m.kind !== 'user' || !wanted.has(m.id)) continue;
+      const urls: string[] = [];
+      for (const p of m.attachments ?? []) {
+        if (!inlineImageMime(p)) continue;
+        try {
+          if (statSync(p).size > IMAGE_INLINE_MAX_BYTES) continue;
+          const url = inlineImageDataUrl(p);
+          if (url) urls.push(url);
+        } catch {
+          // 文件被移动/删除时跳过该图，保留其它图。
+        }
+      }
+      if (urls.length) out[m.id] = urls;
+    }
+    return out;
+  }
+
+
   /** getRuntime 必须给手机端「打开会话即可见思考深度选择器」的确定视图：
    *  codex/claude/omp 由 buildRuntimeView 静态兜底；kimi/opencode/dsh 依赖
    *  模型目录，这里在缺省时补一次水合再返回（warmUp 并发水合只做去重），
@@ -306,6 +671,73 @@ export class RpcHandler {
     return toPublicSettings(this.deps.settings.get());
   }
 
+  /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，
+   *  内部与当前值合并后写回，避免冲掉 vision/browserUse 等未投影的内部字段。 */
+  private updateSettings(params: Record<string, unknown>): PublicSettings {
+    const patch = sanitizeRemotePublicPatch(params, this.deps.settings.get());
+    if (!patch) throw new RemoteError(-32602, 'invalid_params');
+    const next = this.deps.settings.set(patch);
+    if (patch.language !== undefined) setMainLang(next.language);
+    return toPublicSettings(next);
+  }
+
+
+  // ------------------------------------------------------- 手机系统通知
+
+  private pushConfig(): WebPushConfig {
+    return this.deps.webPush.config();
+  }
+
+  private pushStatus(ctx: RpcCtx): { registered: boolean } {
+    return { registered: this.deps.webPush.hasSubscriptionFor(ctx.deviceId) };
+  }
+
+  private pushList(): RemotePushDeviceView[] {
+    const devices = new Map(this.deps.registry.list().map((d) => [d.deviceId, d]));
+    return this.deps.webPush.list(devices);
+  }
+
+  private pushRemove(params: Record<string, unknown>): RemotePushDeviceView[] {
+    const deviceId = str(params.deviceId, 'deviceId', 64);
+    this.deps.webPush.unregister(deviceId);
+    return this.pushList();
+  }
+
+  private pushRegister(params: Record<string, unknown>, ctx: RpcCtx): { ok: true } {
+    const p = params ?? {};
+    const sub = p.subscription;
+    if (!sub || typeof sub !== 'object') throw new RemoteError(-32602, 'invalid_params: subscription');
+    return this.deps.webPush.register(ctx.deviceId, sub);
+  }
+
+  private pushUnregister(ctx: RpcCtx): { ok: true } {
+    this.deps.webPush.unregister(ctx.deviceId);
+    return { ok: true };
+  }
+
+  private async pushTest(ctx: RpcCtx): Promise<{ ok: boolean; reason?: 'no_subscription' | 'send_failed' }> {
+    const payload: WebPushPayload = {
+      title: 'CyberSlots Remote',
+      body: '系统通知已接通，点击回到 CyberSlots。',
+      url: '#home',
+      tag: 'cyberslots:test',
+    };
+    const result = await this.deps.webPush.sendToDevice(ctx.deviceId, payload);
+    if (!result) return { ok: false, reason: 'no_subscription' };
+    return result.status === 'sent' ? { ok: true } : { ok: false, reason: 'send_failed' };
+  }
+
+  private usageStats(params: Record<string, unknown>): UsageStatsResult {
+    const startTs = Number(params.startTs);
+    const endTs = Number(params.endTs);
+    if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || startTs > endTs) {
+      throw new RemoteError(-32602, 'invalid_params: startTs/endTs');
+    }
+    const engine = params.engine == null || params.engine === '' ? undefined : (str(params.engine, 'engine', 64) as EngineId);
+    const query: UsageStatsQuery = { startTs, endTs, engine };
+    return this.deps.sessions.usageStats(query);
+  }
+
   private cronList(): RemoteCronTask[] {
     const metas = this.deps.sessions.list();
     const out: RemoteCronTask[] = [];
@@ -314,6 +746,96 @@ export class RpcHandler {
       if (projected) out.push(projected);
     }
     return out;
+  }
+
+  /** cron.save — 新建/编辑定时任务（upsert，与桌面 IPC cron:save 同源语义）。
+   *  兼容两种调用：`{ task }` 包装，或直接把任务字段放在 params 顶层。
+   *  附件支持桌面路径字符串，也支持手机新上传的 base64 图片载荷。 */
+  private async cronSave(params: Record<string, unknown>): Promise<RemoteCronTask[]> {
+    const raw = params.task && typeof params.task === 'object' && !Array.isArray(params.task) ? params.task : params;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new RemoteError(-32602, 'invalid_params: task');
+    }
+    const p = raw as Record<string, unknown>;
+    const sessionId = typeof p.sessionId === 'string' && p.sessionId ? p.sessionId : undefined;
+    if (sessionId) {
+      // 手机端只能操作可见会话的绑定任务；归档/隐藏会话由 CronService 兜底。
+      requireRemoteSession(this.deps.sessions, sessionId);
+    }
+    const taskId = typeof p.id === 'string' ? p.id : '';
+    const task: CronTask = {
+      id: taskId,
+      name: str(p.name, 'name', 200),
+      cron: typeof p.cron === 'string' ? p.cron : '',
+      crons: Array.isArray(p.crons) ? p.crons.filter((x): x is string => typeof x === 'string').slice(0, 64) : undefined,
+      prompt: str(p.prompt, 'prompt', 200_000),
+      engine: str(p.engine, 'engine', 64) as EngineId,
+      cwd: typeof p.cwd === 'string' ? p.cwd : '',
+      modelId: typeof p.modelId === 'string' ? p.modelId : undefined,
+      effort: typeof p.effort === 'string' ? p.effort : undefined,
+      workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
+      attachments: undefined,
+      sessionId,
+      onceAt: typeof p.onceAt === 'number' && Number.isFinite(p.onceAt) ? p.onceAt : undefined,
+      onceAfter: p.onceAfter === 'delete' ? 'delete' : p.onceAfter === 'disable' ? 'disable' : undefined,
+      enabled: typeof p.enabled === 'boolean' ? p.enabled : true,
+      createdAt: typeof p.createdAt === 'number' ? p.createdAt : 0,
+    };
+    const attachments = await this.ingestCronAttachments(p.attachments, taskId);
+    if (attachments.length) task.attachments = attachments;
+    this.deps.cron.save(task);
+    const list = this.cronList();
+    this.deps.service.push('cron.updated', { items: list });
+    return list;
+  }
+
+  /** cron.save 的附件落盘：保留桌面路径字符串；base64 图片先写入
+   *  userData/remote-attachments/cron-upload/<taskId>/，再由 CronService
+   *  materializeAttachments 复制到任务自有托管目录。 */
+  private async ingestCronAttachments(raw: unknown, taskId: string): Promise<string[]> {
+    if (!Array.isArray(raw)) return [];
+    const paths: string[] = [];
+    const uploads: RemoteAttachmentInput[] = [];
+    let totalBase64 = 0;
+    for (const item of raw) {
+      if (typeof item === 'string') {
+        if (item.trim()) paths.push(item);
+        continue;
+      }
+      if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        const mime = typeof obj.mime === 'string' ? obj.mime : '';
+        const data = typeof obj.dataBase64 === 'string' ? obj.dataBase64 : '';
+        if (!isAllowedImageMime(mime) || !data) throw new RemoteError(-32602, 'invalid_params: attachment');
+        totalBase64 += data.length;
+        if (uploads.length >= MAX_ATTACHMENTS || totalBase64 > MAX_ATTACHMENTS_BASE64_TOTAL) {
+          throw new RemoteError(-32602, 'attachment_too_large');
+        }
+        uploads.push({
+          name: typeof obj.name === 'string' ? obj.name : undefined,
+          mime,
+          dataBase64: data,
+        });
+        continue;
+      }
+      throw new RemoteError(-32602, 'invalid_params: attachment');
+    }
+    if (uploads.length) {
+      const root = join(app.getPath('userData'), 'remote-attachments', 'cron-upload');
+      const safeTaskId = (taskId || 'new').replace(/[^a-zA-Z0-9_-]/g, '_') || 'new';
+      const saved = await saveRemoteAttachments(root, safeTaskId, uploads);
+      paths.push(...saved);
+    }
+    return paths.slice(0, 64);
+  }
+
+  /** cron.delete — 删除定时任务（与桌面 IPC cron:delete 同源语义）。 */
+  private cronDelete(params: Record<string, unknown>): RemoteCronTask[] {
+    const id = str(params.id, 'id', 128);
+    this.deps.cron.delete(id);
+    const list = this.cronList();
+    this.deps.service.push('cron.updated', { items: list });
+    return list;
   }
 
   // ------------------------------------------------------------- 动作实现
@@ -326,9 +848,11 @@ export class RpcHandler {
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
 
-    // busy 预检：starting/running/awaiting 一律拒绝（手机端转本地排队）。
+    // busy 预检：running/awaiting 一律拒绝（手机端转排队）。starting 放行 ——
+    // 与桌面渲染层 sendPromptTo 同语义：主进程 prompt 会先等引擎启动完再投递；
+    // 若把 starting 折进队列，新建会话没有可依赖的 turn.ended 触发点，首条消息会滞留。
     // closed 不拦 —— 桌面语义里它是懒挂起标记，prompt 会自动复活（同桌面行为）。
-    if (meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting') {
+    if (meta.status === 'running' || meta.status === 'awaiting') {
       throw new RemoteError(4009, 'busy');
     }
     if (sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'busy');
@@ -366,28 +890,39 @@ export class RpcHandler {
 
   /** 首条消息自动命名（远端路径补齐）：桌面渲染层在 sendPromptTo 里做这件事，
    *  手机 session.send 直达主进程不经渲染层 —— 这里同口径复刻（chatStore.
-   *  autoTitleSession）：仍是默认标题哨兵（新会话 / New chat）时先落截取式
-   *  标题；设置为 AI 生成再异步覆盖，期间被改名则放弃，失败静默保留截取式，
+   *  autoTitleSession）：仍是默认标题哨兵（新会话 / New chat）时命名；设置为
+   *  AI 生成的等 AI 结果一次性落名（不先落截取式，避免「哨兵→截取→AI」两跳
+   *  闪烁），失败/未配置回退截取式，期间被改名（标题离开哨兵）则放弃，
    *  绝不阻塞发送。rename 走 sessions.rename → touch，标题经 session.updated
    *  / listChanged 推回手机。 */
   private autoTitleRemote(sessionId: string, text: string): void {
     const sessions = this.deps.sessions;
     const meta = sessions.list().find((s) => s.id === sessionId);
     if (!meta || !(meta.title === '新会话' || meta.title === 'New chat')) return;
-    const fallback = text.trim().slice(0, 24) || meta.title;
-    if (fallback !== meta.title) sessions.rename(sessionId, fallback);
+    const startTitle = meta.title;
+    const fallback = text.trim().slice(0, 24) || startTitle;
+    const applyFallback = (): void => {
+      const cur = sessions.list().find((s) => s.id === sessionId);
+      if (cur && cur.title === startTitle && fallback !== startTitle) sessions.rename(sessionId, fallback);
+    };
     const tg = this.deps.settings.get().titleGen;
-    if (!tg || tg.mode !== 'ai' || !text.trim() || !this.deps.directUsage) return;
+    if (!tg || tg.mode !== 'ai' || !text.trim() || !this.deps.directUsage) {
+      applyFallback();
+      return;
+    }
     void generateTitle(tg, text, this.deps.directUsage)
       .then((ai) => {
-        if (!ai) return;
         const cur = sessions.list().find((s) => s.id === sessionId);
-        if (cur && cur.title === fallback) {
+        if (!cur || cur.title !== startTitle) return;
+        if (ai) {
           sessions.rename(sessionId, ai);
           log.info(SCOPE, 'session auto-titled via remote', { sessionId });
-        }
+        } else applyFallback();
       })
-      .catch((err: unknown) => log.warn(SCOPE, 'remote auto title failed', { sessionId }, err instanceof Error ? err : undefined));
+      .catch((err: unknown) => {
+        log.warn(SCOPE, 'remote auto title failed', { sessionId }, err instanceof Error ? err : undefined);
+        applyFallback();
+      });
   }
 
   /** session.send attachments 校验 + 落盘。缺省/空数组 → []；非法即抛 RemoteError。 */
@@ -432,10 +967,70 @@ export class RpcHandler {
     // 新消息折进 outbox。此前把 dispatching 当 not_busy，手机会退回 session.send，
     // 产生「主对话气泡闪一下再进等待队列」的双跳。
     if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
+    const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 64);
     const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
-    sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined);
+    sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, clientId);
     log.info(SCOPE, 'session enqueued via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
     return { ok: true };
+  }
+
+  /** session.steerQueued：手机端引导排队消息进当前回合（桌面 QueuePanel steer
+   *  同语义）。synced 项（已委托桌面队列）转发 remote.steer 事件给渲染层，按
+   *  id 命中队列项后走桌面 steerQueued 全语义（空闲→直接发送 / 注入 / 不可
+   *  注入降级队首），故不做忙碌前置校验；本机队列项（桌面不知道）忙碌时直接
+   *  走 SessionManager.steer 注入运行中回合，返回 steered 供手机端决定移除或
+   *  降级队首。空闲回 4005，手机端降级直发。 */
+  private async sessionSteerQueued(params: Record<string, unknown>): Promise<{ ok: true; steered?: boolean }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const text = str(params.text, 'text', 200_000);
+    if (!text.trim()) throw new RemoteError(-32602, 'invalid_params: text');
+    if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
+    const id = params.id === undefined ? undefined : str(params.id, 'id', 64);
+    if (params.synced === true) {
+      if (!id) throw new RemoteError(-32602, 'invalid_params: id');
+      sessions.steerRemoteQueued(meta.id, id, text);
+      log.info(SCOPE, 'queued steer forwarded via remote', { sessionId: meta.id, chars: text.length });
+      return { ok: true };
+    }
+    const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
+    if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
+    const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
+    const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined);
+    log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
+    return { ok: true, steered };
+  }
+
+  /** session.removeQueued：手机端删除排队项（含已委托桌面的 synced 项）——转发
+   *  渲染层按 id 出队桌面队列；未命中（本机项桌面本无对应）静默忽略。 */
+  private async sessionRemoveQueued(params: Record<string, unknown>): Promise<{ ok: true }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const id = str(params.id, 'id', 64);
+    sessions.removeRemoteQueued(meta.id, id);
+    log.info(SCOPE, 'queued item removed via remote', { sessionId: meta.id });
+    return { ok: true };
+  }
+
+  /** session.moveQueued：手机端拖拽排序（含 synced 项）——转发渲染层按 id 移到
+   *  同序位；两端队列顺序通常一致，分歧时以桌面重排结果为准。 */
+  private async sessionMoveQueued(params: Record<string, unknown>): Promise<{ ok: true }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const id = str(params.id, 'id', 64);
+    if (typeof params.to !== 'number' || !Number.isInteger(params.to) || params.to < 0) {
+      throw new RemoteError(-32602, 'invalid_params: to');
+    }
+    sessions.moveRemoteQueued(meta.id, id, params.to);
+    log.info(SCOPE, 'queued item moved via remote', { sessionId: meta.id, to: params.to });
+    return { ok: true };
+  }
+
+  /** session.getQueued：拉取桌面排队队列投影（手机页面打开/重连时对账一次，
+   *  后续增量靠 session.queued 推送）。数据源 = 渲染层推送维护的镜像。 */
+  private sessionGetQueued(params: Record<string, unknown>): { sessionId: string; items: RemoteQueuedItem[] } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    return { sessionId: meta.id, items: this.deps.service.getQueuedSnapshot(meta.id) };
   }
 
   private async sessionCancel(params: Record<string, unknown>): Promise<{ goalPauseFailed?: boolean }> {
@@ -502,8 +1097,10 @@ export class RpcHandler {
 
   /** 远端新建会话（与桌面 NewSessionView 对齐）：cwd='' → 纯聊天 scratch；
    *  cwd=已有项目目录 → work 会话；workspaceId → 多目录工作区会话。
-   *  模型/权限等跟随桌面默认链；信任门在 sessions.create 内统一把关。 */
-  private async sessionCreate(params: Record<string, unknown>): Promise<{ sessionId: string }> {
+   *  模型/权限等跟随桌面默认链；信任门在 sessions.create 内统一把关。
+   *  响应携带完整 SessionSummary：手机端可立即插入本地会话列表并跳转渲染，
+   *  省掉「创建 → 再拉 session.list」的第二个往返；旧版手机端忽略多余字段。 */
+  private async sessionCreate(params: Record<string, unknown>): Promise<{ sessionId: string; session: SessionSummary }> {
     const engineId = str(params.engineId, 'engineId', 64) as EngineId;
     const engines = await this.engineList(false);
     const info = engines.find((e) => e.id === engineId);
@@ -531,8 +1128,13 @@ export class RpcHandler {
         permissionMode: this.deps.settings.get().defaultPermissionMode,
         planMode: this.deps.settings.get().defaultPlanMode,
       });
+      const session = toSessionSummary(created);
+      // 桌面侧栏/托盘立即出现新会话（不等 sessions.json 防抖落盘）；
+      // 创建端直接拿响应；其他在线手机端先收到 session.updated 立即上屏。
+      this.deps.sessions.notifyMetasChanged();
+      this.deps.service.push('session.updated', session);
       log.info(SCOPE, 'session created via remote', { sessionId: created.id, engineId, chatMode: created.chatMode, workspaceId });
-      return { sessionId: created.id };
+      return { sessionId: created.id, session };
     } catch (err) {
       // 未信任目录：映射为可识别错误码并携带 engine/cwd —— 手机端可就地
       // 弹「信任并创建」（trust.confirm 后重试），不必再退回桌面端操作。
@@ -573,6 +1175,110 @@ export class RpcHandler {
     if (raw === undefined || raw === null || raw === '') return listRoots();
     return listDirs(str(raw, 'path', 1024));
   }
+
+
+    /** fs.tree：手机端只读文件树。path 必须在会话 workspace 根内；主进程
+     *  listTree 再做 realpath 边界校验。返回目录+文件节点（目录在前、名称排序）。 */
+    private async fsTree(params: Record<string, unknown>): Promise<RemoteFsTreeResult> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const raw = str(params.path, 'path', 1024);
+      const { root, target } = resolveSessionFs(meta, raw);
+      try {
+        const sub = target === resolve(root) ? '' : relative(root, target);
+        const all = await listTree(root, sub);
+        const nodes = all.length > FS_TREE_MAX_ENTRIES ? all.slice(0, FS_TREE_MAX_ENTRIES) : all;
+        return { nodes, ...(all.length > FS_TREE_MAX_ENTRIES ? { truncated: true } : {}) };
+      } catch (err) {
+        throw remoteFsError(err, 'dir_unavailable');
+      }
+    }
+
+    /** fs.read：手机端只读文件预览。文本文件截断 512KB；白名单小图回 data URL；
+     *  二进制首 8KB 含 NUL 判不可渲染（图片除外）。 */
+    private async fsRead(params: Record<string, unknown>): Promise<RemoteFileContent> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const raw = str(params.path, 'path', 1024);
+      const { root, target } = resolveSessionFs(meta, raw);
+      try {
+        assertInside(root, target);
+        const st = await stat(target);
+        if (!st.isFile()) throw new Error('not a file');
+        const mime = inlineImageMime(target);
+        if (mime) {
+          const imageUrl = st.size <= IMAGE_INLINE_MAX_BYTES ? inlineImageDataUrl(target) : undefined;
+          return { path: target, text: '', truncated: false, ext: mime.split('/')[1] ?? '', size: st.size, binary: true, ...(imageUrl ? { imageUrl } : {}) };
+        }
+        const content = await readFilePreview(target);
+        const binary = content.text.slice(0, 8192).includes('\0');
+        return { path: content.path, text: binary ? '' : content.text, truncated: content.truncated, ext: content.ext, size: st.size, ...(binary ? { binary } : {}) };
+      } catch (err) {
+        throw remoteFsError(err, 'file_unavailable');
+      }
+    }
+
+    /** fs.gitStatus：会话全部 workspace 根合并后的 git 叶文件状态（A/M/D/U/R）。 */
+    private async fsGitStatus(params: Record<string, unknown>): Promise<RemoteGitStatusResult> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const roots = sessionRootsOf(meta);
+      const out: Record<string, string> = {};
+      let truncated = false;
+      let count = 0;
+      for (const root of roots) {
+        const map = await gitStatus(root);
+        for (const [p, code] of Object.entries(map)) {
+          if (count >= GIT_STATUS_MAX_ENTRIES) {
+            truncated = true;
+            break;
+          }
+          out[p] = code;
+          count += 1;
+        }
+        if (truncated) break;
+      }
+      return { status: out, ...(truncated ? { truncated } : {}) };
+    }
+
+    /** fs.gitBase：文件相对 HEAD 的基准内容与状态（预览 gutter 行级标记用）。 */
+    private async fsGitBase(params: Record<string, unknown>): Promise<RemoteGitBaseContent> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const raw = str(params.path, 'path', 1024);
+      const { root, target } = resolveSessionFs(meta, raw);
+      try {
+        const g = await gitBaseContent(root, target);
+        return { base: g.base != null && g.base.length > DIFF_REMOTE_MAX_CHARS ? g.base.slice(0, DIFF_REMOTE_MAX_CHARS) : g.base, status: g.status };
+      } catch (err) {
+        throw remoteFsError(err, 'git_base_unavailable');
+      }
+    }
+
+    /** session.changesList：本会话 ChangeTracker 台账的只读投影（含接受态条目，
+     *  不提供接受/回退动作）。 */
+    private async sessionChangesList(params: Record<string, unknown>): Promise<RemoteSessionChangeEntry[]> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const entries = await this.deps.sessions.changesList(meta.id);
+      return entries.map((e) => ({
+        path: e.path,
+        name: e.name,
+        adds: e.adds,
+        dels: e.dels,
+        status: e.status,
+        sessions: e.sessions,
+        ...(e.tracked !== undefined ? { tracked: e.tracked } : {}),
+      }));
+    }
+
+    /** session.changesDiff：单个变更文件的 before/after（null = 不存在），
+     *  数据来自 ChangeTracker 编辑前基线 vs 当前磁盘内容。 */
+    private async sessionChangesDiff(params: Record<string, unknown>): Promise<RemoteSessionChangeDiff> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const raw = str(params.path, 'path', 1024);
+      const { target } = resolveSessionFs(meta, raw);
+      const d = await this.deps.sessions.changesDiff(meta.id, target);
+      const cap = (v: string | null): string | null => (v != null && v.length > DIFF_REMOTE_MAX_CHARS ? v.slice(0, DIFF_REMOTE_MAX_CHARS) : v);
+      const before = cap(d.before);
+      const after = cap(d.after);
+      return { path: d.path, before, after, ...(before !== d.before || after !== d.after ? { truncated: true } : {}) };
+    }
 
   /** session.workspaceUpdate：手机端会话级工作区调整（增删目录 / 切 active /
    *  绑定工作区实体），委托 SessionManager.sessionWorkspaceUpdate 唯一入口

@@ -4,7 +4,7 @@
  * SessionMeta → SessionSummary / SafeSessionMeta（白名单，新增内部字段默认不外泄）；
  * UnifiedMessage → RemoteMessage（剥附件/选区/工具正文/审批截图）；
  * AppSettings → PublicSettings（永不包含 apiKey/vision.baseUrl/remote 密钥）；
- * CronTask → RemoteCronTask（剔除 prompt/attachments/cwd/workspaceId）。
+ * CronTask → RemoteCronTask（保留 prompt/attachments/cwd/workspaceId 供手机编辑回传）。
  */
 
 import type {
@@ -21,7 +21,10 @@ import type {
   RemoteComputerActionPreview,
   RemoteCronTask,
   RemoteMessage,
+  RemoteSubagentEvent,
+  RemoteTaskCardView,
   SafeSessionMeta,
+  SessionDigest,
   SessionSummary,
 } from '@shared/remote';
 
@@ -101,6 +104,52 @@ function toPermissionRemote(raw: Extract<UnifiedMessage, { kind: 'permission' }>
   };
 }
 
+/** 子代理事件 → 手机宽化投影：逐条截断标题/详情（保行首，长任务不把手机历史拉爆）。 */
+function toRemoteEvent(e: { kind: string; title: string; detail?: string }): RemoteSubagentEvent {
+  return {
+    kind: e.kind,
+    title: e.title.length > 200 ? `${e.title.slice(0, 200)}…` : e.title,
+    detail: e.detail == null ? undefined : e.detail.length > 200 ? `${e.detail.slice(0, 200)}…` : e.detail,
+  };
+}
+
+/** 尾部输出行收敛：从最新行往回装，单行截 512 字符（保行首）、总预算 4KB。 */
+function capTail(entries: string[]): string[] {
+  const out: string[] = [];
+  let budget = 4096;
+  for (let i = entries.length - 1; i >= 0 && budget > 0; i--) {
+    const raw = entries[i] ?? '';
+    const line = raw.length > 512 ? `${raw.slice(0, 512)}…` : raw;
+    out.unshift(line);
+    budget -= line.length;
+  }
+  return out;
+}
+
+
+/** UnifiedMessage(tool_call) → 手机子代理任务卡视图（桌面 MessageItem.isTaskTool
+ *  同口径判定）：仅 task 类调用携带；结果摘要不在此处 —— 复用既有 detail 字段
+ * （桌面 TaskCard 的 summary 与 ToolLine 的展开正文同源 c.text）。 */
+function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): RemoteTaskCardView | undefined {
+  const c = raw.content;
+  const isTask = (raw.toolName ?? '').toLowerCase() === 'task' || raw.toolKind === 'task' || !!c?.progress;
+  if (!isTask) return undefined;
+  const events = c?.progress?.events?.length ? c.progress.events.slice(-50).map(toRemoteEvent) : undefined;
+  const tail = c?.progress?.tail?.length ? capTail(c.progress.tail) : undefined;
+  const sub = c?.subagent;
+  return {
+    autoApproved: c?.autoApproved || undefined,
+    progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events } : undefined,
+    subagent: sub
+      ? {
+          model: sub.model,
+          modelsUsed: sub.modelsUsed,
+          stats: sub.stats,
+        }
+      : undefined,
+  };
+}
+
 /** UnifiedMessage → 手机可渲染投影：剥附件/选区/webDebugCard/raceResult 与工具正文。 */
 export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
   const out: RemoteMessage[] = [];
@@ -147,6 +196,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           matches: raw.content?.matches,
           exitCode: raw.content?.exitCode,
           locations: raw.locations,
+          task: toRemoteTaskView(raw),
         });
         break;
       }
@@ -209,6 +259,93 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
   return out;
 }
 
+/** 单行摘要清洗：换行折空格 + 截断（保行首语义在调用侧已保证，这里是兜底）。 */
+function oneLine(s: string, cap: number): string {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length > cap ? `${flat.slice(0, cap)}…` : flat;
+}
+
+/** 尾扫取「当前执行内容一行文字」（桌面总控台 SessionCard 同族口径）：
+ *  running → 最近工具行标题 / 正文首行；awaiting → 未答审批/提问标题；
+ *  error → 错误首行；interrupted → 进行到哪一步；idle/closed → 成果摘要。 */
+export function digestActivity(status: SessionMeta['status'], interrupted: boolean, msgs: UnifiedMessage[]): string | undefined {
+  if (status === 'error') {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.kind === 'error') return oneLine(m.message, 160);
+      if (m.kind === 'user') break;
+    }
+    return undefined;
+  }
+  if (status === 'awaiting') {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.kind === 'permission' && m.answeredOptionId === undefined) return oneLine(m.title, 160);
+      if (m.kind === 'ask_user' && m.answeredOptionId === undefined && !(m.multiSelect && m.answeredOptionIds?.length)) {
+        return oneLine(m.question, 160);
+      }
+      if (m.kind === 'user') break; // 提问之后还没有产出
+    }
+    return undefined;
+  }
+  if (status === 'running' || status === 'starting') {
+    // 活动窗：最近的进行中/刚完成工具行优先，其次最新正文段首行。
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return oneLine(m.title, 120);
+      if (m.kind === 'text' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
+      if (m.kind === 'user') break;
+    }
+    return undefined;
+  }
+  if (interrupted) {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i]!;
+      if (m.kind === 'tool_call' && m.status !== 'canceled' && m.title.trim()) return oneLine(m.title, 120);
+      if (m.kind === 'text' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
+      if (m.kind === 'user' && m.text.trim()) return oneLine(m.text.trimStart().split('\n', 1)[0] ?? '', 120);
+    }
+    return undefined;
+  }
+  // idle/closed（done）：最后一段成果正文的首两行。
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]!;
+    if (m.kind === 'text' && m.text.trim()) {
+      const lines = m.text.trim().split('\n').filter((l) => l.trim());
+      return oneLine(lines.slice(0, 2).join(' '), 160);
+    }
+    if (m.kind === 'user') break;
+  }
+  return undefined;
+}
+
+/** 最新 plan 的 todo 完成度（桌面总控台 PlanBar 数据源同口径）。 */
+export function digestPlan(msgs: UnifiedMessage[]): { done: number; total: number } | undefined {
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]!;
+    if (m.kind === 'plan' && m.entries.length > 0) {
+      return { done: m.entries.filter((e) => e.status === 'completed').length, total: m.entries.length };
+    }
+  }
+  return undefined;
+}
+
+/** SessionMeta + 历史消息 + runtime usage → 首页卡片摘要投影（纯函数）。 */
+export function toSessionDigest(
+  m: Pick<SessionMeta, 'id' | 'status' | 'interrupted'>,
+  msgs: UnifiedMessage[],
+  usage?: { used: number; size: number },
+): SessionDigest {
+  const activity = digestActivity(m.status, !!m.interrupted, msgs);
+  const plan = digestPlan(msgs);
+  return {
+    id: m.id,
+    usage: usage && usage.size > 0 ? { used: usage.used, size: usage.size } : undefined,
+    plan,
+    activity,
+  };
+}
+
 /** AppSettings → 手机可见公开设置（白名单；永不包含密钥/remote 配置）。 */
 export function toPublicSettings(s: AppSettings): PublicSettings {
   return {
@@ -227,10 +364,14 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     dshEnabled: s.dshEnabled,
     autoCompactRatio: s.autoCompactRatio,
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
+    engineDefaults: s.engineDefaults ?? {},
+    displayCurrency: s.displayCurrency,
+    cnyRate: s.cnyRate,
   };
 }
 
-/** CronTask → 手机视图：剔除 prompt/attachments/cwd/workspaceId；绑定不可见会话的任务过滤掉。 */
+/** CronTask → 手机视图：保留 prompt/attachments/cwd/workspaceId 等编辑所需字段；
+ *  绑定不可见会话的任务过滤掉。 */
 export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronTask | undefined {
   if (t.sessionId) {
     const bound = metas.find((m) => m.id === t.sessionId);
@@ -241,9 +382,15 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     name: t.name,
     cron: t.cron,
     crons: t.crons,
+    prompt: t.prompt,
+    engine: t.engine as EngineId,
+    cwd: t.cwd,
+    modelId: t.modelId,
+    effort: t.effort,
+    workspaceId: t.workspaceId,
+    attachments: t.attachments,
     enabled: t.enabled,
     sessionId: t.sessionId,
-    engine: t.engine as EngineId,
     onceAt: t.onceAt,
     onceAfter: t.onceAfter,
     createdAt: t.createdAt,

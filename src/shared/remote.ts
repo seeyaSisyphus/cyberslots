@@ -11,16 +11,31 @@ import type {
   ComputerActionPreview,
   EngineId,
   NotificationKind,
+  OmpAccountQuota,
+  OmpQuota,
+  OmpQuotaWindow,
   PermissionMode,
   PermissionOptionView as PermissionOptionViewFull,
   PlanEntry,
+  ProviderQuotaInfo,
+  QuotaTierInfo,
   SessionCapabilities,
   SessionMeta,
   SessionStatus,
   ToolCallStatus,
 } from './types';
 
+export interface RemoteEngineModelOption {
+  value: string;
+  label: string;
+  efforts: string[];
+}
+
+/** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
+export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
+
 export { type PairedDevicePublic, type RemoteDeviceRecord } from './types';
+export type { OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaTierInfo };
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
@@ -34,6 +49,42 @@ export function sanitizeDeviceTrustHours(raw: unknown): number {
   const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : NaN;
   if (!Number.isFinite(n)) return DEFAULT_DEVICE_TRUST_HOURS;
   return Math.max(DEVICE_TRUST_HOURS_MIN, Math.min(DEVICE_TRUST_HOURS_MAX, n));
+}
+
+/** 手机 Web Push 订阅（浏览器 PushSubscription.toJSON() 形态）。
+ *  桌面只存 endpoint + 两个公钥字段；endpoint 是推送服务侧秘密句柄。 */
+export interface WebPushSubscription {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: { p256dh: string; auth: string };
+}
+
+/** push.config RPC 响应：publicKey = 桌面 VAPID 公钥（url-safe base64）。 */
+export interface WebPushConfig {
+  supported: boolean;
+  publicKey: string;
+}
+
+/** 手机 Web Push 系统通知 payload（service worker push 事件消费）。 */
+export interface WebPushPayload {
+  title: string;
+  body: string;
+  /** 点击通知后打开的 hash 路由，如 #session/<id>。 */
+  url: string;
+  /** 同一 tag 的通知在系统托盘互相替换。 */
+  tag: string;
+}
+
+/** 推送订阅设备管理视图（桌面设置页 + 手机设置页共用）。 */
+export interface RemotePushDeviceView {
+  deviceId: string;
+  deviceName: string;
+  /** 只展示 endpoint 主机，不泄露完整订阅句柄。 */
+  endpointHost: string;
+  createdAt: number;
+  updatedAt: number;
+  /** 设备台账最近活跃时间（0 = 当前无设备台账，仅用于状态点）。 */
+  lastSeenAt?: number;
 }
 
 /** 手机可见会话 = 桌面侧栏普通会话，不含归档/赛马角色/sidechat。 */
@@ -134,6 +185,10 @@ export interface RemoteUserAttachment {
   dataBase64: string;
 }
 
+/** 定时任务附件：桌面已有路径（string）或手机新上传的图片载荷（base64）。 */
+export type RemoteCronAttachment = string | RemoteUserAttachment;
+
+
 /** project.list 条目 — 与桌面 NewSessionView useProjects 同口径（工作目录去重）。 */
 export interface RemoteProjectEntry {
   cwd: string;
@@ -161,6 +216,69 @@ export interface RemoteFsListing {
   truncated?: boolean;
 }
 
+/** fs.tree 条目 — 手机端只读文件树节点（目录 + 文件）。 */
+export interface RemoteFsNode {
+  name: string;
+  path: string;
+  dir: boolean;
+}
+
+/** fs.tree 返回 — 单层条目超过 5000 时截断（防巨型目录撑破手机 RPC/渲染）。 */
+export interface RemoteFsTreeResult {
+  nodes: RemoteFsNode[];
+  truncated?: boolean;
+}
+
+/** fs.read 返回 — 手机端只读文件预览。imageUrl 命中时优先渲染图片。 */
+export interface RemoteFileContent {
+  path: string;
+  text: string;
+  /** 超过预览上限（512KB）被截断。 */
+  truncated: boolean;
+  /** 小写扩展名（不含点），供语法高亮/预览路由。 */
+  ext: string;
+  /** 文件字节数。 */
+  size: number;
+  /** 首 8KB 含 NUL 等非文本标记；图片走 imageUrl 时也可能为 true。 */
+  binary?: boolean;
+  /** 白名单图片（png/jpeg/gif/webp）的小文件 data URL；超大图不内联。 */
+  imageUrl?: string;
+}
+
+/** fs.gitBase 返回 — 文件相对 HEAD 的基准内容与状态（预览 git gutter 用）。 */
+export interface RemoteGitBaseContent {
+  base: string | null;
+  status: string;
+}
+
+/** 本会话被 AI 编辑的单个文件（只读投影，不含接受/回退动作）。 */
+
+/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）。 */
+export interface RemoteGitStatusResult {
+  status: Record<string, string>;
+  truncated?: boolean;
+}
+
+export interface RemoteSessionChangeEntry {
+  path: string;
+  name: string;
+  adds: number;
+  dels: number;
+  status: 'modified' | 'added' | 'deleted' | 'accepted';
+  sessions: number;
+  tracked?: boolean;
+}
+
+/** 单个变更文件的编辑前/后内容（null = 不存在）。 */
+export interface RemoteSessionChangeDiff {
+  path: string;
+  before: string | null;
+  after: string | null;
+  /** before/after 单侧超 512KB 时截断（防超大 diff 撑破手机 WebSocket）。 */
+  truncated?: boolean;
+}
+
+
 /** session.workspaceUpdate 返回 — meta 走 SafeSessionMeta 投影；
  *  ambiguous/untrusted 语义与桌面 SessionWorkspaceUpdateResult 一致。 */
 export interface RemoteSessionWorkspaceUpdateResult {
@@ -169,6 +287,30 @@ export interface RemoteSessionWorkspaceUpdateResult {
   ambiguous?: RemoteWorkspaceEntry[];
   /** 新根未过信任门（workspaceAutoTrust 关时）：确认后走 trust.confirm 再重试。 */
   untrusted?: { engine: EngineId; cwd: string };
+}
+
+/** 子代理任务卡过程事件（SubagentProgressEvent 的手机宽化投影，kind 用
+ *  字符串避免联合类型拷贝牵连 —— 同 RemoteNotificationItem 先例）。 */
+export interface RemoteSubagentEvent {
+  kind: string;
+  title: string;
+  detail?: string;
+}
+
+/** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带
+ *  （toolName='task' / toolKind='task' / 带 progress），普通工具不投影。
+ *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
+export interface RemoteTaskCardView {
+  /** omp headless 子代理强制免审批标（原样透传）。 */
+  autoApproved?: boolean;
+  /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）。 */
+  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[] };
+  /** 子代理实际模型与执行统计。 */
+  subagent?: {
+    model?: string;
+    modelsUsed?: string[];
+    stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+  };
 }
 
 /** 手机可渲染消息投影：剥 attachments/selections/webDebugCard/raceResult 与工具正文 */
@@ -194,6 +336,8 @@ export type RemoteMessage =
       exitCode?: number;
       /** read 对象位取首个路径显文件名（同桌面 toolLabel）。 */
       locations?: string[];
+      /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
+      task?: RemoteTaskCardView;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
   | {
@@ -264,6 +408,21 @@ export interface SessionRuntimeView {
   usage?: { used: number; size: number };
 }
 
+/** 会话摘要投影（session.digests 批量拉取；手机首页卡片 = 总控台同款驾驶舱）：
+ *  上下文占用环 / todo 计划进度 / 当前执行内容一行文字。全部字段可缺省
+ * （无消息/无 usage 事件的会话不投影对应项，手机端按缺省隐藏）。 */
+export interface SessionDigest {
+  id: string;
+  /** 上下文占用（RemoteService runtime 缓存，usage.update 喂入；桌面重启后首轮前缺省）。 */
+  usage?: { used: number; size: number };
+  /** 最新计划完成度（todo done/total；无 plan 消息缺省）。 */
+  plan?: { done: number; total: number };
+  /** 当前执行内容一行文字（按状态语义从消息尾部扫出；换行折空格、截 160 字）。
+   *  running=正在做的工具/正文行、awaiting=待答问题标题、error=错误首行、
+   *  interrupted=进行到哪一步、idle/closed=最终成果摘要首行。 */
+  activity?: string;
+}
+
 export interface EngineInfo {
   id: EngineId;
   label: string;
@@ -303,6 +462,17 @@ export interface RemoteNotificationItem {
   read: boolean;
 }
 
+/** 桌面排队队列外发投影（session.queued 推送 / session.getQueued 拉取）：
+ *  手机端 synced 镜像的权威数据源 —— 桌面队列是唯一权威，派发/删除/编辑/
+ *  拖拽/steer 确认全部经快照推送实时到达手机。附件只给数量（图片字节不出主机）。 */
+export interface RemoteQueuedItem {
+  id: string;
+  text: string;
+  imageCount?: number;
+  /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
+  steering?: boolean;
+}
+
 export interface PublicSettings {
   themeMode: string;
   language: string;
@@ -318,7 +488,12 @@ export interface PublicSettings {
   kimiPreferKap: boolean;
   dshEnabled?: boolean;
   autoCompactRatio: number;
-  engineTurnTimeoutMin: number;
+    engineTurnTimeoutMin: number;
+    /** 每引擎新会话默认（模型/思考深度/系统提示词） 设置页引擎分类用。 */
+    engineDefaults: Partial<Record<EngineId, { modelId?: string; effort?: string; systemPrompt?: string }>>;
+    /** 用量统计展示币种/汇率（旧桌面可能不下发，手机端回退 usd/7.2）。 */
+  displayCurrency?: 'usd' | 'cny';
+  cnyRate?: number;
 }
 
 export interface RemoteCronTask {
@@ -326,15 +501,79 @@ export interface RemoteCronTask {
   name: string;
   cron: string;
   crons?: string[];
+  /** 触发时发送的 prompt（手机端新建/编辑定时任务需要回传；列表也展示摘要）。 */
+  prompt?: string;
+  engine: EngineId;
+  cwd?: string;
+  modelId?: string;
+  effort?: string;
+  workspaceId?: string;
+  attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
-  engine: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';
   lastSessionId?: string;
+}
+
+/** 用量统计查询（远程 RPC `usage.stats`）。与桌面 UsageStatsQuery 同构。 */
+export interface RemoteUsageStatsQuery {
+  startTs: number;
+  endTs: number;
+  /** 省略 = 全部引擎。 */
+  engine?: string;
+}
+
+/** 单个时间桶的用量聚合（跨度 ≤24h 按小时桶，否则按本地日历天）。 */
+export interface RemoteUsageBucket {
+  ts: number;
+  questions: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+/** 单个模型名的聚合用量（跨引擎同名合并）。 */
+export interface RemoteModelUsageRow {
+  model: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+/** 单个引擎的聚合用量。 */
+export interface RemoteEngineUsageRow {
+  engine: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+/** 用量统计结果（远程 RPC `usage.stats`）。 */
+export interface RemoteUsageStatsResult {
+  bucketMs: number;
+  buckets: RemoteUsageBucket[];
+  totals: {
+    questions: number;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    costUsd: number;
+    costPartial: boolean;
+  };
+  byModel: RemoteModelUsageRow[];
+  byEngine: RemoteEngineUsageRow[];
 }
 
 export interface PairingOffer {
