@@ -1045,8 +1045,9 @@ export type EngineEvent =
   | { type: 'session.status'; status: SessionStatus; detail?: string }
   | { type: 'session.meta'; patch: Partial<SessionMeta> }
   | { type: 'turn.started'; turnId: number }
-  /** Echo of a user prompt injected outside the renderer (cron runs / steer).
-   *  messageId 与主进程 changeTracker 的 undo 快照共用（steer 才有）。 */
+  /** Echo of a user prompt injected outside the renderer (remote direct send /
+   *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
+   *  （steer / 远程直发才有）。 */
   | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; messageId?: string }
   /** 引擎确认已真正消费一次 steer 注入（codex：pending input 被 drain 并产出
    *  匹配 client_user_message_id 的 userMessage item）。此前 steer 只是被 RPC
@@ -1085,7 +1086,17 @@ export type EngineEvent =
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
   | { type: 'cron.enqueue'; text: string; attachments?: string[]; taskName?: string }
-  | { type: 'remote.enqueue'; text: string; attachments?: string[] }
+  | { type: 'remote.enqueue'; text: string; attachments?: string[]; clientId?: string }
+  /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC 转发，主进程 →
+   *  渲染层指令）——渲染层按 id 命中队列项后走 steerQueued 全语义（steering
+   *  标记 / user.echo 确认移除 / 不可注入降级队首）。手机入队时已把镜像 id 经
+   *  clientId 传给桌面（两端同 id）；text 仅为兼容旧镜像的回退匹配键。 */
+  | { type: 'remote.steer'; id: string; text: string }
+  /** 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队桌面队列；
+   *  未命中（本机项桌面本无对应）静默忽略。 */
+  | { type: 'remote.remove'; id: string }
+  /** 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。 */
+  | { type: 'remote.move'; id: string; to: number }
   | { type: 'text.delta'; turnId: number; text: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
   | {

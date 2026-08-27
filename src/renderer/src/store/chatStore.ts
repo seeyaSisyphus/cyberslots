@@ -434,6 +434,8 @@ interface ChatState {
   clearSelections(sessionId: string): void;
   cancel(): Promise<void>;
   cancelSession(sessionId: string): Promise<void>;
+  /** 仅取消当前错误自动重试链（不触达普通停止按钮的 goal pause 等语义）。 */
+  cancelTurnRetry(sessionId: string): Promise<void>;
   /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
   skipHistoryVision(sessionId: string): Promise<void>;
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
@@ -475,7 +477,7 @@ interface ChatState {
     text: string,
     attachments?: string[],
     selections?: ChatSelection[],
-    extra?: Partial<Pick<QueuedMessage, 'source' | 'cronTaskName' | 'goal'>>,
+    extra?: Partial<Pick<QueuedMessage, 'id' | 'source' | 'cronTaskName' | 'goal'>>,
   ): void;
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;
@@ -707,6 +709,7 @@ let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
+let queuesSyncUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let opencodeCatalogLoading = false;
@@ -901,6 +904,45 @@ function scheduleOutboxPersist(get: () => ChatState): void {
     outboxTimer = undefined;
     flushOutboxPersist(get);
   }, OUTBOX_DEBOUNCE);
+}
+
+// ---------------------------------------------------------------- 队列快照推送
+
+/** 队列快照推送防抖（ms）— 手机端 synced 镜像实时同步通道（remote:queue-sync）。 */
+const QUEUE_SYNC_DEBOUNCE = 150;
+let queueSyncTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 全量投影当前 queues → 主进程（转发手机 session.queued + 维护 getQueued 镜像）。
+ *  桌面队列是唯一权威：本地增删改/拖拽/steer 确认/user.echo 移除/回合派发消费
+ *  全部表现为 queues 变化，手机端据此替换 synced 镜像，实时感知桌面侧操作。 */
+function flushQueueSync(get: () => ChatState): void {
+  if (queueSyncTimer) {
+    clearTimeout(queueSyncTimer);
+    queueSyncTimer = undefined;
+  }
+  const entries = Object.entries(get().queues).map(([sessionId, items]) => ({
+    sessionId,
+    items: items.map((q) => ({
+      id: q.id,
+      text: q.text,
+      imageCount: q.attachments?.length,
+      steering: q.steering || undefined,
+    })),
+  }));
+  try {
+    window.cyberslots.remoteQueueSync(entries);
+  } catch {
+    /* 推送失败静默（下次队列变更再推） */
+  }
+}
+
+/** 队列变更后防抖推送快照（与 outbox 落盘同手法、更短窗口）。 */
+function scheduleQueueSync(get: () => ChatState): void {
+  if (queueSyncTimer) return;
+  queueSyncTimer = setTimeout(() => {
+    queueSyncTimer = undefined;
+    flushQueueSync(get);
+  }, QUEUE_SYNC_DEBOUNCE);
 }
 
 /** 会话级思考深度落盘串行链（快速连点/快捷键循环时保证最终选择最后落盘）。 */
@@ -1225,6 +1267,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (items?.length) restoredQueues[sid] = items.map((q) => ({ ...q, steering: false }));
     }
     set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
+    // 启动恢复后全量推一次队列快照：预热主进程镜像（session.getQueued 拉取可用），
+    // 并让重连后的手机立即拿到与 outbox 一致的 synced 镜像。
+    flushQueueSync(get);
     rlog.info('app', 'store initialized', { sessions: sessions.length, language: settings.language });
     // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
     // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
@@ -1254,32 +1299,38 @@ export const useChatStore = create<ChatState>((set, get) => ({
         applyEnvelope(set, get, envelope);
       }
     });
+    // 队列快照推送：queues 任一会话变化（引用不等）即防抖广播。桌面队列的
+    // 一切变更（含 remote.* 回写、cron 插入、user.echo 移除、派发消费）都换
+    // 新数组，引用对比即可靠；手机端 synced 镜像据此实时跟随桌面。
+    queuesSyncUnsubscribe?.();
+    let prevQueues = get().queues;
+    queuesSyncUnsubscribe = useChatStore.subscribe((s) => {
+      if (s.queues === prevQueues) return;
+      prevQueues = s.queues;
+      scheduleQueueSync(get);
+    });
     // 系统通知点击 → 定位到对应会话（主进程 session:activate 推送）。
     activateUnsubscribe?.();
     activateUnsubscribe = window.cyberslots.onSessionActivate((sessionId) => {
       void get().activateSessionFromNotification(sessionId);
     });
-    // 主进程会话台账变更（手机远程新建/归档、cron 无头会话等）→ 防抖重拉
-    // 全量列表。此前渲染层只在 init 拉一次，远程新建的对话要重启才出现在侧栏。
+    // 主进程会话台账变更（手机远程新建/归档、cron 无头会话等）→ 直接应用
+    // 随事件带来的全量列表。此前渲染层只在 init 拉一次，远程新建的对话要
+    // 重启才出现在侧栏；后续版本改成防抖回拉，但隐藏到托盘时渲染层定时器
+    // 会被后台节流，手机新建的会话仍可能很久才出现在桌面侧栏。
     metasUnsubscribe?.();
-    let metasPullTimer: NodeJS.Timeout | undefined;
-    metasUnsubscribe = window.cyberslots.onSessionMetasChanged(() => {
-      if (metasPullTimer) return;
-      metasPullTimer = setTimeout(() => {
-        metasPullTimer = undefined;
-        void window.cyberslots.sessionList().then((list) => {
-          const prev = get().sessions;
-          // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。
-          const unchanged =
-            list.length === prev.length &&
-            list.every((m, i) => {
-              const p = prev[i];
-              return !!p && p.id === m.id && p.updatedAt === m.updatedAt;
-            });
-          if (unchanged) return;
-          set({ sessions: list });
+    metasUnsubscribe = window.cyberslots.onSessionMetasChanged((list) => {
+      if (!list) return;
+      const prev = get().sessions;
+      // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。
+      const unchanged =
+        list.length === prev.length &&
+        list.every((m, i) => {
+          const p = prev[i];
+          return !!p && p.id === m.id && p.updatedAt === m.updatedAt;
         });
-      }, 150);
+      if (unchanged) return;
+      set({ sessions: list });
     });
     // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
     // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
@@ -2451,6 +2502,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (activeSessionId) await get().cancelSession(activeSessionId);
   },
 
+  async cancelTurnRetry(sessionId) {
+    // 乐观清态：主进程随后会补 turn.retry.cancelled 事件并落错误卡状态。
+    set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
+    try {
+      await window.cyberslots.sessionRetryCancel(sessionId);
+    } catch (err) {
+      rlog.warn('chat', 'sessionRetryCancel ipc failed', { sessionId, err: String(err) });
+    }
+  },
+
   async cancelSession(sessionId) {
     // 先记账再发请求：中断落地时（turn.ended）据此按「用户停止」收尾。
     if (get().cancelling[sessionId]) return;
@@ -2819,7 +2880,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   enqueueTo(sessionId, text, attachments, selections, extra) {
     const item: QueuedMessage = {
-      id: crypto.randomUUID(),
+      // extra.id：手机端入队经 RPC 带来的镜像 id（两端同 id，steer/remove/move
+      // 转发按 id 精确命中）；桌面本地入队自行生成。
+      id: extra?.id ?? crypto.randomUUID(),
       text,
       attachments,
       selections: selections?.length ? selections : undefined,
@@ -3589,21 +3652,32 @@ function isDefaultTitle(title: string | undefined): boolean {
   return title === '新会话' || title === 'New chat';
 }
 
-/** 首条消息自动命名：先立即落截取式标题（侧栏不空窗）；设置为 AI
- *  生成时再异步调主进程生成语义标题覆盖。期间用户手动改名则放弃
- *  覆盖；AI 未配置/失败静默保留截取式标题，不阻塞发送链路。 */
+/** 首条消息自动命名：设置为 AI 生成时等 AI 标题回来一次性落名（不先落
+ *  截取式，避免「哨兵→截取→AI」两跳闪烁），失败/未配置回退截取式；
+ *  未开 AI 则立即落截取式标题（侧栏不空窗）。期间用户手动改名（标题离开
+ *  哨兵）则放弃，绝不阻塞发送链路。 */
 function autoTitleSession(get: () => ChatState, set: SetFn, sessionId: string, sourceText: string, fallback: string): void {
   const rename = (title: string): void => {
     void window.cyberslots.sessionRename(sessionId, title);
     set((s) => ({ sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, title } : m)) }));
   };
-  rename(fallback);
-  if (get().settings?.titleGen?.mode !== 'ai' || !sourceText.trim()) return;
-  void window.cyberslots.titleGenerate(sourceText).then((ai) => {
-    if (!ai) return;
+  const startTitle = get().sessions.find((s) => s.id === sessionId)?.title;
+  const applyFallback = (): void => {
     const cur = get().sessions.find((s) => s.id === sessionId);
-    if (cur && cur.title === fallback) rename(ai);
-  });
+    if (cur && cur.title === startTitle && fallback !== startTitle) rename(fallback);
+  };
+  if (get().settings?.titleGen?.mode !== 'ai' || !sourceText.trim() || !startTitle) {
+    rename(fallback);
+    return;
+  }
+  void window.cyberslots.titleGenerate(sourceText)
+    .then((ai) => {
+      const cur = get().sessions.find((s) => s.id === sessionId);
+      if (!cur || cur.title !== startTitle) return; // 期间已被改名 / 会话已删
+      if (ai) rename(ai);
+      else applyFallback();
+    })
+    .catch(applyFallback);
 }
 
 /** 会话仍是默认标题时按首条消息规则自动命名 —— 赛马直发等「无提问
@@ -3785,6 +3859,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 开跑即活动：整条祖先链（fork/切引擎 chained 分支的父会话）一并
       // 上浮 —— 侧栏以根锚点行定序。主进程侧同规则。
       const wasTurnBusy = sessionTurnBusy(get, sessionId);
+      const prevStatus = get().sessions.find((m) => m.id === sessionId)?.status;
       set((s) => {
         const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
         return { sessions: event.status === 'running' ? bumpSessionChain(base, sessionId) : base };
@@ -3816,6 +3891,11 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
         // 如 session closed / background 回合，也不能让按钮永久停在「正在停止」）。
         clearCancelling(set, sessionId);
+      }
+      // 新建会话 starting→idle：排队消息此前只能等 turn.ended，而新会话
+      // 没有回合可结束 —— 引擎就绪后立即补派发，防首条消息滞留。
+      if (event.status === 'idle' && (prevStatus === 'starting' || prevStatus === undefined)) {
+        dispatchNextQueued(get, set, sessionId);
       }
       return;
     }
@@ -3902,8 +3982,29 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     case 'remote.enqueue':
       // 手机端在会话忙碌时排队（session.enqueue RPC 转发）—— 折进同一 FIFO，
       // 桌面队列是唯一权威：此处可见/落盘/派发，手机端只镜像展示。
-      get().enqueueTo(sessionId, event.text, event.attachments);
+      // clientId = 手机镜像 id，桌面沿用同一 id，后续转发按 id 精确命中。
+      get().enqueueTo(sessionId, event.text, event.attachments, undefined, event.clientId ? { id: event.clientId } : undefined);
       return;
+    case 'remote.steer': {
+      // 手机端引导已委托桌面的排队消息（session.steerQueued RPC 转发）——按 id
+      // 命中队列项（旧镜像无同源 id 时回退文本匹配）后走 steerQueued 全语义
+      // （steering 标记 / user.echo 确认移除 / 不可注入降级队首）；未命中静默忽略。
+      const list = get().queues[sessionId] ?? [];
+      const item = list.find((q) => q.id === event.id) ?? list.find((q) => q.text === event.text);
+      if (item) void get().steerQueued(sessionId, item.id);
+      return;
+    }
+    case 'remote.remove':
+      // 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队；未命中静默。
+      get().removeQueued(sessionId, event.id);
+      return;
+    case 'remote.move': {
+      // 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。
+      const list = get().queues[sessionId] ?? [];
+      const from = list.findIndex((q) => q.id === event.id);
+      if (from >= 0 && from !== event.to) get().moveQueued(sessionId, from, event.to);
+      return;
+    }
     case 'session.dispatching':
       // 主进程侧 prompt 投递在途（cron/赛马等非渲染层来源）——与 sending 同语义、
       // 不同来源；据此把会话显示为「执行中」（侧栏/总控台/输入框/流尾指示）。
@@ -4070,6 +4171,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     }
     case 'turn.retry.scheduled': {
       set((s) => ({
+        // 自动重试进行中不显示未读图标；最终耗尽仍会点亮。
+        sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, unread: false } : m)),
         turnRetry: {
           ...s.turnRetry,
           [sessionId]: {
@@ -4154,12 +4257,16 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // renderer immediately clears it for the session being viewed.
       const active = get().activeSessionId === sessionId;
       if (active) void window.cyberslots.sessionMarkRead(sessionId);
+      // 错误回合仍在自动重试中（waiting/running）不点亮未读图标；
+      // 重试耗尽后仍按普通错误回合点亮，提醒用户处理。
+      const retryInFlight = event.stopReason === 'error' && get().turnRetry[sessionId]?.phase !== 'exhausted';
+      const unread = retryInFlight ? false : !active;
       // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不沿
       // 祖先链冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
       const completedAt = Date.now();
       set((s) => ({
         sessions: bumpSessionChain(
-          s.sessions.map((m) => (m.id === sessionId ? { ...m, unread: !active, completedAt } : m)),
+          s.sessions.map((m) => (m.id === sessionId ? { ...m, unread, completedAt } : m)),
           sessionId,
         ),
       }));
@@ -4697,12 +4804,13 @@ export function foldMessage(
   const now = Date.now();
   switch (event.type) {
     case 'turn.started': {
-      // 回合号回填：乐观写入的 user 气泡（turnId=-1）此刻才拿到真实回合号，
-      // TurnRail 等按 turnId 配对提问与回答的消费者依赖它。仅在该气泡仍是
-      // 最后一条消息时回填——之后已有事件落地说明它不属于本回合（如引擎
-      // 自发的 goal/compact 回合），不要误贴。
+      // 回合号回填：乐观写入的 user 气泡（turnId=-1）与主进程 user.echo
+      // （turnId=0，远程直发 / cron / race）此刻才拿到真实回合号，TurnRail
+      // 等按 turnId 配对提问与回答的消费者依赖它。仅在该气泡仍是最后一条
+      // 消息时回填——之后已有事件落地说明它不属于本回合（如引擎自发的
+      // goal/compact 回合），不要误贴。
       const last = messages[messages.length - 1];
-      if (last && last.kind === 'user' && last.turnId === -1) {
+      if (last && last.kind === 'user' && (last.turnId === -1 || last.turnId === 0)) {
         return [...messages.slice(0, -1), { ...last, turnId: event.turnId }];
       }
       return messages;
