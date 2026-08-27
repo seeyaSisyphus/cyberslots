@@ -243,7 +243,16 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     const content = contentRef.current;
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+      if (stickToBottom.current) {
+        el.scrollTop = el.scrollHeight;
+      } else if (el.scrollHeight - el.clientHeight <= 0) {
+        // 内容不满一屏（切会话后历史短于视口 / 折叠收起后收缩）：离底态失去
+        // 意义 —— 置 scrollTop 不产生滚动事件、atBottom 永无机会纠正，一键
+        // 贴底钮会悬在无可滚动的页面上。就地复位贴底（观察器挂载即触发一次，
+        // 水合后仍短于视口的会话在此收口；水合后变长则走上方比例恢复路径）。
+        stickToBottom.current = true;
+        setAtBottom(true);
+      }
     });
     ro.observe(content);
     ro.observe(el);
