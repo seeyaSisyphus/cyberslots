@@ -431,7 +431,7 @@ export async function detectOpeners(force = false): Promise<OpenerAvailability> 
 /** Throw if `target` escapes `root` (path-traversal / symlink guard)。
  *  root 与 target 均先 realpath（不存在的走最近已存在祖先拼回）再比较，
  *  防 symlink 逃逸；抛错语义与消息保持不变。 */
-function assertInside(root: string, target: string): void {
+export function assertInside(root: string, target: string): void {
   const rel = relative(realpathResolved(root), realpathResolved(target));
   if (rel === '') return;
   if (rel.startsWith('..') || (rel.includes('..' + sep))) {
