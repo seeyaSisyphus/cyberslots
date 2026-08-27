@@ -577,9 +577,9 @@ function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | '
   const [open, setOpen] = useState(false);
   return (
     <div className="text-[13px]">
-      <button onClick={() => setOpen(!open)} className="flex w-full items-center gap-1.5 text-left" style={{ color: 'var(--ink-faint)' }}>
+      <button onClick={() => setOpen(!open)} className="flex items-center gap-1.5 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
         <Ic name={gkind === 'shell' ? 'terminal' : 'search'} size={13} />
-        <span className="min-w-0 flex-1 truncate">{summary}</span>
+        <span className="truncate">{summary}</span>
         {failed > 0 && (
           <span className="shrink-0 text-[11.5px]" style={{ color: 'var(--err)' }}>
             {failed} failed
