@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "build": "node scripts/gen-icons.mjs && tsc --noEmit -p tsconfig.json && vite build",
     "preview": "vite preview",
     "icons": "node scripts/gen-icons.mjs"
   },
