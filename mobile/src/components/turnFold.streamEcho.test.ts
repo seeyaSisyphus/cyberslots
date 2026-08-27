@@ -119,3 +119,26 @@ describe('mergeStreamEcho', () => {
     expect(texts[2]).toMatchObject({ kind: 'text', text: 'S2-partial rest' });
   });
 });
+
+describe('buildStream 过滤裸围栏碎片', () => {
+  it('跳过纯 ``` 文本，让相邻工具保持同组合并', () => {
+    const items = buildStream([
+      text(1, '```'),
+      tool(1),
+      text(1, '```'),
+      tool(1),
+    ]);
+    expect(items.map((it) => it.type)).toEqual(['tools']);
+    expect(items[0]).toMatchObject({ type: 'tools', gkind: 'shell' });
+    const group = items[0] as Extract<StreamItem, { type: 'tools' }>;
+    expect(group.entries).toHaveLength(2);
+  });
+
+  it('包含正文的代码块不被误删', () => {
+    const items = buildStream([
+      text(1, '```js\nconst a = 1;\n```'),
+      tool(1),
+    ]);
+    expect(items.map((it) => it.type)).toEqual(['msg', 'tools']);
+  });
+});

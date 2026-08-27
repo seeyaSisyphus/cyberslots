@@ -24,6 +24,7 @@ import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 
 const TABS: Array<{ id: HomeTab; label: string }> = [
   { id: 'sessions', label: '会话' },
@@ -43,6 +44,63 @@ const SORT_OPTIONS: Array<{ key: SessionSortKey; label: string }> = [
   { key: 'status', label: '进行中优先' },
   { key: 'unread', label: '未读优先' },
 ];
+
+const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
+const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
+const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
+
+function readStoredSort(): SessionSortKey {
+  try {
+    const v = localStorage.getItem(SORT_STORAGE_KEY);
+    return SORT_OPTIONS.some((o) => o.key === v) ? (v as SessionSortKey) : 'updatedAt';
+  } catch {
+    return 'updatedAt';
+  }
+}
+
+function readStoredGroup(): boolean {
+  try {
+    return localStorage.getItem(GROUP_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function writeStoredSort(key: SessionSortKey): void {
+  try {
+    localStorage.setItem(SORT_STORAGE_KEY, key);
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
+function writeStoredGroup(value: boolean): void {
+  try {
+    localStorage.setItem(GROUP_STORAGE_KEY, value ? '1' : '0');
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
+function readStoredCollapsed(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredCollapsed(value: Record<string, boolean>): void {
+  try {
+    localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(value));
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
 
 // ── 首页位置记忆（进入会话/设置等深页再返回时恢复）─────────────────
 // HomePage 在 App 的 key=route.page 下会随路由切换卸载/重挂，模块级缓存
@@ -172,15 +230,36 @@ export default function HomePage(): JSX.Element {
   const [query, setQuery] = useState('');
   const searchRef = useRef<HTMLInputElement>(null);
   // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、最近更新）
-  const [groupByProject, setGroupByProject] = useState(true);
-  const [sortKey, setSortKey] = useState<SessionSortKey>('updatedAt');
+  // 初始值从 localStorage 恢复，用户选择后写回，下次进入首页保持同一视图偏好。
+  const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
+  const [sortKey, setSortKey] = useState<SessionSortKey>(readStoredSort);
   const [sortOpen, setSortOpen] = useState(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
+  useEffect(() => {
+    writeStoredSort(sortKey);
+  }, [sortKey]);
+  useEffect(() => {
+    writeStoredGroup(groupByProject);
+  }, [groupByProject]);
+  useEffect(() => {
+    writeStoredCollapsed(collapsedGroups);
+  }, [collapsedGroups]);
+
   const toggleGroup = (key: string): void => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const handleHomeScroll = (): void => {
     const el = listRef.current;
     if (el) homeScrollByTab.set(tab, el.scrollTop);
   };
+  // ── 系统返回键拦截：首页任何弹层/抽屉/搜索打开时，back 只关弹层不离开首页 ──
+  useBackIntercept(searchOpen, () => {
+    setSearchOpen(false);
+    setQuery('');
+  }, { modal: 'home-search' });
+  useBackIntercept(sortOpen, () => setSortOpen(false), { modal: 'home-sort' });
+  useBackIntercept(showCreate, () => setShowCreate(false), { modal: 'home-create' });
+  useBackIntercept(showCron, () => setShowCron(false), { modal: 'home-cron' });
+  useBackIntercept(showBrowser, () => setShowBrowser(false), { modal: 'home-browser' });
+  useBackIntercept(!!trustAsk, () => setTrustAsk(null), { modal: 'home-trust' });
 
   // FAB 进/离场状态机：切到 sessions tab 弹性冒出，离开缩回淡出后再卸载
   const fab = useEnterLeave(tab === 'sessions', 200);
@@ -282,15 +361,23 @@ export default function HomePage(): JSX.Element {
     }
     setTab(id);
     setSearchOpen(false);
+    setSortOpen(false);
     setQuery('');
   };
 
   const toggleSearch = (): void => {
     const opening = !searchOpen;
     setSearchOpen(opening);
+    if (opening) setSortOpen(false);
     if (!opening) setQuery('');
     // 等展开动画走出高度再聚焦，避免键盘把还在 0fr 的输入框顶飞
     if (opening) setTimeout(() => searchRef.current?.focus(), 180);
+  };
+
+  const toggleSort = (): void => {
+    const opening = !sortOpen;
+    setSortOpen(opening);
+    if (opening) setSearchOpen(false);
   };
 
   const createSession = async (opts: { cwd?: string; workspaceId?: string }): Promise<void> => {
@@ -360,6 +447,9 @@ export default function HomePage(): JSX.Element {
   const q = query.trim().toLowerCase();
   const filtered = useMemo(() => (q ? visible.filter((s) => s.title.toLowerCase().includes(q)) : visible), [visible, q]);
   const groups = useMemo(() => (groupByProject ? groupSessions(filtered, sortKey) : []), [filtered, groupByProject, sortKey]);
+    // 非默认排序或切到平铺视为“筛选已生效”，筛选图标高亮。
+    const filterActive = sortKey !== 'updatedAt' || !groupByProject;
+
 
   const markAllRead = async (): Promise<void> => {
     await client.call('notification.markAllRead');
@@ -369,8 +459,8 @@ export default function HomePage(): JSX.Element {
   return (
     <div className="flex h-full flex-col">
       {/* 大标题行：固定常驻显示品牌 logo + CyberSlots 名字（全 tab 保持一致不随 tab 切换），
-          logo 尺寸与文字墨迹齐高；连接建立中播拉霸动效；仅 sessions tab 显示会话搜索圆钮（行内 items-center 垂直中线对齐） */}
-      <div className="flex items-center justify-between px-4 pb-0.5 pt-3">
+          logo 尺寸与文字墨迹齐高；连接建立中播拉霸动效；搜索/排序收在会话 tab 内 */}
+      <div className="flex items-center px-4 pb-0.5 pt-3">
         <div className="flex items-center gap-2" style={{ color: 'var(--ink)' }}>
           {connWorking || pullingNonce > 0 ? (
             <BrandHero key={`hero-${pullingNonce}`} size={36} className="shrink-0 self-center" />
@@ -379,37 +469,10 @@ export default function HomePage(): JSX.Element {
           )}
           <span className="text-[21px] font-semibold leading-[30px]">CyberSlots</span>
         </div>
-        {tab === 'sessions' && (
-          <button
-            onClick={toggleSearch}
-            aria-label="搜索会话"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
-            style={{
-              background: searchOpen ? 'var(--accent-soft)' : 'var(--bg-active)',
-              color: searchOpen ? 'var(--accent)' : 'var(--ink-soft)',
-              transition: 'background-color 150ms ease, color 150ms ease',
-            }}
-          >
-            <Ic name="search" size={16} />
-          </button>
-        )}
       </div>
 
-      {/* 搜索行：collapsible 0fr↔1fr 高度展开（SessionCard 行高合拢同款动画） */}
-      <div className={`collapsible ${searchOpen ? 'open' : ''}`}>
-        <div>
-          <div className="px-4 pb-2 pt-1">
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索会话标题…"
-              className="w-full rounded-xl px-3 py-2 text-[13px] outline-none"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-            />
-          </div>
-        </div>
-      </div>
+
+
 
       {/* Tab 条 */}
       <div className="flex gap-1 px-4 py-2" style={{ borderBottom: '1px solid var(--line)' }}>
@@ -436,50 +499,67 @@ export default function HomePage(): JSX.Element {
         ))}
       </div>
 
-      {/* 会话整理工具条：分组/平铺 + 排序（仅 sessions tab） */}
-      {tab === 'sessions' && (
-        <div className="flex items-center justify-between gap-2 px-4 pb-1.5 pt-2">
-          <div className="flex rounded-xl p-0.5" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+{/* 搜索展开区：只在会话 tab 内展开，优雅通栏输入框 + 清空/取消 + 平滑高度动画 */}
+{tab === 'sessions' && (
+  <div className={`collapsible ${searchOpen ? 'open' : ''}`}>
+    <div>
+      <div className="flex items-center gap-2 px-4 pb-2 pt-2.5">
+        <div
+          className="flex flex-1 items-center gap-2 rounded-xl px-3 py-2"
+          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+        >
+          <span style={{ color: 'var(--ink-faint)' }}>
+            <Ic name="search" size={14} />
+          </span>
+          <input
+            ref={searchRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="搜索会话标题…"
+            className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+            style={{ color: 'var(--ink)' }}
+          />
+          {query && (
             <button
-              onClick={() => setGroupByProject(true)}
-              aria-pressed={groupByProject}
-              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition"
-              style={groupByProject ? { background: 'var(--bg-active)', color: 'var(--ink)' } : { color: 'var(--ink-faint)' }}
+              onClick={() => {
+                setQuery('');
+                searchRef.current?.focus();
+              }}
+              className="flex h-4 w-4 items-center justify-center rounded-full text-white active:scale-95"
+              style={{ background: 'var(--ink-faint)' }}
+              aria-label="清空"
             >
-              <Ic name="folder" size={13} />
-              按项目
+              <Ic name="x" size={10} />
             </button>
-            <button
-              onClick={() => setGroupByProject(false)}
-              aria-pressed={!groupByProject}
-              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition"
-              style={!groupByProject ? { background: 'var(--bg-active)', color: 'var(--ink)' } : { color: 'var(--ink-faint)' }}
-            >
-              <Ic name="list" size={13} />
-              平铺
-            </button>
-          </div>
-          <button
-            onClick={() => setSortOpen(true)}
-            aria-haspopup="dialog"
-            className="flex items-center gap-1 rounded-lg px-2 py-1.5 text-[11.5px]"
-            style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
-          >
-            <Ic name="sort" size={13} />
-            {SORT_OPTIONS.find((o) => o.key === sortKey)?.label}
-            <Ic name="chevD" size={11} />
-          </button>
+          )}
         </div>
-      )}
+        <button
+          onClick={() => {
+            setSearchOpen(false);
+            setQuery('');
+          }}
+          className="shrink-0 px-1 text-[13px] active:opacity-70"
+          style={{ color: 'var(--ink-soft)' }}
+        >
+          取消
+        </button>
+      </div>
+    </div>
+  </div>
+)}
 
-
-      {/* 内容区：key=tab 重挂播 view-enter（轻微上浮淡入）；手动切 tab 滚动位置
-          随分区重置，但离开首页再回来会恢复离开前的 tab 与滚动位置 */}
-      <div key={tab} ref={listRef} onScroll={handleHomeScroll} className="view-enter min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3">
+{/* 内容区：key=tab 重挂播 view-enter（轻微上浮淡入）；手动切 tab 滚动位置
+    随分区重置，但离开首页再回来会恢复离开前的 tab 与滚动位置 */}
+      <div
+        key={tab}
+        ref={listRef}
+        onScroll={handleHomeScroll}
+        className={`view-enter min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 pb-24 ${tab === 'sessions' && !sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
+      >
         {tab === 'sessions' &&
           (!sessionsLoaded ? (
             /* 连接建立中/列表未同步：品牌拉霸动效占位 —— 不能误报「暂无会话」 */
-            <div className="flex flex-col items-center gap-3 pt-14">
+            <div className="flex flex-col items-center justify-center gap-3">
               <div className="hero-in">
                 <BrandHero size={56} />
               </div>
@@ -582,30 +662,85 @@ export default function HomePage(): JSX.Element {
         {tab === 'usage' && <UsageStatsTab />}
       </div>
 
-      {/* 新建对话 FAB：金色 ✦ 星芒（品牌图形），仅 sessions tab；离场播 fab-out 后卸载 */}
-      {fab.mounted && (
-        <button
-          onClick={openCreate}
-          aria-label="新建对话"
-          className={`fixed bottom-14 right-4 z-30 flex h-14 w-14 items-center justify-center rounded-full text-white transition-transform duration-150 active:scale-90 ${fab.leaving ? 'fab-out' : 'fab-in'}`}
-          style={{
-            background: 'var(--accent)',
-            boxShadow: '0 6px 20px color-mix(in srgb, var(--accent) 32%, transparent)',
-            pointerEvents: fab.leaving ? 'none' : undefined,
-          }}
-        >
-          <svg width={24} height={24} viewBox="0 0 24 24" aria-hidden>
-            <g transform="translate(12 12)">
-              <path d={starPath(8.5)} fill="currentColor" />
-            </g>
-          </svg>
-        </button>
-      )}
+{/* 首页会话浮动中控坞：搜索 + 筛选 + ✦新建对话，一体式磨砂玻璃胶囊 */}
+{fab.mounted && (
+  <div
+    className={`fixed bottom-14 right-4 z-30 flex items-center rounded-full p-1 transition-transform duration-150 ${fab.leaving ? 'fab-out' : 'fab-in'}`}
+    style={{
+      background: 'color-mix(in srgb, var(--bg-panel) 92%, transparent)',
+      backdropFilter: 'blur(12px)',
+      WebkitBackdropFilter: 'blur(12px)',
+      border: '1px solid var(--line)',
+      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08)',
+      pointerEvents: fab.leaving ? 'none' : undefined,
+    }}
+  >
+    {/* 🔍 搜索按钮 */}
+    <button
+      onClick={toggleSearch}
+      aria-label="搜索会话"
+      aria-expanded={searchOpen}
+      className="flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
+      style={{
+        background: searchOpen ? 'var(--accent-soft)' : 'transparent',
+        color: searchOpen ? 'var(--accent)' : 'var(--ink-soft)',
+        transition: 'background-color 150ms ease, color 150ms ease',
+      }}
+    >
+      <Ic name="search" size={15} />
+    </button>
 
-      {/* 排序弹层：轻量底部卡片，选中即生效并关闭 */}
+    {/* 🎛️ 筛选/排序按钮 */}
+    <button
+      onClick={toggleSort}
+      aria-label="排序与视图"
+      aria-expanded={sortOpen}
+      className="relative flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
+      style={{
+        background: sortOpen || filterActive ? 'var(--accent-soft)' : 'transparent',
+        color: sortOpen || filterActive ? 'var(--accent)' : 'var(--ink-soft)',
+        transition: 'background-color 150ms ease, color 150ms ease',
+      }}
+    >
+      <Ic name="filter" size={15} />
+      {filterActive && (
+        <span
+          className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full ring-2 ring-[var(--bg-panel)]"
+          style={{ background: 'var(--accent)' }}
+        />
+      )}
+    </button>
+
+    {/* 极细垂直分隔线 */}
+    <div className="mx-1 h-4 w-[1px]" style={{ background: 'var(--line)' }} />
+
+    {/* ✦ 新建对话按钮：金色高光圆钮 */}
+    <button
+      onClick={openCreate}
+      aria-label="新建对话"
+      className="flex h-9 w-9 items-center justify-center rounded-full text-white transition-transform active:scale-90"
+      style={{
+        background: 'var(--accent)',
+        boxShadow: '0 2px 8px color-mix(in srgb, var(--accent) 36%, transparent)',
+      }}
+    >
+      <svg width={18} height={18} viewBox="0 0 24 24" aria-hidden>
+        <g transform="translate(12 12)">
+          <path d={starPath(7)} fill="currentColor" />
+        </g>
+      </svg>
+    </button>
+  </div>
+)}
+
+
+
+
+
+      {/* 排序/筛选弹层：点击右侧筛选图标弹出，复用桌面 FilterMenu 的轻量交互 */}
       <Sheet open={sortOpen} onClose={() => setSortOpen(false)}>
-        <div className="mb-1 px-1 text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-          排序会话
+        <div className="mb-2 text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+          排序与视图
         </div>
         <div className="space-y-0.5">
           {SORT_OPTIONS.map((opt) => {
@@ -613,10 +748,7 @@ export default function HomePage(): JSX.Element {
             return (
               <button
                 key={opt.key}
-                onClick={() => {
-                  setSortKey(opt.key);
-                  setSortOpen(false);
-                }}
+                onClick={() => setSortKey(opt.key)}
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[12.5px]"
                 style={{ background: active ? 'var(--accent-soft)' : 'transparent', color: active ? 'var(--accent)' : 'var(--ink)' }}
               >
@@ -626,11 +758,33 @@ export default function HomePage(): JSX.Element {
             );
           })}
         </div>
-        <div className="mt-2 px-1 text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
+        <div className="mb-1 mt-3 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+          视图
+        </div>
+        <div className="flex rounded-xl p-0.5" style={{ background: 'var(--bg-active)' }}>
+          <button
+            onClick={() => setGroupByProject(true)}
+            aria-pressed={groupByProject}
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium"
+            style={groupByProject ? { background: 'var(--bg-panel)', color: 'var(--ink)' } : { color: 'var(--ink-faint)' }}
+          >
+            <Ic name="folder" size={13} />
+            按项目
+          </button>
+          <button
+            onClick={() => setGroupByProject(false)}
+            aria-pressed={!groupByProject}
+            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium"
+            style={!groupByProject ? { background: 'var(--bg-panel)', color: 'var(--ink)' } : { color: 'var(--ink-faint)' }}
+          >
+            <Ic name="list" size={13} />
+            平铺
+          </button>
+        </div>
+        <div className="mt-2 text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
           分组视图下，项目组按组内最新会话顺排；平铺视图按当前排序直接排列。
         </div>
       </Sheet>
-
 
       {/* 新建对话（同桌面 NewSessionView：引擎分段选择器 → Chat/Project 卡 + 已有列表）——
           Sheet dock 贴底抽屉：遮罩淡入 + 整程滑入，关闭反向播放完才卸载 */}

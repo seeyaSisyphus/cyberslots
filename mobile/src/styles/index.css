@@ -26,6 +26,8 @@
   --brand-star: #a9832d;
   /* 流光高光端点（activity-text）：浅色取 ink-faint↔ink 中点柔波 —— 拷贝桌面 */
   --shimmer-hi: #55524a;
+  /* Claude 品牌珊瑚橙（Anthropic #D97757）— 浅色奶油底上压深一档提对比 */
+  --claude-brand: #c2592f;
 }
 
 [data-mode='dark'] {
@@ -51,6 +53,8 @@
   --brand-lo: #8f681e;
   --brand-star: #cea54b;
   --shimmer-hi: var(--ink);
+  /* Claude 珊瑚橙暗色档：深底上提亮增暖，保证放射星芒醒目且不刺眼 */
+  --claude-brand: #e0785a;
 }
 
 html,
@@ -664,19 +668,22 @@ body {
 
 /* ===== 等待发送队列（桌面 QueuePanel 同款动效）===== */
 
-/* 新消息加入等待队列时，行从上方滑入淡入 */
+/* 新消息加入等待队列时，行从上方滑入淡入并平滑展开 */
 .queue-row-in {
-  animation: queue-row-in 180ms ease-out;
+  animation: queue-row-in 220ms cubic-bezier(0.32, 0.72, 0, 1);
+  overflow: hidden;
 }
 
 @keyframes queue-row-in {
-  from {
+  0% {
     opacity: 0;
-    transform: translateY(-6px);
+    transform: translateY(-8px) scale(0.98);
+    max-height: 0;
   }
-  to {
+  100% {
     opacity: 1;
-    transform: none;
+    transform: translateY(0) scale(1);
+    max-height: 48px;
   }
 }
 
@@ -694,20 +701,31 @@ body {
   }
 }
 
-/* 单条消息移除时先淡出上收，170ms 后由 React 卸载（快照续显，避免硬切） */
+/* 单条消息移除时优雅淡出并平滑收起高度，200ms 后由 React 卸载（快照续显，丝滑过渡） */
 .queue-row-out {
-  animation: queue-row-out 170ms ease-in forwards;
+  animation: queue-row-out 200ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
   pointer-events: none;
+  overflow: hidden;
 }
 
 @keyframes queue-row-out {
-  from {
+  0% {
     opacity: 1;
-    transform: none;
+    transform: translateY(0) scale(1);
+    max-height: 48px;
   }
-  to {
+  40% {
     opacity: 0;
-    transform: translateY(-4px);
+    transform: translateY(-4px) scale(0.97);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin-top: 0;
+    margin-bottom: 0;
   }
 }
 
@@ -715,20 +733,22 @@ body {
 @keyframes rail-up {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(8px) scale(0.98);
   }
   to {
     opacity: 1;
-    transform: none;
+    transform: translateY(0) scale(1);
   }
 }
 
 .rail-in {
   animation: rail-up 220ms cubic-bezier(0.32, 0.72, 0, 1);
+  transform-origin: bottom center;
 }
 
 .rail-out {
-  animation: rail-up 170ms ease-in reverse both;
+  animation: rail-up 180ms ease-in reverse both;
+  transform-origin: bottom center;
   pointer-events: none;
 }
 

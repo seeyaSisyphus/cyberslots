@@ -13,13 +13,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { RemoteMessage } from '../rpc/protocol';
 import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
-import { fmtDuration, fmtElapsed, fmtK, toolLabel } from './turnFold';
+import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
 
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' | 'chevD' | 'chevR' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort'; size?: number }): JSX.Element {
+export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter'; size?: number }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     clock: (
       <>
@@ -33,7 +33,49 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' 
         <path d="m20 20-3.5-3.5" />
       </>
     ),
+    // lucide Telescope 同路径（探索/搜索工具组图标）
+    telescope: (
+      <>
+        <path d="m10.065 12.493-6.18 1.318a.934.934 0 0 1-1.108-.702l-.537-2.15a1.07 1.07 0 0 1 .691-1.265l13.504-4.44" />
+        <path d="m13.56 11.747 4.332-.924" />
+        <path d="m16 21-3.105-6.21" />
+        <path d="M16.485 5.94a2 2 0 0 1 1.455-2.425l1.09-.272a1 1 0 0 1 1.212.727l1.515 6.06a1 1 0 0 1-.727 1.213l-1.09.272a2 2 0 0 1-2.425-1.455z" />
+        <path d="m6.158 8.633 1.114 4.456" />
+        <path d="m8 21 3.105-6.21" />
+        <circle cx="12" cy="13" r="2" />
+      </>
+    ),
+    // lucide TerminalSquare (SquareTerminal) 同路径
+    terminalSquare: (
+      <>
+        <path d="m7 11 2-2-2-2" />
+        <path d="M11 13h4" />
+        <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+      </>
+    ),
+    // lucide MessageCircleQuestion 同路径
+    messageCircleQuestion: (
+      <>
+        <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+        <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+        <path d="M12 17h.01" />
+      </>
+    ),
     terminal: <path d="m4 17 6-5-6-5M12 19h8" />,
+    // lucide Brain 同路径
+    brain: (
+      <>
+        <path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z" />
+        <path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z" />
+        <path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4" />
+        <path d="M17.599 6.5a3 3 0 0 0 .399-1.375" />
+        <path d="M6.003 5.125A3 3 0 0 0 6.401 6.5" />
+        <path d="M3.477 10.896a4 4 0 0 1 .585-.396" />
+        <path d="M19.938 10.5a4 4 0 0 1 .585.396" />
+        <path d="M6 18a4 4 0 0 1-1.967-.516" />
+        <path d="M19.967 17.484A4 4 0 0 1 18 18" />
+      </>
+    ),
     chevD: <path d="m6 9 6 6 6-6" />,
     chevR: <path d="m9 6 6 6-6 6" />,
     // lucide Folder 同路径
@@ -43,6 +85,9 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' 
     // lucide List / ArrowUpDown 同路径
     list: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
     sort: <path d="m3 16 4 4 4-4M7 20V4M21 8l-4-4-4 4M17 4v16" />,
+    // lucide Filter 同路径（漏斗）
+    filter: <path d="M22 3H2l8 9.46V19l4 2v-8.54Z" />,
+
     // lucide Copy / ClipboardCheck / Check / Info / ArrowUp / Square 同路径
     //（手机字体缺字形，禁用 Unicode 字符当图标）
     copy: (
@@ -80,6 +125,23 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' 
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
       {paths[name]}
     </svg>
+  );
+}
+
+/** 单行左侧对齐图标插槽（14px 定宽定高 + 居中对齐，让 13px 图标、12px/13px spinner 与 3px 竖刻度在同一垂线上对齐）。 */
+export function RowIconSlot({
+  children,
+  className = '',
+  style,
+}: {
+  children: React.ReactNode;
+  className?: string;
+  style?: React.CSSProperties;
+}): JSX.Element {
+  return (
+    <span className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center ${className}`} style={style}>
+      {children}
+    </span>
   );
 }
 
@@ -134,10 +196,10 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
 
   return (
     <div>
-      <button onClick={() => setUserOpen(!open)} className="flex items-center gap-1.5 py-0.5 text-left text-[13px]">
-        <span className="shrink-0 self-center" style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
-          ✻
-        </span>
+      <button onClick={() => setUserOpen(!open)} className="flex items-center gap-2 py-0.5 text-left text-[13px]">
+        <RowIconSlot style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
+          <Ic name="brain" size={13} />
+        </RowIconSlot>
         {streaming ? (
           <span className="activity-text font-medium" data-text="Thinking">
             Thinking
@@ -154,7 +216,7 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
       <Collapsible open={open && !!text}>
         <div
           ref={bodyRef}
-          className={`ml-[5px] mt-1.5 whitespace-pre-wrap border-l-2 pl-3.5 text-[13px] leading-6 ${
+          className={`ml-[6px] mt-1.5 whitespace-pre-wrap border-l-2 pl-3.5 text-[13px] leading-6 ${
             streaming ? 'max-h-[192px] overflow-hidden' : 'max-h-72 overflow-y-auto'
           }`}
           style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
@@ -176,10 +238,12 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
   const { verb, object } = toolLabel(msg);
   return (
     <div className={`flex items-baseline gap-2 text-left ${inWindow ? '' : 'py-0.5'}`} style={{ minHeight: 20 }}>
-      <span
-        className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${active ? 'tool-tick-run' : ''}`}
-        style={{ background: failed ? 'var(--err)' : active ? 'var(--accent)' : 'var(--ink-faint)', opacity: active || failed ? 1 : 0.5 }}
-      />
+      <RowIconSlot>
+        <span
+          className={`h-[11px] w-[3px] rounded-full ${active ? 'tool-tick-run' : ''}`}
+          style={{ background: failed ? 'var(--err)' : active ? 'var(--accent)' : 'var(--ink-faint)', opacity: active || failed ? 1 : 0.5 }}
+        />
+      </RowIconSlot>
       <span className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}>
         {verb}
       </span>
@@ -233,14 +297,16 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
         className={`flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
-        {active ? (
-          <BrandSpinner size={12} />
-        ) : (
-          <span
-            className="h-[11px] w-[3px] shrink-0 self-center rounded-full"
-            style={{ background: failed ? 'var(--err)' : 'var(--ink-faint)', opacity: failed ? 1 : 0.5 }}
-          />
-        )}
+        <RowIconSlot>
+          {active ? (
+            <BrandSpinner size={12} />
+          ) : (
+            <span
+              className="h-[11px] w-[3px] rounded-full"
+              style={{ background: failed ? 'var(--err)' : 'var(--ink-faint)', opacity: failed ? 1 : 0.5 }}
+            />
+          )}
+        </RowIconSlot>
         <span
           className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`}
           data-text={verb}
@@ -276,7 +342,7 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </button>
       <Collapsible open={open && !!detail}>
         <pre
-          className="ml-[3px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3 font-mono text-[11.5px] leading-5"
+          className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3 font-mono text-[11.5px] leading-5"
           style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
         >
           {detail}
@@ -310,7 +376,7 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${out ? '' : 'cursor-default'}`}
       >
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
-          <Ic name="terminal" size={13} />
+          <Ic name="terminalSquare" size={13} />
         </span>
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
           {msg.title}
@@ -363,9 +429,9 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 export function PermissionWaitRow({ title, onOpen }: { title: string; onOpen: () => void }): JSX.Element {
   return (
     <button onClick={onOpen} className="flex w-full items-baseline gap-2 text-left" style={{ minHeight: 20 }}>
-      <span className="flex shrink-0 self-center">
+      <RowIconSlot>
         <BrandSpinner size={12} color="var(--warn)" />
-      </span>
+      </RowIconSlot>
       <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Waiting for approval">
         Waiting for approval
       </span>
@@ -395,7 +461,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
         style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
       >
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
-          <Ic name="info" size={13} />
+          <Ic name="messageCircleQuestion" size={13} />
         </span>
         <span className="text-[13px] font-medium" style={{ color: 'var(--ink-soft)' }}>
           模型提问
@@ -449,11 +515,13 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
   const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDuration(msg.durationMs)}` : ''}`;
   return (
     <>
-      <button onClick={() => hasText && onToggle()} className={`flex w-full items-center gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ height: 20 }}>
-        <span
-          className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'tool-tick-run' : ''}`}
-          style={{ background: running ? 'var(--accent)' : 'var(--ink-faint)', opacity: running ? 1 : 0.5 }}
-        />
+      <button onClick={() => hasText && onToggle()} className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ minHeight: 20 }}>
+        <RowIconSlot>
+          <span
+            className={`h-[11px] w-[3px] rounded-full ${running ? 'tool-tick-run' : ''}`}
+            style={{ background: running ? 'var(--accent)' : 'var(--ink-faint)', opacity: running ? 1 : 0.5 }}
+          />
+        </RowIconSlot>
         <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: running ? undefined : 'var(--ink-soft)' }}>
           {verb}
         </span>
@@ -477,7 +545,7 @@ function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }):
   return (
     <div
       ref={ref}
-      className="ml-[5px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 pl-3.5 text-[12.5px] leading-6"
+      className="ml-[6px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 pl-3.5 text-[12.5px] leading-6"
       style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
     >
       {text}
@@ -534,7 +602,9 @@ function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
   return (
     <div className="text-[13px]">
       <div className="flex items-center gap-2" style={{ height: 22 }}>
-        <BrandSpinner size={14} />
+        <RowIconSlot>
+          <BrandSpinner size={13} />
+        </RowIconSlot>
         <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={group.gkind === 'shell' ? 'Running' : 'Exploring'}>
           {group.gkind === 'shell' ? 'Running' : 'Exploring'}
         </span>
@@ -577,8 +647,10 @@ function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | '
   const [open, setOpen] = useState(false);
   return (
     <div className="text-[13px]">
-      <button onClick={() => setOpen(!open)} className="flex items-center gap-1.5 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
-        <Ic name={gkind === 'shell' ? 'terminal' : 'search'} size={13} />
+      <button onClick={() => setOpen(!open)} className="flex items-center gap-2 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
+        <RowIconSlot>
+          <Ic name={gkind === 'shell' ? 'terminalSquare' : 'telescope'} size={13} />
+        </RowIconSlot>
         <span className="truncate">{summary}</span>
         {failed > 0 && (
           <span className="shrink-0 text-[11.5px]" style={{ color: 'var(--err)' }}>
@@ -590,7 +662,7 @@ function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | '
         </span>
       </button>
       <Collapsible open={open}>
-        <div className="ml-[5px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+          <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
           {entries.map((e) =>
             e.kind === 'thinking' ? <ThinkingBlock key={e.id} msg={e} /> : <ToolStandalone key={e.id} msg={e} />,
           )}
@@ -608,8 +680,10 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
   const [open, setOpen] = useState(false);
   return (
     <div>
-      <button onClick={() => setOpen(!open)} className="flex items-center gap-1.5 py-0.5 text-left text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-        <Ic name="clock" size={13} />
+      <button onClick={() => setOpen(!open)} className="flex items-center gap-2 py-0.5 text-left text-[13px]" style={{ color: 'var(--ink-faint)' }}>
+        <RowIconSlot>
+          <Ic name="clock" size={13} />
+        </RowIconSlot>
         <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDuration(durationMs)}` : ''}</span>
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
           <Ic name={open ? 'chevD' : 'chevR'} size={12} />
@@ -679,10 +753,9 @@ export function TurnStats({
 
   return (
     <div className="-my-1 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-      {/* 单行口径（同桌面）：按钮 + 统计永远同一行 —— flex-wrap 会把整段统计
-          （单个 span）在数字偏长时整体折到下一行；改为不换行 + 统计段
-          min-w-0 truncate 收缩省略。信息卡挂在行外层下方，不参与单行布局。 */}
-      <div className="flex items-center gap-x-1">
+      {/* 移动端自适应口径：统计按「单项」拆成 nowrap 小块，允许在分隔符处换行，
+          不用 truncate 裁掉右侧用时；间距用紧凑的 gap 控制。信息卡挂在行外层下方。 */}
+      <div className="flex flex-wrap items-center gap-x-[2px] gap-y-0.5">
         {!!conclusionText && (
           <button onClick={() => void copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: copied === 'conclusion' ? 'var(--ok)' : undefined }} aria-label="复制结论">
             <Ic name={copied === 'conclusion' ? 'check' : 'clipCheck'} size={11} />
@@ -696,7 +769,12 @@ export function TurnStats({
         <button onClick={() => setInfoOpen((v) => !v)} className="shrink-0 rounded p-1" aria-label="回答信息">
           <Ic name="info" size={11} />
         </button>
-        {parts.length > 0 && <span className="min-w-0 flex-1 truncate">{parts.join(' · ')}</span>}
+        {parts.map((part, i) => (
+          <span key={i} className="flex items-center whitespace-nowrap">
+            <span>{part}</span>
+            {i < parts.length - 1 && <span className="mx-px shrink-0 opacity-60">·</span>}
+          </span>
+        ))}
       </div>
       {infoOpen && (
         <div className="mt-1 w-full rounded-xl px-3 py-2 font-sans text-[11.5px] leading-5" style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}>
@@ -736,6 +814,7 @@ export function useTurnTexts(messages: RemoteMessage[]): Map<number, string[]> {
     const map = new Map<number, string[]>();
     for (const m of messages) {
       if (m.kind !== 'text') continue;
+        if (isFenceOnlyText(m.text)) continue;
       const list = map.get(m.turnId) ?? [];
       list.push(m.text);
       map.set(m.turnId, list);

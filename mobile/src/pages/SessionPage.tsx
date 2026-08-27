@@ -9,12 +9,13 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArrowUp, ChevronRight, GripVertical, Paperclip, Pencil, Trash2 } from 'lucide-react';
 
-import type { RemoteMessage, RemoteQueuedItem, RemoteUserAttachment, SafeSessionMeta, SessionLocateResult, SessionRuntimeView } from '../rpc/protocol';
+import type { RemoteMessage, RemoteQueuedItem, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage, type QueuedMessage } from '../store/remoteStore';
 import { MessageBubble } from '../components/MessageBubble';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
+import { ConnIndicator } from '../components/ConnIndicator';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
@@ -25,7 +26,9 @@ import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItem, ty
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
+import { SlashSheet } from '../components/SlashSheet';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
 
@@ -39,6 +42,11 @@ const FIRST_PAINT_BACKFILL_CHUNK = 120;
 const FIRST_PAINT_BACKFILL_MAX = 3;
 /** 尾部刷新窗口：turnEnded / invalidate / 发送对账都只刷这个窗口，不冲掉已前插历史。 */
 const REFRESH_TAIL = 140;
+/** 超时兜底队列项的历史对账窗口：session.send 超时 15s，桌面若已接单，
+ *  user 消息 createdAt 最多早于兜底项约 15s；留 20s 下限与 120s 上限吸收
+ *  事件调度与双端钟差。 */
+const TIMEOUT_FALLBACK_MATCH_BEFORE_MS = 20_000;
+const TIMEOUT_FALLBACK_MATCH_AFTER_MS = 120_000;
 /** 历史前插分页大小。 */
 const OLDER_CHUNK = 150;
 /** 首屏渲染后再开始后台续载，留出滚动位置恢复/键盘避让的稳定时间。 */
@@ -131,6 +139,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 文字草稿持久化；图片草稿按会话留在 store —— 切换对话再切回不丢。
   const input = draft;
   const setInput = (v: string): void => setDraft(sessionId, v);
+  // ── 斜线命令菜单（桌面 Composer.slashOpen 同触发条件）──
+  const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
+  const slashQuery = /^\/[^\s]*$/.test(input) ? input.slice(1) : null;
+  const slashOpen = slashQuery !== null && slashDismissed !== input;
   const images = draftImages ?? [];
   const setImages = useCallback(
     (update: Parameters<typeof setDraftImages>[1]): void => {
@@ -195,6 +207,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const moreMenu = useEnterLeave(showMore, 160);
   const titleMenu = useEnterLeave(showTitleMenu, 160);
   const engineMenu = useEnterLeave(showEnginePicker, 160);
+  // ── 系统返回键拦截：对话内任何弹层打开时，back 只关弹层不退出对话 ──
+  useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
+  useBackIntercept(showTitleMenu, () => setShowTitleMenu(false), { modal: 'title-menu' });
+  useBackIntercept(showEnginePicker, () => setShowEnginePicker(false), { modal: 'engine-picker' });
+  useBackIntercept(showRename, () => setShowRename(false), { modal: 'rename' });
+  useBackIntercept(showFiles, () => setShowFiles(false), { modal: 'workspace-files' });
+  useBackIntercept(showWs, () => setShowWs(false), { modal: 'workspace' });
+  useBackIntercept(slashOpen, () => setSlashDismissed(input), { modal: 'slash' });
   // ── 审批/提问弹窗卡 ──
   // approvals 双源（approval.list 快照 + approval.new/resolved 推送）过滤本
   // 会话，按时间取队首；新 requestId 首次出现自动弹出（引擎阻塞等待中，同
@@ -210,6 +230,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const currentApproval =
     sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
   const [showApproval, setShowApproval] = useState(false);
+  useBackIntercept(showApproval && !!currentApproval, () => setShowApproval(false), { modal: 'approval' });
   const seenApprovalIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     const head = sessionApprovals[0];
@@ -289,7 +310,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             next.delete(id);
             return next;
           });
-        }, 170);
+        }, 200);
         leaveTimersRef.current.set(id, timer);
       }
     }
@@ -330,8 +351,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     if (queued.length > prevQueueLenRef.current) setQueueBump((n) => n + 1);
     prevQueueLenRef.current = queued.length;
   }, [queued.length]);
-  const nonceRef = useRef<string | null>(null);
-  const nonceKeyRef = useRef<string>('');
+  /** 正在对账/补发的本机队首 id：超时兜底项补发前是异步对账，需防 busy 多次翻转时重复派发同一项。 */
+  const localDispatchInFlightRef = useRef<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -625,10 +646,26 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           }),
         );
         // 已委托桌面的排队镜像：历史里出现即撤（桌面已派发，无需再镜像）。
-        const syncedItems = useRemoteStore.getState().queues[sessionId]?.filter((q) => q.synced) ?? [];
-        for (const item of syncedItems) {
-          if (r.items.some((m) => m.kind === 'user' && m.text === item.text && m.createdAt >= item.createdAt - 60_000)) {
-            removeQueued(sessionId, item.id);
+        // 超时兜底项（retryNonce）：历史里出现同文本且时间窗吻合，说明当时
+        // 桌面其实已接单，同样撤掉本机项，避免派发成功后等待队列残留重复行。
+        const queuedItems = useRemoteStore.getState().queues[sessionId] ?? [];
+        for (const item of queuedItems) {
+          const userMatch = (m: RemoteMessage): boolean => m.kind === 'user' && m.text === item.text;
+          if (item.synced) {
+            if (r.items.some((m) => userMatch(m) && m.createdAt >= item.createdAt - 60_000)) {
+              removeQueued(sessionId, item.id);
+            }
+          } else if (item.retryNonce) {
+            if (
+              r.items.some(
+                (m) =>
+                  userMatch(m) &&
+                  m.createdAt >= item.createdAt - TIMEOUT_FALLBACK_MATCH_BEFORE_MS &&
+                  m.createdAt <= item.createdAt + TIMEOUT_FALLBACK_MATCH_AFTER_MS,
+              )
+            ) {
+              removeQueued(sessionId, item.id);
+            }
           }
         }
         return expectId == null;
@@ -883,10 +920,22 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     setForkingEngine(engineId);
     showToast(`正在分叉到 ${ENGINE_DISPLAY[engineId] ?? engineId}…`);
     try {
-      const r = await client.call<{ newSessionId: string }>('session.forkToEngine', { sessionId, engineId }, 120_000);
+      const r = await client.call<SessionForkResult>('session.forkToEngine', { sessionId, engineId }, 120_000);
       setShowEnginePicker(false);
-      showToast('已创建新会话');
-      location.hash = `#session/${r.newSessionId}`;
+      // 新桌面直接回传会话投影：原地换引擎（空白会话）时先更新本机会话头，
+      // 再主动拉一次 runtime，避免继续显示旧引擎的模型/思考深度。
+      if (r.session) useRemoteStore.getState().upsertSession(r.session);
+      const inPlace = r.inPlace === true || r.newSessionId === sessionId;
+      if (inPlace) {
+        showToast('已切换引擎');
+        void loadRuntime(sessionId)
+          .then((v) => setRuntime(sessionId, v))
+          .catch(() => undefined);
+        void refreshSessions();
+      } else {
+        showToast('已创建新会话');
+        location.hash = `#session/${r.newSessionId}`;
+      }
     } catch {
       showToast('分叉失败');
     } finally {
@@ -939,7 +988,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     async (ids: string[]): Promise<void> => {
       const missing = ids
         .filter((id) => !userImages[id]?.length && !previews[id]?.length && !userImageFetchingRef.current.has(id) && !userImageMissedRef.current.has(id))
-        .slice(0, 6);
+        ;
       if (missing.length === 0) return;
       for (const id of missing) userImageFetchingRef.current.add(id);
       try {
@@ -1054,22 +1103,21 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   };
 
   /** 实际投递：乐观上屏 → session.send（即时返回）→ 对账阶梯。
-   *  返回 {ok, code}：code 供调用方决定转排队/恢复输入。
+   *  返回 {ok, code, nonce}：code 供调用方决定转排队/恢复输入；nonce 供
+   *  超时兜底队列复用，服务端按 deviceId|sessionId|nonce 去重。
    *  previews：本机待发图片的 object URL（乐观气泡内联预览；队列出队无本地预览）。 */
   const doSend = async (
     text: string,
     imgs?: { mime: string; dataBase64: string }[],
     previews?: string[],
     optimistic = true,
-  ): Promise<{ ok: boolean; code?: number }> => {
+    nonceOverride?: string,
+  ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
-    // 同文本+同图数超时重试复用同一 nonce；否则换新。
-    const nonceKey = `${text}|${imgs?.length ?? 0}`;
-    if (nonceRef.current == null || nonceKeyRef.current !== nonceKey) {
-      nonceRef.current = crypto.randomUUID();
-      nonceKeyRef.current = nonceKey;
-    }
-    const nonce = nonceRef.current;
+    // 每次新的发送都生成新 nonce；nonceOverride 仅用于「不确定是否送达」的
+    // 超时重试复用原 nonce。旧实现按 text|图数 复用 nonce，会让连续发送的
+    // 同文本消息命中服务端 120s 去重，第二条被静默吞掉。
+    const nonce = nonceOverride ?? crypto.randomUUID();
     setSending(true);
     const attachments: RemoteUserAttachment[] | undefined = imgs?.length
       ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
@@ -1106,7 +1154,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (previews?.length) setPreviews((pv) => ({ ...pv, [expectId]: previews }));
       }
       void refetchLadder(expectId);
-      return { ok: true };
+      return { ok: true, nonce };
     } catch (err) {
       setPending((p) => p.filter((x) => x.id !== localId)); // 失败撤下气泡
       setPreviews((pv) => {
@@ -1119,40 +1167,57 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       if (code === 4003) showToast('会话已关闭');
       else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) showToast('图片过大或格式不支持');
       else if (code !== 4009) showToast('发送失败，请重试'); // 4009 由调用方转排队
-      return { ok: false, code };
+      return { ok: false, code, nonce };
     } finally {
       setSending(false);
     }
   };
 
-  /** 本机排队入列（RPC 委托失败/直发撞忙的兜底；持久化，刷新不丢）。 */
-  const enqueueLocal = (text: string, imgs?: { mime: string; dataBase64: string }[]): void => {
+  /** 本机排队入列（RPC 委托失败/直发撞忙的兜底；持久化，刷新不丢）。
+   *  fallback 只用于「不确定是否送达」的超时兜底：retryNonce 供补发时复用，
+   *  fallbackForClientId 供桌面快照确认原委托已入队时撤销本机兜底。 */
+  const enqueueLocal = (
+    text: string,
+    imgs?: { mime: string; dataBase64: string }[],
+    fallback?: { retryNonce?: string; fallbackForClientId?: string },
+  ): void => {
     enqueueTo(sessionId, {
       id: crypto.randomUUID(),
       text,
       createdAt: Date.now(),
       imageCount: imgs?.length || undefined,
       imageDatas: imgs?.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+      retryNonce: fallback?.retryNonce,
+      fallbackForClientId: fallback?.fallbackForClientId,
     });
     setQueueExpanded(true);
   };
 
-  /** 空闲直发路径：撞忙（4009 竞态）/ 断连或超时（-32000，nonce 去重保证
-   *  即使服务端已接单也不会重复投递）→ 自动转本机排队；其余失败回填输入。 */
+  /** 空闲直发路径：撞忙（4009 竞态）→ 本机排队；断连或超时（-32000/非 RpcError）
+   *  → 带着原 nonce 入本机兜底队列，补发前先与历史对账，桌面已接单则不再重发。 */
   const sendDirect = async (text: string, opts?: { quiet?: boolean }): Promise<void> => {
     const imgs = images;
     setImages([]);
     setInput('');
     const r = await doSend(text, imgs, imgs.map((im) => im.previewUrl), opts?.quiet);
     if (!r.ok) {
-      if (r.code === 4009 || r.code === -32000 || r.code === undefined) {
+      if (r.code === 4009) {
         enqueueLocal(text, imgs);
-        showToast(r.code === 4009 ? '会话正忙 · 已加入队列' : '连接不稳定 · 已加入队列');
+        showToast('会话正忙 · 已加入队列');
+      } else if (r.code === -32000 || r.code === undefined) {
+        enqueueLocal(text, imgs, { retryNonce: r.nonce });
+        showToast('连接不稳定 · 已加入队列');
       } else {
         setInput(text); // 失败恢复输入框与图片
         setImages(imgs);
       }
     }
+  };
+  /** 斜线候选选中：把输入替换为 `/name `（尾部空格使触发条件失效，菜单自然关闭）。 */
+  const acceptSlash = (name: string): void => {
+    setInput(`/${name} `);
+    setSlashDismissed(null);
+    inputRef.current?.focus();
   };
 
   /** 发送入口：空闲/starting 直接投递（starting 由桌面 prompt 等待引擎就绪）；
@@ -1211,9 +1276,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           setImages(imgs);
           showToast('会话正在回退，请稍候再试');
         } else {
-          // 老桌面无 session.enqueue（-32601）/ 超时 / 网络失败 → 本机队列兜底
-          //（持久化，刷新/重开不丢；回合结束由手机端派发）
-          enqueueLocal(text, imgs);
+          // 老桌面无 session.enqueue（-32601）等确定性失败 → 本机队列兜底。
+          // 超时/连接错误（-32000/非 RpcError）桌面可能已接单：兜底项关联
+          // 原 clientId，后续桌面快照一旦包含它即撤掉本机项，避免重复行。
+          const uncertain = code === -32000 || code === undefined;
+          enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined);
           showToast('已加入本机队列 · 回合结束自动发送');
         }
       } finally {
@@ -1225,6 +1292,55 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   };
 
   // 本地派发只处理未委托的条目：synced 项归桌面所有（桌面回合结束自动派发）。
+  // 带 retryNonce 的超时兜底项在发送前先与历史对账：如果消息已经落盘，说明
+  // 当时桌面其实接单了，直接撤单即可，不再用同 nonce/新 nonce 补发。
+  const stillQueued = (id: string): boolean =>
+    useRemoteStore.getState().queues[sessionId]?.some((q) => q.id === id) ?? false;
+  const clearLocalDispatchInFlight = (id: string): void => {
+    if (localDispatchInFlightRef.current === id) localDispatchInFlightRef.current = null;
+  };
+  const dispatchLocalQueued = (head: QueuedMessage): void => {
+    if (localDispatchInFlightRef.current === head.id) return;
+    localDispatchInFlightRef.current = head.id;
+    const sendHead = (): void => {
+      if (!stillQueued(head.id)) {
+        clearLocalDispatchInFlight(head.id);
+        return;
+      }
+      removeQueued(sessionId, head.id);
+      clearLocalDispatchInFlight(head.id);
+      void doSend(head.text, head.imageDatas, undefined, true, head.retryNonce).then((r) => {
+        if (!r.ok) {
+          enqueueTo(sessionId, head); // 失败/仍忙：回插队首，等下一轮
+          if (r.code !== 4009) showToast('队首发送失败，稍后重试');
+        }
+      });
+    };
+    if (!head.retryNonce) {
+      sendHead();
+      return;
+    }
+    // 先对账再补发：refetch 内部会按文本+时间窗撤掉已落盘的超时兜底项；
+    // 最多试 3 轮，确认历史里没有才允许真正发出。
+    void (async () => {
+      try {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 700));
+          if (!stillQueued(head.id)) return;
+          const ok = await refetch(undefined);
+          if (!stillQueued(head.id)) return; // refetch 对账时已撤单
+          if (ok) {
+            sendHead();
+            return;
+          }
+        }
+        sendHead(); // 对账始终失败：仍按原 nonce 补发，交由服务端 nonce 去重兜底
+      } finally {
+        clearLocalDispatchInFlight(head.id);
+      }
+    })();
+  };
+
   // 用户刚点过停止 → 跳过一次自动派发（同桌面语义），标记消费即清。
   const prevBusyRef = useRef(busy);
   useEffect(() => {
@@ -1237,13 +1353,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     const head = queue?.[0];
     if (!head || head.synced) return;
-    removeQueued(sessionId, head.id);
-    void doSend(head.text, head.imageDatas).then((r) => {
-      if (!r.ok) {
-        enqueueTo(sessionId, head); // 失败/仍忙：回插队首，等下一轮
-        if (r.code !== 4009) showToast('队首发送失败，稍后重试');
-      }
-    });
+    dispatchLocalQueued(head);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, connState]);
 
@@ -1342,7 +1452,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       if (err instanceof RpcError && err.code === 4005) {
         // 本机项 steer 时桌面刚好空闲：与桌面 steerQueued 同语义，直接发送。
         removeQueued(sessionId, q.id);
-        void doSend(q.text, q.imageDatas).then((r) => {
+        void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce).then((r) => {
           if (!r.ok) enqueueTo(sessionId, q);
         });
         showToast('会话空闲 · 已直接发送');
@@ -1578,8 +1688,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 列表尚未加载（F5 直达 / 重连中）：不能据此判定「已删除」。
   if (!sessionsLoaded) {
     return (
-      <div className="view-enter flex h-full flex-col items-center justify-center gap-3" style={{ color: 'var(--ink-faint)' }}>
-        <BrandSpinner size={16} />
+      <div className="view-enter flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
+        <BrandSpinner size={32} />
         <span className="text-[12px]">{connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}</span>
       </div>
     );
@@ -1587,7 +1697,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
   if (!session) {
     return (
-      <div key={missingGraceOver ? 'gone' : 'sync'} className="view-enter flex h-full flex-col items-center justify-center gap-3" style={{ color: 'var(--ink-faint)' }}>
+      <div key={missingGraceOver ? 'gone' : 'sync'} className="view-enter flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
         {missingGraceOver ? (
           <>
             <span className="text-[13px]">{missingNote ?? '会话已删除'}</span>
@@ -1597,7 +1707,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           </>
         ) : (
           <>
-            <BrandSpinner size={16} />
+            <BrandSpinner size={32} />
             <span className="text-[12px]">正在同步会话…</span>
           </>
         )}
@@ -1667,7 +1777,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           不再连锁触发浏览器下拉刷新） */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
         <div ref={listRef} onScroll={onListScroll} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 py-3">
-          <div ref={contentRef} className="space-y-2">
+          <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderMessages(msgWindow) && (
               <div key={loadingOlder ? 'history-loading' : 'history-more'} className="history-loader-in flex justify-center py-1">
                 {/* 点击 + 上滑双通道：首屏不满一屏时无滚动，点击是唯一入口。
@@ -1697,7 +1807,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 /* 空会话（首次拉取已完成）：品牌拉霸仪式 + 引导开聊（同桌面 chatFirstMessage
                     语义），不显示 spinner —— 否则新会话会永远停在「正在加载」。
                     hero-in 错峰入场：机器先落位，文案随后上浮。 */
-                <div className="flex min-h-[320px] flex-col items-center justify-center gap-4 py-8">
+                <div className="flex flex-col items-center justify-center gap-4 py-8">
                   <div className="hero-in">
                     <BrandHero size={64} />
                   </div>
@@ -1711,8 +1821,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   </div>
                 </div>
               ) : (
-                <div className="flex items-center justify-center gap-2 pt-12 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                  <BrandSpinner size={13} /> 正在加载…
+                <div className="flex flex-col items-center justify-center gap-2 py-8 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                  <BrandSpinner size={32} />
+                  <span>正在加载…</span>
                 </div>
               )
             ) : (
@@ -1740,7 +1851,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                     {enqueuing ? '排队中…' : '派发中…'}
                   </span>
                 </div>
-              ) : busy ? (
+              ) : turnBusy ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
                   <BrandSpinner size={14} />
                   <span className="activity-text font-medium" data-text="Working…">
@@ -1756,13 +1867,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
-      <div className="shrink-0 px-4 pb-5 pt-1">
+      <div className="shrink-0 px-4 pb-1.5 pt-1">
         {/* 等待发送队列：桌面 TopRails 同款 —— 贴输入卡上方、比输入卡略窄的
             窄行条卡；rail-in/out 整卡进离场，collapsible 展开/折叠，行入场
             queue-row-in、单条移除 queue-row-out，新消息头部 queue-bump。 */}
         {queueVis.mounted && (
           <div
-            className={`mx-1 -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving ? 'rail-out' : 'rail-in'}`}
+            className={`mx-3 -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid var(--line)',
               borderBottom: 'none',
@@ -1772,9 +1883,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           >
             {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
                 key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
-            <div key={queueBump} className="queue-bump flex items-center gap-2 px-3 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-              <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-                <ChevronRight size={12} className={`shrink-0 transition-transform ${queueExpanded ? 'rotate-90' : ''}`} />
+            <div key={queueBump} className="queue-bump flex items-center px-3 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+              <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                  <ChevronRight size={12} className={`shrink-0 transition-transform ${queueExpanded ? 'rotate-90' : ''}`} />
+                </span>
                 <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
                   等待发送 {shownQueue.length}
                 </span>
@@ -1804,7 +1917,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                       >
                         <button
                           onTouchStart={(e) => onGripTouchStart(e, i)}
-                          className="shrink-0 cursor-grab self-center rounded p-0.5 active:opacity-60"
+                          className="flex h-5 w-5 shrink-0 cursor-grab items-center justify-center self-center rounded active:opacity-60"
                           style={{ color: 'var(--ink-faint)', touchAction: 'none' }}
                           aria-label="拖动排序"
                         >
@@ -1884,6 +1997,16 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           </div>
         )}
         <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+        {/* 斜线命令菜单 — 贴输入卡正上方（与桌面 SlashMenu 同款位置）*/}
+        {slashOpen && (
+          <SlashSheet
+            sessionId={sessionId}
+            query={slashQuery}
+            starting={session.status === 'starting'}
+            onPick={acceptSlash}
+            onDismiss={() => setSlashDismissed(input)}
+          />
+        )}
         <div
           className="rounded-2xl shadow-sm transition"
           style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
@@ -1975,6 +2098,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               </button>
             )}
           </div>
+        </div>
+        {/* 输入框下方细小延迟与连接状态指示 */}
+        <div className="mt-1 flex items-center justify-center">
+          <ConnIndicator compact />
         </div>
       </div>
 

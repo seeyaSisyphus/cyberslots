@@ -198,8 +198,8 @@ export default function UsageStatsTab(): JSX.Element {
               className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
               style={chipCls(engine === e)}
             >
-              <EngineIcon engine={e} size={12} />
-              {ENGINE_LABELS[e] ?? e}
+              <EngineIcon engine={e} size={12} className="shrink-0" />
+              <span>{ENGINE_LABELS[e] ?? e}</span>
             </button>
           ))}
         </div>
@@ -264,8 +264,8 @@ export default function UsageStatsTab(): JSX.Element {
               <MiniStat icon={<Coins size={13} />} label="费用" value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              <MiniStat icon={<ArrowDownToLine size={12} />} label="实际上行" value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
-              <MiniStat icon={<ArrowUpFromLine size={12} />} label="下行" value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
+              <MiniStat icon={<ArrowUpFromLine size={12} />} label="实际上行" value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
+              <MiniStat icon={<ArrowDownToLine size={12} />} label="下行" value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
               <MiniStat icon={<Sparkles size={12} />} label="缓存读取" value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
               <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
                 <div className="flex items-center justify-between text-[10.5px]">
@@ -455,9 +455,9 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
       </div>
         <div className="no-scrollbar mt-1.5 flex flex-nowrap items-center gap-x-2 overflow-x-auto whitespace-nowrap text-[10px]" style={{ color: 'var(--ink-faint)' }}>
           <span className="flex items-center gap-0.5"><Activity size={9} />{fmtInt(row.requests)}</span>
-          <span className="flex items-center gap-0.5"><ArrowDownToLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(row.inputTokens, lang)}</span>
-          <span className="flex items-center gap-0.5"><ArrowDownToLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(fresh, lang)}<span className="text-[8px]" style={{ color: 'var(--ink-soft)' }}>实</span></span>
-          <span className="flex items-center gap-0.5"><ArrowUpFromLine size={9} style={{ color: COLOR_OUTPUT }} />{fmtShort(row.outputTokens, lang)}</span>
+          <span className="flex items-center gap-0.5"><ArrowUpFromLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(row.inputTokens, lang)}</span>
+          <span className="flex items-center gap-0.5"><ArrowUpFromLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(fresh, lang)}<span className="text-[8px]" style={{ color: 'var(--ink-soft)' }}>实</span></span>
+          <span className="flex items-center gap-0.5"><ArrowDownToLine size={9} style={{ color: COLOR_OUTPUT }} />{fmtShort(row.outputTokens, lang)}</span>
           <span className="flex items-center gap-0.5" style={{ color: 'var(--ok)' }}><Sparkles size={9} style={{ color: COLOR_CACHE }} />{pct.toFixed(pct >= 99.95 ? 0 : 1)}%</span>
         </div>
     </div>

@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import { useRemoteStore } from './store/remoteStore';
 import { useEnterLeave } from './hooks/useEnterLeave';
+import { ConnIndicator } from './components/ConnIndicator';
 import PairPage from './pages/PairPage';
 import HomePage from './pages/HomePage';
 import SessionPage from './pages/SessionPage';
@@ -11,31 +12,6 @@ import SettingsPage from './pages/SettingsPage';
 
 type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'settings' };
 
-/** 底部导航右侧连接小圆点：已连=绿实心，重连中=琥珀空心呼吸，
- *  连接中=灰空心，未连接（掉线且未在重试）=红空心；文字统一 ink-faint。 */
-function connDotView(connState: string): { glyph: string; color: string; label: string; breathing?: boolean } {
-  if (connState === 'ready') return { glyph: '●', color: 'var(--ok)', label: '已连接' };
-  if (connState === 'reconnecting') return { glyph: '◌', color: 'var(--warn)', label: '重连中…', breathing: true };
-  if (connState === 'disconnected') return { glyph: '○', color: 'var(--err)', label: '未连接' };
-  return { glyph: '◌', color: 'var(--ink-faint)', label: '连接中…' };
-}
-
-/** 底部导航右侧连接指示（含延迟）：已连=绿实心 + 「已连接 · Nms」（device.ping
- *  RTT，20s 刷新），重连中=琥珀空心呼吸，连接中=灰空心，未连接=红空心。 */
-function ConnIndicator(): JSX.Element {
-  const connState = useRemoteStore((s) => s.connState);
-  const latencyMs = useRemoteStore((s) => s.latencyMs);
-  const v = connDotView(connState);
-  const label = connState === 'ready' && latencyMs != null ? `${v.label} · ${latencyMs}ms` : v.label;
-  return (
-    <span className="flex items-center gap-1 text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-      <span className={v.breathing ? 'breathe' : undefined} style={{ color: v.color }}>
-        {v.glyph}
-      </span>
-      {label}
-    </span>
-  );
-}
 
 function parseHash(): Route {
   const h = location.hash.replace(/^#/, '');

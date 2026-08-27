@@ -43,6 +43,13 @@ export interface QueuedMessage {
   synced?: boolean;
   /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
   steering?: boolean;
+  /** 不确定是否送达的超时兜底项：本地补发时必须复用此 nonce（session.send 超时
+   *  时即原 nonce；session.enqueue 超时时为兜底项新生成），且在补发前先与历史
+   *  对账，若消息已落盘则直接撤单，避免「桌面已接单 + 本机队列又补发」的重复。 */
+  retryNonce?: string;
+  /** session.enqueue 超时兜底项关联的原 clientId：桌面快照若包含该 id，说明委托
+   *  实际成功，对账时撤掉本机兜底项，防止同一条消息出现 synced/本机两个重复行。 */
+  fallbackForClientId?: string;
 }
 
 /** 本地待发图片附件（按会话内存草稿，切会话不丢；base64 不持久化到 localStorage）。 */
@@ -504,9 +511,15 @@ export const useRemoteStore = create<RemoteStore>()(
         // createdAt（历史对账的 60s 匹配窗口依赖它）与 imageDatas（手机自己
         // 上传的图片 base64 不出主机，桌面只回传 imageCount，编辑回填时需要）。
         const projectedIds = new Set(items.map((it) => it.id));
-        const locals = prev.filter((q) => !q.synced && !projectedIds.has(q.id));
+        // 例外：本机兜底项关联的原 clientId 已出现在桌面快照里，说明委托实际
+        // 成功，应撤掉本机项，避免同一消息出现 synced/本机两个重复行。
+        const locals = prev.filter(
+          (q) => !q.synced && !projectedIds.has(q.id) && !(q.fallbackForClientId && projectedIds.has(q.fallbackForClientId)),
+        );
         const projected: QueuedMessage[] = items.map((it) => {
-          const old = prev.find((q) => q.id === it.id);
+          // 优先同 id 旧项；其次可能是「session.enqueue 超时兜底」关联到该
+          // clientId 的本机项，继承它的 createdAt/imageDatas，撤单不丢图。
+          const old = prev.find((q) => q.id === it.id) ?? prev.find((q) => q.fallbackForClientId === it.id);
           return {
             id: it.id,
             text: it.text,
@@ -558,6 +571,8 @@ export const useRemoteStore = create<RemoteStore>()(
               createdAt: q.createdAt,
               imageCount: q.imageDatas?.length || q.imageCount,
               synced: q.synced,
+              retryNonce: q.retryNonce,
+              fallbackForClientId: q.fallbackForClientId,
             })),
           ]),
         ),
