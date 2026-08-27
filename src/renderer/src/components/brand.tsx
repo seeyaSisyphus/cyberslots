@@ -84,11 +84,20 @@ export function BrandSpinner({ size = 14, className = '', spinning = true }: Bra
   // 平移必须放外层 g：动画的 CSS transform 会覆盖 path 自身的 SVG transform 属性，
   // 若同层则 translate 被 scale/rotate 顶掉，星芒全部掉回左上角原点
   const delays = ['0s', '-0.4s', '-0.8s']; // 与 index.css brand-sparkle-pulse 1.2s 周期的三等分
+  // 三星沿小圆弧三角分布（-90° / 30° / 150°），与手机版 BrandSpinner 同款排布；
+  // 星芒半径取 24 设计稿的 0.16（比旧横排 3.1 更大，小尺寸下辨识度更高）
+  const cx = 12;
+  const r = 24 * 0.28;
+  const starR = 24 * 0.16;
+  const points = [0, 1, 2].map((i) => {
+    const angle = (-90 + i * 120) * (Math.PI / 180);
+    return { x: cx + r * Math.cos(angle), y: cx + r * Math.sin(angle) };
+  });
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
-      {[5, 12, 19].map((cx, i) => (
-        <g key={cx} transform={`translate(${cx} 12)`}>
-          <path d={starPath(3.1)} className={spinning ? 'brand-sparkle' : undefined} style={spinning ? { animationDelay: delays[i] } : undefined} />
+      {points.map((p, i) => (
+        <g key={i} transform={`translate(${p.x} ${p.y})`}>
+          <path d={starPath(starR)} className={spinning ? 'brand-sparkle' : undefined} style={spinning ? { animationDelay: delays[i] } : undefined} />
         </g>
       ))}
     </svg>
