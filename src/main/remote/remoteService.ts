@@ -28,15 +28,20 @@ import {
   isRemoteVisible,
   sanitizeDeviceTrustHours,
   type EngineInfo,
+  type PendingApproval,
   type RelayEnvelope,
   type RemoteNotificationItem,
+  type RemoteQueuedItem,
   type RemoteStatusView,
   type SessionRuntimeView,
   type SessionSummary,
+  type WebPushPayload,
 } from '@shared/remote';
 import { IPC } from '@shared/ipc';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
+import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
+import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { RaceManager } from '../race/RaceManager';
@@ -48,6 +53,7 @@ import { PairingManager } from './pairingManager';
 import { ApprovalTracker } from './approvalTracker';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
+import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 
 const SCOPE = 'remote';
@@ -132,6 +138,10 @@ export interface RemoteServiceDeps {
   directUsage?: DirectUsageRecorder;
   /** 可选：透传给 RpcHandler，session.setArchived 的赛马 busy 拦截用。 */
   race?: RaceManager;
+    /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
+    opencodeHost?: OpencodeServerHost;
+    dshCatalog?: DshCatalogService;
+
 }
 
 export class RemoteService {
@@ -140,6 +150,8 @@ export class RemoteService {
   readonly pairing: PairingManager;
   readonly tracker = new ApprovalTracker();
   readonly rpc: RpcHandler;
+  /** Web Push 系统通知发送器（手机 PWA）。 */
+  readonly webPush: WebPushService;
 
   private wss?: WebSocket;
   private connected = false;
@@ -149,11 +161,16 @@ export class RemoteService {
   private replacedBackoff = false;
   private reconnectTimer?: NodeJS.Timeout;
   private lastError?: string;
+  /** 已见过的通知中心条目 id：handleNotificationsChanged 据此识别新记录并补发
+   *  系统通知（构造时用存量 id 种子，重启/回调接管不会把历史通知当新事件推）。 */
+  private knownNotificationIds = new Set<string>();
 
   /** 断线重连时整体清空；host 重连后手机会因 relay.peerConnected 重新 auth。 */
   private conns = new Map<string, ConnState>();
   private runtimeCache = new Map<string, Partial<SessionRuntimeView>>();
   private runtimePushedJson = new Map<string, string>();
+  /** 渲染层推送的排队队列镜像（sessionId → 投影）：session.getQueued 拉取用。 */
+  private queueMirror = new Map<string, RemoteQueuedItem[]>();
 
   private eventQueue: EngineEventEnvelope[] = [];
   private eventTimer?: NodeJS.Timeout;
@@ -187,6 +204,9 @@ export class RemoteService {
       relayUrl: this.settings().relayUrl,
       hostId: this.settings().hostId,
     }));
+    this.webPush = new WebPushService();
+    for (const item of deps.notifications.list?.() ?? []) this.knownNotificationIds.add(item.id);
+    this.webPush.pruneToDevices(new Set(this.registry.list().map((d) => d.deviceId)));
     this.rpc = new RpcHandler({
       settings: deps.settings,
       sessions: deps.sessions,
@@ -195,6 +215,7 @@ export class RemoteService {
       registry: this.registry,
       tracker: this.tracker,
       service: this,
+      webPush: this.webPush,
       ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
       ...(deps.race ? { race: deps.race } : {}),
     });
@@ -413,6 +434,8 @@ export class RemoteService {
 
   /** 设置变更后调用：断开 → 按新配置决定是否重连；禁用时清空全部状态。 */
   updateConfig(): void {
+    // 通知中心全量对账：禁用期间积压的旧通知不补发系统通知。
+    this.knownNotificationIds = new Set(this.deps.notifications.list?.().map((i) => i.id) ?? []);
     this.disconnect();
     this.clearConns();
     this.runtimeCache.clear();
@@ -826,7 +849,10 @@ export class RemoteService {
         // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
         this.noteStreamDivider(env.sessionId, ev.turnId);
         const card = this.tracker.add(meta, env);
-        if (card) this.push('approval.new', card);
+        if (card) {
+          this.push('approval.new', card);
+          void this.dispatchApprovalPush(card);
+        }
         break;
       }
       case 'permission.resolved': {
@@ -837,7 +863,10 @@ export class RemoteService {
       }
       case 'plan.document': {
         const card = this.tracker.addPlanDocument(meta, ev.questionRequestId, ev.text);
-        if (card) this.push('approval.new', card);
+        if (card) {
+          this.push('approval.new', card);
+          void this.dispatchApprovalPush(card);
+        }
         break;
       }
       case 'session.dispatching':
@@ -1021,6 +1050,7 @@ export class RemoteService {
 
   /** 设备撤销：在线 conn 立即单播 device.revoked 并经 relay 关闭。 */
   notifyRevoked(deviceId: string): void {
+    this.webPush.unregister(deviceId);
     for (const conn of [...this.conns.values()]) {
       if (conn.authed && conn.deviceId === deviceId) {
         this.pushTo(conn.connId, 'device.revoked', {});
@@ -1138,10 +1168,82 @@ export class RemoteService {
 
   // ------------------------------------------------- notifications & metas
 
-  /** NotificationCenter.push 回调：全量列表推送（disabled 零副作用）。 */
+  /** NotificationCenter.push 回调：全量列表推送 + 新条目补发手机系统通知
+   *  （disabled 零副作用）。question 类系统通知由 approval.new 路径发送，
+   *  这里跳过避免同一次「需要确认」收到两条系统通知。 */
   handleNotificationsChanged(items: NotificationCenterItem[]): void {
     if (this.disposed || !this.enabled()) return;
+    const nextIds = new Set<string>();
+    const fresh: NotificationCenterItem[] = [];
+    for (const item of items) {
+      nextIds.add(item.id);
+      if (!this.knownNotificationIds.has(item.id)) fresh.push(item);
+    }
+    this.knownNotificationIds = nextIds;
     this.push('notification.updated', { items: items.map(toRemoteNotification) });
+    for (const item of fresh) {
+      if (item.kind === 'question') continue; // approval.new 已推系统通知
+      void this.dispatchNotificationPush(item);
+    }
+  }
+
+  /** 新通知中心条目 → 手机系统通知（sendToAll 失败只落日志）。 */
+  private async dispatchNotificationPush(item: NotificationCenterItem): Promise<void> {
+    const payload: WebPushPayload = {
+      title: item.title,
+      body: item.body,
+      url: item.sessionId ? `#session/${item.sessionId}` : '#home',
+      tag: item.sessionId ? `notif:${item.kind}:${item.sessionId}` : `notif:${item.kind}`,
+    };
+    await this.sendWebPushToKnownDevices(payload);
+  }
+
+  /** 审批/提问卡 → 手机系统通知（点击进会话，可立即作答/审批）。 */
+  private async dispatchApprovalPush(card: PendingApproval): Promise<void> {
+    const body = card.body ? `${card.title} — ${card.body}`.slice(0, 180) : card.title;
+    const payload: WebPushPayload = {
+      title: card.isQuestion ? 'CyberSlots 需要你的回答' : 'CyberSlots 需要审批',
+      body,
+      url: `#session/${card.sessionId}`,
+      tag: `approval:${card.requestId}`,
+    };
+    await this.sendWebPushToKnownDevices(payload);
+  }
+
+  /** Web Push 与 relay 连接状态解耦：relay 暂时掉线时手机系统通知仍可送达。 */
+  private async sendWebPushToKnownDevices(payload: WebPushPayload): Promise<void> {
+    if (this.disposed || !this.enabled()) return;
+    if (!this.webPush.hasSubscriptions()) return;
+    const devices = new Set(this.registry.list().map((d) => d.deviceId));
+    this.webPush.pruneToDevices(devices);
+    await this.webPush.sendToAll(payload, devices);
+  }
+
+  /** 渲染层队列快照推送（remote:queue-sync IPC）：更新镜像并广播 session.queued
+   *  —— 桌面派发/删除/编辑/拖拽/steer 确认全部实时到达手机。disabled 时既不推
+   *  也不缓存（手机本就收不到）。 */
+  handleQueuesSync(entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>): void {
+    if (this.disposed || !this.enabled()) return;
+    if (!Array.isArray(entries)) return;
+    for (const entry of entries) {
+      if (!entry || typeof entry.sessionId !== 'string' || !Array.isArray(entry.items)) continue;
+      const items = entry.items
+        .filter((it) => !!it && typeof it.id === 'string' && typeof it.text === 'string')
+        .slice(0, 200)
+        .map((it) => ({
+          id: it.id,
+          text: it.text,
+          imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
+          steering: it.steering === true ? true : undefined,
+        }));
+      this.queueMirror.set(entry.sessionId, items);
+      this.push('session.queued', { sessionId: entry.sessionId, items });
+    }
+  }
+
+  /** session.getQueued 拉取：最近一次推送的快照（渲染层启动恢复后全量推过一次）。 */
+  getQueuedSnapshot(sessionId: string): RemoteQueuedItem[] {
+    return this.queueMirror.get(sessionId) ?? [];
   }
 
   /** onMetasChanged 订阅入口：防抖后推 listChanged 并对账 tracker/缓存。 */
@@ -1161,6 +1263,9 @@ export class RemoteService {
           this.runtimeCache.delete(id);
           this.runtimePushedJson.delete(id);
         }
+      }
+      for (const id of [...this.queueMirror.keys()]) {
+        if (!alive.has(id)) this.queueMirror.delete(id);
       }
       this.push('session.listChanged', { reason: 'metas' });
     }, LIST_CHANGED_DEBOUNCE_MS);

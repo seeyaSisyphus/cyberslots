@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 
 import { ipcMain } from 'electron';
 
-import { sanitizeDeviceTrustHours, type RemoteStatusView } from '@shared/remote';
+import { sanitizeDeviceTrustHours, type RemotePushDeviceView, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings } from '@shared/types';
@@ -108,5 +108,23 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
     service.notifyRevoked(deviceId); // 在线则立即单播 device.revoked 并关闭该 conn
     log.info(SCOPE, 'device revoked via ipc', {});
     return service.statusView();
+  });
+
+  handle(IPC.remotePushList, (): RemotePushDeviceView[] => {
+    const devices = new Map(service.registry.list().map((d) => [d.deviceId, d]));
+    return service.webPush.list(devices);
+  });
+
+  handle(IPC.remotePushRemove, (_e, deviceId: unknown): RemotePushDeviceView[] => {
+    if (typeof deviceId !== 'string') throw new Error('invalid deviceId');
+    service.webPush.unregister(deviceId);
+    log.info(SCOPE, 'push subscription removed via ipc', { deviceId });
+    const devices = new Map(service.registry.list().map((d) => [d.deviceId, d]));
+    return service.webPush.list(devices);
+  });
+
+  // 渲染层队列快照推送（send/on 无应答）：转发手机 session.queued + 维护镜像。
+  ipcMain.on(IPC.remoteQueueSync, (_e, entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>) => {
+    service.handleQueuesSync(entries);
   });
 }

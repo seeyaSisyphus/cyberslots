@@ -7,10 +7,11 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { Bell, BellOff, RefreshCw } from 'lucide-react';
 import QRCode from 'qrcode';
 
 import type { AppSettings } from '@shared/types';
-import { DEVICE_TRUST_HOURS_MAX, DEVICE_TRUST_HOURS_MIN, type RemoteStatusView } from '@shared/remote';
+import { DEVICE_TRUST_HOURS_MAX, DEVICE_TRUST_HOURS_MIN, type RemotePushDeviceView, type RemoteStatusView } from '@shared/remote';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
@@ -42,6 +43,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   const [secretShown, setSecretShown] = useState(false);
   const [secretValue, setSecretValue] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [pushDevices, setPushDevices] = useState<RemotePushDeviceView[] | null>(null);
+  const [pushLoading, setPushLoading] = useState(false);
 
   useEffect(() => {
     // 先订阅再拉取：订阅前的状态变更不会漏（规格 4.9）。
@@ -57,6 +60,10 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         setTrustDraft((prev) => (trustTouched.current ? prev : String(s.deviceTrustHours)));
       })
       .catch(() => undefined);
+    void window.cyberslots
+      .remotePushList()
+      .then(setPushDevices)
+      .catch(() => setPushDevices([]));
     return unsub;
   }, []);
 
@@ -157,6 +164,27 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
       rlog.info('remote', 'device revoked');
     } catch (err) {
       rlog.warn('remote', 'revoke failed', { deviceId });
+    }
+  };
+
+  const refreshPushDevices = async (): Promise<void> => {
+    setPushLoading(true);
+    try {
+      setPushDevices(await window.cyberslots.remotePushList());
+    } catch {
+      setPushDevices([]);
+    } finally {
+      setPushLoading(false);
+    }
+  };
+
+  const removePushDevice = async (deviceId: string, name: string): Promise<void> => {
+    if (!window.confirm(t('remotePushRemoveConfirm').replace('{name}', name))) return;
+    try {
+      setPushDevices(await window.cyberslots.remotePushRemove(deviceId));
+      rlog.info('remote', 'push subscription removed');
+    } catch (err) {
+      rlog.warn('remote', 'push remove failed', { deviceId });
     }
   };
 
@@ -309,6 +337,56 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
                     className="shrink-0 self-center rounded-lg border border-line px-2 py-1 text-[11px] leading-[17px] text-err transition hover:bg-bg-hover"
                   >
                     {t('remoteRevoke')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {/* 推送订阅设备 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2">
+              <Bell size={14} className="shrink-0 text-ink-soft" />
+              <span className="text-ui font-medium">{t('remotePushDevices')}</span>
+              {pushDevices && pushDevices.length > 0 && (
+                <span className="rounded-full bg-bg-active px-1.5 py-0.5 text-[10px] leading-[14px] text-ink-soft">{pushDevices.length}</span>
+              )}
+            </div>
+            <button
+              onClick={() => void refreshPushDevices()}
+              disabled={pushLoading}
+              className="shrink-0 rounded-lg border border-line p-1.5 text-ink-soft transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+              aria-label="刷新推送订阅"
+            >
+              <RefreshCw size={13} className={pushLoading ? 'opacity-40' : ''} />
+            </button>
+          </div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remotePushDevicesHint')}</div>
+          {pushDevices === null ? (
+            <div className="mt-3 flex items-center gap-2 text-ink-faint">
+              <BrandSpinner size={13} />
+              <span className="text-[11.5px]"></span>
+            </div>
+          ) : pushDevices.length === 0 ? (
+            <div className="mt-2 text-[11.5px] text-ink-faint">{t('remotePushNoDevices')}</div>
+          ) : (
+            <ul className="mt-2 divide-y divide-line">
+              {pushDevices.map((d) => (
+                <li key={d.deviceId} className="flex items-center gap-3 py-2">
+                  <span className={`h-1.5 w-1.5 shrink-0 self-center rounded-full ${Date.now() - d.updatedAt < 120_000 ? 'bg-ok' : 'bg-ink-faint'}`} />
+                  <span className="min-w-0 flex-1 truncate text-ui leading-[19px]">{d.deviceName}</span>
+                  <span className="hidden shrink-0 text-[10.5px] text-ink-faint leading-[19px] sm:block">{d.endpointHost}</span>
+                  <span className="shrink-0 text-[11px] text-ink-faint leading-[19px]">
+                    {t('remoteLastSeen')} {new Date(d.updatedAt).toLocaleString()}
+                  </span>
+                  <button
+                    onClick={() => void removePushDevice(d.deviceId, d.deviceName)}
+                    className="flex shrink-0 items-center gap-1 self-center rounded-lg border border-line px-2 py-1 text-[11px] leading-[17px] text-err transition hover:bg-bg-hover"
+                  >
+                    <BellOff size={12} />
+                    {t('remotePushRemove')}
                   </button>
                 </li>
               ))}
