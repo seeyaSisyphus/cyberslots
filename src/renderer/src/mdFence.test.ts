@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { hasUnclosedFence } from './mdFence';
+import { hasUnclosedFence, isFenceOnlyText } from './mdFence';
 
 describe('hasUnclosedFence', () => {
   it('已平衡文本 → false', () => {
@@ -52,5 +52,20 @@ describe('hasUnclosedFence', () => {
   it('CRLF 行尾不干扰判定', () => {
     expect(hasUnclosedFence('```js\r\nlet x = 1;\r\n')).toBe(true);
     expect(hasUnclosedFence('```js\r\nlet x = 1;\r\n```\r\n尾')).toBe(false);
+  });
+});
+
+describe('isFenceOnlyText', () => {
+  it('纯 ``` / ~~~ 围栏碎片判定为 true', () => {
+    expect(isFenceOnlyText('```')).toBe(true);
+    expect(isFenceOnlyText('~~~\n')).toBe(true);
+    expect(isFenceOnlyText('```\n\n```\n')).toBe(true);
+    expect(isFenceOnlyText('````')).toBe(true);
+  });
+
+  it('含正文或代码内容的文本判定为 false', () => {
+    expect(isFenceOnlyText('```js\nconst a = 1;\n```')).toBe(false);
+    expect(isFenceOnlyText('前文\n```')).toBe(false);
+    expect(isFenceOnlyText('')).toBe(false);
   });
 });

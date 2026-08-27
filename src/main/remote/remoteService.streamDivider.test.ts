@@ -110,4 +110,19 @@ describe('RemoteService stream 段边界（手机端流式气泡分段）', () =
     expect(streams.map((s) => s.append)).toEqual(['A段', '\n\nB段']);
   });
 
+    it('过滤裸围栏 text.delta，不推给手机端流式气泡', () => {
+      vi.useFakeTimers();
+      const svc = makeService();
+      const streams = captureStreams(svc);
+
+      svc.ingestEngineEvents([
+        env({ type: 'text.delta', turnId: 1, text: '```' }),
+        env({ type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' }),
+        env({ type: 'text.delta', turnId: 1, text: '正文' }),
+      ]);
+
+      vi.advanceTimersByTime(700);
+      expect(streams.map((s) => s.append).join('')).toBe('正文');
+    });
+
 });

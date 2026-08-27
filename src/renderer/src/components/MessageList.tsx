@@ -20,6 +20,7 @@ import { useT } from '../i18n';
 import MessageItem, { Collapsible, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
+import { isFenceOnlyText } from '../mdFence';
 
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
@@ -49,6 +50,9 @@ function buildStream(messages: UnifiedMessage[]): StreamItem[] {
     // 已定稿的空 text 段同理跳过（个别引擎回合里会留下空段，
     // 空 md-body 也会白占一个 gap 槽位）；流式中的保留——正在往里写。
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !m.text.trim()) continue;
+      // 引擎在工具调用之间吐出的裸 ``` / ~~~ 围栏碎片：不是真实代码块，
+      // 渲染成空代码块卡片也会切断工具分组，直接跳过。
+      if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text)) continue;
     // 已作答的授权/提问不留痕——授权结果不展示（只在进行中给一行知情提示），
     // 空 wrapper 也会撑出多余 flex gap，故在建流阶段整体跳过。
     if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;

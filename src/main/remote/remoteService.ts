@@ -117,6 +117,18 @@ interface StreamBuffer {
   timer?: NodeJS.Timeout;
 }
 
+/** 判断文本是否只由 Markdown 围栏碎片组成（裸 ``` / ~~~ 行）。
+ *  引擎在工具调用之间常吐出这类噪音；若推进手机流会渲染成空代码块，
+ *  并可能让后续正文被错误吞进未闭合代码块。 */
+function isFenceOnlyText(text: string): boolean {
+  const nonEmpty = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  return nonEmpty.every((line) => /^(`{3,}|~{3,})/.test(line));
+}
+
 
 interface ConnState {
   connId: string;
@@ -168,6 +180,7 @@ export class RemoteService {
   /** 断线重连时整体清空；host 重连后手机会因 relay.peerConnected 重新 auth。 */
   private conns = new Map<string, ConnState>();
   private runtimeCache = new Map<string, Partial<SessionRuntimeView>>();
+  private runtimeCacheEngine = new Map<string, string>();
   private runtimePushedJson = new Map<string, string>();
   /** 渲染层推送的排队队列镜像（sessionId → 投影）：session.getQueued 拉取用。 */
   private queueMirror = new Map<string, RemoteQueuedItem[]>();
@@ -439,6 +452,7 @@ export class RemoteService {
     this.disconnect();
     this.clearConns();
     this.runtimeCache.clear();
+    this.runtimeCacheEngine.clear();
     this.runtimePushedJson.clear();
     for (const t of this.turnEndedTimers.values()) clearTimeout(t);
     this.turnEndedTimers.clear();
@@ -806,10 +820,18 @@ export class RemoteService {
         break;
       case 'session.meta': {
         if (!meta) break;
+        const engineChanged = typeof ev.patch.engine === 'string';
+        // 原地换引擎（空白会话 forkToEngine）后，旧引擎喂过的 models/thinking/
+        // modes 全部失效：清掉本地 runtime 缓存，让 buildRuntimeView 从新 meta
+        // 重新兜底；同时补一次 session.updated，让手机端会话头/引擎徽标立即刷新。
+        if (engineChanged) {
+          this.invalidateRuntime(meta.id);
+          this.markUpdated(meta.id);
+        }
         // modelId/effort/capabilities/kimiChannel 变化：缓存缺省字段本就以最新
         // meta 兜底，这里只重推（JSON 去重防刷屏）；models/modes 的事件喂值保留。
         const keys = ['modelId', 'effort', 'capabilities', 'kimiChannel'] as const;
-        if (keys.some((k) => k in ev.patch)) {
+        if (engineChanged || keys.some((k) => k in ev.patch)) {
           const cached = this.runtimeCache.get(meta.id);
           if (cached?.models && typeof ev.patch.modelId === 'string') cached.models.current = ev.patch.modelId;
           this.pushRuntime(meta);
@@ -918,18 +940,37 @@ export class RemoteService {
   /** runtime 视图缓存句柄：miss 时建骨架（models/modes 由 meta 兜底）。 */
   runtimeFor(meta: SessionMeta): Partial<SessionRuntimeView> {
     let cached = this.runtimeCache.get(meta.id);
+    // 缓存里如果记的是另一个引擎（例如切引擎时事件在断线窗口丢失），旧值作废。
+    const cachedEngine = this.runtimeCacheEngine.get(meta.id);
+    if (cached && cachedEngine !== undefined && cachedEngine !== meta.engine) {
+      this.runtimeCache.delete(meta.id);
+      this.runtimePushedJson.delete(meta.id);
+      cached = undefined;
+    }
     if (!cached) {
       cached = {};
       this.runtimeCache.set(meta.id, cached);
+      this.runtimeCacheEngine.set(meta.id, meta.engine);
+    } else if (cachedEngine === undefined) {
+      this.runtimeCacheEngine.set(meta.id, meta.engine);
     }
     return cached;
+  }
+
+  /** 清空某会话的 runtime 缓存与去重记录（原地换引擎 / fork 后旧引擎数据失效）。 */
+  invalidateRuntime(sessionId: string): void {
+    this.runtimeCache.delete(sessionId);
+    this.runtimeCacheEngine.delete(sessionId);
+    this.runtimePushedJson.delete(sessionId);
   }
 
   /** 完整视图：优先级 = 事件喂的缓存 > SessionManager 快照 > meta 兜底。
    *  models.available 过滤设置页隐藏黑名单（opencode/omp/antigravity，同桌面
    *  渲染层选择器口径；当前模型始终保留）。thinking 另有目录兜底。 */
   buildRuntimeView(meta: SessionMeta): SessionRuntimeView {
-    const c = this.runtimeCache.get(meta.id) ?? {};
+    let c = this.runtimeCache.get(meta.id) ?? {};
+    const cachedEngine = this.runtimeCacheEngine.get(meta.id);
+    if (cachedEngine !== undefined && cachedEngine !== meta.engine) c = {};
     const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
     const models = { ...rawModels, available: this.filterHiddenModels(meta, rawModels.available) };
@@ -1064,6 +1105,8 @@ export class RemoteService {
 
   private noteStreamDelta(sessionId: string, turnId: number, text: string): void {
     if (!text) return;
+      // 工具调用之间的裸 ``` / ~~~ 不是正文，不推进手机流式气泡。
+      if (isFenceOnlyText(text)) return;
     let buf = this.streamBuffers.get(sessionId);
     if (!buf || buf.turnId !== turnId) {
       // 新回合：冲刷上一回合尾巴后换新缓冲（边界状态随缓冲换代清零）。
@@ -1261,6 +1304,7 @@ export class RemoteService {
       for (const id of [...this.runtimeCache.keys()]) {
         if (!alive.has(id)) {
           this.runtimeCache.delete(id);
+          this.runtimeCacheEngine.delete(id);
           this.runtimePushedJson.delete(id);
         }
       }

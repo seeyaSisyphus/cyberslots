@@ -48,6 +48,18 @@ export function hasUnclosedFence(text: string): boolean {
   return openChar !== '';
 }
 
+/** 判断文本是否只由 Markdown 围栏碎片组成。
+ *  这类文本一般是引擎在工具调用之间吐出的裸 ``` / ~~~ 行，
+ *  不是真实代码块，渲染出来只会变成空代码块/灰块，并会切断工具分组。 */
+export function isFenceOnlyText(text: string): boolean {
+  const nonEmpty = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  return nonEmpty.every((line) => /^(`{3,}|~{3,})/.test(line));
+}
+
 /** true = 当前 markdown 源文本存在未闭合围栏（伪巨型代码块的信号）。 */
 export const MdFenceUnclosedContext = createContext(false);
 

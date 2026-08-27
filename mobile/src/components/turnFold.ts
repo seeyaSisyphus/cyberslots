@@ -43,6 +43,17 @@ function groupKindOf(m: ToolCallMsg): 'explore' | 'shell' | null {
   return null;
 }
 
+/** 判断文本是否只由 Markdown 围栏碎片组成（裸 ``` / ~~~ 行）。
+ *  这类文本通常是引擎在工具调用之间吐出的噪音，不是真实代码块。 */
+export function isFenceOnlyText(text: string): boolean {
+  const nonEmpty = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  return nonEmpty.every((line) => /^(`{3,}|~{3,})/.test(line));
+}
+
 export function buildStream(messages: RemoteMessage[]): StreamItem[] {
   const items: StreamItem[] = [];
   for (const m of messages) {
@@ -50,6 +61,8 @@ export function buildStream(messages: RemoteMessage[]): StreamItem[] {
     // 已作答的授权/提问不留痕；todo 工具行不渲染（内容已由 To-dos 卡呈现）。
     if (m.kind === 'plan' && m.entries.length === 0) continue;
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !m.text.trim()) continue;
+      // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
+      if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text)) continue;
     if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;
     if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
     if (m.kind === 'tool_call') {

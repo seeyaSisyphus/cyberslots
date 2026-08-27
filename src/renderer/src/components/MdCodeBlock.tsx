@@ -22,7 +22,7 @@ function diffLineClass(line: string): string {
   return '';
 }
 
-export default function MdPre({ children }: { children?: ReactNode }): JSX.Element {
+export default function MdPre({ children }: { children?: ReactNode }): JSX.Element | null {
   const t = useT();
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -46,6 +46,8 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   // 源文本存在未闭合围栏时，本消息会出现吞掉后续正文的伪巨型代码块
   // （阈值「失效」假象的根源）—— 禁用自动折叠，别把正文藏进 4 行预览。
   const canCollapse = !sourceUnclosed && threshold > 0 && lines.length > threshold;
+    // 空代码块没有可读内容，直接隐藏（引擎裸 ``` 工具噪音的兜底）。
+    if (!rawText.trim()) return null;
 
   // mermaid 围栏走图表渲染（解析失败/流式半截在组件内回退源码）
   if (lang.toLowerCase() === 'mermaid' && rawText) return <MdMermaid code={rawText} />;
