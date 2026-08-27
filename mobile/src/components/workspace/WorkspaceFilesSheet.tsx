@@ -12,6 +12,7 @@ import type { RemoteFsNode, RemoteFsTreeResult, RemoteGitStatusResult, RemoteSes
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import { Sheet } from '../Sheet';
+import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { BrandSpinner } from '../BrandSpinner';
 import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
@@ -100,6 +101,13 @@ export function WorkspaceFilesSheet({
 
   const [tab, setTab] = useState<'files' | 'changes'>('files');
   const [detail, setDetail] = useState<{ kind: 'file' | 'diff'; path: string } | null>(null);
+  // 文件/变更详情打开时，系统返回先回到文件树/变更列表，再关整个抽屉。
+  useBackIntercept(!!detail && open, () => setDetail(null), { modal: 'workspace-file-detail' });
+  // 关闭整个抽屉时同步收起内部详情，避免“父弹层关了、子详情还挂在历史栈”的错位。
+  const close = (): void => {
+    setDetail(null);
+    onClose();
+  };
 
   // -------------------------------------------------------------- 文件树
   const [children, setChildren] = useState<Record<string, RemoteFsNode[]>>({});
@@ -381,10 +389,10 @@ export function WorkspaceFilesSheet({
 
   if (!meta || roots.length === 0) {
     return (
-      <Sheet open={open} onClose={onClose} dock cardClassName="h-[82vh]">
+      <Sheet open={open} onClose={close} dock cardClassName="h-[82vh]">
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[13px] font-medium">工作区文件</span>
-          <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+          <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
             <X size={15} />
           </button>
         </div>
@@ -396,7 +404,7 @@ export function WorkspaceFilesSheet({
   }
 
   return (
-    <Sheet open={open} onClose={onClose} dock cardClassName="h-[82vh]">
+    <Sheet open={open} onClose={close} dock cardClassName="h-[82vh]">
       {detail ? (
         <>
           <div className="flex shrink-0 items-center gap-2 px-3 pb-2 pt-3" style={{ borderBottom: '1px solid var(--line)' }}>
@@ -408,7 +416,7 @@ export function WorkspaceFilesSheet({
               ← 返回
             </button>
             <div className="min-w-0 flex-1" />
-            <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+            <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
               <X size={15} />
             </button>
           </div>
@@ -446,7 +454,7 @@ export function WorkspaceFilesSheet({
             >
               <RefreshCw size={14} />
             </button>
-            <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }} aria-label="关闭">
+            <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }} aria-label="关闭">
               <X size={15} />
             </button>
           </div>
@@ -507,7 +515,7 @@ export function WorkspaceFilesSheet({
               </div>
             </div>
           ) : (
-            <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+            <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4">
               {changesLoading && changes.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                   <BrandSpinner size={13} /> 正在读取变更清单

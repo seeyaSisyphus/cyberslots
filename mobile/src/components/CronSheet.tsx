@@ -14,6 +14,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { FolderBrowser } from './FolderBrowser';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { modelDisplayLabel } from './SessionToolbar';
 import { CronBuilder } from './cron/CronBuilder';
 import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
@@ -148,6 +149,10 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     if (saving) return;
     onClose();
   };
+  // ── 系统返回键拦截：编辑中先退回任务列表，列表态直接关闭整个抽屉 ──
+  useBackIntercept(open && !!editing, () => setEditing(null), { modal: 'cron-editing' });
+  useBackIntercept(open && !editing, close, { modal: 'cron-sheet' });
+
 
   const startNew = (): void => {
     setError('');
@@ -462,6 +467,8 @@ function TaskForm({
   const taskRef = useRef(task);
   taskRef.current = task;
   const [showFolder, setShowFolder] = useState(false);
+  // 目录选择弹层打开时，系统返回键先关目录选择
+  useBackIntercept(showFolder, () => setShowFolder(false), { modal: 'cron-folder' });
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 引擎列表到达后，若新建独立任务的默认引擎不可用则自动切到第一个可用引擎；

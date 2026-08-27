@@ -14,6 +14,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 
 /** 与桌面 SessionWorkspaceDialog 同口径的路径比较键。 */
@@ -50,6 +51,17 @@ export function WorkspaceSheet({
   const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string } | null>(null);
   /** 最近一次提交的动作：ambiguous/untrusted 解决后原样重试。 */
   const pendingRef = useRef<UpdateArgs | undefined>(undefined);
+  // 工作区弹层内的二级浮层：系统返回先逐级关闭，最后才关整个工作区弹层。
+  useBackIntercept(open && showAdd, () => setShowAdd(false), { modal: 'workspace-add-folder' });
+  useBackIntercept(open && !!ambiguous, () => setAmbiguous(null), { modal: 'workspace-ambiguous' });
+  useBackIntercept(open && !!trustAsk, () => setTrustAsk(null), { modal: 'workspace-trust' });
+  // 关闭整个工作区弹层时同步收起内部二级浮层，避免历史栈里残留子级。
+  const close = (): void => {
+    setShowAdd(false);
+    setAmbiguous(null);
+    setTrustAsk(null);
+    onClose();
+  };
 
   const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
 
@@ -132,7 +144,7 @@ export function WorkspaceSheet({
     <div
       className={`fixed inset-0 z-50 flex items-end justify-center bg-black/40 ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
-      onClick={onClose}
+      onClick={close}
     >
       <div
         className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-2xl ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
@@ -145,7 +157,7 @@ export function WorkspaceSheet({
       >
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[13px] font-medium">工作区</span>
-          <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+          <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
             ✕
           </button>
         </div>

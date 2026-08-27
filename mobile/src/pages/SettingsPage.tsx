@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 
+import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
 import { PushSettings } from '../components/PushSettings';
@@ -259,7 +260,8 @@ export default function SettingsPage(): JSX.Element {
 
   if (!settings) {
     return (
-      <div className="mx-auto flex h-full w-full max-w-md items-center justify-center px-5" style={{ color: 'var(--ink-faint)' }}>
+      <div className="mx-auto flex h-full w-full max-w-md flex-col items-center justify-center gap-2 px-5" style={{ color: 'var(--ink-faint)' }}>
+        <BrandSpinner size={32} />
         <span className="text-[13px]">正在同步设置…</span>
       </div>
     );

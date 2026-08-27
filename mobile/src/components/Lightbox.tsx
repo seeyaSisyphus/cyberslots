@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 
 /**
  * Lightbox — 手机端图片放大查看（全屏）：
@@ -16,44 +17,8 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
   const lastSrcRef = useRef<string | null>(null);
   if (src) lastSrcRef.current = src;
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useBackIntercept(!!src, onClose, { modal: 'lightbox' });
 
-  const pushedRef = useRef(false);
-
-  useEffect(() => {
-    if (src) {
-      if (!pushedRef.current) {
-        history.pushState({ modal: 'lightbox' }, '');
-        pushedRef.current = true;
-      }
-      const onPopState = (): void => {
-        if (pushedRef.current) {
-          pushedRef.current = false;
-          onCloseRef.current();
-        }
-      };
-      window.addEventListener('popstate', onPopState);
-      return () => {
-        window.removeEventListener('popstate', onPopState);
-      };
-    } else {
-      if (pushedRef.current) {
-        pushedRef.current = false;
-        history.back();
-      }
-    }
-  }, [src]);
-
-  // 组件卸载时兜底清理未消耗的 history 状态
-  useEffect(() => {
-    return () => {
-      if (pushedRef.current) {
-        pushedRef.current = false;
-        history.back();
-      }
-    };
-  }, []);
   if (!mounted) return null;
   const shown = lastSrcRef.current;
   return (
