@@ -18,7 +18,7 @@ export function splitLines(s: string | null): string[] {
   // 而 CodeMirror 的草稿走 LF。不归一化时 a[i] === b[j] 全 false，
   // LCS 会把整文件判成 add+del → 表现为「打开 M 文件全是修改色」
   // 且行号偏移一格。
-  return s.split(/\r\n|\n/).map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
+  return s.split(/\r\n|\n|\r/).map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line));
 }
 
 /** LCS 回溯出统一 diff 行序列；超大文件降级为「全删+全增」避免卡顿。 */
