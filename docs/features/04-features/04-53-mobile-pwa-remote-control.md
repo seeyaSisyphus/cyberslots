@@ -36,7 +36,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `remoteService.ts` | WSS host 客户端；conns/auth/connId 路由；事件广播/单播；stream 缓冲；reconnect 退避；host secret 重生成 |
+| `remoteService.ts` | WSS host 客户端；conns/auth/connId 路由；事件广播/单播；stream 缓冲（`StreamBuffer` 段边界自动注入 `\n\n` 分隔，见 [04-75](04-75-mobile-chat-stream-interleave-and-ux.md)）；reconnect 退避；host secret 重生成 |
 | `rpcHandler.ts` | JSON-RPC 派发；`session.*` / `device.*` / `approval.*` / `cron.*` / `notification.*` / `settings.*` / `fs.*`；忙预检；参数校验；nonce 去重；messageId 同步返回 |
 | `pairingManager.ts` | 生成 invite（一次性 code + QR）；过期清理 |
 | `deviceRegistry.ts` | 设备台账（deviceId / deviceName / tokenHash / lastSeen / 在线 conn）；同设备重复 auth 替换旧 conn |
@@ -168,5 +168,48 @@
 | 5 | 重新生成 host secret 只换桌面侧 | VPS env 未同步 → 4003 风暴（2 秒一次锤 6 分钟 × 201 次） | 坏密钥识别 + 慢速重试 + 设置页错误提示 |
 | 6 | 限流 30 burst | F5 请求突发会误杀连接 | 限流放宽为 60 burst |
 | 7 | 移动 PWA localStorage 与浏览器页签共享 | iOS 主屏 PWA 隔离 localStorage | `deviceTransfer` 迁移票 |
+
+## 14. 远端首条消息自动命名（autoTitleRemote，2026-08-26）
+
+**问题**：桌面渲染层 `chatStore.sendPromptTo`（§4.04 已落地）跑一套「首条消息自动命名」——标题仍是默认哨兵（新会话 / New chat）时自动命名，设置 `titleGen.mode === 'ai'` 时异步调主进程 `IPC.titleGenerate`（OpenAI 兼容配置 + 用量记账）生成语义标题。手机 `session.send` 走 `RpcHandler.sessionSend` 直达主进程，**完全绕过渲染层**，结果手机建的会话停在「新会话 / New chat」——设置里配置好的 AI 标题从来没机会跑；且最初双端均采用「先同步落截取式 → 异步 AI 覆盖」，导致开启 AI 标题时视觉上必闪「新会话 → 第一句提问截取 → AI 标题」两跳过渡态。
+
+属「首条自动命名只按『桌面渲染层发送入口』规划、未按『远端路径（手机 / cron / 未来其他入口）也走同名契约』规划」+「AI 模式下过渡态只按『截取式立即占位』粗粒度规划、未按『AI 生效时应由哨兵一步到位落名防闪烁』规划」的功能设计遗漏收口（与 §4.04「session-level 命名契约」、§4.50 / §4.71 / §4.62「桌面能力迁移到手机」同一族 —— 把桌面已成熟契约补到远端路径并双端消除闪烁过渡态）。
+
+**落地（`src/main/remote/rpcHandler.ts` 新增 `autoTitleRemote`）**：
+
+- **入口**：`sessionSend` 在 `sessions.announceUser` 之前调一次 `this.autoTitleRemote(meta.id, text)`（不阻塞，**void fire-and-forget**，与桌面渲染层同节奏 —— 命名失败绝不影响发送链路）；
+- **哨兵判断**：`isDefaultTitle(meta.title)` 复用同款 `'新会话' | 'New chat'` 哨兵，非哨兵（如用户已手动命名、已落截取式）直接 return 不重命名；
+- **AI 模式一步到位（2026-08-26 收口消除闪烁）**：`settings.titleGen.mode === 'ai'` 且 `cfg.baseUrl/apiKey/model` 齐备时，**不预先落截取式标题**（保留默认哨兵「新会话」等待），异步 `generateTitle(cfg, text, directUsage)` 成功且期间未被改名时一次性重命名为 AI 标题；若 AI 失败（网络/超时/格式）或未配置，才平滑执行 `applyFallback` 落截取式（首条前 24 字）；
+- **program 模式立即落名**：未开 AI 模式时直接执行 `applyFallback`（首条前 24 字调 `sessions.rename`），侧栏立即显示、不留空窗；
+- **期间被改名放弃**：`autoTitleRemote` 内本地捕获 `startTitle`，AI 返回时再次比对 `currentMeta.title === startTitle`，不等则 return（与桌面 `autoTitleSession` 同口径）。
+- **依赖接线**：`RemoteServiceDeps.directUsage?: DirectUsageRecorder` 可选注入（与 `race?: RaceManager` 同款），`src/main/index.ts` 启动期 `initRemoteService({...,directUsage})` 传 `directUsage` 单例；测试/缺省场景传 undefined 即跳过 AI 档、只落截取式，零侵入。
+**与桌面渲染层差异**：
+
+| 维度 | 桌面 `chatStore.sendPromptTo` | 远端 `autoTitleRemote` |
+|---|---|---|
+| 触发位置 | `sendPromptTo` 用户气泡写入前 | `RpcHandler.sessionSend` announceUser 之前 |
+| 哨兵判断 | 桌面渲染层 `isDefaultTitle` 同款 | 同款（`'新会话' \| 'New chat'`） |
+| 截取式落名 | 直接 `setState` 写 store + IPC `sessionRename` | 走 `SessionManager.rename` 单一入口（同桌面 RPC） |
+| AI 生成 | `window.cyberslots.titleGenerate` 经 preload IPC | 同函数 `generateTitle(cfg, text, directUsage)`，主进程直接调 |
+| 用量记账 | `directUsage` 由桌面渲染层 tap 注入 | 同款（`directUsage` 由 `initRemoteService` 依赖注入） |
+| 期间改名 | store title 实时比对 | `meta.title` 实时读 SessionManager 比对 |
+
+**触发面**：
+
+- 手机 PWA 任意 `session.send`（普通发送 / steer / 计时任务调度 / 图片附件附文）；
+- 不影响桌面（桌面渲染层仍走原路径）；
+- 不影响 cron（cron 任务已在桌面侧 `session.send` 同链路、经过桌面渲染层）；
+
+**验证**：
+
+- `npm run typecheck`（node + web）双配置通过；
+- `RpcHandler` 测试套件（`remoteService.multiConn.test.ts` 等）5 文件 25 例全绿；
+- 端到端：手机 PWA 新建会话 → 发首条消息 → 侧栏标题 ≤ 1s 内从「新会话」变为「…前 24 字…」（截取式）；设置开 AI 标题模式 → 首条消息后再 ≤ 15s 内异步覆盖为 AI 短标题（同一 OpenAI 兼容配置生效，与桌面共用 key / model）。
+
+**改动文件**：
+
+- `src/main/remote/rpcHandler.ts`（`generateTitle` / `DirectUsageRecorder` 导入 + `deps.directUsage?` 注入 + `autoTitleRemote` 私有方法 + `sessionSend` 入口调一次）
+- `src/main/remote/remoteService.ts`（`RemoteServiceDeps.directUsage?: DirectUsageRecorder` + 透传给 `RpcHandler` 构造）
+- `src/main/index.ts`（`initRemoteService({ ..., directUsage })` 启动期注入）
 
 > [← 返回总览](../index.md)

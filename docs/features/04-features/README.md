@@ -1,6 +1,6 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 65 个功能模块已按模块拆分为独立文件：
+本章 78 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -71,7 +71,17 @@
 | 4.70 手机端 Composer 同构（控件行瘦身 ＋菜单收纳权限/Plan + 一体化卡片结构 + 模型显示去 provider 前缀 + closed 非终态语义对齐桌面） | [04-70-mobile-composer-parity.md](04-70-mobile-composer-parity.md) |
 | 4.71 手机端会话列表左滑归档手势（方向锁 / 橡皮筋 / 过半归档 / busy 弹性墙 / flick 补判 + 桌面 `session.setArchived` RPC 含赛马 busy 拦截；store 乐观移除 + 失败两路 toast 回滚） | [04-71-mobile-swipe-to-archive.md](04-71-mobile-swipe-to-archive.md) |
 | 4.72 手机 PWA 冷启动落配对页路由收口（「有 token + #pair」反向守卫 + manifest `start_url` `./#home` + 迁移码设备名优先用填写名） | [04-72-mobile-pwa-coldstart-route.md](04-72-mobile-pwa-coldstart-route.md) |
-
+| 4.75 手机端会话流时序交错与执行态渲染收口（流式文本前缀对齐 mergeStreamEcho + getMessages 忙碌免收敛 + 标题点击菜单 + Working 局限执行流 + 停止按钮像素级对齐 + 键盘避让方向感知动效） | [04-75-mobile-chat-stream-interleave-and-ux.md](04-75-mobile-chat-stream-interleave-and-ux.md) |
+| 4.76 手机端会话页菜单锚定弹出（＋ 菜单 · 标题 ⋯ 菜单） | [04-76-mobile-anchor-menu-popover.md](04-76-mobile-anchor-menu-popover.md) |
+| 4.77 手机端 Composer 触屏换行入口（Enter 原生换行 + 专用发送钮） | [04-77-mobile-composer-newline.md](04-77-mobile-composer-newline.md) |
+| 4.78 手机端 UI 品牌化升级 · 过程瀑布流 · 审批弹窗卡 · 工作区卡片与已读账收口 | [04-78-mobile-ui-parity-and-workspace.md](04-78-mobile-ui-parity-and-workspace.md) |
+| 4.79 手机端全场景优雅过渡动画体系 · TopRails 等待队列桌面化 · 边距规范收敛 · 统计行单行自适应收口 | [04-79-mobile-transitions-and-queue-parity.md](04-79-mobile-transitions-and-queue-parity.md) |
+| 4.80 手机端 Composer 控件行动线优化 · 模型弹层向上锚定不遮挡 · 满宽弹卡口径 · ContextRing 紧邻发送钮 | [04-80-mobile-composer-toolbar-popover-polish.md](04-80-mobile-composer-toolbar-popover-polish.md) |
+| 4.81 手机端首页品牌化与拉霸动效 · 首屏占位态 · 会话转场平滑化 · 状态徽章对齐 | [04-81-mobile-home-branding-and-state-parity.md](04-81-mobile-home-branding-and-state-parity.md) |
+| 4.82 手机端图片灯箱 · 首页驾驶舱同构 · 审批所属任务 · 已连接延迟 | [04-82-mobile-lightbox-dashboard-approval-latency.md](04-82-mobile-lightbox-dashboard-approval-latency.md) |
+| 4.83 手机端弹层系统输入法避让（resizes-content 视口声明 + useKeyboardInset 双层互补补偿） | [04-83-mobile-modal-keyboard-avoidance.md](04-83-mobile-modal-keyboard-avoidance.md) |
+| 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 会话标题栏边框与 Chromium Hairline 消线收口 | [04-84-mobile-pwa-statusbar-theme-and-header-polish.md](04-84-mobile-pwa-statusbar-theme-and-header-polish.md) |
+| 4.85 跨端排队队列双向权威快照推送与实时对账 · 桌面队列 SSOT · steering 引导瞬态同构 | [04-85-mobile-queue-snapshot-sync.md](04-85-mobile-queue-snapshot-sync.md) |
 
 > [← 返回总览](../index.md)
 

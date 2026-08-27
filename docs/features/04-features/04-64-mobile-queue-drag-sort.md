@@ -48,4 +48,6 @@ moveQueued: (sessionId, from, to) => set((s) => {
 - 改动 = `mobile/src/store/remoteStore.ts`（新增 `moveQueued` action）+ `mobile/src/components/TurnParts.tsx`（`Ic` 字典扩 `grip`）+ `mobile/src/pages/SessionPage.tsx`（手柄按钮 + 状态机 + 容器触摸事件 + 行渲染位移）
 - 不动：桌面队列面板（沿用 dnd-kit）
 
+> 🔄 **后续演进（详见 [04-85 跨端排队队列双向权威快照推送与实时对账](04-85-mobile-queue-snapshot-sync.md)）**：后续补齐了双向快照通道后，已委托桌面的排队项在手机端调序经 `session.moveQueued` 转发桌面，桌面队列作为 SSOT 维护最新顺序并通过 `session.queued` 实时广播，两端队列顺序保持严格一致。
+
 > [← 返回总览](../index.md)
