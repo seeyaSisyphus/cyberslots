@@ -1,10 +1,12 @@
-import { useState } from 'react';
+import { isValidElement, useState, type ReactNode } from 'react';
+import { ChevronRight } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import type { RemoteMessage } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
+import { ThinkingBlock } from './TurnParts';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -69,12 +71,7 @@ export function MessageBubble({ msg, previews }: { msg: RemoteMessage; previews?
         </>
       );
     case 'thinking':
-      return (
-        <details className="rounded-lg px-2 py-1 text-[11.5px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
-          <summary>💭 思考{msg.durationMs ? ` · ${(msg.durationMs / 1000).toFixed(1)}s` : ''}</summary>
-          <div className="mt-1 whitespace-pre-wrap">{msg.text}</div>
-        </details>
-      );
+      return <ThinkingBlock msg={msg} />;
     case 'tool_call': {
       const color =
         msg.status === 'completed' ? 'var(--ok)' : msg.status === 'failed' || msg.status === 'canceled' ? 'var(--err)' : 'var(--warn)';
@@ -90,31 +87,7 @@ export function MessageBubble({ msg, previews }: { msg: RemoteMessage; previews?
       );
     }
     case 'plan':
-      return (
-        <div className="overflow-hidden rounded-lg border" style={{ borderColor: 'var(--line)' }}>
-          <div className="flex flex-col gap-1.5 px-3 py-2.5">
-            {msg.entries.map((e, i) => (
-              <div key={i} className="flex items-baseline gap-2 text-[13px]">
-                {e.status === 'completed' ? (
-                  <CircleCheckIcon size={13} style={{ color: 'var(--ink-faint)' }} />
-                ) : e.status === 'in_progress' ? (
-                  <BrandSpinner size={13} color="var(--accent)" />
-                ) : (
-                  <CircleIcon size={11} style={{ color: 'var(--ink-faint)' }} />
-                )}
-                <span
-                  style={{
-                    color: e.status === 'completed' ? 'var(--ink-soft)' : e.status === 'in_progress' ? 'var(--ink)' : 'var(--ink)',
-                    fontWeight: e.status === 'in_progress' ? 500 : undefined,
-                  }}
-                >
-                  {e.content}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      );
+      return <TodoCard entries={msg.entries} />;
     case 'error':
       return (
         <div className="rounded-lg px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>
@@ -131,6 +104,59 @@ export function MessageBubble({ msg, previews }: { msg: RemoteMessage; previews?
       // turn_end 由 TurnStats 渲染（SessionPage 管线分流），不经过本组件。
       return null;
   }
+}
+
+/** 待办卡片 — 桌面 TodoCard / PlanWidget 像素移植：折叠箭头 + 待办标题 + 进度计数 Header。 */
+function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' }>['entries'] }): JSX.Element | null {
+  const [open, setOpen] = useState(true);
+  if (!entries || entries.length === 0) return null;
+  const done = entries.filter((e) => e.status === 'completed').length;
+  const total = entries.length;
+
+  return (
+    <div className="overflow-hidden rounded-lg border text-[13px] transition" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+      <button
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-2 px-3 py-2 text-left"
+      >
+        <ChevronRight
+          size={12}
+          className={`shrink-0 transition-transform ${open ? 'rotate-90' : ''}`}
+          style={{ color: 'var(--ink-faint)' }}
+        />
+        <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+          待办
+        </span>
+        <span className="flex-1" />
+        <span className="shrink-0 font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+          {done}/{total}
+        </span>
+      </button>
+      {open && (
+        <div className="flex flex-col gap-1.5 border-t px-3 py-2.5" style={{ borderColor: 'var(--line)' }}>
+          {entries.map((e, i) => (
+            <div key={i} className="flex items-baseline gap-2 text-[13px]">
+              {e.status === 'completed' ? (
+                <CircleCheckIcon size={13} style={{ color: 'var(--ink-faint)' }} />
+              ) : e.status === 'in_progress' ? (
+                <BrandSpinner size={13} color="var(--accent)" />
+              ) : (
+                <CircleIcon size={11} style={{ color: 'var(--ink-faint)' }} />
+              )}
+              <span
+                style={{
+                  color: e.status === 'completed' ? 'var(--ink-soft)' : e.status === 'in_progress' ? 'var(--ink)' : 'var(--ink)',
+                  fontWeight: e.status === 'in_progress' ? 500 : undefined,
+                }}
+              >
+                {e.content}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 /** 待办圆圈 — 桌面 lucide Circle 同路径。 */
@@ -175,12 +201,24 @@ function CircleCheckIcon({ size, style }: { size: number; style?: React.CSSPrope
 }
 
 
+function nodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(nodeText).join('');
+  if (isValidElement(node)) return nodeText((node.props as { children?: ReactNode }).children);
+  return '';
+}
+
 function Md({ text, onImage }: { text: string; onImage: (src: string) => void }): JSX.Element {
   return (
     <div className="md-body">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
+          pre: (props) => {
+            // 空代码块（裸围栏碎片）没有可读内容，不渲染成灰块/空白卡。
+            if (!nodeText(props.children).trim()) return null;
+            return <pre>{props.children}</pre>;
+          },
           a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
           img: (props) => (
             <img

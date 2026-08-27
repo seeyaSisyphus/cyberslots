@@ -74,12 +74,15 @@ process.env.KIMI_CODE_HOME = path.join(HOME_DIR, '.kimi-code');
 // ---------- bundle slashService（engineConfigs 打桩，脱离 electron 依赖链）----------
 const stub = path.join(FX, 'stub-engineConfigs.js');
 fs.writeFileSync(stub, 'export const codexHomeDir=()=>process.env.CODEX_HOME;export const kimiHomeDir=()=>process.env.KIMI_CODE_HOME;', 'utf8');
+const stubElectron = path.join(FX, 'stub-electron.js');
+fs.writeFileSync(stubElectron, 'export const app = { getPath: () => process.env.HOME };', 'utf8');
 const out = path.join(FX, 'slashService.bundle.mjs');
 await esbuild.build({
   entryPoints: [path.join(ROOT, 'src/main/slash/slashService.ts')],
   bundle: true, format: 'esm', platform: 'node', outfile: out, logLevel: 'silent',
   plugins: [{ name: 'stub', setup(b) {
     b.onResolve({ filter: /config\/engineConfigs$/ }, () => ({ path: stub }));
+    b.onResolve({ filter: /^electron$/ }, () => ({ path: stubElectron }));
   } }],
 });
 const svc = await import('file:///' + out.replace(/\\/g, '/'));

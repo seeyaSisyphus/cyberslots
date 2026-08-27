@@ -278,6 +278,14 @@ export interface RemoteSessionChangeDiff {
   truncated?: boolean;
 }
 
+/** slash.list 返回 — 斜线命令候选投影（手机端只需名称/描述/类别/来源）。 */
+export interface RemoteSlashItem {
+  name: string;
+  description: string;
+  kind: 'skill' | 'command' | 'builtin';
+  scope: 'global' | 'project';
+}
+
 
 /** session.workspaceUpdate 返回 — meta 走 SafeSessionMeta 投影；
  *  ambiguous/untrusted 语义与桌面 SessionWorkspaceUpdateResult 一致。 */

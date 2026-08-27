@@ -82,6 +82,15 @@ export interface SessionCreateResult {
   session?: SessionSummary;
 }
 
+/** session.forkToEngine 响应：返回新会话投影与是否原地换引擎（空白会话切引擎
+ *  时主进程不产生分支，newSessionId === 原 id，inPlace = true）。 */
+export interface SessionForkResult {
+  newSessionId: string;
+  session?: SessionSummary;
+  inPlace?: boolean;
+}
+
+
 export type SafeSessionMeta = SessionSummary & {
   createdAt: number;
   parentId?: string;
@@ -312,6 +321,14 @@ export interface RemoteSessionChangeDiff {
   after: string | null;
   /** before/after 单侧超 512KB 时截断（防超大 diff 撑破手机 WebSocket）。 */
   truncated?: boolean;
+}
+
+/** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */
+export interface RemoteSlashItem {
+  name: string;
+  description: string;
+  kind: 'skill' | 'command' | 'builtin';
+  scope: 'global' | 'project';
 }
 
 

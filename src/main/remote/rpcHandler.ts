@@ -40,6 +40,7 @@ import {
   type RemotePushDeviceView,
     type RemoteEngineModelOption,
     type RemoteEngineSettingsCatalog,
+    type RemoteSlashItem,
 
   type WebPushConfig,
   type WebPushPayload,
@@ -71,12 +72,15 @@ import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { getProviderQuotas } from '../usage/providerQuota';
 import { queryOmpQuota } from '../usage/ompQuota';
+import { listSlashItems } from '../slash/slashService';
 
 const SCOPE = 'remote.rpc';
 
 /** session.send 附件上限：6 张 / base64 合计 ≤ 5MB（host ws maxPayload 8MB 内）。 */
 const MAX_ATTACHMENTS = 6;
 const MAX_ATTACHMENTS_BASE64_TOTAL = 5 * 1024 * 1024;
+/** 历史消息图片回传单文件上限：按手机上传 base64 总量折算，约 3.75MB 原图。 */
+const USER_IMAGE_RETURN_MAX_BYTES = Math.floor(MAX_ATTACHMENTS_BASE64_TOTAL * 3 / 4);
 
 export interface RpcCtx {
   connId: string;
@@ -409,6 +413,8 @@ export class RpcHandler {
         return this.sessionGetQueued(params);
       case 'session.locate':
         return this.sessionLocate(params);
+      case 'slash.list':
+        return this.slashList(params);
       case 'engine.listAvailable':
         return this.engineList(params.force === true);
         case 'engine.settingsCatalog':
@@ -640,7 +646,7 @@ export class RpcHandler {
       for (const p of m.attachments ?? []) {
         if (!inlineImageMime(p)) continue;
         try {
-          if (statSync(p).size > IMAGE_INLINE_MAX_BYTES) continue;
+          if (statSync(p).size > USER_IMAGE_RETURN_MAX_BYTES) continue;
           const url = inlineImageDataUrl(p);
           if (url) urls.push(url);
         } catch {
@@ -1414,7 +1420,7 @@ export class RpcHandler {
     return { planMode };
   }
 
-  private async sessionForkToEngine(params: Record<string, unknown>): Promise<{ newSessionId: string }> {
+  private async sessionForkToEngine(params: Record<string, unknown>): Promise<{ newSessionId: string; session: SessionSummary; inPlace: boolean }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
@@ -1423,8 +1429,20 @@ export class RpcHandler {
     const info = engines.find((e) => e.id === engineId);
     if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
     const created = await sessions.forkToEngine(meta.id, engineId);
-    log.info(SCOPE, 'fork to engine ok', { sessionId: meta.id, engineId, newSessionId: created.id });
-    return { newSessionId: created.id };
+    const inPlace = created.id === meta.id;
+    const engineChanged = engineId !== meta.engine;
+    // 原地换引擎（空白会话）会返回同一个 id：旧引擎喂给 RemoteService 的
+    // models/thinking 缓存必须清掉，并立即按新引擎/新模型水合思考档后重推，
+    // 否则手机端会一直停留在 OMP 的旧模型和旧思考深度，直到重新进页才刷新。
+    // 切到同一引擎无需清缓存（保留已水合的目录/模式信息）。
+    if (engineChanged || !inPlace) {
+      this.deps.service.invalidateRuntime(created.id);
+      await this.hydrateThinkingCatalog(created);
+      this.pushRuntime(created.id);
+    }
+    this.deps.sessions.notifyMetasChanged();
+    log.info(SCOPE, 'fork to engine ok', { sessionId: meta.id, engineId, newSessionId: created.id, inPlace, engineChanged });
+    return { newSessionId: created.id, session: toSessionSummary(created), inPlace };
   }
 
   private async approvalRespond(params: Record<string, unknown>): Promise<{ ok: true; alreadyResolved?: boolean }> {
@@ -1470,5 +1488,33 @@ export class RpcHandler {
       throw new RemoteError(-32603, err instanceof Error ? err.message.slice(0, 120) : 'cron_run_failed');
     }
     return {};
+  }
+
+  /** slash.list — 手机端斜线命令候选（与桌面 IPC.slashList 同口径）。
+   *  按 sessionId 取 cwd/engine，无需手机端传路径；pushedCommands 从
+   *  SessionManager 记录的 runtimeSnaps 读取（omp/kimi 等引擎推送命令）。 */
+  private async slashList(params: Record<string, unknown>): Promise<RemoteSlashItem[]> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    // 若未拿到引擎推送命令且引擎进程未常驻，尝试 warmUp 预热（加载 commands.update）
+    if (!this.deps.sessions.remoteRuntimeSnapshot(meta.id)?.commands) {
+      await this.deps.sessions.warmUp(meta.id).catch(() => undefined);
+    }
+    const managedRoot = this.deps.settings.get().skillManager
+      ? join(app.getPath('userData'), 'skills')
+      : undefined;
+    const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
+    const pushed = snap?.commands ?? [];
+    const items = await listSlashItems(
+      meta.cwd ?? '',
+      meta.engine,
+      pushed,
+      managedRoot,
+    );
+    return items.map((it) => ({
+      name: it.name,
+      description: it.description,
+      kind: it.kind,
+      scope: it.scope,
+    }));
   }
 }

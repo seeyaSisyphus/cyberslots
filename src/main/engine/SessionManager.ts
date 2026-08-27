@@ -12,7 +12,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -231,12 +231,18 @@ export class SessionManager {
       models?: { current: string; available: string[] };
       thinking?: { current: string; available: string[] };
       modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
+      commands?: SlashCommandInfo[];
     }
   >();
 
   /** 远程读取 runtime 快照；会话不存在返回 undefined（随删除清理）。 */
   remoteRuntimeSnapshot(sessionId: string):
-    | { models?: { current: string; available: string[] }; thinking?: { current: string; available: string[] }; modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean } }
+    | {
+        models?: { current: string; available: string[] };
+        thinking?: { current: string; available: string[] };
+        modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
+        commands?: SlashCommandInfo[];
+      }
     | undefined {
     if (!this.sessions.has(sessionId)) return undefined;
     return this.runtimeSnaps.get(sessionId);
@@ -2047,7 +2053,27 @@ export class SessionManager {
         src.meta.effort = defaultsEffort;
       }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
-      this.touch(src.meta);
+      // 原地换引擎后，旧引擎喂过的模型/思考/模式快照全部失效；清掉后
+      // buildRuntimeView 才会以新引擎 + 新模型重新兜底，而不是继续显示旧引擎残留。
+      // 仅真正换引擎时清/推；切到同一引擎不丢已水合的目录/模式信息。
+      if (engineChanged) {
+        this.runtimeSnaps.delete(src.meta.id);
+        this.touch(src.meta);
+        // 同步通知渲染层与远程旁路：engine/modelId/effort 已变，RemoteService
+        // 据此清掉自己的 runtime 缓存并立即重推，手机端不用回首页再进才能刷新。
+        this.forward(src.meta.id, {
+          type: 'session.meta',
+          patch: {
+            engine: src.meta.engine,
+            modelId: src.meta.modelId,
+            effort: src.meta.effort,
+            permissionMode: src.meta.permissionMode,
+            planMode: src.meta.planMode,
+          },
+        });
+      } else {
+        this.touch(src.meta);
+      }
       log.info('session', 'empty session engine switched in place', { sessionId, engine });
       return src.meta;
     }
@@ -4429,6 +4455,8 @@ export class SessionManager {
         s.meta.permissionMode = event.current;
         s.meta.planMode = event.planMode === true && PLAN_MODE_SUPPORT[s.meta.engine];
         this.noteRuntimeSnap(sessionId, { modes: { current: event.current, available: event.available, planMode: event.planMode } });
+      } else if (event.type === 'commands.update') {
+        this.noteRuntimeSnap(sessionId, { commands: event.commands });
       } else if (event.type === 'turn.ended') {
         this.handleTurnEndedRetry(sessionId, event);
         // 错误回合仍在自动重试链中（waiting/running）不点亮未读；
