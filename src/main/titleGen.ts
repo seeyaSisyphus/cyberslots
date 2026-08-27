@@ -12,6 +12,8 @@ import { log } from './log/logger';
 const TIMEOUT_MS = 15_000;
 /** 标题最长字符数 — 与截取式标题上限一致，超长强截。 */
 const MAX_LEN = 24;
+/** 肯定应答开头（回答式输出特征）— 保守列表，避免误杀正常名词短语标题。 */
+const ANSWER_STYLE_RE = /^(?:可以|是的|对的|当然|没错|好的|没问题|行了|确实|yes|yeah|sure|of course|certainly|absolutely|you can|it(?:'| i)s possible)/i;
 
 export async function generateTitle(cfg: TitleGenSettings, text: string, directUsage: DirectUsageRecorder): Promise<string | null> {
   const baseUrl = cfg.baseUrl.trim().replace(/\/+$/, '');
@@ -41,7 +43,9 @@ export async function generateTitle(cfg: TitleGenSettings, text: string, directU
           {
             role: 'system',
             content:
-              '你是会话标题生成器。根据用户第一条消息生成一个简洁标题，' +
+              '你是会话标题生成器。为用户的这条消息起一个会话标题：概括消息的主题或意图，' +
+              '输出名词短语（如「PWA状态栏配色」「修复登录超时」）。' +
+              '不要回答、回应或执行这条消息——例如用户问「能不能X」，禁止输出「可以的…」「可以…」这类答句。' +
               '不超过12个字（英文不超过6个单词），与消息同语言，' +
               '不要标点、引号、句号或任何解释，只输出标题本身。',
           },
@@ -61,6 +65,13 @@ export async function generateTitle(cfg: TitleGenSettings, text: string, directU
     void directUsage.record('titlegen', model, data.usage).catch((err: unknown) => log.warn('titlegen', 'direct usage record failed', { model }, err instanceof Error ? err : undefined));
     // 清洗：去 think 段（部分推理模型会带）、引号、换行，只留首行。
     const title = (data.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/["'“”‘’「」《》]/g, '').trim().split('\n')[0]!.trim().slice(0, MAX_LEN);
+    // 启发式拒绝：弱模型可能无视 prompt 把任务理解成「简短回复」，产出肯定应答
+    // 式开头（如「可以的，通过 theme-color…」）。命中即视为失败返回 null，
+    // 渲染层回退到截取式标题（用户提问前 24 字）。
+    if (title && ANSWER_STYLE_RE.test(title)) {
+      log.warn('titlegen', 'answer-style title rejected, renderer falls back', { head: title.slice(0, 12) });
+      return null;
+    }
     return title || null;  } catch (err) {
     log.warn('titlegen', 'title generate failed, renderer falls back', undefined, err);
     return null;
