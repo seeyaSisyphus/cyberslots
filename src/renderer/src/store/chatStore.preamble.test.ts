@@ -60,4 +60,22 @@ describe('foldMessage question preamble ordering', () => {
 
     expect(next.map((m) => m.kind)).toEqual(['ask_user', 'text']);
   });
+
+  describe('foldMessage turn.started backfill', () => {
+    it('回填主进程 user.echo（turnId=0）到真实回合号', () => {
+      const messages: UnifiedMessage[] = [
+        { kind: 'user', id: 'echo-1', turnId: 0, text: '手机提问', createdAt: 1 },
+      ];
+      const next = foldMessage(messages, { type: 'turn.started', turnId: 7 });
+      expect(next[0]).toMatchObject({ kind: 'user', turnId: 7 });
+    });
+
+    it('仍回填乐观写入的 turnId=-1 用户气泡', () => {
+      const messages: UnifiedMessage[] = [
+        { kind: 'user', id: 'local-1', turnId: -1, text: '本地提问', createdAt: 1 },
+      ];
+      const next = foldMessage(messages, { type: 'turn.started', turnId: 8 });
+      expect(next[0]).toMatchObject({ kind: 'user', turnId: 8 });
+    });
+  });
 });

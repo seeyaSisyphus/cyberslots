@@ -242,6 +242,20 @@ export class SessionManager {
     return this.runtimeSnaps.get(sessionId);
   }
 
+  /** 远程摘要签名（消息文件 mtimeMs:size）：session.digests 的缓存判陈旧用 ——
+   *  比整读+JSON.parse 便宜几个量级；文件不存在返回 '0'（空会话），读取异常
+   *  返回 undefined（调用方按无签名处理，直接绕过缓存重算）。 */
+  messageStampForRemote(sessionId: string): string | undefined {
+    try {
+      const f = this.messagesFile(sessionId);
+      if (!existsSync(f)) return '0';
+      const st = statSync(f);
+      return `${Math.floor(st.mtimeMs)}:${st.size}`;
+    } catch {
+      return undefined;
+    }
+  }
+
   private noteRuntimeSnap(
     sessionId: string,
     patch: Partial<NonNullable<ReturnType<SessionManager['remoteRuntimeSnapshot']>>>,
@@ -1014,6 +1028,22 @@ export class SessionManager {
     log.info('session', 'turn retry cancelled', { sessionId, retryId: retry.retryId, reason, attempt: retry.attempt });
     if (emit) {
       this.emitRetryEvent(sessionId, { type: 'turn.retry.cancelled', turnId: retry.failedTurnId, retryId: retry.retryId });
+    }
+  }
+
+  /** 渲染层「取消自动重试」按钮：waiting 只清定时器；running 顺带中断当前重试回合。 */
+  cancelAutoRetry(sessionId: string): void {
+    const retry = this.turnRetries.get(sessionId);
+    if (!retry) return;
+    const interruptRunning = retry.phase === 'running';
+    this.cancelTurnRetry(sessionId, 'user-cancel');
+    if (interruptRunning) {
+      const adapter = this.sessions.get(sessionId)?.adapter;
+      if (adapter) {
+        void adapter.cancel().catch((err) => {
+          log.warn('session', 'cancel running auto-retry turn failed', { sessionId }, err);
+        });
+      }
     }
   }
 
@@ -2747,9 +2777,27 @@ export class SessionManager {
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO
    *  —— 桌面队列是唯一权威（桌面上可见、outbox.json 落盘、回合结束自动派发），
-   *  手机端只做镜像展示，不重复派发。缺省 source = 用户手打。 */
-  enqueueRemote(sessionId: string, text: string, attachments?: string[]): void {
-    this.forward(sessionId, { type: 'remote.enqueue', text, attachments });
+   *  手机端只做镜像展示，不重复派发。缺省 source = 用户手打。clientId = 手机端
+   *  镜像 id，桌面沿用同一 id，后续 steer/remove/move 转发按 id 精确命中。 */
+  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string): void {
+    this.forward(sessionId, { type: 'remote.enqueue', text, attachments, clientId });
+  }
+
+  /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC）：转发渲染层，
+   *  由 chatStore 按 id 命中队列项后走桌面 steerQueued 全语义（steering 标记 /
+   *  user.echo 确认移除 / 不可注入降级队首）。text 仅为兼容旧镜像的回退匹配键。 */
+  steerRemoteQueued(sessionId: string, id: string, text: string): void {
+    this.forward(sessionId, { type: 'remote.steer', id, text });
+  }
+
+  /** 手机端删除排队项（session.removeQueued RPC）：转发渲染层按 id 出队。 */
+  removeRemoteQueued(sessionId: string, id: string): void {
+    this.forward(sessionId, { type: 'remote.remove', id });
+  }
+
+  /** 手机端拖拽排序（session.moveQueued RPC）：转发渲染层按 id 移到同序位。 */
+  moveRemoteQueued(sessionId: string, id: string, to: number): void {
+    this.forward(sessionId, { type: 'remote.move', id, to });
   }
 
   rename(sessionId: string, title: string): void {
@@ -3193,6 +3241,11 @@ export class SessionManager {
       const f = this.messagesFile(sessionId);
       if (!existsSync(f)) return [];
       const raw = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
+      // 孤儿态收敛只在会话不在跑时做：执行中的读取（远程投影 refetch / fork /
+      // 视觉转写）看到 in_progress/streaming 是活真相 —— 渲染层防抖落盘本就
+      // 含进行中状态，此时收敛会把活动窗工具改判 canceled、剥掉思考/正文的
+      // streaming，手机端「执行中展开、完成才折叠」随之失效，还会把误判回写磁盘。
+      if (this.isSessionBusy(sessionId)) return raw;
       const reconciled = reconcilePersistedMessages(raw);
       // 收敛后回写，避免磁盘文件长期留存 in_progress 脏状态。
       if (reconciled !== raw) this.saveMessages(sessionId, reconciled);
@@ -3637,18 +3690,37 @@ export class SessionManager {
     const toolCallsByTurn = new Map<number, number>();
     // 提问发起时刻：每个回合取最早一条用户消息（steer 补充消息不顶掉原始提问）。
     const questionByTurn = new Map<number, { id: string; createdAt: number }>();
-    for (const m of messages) {
+    // 主进程 user.echo（远程直发 / cron / race）在 turn.started 前以 turnId=0
+    // 落盘；旧文件可能没被回填成真实回合号。这里收集这些“无主提问”，在扫描
+    // turn_end 时按“上一个 turn_end 之后、本 turn_end 之前”的最近一条兜底归属，
+    // 避免手机端直发提问在用量统计里被漏计。
+    const orphanUsers: Array<{ id: string; createdAt: number; index: number }> = [];
+    let lastTurnEndBeforeStart = -1;
+    for (let i = 0; i < messages.length; i++) {
+      const m = messages[i]!;
       if (m.kind === 'tool_call') {
         toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
       } else if (m.kind === 'user') {
-        const prev = questionByTurn.get(m.turnId);
-        if (prev === undefined || m.createdAt < prev.createdAt) {
-          questionByTurn.set(m.turnId, { id: m.id, createdAt: m.createdAt });
+        if (m.turnId > 0) {
+          const prev = questionByTurn.get(m.turnId);
+          if (prev === undefined || m.createdAt < prev.createdAt) {
+            questionByTurn.set(m.turnId, { id: m.id, createdAt: m.createdAt });
+          }
+        } else {
+          orphanUsers.push({ id: m.id, createdAt: m.createdAt, index: i });
         }
+      } else if (m.kind === 'turn_end' && i < fromIndex) {
+        lastTurnEndBeforeStart = i;
       }
     }
+    let orphanCursor = 0;
+    let lastTurnEndIndex = lastTurnEndBeforeStart;
     return messages.flatMap((m, index) => {
       if (index < fromIndex || m.kind !== 'turn_end') return [];
+      // 任何 turn_end（即使 approx 不产出统计行）都构成回合边界，先推进，
+      // 防止无主提问被错误归属到下一个可统计回合。
+      const previousTurnEndIndex = lastTurnEndIndex;
+      lastTurnEndIndex = index;
       // 归一口径（approx 剔除 / omp·antigravity 原始语义修正 / calls 兜底）
       // 收敛在 src/shared/usageSummary.ts —— 会话顶栏累计同口径 SSOT。
       const u = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
@@ -3657,7 +3729,15 @@ export class SessionManager {
       // 快照/会话 meta；归一 = claude 别名解析 + 全引擎去 provider 前缀 +
       // 剥方括号 + 转小写（见 normalizeModelName），两者皆空 = 引擎默认。
       const model = SessionManager.normalizeModelName(m.resolvedModel || m.modelId || fallbackModel || '');
-      const question = questionByTurn.get(m.turnId);
+      let question = questionByTurn.get(m.turnId);
+      if (!question) {
+        while (orphanCursor < orphanUsers.length && orphanUsers[orphanCursor]!.index < previousTurnEndIndex) orphanCursor++;
+        const cand = orphanUsers[orphanCursor];
+        if (cand && cand.index > previousTurnEndIndex && cand.index < index) {
+          orphanCursor++;
+          question = { id: cand.id, createdAt: cand.createdAt };
+        }
+      }
       return [
         {
           ts: m.createdAt,
@@ -4351,7 +4431,10 @@ export class SessionManager {
         this.noteRuntimeSnap(sessionId, { modes: { current: event.current, available: event.available, planMode: event.planMode } });
       } else if (event.type === 'turn.ended') {
         this.handleTurnEndedRetry(sessionId, event);
-        s.meta.unread = true;
+        // 错误回合仍在自动重试链中（waiting/running）不点亮未读；
+        // 重试耗尽（turnRetries 已清）或不可重试错误才正常标未读。
+        if (event.stopReason === 'error' && this.turnRetries.has(sessionId)) s.meta.unread = false;
+        else s.meta.unread = true;
         if (event.backgroundPending === true) {
           // 回合收尾时后台工作未完结（存活或待接续）→ 会话未「消停」：完成
           // 盖章与报喜延迟到 drain 统一实现（路径 A 见下方 else、路径 B 见
@@ -4605,6 +4688,13 @@ export class SessionManager {
   onMetasChanged(listener: () => void): () => void {
     this.metaListeners.add(listener);
     return () => this.metaListeners.delete(listener);
+  }
+
+  /** 立即广播台账变更（不等 persistMetas 的 200ms 防抖落盘）。
+   *  远程新建会话等跨端动作需要桌面侧栏/托盘立即出现新会话，后续防抖落盘
+   *  完成时还会再触发一次 onMetasChanged，监听方按全量列表幂等应用。 */
+  notifyMetasChanged(): void {
+    this.emitMetasChanged();
   }
 
   private emitMetasChanged(): void {

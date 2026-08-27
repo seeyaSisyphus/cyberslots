@@ -47,8 +47,8 @@ import type {
   WorkspaceInfo,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
-import type { RemoteStatusView } from './remote';
-export type { RemoteStatusView };
+import type { RemotePushDeviceView, RemoteQueuedItem, RemoteStatusView } from './remote';
+export type { RemoteStatusView, RemotePushDeviceView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
@@ -57,6 +57,7 @@ export const IPC = {
   sessionList: 'session:list',
   sessionPrompt: 'session:prompt',
   sessionCancel: 'session:cancel',
+  sessionRetryCancel: 'session:retry-cancel',
   /** 仅跳过历史图片转写（本次附件转写与后续 prompt 投递继续）。 */
   sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
@@ -325,8 +326,15 @@ export const IPC = {
   remoteGeneratePairing: 'remote:generate-pairing',
   /** → (deviceId)；移除 + 在线则推 device.revoked 并 close */
   remoteRevokeDevice: 'remote:revoke-device',
+  /**  RemotePushDeviceView[]；仅移除 Web Push 订阅，不影响设备配对 */
+  remotePushList: 'remote:push-list',
+  /**  (deviceId) RemotePushDeviceView[]；仅关闭该设备的系统通知 */
+  remotePushRemove: 'remote:push-remove',
   /** main → renderer 状态推送（订阅先于 getStatus 拉取，防缝隙丢状态） */
   remoteStatusChanged: 'remote:status-changed',
+  /** renderer → main 队列快照推送（fire-and-forget）：chatStore 防抖广播全量
+   *  投影，主进程转发手机（session.queued 事件）并维护 session.getQueued 镜像。 */
+  remoteQueueSync: 'remote:queue-sync',
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
   trustCheck: 'trust:check',
@@ -771,6 +779,8 @@ export interface CyberSlotsApi {
   sessionList(): Promise<SessionMeta[]>;
   sessionPrompt(req: SessionPromptRequest): Promise<void>;
   sessionCancel(sessionId: string): Promise<CancelSessionResult>;
+  /** 仅取消当前错误自动重试链（waiting 清定时器；running 顺带中断当前重试回合）。 */
+  sessionRetryCancel(sessionId: string): Promise<void>;
   /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
   sessionVisionSkipHistory(sessionId: string): Promise<void>;
   /** 预热：选中会话时立即唤醒引擎进程（恢复态不再懒启动）。 */
@@ -1141,8 +1151,8 @@ export interface CyberSlotsApi {
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */
   onSessionActivate(listener: (sessionId: string) => void): () => void;
-  /** 会话台账变更推送（手机远程新建/归档、cron 无头会话等）→ 渲染层重拉全量列表。 */
-  onSessionMetasChanged(listener: () => void): () => void;
+  /** 会话台账变更推送（手机远程新建/归档、cron 无头会话等）→ 直接携带全量列表，渲染层即时应用。 */
+  onSessionMetasChanged(listener: (metas: SessionMeta[] | undefined) => void): () => void;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败的聚合计数）。 */
   compatAuditGet(): Promise<CompatAuditSnapshot>;
   /** 订阅审计快照变更（新指纹出现/计数增长时节流推送）。 */
@@ -1211,12 +1221,19 @@ export interface CyberSlotsApi {
   remoteGeneratePairing(): Promise<RemotePairingResult>;
   /** 撤销已配对设备（在线则立即 device.revoked + 关闭连接）。 */
   remoteRevokeDevice(deviceId: string): Promise<RemoteStatusView>;
+  /** 列出已开启 Web Push 系统通知的设备（含 endpoint 主机，不含完整订阅）。 */
+  remotePushList(): Promise<RemotePushDeviceView[]>;
+  /** 仅移除指定设备的 Web Push 订阅，不影响设备配对；返回最新列表。 */
+  remotePushRemove(deviceId: string): Promise<RemotePushDeviceView[]>;
   /** 订阅远程状态推送（main → renderer）。 */
   onRemoteStatus(listener: (status: RemoteStatusView) => void): () => void;
   /** 读取持久化排队队列（userData/outbox.json；应用重启后恢复用）。 */
   outboxLoad(): Promise<Record<string, QueuedMessage[]>>;
   /** 保存排队队列快照（防抖落盘；空对象也保存以清空旧文件）。 */
   outboxSave(outbox: Record<string, QueuedMessage[]>): Promise<void>;
+  /** 排队队列快照推送（fire-and-forget）：主进程转发手机 session.queued 并
+   *  维护 session.getQueued 镜像；失败静默（下一轮队列变更会再推）。 */
+  remoteQueueSync(entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>): void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

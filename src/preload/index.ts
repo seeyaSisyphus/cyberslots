@@ -5,9 +5,9 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemoteStatusView } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode } from '@shared/types';
+import type { CompatAuditSnapshot, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
@@ -54,6 +54,7 @@ const api: CyberSlotsApi = {
   sessionList: () => ipcRenderer.invoke(IPC.sessionList),
   sessionPrompt: (req) => ipcRenderer.invoke(IPC.sessionPrompt, req),
   sessionCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionCancel, sessionId),
+  sessionRetryCancel: (sessionId) => ipcRenderer.invoke(IPC.sessionRetryCancel, sessionId),
   sessionVisionSkipHistory: (sessionId) => ipcRenderer.invoke(IPC.sessionVisionSkipHistory, sessionId),
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
@@ -206,7 +207,7 @@ const api: CyberSlotsApi = {
     return () => ipcRenderer.removeListener(IPC.sessionActivate, wrapped);
   },
   onSessionMetasChanged: (listener) => {
-    const wrapped = (): void => listener();
+    const wrapped = (_e: Electron.IpcRendererEvent, metas: SessionMeta[] | undefined): void => listener(metas);
     ipcRenderer.on(IPC.sessionMetasChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.sessionMetasChanged, wrapped);
   },
@@ -368,6 +369,8 @@ const api: CyberSlotsApi = {
   remoteGetHostSecret: () => ipcRenderer.invoke(IPC.remoteGetHostSecret),
   remoteGeneratePairing: () => ipcRenderer.invoke(IPC.remoteGeneratePairing),
   remoteRevokeDevice: (deviceId) => ipcRenderer.invoke(IPC.remoteRevokeDevice, deviceId) as Promise<RemoteStatusView>,
+  remotePushList: () => ipcRenderer.invoke(IPC.remotePushList) as Promise<RemotePushDeviceView[]>,
+  remotePushRemove: (deviceId) => ipcRenderer.invoke(IPC.remotePushRemove, deviceId) as Promise<RemotePushDeviceView[]>,
   onRemoteStatus: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, status: RemoteStatusView): void => listener(status);
     ipcRenderer.on(IPC.remoteStatusChanged, wrapped);
@@ -379,6 +382,14 @@ const api: CyberSlotsApi = {
       ipcRenderer.send(IPC.logWrite, entries);
     } catch {
       /* 日志通道故障静默 */
+    }
+  },
+  // 队列快照推送：转发主进程广播手机（send 不等待应答；失败静默，下轮变更再推）。
+  remoteQueueSync: (entries) => {
+    try {
+      ipcRenderer.send(IPC.remoteQueueSync, entries);
+    } catch {
+      /* 推送通道故障静默 */
     }
   },
   logsDir: () => ipcRenderer.invoke(IPC.logsDir),

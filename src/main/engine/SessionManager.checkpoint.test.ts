@@ -360,4 +360,24 @@ describe('SessionManager 在途兜底记账', () => {
     expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850 });
     expect(cost.costPartial).toBe(false);
   });
+
+  it('远程直发 user.echo（turnId=0）也能计入提问次数', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(msgDir, 's1.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'remote-q1', turnId: 0, text: '手机提问', createdAt: now - 2_000 },
+        { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', createdAt: now, usage: { inputTokens: 100, outputTokens: 20 }, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+    const stats = statsOf(sm);
+    expect(stats.totals.questions).toBe(1);
+    expect(stats.totals.requests).toBe(1);
+    expect(stats.buckets[0]?.questions).toBe(1);
+  });
 });

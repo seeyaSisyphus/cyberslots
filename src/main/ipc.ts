@@ -149,6 +149,7 @@ export function registerIpc(
     sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin),
   );
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
+  handle(IPC.sessionRetryCancel, (_e, sessionId: string) => sessions.cancelAutoRetry(sessionId));
   handle(IPC.sessionVisionSkipHistory, (_e, sessionId: string) => sessions.skipHistoryVision(sessionId));
   handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>

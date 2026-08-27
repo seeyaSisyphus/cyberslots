@@ -36,7 +36,6 @@ import {
   Info,
   Download,
   Lightbulb,
-  ListTodo,
   Maximize2,
   MessageCircleQuestion,
   Minimize2,
@@ -177,6 +176,7 @@ function useRetryCountdown(nextAt?: number): number {
 function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'error' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const sendPromptTo = useChatStore((s) => s.sendPromptTo);
+  const cancelTurnRetry = useChatStore((s) => s.cancelTurnRetry);
   const retry = msg.retry;
   const countdown = useRetryCountdown(retry?.nextAt);
   const attempt = retry?.attempt;
@@ -203,12 +203,24 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
             </button>
           </div>
         ) : waiting ? (
-          <div className="mt-2 text-[11px] text-ink-soft">
-            {t('errorRetryAttempt', { attempt: String(attempt), max: String(maxAttempts), seconds: String(countdown) })}
+          <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
+            <span>{t('errorRetryAttempt', { attempt: String(attempt), max: String(maxAttempts), seconds: String(countdown) })}</span>
+            <button
+              onClick={() => void cancelTurnRetry(sessionId)}
+              className="rounded-md border border-line px-2 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('errorRetryCancel')}
+            </button>
           </div>
         ) : running ? (
-          <div className="mt-2 text-[11px] text-ink-soft">
-            {t('errorRetryRunning', { attempt: String(attempt), max: String(maxAttempts) })}
+          <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
+            <span>{t('errorRetryRunning', { attempt: String(attempt), max: String(maxAttempts) })}</span>
+            <button
+              onClick={() => void cancelTurnRetry(sessionId)}
+              className="rounded-md border border-line px-2 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              {t('errorRetryCancel')}
+            </button>
           </div>
         ) : null}
       </div>
@@ -1271,20 +1283,12 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
 
 // ------------------------------------------------------------ tool calls
 
-/** 内联 To-dos 卡片（qoder 风格）：头部 To-dos + 完成进度，条目行状态
+/** 内联 To-dos 卡片（qoder 风格）：无 header，只有条目 body；条目行状态
  *  图标随 plan.update 就地刷新（待办圆圈 / 进行中旋转 / 完成划掉）。 */
 function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
   if (entries.length === 0) return null;
-  const done = entries.filter((e) => e.status === 'completed').length;
   return (
     <div className="overflow-hidden rounded-lg border border-line">
-      <div className="flex items-baseline gap-2 border-b border-line bg-bg-panel px-3 py-2 text-ui">
-        <ListTodo size={13} className="shrink-0 self-center text-ink-soft" />
-        <span className="font-medium text-ink">To-dos</span>
-        <span className="ml-auto font-mono text-[11px] tabular-nums text-ink-soft">
-          {done}/{entries.length} done
-        </span>
-      </div>
       <div className="flex flex-col gap-1.5 px-3 py-2.5">
         {entries.map((e, i) => (
           <div key={i} className="flex items-baseline gap-2 text-ui">
