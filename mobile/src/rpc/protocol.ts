@@ -44,6 +44,16 @@ export interface SessionCapabilities {
   swarm?: boolean;
 }
 
+/** 桌面排队队列投影（session.queued 推送 / session.getQueued 拉取；桌面
+ *  shared/remote.ts RemoteQueuedItem 同构拷贝）。 */
+export interface RemoteQueuedItem {
+  id: string;
+  text: string;
+  imageCount?: number;
+  /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
+  steering?: boolean;
+}
+
 export interface SessionSummary {
   id: string;
   engine: EngineId;
@@ -62,6 +72,14 @@ export interface SessionSummary {
   updatedAt: number;
   completedAt?: number;
   interrupted?: { at: number };
+}
+
+/** session.create 响应：桌面直接回传新会话投影，手机端插入本地列表即可
+ *  立即跳转渲染，不必再等 session.list 刷新往返。旧桌面可能缺 session 字段，
+ *  消费端需回退到 refreshSessions。 */
+export interface SessionCreateResult {
+  sessionId: string;
+  session?: SessionSummary;
 }
 
 export type SafeSessionMeta = SessionSummary & {
@@ -87,6 +105,28 @@ export interface PermissionOptionViewLite {
   kind: string;
 }
 
+/** 子代理任务卡过程事件（桌面 RemoteSubagentEvent 同构，kind 宽化为 string）。 */
+export interface RemoteSubagentEvent {
+  kind: string;
+  title: string;
+  detail?: string;
+}
+
+/** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带。
+ *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
+export interface RemoteTaskCardView {
+  /** omp headless 子代理强制免审批标（原样透传）。 */
+  autoApproved?: boolean;
+  /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）。 */
+  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[] };
+  /** 子代理实际模型与执行统计。 */
+  subagent?: {
+    model?: string;
+    modelsUsed?: string[];
+    stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+  };
+}
+
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean }
@@ -109,6 +149,8 @@ export type RemoteMessage =
       exitCode?: number;
       /** read 对象位取首个路径显文件名（同桌面 toolLabel）。 */
       locations?: string[];
+      /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
+      task?: RemoteTaskCardView;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
   | {
@@ -173,6 +215,16 @@ export interface SessionRuntimeView {
   usage?: { used: number; size: number };
 }
 
+/** 会话摘要（session.digests；桌面 src/shared/remote.ts SessionDigest 同构拷贝）：
+ *  首页卡片 = 总控台同款驾驶舱的数据源 —— 上下文占用环 / todo 计划进度 /
+ *  当前执行内容一行文字。全部字段可缺省，按缺省隐藏。 */
+export interface SessionDigest {
+  id: string;
+  usage?: { used: number; size: number };
+  plan?: { done: number; total: number };
+  activity?: string;
+}
+
 export interface EngineInfo {
   id: EngineId;
   label: string;
@@ -206,6 +258,63 @@ export interface RemoteFsListing {
   truncated?: boolean;
 }
 
+/** fs.tree 条目 — 手机端只读文件树节点（目录 + 文件）。 */
+export interface RemoteFsNode {
+  name: string;
+  path: string;
+  dir: boolean;
+}
+
+/** fs.tree 返回 — 单层条目超过 5000 时截断（防巨型目录撑破手机 RPC/渲染）。 */
+export interface RemoteFsTreeResult {
+  nodes: RemoteFsNode[];
+  truncated?: boolean;
+}
+
+/** fs.read 返回 — 手机端只读文件预览。imageUrl 命中时优先渲染图片。 */
+export interface RemoteFileContent {
+  path: string;
+  text: string;
+  truncated: boolean;
+  ext: string;
+  size: number;
+  binary?: boolean;
+  imageUrl?: string;
+}
+
+/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）。 */
+export interface RemoteGitStatusResult {
+  status: Record<string, string>;
+  truncated?: boolean;
+}
+
+/** fs.gitBase 返回 — 文件相对 HEAD 的基准内容与状态（预览 git gutter 用）。 */
+export interface RemoteGitBaseContent {
+  base: string | null;
+  status: string;
+}
+
+/** session.changesList 条目 — 桌面 ChangeTracker 台账只读投影。 */
+export interface RemoteSessionChangeEntry {
+  path: string;
+  name: string;
+  adds: number;
+  dels: number;
+  status: 'modified' | 'added' | 'deleted' | 'accepted';
+  sessions: number;
+  tracked?: boolean;
+}
+
+/** session.changesDiff 返回 — 单个变更文件的 before/after（null = 不存在）。 */
+export interface RemoteSessionChangeDiff {
+  path: string;
+  before: string | null;
+  after: string | null;
+  /** before/after 单侧超 512KB 时截断（防超大 diff 撑破手机 WebSocket）。 */
+  truncated?: boolean;
+}
+
+
 /** session.workspaceUpdate 返回 — 与桌面投影同构；ambiguous 命中多个同名
  *  工作区实体时让用户选择后带 workspaceId 重试；untrusted 需先 trust.confirm。 */
 export interface RemoteSessionWorkspaceUpdateResult {
@@ -220,6 +329,10 @@ export interface RemoteUserAttachment {
   mime: string;
   dataBase64: string;
 }
+
+/** 定时任务附件：桌面已有路径（string）或手机新上传的图片载荷（base64）。 */
+export type RemoteCronAttachment = string | RemoteUserAttachment;
+
 
 export interface PendingApproval {
   sessionId: string;
@@ -272,6 +385,34 @@ export interface ComputerActionPreview {
   outbound?: { captures: string; endpoint: string };
 }
 
+/** 浏览器 PushSubscription.toJSON() 形态；push.register RPC 提交给桌面。 */
+export interface WebPushSubscription {
+  endpoint: string;
+  expirationTime?: number | null;
+  keys: { p256dh: string; auth: string };
+}
+
+/** push.config RPC 响应。 */
+export interface WebPushConfig {
+  supported: boolean;
+  publicKey: string;
+}
+
+/** push.status RPC 响应：桌面侧当前设备是否有订阅。 */
+export interface WebPushStatus {
+  registered: boolean;
+}
+
+/** 推送订阅设备管理视图（与桌面端同构）。 */
+export interface RemotePushDeviceView {
+  deviceId: string;
+  deviceName: string;
+  endpointHost: string;
+  createdAt: number;
+  updatedAt: number;
+  lastSeenAt?: number;
+}
+
 export interface RemoteNotificationItem {
   id: string;
   sessionId?: string;
@@ -289,6 +430,21 @@ export interface SessionLocateResult {
   reason?: 'archived' | 'race' | 'sidechat';
 }
 
+export interface PublicEngineDefaults {
+  modelId?: string;
+  effort?: string;
+  systemPrompt?: string;
+}
+
+export interface RemoteEngineModelOption {
+  value: string;
+  label: string;
+  efforts: string[];
+}
+
+/** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
+export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
+
 export interface PublicSettings {
   themeMode: string;
   language: string;
@@ -305,22 +461,131 @@ export interface PublicSettings {
   dshEnabled?: boolean;
   autoCompactRatio: number;
   engineTurnTimeoutMin: number;
+  engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
+  displayCurrency?: 'usd' | 'cny';
+  cnyRate?: number;
 }
+
+/** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。 */
+export type PublicSettingsPatch = Partial<
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults'>
+> & {
+  notifications?: Partial<PublicSettings['notifications']>;
+  vision?: Partial<PublicSettings['vision']>;
+  browserUse?: Partial<PublicSettings['browserUse']>;
+  engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
+};
+
 
 export interface RemoteCronTask {
   id: string;
   name: string;
   cron: string;
   crons?: string[];
+  /** 触发时发送的 prompt（手机端新建/编辑定时任务需要回传；列表也展示摘要）。 */
+  prompt?: string;
+  engine: EngineId;
+  cwd?: string;
+  modelId?: string;
+  effort?: string;
+  workspaceId?: string;
+  attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
-  engine: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';
   lastSessionId?: string;
+}
+
+export interface UsageStatsQuery {
+  startTs: number;
+  endTs: number;
+  engine?: string;
+}
+
+export interface UsageBucket {
+  ts: number;
+  questions: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+export interface ModelUsageRow {
+  model: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+export interface EngineUsageRow {
+  engine: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens: number;
+  costUsd: number;
+}
+
+export interface UsageStatsResult {
+  bucketMs: number;
+  buckets: UsageBucket[];
+  totals: {
+    questions: number;
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    cachedTokens: number;
+    totalTokens: number;
+    costUsd: number;
+    costPartial: boolean;
+  };
+  byModel: ModelUsageRow[];
+  byEngine: EngineUsageRow[];
+}
+
+export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';
+
+export interface QuotaTierInfo {
+  name: 'five_hour' | 'weekly';
+  utilization: number;
+  resetsAt?: number;
+}
+
+export interface ProviderQuotaInfo {
+  provider: QuotaProviderId;
+  ok: boolean;
+  error?: string;
+  tiers?: QuotaTierInfo[];
+  balances?: Array<{ currency: string; amount: number }>;
+  queriedAt: number;
+}
+
+export interface OmpQuotaWindow {
+  windowId: string;
+  windowLabel: string;
+  remainingFraction: number | undefined;
+  resetsAt: number | undefined;
+  status: string;
+}
+
+export interface OmpAccountQuota {
+  email?: string;
+  windows: OmpQuotaWindow[];
+}
+
+export interface OmpQuota {
+  ok: boolean;
+  error?: string;
+  accounts: OmpAccountQuota[];
+  queriedAt: number;
 }
 
 export interface AuthResult {

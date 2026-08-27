@@ -1,0 +1,121 @@
+import { describe, expect, it } from 'vitest';
+
+import { buildStream, mergeStreamEcho, type StreamItem } from './turnFold';
+import type { RemoteMessage } from '../rpc/protocol';
+
+type TextMsg = Extract<RemoteMessage, { kind: 'text' }>;
+type ToolMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+
+let seq = 0;
+const text = (turnId: number, t: string, streaming = false): TextMsg => ({
+  kind: 'text',
+  id: `t${++seq}`,
+  turnId,
+  text: t,
+  streaming,
+  createdAt: 1000 + seq,
+});
+const tool = (turnId: number, status: ToolMsg['status'] = 'completed'): ToolMsg => ({
+  kind: 'tool_call',
+  id: `k${++seq}`,
+  turnId,
+  title: `cmd ${seq}`,
+  toolKind: 'execute',
+  toolName: 'bash',
+  status,
+  createdAt: 1000 + seq,
+});
+const user = (turnId: number): Extract<RemoteMessage, { kind: 'user' }> => ({
+  kind: 'user',
+  id: `u${++seq}`,
+  turnId,
+  text: 'q',
+  createdAt: 1000 + seq,
+});
+
+const streamOf = (turnId: number, t: string) => ({ turnId, text: t });
+
+describe('mergeStreamEcho', () => {
+  it('无流 / 空流：原样返回', () => {
+    const msgs = [user(1), text(1, 'a')];
+    expect(mergeStreamEcho(msgs, null, 0)).toEqual({ base: msgs, live: null });
+    expect(mergeStreamEcho(msgs, streamOf(1, '   \n'), 0)).toEqual({ base: msgs, live: null });
+  });
+
+  it('落盘段完整覆盖累积文本（快照领先）：无 live、无改写', () => {
+    const s1 = text(1, 'S1');
+    const s2 = text(1, 'S2');
+    const msgs = [user(1), s1, tool(1), s2];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2'), 0);
+    expect(r.live).toBeNull();
+    expect(r.base).toBe(msgs); // 未改写 → 原引用
+  });
+
+  it('续写：最后落盘段是截断前缀 → 原位并入，不新增气泡', () => {
+    const s1 = text(1, 'S1');
+    const s2p = text(1, 'S2-par');
+    const msgs = [user(1), s1, tool(1), s2p];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2-partial rest'), 0);
+    expect(r.live).toBeNull();
+    const merged = r.base.find((m) => m.kind === 'text' && m.text.includes('partial'));
+    expect(merged).toMatchObject({ text: 'S2-partial rest', streaming: true });
+    // 其他消息引用保持不变
+    expect(r.base[0]).toBe(msgs[0]);
+    expect(r.base[1]).toBe(s1);
+  });
+
+  it('新段：段分隔开头 → live 流式气泡追加，剥掉段分隔', () => {
+    const s1 = text(1, 'S1');
+    const msgs = [user(1), s1, tool(1)];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2 tail'), 42);
+    expect(r.base).toBe(msgs);
+    expect(r.live).toMatchObject({ kind: 'text', text: 'S2 tail', streaming: true, turnId: 1, createdAt: 42 });
+  });
+
+  it('尚无落盘正文段：整段作为 live 追加', () => {
+    const msgs = [user(1), tool(1)];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'first words'), 0);
+    expect(r.base).toBe(msgs);
+    expect(r.live).toMatchObject({ text: 'first words' });
+  });
+
+  it('live 落后（冲刷滞后于落盘）：不产生重复', () => {
+    const s1 = text(1, 'S1');
+    const s2 = text(1, 'S2-full');
+    const msgs = [user(1), s1, s2];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'S1'), 0);
+    expect(r.live).toBeNull();
+    expect(r.base).toBe(msgs);
+  });
+
+  it('内容分叉（碎段合并）：退避为整体置底，不重影', () => {
+    const merged = text(1, 'S1S2');
+    const msgs = [user(1), merged];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2'), 0);
+    expect(r.base.find((m) => m.kind === 'text' && m.text === 'S1S2')).toBeUndefined();
+    expect(r.live).toMatchObject({ text: 'S1\n\nS2', id: 'stream-1' });
+  });
+
+  it('planDoc 段不参与对齐', () => {
+    const plan = { ...text(1, 'plan-doc'), planDoc: true } as TextMsg;
+    const msgs = [user(1), plan];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'plan-doc\n\nnext'), 0);
+    // planDoc 不算已落盘段 → 整个累积文本作为新段追加
+    expect(r.base).toBe(msgs);
+    expect(r.live).toMatchObject({ text: 'next' });
+  });
+
+  it('端到端交错：文字+工具+文字+工具+流式尾按落盘时序渲染', () => {
+    const s1 = text(1, 'S1');
+    const s2p = text(1, 'S2-par');
+    const msgs = [user(1), tool(1), s1, tool(1, 'in_progress'), tool(1), s2p];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2-partial rest'), 0);
+    expect(r.live).toBeNull();
+    const items: StreamItem[] = buildStream(r.base);
+    // 形态：user → tools → text(S1) → tools(含 in_progress) → text(S2 续写)
+    expect(items.map((it) => it.type)).toEqual(['msg', 'tools', 'msg', 'tools', 'msg']);
+    const texts = items.filter((it) => it.type === 'msg').map((it) => (it.type === 'msg' ? it.msg : null));
+    expect(texts[1]).toMatchObject({ kind: 'text', text: 'S1' });
+    expect(texts[2]).toMatchObject({ kind: 'text', text: 'S2-partial rest' });
+  });
+});

@@ -167,6 +167,79 @@ export function foldFinishedTurns(items: StreamItem[], messages: RemoteMessage[]
   return rendered;
 }
 
+// ------------------------------------------------------------- 流式回显对齐
+
+/** 对齐结果：base = 应渲染的消息列表（已落盘消息，续写段已原位并入），
+ *  live = 追加到列表尾的流式新段（null = 无）。 */
+export interface StreamEchoMerge {
+  base: RemoteMessage[];
+  live: RemoteMessage | null;
+}
+
+type TextMsg = Extract<RemoteMessage, { kind: 'text' }>;
+
+const liveBubble = (turnId: number, text: string, createdAt: number): TextMsg => ({
+  kind: 'text',
+  id: `stream-${turnId}`,
+  turnId,
+  text,
+  streaming: true,
+  createdAt,
+});
+
+/**
+ * 流式回显对齐（手机端段序修复）：stream 通道给的是整回合正文累积（段间
+ * \n\n 分隔，remoteService noteStreamDivider 落的段边界），而落盘消息里本
+ * 回合 text 段与工具行时序交错。把累积文本按已落盘段做前缀对齐：
+ * - 已落盘段原位保留 —— 文字/工具交错不串位（工具组不再被顶到正文上方）；
+ * - 剩余尾部以段分隔（\n\n）开头 = 新段 → 作为 live 流式气泡追加列表尾；
+ * - 紧接最后一段（无分隔）= 该段续写 → 原位并入最后已落盘段（气泡不重、段不裂；
+ *   落盘快照滞后于流式冲刷时最后一段常是截断前缀，此分支兜住）；
+ * - 首段都对不上（mergeSplitSegments 碎段合并等罕见内容分叉）→ 退回旧行为：
+ *   本回合落盘正文整体隐藏、累积文本整体置底（宁可段序退化也不重影）。
+ * stream 为 null（未在流式 / 消息未加载完）时原样返回。
+ */
+export function mergeStreamEcho(
+  messages: RemoteMessage[],
+  stream: { turnId: number; text: string } | null,
+  liveCreatedAt: number,
+): StreamEchoMerge {
+  if (!stream || !stream.text.trim()) return { base: messages, live: null };
+  const live = stream.text;
+  const segs = messages.filter(
+    (m): m is TextMsg => m.kind === 'text' && m.turnId === stream.turnId && !!m.text.trim(),
+  );
+  let pos = 0;
+  let lastMatched: TextMsg | null = null;
+  for (const seg of segs) {
+    const start = live.startsWith('\n\n', pos) ? pos + 2 : pos;
+    if (!live.startsWith(seg.text, start)) break;
+    pos = start + seg.text.length;
+    lastMatched = seg;
+  }
+  const tail = live.slice(pos);
+  if (segs.length > 0 && !lastMatched) {
+    // 分叉退避（旧行为）：本回合落盘正文整体隐藏，累积文本整体置底。
+    return {
+      base: messages.filter((m) => !(m.kind === 'text' && m.turnId === stream.turnId)),
+      live: liveBubble(stream.turnId, live, liveCreatedAt),
+    };
+  }
+  if (tail.trim()) {
+    if (lastMatched && !tail.startsWith('\n\n')) {
+      // 续写：并入最后已对齐段，原位增长（不新增气泡、段不裂）。
+      const merged: TextMsg = { ...lastMatched, text: live.slice(pos - lastMatched.text.length), streaming: true };
+      return { base: messages.map((m) => (m.id === lastMatched.id ? merged : m)), live: null };
+    }
+    // 新段（段分隔开头 / 尚无任何落盘正文段）：剥掉段分隔后作流式气泡。
+    return {
+      base: messages,
+      live: liveBubble(stream.turnId, tail.startsWith('\n\n') ? tail.slice(2) : tail, liveCreatedAt),
+    };
+  }
+  return { base: messages, live: null };
+}
+
 /** 流尾是否有可见进行态（同桌面 hasVisibleActivity）：有则 Working… 指示器
  *  静默，避免同词重复。倒扫遇 turn_end 封闭该回合；user 气泡即止。 */
 export function hasVisibleActivity(messages: RemoteMessage[]): boolean {

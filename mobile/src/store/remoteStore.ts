@@ -14,17 +14,20 @@ import type {
   EngineInfo,
   PendingApproval,
   PublicSettings,
+  PublicSettingsPatch,
   RemoteCronTask,
   RemoteMessage,
   RemoteNotificationItem,
+  RemoteQueuedItem,
   RemoteUserAttachment,
   SafeSessionMeta,
+  SessionDigest,
   SessionRuntimeView,
   SessionSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
 
-export type HomeTab = 'sessions' | 'approvals' | 'notifications' | 'crons';
+export type HomeTab = 'sessions' | 'approvals' | 'notifications' | 'crons' | 'usage';
 
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
  *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
@@ -36,8 +39,17 @@ export interface QueuedMessage {
   createdAt: number;
   imageCount?: number;
   imageDatas?: RemoteUserAttachment[];
-  /** 已委托桌面队列：回合结束由桌面派发；本地只展示，历史出现即撤镜像。 */
+  /** 已委托桌面队列：回合结束由桌面派发；手机端 steer/编辑/删除/排序均实时转发桌面，并以快照对账为准。 */
   synced?: boolean;
+  /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
+  steering?: boolean;
+}
+
+/** 本地待发图片附件（按会话内存草稿，切会话不丢；base64 不持久化到 localStorage）。 */
+export interface LocalImage {
+  mime: string;
+  dataBase64: string;
+  previewUrl: string;
 }
 
 interface PersistedState {
@@ -63,11 +75,15 @@ interface RemoteStore extends PersistedState {
   connState: 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
   replacedNotice: boolean;
   hostInfo: { hostName: string; appVersion: string } | null;
+  /** 最近一次 device.ping 往返延迟（ms；断线 null）——首页「已连接 · Nms」。 */
+  latencyMs: number | null;
   // 数据（全量替换）
   /** session.list 至少成功拉取过一次：会话页据此区分「未加载」与「真不存在」，
    *  防 F5 直达详情页时拿空列表误判成「会话已删除」。 */
   sessionsLoaded: boolean;
   sessions: SessionSummary[];
+  /** 首页卡片摘要（session.digests）：上下文占用/todo 进度/当前执行行。 */
+  digests: Record<string, SessionDigest>;
   approvals: PendingApproval[];
   notifications: RemoteNotificationItem[];
   crons: RemoteCronTask[];
@@ -83,6 +99,8 @@ interface RemoteStore extends PersistedState {
   /** 发送排队（busy 时入队，回合结束自动出队；同桌面 outbox 语义）。 */
   queues: Record<string, QueuedMessage[]>;
   drafts: Record<string, string>;
+  /** 输入框未发送图片草稿（按会话记忆，切会话不丢；纯内存，重启不保留）。 */
+  draftImages: Record<string, LocalImage[]>;
   toast: string | null;
   // actions
   init: () => void;
@@ -91,10 +109,21 @@ interface RemoteStore extends PersistedState {
   unpair: () => void;
   refreshAll: () => Promise<void>;
   refreshSessions: () => Promise<void>;
+  /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
+   *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
+  upsertSession: (summary: SessionSummary) => void;
+  /** 拉首页卡片摘要（session.digests）；在途去重，失败静默。 */
+  refreshDigests: () => Promise<void>;
   /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast。 */
   archiveSession: (sessionId: string) => Promise<void>;
   /** 重命名会话（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
   renameSession: (sessionId: string, title: string) => Promise<void>;
+  /** 新建/编辑定时任务：调用桌面 cron.save，成功后用返回的全量列表覆盖本地。 */
+  saveCron: (task: RemoteCronTask) => Promise<void>;
+  /** 删除定时任务：调用桌面 cron.delete，成功后用返回的全量列表覆盖本地。 */
+  deleteCron: (id: string) => Promise<void>;
+  /** 修改桌面公开设置（settings.update）：成功用返回的最新 PublicSettings 覆盖本地。 */
+  updateSettings: (patch: PublicSettingsPatch) => Promise<void>;
   showToast: (msg: string) => void;
   setRuntime: (sessionId: string, view: SessionRuntimeView) => void;
   handleEvent: (method: string, params: unknown) => void;
@@ -102,12 +131,50 @@ interface RemoteStore extends PersistedState {
   enqueueTo: (sessionId: string, item: QueuedMessage) => void;
   removeQueued: (sessionId: string, id: string) => void;
   moveQueued: (sessionId: string, from: number, to: number) => void;
+  /** 乐观置位/清除某条排队消息的 steering 瞬态（引导请求在途时立即反馈）。 */
+  setQueuedSteering: (sessionId: string, id: string, steering: boolean) => void;
+  /** 桌面队列快照对账（session.queued 推送 / session.getQueued 拉取共用）：
+   *  以桌面投影替换本会话 synced 镜像，保留本机未委托条目。 */
+  applyQueuedSnapshot: (sessionId: string, items: RemoteQueuedItem[]) => void;
   setDraft: (sessionId: string, text: string) => void;
+  setDraftImages: (
+    sessionId: string,
+    images: LocalImage[] | ((prev: LocalImage[]) => LocalImage[]),
+  ) => void;
   /** 记本机已读：打开/离开会话页及查看中 updatedAt 跳变时调用。 */
   markLocallyRead: (sessionId: string, updatedAt: number) => void;
 }
 
 let seq = 1;
+
+/** 权威对账：以桌面列表为准清掉本地残留的进行态标记（dispatching/stream）。
+ *  推送自愈只覆盖在线窗口（session.updated / turnEnded）；断线/手机后台期间
+ *  丢掉的收尾推送（dispatching false / turnEnded）之后没有任何事件可依赖 ——
+ *  每次全量刷新（重连/回前台/进页）都必须做同样清扫，否则会话永远停在
+ *  「启动中/Working…」、busy 卡死连带本机队列派发也被卡死
+ *  （2026-08-26 实测：桌面 07:26 已取消收尾，手机 07:46 仍 busy）。 */
+function stripStaleActivity(
+  summaries: SessionSummary[],
+  dispatching: Record<string, boolean>,
+  streamBySession: Record<string, { turnId: number; text: string }>,
+): Partial<Pick<RemoteStore, 'dispatching' | 'streamBySession'>> {
+  let touched = false;
+  const d = { ...dispatching };
+  const s = { ...streamBySession };
+  for (const sum of summaries) {
+    if (sum.status === 'idle' || sum.status === 'error' || sum.status === 'closed') {
+      if (d[sum.id] !== undefined) {
+        delete d[sum.id];
+        touched = true;
+      }
+      if (s[sum.id] !== undefined) {
+        delete s[sum.id];
+        touched = true;
+      }
+    }
+  }
+  return touched ? { dispatching: d, streamBySession: s } : {};
+}
 
 export const client = new RpcClient();
 
@@ -123,8 +190,10 @@ export const useRemoteStore = create<RemoteStore>()(
       connState: 'disconnected',
       replacedNotice: false,
       hostInfo: null,
+      latencyMs: null,
       sessionsLoaded: false,
       sessions: [],
+      digests: {},
       approvals: [],
       notifications: [],
       crons: [],
@@ -137,6 +206,7 @@ export const useRemoteStore = create<RemoteStore>()(
       messagesInvalidated: {},
       queues: {},
       drafts: {},
+      draftImages: {},
       locallyRead: {},
       toast: null,
 
@@ -162,9 +232,13 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       unpair: () => {
+        // 先让桌面删掉本机 Web Push 订阅（send 是同步入队的，随后断开也来得及送达）。
+        if (client.isConnected() && get().deviceToken) {
+          void client.call('push.unregister', undefined, 5_000).catch(() => undefined);
+        }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', hostInfo: null, sessionsLoaded: false, sessions: [], approvals: [], notifications: [], crons: [] });
+        set({ deviceToken: '', deviceId: '', hostInfo: null, sessionsLoaded: false, sessions: [], digests: {}, approvals: [], notifications: [], crons: [], drafts: {}, draftImages: {} });
       },
 
       refreshAll: async () => {
@@ -176,18 +250,39 @@ export const useRemoteStore = create<RemoteStore>()(
             client.call<RemoteCronTask[]>('cron.list'),
             client.call<PublicSettings>('settings.getPublic'),
           ]);
-          set({ sessions, approvals, notifications, crons, settings, sessionsLoaded: true });
+          set({ sessions, approvals, notifications, crons, settings, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
         } catch (err) {
           if (err instanceof RpcError && err.code === -32000) return; // 超时静默，等下轮刷新
+        }
+        void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
+      },
+
+      refreshDigests: async () => {
+        try {
+          const list = await client.call<SessionDigest[]>('session.digests', undefined, 30_000);
+          const next: Record<string, SessionDigest> = {};
+          for (const d of list) next[d.id] = d;
+          set({ digests: next });
+        } catch {
+          /* 静默：老桌面 -32601 / 断连窗口 —— 卡片按缺省渲染 */
         }
       },
 
       refreshSessions: async () => {
         try {
-          set({ sessions: await client.call<SessionSummary[]>('session.list'), sessionsLoaded: true });
+          const sessions = await client.call<SessionSummary[]>('session.list');
+          set({ sessions, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
         } catch {
           /* 静默 */
         }
+        void get().refreshDigests(); // 列表与摘要同轮（sessions tab 回访即刷新卡片）
+      },
+
+      upsertSession: (summary) => {
+        set({
+          sessions: [summary, ...get().sessions.filter((s) => s.id !== summary.id)],
+          sessionsLoaded: true,
+        });
       },
 
       archiveSession: async (sessionId) => {
@@ -214,6 +309,36 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
+      saveCron: async (task) => {
+        try {
+          const crons = await client.call<RemoteCronTask[]>('cron.save', { task }, 60_000);
+          set({ crons });
+        } catch (err) {
+          get().showToast(err instanceof RpcError ? err.message : '定时任务保存失败');
+          throw err;
+        }
+      },
+
+      deleteCron: async (id) => {
+        try {
+          const crons = await client.call<RemoteCronTask[]>('cron.delete', { id }, 60_000);
+          set({ crons });
+        } catch (err) {
+          get().showToast(err instanceof RpcError ? err.message : '定时任务删除失败');
+          throw err;
+        }
+      },
+
+      updateSettings: async (patch) => {
+        try {
+          const next = await client.call<PublicSettings>('settings.update', patch);
+          set({ settings: next });
+        } catch {
+          get().showToast('设置保存失败');
+          void get().refreshAll(); // 与桌面重新对齐
+        }
+      },
+
       showToast: (msg) => {
         set({ toast: msg });
         setTimeout(() => set({ toast: null }), 2500);
@@ -234,24 +359,28 @@ export const useRemoteStore = create<RemoteStore>()(
             const summary = p as unknown as SessionSummary;
             const sessions = get().sessions.filter((s) => s.id !== summary.id);
             set({ sessions: [summary, ...sessions] });
-            // dispatching 残留自愈：会话回到 idle/error/closed 而本地仍标执行中
-            // （false 事件在断线窗口丢失时），就地清除防「永远执行中」。
+            scheduleDigestRefresh(); // 卡片摘要随状态翻转跟进（防抖合并）
+            // dispatching/stream 残留自愈：会话回到 idle/error/closed 而本地仍标
+            // 执行中（false 事件在断线窗口丢失时），就地清除防「永远执行中」。
             if (
               summary.status === 'idle' ||
               summary.status === 'error' ||
               summary.status === 'closed'
             ) {
               const d = { ...get().dispatching };
-              if (d[summary.id]) {
-                delete d[summary.id];
-                set({ dispatching: d });
-              }
+              const s = { ...get().streamBySession };
+              const hadD = d[summary.id] !== undefined;
+              const hadS = s[summary.id] !== undefined;
+              if (hadD) delete d[summary.id];
+              if (hadS) delete s[summary.id];
+              if (hadD || hadS) set({ dispatching: d, streamBySession: s });
             }
             break;
           }
           case 'session.dispatching': {
             const dispatching = { ...get().dispatching, [String(p.sessionId)]: !!p.active };
             set({ dispatching });
+            scheduleDigestRefresh();
             break;
           }
           case 'session.turnEnded': {
@@ -263,6 +392,7 @@ export const useRemoteStore = create<RemoteStore>()(
             delete dispatching[String(p.sessionId)];
             set({ streamBySession, dispatching });
             get().invalidateMessages(String(p.sessionId));
+            scheduleDigestRefresh(); // 回合收口：成果摘要/todo 终态跟进
             break;
           }
           case 'session.invalidate': {
@@ -307,6 +437,16 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'notification.updated':
             set({ notifications: (p.items ?? []) as RemoteNotificationItem[] });
             break;
+          case 'cron.updated':
+            set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
+            break;
+          case 'session.queued': {
+            // 桌面队列快照推送（权威源）：派发/删除/编辑/拖拽/steer 全部实时到达。
+            const qsid = typeof p.sessionId === 'string' ? p.sessionId : '';
+            const qitems = Array.isArray(p.items) ? (p.items as RemoteQueuedItem[]) : [];
+            if (qsid) get().applyQueuedSnapshot(qsid, qitems);
+            break;
+          }
           default:
             break;
         }
@@ -319,6 +459,16 @@ export const useRemoteStore = create<RemoteStore>()(
 
       enqueueTo: (sessionId, item) => {
         const list = get().queues[sessionId] ?? [];
+        // session.enqueue 响应与 session.queued 推送可能乱序：同 id（clientId）
+        // 已由快照先落盘时改为合并更新，避免短暂的双行同 key。
+        const existingIndex = list.findIndex((q) => q.id === item.id);
+        if (existingIndex >= 0) {
+          const merged = [...list];
+          const old = merged[existingIndex]!;
+          merged[existingIndex] = { ...old, ...item, imageDatas: item.imageDatas ?? old.imageDatas };
+          set({ queues: { ...get().queues, [sessionId]: merged } });
+          return;
+        }
         if (list.length >= 10) {
           get().showToast('队列已满（最多 10 条）');
           return;
@@ -338,8 +488,46 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ queues: { ...get().queues, [sessionId]: list } });
       },
 
+      setQueuedSteering: (sessionId, id, steering) => {
+        set({
+          queues: {
+            ...get().queues,
+            [sessionId]: (get().queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering } : q)),
+          },
+        });
+      },
+
+      applyQueuedSnapshot: (sessionId, items) => {
+        const prev = get().queues[sessionId] ?? [];
+        // 本机未委托条目保留原位（桌面不知道它们）；synced 段整体替换为桌面
+        // 投影（派发/删除/编辑/拖拽/steer 全部实时跟随桌面），同 id 沿用旧
+        // createdAt（历史对账的 60s 匹配窗口依赖它）与 imageDatas（手机自己
+        // 上传的图片 base64 不出主机，桌面只回传 imageCount，编辑回填时需要）。
+        const projectedIds = new Set(items.map((it) => it.id));
+        const locals = prev.filter((q) => !q.synced && !projectedIds.has(q.id));
+        const projected: QueuedMessage[] = items.map((it) => {
+          const old = prev.find((q) => q.id === it.id);
+          return {
+            id: it.id,
+            text: it.text,
+            createdAt: old?.createdAt ?? Date.now(),
+            imageCount: it.imageCount ?? old?.imageDatas?.length,
+            imageDatas: old?.imageDatas,
+            steering: it.steering,
+            synced: true,
+          };
+        });
+        set({ queues: { ...get().queues, [sessionId]: [...locals, ...projected] } });
+      },
+
       setDraft: (sessionId, text) => {
         set({ drafts: { ...get().drafts, [sessionId]: text } });
+      },
+
+      setDraftImages: (sessionId, images) => {
+        const cur = get().draftImages[sessionId] ?? [];
+        const next = typeof images === 'function' ? images(cur) : images;
+        set({ draftImages: { ...get().draftImages, [sessionId]: next } });
       },
 
       markLocallyRead: (sessionId, updatedAt) => {
@@ -397,6 +585,21 @@ export function nextSeq(): number {
   return seq++;
 }
 
+// ---------------------------------------------------------------- 摘要刷新防抖
+
+let digestRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 事件驱动的摘要刷新（session.updated/dispatching/turnEnded 高频到达）：
+ *  1.2s 防抖合并为一次 session.digests RPC —— 首页卡片「当前执行行」最多
+ *  滞后 ~1.2s，与桌面总控台 activity 节流口径同量级。 */
+function scheduleDigestRefresh(): void {
+  if (digestRefreshTimer) return;
+  digestRefreshTimer = setTimeout(() => {
+    digestRefreshTimer = undefined;
+    void useRemoteStore.getState().refreshDigests();
+  }, 1200);
+}
+
 // ---------------------------------------------------------------- 客户端接线（模块级，一次性）
 
 let wiringDone = false;
@@ -408,6 +611,7 @@ function ensureClientWiring(): void {
   if (!wiringDone) {
     wiringDone = true;
     client.onState((st) => useRemoteStore.setState({ connState: st }));
+    client.onLatency((ms) => useRemoteStore.setState({ latencyMs: ms }));
     client.onRefresh(() => void useRemoteStore.getState().refreshAll());
     client.onReplaced(() => useRemoteStore.setState({ replacedNotice: true }));
     client.onRevoked(() => {
@@ -457,6 +661,40 @@ export async function loadTail(sessionId: string): Promise<{ total: number; item
     30_000,
   );
   return { total, items: tail.items };
+}
+
+/** 尾部窗口拉取（渐进式首屏 / 刷新尾部共用）：新桌面用 session.getMessagesTail
+ *  一次往返返回 total + 尾部；旧桌面（-32601）回退到两次 getMessages 拼装。
+ *  limit 会被服务端 clamp 到 1..500。 */
+export async function loadTailWindow(sessionId: string, limit: number): Promise<{ total: number; items: RemoteMessage[] }> {
+  try {
+    return await client.call<{ total: number; items: RemoteMessage[] }>(
+      'session.getMessagesTail',
+      { sessionId, limit: Math.max(1, Math.min(500, Math.floor(limit))) },
+      30_000,
+    );
+  } catch (err) {
+    if (!(err instanceof RpcError) || err.code !== -32601) throw err;
+    const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);
+    const total = head.total;
+    if (total <= 0) return { total: 0, items: [] };
+    const count = Math.min(Math.max(1, Math.min(500, Math.floor(limit))), total);
+    const tail = await client.call<{ total: number; items: RemoteMessage[] }>(
+      'session.getMessages',
+      { sessionId, offset: total - count, limit: count },
+      30_000,
+    );
+    if (tail.total <= 0) return { total: 0, items: [] };
+    if (tail.total === total) return { total, items: tail.items };
+    // 两次 getMessages 之间会话又落了新消息：按 tail.total 重取一次真正尾部。
+    const count2 = Math.min(Math.max(1, Math.min(500, Math.floor(limit))), tail.total);
+    const tail2 = await client.call<{ total: number; items: RemoteMessage[] }>(
+      'session.getMessages',
+      { sessionId, offset: tail.total - count2, limit: count2 },
+      30_000,
+    );
+    return { total: tail2.total, items: tail2.items };
+  }
 }
 
 export async function loadRuntime(sessionId: string): Promise<SessionRuntimeView> {

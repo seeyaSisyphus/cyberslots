@@ -19,7 +19,7 @@ import { BrandSpinner } from './BrandSpinner';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' | 'chevD' | 'chevR' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder'; size?: number }): JSX.Element {
+export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' | 'chevD' | 'chevR' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort'; size?: number }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     clock: (
       <>
@@ -40,6 +40,9 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' 
     folder: (
       <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
     ),
+    // lucide List / ArrowUpDown 同路径
+    list: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
+    sort: <path d="m3 16 4 4 4-4M7 20V4M21 8l-4-4-4 4M17 4v16" />,
     // lucide Copy / ClipboardCheck / Check / Info / ArrowUp / Square 同路径
     //（手机字体缺字形，禁用 Unicode 字符当图标）
     copy: (
@@ -64,7 +67,7 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'terminal' 
       </>
     ),
     send: <path d="M12 19V5M5 12l7-7 7 7" />,
-    stop: <rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor" stroke="none" />,
+    stop: <rect x="3" y="3" width="18" height="18" rx="2" fill="currentColor" stroke="none" />,
     grip: (
       <>
         {[3, 8.5, 14].map((cy) =>
@@ -165,7 +168,7 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
 
 // ------------------------------------------------------------- 工具行
 
-/** 活动窗/明细内的工具紧凑行（20px）：3px 刻度（translate-y-[1.5px] 对齐修正）
+/** 活动窗/明细内的工具紧凑行（20px）：3px 刻度（self-center 对齐）
  *  + 动词（进行中 activity-text 流光）+ mono 对象 + failed/canceled 尾注。 */
 export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolean }): JSX.Element {
   const active = msg.status === 'in_progress' || msg.status === 'pending';
@@ -174,7 +177,7 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
   return (
     <div className={`flex items-baseline gap-2 text-left ${inWindow ? '' : 'py-0.5'}`} style={{ minHeight: 20 }}>
       <span
-        className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${active ? 'tool-tick-run' : ''}`}
+        className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${active ? 'tool-tick-run' : ''}`}
         style={{ background: failed ? 'var(--err)' : active ? 'var(--accent)' : 'var(--ink-faint)', opacity: active || failed ? 1 : 0.5 }}
       />
       <span className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}>
@@ -231,12 +234,10 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
         style={{ minHeight: 20 }}
       >
         {active ? (
-          <span className="flex shrink-0 translate-y-[1.5px] self-center">
-            <BrandSpinner size={12} />
-          </span>
+          <BrandSpinner size={12} />
         ) : (
           <span
-            className="h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full"
+            className="h-[11px] w-[3px] shrink-0 self-center rounded-full"
             style={{ background: failed ? 'var(--err)' : 'var(--ink-faint)', opacity: failed ? 1 : 0.5 }}
           />
         )}
@@ -268,7 +269,7 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
           </span>
         )}
         {detail && (
-          <span className="shrink-0 translate-y-[1.5px] self-center" style={{ color: 'var(--ink-faint)' }}>
+          <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
             <Ic name={open ? 'chevD' : 'chevR'} size={12} />
           </span>
         )}
@@ -450,7 +451,7 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
     <>
       <button onClick={() => hasText && onToggle()} className={`flex w-full items-center gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ height: 20 }}>
         <span
-          className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${running ? 'tool-tick-run' : ''}`}
+          className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'tool-tick-run' : ''}`}
           style={{ background: running ? 'var(--accent)' : 'var(--ink-faint)', opacity: running ? 1 : 0.5 }}
         />
         <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: running ? undefined : 'var(--ink-soft)' }}>

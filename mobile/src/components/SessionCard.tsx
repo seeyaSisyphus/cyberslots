@@ -57,6 +57,9 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   const dispatching = useRemoteStore((s) => !!s.dispatching[session.id]);
   const archiveSession = useRemoteStore((s) => s.archiveSession);
   const showToast = useRemoteStore((s) => s.showToast);
+  // 卡片摘要（session.digests）：上下文占用环 / todo 计划进度 / 当前执行行 ——
+  // 总控台驾驶舱同款信息密度，不必点进会话即可掌握进展。
+  const digest = useRemoteStore((s) => s.digests[session.id]);
   const busy = session.status === 'starting' || session.status === 'running' || dispatching;
   // 未读判定（双源）：桌面 unread 标志 + 本机已读账压制——手机正看着/刚看完
   // 的会话被桌面失焦误标时（locallyRead 已记到当前 updatedAt），黄点不显示。
@@ -332,7 +335,8 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
                   </span>
                   {/* 元信息行（items-baseline + 非文本项 self-center）：工作区位
-                      前置回答「在哪干活」，时间右对齐 —— where · what · when。 */}
+                      前置回答「在哪干活」，时间右对齐；引擎只以左侧圆片图标示意，
+                      不再重复文字名。 */}
                   <span className="mt-1 flex items-baseline gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
                     <span className="flex min-w-0 flex-1 items-baseline gap-1">
                       <span className="flex shrink-0 self-center">
@@ -344,11 +348,41 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                           +{extraRoots}
                         </span>
                       )}
-                      <span className="shrink-0">·</span>
-                      <span className="shrink-0">{session.engine}</span>
                     </span>
                     <span className="shrink-0">{relative(session.updatedAt)}</span>
                   </span>
+                  {/* 「正在做什么」一行（总控台同款语义）：执行中走双层流光
+                      （activity-text，正文实色保 LCD 清晰）；等待操作琥珀、
+                      出错红墨、被打断/完成弱墨。 */}
+                  {digest?.activity && (
+                    <span
+                      className={`mt-1 block truncate text-[11.5px] ${busy && session.status !== 'awaiting' ? 'activity-text' : ''}`}
+                      data-text={digest.activity}
+                      style={
+                        busy && session.status !== 'awaiting'
+                          ? undefined
+                          : {
+                              color:
+                                session.status === 'error'
+                                  ? 'var(--err)'
+                                  : session.status === 'awaiting'
+                                    ? 'var(--warn)'
+                                    : 'var(--ink-faint)',
+                            }
+                      }
+                    >
+                      {digest.activity}
+                    </span>
+                  )}
+                  {/* 指标行：上下文占用环 · todo 计划进度条（总控台同款） */}
+                  {(digest?.usage || digest?.plan) && (
+                    <span className="mt-1.5 flex items-center gap-2">
+                      {digest?.usage && digest.usage.size > 0 && (
+                        <MiniContextRing used={digest.usage.used} size={digest.usage.size} />
+                      )}
+                      {digest?.plan && digest.plan.total > 0 && <PlanBar done={digest.plan.done} total={digest.plan.total} />}
+                    </span>
+                  )}
                 </span>
               </button>
             </div>
@@ -365,4 +399,38 @@ export function relative(ts: number): string {
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
   return `${Math.floor(diff / 86_400_000)} 天前`;
+}
+
+/** MiniContextRing — 卡片内上下文占用小圆环（桌面总控台 ContextRing 同款
+ *  视觉：环色随占比 ink-faint→warn→err；14px 内联，无弹卡）。 */
+function MiniContextRing({ used, size }: { used: number; size: number }): JSX.Element {
+  const pct = Math.min(1, size > 0 ? used / size : 0);
+  const R = 5.5;
+  const CIRC = 2 * Math.PI * R;
+  const color = pct >= 0.9 ? 'var(--err)' : pct >= 0.7 ? 'var(--warn)' : 'var(--ink-faint)';
+  return (
+    <span className="shrink-0 self-center" aria-label={`上下文 ${Math.round(pct * 100)}%`}>
+      <svg width="14" height="14" viewBox="0 0 14 14">
+        <circle cx="7" cy="7" r={R} fill="none" stroke="var(--line)" strokeWidth="2.5" />
+        <circle cx="7" cy="7" r={R} fill="none" stroke={color} strokeWidth="2.5" strokeLinecap="round" strokeDasharray={`${pct * CIRC} ${CIRC}`} transform="rotate(-90 7 7)" />
+      </svg>
+    </span>
+  );
+}
+
+/** PlanBar — todo 计划进度条（桌面总控台同款：4px 细条 + n/m 标签，
+ *  全部完成变绿）。 */
+function PlanBar({ done, total }: { done: number; total: number }): JSX.Element {
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const color = done >= total ? 'var(--ok)' : 'var(--accent)';
+  return (
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      <span className="h-1 min-w-0 flex-1 self-center overflow-hidden rounded-full" style={{ background: 'var(--bg-active)' }}>
+        <span className="block h-full rounded-full transition-[width] duration-500" style={{ width: `${pct}%`, background: color }} />
+      </span>
+      <span className="shrink-0 text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+        {done}/{total}
+      </span>
+    </span>
+  );
 }

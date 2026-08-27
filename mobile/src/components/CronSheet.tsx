@@ -1,0 +1,852 @@
+/**
+ * CronSheet — 手机端定时任务管理弹层（桌面 ScheduledView 的移动端同构）。
+ * 支持全局查看/新建/编辑/删除/立即运行，也支持从对话标题菜单进入：
+ * - sessionId + initialCreate=false → 只列该对话绑定任务，可「显示全部任务」；
+ * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
+ */
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
+import { CalendarClock, MessageSquare, Paperclip, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
+
+import type { EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { Sheet } from './Sheet';
+import { BrandSpinner } from './BrandSpinner';
+import { BrandHero } from './BrandHero';
+import { EngineIcon } from './EngineIcon';
+import { FolderBrowser } from './FolderBrowser';
+import { modelDisplayLabel } from './SessionToolbar';
+import { CronBuilder } from './cron/CronBuilder';
+import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
+
+const ENGINE_DISPLAY: Record<string, string> = {
+  kimi: 'Kimi',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  omp: 'OMP',
+  antigravity: 'Antigravity',
+  claude: 'Claude',
+  dsh: 'DSH',
+};
+
+interface CronDraftAttachment {
+  key: string;
+  name: string;
+  isImage: boolean;
+  path?: string;
+  preview?: string;
+  dataBase64?: string;
+  mime?: string;
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  off: 'Off',
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra high',
+  max: 'Max',
+  auto: 'Auto',
+};
+
+function effortLabel(id: string): string {
+  return EFFORT_LABELS[id.toLowerCase()] ?? id;
+}
+
+interface CronSheetProps {
+  open: boolean;
+  onClose: () => void;
+  /** 传入时列表默认只显示该对话绑定任务；新建任务自动预绑定该对话。 */
+  sessionId?: string;
+  /** 打开即进入新建表单（首页「新建定时任务」/ 对话「配置定时任务」）。 */
+  initialCreate?: boolean;
+}
+
+const EMPTY: RemoteCronTask = {
+  id: '',
+  name: '',
+  cron: '0 9 * * *',
+  crons: ['0 9 * * *'],
+  prompt: '',
+  engine: 'codex',
+  cwd: '',
+  enabled: true,
+  createdAt: 0,
+};
+
+function blankTask(sessionId?: string, session?: SessionSummary): RemoteCronTask {
+  return {
+    ...EMPTY,
+    engine: session?.engine ?? 'codex',
+    cwd: session?.cwd ?? '',
+    sessionId,
+    createdAt: Date.now(),
+  };
+}
+
+function toDateTimeLocal(ts?: number): string {
+  if (!ts) return '';
+  const d = new Date(ts);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fromDateTimeLocal(v: string): number | undefined {
+  if (!v) return undefined;
+  const t = new Date(v).getTime();
+  return Number.isFinite(t) ? t : undefined;
+}
+
+export default function CronSheet({ open, onClose, sessionId, initialCreate = false }: CronSheetProps): JSX.Element | null {
+  const crons = useRemoteStore((s) => s.crons);
+  const sessions = useRemoteStore((s) => s.sessions);
+  const saveCron = useRemoteStore((s) => s.saveCron);
+  const deleteCron = useRemoteStore((s) => s.deleteCron);
+  const refreshAll = useRemoteStore((s) => s.refreshAll);
+  const showToast = useRemoteStore((s) => s.showToast);
+  const [editing, setEditing] = useState<RemoteCronTask | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [viewAll, setViewAll] = useState(false);
+  const [engines, setEngines] = useState<EngineInfo[]>([]);
+  const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
+  const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>([]);
+
+  useEffect(() => {
+    if (!open) return;
+    const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
+    setViewAll(false);
+    setError('');
+    setLoaded(false);
+    if (initialCreate) {
+      setEditing(blankTask(sessionId, session));
+    } else {
+      setEditing(null);
+    }
+    void client
+      .call<EngineInfo[]>('engine.listAvailable', {}, 30_000)
+      .then((list) => setEngines(list))
+      .catch(() => undefined);
+    void client
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
+      .then((cat) => setCatalog(cat ?? {}))
+      .catch(() => undefined);
+    void client
+      .call<RemoteWorkspaceEntry[]>('workspace.list', {}, 30_000)
+      .then((list) => setWorkspaces(list))
+      .catch(() => undefined);
+    void refreshAll().finally(() => setLoaded(true));
+    // open 跳变时初始化一次；sessions/crons 后续变化由 store 驱动。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, sessionId, initialCreate]);
+
+  const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
+  const scoped = !!sessionId && !viewAll;
+  const visibleTasks = scoped ? crons.filter((t) => t.sessionId === sessionId) : crons;
+
+  const close = (): void => {
+    if (saving) return;
+    onClose();
+  };
+
+  const startNew = (): void => {
+    setError('');
+    setEditing(blankTask(scoped ? sessionId : undefined, scoped ? session : undefined));
+  };
+
+  const submit = async (task: RemoteCronTask): Promise<void> => {
+    if (!task) return;
+    setSaving(true);
+    setError('');
+    try {
+      await saveCron(task);
+      setEditing(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const title = editing
+    ? editing.id
+      ? '编辑定时任务'
+      : '新建定时任务'
+    : scoped
+      ? `对话定时任务 · ${session?.title ?? sessionId}`
+      : '定时任务';
+
+  return (
+    <Sheet open={open} onClose={close} dock dismissable={!editing} cardClassName="min-h-[40vh]">
+      <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+        <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+          <CalendarClock size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
+          <span className="truncate">{title}</span>
+        </span>
+        <div className="flex items-center gap-1">
+          {!editing && scoped && (
+            <button
+              onClick={() => setViewAll(true)}
+              className="rounded-lg px-2 py-1 text-[11.5px]"
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              全部任务
+            </button>
+          )}
+          {!editing && !scoped && sessionId && (
+            <button
+              onClick={() => setViewAll(false)}
+              className="rounded-lg px-2 py-1 text-[11.5px]"
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              只看本对话
+            </button>
+          )}
+          <button onClick={close} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }}>
+            <X size={15} />
+          </button>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+        {editing ? (
+          <TaskForm
+            key={editing.id || 'new'}
+            task={editing}
+            engines={engines}
+            catalog={catalog}
+            workspaces={workspaces}
+            boundSession={editing.sessionId ? session : undefined}
+            onChange={setEditing}
+            onSubmit={(tt) => void submit(tt)}
+            onCancel={() => setEditing(null)}
+            error={error}
+            saving={saving}
+          />
+        ) : !loaded ? (
+          <div className="flex flex-col items-center gap-2 py-14 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+            <BrandHero size={44} />
+            正在加载定时任务…
+          </div>
+        ) : visibleTasks.length === 0 ? (
+          <div className="flex flex-col items-center gap-3 py-14 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+            <BrandHero size={52} />
+            <div>
+              {scoped ? '该对话还没有定时任务' : '暂无定时任务'}
+              <br />
+              新建后由桌面在指定时间自动执行。
+            </div>
+            <NewTaskButton onCreate={startNew} />
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {visibleTasks.map((t) => (
+              <TaskRow
+                key={t.id}
+                task={t}
+                onToggle={() => void saveCron({ ...t, prompt: t.prompt ?? '', enabled: !t.enabled }).catch(() => undefined)}
+                onEdit={() => {
+                  setError('');
+                  setEditing({ ...t, prompt: t.prompt ?? '', crons: t.crons?.length ? t.crons : [t.cron] });
+                }}
+                onRun={() => {
+                  if (!window.confirm(`立即运行「${t.name}」？`)) return;
+                  client
+                    .call('cron.trigger', { id: t.id })
+                    .then(() => {
+                      showToast('已触发');
+                      void refreshAll();
+                    })
+                    .catch(() => showToast('触发失败（任务可能已暂停）'));
+                }}
+                onDelete={() => {
+                  if (!window.confirm(`删除定时任务「${t.name}」？`)) return;
+                  void deleteCron(t.id).catch(() => undefined);
+                }}
+                onNavigate={() => {
+                  if (!t.sessionId) return;
+                  onClose();
+                  location.hash = `#session/${t.sessionId}`;
+                }}
+              />
+            ))}
+            <NewTaskButton onCreate={startNew} />
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+function TaskRow({
+  task,
+  onToggle,
+  onEdit,
+  onRun,
+  onDelete,
+  onNavigate,
+}: {
+  task: RemoteCronTask;
+  onToggle: () => void;
+  onEdit: () => void;
+  onRun: () => void;
+  onDelete: () => void;
+  onNavigate: () => void;
+}): JSX.Element {
+  const sessions = useRemoteStore((s) => s.sessions);
+  const boundSession = task.sessionId ? sessions.find((s) => s.id === task.sessionId) : undefined;
+  const schedule = task.onceAt ? describeOnce(task.onceAt) : describeCrons(task.crons?.length ? task.crons : [task.cron]);
+  const hasMeta = !!(task.modelId || task.effort || task.workspaceId || task.cwd || task.attachments?.length);
+  return (
+    <div className="rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: task.enabled ? 'var(--bg-panel)' : 'var(--bg-active)', opacity: task.enabled ? 1 : 0.65 }}>
+      <div className="flex items-center gap-2">
+        <button
+          onClick={onToggle}
+          aria-label={task.enabled ? '停用' : '启用'}
+          className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'}`}
+          style={{ background: task.enabled ? 'var(--accent)' : 'var(--bg-active)' }}
+        >
+          <span className={`block h-3 w-3 rounded-full bg-white transition ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+        </button>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{task.name}</span>
+        {task.sessionId && (
+          <button
+            onClick={onNavigate}
+            className="flex max-w-36 shrink-0 items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-[11px]"
+            style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+          >
+            <MessageSquare size={11} className="shrink-0 self-center" />
+            <span className="truncate">{boundSession?.title ?? task.sessionId}</span>
+          </button>
+        )}
+        <span className="shrink-0 max-w-44 truncate rounded-md px-1.5 py-0.5 text-[11px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
+          {schedule}
+        </span>
+        <button onClick={onRun} className="shrink-0 rounded-md p-1" style={{ color: 'var(--ink-faint)' }} aria-label="立即运行">
+          <Play size={13} />
+        </button>
+        <button onClick={onEdit} className="shrink-0 rounded-md p-1" style={{ color: 'var(--ink-faint)' }} aria-label="编辑">
+          <Pencil size={13} />
+        </button>
+        <button onClick={onDelete} className="shrink-0 rounded-md p-1" style={{ color: 'var(--ink-faint)' }} aria-label="删除">
+          <Trash2 size={13} />
+        </button>
+      </div>
+
+      {hasMeta && (
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-9 text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
+          <span className="flex items-center gap-1">
+            <EngineIcon engine={task.engine} size={11} />
+            {ENGINE_DISPLAY[task.engine] ?? task.engine}
+          </span>
+          {task.modelId && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>{task.modelId}</span>}
+          {task.effort && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>{task.effort}</span>}
+          {task.workspaceId && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>工作区</span>}
+          {task.cwd && !task.workspaceId && (
+            <span className="max-w-40 truncate rounded px-1.5 py-0.5" title={task.cwd} style={{ background: 'var(--bg-active)' }}>{task.cwd}</span>
+          )}
+          {!!task.attachments?.length && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>{task.attachments.length} 附件</span>}
+        </div>
+      )}
+
+      <div className={`${hasMeta ? 'mt-1' : 'mt-1.5'} line-clamp-2 pl-9 text-[11.5px]`} style={{ color: 'var(--ink-faint)' }}>
+        {task.prompt || '（无 prompt）'}
+      </div>
+
+      {task.lastRunAt && (
+        <div className="mt-1 pl-9 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+          上次 {new Date(task.lastRunAt).toLocaleString()} · {task.lastResult === 'ok' ? '✓ 成功' : task.lastResult === 'error' ? '✗ 失败' : ''}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
+  return (
+    <button
+      onClick={onCreate}
+      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed py-2.5 text-[12px]"
+      style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
+    >
+      <Plus size={13} className="self-center" />
+      新建定时任务
+    </button>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }): JSX.Element {
+  return (
+    <div>
+      <div className="mb-1 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>{label}</div>
+      {children}
+    </div>
+  );
+}
+
+function initCronAtts(attachments?: RemoteCronAttachment[]): CronDraftAttachment[] {
+  return (attachments ?? []).map((a, idx) => {
+    if (typeof a === 'string') {
+      return {
+        key: a,
+        name: a.split(/[\\/]/).pop() || a,
+        // 手机端不预览桌面路径图片，统一按附件 chip 展示（数量/名称可管理）。
+        isImage: false,
+        path: a,
+      };
+    }
+    const name = a.name || `图片-${idx + 1}`;
+    return {
+      key: `${name}-${idx}-${a.dataBase64.slice(0, 8)}`,
+      name,
+      isImage: true,
+      preview: `data:${a.mime};base64,${a.dataBase64}`,
+      dataBase64: a.dataBase64,
+      mime: a.mime,
+    };
+  });
+}
+
+function fileToCronAtt(file: File): Promise<CronDraftAttachment> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result ?? '');
+      const comma = result.indexOf(',');
+      const dataBase64 = comma >= 0 ? result.slice(comma + 1) : result;
+      resolve({
+        key: `${file.name}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        name: file.name,
+        isImage: true,
+        preview: result,
+        dataBase64,
+        mime: file.type || 'image/png',
+      });
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('read failed'));
+    reader.readAsDataURL(file);
+  });
+}
+
+
+function TaskForm({
+  task,
+  engines,
+  catalog,
+  workspaces,
+  boundSession,
+  onChange,
+  onSubmit,
+  onCancel,
+  error,
+  saving,
+}: {
+  task: RemoteCronTask;
+  engines: EngineInfo[];
+  catalog: RemoteEngineSettingsCatalog;
+  workspaces: RemoteWorkspaceEntry[];
+  boundSession?: SessionSummary;
+  onChange: (t: RemoteCronTask) => void;
+  onSubmit: (t: RemoteCronTask) => void;
+  onCancel: () => void;
+  error: string;
+  saving: boolean;
+}): JSX.Element {
+  const [kind, setKind] = useState<'repeat' | 'once'>(() => (task.onceAt != null ? 'once' : 'repeat'));
+  const bound = !!task.sessionId;
+  const crons = task.crons?.length ? task.crons : [task.cron];
+  const onceAt = task.onceAt;
+  const [atts, setAtts] = useState<CronDraftAttachment[]>(() => initCronAtts(task.attachments));
+  const attsRef = useRef(atts);
+  attsRef.current = atts;
+  const taskRef = useRef(task);
+  taskRef.current = task;
+  const [showFolder, setShowFolder] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // 引擎列表到达后，若新建独立任务的默认引擎不可用则自动切到第一个可用引擎；
+  // 编辑已有任务保留原引擎（可能只是当前机器暂未安装，仍可保存留待桌面处理）。
+  useEffect(() => {
+    if (bound || task.id || !engines.length) return;
+    const current = engines.find((e) => e.id === task.engine);
+    if (!current || !current.available) {
+      const first = engines.find((e) => e.available);
+      if (first) onChange({ ...task, engine: first.id, modelId: undefined, effort: undefined });
+    }
+    // 只在引擎列表从空→非空时兜底一次；后续用户手动选择不覆盖。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [engines.length]);
+
+  const commitAtts = (next: CronDraftAttachment[]): void => {
+    setAtts(next);
+    const attachments: RemoteCronAttachment[] = next.map((a) =>
+      a.dataBase64 && a.mime
+        ? ({ name: a.name, mime: a.mime, dataBase64: a.dataBase64 } as RemoteUserAttachment)
+        : (a.path ?? ''),
+    );
+    const current = taskRef.current;
+    onChange({ ...current, attachments: attachments.length ? attachments : undefined });
+  };
+
+  const addFiles = async (files: FileList | File[] | null): Promise<void> => {
+    if (!files) return;
+    const next = [...attsRef.current];
+    for (const file of Array.from(files)) {
+      const looksImage = !file.type || file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name);
+      if (!looksImage) continue;
+      if (next.some((a) => a.name === file.name && a.dataBase64 === undefined)) continue;
+      try {
+        next.push(await fileToCronAtt(file));
+      } catch {
+        /* 单张读取失败跳过 */
+      }
+    }
+    commitAtts(next);
+  };
+
+  const removeAtt = (key: string): void => {
+    commitAtts(attsRef.current.filter((a) => a.key !== key));
+  };
+
+  const onPasteImages = (e: ClipboardEvent<HTMLTextAreaElement>): void => {
+    const items = Array.from(e.clipboardData?.items ?? []);
+    const imageItems = items.filter((it) => it.type.startsWith('image/'));
+    if (!imageItems.length) return;
+    e.preventDefault();
+    const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
+    void addFiles(files);
+  };
+
+  // 模型/思考深度目录（仅独立任务展示；绑定对话继承会话配置）。
+  const engineModels = catalog[task.engine]?.models ?? [];
+  const modelOptions = useMemo(() => {
+    const opts = engineModels.map((m) => ({ value: m.value, label: m.label }));
+    if (task.modelId && !opts.some((o) => o.value === task.modelId)) {
+      opts.unshift({ value: task.modelId, label: modelDisplayLabel(task.engine, task.modelId) });
+    }
+    return opts;
+  }, [engineModels, task.modelId]);
+  const activeModel = task.modelId || engineModels[0]?.value || '';
+  const effortOptions = useMemo(() => {
+    const entry = engineModels.find((m) => m.value === activeModel);
+    return entry?.efforts ?? [];
+  }, [engineModels, activeModel]);
+
+  const pickModel = (id: string): void => {
+    const opts = engineModels.find((m) => m.value === id)?.efforts ?? [];
+    if (task.effort && opts.length && !opts.includes(task.effort)) {
+      onChange({ ...task, modelId: id || undefined, effort: undefined });
+    } else {
+      onChange({ ...task, modelId: id || undefined });
+    }
+  };
+
+  // 运行位置（仅独立任务）：无 / 工作区 / 自定义目录。
+  const targetMode = task.workspaceId && workspaces.some((w) => w.id === task.workspaceId) ? 'workspace' : task.cwd ? 'custom' : 'none';
+  const selectTarget = (val: string): void => {
+    if (val === '__custom__') onChange({ ...task, workspaceId: undefined, cwd: task.cwd || '' });
+    else onChange({ ...task, workspaceId: val || undefined, cwd: '' });
+  };
+
+  const switchKind = (k: 'repeat' | 'once'): void => {
+    setKind(k);
+    if (k === 'once' && task.onceAt == null) {
+      // 默认 1 小时后
+      onChange({ ...task, onceAt: Date.now() + 3_600_000, onceAfter: 'disable' });
+    } else if (k === 'repeat' && !task.crons?.length) {
+      onChange({ ...task, crons: ['0 9 * * *'], cron: '0 9 * * *', onceAt: undefined, onceAfter: undefined });
+    }
+  };
+
+  const repeatInvalid = kind === 'repeat' && (!crons.some((c) => c.trim()) || !crons.filter((c) => c.trim()).every(validateCronExpr));
+  const onceInvalid = kind === 'once' && (onceAt == null || (task.enabled !== false && onceAt < Date.now() - 60_000));
+  const canSave = !saving && task.name.trim() && (task.prompt ? task.prompt.trim() : '') && !(kind === 'repeat' ? repeatInvalid : onceInvalid);
+
+  const submitPayload = (): RemoteCronTask => {
+    const attachments: RemoteCronAttachment[] = atts.map((a) =>
+      a.dataBase64 && a.mime
+        ? ({ name: a.name, mime: a.mime, dataBase64: a.dataBase64 } as RemoteUserAttachment)
+        : (a.path ?? ''),
+    );
+    const attachmentField = attachments.length ? attachments : undefined;
+    if (kind === 'once') {
+      return { ...task, cron: '', crons: [], onceAt, onceAfter: task.onceAfter ?? 'disable', attachments: attachmentField };
+    }
+    const nextCrons = crons.map((c) => c.trim()).filter(Boolean);
+    return { ...task, crons: nextCrons, cron: nextCrons[0] ?? '', onceAt: undefined, onceAfter: undefined, attachments: attachmentField };
+  };
+
+  return (
+    <div className="space-y-3.5">
+      <Field label="任务名称">
+        <input
+          value={task.name}
+          onChange={(e) => onChange({ ...task, name: e.target.value })}
+          placeholder="例如：每天早晨提醒"
+          className="w-full rounded-lg border px-2.5 py-2 text-[13px] outline-none"
+          style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+        />
+      </Field>
+
+      {bound && (
+        <Field label="绑定对话">
+          <div className="flex items-center gap-2 rounded-lg border px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <MessageSquare size={12} className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }} />
+            <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{boundSession?.title ?? task.sessionId}</span>
+            <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+              <EngineIcon engine={task.engine} size={12} className="self-center" />
+              {ENGINE_DISPLAY[task.engine] ?? task.engine}
+            </span>
+          </div>
+          <div className="mt-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+            引擎/模型/目录继承该对话，只配置触发计划与 prompt。
+          </div>
+        </Field>
+      )}
+
+      {!bound && (
+        <>
+          <Field label="引擎">
+            <div className="flex flex-wrap gap-1">
+              {engines.length === 0 ? (
+                <span className="rounded-lg px-2.5 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>正在获取引擎…</span>
+              ) : (
+                engines.map((e) => (
+                  <button
+                    key={e.id}
+                    disabled={!e.available}
+                    onClick={() => onChange({ ...task, engine: e.id, modelId: undefined, effort: undefined })}
+                    className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] transition"
+                    style={{
+                      borderColor: task.engine === e.id ? 'var(--accent)' : 'var(--line)',
+                      background: task.engine === e.id ? 'var(--accent-soft)' : 'var(--bg-active)',
+                      color: task.engine === e.id ? 'var(--accent)' : 'var(--ink-soft)',
+                      opacity: e.available ? 1 : 0.4,
+                    }}
+                  >
+                    <EngineIcon engine={e.id} size={13} />
+                    {e.label}
+                  </button>
+                ))
+              )}
+            </div>
+          </Field>
+
+          <Field label="模型">
+            <select
+              value={task.modelId ?? ''}
+              onChange={(e) => pickModel(e.target.value)}
+              className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
+              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            >
+              <option value="">跟随默认</option>
+              {modelOptions.map((o) => (
+                <option key={o.value} value={o.value}>{o.label}</option>
+              ))}
+            </select>
+          </Field>
+
+          <Field label="思考深度">
+            {effortOptions.length ? (
+              <select
+                value={task.effort ?? ''}
+                onChange={(e) => onChange({ ...task, effort: e.target.value || undefined })}
+                className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
+                style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+              >
+                <option value="">跟随默认</option>
+                {task.effort && !effortOptions.includes(task.effort) && (
+                  <option value={task.effort}>{effortLabel(task.effort)}</option>
+                )}
+                {effortOptions.map((ef) => (
+                  <option key={ef} value={ef}>{effortLabel(ef)}</option>
+                ))}
+              </select>
+            ) : (
+              <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
+                该模型不支持自定义思考深度
+              </div>
+            )}
+          </Field>
+
+          <Field label="运行位置">
+            <select
+              value={targetMode === 'workspace' ? task.workspaceId : targetMode === 'custom' ? '__custom__' : ''}
+              onChange={(e) => selectTarget(e.target.value)}
+              className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
+              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            >
+              <option value="">无</option>
+              {workspaces.map((w) => (
+                <option key={w.id} value={w.id}>{w.name}</option>
+              ))}
+              <option value="__custom__">自定义目录</option>
+            </select>
+            {targetMode === 'custom' && (
+              <div className="mt-1.5 flex items-center gap-2">
+                <input
+                  value={task.cwd}
+                  onChange={(e) => onChange({ ...task, cwd: e.target.value })}
+                  placeholder="D:\path\to\project"
+                  spellCheck={false}
+                  className="min-w-0 flex-1 rounded-lg border px-2.5 py-2 font-mono text-[12px] outline-none"
+                  style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+                />
+                <button
+                  onClick={() => setShowFolder(true)}
+                  className="shrink-0 rounded-lg border px-3 py-2 text-[12px]"
+                  style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
+                >
+                  浏览
+                </button>
+              </div>
+            )}
+          </Field>
+        </>
+      )}
+
+      <Field label="触发计划">
+        <div className="mb-1.5 flex gap-1">
+          {(['repeat', 'once'] as const).map((k) => (
+            <button
+              key={k}
+              onClick={() => switchKind(k)}
+              className="rounded-lg px-2.5 py-1 text-[12px] transition"
+              style={{
+                background: kind === k ? 'var(--accent-soft)' : 'var(--bg-active)',
+                color: kind === k ? 'var(--accent)' : 'var(--ink-soft)',
+              }}
+            >
+              {k === 'repeat' ? '重复' : '一次性'}
+            </button>
+          ))}
+        </div>
+        {kind === 'repeat' ? (
+          <CronBuilder crons={crons} onChange={(next) => onChange({ ...task, crons: next, cron: next[0] ?? '' })} />
+        ) : (
+          <div className="space-y-2 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <input
+              type="datetime-local"
+              value={toDateTimeLocal(onceAt)}
+              onChange={(e) => onChange({ ...task, onceAt: fromDateTimeLocal(e.target.value) })}
+              className="w-full rounded-lg border px-2.5 py-2 text-[13px] outline-none"
+              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            />
+            <select
+              value={task.onceAfter ?? 'disable'}
+              onChange={(e) => onChange({ ...task, onceAfter: e.target.value === 'delete' ? 'delete' : 'disable' })}
+              className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
+              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            >
+              <option value="disable">执行后自动停用（保留记录）</option>
+              <option value="delete">执行后自动删除</option>
+            </select>
+            {onceInvalid && <div className="text-[11px]" style={{ color: 'var(--err)' }}>请选择未来的执行时间</div>}
+          </div>
+        )}
+      </Field>
+
+      <Field label="Prompt · 附件">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            void addFiles(e.dataTransfer.files);
+          }}
+          className="relative rounded-2xl border"
+          style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', boxShadow: '0 1px 2px rgba(0,0,0,.06)' }}
+        >
+          {atts.some((a) => a.isImage) && (
+            <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
+              {atts.filter((a) => a.isImage).map((a) => (
+                <span key={a.key} className="relative">
+                  {a.preview && <img src={a.preview} alt={a.name} className="h-14 w-14 rounded-lg border object-cover" style={{ borderColor: 'var(--line)' }} />}
+                  <button
+                    onClick={() => removeAtt(a.key)}
+                    className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full text-[10px] text-white"
+                    style={{ background: 'var(--err)' }}
+                    aria-label="移除图片"
+                  >
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          {atts.some((a) => !a.isImage) && (
+            <div className="flex flex-wrap items-center gap-1.5 px-3 pb-1 pt-2">
+              {atts.filter((a) => !a.isImage).map((a) => (
+                <span key={a.key} className="flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
+                  <span className="max-w-44 truncate">{a.name}</span>
+                  <button onClick={() => removeAtt(a.key)} className="rounded p-0.5" style={{ color: 'var(--ink-faint)' }} aria-label="移除附件">
+                    <X size={10} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <textarea
+            value={task.prompt}
+            onChange={(e) => onChange({ ...task, prompt: e.target.value })}
+            onPaste={onPasteImages}
+            rows={4}
+            placeholder="到点后发送给对话/新建会话的提示词…（支持粘贴图片）"
+            className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-[13px] outline-none"
+            style={{ color: 'var(--ink)' }}
+          />
+          <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              className="shrink-0 rounded-lg p-1.5 transition"
+              style={{ color: 'var(--ink-faint)' }}
+              aria-label="添加图片"
+            >
+              <Paperclip size={14} />
+            </button>
+            <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>支持粘贴图片 / 相册选择</span>
+          </div>
+        </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            void addFiles(e.target.files);
+            e.target.value = '';
+          }}
+        />
+      </Field>
+
+      {error && <div className="rounded-lg px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>{error}</div>}
+
+      <div className="flex items-center justify-end gap-2 pt-1">
+        <button onClick={onCancel} disabled={saving} className="rounded-lg border px-4 py-1.5 text-[12px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', opacity: saving ? 0.5 : 1 }}>
+          取消
+        </button>
+        <button
+          onClick={() => onSubmit(submitPayload())}
+          disabled={!canSave}
+          className="flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12px] font-medium text-white"
+          style={{ background: 'var(--accent)', opacity: canSave ? 1 : 0.5 }}
+        >
+          {saving && <BrandSpinner size={12} />}
+          保存
+        </button>
+      </div>
+
+      <FolderBrowser
+        open={showFolder}
+        onClose={() => setShowFolder(false)}
+        onPick={(cwd) => {
+          setShowFolder(false);
+          onChange({ ...task, cwd, workspaceId: undefined });
+        }}
+      />
+    </div>
+  );
+}

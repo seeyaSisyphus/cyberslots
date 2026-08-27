@@ -11,6 +11,32 @@ import SettingsPage from './pages/SettingsPage';
 
 type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'settings' };
 
+/** 底部导航右侧连接小圆点：已连=绿实心，重连中=琥珀空心呼吸，
+ *  连接中=灰空心，未连接（掉线且未在重试）=红空心；文字统一 ink-faint。 */
+function connDotView(connState: string): { glyph: string; color: string; label: string; breathing?: boolean } {
+  if (connState === 'ready') return { glyph: '●', color: 'var(--ok)', label: '已连接' };
+  if (connState === 'reconnecting') return { glyph: '◌', color: 'var(--warn)', label: '重连中…', breathing: true };
+  if (connState === 'disconnected') return { glyph: '○', color: 'var(--err)', label: '未连接' };
+  return { glyph: '◌', color: 'var(--ink-faint)', label: '连接中…' };
+}
+
+/** 底部导航右侧连接指示（含延迟）：已连=绿实心 + 「已连接 · Nms」（device.ping
+ *  RTT，20s 刷新），重连中=琥珀空心呼吸，连接中=灰空心，未连接=红空心。 */
+function ConnIndicator(): JSX.Element {
+  const connState = useRemoteStore((s) => s.connState);
+  const latencyMs = useRemoteStore((s) => s.latencyMs);
+  const v = connDotView(connState);
+  const label = connState === 'ready' && latencyMs != null ? `${v.label} · ${latencyMs}ms` : v.label;
+  return (
+    <span className="flex items-center gap-1 text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+      <span className={v.breathing ? 'breathe' : undefined} style={{ color: v.color }}>
+        {v.glyph}
+      </span>
+      {label}
+    </span>
+  );
+}
+
 function parseHash(): Route {
   const h = location.hash.replace(/^#/, '');
   if (h.startsWith('session/')) return { page: 'session', id: h.slice('session/'.length) };
@@ -26,7 +52,6 @@ export default function App(): JSX.Element {
   const hydrated = useRemoteStore((s) => s.hydrated);
   const relayUrl = useRemoteStore((s) => s.relayUrl);
   const hostId = useRemoteStore((s) => s.hostId);
-  const connState = useRemoteStore((s) => s.connState);
   const toast = useRemoteStore((s) => s.toast);
 
   useEffect(() => {
@@ -83,23 +108,24 @@ export default function App(): JSX.Element {
 
   return (
     <div className="flex h-full flex-col" data-mode="dark">
-      {/* 页面级切换淡入：key=page 换页重挂重播；session→session 不换 key 不重播 */}
-      <div key={route.page} className="page-in min-h-0 flex-1">
+      {/* 页面级切换：进入更深层页（首页→会话/设置）播 page-push 自右推入；
+          回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
+          key=page 换页重挂重播；session→session 不换 key 不重播 */}
+      <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'settings' ? 'page-push' : 'page-in'}`}>
         {body}
       </div>
 
-      {/* 底部导航（仅 home；会话页返回键即导航）—— navbar-in/out 滑入滑出 */}
+      {/* 底部导航（仅 home；会话页返回键即导航）—— navbar-in/out 滑入滑出；
+          连接态固定右下角（设置在左，两端对齐） */}
       {navBar.mounted && (
         <div
-          className={`flex items-center justify-around px-6 pb-4 pt-1.5 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
+          className={`flex items-center justify-between px-5 pb-4 pt-1.5 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
           style={{ borderTop: '1px solid var(--line)' }}
         >
-          <button onClick={() => (location.hash = '#settings')} className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+          <button onClick={() => (location.hash = '#settings')} className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
             设置
           </button>
-          <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-            {connState === 'ready' ? '已连接桌面' : '未连接'}
-          </span>
+          <ConnIndicator />
         </div>
       )}
 

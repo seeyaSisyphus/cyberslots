@@ -7,12 +7,13 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { ArrowUp, ChevronRight, GripVertical, Paperclip, Pencil, Trash2 } from 'lucide-react';
 
-import type { RemoteMessage, RemoteUserAttachment, SafeSessionMeta, SessionLocateResult, SessionRuntimeView } from '../rpc/protocol';
+import type { RemoteMessage, RemoteQueuedItem, RemoteUserAttachment, SafeSessionMeta, SessionLocateResult, SessionRuntimeView } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
-import { client, loadRuntime, loadTail } from '../store/remoteStore';
-import { useRemoteStore, type QueuedMessage } from '../store/remoteStore';
+import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage, type QueuedMessage } from '../store/remoteStore';
 import { MessageBubble } from '../components/MessageBubble';
+import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
@@ -20,13 +21,30 @@ import { Sheet } from '../components/Sheet';
 import { ContextRing, EffortPicker, ModeSwitch, ModelPicker } from '../components/SessionToolbar';
 import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
 import { ApprovalCard } from '../components/ApprovalCard';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, type StreamItem } from '../components/turnFold';
+import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItem, type StreamItem } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
+import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
 
 const REFETCH_DELAYS = [300, 1200, 4000];
+
+/** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
+ *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。 */
+const FIRST_PAINT_TAIL = 80;
+/** 尾窗里找不到 user 消息（最后一轮被截断）时，首屏前最多向前补几页。 */
+const FIRST_PAINT_BACKFILL_CHUNK = 120;
+const FIRST_PAINT_BACKFILL_MAX = 3;
+/** 尾部刷新窗口：turnEnded / invalidate / 发送对账都只刷这个窗口，不冲掉已前插历史。 */
+const REFRESH_TAIL = 140;
+/** 历史前插分页大小。 */
+const OLDER_CHUNK = 150;
+/** 首屏渲染后再开始后台续载，留出滚动位置恢复/键盘避让的稳定时间。 */
+const AUTO_LOAD_START_DELAY_MS = 700;
+const AUTO_LOAD_NEXT_DELAY_MS = 170;
+const AUTO_LOAD_ERROR_DELAY_MS = 900;
 
 /** 附件上限（与服务端 rpcHandler 同口径）：6 张 / base64 合计 ≤ 5MB。 */
 const MAX_IMAGES = 6;
@@ -68,11 +86,23 @@ function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
   }
 }
 
-interface LocalImage {
-  mime: string;
-  dataBase64: string;
-  previewUrl: string;
+// ── 历史用户消息图片缓存（内存级）─────────────────────────
+// 桌面投影只回传 imageCount，手机端按 messageId 调 session.getUserImages
+// 取 data URL 缩略图；缓存按会话隔离，切对话再切回不重复拉取。
+const USER_IMAGE_CACHE_MAX = 20;
+const userImageCache = new Map<string, Record<string, string[]>>();
+function cacheUserImages(sessionId: string, images: Record<string, string[]>): void {
+  const cur = userImageCache.get(sessionId) ?? {};
+  const next = { ...cur, ...images };
+  userImageCache.set(sessionId, next);
+  if (userImageCache.size > USER_IMAGE_CACHE_MAX) {
+    const oldest = userImageCache.keys().next().value!;
+    userImageCache.delete(oldest);
+  }
 }
+
+
+
 
 export default function SessionPage({ sessionId }: { sessionId: string }): JSX.Element {
   const sessions = useRemoteStore((s) => s.sessions);
@@ -92,11 +122,22 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const enqueueTo = useRemoteStore((s) => s.enqueueTo);
   const removeQueued = useRemoteStore((s) => s.removeQueued);
   const moveQueued = useRemoteStore((s) => s.moveQueued);
+  const setQueuedSteering = useRemoteStore((s) => s.setQueuedSteering);
+  const applyQueuedSnapshot = useRemoteStore((s) => s.applyQueuedSnapshot);
   const draft = useRemoteStore((s) => s.drafts[sessionId] ?? '');
   const setDraft = useRemoteStore((s) => s.setDraft);
-  // 输入草稿进 store（按会话记忆 + 持久化）：切换对话/重开页面不丢。
+  const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
+  const setDraftImages = useRemoteStore((s) => s.setDraftImages);
+  // 文字草稿持久化；图片草稿按会话留在 store —— 切换对话再切回不丢。
   const input = draft;
   const setInput = (v: string): void => setDraft(sessionId, v);
+  const images = draftImages ?? [];
+  const setImages = useCallback(
+    (update: Parameters<typeof setDraftImages>[1]): void => {
+      setDraftImages(sessionId, update);
+    },
+    [sessionId, setDraftImages],
+  );
   // F5 直达：连接就绪但列表未拉到（挂载时连接尚未建立）→ 立即补拉，防卡同步。
   useEffect(() => {
     if (connState === 'ready' && !sessionsLoaded) void refreshAll();
@@ -112,8 +153,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }, 2500);
     return () => clearInterval(t);
   }, [sessionsLoaded, deviceToken, refreshAll]);
-  const [messages, setMessages] = useState<RemoteMessage[]>([]);
-  const [total, setTotal] = useState(0);
+  /** 已加载消息窗口（可能从历史中间开始；start 为 items[0] 的全局下标）。 */
+  const [msgWindow, setMsgWindow] = useState<MessageWindow>(() => emptyWindow(sessionId));
+  const windowRef = useRef<MessageWindow>(msgWindow);
+  windowRef.current = msgWindow;
+  const messages = msgWindow.items;
+  /** 新前插消息 id：只给这一批挂 history-row-in，避免整列表重播动画。 */
+  const [prependFreshIds, setPrependFreshIds] = useState<Set<string>>(() => new Set());
   /** 首次消息拉取是否成功完成：区分「加载中」与「空会话」——新会话零消息，
    *  只看 items.length === 0 会把空会话永远画成加载态。 */
   const [tailLoaded, setTailLoaded] = useState(false);
@@ -121,12 +167,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
    *  previews 记录本机待发图片的本地预览（历史投影只回传 imageCount）。 */
   const [pending, setPending] = useState<RemoteMessage[]>([]);
   const [previews, setPreviews] = useState<Record<string, string[]>>({});
-  const [images, setImages] = useState<LocalImage[]>([]);
+  /** 历史用户消息图片 data URL（session.getUserImages 拉取，按 messageId 缓存）。 */
+  const [userImages, setUserImages] = useState<Record<string, string[]>>(() => userImageCache.get(sessionId) ?? {});
+  /** 输入框缩略图点击后的全屏预览（Lightbox 负责拦截系统返回键）。 */
+  const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
+  /** busy 路径 session.enqueue 的 RPC 在途锁：防快速连点产生重复排队项。 */
+  const [enqueuing, setEnqueuing] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
   const [showWs, setShowWs] = useState(false);
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
+  const [showFiles, setShowFiles] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
   const [showMore, setShowMore] = useState(false);
   // 标题操作菜单（⋯）+ 重命名编辑弹层
@@ -179,6 +231,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   );
   /** 队列明细展开态：默认全量展开（不截断），header 点击整体折叠/展开。 */
   const [queueExpanded, setQueueExpanded] = useState(true);
+  /** 正在请求引导的队列项（行内 spinner/禁用操作，桌面 QueuePanel 同口径）。 */
+  const [steeringId, setSteeringId] = useState<string | null>(null);
   // ── 队列框进/离场状态机（同桌面 QueuePanel 动效口径）──
   // 清空后先播 rail-out 再卸载；离场期 queued 已空，渲染最后一份快照续显。
   // 新消息入队时头部条闪 accent（key 计数重挂重播 queue-bump）。
@@ -187,6 +241,89 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const lastQueueRef = useRef(queued);
   if (queued.length > 0) lastQueueRef.current = queued;
   const shownQueue = queued.length > 0 ? queued : lastQueueRef.current;
+  // ── 单条消息移除动画：队列数据先删，DOM 用快照多留 170ms 播 queue-row-out，
+  //    播完再真正卸载。切会话时清空全部离场快照，杜绝跨会话串行。 ──
+  const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+  const leavingRowsRef = useRef<Map<string, { item: QueuedMessage; index: number }>>(new Map());
+  const leaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const prevQueueRef = useRef<QueuedMessage[]>(queued);
+  const queueSessionRef = useRef(sessionId);
+  useEffect(
+    () => () => {
+      for (const timer of leaveTimersRef.current.values()) clearTimeout(timer);
+      leaveTimersRef.current.clear();
+    },
+    [],
+  );
+  useLayoutEffect(() => {
+    if (queueSessionRef.current !== sessionId) {
+      queueSessionRef.current = sessionId;
+      prevQueueRef.current = queued;
+      lastQueueRef.current = queued;
+      prevQueueLenRef.current = queued.length;
+      leavingRowsRef.current.clear();
+      for (const timer of leaveTimersRef.current.values()) clearTimeout(timer);
+      leaveTimersRef.current.clear();
+      setLeavingIds(new Set());
+      return;
+    }
+    const prev = prevQueueRef.current;
+    const curIds = new Set(queued.map((q) => q.id));
+    const removed = prev.filter((q) => !curIds.has(q.id));
+    if (removed.length > 0) {
+      const removedIds = removed.map((q) => q.id);
+      removed.forEach((q) => leavingRowsRef.current.set(q.id, { item: q, index: prev.indexOf(q) }));
+      setLeavingIds((prevIds) => {
+        const next = new Set(prevIds);
+        for (const id of removedIds) next.add(id);
+        return next;
+      });
+      for (const id of removedIds) {
+        const existing = leaveTimersRef.current.get(id);
+        if (existing) clearTimeout(existing);
+        const timer = setTimeout(() => {
+          leaveTimersRef.current.delete(id);
+          leavingRowsRef.current.delete(id);
+          setLeavingIds((prevIds) => {
+            const next = new Set(prevIds);
+            next.delete(id);
+            return next;
+          });
+        }, 170);
+        leaveTimersRef.current.set(id, timer);
+      }
+    }
+    const restoredIds = [...leaveTimersRef.current.keys()].filter((id) => curIds.has(id));
+    if (restoredIds.length > 0) {
+      for (const id of restoredIds) {
+        const timer = leaveTimersRef.current.get(id);
+        if (timer) clearTimeout(timer);
+        leaveTimersRef.current.delete(id);
+        leavingRowsRef.current.delete(id);
+      }
+      setLeavingIds((prevIds) => {
+        const next = new Set(prevIds);
+        for (const id of restoredIds) next.delete(id);
+        return next;
+      });
+    }
+    prevQueueRef.current = queued;
+  }, [queued, sessionId]);
+  const displayQueue = useMemo(() => {
+    if (leavingIds.size === 0) return shownQueue;
+    const rows = [...shownQueue];
+    const present = new Set(rows.map((q) => q.id));
+    const extras = [...leavingRowsRef.current.entries()]
+      .filter(([id]) => !present.has(id))
+      .map(([, info]) => info)
+      .sort((a, b) => a.index - b.index);
+    for (const extra of extras) {
+      const insertAt = Math.min(extra.index, rows.length);
+      rows.splice(insertAt, 0, extra.item);
+      present.add(extra.item.id);
+    }
+    return rows;
+  }, [shownQueue, queued, leavingIds]);
   const [queueBump, setQueueBump] = useState(0);
   const prevQueueLenRef = useRef(queued.length);
   useEffect(() => {
@@ -198,18 +335,41 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // ＋ 弹层定位：锚定触发钮上方、右缘对齐（EffortPicker 同款测量式定位）
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  // ── 渐进式加载控制 ──
+  /** 会话代次：切会话后所有在途 RPC/提交全部作废。 */
+  const sessionGenRef = useRef(0);
+  /** session.getUserImages 在途 messageId 集合，避免同一批历史图重复拉取。 */
+  /** 当前渲染所属会话 id：异步图片回包后用于防止切会话串写。 */
+  const activeSessionIdRef = useRef(sessionId);
+  activeSessionIdRef.current = sessionId;
+  const userImageFetchingRef = useRef<Set<string>>(new Set());
+  /** 已请求过但桌面没有/读不到图片的 messageId，避免每次渲染都重复拉取。 */
+  const userImageMissedRef = useRef<Set<string>>(new Set());
+  /** 首屏窗口是否已成功上过屏：与 React 状态镜像，供串行提交/竞态判断使用。 */
+  const tailLoadedRef = useRef(false);
+  /** 窗口提交串行链：old/latest 合并按提交顺序落地，避免并发 setState 互相覆盖。 */
+  const windowMergeChainRef = useRef<Promise<void>>(Promise.resolve());
+  const loadingOlderRef = useRef(false);
+  const autoLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 前插滚动锚点：取「旧窗口第一条渲染项」的 key 与内容坐标，前插后把它
+   *  拉回原位 —— 与视口/键盘高度变化无关，只补偿内容增长。 */
+  const prependAnchorKeyRef = useRef<string | null>(null);
+  const prependAnchorTopRef = useRef<number | null>(null);
+  const prependFallbackHeightRef = useRef<number | null>(null);
+  /** true = 锚点存的是视口坐标（gap 回填）；false = 内容坐标（普通前插）。 */
+  const prependAnchorViewportRef = useRef(false);
+  const gapAnchorKeyRef = useRef<string | null>(null);
+  // ＋ 弹层定位：锚定触发钮上方、左缘与触发钮左缘对齐（＋ 在控件行左侧，弹层向右展开）
   const morePopupStyle = (): CSSProperties => {
     const r = moreBtnRef.current?.getBoundingClientRect();
     if (!r) return {};
     const width = Math.min(320, window.innerWidth - 16);
-    const right = Math.max(8, window.innerWidth - r.right);
-    const left = window.innerWidth - right - width;
     return {
       position: 'fixed',
       bottom: window.innerHeight - r.top + 4,
       width,
-      left: Math.max(8, Math.min(left, window.innerWidth - width - 8)),
+      left: Math.max(8, Math.min(r.left, window.innerWidth - width - 8)),
       zIndex: 40,
     };
   };
@@ -226,11 +386,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       zIndex: 40,
     };
   };
-  // ⋯ 菜单定位：对话标题右侧——贴 ⋯ 钮下方，右缘与其右缘对齐
+  // 标题操作菜单定位：点击标题后在标题正下方弹出，左缘与标题左缘对齐。
   const titleMenuStyle = (): CSSProperties => {
     const r = titleBtnRef.current?.getBoundingClientRect();
     if (!r) return {};
-    return { position: 'fixed', top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right), zIndex: 40 };
+    const width = 256;
+    const left = Math.max(8, Math.min(r.left - 6, window.innerWidth - width - 8));
+    return { position: 'fixed', top: r.bottom + 6, left, width, zIndex: 40 };
   };
   // ── 贴底跟随 + 切会话恢复（同桌面 ChatView 三件套）──
   // stickToBottom：贴底才自动跟随；atBottom state 镜像仅驱动「回到底部」按钮显隐。
@@ -245,15 +407,212 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
   const session = sessions.find((s) => s.id === sessionId);
   const runtime = runtimeBySession[sessionId];
+  /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */
+  const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
+  // ── 渐进式消息加载 ───────────────────────────────────────────
+  // 窗口提交串行化：old/latest 两类提交都走同一条 Promise 链，避免「前插历史」
+  // 与「尾部刷新」并发时互相覆盖。fetch 可以并发（RPC 只读），提交按完成顺序落。
+  const commitWindow = useCallback((next: MessageWindow): void => {
+    if (windowRef.current === next) return;
+    windowRef.current = next;
+    setMsgWindow(next);
+  }, []);
 
-  // 消息拉取（尾部 ≤100 条）；expectId 命中时移除对应乐观气泡并报告成功。
+  const enqueueWindowUpdate = useCallback(
+    (mutate: (cur: MessageWindow) => MessageWindow | null): Promise<boolean> => {
+      const run = async (): Promise<boolean> => {
+        const cur = windowRef.current;
+        const next = mutate(cur);
+        if (!next || next === cur) return false;
+        commitWindow(next);
+        return true;
+      };
+      const p = windowMergeChainRef.current.then(run, run);
+      windowMergeChainRef.current = p.then(
+        () => undefined,
+        () => undefined,
+      );
+      return p;
+    },
+    [commitWindow],
+  );
+
+  /** 内容坐标（相对滚动内容顶部，不受视口/键盘高度变化影响）。 */
+  const itemTopInContent = (item: HTMLElement): number | null => {
+    const el = listRef.current;
+    if (!el) return null;
+    return item.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+  };
+
+  /** 记录前插锚点：
+   *  - 普通前插：取「旧窗口第一条渲染项」的内容坐标（插入点在它上方，它必然下移）；
+   *  - gap 回填：取「缺口右侧第一条可见渲染项」的视口坐标（插入点在它上方）。 */
+  const capturePrependAnchor = (preferredKey?: string | null, viewport = false): void => {
+    prependAnchorKeyRef.current = null;
+    prependAnchorTopRef.current = null;
+    prependFallbackHeightRef.current = null;
+    prependAnchorViewportRef.current = viewport;
+    const el = listRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    prependFallbackHeightRef.current = el.scrollHeight;
+    let node: HTMLElement | null = null;
+    if (preferredKey) {
+      const nodes = content.querySelectorAll<HTMLElement>('[data-item-key]');
+      for (const n of Array.from(nodes)) {
+        if (n.dataset.itemKey === preferredKey) {
+          node = n;
+          break;
+        }
+      }
+    } else {
+      node = content.querySelector<HTMLElement>('[data-item-key]');
+    }
+    if (!node?.dataset.itemKey) return;
+    const top = viewport ? node.getBoundingClientRect().top : itemTopInContent(node);
+    if (top == null) return;
+    prependAnchorKeyRef.current = node.dataset.itemKey;
+    prependAnchorTopRef.current = top;
+  };
+
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
+  /** 历史加载（滚到顶手动触发 / 后台自动续载共用）：优先回填窗口内部缺口，
+   *  否则只补窗口紧上方的一页；窗口在 RPC 往返期间被尾部刷新改过则丢弃本批，
+   *  由自动调度重取，避免错位。 */
+  const sameWindowShape = (a: MessageWindow, b: MessageWindow): boolean =>
+    a.start === b.start &&
+    a.total === b.total &&
+    (a.gap?.start ?? -1) === (b.gap?.start ?? -1) &&
+    (a.gap?.end ?? -1) === (b.gap?.end ?? -1);
+
+  const loadOlder = useCallback(async (): Promise<void> => {
+    const opGen = sessionGenRef.current;
+    const snap = windowRef.current;
+    if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderMessages(snap)) return;
+    if (autoLoadTimerRef.current) {
+      clearTimeout(autoLoadTimerRef.current);
+      autoLoadTimerRef.current = null;
+    }
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    let failed = false;
+    try {
+      // 有内部缺口（一轮新增超过尾部刷新窗）先回填缺口；否则向窗口上方翻页。
+      const gap = snap.gap;
+      const fetchStart = gap ? Math.max(gap.start, gap.end - OLDER_CHUNK) : Math.max(0, snap.start - OLDER_CHUNK);
+      const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
+      const r = await client.call<{ total: number; items: RemoteMessage[] }>(
+        'session.getMessages',
+        { sessionId, offset: fetchStart, limit },
+        30_000,
+      );
+      if (opGen !== sessionGenRef.current) return;
+      if (r.items.length === 0 || r.total !== snap.total) {
+        failed = true; // 总数变了（流式新增 / undo）：等尾部刷新收口后再继续前插
+        return;
+      }
+      const before = windowRef.current;
+      if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) {
+        // 尾部刷新（turnEnded / invalidate）在取数期间先落地：丢弃本批旧数据，
+        // finally 会按最新窗口重新调度。
+        return;
+      }
+      capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
+      const applied = await enqueueWindowUpdate((cur) => {
+        if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
+        return gap
+          ? mergeGapWindow(cur, fetchStart, r.items, r.total)
+          : mergeOlderWindow(cur, fetchStart, r.items, r.total);
+      });
+      if (applied) setPrependFreshIds(new Set(r.items.map((m) => m.id)));
+    } catch {
+      failed = true; // 静默：自动调度会退避重试；滚到顶也能手动再触发
+    } finally {
+      if (opGen === sessionGenRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+        const w = windowRef.current;
+        if (w.sessionId === sessionId && hasOlderMessages(w) && document.visibilityState !== 'hidden') {
+          queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
+        }
+      }
+    }
+  }, [enqueueWindowUpdate, sessionId]);
+
+  /** 后台自动续载调度（同一时刻只排一个 timer）。 */
+  const queueAutoLoad = (delay: number): void => {
+    if (autoLoadTimerRef.current) return;
+    autoLoadTimerRef.current = setTimeout(() => {
+      autoLoadTimerRef.current = null;
+      void loadOlder();
+    }, delay);
+  };
+
+  /** 首屏：先拉尾部小窗；若尾窗里没有 user 消息，说明最后一轮问答被截断，
+   *  最多向前补 FIRST_PAINT_BACKFILL_MAX 页把提问补出来（已完成 / 正在输出
+   *  都适用 —— 输出中的 stream 必须接在已落盘 user 之后才不会错位）。 */
+  const startInitialLoad = useCallback(async (): Promise<void> => {
+    const gen = sessionGenRef.current;
+    try {
+      let r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
+      if (gen !== sessionGenRef.current) return;
+      let items = r.items;
+      let totalNow = r.total;
+      let backfills = 0;
+      while (
+        items.length > 0 &&
+        items.length < totalNow &&
+        !items.some((m) => m.kind === 'user') &&
+        backfills < FIRST_PAINT_BACKFILL_MAX
+      ) {
+        const end = totalNow - items.length;
+        const count = Math.min(FIRST_PAINT_BACKFILL_CHUNK, end);
+        const older = await client.call<{ total: number; items: RemoteMessage[] }>(
+          'session.getMessages',
+          { sessionId, offset: end - count, limit: count },
+          30_000,
+        );
+        if (gen !== sessionGenRef.current) return;
+        if (older.total !== totalNow) return; // 总数在补页期间变了：放弃本批，韧性补拉会重来
+        items = [...older.items, ...items];
+        totalNow = older.total;
+        backfills += 1;
+      }
+      if (gen !== sessionGenRef.current) return;
+      await enqueueWindowUpdate((cur) => {
+        if (cur.sessionId !== sessionId) return null;
+        // 尾部刷新已经先上屏了：不拿较早的首屏快照覆盖更新数据。
+        if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= totalNow)) return null;
+        return mergeTailWindow(cur, totalNow, items);
+      });
+      if (gen !== sessionGenRef.current) return;
+      setTailLoaded(true);
+      tailLoadedRef.current = true;
+      if (hasOlderMessages(windowRef.current)) queueAutoLoad(AUTO_LOAD_START_DELAY_MS);
+    } catch {
+      /* 初始失败由下方 2.5s 韧性补拉接管 */
+    }
+  }, [enqueueWindowUpdate, sessionId]);
+
+  /** 尾部刷新（turnEnded/invalidate/发送对账/回前台）：只刷最新窗口并合并，
+   *  保留用户已经向上翻出来的旧前缀。expectId 命中时撤下对应乐观气泡。 */
   const refetch = useCallback(
     async (expectId?: string): Promise<boolean> => {
+      const gen = sessionGenRef.current;
       try {
-        const r = await loadTail(sessionId);
-        setMessages(r.items);
-        setTotal(r.total);
+        const r = await loadTailWindow(sessionId, REFRESH_TAIL);
+        if (gen !== sessionGenRef.current) return false;
+        await enqueueWindowUpdate((cur) => {
+          if (cur.sessionId !== sessionId) return null;
+          return mergeTailWindow(cur, r.total, r.items);
+        });
+        if (gen !== sessionGenRef.current) return false;
         setTailLoaded(true);
+        tailLoadedRef.current = true;
+        if (hasOlderMessages(windowRef.current) && document.visibilityState !== 'hidden') {
+          queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
+        }
         if (expectId && r.items.some((m) => m.id === expectId)) {
           setPending((p) => p.filter((x) => x.id !== expectId));
           return true;
@@ -277,62 +636,65 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         return false;
       }
     },
-    [sessionId, removeQueued],
+    [enqueueWindowUpdate, removeQueued, sessionId],
   );
 
-  // ── 向上翻页加载更早消息（桌面是全量历史，手机只拉尾部 —— 不做分页就会
-  // 「滚到某处停住」，上面看似没内容实则没渲染）。
-  // 按完整回合取：基础 200 条，若批次起点落在某回合中间（边界探测消息与
-  // 批次首条同 turnId），向前扩页直到回合完整（上限 4 次扩页防失控）——
-  // 避免一轮带大量工具调用的回合被拦腰截断、Worked for 组缺头。
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const prependAnchorRef = useRef<number | null>(null);
-  const loadOlder = async (): Promise<void> => {
-    if (loadingOlder || messages.length === 0 || messages.length >= total) return;
-    setLoadingOlder(true);
-    try {
-      const oldestLoaded = messages[0]!;
-      let offset = Math.max(0, total - messages.length - 200);
-      const probe = offset > 0; // 前端多取 1 条做回合边界探测
-      let fetched = probe
-        ? (await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: offset - 1, limit: 201 }, 30_000)).items
-        : (await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset, limit: Math.min(200, total - messages.length) }, 30_000)).items;
-      let boundary = probe ? fetched[0] : undefined;
-      let older = probe ? fetched.slice(1) : fetched;
-      let guard = 0;
-      while (probe && boundary && older[0] && boundary.turnId === older[0]!.turnId && guard < 4 && offset > 0) {
-        // 回合被截断：向前再取 200 条，直到边界消息换 turnId（回合完整）
-        const more = Math.min(200, offset);
-        offset -= more;
-        const r2 = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset, limit: more }, 30_000);
-        boundary = r2.items[0];
-        older = [...r2.items, ...older];
-        guard += 1;
-      }
-      prependAnchorRef.current = listRef.current?.scrollHeight ?? null;
-      setMessages((prev) => {
-        const have = new Set(prev.map((m) => m.id));
-        const add = older.filter((m) => !have.has(m.id));
-        return add.length ? [...add, ...prev] : prev;
-      });
-    } catch {
-      /* 静默：下次滚到顶再试 */
-    } finally {
-      setLoadingOlder(false);
-    }
-  };
-  // 前插后保持视口停在原消息上：scrollTop += 新旧 scrollHeight 差。
+  // 前插后保持视口停在原消息上：优先按锚点元素的内容坐标补偿；锚点因折叠/合并
+  // 消失时退回 scrollHeight 差补偿。内容坐标与视口高度无关，键盘弹出/收起期间
+  // 前插不会把用户视线弹走。
   useLayoutEffect(() => {
-    const anchor = prependAnchorRef.current;
-    if (anchor == null) return;
-    prependAnchorRef.current = null;
+    const anchorKey = prependAnchorKeyRef.current;
+    const anchorTop = prependAnchorTopRef.current;
+    const fallbackHeight = prependFallbackHeightRef.current;
+    const viewportAnchor = prependAnchorViewportRef.current;
+    prependAnchorKeyRef.current = null;
+    prependAnchorTopRef.current = null;
+    prependFallbackHeightRef.current = null;
+    prependAnchorViewportRef.current = false;
     const el = listRef.current;
-    if (!el) return;
-    el.scrollTop += el.scrollHeight - anchor;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    if (anchorKey && anchorTop != null) {
+      const nodes = content.querySelectorAll<HTMLElement>('[data-item-key]');
+      for (const node of Array.from(nodes)) {
+        if (node.dataset.itemKey !== anchorKey) continue;
+        if (viewportAnchor) {
+          // gap 回填：锚点存的是视口坐标；键盘/输入框高度变化期间也保持同一条可见消息不动。
+          el.scrollTop += node.getBoundingClientRect().top - anchorTop;
+        } else {
+          const nextTop = itemTopInContent(node);
+          if (nextTop != null) {
+            el.scrollTop += nextTop - anchorTop;
+          }
+        return;
+      }
+      }
+      return; // 视口锚点消失不强行补偿（gap 回填不会把用户视线弹走）
+    }
+    if (fallbackHeight != null && !viewportAnchor) el.scrollTop += el.scrollHeight - fallbackHeight;
   }, [messages]);
 
   useEffect(() => {
-    void refetch();
+    // 切会话：先作废旧代次/在途 timer 并复位窗口，再启动渐进式首屏。
+    sessionGenRef.current += 1;
+    if (autoLoadTimerRef.current) {
+      clearTimeout(autoLoadTimerRef.current);
+      autoLoadTimerRef.current = null;
+    }
+    loadingOlderRef.current = false;
+    setLoadingOlder(false);
+    const nextWindow = emptyWindow(sessionId);
+    windowRef.current = nextWindow;
+    setMsgWindow(nextWindow);
+    tailLoadedRef.current = false;
+    setTailLoaded(false);
+    setPrependFreshIds(new Set());
+    prependAnchorKeyRef.current = null;
+    prependAnchorTopRef.current = null;
+    prependFallbackHeightRef.current = null;
+    prependAnchorViewportRef.current = false;
+    gapAnchorKeyRef.current = null;
+    void startInitialLoad();
     // warmUp 唤醒引擎（新桌面还会顺带水合思考档位并回推 runtime）；
     // 再显式 getRuntime 兜底 —— 服务端会在缺 thinking 时补一次目录水合，
     // 避免手机端拿到空壳视图后思考深度选择器消失。
@@ -345,11 +707,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       .call<EngineInfo[]>('engine.listAvailable', {})
       .then(setEngines)
       .catch(() => undefined);
-    // 切会话：清空上一会话的消息/乐观气泡（防串台），复位贴底态等待恢复。
-    setMessages([]);
-    setTotal(0);
-    setTailLoaded(false);
+    // 切会话：清空上一会话的乐观气泡（防串台），复位贴底态等待恢复。
     setPending([]);
+      setUserImages(userImageCache.get(sessionId) ?? {});
+    setSending(false);
+    setEnqueuing(false);
     // 队列框快照/bump 基线同步到新会话的队列（防跨会话串显与挂载误闪 bump）。
     const nextQueue = useRemoteStore.getState().queues[sessionId] ?? [];
     lastQueueRef.current = nextQueue;
@@ -363,6 +725,22 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
+
+  // ── 队列冷启动对账：进页/重连/切会话时主动拉一次桌面权威快照。后台断线期间
+  //    丢掉的 session.queued 推送不靠猜测，直接以 session.getQueued 覆盖 synced 段。 ──
+  useEffect(() => {
+    if (connState !== 'ready' || !sessionsLoaded) return;
+    let alive = true;
+    void client
+      .call<{ sessionId: string; items: RemoteQueuedItem[] }>('session.getQueued', { sessionId }, 20_000)
+      .then((r) => {
+        if (alive && r && Array.isArray(r.items)) applyQueuedSnapshot(sessionId, r.items);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [connState, sessionId, sessionsLoaded, applyQueuedSnapshot]);
 
   // ── 本机已读账 ──
   // 桌面 unread 只反映「回合结束时桌面窗口失焦」：手机正看着会话时回合落地，
@@ -542,6 +920,52 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
   };
 
+  /** 文件与变更：先拉最新 SafeSessionMeta，再开只读浏览抽屉。 */
+  const openFilesSheet = async (): Promise<void> => {
+    setShowTitleMenu(false);
+    try {
+      const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+      setWsMeta(m);
+      setShowFiles(true);
+    } catch {
+      showToast('读取会话信息失败');
+    }
+  };
+
+  /** 拉取历史用户消息图片（懒加载 + 内存缓存）。
+   *  桌面 getMessages 投影只给 imageCount，这里按 messageId 批量取 data URL，
+   *  成功后写入 userImages 供 MessageBubble 显示缩略图/点击灯箱。 */
+  const loadUserImages = useCallback(
+    async (ids: string[]): Promise<void> => {
+      const missing = ids
+        .filter((id) => !userImages[id]?.length && !previews[id]?.length && !userImageFetchingRef.current.has(id) && !userImageMissedRef.current.has(id))
+        .slice(0, 6);
+      if (missing.length === 0) return;
+      for (const id of missing) userImageFetchingRef.current.add(id);
+      try {
+        const result = await client.call<Record<string, string[]>>('session.getUserImages', { sessionId, messageIds: missing }, 45_000);
+        if (activeSessionIdRef.current !== sessionId) return;
+        const next: Record<string, string[]> = {};
+        for (const [id, urls] of Object.entries(result)) {
+          if (urls?.length) next[id] = urls;
+        }
+        if (Object.keys(next).length > 0) {
+          cacheUserImages(sessionId, next);
+          setUserImages((prev) => ({ ...prev, ...next }));
+        }
+          for (const id of missing) {
+            if (!next[id]) userImageMissedRef.current.add(id);
+          }
+      } catch {
+        // 老桌面没有该 RPC / 网络失败：保留 📷 计数徽标，不阻塞消息展示。
+      } finally {
+        for (const id of missing) userImageFetchingRef.current.delete(id);
+      }
+    },
+    [sessionId, previews, userImages],
+  );
+
+
   // runtime 韧性：进页时 getRuntime 可能先于引擎目录就绪返回空壳视图，或推送
   // 在断线窗口丢失 —— ready 且无 runtime 时每 2.5s 补拉（拿到即停）。
   const hasRuntime = !!runtimeBySession[sessionId];
@@ -565,11 +989,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
-      void refetch();
+      void startInitialLoad();
       if (tries >= 12) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
-  }, [connState, sessionsLoaded, tailLoaded, refetch]);
+  }, [connState, sessionsLoaded, tailLoaded, startInitialLoad]);
 
   // 回前台对账补拉：推送只达在线 conn，后台期间错过的 turnEnded/invalidate
   // 不会补发；stream 累积在隐藏期也被跳过（store 注释约定「回前台由 refetch
@@ -590,8 +1014,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       (session.status === 'starting' || session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
   // 桌面同款双轨：turnBusy = 可中止的回合在跑；inFlight = 广义在途（含
   // starting/投递在途 —— 无回合可停，只显示进行中指示）。
-  const turnBusy = sending || !!session && (session.status === 'running' || session.status === 'awaiting');
+  const turnBusy = sending || !!session && (session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
   const inFlight = busy;
+  // 发送入口的排队边界（与桌面 session.send 预检同口径）：starting 必须直发 ——
+  // 服务端会等引擎启动完成后投递 prompt；若折进队列，新建会话没有 turn.ended
+  // 触发点，首条消息会滞留到引擎 idle 才派发，白白多等一整段启动时间。
+  const queueBusy =
+    !!session && (session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
   // 文案区分启动/执行（同桌面：ChatView 启动期不显「执行中」、总控台投递在途按
   // 「启动中」）：引擎握手或消息投递在途 = 启动中；真正跑回合 = 执行中。
   // ⚠ dispatching 的 active 窗口 = prompt() 进入 → 回合结束（finally 等
@@ -654,11 +1083,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     let expectId: string = localId;
     try {
-      const r = await client.call<{ accepted: true; messageId?: string }>(
-        'session.send',
-        { sessionId, text, nonce, ...(attachments ? { attachments } : {}) },
-        90_000,
-      );
+      const r = await client.call<{ accepted: true; messageId?: string }>('session.send', {
+        sessionId,
+        text,
+        nonce,
+        ...(attachments ? { attachments } : {}),
+      });
       expectId = r.messageId ?? localId;
       if (optimistic) {
         setPending((p) => p.map((x) => (x.id === localId ? { ...x, id: expectId } : x)));
@@ -725,12 +1155,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
   };
 
-  /** 发送入口：空闲直接投递；busy 时委托桌面队列（session.enqueue RPC）——
-   *  桌面队列是唯一权威（桌面可见/outbox 落盘/回合结束派发），手机端只镜像。
+  /** 发送入口：空闲/starting 直接投递（starting 由桌面 prompt 等待引擎就绪）；
+   *  running/awaiting/投递在途才委托桌面队列（session.enqueue RPC）——桌面队列
+   *  是唯一权威（桌面可见/outbox 落盘/回合结束派发），手机端只镜像。
    *  4005 not_busy = 状态竞态已空闲，降级直发。 */
   const send = async (): Promise<void> => {
     const text = input.trim();
-    if (!text || !session || sending) return;
+    if (!text || !session || sending || enqueuing) return;
     if (images.some((im) => !im.dataBase64)) {
       showToast('图片处理中，请稍候');
       return;
@@ -743,38 +1174,50 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       showToast('未连接 · 已加入本机队列');
       return;
     }
-    if (busy) {
+    if (queueBusy) {
       const imgs = images;
       const atts: RemoteUserAttachment[] | undefined = imgs.length
         ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
         : undefined;
+      // 手机端先生成镜像 id 并作为 clientId 传给桌面：两端同源 ID，随后到达的
+      // session.queued 快照直接对账更新而不是整行换 id 重挂载。
+      const clientId = crypto.randomUUID();
+      // 乐观入列：点击即上屏，不等 RPC 往返；桌面确认后由同 id 快照对账接管。
+      enqueueTo(sessionId, {
+        id: clientId,
+        text,
+        createdAt: Date.now(),
+        imageCount: imgs.length || undefined,
+        imageDatas: imgs.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+        synced: true,
+      });
+      setQueueExpanded(true);
+      setInput('');
+      setImages([]);
+      setEnqueuing(true);
       try {
-        await client.call('session.enqueue', { sessionId, text, ...(atts ? { attachments: atts } : {}) }, 20_000);
-        enqueueTo(sessionId, {
-          id: crypto.randomUUID(),
-          text,
-          createdAt: Date.now(),
-          imageCount: imgs.length || undefined,
-          imageDatas: imgs.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
-          synced: true,
-        });
-        setQueueExpanded(true); // 新入队自动展开，确保用户看到刚排的内容
-        setInput('');
-        setImages([]);
+        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}) }, 20_000);
         showToast('已加入队列 · 桌面同步可见');
       } catch (err) {
+        removeQueued(sessionId, clientId); // 委托失败：撤下乐观 synced 镜像
         const code = err instanceof RpcError ? err.code : undefined;
         if (code === 4005) void sendDirect(text, { quiet: true }); // 刚好空闲：直接投递（quiet 防再撞忙时闪泡）
-        else if (code === 4003) showToast('会话已关闭');
-        else if (code === 4009) showToast('会话正在回退，请稍候再试');
-        else {
+        else if (code === 4003) {
+          setInput(text);
+          setImages(imgs);
+          showToast('会话已关闭');
+        } else if (code === 4009) {
+          setInput(text);
+          setImages(imgs);
+          showToast('会话正在回退，请稍候再试');
+        } else {
           // 老桌面无 session.enqueue（-32601）/ 超时 / 网络失败 → 本机队列兜底
           //（持久化，刷新/重开不丢；回合结束由手机端派发）
           enqueueLocal(text, imgs);
-          setInput('');
-          setImages([]);
           showToast('已加入本机队列 · 回合结束自动发送');
         }
+      } finally {
+        setEnqueuing(false);
       }
       return;
     }
@@ -804,14 +1247,114 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [busy, connState]);
 
-  /** 手动派发队首（页面刚打开就发现遗留队列时的出口）。 */
-  const dispatchHeadNow = (): void => {
-    const head = queue?.[0];
-    if (!head || head.synced || sending || busy) return;
-    removeQueued(sessionId, head.id);
-    void doSend(head.text, head.imageDatas).then((r) => {
-      if (!r.ok) enqueueTo(sessionId, head);
-    });
+
+  /** 桌面权威队列补拉：远端操作失败时重新对齐，不靠乐观残留硬撑。 */
+  const refreshQueuedSnapshot = useCallback(async (): Promise<void> => {
+    if (connState !== 'ready') return;
+    try {
+      const r = await client.call<{ sessionId: string; items: RemoteQueuedItem[] }>('session.getQueued', { sessionId }, 20_000);
+      if (r && Array.isArray(r.items)) applyQueuedSnapshot(sessionId, r.items);
+    } catch {
+      /* 静默：下次连接/进页还会补拉 */
+    }
+  }, [applyQueuedSnapshot, connState, sessionId]);
+
+  /** 删除队列项：synced 项先本地乐观移除再转发桌面（快照推送随后最终对账）。 */
+  const deleteQueuedItem = async (q: QueuedMessage): Promise<void> => {
+    if (q.synced && connState !== 'ready') {
+      showToast('未连接，无法同步删除');
+      return;
+    }
+    removeQueued(sessionId, q.id);
+    if (!q.synced) return;
+    try {
+      await client.call('session.removeQueued', { sessionId, id: q.id });
+    } catch {
+      showToast('删除未能同步到桌面');
+      void refreshQueuedSnapshot();
+    }
+  };
+
+  /** 编辑队列项：与桌面 QueuePanel 编辑同语义 —— 回填输入框并移出队列。
+   *  手机自己上传的图片（imageDatas 仍在内存）可完整回填；桌面来源只回填正文。 */
+  const editQueuedItem = (q: QueuedMessage): void => {
+    if (q.synced && connState !== 'ready') {
+      showToast('未连接，无法同步编辑');
+      return;
+    }
+    setInput(q.text);
+    if (q.imageDatas?.length) {
+      setImages(
+        q.imageDatas.map((im) => ({
+          mime: im.mime,
+          dataBase64: im.dataBase64,
+          previewUrl: `data:${im.mime};base64,${im.dataBase64}`,
+        })),
+      );
+    } else {
+      setImages([]);
+      if (q.imageCount) showToast('图片附件保留在桌面队列中，仅回填了正文');
+    }
+    void deleteQueuedItem(q);
+    inputRef.current?.focus();
+  };
+
+  /** Steer：synced 项转发桌面 QueuePanel 同款全语义；本机项走 session.steerQueued
+   *  本机注入路径（接受即出队，不接受降级队首），空闲竞态直接发送。 */
+  const steerQueuedItem = async (q: QueuedMessage): Promise<void> => {
+    if (steeringId || q.steering || !session) return;
+    setSteeringId(q.id);
+    setQueuedSteering(sessionId, q.id, true);
+    try {
+      if (q.synced) {
+        await client.call('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
+        showToast('已请求引导');
+        return;
+      }
+      if (connState !== 'ready') {
+        const list = useRemoteStore.getState().queues[sessionId] ?? [];
+        const from = list.findIndex((x) => x.id === q.id);
+        if (from > 0) moveQueued(sessionId, from, 0);
+        setQueuedSteering(sessionId, q.id, false);
+        showToast('未连接 · 已插队到队首');
+        return;
+      }
+      const attachments: RemoteUserAttachment[] | undefined = q.imageDatas?.length
+        ? q.imageDatas.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
+        : undefined;
+      const r = await client.call<{ ok: true; steered?: boolean }>(
+        'session.steerQueued',
+        { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}) },
+        120_000,
+      );
+      if (r?.steered) {
+        removeQueued(sessionId, q.id);
+        showToast('已注入当前任务');
+      } else {
+        setQueuedSteering(sessionId, q.id, false);
+        const list = useRemoteStore.getState().queues[sessionId] ?? [];
+        const from = list.findIndex((x) => x.id === q.id);
+        if (from > 0) moveQueued(sessionId, from, 0);
+        showToast('已插队到队首，本轮结束后自动发送');
+      }
+    } catch (err) {
+      setQueuedSteering(sessionId, q.id, false);
+      if (err instanceof RpcError && err.code === 4005) {
+        // 本机项 steer 时桌面刚好空闲：与桌面 steerQueued 同语义，直接发送。
+        removeQueued(sessionId, q.id);
+        void doSend(q.text, q.imageDatas).then((r) => {
+          if (!r.ok) enqueueTo(sessionId, q);
+        });
+        showToast('会话空闲 · 已直接发送');
+      } else if (err instanceof RpcError && err.code === 4009) {
+        showToast('会话正在回退，请稍候再试');
+      } else {
+        showToast('引导失败，请重试');
+        void refreshQueuedSnapshot();
+      }
+    } finally {
+      setSteeringId(null);
+    }
   };
 
   // ------------------------------------------------------------- 附件（相册选图）
@@ -887,15 +1430,22 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   };
 
   // ── 队列拖拽排序（触屏版拖拽手柄，桌面 moveQueued 同语义）──
-  // 手柄 touchstart 记录锚点；move 中手指落在某行范围内即实时换位（锚点
-  // 随之重置防位移累计失控）；synced 项归桌面所有，不给手柄。
-  const dragRef = useRef<{ index: number; startY: number } | null>(null);
+  // 手柄 touchstart 记录锚点；move 中手指落在某行范围内即实时本地换位（锚点
+  // 随之重置防位移累计失控）；松手时若移动的是 synced 项，按最终位置转发桌面，
+  // 桌面快照随后广播回本机做最终对账。
+  const dragRef = useRef<{ index: number; startY: number; id: string; from: number } | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragDy, setDragDy] = useState(0);
   const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
   const onGripTouchStart = (e: React.TouchEvent, index: number): void => {
     const t = e.touches[0]!;
-    dragRef.current = { index, startY: t.clientY };
+    const q = displayQueue[index];
+    if (!q || leavingIds.has(q.id) || leavingIds.size > 0) return;
+    const fromList = q.synced
+      ? (useRemoteStore.getState().queues[sessionId] ?? []).filter((x) => x.synced)
+      : [];
+    const from = q.synced ? Math.max(0, fromList.findIndex((x) => x.id === q.id)) : index;
+    dragRef.current = { index, startY: t.clientY, id: q.id, from };
     setDragIndex(index);
     setDragDy(0);
   };
@@ -914,15 +1464,29 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     if (target !== d.index) {
       moveQueued(sessionId, d.index, target);
-      dragRef.current = { index: target, startY: t.clientY };
+      dragRef.current = { ...d, index: target, startY: t.clientY };
       setDragIndex(target);
       setDragDy(0);
     }
   };
   const onQueueTouchEnd = (): void => {
+    const d = dragRef.current;
     dragRef.current = null;
     setDragIndex(null);
     setDragDy(0);
+    if (!d || !session) return;
+    const list = useRemoteStore.getState().queues[sessionId] ?? [];
+    // 桌面只拥有 synced 段：换算成 synced 相对下标，本机未委托条目不参与远端重排。
+    const syncedList = list.filter((q) => q.synced);
+    const finalIndex = syncedList.findIndex((q) => q.id === d.id);
+    const item = finalIndex >= 0 ? syncedList[finalIndex] : undefined;
+    if (!item || !item.synced || connState !== 'ready' || finalIndex === d.from) return;
+    void client
+      .call('session.moveQueued', { sessionId, id: item.id, to: finalIndex })
+      .catch(() => {
+        showToast('排序未能同步到桌面');
+        void refreshQueuedSnapshot();
+      });
   };
 
   // ── 展示列表构建（必须在早退分支之前：useRef/useMemo/useTurnTexts 都是
@@ -953,6 +1517,20 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     : messages;
   const shown = [...baseMessages, ...pending.filter((p) => !baseMessages.some((m) => m.id === p.id)), ...(liveText ? [liveText] : [])];
 
+  // 历史用户消息图片懒加载：只对「有 imageCount 且还没有本地预览/缓存」的消息请求。
+  const missingUserImageIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const m of shown) {
+      if (m.kind === 'user' && m.imageCount && !previews[m.id]?.length && !userImages[m.id]?.length) ids.push(m.id);
+    }
+    return ids;
+  }, [shown, previews, userImages]);
+  useEffect(() => {
+    if (connState !== 'ready' || missingUserImageIds.length === 0) return;
+    void loadUserImages(missingUserImageIds);
+  }, [connState, missingUserImageIds, loadUserImages]);
+
+
   // ── 回合渲染管线（同桌面）：相邻 thinking/tool_call 归活动组 →
   // 已结束回合的过程块折叠成「Worked for Xm Xs」行 → 结论/trailing text 常驻。
   // deps 用稳定引用（baseMessages 无流时 === messages）：无关重渲染不再整段重扫。
@@ -961,6 +1539,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     return foldFinishedTurns(buildStream(list), list);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [baseMessages, pending, liveText]);
+  /** gap 回填锚点：缺口右侧（tail 段）第一条渲染项；折叠后也按消息 id 定位。 */
+  const gapAnchorKey = useMemo(() => {
+    const gap = msgWindow.gap;
+    if (!gap) return null;
+    const tailStart = Math.max(0, gap.start - msgWindow.start);
+    const tailIds = new Set(msgWindow.items.slice(tailStart).map((m) => m.id));
+    for (const it of items) {
+      if (renderItemMessageIds(it).some((id) => tailIds.has(id))) return renderItemKey(it);
+    }
+    return null;
+  }, [items, msgWindow]);
+  gapAnchorKeyRef.current = gapAnchorKey;
   const turnTexts = useTurnTexts(messages);
 
   // 新建会话瞬间：列表还没刷新到包含它 —— 4s 宽限期内显示「正在同步」，
@@ -1015,6 +1605,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     );
   }
 
+  const renderItemNode = (it: RenderItem): JSX.Element => {
+    if (it.type === 'worked') {
+      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItem} />;
+    }
+    return renderItem(it);
+  };
   const renderItem = (it: StreamItem): JSX.Element => {
     if (it.type === 'tools') return <ActivityGroup group={it} />;
     const m = it.msg;
@@ -1034,14 +1630,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     if (m.kind === 'permission') return <PermissionWaitRow title={m.title} onOpen={() => openApprovalFor(m.requestId)} />;
     if (m.kind === 'ask_user') return <QuestionRecordCard msg={m} onOpen={() => openApprovalFor(m.requestId)} />;
-    return <MessageBubble msg={m} previews={m.kind === 'user' ? previews[m.id] : undefined} />;
+    return <MessageBubble msg={m} previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined} />;
   };
 
   return (
     <div className="flex h-full flex-col">
       {/* 头部（shrink-0 固定：滚动只发生在下方内容区）—— busy 指示放右上角，同桌面 ChatView。
           整行 items-center：标题与右侧「启动中/执行中」垂直中线对齐（不同字号混排按中线对齐）。 */}
-      <div className="flex shrink-0 items-center gap-2 px-4 py-2.5" style={{ borderBottom: '1px solid var(--line)' }}>
+      <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
         <button onClick={() => (location.hash = '#home')} className="shrink-0 rounded-lg px-2 py-1 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
           ←
         </button>
@@ -1050,21 +1646,20 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         {session.status !== 'starting' && session.status !== 'running' && (
           <StatusBadge status={session.status} interrupted={!!session.interrupted} />
         )}
-        <span className="min-w-0 flex-1 truncate text-[14px] font-medium">{session.title}</span>
-        {busy && (
-          <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={12} /> {engineStarting ? '启动中' : '执行中'}
-          </span>
-        )}
         <button
           ref={titleBtnRef}
           onClick={() => setShowTitleMenu(true)}
           aria-label="对话操作"
-          className="shrink-0 rounded-lg px-2 py-1 text-[15px] leading-none"
-          style={{ color: 'var(--ink-faint)' }}
+          className="min-w-0 flex-1 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
         >
-          ⋯
+          {session.title}
         </button>
+        {busy && (
+          <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+            <BrandSpinner size={12} /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
+          </span>
+        )}
+
       </div>
 
       {/* 消息区（relative 容器：承载「回到底部」悬浮钮；min-h-0：flex 子项收缩到
@@ -1073,23 +1668,26 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       <div className="relative min-h-0 min-w-0 w-full flex-1">
         <div ref={listRef} onScroll={onListScroll} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 py-3">
           <div ref={contentRef} className="space-y-2">
-            {messages.length < total && (
-              <div className="flex justify-center py-1">
+            {tailLoaded && hasOlderMessages(msgWindow) && (
+              <div key={loadingOlder ? 'history-loading' : 'history-more'} className="history-loader-in flex justify-center py-1">
                 {/* 点击 + 上滑双通道：首屏不满一屏时无滚动，点击是唯一入口。
-                    不显示剩余条数 —— 原始记录数（思考/工具/统计行各占一条）无
-                    用户语义，剩余问答轮数又无法在不预载时得知。 */}
+                    后台自动续载未追上用户上滑时，这里给出明确的「加载历史中」反馈。 */}
                 <button
                   onClick={() => void loadOlder()}
                   disabled={loadingOlder}
-                  className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px]"
-                  style={{ color: 'var(--ink-faint)' }}
+                  className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
+                  style={{
+                    color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
+                    background: 'var(--bg-panel)',
+                    border: '1px solid var(--line)',
+                  }}
                 >
                   {loadingOlder ? (
                     <>
-                      <BrandSpinner size={11} /> 正在加载…
+                      <BrandSpinner size={11} /> 正在加载历史消息…
                     </>
                   ) : (
-                    <span>↑ 加载更早消息</span>
+                    <span>↑ 上滑或点击加载更早消息</span>
                   )}
                 </button>
               </div>
@@ -1118,119 +1716,143 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 </div>
               )
             ) : (
-              items.map((it) => {
-                if (it.type === 'tools') return <ActivityGroup key={it.id} group={it} />;
-                if (it.type === 'worked')
-                  return <WorkedForRow key={`worked-${it.key}`} durationMs={it.durationMs} items={it.items} renderItem={renderItem} />;
-                const m = it.msg;
-                if (m.kind === 'turn_end') {
+              <div key={`${sessionId}-${tailLoaded}`} className="view-enter space-y-2">
+                {items.map((it) => {
+                  const key = renderItemKey(it);
+                  const headId = renderItemHeadId(it);
+                  const fresh = headId != null && prependFreshIds.has(headId);
                   return (
-                    <TurnStats
-                      key={m.id}
-                      msg={m}
-                      turnTexts={turnTexts.get(m.turnId) ?? []}
-                      sessionEngine={session?.engine}
-                      sessionModelId={session?.modelId}
-                      onToast={showToast}
-                    />
+                    <div key={key} data-item-key={key} className={fresh ? 'history-row-in' : undefined}>
+                      {renderItemNode(it)}
+                    </div>
                   );
-                }
-                if (m.kind === 'tool_call') return <ToolStandalone key={m.id} msg={m} />;
-                if (m.kind === 'permission')
-                  return <PermissionWaitRow key={m.id} title={m.title} onOpen={() => openApprovalFor(m.requestId)} />;
-                if (m.kind === 'ask_user')
-                  return <QuestionRecordCard key={m.id} msg={m} onOpen={() => openApprovalFor(m.requestId)} />;
-                return <MessageBubble key={m.id} msg={m} previews={m.kind === 'user' ? previews[m.id] : undefined} />;
-              })
-            )}
-            {/* Working… 指示器（同桌面）：忙但流尾无任何可见进行态块时补位，
-                避免发送后到引擎起跑之间的界面死寂 */}
-            {busy && !hasVisibleActivity(shown) && (
-              <div className="flex items-center gap-1.5 text-[13px]">
-                <BrandSpinner size={14} />
-                <span className="activity-text font-medium" data-text="Working…">
-                  Working…
-                </span>
+                })}
               </div>
+            )}
+            {/* 发送/排队 RPC 在途先显示「派发中 / 排队中」——手机刚发出时桌面不一定
+                收到，此时显示 Working 会把「卡住/超时失败」误读成桌面已在跑；
+                Working… 只在桌面侧出现 dispatching / running / awaiting 后显示。 */}
+            {tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (
+              sending || enqueuing ? (
+                <div className="flex items-center gap-1.5 text-[13px]">
+                  <BrandSpinner size={14} />
+                  <span className="activity-text font-medium" data-text={enqueuing ? '排队中…' : '派发中…'}>
+                    {enqueuing ? '排队中…' : '派发中…'}
+                  </span>
+                </div>
+              ) : busy ? (
+                <div className="flex items-center gap-1.5 text-[13px]">
+                  <BrandSpinner size={14} />
+                  <span className="activity-text font-medium" data-text="Working…">
+                    Working…
+                  </span>
+                </div>
+              ) : null
             )}
           </div>
         </div>
-        {/* 离底时悬浮在滚动区底缘中央的「回到底部」（同桌面 ChatView 胶囊钮）
-            —— 外层 span 定位（-translate-x-1/2），内层按钮播 pop-in/out，两层
-            transform 互不覆盖；离场播完才卸载 */}
         <BackToBottom show={!atBottom} onClick={scrollToBottom} />
       </div>
 
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
       <div className="shrink-0 px-4 pb-5 pt-1">
-        {/* 等待发送队列：桌面 TopRails 同款 —— 贴输入卡上方的窄一行条卡
-            （mx-1 比输入卡窄一点），rail-in/out 进离场，明细 collapsible 展开/收起，
-            行入场 queue-row-in、新消息头部 queue-bump。离场期渲染快照续显。 */}
+        {/* 等待发送队列：桌面 TopRails 同款 —— 贴输入卡上方、比输入卡略窄的
+            窄行条卡；rail-in/out 整卡进离场，collapsible 展开/折叠，行入场
+            queue-row-in、单条移除 queue-row-out，新消息头部 queue-bump。 */}
         {queueVis.mounted && (
           <div
-            className={`mx-1 mb-1 overflow-hidden rounded-xl ${queueVis.leaving ? 'rail-out' : 'rail-in'}`}
+            className={`mx-1 -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid var(--line)',
+              borderBottom: 'none',
               background: 'var(--bg-panel)',
               pointerEvents: queueVis.leaving ? 'none' : undefined,
             }}
           >
-            {/* header 整行可点：展开/收起队列明细（不做条数截断，多内容时区内滚动）；
-                key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款） */}
-            <div key={queueBump} className="queue-bump flex items-center gap-1.5 px-2.5 pb-0.5 pt-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-              <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 py-0.5 text-left">
-                <span className="w-2 shrink-0">{queueExpanded ? '▾' : '▸'}</span>
-                <span className="truncate">⏳ 等待发送 · {shownQueue.length}</span>
+            {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
+                key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
+            <div key={queueBump} className="queue-bump flex items-center gap-2 px-3 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+              <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+                <ChevronRight size={12} className={`shrink-0 transition-transform ${queueExpanded ? 'rotate-90' : ''}`} />
+                <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+                  等待发送 {shownQueue.length}
+                </span>
+                {!queueExpanded && shownQueue[0] && (
+                  <span className="min-w-0 max-w-[50%] truncate">{shownQueue[0].text}</span>
+                )}
               </button>
-              {!busy && (
-                <button onClick={dispatchHeadNow} className="shrink-0 rounded-lg px-2 py-0.5 text-[11px]" style={{ background: 'var(--accent)', color: '#fff' }}>
-                  立即发送
-                </button>
-              )}
             </div>
             <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
               <div>
-                <div className="max-h-44 overflow-y-auto px-2.5 pb-1.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchEnd}>
-                  {shownQueue.map((q, i) => (
-                    <div
-                      key={q.id}
-                      ref={(el) => {
-                        rowRefs.current[i] = el;
-                      }}
-                      className="queue-row-in mt-1 flex items-start gap-1 border-b pb-1 text-[12px] last:border-b-0 last:pb-0"
-                      style={{
-                        borderColor: 'var(--line)',
-                        transform: dragIndex === i ? `translateY(${dragDy}px)` : undefined,
-                        opacity: dragIndex === i ? 0.6 : 1,
-                      }}
-                    >
-                      {!q.synced && (
+                <div className="max-h-44 overflow-y-auto px-3 pb-1" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchEnd}>
+                  {displayQueue.map((q, i) => {
+                    const leaving = leavingIds.has(q.id);
+                    const steering = q.steering || steeringId === q.id;
+                    return (
+                      <div
+                        key={q.id}
+                        ref={(el) => {
+                          rowRefs.current[i] = el;
+                        }}
+                        className={`${leaving ? 'queue-row-out' : 'queue-row-in'} flex items-center gap-1.5 py-1 text-[12px]`}
+                        style={{
+                          pointerEvents: leaving ? 'none' : undefined,
+                          transform: dragIndex === i ? `translateY(${dragDy}px)` : undefined,
+                          opacity: leaving ? undefined : dragIndex === i ? 0.6 : 1,
+                        }}
+                      >
                         <button
                           onTouchStart={(e) => onGripTouchStart(e, i)}
-                          className="shrink-0 cursor-grab self-center px-0.5"
+                          className="shrink-0 cursor-grab self-center rounded p-0.5 active:opacity-60"
                           style={{ color: 'var(--ink-faint)', touchAction: 'none' }}
                           aria-label="拖动排序"
                         >
-                          <Ic name="grip" size={13} />
+                          <GripVertical size={13} />
                         </button>
-                      )}
-                      <span className="min-w-0 flex-1 break-all">
-                        {q.synced && <span style={{ color: 'var(--ink-faint)' }}>📱 </span>}
-                        {q.imageCount ? `📷${q.imageCount} ` : ''}
-                        {q.text}
-                      </span>
-                      {q.synced ? (
-                        <span className="shrink-0 pt-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                          桌面派发
+                        <span className="min-w-0 flex-1 truncate leading-[20px]" style={{ color: 'var(--ink)' }}>
+                          {q.text}
                         </span>
-                      ) : (
-                        <button onClick={() => removeQueued(sessionId, q.id)} className="shrink-0 rounded px-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                          ✕
+                        {!!q.imageCount && (
+                          <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
+                            <Paperclip size={10} className="translate-y-[0.5px]" />
+                            {q.imageCount}
+                          </span>
+                        )}
+                        {steering && (
+                          <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
+                            <BrandSpinner size={11} />
+                            引导中…
+                          </span>
+                        )}
+                        <button
+                          disabled={steeringId !== null || q.steering}
+                          onClick={() => void steerQueuedItem(q)}
+                          className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
+                          style={{ color: 'var(--ink-faint)' }}
+                          aria-label="引导"
+                        >
+                          <ArrowUp size={12} className="rotate-45" />
                         </button>
-                      )}
-                    </div>
-                  ))}
+                        <button
+                          onClick={() => editQueuedItem(q)}
+                          className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
+                          style={{ color: 'var(--ink-faint)' }}
+                          aria-label="编辑"
+                        >
+                          <Pencil size={12} />
+                        </button>
+                        <button
+                          onClick={() => void deleteQueuedItem(q)}
+                          className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
+                          style={{ color: 'var(--ink-faint)' }}
+                          aria-label="删除"
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1240,7 +1862,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           <div className="view-enter mb-1.5 flex gap-1.5 overflow-x-auto py-0.5">
             {images.map((im) => (
               <div key={im.previewUrl} className="relative shrink-0">
-                <img src={im.previewUrl} alt="" className="h-14 w-14 rounded-lg object-cover" style={{ border: '1px solid var(--line)' }} />
+                <img
+                  src={im.previewUrl}
+                  alt=""
+                  onClick={() => setPreviewImage(im.previewUrl)}
+                  className="h-14 w-14 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+                  style={{ border: '1px solid var(--line)' }}
+                />
                 <button
                   onClick={() => {
                     URL.revokeObjectURL(im.previewUrl);
@@ -1255,11 +1883,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             ))}
           </div>
         )}
+        <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
         <div
           className="rounded-2xl shadow-sm transition"
           style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
         >
-          <textarea
+          <textarea ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
@@ -1270,11 +1899,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             }}
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={Math.max(3, Math.min(6, input.split('\n').length))}
-            placeholder={busy ? '执行中…（发送即排队）' : '输入消息…'}
+            placeholder={queueBusy ? '执行中…（发送即排队）' : busy ? '引擎启动中…（发送后自动投递）' : '输入消息…'}
             className="max-h-44 min-h-[72px] w-full resize-none bg-transparent px-3 pb-1 pt-3 text-[13px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
-          {/* 控件行：引擎 · 模型 · 思考深度 · ＋（可换行，不横向裁切）··· 发送固定右侧 */}
+          {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮（窄屏可换行） */}
           <div className="flex items-center gap-1.5 px-2 pb-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               <button
@@ -1286,13 +1915,6 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               >
                 <EngineIcon engine={session.engine} size={14} />
               </button>
-              {runtime && (
-                <>
-                  <ModelPicker sessionId={sessionId} runtime={runtime} onToast={showToast} />
-                  <EffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
-                  <ContextRing runtime={runtime} />
-                </>
-              )}
               {/* 权限/Plan/附件收进 ＋ 菜单（手机宽度有限） */}
               <button
                 ref={moreBtnRef}
@@ -1302,6 +1924,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               >
                 ＋
               </button>
+              {/* 弹性空位：把模型/思考深度推到发送按钮左侧（同桌面 Composer） */}
+              <div className="min-w-0 flex-1" />
+              {runtime && (
+                <>
+                  <ModelPicker sessionId={sessionId} runtime={runtime} onToast={showToast} />
+                  <EffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
+                  <ContextRing runtime={runtime} />
+                </>
+              )}
             </div>
             {/* 单按钮随状态变形（桌面 Composer 同款状态机 + 样式，仅图标）：
                 在途+有输入 = 时钟（入队，accent 圆钮）；在途+空输入+回合在跑 =
@@ -1311,11 +1942,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               input.trim() ? (
                 <button
                   onClick={() => void send()}
-                  aria-label="排队"
+                  aria-label={queueBusy ? '排队' : '发送'}
                   className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white"
                   style={{ background: 'var(--accent)' }}
                 >
-                  <Ic name="clock" size={15} />
+                  <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
                 </button>
               ) : turnBusy ? (
                 <button
@@ -1444,46 +2075,52 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         </div>
       )}
 
-      {/* 标题操作菜单（⋯）：会话级动作入口（只读菜单，点外部关闭）——
-          锚定对话标题右侧：贴 ⋯ 钮下方、右缘对齐；离场播 pop-out 后卸载 */}
-      {titleMenu.mounted && (
-        <div
-          className={`fixed inset-0 z-30 ${titleMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
-          style={titleMenu.leaving ? { pointerEvents: 'none' } : undefined}
-          onClick={() => setShowTitleMenu(false)}
-        >
+        {/* 标题操作菜单：点击标题后在标题下方弹出；点外部关闭，离场播 pop-out 后卸载 */}
+        {titleMenu.mounted && (
           <div
-            style={{ ...titleMenuStyle(), border: '1px solid var(--line)', background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
-            className={`w-64 rounded-2xl p-4 shadow-lg ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
-            onClick={(e) => e.stopPropagation()}
+            className={`fixed inset-0 z-30 ${titleMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+            style={titleMenu.leaving ? { pointerEvents: 'none' } : undefined}
+            onClick={() => setShowTitleMenu(false)}
           >
-            <div className="truncate text-[13px] font-medium">{session.title}</div>
-            <button
-              onClick={() => {
-                setShowTitleMenu(false);
-                setRenameDraft(session.title);
-                setShowRename(true);
-                setTimeout(() => renameInputRef.current?.select(), 60);
-              }}
-              className="mt-3 flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-[13px]"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+            <div
+              style={{ ...titleMenuStyle(), border: '1px solid var(--line)', background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
+              className={`w-64 rounded-2xl p-4 shadow-lg ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
+              onClick={(e) => e.stopPropagation()}
             >
-              <span>✏️ 重命名对话</span>
-              <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>同步桌面</span>
-            </button>
-            {session?.chatMode === 'work' && (
+              <div className="truncate text-[13px] font-medium">{session.title}</div>
               <button
-                onClick={() => void openWorkspaceSheet()}
-                className="mt-2 flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-[13px]"
+                onClick={() => {
+                  setShowTitleMenu(false);
+                  setRenameDraft(session.title);
+                  setShowRename(true);
+                  setTimeout(() => renameInputRef.current?.select(), 60);
+                }}
+                className="mt-3 flex w-full items-center rounded-xl px-3 py-2.5 text-left text-[13px]"
                 style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
               >
-                <span>🗂 工作区与目录</span>
-                <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>中途增删 / 切换工作目录</span>
+                <span>✏️ 重命名对话</span>
               </button>
-            )}
+              {session?.chatMode === 'work' && (
+                <button
+                  onClick={() => void openFilesSheet()}
+                  className="mt-2 flex w-full items-center rounded-xl px-3 py-2.5 text-left text-[13px]"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                >
+                  <span>📄 文件与变更</span>
+                </button>
+              )}
+              {session?.chatMode === 'work' && (
+                <button
+                  onClick={() => void openWorkspaceSheet()}
+                  className="mt-2 flex w-full items-center rounded-xl px-3 py-2.5 text-left text-[13px]"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                >
+                  <span>🗂 工作区与目录</span>
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
 
       {/* 重命名编辑弹层：编辑类弹窗不做点击外部关闭（防误触丢输入），只走取消/确定 */}
       <Sheet open={showRename} onClose={() => setShowRename(false)} dismissable={false}>
@@ -1592,6 +2229,16 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           />
         )}
       </Sheet>
+      {/* 工作区只读浏览：文件树/文件预览/变更清单/diff（不提供编辑与接受/回退） */}
+      {wsMeta && (
+        <WorkspaceFilesSheet
+          open={showFiles}
+          sessionId={sessionId}
+          meta={wsMeta}
+          refreshKey={workspaceRefreshKey}
+          onClose={() => setShowFiles(false)}
+        />
+      )}
       {/* 会话工作区调整（增删目录/切换工作目录；桌面负责引擎热重启）—— open 驱动进离场动画 */}
       {wsMeta && (
         <WorkspaceSheet

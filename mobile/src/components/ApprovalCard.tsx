@@ -1,20 +1,27 @@
 import { useState } from 'react';
 
 import type { PendingApproval } from '../rpc/protocol';
-import { client } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { EngineIcon } from './EngineIcon';
+import { Lightbox } from './Lightbox';
 
 const KIND_MAIN = new Set(['allow_once', 'allow_always']);
 
 /** ApprovalCard — 审批/提问卡（规格 §5.4）：
+ *  - 头部显示所属会话（引擎图标 + 标题）——审批 tab 多任务并行时先看清是哪个活；
  *  - 单选：按 options[].kind 渲染主/次按钮；
  *  - multiSelect：复选框 + 提交；canBack 出「上一题」（__back__）；
  *  - isQuestion 自由文本（proj1）：只提交 note；
- *  - planDocument=true：全文展示计划，唯一「按此计划实施」按钮（optionId='Yes'），无拒绝。 */
-export function ApprovalCard({ card, onDone }: { card: PendingApproval; onDone: () => void }): JSX.Element {
+ *  - planDocument=true：全文展示计划，唯一「按此计划实施」按钮（optionId='Yes'），无拒绝。
+ *  showSession=false（会话页内弹卡，标题就在页头）时省去所属行。 */
+export function ApprovalCard({ card, onDone, showSession = true }: { card: PendingApproval; onDone: () => void; showSession?: boolean }): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
   const [note, setNote] = useState('');
   const [answered, setAnswered] = useState<string | null>(null);
+  // 所属会话：从台账按 sessionId 解析（审批只来自手机可见会话，正常必命中；
+  // 列表滞后等边界回退短 id 显示）。
+  const host = useRemoteStore((s) => s.sessions.find((x) => x.id === card.sessionId));
 
   const respond = async (optionId: string | string[] | null, withNote?: string): Promise<void> => {
     if (busy) return;
@@ -45,6 +52,16 @@ export function ApprovalCard({ card, onDone }: { card: PendingApproval; onDone: 
       className={`rounded-xl border p-3 ${card.dangerous ? '' : ''}`}
       style={{ borderColor: card.dangerous ? 'var(--err)' : 'var(--line)', background: 'var(--bg-panel)' }}
     >
+      {showSession && (
+        <div className="mb-1 flex items-center gap-1.5">
+          <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+            <EngineIcon engine={host?.engine ?? ''} size={12} />
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[11px] font-medium" style={{ color: 'var(--ink-soft)' }} title={card.sessionId}>
+            {host?.title ?? `会话 ${card.sessionId.slice(0, 8)}`}
+          </span>
+        </div>
+      )}
       <div className="flex items-baseline gap-2">
         {card.dangerous && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--err)' }} />}
         <span className="min-w-0 flex-1 text-[13px] font-medium">{card.title}</span>
@@ -169,10 +186,26 @@ export function ApprovalCard({ card, onDone }: { card: PendingApproval; onDone: 
 function ActionPreview({ card }: { card: PendingApproval }): JSX.Element {
   const a = card.browserAction;
   const c = card.computerAction;
+  // 审批截图（browser/computer 实时卡带 data URL）：点击全屏放大看清目标区域。
+  const [zoom, setZoom] = useState<string | null>(null);
   return (
     <div className="mt-1.5 space-y-1">
-      {a?.previewImage && <img src={a.previewImage} alt="" className="max-h-40 w-full rounded-lg object-cover" />}
-      {c?.previewImage && <img src={c.previewImage} alt="" className="max-h-40 w-full rounded-lg object-cover" />}
+      {a?.previewImage && (
+        <img
+          src={a.previewImage}
+          alt=""
+          onClick={() => setZoom(a.previewImage!)}
+          className="max-h-40 w-full cursor-zoom-in rounded-lg object-cover active:opacity-80"
+        />
+      )}
+      {c?.previewImage && (
+        <img
+          src={c.previewImage}
+          alt=""
+          onClick={() => setZoom(c.previewImage!)}
+          className="max-h-40 w-full cursor-zoom-in rounded-lg object-cover active:opacity-80"
+        />
+      )}
       <div className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
         {a && (
           <>
@@ -213,6 +246,7 @@ function ActionPreview({ card }: { card: PendingApproval }): JSX.Element {
           </div>
         )}
       </div>
+      <Lightbox src={zoom} onClose={() => setZoom(null)} />
     </div>
   );
 }

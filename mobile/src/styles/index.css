@@ -19,6 +19,7 @@
   --ok: #3a8f5f;
   --warn: #b78a2c;
   --err: #c5493f;
+  --info: #3b7bbf;
   --brand-hi: #c99d3f;
   --brand-mid: #96721f;
   --brand-lo: #5f460f;
@@ -44,6 +45,7 @@
   --ok: #66a06b;
   --warn: #cea54b;
   --err: #d14d41;
+  --info: #5a9bdd;
   --brand-hi: #f6e2a4;
   --brand-mid: #c99d3f;
   --brand-lo: #8f681e;
@@ -58,6 +60,13 @@ body,
   overflow-x: hidden;
 }
 
+/* html 根元素显式铺页面底色（与 theme-color 同值）：Chrome standalone 会拿
+   页面根背景与状态栏色比对，只靠 body 背景向 canvas 传播时根背景可能被读成
+   透明 → 判定「深状态栏 + 浅页面」而在状态栏下画一条 1dp 对比分隔线。 */
+html {
+  background: var(--bg);
+}
+
 /* 浏览器边缘滑动兜底：滚到顶继续上滑不再触发整页下拉刷新（PWA 常见误触），
    滚动链也被截断 —— 内容区滚动只影响内容区。 */
 html,
@@ -66,6 +75,15 @@ body {
 }
 .session-scroll {
   overscroll-behavior: contain;
+}
+
+/* 横向滚动容器隐藏滚动条（仍可滑动） */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 body {
@@ -676,6 +694,23 @@ body {
   }
 }
 
+/* 单条消息移除时先淡出上收，170ms 后由 React 卸载（快照续显，避免硬切） */
+.queue-row-out {
+  animation: queue-row-out 170ms ease-in forwards;
+  pointer-events: none;
+}
+
+@keyframes queue-row-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
 /* 输入框上方行条卡（等待发送队列）：下方轻浮上来入场 / 缩回淡出离场 */
 @keyframes rail-up {
   from {
@@ -697,9 +732,12 @@ body {
   pointer-events: none;
 }
 
-/* 页面级路由切换：纯 opacity 淡入。刻意不用 transform —— 动画期的 transform
-   会把 fixed 后代（Sheet 遮罩/FAB/悬浮钮）变成相对动画元素定位而错位，
-   纯 opacity 不产生 containing block，浮层全程安全。 */
+/* 页面级路由切换：
+   - .page-in 纯 opacity 淡入 —— 刻意不用 transform：动画期的 transform 会把
+     fixed 后代（Sheet 遮罩/FAB/悬浮钮）变成相对动画元素定位而错位，纯 opacity
+     不产生 containing block，浮层全程安全。回首页（有固定右下角 FAB）必走此通道；
+   - .page-push 自右轻推入 + 淡入（原生 push 手感）—— 仅用于进入不含常驻
+     fixed 浮层的更深层页（会话详情/设置），动画期内用户来不及打开 Sheet。 */
 @keyframes page-fade {
   from {
     opacity: 0;
@@ -711,6 +749,21 @@ body {
 
 .page-in {
   animation: page-fade 240ms ease-out;
+}
+
+@keyframes page-push-in {
+  from {
+    opacity: 0;
+    transform: translateX(32px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.page-push {
+  animation: page-push-in 280ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 /* 底部导航条：滑入/滑出（随页面显隐，不再硬切） */
@@ -732,4 +785,150 @@ body {
 .navbar-out {
   animation: navbar-up 200ms ease-in reverse both;
   pointer-events: none;
+}
+/* ============ 工作区文件树 / 预览 / diff（移动端只读） ============ */
+
+/* FileIcon 复用桌面语义类：主题 CSS 变量映射（不引入新色板） */
+.text-accent { color: var(--accent); }
+.text-ok { color: var(--ok); }
+.text-err { color: var(--err); }
+.text-ink-soft { color: var(--ink-soft); }
+.text-ink-faint { color: var(--ink-faint); }
+
+/* highlight.js token 色：浅色 GitHub Light / 深色 Flexoki（拷贝桌面同段） */
+.hljs { color: var(--ink); }
+.hljs-comment,
+.hljs-quote { color: var(--ink-faint); font-style: italic; }
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-meta .hljs-keyword,
+.hljs-doctag,
+.hljs-section { color: #a626a4; }
+.hljs-string,
+.hljs-regexp,
+.hljs-addition,
+.hljs-attribute,
+.hljs-meta .hljs-string { color: #2e9e63; }
+.hljs-number,
+.hljs-literal,
+.hljs-type,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link { color: #b76b01; }
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.function_,
+.hljs-name,
+.hljs-selector-id,
+.hljs-selector-class { color: #2f6feb; }
+.hljs-attr,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-selector-attr,
+.hljs-selector-pseudo,
+.hljs-built_in { color: #c5493f; }
+.hljs-deletion { color: var(--err); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }
+
+[data-mode='dark'] .hljs-keyword,
+[data-mode='dark'] .hljs-selector-tag,
+[data-mode='dark'] .hljs-doctag,
+[data-mode='dark'] .hljs-section { color: #c586c0; }
+[data-mode='dark'] .hljs-string,
+[data-mode='dark'] .hljs-regexp,
+[data-mode='dark'] .hljs-addition,
+[data-mode='dark'] .hljs-attribute { color: #87a987; }
+[data-mode='dark'] .hljs-number,
+[data-mode='dark'] .hljs-literal,
+[data-mode='dark'] .hljs-type,
+[data-mode='dark'] .hljs-symbol { color: #d0a215; }
+[data-mode='dark'] .hljs-title,
+[data-mode='dark'] .hljs-title.class_,
+[data-mode='dark'] .hljs-title.function_,
+[data-mode='dark'] .hljs-name { color: #66b3ff; }
+[data-mode='dark'] .hljs-attr,
+[data-mode='dark'] .hljs-variable,
+[data-mode='dark'] .hljs-built_in { color: #d1837a; }
+
+/* 只读代码视图：固定行高虚拟化 + sticky gutter */
+.pv-scroller {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+.pv-row {
+  width: max-content;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+.pv-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  min-width: 44px;
+  padding-left: 8px;
+  background: var(--bg-panel);
+  color: var(--ink-faint);
+  box-sizing: border-box;
+}
+.pv-code {
+  box-sizing: border-box;
+  padding-right: 12px;
+  color: var(--ink);
+  tab-size: 2;
+}
+
+/* git 行级 gutter 色条：inset box-shadow 不占布局宽度（同桌面） */
+.pv-diff-gutter-add { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--ok) 55%, transparent); }
+.pv-diff-gutter-mod { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--warn) 55%, transparent); }
+.pv-diff-gutter-del { box-shadow: inset 2px 0 0 color-mix(in srgb, var(--err) 55%, transparent); }
+
+/* diff 对照行：行号列 sticky，横向滚动不丢行号 */
+.pv-diff-row {
+  width: max-content;
+  min-width: 100%;
+  box-sizing: border-box;
+}
+.pv-diff-old,
+.pv-diff-new,
+.pv-diff-mark {
+  position: sticky;
+  z-index: 1;
+  background: var(--bg-panel);
+}
+.pv-diff-old { left: 0; width: 36px; padding-left: 8px; }
+.pv-diff-new { left: 36px; width: 36px; }
+.pv-diff-mark { left: 72px; width: 22px; }
+
+
+/* ===== 渐进式历史加载动效 =====
+   前插内容只做 opacity + translateY：transform/opacity 不参与布局，
+   滚动锚点补偿不会与动画互相打架；首屏整组仍走 view-enter。 */
+@keyframes history-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.history-row-in {
+  animation: history-row-in 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes history-loader-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.history-loader-in {
+  animation: history-loader-in 180ms ease-out;
 }

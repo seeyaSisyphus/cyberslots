@@ -1,0 +1,638 @@
+/**
+ * UsageStatsTab — 手机端用量统计页（首页「用量」tab）。
+ *
+ * 与桌面 UsageView 对齐的核心统计：引擎筛选 + 时间范围预设 + 汇总卡 +
+ * 分模型明细 + 自绘 SVG 趋势图。数据通过远程 RPC `usage.stats` 从桌面主进程获取。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, ArrowDownToLine, ArrowUpFromLine, Coins, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
+
+import type { OmpAccountQuota, OmpQuota, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
+import { client } from '../store/remoteStore';
+import { useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
+import { EngineIcon } from './EngineIcon';
+
+const COLOR_INPUT = '#3b82f6';
+const COLOR_OUTPUT = '#22c55e';
+const COLOR_CACHE = '#a855f7';
+const COLOR_REQ = '#f97316';
+
+const ENGINE_LABELS: Record<string, string> = {
+  kimi: 'Kimi',
+  codex: 'Codex',
+  opencode: 'OpenCode',
+  omp: 'OMP',
+  antigravity: 'Antigravity',
+  claude: 'Claude',
+  dsh: 'DSH',
+};
+
+const DAY_MS = 86_400_000;
+const REFRESH_MS = 30_000;
+
+type RangePreset = 'today' | '1d' | '7d' | '14d' | '30d';
+
+const RANGES: Array<{ id: RangePreset; label: string }> = [
+  { id: 'today', label: '今日' },
+  { id: '1d', label: '近1天' },
+  { id: '7d', label: '近7天' },
+  { id: '14d', label: '近14天' },
+  { id: '30d', label: '近30天' },
+];
+
+function dayStart(ms: number): number {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+function resolveRange(preset: RangePreset, now = Date.now()): { start: number; end: number } {
+  switch (preset) {
+    case 'today':
+      return { start: dayStart(now), end: now };
+    case '1d':
+      return { start: now - DAY_MS, end: now };
+    case '7d':
+      return { start: dayStart(now - 6 * DAY_MS), end: now };
+    case '14d':
+      return { start: dayStart(now - 13 * DAY_MS), end: now };
+    case '30d':
+      return { start: dayStart(now - 29 * DAY_MS), end: now };
+  }
+}
+
+function fmtInt(n: number): string {
+  return n.toLocaleString('en-US');
+}
+
+function fmtShort(n: number, lang: string): string {
+  if (lang === 'zh') {
+    if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
+    if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
+    return fmtInt(n);
+  }
+  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return fmtInt(n);
+}
+
+function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
+  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
+  const v = currency === 'cny' ? usd * rate : usd;
+  const sym = currency === 'cny' ? '¥' : '$';
+  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= (currency === 'cny' ? 0.07 : 0.01)) return `${sym}${v.toFixed(2)}`;
+  return `<${sym}${(currency === 'cny' ? 0.07 : 0.01).toFixed(2)}`;
+}
+
+/** 窗口恢复倒计时：>24h 显示 Nd Nh，否则 Nh Nm / Nm（与桌面端一致）。 */
+function countdown(resetsAt?: number): string | null {
+  if (!resetsAt) return null;
+  const diff = resetsAt - Date.now();
+  if (diff <= 0) return null;
+  const hours = Math.floor(diff / 3_600_000);
+  const minutes = Math.floor((diff % 3_600_000) / 60_000);
+  if (hours > 24) return `${Math.floor(hours / 24)}d${hours % 24}h`;
+  if (hours > 0) return `${hours}h${minutes}m`;
+  return `${minutes}m`;
+}
+
+function niceCeil(v: number): number {
+  if (v <= 0) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  const m = v / p;
+  const mm = m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10;
+  return mm * p;
+}
+
+function fmtAxis(v: number): string {
+  if (v >= 1_000_000) return `${Math.round(v / 100_000) / 10}M`;
+  if (v >= 1000) return `${Math.round(v / 100) / 10}k`;
+  return String(Math.round(v));
+}
+
+export default function UsageStatsTab(): JSX.Element {
+  const settings = useRemoteStore((s) => s.settings);
+  const connState = useRemoteStore((s) => s.connState);
+  const lang = settings?.language ?? 'zh';
+  const currency = settings?.displayCurrency ?? 'usd';
+  const cnyRate = settings?.cnyRate ?? 7.2;
+  const engines = settings?.engineOrder ?? [];
+  const [engine, setEngine] = useState<string>('all');
+  const [range, setRange] = useState<RangePreset>('today');
+  const [data, setData] = useState<UsageStatsResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(false);
+  const [quotas, setQuotas] = useState<ProviderQuotaInfo[] | undefined>(undefined);
+  const [omp, setOmp] = useState<OmpQuota | undefined>(undefined);
+
+  const load = useCallback(async (): Promise<void> => {
+    const { start, end } = resolveRange(range);
+    setLoading(true);
+    try {
+      const result = await client.call<UsageStatsResult>('usage.stats', {
+        startTs: start,
+        endTs: end,
+        engine: engine === 'all' ? undefined : engine,
+      });
+      setData(result);
+      setError(false);
+    } catch {
+      setError(true);
+    } finally {
+      setLoading(false);
+    }
+  }, [engine, range]);
+
+  const loadQuotas = useCallback((): void => {
+    void client
+      .call<ProviderQuotaInfo[]>('usage.providerQuota', {}, 20_000)
+      .then(setQuotas)
+      .catch(() => setQuotas([]));
+    void client
+      .call<OmpQuota>('usage.ompQuota', {}, 20_000)
+      .then(setOmp)
+      .catch(() => setOmp({ ok: false, accounts: [], queriedAt: Date.now() }));
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const id = window.setInterval(() => void load(), REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, [load]);
+
+  useEffect(() => {
+    loadQuotas();
+  }, [loadQuotas]);
+
+  const totals = data?.totals;
+  const freshInput = Math.max(0, (totals?.inputTokens ?? 0) - (totals?.cachedTokens ?? 0));
+  const hitRate = totals && totals.inputTokens > 0 ? totals.cachedTokens / totals.inputTokens : 0;
+  const hitPercent = Math.max(0, Math.min(100, hitRate * 100));
+
+  const chipCls = (on: boolean): React.CSSProperties => ({
+    border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
+    background: on ? 'var(--accent-soft)' : 'var(--bg-input)',
+    color: on ? 'var(--accent)' : 'var(--ink-soft)',
+  });
+
+  return (
+    <div className="space-y-3 pb-4">
+      {/* 筛选：引擎 + 时间范围 */}
+      <div className="space-y-2">
+        <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1 py-0.5">
+          <button
+            onClick={() => setEngine('all')}
+            className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
+            style={chipCls(engine === 'all')}
+          >
+            全部
+          </button>
+          {engines.map((e) => (
+            <button
+              key={e}
+              onClick={() => setEngine(e)}
+              className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
+              style={chipCls(engine === e)}
+            >
+              <EngineIcon engine={e} size={12} />
+              {ENGINE_LABELS[e] ?? e}
+            </button>
+          ))}
+        </div>
+        <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1 py-0.5">
+          {RANGES.map((r) => (
+            <button
+              key={r.id}
+              onClick={() => setRange(r.id)}
+              className="shrink-0 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
+              style={chipCls(range === r.id)}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* 刷新/错误状态 */}
+      <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+        <span>
+          {connState !== 'ready' ? '连接桌面中…' : error ? '统计加载失败，点刷新重试' : data ? `${RANGES.find((r) => r.id === range)?.label ?? ''} 用量` : ' '}
+        </span>
+        <button
+          onClick={() => void load()}
+          disabled={loading || connState !== 'ready'}
+          className="flex items-center gap-1 rounded-md px-1.5 py-1 transition disabled:opacity-40"
+          style={{ color: 'var(--ink-soft)' }}
+        >
+          {loading ? <BrandSpinner size={12} /> : <RefreshCw size={12} />}
+          刷新
+        </button>
+      </div>
+
+      {!data && loading ? (
+        <div className="flex flex-col items-center gap-2 py-12">
+          <BrandSpinner size={32} />
+          <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+            正在加载用量统计…
+          </span>
+        </div>
+      ) : data ? (
+        <>
+          {/* 汇总卡 */}
+          <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              <Zap size={13} style={{ color: 'var(--accent)' }} />
+              总 Token
+            </div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span className="text-[28px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink)' }}>
+                {fmtInt(totals?.totalTokens ?? 0)}
+              </span>
+              {(totals?.totalTokens ?? 0) >= 10_000 && (
+                <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                  ≈ {fmtShort(totals?.totalTokens ?? 0, lang)}
+                </span>
+              )}
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-2">
+              <MiniStat icon={<MessageCircle size={13} />} label="提问" value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
+              <MiniStat icon={<Activity size={13} />} label="请求" value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
+              <MiniStat icon={<Coins size={13} />} label="费用" value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
+            </div>
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <MiniStat icon={<ArrowDownToLine size={12} />} label="实际上行" value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
+              <MiniStat icon={<ArrowUpFromLine size={12} />} label="下行" value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
+              <MiniStat icon={<Sparkles size={12} />} label="缓存读取" value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
+              <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+                <div className="flex items-center justify-between text-[10.5px]">
+                  <span style={{ color: 'var(--ink-faint)' }}>缓存命中</span>
+                  <span className="font-semibold tabular-nums" style={{ color: 'var(--ok)' }}>
+                    {hitPercent.toFixed(hitPercent >= 99.95 ? 0 : 1)}%
+                  </span>
+                </div>
+                <div className="mt-2 h-1.5 overflow-hidden rounded-full" style={{ background: 'var(--bg-active)' }}>
+                  <div className="h-full rounded-full transition-[width] duration-500" style={{ width: `${hitPercent}%`, background: 'var(--ok)' }} />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 按模型 */}
+          {data.byModel.length > 0 && (
+            <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+              <div className="mb-2 flex items-baseline justify-between">
+                <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>按模型</h2>
+                <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>跨引擎同名合并</span>
+              </div>
+              <div className="space-y-1.5">
+                {data.byModel.map((m) => (
+                  <ModelRow key={m.model || '__default__'} row={m} lang={lang} currency={currency} cnyRate={cnyRate} />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 趋势图 */}
+          <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>使用趋势</h2>
+              <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                {RANGES.find((r) => r.id === range)?.label ?? ''}
+              </span>
+            </div>
+            <TrendChart result={data} lang={lang} />
+            <div className="mt-2 flex flex-wrap items-center justify-center gap-3 text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
+              <LegendDot color={COLOR_INPUT} label="实际上行" />
+              <LegendDot color={COLOR_OUTPUT} label="下行" />
+              <LegendDot color={COLOR_CACHE} label="缓存读取" />
+              <LegendDot color={COLOR_REQ} label="请求" dashed />
+            </div>
+          </div>
+
+          {/* 套餐余量 */}
+          {quotas && quotas.length > 0 && (
+            <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>套餐余量</h2>
+              <div className="space-y-1.5">
+                {quotas.map((q) => (
+                  <ProviderQuotaRow key={q.provider} q={q} />
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Oh My Pi 账号额度 */}
+          {omp?.ok && omp.accounts.length > 0 && (
+            <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Oh My Pi</h2>
+              <div className="space-y-2">
+                {omp.accounts.map((acc, i) => (
+                  <OmpAccountRow key={acc.email ?? i} account={acc} />
+                ))}
+              </div>
+            </div>
+          )}
+        </>
+      ) : null}
+    </div>
+  );
+}
+
+function MiniStat({ icon, label, value, color }: { icon: React.ReactNode; label: string; value: string; color: string }): JSX.Element {
+  return (
+    <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+      <div className="flex items-center gap-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+        <span style={{ color }}>{icon}</span>
+        {label}
+      </div>
+      <div className="mt-0.5 truncate text-[13px] font-semibold tabular-nums" style={{ color: 'var(--ink)' }}>
+        {value}
+      </div>
+    </div>
+  );
+}
+
+const QUOTA_PROVIDER_LABELS: Record<string, string> = {
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  deepseek: 'DeepSeek',
+};
+
+function ProviderQuotaRow({ q }: { q: ProviderQuotaInfo }): JSX.Element {
+  const label = QUOTA_PROVIDER_LABELS[q.provider] ?? q.provider;
+  if (!q.ok) {
+    return (
+      <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink-faint)' }}>
+        <span className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</span> 查询失败
+      </div>
+    );
+  }
+  if (q.balances && q.balances.length > 0) {
+    return (
+      <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+        <div className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</div>
+        {q.balances.map((b, i) => (
+          <div key={i} className="mt-0.5 flex items-center justify-between tabular-nums">
+            <span style={{ color: 'var(--ink-faint)' }}>余额</span>
+            <span style={{ color: 'var(--ink)' }}>
+              {b.currency === 'CNY' || b.currency === 'RMB' ? '¥' : b.currency === 'USD' ? '$' : `${b.currency} `}
+              {b.amount.toFixed(2)}
+            </span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+      <div className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</div>
+      <div className="mt-1 space-y-1">
+        {(q.tiers ?? []).map((tier) => {
+          const cd = countdown(tier.resetsAt);
+          return (
+            <div key={tier.name} className="flex items-center justify-between gap-2 tabular-nums">
+              <span style={{ color: 'var(--ink-faint)' }}>{tier.name === 'five_hour' ? '5小时' : '7天'}</span>
+              <span className="flex items-center gap-1.5">
+                <span style={{ color: tier.utilization >= 90 ? 'var(--err)' : tier.utilization >= 70 ? 'var(--warn)' : 'var(--ok)' }}>
+                  {Math.round(tier.utilization)}%
+                </span>
+                {cd && <span style={{ color: 'var(--ink-faint)' }}>恢复 {cd}</span>}
+              </span>
+            </div>
+          );
+        })}
+        {(q.tiers ?? []).length === 0 && <span style={{ color: 'var(--ink-faint)' }}>—</span>}
+      </div>
+    </div>
+  );
+}
+
+function OmpAccountRow({ account }: { account: OmpAccountQuota }): JSX.Element {
+  return (
+    <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+      {account.email && (
+        <div className="truncate font-medium" style={{ color: 'var(--ink-soft)' }}>{account.email}</div>
+      )}
+      <div className="mt-1 space-y-1">
+        {account.windows.map((w) => {
+          const remain = w.remainingFraction == null ? undefined : Math.max(0, Math.round(w.remainingFraction * 100));
+          const color = remain == null ? 'var(--ink-faint)' : remain > 30 ? 'var(--ok)' : remain > 10 ? 'var(--warn)' : 'var(--err)';
+          const cd = countdown(w.resetsAt);
+          return (
+            <div key={w.windowId} className="flex items-center justify-between gap-2 tabular-nums">
+              <span style={{ color: 'var(--ink-faint)' }}>{w.windowLabel || w.windowId}</span>
+              <span className="flex items-center gap-1.5">
+                <span style={{ color }}>
+                    {remain != null ? `${remain}%` : '—'}
+                </span>
+                {cd && <span style={{ color: 'var(--ink-faint)' }}>恢复 {cd}</span>}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requests: number; inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number }; lang: string; currency: 'usd' | 'cny'; cnyRate: number }): JSX.Element {
+  const fresh = Math.max(0, row.inputTokens - row.cachedTokens);
+  const rate = row.inputTokens > 0 ? row.cachedTokens / row.inputTokens : 0;
+  const pct = Math.max(0, Math.min(100, rate * 100));
+  return (
+    <div className="rounded-xl border px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-[12px] font-medium" style={{ color: 'var(--ink)' }}>
+          {row.model || '默认模型'}
+        </span>
+        <span className="shrink-0 text-[11px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
+          {fmtCost(row.costUsd, currency, cnyRate)}
+        </span>
+      </div>
+        <div className="no-scrollbar mt-1.5 flex flex-nowrap items-center gap-x-2 overflow-x-auto whitespace-nowrap text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+          <span className="flex items-center gap-0.5"><Activity size={9} />{fmtInt(row.requests)}</span>
+          <span className="flex items-center gap-0.5"><ArrowDownToLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(row.inputTokens, lang)}</span>
+          <span className="flex items-center gap-0.5"><ArrowDownToLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(fresh, lang)}<span className="text-[8px]" style={{ color: 'var(--ink-soft)' }}>实</span></span>
+          <span className="flex items-center gap-0.5"><ArrowUpFromLine size={9} style={{ color: COLOR_OUTPUT }} />{fmtShort(row.outputTokens, lang)}</span>
+          <span className="flex items-center gap-0.5" style={{ color: 'var(--ok)' }}><Sparkles size={9} style={{ color: COLOR_CACHE }} />{pct.toFixed(pct >= 99.95 ? 0 : 1)}%</span>
+        </div>
+    </div>
+  );
+}
+
+function LegendDot({ color, label, dashed }: { color: string; label: string; dashed?: boolean }): JSX.Element {
+  return (
+    <span className="flex items-center gap-1">
+      {dashed ? (
+        <svg width="12" height="3">
+          <line x1="0" y1="1.5" x2="12" y2="1.5" stroke={color} strokeWidth="1.5" strokeDasharray="3 2" />
+        </svg>
+      ) : (
+        <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: color }} />
+      )}
+      {label}
+    </span>
+  );
+}
+
+interface ChartPoint {
+  x: number;
+  yIn: number;
+  yOut: number;
+  yCache: number;
+  yReq: number;
+}
+
+function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }): JSX.Element {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    ro.observe(el);
+    setWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+
+  const H = 160;
+  const PAD = { l: 36, r: 30, t: 10, b: 20 };
+  const buckets = result.buckets;
+  const n = buckets.length;
+  const hourly = result.bucketMs < DAY_MS;
+
+  const { maxTok, maxReq, points } = useMemo(() => {
+    let mt = 0;
+    let mr = 0;
+    for (const b of buckets) {
+      mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens), b.outputTokens, b.cachedTokens);
+      mr = Math.max(mr, b.requests);
+    }
+    const maxT = niceCeil(mt);
+    const maxR = niceCeil(mr);
+    const plotW = Math.max(0, width - PAD.l - PAD.r);
+    const plotH = H - PAD.t - PAD.b;
+    const pts: ChartPoint[] = buckets.map((b, i) => {
+      const frac = n <= 1 ? 0.5 : i / (n - 1);
+      return {
+        x: PAD.l + frac * plotW,
+        yIn: PAD.t + (1 - Math.max(0, b.inputTokens - b.cachedTokens) / maxT) * plotH,
+        yOut: PAD.t + (1 - b.outputTokens / maxT) * plotH,
+        yCache: PAD.t + (1 - b.cachedTokens / maxT) * plotH,
+        yReq: PAD.t + (1 - b.requests / maxR) * plotH,
+      };
+    });
+    return { maxTok: maxT, maxReq: maxR, points: pts };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buckets, width, n]);
+
+  const baseY = H - PAD.b;
+  const first = points[0];
+  const last = points[points.length - 1];
+  const areaOf = (path: string): string => (path && first && last ? `${path} L${last.x},${baseY} L${first.x},${baseY} Z` : '');
+
+  const pIn = smoothPath(points.map((p) => ({ x: p.x, y: p.yIn })));
+  const pOut = smoothPath(points.map((p) => ({ x: p.x, y: p.yOut })));
+  const pCache = smoothPath(points.map((p) => ({ x: p.x, y: p.yCache })));
+  const pReq = smoothPath(points.map((p) => ({ x: p.x, y: p.yReq })));
+
+  const bucketLabel = (ts: number): string =>
+    hourly
+      ? `${String(new Date(ts).getMonth() + 1).padStart(2, '0')}/${String(new Date(ts).getDate()).padStart(2, '0')} ${String(new Date(ts).getHours()).padStart(2, '0')}:00`
+      : `${String(new Date(ts).getMonth() + 1).padStart(2, '0')}/${String(new Date(ts).getDate()).padStart(2, '0')}`;
+
+  const xTicks = useMemo(() => {
+    const step = Math.max(1, Math.ceil(n / 5));
+    const out: Array<{ x: number; label: string }> = [];
+    for (let i = 0; i < n; i += step) {
+      const b = buckets[i];
+      const p = points[i];
+      if (b && p) out.push({ x: p.x, label: bucketLabel(b.ts) });
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [buckets, points, n, hourly]);
+
+  const empty = result.totals.requests === 0 && result.totals.questions === 0;
+
+  return (
+    <div ref={wrapRef} className="relative w-full select-none">
+      {width > 0 && (
+        <svg width={width} height={H}>
+          <defs>
+            <linearGradient id="mobile-usage-grad-in" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor={COLOR_INPUT} stopOpacity={0.18} />
+              <stop offset="95%" stopColor={COLOR_INPUT} stopOpacity={0} />
+            </linearGradient>
+            <linearGradient id="mobile-usage-grad-out" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor={COLOR_OUTPUT} stopOpacity={0.18} />
+              <stop offset="95%" stopColor={COLOR_OUTPUT} stopOpacity={0} />
+            </linearGradient>
+            <linearGradient id="mobile-usage-grad-cache" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="5%" stopColor={COLOR_CACHE} stopOpacity={0.18} />
+              <stop offset="95%" stopColor={COLOR_CACHE} stopOpacity={0} />
+            </linearGradient>
+          </defs>
+
+          {[0, 1, 2, 3, 4].map((i) => {
+            const y = PAD.t + (i / 4) * (H - PAD.t - PAD.b);
+            const vTok = maxTok * (1 - i / 4);
+            const vReq = maxReq * (1 - i / 4);
+            return (
+              <g key={i}>
+                <line x1={PAD.l} y1={y} x2={width - PAD.r} y2={y} stroke="var(--line)" strokeDasharray="3 3" opacity={0.6} />
+                <text x={PAD.l - 5} y={y + 3} textAnchor="end" fontSize={9} fill="var(--ink-faint)">
+                  {fmtAxis(vTok)}
+                </text>
+                <text x={width - PAD.r + 5} y={y + 3} textAnchor="start" fontSize={9} fill={COLOR_REQ} opacity={0.85}>
+                  {fmtAxis(vReq)}
+                </text>
+              </g>
+            );
+          })}
+
+          {xTicks.map((tk, i) => (
+            <text key={i} x={tk.x} y={H - 6} textAnchor="middle" fontSize={8.5} fill="var(--ink-faint)">
+              {tk.label}
+            </text>
+          ))}
+
+          {!empty && (
+            <>
+              <path d={areaOf(pCache)} fill="url(#mobile-usage-grad-cache)" />
+              <path d={areaOf(pIn)} fill="url(#mobile-usage-grad-in)" />
+              <path d={areaOf(pOut)} fill="url(#mobile-usage-grad-out)" />
+              <path d={pCache} fill="none" stroke={COLOR_CACHE} strokeWidth={1.8} />
+              <path d={pIn} fill="none" stroke={COLOR_INPUT} strokeWidth={1.8} />
+              <path d={pOut} fill="none" stroke={COLOR_OUTPUT} strokeWidth={1.8} />
+              <path d={pReq} fill="none" stroke={COLOR_REQ} strokeWidth={1.5} strokeDasharray="4 3" />
+            </>
+          )}
+        </svg>
+      )}
+      {empty && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+          暂无数据
+        </div>
+      )}
+    </div>
+  );
+}
+
+function smoothPath(pts: Array<{ x: number; y: number }>): string {
+  const head = pts[0];
+  if (!head) return '';
+  let d = `M${head.x},${head.y}`;
+  let prev = head;
+  for (const p of pts.slice(1)) {
+    const mx = (prev.x + p.x) / 2;
+    d += ` C${mx},${prev.y} ${mx},${p.y} ${p.x},${p.y}`;
+    prev = p;
+  }
+  return d;
+}

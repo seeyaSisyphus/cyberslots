@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 
 import type { PermissionMode, SessionRuntimeView } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -114,11 +114,12 @@ function groupModels(available: string[]): ModelGroup[] {
   return [...out.entries()].map(([provider, models]) => ({ provider, models }));
 }
 
-/** ModelPicker — 模型选择（底部弹层，同桌面选择器口径）：
- *  只列服务端已按设置页显隐过滤后的 available（当前模型始终保留置顶可回选），
- *  按 provider 分组 + 关键字过滤；running 切换 toast 下一条生效。 */
+/** ModelPicker — 模型选择（锚定模型名钮上方弹出，不遮挡当前模型名；
+ *  口径同桌面选择器：只列服务端已按设置页显隐过滤后的 available（当前模型
+ *  始终保留置顶可回选），按 provider 分组 + 关键字过滤；running 切换 toast 下一条生效）。 */
 export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string; runtime: SessionRuntimeView | undefined; onToast: (s: string) => void }): JSX.Element | null {
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
   if (!runtime) return null;
   const current = runtime.models.current;
   // 列表 = 服务端过滤后的 available（剔除空 id）；当前模型不在其中（被隐藏/
@@ -129,6 +130,7 @@ export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string
   return (
     <>
       <button
+        ref={btnRef}
         onClick={() => setOpen(true)}
         className="max-w-[32vw] shrink-0 self-center truncate rounded-lg px-2 py-1 text-[11.5px]"
         style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
@@ -139,6 +141,7 @@ export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string
         open={open}
         current={current}
         groups={groupModels(available)}
+        anchorRef={btnRef}
         onPick={(id) => {
           setOpen(false);
           void client.call('session.setModel', { sessionId, modelId: id }, 60_000).catch(() => onToast('切换失败'));
@@ -150,15 +153,17 @@ export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string
   );
 }
 
-/** 底部弹层：搜索 + provider 分组列表（视觉同桌面弹层：组题大写小字 +
- *  当前项 accent 高亮）。open 驱动进/离场动画（关闭播完滑出才卸载）。 */
-function ModelSheet({ open, current, groups, onPick, onClose }: { open: boolean; current: string; groups: ModelGroup[]; onPick: (id: string) => void; onClose: () => void }): JSX.Element | null {
+/** 模型弹层：锚定触发钮上方弹出（EffortPicker 同款测量式定位，不遮挡当前
+ *  模型名），水平撑满 ±8px 边距；搜索 + provider 分组列表（视觉同桌面弹层：
+ *  组题大写小字 + 当前项 accent 高亮）。open 驱动进/离场动画（关闭播完
+ *  pop-out 才卸载）；iOS 键盘弹出时整体上抬避让并压缩高度。 */
+function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { open: boolean; current: string; groups: ModelGroup[]; anchorRef: RefObject<HTMLButtonElement>; onPick: (id: string) => void; onClose: () => void }): JSX.Element | null {
   const [query, setQuery] = useState('');
   // 关闭即清搜索词（组件常驻保活挂动画状态机，重开不残留上次过滤）
   useEffect(() => {
     if (!open) setQuery('');
   }, [open]);
-  const { mounted, leaving } = useEnterLeave(open, 240);
+  const { mounted, leaving } = useEnterLeave(open, 160);
   const kbInset = useKeyboardInset();
   const q = query.trim().toLowerCase();
   const filtered = useMemo(
@@ -169,19 +174,31 @@ function ModelSheet({ open, current, groups, onPick, onClose }: { open: boolean;
     [groups, q],
   );
   if (!mounted) return null;
+  // 定位：锚定模型名钮上方 4px、水平居中（宽撑满 ±8px 边距）；iOS 布局视口
+  // 不随键盘收缩，kbInset 把卡片整体抬到键盘上方，高度上限随之压缩防溢出。
+  const popupStyle = (): CSSProperties => {
+    const r = anchorRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    const width = Math.min(448, window.innerWidth - 16);
+    return {
+      position: 'fixed',
+      bottom: window.innerHeight - r.top + 4 + kbInset,
+      left: Math.max(8, (window.innerWidth - width) / 2),
+      width,
+      maxHeight: Math.max(200, Math.min(420, r.top - kbInset - 16)),
+      zIndex: 40,
+    };
+  };
   return (
-    <div
-      className={`fixed inset-0 z-40 flex items-end justify-center bg-black/40 ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
-      style={leaving ? { pointerEvents: 'none' } : undefined}
-      onClick={onClose}
-    >
+    <>
       <div
-        className={`flex max-h-[70vh] w-full max-w-md flex-col rounded-t-2xl ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-        style={{
-          background: 'var(--bg)',
-          marginBottom: kbInset || undefined,
-          maxHeight: kbInset ? `calc(70vh - ${kbInset}px)` : undefined,
-        }}
+        className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`}
+        style={leaving ? { pointerEvents: 'none' } : undefined}
+        onClick={onClose}
+      />
+      <div
+        style={{ ...popupStyle(), border: '1px solid var(--line)', background: 'var(--bg)', pointerEvents: leaving ? 'none' : undefined }}
+        className={`z-40 flex flex-col overflow-hidden rounded-2xl shadow-lg ${leaving ? 'pop-out' : 'pop-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 px-4 pb-2 pt-3">
@@ -199,7 +216,7 @@ function ModelSheet({ open, current, groups, onPick, onClose }: { open: boolean;
             style={{ background: 'var(--bg-input)', border: '1px solid var(--line)', color: 'var(--ink)' }}
           />
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto pb-4">
+        <div className="min-h-0 flex-1 overflow-y-auto pb-3">
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
               无匹配模型
@@ -229,7 +246,7 @@ function ModelSheet({ open, current, groups, onPick, onClose }: { open: boolean;
           </div>
         </div>
       </div>
-    </div>
+    </>
   );
 }
 

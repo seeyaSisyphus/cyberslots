@@ -13,13 +13,26 @@ import { REMOTE_PROTOCOL_VERSION } from './protocol';
 export type ClientState = 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
+/** device.ping 间隔：keepalive 兼作首页延迟显示的数据源 —— 20s 足够新鲜，
+ *  流量相对 relay 限速可忽略（比 60s 更频繁也降低 NAT 超时概率）。 */
+const PING_INTERVAL_MS = 20_000;
 const TIMEOUT_OVERRIDES: Record<string, number> = {
-  'session.send': 90_000,
+  // session.send 桌面已即时应答（prompt 后台投递、状态走事件推送）：只覆盖
+  // 附件落盘 + 网络往返。缩短到 15s，响应丢失时手机端更快降级本机队列，
+  // 同 nonce 去重保证不会重复投递。
+  'session.send': 15_000,
+  'session.steerQueued': 120_000,
   'session.forkToEngine': 120_000,
   'session.warmUp': 60_000,
   'session.setModel': 60_000,
   'session.setMode': 60_000,
   'session.setPlanMode': 60_000,
+  'fs.tree': 30_000,
+  'fs.read': 30_000,
+  'fs.gitStatus': 30_000,
+  'fs.gitBase': 30_000,
+  'session.changesList': 30_000,
+  'session.changesDiff': 30_000,
 };
 
 interface Listeners {
@@ -28,6 +41,7 @@ interface Listeners {
   replaced: Set<() => void>;
   revoked: Set<() => void>;
   event: Set<(method: string, params: unknown) => void>;
+  latency: Set<(ms: number | null) => void>;
 }
 
 function deviceNameFromUA(): string {
@@ -42,7 +56,7 @@ export class RpcClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set() };
+  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set() };
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -50,6 +64,8 @@ export class RpcClient {
   private authGeneration = 0;
 
   state: ClientState = 'disconnected';
+  /** 最近一次 device.ping 往返延迟（ms）；断线即 null。首页「已连接」旁显示。 */
+  latencyMs: number | null = null;
   /** 连接目标（store 持久化值镜像）。 */
   relayUrl = '';
   hostId = '';
@@ -78,6 +94,11 @@ export class RpcClient {
   onEvent(cb: (method: string, params: unknown) => void): () => void {
     this.listeners.event.add(cb);
     return () => this.listeners.event.delete(cb);
+  }
+  /** 延迟测量更新（device.ping RTT；断线 null）。 */
+  onLatency(cb: (ms: number | null) => void): () => void {
+    this.listeners.latency.add(cb);
+    return () => this.listeners.latency.delete(cb);
   }
 
   private setState(s: ClientState): void {
@@ -114,6 +135,7 @@ export class RpcClient {
       this.ws = null;
       this.stopPing();
       this.rejectAllPending('connection closed');
+      this.setLatency(null);
       // 关闭码语义（规格 §3.8）：只触发重连，绝不清 token。
       this.setState('reconnecting');
       this.scheduleReconnect();
@@ -132,6 +154,7 @@ export class RpcClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
     this.stopPing();
+    this.setLatency(null);
     const ws = this.ws;
     this.ws = null;
     if (ws) {
@@ -167,6 +190,7 @@ export class RpcClient {
   ensureForegroundConnection(): void {
     if (this.isConnected() && this.state === 'ready') {
       this.emitRefresh(); // 回前台即全量刷新兜底
+      void this.pingOnce(); // 顺带刷新延迟显示（后台期间 RTT 可能已变化）
       return;
     }
     if (this.ws) return; // connecting/authenticating 中
@@ -311,26 +335,38 @@ export class RpcClient {
 
   // ----------------------------------------------------------- keepalive
 
+  private setLatency(ms: number | null): void {
+    if (this.latencyMs === ms) return;
+    this.latencyMs = ms;
+    for (const cb of this.listeners.latency) cb(ms);
+  }
+
+  /** 单次探测兼延迟测量：RTT 记入 latencyMs（首页「已连接 · Nms」数据源）。 */
+  private pingOnce(): Promise<void> {
+    const t0 = performance.now();
+    return this.call('device.ping')
+      .then(() => {
+        this.pingFailures = 0;
+        this.setLatency(Math.round(performance.now() - t0));
+      })
+      .catch(() => {
+        this.pingFailures += 1;
+        if (this.pingFailures >= 3) {
+          // host 不可达：进入重连（不发业务请求由 ready 态判定兜底）。
+          this.setState('reconnecting');
+          try {
+            this.ws?.close();
+          } catch {
+            /* ignore */
+          }
+        }
+      });
+  }
+
   private startPing(): void {
     this.stopPing();
-    this.pingTimer = setInterval(() => {
-      void this.call('device.ping')
-        .then(() => {
-          this.pingFailures = 0;
-        })
-        .catch(() => {
-          this.pingFailures += 1;
-          if (this.pingFailures >= 3) {
-            // host 不可达：进入重连（不发业务请求由 ready 态判定兜底）。
-            this.setState('reconnecting');
-            try {
-              this.ws?.close();
-            } catch {
-              /* ignore */
-            }
-          }
-        });
-    }, 60_000);
+    void this.pingOnce(); // 连接即测一次，首页立刻有数（不等首个间隔）
+    this.pingTimer = setInterval(() => void this.pingOnce(), PING_INTERVAL_MS);
   }
 
   private stopPing(): void {

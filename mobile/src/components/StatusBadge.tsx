@@ -3,9 +3,9 @@ import { BrandSpinner } from './BrandSpinner';
 
 /** StatusBadge — SSOT 映射同桌面（规格 §5.4）：
  *  running/starting = BrandSpinner；awaiting = 黄问号呼吸；interrupted = 琥珀点；
- *  error = 红点；idle/closed = 绿点（closed 在桌面语义里是懒挂起标记，非终态，
- *  首次发送自动复活 —— 与桌面一致按普通空闲态展示）。 */
-export function StatusBadge({ status, interrupted }: { status: SessionStatus; interrupted?: boolean }): JSX.Element {
+ *  error = 红点；idle/closed = 不显示（桌面侧栏对空闲行只给相对时间、无指示点，
+ *  手机端同口径 —— 异常态才值得占视觉位）。 */
+export function StatusBadge({ status, interrupted }: { status: SessionStatus; interrupted?: boolean }): JSX.Element | null {
   if (status === 'running' || status === 'starting') return <BrandSpinner size={12} />;
   if (status === 'awaiting')
     return (
@@ -17,5 +17,5 @@ export function StatusBadge({ status, interrupted }: { status: SessionStatus; in
     );
   if (status === 'error') return <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-[var(--err)]" />;
   if (interrupted) return <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-[var(--warn)]" />;
-  return <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-[var(--ok)]" />;
+  return null;
 }

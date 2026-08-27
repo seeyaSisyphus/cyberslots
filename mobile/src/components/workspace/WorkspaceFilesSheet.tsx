@@ -1,0 +1,571 @@
+/**
+ * WorkspaceFilesSheet  手机端会话工作区只读浏览抽屉。
+ *  - 文件 tab：多根懒加载文件树 + git 状态徽标 + 目录变更点；
+ *  - 变更 tab：桌面 ChangeTracker 变更清单 + before/after diff 查看。
+ * 只读：不提供文件编辑、接受、回退（与桌面 ChangesList/FileTree 的写入口刻意区分）。
+ */
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
+
+import type { RemoteFsNode, RemoteFsTreeResult, RemoteGitStatusResult, RemoteSessionChangeEntry, SafeSessionMeta } from '../../rpc/protocol';
+import { client, useRemoteStore } from '../../store/remoteStore';
+import { rpcErrorMessage } from '../../rpc/errors';
+import { Sheet } from '../Sheet';
+import { BrandSpinner } from '../BrandSpinner';
+import FileIcon from './fileIcons';
+import { ChangeDiffView } from './ChangeDiffView';
+import { FilePreviewView } from './FilePreviewView';
+
+// ---------------------------------------------------------------- 路径工具
+
+function normKey(p: string): string {
+  return p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+}
+
+function baseName(p: string): string {
+  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+}
+
+/** 与桌面 ownerRoot 同口径：最长归属根优先（多根嵌套时选最内层根）。 */
+function ownerRoot(path: string, roots: string[]): string {
+  const key = normKey(path);
+  let best = roots[0]!;
+  let bestLen = -1;
+  for (const r of roots) {
+    const rk = normKey(r);
+    if (key === rk || key.startsWith(rk + '/')) {
+      if (rk.length > bestLen) {
+        bestLen = rk.length;
+        best = r;
+      }
+    }
+  }
+  return best;
+}
+
+/** 文件路径相对归属根的显示形式（根本身/剥不掉时回退原路径）。 */
+function relPath(path: string, roots: string[]): string {
+  const root = ownerRoot(path, roots).replace(/[\\/]+$/, '');
+  const p = path.replace(/[\\/]+$/, '');
+  const lowP = normKey(p);
+  const lowR = normKey(root);
+  if (lowP === lowR) return baseName(p);
+  if (lowP.startsWith(lowR + '/')) return p.slice(root.length + 1);
+  return path;
+}
+
+// ---------------------------------------------------------------- git 颜色
+
+const GIT_COLORS: Record<string, string> = {
+  M: 'var(--warn)',
+  A: 'var(--ok)',
+  U: 'var(--ok)',
+  D: 'var(--err)',
+  R: 'var(--info)',
+};
+
+const CHANGE_STATUS: Record<RemoteSessionChangeEntry['status'], { label: string; color: string }> = {
+  modified: { label: 'M', color: 'var(--warn)' },
+  added: { label: 'A', color: 'var(--ok)' },
+  deleted: { label: 'D', color: 'var(--err)' },
+  accepted: { label: '✓', color: 'var(--ok)' },
+};
+
+// ---------------------------------------------------------------- 变更缓存
+
+const changesCache = new Map<string, RemoteSessionChangeEntry[]>();
+
+export function WorkspaceFilesSheet({
+  open,
+  sessionId,
+  meta,
+  refreshKey,
+  onClose,
+}: {
+  open: boolean;
+  sessionId: string;
+  meta: SafeSessionMeta | null;
+  /** 会话消息/状态变化签名：文件预览与变更清单据此自动重读。 */
+  refreshKey: number | string;
+  onClose: () => void;
+}): JSX.Element | null {
+  const showToast = useRemoteStore((s) => s.showToast);
+  const roots = useMemo<string[]>(() => {
+    const m = meta as SafeSessionMeta | null;
+    if (m?.workspaceRoots?.length) return [...m.workspaceRoots];
+    if (m?.cwd) return [m.cwd];
+    return [];
+  }, [meta]);
+
+  const [tab, setTab] = useState<'files' | 'changes'>('files');
+  const [detail, setDetail] = useState<{ kind: 'file' | 'diff'; path: string } | null>(null);
+
+  // -------------------------------------------------------------- 文件树
+  const [children, setChildren] = useState<Record<string, RemoteFsNode[]>>({});
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [collapsedRoots, setCollapsedRoots] = useState<Set<string>>(new Set());
+  const [git, setGit] = useState<Record<string, string>>({});
+  const [gitTruncated, setGitTruncated] = useState(false);
+  const [treeTruncatedDirs, setTreeTruncatedDirs] = useState<Set<string>>(new Set());
+  const [treeLoading, setTreeLoading] = useState(true);
+  const [treeError, setTreeError] = useState('');
+  const [dirErrors, setDirErrors] = useState<Record<string, string>>({});
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const loadSeqRef = useRef(0);
+
+  const loadDir = async (dir: string): Promise<void> => {
+    const seq = loadSeqRef.current;
+    try {
+      const res = await client.call<RemoteFsTreeResult>('fs.tree', { sessionId, path: dir }, 30_000);
+      if (seq !== loadSeqRef.current) return; // 会话/根已切换，丢弃迟到响应
+      setChildren((prev) => ({ ...prev, [dir]: res.nodes }));
+      setTreeTruncatedDirs((prev) => {
+        const next = new Set(prev);
+        if (res.truncated) next.add(dir);
+        else next.delete(dir);
+        return next;
+      });
+      setDirErrors((prev) => {
+        if (!prev[dir]) return prev;
+        const next = { ...prev };
+        delete next[dir];
+        return next;
+      });
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setDirErrors((prev) => ({ ...prev, [dir]: rpcErrorMessage(err, '读取目录失败') }));
+    }
+  };
+
+  const refreshTree = async (): Promise<void> => {
+    const seq = ++loadSeqRef.current;
+    setTreeLoading(true);
+    setTreeError('');
+    setGitTruncated(false);
+    try {
+      const resByRoot = await Promise.all(roots.map((r) => client.call<RemoteFsTreeResult>('fs.tree', { sessionId, path: r }, 30_000)));
+      if (seq !== loadSeqRef.current) return;
+      setChildren((prev) => {
+        const next = { ...prev };
+        roots.forEach((r, i) => {
+          next[r] = resByRoot[i]?.nodes ?? [];
+        });
+        return next;
+      });
+      setTreeTruncatedDirs((prev) => {
+        const next = new Set(prev);
+        roots.forEach((r, i) => {
+          if (resByRoot[i]?.truncated) next.add(r);
+          else next.delete(r);
+        });
+        return next;
+      });
+      for (const dir of expandedRef.current) if (dir !== undefined) void loadDir(dir);
+      const gitRes = await client.call<RemoteGitStatusResult>('fs.gitStatus', { sessionId }, 30_000);
+      if (seq !== loadSeqRef.current) return;
+      setGit(gitRes.status);
+      setGitTruncated(!!gitRes.truncated);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setTreeError(rpcErrorMessage(err, '读取文件树失败'));
+      setDirErrors((prev) => {
+        const next = { ...prev };
+        for (const r of roots) if (children[r] === undefined) next[r] = rpcErrorMessage(err, '读取目录失败');
+        return next;
+      });
+    } finally {
+      if (seq === loadSeqRef.current) setTreeLoading(false);
+    }
+  };
+
+  // 打开/切会话/根变化：重置过期树状态并重读。refreshKey 变化只重读、不清状态，
+  // 并走 250ms 节流（AI 过程消息节流推送时避免频繁重拉）。
+  const rootsKey = roots.join('|');
+  const prevTreeOwnerRef = useRef('');
+  useEffect(() => {
+    if (!open || roots.length === 0) return;
+    const owner = `${sessionId}|${rootsKey}`;
+    const reset = prevTreeOwnerRef.current !== owner;
+    prevTreeOwnerRef.current = owner;
+    if (reset) {
+      setChildren({});
+      setExpanded(new Set());
+      setCollapsedRoots(new Set());
+      setGit({});
+      setDirErrors({});
+      setTreeTruncatedDirs(new Set());
+      setDetail(null);
+    }
+    const t = setTimeout(() => void refreshTree(), 250);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, sessionId, rootsKey, refreshKey]);
+
+  // 外部编辑器改动感知：手机回到前台且面板开着时刷新一次。
+  useEffect(() => {
+    if (!open || roots.length === 0) return;
+    const onVis = (): void => {
+      if (document.visibilityState === 'visible') void refreshTree();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, sessionId, rootsKey]);
+
+  // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂。
+  useEffect(() => {
+    if (open) setDetail(null);
+  }, [open]);
+
+  const toggleDir = (dir: string): void => {
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(dir)) {
+        next.delete(dir);
+      } else {
+        next.add(dir);
+        if (children[dir] === undefined) void loadDir(dir);
+      }
+      return next;
+    });
+  };
+
+  const primary = meta?.cwd && roots.some((r) => normKey(r) === normKey(meta.cwd)) ? meta.cwd : (roots[0] ?? '');
+
+  // 目录级变更指示：git 给叶文件路径，前缀汇总祖先目录（与桌面 FileTree 同算法）。
+  const dirsWithChanges = useMemo<Set<string>>(() => {
+    const dirs = new Set<string>();
+    for (const p of Object.keys(git)) {
+      const parts = normKey(p).split('/');
+      let cur = '';
+      for (let i = 0; i < parts.length - 1; i++) {
+        cur = cur ? `${cur}/${parts[i]}` : parts[i]!;
+        dirs.add(cur);
+      }
+    }
+    return dirs;
+  }, [git]);
+
+  const gitByKey = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const [p, code] of Object.entries(git)) m.set(normKey(p), code);
+    return m;
+  }, [git]);
+
+  const renderNode = (dir: string, depth: number): JSX.Element[] => {
+    const nodes = children[dir];
+    if (nodes === undefined) {
+      const err = dirErrors[dir];
+      return [
+        <div key={`${dir}-loading`} className="flex items-center gap-2 py-1.5 text-[11px]" style={{ paddingLeft: 8 + depth * 14, color: 'var(--ink-faint)' }}>
+          {err ? (
+            <button onClick={() => void (dirErrors[dir] ? loadDir(dir) : refreshTree())} className="rounded px-1.5 py-0.5" style={{ border: '1px solid var(--line)', color: 'var(--err)' }}>
+              {err}  重试
+            </button>
+          ) : (
+            <>
+              <BrandSpinner size={11} /> 正在读取
+            </>
+          )}
+        </div>,
+      ];
+    }
+    if (nodes.length === 0) {
+      return [
+        <div key={`${dir}-empty`} className="py-1 text-[11px]" style={{ paddingLeft: 8 + depth * 14, color: 'var(--ink-faint)' }}>
+          空目录
+        </div>,
+      ];
+    }
+    return nodes.map((n) => {
+      const isActive = !n.dir && detail?.kind === 'file' && normKey(n.path) === normKey(detail.path);
+      const fileCode = n.dir ? undefined : gitByKey.get(normKey(n.path));
+      const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
+      const isExpanded = n.dir && expanded.has(n.path);
+      const nameColor = isActive ? 'var(--ink)' : fileCode ? GIT_COLORS[fileCode] ?? 'var(--ink)' : dirChanged ? 'var(--warn)' : 'var(--ink)';
+      return (
+        <div key={n.path}>
+          <button
+            onClick={() => {
+              if (n.dir) toggleDir(n.path);
+              else setDetail({ kind: 'file', path: n.path });
+            }}
+            className="flex w-full items-center gap-1.5 rounded-lg py-[3px] pr-2 text-left"
+            style={{ paddingLeft: 6 + depth * 14, background: isActive ? 'var(--bg-active)' : undefined }}
+          >
+            {n.dir ? (
+              <>
+                {isExpanded ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
+                {isExpanded ? (
+                  <FolderOpen size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                ) : (
+                  <Folder size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                )}
+              </>
+            ) : (
+              <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : ''}`} />
+            )}
+            <span className="min-w-0 flex-1 truncate text-[12.5px]" style={{ color: nameColor, opacity: dirChanged ? 0.85 : 1 }}>
+              {n.name}
+            </span>
+            {!n.dir && fileCode && (
+              <span className="shrink-0 font-mono text-[10px] font-bold" style={{ color: GIT_COLORS[fileCode] ?? 'var(--ink-faint)' }}>
+                {fileCode}
+              </span>
+            )}
+            {n.dir && dirChanged && <span className="inline-block h-[7px] w-[7px] shrink-0 rounded-full" style={{ background: 'var(--warn)' }} />}
+          </button>
+          {n.dir && isExpanded && <div>{renderNode(n.path, depth + 1)}</div>}
+        </div>
+      );
+    });
+  };
+
+  // -------------------------------------------------------------- 变更清单
+  const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>(() => changesCache.get(sessionId) ?? []);
+  const [changesLoading, setChangesLoading] = useState(() => !changesCache.has(sessionId));
+  const [changesError, setChangesError] = useState('');
+  const [changesTick, setChangesTick] = useState(0);
+  const changesSeqRef = useRef(0);
+
+  // 组件复用时（路由 key 未强制重挂）按会话复位清单缓存视图。
+  useEffect(() => {
+    setChanges(changesCache.get(sessionId) ?? []);
+    setChangesLoading(!changesCache.has(sessionId));
+    setChangesError('');
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!open || tab !== 'changes') return;
+    const seq = ++changesSeqRef.current;
+    const fetchNow = async (): Promise<void> => {
+      try {
+        const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000);
+        if (seq !== changesSeqRef.current) return;
+        changesCache.set(sessionId, entries);
+        setChanges(entries);
+        setChangesError('');
+      } catch (err) {
+        if (seq !== changesSeqRef.current) return;
+        setChangesError(rpcErrorMessage(err, '读取变更清单失败'));
+      } finally {
+        if (seq === changesSeqRef.current) setChangesLoading(false);
+      }
+    };
+    if (!changesCache.has(sessionId)) setChangesLoading(true);
+    void fetchNow();
+    // 桌面侧 shell 改动在回合结束后异步扫尾，补一拍延迟兜底（同 useChangedFiles 思路）。
+    const t = setTimeout(() => void fetchNow(), 900);
+    const t2 = setTimeout(() => void fetchNow(), 1800);
+    return () => {
+      clearTimeout(t);
+      clearTimeout(t2);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, tab, sessionId, refreshKey, changesTick]);
+
+  // 打开中的 diff 对应文件若从变更清单消失（AI 自改自回/清单刷新），关闭详情防误导。
+  useEffect(() => {
+    if (detail?.kind !== 'diff' || changesLoading || changes.length === 0) return;
+    if (!changes.some((c) => normKey(c.path) === normKey(detail.path))) setDetail(null);
+  }, [changes, changesLoading, detail]);
+
+  const doRefresh = (): void => {
+    if (tab === 'files') void refreshTree();
+    else setChangesTick((n) => n + 1);
+  };
+
+  // -------------------------------------------------------------- 渲染
+
+  if (!meta || roots.length === 0) {
+    return (
+      <Sheet open={open} onClose={onClose} dock cardClassName="h-[82vh]">
+        <div className="flex items-center justify-between px-4 pb-2 pt-3">
+          <span className="text-[13px] font-medium">工作区文件</span>
+          <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+            <X size={15} />
+          </button>
+        </div>
+        <div className="flex flex-1 items-center justify-center px-6 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+          当前会话没有绑定工作目录（纯聊天会话不可浏览文件）。
+        </div>
+      </Sheet>
+    );
+  }
+
+  return (
+    <Sheet open={open} onClose={onClose} dock cardClassName="h-[82vh]">
+      {detail ? (
+        <>
+          <div className="flex shrink-0 items-center gap-2 px-3 pb-2 pt-3" style={{ borderBottom: '1px solid var(--line)' }}>
+            <button
+              onClick={() => setDetail(null)}
+              className="shrink-0 rounded-lg px-2.5 py-1 text-[12.5px] font-medium"
+              style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+            >
+              ← 返回
+            </button>
+            <div className="min-w-0 flex-1" />
+            <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+              <X size={15} />
+            </button>
+          </div>
+          <div className="min-h-0 flex-1">
+            {detail.kind === 'file' ? (
+              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
+            ) : (
+              <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
+            )}
+          </div>
+        </>
+      ) : (
+        <>
+          <div className="flex shrink-0 items-center gap-2 px-4 pb-2 pt-3" style={{ borderBottom: '1px solid var(--line)' }}>
+            <button
+              onClick={() => setTab('files')}
+              className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
+              style={{ background: tab === 'files' ? 'var(--bg-active)' : 'transparent', color: tab === 'files' ? 'var(--ink)' : 'var(--ink-faint)' }}
+            >
+              文件
+            </button>
+            <button
+              onClick={() => setTab('changes')}
+              className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
+              style={{ background: tab === 'changes' ? 'var(--bg-active)' : 'transparent', color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)' }}
+            >
+              变更{changes.length > 0 ? ` ${changes.length}` : ''}
+            </button>
+            <div className="flex-1" />
+            <button
+              onClick={doRefresh}
+              className="rounded-lg p-1.5"
+              style={{ color: 'var(--ink-faint)' }}
+              aria-label="刷新"
+            >
+              <RefreshCw size={14} />
+            </button>
+            <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }} aria-label="关闭">
+              <X size={15} />
+            </button>
+          </div>
+
+          {tab === 'files' ? (
+            <div className="flex min-h-0 flex-1 flex-col">
+              <div className="flex shrink-0 items-center justify-between px-3 py-1.5">
+                <span className="truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }} title={roots.join('\n')}>
+                  {roots.length > 1 ? `${roots.length} 个项目` : baseName(roots[0] ?? '')}
+                </span>
+                {gitTruncated && <span className="text-[10px]" style={{ color: 'var(--warn)' }}>git 状态已截断</span>}
+                {treeTruncatedDirs.size > 0 && <span className="text-[10px]" style={{ color: 'var(--warn)' }}>部分目录超 5000 项已截断</span>}
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+                {treeError && (
+                  <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--err)' }}>
+                    {treeError}
+                  </div>
+                )}
+                {treeLoading && children[roots[0]!] === undefined && !treeError ? (
+                  <div className="flex items-center gap-2 px-2 py-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                    <BrandSpinner size={12} /> 正在读取目录
+                  </div>
+                ) : roots.length > 1 ? (
+                  roots.map((r) => {
+                    const folded = collapsedRoots.has(r);
+                    const rootChanged = dirsWithChanges.has(normKey(r));
+                    return (
+                      <div key={r}>
+                        <button
+                          onClick={() =>
+                            setCollapsedRoots((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(r)) next.delete(r);
+                              else next.add(r);
+                              return next;
+                            })
+                          }
+                          className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left text-[12px] font-semibold"
+                          style={{ color: rootChanged ? 'var(--warn)' : 'var(--ink)' }}
+                        >
+                          {folded ? <ChevronRight size={12} className="shrink-0" /> : <ChevronDown size={12} className="shrink-0" />}
+                          <span className="min-w-0 flex-1 truncate">{baseName(r)}</span>
+                          {r === primary && (
+                            <span className="shrink-0 rounded px-1 text-[9px]" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                              active
+                            </span>
+                          )}
+                          {rootChanged && <span className="inline-block h-[7px] w-[7px] shrink-0 rounded-full" style={{ background: 'var(--warn)' }} />}
+                        </button>
+                        {!folded && <div>{renderNode(r, 0)}</div>}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div>{renderNode(roots[0]!, 0)}</div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
+              {changesLoading && changes.length === 0 ? (
+                <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                  <BrandSpinner size={13} /> 正在读取变更清单
+                </div>
+              ) : changesError ? (
+                <div className="py-8 text-center">
+                  <div className="mb-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>{changesError}</div>
+                  <button onClick={doRefresh} className="rounded-lg px-3 py-1.5 text-[12px]" style={{ border: '1px solid var(--line)' }}>
+                    重试
+                  </button>
+                </div>
+              ) : changes.length === 0 ? (
+                <div className="py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                  暂无 AI 文件变更
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {changes.map((c) => {
+                    const st = CHANGE_STATUS[c.status];
+                    return (
+                      <button
+                        key={c.path}
+                        onClick={() => setDetail({ kind: 'diff', path: c.path })}
+                        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left"
+                        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                      >
+                        <FileIcon name={c.name} size={13} className="shrink-0" />
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                            {c.name}
+                          </span>
+                          <span className="block truncate font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                            {relPath(c.path, roots)}
+                          </span>
+                        </span>
+                        {c.tracked === false && (
+                          <span className="shrink-0 text-[9px]" style={{ color: 'var(--warn)' }}>
+                            无基线
+                          </span>
+                        )}
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ok)' }}>
+                          +{c.adds}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--err)' }}>
+                          -{c.dels}
+                        </span>
+                        <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold" style={{ color: st.color }}>
+                          {st.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+    </Sheet>
+  );
+}

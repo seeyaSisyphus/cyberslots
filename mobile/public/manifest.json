@@ -4,8 +4,8 @@
   "description": "CyberSlots 远程控制 — 手机查看会话、回答审批",
   "start_url": "./#home",
   "display": "standalone",
-  "background_color": "#14161a",
-  "theme_color": "#d4a853",
+  "background_color": "#1b1814",
+  "theme_color": "#1b1814",
   "icons": [
     { "src": "icon.png", "sizes": "192x192 512x512", "type": "image/png", "purpose": "any" },
     { "src": "icon.png", "sizes": "any", "type": "image/png", "purpose": "maskable" }
