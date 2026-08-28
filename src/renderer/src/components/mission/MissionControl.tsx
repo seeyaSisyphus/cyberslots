@@ -641,8 +641,10 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
   const [running, setRunning] = useState(false);
 
   return (
-    // 行内混排对齐（离屏墨迹实测 scripts/_cron-align.cjs）：items-baseline + 文本
-    // leading-[19px]（行内容高 = 19px 图标按钮），chip / 按钮组 self-center；
+    // 行内混排对齐（离屏墨迹实测 scripts/_cron-align.cjs + scripts/_cron-once-probe.cjs）：
+    // items-baseline + 文本 leading-[19px]（行内容高 = 19px 图标按钮），chip / 按钮组 self-center；
+    // chip 挂 relative top-px 下移 1px 补齐 self-center 盒几何中心与 19px 行盒 baseline 文本墨迹低 ~1px 差额；
+    // 一次性任务自然语言标签使用 font-sans（避免 monospace 中文字形回退上浮失真，实测残差从 -2.52px 降至 -0.53px）；
     // mono 的 * 字形天然上浮 ~2.7px，inline-block + translate-y-[1.5px] 后与数字质心齐平（残差 0.1px）；
     // Power 图标弧线底部墨迹偏重、质心偏下 ~1px，svg -translate-y-[1px] 收敛到 0.03px。
     <div className="group flex items-baseline gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
@@ -651,7 +653,7 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
       </span>
       <Tip content={task.onceAt != null ? new Date(task.onceAt).toLocaleString() : crons.join(' | ')}>
         <code
-          className="shrink-0 self-center rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint"
+          className={`shrink-0 self-center relative top-px rounded bg-bg-hover px-1.5 text-[10.5px] text-ink-faint ${task.onceAt != null ? 'font-sans' : 'font-mono'}`}
         >
           {task.onceAt != null
             ? t('mcCronOnce')
