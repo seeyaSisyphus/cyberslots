@@ -1,0 +1,131 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { createRoot } from 'react-dom/client';
+import { act } from 'react';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+import type { PublicSettings, RemoteMessage, SessionUsageCost } from '../rpc/protocol';
+import { SessionUsageSheet } from './SessionUsageSheet';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
+
+describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({
+      settings: { language: 'zh', displayCurrency: 'usd', cnyRate: 7.2 } as unknown as PublicSettings,
+    });
+  });
+
+  it('正常渲染会话 Token 汇总、预估费用及 2x2 指标宫格', async () => {
+    const mockUsageCost: SessionUsageCost = {
+      costUsd: 0.052,
+      costPartial: false,
+      byModel: [
+        { model: 'claude-3-7-sonnet', costUsd: 0.045, input: 12000, output: 1500, cached: 8000 },
+        { model: 'deepseek-chat', costUsd: 0.007, input: 4000, output: 800, cached: 0 },
+      ],
+      ledger: { calls: 1, input: 1000, output: 200, cached: 0 },
+    };
+
+    vi.spyOn(client, 'call').mockResolvedValue(mockUsageCost);
+
+    const messages: RemoteMessage[] = [
+      {
+        kind: 'user',
+        id: 'u1',
+        turnId: 1,
+        text: 'Hello',
+        createdAt: 1000,
+      },
+      {
+        kind: 'tool_call',
+        id: 'tc1',
+        turnId: 1,
+        title: 'read_file',
+        toolKind: 'read',
+        status: 'completed',
+        toolName: 'read_file',
+        durationMs: 1200,
+        createdAt: 2000,
+      },
+      {
+        kind: 'turn_end',
+        id: 'te1',
+        turnId: 1,
+        stopReason: 'stop',
+        durationMs: 4500,
+        apiDurationMs: 3300,
+        usage: {
+          inputTokens: 15000,
+          outputTokens: 2100,
+          cachedInputTokens: 8000,
+        },
+        createdAt: 5500,
+      },
+    ];
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <SessionUsageSheet
+          open={true}
+          onClose={vi.fn()}
+          sessionId="s1"
+          messages={messages}
+        />,
+      );
+    });
+
+    // 验证标题与核心卡片
+    expect(host.textContent).toContain('本对话累计用量');
+    expect(host.textContent).toContain('预估费用');
+    expect(host.textContent).toContain('总 Token');
+    expect(host.textContent).toContain('$0.05');
+
+    // 验证 2x2 指标
+    expect(host.textContent).toContain('请求次数');
+    expect(host.textContent).toContain('缓存命中率');
+    expect(host.textContent).toContain('LLM 耗时');
+    expect(host.textContent).toContain('工具调用');
+
+    // 验证按模型明细
+    expect(host.textContent).toContain('claude-3-7-sonnet');
+    expect(host.textContent).toContain('deepseek-chat');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('空会话消息且无费用时展示空状态引导', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue({
+      costUsd: 0,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <SessionUsageSheet
+          open={true}
+          onClose={vi.fn()}
+          sessionId="empty-s"
+          messages={[]}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain('当前会话暂无 Token 消耗数据');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+});

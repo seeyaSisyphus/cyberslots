@@ -55,7 +55,7 @@ import { RpcHandler, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
-
+import type { STTService } from '../stt/STTService';
 const SCOPE = 'remote';
 
 /** 未认证 conn 的 auth 完成期限。 */
@@ -153,7 +153,7 @@ export interface RemoteServiceDeps {
     /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
     opencodeHost?: OpencodeServerHost;
     dshCatalog?: DshCatalogService;
-
+    stt?: STTService;
 }
 
 export class RemoteService {
@@ -231,7 +231,17 @@ export class RemoteService {
       webPush: this.webPush,
       ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
       ...(deps.race ? { race: deps.race } : {}),
+      ...(deps.stt ? { stt: deps.stt } : {}),
     });
+    if (deps.stt) {
+      deps.stt.setEventCallback((connId, method, params) => {
+        if (connId) {
+          this.pushTo(connId, method, params);
+        } else {
+          this.push(method, params);
+        }
+      });
+    }
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
@@ -813,7 +823,10 @@ export class RemoteService {
           // opencode plan_exit 的 planDocument 卡随退出计划模式解除。
           if (ev.planMode === false) {
             const removed = this.tracker.clearPlanDocument(meta.id);
-            if (removed) this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
+            if (removed) {
+              this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
+              this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
+            }
           }
           this.pushRuntime(meta);
         }
@@ -841,6 +854,7 @@ export class RemoteService {
       case 'turn.ended': {
         // 清掉本回合残留审批并补发 resolved（正常应答路径已移除的不会重复推）。
         for (const removed of this.tracker.clearSession(env.sessionId)) {
+          this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
           this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
         }
         // 冲刷流式尾巴并结束该会话的实时回显（整页 refetch 收口最终态）。
@@ -879,6 +893,7 @@ export class RemoteService {
       }
       case 'permission.resolved': {
         const optionId = Array.isArray(ev.optionId) ? undefined : ev.optionId;
+        this.deps.notifications.markReadForRequest(env.sessionId, ev.requestId);
         const removed = this.tracker.remove(env.sessionId, ev.requestId);
         if (removed) this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId, optionId });
         break;
@@ -929,6 +944,7 @@ export class RemoteService {
       case 'session.contextLost':
         // 不推给手机；只清审批残留。
         for (const removed of this.tracker.clearSession(env.sessionId)) {
+          this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
           this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
         }
         break;
@@ -976,6 +992,12 @@ export class RemoteService {
     const models = { ...rawModels, available: this.filterHiddenModels(meta, rawModels.available) };
     let thinking = c.thinking ?? snap?.thinking;
     if (!thinking) thinking = this.fallbackThinking(meta);
+    if (thinking) {
+      const explicit = meta.effort;
+      if (explicit && thinking.available.includes(explicit)) {
+        thinking = { ...thinking, current: explicit };
+      }
+    }
     return {
       models,
       thinking,
@@ -1298,6 +1320,7 @@ export class RemoteService {
       // 对账：删除不存在/不可见会话的审批残留与 runtime 缓存。
       const metas = this.deps.sessions.list();
       for (const removed of this.tracker.reconcile(metas)) {
+        this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
         this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
       }
       const alive = new Set(metas.map((m) => m.id));
@@ -1327,6 +1350,8 @@ export class RemoteService {
       hostSecretPresent: !!cfg.hostSecretEncrypted,
       devices: this.registry.list(),
       deviceTrustHours: cfg.deviceTrustHours,
+      mobileTheme: cfg.mobileTheme ?? 'dark',
+      mobileLanguage: cfg.mobileLanguage ?? 'zh',
       lastError: this.lastError,
       protocolVersion: REMOTE_PROTOCOL_VERSION,
       reconnectAttempt: this.connected ? 0 : this.reconnectAttempt,
@@ -1379,5 +1404,6 @@ function toRemoteNotification(n: NotificationCenterItem): RemoteNotificationItem
     body: n.body,
     createdAt: n.createdAt,
     read: n.read,
+    requestId: n.requestId,
   };
 }

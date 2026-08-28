@@ -4664,6 +4664,7 @@ export class SessionManager {
         body: event.title,
         sessionId: meta.id,
         kind: 'question',
+        requestId: event.requestId,
       });
     } else if (event.type === 'error' && prefs.error) {
       // 自动重试链中的中间错误不再逐次弹窗；耗尽时由 turn.retry.exhausted 统一通知。

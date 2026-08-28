@@ -34,6 +34,7 @@ import { initRemoteService, registerRemoteIpc } from './remote';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
+import { STTService } from './stt/STTService';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
@@ -45,7 +46,7 @@ import {
   boundsForBrowserWindow,
   resolveInitialWindowBounds,
 } from './windowState';
-import type { AppSettings, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
+import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { IPC } from '@shared/ipc';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
@@ -446,10 +447,31 @@ function startApp(): void {
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
     // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
-    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, opencodeHost, dshCatalog, getMainWindow: () => mainWindow });
-    sessions.setEngineEventTap((batch) => remote!.ingestEngineEvents(batch));
-    browser.setActionTap((envelope) => remote!.ingestEngineEvents([envelope]));
-    computer.setActionTap((envelope) => remote!.ingestEngineEvents([envelope]));
+    const stt = new STTService(settings);
+    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, opencodeHost, dshCatalog, stt, getMainWindow: () => mainWindow });
+    // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
+    // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，
+    // NotificationCenter.push 会同时回显桌面铃铛与手机通知 tab。
+    const markNotifTap = (batch: EngineEventEnvelope[]): void => {
+      for (const env of batch) {
+        const ev = env.event;
+        if (ev.type === 'permission.resolved') {
+          notificationCenter().markReadForRequest(env.sessionId, ev.requestId);
+        } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
+          notificationCenter().markReadForKind(env.sessionId, 'question');
+        }
+      }
+      remote!.ingestEngineEvents(batch);
+    };
+    sessions.setEngineEventTap(markNotifTap);
+    const toolTap = (envelope: EngineEventEnvelope): void => {
+      if (envelope.event.type === 'permission.resolved') {
+        notificationCenter().markReadForRequest(envelope.sessionId, envelope.event.requestId);
+      }
+      remote!.ingestEngineEvents([envelope]);
+    };
+    browser.setActionTap(toolTap);
+    computer.setActionTap(toolTap);
     notificationCenter().setOnChanged((items) => remote?.handleNotificationsChanged(items));
     sessions.onMetasChanged(() => remote?.scheduleListChanged());
     // 会话台账变更（远程新建/归档、cron 无头会话等）→ 直接推全量列表给渲染层，

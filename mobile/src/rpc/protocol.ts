@@ -138,7 +138,7 @@ export interface RemoteTaskCardView {
 
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
-  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean }
+  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
       kind: 'tool_call';
@@ -208,6 +208,7 @@ export type RemoteMessage =
         outputTokens?: number;
         cachedInputTokens?: number;
         contextUsed?: number;
+        apiCalls?: number;
         approx?: boolean;
       };
       engine?: string;
@@ -321,6 +322,18 @@ export interface RemoteSessionChangeDiff {
   after: string | null;
   /** before/after 单侧超 512KB 时截断（防超大 diff 撑破手机 WebSocket）。 */
   truncated?: boolean;
+}
+
+/** 「回退到某提问」预览投影（session.undoPreview）。 */
+export interface RemoteUndoPreview {
+  files: RemoteSessionChangeEntry[];
+  unattributed: number;
+}
+
+/** session.undo 返回（被移除的提问文本与附件，供输入框回填）。 */
+export interface RemoteUndoResult {
+  text: string;
+  attachments?: string[];
 }
 
 /** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */
@@ -438,6 +451,8 @@ export interface RemoteNotificationItem {
   body: string;
   createdAt: number;
   read: boolean;
+  /** question 通知对应的 permission.request 请求 id（用于审批完成时精确已读）。 */
+  requestId?: string;
 }
 
 /** session.locate 响应 — 通知点击定位：found=false 会话不存在；
@@ -462,6 +477,48 @@ export interface RemoteEngineModelOption {
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
 
+export type STTProviderType = 'gemini-vertex' | 'openai-compatible' | 'native';
+
+export interface PublicVertexCredentials {
+  projectId: string;
+  location: string;
+  clientEmail: string;
+  hasPrivateKey: boolean;
+}
+
+export interface PublicOpenAICompatibleSTTCredentials {
+  baseUrl: string;
+  hasApiKey: boolean;
+  model: string;
+}
+
+export interface PublicSTTSettings {
+  enabled: boolean;
+  provider: STTProviderType;
+  languageCodes: string[];
+  customVocabulary: string[];
+  vertex?: PublicVertexCredentials;
+  openaiCompatible?: PublicOpenAICompatibleSTTCredentials;
+}
+
+export interface PublicSTTSettingsPatch {
+  enabled?: boolean;
+  provider?: STTProviderType;
+  languageCodes?: string[];
+  customVocabulary?: string[];
+  vertex?: {
+    projectId?: string;
+    location?: string;
+    clientEmail?: string;
+    privateKey?: string;
+  };
+  openaiCompatible?: {
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+  };
+}
+
 export interface PublicSettings {
   themeMode: string;
   language: string;
@@ -481,18 +538,26 @@ export interface PublicSettings {
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
+  /** 手机端首选主题（dark | light | system）。 */
+  mobileTheme?: 'dark' | 'light' | 'system';
+  /** 手机端首选语言（zh | en | auto）。 */
+  mobileLanguage?: 'zh' | 'en' | 'auto';
+  /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
+  codeCollapseThreshold?: number;
+  /** 语音转文字（STT / Voice Input）公开设置。 */
+  stt?: PublicSTTSettings;
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt'>
 > & {
   notifications?: Partial<PublicSettings['notifications']>;
   vision?: Partial<PublicSettings['vision']>;
   browserUse?: Partial<PublicSettings['browserUse']>;
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
+  stt?: PublicSTTSettingsPatch;
 };
-
 
 export interface RemoteCronTask {
   id: string;
@@ -566,6 +631,21 @@ export interface UsageStatsResult {
   };
   byModel: ModelUsageRow[];
   byEngine: EngineUsageRow[];
+}
+
+export interface SessionModelCost {
+  model: string;
+  costUsd: number;
+  input: number;
+  output: number;
+  cached: number;
+}
+
+export interface SessionUsageCost {
+  costUsd: number;
+  costPartial: boolean;
+  byModel: SessionModelCost[];
+  ledger: { calls: number; input: number; output: number; cached: number };
 }
 
 export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';

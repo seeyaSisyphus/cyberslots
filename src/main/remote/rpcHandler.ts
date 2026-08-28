@@ -14,7 +14,7 @@ import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
-import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
   isRemoteVisible,
@@ -29,6 +29,8 @@ import {
     type RemoteGitBaseContent,
     type RemoteSessionChangeDiff,
     type RemoteSessionChangeEntry,
+  type RemoteUndoPreview,
+  type RemoteUndoResult,
   type RemoteMessage,
   type RemoteProjectEntry,
   type RemoteQueuedItem,
@@ -73,7 +75,8 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import { getProviderQuotas } from '../usage/providerQuota';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { listSlashItems } from '../slash/slashService';
-
+import type { STTService } from '../stt/STTService';
+import type { STTLiveSessionOptions } from '@shared/stt';
 const SCOPE = 'remote.rpc';
 
 /** session.send 附件上限：6 张 / base64 合计 ≤ 5MB（host ws maxPayload 8MB 内）。 */
@@ -226,6 +229,44 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
       patch.engineDefaults = next;
     }
   }
+  if (p.stt !== undefined) {
+    if (p.stt && typeof p.stt === 'object' && !Array.isArray(p.stt)) {
+      const rawStt = p.stt as Record<string, unknown>;
+      const curStt = current.stt;
+      const curVertex = curStt?.vertex;
+      const curOpenAI = curStt?.openaiCompatible;
+
+      let nextVertex = curVertex;
+      if (rawStt.vertex && typeof rawStt.vertex === 'object' && !Array.isArray(rawStt.vertex)) {
+        const v = rawStt.vertex as Record<string, unknown>;
+        nextVertex = {
+          projectId: typeof v.projectId === 'string' ? v.projectId.trim() : (curVertex?.projectId ?? ''),
+          location: typeof v.location === 'string' && v.location.trim() ? v.location.trim() : (curVertex?.location ?? 'global'),
+          clientEmail: typeof v.clientEmail === 'string' ? v.clientEmail.trim() : (curVertex?.clientEmail ?? ''),
+          privateKey: typeof v.privateKey === 'string' && v.privateKey.trim().length > 0 ? v.privateKey : (curVertex?.privateKey ?? ''),
+        };
+      }
+
+      let nextOpenAI = curOpenAI;
+      if (rawStt.openaiCompatible && typeof rawStt.openaiCompatible === 'object' && !Array.isArray(rawStt.openaiCompatible)) {
+        const o = rawStt.openaiCompatible as Record<string, unknown>;
+        nextOpenAI = {
+          baseUrl: typeof o.baseUrl === 'string' ? o.baseUrl.trim() : (curOpenAI?.baseUrl ?? ''),
+          apiKey: typeof o.apiKey === 'string' && o.apiKey.trim().length > 0 ? o.apiKey.trim() : (curOpenAI?.apiKey ?? ''),
+          model: typeof o.model === 'string' ? o.model.trim() : (curOpenAI?.model ?? ''),
+        };
+      }
+
+      patch.stt = {
+        enabled: typeof rawStt.enabled === 'boolean' ? rawStt.enabled : (curStt?.enabled ?? false),
+        provider: rawStt.provider === 'gemini-vertex' || rawStt.provider === 'openai-compatible' || rawStt.provider === 'native' ? rawStt.provider : (curStt?.provider ?? 'gemini-vertex'),
+        languageCodes: Array.isArray(rawStt.languageCodes) ? rawStt.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0) : (curStt?.languageCodes ?? ['cmn-Hans-CN', 'en-US']),
+        customVocabulary: Array.isArray(rawStt.customVocabulary) ? rawStt.customVocabulary.filter((w): w is string => typeof w === 'string' && w.trim().length > 0) : (curStt?.customVocabulary ?? []),
+        ...(nextVertex ? { vertex: nextVertex } : {}),
+        ...(nextOpenAI ? { openaiCompatible: nextOpenAI } : {}),
+      };
+    }
+  }
 
 
   return patch;
@@ -316,7 +357,7 @@ export class RpcHandler {
         /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
         opencodeHost?: OpencodeServerHost;
         dshCatalog?: DshCatalogService;
-
+        stt?: STTService;
     },
   ) {}
 
@@ -413,6 +454,8 @@ export class RpcHandler {
         return this.sessionGetQueued(params);
       case 'session.locate':
         return this.sessionLocate(params);
+      case 'session.markPlanImplemented':
+        return this.sessionMarkPlanImplemented(params);
       case 'slash.list':
         return this.slashList(params);
       case 'engine.listAvailable':
@@ -437,6 +480,10 @@ export class RpcHandler {
         return this.sessionChangesList(params);
       case 'session.changesDiff':
         return this.sessionChangesDiff(params);
+      case 'session.undoPreview':
+        return this.sessionUndoPreview(params);
+      case 'session.undo':
+        return this.sessionUndo(params);
       case 'settings.getPublic':
         return this.publicSettings();
         case 'settings.update':
@@ -447,6 +494,8 @@ export class RpcHandler {
         return getProviderQuotas(params.force === true);
       case 'usage.ompQuota':
         return queryOmpQuota(params.force === true);
+      case 'session.usageCost':
+        return this.sessionUsageCost(params);
       case 'session.workspaceUpdate':
         return this.sessionWorkspaceUpdate(params);
       case 'trust.confirm':
@@ -476,6 +525,19 @@ export class RpcHandler {
         return this.cronSave(params);
       case 'cron.delete':
         return this.cronDelete(params);
+      // ---------------------------------------------------------- STT 语音输入
+      case 'stt.importVertexCredentials':
+        return this.sttImportVertexCredentials(params);
+      case 'stt.getToken':
+        return this.sttGetToken();
+      case 'stt.liveStart':
+        return this.sttLiveStart(params, ctx);
+      case 'stt.liveChunk':
+        return this.sttLiveChunk(params);
+      case 'stt.liveEnd':
+        return this.sttLiveEnd(params);
+      case 'stt.liveAbort':
+        return this.sttLiveAbort(params);
       case 'device.ping': {
         this.deps.registry.touchLastSeen(ctx.deviceId);
         return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
@@ -519,6 +581,8 @@ export class RpcHandler {
         return this.approvalRespond(params);
       case 'notification.markRead':
         return this.deps.notifications.markRead(str(params.id, 'id', 128));
+      case 'notification.markReadForSession':
+        return this.deps.notifications.markReadForSession(str(params.sessionId, 'sessionId', 128));
       case 'notification.markAllRead':
         return this.deps.notifications.markAllRead();
       case 'notification.clearRead':
@@ -658,6 +722,27 @@ export class RpcHandler {
     return out;
   }
 
+  /** session.markPlanImplemented — 标记某计划消息为已实施（一次性按钮状态持久化）。 */
+  private async sessionMarkPlanImplemented(params: Record<string, unknown>): Promise<{ ok: boolean }> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const messageId = typeof params.messageId === 'string' ? params.messageId : undefined;
+    if (!messageId) return { ok: false };
+    const all = this.deps.sessions.getMessages(meta.id);
+    let changed = false;
+    const next = all.map((m) => {
+      if (m.kind === 'text' && m.id === messageId && !m.planImplemented) {
+        changed = true;
+        return { ...m, planImplemented: true };
+      }
+      return m;
+    });
+    if (changed) {
+      await this.deps.sessions.saveMessages(meta.id, next);
+      this.deps.service.push('session.invalidate', { sessionId: meta.id });
+    }
+    return { ok: true };
+  }
+
 
   /** getRuntime 必须给手机端「打开会话即可见思考深度选择器」的确定视图：
    *  codex/claude/omp 由 buildRuntimeView 静态兜底；kimi/opencode/dsh 依赖
@@ -742,6 +827,11 @@ export class RpcHandler {
     const engine = params.engine == null || params.engine === '' ? undefined : (str(params.engine, 'engine', 64) as EngineId);
     const query: UsageStatsQuery = { startTs, endTs, engine };
     return this.deps.sessions.usageStats(query);
+  }
+
+  private sessionUsageCost(params: Record<string, unknown>): SessionUsageCost {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    return this.deps.sessions.sessionUsageCost(meta.id);
   }
 
   private cronList(): RemoteCronTask[] {
@@ -1285,6 +1375,45 @@ export class RpcHandler {
       const after = cap(d.after);
       return { path: d.path, before, after, ...(before !== d.before || after !== d.after ? { truncated: true } : {}) };
     }
+  /** session.undoPreview：「回退到某提问」将被撤销的文件清单与未归属变更数。 */
+  private async sessionUndoPreview(params: Record<string, unknown>): Promise<RemoteUndoPreview | null> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const messageId = str(params.messageId, 'messageId', 64);
+    const preview = await this.deps.sessions.undoPreview(meta.id, messageId);
+    if (!preview) return null;
+    return {
+      files: preview.files.map((e) => ({
+        path: e.path,
+        name: e.name,
+        adds: e.adds,
+        dels: e.dels,
+        status: e.status,
+        sessions: e.sessions,
+        ...(e.tracked !== undefined ? { tracked: e.tracked } : {}),
+      })),
+      unattributed: preview.unattributed,
+    };
+  }
+
+  /** session.undo：执行回退（还原影子 Git 快照 + 截断消息 + 沉淀 Token 台账 + 重置引擎）。
+   *  返回被移除的提问文本与附件供手机端输入框回填。 */
+  private async sessionUndo(params: Record<string, unknown>): Promise<RemoteUndoResult> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
+    if (busy || sessions.isDispatching(meta.id)) throw new RemoteError(4009, 'busy');
+    const messageId = str(params.messageId, 'messageId', 64);
+    try {
+      const res = await sessions.undoToMessage(meta.id, messageId);
+      log.info(SCOPE, 'session undo executed via remote', { sessionId: meta.id, messageId });
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new RemoteError(4000, msg);
+    }
+  }
+
 
   /** session.workspaceUpdate：手机端会话级工作区调整（增删目录 / 切 active /
    *  绑定工作区实体），委托 SessionManager.sessionWorkspaceUpdate 唯一入口
@@ -1333,31 +1462,41 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     sessions.markRead(meta.id); // closed 会话可用（只读语义）
+    // 手机从对话页查看 = 该会话关联通知在源头上已读，回显到通知 tab。
+    this.deps.notifications.markReadForSession(meta.id);
     return {};
   }
 
-  /** session.setArchived — 手机端左滑归档。只支持 archived=true：归档会话对
-   *  手机不可见（isRemoteVisible 过滤），还原没有入口，生命周期动作留桌面。
-   *  busy 拦截同桌面 chatStore.archiveSession 口径：starting/running、发送
-   *  在途（dispatching/undoing）、宿主名下有进行中赛马 → 4009，手机端提示后
-   *  卡片弹回不归档。成功后 touch→persistMetas→onMetasChanged 链路自动推
-   *  session.listChanged，手机端重拉列表即消失（本地另有乐观移除先行动画）。 */
+  /** session.setArchived — 手机端左滑归档与撤销还原。
+   *  archived=true 时 busy 拦截同桌面 chatStore.archiveSession 口径：starting/running、
+   *  发送在途（dispatching/undoing）、宿主名下有进行中赛马 → 4009，手机端提示后
+   *  卡片弹回不归档。archived=false 时支持对已归档会话执行还原撤销。
+   *  成功后 touch→persistMetas→onMetasChanged 链路自动推 session.listChanged 对账。 */
   private sessionSetArchived(params: Record<string, unknown>): Record<string, never> {
     const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
-    const raceActive =
-      this.deps.race?.list().some((g) => g.parentSessionId === meta.id && isRaceActive(g)) ?? false;
-    if (
-      meta.status === 'starting' ||
-      meta.status === 'running' ||
-      sessions.isDispatching(meta.id) ||
-      sessions.isUndoing(meta.id) ||
-      raceActive
-    ) {
-      throw new RemoteError(4009, 'busy');
+    const archived = params.archived !== undefined ? Boolean(params.archived) : true;
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    if (!sessionId) throw new RemoteError(-32602, 'invalid_params');
+    const meta = archived
+      ? requireRemoteSession(sessions, sessionId)
+      : sessions.list().find((s) => s.id === sessionId && !s.sidechat && !s.raceId);
+    if (!meta) throw new RemoteError(4004, 'session not found');
+    if (archived) {
+      const raceActive =
+        this.deps.race?.list().some((g) => g.parentSessionId === meta.id && isRaceActive(g)) ?? false;
+      if (
+        meta.status === 'starting' ||
+        meta.status === 'running' ||
+        sessions.isDispatching(meta.id) ||
+        sessions.isUndoing(meta.id) ||
+        raceActive
+      ) {
+        throw new RemoteError(4009, 'busy');
+      }
     }
-    sessions.setArchived(meta.id, true);
-    log.info(SCOPE, 'session archived via remote', { sessionId: meta.id });
+    sessions.setArchived(meta.id, archived);
+    if (archived) this.deps.notifications.markReadForSession(meta.id);
+    log.info(SCOPE, archived ? 'session archived via remote' : 'session unarchived via remote', { sessionId: meta.id });
     return {};
   }
 
@@ -1454,7 +1593,11 @@ export class RpcHandler {
     const optionId = params.optionId as string | string[] | null | undefined;
 
     const card = tracker.get(sessionId, requestId);
-    if (!card) return { ok: true, alreadyResolved: true }; // 双端竞态/超时兜底，静默短路
+    if (!card) {
+      // 双端竞态/超时兜底：卡已不在，但 question 通知可能仍挂在通知中心。
+      this.deps.notifications.markReadForRequest(sessionId, requestId);
+      return { ok: true, alreadyResolved: true };
+    }
 
     // 校验 optionId：
     const validIds = new Set(card.options.map((o) => o.optionId));
@@ -1473,6 +1616,8 @@ export class RpcHandler {
       throw new RemoteError(-32602, 'invalid_params: optionId required');
     }
     sessions.answerPermission(sessionId, requestId, optionId ?? undefined, note);
+    // 审片栏/会话内审批完成 = 该 question 通知在源头上已读。
+    this.deps.notifications.markReadForRequest(sessionId, requestId);
     return { ok: true };
   }
 
@@ -1516,5 +1661,91 @@ export class RpcHandler {
       kind: it.kind,
       scope: it.scope,
     }));
+  }
+
+  // ---------------------------------------------------------- STT 语音识别 RPC
+  private sttImportVertexCredentials(params: Record<string, unknown>): unknown {
+    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
+    const jsonContent = typeof params.jsonContent === 'string' ? params.jsonContent : '';
+    const location = typeof params.location === 'string' ? params.location : undefined;
+    if (!jsonContent.trim()) throw new RemoteError(-32602, 'missing_json_content');
+    try {
+      const vertex = this.deps.stt.importVertexCredentials(jsonContent, location);
+      return { ok: true, vertex };
+    } catch (err) {
+      throw new RemoteError(-32602, `import_failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async sttGetToken(): Promise<unknown> {
+    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
+    try {
+      return await this.deps.stt.getVertexToken();
+    } catch (err) {
+      log.error(SCOPE, 'STT getToken failed', {}, err);
+      throw new RemoteError(-32603, `stt_token_failed: ${(err as Error).message}`);
+    }
+  }
+
+  private async sttLiveStart(params: Record<string, unknown>, ctx: RpcCtx): Promise<unknown> {
+    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId.slice(0, 128) : '';
+    if (!sessionId) throw new RemoteError(-32602, 'missing_session_id');
+
+    const options: STTLiveSessionOptions = {};
+    if (Array.isArray(params.languageCodes)) {
+      options.languageCodes = params.languageCodes.filter((c): c is string => typeof c === 'string');
+    }
+    if (Array.isArray(params.customVocabulary)) {
+      options.customVocabulary = params.customVocabulary.filter((w): w is string => typeof w === 'string');
+    }
+
+      log.info(SCOPE, 'STT liveStart request', {
+        sessionId,
+        connId: ctx.connId,
+        languageCodes: options.languageCodes ?? [],
+        customVocabulary: options.customVocabulary ?? [],
+      });
+      try {
+        await this.deps.stt.startLive(sessionId, ctx.connId, options);
+        log.info(SCOPE, 'STT liveStart ok', { sessionId, connId: ctx.connId });
+        return { ok: true };
+      } catch (err) {
+        log.error(SCOPE, 'STT liveStart failed', { sessionId, connId: ctx.connId }, err);
+        throw new RemoteError(-32603, `live_start_failed: ${(err as Error).message}`);
+      }
+  }
+
+  private sttLiveChunk(params: Record<string, unknown>): unknown {
+    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    const pcmBase64 = typeof params.pcmBase64 === 'string' ? params.pcmBase64 : '';
+    if (!sessionId || !pcmBase64) return { ok: false };
+
+    try {
+      const buf = Buffer.from(pcmBase64, 'base64');
+      this.deps.stt.sendChunk(sessionId, buf);
+      return { ok: true };
+    } catch {
+      return { ok: false };
+    }
+  }
+
+  private sttLiveEnd(params: Record<string, unknown>): unknown {
+    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    if (sessionId) {
+      this.deps.stt.endStream(sessionId);
+    }
+    return { ok: true };
+  }
+
+  private sttLiveAbort(params: Record<string, unknown>): unknown {
+    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
+    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+    if (sessionId) {
+      this.deps.stt.abortLive(sessionId);
+    }
+    return { ok: true };
   }
 }

@@ -1,0 +1,175 @@
+import { useState } from 'react';
+import { AlertTriangle, RotateCcw, X } from 'lucide-react';
+
+import type { RemoteSessionChangeEntry, RemoteUndoPreview } from '../rpc/protocol';
+import { useT } from '../i18n';
+import { BrandSpinner } from './BrandSpinner';
+import { haptics } from '../services/haptics';
+import { Sheet } from './Sheet';
+
+const STATUS_BADGE: Record<RemoteSessionChangeEntry['status'], { label: string; color: string; bg: string }> = {
+  modified: { label: 'M', color: 'var(--warn)', bg: 'color-mix(in srgb, var(--warn) 15%, transparent)' },
+  added: { label: 'A', color: 'var(--ok)', bg: 'color-mix(in srgb, var(--ok) 15%, transparent)' },
+  deleted: { label: 'D', color: 'var(--err)', bg: 'color-mix(in srgb, var(--err) 15%, transparent)' },
+  accepted: { label: '✓', color: 'var(--ok)', bg: 'color-mix(in srgb, var(--ok) 15%, transparent)' },
+};
+
+interface Props {
+  open: boolean;
+  promptText?: string;
+  preview: RemoteUndoPreview | null | undefined;
+  onConfirm: () => Promise<void>;
+  onClose: () => void;
+}
+
+export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Props): JSX.Element | null {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleConfirm = async (): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      haptics.impact('heavy');
+      await onConfirm();
+      haptics.notification('success');
+      onClose();
+    } catch (err) {
+      haptics.notification('error');
+      setBusy(false);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <Sheet open={open} onClose={onClose} dock dismissable={!busy}>
+      <div className="flex flex-col overflow-hidden text-[13.5px]">
+        {/* 顶部把手与标题（无生硬底线） */}
+        <div className="flex items-center justify-between px-4 pb-1 pt-3">
+          <div className="flex items-center gap-2 font-semibold text-[var(--ink)]">
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent)]/15 text-[var(--accent)]">
+              <RotateCcw size={15} />
+            </div>
+            <span>{t('undoConfirmTitle')}</span>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)] disabled:opacity-30"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* 滚动内容区（纯净排版，无生硬嵌套框） */}
+        <div className="max-h-[65vh] space-y-3 overflow-y-auto px-4 py-2.5 text-[var(--ink-soft)]">
+          {/* 原提问回顾（轻柔底衬） */}
+          {promptText && (
+            <div className="rounded-2xl bg-[var(--bg-panel)] p-3.5">
+              <div className="mb-1 text-[11px] font-medium text-[var(--ink-faint)]">{t('copyQuestion')}</div>
+              <div className="line-clamp-3 text-[13px] leading-relaxed text-[var(--ink)]">
+                {promptText}
+              </div>
+            </div>
+          )}
+
+          {/* 状态分支 */}
+          {preview === undefined ? (
+            <div className="flex items-center justify-center gap-2.5 py-6 text-[13px] text-[var(--ink-faint)]">
+              <BrandSpinner size={16} />
+              <span>{t('undoPreviewLoading')}</span>
+            </div>
+          ) : preview === null ? (
+            <p className="px-1 py-1 text-[13px] leading-relaxed text-[var(--ink-soft)]">
+              {t('undoConfirmNoSnapshot')}
+            </p>
+          ) : preview.files.length === 0 ? (
+            <div className="space-y-1.5 px-1 py-1 text-[13px] leading-relaxed text-[var(--ink-soft)]">
+              <p>{t('undoConfirmNoFiles')}</p>
+              {preview.unattributed > 0 && (
+                <p className="text-[11.5px] text-[var(--ink-faint)]">
+                  {t('undoConfirmUnattributed', { n: preview.unattributed })}
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="px-1 text-[12.5px] font-medium text-[var(--ink)]">{t('undoConfirmFiles')}</div>
+              {/* 文件清单（无硬线圆角列表） */}
+              <div className="max-h-48 space-y-0.5 overflow-y-auto rounded-2xl bg-[var(--bg-panel)] p-2">
+                {preview.files.map((f) => {
+                  const badge = STATUS_BADGE[f.status] ?? STATUS_BADGE.modified;
+                  return (
+                    <div key={f.path} className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-[12px]">
+                      <span
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-bold"
+                        style={{ color: badge.color, backgroundColor: badge.bg }}
+                      >
+                        {badge.label}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate font-mono text-[var(--ink)]" title={f.path}>
+                        {f.name}
+                      </span>
+                      {f.sessions > 1 && (
+                        <span className="shrink-0 rounded bg-[var(--warn)]/15 px-1 py-0.5 text-[10px] font-medium text-[var(--warn)]">
+                          {f.sessions} 会话
+                        </span>
+                      )}
+                      <span className="shrink-0 font-mono text-[11px] text-[var(--ok)]">+{f.adds}</span>
+                      <span className="shrink-0 font-mono text-[11px] text-[var(--err)]">-{f.dels}</span>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 多会话共编警示 */}
+              {preview.files.some((f) => f.sessions > 1) && (
+                <div className="flex items-start gap-2 rounded-xl bg-[var(--warn)]/10 p-3 text-[12px] leading-5 text-[var(--warn)]">
+                  <AlertTriangle size={15} className="mt-0.5 shrink-0" />
+                  <span>{t('undoConfirmShared')}</span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 错误提示 */}
+          {error && (
+            <div className="rounded-xl bg-[var(--err)]/10 p-3 text-[12px] text-[var(--err)]">
+              {t('undoFailed')}: {error}
+            </div>
+          )}
+        </div>
+
+        {/* 底部行动栏（无生硬顶线，纯净按钮组） */}
+        <div className="flex items-center gap-3 px-4 pb-4 pt-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            className="flex-1 rounded-xl bg-[var(--bg-panel)] py-2.5 text-center text-[13.5px] font-medium text-[var(--ink)] transition active:scale-[0.98] active:bg-[var(--bg-hover)] disabled:opacity-40"
+          >
+            {t('cancel')}
+          </button>
+          <button
+            type="button"
+            disabled={busy || preview === undefined}
+            onClick={handleConfirm}
+            className="flex flex-[1.4] items-center justify-center gap-1.5 rounded-xl bg-[var(--err)] py-2.5 text-center text-[13.5px] font-medium text-white shadow-sm transition active:scale-[0.98] active:opacity-90 disabled:opacity-40"
+          >
+            {busy ? (
+              <>
+                <BrandSpinner size={14} />
+                <span>{t('undoingBtn')}</span>
+              </>
+            ) : (
+              <span>{t('undoConfirmBtn')}</span>
+            )}
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  );
+}

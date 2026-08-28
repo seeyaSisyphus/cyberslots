@@ -24,6 +24,8 @@ import type {
   SessionStatus,
   ToolCallStatus,
 } from './types';
+import type { PublicSTTSettings } from './stt';
+export * from './stt';
 
 export interface RemoteEngineModelOption {
   value: string;
@@ -278,6 +280,18 @@ export interface RemoteSessionChangeDiff {
   truncated?: boolean;
 }
 
+/** 「回退到某提问」预览投影（session.undoPreview）。 */
+export interface RemoteUndoPreview {
+  files: RemoteSessionChangeEntry[];
+  unattributed: number;
+}
+
+/** session.undo 返回（被移除的提问文本与附件，供输入框回填）。 */
+export interface RemoteUndoResult {
+  text: string;
+  attachments?: string[];
+}
+
 /** slash.list 返回 — 斜线命令候选投影（手机端只需名称/描述/类别/来源）。 */
 export interface RemoteSlashItem {
   name: string;
@@ -324,7 +338,7 @@ export interface RemoteTaskCardView {
 /** 手机可渲染消息投影：剥 attachments/selections/webDebugCard/raceResult 与工具正文 */
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
-  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean }
+  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
       kind: 'tool_call';
@@ -395,6 +409,7 @@ export type RemoteMessage =
         outputTokens?: number;
         cachedInputTokens?: number;
         contextUsed?: number;
+        apiCalls?: number;
         approx?: boolean;
       };
       /** 引擎/模型/思考深度快照（回答信息卡；旧消息缺省回退会话当前值）。 */
@@ -468,6 +483,8 @@ export interface RemoteNotificationItem {
   body: string;
   createdAt: number;
   read: boolean;
+  /** question 通知对应的 permission.request 请求 id（用于审批完成时精确已读）。 */
+  requestId?: string;
 }
 
 /** 桌面排队队列外发投影（session.queued 推送 / session.getQueued 拉取）：
@@ -502,6 +519,14 @@ export interface PublicSettings {
     /** 用量统计展示币种/汇率（旧桌面可能不下发，手机端回退 usd/7.2）。 */
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
+  /** 手机端首选主题（dark 深色 | light 浅色纯白 | system 跟随系统；缺省 = dark）。 */
+  mobileTheme?: 'dark' | 'light' | 'system';
+  /** 手机端首选语言（zh 简体中文 | en English | auto 跟随系统/桌面；缺省 = zh）。 */
+  mobileLanguage?: 'zh' | 'en' | 'auto';
+  /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
+  codeCollapseThreshold?: number;
+  /** 语音转文字（STT / Voice Input）公开设置。 */
+  stt?: PublicSTTSettings;
 }
 
 export interface RemoteCronTask {
@@ -616,6 +641,10 @@ export interface RemoteStatusView {
   devices: { deviceId: string; deviceName: string; pairedAt: number; lastSeenAt: number }[];
   /** 设备信任窗口（小时）。滑动过期：超过该时长未成功认证/活跃的 token 自动失效。 */
   deviceTrustHours: number;
+  /** 手机端首选主题（dark 深色 | light 浅色纯白 | system 跟随系统）。 */
+  mobileTheme?: 'dark' | 'light' | 'system';
+  /** 手机端首选语言（zh 简体中文 | en English | auto 跟随系统/桌面）。 */
+  mobileLanguage?: 'zh' | 'en' | 'auto';
   lastError?: string;
   protocolVersion: number;
   reconnectAttempt: number;
