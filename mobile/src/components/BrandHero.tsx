@@ -43,7 +43,6 @@ export function BrandHero({ size = 96, className = '' }: { size?: number; classN
             <path d={starPath(0.7)} style={{ fill: 'var(--brand-star, #cea54b)' }} className={`brand-jack brand-jack-${i + 1}`} />
           </g>
         ))}
-        <line x1="8.5" y1="16.1" x2="12.7" y2="16.1" stroke={gold} strokeWidth="1.1" strokeLinecap="round" />
       </g>
       <g className="brand-lever">
         <line x1="16.2" y1="12.3" x2="18.8" y2="12.3" stroke={gold} strokeWidth="0.84" strokeLinecap="round" />

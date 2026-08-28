@@ -26,8 +26,17 @@ import type {
   SessionSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
+import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 
 export type HomeTab = 'sessions' | 'approvals' | 'notifications' | 'crons' | 'usage';
+
+export interface ToastItem {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+export type ToastInput = string | ToastItem;
 
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
  *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
@@ -108,8 +117,11 @@ interface RemoteStore extends PersistedState {
   drafts: Record<string, string>;
   /** 输入框未发送图片草稿（按会话记忆，切会话不丢；纯内存，重启不保留）。 */
   draftImages: Record<string, LocalImage[]>;
-  toast: string | null;
+  toast: ToastItem | null;
+  /** 当前展开露出动作区的卡片 ID（全局单卡互斥）。 */
+  activeSwipeId: string | null;
   // actions
+  setActiveSwipeId: (id: string | null) => void;
   init: () => void;
   setPairingTarget: (relayUrl: string, hostId: string) => void;
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
@@ -131,7 +143,7 @@ interface RemoteStore extends PersistedState {
   deleteCron: (id: string) => Promise<void>;
   /** 修改桌面公开设置（settings.update）：成功用返回的最新 PublicSettings 覆盖本地。 */
   updateSettings: (patch: PublicSettingsPatch) => Promise<void>;
-  showToast: (msg: string) => void;
+  showToast: (input: ToastInput, opts?: { actionLabel?: string; onAction?: () => void; duration?: number }) => void;
   setRuntime: (sessionId: string, view: SessionRuntimeView) => void;
   handleEvent: (method: string, params: unknown) => void;
   invalidateMessages: (sessionId: string) => void;
@@ -216,6 +228,8 @@ export const useRemoteStore = create<RemoteStore>()(
       draftImages: {},
       locallyRead: {},
       toast: null,
+      activeSwipeId: null,
+      setActiveSwipeId: (id) => set({ activeSwipeId: id }),
 
       init: () => {
         // 监听器绑定已提到模块级 ensureClientWiring()（App effect 与 persist
@@ -258,6 +272,11 @@ export const useRemoteStore = create<RemoteStore>()(
             client.call<PublicSettings>('settings.getPublic'),
           ]);
           set({ sessions, approvals, notifications, crons, settings, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
+            // 页面重开/回前台对账：系统通知栏只保留应用内仍未读或仍待审批的 tag。
+            void reconcilePushNotifications([
+              ...notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+              ...approvals.map((a) => approvalPushTag(a.requestId)),
+            ]);
         } catch (err) {
           if (err instanceof RpcError && err.code === -32000) return; // 超时静默，等下轮刷新
         }
@@ -293,16 +312,45 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       archiveSession: async (sessionId) => {
+        const prevSessions = get().sessions;
+        const targetIndex = prevSessions.findIndex((s) => s.id === sessionId);
+        const target = prevSessions[targetIndex];
+        if (!target) return;
+
         // 乐观移除：卡片离场动画由组件自己播完，这里只负责数据与 RPC。
-        set({ sessions: get().sessions.filter((s) => s.id !== sessionId) });
+        set({ sessions: prevSessions.filter((s) => s.id !== sessionId) });
         try {
-          await client.call('session.setArchived', { sessionId });
+          await client.call('session.setArchived', { sessionId, archived: true });
         } catch (err) {
           const code = err instanceof RpcError ? err.code : 0;
           if (code === 4009) get().showToast('会话进行中，无法归档');
           else get().showToast('归档失败');
           void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
+          return;
         }
+
+        // 归档成功：弹出带「撤销」动作的 Toast
+        get().showToast({
+          message: '已归档对话',
+          actionLabel: '撤销',
+          onAction: async () => {
+            // 乐观还原到原位
+            const curSessions = get().sessions;
+            if (!curSessions.some((s) => s.id === sessionId)) {
+              const next = [...curSessions];
+              const insertAt = Math.min(targetIndex, next.length);
+              next.splice(insertAt, 0, target);
+              set({ sessions: next });
+            }
+            try {
+              await client.call('session.setArchived', { sessionId, archived: false });
+              get().showToast('已恢复对话');
+            } catch {
+              get().showToast('恢复失败');
+              void get().refreshSessions();
+            }
+          },
+        });
       },
 
       renameSession: async (sessionId, title) => {
@@ -346,9 +394,18 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      showToast: (msg) => {
-        set({ toast: msg });
-        setTimeout(() => set({ toast: null }), 2500);
+      showToast: (input, opts) => {
+        let item: ToastItem;
+        if (typeof input === 'string') {
+          item = { message: input, ...(opts?.actionLabel ? { actionLabel: opts.actionLabel, onAction: opts.onAction } : {}) };
+        } else {
+          item = input;
+        }
+        set({ toast: item });
+        const duration = opts?.duration ?? (item.actionLabel ? 4500 : 2500);
+        setTimeout(() => {
+          if (get().toast === item) set({ toast: null });
+        }, duration);
       },
 
       /** 显式写入某会话的 runtime 视图（getRuntime 拉取结果；事件推送同此入口）。 */
@@ -438,12 +495,26 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'approval.resolved': {
             const sid = String(p.sessionId);
             const rid = String(p.requestId);
-            set({ approvals: get().approvals.filter((a) => !(a.sessionId === sid && a.requestId === rid)) });
+            const approvals = get().approvals.filter((a) => !(a.sessionId === sid && a.requestId === rid));
+            set({ approvals });
+            // 审片卡已解决：对应系统通知也不再有效，并按最新权威状态整体对账。
+            void dismissPushNotifications([approvalPushTag(rid)]);
+            void reconcilePushNotifications([
+              ...get().notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+              ...approvals.map((a) => approvalPushTag(a.requestId)),
+            ]);
             break;
           }
-          case 'notification.updated':
-            set({ notifications: (p.items ?? []) as RemoteNotificationItem[] });
+          case 'notification.updated': {
+            const next = Array.isArray(p.items) ? (p.items as RemoteNotificationItem[]) : [];
+            set({ notifications: next });
+            // 任意端已读/清空后，系统通知栏按「未读 + 待审批」的最新权威状态对账。
+            void reconcilePushNotifications([
+              ...next.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+              ...get().approvals.map((a) => approvalPushTag(a.requestId)),
+            ]);
             break;
+          }
           case 'cron.updated':
             set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
             break;

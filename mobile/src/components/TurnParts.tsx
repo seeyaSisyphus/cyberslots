@@ -15,12 +15,24 @@ import type { RemoteMessage } from '../rpc/protocol';
 import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
 import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
+import { useT } from '../i18n';
 
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter'; size?: number }): JSX.Element {
+export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter' | 'bot'; size?: number }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
+    chevL: <path d="m15 18-6-6 6-6" />,
+    bot: (
+      <>
+        <path d="M12 8V4H8" />
+        <rect width="16" height="12" x="4" y="8" rx="2" />
+        <path d="M2 14h2" />
+        <path d="M20 14h2" />
+        <path d="M15 13v2" />
+        <path d="M9 13v2" />
+      </>
+    ),
     clock: (
       <>
         <circle cx="12" cy="12" r="9" />
@@ -273,11 +285,161 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
 
 // ------------------------------------------------- 独立工具明细（展开瀑布流）
 
-/** 独立工具分派（桌面 ToolCallItem 手机口径）：execute → ShellCard（命令卡
- *  带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
+/** 独立工具分派（桌面 ToolCallItem 手机口径）：task → TaskCard（子代理高科技卡片）；
+ *  execute → ShellCard（命令卡带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
 export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  if (msg.toolKind === 'task' || msg.task) return <TaskCard msg={msg} />;
   if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
   return <ToolLine msg={msg} />;
+}
+
+/** 子代理任务卡（TaskCard 移动端高科技感重塑）：
+ *  科技感边框 + Bot 节点图标 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
+ *  性能指标（Stats）+ 结果摘要（Summary）。进行中卡底带 card-sweep 激光扫描线。 */
+function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const failed = msg.status === 'failed';
+  const taskView = msg.task;
+  const sub = taskView?.subagent;
+  const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
+  const stats = sub?.stats;
+  const progressLine = taskView?.progress?.line;
+  const events = taskView?.progress?.events ?? [];
+  const tail = taskView?.progress?.tail;
+  const summary = msg.detail;
+  const hasDetail = !!(events.length || tail?.length || summary || stats);
+
+  return (
+    <div
+      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
+        active
+          ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
+          : failed
+            ? 'border-err/30 bg-bg-panel'
+            : 'border-line bg-bg-panel/60'
+      }`}
+    >
+      <button
+        onClick={() => hasDetail && setOpen(!open)}
+        className={`flex w-full items-center gap-2 px-3 py-2.5 text-left ${active ? 'card-sweep' : ''} ${
+          hasDetail ? 'active:bg-bg-hover' : 'cursor-default'
+        }`}
+      >
+        <span
+          className={`flex shrink-0 items-center justify-center rounded-lg p-1 ${
+            active
+              ? 'bg-accent/10 text-accent'
+              : failed
+                ? 'bg-err/10 text-err'
+                : 'bg-bg-hover text-ink-faint'
+          }`}
+        >
+          <Ic name="bot" size={13} />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
+          {msg.title || t('subagentTask')}
+        </span>
+        {modelBadge && (
+          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[9.5px] text-ink-soft">
+            [{modelBadge}]
+          </span>
+        )}
+        {taskView?.autoApproved && (
+          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[9.5px] font-medium text-accent">
+            ⚡ {t('subagentAutoApproved')}
+          </span>
+        )}
+        {active ? (
+          <span className="activity-text shrink-0 text-[11.5px] font-medium" data-text="Delegating">
+            Delegating
+          </span>
+        ) : failed ? (
+          <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
+        ) : msg.status === 'canceled' ? (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">Canceled</span>
+        ) : (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">Done</span>
+        )}
+        {hasDetail && (
+          <span className="shrink-0 text-ink-faint">
+            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+          </span>
+        )}
+      </button>
+
+      {/* 在途实时指令行 */}
+      {active && progressLine && (
+        <div className="flex items-center gap-2 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[11px]">
+          <span className="shrink-0 text-[10px] text-accent">✦</span>
+          <span className="truncate text-ink-soft">{progressLine}</span>
+        </div>
+      )}
+
+      {/* 展开的详情面板 */}
+      <Collapsible open={open && hasDetail}>
+        <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
+          {/* 性能指标三维胶囊 */}
+          {stats && (
+            <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
+              {stats.totalTokens != null && <span>⚡ {stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+              {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
+            </div>
+          )}
+
+          {/* 过程事件流 */}
+          {events.length > 0 && (
+            <div className="border-b border-line/60 pb-2">
+              <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                {t('subagentProcess')}
+              </div>
+              <div className="space-y-1">
+                {events.map((e, i) => (
+                  <div
+                    key={i}
+                    className={`flex gap-1.5 font-mono text-[11px] leading-4 ${
+                      e.kind === 'tool_call' || e.kind === 'tool_result'
+                        ? 'pl-2 text-ink-soft'
+                        : 'text-ink-faint'
+                    }`}
+                  >
+                    <span className="shrink-0 text-accent/70">
+                      {e.kind === 'text' ? '·' : e.kind === 'think' ? '…' : e.kind === 'tool_call' ? '↳' : '↩'}
+                    </span>
+                    <span className="min-w-0 flex-1 break-words">
+                      {e.title}
+                      {e.detail ? ` — ${e.detail}` : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* 尾部日志 */}
+          {tail && tail.length > 0 && (
+            <pre className="max-h-48 overflow-auto rounded-lg bg-bg-active/80 p-2 font-mono text-[10.5px] leading-4 text-ink-faint">
+              {tail.join('\n')}
+            </pre>
+          )}
+
+          {/* 结果摘要 */}
+          {summary && (
+            <div>
+              <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                {t('subagentResult')}
+              </div>
+              <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
+                {summary}
+              </pre>
+            </div>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
 }
 
 /** 无框工具明细行（桌面 ToolLine 像素移植，摘要展开区/独立工具共用）：
@@ -423,22 +585,51 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
 // ------------------------------------------------- 审批 / 提问（流内记录）
 
-/** 待审批流内行（桌面 DecisionRecord 同构）：品牌 spinner（warn 琥珀）+
- *  流光 "Waiting for approval" + mono 标题，点击弹出审批卡。已作答的
+/** 待审批流内行（桌面 DecisionRecord 同构升级）：品牌 spinner（warn 琥珀）+
+ *  流光 "Waiting for approval" + 标题 + 胶囊操作入口，点击弹出审批卡。已作答的
  *  permission 由 buildStream 跳过不留痕（同桌面）。 */
 export function PermissionWaitRow({ title, onOpen }: { title: string; onOpen: () => void }): JSX.Element {
+  const t = useT();
   return (
-    <button onClick={onOpen} className="flex w-full items-baseline gap-2 text-left" style={{ minHeight: 20 }}>
-      <RowIconSlot>
-        <BrandSpinner size={12} color="var(--warn)" />
-      </RowIconSlot>
-      <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Waiting for approval">
-        Waiting for approval
-      </span>
-      <span className="min-w-0 truncate font-mono text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        {title}
-      </span>
-    </button>
+    <div className="my-1.5">
+      <button
+        onClick={onOpen}
+        className="flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left shadow-2xs transition active:scale-[0.99]"
+        style={{
+          borderColor: 'color-mix(in srgb, var(--warn) 40%, var(--line))',
+          background: 'color-mix(in srgb, var(--warn) 5%, var(--bg-panel))',
+        }}
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+          <span className="flex shrink-0 self-center">
+            <BrandSpinner size={14} color="var(--warn)" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="activity-text shrink-0 text-[12px] font-semibold tracking-wide" data-text="Waiting for approval">
+                Waiting for approval
+              </span>
+            </div>
+            {title && (
+              <div className="mt-0.5 truncate text-[11.5px] text-ink-soft" title={title}>
+                {title}
+              </div>
+            )}
+          </div>
+        </div>
+        <div
+          className="flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium shadow-2xs transition"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--accent) 30%, var(--line))',
+            background: 'var(--bg)',
+            color: 'var(--accent)',
+          }}
+        >
+          <span>{t('reviewApproval')}</span>
+          <Ic name="chevR" size={12} />
+        </div>
+      </button>
+    </div>
   );
 }
 

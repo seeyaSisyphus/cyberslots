@@ -2,14 +2,15 @@
 
 import { useEffect, useRef, useState } from 'react';
 
-import { useRemoteStore } from './store/remoteStore';
+import { useRemoteStore, type ToastItem } from './store/remoteStore';
+import { useThemeStore } from './theme';
+import { useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
 import { ConnIndicator } from './components/ConnIndicator';
 import PairPage from './pages/PairPage';
 import HomePage from './pages/HomePage';
 import SessionPage from './pages/SessionPage';
 import SettingsPage from './pages/SettingsPage';
-
 type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'settings' };
 
 
@@ -29,6 +30,16 @@ export default function App(): JSX.Element {
   const relayUrl = useRemoteStore((s) => s.relayUrl);
   const hostId = useRemoteStore((s) => s.hostId);
   const toast = useRemoteStore((s) => s.toast);
+  const settings = useRemoteStore((s) => s.settings);
+  const effectiveTheme = useThemeStore((s) => s.effectiveTheme);
+  const syncThemeFromDesktop = useThemeStore((s) => s.syncFromDesktop);
+  const t = useT();
+
+  useEffect(() => {
+    if (settings?.mobileTheme) {
+      syncThemeFromDesktop(settings.mobileTheme);
+    }
+  }, [settings?.mobileTheme, syncThemeFromDesktop]);
 
   useEffect(() => {
     init();
@@ -79,11 +90,10 @@ export default function App(): JSX.Element {
   // Toast 进/离场状态机：2.5s 定时清空后先播 pop-out 再卸载；离场期用
   // 快照文本续显（store 里 toast 已是 null）。
   const toastAnim = useEnterLeave(!!toast, 160);
-  const lastToastRef = useRef('');
+  const lastToastRef = useRef<ToastItem>({ message: '' });
   if (toast) lastToastRef.current = toast;
-
   return (
-    <div className="flex h-full flex-col" data-mode="dark">
+    <div className="flex h-full flex-col" data-mode={effectiveTheme}>
       {/* 页面级切换：进入更深层页（首页→会话/设置）播 page-push 自右推入；
           回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
           key=page 换页重挂重播；session→session 不换 key 不重播 */}
@@ -92,14 +102,30 @@ export default function App(): JSX.Element {
       </div>
 
       {/* 底部导航（仅 home；会话页返回键即导航）—— navbar-in/out 滑入滑出；
-          连接态固定右下角（设置在左，两端对齐） */}
+          纯毛玻璃底栏，不画顶部分隔线（冷启动时会被看成多余横线） */}
       {navBar.mounted && (
         <div
-          className={`flex items-center justify-between px-5 pb-4 pt-1.5 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
-          style={{ borderTop: '1px solid var(--line)' }}
+          className={`flex items-center justify-between px-4 pb-4 pt-2 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
+          style={{
+            background: 'color-mix(in srgb, var(--bg) 92%, transparent)',
+            backdropFilter: 'blur(16px)',
+            WebkitBackdropFilter: 'blur(16px)',
+          }}
         >
-          <button onClick={() => (location.hash = '#settings')} className="text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-            设置
+          <button
+            onClick={() => (location.hash = '#settings')}
+            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all duration-150 active:scale-95"
+            style={{
+              color: 'var(--ink-soft)',
+              background: 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+            }}
+          >
+            <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+            </svg>
+            <span>{t('navSettings')}</span>
           </button>
           <ConnIndicator />
         </div>
@@ -107,12 +133,35 @@ export default function App(): JSX.Element {
 
       {/* Toast：进场 pop-in，离场 pop-out 播完才卸载 */}
       {toastAnim.mounted && (
-        <div className={`pointer-events-none fixed left-0 right-0 top-3 z-50 flex justify-center px-6 ${toastAnim.leaving ? 'overlay-out' : 'overlay-in'}`}>
+        <div
+          className={`fixed left-0 right-0 top-3 z-50 flex justify-center px-4 ${toastAnim.leaving ? 'overlay-out pointer-events-none' : 'overlay-in'} ${lastToastRef.current.actionLabel ? '' : 'pointer-events-none'}`}
+        >
           <div
-            className={`rounded-full px-4 py-1.5 text-[12px] ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
-            style={{ background: 'var(--bg-active)', color: 'var(--ink)', boxShadow: '0 2px 12px rgba(0,0,0,.25)' }}
+            className={`flex items-center gap-3 rounded-full py-1.5 pl-4 pr-2 text-[12.5px] ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
+            style={{
+              background: 'var(--bg-active)',
+              color: 'var(--ink)',
+              border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
+              boxShadow: '0 4px 16px rgba(0,0,0,.25)',
+            }}
           >
-            {lastToastRef.current}
+            <span className={lastToastRef.current.actionLabel ? '' : 'pr-2'}>{lastToastRef.current.message}</span>
+            {lastToastRef.current.actionLabel && (
+              <button
+                onClick={() => {
+                  const fn = lastToastRef.current.onAction;
+                  useRemoteStore.setState({ toast: null });
+                  fn?.();
+                }}
+                className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold transition-transform active:scale-95"
+                style={{
+                  background: 'var(--accent)',
+                  color: '#fff',
+                }}
+              >
+                {lastToastRef.current.actionLabel}
+              </button>
+            )}
           </div>
         </div>
       )}

@@ -1,12 +1,17 @@
-import { isValidElement, useState, type ReactNode } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, ChevronUp, Lightbulb, Play, Copy, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
 import type { RemoteMessage } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
+import { PromptActionMenu } from './PromptActionMenu';
 import { ThinkingBlock } from './TurnParts';
+import { useLongPress } from '../hooks/useLongPress';
+import { useT } from '../i18n';
+import { MdFenceScope } from './mdFence';
+import MdPre from './MdCodeBlock';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -22,46 +27,46 @@ const STATUS_LABEL: Record<string, string> = {
  *  历史 permission/ask_user 锁卡；markdown 走 react-markdown（默认转义 HTML）；
  *  user 消息可带本机预览图（乐观气泡）或 📷 计数徽标（历史投影只回传张数）；
  *  图片（附件预览 / 正文 markdown 图）点击全屏放大查看。 */
-export function MessageBubble({ msg, previews }: { msg: RemoteMessage; previews?: string[] }): JSX.Element | null {
+export function MessageBubble({
+  msg,
+  previews,
+  onCopyUserPrompt,
+  onRequestUndo,
+  canUndo = true,
+  onBusyUndoClick,
+  onImplementPlan,
+  busy = false,
+}: {
+  msg: RemoteMessage;
+  previews?: string[];
+  onCopyUserPrompt?: (text: string) => void;
+  onRequestUndo?: (msgId: string, text: string) => void;
+  canUndo?: boolean;
+  onBusyUndoClick?: () => void;
+  onImplementPlan?: (msgId: string) => void;
+  busy?: boolean;
+}): JSX.Element | null {
   // 图片灯箱：本气泡内任意图（附件预览/markdown 图）共用一个全屏查看器。
   const [zoom, setZoom] = useState<string | null>(null);
   switch (msg.kind) {
     case 'user':
       return (
-        <div className="flex justify-end">
-          <div className="max-w-[85%] rounded-2xl px-3 py-2 text-[13.5px]" style={{ background: 'var(--accent-soft)', color: 'var(--ink)' }}>
-            {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
-            {previews && previews.length > 0 && (
-              <div className="mb-1 flex flex-wrap gap-1">
-                {previews.map((u) => (
-                  <img
-                    key={u}
-                    src={u}
-                    alt=""
-                    onClick={() => setZoom(u)}
-                    className="h-16 w-16 cursor-zoom-in rounded-lg object-cover active:opacity-70"
-                  />
-                ))}
-              </div>
-            )}
-            {!previews?.length && !!msg.imageCount && (
-              <div className="mb-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                📷 {msg.imageCount} 张图片
-              </div>
-            )}
-            <div className="whitespace-pre-wrap">{msg.text}</div>
-          </div>
-          <Lightbox src={zoom} onClose={() => setZoom(null)} />
-        </div>
+        <UserMessageBubble
+          msg={msg}
+          previews={previews}
+          onCopy={onCopyUserPrompt}
+          onUndo={onRequestUndo}
+          canUndo={canUndo}
+          onBusyClick={onBusyUndoClick}
+        />
       );
     case 'text':
       if (msg.planDoc) {
         return (
-          <div className="rounded-xl border p-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-            <div className="mb-1 text-[10px] uppercase tracking-wide" style={{ color: 'var(--ink-faint)' }}>plan</div>
-            <Md text={msg.text} onImage={setZoom} />
+          <>
+            <PlanDocCard msg={msg} onImage={setZoom} onImplement={onImplementPlan} busy={busy} />
             <Lightbox src={zoom} onClose={() => setZoom(null)} />
-          </div>
+          </>
         );
       }
       return (
@@ -104,6 +109,208 @@ export function MessageBubble({ msg, previews }: { msg: RemoteMessage; previews?
       // turn_end 由 TurnStats 渲染（SessionPage 管线分流），不经过本组件。
       return null;
   }
+}
+
+/** 计划卡片 — 桌面 PlanDocCard 移动端同构：包含 💡 头部、复制、Markdown 正文及底部「按此计划实施」执行入口。 */
+function PlanDocCard({
+  msg,
+  onImage,
+  onImplement,
+  busy = false,
+}: {
+  msg: Extract<RemoteMessage, { kind: 'text' }>;
+  onImage: (src: string) => void;
+  onImplement?: (msgId: string) => void;
+  busy?: boolean;
+}): JSX.Element {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+
+  const copy = (): void => {
+    void navigator.clipboard.writeText(msg.text).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    });
+  };
+
+  return (
+    <div className="overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-sm">
+      {/* 头部：💡 Plan + 复制按钮 */}
+      <div className="flex items-center justify-between border-b border-line px-3.5 py-2.5">
+        <div className="flex items-center gap-2">
+          {msg.streaming ? (
+            <BrandSpinner size={13} color="var(--accent)" />
+          ) : (
+            <Lightbulb size={14} className="text-accent" />
+          )}
+          <span className="text-[12.5px] font-semibold tracking-wide text-ink-soft">
+            {msg.streaming ? 'Plan (正在规划…)' : 'Plan'}
+          </span>
+        </div>
+        {!msg.streaming && (
+          <button
+            type="button"
+            onClick={copy}
+            className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+          >
+            {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
+            <span>{copied ? t('copied') : t('planCopy')}</span>
+          </button>
+        )}
+      </div>
+
+      {/* 正文 Markdown */}
+      <div className="p-3.5">
+        <Md text={msg.text} onImage={onImage} />
+      </div>
+
+      {/* 卡片底部操作：按此计划实施 */}
+      {!msg.streaming && onImplement && (
+        <div className="border-t border-line bg-bg/50 px-3.5 py-2.5">
+          <div className="flex justify-end">
+            <button
+              disabled={busy || msg.planImplemented}
+              onClick={() => onImplement(msg.id)}
+              className={`inline-flex items-center gap-1.5 rounded-full border border-line bg-bg px-3.5 py-1.5 text-[12px] font-medium shadow-xs transition ${
+                msg.planImplemented
+                  ? 'cursor-not-allowed opacity-50 text-ink-faint'
+                  : busy
+                    ? 'cursor-not-allowed opacity-40 text-ink-soft'
+                    : 'text-ink-soft hover:border-accent hover:text-ink active:scale-[0.98]'
+              }`}
+            >
+              {msg.planImplemented ? (
+                <Check size={12} className="text-ok" />
+              ) : (
+                <Play size={12} fill="currentColor" className="text-accent" />
+              )}
+              <span>{msg.planImplemented ? t('planImplementedState') : t('planImplement')}</span>
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 用户气泡折叠阈值：text-[13.5px] 约 10 行。 */
+const USER_TEXT_CLAMP_PX = 220;
+
+function UserMessageBubble({
+  msg,
+  previews,
+  onCopy,
+  onUndo,
+  canUndo = true,
+  onBusyClick,
+}: {
+  msg: Extract<RemoteMessage, { kind: 'user' }>;
+  previews?: string[];
+  onCopy?: (text: string) => void;
+  onUndo?: (msgId: string, text: string) => void;
+  canUndo?: boolean;
+  onBusyClick?: () => void;
+}): JSX.Element {
+  const t = useT();
+  const [zoom, setZoom] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [targetRect, setTargetRect] = useState<DOMRect | null>(null);
+  // 超长提问折叠（桌面端同款）：默认限高约 10 行，确实溢出才显展开/收起。
+  const [textExpanded, setTextExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const textRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = textRef.current;
+    if (el) setOverflowing(el.scrollHeight > USER_TEXT_CLAMP_PX + 2);
+  }, [msg.text]);
+
+  const longPress = useLongPress({
+    threshold: 350,
+    moveThreshold: 8,
+    onLongPress: (_el, rect) => {
+      setTargetRect(rect);
+      setMenuOpen(true);
+    },
+  });
+
+  return (
+    <div className="flex justify-end">
+      <div
+        {...longPress}
+        className="max-w-[85%] select-none rounded-2xl px-3 py-2 text-[13.5px]"
+        style={{
+          background: 'var(--accent-soft)',
+          color: 'var(--ink)',
+          touchAction: 'pan-y',
+          WebkitTouchCallout: 'none',
+          WebkitUserSelect: 'none',
+          userSelect: 'none',
+        }}
+      >
+        {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
+        {previews && previews.length > 0 && (
+          <div className="mb-1 flex flex-wrap gap-1">
+            {previews.map((u) => (
+              <img
+                key={u}
+                src={u}
+                alt=""
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setZoom(u);
+                }}
+                className="h-16 w-16 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+              />
+            ))}
+          </div>
+        )}
+        {!previews?.length && !!msg.imageCount && (
+          <div className="mb-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+            📷 {msg.imageCount} 张图片
+          </div>
+        )}
+        <div className="relative">
+          <div
+            ref={textRef}
+            className="whitespace-pre-wrap overflow-hidden"
+            style={textExpanded || !overflowing ? undefined : { maxHeight: USER_TEXT_CLAMP_PX }}
+          >
+            {msg.text}
+          </div>
+          {overflowing && !textExpanded && (
+            <div
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 rounded-b-2xl"
+              style={{ background: 'linear-gradient(to top, var(--accent-soft), transparent)' }}
+            />
+          )}
+        </div>
+        {overflowing && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setTextExpanded((v) => !v);
+            }}
+            className="mt-1 flex items-center gap-1 rounded-md text-[11.5px] transition active:opacity-70"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            {textExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+            {textExpanded ? t('collapse') : t('expand')}
+          </button>
+        )}
+      </div>
+      <Lightbox src={zoom} onClose={() => setZoom(null)} />
+      <PromptActionMenu
+        open={menuOpen}
+        targetRect={targetRect}
+        onClose={() => setMenuOpen(false)}
+        onCopy={() => onCopy?.(msg.text)}
+        onUndo={() => onUndo?.(msg.id, msg.text)}
+        canUndo={canUndo}
+        onBusyClick={onBusyClick}
+      />
+    </div>
+  );
 }
 
 /** 待办卡片 — 桌面 TodoCard / PlanWidget 像素移植：折叠箭头 + 待办标题 + 进度计数 Header。 */
@@ -201,37 +408,28 @@ function CircleCheckIcon({ size, style }: { size: number; style?: React.CSSPrope
 }
 
 
-function nodeText(node: ReactNode): string {
-  if (typeof node === 'string' || typeof node === 'number') return String(node);
-  if (Array.isArray(node)) return node.map(nodeText).join('');
-  if (isValidElement(node)) return nodeText((node.props as { children?: ReactNode }).children);
-  return '';
-}
-
 function Md({ text, onImage }: { text: string; onImage: (src: string) => void }): JSX.Element {
   return (
-    <div className="md-body">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre: (props) => {
-            // 空代码块（裸围栏碎片）没有可读内容，不渲染成灰块/空白卡。
-            if (!nodeText(props.children).trim()) return null;
-            return <pre>{props.children}</pre>;
-          },
-          a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-          img: (props) => (
-            <img
-              {...props}
-              onClick={() => typeof props.src === 'string' && onImage(props.src)}
-              className="max-w-full cursor-zoom-in rounded-lg"
-              style={{ maxHeight: 320, objectFit: 'contain' }}
-            />
-          ),
-        }}
-      >
-        {text}
-      </ReactMarkdown>
-    </div>
+    <MdFenceScope text={text}>
+      <div className="md-body">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm]}
+          components={{
+            pre: (props) => <MdPre>{props.children}</MdPre>,
+            a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+            img: (props) => (
+              <img
+                {...props}
+                onClick={() => typeof props.src === 'string' && onImage(props.src)}
+                className="max-w-full cursor-zoom-in rounded-lg"
+                style={{ maxHeight: 320, objectFit: 'contain' }}
+              />
+            ),
+          }}
+        >
+          {text}
+        </ReactMarkdown>
+      </div>
+    </MdFenceScope>
   );
 }

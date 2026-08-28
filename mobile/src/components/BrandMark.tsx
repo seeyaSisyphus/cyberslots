@@ -19,7 +19,6 @@ export function BrandMark({ size = 16, className = '', style }: { size?: number;
           {[8.6, 10.6, 12.6].map((cx) => (
             <path key={cx} d={starPath(0.7)} transform={`translate(${cx} 9.8)`} fill="currentColor" stroke="none" />
           ))}
-          <line x1="8.5" y1="16.1" x2="12.7" y2="16.1" stroke="currentColor" strokeWidth={stroke * 1.25} strokeLinecap="round" />
         </>
       )}
       <line x1="16.2" y1="12.3" x2="18.8" y2="12.3" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" />

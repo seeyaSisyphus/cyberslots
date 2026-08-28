@@ -112,11 +112,26 @@ describe('mergeStreamEcho', () => {
     const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2-partial rest'), 0);
     expect(r.live).toBeNull();
     const items: StreamItem[] = buildStream(r.base);
+    const texts = items.filter((it) => it.type === 'msg').map((it) => (it.type === 'msg' ? it.msg : null));
     // 形态：user → tools → text(S1) → tools(含 in_progress) → text(S2 续写)
     expect(items.map((it) => it.type)).toEqual(['msg', 'tools', 'msg', 'tools', 'msg']);
-    const texts = items.filter((it) => it.type === 'msg').map((it) => (it.type === 'msg' ? it.msg : null));
     expect(texts[1]).toMatchObject({ kind: 'text', text: 'S1' });
     expect(texts[2]).toMatchObject({ kind: 'text', text: 'S2-partial rest' });
+  });
+  it('真实 bug 场景：已落盘前置文字在工具行前、流尾巴是另一段（手机端段序错位修复）', () => {
+    // 桌面端：text 在前 → tool → 流尾巴"新结论"，按落盘时序原位渲染。
+    // 手机端修复前：旧逻辑把整回合 text 段过滤 + 流尾巴置底，导致前置文字跑到工具后。
+    const s1 = text(1, '前置中文结论');
+    const msgs = [user(1), s1, tool(1, 'completed'), tool(1, 'completed')];
+    const r = mergeStreamEcho(msgs, streamOf(1, '前置中文结论\n\n流式尾巴'), 7);
+    expect(r.base).toBe(msgs); // 已落盘段不动，工具行不被顶到正文上方
+    expect(r.live).toMatchObject({ text: '流式尾巴', id: 'stream-1', streaming: true, turnId: 1, createdAt: 7 });
+    // 形态：user → text(前置) → tools → text(流尾巴)，顺序与桌面端对齐
+    const items: StreamItem[] = buildStream([...r.base, ...(r.live ? [r.live] : [])]);
+    expect(items.map((it) => it.type)).toEqual(['msg', 'msg', 'tools', 'msg']);
+    const textItems = items.filter((it) => it.type === 'msg' && it.msg.kind === 'text');
+    expect(textItems[0]).toMatchObject({ msg: { kind: 'text', text: '前置中文结论' } });
+    expect(textItems[1]).toMatchObject({ msg: { kind: 'text', text: '流式尾巴' } });
   });
 });
 

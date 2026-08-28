@@ -84,4 +84,155 @@ describe('Lightbox 移动端图片灯箱与系统返回键拦截', () => {
     pushSpy.mockRestore();
     backSpy.mockRestore();
   });
+
+  it('手指下拉超过距离阈值（>80px）时触发 onClose 关闭预览', async () => {
+    const onClose = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<Lightbox src="blob:http://localhost/test.png" onClose={onClose} />);
+    });
+
+    const dialog = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+
+    // 模拟 touchstart -> touchmove (下拉 120px) -> touchend
+    await act(async () => {
+      const touchStart = new Event('touchstart', { bubbles: true });
+      Object.assign(touchStart, { touches: [{ clientX: 100, clientY: 100 }] });
+      dialog.dispatchEvent(touchStart);
+
+      const touchMove1 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove1, { touches: [{ clientX: 100, clientY: 120 }] });
+      dialog.dispatchEvent(touchMove1);
+
+      const touchMove2 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove2, { touches: [{ clientX: 105, clientY: 230 }] });
+      dialog.dispatchEvent(touchMove2);
+
+      const touchEnd = new Event('touchend', { bubbles: true });
+      Object.assign(touchEnd, { touches: [] });
+      dialog.dispatchEvent(touchEnd);
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('手指下拉距离较小（<=80px 且速度慢）时，不触发 onClose 并弹性回弹', async () => {
+    const onClose = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<Lightbox src="blob:http://localhost/test.png" onClose={onClose} />);
+    });
+
+    const dialog = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+
+    await act(async () => {
+      const touchStart = new Event('touchstart', { bubbles: true });
+      Object.assign(touchStart, { touches: [{ clientX: 100, clientY: 100 }] });
+      dialog.dispatchEvent(touchStart);
+
+      const touchMove1 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove1, { touches: [{ clientX: 100, clientY: 110 }] });
+      dialog.dispatchEvent(touchMove1);
+
+      const touchMove2 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove2, { touches: [{ clientX: 100, clientY: 130 }] });
+      dialog.dispatchEvent(touchMove2);
+
+      const touchEnd = new Event('touchend', { bubbles: true });
+      Object.assign(touchEnd, { touches: [] });
+      dialog.dispatchEvent(touchEnd);
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('水平滑动不触发下拉关闭', async () => {
+    const onClose = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<Lightbox src="blob:http://localhost/test.png" onClose={onClose} />);
+    });
+
+    const dialog = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+
+    await act(async () => {
+      const touchStart = new Event('touchstart', { bubbles: true });
+      Object.assign(touchStart, { touches: [{ clientX: 100, clientY: 100 }] });
+      dialog.dispatchEvent(touchStart);
+
+      // 横滑 150px，纵向位移 5px
+      const touchMove1 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove1, { touches: [{ clientX: 180, clientY: 102 }] });
+      dialog.dispatchEvent(touchMove1);
+
+      const touchMove2 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove2, { touches: [{ clientX: 250, clientY: 105 }] });
+      dialog.dispatchEvent(touchMove2);
+
+      const touchEnd = new Event('touchend', { bubbles: true });
+      Object.assign(touchEnd, { touches: [] });
+      dialog.dispatchEvent(touchEnd);
+    });
+
+    expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('快速向下滑动（dy > 30px 且速度快）时触发 onClose 关闭预览', async () => {
+    const onClose = vi.fn();
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<Lightbox src="blob:http://localhost/test.png" onClose={onClose} />);
+    });
+
+    const dialog = host.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+
+    await act(async () => {
+      const touchStart = new Event('touchstart', { bubbles: true });
+      Object.assign(touchStart, { touches: [{ clientX: 100, clientY: 100 }] });
+      dialog.dispatchEvent(touchStart);
+
+      const touchMove1 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove1, { touches: [{ clientX: 100, clientY: 120 }] });
+      dialog.dispatchEvent(touchMove1);
+
+      const touchMove2 = new Event('touchmove', { bubbles: true });
+      Object.assign(touchMove2, { touches: [{ clientX: 102, clientY: 150 }] });
+      dialog.dispatchEvent(touchMove2);
+
+      const touchEnd = new Event('touchend', { bubbles: true });
+      Object.assign(touchEnd, { touches: [] });
+      dialog.dispatchEvent(touchEnd);
+    });
+
+    // dy = 50px (> 30px), 且短时间内触发 vy 快速滑动
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });
