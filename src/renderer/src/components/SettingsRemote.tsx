@@ -16,7 +16,7 @@ import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
-import { Section, Toggle } from './SettingsView';
+import { Section, Segmented, Toggle } from './SettingsView';
 
 const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
 const BTN_GHOST_CLS = 'shrink-0 rounded-lg border border-line px-3 py-1.5 text-ui transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40';
@@ -264,6 +264,56 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
               spellCheck={false}
             />
             <span className="text-[12px] text-ink-faint">{t('remoteDeviceTrustHours')}</span>
+          </div>
+        </div>
+
+        {/* 手机端界面偏好 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="text-ui font-medium">{t('remoteMobilePrefsTitle')}</div>
+          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteMobilePrefsHint')}</div>
+          <div className="mt-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="text-[12px] text-ink-soft">{t('remoteMobileThemeLabel')}</span>
+              <Segmented
+                value={status.mobileTheme ?? 'dark'}
+                options={[
+                  { id: 'light', label: t('remoteMobileThemeLight') },
+                  { id: 'dark', label: t('remoteMobileThemeDark') },
+                  { id: 'system', label: t('remoteMobileThemeSystem') },
+                ]}
+                onChange={(val) => {
+                  const nextTheme = val as 'dark' | 'light' | 'system';
+                  void window.cyberslots
+                    .remoteConfigure({ enabled: status.enabled, mobileTheme: nextTheme })
+                    .then((next) => {
+                      setStatus(next);
+                      rlog.info('remote', 'mobile theme updated', { mobileTheme: nextTheme });
+                    })
+                    .catch((err) => rlog.error('remote', 'mobile theme update failed', undefined, err));
+                }}
+              />
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-2.5">
+              <span className="text-[12px] text-ink-soft">{t('remoteMobileLangLabel')}</span>
+              <Segmented
+                value={status.mobileLanguage ?? 'zh'}
+                options={[
+                  { id: 'zh', label: t('remoteMobileLangZh') },
+                  { id: 'en', label: t('remoteMobileLangEn') },
+                  { id: 'auto', label: t('remoteMobileLangAuto') },
+                ]}
+                onChange={(val) => {
+                  const nextLang = val as 'zh' | 'en' | 'auto';
+                  void window.cyberslots
+                    .remoteConfigure({ enabled: status.enabled, mobileLanguage: nextLang })
+                    .then((next) => {
+                      setStatus(next);
+                      rlog.info('remote', 'mobile language updated', { mobileLanguage: nextLang });
+                    })
+                    .catch((err) => rlog.error('remote', 'mobile language update failed', undefined, err));
+                }}
+              />
+            </div>
           </div>
         </div>
         {/* Host Secret */}

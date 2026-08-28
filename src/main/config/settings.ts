@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
+import { defaultSTTSettings, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
@@ -31,7 +32,18 @@ function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
   }
   const r = raw as Record<string, unknown>;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const out: RemoteSettings = { enabled: false, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: sanitizeDeviceTrustHours(r.deviceTrustHours) };
+  const mobileTheme = r.mobileTheme === 'light' || r.mobileTheme === 'system' || r.mobileTheme === 'dark' ? r.mobileTheme : undefined;
+  const mobileLanguage = r.mobileLanguage === 'en' || r.mobileLanguage === 'auto' || r.mobileLanguage === 'zh' ? r.mobileLanguage : undefined;
+  const out: RemoteSettings = {
+    enabled: false,
+    relayUrl: '',
+    hostId: '',
+    hostSecretEncrypted: '',
+    devices: [],
+    deviceTrustHours: sanitizeDeviceTrustHours(r.deviceTrustHours),
+    ...(mobileTheme ? { mobileTheme } : {}),
+    ...(mobileLanguage ? { mobileLanguage } : {}),
+  };
   out.enabled = r.enabled === true; // 非布尔一律 false
   if (typeof r.relayUrl === 'string') {
     try {
@@ -429,6 +441,50 @@ function sanitizeBrowserUseSettings(
     devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : d.devtoolsReadPolicy,
   };
 }
+/** 语音转文字（STT）设置消毒：字段级非法回退默认值。 */
+function sanitizeSTTSettings(raw: unknown): STTSettings {
+  const d = defaultSTTSettings();
+  if (!raw || typeof raw !== 'object') return d;
+  const s = raw as Record<string, unknown>;
+  const provider = s.provider === 'gemini-vertex' || s.provider === 'openai-compatible' || s.provider === 'native' ? s.provider : d.provider;
+  const languageCodes = Array.isArray(s.languageCodes)
+    ? s.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+    : d.languageCodes;
+  const customVocabulary = Array.isArray(s.customVocabulary)
+    ? s.customVocabulary.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+    : d.customVocabulary;
+
+  let vertex: STTSettings['vertex'] = undefined;
+  if (s.vertex && typeof s.vertex === 'object') {
+    const v = s.vertex as Record<string, unknown>;
+    vertex = {
+      projectId: typeof v.projectId === 'string' ? v.projectId.trim() : '',
+      location: typeof v.location === 'string' && v.location.trim() ? v.location.trim() : 'global',
+      clientEmail: typeof v.clientEmail === 'string' ? v.clientEmail.trim() : '',
+      privateKey: typeof v.privateKey === 'string' ? v.privateKey : '',
+    };
+  }
+
+  let openaiCompatible: STTSettings['openaiCompatible'] = undefined;
+  if (s.openaiCompatible && typeof s.openaiCompatible === 'object') {
+    const o = s.openaiCompatible as Record<string, unknown>;
+    openaiCompatible = {
+      baseUrl: typeof o.baseUrl === 'string' ? o.baseUrl.trim() : '',
+      apiKey: typeof o.apiKey === 'string' ? o.apiKey.trim() : '',
+      model: typeof o.model === 'string' ? o.model.trim() : '',
+    };
+  }
+
+  return {
+    enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
+    provider,
+    languageCodes: languageCodes.length > 0 ? languageCodes : d.languageCodes,
+    customVocabulary,
+    ...(vertex ? { vertex } : {}),
+    ...(openaiCompatible ? { openaiCompatible } : {}),
+  };
+}
+
 
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
@@ -544,6 +600,7 @@ const DEFAULTS: AppSettings = {
   codeCollapseThreshold: 20,
   panelDefaultWidth: 800,
   treeMiniWidth: 240,
+  stt: defaultSTTSettings(),
 };
 
 /** 0–100 百分比取整消毒；非数值返回 undefined，由调用侧决定回退。 */
@@ -788,6 +845,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     remote: sanitizeRemoteSettings(s.remote),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
     engineDefaults: sanitizeEngineDefaults(s.engineDefaults),
+    stt: s.stt ? sanitizeSTTSettings(s.stt) : DEFAULTS.stt,
       ...(sanitizeKimiSubagentModel(s.kimiSubagentModel) ? { kimiSubagentModel: sanitizeKimiSubagentModel(s.kimiSubagentModel) } : {}),
 
   };
@@ -836,6 +894,7 @@ export class SettingsStore {
     if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
+    if (patch.stt !== undefined) clean.stt = sanitizeSTTSettings({ ...(this.get().stt ?? defaultSTTSettings()), ...patch.stt });
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;

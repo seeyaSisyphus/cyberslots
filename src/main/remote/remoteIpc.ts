@@ -71,6 +71,12 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
     if (req.deviceTrustHours !== undefined) {
       next = { ...next, deviceTrustHours: sanitizeDeviceTrustHours(req.deviceTrustHours) };
     }
+    if (req.mobileTheme !== undefined) {
+      next = { ...next, mobileTheme: req.mobileTheme };
+    }
+    if (req.mobileLanguage !== undefined) {
+      next = { ...next, mobileLanguage: req.mobileLanguage };
+    }
     if (req.enabled) {
       if (!next.hostId) next = { ...next, hostId: randomUUID() }; // 首次启用生成 hostId
       if (!next.hostSecretEncrypted || req.rotateSecret === true) {

@@ -171,7 +171,17 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
         });
         break;
       case 'text':
-        out.push({ kind: 'text', id: raw.id, turnId: raw.turnId, text: raw.text, streaming: raw.streaming, createdAt: raw.createdAt, planDoc: raw.planDoc });
+        out.push({
+          kind: 'text',
+          id: raw.id,
+          turnId: raw.turnId,
+          text: raw.text,
+          streaming: raw.streaming,
+          createdAt: raw.createdAt,
+          planDoc: raw.planDoc,
+          planImplemented: raw.planImplemented,
+          planExitRequestId: raw.planExitRequestId,
+        });
         break;
       case 'thinking':
         out.push({ kind: 'thinking', id: raw.id, turnId: raw.turnId, text: raw.text, streaming: raw.streaming, createdAt: raw.createdAt, durationMs: raw.durationMs });
@@ -246,6 +256,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
                 outputTokens: raw.usage.outputTokens,
                 cachedInputTokens: raw.usage.cachedInputTokens,
                 contextUsed: raw.usage.contextUsed,
+                apiCalls: raw.usage.apiCalls,
                 approx: raw.usage.approx,
               }
             : undefined,
@@ -348,6 +359,30 @@ export function toSessionDigest(
 
 /** AppSettings → 手机可见公开设置（白名单；永不包含密钥/remote 配置）。 */
 export function toPublicSettings(s: AppSettings): PublicSettings {
+  const stt = s.stt
+    ? {
+        enabled: s.stt.enabled,
+        provider: s.stt.provider,
+        languageCodes: s.stt.languageCodes,
+        customVocabulary: s.stt.customVocabulary,
+        vertex: s.stt.vertex
+          ? {
+              projectId: s.stt.vertex.projectId,
+              location: s.stt.vertex.location,
+              clientEmail: s.stt.vertex.clientEmail,
+              hasPrivateKey: !!s.stt.vertex.privateKey && s.stt.vertex.privateKey.trim().length > 0,
+            }
+          : undefined,
+        openaiCompatible: s.stt.openaiCompatible
+          ? {
+              baseUrl: s.stt.openaiCompatible.baseUrl,
+              hasApiKey: !!s.stt.openaiCompatible.apiKey && s.stt.openaiCompatible.apiKey.trim().length > 0,
+              model: s.stt.openaiCompatible.model,
+            }
+          : undefined,
+      }
+    : undefined;
+
   return {
     themeMode: s.themeMode,
     language: s.language,
@@ -367,6 +402,10 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     engineDefaults: s.engineDefaults ?? {},
     displayCurrency: s.displayCurrency,
     cnyRate: s.cnyRate,
+    mobileTheme: s.remote?.mobileTheme ?? 'dark',
+    mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
+    codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
+    stt,
   };
 }
 
