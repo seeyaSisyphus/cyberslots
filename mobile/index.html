@@ -5,9 +5,34 @@
     <!-- interactive-widget=resizes-content：Android Chromium 键盘弹出时收缩布局视口，
          fixed 贴底弹层/输入条自动落在键盘上方（iOS 等走 useKeyboardInset 兜底） -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content" />
-    <meta name="theme-color" content="#1b1814" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1814" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <script>
+      (function() {
+        try {
+          // 与 theme/index.ts 的默认主题保持一致：冷启动先按深色铺底，
+          // 让 Android 启动屏/状态栏与首帧背景同色，避免顶部出现对比接缝线。
+          var mode = localStorage.getItem('cs_mobile_theme') || 'dark';
+          if (mode === 'system') {
+            mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          document.documentElement.setAttribute('data-mode', mode);
+          var tc = mode === 'light' ? '#ffffff' : '#1b1814';
+          document.documentElement.style.backgroundColor = tc;
+          var metas = document.querySelectorAll('meta[name="theme-color"]');
+          for (var i = 0; i < metas.length; i++) {
+            metas[i].setAttribute('content', tc);
+          }
+          var appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+          if (appleMeta) {
+            appleMeta.setAttribute('content', mode === 'light' ? 'default' : 'black-translucent');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <link rel="manifest" href="./manifest.json" />
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="./icon-512.png" />

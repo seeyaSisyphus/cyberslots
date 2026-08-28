@@ -73,7 +73,6 @@ function glyphDist(x, y) {
   const winStroke = Math.abs(sdRoundRect(x, y, WIN.cx, WIN.cy, WIN.hw, WIN.hh, WIN.r)) - 0.3;
   let d = Math.min(bodyStroke, winStroke);
   for (const dx of [-2.0, 0, 2.0]) d = Math.min(d, sdSparkle(x, y, WIN.cx + dx, WIN.cy, 0.7));
-  d = Math.min(d, sdSegment(x, y, 8.5, 16.1, 12.7, 16.1, 0.55)); // 出币槽
   d = Math.min(d, Math.hypot(x - 18.8, y - 6.5) - 1.2); // 拉杆球
   d = Math.min(d, sdSegment(x, y, 18.8, 7.6, 18.8, 12.3, 0.42)); // 拉杆
   d = Math.min(d, sdSegment(x, y, 16.2, 12.3, 18.8, 12.3, 0.42)); // 连接臂
@@ -128,9 +127,10 @@ function encodePng(width, height, rgbaBuf) {
 
 /**
  * 渲染 Android PWA 启动画面（Splash Screen）及通用 any 图标：
- * - 透明底色 + 精致比例（内缩至 62% 画布，留出 19% 呼吸边距）
- * - 纯净香槟金老虎机线稿 + 三颗 AI 星芒 + 周身柔和环境金光
- * - 当 Android Chromium 把它绘制在 #1b1814 启动屏正中央时，尺寸适中（占屏幕宽约 22%~25%）、锐利超清、无多余大黑卡片
+ * - 纯透明底色（无任何黑色/有色背景色块，苹果风极简设计）
+ * - 精致黄金比例（内缩至 62% 画布，留出 19% 呼吸边距）
+ * - 纯净香槟金老虎机线稿 + 三颗 AI 星芒，无向外溢出的脏漫射光晕
+ * - 亚像素级精确 SDF 抗锯齿，在纯白或深色启动屏中央呈现锐利清澈的纯净金色标
  */
 function renderPwaAnyIcon(size) {
   const sg = size / 24;
@@ -149,7 +149,8 @@ function renderPwaAnyIcon(size) {
       const i = (py * size + px) * 4;
 
       const gd = glyphDist(x, y);
-      if (gd > 3.0) {
+      const glyphAlpha = clamp01(0.5 - gd / aa);
+      if (glyphAlpha <= 0) {
         out[i] = 0;
         out[i + 1] = 0;
         out[i + 2] = 0;
@@ -158,16 +159,12 @@ function renderPwaAnyIcon(size) {
       }
 
       const spA = clamp01(0.5 - sparkleDist(x, y) / aa);
-      const gold = mix(goldColor(x, y), goldColor(WIN.cx, WIN.cy + 1.2), spA * 0.75);
-      const glyphAlpha = clamp01(0.5 - gd / aa);
-      const glowAlpha = 0.25 * Math.exp(-Math.max(gd, 0) / 1.4);
-      const totalAlpha = clamp01(glyphAlpha + glowAlpha * (1 - glyphAlpha));
-      const c = mix(GOLD_MID, gold, glyphAlpha / (totalAlpha || 1));
+      const gold = mix(goldColor(x, y), GOLD_SHEEN, spA * 0.85);
 
-      out[i] = Math.round(clamp01(c[0] / 255) * 255);
-      out[i + 1] = Math.round(clamp01(c[1] / 255) * 255);
-      out[i + 2] = Math.round(clamp01(c[2] / 255) * 255);
-      out[i + 3] = Math.round(totalAlpha * 255);
+      out[i] = Math.round(clamp01(gold[0] / 255) * 255);
+      out[i + 1] = Math.round(clamp01(gold[1] / 255) * 255);
+      out[i + 2] = Math.round(clamp01(gold[2] / 255) * 255);
+      out[i + 3] = Math.round(glyphAlpha * 255);
     }
   }
   return out;
@@ -185,7 +182,8 @@ function renderAppIcon(size, mode = 'solid') {
   const aa = 1 / sg;
   const out = Buffer.alloc(size * size * 4);
 
-  const scale = mode === 'maskable' ? 0.78 : 1.0;
+  // Android Maskable 严格遵循 80% 安全区（scale = 0.74 留出 13% 外圈安全边距供系统裁切）
+  const scale = mode === 'maskable' ? 0.74 : 1.0;
   const offset = 12 * (1 - scale);
 
   for (let py = 0; py < size; py++) {
@@ -196,7 +194,7 @@ function renderAppIcon(size, mode = 'solid') {
       const x = (rawX - offset) / scale;
       const i = (py * size + px) * 4;
 
-      // 深咖底色
+      // 深咖/Onyx 底色：左上微亮顶光 + 四角轻微暗角
       const lit = clamp01(Math.hypot(x - 12, y - 7) / 17);
       let c = mix([0x28, 0x20, 0x17], [0x17, 0x12, 0x0d], lit);
       c = mix(c, [0x44, 0x36, 0x26], 0.16 * Math.exp(-((x + y - 12) ** 2) / 30));
@@ -204,12 +202,11 @@ function renderAppIcon(size, mode = 'solid') {
       const gd = glyphDist(x, y);
       const kd = keylineDist(x, y);
 
-      // 金色环境光晕
-      c = mix(c, GOLD_MID, 0.1 * Math.exp(-Math.max(gd, 0) / 1.5));
+      // 金色内边框与线条
       c = mix(c, goldColor(x, y), clamp01(0.5 - kd / aa) * 0.85);
 
       const spA = clamp01(0.5 - sparkleDist(x, y) / aa);
-      const gold = mix(goldColor(x, y), goldColor(WIN.cx, WIN.cy + 1.2), spA * 0.75);
+      const gold = mix(goldColor(x, y), GOLD_SHEEN, spA * 0.85);
       c = mix(c, gold, clamp01(0.5 - gd / aa));
 
       out[i] = Math.round(clamp01(c[0] / 255) * 255);
@@ -252,14 +249,13 @@ function renderSplash(width, height) {
       if (imgX < 0 || imgX >= width) continue;
       const x = (px + 0.5) / sg;
       const gd = glyphDist(x, y);
-      if (gd > 3.0) continue;
+      const alpha = clamp01(0.5 - gd / aa);
+      if (alpha <= 0) continue;
 
       const idx = (imgY * width + imgX) * 4;
       let c = [...BG_ONYX];
-      c = mix(c, GOLD_MID, 0.12 * Math.exp(-Math.max(gd, 0) / 1.6));
       const spA = clamp01(0.5 - sparkleDist(x, y) / aa);
-      const gold = mix(goldColor(x, y), goldColor(WIN.cx, WIN.cy + 1.2), spA * 0.75);
-      const alpha = clamp01(0.5 - gd / aa);
+      const gold = mix(goldColor(x, y), GOLD_SHEEN, spA * 0.85);
       c = mix(c, gold, alpha);
 
       out[idx] = Math.round(clamp01(c[0] / 255) * 255);

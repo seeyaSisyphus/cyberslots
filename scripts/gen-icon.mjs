@@ -60,7 +60,6 @@ function glyphDist(x, y) {
   let d = Math.min(bodyStroke, winStroke);
   // ✦✦✦：R 0.70 —— 比窗框留足空气感，避免顶满突兀
   for (const dx of [-2.0, 0, 2.0]) d = Math.min(d, sdSparkle(x, y, WIN.cx + dx, WIN.cy, 0.7));
-  d = Math.min(d, sdSegment(x, y, 8.5, 16.1, 12.7, 16.1, 0.55)); // 出币槽
   d = Math.min(d, Math.hypot(x - 18.8, y - 6.5) - 1.2); // 拉杆球
   d = Math.min(d, sdSegment(x, y, 18.8, 7.6, 18.8, 12.3, 0.42)); // 拉杆
   d = Math.min(d, sdSegment(x, y, 16.2, 12.3, 18.8, 12.3, 0.42)); // 连接臂
