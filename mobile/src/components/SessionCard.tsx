@@ -5,37 +5,44 @@ import { useRemoteStore } from '../store/remoteStore';
 import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
 import { Ic } from './TurnParts';
+import { haptics } from '../services/haptics';
+import { useI18nStore } from '../i18n';
 
 /**
- * SessionCard — 会话卡 + 左滑归档手势（手机端专属交互）。
+ * SessionCard — 会话卡 + 两段式左滑归档手势（防误操作设计）。
  *
- * 手势口径（「轻扫即走」，非 iOS Mail 的停留态）：
- *  - 左滑露出背景里的归档圆钮（透明度/缩放随手势进度生长，纯提示不可点）；
- *  - 越过半程（COMMIT_AT）松手 → 归档：卡片滑出淡出、行高合拢，背景圆钮在
- *    卡片让位的瞬间完整亮相，随后整行收拢 —— 调 RPC 归档；
- *  - 半程之内松手 → 沿 house 曲线弹回原位，不归档；快速左甩（flick）按速度补判；
- *  - 进行中会话（starting/running/dispatching）：可拖但到不了提交阈值（弹性墙），
- *    用户明确推过半程松手则弹回并 toast 说明（同桌面禁用按钮 + tooltip 语义）。
- *
- * 实现要点：
- *  - 容器 touch-action: pan-y —— 横向位移不触发列表滚动、纵向照常滚；再加方向锁
- *    双保险（首 5px 判定主方向）。React 触摸监听是 passive 的，不依赖 preventDefault。
- *  - 拖拽期直接写各层 inline 样式（零 re-render，armed 变色只在跨越阈值瞬间触发）；
- *    松手才给根挂 .swipe-settle 过渡类再写目标值 —— 同步块内「加类 + 改样式」
- *    触发 CSS transition（house 曲线），回弹/离场都走这条路。
- *  - 离场两段错峰并行：滑出淡出（280ms）→ 110ms 后行高合拢（grid-rows 0fr→200ms）
- *    → 360ms 数据乐观移除 + RPC。动画全程无跳变，RPC 失败由 store 重拉回滚。
- *  - 回弹途中再按住：摘过渡类、读 computedTransform 冻结为新的拖拽基准，不跳变。
+ * 防误操作三层防护网：
+ *  1. 严格方向锁与死区：
+ *     - LOCK_AT = 8px 死区；
+ *     - |dx| >= 8 且 |dx| > |dy| * 1.5 才锁定横向，严防列表纵向滚动浏览时误入横向滑动。
+ *  2. 短滑停留态（Swipe-to-Reveal 默认安全区）：
+ *     - 左滑达到 REVEAL_THRESHOLD（32px）但未达 COMMIT_DEEP 时，松手卡片吸附停留在
+ *       translateX(-80px)，右侧露出清晰的「归档」操作按钮；
+ *     - 用户必须显式点击右侧「归档」按钮才执行归档；
+ *     - 点击卡片主体、向右轻扫、上下滚动列表均自动收回卡片弹回原位（不打开会话）；
+ *     - 废除短距离 flick 速度补偿直接删除逻辑，彻底杜绝快速扫过列表误归档。
+ *  3. 贯穿长滑（Deep Swipe 熟练用户快捷通道）：
+ *     - 仅当拉动距离 >= 150px（COMMIT_DEEP）时，触发视觉跃迁（金色实心 + 放大光晕）
+ *       与微弱触觉震动反馈（Haptic 15ms），提示文字变为「松手归档」；
+ *     - 此时松手直接贯穿归档；中途拉回 < 150px 则降级为短滑停留态。
+ *  4. 全局单卡展开互斥：
+ *     - activeSwipeId 协调，同时仅允许 1 张卡片展开；滚动列表自动收起。
+ *  5. 事后撤销安全网：
+ *     - 归档后顶部弹出带 [撤销] 按钮的 Toast，点击即可一键原位恢复。
  */
 
-/** 露出的动作区宽度（px）：44px 圆钮 + 右侧留白。 */
-const REVEAL_W = 76;
-/** 提交阈值 = 半程：滑过它松手即归档，反之弹回。 */
-const COMMIT_AT = REVEAL_W / 2;
-/** flick 补判速度（px/ms）：快甩即使未过半程也提交。 */
-const FLICK_V = -0.45;
+/** 露出的动作区宽度（px）：44px 圆钮 + 留白。 */
+const REVEAL_W = 80;
+/** 判定进入停留展开态的最小滑动距离（px）。 */
+const REVEAL_THRESHOLD = 32;
+/** 贯穿深滑阈值（px）：蓄意长距离深拉松手才直接归档。 */
+const COMMIT_DEEP = 150;
 /** 方向锁死前的死区（px）。 */
-const LOCK_AT = 5;
+const LOCK_AT = 8;
+/** 速度采样窗口（ms）：取该窗口首尾样本算瞬时速度。 */
+const V_WINDOW_MS = 110;
+/** busy 会话允许的最大拖距（px）：弹性反馈但到不了任何操作阈值。 */
+const BUSY_CAP = 22;
 
 /** 路径基名（Windows 反斜杠 / POSIX 斜杠通吃；去尾分隔符）。 */
 function baseName(p: string): string {
@@ -43,10 +50,14 @@ function baseName(p: string): string {
   const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
   return i >= 0 ? norm.slice(i + 1) : norm;
 }
-/** 速度采样窗口（ms）：取该窗口首尾样本算瞬时速度。 */
-const V_WINDOW_MS = 110;
-/** busy 会话允许的最大拖距（px）：一点弹性反馈但到不了提交阈值。 */
-const BUSY_CAP = 22;
+
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
+function starPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
+
 
 interface Sample {
   x: number;
@@ -57,16 +68,14 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   const dispatching = useRemoteStore((s) => !!s.dispatching[session.id]);
   const archiveSession = useRemoteStore((s) => s.archiveSession);
   const showToast = useRemoteStore((s) => s.showToast);
-  // 卡片摘要（session.digests）：上下文占用环 / todo 计划进度 / 当前执行行 ——
-  // 总控台驾驶舱同款信息密度，不必点进会话即可掌握进展。
+  const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
+  const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
+
+  const isOpen = activeSwipeId === session.id;
   const digest = useRemoteStore((s) => s.digests[session.id]);
   const busy = session.status === 'starting' || session.status === 'running' || dispatching;
-  // 未读判定（双源）：桌面 unread 标志 + 本机已读账压制——手机正看着/刚看完
-  // 的会话被桌面失焦误标时（locallyRead 已记到当前 updatedAt），黄点不显示。
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
   const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;
-  // 多根工作区徽标：与 cwd 不同源的其余根计数（cwd 可能是某根的子目录，
-  // 此时该根也计入 —— 展示口径是「除当前所在目录外还有 N 个工作目录」）。
   const extraRoots = session.workspaceRoots
     ? session.workspaceRoots.filter((r) => r !== session.cwd).length
     : 0;
@@ -77,26 +86,23 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   const hintRef = useRef<HTMLDivElement>(null);
   const discRef = useRef<HTMLDivElement>(null);
   const labelRef = useRef<HTMLDivElement>(null);
-  /** 手势进行时状态（ref 直写，不进 React 状态）。 */
+
   const gesture = useRef<{
     x0: number;
     y0: number;
     locked: null | 'h' | 'v';
-    /** 回弹途中接手的基准位移。 */
     baseX: number;
     x: number;
     samples: Sample[];
   }>({ x0: 0, y0: 0, locked: null, baseX: 0, x: 0, samples: [] });
-  const armedRef = useRef(false);
-  /** 最近一次横向拖动的时刻：短窗内浏览器合成的 click 判定为误触吞掉。 */
+
+  const deepArmedRef = useRef(false);
   const lastSwipeAt = useRef(0);
-  /** 离场已提交标记（防 settle 二次触发）。 */
   const committingRef = useRef(false);
   const [dragging, setDragging] = useState(false);
-  const [armed, setArmed] = useState(false);
+  const [deepArmed, setDeepArmed] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
-
+  const timers = useRef<number[]>([]);
   useEffect(() => {
     const pending = timers.current;
     return () => {
@@ -105,25 +111,84 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     };
   }, []);
 
-  /** 把位移落到 DOM：卡片平移淡出 + 背景钮随进度生长。p = 进度 0..1。 */
-  const paint = (x: number, fade = 1): void => {
+  /** 把位移落到 DOM：卡片平移淡出 + 背景钮随进度生长。 */
+  const paint = (x: number, fade = 1, deep = false): void => {
     const track = trackRef.current;
     const hint = hintRef.current;
     const disc = discRef.current;
     const label = labelRef.current;
     if (!track || !hint || !disc || !label) return;
+
     const p = Math.min(1, Math.max(0, -x / REVEAL_W));
     track.style.transform = `translateX(${x}px)`;
     track.style.opacity = String(fade);
-    hint.style.opacity = (p * 0.92).toFixed(3);
+
+    hint.style.opacity = (p * 0.96).toFixed(3);
     disc.style.opacity = (0.35 + 0.65 * p).toFixed(3);
-    disc.style.transform = `scale(${(0.62 + 0.38 * p).toFixed(3)})`;
+    disc.style.transform = deep ? 'scale(1.15)' : `scale(${(0.62 + 0.38 * p).toFixed(3)})`;
     label.style.opacity = (p * p).toFixed(3);
-    const crossed = p >= 0.5 && !busy && fade === 1;
-    if (crossed !== armedRef.current) {
-      armedRef.current = crossed;
-      setArmed(crossed); // 过阈变色只在跨越瞬间触发一次渲染
+    label.textContent = deep ? '松手归档' : '归档';
+  };
+
+  /** 全局单卡互斥：其他卡片展开或列表滚动时，当前卡片若处于展开态则自动平滑弹回 */
+  useEffect(() => {
+    if (!isOpen && !committingRef.current && !collapsed) {
+      const root = rootRef.current;
+      const track = trackRef.current;
+      if (root && track) {
+        const m = getComputedStyle(track).transform;
+        let curX = 0;
+        try {
+          curX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
+        } catch {
+          curX = 0;
+        }
+        if (Math.abs(curX) > 1) {
+          root.classList.add('swipe-settle');
+          paint(0);
+          timers.current.push(
+            window.setTimeout(() => {
+              root.classList.remove('swipe-settle');
+              deepArmedRef.current = false;
+              setDeepArmed(false);
+            }, 340),
+          );
+        }
+      }
     }
+  }, [isOpen, collapsed]);
+
+  /** 执行归档离场动画并提交 */
+  const executeArchive = (): void => {
+    if (committingRef.current || collapsed) return;
+    committingRef.current = true;
+    setActiveSwipeId(null);
+    const root = rootRef.current;
+    const track = trackRef.current;
+    if (!root || !track) return;
+
+    root.classList.add('swipe-settle');
+    const w = track.offsetWidth || 280;
+    paint(-(w + 36), 0, true);
+    // 错峰两段式离场：滑出先行，110ms 后行高合拢并行，收尾才动数据
+    timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
+    timers.current.push(window.setTimeout(() => void archiveSession(session.id), 360));
+  };
+
+  /** 收拢弹回原位 */
+  const closeReveal = (): void => {
+    setActiveSwipeId(null);
+    const root = rootRef.current;
+    if (!root) return;
+    root.classList.add('swipe-settle');
+    paint(0);
+    timers.current.push(
+      window.setTimeout(() => {
+        root.classList.remove('swipe-settle');
+        deepArmedRef.current = false;
+        setDeepArmed(false);
+      }, 340),
+    );
   };
 
   const onTouchStart = (e: React.TouchEvent): void => {
@@ -131,7 +196,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     const root = rootRef.current;
     const track = trackRef.current;
     if (!root || !track) return;
-    // 回弹/弹回动画途中按住：摘过渡类，把当前位置冻结成新的拖拽基准。
+
     let baseX = 0;
     if (root.classList.contains('swipe-settle')) {
       root.classList.remove('swipe-settle');
@@ -141,9 +206,12 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
       } catch {
         baseX = 0;
       }
+    } else if (isOpen) {
+      baseX = -REVEAL_W;
     }
-    armedRef.current = false;
-    setArmed(false);
+
+    deepArmedRef.current = false;
+    setDeepArmed(false);
     const t = e.touches[0];
     const now = performance.now();
     gesture.current = {
@@ -163,83 +231,119 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     const t = e.touches[0];
     const dxRaw = t.clientX - g.x0;
     const dyRaw = t.clientY - g.y0;
+
     if (g.locked === null) {
       if (Math.abs(dxRaw) < LOCK_AT && Math.abs(dyRaw) < LOCK_AT) return;
-      g.locked = Math.abs(dxRaw) > Math.abs(dyRaw) ? 'h' : 'v';
-      if (g.locked === 'h') setDragging(true);
+      // 严格判定：只有横向意图明显大于纵向（1.5倍）才锁定横向手势
+      if (Math.abs(dxRaw) >= LOCK_AT && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.5) {
+        g.locked = 'h';
+        setDragging(true);
+        if (!isOpen) setActiveSwipeId(session.id);
+      } else {
+        g.locked = 'v';
+        return;
+      }
     }
     if (g.locked !== 'h') return;
+
     lastSwipeAt.current = Date.now();
-    // 只向左有效；超过露全宽进橡皮筋区（渐近线衰减，「有墙」手感）。
     let x = g.baseX + dxRaw;
-    const over = -x - REVEAL_W;
-    if (over > 0) x = -(REVEAL_W + 18 * (1 - 1 / (1 + over / 48)));
+
+    // 向右拉（拉过 0）加强阻尼
+    if (x > 0) {
+      x = 12 * (1 - 1 / (1 + x / 20));
+    }
+    // busy 会话阻尼墙
     if (busy) {
       const overCap = -x - BUSY_CAP;
       if (overCap > 0) x = -(BUSY_CAP + 10 * (1 - 1 / (1 + overCap / 24)));
+    } else if (-x > COMMIT_DEEP) {
+      // 贯穿深拉后的轻度弹性阻尼
+      const overDeep = -x - COMMIT_DEEP;
+      x = -(COMMIT_DEEP + 24 * (1 - 1 / (1 + overDeep / 48)));
     }
+
     g.x = Math.min(0, x);
     const now = performance.now();
     g.samples.push({ x: g.x, t: now });
     while (g.samples.length > 2 && now - g.samples[0].t > V_WINDOW_MS) g.samples.shift();
-    paint(g.x);
-  };
 
-  const endGesture = (): void => {
-    setDragging(false);
-    gesture.current.samples = [];
-  };
-
-  /** 松手裁决：commit=过半程或快甩；busyAttempted=busy 会话被明确推向提交。 */
-  const settle = (commit: boolean, busyAttempted: boolean): void => {
-    endGesture();
-    const root = rootRef.current;
-    const track = trackRef.current;
-    if (!root || !track || committingRef.current) return;
-    if (!commit) {
-      if (busyAttempted) showToast('会话进行中，无法归档');
-      root.classList.add('swipe-settle'); // 加类与写目标值同块 → transition 生效
-      paint(0);
-      timers.current.push(
-        setTimeout(() => {
-          root.classList.remove('swipe-settle');
-          armedRef.current = false;
-          setArmed(false);
-        }, 340),
-      );
-      return;
+    const dist = -g.x;
+    const crossedDeep = dist >= COMMIT_DEEP && !busy;
+    if (crossedDeep !== deepArmedRef.current) {
+      deepArmedRef.current = crossedDeep;
+      setDeepArmed(crossedDeep);
+      if (crossedDeep) haptics.impact('medium');
     }
-    committingRef.current = true;
-    root.classList.add('swipe-settle');
-    const w = track.offsetWidth || 280;
-    paint(-(w + 36), 0); // 滑出整个裁剪盒并淡出；背景圆钮保持满格亮相
-    // 错峰两段式离场：滑出先行，110ms 后行高合拢并行，收尾才动数据。
-    timers.current.push(setTimeout(() => setCollapsed(true), 110));
-    timers.current.push(setTimeout(() => void archiveSession(session.id), 360));
+
+    paint(g.x, 1, crossedDeep);
   };
 
   const onTouchEnd = (): void => {
     const g = gesture.current;
     if (g.locked !== 'h' || committingRef.current || collapsed) return;
+    setDragging(false);
+
     const first = g.samples[0];
     const last = g.samples[g.samples.length - 1];
-    // 停顿超过采样窗再松手：窗口已陈旧，速度按 0 算（防「快甩后停住松手」误判 flick）。
     const stale = performance.now() - last.t > V_WINDOW_MS;
     const span = last.t - first.t;
     const v = !stale && span > 1 ? (last.x - first.x) / span : 0;
     const dist = -g.x;
+    const flickLeft = v < -0.35;
+    const flickRight = v > 0.35;
+
+    // 1. Busy 会话保护
     if (busy) {
-      settle(false, dist >= COMMIT_AT);
+      closeReveal();
+      if (dist >= REVEAL_THRESHOLD) showToast('会话进行中，无法归档');
       return;
     }
-    const flick = v < FLICK_V && dist > 12;
-    settle(dist >= COMMIT_AT || flick, false);
+
+    // 2. 贯穿深滑：直接归档
+    if (dist >= COMMIT_DEEP) {
+      executeArchive();
+      return;
+    }
+
+    // 3. 原先处于展开态
+    if (g.baseX < -10) {
+      // 向右推或向右轻扫 → 收拢弹回
+      if (dist < REVEAL_W - 16 || flickRight) {
+        closeReveal();
+      } else {
+        // 吸附在展开态
+        const root = rootRef.current;
+        if (root) {
+          root.classList.add('swipe-settle');
+          paint(-REVEAL_W);
+          timers.current.push(window.setTimeout(() => root.classList.remove('swipe-settle'), 340));
+        }
+      }
+      return;
+    }
+
+    // 4. 原先处于闭合态
+    // 左滑达到展开阈值或向左轻扫 → 吸附在展开态（露出归档按钮）
+    if (dist >= REVEAL_THRESHOLD || flickLeft) {
+      setActiveSwipeId(session.id);
+      const root = rootRef.current;
+      if (root) {
+        root.classList.add('swipe-settle');
+        paint(-REVEAL_W);
+        timers.current.push(window.setTimeout(() => root.classList.remove('swipe-settle'), 340));
+      }
+    } else {
+      // 未达阈值 → 弹回闭合态
+      closeReveal();
+    }
   };
 
   const onTouchCancel = (): void => {
     const g = gesture.current;
     if (g.locked !== 'h' || committingRef.current || collapsed) return;
-    settle(false, false);
+    setDragging(false);
+    closeReveal();
   };
 
   return (
@@ -255,7 +359,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
           onTouchEnd={onTouchEnd}
           onTouchCancel={onTouchCancel}
           onClickCapture={(e) => {
-            // 刚完成横向拖动的松手会被浏览器合成 click —— 吞掉防误开会话。
+            // 刚完成横向拖动的松手会被浏览器合成 click —— 吞掉防误开会话
             if (Date.now() - lastSwipeAt.current < 320) {
               e.preventDefault();
               e.stopPropagation();
@@ -263,23 +367,30 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
           }}
         >
           <div ref={clipRef} className="relative overflow-hidden rounded-xl">
-            {/* 背景动作层：随滑动进度生长的归档提示（纯视觉，不可点）。
-                初始透明由 JSX 内联值给出，此后 paint() 直接接管这些属性。 */}
+            {/* 背景动作层：随滑动进度生长的归档按钮 */}
             <div
               ref={hintRef}
-              className="swipe-hint pointer-events-none absolute inset-0 flex items-center justify-end pr-[15px]"
+              className={`swipe-hint absolute inset-0 flex items-center justify-end pr-[16px] ${isOpen ? 'pointer-events-auto' : 'pointer-events-none'}`}
               style={{
                 opacity: 0,
-                background: 'linear-gradient(90deg, transparent 34%, color-mix(in srgb, var(--accent) 13%, transparent) 100%)',
+                background: 'linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)',
               }}
             >
-              <div className="flex flex-col items-center gap-[3px]">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  executeArchive();
+                }}
+                className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
+                aria-label="归档"
+              >
                 <div
                   ref={discRef}
-                  className={`swipe-disc flex h-11 w-11 items-center justify-center rounded-full ${armed ? 'disc-armed' : ''}`}
+                  className={`swipe-disc flex h-11 w-11 items-center justify-center rounded-full ${deepArmed ? 'disc-deep-armed' : isOpen ? 'disc-open' : ''}`}
                   style={{
-                    background: armed ? 'var(--accent)' : 'var(--bg)',
-                    border: `1.5px solid ${armed ? 'var(--accent)' : 'var(--line)'}`,
+                    background: deepArmed ? 'var(--accent)' : isOpen ? 'var(--bg-active)' : 'var(--bg)',
+                    border: `1.5px solid ${deepArmed ? 'var(--accent)' : 'var(--line)'}`,
                     opacity: 0,
                     transform: 'scale(0.62)',
                   }}
@@ -289,7 +400,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                     height="19"
                     viewBox="0 0 24 24"
                     fill="none"
-                    stroke={armed ? '#fff' : 'var(--accent)'}
+                    stroke={deepArmed ? '#fff' : 'var(--accent)'}
                     strokeWidth="2"
                     strokeLinecap="round"
                     strokeLinejoin="round"
@@ -302,17 +413,25 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                 <div
                   ref={labelRef}
                   className="swipe-label text-[10px] font-medium leading-none"
-                  style={{ color: armed ? 'var(--accent)' : 'var(--ink-faint)', opacity: 0 }}
+                  style={{ color: deepArmed ? 'var(--accent)' : 'var(--ink-soft)', opacity: 0 }}
                 >
-                  归档
+                  {deepArmed ? '松手归档' : '归档'}
                 </div>
-              </div>
+              </button>
             </div>
 
             {/* 卡片滑动层：拖拽期直写 transform，松手由 .swipe-settle 接管过渡 */}
-              <div ref={trackRef} className="swipe-track relative" style={{ transform: 'translateX(0px)', opacity: 1 }}>
+            <div ref={trackRef} className="swipe-track relative" style={{ transform: 'translateX(0px)', opacity: 1 }}>
               <button
-                onClick={onOpen}
+                onClick={(e) => {
+                  if (isOpen) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    closeReveal();
+                    return;
+                  }
+                  onOpen();
+                }}
                 className="flex w-full items-center gap-2.5 rounded-xl border p-3 text-left active:opacity-70"
                 style={{
                   borderColor: 'var(--line)',
@@ -322,9 +441,55 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                   transitionDuration: '200ms',
                 }}
               >
-                {/* 引擎图标圆片：与右侧两行文本块按几何中线对齐（items-center） */}
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full" style={{ background: 'var(--bg-hover)' }} aria-hidden>
+                {/* 引擎图标圆片：执行态外圈星芒公转轨道绕转 */}
+                <span
+                  className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                    busy ? 'ring-1.5 ring-accent/35 shadow-sm' : ''
+                  }`}
+                  style={{ background: 'var(--bg-hover)' }}
+                  aria-hidden
+                >
                   <EngineIcon engine={session.engine} size={17} />
+                  {busy && (
+                    <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+                      <svg width="48" height="48" viewBox="0 0 48 48" fill="none" className="overflow-visible">
+                        {/* 淡淡的金色引力星轨 */}
+                        <circle
+                          cx="24"
+                          cy="24"
+                          r="21.5"
+                          stroke="var(--accent)"
+                          strokeWidth="0.8"
+                          strokeDasharray="2 3"
+                          opacity="0.35"
+                        />
+                        {/* 顺时针公转星芒群 */}
+                        <g className="engine-orbit-ring" style={{ transformOrigin: '24px 24px' }}>
+                          {/* 主星芒 (12点) */}
+                          <path
+                            className="brand-sparkle"
+                            style={{ animationDelay: '0s' }}
+                            d={starPath(24, 2.5, 4.2)}
+                            fill="var(--brand-star)"
+                          />
+                          {/* 次星芒 (4点) */}
+                          <path
+                            className="brand-sparkle"
+                            style={{ animationDelay: '-0.8s' }}
+                            d={starPath(42.62, 34.75, 3.2)}
+                            fill="var(--brand-star)"
+                          />
+                          {/* 伴星芒 (8点) */}
+                          <path
+                            className="brand-sparkle"
+                            style={{ animationDelay: '-0.4s' }}
+                            d={starPath(5.38, 34.75, 2.6)}
+                            fill="var(--brand-star)"
+                          />
+                        </g>
+                      </svg>
+                    </div>
+                  )}
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-2">
@@ -374,15 +539,6 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                       {digest.activity}
                     </span>
                   )}
-                  {/* 指标行：上下文占用环 · todo 计划进度条（总控台同款） */}
-                  {(digest?.usage || digest?.plan) && (
-                    <span className="mt-1.5 flex items-center gap-2">
-                      {digest?.usage && digest.usage.size > 0 && (
-                        <MiniContextRing used={digest.usage.used} size={digest.usage.size} />
-                      )}
-                      {digest?.plan && digest.plan.total > 0 && <PlanBar done={digest.plan.done} total={digest.plan.total} />}
-                    </span>
-                  )}
                 </span>
               </button>
             </div>
@@ -395,42 +551,16 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
 
 export function relative(ts: number): string {
   const diff = Date.now() - ts;
-  if (diff < 60_000) return '刚刚';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  return `${Math.floor(diff / 86_400_000)} 天前`;
-}
-
-/** MiniContextRing — 卡片内上下文占用小圆环（桌面总控台 ContextRing 同款
- *  视觉：环色随占比 ink-faint→warn→err；14px 内联，无弹卡）。 */
-function MiniContextRing({ used, size }: { used: number; size: number }): JSX.Element {
-  const pct = Math.min(1, size > 0 ? used / size : 0);
-  const R = 5.5;
-  const CIRC = 2 * Math.PI * R;
-  const color = pct >= 0.9 ? 'var(--err)' : pct >= 0.7 ? 'var(--warn)' : 'var(--ink-faint)';
-  return (
-    <span className="shrink-0 self-center" aria-label={`上下文 ${Math.round(pct * 100)}%`}>
-      <svg width="14" height="14" viewBox="0 0 14 14">
-        <circle cx="7" cy="7" r={R} fill="none" stroke="var(--line)" strokeWidth="2.5" />
-        <circle cx="7" cy="7" r={R} fill="none" stroke={color} strokeWidth="2.5" strokeLinecap="round" strokeDasharray={`${pct * CIRC} ${CIRC}`} transform="rotate(-90 7 7)" />
-      </svg>
-    </span>
-  );
-}
-
-/** PlanBar — todo 计划进度条（桌面总控台同款：4px 细条 + n/m 标签，
- *  全部完成变绿）。 */
-function PlanBar({ done, total }: { done: number; total: number }): JSX.Element {
-  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-  const color = done >= total ? 'var(--ok)' : 'var(--accent)';
-  return (
-    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      <span className="h-1 min-w-0 flex-1 self-center overflow-hidden rounded-full" style={{ background: 'var(--bg-active)' }}>
-        <span className="block h-full rounded-full transition-[width] duration-500" style={{ width: `${pct}%`, background: color }} />
-      </span>
-      <span className="shrink-0 text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-        {done}/{total}
-      </span>
-    </span>
-  );
+  const isZh = useI18nStore.getState().locale === 'zh';
+  if (diff < 60_000) return isZh ? '刚刚' : 'Just now';
+  if (diff < 3_600_000) {
+    const m = Math.floor(diff / 60_000);
+    return isZh ? `${m} 分钟前` : `${m}m ago`;
+  }
+  if (diff < 86_400_000) {
+    const h = Math.floor(diff / 3_600_000);
+    return isZh ? `${h} 小时前` : `${h}h ago`;
+  }
+  const d = Math.floor(diff / 86_400_000);
+  return isZh ? `${d} 天前` : `${d}d ago`;
 }

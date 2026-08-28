@@ -2,37 +2,36 @@
 @tailwind components;
 @tailwind utilities;
 
-/* ===== 主题变量（拷贝自桌面 src/renderer/src/styles/index.css 明暗两段） ===== */
-:root {
-  --bg-canvas: #f0ecdf;
-  --bg: #fffcf0;
-  --bg-panel: #f9f6ea;
-  --bg-hover: #f4f0e1;
-  --bg-active: #ece8d7;
-  --bg-input: #fffef8;
-  --ink: #37352f;
-  --ink-soft: #605e56;
-  --ink-faint: #6f6b62;
-  --line: #e9e4d3;
-  --accent: #96721f;
-  --accent-soft: #f1e8cf;
-  --ok: #3a8f5f;
-  --warn: #b78a2c;
-  --err: #c5493f;
-  --info: #3b7bbf;
+/* ===== 手机端主题系统（纯净现代白 / 深邃黑金） ===== */
+:root,
+[data-mode='light'] {
+  /* 现代通透纯白与高质感浅灰阶（清晰、通透、现代化） */
+  --bg-canvas: #f6f7f9;
+  --bg: #ffffff;
+  --bg-panel: #f1f3f7;
+  --bg-hover: #e8ebf0;
+  --bg-active: #dfe3ea;
+  --bg-input: #ffffff;
+  --ink: #0f172a;
+  --ink-soft: #475569;
+  --ink-faint: #94a3b8;
+  --line: #e2e8f0;
+  --accent: #b48324;
+  --accent-soft: #fdf8ee;
+  --ok: #16a34a;
+  --warn: #d97706;
+  --err: #dc2626;
+  --info: #2563eb;
   --brand-hi: #c99d3f;
   --brand-mid: #96721f;
   --brand-lo: #5f460f;
   --brand-star: #a9832d;
-  /* 流光高光端点（activity-text）：浅色取 ink-faint↔ink 中点柔波 —— 拷贝桌面 */
-  --shimmer-hi: #55524a;
-  /* Claude 品牌珊瑚橙（Anthropic #D97757）— 浅色奶油底上压深一档提对比 */
-  --claude-brand: #c2592f;
+  --shimmer-hi: #64748b;
+  --claude-brand: #d97757;
 }
 
 [data-mode='dark'] {
-  /* 移动端暗色微调：在桌面 Onyx 拷贝基础上给画布/页面底色加极轻金相暖调
-     （蓝分量降、红微升），大面积深色不再发灰发闷 —— 其余阶梯保持与桌面一致。 */
+  /* 移动端深邃黑金：Onyx 暖调大面积深色 + 香槟金星芒点缀 */
   --bg-canvas: #110f0b;
   --bg: #1b1814;
   --bg-panel: #242220;
@@ -43,6 +42,7 @@
   --ink-soft: #bcb8af;
   --ink-faint: #969188;
   --line: #34312e;
+  --accent: #d4a853;
   --accent-soft: #352e20;
   --ok: #66a06b;
   --warn: #cea54b;
@@ -53,7 +53,6 @@
   --brand-lo: #8f681e;
   --brand-star: #cea54b;
   --shimmer-hi: var(--ink);
-  /* Claude 珊瑚橙暗色档：深底上提亮增暖，保证放射星芒醒目且不刺眼 */
   --claude-brand: #e0785a;
 }
 
@@ -61,16 +60,17 @@ html,
 body,
 #root {
   height: 100%;
+  min-height: 100%;
+  min-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  border: none;
+  outline: none;
   overflow-x: hidden;
-}
-
-/* html 根元素显式铺页面底色（与 theme-color 同值）：Chrome standalone 会拿
-   页面根背景与状态栏色比对，只靠 body 背景向 canvas 传播时根背景可能被读成
-   透明 → 判定「深状态栏 + 浅页面」而在状态栏下画一条 1dp 对比分隔线。 */
-html {
   background: var(--bg);
+  background-color: var(--bg);
+  -webkit-tap-highlight-color: transparent;
 }
-
 /* 浏览器边缘滑动兜底：滚到顶继续上滑不再触发整页下拉刷新（PWA 常见误触），
    滚动链也被截断 —— 内容区滚动只影响内容区。 */
 html,
@@ -79,6 +79,65 @@ body {
 }
 .session-scroll {
   overscroll-behavior: contain;
+}
+
+/* 极简轻量滚动条：超细宽度 + 半透明低对比度滑块，极低存在感，触屏滑动淡雅不抢视线 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 12%, transparent) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink) 24%, transparent);
+}
+
+*::-webkit-scrollbar-thumb:active {
+  background: color-mix(in srgb, var(--ink) 36%, transparent);
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* 静默滚动条 — 浮层/列表等区域用：平时隐形，容器悬停才浮现 */
+.scroll-quiet {
+  scrollbar-color: transparent transparent;
+}
+
+.scroll-quiet:hover {
+  scrollbar-color: color-mix(in srgb, var(--ink) 12%, transparent) transparent;
+}
+
+.scroll-quiet::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.scroll-quiet::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.scroll-quiet::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 9999px;
+}
+
+.scroll-quiet:hover::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
 }
 
 /* 横向滚动容器隐藏滚动条（仍可滑动） */
@@ -122,6 +181,21 @@ body {
   transform-box: fill-box;
   transform-origin: center;
   animation: brand-sparkle-pulse 1.2s ease-in-out infinite;
+}
+
+/* 引擎图标执行中星芒绕转轨道 */
+@keyframes engine-orbit-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.engine-orbit-ring {
+  transform-origin: 24px 24px;
+  animation: engine-orbit-rotate 3.2s linear infinite;
 }
 
 /* 等待操作黄问号呼吸（纯状态指示例外，非 loading） */
@@ -186,6 +260,42 @@ body {
 .md-body th {
   border: 1px solid var(--line);
   padding: 3px 7px;
+}
+
+/* Markdown 围栏代码块（MdCodeBlock.MdPre）— 头部语言标签 + 复制 + 折叠；
+   pre 覆盖上方 .md-body pre 的圆角/外边距，去掉顶部边框与头部无缝衔接。 */
+.md-code-block {
+  margin: 0.6em 0;
+}
+
+.md-code-block pre {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  padding: 10px 12px;
+}
+
+.md-code-block.can-collapse pre {
+  border-radius: 0;
+}
+
+.md-code-block pre code > .md-diff-add {
+  display: inline;
+  white-space: pre-wrap;
+  color: #30a46c;
+}
+
+.md-code-block pre code > .md-diff-del {
+  display: inline;
+  white-space: pre-wrap;
+  color: #e5484d;
+}
+
+.md-code-block pre code > .md-diff-hunk {
+  display: inline;
+  white-space: pre-wrap;
+  color: #6c7b95;
 }
 
 /* ===== 桌面同款进行态动效（拷贝自桌面 index.css，像素级对齐）===== */
@@ -320,22 +430,29 @@ body {
     opacity 240ms ease-out,
     background-color 150ms ease,
     border-color 150ms ease,
-    box-shadow 150ms ease;
+    box-shadow 200ms ease;
 }
 
-/* 拖拽期圆钮只做颜色过渡（缩放/透明度由手势逐帧直写） */
+/* 拖拽期圆钮过渡 */
 .swipe-disc {
   transition:
     background-color 150ms ease,
     border-color 150ms ease,
-    box-shadow 150ms ease;
+    box-shadow 200ms ease,
+    transform 150ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
-/* 越过提交阈值的「就绪」态：金色实心 + 外圈光晕（松手即归档的视觉承诺） */
-.disc-armed {
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 20%, transparent);
+/* 展开停留态：清晰的次级操作按钮 */
+.disc-open {
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
 }
 
+/* 贯穿长滑深拉准备态（Deep Armed）：金色实心 + 放大光晕 */
+.disc-deep-armed {
+  background: var(--accent) !important;
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 26%, transparent), 0 4px 14px rgba(0, 0, 0, 0.18) !important;
+}
 
 /* ===== EffortPicker 思考深度滑轨（拷贝桌面 index.css，样式逐像素对齐）===== */
 
@@ -951,4 +1068,28 @@ body {
 
 .history-loader-in {
   animation: history-loader-in 180ms ease-out;
+}
+
+
+/* ===== 回前台同步胶囊 =====
+   锁屏解锁/后台回前台后，顶部浮出「正在同步最新内容」；失败态可点击重试。
+   只用 opacity + translateY，不参与布局，不影响消息区滚动锚点。 */
+@keyframes sync-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.sync-pill-in {
+  animation: sync-pill-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sync-pill-out {
+  animation: sync-pill-in 160ms ease-in reverse both;
+  pointer-events: none;
 }

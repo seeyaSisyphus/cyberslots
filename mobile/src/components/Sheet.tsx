@@ -9,10 +9,11 @@
  * 键盘避让：卡片按 useKeyboardInset 抬 marginBottom——Android resizes-content 下 inset 恒 0
  * 零补偿；iOS 等无该声明的内核由 visualViewport 兜底，输入框与按钮完整落在键盘上方。
  */
-import type { ReactNode } from 'react';
+import { useRef, useState, type ReactNode, type TouchEvent } from 'react';
 
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
+import { haptics } from '../services/haptics';
 
 interface SheetProps {
   open: boolean;
@@ -26,16 +27,71 @@ interface SheetProps {
   cardClassName?: string;
 }
 
-export function Sheet({ open, onClose, children, dismissable = true, dock = false, cardClassName = '' }: SheetProps): JSX.Element | null {
+export function Sheet({
+  open,
+  onClose,
+  children,
+  dismissable = true,
+  dock = false,
+  cardClassName = '',
+}: SheetProps): JSX.Element | null {
   const { mounted, leaving } = useEnterLeave(open, 240);
   const kbInset = useKeyboardInset();
+  const [dragY, setDragY] = useState(0);
+  const startYRef = useRef(0);
+  const currentYRef = useRef(0);
+  const draggingRef = useRef(false);
+  const armedRef = useRef(false);
+
   if (!mounted) return null;
+
+  const onTouchStart = (e: TouchEvent<HTMLDivElement>): void => {
+    if (!dock || !dismissable) return;
+    const t = e.touches[0];
+    if (!t) return;
+    startYRef.current = t.clientY;
+    currentYRef.current = t.clientY;
+    draggingRef.current = true;
+    armedRef.current = false;
+  };
+
+  const onTouchMove = (e: TouchEvent<HTMLDivElement>): void => {
+    if (!draggingRef.current) return;
+    const t = e.touches[0];
+    if (!t) return;
+    currentYRef.current = t.clientY;
+    const dy = Math.max(0, currentYRef.current - startYRef.current);
+    // 橡皮筋阻尼
+    const dampened = dy > 0 ? Math.min(dy * 0.7, 240) : 0;
+    setDragY(dampened);
+
+    if (dampened > 75 && !armedRef.current) {
+      armedRef.current = true;
+      haptics.impact('light');
+    } else if (dampened <= 75 && armedRef.current) {
+      armedRef.current = false;
+    }
+  };
+
+  const onTouchEnd = (): void => {
+    if (!draggingRef.current) return;
+    draggingRef.current = false;
+    const dy = currentYRef.current - startYRef.current;
+    if (dy > 80 && dismissable) {
+      haptics.impact('medium');
+      onClose();
+    }
+    setDragY(0);
+    armedRef.current = false;
+  };
+
   const overlayCls = dock
-    ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/40'
-    : 'fixed inset-0 z-40 flex items-end justify-center bg-black/40 px-6 pb-10';
+    ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
+    : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
   const cardCls = dock
-    ? `flex max-h-[82vh] w-full max-w-md flex-col rounded-t-2xl ${cardClassName}`
-    : `w-full max-w-md rounded-2xl p-4 ${cardClassName}`;
+    ? `flex max-h-[82vh] w-full max-w-md flex-col rounded-t-[28px] shadow-2xl border-t border-white/10 ${cardClassName}`
+    : `w-full max-w-md rounded-[24px] p-4 shadow-2xl border border-white/10 ${cardClassName}`;
+
   return (
     <div
       className={`${overlayCls} ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
@@ -48,8 +104,13 @@ export function Sheet({ open, onClose, children, dismissable = true, dock = fals
           background: 'var(--bg)',
           marginBottom: kbInset || undefined,
           maxHeight: dock && kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
+          transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
+          transition: draggingRef.current ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
         }}
         onClick={(e) => e.stopPropagation()}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={onTouchEnd}
       >
         {children}
       </div>

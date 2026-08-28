@@ -78,27 +78,27 @@ export function FilePreviewView({ sessionId, path, refreshKey }: { sessionId: st
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2" style={{ borderColor: 'var(--line)' }}>
-        <FileIcon name={fileName} size={13} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium">{fileName}</span>
+      {/* 文件信息栏（无生硬底线，纯净排版） */}
+      <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
+        <FileIcon name={fileName} size={14} className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink">{fileName}</span>
         {gitBase?.status ? (
           <span
-            className="shrink-0 rounded px-1.5 py-px font-mono text-[10px] font-bold"
+            className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold"
             style={{ color: GIT_COLORS[gitBase.status] ?? 'var(--ink-faint)', background: 'var(--bg-active)' }}
           >
             {gitBase.status}
           </span>
         ) : null}
         {data?.size !== undefined && (
-          <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+          <span className="shrink-0 font-mono text-[11px] text-ink-faint">
             {formatFileSize(data.size)}
           </span>
         )}
         {MD_EXTS.has(data?.ext ?? '') && (
           <button
             onClick={() => setMode((m) => (m === 'preview' ? 'source' : 'preview'))}
-            className="shrink-0 rounded px-2 py-1 text-[11px]"
-            style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+            className="shrink-0 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
           >
             {mode === 'preview' ? '源码' : '预览'}
           </button>
@@ -106,7 +106,7 @@ export function FilePreviewView({ sessionId, path, refreshKey }: { sessionId: st
       </div>
 
       {data?.truncated && (
-        <div className="shrink-0 border-b px-3 py-1.5 text-[11px]" style={{ borderColor: 'var(--line)', color: 'var(--warn)' }}>
+        <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           文件超过 512KB，仅预览前 512KB（只读视图不会截断保存）。
         </div>
       )}

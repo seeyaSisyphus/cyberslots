@@ -1,6 +1,6 @@
-/** PairPage  扫码 / 粘贴配对或迁移码。
+/** PairPage — 扫码 / 粘贴配对或迁移码。
  *  jsQR + getUserMedia（HTTPS）；支持 cyberslots-pair:v1:<base64url>（桌面 QR）
- *  与 cyberslots-transfer:v1:<base64url>（已配对页签  独立 PWA 的一次性迁移票）。 */
+ *  与 cyberslots-transfer:v1:<base64url>（已配对页签 → 独立 PWA 的一次性迁移票）。 */
 
 import { useEffect, useRef, useState } from 'react';
 import jsQR from 'jsqr';
@@ -8,7 +8,8 @@ import jsQR from 'jsqr';
 import type { DeviceTransferCode, PairingOffer } from '../rpc/protocol';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
-
+import { useT } from '../i18n';
+import { BrandMark } from '../components/BrandMark';
 type PastedCode = { kind: 'pair'; offer: PairingOffer } | { kind: 'transfer'; transfer: DeviceTransferCode };
 
 function decodePayload(raw: string): unknown {
@@ -42,6 +43,7 @@ function parsePastedCode(raw: string): PastedCode | null {
 }
 
 export default function PairPage(): JSX.Element {
+  const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
   const onPaired = useRemoteStore((s) => s.onPaired);
   const setPairingTarget = useRemoteStore((s) => s.setPairingTarget);
@@ -50,7 +52,7 @@ export default function PairPage(): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [camOn, setCamOn] = useState(false);
-  const [storageInfo, setStorageInfo] = useState('存储检测中');
+  const [storageInfo, setStorageInfo] = useState('');
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -58,7 +60,7 @@ export default function PairPage(): JSX.Element {
 
   const stopCam = (): void => {
     cancelAnimationFrame(rafRef.current);
-    streamRef.current?.getTracks().forEach((t) => t.stop());
+    streamRef.current?.getTracks().forEach((trk) => trk.stop());
     streamRef.current = null;
     setCamOn(false);
   };
@@ -67,10 +69,9 @@ export default function PairPage(): JSX.Element {
 
   useEffect(() => {
     const local = ((): string => {
-      try { return window.localStorage.getItem('cyberlots-remote') ? '有' : '无'; } catch { return '不可用'; }
+      try { return window.localStorage.getItem('cyberlots-remote') ? '1' : '0'; } catch { return 'x'; }
     })();
-    const cookie = document.cookie.includes('cyberlots_remote_v1=') ? '有' : '无';
-    let idb = '检测中';
+    const cookie = document.cookie.includes('cyberlots_remote_v1=') ? '1' : '0';
     try {
       const open = window.indexedDB.open('cyberlots-remote');
       open.onsuccess = () => {
@@ -79,27 +80,26 @@ export default function PairPage(): JSX.Element {
           const tx = db.transaction('kv', 'readonly');
           const get = tx.objectStore('kv').get('cyberlots-remote');
           get.onsuccess = () => {
-            setStorageInfo(`存储 L:${local}  C:${cookie}  I:${get.result ? '有' : '无'}`);
+            setStorageInfo(`L:${local} C:${cookie} I:${get.result ? '1' : '0'}`);
             try { db.close(); } catch { /* ignore */ }
           };
-          get.onerror = () => setStorageInfo(`存储 L:${local}  C:${cookie}  I:无`);
+          get.onerror = () => setStorageInfo(`L:${local} C:${cookie} I:0`);
         } catch {
-          setStorageInfo(`存储 L:${local}  C:${cookie}  I:无`);
+          setStorageInfo(`L:${local} C:${cookie} I:0`);
         }
       };
-      open.onerror = () => setStorageInfo(`存储 L:${local}  C:${cookie}  I:无`);
+      open.onerror = () => setStorageInfo(`L:${local} C:${cookie} I:0`);
     } catch {
-      setStorageInfo(`存储 L:${local}  C:${cookie}  I:无`);
+      setStorageInfo(`L:${local} C:${cookie} I:0`);
     }
   }, []);
-
 
   const waitForRelay = async (): Promise<void> => {
     await new Promise<void>((resolve, reject) => {
       const started = Date.now();
       const tick = (): void => {
         if (client.isConnected()) return resolve();
-        if (Date.now() - started > 10_000) return reject(new Error('无法连接中继（host 可能离线）'));
+        if (Date.now() - started > 10_000) return reject(new Error('Relay connection timeout'));
         setTimeout(tick, 200);
       };
       tick();
@@ -109,8 +109,6 @@ export default function PairPage(): JSX.Element {
   const finishPair = async (res: { deviceToken?: string; deviceId: string; deviceName?: string; hostName: string; appVersion: string }): Promise<void> => {
     const name = deviceName.trim() || 'phone';
     onPaired(res.deviceToken!, res.deviceId, name, { hostName: res.hostName, appVersion: res.appVersion });
-    // 给 dualStorage 的 IndexedDB 写留出落盘时间；localStorage 不可靠的独立 PWA
-    // 场景下，用户配对后立刻杀进程也能留下 token。
     await new Promise((r) => setTimeout(r, 350));
     stopCam();
     location.hash = '#home';
@@ -129,29 +127,28 @@ export default function PairPage(): JSX.Element {
         await waitForRelay();
         finishPair(await client.pairWithTransfer(code.transfer.ticket, deviceName.trim() || 'phone'));
       }
-      showToast('已连接');
+      showToast(t('connConnected'));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      setError(msg.toLowerCase().includes('invalid') || msg.toLowerCase().includes('transfer') ? '配对码/迁移码无效或已过期，请重新生成' : msg);
+      setError(msg.toLowerCase().includes('invalid') || msg.toLowerCase().includes('transfer') ? t('pairFailed') : msg);
     } finally {
       setBusy(false);
     }
   };
 
-
   const pasteFromClipboard = async (): Promise<void> => {
     try {
       const text = await navigator.clipboard.readText();
       if (!text || !text.trim()) {
-        setError('剪贴板为空');
+        setError(t('failed'));
         return;
       }
       setPaste(text.trim());
       const parsed = parsePastedCode(text);
       if (parsed) void connect(parsed);
-      else setError('剪贴板内容不是有效的配对码或迁移码');
+      else setError(t('pairFailed'));
     } catch {
-      setError('无法读取剪贴板，请手动粘贴');
+      setError(t('failed'));
     }
   };
 
@@ -184,83 +181,107 @@ export default function PairPage(): JSX.Element {
       };
       rafRef.current = requestAnimationFrame(tick);
     } catch {
-      setError('相机不可用（需要 HTTPS 与权限）；可改用粘贴配对码');
+      setError(t('pairFailed'));
       setCamOn(false);
     }
   };
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-md flex-col px-6 py-8" style={{ color: 'var(--ink)' }}>
-      <h1 className="text-lg font-semibold">配对桌面</h1>
-      <p className="mt-1 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-        在桌面端「设置  工具  远程连接」生成二维码并扫描；从浏览器导入到桌面 PWA 请粘贴迁移码
-        <span className="mt-1 block text-[10px]" style={{ color: 'var(--ink-faint)' }}>构建 {__BUILD_AT__}  {storageInfo}</span>
-      </p>
+    <div className="mx-auto flex h-full w-full max-w-md flex-col overflow-y-auto bg-canvas px-6 py-10 text-ink">
+      {/* 顶部品牌区：无背景色块的纯净金色老虎机（苹果风极简设计感） */}
+      <div className="flex flex-col items-center text-center">
+        <BrandMark size={56} className="text-accent drop-shadow-xs" />
+        <h1 className="mt-3 text-[22px] font-bold tracking-tight">CyberSlots</h1>
+        <p className="mt-1 text-[13px] text-ink-faint">
+          {t('pairSubtitle')}
+          {storageInfo && <span className="mt-1 block font-mono text-[10px] text-ink-faint opacity-60">{storageInfo}</span>}
+        </p>
+      </div>
 
-      <div className="mt-5">
+      {/* 扫码卡片 */}
+      <div className="mt-8">
         {!camOn ? (
-          <button onClick={() => void startCam()} disabled={busy} className="w-full rounded-xl py-3 text-[14px] font-medium text-white" style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}>
-            扫描二维码
+          <button
+            onClick={() => void startCam()}
+            disabled={busy}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl py-3.5 text-[14.5px] font-semibold text-white shadow-md transition active:scale-[0.98]"
+            style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
+          >
+            <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+              <path d="M3 7V5a2 2 0 0 1 2-2h2" />
+              <path d="M17 3h2a2 2 0 0 1 2 2v2" />
+              <path d="M21 17v2a2 2 0 0 1-2 2h-2" />
+              <path d="M7 21H5a2 2 0 0 1-2-2v-2" />
+              <rect width="10" height="10" x="7" y="7" rx="1" />
+            </svg>
+            <span>{t('scanQr')}</span>
           </button>
         ) : (
-          <div className="relative overflow-hidden rounded-xl" style={{ background: '#000' }}>
+          <div className="relative overflow-hidden rounded-2xl bg-black shadow-lg">
             <video ref={videoRef} playsInline muted className="w-full" />
             <canvas ref={canvasRef} className="hidden" />
-            <button onClick={stopCam} className="absolute right-2 top-2 rounded-full bg-black/50 px-2 py-1 text-[11px] text-white">
-              关闭
+            <button onClick={stopCam} className="absolute right-3 top-3 rounded-full bg-black/60 px-3 py-1 text-[12px] font-medium text-white backdrop-blur-md">
+              {t('close')}
             </button>
           </div>
         )}
       </div>
 
-      <div className="my-4 flex items-center gap-3 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-        <span className="h-px flex-1" style={{ background: 'var(--line)' }} />
-        或粘贴配对码 / 迁移码
-        <span className="h-px flex-1" style={{ background: 'var(--line)' }} />
+      {/* 分界线 */}
+      <div className="my-6 flex items-center gap-3 text-[12px] font-medium text-ink-faint">
+        <span className="h-px flex-1 bg-line/80" />
+        <span>{t('pasteCode')}</span>
+        <span className="h-px flex-1 bg-line/80" />
       </div>
 
-      <textarea
-        value={paste}
-        onChange={(e) => setPaste(e.target.value)}
-        placeholder={'cyberslots-pair:v1:\ncyberslots-transfer:v1:'}
-        rows={4}
-        className="rounded-xl p-3 font-mono text-[11px] outline-none"
-        style={{ background: 'var(--bg-input)', border: '1px solid var(--line)', color: 'var(--ink)' }}
-      />
-
-      <button onClick={() => void pasteFromClipboard()} disabled={busy} className="mt-2 w-full rounded-xl py-2 text-[12.5px]" style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}>从剪贴板粘贴</button>
-
-      <label className="mt-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-        设备名称
-        <input
-          value={deviceName}
-          onChange={(e) => setDeviceName(e.target.value)}
-          className="mt-1 w-full rounded-xl px-3 py-2 text-[13px] outline-none"
-          style={{ background: 'var(--bg-input)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+      {/* 手动配对/粘贴区 */}
+      <div className="flex flex-col gap-3 rounded-2xl border border-line/60 bg-bg p-4 shadow-xs">
+        <textarea
+          value={paste}
+          onChange={(e) => setPaste(e.target.value)}
+          placeholder={'cyberslots-pair:v1:...\ncyberslots-transfer:v1:...'}
+          rows={3}
+          className="w-full rounded-xl border border-line/70 bg-bg-input p-3 font-mono text-[11.5px] text-ink outline-none transition focus:border-accent"
         />
-      </label>
 
-      {error && (
-        <div className="mt-3 rounded-lg px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>
-          {error}
-        </div>
-      )}
+        <button
+          onClick={() => void pasteFromClipboard()}
+          disabled={busy}
+          className="w-full rounded-xl border border-line/80 bg-bg-panel py-2.5 text-[13px] font-medium text-ink-soft shadow-xs transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+        >
+          {t('pasteCode')}
+        </button>
 
-      <button
-        disabled={busy || !paste.trim()}
-        onClick={() => {
-          const parsed = parsePastedCode(paste);
-          if (!parsed) {
-            setError('格式不正确：需要 cyberslots-pair:v1: 或 cyberslots-transfer:v1:');
-            return;
-          }
-          void connect(parsed);
-        }}
-        className="mt-4 w-full rounded-xl py-3 text-[14px] font-medium"
-        style={{ border: '1px solid var(--line)', opacity: busy || !paste.trim() ? 0.4 : 1 }}
-      >
-        连接
-      </button>
+        <label className="block text-[12px] font-medium text-ink-soft">
+          {t('deviceNameLabel')}
+          <input
+            value={deviceName}
+            onChange={(e) => setDeviceName(e.target.value)}
+            className="mt-1.5 w-full rounded-xl border border-line/70 bg-bg-input px-3 py-2 text-[13px] text-ink outline-none transition focus:border-accent"
+          />
+        </label>
+
+        {error && (
+          <div className="rounded-xl border border-err/20 bg-err/10 px-3 py-2 text-[12px] text-err">
+            {error}
+          </div>
+        )}
+
+        <button
+          disabled={busy || !paste.trim()}
+          onClick={() => {
+            const parsed = parsePastedCode(paste);
+            if (!parsed) {
+              setError(t('pairFailed'));
+              return;
+            }
+            void connect(parsed);
+          }}
+          className="w-full rounded-xl border border-line bg-bg-panel py-2.5 text-[13.5px] font-semibold text-ink shadow-xs transition hover:bg-bg-hover active:scale-[0.99] disabled:opacity-40"
+        >
+          {t('pairSubmit')}
+        </button>
+      </div>
     </div>
   );
 }

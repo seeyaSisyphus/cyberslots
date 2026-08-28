@@ -177,12 +177,11 @@ export function WorkspaceSheet({
                     setAmbiguous(null);
                     void apply({ ...(pendingRef.current ?? {}), workspaceId: w.id });
                   }}
-                  className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                  className="flex w-full items-center gap-2 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover"
                 >
                   <span className="text-[13px]">🗂</span>
-                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{w.name}</span>
-                  <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">{w.name}</span>
+                  <span className="shrink-0 text-[11px] text-ink-faint">
                     {w.folderCount} 目录
                   </span>
                 </button>
@@ -190,8 +189,7 @@ export function WorkspaceSheet({
             </div>
             <button
               onClick={() => setAmbiguous(null)}
-              className="mt-3 w-full rounded-lg py-2 text-[12px]"
-              style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
+              className="mt-3 w-full rounded-xl bg-bg-panel py-2.5 text-[12.5px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
             >
               取消
             </button>
@@ -208,19 +206,18 @@ export function WorkspaceSheet({
             <p className="mb-3 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
               信任后 AI 引擎将获得对该目录的读写授权（与桌面端信任确认等效）。
             </p>
-            <div className="flex gap-2">
+            <div className="flex gap-2.5">
               <button
                 onClick={() => setTrustAsk(null)}
-                className="flex-1 rounded-lg py-2 text-[12.5px]"
-                style={{ border: '1px solid var(--line)' }}
+                className="flex-1 rounded-xl bg-bg-panel py-2.5 text-[12.5px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
                 disabled={acting}
               >
                 取消
               </button>
               <button
                 onClick={() => void confirmTrust()}
-                className="flex-1 rounded-lg py-2 text-[12.5px] font-medium text-white"
-                style={{ background: 'var(--accent)', opacity: acting ? 0.5 : 1 }}
+                className="flex-1 rounded-xl bg-accent py-2.5 text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98] active:opacity-90"
+                style={{ opacity: acting ? 0.5 : 1 }}
                 disabled={acting}
               >
                 信任并继续
@@ -239,24 +236,24 @@ export function WorkspaceSheet({
                 {roots.map((r) => {
                   const isActive = normPath(r) === normPath(meta.cwd);
                   return (
-                    <div key={r} className="flex items-center gap-2 rounded-lg px-2.5 py-2" style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}>
+                    <div key={r} className="flex items-center gap-2.5 rounded-2xl bg-bg-panel p-3">
                       <span className="text-[13px]">📁</span>
                       <button className="min-w-0 flex-1 text-left" onClick={() => switchActive(r)} disabled={busy || acting} title={r}>
-                        <span className="block truncate text-[12.5px] font-medium">{baseName(r)}</span>
-                        <span className="block truncate text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                        <span className="block truncate text-[12.5px] font-medium text-ink">{baseName(r)}</span>
+                        <span className="block truncate text-[10px] text-ink-faint">
                           {isActive ? '当前工作目录' : r}
                         </span>
                       </button>
                       {isActive ? (
-                        <span className="shrink-0 rounded-full px-2 py-0.5 text-[10px]" style={{ background: 'var(--accent)', color: '#fff' }}>
+                        <span className="shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium" style={{ background: 'var(--accent)', color: '#fff' }}>
                           工作中
                         </span>
                       ) : (
                         <button
                           onClick={() => switchActive(r)}
                           disabled={busy || acting}
-                          className="shrink-0 rounded-lg px-2 py-1 text-[10.5px]"
-                          style={{ border: '1px solid var(--line)', opacity: busy || acting ? 0.4 : 1 }}
+                          className="shrink-0 rounded-lg bg-bg-hover px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95"
+                          style={{ opacity: busy || acting ? 0.4 : 1 }}
                           title="设为工作目录（相对路径基准）"
                         >
                           切换
@@ -265,8 +262,8 @@ export function WorkspaceSheet({
                       <button
                         onClick={() => removeRoot(r)}
                         disabled={busy || acting || roots.length <= 1}
-                        className="shrink-0 px-1 text-[13px]"
-                        style={{ color: 'var(--ink-faint)', opacity: busy || acting || roots.length <= 1 ? 0.35 : 1 }}
+                        className="shrink-0 p-1 text-[13px] text-ink-faint transition active:scale-90"
+                        style={{ opacity: busy || acting || roots.length <= 1 ? 0.35 : 1 }}
                         title={roots.length <= 1 ? '至少保留一个目录' : '从本会话移除'}
                       >
                         ✕

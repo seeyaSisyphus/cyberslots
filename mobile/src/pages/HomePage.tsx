@@ -25,24 +25,25 @@ import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useT, type MobileMsgKey } from '../i18n';
+import { haptics } from '../services/haptics';
 
-const TABS: Array<{ id: HomeTab; label: string }> = [
-  { id: 'sessions', label: '会话' },
-  { id: 'approvals', label: '审批' },
-  { id: 'notifications', label: '通知' },
-  { id: 'crons', label: '定时' },
-  { id: 'usage', label: '用量' },
+const TAB_KEYS: Array<{ id: HomeTab; key: MobileMsgKey }> = [
+  { id: 'sessions', key: 'tabSessions' },
+  { id: 'approvals', key: 'tabApprovals' },
+  { id: 'notifications', key: 'tabNotifications' },
+  { id: 'crons', key: 'tabCrons' },
+  { id: 'usage', key: 'tabUsage' },
 ];
-
 /** 会话列表排序键。updatedAt 为默认（与桌面侧栏一致）；标题/状态/未读为移动端常用快速整理。 */
 type SessionSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'status' | 'unread';
 
-const SORT_OPTIONS: Array<{ key: SessionSortKey; label: string }> = [
-  { key: 'updatedAt', label: '最近更新' },
-  { key: 'updatedAtAsc', label: '最早更新' },
-  { key: 'title', label: '标题 A-Z' },
-  { key: 'status', label: '进行中优先' },
-  { key: 'unread', label: '未读优先' },
+const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
+  { key: 'updatedAt', msgKey: 'sortRecent' },
+  { key: 'updatedAtAsc', msgKey: 'sortOldest' },
+  { key: 'title', msgKey: 'sortTitle' },
+  { key: 'status', msgKey: 'sortStatus' },
+  { key: 'unread', msgKey: 'sortUnread' },
 ];
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
@@ -52,7 +53,7 @@ const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
 function readStoredSort(): SessionSortKey {
   try {
     const v = localStorage.getItem(SORT_STORAGE_KEY);
-    return SORT_OPTIONS.some((o) => o.key === v) ? (v as SessionSortKey) : 'updatedAt';
+    return SORT_OPTION_KEYS.some((o) => o.key === v) ? (v as SessionSortKey) : 'updatedAt';
   } catch {
     return 'updatedAt';
   }
@@ -193,10 +194,29 @@ function createCacheFresh(): boolean {
 }
 
 export default function HomePage(): JSX.Element {
+  const t = useT();
   const [tab, setTab] = useState<HomeTab>(() => lastHomeTab);
   const listRef = useRef<HTMLDivElement>(null);
   const restoredRef = useRef(false);
   const initialTabRef = useRef(tab);
+  // Tab 滑动高亮胶囊：测量选中项位置，平滑过渡平移
+  const tabRefs = useRef<Record<HomeTab, HTMLButtonElement | null>>({} as Record<HomeTab, HTMLButtonElement | null>);
+  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  useLayoutEffect(() => {
+    const updatePill = (): void => {
+      const el = tabRefs.current[tab];
+      if (!el) return;
+      setPill((prev) => {
+        const next = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
+        return prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
+          ? prev
+          : next;
+      });
+    };
+    updatePill();
+    window.addEventListener('resize', updatePill);
+    return () => window.removeEventListener('resize', updatePill);
+  }, [tab]);
   const sessions = useRemoteStore((s) => s.sessions);
   const dispatching = useRemoteStore((s) => s.dispatching);
   const approvals = useRemoteStore((s) => s.approvals);
@@ -249,6 +269,9 @@ export default function HomePage(): JSX.Element {
   const handleHomeScroll = (): void => {
     const el = listRef.current;
     if (el) homeScrollByTab.set(tab, el.scrollTop);
+    if (useRemoteStore.getState().activeSwipeId) {
+      useRemoteStore.getState().setActiveSwipeId(null);
+    }
   };
   // ── 系统返回键拦截：首页任何弹层/抽屉/搜索打开时，back 只关弹层不离开首页 ──
   useBackIntercept(searchOpen, () => {
@@ -347,12 +370,13 @@ export default function HomePage(): JSX.Element {
   }, [loadCreateData]);
 
   const openCreate = (): void => {
+    haptics.impact('light');
     loadCreateData(); // 缓存新鲜零开销；过期静默刷新（旧值先显示）
     setTrustAsk(null);
     setShowCreate(true);
   };
-
   const switchTab = (id: HomeTab): void => {
+    haptics.selection();
     if (id !== tab) {
       triggerSlotPull();
       lastHomeTab = id;
@@ -364,8 +388,8 @@ export default function HomePage(): JSX.Element {
     setSortOpen(false);
     setQuery('');
   };
-
   const toggleSearch = (): void => {
+    haptics.impact('light');
     const opening = !searchOpen;
     setSearchOpen(opening);
     if (opening) setSortOpen(false);
@@ -373,13 +397,12 @@ export default function HomePage(): JSX.Element {
     // 等展开动画走出高度再聚焦，避免键盘把还在 0fr 的输入框顶飞
     if (opening) setTimeout(() => searchRef.current?.focus(), 180);
   };
-
   const toggleSort = (): void => {
+    haptics.impact('light');
     const opening = !sortOpen;
     setSortOpen(opening);
     if (opening) setSearchOpen(false);
   };
-
   const createSession = async (opts: { cwd?: string; workspaceId?: string }): Promise<void> => {
     if (!engineId || creating) return;
     setCreating(true);
@@ -392,6 +415,7 @@ export default function HomePage(): JSX.Element {
       void refreshSessions(); // 后台对账：拉全量列表/摘要，不阻塞跳转
       setShowCreate(false);
       setTrustAsk(null);
+      haptics.notification('success');
       location.hash = `#session/${r.sessionId}`;
     } catch (err) {
       if (err instanceof RpcError) {
@@ -458,103 +482,137 @@ export default function HomePage(): JSX.Element {
 
   return (
     <div className="flex h-full flex-col">
-      {/* 大标题行：固定常驻显示品牌 logo + CyberSlots 名字（全 tab 保持一致不随 tab 切换），
-          logo 尺寸与文字墨迹齐高；连接建立中播拉霸动效；搜索/排序收在会话 tab 内 */}
-      <div className="flex items-center px-4 pb-0.5 pt-3">
-        <div className="flex items-center gap-2" style={{ color: 'var(--ink)' }}>
-          {connWorking || pullingNonce > 0 ? (
-            <BrandHero key={`hero-${pullingNonce}`} size={36} className="shrink-0 self-center" />
-          ) : (
-            <BrandMark key="mark" size={36} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
-          )}
-          <span className="text-[21px] font-semibold leading-[30px]">CyberSlots</span>
+      {/* 顶部 Header：大标题行 + Tab 条（20px 高通透毛玻璃 + 不画底部分隔线） */}
+      <div
+        className="shrink-0 select-none"
+        style={{
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(20px)',
+          WebkitBackdropFilter: 'blur(20px)',
+        }}
+      >
+        <div className="flex items-center px-4 pb-0.5 pt-3">
+          <div className="flex items-center gap-2" style={{ color: 'var(--ink)' }}>
+            {connWorking || pullingNonce > 0 ? (
+              <BrandHero key={`hero-${pullingNonce}`} size={36} className="shrink-0 self-center" />
+            ) : (
+              <BrandMark key="mark" size={36} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
+            )}
+            <span className="text-[21px] font-semibold leading-[30px]">CyberSlots</span>
+          </div>
         </div>
-      </div>
 
-
-
-
-      {/* Tab 条 */}
-      <div className="flex gap-1 px-4 py-2" style={{ borderBottom: '1px solid var(--line)' }}>
-        {TABS.map((tb) => (
-          <button
-            key={tb.id}
-            onClick={() => switchTab(tb.id)}
-            className="flex-1 rounded-lg py-1.5 text-[12.5px] font-medium transition"
+        {/* Tab 栏：内嵌分段式底槽（Segmented Track） + 滑动高亮胶囊动效 */}
+        <div className="px-4 pb-2 pt-1.5">
+          <div
+            className="relative flex items-center gap-0.5 rounded-xl p-1"
             style={{
-              background: tab === tb.id ? 'var(--bg-active)' : 'transparent',
-              color: tab === tb.id ? 'var(--ink)' : 'var(--ink-faint)',
+              background: 'color-mix(in srgb, var(--bg-panel) 82%, var(--bg))',
+              border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
             }}
           >
-            {tb.label}
-            {tb.id === 'approvals' && approvals.length > 0 && (
-              <span className="ml-1 rounded-full px-1.5 py-0.5 text-[10px] text-white" style={{ background: 'var(--err)' }}>
-                {approvals.length}
-              </span>
+            {/* 滑动高亮胶囊：跟随选中项平移，替代逐按钮背景的瞬移切换 */}
+            {pill && (
+              <div
+                className="pointer-events-none absolute rounded-lg transition-all duration-200 ease-out"
+                style={{
+                  left: pill.left,
+                  top: pill.top,
+                  width: pill.width,
+                  height: pill.height,
+                  background: 'var(--bg-active)',
+                  boxShadow: '0 1px 3px rgba(0, 0, 0, 0.16)',
+                }}
+              />
             )}
-            {tb.id === 'notifications' && notifications.some((n) => !n.read) && (
-              <span className="ml-1 inline-block h-1.5 w-1.5 rounded-full align-middle" style={{ background: 'var(--accent)' }} />
-            )}
-          </button>
-        ))}
-      </div>
 
-{/* 搜索展开区：只在会话 tab 内展开，优雅通栏输入框 + 清空/取消 + 平滑高度动画 */}
-{tab === 'sessions' && (
-  <div className={`collapsible ${searchOpen ? 'open' : ''}`}>
-    <div>
-      <div className="flex items-center gap-2 px-4 pb-2 pt-2.5">
-        <div
-          className="flex flex-1 items-center gap-2 rounded-xl px-3 py-2"
-          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
-        >
-          <span style={{ color: 'var(--ink-faint)' }}>
-            <Ic name="search" size={14} />
-          </span>
-          <input
-            ref={searchRef}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索会话标题…"
-            className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
-            style={{ color: 'var(--ink)' }}
-          />
-          {query && (
-            <button
-              onClick={() => {
-                setQuery('');
-                searchRef.current?.focus();
-              }}
-              className="flex h-4 w-4 items-center justify-center rounded-full text-white active:scale-95"
-              style={{ background: 'var(--ink-faint)' }}
-              aria-label="清空"
-            >
-              <Ic name="x" size={10} />
-            </button>
-          )}
+            {TAB_KEYS.map((tb) => {
+              const active = tab === tb.id;
+              const label = t(tb.key);
+              return (
+                <button
+                  key={tb.id}
+                  ref={(el) => {
+                    tabRefs.current[tb.id] = el;
+                  }}
+                  onClick={() => switchTab(tb.id)}
+                  className="relative z-10 flex flex-1 items-center justify-center gap-0.5 rounded-lg py-1.5 text-[12px] font-medium tracking-tight transition-colors duration-150 active:scale-[0.97]"
+                  style={{
+                    background: 'transparent',
+                    color: active ? 'var(--ink)' : 'var(--ink-faint)',
+                  }}
+                >
+                  <span className="truncate">{label}</span>
+                  {tb.id === 'approvals' && approvals.length > 0 && (
+                    <span className="rounded-full px-1.5 py-0.2 text-[10px] font-semibold text-white" style={{ background: 'var(--err)' }}>
+                      {approvals.length}
+                    </span>
+                  )}
+                  {tb.id === 'notifications' && notifications.some((n) => !n.read) && (
+                    <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
-        <button
-          onClick={() => {
-            setSearchOpen(false);
-            setQuery('');
-          }}
-          className="shrink-0 px-1 text-[13px] active:opacity-70"
-          style={{ color: 'var(--ink-soft)' }}
-        >
-          取消
-        </button>
-      </div>
-    </div>
-  </div>
-)}
 
+        {/* 搜索展开区：只在会话 tab 内展开，优雅通栏输入框 + 清空/取消 + 平滑高度动画 */}
+        {tab === 'sessions' && (
+          <div className={`collapsible ${searchOpen ? 'open' : ''}`}>
+            <div>
+              <div className="flex items-center gap-2 px-4 pb-2 pt-1">
+                <div
+                  className="flex flex-1 items-center gap-2 rounded-xl px-3 py-2"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                >
+                  <span style={{ color: 'var(--ink-faint)' }}>
+                    <Ic name="search" size={14} />
+                  </span>
+                  <input
+                    ref={searchRef}
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={t('searchPlaceholder')}
+                    className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+                    style={{ color: 'var(--ink)' }}
+                  />
+                  {query && (
+                    <button
+                      onClick={() => {
+                        setQuery('');
+                        searchRef.current?.focus();
+                      }}
+                      className="flex h-4 w-4 items-center justify-center rounded-full text-white active:scale-95"
+                      style={{ background: 'var(--ink-faint)' }}
+                      aria-label="清空"
+                    >
+                      <Ic name="x" size={10} />
+                    </button>
+                  )}
+                </div>
+                <button
+                  onClick={() => {
+                    setSearchOpen(false);
+                    setQuery('');
+                  }}
+                  className="shrink-0 px-1 text-[13px] active:opacity-70"
+                  style={{ color: 'var(--ink-soft)' }}
+                >
+                  {t('cancel')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
 {/* 内容区：key=tab 重挂播 view-enter（轻微上浮淡入）；手动切 tab 滚动位置
     随分区重置，但离开首页再回来会恢复离开前的 tab 与滚动位置 */}
       <div
         key={tab}
         ref={listRef}
         onScroll={handleHomeScroll}
-        className={`view-enter min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 pb-24 ${tab === 'sessions' && !sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
+        className={`view-enter min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 pb-32 ${tab === 'sessions' && !sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
       >
         {tab === 'sessions' &&
           (!sessionsLoaded ? (
@@ -568,7 +626,7 @@ export default function HomePage(): JSX.Element {
               </span>
             </div>
           ) : filtered.length === 0 ? (
-            <Empty text={q ? '无匹配会话' : '暂无会话'} />
+            <Empty text={q ? t('noSessionsFound') : t('noSessions')} />
           ) : groupByProject ? (
             <div className="space-y-3">
               {groups.map((g) => (
@@ -609,7 +667,7 @@ export default function HomePage(): JSX.Element {
 
         {tab === 'approvals' &&
           (approvals.length === 0 ? (
-            <Empty text="没有等待处理的审批" />
+            <Empty text={t('noApprovals')} />
           ) : (
             [...approvals]
               .sort((a, b) => a.createdAt - b.createdAt)
@@ -622,18 +680,18 @@ export default function HomePage(): JSX.Element {
           <>
             {notifications.some((n) => n.read) && (
               <div className="flex justify-end">
-                <button onClick={() => void markAllRead()} className="rounded-lg px-2 py-1 text-[11px]" style={{ border: '1px solid var(--line)' }}>
-                  全部已读
+                <button onClick={() => void markAllRead()} className="rounded-lg border border-line px-2 py-1 text-[11px] text-ink-soft hover:bg-bg-hover">
+                  {t('markAsRead')}
                 </button>
               </div>
             )}
-            {notifications.length === 0 ? <Empty text="暂无通知" /> : notifications.map((n) => <NotificationCard key={n.id} item={n} />)}
+            {notifications.length === 0 ? <Empty text={t('noNotifications')} /> : notifications.map((n) => <NotificationCard key={n.id} item={n} />)}
           </>
         )}
 
         {tab === 'crons' && (
           <>
-            {crons.length === 0 ? <Empty text="暂无定时任务" /> : crons.map((t) => <CronCard key={t.id} task={t} />)}
+            {crons.length === 0 ? <Empty text={t('noCrons')} /> : crons.map((t) => <CronCard key={t.id} task={t} />)}
             <div className="flex gap-2 pt-1">
               <button
                 onClick={() => {
@@ -643,7 +701,7 @@ export default function HomePage(): JSX.Element {
                 className="flex flex-1 items-center justify-center gap-1 rounded-xl border border-dashed py-2.5 text-[12px]"
                 style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
               >
-                ＋ 新建定时任务
+                ＋ {t('createCron')}
               </button>
               <button
                 onClick={() => {
@@ -665,7 +723,7 @@ export default function HomePage(): JSX.Element {
 {/* 首页会话浮动中控坞：搜索 + 筛选 + ✦新建对话，一体式磨砂玻璃胶囊 */}
 {fab.mounted && (
   <div
-    className={`fixed bottom-14 right-4 z-30 flex items-center rounded-full p-1 transition-transform duration-150 ${fab.leaving ? 'fab-out' : 'fab-in'}`}
+    className={`fixed bottom-[84px] right-4 z-30 flex items-center rounded-full p-1 transition-transform duration-150 ${fab.leaving ? 'fab-out' : 'fab-in'}`}
     style={{
       background: 'color-mix(in srgb, var(--bg-panel) 92%, transparent)',
       backdropFilter: 'blur(12px)',
@@ -740,10 +798,10 @@ export default function HomePage(): JSX.Element {
       {/* 排序/筛选弹层：点击右侧筛选图标弹出，复用桌面 FilterMenu 的轻量交互 */}
       <Sheet open={sortOpen} onClose={() => setSortOpen(false)}>
         <div className="mb-2 text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-          排序与视图
+          {t('sortAndView')}
         </div>
         <div className="space-y-0.5">
-          {SORT_OPTIONS.map((opt) => {
+          {SORT_OPTION_KEYS.map((opt) => {
             const active = opt.key === sortKey;
             return (
               <button
@@ -752,7 +810,7 @@ export default function HomePage(): JSX.Element {
                 className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left text-[12.5px]"
                 style={{ background: active ? 'var(--accent-soft)' : 'transparent', color: active ? 'var(--accent)' : 'var(--ink)' }}
               >
-                <span className="min-w-0 flex-1">{opt.label}</span>
+                <span className="min-w-0 flex-1">{t(opt.msgKey)}</span>
                 {active && <Ic name="check" size={14} />}
               </button>
             );
@@ -789,7 +847,7 @@ export default function HomePage(): JSX.Element {
       {/* 新建对话（同桌面 NewSessionView：引擎分段选择器 → Chat/Project 卡 + 已有列表）——
           Sheet dock 贴底抽屉：遮罩淡入 + 整程滑入，关闭反向播放完才卸载 */}
       <Sheet open={showCreate} onClose={() => setShowCreate(false)} dock>
-        <div className="px-4 pb-2 pt-3 text-[13px] font-medium">新建对话</div>
+        <div className="px-4 pb-2 pt-3 text-[13px] font-medium">{t('newChat')}</div>
         {/* 引擎选择：桌面同款分段选择器（滑动高亮胶囊；未安装置灰可见不可选）。
             列表未到时占位提示（挂载已预取，正常点开即在），不再空壳突现。 */}
         <div className="px-4 pb-3">
@@ -907,7 +965,7 @@ export default function HomePage(): JSX.Element {
                   className="flex-1 rounded-lg py-1.5 text-[12px]"
                   style={{ border: '1px solid var(--line)' }}
                 >
-                  取消
+                  {t('cancel')}
                 </button>
                 <button
                   onClick={() => void confirmTrustCreate()}
@@ -915,7 +973,7 @@ export default function HomePage(): JSX.Element {
                   className="flex-1 rounded-lg py-1.5 text-[12px] font-medium text-white"
                   style={{ background: 'var(--accent)', opacity: creating ? 0.5 : 1 }}
                 >
-                  信任并创建
+                  {t('confirm')}
                 </button>
               </div>
             </div>

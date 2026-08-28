@@ -1,12 +1,11 @@
 import type { SessionStatus } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 
-/** StatusBadge — SSOT 映射同桌面（规格 §5.4）：
- *  running/starting = BrandSpinner；awaiting = 黄问号呼吸；interrupted = 琥珀点；
- *  error = 红点；idle/closed = 不显示（桌面侧栏对空闲行只给相对时间、无指示点，
- *  手机端同口径 —— 异常态才值得占视觉位）。 */
+/** StatusBadge — 异常状态指示徽章（SSOT 映射同桌面规格 §5.4）：
+ *  awaiting = 黄问号呼吸；interrupted = 琥珀点；error = 红点；
+ *  running/starting = 由左侧引擎图标外圈星芒公转轨道表达，标题行不放冗余 spinner；
+ *  idle/closed = 不显示（仅异常态占视觉位）。 */
 export function StatusBadge({ status, interrupted }: { status: SessionStatus; interrupted?: boolean }): JSX.Element | null {
-  if (status === 'running' || status === 'starting') return <BrandSpinner size={12} />;
   if (status === 'awaiting')
     return (
       <svg width="13" height="13" viewBox="0 0 24 24" className="breathe shrink-0 self-center" fill="none" stroke="var(--warn)" strokeWidth="2.4" strokeLinecap="round">

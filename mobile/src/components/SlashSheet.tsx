@@ -11,8 +11,8 @@ import { useEffect, useMemo, useState } from 'react';
 
 import type { RemoteSlashItem } from '../rpc/protocol';
 import { client } from '../store/remoteStore';
+import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
-
 interface Props {
   sessionId: string;
   /** 斜线后的查询串（不含 /）；null = 未触发。 */
@@ -43,24 +43,25 @@ function filterItems(items: RemoteSlashItem[], q: string): RemoteSlashItem[] {
     ...hit.filter((i) => i.kind === 'builtin'),
   ];
 }
-
-const KIND_LABELS: Record<RemoteSlashItem['kind'], string> = {
-  command: '命令',
-  skill: '技能',
-  builtin: '引擎命令',
+const SCOPE_BORDER: Record<RemoteSlashItem['scope'], string> = {
+  global: 'border-[var(--line)] text-[var(--ink-faint)]',
+  project: 'border-[var(--accent)]/40 text-[var(--accent)]',
 };
-
-const SCOPE_LABELS: Record<RemoteSlashItem['scope'], { label: string; cls: string }> = {
-  global: { label: '全局', cls: 'border-[var(--line)] text-[var(--ink-faint)]' },
-  project: { label: '项目', cls: 'border-[var(--accent)]/40 text-[var(--accent)]' },
-};
-
-function badgeOf(item: RemoteSlashItem): { label: string; cls: string } {
-  if (item.kind === 'builtin') return { label: '引擎', cls: 'border-[var(--info)]/40 text-[var(--info)]' };
-  return SCOPE_LABELS[item.scope];
-}
 
 export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Props): JSX.Element | null {
+  const t = useT();
+
+  const kindLabels: Record<RemoteSlashItem['kind'], string> = {
+    command: t('slashKindCommand'),
+    skill: t('slashKindSkill'),
+    builtin: t('slashKindBuiltin'),
+  };
+
+  const badgeOf = (item: RemoteSlashItem): { label: string; cls: string } => {
+    if (item.kind === 'builtin') return { label: t('slashScopeEngine'), cls: 'border-[var(--info)]/40 text-[var(--info)]' };
+    const label = item.scope === 'global' ? t('slashScopeGlobal') : t('slashScopeProject');
+    return { label, cls: SCOPE_BORDER[item.scope] };
+  };
   const [items, setItems] = useState<RemoteSlashItem[]>([]);
   const [loading, setLoading] = useState(false);
 
@@ -97,17 +98,17 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
           (starting ? (
             <div className="flex items-center gap-2 px-3 py-2.5 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
               <BrandSpinner size={12} />
-              <span>引擎启动中，命令清单加载中…</span>
+              <span>{t('slashEngineStarting')}</span>
             </div>
           ) : (
             <div className="px-3 py-2 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-              没有匹配的命令或技能
+              {t('slashNoMatches')}
             </div>
           ))}
         {loading && matches.length === 0 && !empty && (
           <div className="flex items-center gap-2 px-3 py-2.5 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={12} />
-            <span>加载中…</span>
+            <span>{t('loading')}</span>
           </div>
         )}
         {matches.map((item) => {
@@ -118,7 +119,7 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
             <div key={`${item.kind}:${item.name}`}>
               {showHeader && (
                 <div className="px-3 pb-0.5 pt-1.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
-                  {KIND_LABELS[item.kind]}
+                  {kindLabels[item.kind]}
                 </div>
               )}
               <button
@@ -150,7 +151,7 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
         className="border-t px-3 py-1 text-[10.5px]"
         style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
       >
-        {starting && matches.length === 0 ? '发送即排队，引擎就绪后自动执行 · 上滑关闭' : '点击插入 · 上滑关闭'}
+        {starting && matches.length === 0 ? t('slashBottomHintStarting') : t('slashBottomHint')}
       </div>
     </div>
   );

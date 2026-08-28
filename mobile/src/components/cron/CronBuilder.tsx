@@ -1,7 +1,5 @@
 /**
- * CronBuilder — 手机端定时任务「可视化 cron」配置器（桌面 CronBuilder 的移动端同构）。
- * 预设 chips（每天/工作日/每周/每月/每小时/每N分钟）+ 多时间点编辑 + 高级手写 cron。
- * 时间输入使用系统原生 time（移动端体验优先），其余布局/配色对齐桌面面板。
+ * CronBuilder — 手机端定时任务「可视化 cron」配置器
  */
 import { useMemo, useState } from 'react';
 import { CalendarClock, ChevronDown, Plus, X } from 'lucide-react';
@@ -15,19 +13,25 @@ import {
   type ScheduleBuilderState,
   type SchedulePreset,
 } from './cronFmt';
+import { useT, useI18nStore } from '../../i18n';
 
-const PRESETS: Array<{ id: SchedulePreset; label: string }> = [
-  { id: 'daily', label: '每天' },
-  { id: 'weekday', label: '工作日' },
-  { id: 'weekly', label: '每周' },
-  { id: 'monthly', label: '每月' },
-  { id: 'hourly', label: '每小时' },
-  { id: 'interval', label: '每N分钟' },
-];
+const PRESET_LABELS: Record<SchedulePreset, { zh: string; en: string }> = {
+  daily: { zh: '每天', en: 'Daily' },
+  weekday: { zh: '工作日', en: 'Weekdays' },
+  weekly: { zh: '每周', en: 'Weekly' },
+  monthly: { zh: '每月', en: 'Monthly' },
+  hourly: { zh: '每小时', en: 'Hourly' },
+  interval: { zh: '每N分钟', en: 'Every N min' },
+  custom: { zh: '自定义', en: 'Custom' },
+};
 
-const WD = ['日', '一', '二', '三', '四', '五', '六'];
+const WD_ZH = ['日', '一', '二', '三', '四', '五', '六'];
+const WD_EN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
 export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (crons: string[]) => void }): JSX.Element {
+  const t = useT();
+  const locale = useI18nStore((s) => s.locale);
+  const isZh = locale === 'zh';
   const init = (): ScheduleBuilderState => parseCronsToState(crons);
   const [state, setState] = useState<ScheduleBuilderState>(init);
   const [rawTab, setRawTab] = useState<boolean>(() => init().preset === 'custom');
@@ -44,7 +48,7 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
     setRawTab(s.preset === 'custom');
   };
 
-  const scheduleText = useMemo(() => describeState(rawTab ? { ...state, preset: 'custom', customRaw: crons.join('\n') } : state, 'zh'), [crons, rawTab, state]);
+  const scheduleText = useMemo(() => describeState(rawTab ? { ...state, preset: 'custom', customRaw: crons.join('\n') } : state, isZh ? 'zh' : 'en'), [crons, rawTab, state, isZh]);
   const allOk = useMemo(() => {
     const lines = (rawTab ? crons : cronsFromState(state)).map((c) => c.trim()).filter(Boolean);
     return lines.length > 0 && lines.every(validateCronExpr);
@@ -70,8 +74,10 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
     patch({ times: next.length ? next : ['09:00'] });
   };
 
+  const presetsList: SchedulePreset[] = ['daily', 'weekday', 'weekly', 'monthly', 'hourly', 'interval'];
+
   return (
-    <div className="space-y-2 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+    <div className="space-y-2.5 rounded-xl border border-line bg-bg p-3 shadow-sm">
       {rawTab ? (
         <div className="space-y-2">
           <textarea
@@ -79,79 +85,77 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
             onChange={(e) => onChange(e.target.value.split(/\r?\n/))}
             rows={Math.max(2, Math.min(6, crons.length))}
             spellCheck={false}
-            placeholder={'分 时 日 月 周（一行一条，例如 0 9 * * *）'}
-            className="w-full resize-y rounded-lg border px-2.5 py-2 font-mono text-[12px] outline-none"
-            style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            placeholder={isZh ? '分 时 日 月 周（例如 0 9 * * *）' : 'min hour day month weekday (e.g. 0 9 * * *)'}
+            className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-2 font-mono text-[12px] text-ink outline-none"
           />
           <div className="flex items-center gap-2">
-            <span className={`text-[11px] ${allOk ? 'text-ok' : 'text-err'}`}>{allOk ? '表达式合法' : '表达式有误'}</span>
+            <span className={`text-[11px] font-medium ${allOk ? 'text-ok' : 'text-err'}`}>
+              {allOk ? (isZh ? '表达式合法' : 'Valid Expression') : (isZh ? '表达式有误' : 'Invalid Expression')}
+            </span>
             <button
               onClick={backToVisual}
-              className="ml-auto rounded-lg border px-2 py-1 text-[11px]"
-              style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
+              className="ml-auto rounded-lg border border-line px-2 py-1 text-[11px] text-ink-soft hover:bg-bg-hover"
             >
-              可视化
+              {isZh ? '可视化配置' : 'Visual Builder'}
             </button>
           </div>
         </div>
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-1">
-            {PRESETS.map(({ id, label }) => (
+            {presetsList.map((id) => (
               <button
                 key={id}
                 onClick={() => patch({ preset: id })}
-                className="rounded-lg px-2.5 py-1 text-[12px] transition"
+                className="rounded-lg px-2.5 py-1 text-[12px] transition active:scale-95"
                 style={{
-                  background: state.preset === id ? 'var(--accent-soft)' : 'var(--bg-active)',
+                  background: state.preset === id ? 'var(--accent-soft)' : 'var(--bg-panel)',
                   color: state.preset === id ? 'var(--accent)' : 'var(--ink-soft)',
+                  fontWeight: state.preset === id ? 500 : 400,
                 }}
               >
-                {label}
+                {PRESET_LABELS[id][isZh ? 'zh' : 'en']}
               </button>
             ))}
             <button
               onClick={() => setRawTab(true)}
-              className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-[11px]"
-              style={{ color: 'var(--ink-faint)' }}
+              className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-ink-faint hover:text-ink-soft"
             >
-              <code className="font-mono">高级</code>
+              <code className="font-mono">{isZh ? '高级' : 'Raw'}</code>
               <ChevronDown size={11} className="-rotate-90 self-center" />
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-1">
             {(state.preset === 'daily' || state.preset === 'weekday' || state.preset === 'weekly' || state.preset === 'monthly') && (
               <>
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="mr-1 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                    时间
+                  <span className="mr-1 text-[12px] text-ink-faint">
+                    {isZh ? '时间' : 'Time'}
                   </span>
                   {state.times.map((tm, i) => (
-                    <span key={`${tm}-${i}`} className="flex items-center gap-0.5 rounded-md border" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
+                    <span key={`${tm}-${i}`} className="flex items-center gap-0.5 rounded-md border border-line bg-bg-input shadow-xs">
                       <input
                         type="time"
                         value={tm}
                         onChange={(e) => updateTime(i, e.target.value)}
-                        className="w-[74px] bg-transparent px-1.5 py-0.5 font-mono text-[12px] outline-none"
-                        style={{ color: 'var(--ink)' }}
+                        className="w-[92px] bg-transparent px-1.5 py-0.5 font-mono text-[12px] text-ink outline-none"
                       />
-                      <button onClick={() => removeTime(tm)} className="rounded p-0.5 pr-1" style={{ color: 'var(--ink-faint)' }}>
+                      <button onClick={() => removeTime(tm)} className="rounded p-0.5 pr-1 text-ink-faint hover:text-err">
                         <X size={10} />
                       </button>
                     </span>
                   ))}
                   <button
                     onClick={addTime}
-                    className="flex items-center gap-1 rounded-md border border-dashed px-1.5 py-0.5 text-[11.5px]"
-                    style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
+                    className="flex items-center gap-1 rounded-md border border-dashed border-line px-1.5 py-0.5 text-[11.5px] text-ink-faint hover:text-ink-soft"
                   >
-                    <Plus size={10} /> 添加
+                    <Plus size={10} /> {isZh ? '添加' : 'Add'}
                   </button>
                 </div>
                 {state.preset === 'weekly' && (
-                  <div className="flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                    <span>星期</span>
+                  <div className="flex items-center gap-1.5 text-[12px] text-ink-faint">
+                    <span>{isZh ? '星期' : 'Day'}</span>
                     <div className="flex flex-wrap gap-1">
                       {[0, 1, 2, 3, 4, 5, 6].map((d) => {
                         const on = state.weekdays.includes(d);
@@ -159,13 +163,13 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
                           <button
                             key={d}
                             onClick={() => toggleWeekday(d)}
-                            className="h-6 w-6 rounded-md text-[11px] transition"
+                            className="h-6 w-6 rounded-md text-[11px] font-medium transition active:scale-95"
                             style={{
-                              background: on ? 'var(--accent)' : 'var(--bg-active)',
+                              background: on ? 'var(--accent)' : 'var(--bg-panel)',
                               color: on ? '#fff' : 'var(--ink-soft)',
                             }}
                           >
-                            {WD[d]}
+                            {isZh ? WD_ZH[d] : WD_EN[d]}
                           </button>
                         );
                       })}
@@ -173,57 +177,54 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
                   </div>
                 )}
                 {state.preset === 'monthly' && (
-                  <label className="flex items-baseline gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                    <span>每月</span>
+                  <label className="flex items-baseline gap-2 text-[12px] text-ink-faint">
+                    <span>{isZh ? '每月' : 'Day'}</span>
                     <input
                       type="number"
                       min={1}
                       max={31}
                       value={state.dayOfMonth}
                       onChange={(e) => patch({ dayOfMonth: Number(e.target.value) })}
-                      className="h-6 w-14 rounded-md border px-1 text-center font-mono text-[12px] outline-none"
-                      style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+                      className="h-6 w-14 rounded-md border border-line bg-bg-input px-1 text-center font-mono text-[12px] text-ink outline-none"
                     />
-                    <span>日</span>
+                    <span>{isZh ? '日' : 'of month'}</span>
                   </label>
                 )}
               </>
             )}
             {state.preset === 'hourly' && (
-              <label className="flex items-baseline gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                <span>每小时第</span>
+              <label className="flex items-baseline gap-2 text-[12px] text-ink-faint">
+                <span>{isZh ? '每小时第' : 'Minute'}</span>
                 <input
                   type="number"
                   min={0}
                   max={59}
                   value={state.minuteOfHour}
                   onChange={(e) => patch({ minuteOfHour: Number(e.target.value) })}
-                  className="h-6 w-14 rounded-md border px-1 text-center font-mono text-[12px] outline-none"
-                  style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+                  className="h-6 w-14 rounded-md border border-line bg-bg-input px-1 text-center font-mono text-[12px] text-ink outline-none"
                 />
-                <span>分</span>
+                <span>{isZh ? '分' : 'past hour'}</span>
               </label>
             )}
             {state.preset === 'interval' && (
-              <label className="flex items-baseline gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                <span>每</span>
+              <label className="flex items-baseline gap-2 text-[12px] text-ink-faint">
+                <span>{isZh ? '每' : 'Every'}</span>
                 <input
                   type="number"
                   min={1}
                   max={59}
                   value={state.intervalMin}
                   onChange={(e) => patch({ intervalMin: Number(e.target.value) })}
-                  className="h-6 w-14 rounded-md border px-1 text-center font-mono text-[12px] outline-none"
-                  style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+                  className="h-6 w-14 rounded-md border border-line bg-bg-input px-1 text-center font-mono text-[12px] text-ink outline-none"
                 />
-                <span>分钟</span>
+                <span>{isZh ? '分钟' : 'minutes'}</span>
               </label>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg px-2.5 py-1.5 text-[11.5px]" style={{ background: 'var(--bg-active)' }}>
-            <span className="flex items-center gap-1.5" style={{ color: 'var(--ink)' }}>
-              <CalendarClock size={12} className="self-center" style={{ color: 'var(--ink-faint)' }} />
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-bg-panel px-2.5 py-1.5 text-[11.5px]">
+            <span className="flex items-center gap-1.5 text-ink">
+              <CalendarClock size={12} className="self-center text-ink-faint" />
               {scheduleText}
             </span>
           </div>

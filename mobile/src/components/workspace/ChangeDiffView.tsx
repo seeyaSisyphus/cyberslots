@@ -88,8 +88,9 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2" style={{ borderColor: 'var(--line)' }}>
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] font-medium">{path.split(/[\\/]/).pop() ?? path}</span>
+      {/* 头部信息（无生硬底线，纯净排版） */}
+      <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
+        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink">{path.split(/[\\/]/).pop() ?? path}</span>
         <span className="shrink-0 font-mono text-[11px]" style={{ color: 'var(--ok)' }}>
           +{adds}
         </span>
@@ -98,7 +99,7 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
         </span>
       </div>
       {data?.truncated && (
-        <div className="shrink-0 border-b px-3 py-1.5 text-[11px]" style={{ borderColor: 'var(--line)', color: 'var(--warn)' }}>
+        <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           diff 内容过大，仅显示前后各 512KB。
         </div>
       )}

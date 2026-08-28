@@ -69,13 +69,13 @@ export function FolderBrowser({ open, onClose, onPick }: { open: boolean; onClos
         </div>
 
         {/* 导航条：根层（此电脑）/ 上级 / 当前路径 */}
-        <div className="flex items-center gap-1.5 px-4 pb-2">
+        <div className="flex items-center gap-2 px-4 pb-2">
           <button
             disabled={loading || atRoots}
             onClick={() => load()}
             title="此电脑（盘符列表）"
-            className="shrink-0 rounded-lg px-2 py-1.5 text-[13px]"
-            style={{ border: '1px solid var(--line)', opacity: loading || atRoots ? 0.4 : 1 }}
+            className="shrink-0 rounded-xl bg-bg-panel px-2.5 py-1.5 text-[13px] transition active:scale-95 active:bg-bg-hover"
+            style={{ opacity: loading || atRoots ? 0.4 : 1 }}
           >
             💻
           </button>
@@ -83,14 +83,14 @@ export function FolderBrowser({ open, onClose, onPick }: { open: boolean; onClos
             disabled={loading || !listing?.parent}
             onClick={() => listing?.parent && load(listing.parent)}
             title="上级"
-            className="shrink-0 rounded-lg px-2.5 py-1.5 text-[13px]"
-            style={{ border: '1px solid var(--line)', opacity: loading || !listing?.parent ? 0.4 : 1 }}
+            className="shrink-0 rounded-xl bg-bg-panel px-3 py-1.5 text-[13px] transition active:scale-95 active:bg-bg-hover"
+            style={{ opacity: loading || !listing?.parent ? 0.4 : 1 }}
           >
             ↑
           </button>
           <div
-            className="min-w-0 flex-1 truncate rounded-lg px-2 py-1.5 font-mono text-[11px]"
-            style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
+            className="min-w-0 flex-1 truncate rounded-xl bg-bg-panel px-3 py-1.5 font-mono text-[11.5px]"
+            style={{ color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
             title={listing?.path}
           >
             {listing == null ? '…' : atRoots ? '此电脑' : listing.path}
@@ -131,8 +131,7 @@ export function FolderBrowser({ open, onClose, onPick }: { open: boolean; onClos
                     disabled={loading}
                     onClick={() => load(d.path)}
                     title={d.name}
-                    className="truncate rounded-lg px-2 py-2 text-left text-[12px] font-medium"
-                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                    className="truncate rounded-xl bg-bg-panel px-2.5 py-2 text-left text-[12px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
                   >
                     📁 {d.name}
                   </button>

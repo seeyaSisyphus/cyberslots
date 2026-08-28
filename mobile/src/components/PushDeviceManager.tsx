@@ -6,10 +6,12 @@ import { Bell, BellOff, RefreshCw } from 'lucide-react';
 
 import type { RemotePushDeviceView } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useT } from '../i18n';
 import { relative } from './SessionCard';
 import { BrandSpinner } from './BrandSpinner';
 
 export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JSX.Element {
+  const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
   const connState = useRemoteStore((s) => s.connState);
   const currentDeviceId = useRemoteStore((s) => s.deviceId);
@@ -37,14 +39,14 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
   }, [refresh]);
 
   const remove = async (deviceId: string, deviceName: string): Promise<void> => {
-    if (!window.confirm(`关闭「${deviceName}」的系统通知？设备仍保持配对。`)) return;
+    if (!window.confirm(t('pushDeviceConfirmRemove', { name: deviceName }))) return;
     setBusyId(deviceId);
     try {
       setDevices(await client.call<RemotePushDeviceView[]>('push.remove', { deviceId }, 15_000));
-      showToast('已关闭该系统通知');
+      showToast(t('pushDeviceRemovedToast'));
       onChanged?.();
     } catch {
-      showToast('关闭失败，请重试');
+      showToast(t('pushDeviceRemoveFailToast'));
     } finally {
       setBusyId(null);
     }
@@ -57,7 +59,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <Bell size={14} style={{ color: 'var(--ink-soft)' }} />
-          <span className="text-[13px] font-medium">推送订阅设备</span>
+          <span className="text-[13px] font-medium">{t('pushDeviceTitle')}</span>
           {devices && devices.length > 0 && (
             <span className="rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
               {devices.length}
@@ -76,17 +78,17 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
       </div>
 
       <p className="mt-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-        已开启系统通知的设备；关闭只停止推送，不会解除配对。
+        {t('pushDeviceDesc')}
       </p>
 
       {devices === null ? (
         <div className="mt-3 flex items-center gap-2" style={{ color: 'var(--ink-faint)' }}>
           <BrandSpinner size={13} />
-          <span className="text-[11.5px]">正在加载…</span>
+          <span className="text-[11.5px]">{t('loading')}</span>
         </div>
       ) : devices.length === 0 ? (
         <div className="mt-2 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-          暂无设备开启系统通知
+          {t('pushDeviceNoDevices')}
         </div>
       ) : (
         <ul className="mt-2 divide-y" style={{ borderColor: 'var(--line)' }}>
@@ -103,12 +105,12 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
                   </span>
                   {d.deviceId === currentDeviceId && (
                     <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-                      本机
+                      {t('pushDeviceCurrent')}
                     </span>
                   )}
                 </div>
                 <div className="mt-0.5 truncate text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                  {d.endpointHost} · 更新于 {relative(d.updatedAt)}
+                  {d.endpointHost} · {t('pushDeviceUpdated', { time: relative(d.updatedAt) })}
                 </div>
               </div>
               <button
@@ -118,7 +120,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
                 style={{ border: '1px solid var(--line)', color: 'var(--err)', opacity: busyId !== null ? 0.5 : 1 }}
               >
                 {busyId === d.deviceId ? <BrandSpinner size={11} /> : <BellOff size={12} />}
-                关闭通知
+                {t('pushDeviceRemove')}
               </button>
             </li>
           ))}

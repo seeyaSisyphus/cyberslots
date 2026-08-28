@@ -407,17 +407,19 @@ export function WorkspaceFilesSheet({
     <Sheet open={open} onClose={close} dock cardClassName="h-[82vh]">
       {detail ? (
         <>
-          <div className="flex shrink-0 items-center gap-2 px-3 pb-2 pt-3" style={{ borderBottom: '1px solid var(--line)' }}>
+          <div className="flex shrink-0 items-center justify-between px-4 pb-1 pt-3">
             <button
               onClick={() => setDetail(null)}
-              className="shrink-0 rounded-lg px-2.5 py-1 text-[12.5px] font-medium"
-              style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+              className="flex items-center gap-1 rounded-xl bg-bg-panel px-3 py-1.5 text-[12px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
             >
               ← 返回
             </button>
-            <div className="min-w-0 flex-1" />
-            <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
-              <X size={15} />
+            <button
+              onClick={close}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
+              aria-label="关闭"
+            >
+              <X size={16} />
             </button>
           </div>
           <div className="min-h-0 flex-1">
@@ -430,32 +432,43 @@ export function WorkspaceFilesSheet({
         </>
       ) : (
         <>
-          <div className="flex shrink-0 items-center gap-2 px-4 pb-2 pt-3" style={{ borderBottom: '1px solid var(--line)' }}>
-            <button
-              onClick={() => setTab('files')}
-              className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
-              style={{ background: tab === 'files' ? 'var(--bg-active)' : 'transparent', color: tab === 'files' ? 'var(--ink)' : 'var(--ink-faint)' }}
-            >
-              文件
-            </button>
-            <button
-              onClick={() => setTab('changes')}
-              className="rounded-lg px-3 py-1.5 text-[12.5px] font-medium"
-              style={{ background: tab === 'changes' ? 'var(--bg-active)' : 'transparent', color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)' }}
-            >
-              变更{changes.length > 0 ? ` ${changes.length}` : ''}
-            </button>
+          <div className="flex shrink-0 items-center gap-2 px-4 pb-1 pt-3">
+            <div className="flex items-center gap-1 rounded-xl bg-bg-panel p-1">
+              <button
+                onClick={() => setTab('files')}
+                className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
+                style={{
+                  background: tab === 'files' ? 'var(--bg-active)' : 'transparent',
+                  color: tab === 'files' ? 'var(--ink)' : 'var(--ink-faint)',
+                }}
+              >
+                文件
+              </button>
+              <button
+                onClick={() => setTab('changes')}
+                className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
+                style={{
+                  background: tab === 'changes' ? 'var(--bg-active)' : 'transparent',
+                  color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)',
+                }}
+              >
+                变更{changes.length > 0 ? ` ${changes.length}` : ''}
+              </button>
+            </div>
             <div className="flex-1" />
             <button
               onClick={doRefresh}
-              className="rounded-lg p-1.5"
-              style={{ color: 'var(--ink-faint)' }}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
               aria-label="刷新"
             >
               <RefreshCw size={14} />
             </button>
-            <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }} aria-label="关闭">
-              <X size={15} />
+            <button
+              onClick={close}
+              className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
+              aria-label="关闭"
+            >
+              <X size={16} />
             </button>
           </div>
 
@@ -539,8 +552,7 @@ export function WorkspaceFilesSheet({
                       <button
                         key={c.path}
                         onClick={() => setDetail({ kind: 'diff', path: c.path })}
-                        className="flex w-full items-center gap-2 rounded-xl px-3 py-2 text-left"
-                        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                        className="flex w-full items-center gap-2.5 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover"
                       >
                         <FileIcon name={c.name} size={13} className="shrink-0" />
                         <span className="min-w-0 flex-1">

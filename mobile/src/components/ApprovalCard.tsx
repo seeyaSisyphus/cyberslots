@@ -1,34 +1,43 @@
 import { useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { Copy, Check, Lightbulb, Play } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
 import { Lightbox } from './Lightbox';
+import { useT, useI18nStore } from '../i18n';
+import { haptics } from '../services/haptics';
+import { MdFenceScope } from './mdFence';
+import MdPre from './MdCodeBlock';
 
-const KIND_MAIN = new Set(['allow_once', 'allow_always']);
-
-/** ApprovalCard — 审批/提问卡（规格 §5.4）：
- *  - 头部显示所属会话（引擎图标 + 标题）——审批 tab 多任务并行时先看清是哪个活；
- *  - 单选：按 options[].kind 渲染主/次按钮；
- *  - multiSelect：复选框 + 提交；canBack 出「上一题」（__back__）；
- *  - isQuestion 自由文本（proj1）：只提交 note；
- *  - planDocument=true：全文展示计划，唯一「按此计划实施」按钮（optionId='Yes'），无拒绝。
- *  showSession=false（会话页内弹卡，标题就在页头）时省去所属行。 */
+const KIND_MAIN: Record<string, true> = { allow_once: true, allow_always: true };
+/** ApprovalCard — 审批/提问卡（规格 §5.4） */
 export function ApprovalCard({ card, onDone, showSession = true }: { card: PendingApproval; onDone: () => void; showSession?: boolean }): JSX.Element {
+  const t = useT();
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
   const [note, setNote] = useState('');
+  const [copied, setCopied] = useState(false);
   const [answered, setAnswered] = useState<string | null>(null);
-  // 所属会话：从台账按 sessionId 解析（审批只来自手机可见会话，正常必命中；
-  // 列表滞后等边界回退短 id 显示）。
   const host = useRemoteStore((s) => s.sessions.find((x) => x.id === card.sessionId));
-
   const respond = async (optionId: string | string[] | null, withNote?: string): Promise<void> => {
     if (busy) return;
     setBusy(true);
     try {
-      await client.call('approval.respond', { sessionId: card.sessionId, requestId: card.requestId, optionId, note: withNote });
-      setAnswered(Array.isArray(optionId) ? optionId.join('+') : (withNote && !optionId ? `✎ ${withNote}` : optionId ?? ''));
+      await client.call('approval.respond', {
+        sessionId: card.sessionId,
+        requestId: card.requestId,
+        optionId,
+        note: withNote,
+      });
+      setAnswered(Array.isArray(optionId) ? optionId.join(', ') : optionId ?? withNote ?? t('confirm'));
+      if (typeof optionId === 'string' && (optionId.includes('deny') || optionId.includes('reject') || optionId.includes('cancel'))) {
+        haptics.notification('warning');
+      } else {
+        haptics.notification('success');
+      }
       onDone();
     } catch {
       /* 失败保持卡片可重试 */
@@ -39,9 +48,9 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
 
   if (answered !== null) {
     return (
-      <div className="rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', opacity: 0.6 }}>
-        <div className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-          已处理 {answered}
+      <div className="rounded-xl border border-line bg-bg-panel p-3 opacity-60 shadow-sm">
+        <div className="text-[12px] text-ink-faint">
+          {t('answered')} {answered}
         </div>
       </div>
     );
@@ -49,60 +58,135 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
 
   return (
     <div
-      className={`rounded-xl border p-3 ${card.dangerous ? '' : ''}`}
-      style={{ borderColor: card.dangerous ? 'var(--err)' : 'var(--line)', background: 'var(--bg-panel)' }}
+      className="rounded-xl border p-3.5 shadow-sm transition"
+      style={{
+        borderColor: card.dangerous ? 'var(--err)' : 'var(--line)',
+        background: 'var(--bg)',
+      }}
     >
       {showSession && (
         <div className="mb-1 flex items-center gap-1.5">
-          <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+          <span className="flex shrink-0 self-center text-accent">
             <EngineIcon engine={host?.engine ?? ''} size={12} />
           </span>
-          <span className="min-w-0 flex-1 truncate text-[11px] font-medium" style={{ color: 'var(--ink-soft)' }} title={card.sessionId}>
-            {host?.title ?? `会话 ${card.sessionId.slice(0, 8)}`}
+          <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-ink-soft" title={card.sessionId}>
+            {host?.title ?? `Session ${card.sessionId.slice(0, 8)}`}
           </span>
         </div>
       )}
       <div className="flex items-baseline gap-2">
-        {card.dangerous && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--err)' }} />}
-        <span className="min-w-0 flex-1 text-[13px] font-medium">{card.title}</span>
-        <span className="shrink-0 text-[10px] uppercase" style={{ color: 'var(--ink-faint)' }}>
+        {card.dangerous && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-err" />}
+        <span className="min-w-0 flex-1 text-[13px] font-medium text-ink">{card.title}</span>
+        <span className="shrink-0 text-[10px] uppercase text-ink-faint">
           {card.origin ?? 'engine'}
         </span>
       </div>
 
-      {/* planDocument 卡：计划全文 + 唯一「按此计划实施」，无拒绝按钮 */}
-      {card.planDocument ? (
-        <>
+      {card.planDocument || card.planReview ? (
+        <div className="mt-2 space-y-2.5">
           {card.body && (
-            <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg p-2 text-[11px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-              {card.body}
-            </pre>
+            <div className="relative overflow-hidden rounded-xl border border-line bg-bg-panel p-3">
+              <div className="mb-1.5 flex items-center justify-between border-b border-line pb-1.5 text-[11px] text-ink-faint">
+                <span className="flex items-center gap-1 font-medium text-ink-soft">
+                  <Lightbulb size={12} className="text-accent" />
+                  <span>{t('planReviewTitle')}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(card.body ?? '').then(() => {
+                      setCopied(true);
+                      setTimeout(() => setCopied(false), 1500);
+                    });
+                  }}
+                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                >
+                  {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                  <span>{copied ? t('copied') : t('planCopy')}</span>
+                </button>
+              </div>
+              <div className="max-h-60 overflow-y-auto pr-1 text-[12px]">
+                <MdFenceScope text={card.body}>
+                  <div className="md-body text-[12px] leading-relaxed">
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        pre: (props) => <MdPre>{props.children}</MdPre>,
+                        a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                      }}
+                    >
+                      {card.body}
+                    </ReactMarkdown>
+                  </div>
+                </MdFenceScope>
+              </div>
+            </div>
           )}
-          <button
-            disabled={busy}
-            onClick={() => void respond('Yes')}
-            className="mt-2 w-full rounded-lg py-1.5 text-[13px] font-medium text-white"
-            style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
-          >
-            按此计划实施
-          </button>
-        </>
+
+          {card.planDocument ? (
+            <button
+              disabled={busy}
+              onClick={() => void respond('Yes')}
+              className="flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+              style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
+            >
+              <Play size={14} fill="currentColor" />
+              <span>{t('planImplement')}</span>
+            </button>
+          ) : (
+            <div className="space-y-1.5 pt-0.5">
+              {(() => {
+                const primaryOptions = card.options.filter((o) => KIND_MAIN[o.kind] || /^approve/i.test(o.optionId) || o.optionId === 'true');
+                const secondaryOptions = card.options.filter((o) => !KIND_MAIN[o.kind] && !/^approve/i.test(o.optionId) && o.optionId !== 'true');
+                return (
+                  <>
+                    {primaryOptions.map((o) => (
+                      <button
+                        key={o.optionId}
+                        disabled={busy}
+                        onClick={() => void respond(o.optionId)}
+                        className="flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+                        style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
+                      >
+                        <Play size={14} fill="currentColor" />
+                        <span>{o.name}</span>
+                      </button>
+                    ))}
+                    {secondaryOptions.length > 0 && (
+                      <div className="flex gap-2">
+                        {secondaryOptions.map((o) => (
+                          <button
+                            key={o.optionId}
+                            disabled={busy}
+                            onClick={() => void respond(o.optionId)}
+                            className="flex-1 rounded-xl border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+                            style={{ opacity: busy ? 0.5 : 1 }}
+                          >
+                            {o.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+          )}
+        </div>
       ) : (
         <>
-          {/* 工具层动作回放摘要 */}
           {(card.browserAction || card.computerAction) && <ActionPreview card={card} />}
 
           {card.body && !card.browserAction && !card.computerAction && (
-            <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11.5px]" style={{ color: 'var(--ink-soft)' }}>
+            <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11.5px] text-ink-soft">
               {card.body}
             </p>
           )}
 
-          {/* 多选提问：复选框 + 提交 */}
           {card.isQuestion && card.multiSelect ? (
             <div className="mt-2 space-y-1.5">
               {card.options.map((o) => (
-                <label key={o.optionId} className="flex items-baseline gap-2 text-[13px]">
+                <label key={o.optionId} className="flex items-baseline gap-2 text-[13px] text-ink">
                   <input
                     type="checkbox"
                     checked={checked.includes(o.optionId)}
@@ -114,28 +198,28 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
               <button
                 disabled={busy || checked.length === 0}
                 onClick={() => void respond(checked)}
-                className="w-full rounded-lg py-1.5 text-[13px] font-medium text-white"
+                className="w-full rounded-lg py-1.5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.99]"
                 style={{ background: 'var(--accent)', opacity: busy || checked.length === 0 ? 0.4 : 1 }}
               >
-                提交所选
+                {t('confirm')}
               </button>
             </div>
           ) : (
             <div className="mt-2 flex flex-wrap gap-1.5">
               {card.options.map((o) => {
-                const main = KIND_MAIN.has(o.kind);
+                const main = Boolean(KIND_MAIN[o.kind]);
                 return (
                   <button
                     key={o.optionId}
                     disabled={busy}
                     onClick={() => void respond(o.optionId)}
-                    className={`flex-1 rounded-lg px-2 py-1.5 text-[12.5px] font-medium transition ${
-                      main ? 'text-white' : ''
+                    className={`flex-1 rounded-lg px-2 py-1.5 text-[12.5px] font-medium shadow-sm transition active:scale-[0.99] ${
+                      main ? 'text-white' : 'border border-line bg-bg-panel text-ink-soft hover:bg-bg-hover'
                     }`}
                     style={
                       main
                         ? { background: o.kind === 'allow_always' ? '#8a7a52' : 'var(--accent)', opacity: busy ? 0.5 : 1 }
-                        : { border: '1px solid var(--line)', color: 'var(--ink-soft)' }
+                        : undefined
                     }
                   >
                     {o.name}
@@ -145,35 +229,31 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
             </div>
           )}
 
-          {/* 回上一题 */}
           {card.canBack && (
             <button
               disabled={busy}
               onClick={() => void respond('__back__')}
-              className="mt-1.5 w-full rounded-lg py-1 text-[11.5px]"
-              style={{ color: 'var(--ink-faint)' }}
+              className="mt-1.5 w-full rounded-lg py-1 text-[11.5px] text-ink-faint hover:text-ink-soft"
             >
-              ← 上一题
+              ← {useI18nStore.getState().locale === 'zh' ? '上一题' : 'Back'}
             </button>
           )}
 
-          {/* 提问自由文本：只提交 note */}
           {card.isQuestion && (
             <div className="mt-2 flex gap-1.5">
               <input
                 value={note}
                 onChange={(e) => setNote(e.target.value)}
-                placeholder="或输入自定义回答…"
-                className="min-w-0 flex-1 rounded-lg px-2 py-1.5 text-[12px] outline-none"
-                style={{ background: 'var(--bg-input)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+                placeholder={useI18nStore.getState().locale === 'zh' ? '或输入自定义回答…' : 'Or type custom reply…'}
+                className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-[12px] text-ink outline-none shadow-sm"
               />
               <button
                 disabled={busy || !note.trim()}
                 onClick={() => void respond(null, note.trim())}
-                className="shrink-0 rounded-lg px-3 py-1.5 text-[12px]"
-                style={{ border: '1px solid var(--line)', opacity: !note.trim() ? 0.4 : 1 }}
+                className="shrink-0 rounded-lg border border-line bg-bg px-3 py-1.5 text-[12px] text-ink shadow-sm hover:bg-bg-hover"
+                style={{ opacity: !note.trim() ? 0.4 : 1 }}
               >
-                仅提交文本
+                {t('send')}
               </button>
             </div>
           )}
@@ -186,67 +266,49 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
 function ActionPreview({ card }: { card: PendingApproval }): JSX.Element {
   const a = card.browserAction;
   const c = card.computerAction;
-  // 审批截图（browser/computer 实时卡带 data URL）：点击全屏放大看清目标区域。
   const [zoom, setZoom] = useState<string | null>(null);
   return (
-    <div className="mt-1.5 space-y-1">
-      {a?.previewImage && (
-        <img
-          src={a.previewImage}
-          alt=""
-          onClick={() => setZoom(a.previewImage!)}
-          className="max-h-40 w-full cursor-zoom-in rounded-lg object-cover active:opacity-80"
-        />
-      )}
-      {c?.previewImage && (
-        <img
-          src={c.previewImage}
-          alt=""
-          onClick={() => setZoom(c.previewImage!)}
-          className="max-h-40 w-full cursor-zoom-in rounded-lg object-cover active:opacity-80"
-        />
-      )}
-      <div className="text-[11px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-        {a && (
-          <>
-            <div>
-              🌐 {a.tool} · {a.tier} — {a.summary}
-            </div>
-            {a.selector && <div style={{ fontFamily: 'monospace' }}>target: {a.selector}</div>}
-            {typeof a.x === 'number' && typeof a.y === 'number' && (
-              <div>
-                click @ ({a.x}, {a.y})
-              </div>
+    <div className="mt-1.5 space-y-1 text-ink-soft">
+      {a && (
+        <div className="rounded-lg border border-line bg-bg-panel p-2 text-[11.5px]">
+          <div className="flex items-center gap-1 font-semibold text-ink">
+            <span className="uppercase">{a.tool}</span>
+            {a.selector && <span className="truncate font-mono text-[10.5px] text-ink-faint">{a.selector}</span>}
+            {a.x != null && a.y != null && (
+              <span className="font-mono text-[10.5px] text-ink-faint">({a.x}, {a.y})</span>
             )}
-            {a.sensitive && <div style={{ color: 'var(--err)' }}>⚠ 敏感字段输入</div>}
-            {a.dataAccess && (
-              <div style={{ color: 'var(--warn)' }}>
-                ⚠ 数据访问：{a.dataAccess.category} · {a.dataAccess.title}
-                {a.dataAccess.values || a.dataAccess.includeBody ? '（含内容值，恒审批）' : ''}
-              </div>
-            )}
-          </>
-        )}
-        {c && (
-          <>
-            <div>
-              🖥️ {c.tool} · {c.tier} — {c.summary}
-            </div>
-            {c.targetApp && <div>目标窗口：{c.targetApp}</div>}
-            {typeof c.x === 'number' && typeof c.y === 'number' && (
-              <div>
-                坐标 ({c.x}, {c.y})
-              </div>
-            )}
-          </>
-        )}
-        {(a?.outbound || c?.outbound) && (
-          <div style={{ color: 'var(--ink-faint)' }}>
-            外发知悉：{(a?.outbound ?? c?.outbound)?.captures} → {(a?.outbound ?? c?.outbound)?.endpoint}
           </div>
-        )}
-      </div>
-      <Lightbox src={zoom} onClose={() => setZoom(null)} />
+          {a.summary && <div className="line-clamp-2 text-[11px]">{a.summary}</div>}
+          {a.previewImage && (
+            <img
+              src={a.previewImage}
+              alt="preview"
+              onClick={() => setZoom(a.previewImage!)}
+              className="mt-1.5 max-h-36 cursor-pointer rounded border border-line object-contain"
+            />
+          )}
+        </div>
+      )}
+      {c && (
+        <div className="rounded-lg border border-line bg-bg-panel p-2 text-[11.5px]">
+          <div className="flex items-center gap-1 font-semibold text-ink">
+            <span className="uppercase">{c.tool}</span>
+            {c.x != null && c.y != null && (
+              <span className="font-mono text-[10.5px] text-ink-faint">({c.x}, {c.y})</span>
+            )}
+          </div>
+          {c.summary && <div className="line-clamp-2 text-[11px]">{c.summary}</div>}
+          {c.previewImage && (
+            <img
+              src={c.previewImage}
+              alt="preview"
+              onClick={() => setZoom(c.previewImage!)}
+              className="mt-1.5 max-h-36 cursor-pointer rounded border border-line object-contain"
+            />
+          )}
+        </div>
+      )}
+      {zoom && <Lightbox src={zoom} onClose={() => setZoom(null)} />}
     </div>
   );
 }

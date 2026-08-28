@@ -9,11 +9,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Activity, ArrowDownToLine, ArrowUpFromLine, Coins, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
 import type { OmpAccountQuota, OmpQuota, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
-import { client } from '../store/remoteStore';
-import { useRemoteStore } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
-
+import { useT, useI18nStore } from '../i18n';
 const COLOR_INPUT = '#3b82f6';
 const COLOR_OUTPUT = '#22c55e';
 const COLOR_CACHE = '#a855f7';
@@ -34,13 +33,14 @@ const REFRESH_MS = 30_000;
 
 type RangePreset = 'today' | '1d' | '7d' | '14d' | '30d';
 
-const RANGES: Array<{ id: RangePreset; label: string }> = [
-  { id: 'today', label: '今日' },
-  { id: '1d', label: '近1天' },
-  { id: '7d', label: '近7天' },
-  { id: '14d', label: '近14天' },
-  { id: '30d', label: '近30天' },
-];
+const RANGE_LABELS: Record<RangePreset, { zh: string; en: string }> = {
+  today: { zh: '今日', en: 'Today' },
+  '1d': { zh: '近1天', en: '24h' },
+  '7d': { zh: '近7天', en: '7d' },
+  '14d': { zh: '近14天', en: '14d' },
+  '30d': { zh: '近30天', en: '30d' },
+};
+const RANGE_IDS: RangePreset[] = ['today', '1d', '7d', '14d', '30d'];
 
 function dayStart(ms: number): number {
   const d = new Date(ms);
@@ -204,14 +204,17 @@ export default function UsageStatsTab(): JSX.Element {
           ))}
         </div>
         <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1 py-0.5">
-          {RANGES.map((r) => (
+          {RANGE_IDS.map((r) => (
             <button
-              key={r.id}
-              onClick={() => setRange(r.id)}
-              className="shrink-0 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
-              style={chipCls(range === r.id)}
+              key={r}
+              onClick={() => setRange(r)}
+              className="rounded-lg px-2.5 py-1 text-[12px] font-medium transition"
+              style={{
+                background: range === r ? 'var(--accent-soft)' : 'var(--bg-panel)',
+                color: range === r ? 'var(--accent)' : 'var(--ink-soft)',
+              }}
             >
-              {r.label}
+              {RANGE_LABELS[r][useI18nStore.getState().locale === 'zh' ? 'zh' : 'en']}
             </button>
           ))}
         </div>
@@ -220,7 +223,7 @@ export default function UsageStatsTab(): JSX.Element {
       {/* 刷新/错误状态 */}
       <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-faint)' }}>
         <span>
-          {connState !== 'ready' ? '连接桌面中…' : error ? '统计加载失败，点刷新重试' : data ? `${RANGES.find((r) => r.id === range)?.label ?? ''} 用量` : ' '}
+          {connState !== 'ready' ? (useI18nStore.getState().locale === 'zh' ? '连接桌面中…' : 'Connecting to desktop…') : error ? (useI18nStore.getState().locale === 'zh' ? '统计加载失败，点刷新重试' : 'Load failed, tap refresh') : data ? `${RANGE_LABELS[range][useI18nStore.getState().locale === 'zh' ? 'zh' : 'en']} ${useI18nStore.getState().locale === 'zh' ? '用量' : 'Usage'}` : ' '}
         </span>
         <button
           onClick={() => void load()}
@@ -229,7 +232,7 @@ export default function UsageStatsTab(): JSX.Element {
           style={{ color: 'var(--ink-soft)' }}
         >
           {loading ? <BrandSpinner size={12} /> : <RefreshCw size={12} />}
-          刷新
+          {useI18nStore.getState().locale === 'zh' ? '刷新' : 'Refresh'}
         </button>
       </div>
 
@@ -237,7 +240,7 @@ export default function UsageStatsTab(): JSX.Element {
         <div className="flex flex-col items-center gap-2 py-12">
           <BrandSpinner size={32} />
           <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            正在加载用量统计…
+            {useI18nStore.getState().locale === 'zh' ? '正在加载用量统计…' : 'Loading usage statistics…'}
           </span>
         </div>
       ) : data ? (
@@ -246,7 +249,7 @@ export default function UsageStatsTab(): JSX.Element {
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               <Zap size={13} style={{ color: 'var(--accent)' }} />
-              总 Token
+              {useI18nStore.getState().locale === 'zh' ? '总 Token' : 'Total Tokens'}
             </div>
             <div className="mt-1 flex items-baseline gap-2">
               <span className="text-[28px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink)' }}>
@@ -259,17 +262,17 @@ export default function UsageStatsTab(): JSX.Element {
               )}
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2">
-              <MiniStat icon={<MessageCircle size={13} />} label="提问" value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
-              <MiniStat icon={<Activity size={13} />} label="请求" value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
-              <MiniStat icon={<Coins size={13} />} label="费用" value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
+              <MiniStat icon={<MessageCircle size={13} />} label={useI18nStore.getState().locale === 'zh' ? '提问' : 'Questions'} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
+              <MiniStat icon={<Activity size={13} />} label={useI18nStore.getState().locale === 'zh' ? '请求' : 'Requests'} value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
+              <MiniStat icon={<Coins size={13} />} label={useI18nStore.getState().locale === 'zh' ? '费用' : 'Cost'} value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              <MiniStat icon={<ArrowUpFromLine size={12} />} label="实际上行" value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
-              <MiniStat icon={<ArrowDownToLine size={12} />} label="下行" value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
-              <MiniStat icon={<Sparkles size={12} />} label="缓存读取" value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
+              <MiniStat icon={<ArrowUpFromLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
+              <MiniStat icon={<ArrowDownToLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
+              <MiniStat icon={<Sparkles size={12} />} label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
               <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
                 <div className="flex items-center justify-between text-[10.5px]">
-                  <span style={{ color: 'var(--ink-faint)' }}>缓存命中</span>
+                  <span style={{ color: 'var(--ink-faint)' }}>{useI18nStore.getState().locale === 'zh' ? '缓存命中' : 'Cache Hit'}</span>
                   <span className="font-semibold tabular-nums" style={{ color: 'var(--ok)' }}>
                     {hitPercent.toFixed(hitPercent >= 99.95 ? 0 : 1)}%
                   </span>
@@ -285,8 +288,8 @@ export default function UsageStatsTab(): JSX.Element {
           {data.byModel.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
               <div className="mb-2 flex items-baseline justify-between">
-                <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>按模型</h2>
-                <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>跨引擎同名合并</span>
+                <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '按模型' : 'By Model'}</h2>
+                <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>{useI18nStore.getState().locale === 'zh' ? '跨引擎同名合并' : 'Merged by name'}</span>
               </div>
               <div className="space-y-1.5">
                 {data.byModel.map((m) => (
@@ -299,24 +302,24 @@ export default function UsageStatsTab(): JSX.Element {
           {/* 趋势图 */}
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>使用趋势</h2>
+              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '使用趋势' : 'Trend'}</h2>
               <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {RANGES.find((r) => r.id === range)?.label ?? ''}
+                {RANGE_LABELS[range][useI18nStore.getState().locale === 'zh' ? 'zh' : 'en']}
               </span>
             </div>
             <TrendChart result={data} lang={lang} />
             <div className="mt-2 flex flex-wrap items-center justify-center gap-3 text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
-              <LegendDot color={COLOR_INPUT} label="实际上行" />
-              <LegendDot color={COLOR_OUTPUT} label="下行" />
-              <LegendDot color={COLOR_CACHE} label="缓存读取" />
-              <LegendDot color={COLOR_REQ} label="请求" dashed />
+              <LegendDot color={COLOR_INPUT} label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'} />
+              <LegendDot color={COLOR_OUTPUT} label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'} />
+              <LegendDot color={COLOR_CACHE} label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'} />
+              <LegendDot color={COLOR_REQ} label={useI18nStore.getState().locale === 'zh' ? '请求' : 'Requests'} dashed />
             </div>
           </div>
 
           {/* 套餐余量 */}
           {quotas && quotas.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>套餐余量</h2>
+              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '套餐余量' : 'Quota'}</h2>
               <div className="space-y-1.5">
                 {quotas.map((q) => (
                   <ProviderQuotaRow key={q.provider} q={q} />
@@ -443,23 +446,43 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
   const fresh = Math.max(0, row.inputTokens - row.cachedTokens);
   const rate = row.inputTokens > 0 ? row.cachedTokens / row.inputTokens : 0;
   const pct = Math.max(0, Math.min(100, rate * 100));
+  const hasCache = row.cachedTokens > 0 && pct > 0 && row.inputTokens > fresh;
   return (
     <div className="rounded-xl border px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
       <div className="flex items-center justify-between gap-2">
-        <span className="min-w-0 truncate text-[12px] font-medium" style={{ color: 'var(--ink)' }}>
-          {row.model || '默认模型'}
+        <span className="min-w-0 truncate text-[12px] font-medium" style={{ color: 'var(--ink)' }} title={row.model || '默认模型'}>
+          {row.model || (lang === 'zh' ? '默认模型' : 'Default Model')}
         </span>
-        <span className="shrink-0 text-[11px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
+        <span className="shrink-0 text-[11.5px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
           {fmtCost(row.costUsd, currency, cnyRate)}
         </span>
       </div>
-        <div className="no-scrollbar mt-1.5 flex flex-nowrap items-center gap-x-2 overflow-x-auto whitespace-nowrap text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-          <span className="flex items-center gap-0.5"><Activity size={9} />{fmtInt(row.requests)}</span>
-          <span className="flex items-center gap-0.5"><ArrowUpFromLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(row.inputTokens, lang)}</span>
-          <span className="flex items-center gap-0.5"><ArrowUpFromLine size={9} style={{ color: COLOR_INPUT }} />{fmtShort(fresh, lang)}<span className="text-[8px]" style={{ color: 'var(--ink-soft)' }}>实</span></span>
-          <span className="flex items-center gap-0.5"><ArrowDownToLine size={9} style={{ color: COLOR_OUTPUT }} />{fmtShort(row.outputTokens, lang)}</span>
-          <span className="flex items-center gap-0.5" style={{ color: 'var(--ok)' }}><Sparkles size={9} style={{ color: COLOR_CACHE }} />{pct.toFixed(pct >= 99.95 ? 0 : 1)}%</span>
+      <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px]">
+        <div className="shrink-0" style={{ color: 'var(--ink-faint)' }}>
+          <span>{fmtInt(row.requests)} {lang === 'zh' ? '次' : 'reqs'}</span>
         </div>
+        <div className="flex items-center justify-end gap-2 tabular-nums">
+          <span className="flex items-center gap-0.5" style={{ color: COLOR_INPUT }}>
+            <ArrowUpFromLine size={9} />
+            <span>{fmtShort(fresh, lang)}</span>
+            {hasCache && (
+              <span className="font-normal text-[9.5px]" style={{ color: 'var(--ink-faint)' }}>
+                / {fmtShort(row.inputTokens, lang)}
+              </span>
+            )}
+          </span>
+          <span className="flex items-center gap-0.5" style={{ color: COLOR_OUTPUT }}>
+            <ArrowDownToLine size={9} />
+            <span>{fmtShort(row.outputTokens, lang)}</span>
+          </span>
+          {hasCache && (
+            <span className="flex items-center gap-0.5 font-medium" style={{ color: 'var(--ok)' }}>
+              <Sparkles size={9} style={{ color: COLOR_CACHE }} />
+              {pct.toFixed(pct >= 99.95 ? 0 : 1)}%
+            </span>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

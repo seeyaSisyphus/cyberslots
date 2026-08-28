@@ -6,6 +6,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import { CalendarClock, MessageSquare, Paperclip, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
+import { useT, useI18nStore } from '../i18n';
 
 import type { EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -173,14 +174,15 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     }
   };
 
+  const t = useT();
+  const isZh = useI18nStore.getState().locale === 'zh';
   const title = editing
     ? editing.id
-      ? '编辑定时任务'
-      : '新建定时任务'
+      ? t('editCron')
+      : t('createCron')
     : scoped
-      ? `对话定时任务 · ${session?.title ?? sessionId}`
-      : '定时任务';
-
+      ? `${t('cronTitle')} · ${session?.title ?? sessionId}`
+      : t('cronTitle');
   return (
     <Sheet open={open} onClose={close} dock dismissable={!editing} cardClassName="min-h-[40vh]">
       <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
@@ -195,7 +197,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
               className="rounded-lg px-2 py-1 text-[11.5px]"
               style={{ color: 'var(--ink-faint)' }}
             >
-              全部任务
+              {isZh ? '全部任务' : 'All Tasks'}
             </button>
           )}
           {!editing && !scoped && sessionId && (
@@ -204,7 +206,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
               className="rounded-lg px-2 py-1 text-[11.5px]"
               style={{ color: 'var(--ink-faint)' }}
             >
-              只看本对话
+              {isZh ? '只看本对话' : 'This Chat Only'}
             </button>
           )}
           <button onClick={close} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }}>
@@ -231,47 +233,47 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
         ) : !loaded ? (
           <div className="flex flex-col items-center gap-2 py-14 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
             <BrandHero size={44} />
-            正在加载定时任务…
+            {t('loading')}
           </div>
         ) : visibleTasks.length === 0 ? (
           <div className="flex flex-col items-center gap-3 py-14 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
             <BrandHero size={52} />
             <div>
-              {scoped ? '该对话还没有定时任务' : '暂无定时任务'}
+              {scoped ? (isZh ? '该对话还没有定时任务' : 'No scheduled tasks for this chat') : t('noCrons')}
               <br />
-              新建后由桌面在指定时间自动执行。
+              {isZh ? '新建后由桌面在指定时间自动执行。' : 'Runs automatically on desktop at scheduled times.'}
             </div>
             <NewTaskButton onCreate={startNew} />
           </div>
         ) : (
           <div className="space-y-2">
-            {visibleTasks.map((t) => (
+            {visibleTasks.map((taskItem) => (
               <TaskRow
-                key={t.id}
-                task={t}
-                onToggle={() => void saveCron({ ...t, prompt: t.prompt ?? '', enabled: !t.enabled }).catch(() => undefined)}
+                key={taskItem.id}
+                task={taskItem}
+                onToggle={() => void saveCron({ ...taskItem, prompt: taskItem.prompt ?? '', enabled: !taskItem.enabled }).catch(() => undefined)}
                 onEdit={() => {
                   setError('');
-                  setEditing({ ...t, prompt: t.prompt ?? '', crons: t.crons?.length ? t.crons : [t.cron] });
+                  setEditing({ ...taskItem, prompt: taskItem.prompt ?? '', crons: taskItem.crons?.length ? taskItem.crons : [taskItem.cron] });
                 }}
                 onRun={() => {
-                  if (!window.confirm(`立即运行「${t.name}」？`)) return;
+                  if (!window.confirm(`立即运行「${taskItem.name}」？`)) return;
                   client
-                    .call('cron.trigger', { id: t.id })
+                    .call('cron.trigger', { id: taskItem.id })
                     .then(() => {
-                      showToast('已触发');
+                      showToast(t('success'));
                       void refreshAll();
                     })
-                    .catch(() => showToast('触发失败（任务可能已暂停）'));
+                    .catch(() => showToast(t('failed')));
                 }}
                 onDelete={() => {
-                  if (!window.confirm(`删除定时任务「${t.name}」？`)) return;
-                  void deleteCron(t.id).catch(() => undefined);
+                  if (!window.confirm(`${t('cronDeleteConfirm')} (${taskItem.name})`)) return;
+                  void deleteCron(taskItem.id).catch(() => undefined);
                 }}
                 onNavigate={() => {
-                  if (!t.sessionId) return;
+                  if (!taskItem.sessionId) return;
                   onClose();
-                  location.hash = `#session/${t.sessionId}`;
+                  location.hash = `#session/${taskItem.sessionId}`;
                 }}
               />
             ))}
@@ -301,63 +303,114 @@ function TaskRow({
   const sessions = useRemoteStore((s) => s.sessions);
   const boundSession = task.sessionId ? sessions.find((s) => s.id === task.sessionId) : undefined;
   const schedule = task.onceAt ? describeOnce(task.onceAt) : describeCrons(task.crons?.length ? task.crons : [task.cron]);
-  const hasMeta = !!(task.modelId || task.effort || task.workspaceId || task.cwd || task.attachments?.length);
   return (
-    <div className="rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: task.enabled ? 'var(--bg-panel)' : 'var(--bg-active)', opacity: task.enabled ? 1 : 0.65 }}>
-      <div className="flex items-center gap-2">
-        <button
-          onClick={onToggle}
-          aria-label={task.enabled ? '停用' : '启用'}
-          className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'}`}
-          style={{ background: task.enabled ? 'var(--accent)' : 'var(--bg-active)' }}
-        >
-          <span className={`block h-3 w-3 rounded-full bg-white transition ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
-        </button>
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{task.name}</span>
+    <div
+      className="rounded-xl border p-3 transition-opacity"
+      style={{
+        borderColor: 'var(--line)',
+        background: task.enabled ? 'var(--bg-panel)' : 'var(--bg-active)',
+        opacity: task.enabled ? 1 : 0.65,
+      }}
+    >
+      {/* 首行：开关 + 任务名称 + 右侧操作按钮组 */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <button
+            onClick={onToggle}
+            aria-label={task.enabled ? '停用' : '启用'}
+            className="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors active:opacity-75"
+            style={{ background: task.enabled ? 'var(--accent)' : 'var(--bg-active)' }}
+          >
+            <span className={`block h-3 w-3 rounded-full bg-white transition-transform ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+          </button>
+          <span className="min-w-0 flex-1 truncate text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+            {task.name}
+          </span>
+        </div>
+
+        {/* 操作按钮组：始终靠右固定展示，防止窄屏挤压溢出 */}
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            onClick={onRun}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60"
+            style={{ color: 'var(--ink-faint)' }}
+            aria-label="立即运行"
+          >
+            <Play size={13} />
+          </button>
+          <button
+            onClick={onEdit}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60"
+            style={{ color: 'var(--ink-faint)' }}
+            aria-label="编辑"
+          >
+            <Pencil size={13} />
+          </button>
+          <button
+            onClick={onDelete}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60"
+            style={{ color: 'var(--ink-faint)' }}
+            aria-label="删除"
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      </div>
+
+      {/* 次行（信息/元数据行）：调度时间、会话跳转、引擎/模型/工作区标签 */}
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-9 text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
+        <span className="shrink-0 max-w-[220px] truncate rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
+          {schedule}
+        </span>
+
         {task.sessionId && (
           <button
             onClick={onNavigate}
-            className="flex max-w-36 shrink-0 items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-[11px]"
+            className="flex max-w-[160px] shrink-0 items-center gap-1 truncate rounded px-1.5 py-0.5 transition active:opacity-60"
             style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
           >
             <MessageSquare size={11} className="shrink-0 self-center" />
             <span className="truncate">{boundSession?.title ?? task.sessionId}</span>
           </button>
         )}
-        <span className="shrink-0 max-w-44 truncate rounded-md px-1.5 py-0.5 text-[11px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-          {schedule}
+
+        <span className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
+          <EngineIcon engine={task.engine} size={11} />
+          {ENGINE_DISPLAY[task.engine] ?? task.engine}
         </span>
-        <button onClick={onRun} className="shrink-0 rounded-md p-1" style={{ color: 'var(--ink-faint)' }} aria-label="立即运行">
-          <Play size={13} />
-        </button>
-        <button onClick={onEdit} className="shrink-0 rounded-md p-1" style={{ color: 'var(--ink-faint)' }} aria-label="编辑">
-          <Pencil size={13} />
-        </button>
-        <button onClick={onDelete} className="shrink-0 rounded-md p-1" style={{ color: 'var(--ink-faint)' }} aria-label="删除">
-          <Trash2 size={13} />
-        </button>
+        {task.modelId && (
+          <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
+            {task.modelId}
+          </span>
+        )}
+        {task.effort && (
+          <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
+            {task.effort}
+          </span>
+        )}
+        {task.workspaceId && (
+          <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+            工作区
+          </span>
+        )}
+        {task.cwd && !task.workspaceId && (
+          <span className="max-w-40 shrink-0 truncate rounded px-1.5 py-0.5" title={task.cwd} style={{ background: 'var(--bg-active)' }}>
+            {task.cwd}
+          </span>
+        )}
+        {!!task.attachments?.length && (
+          <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
+            {task.attachments.length} 附件
+          </span>
+        )}
       </div>
 
-      {hasMeta && (
-        <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-9 text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
-          <span className="flex items-center gap-1">
-            <EngineIcon engine={task.engine} size={11} />
-            {ENGINE_DISPLAY[task.engine] ?? task.engine}
-          </span>
-          {task.modelId && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>{task.modelId}</span>}
-          {task.effort && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>{task.effort}</span>}
-          {task.workspaceId && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>工作区</span>}
-          {task.cwd && !task.workspaceId && (
-            <span className="max-w-40 truncate rounded px-1.5 py-0.5" title={task.cwd} style={{ background: 'var(--bg-active)' }}>{task.cwd}</span>
-          )}
-          {!!task.attachments?.length && <span className="rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>{task.attachments.length} 附件</span>}
-        </div>
-      )}
-
-      <div className={`${hasMeta ? 'mt-1' : 'mt-1.5'} line-clamp-2 pl-9 text-[11.5px]`} style={{ color: 'var(--ink-faint)' }}>
+      {/* 任务 prompt 预览 */}
+      <div className="mt-1.5 line-clamp-2 pl-9 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
         {task.prompt || '（无 prompt）'}
       </div>
 
+      {/* 上次执行状态 */}
       {task.lastRunAt && (
         <div className="mt-1 pl-9 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
           上次 {new Date(task.lastRunAt).toLocaleString()} · {task.lastResult === 'ok' ? '✓ 成功' : task.lastResult === 'error' ? '✗ 失败' : ''}
@@ -371,7 +424,7 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
   return (
     <button
       onClick={onCreate}
-      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed py-2.5 text-[12px]"
+      className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-dashed py-2.5 text-[12px] transition active:scale-[0.98] active:opacity-60"
       style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}
     >
       <Plus size={13} className="self-center" />

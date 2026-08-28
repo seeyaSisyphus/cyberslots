@@ -7,9 +7,8 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowUp, ChevronRight, GripVertical, Paperclip, Pencil, Trash2 } from 'lucide-react';
-
-import type { RemoteMessage, RemoteQueuedItem, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView } from '../rpc/protocol';
+import { ArrowUp, CalendarClock, ChevronRight, GripVertical, Mic, Paperclip, Pencil, Square, Trash2 } from 'lucide-react';
+import type { RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage, type QueuedMessage } from '../store/remoteStore';
 import { MessageBubble } from '../components/MessageBubble';
@@ -22,16 +21,22 @@ import { Sheet } from '../components/Sheet';
 import { ContextRing, EffortPicker, ModeSwitch, ModelPicker } from '../components/SessionToolbar';
 import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
 import { ApprovalCard } from '../components/ApprovalCard';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItem, type StreamItem } from '../components/turnFold';
+import CronSheet from '../components/CronSheet';
+import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
+import { haptics } from '../services/haptics';
 import { SlashSheet } from '../components/SlashSheet';
+import { UndoSheet } from '../components/UndoSheet';
+import { SessionUsageSheet } from '../components/SessionUsageSheet';
+import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
+import { STTClient } from '../services/stt/STTClient';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useT, useI18nStore } from '../i18n';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
-
 const REFETCH_DELAYS = [300, 1200, 4000];
 
 /** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
@@ -42,6 +47,12 @@ const FIRST_PAINT_BACKFILL_CHUNK = 120;
 const FIRST_PAINT_BACKFILL_MAX = 3;
 /** 尾部刷新窗口：turnEnded / invalidate / 发送对账都只刷这个窗口，不冲掉已前插历史。 */
 const REFRESH_TAIL = 140;
+
+/** 锁屏/后台回前台后的对账同步：最多尝试 8 次（约 6s 连接等待 + 拉取重试）。 */
+
+const FOREGROUND_SYNC_MAX_ATTEMPTS = 8;
+
+const FOREGROUND_SYNC_RETRY_MS = 700;
 /** 超时兜底队列项的历史对账窗口：session.send 超时 15s，桌面若已接单，
  *  user 消息 createdAt 最多早于兜底项约 15s；留 20s 下限与 120s 上限吸收
  *  事件调度与双端钟差。 */
@@ -113,12 +124,16 @@ function cacheUserImages(sessionId: string, images: Record<string, string[]>): v
 
 
 export default function SessionPage({ sessionId }: { sessionId: string }): JSX.Element {
+  const t = useT();
+  const isZh = useI18nStore((s) => s.locale) === 'zh';
   const sessions = useRemoteStore((s) => s.sessions);
+  const crons = useRemoteStore((s) => s.crons);
   const runtimeBySession = useRemoteStore((s) => s.runtimeBySession);
   const dispatching = useRemoteStore((s) => s.dispatching);
   const streamBySession = useRemoteStore((s) => s.streamBySession);
   const messagesInvalidated = useRemoteStore((s) => s.messagesInvalidated[sessionId] ?? 0);
   const showToast = useRemoteStore((s) => s.showToast);
+  const settings = useRemoteStore((s) => s.settings);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const renameSession = useRemoteStore((s) => s.renameSession);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
@@ -139,6 +154,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 文字草稿持久化；图片草稿按会话留在 store —— 切换对话再切回不丢。
   const input = draft;
   const setInput = (v: string): void => setDraft(sessionId, v);
+  // STT 多个 final 连续到达时，用 ref 拿到最新草稿，避免互相覆盖。
+  const sttInputRef = useRef(input);
+  sttInputRef.current = input;
   // ── 斜线命令菜单（桌面 Composer.slashOpen 同触发条件）──
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashQuery = /^\/[^\s]*$/.test(input) ? input.slice(1) : null;
@@ -175,6 +193,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   /** 首次消息拉取是否成功完成：区分「加载中」与「空会话」——新会话零消息，
    *  只看 items.length === 0 会把空会话永远画成加载态。 */
   const [tailLoaded, setTailLoaded] = useState(false);
+  /** 回前台对账同步状态：syncing=正在拉最新；error=超时/失败可点击重试。 */
+  const [syncState, setSyncState] = useState<'idle' | 'syncing' | 'error'>('idle');
+  const lastSyncStateRef = useRef<'syncing' | 'error'>('syncing');
+  if (syncState !== 'idle') lastSyncStateRef.current = syncState;
+  const shownSyncState = syncState !== 'idle' ? syncState : lastSyncStateRef.current;
   /** 乐观回显：发送成功即上屏（id = 服务端 messageId），refetch 拉到同 id 后移除。
    *  previews 记录本机待发图片的本地预览（历史投影只回传 imageCount）。 */
   const [pending, setPending] = useState<RemoteMessage[]>([]);
@@ -199,6 +222,119 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [renameDraft, setRenameDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const [showUsageSheet, setShowUsageSheet] = useState(false);
+  // 定时任务弹层：查看/配置对话绑定任务
+  const [showCron, setShowCron] = useState(false);
+  const [cronInitialCreate, setCronInitialCreate] = useState(false);
+  const sessionCrons = useMemo(() => crons.filter((c) => c.sessionId === sessionId), [crons, sessionId]);
+  // ── STT 语音识别状态机 ──
+  const [sttActive, setSttActive] = useState(false);
+  const [sttReady, setSttReady] = useState(false);
+  const [sttInterim, setSttInterim] = useState('');
+  const [sttVolume, setSttVolume] = useState(0);
+  const sttClientRef = useRef<STTClient | null>(null);
+  const sttEpochRef = useRef(0);
+  const sttActiveRef = useRef(false);
+  const startVoiceInput = useCallback(async (): Promise<void> => {
+    if (sttActiveRef.current) return;
+    sttActiveRef.current = true;
+    if (!sttClientRef.current) {
+      sttClientRef.current = new STTClient();
+    }
+    const epoch = ++sttEpochRef.current;
+    const clientInstance = sttClientRef.current;
+    setSttActive(true);
+    setSttReady(false);
+    setSttInterim('');
+    setSttVolume(0);
+    haptics.impact('light');
+
+    try {
+      await clientInstance.start(
+        sessionId,
+        {
+          languageCodes: settings?.stt?.languageCodes,
+          customVocabulary: settings?.stt?.customVocabulary,
+        },
+        {
+          onReady: () => {
+            if (epoch !== sttEpochRef.current) return;
+            setSttReady(true);
+            haptics.selection();
+          },
+          onInterim: (text) => {
+            if (epoch !== sttEpochRef.current) return;
+            setSttInterim(text);
+          },
+          onFinal: (text) => {
+            if (epoch !== sttEpochRef.current) return;
+            if (!text.trim()) return;
+            const base = sttInputRef.current.trim();
+            const next = base ? `${base.trimEnd()} ${text.trim()}` : text.trim();
+            sttInputRef.current = next;
+            setInput(next);
+            setSttInterim('');
+            haptics.notification('success');
+          },
+          onVolume: (vol) => {
+            if (epoch !== sttEpochRef.current) return;
+            setSttVolume(vol);
+          },
+          onError: (err) => {
+            if (epoch !== sttEpochRef.current) return;
+            showToast(err.message || '语音识别出错');
+            haptics.notification('error');
+            sttActiveRef.current = false;
+            setSttActive(false);
+          },
+        },
+      );
+    } catch (err) {
+      if (epoch !== sttEpochRef.current) return;
+      showToast((err as Error).message || '无法启动语音识别，请检查麦克风权限');
+      haptics.notification('error');
+      sttActiveRef.current = false;
+      setSttActive(false);
+    }
+  }, [sessionId, settings?.stt?.languageCodes, settings?.stt?.customVocabulary, input, showToast]);
+
+  const stopVoiceInput = useCallback((): void => {
+    sttEpochRef.current += 1;
+    sttActiveRef.current = false;
+    sttClientRef.current?.stop();
+    // 停止录音时把尚未落成 final 的 interim 文本收进输入框，避免最后半句丢失。
+    const tail = sttInterim.trim();
+    if (tail) {
+      const base = sttInputRef.current.trim();
+      const next = base ? `${base.trimEnd()} ${tail}` : tail;
+      sttInputRef.current = next;
+      setInput(next);
+    }
+    setSttActive(false);
+    setSttReady(false);
+    setSttInterim('');
+    setSttVolume(0);
+  }, [sttInterim]);
+
+  const toggleVoiceInput = useCallback((): void => {
+    if (sttActiveRef.current) {
+      stopVoiceInput();
+    } else {
+      void startVoiceInput();
+    }
+  }, [startVoiceInput, stopVoiceInput]);
+
+  useEffect(() => {
+    sttActiveRef.current = false;
+    setSttActive(false);
+    setSttReady(false);
+    setSttInterim('');
+    setSttVolume(0);
+    return () => {
+      sttEpochRef.current += 1;
+      sttClientRef.current?.abort();
+    };
+  }, [sessionId]);
   // ＋ 菜单 / 标题 ⋯ 菜单的触发钮锚点（弹层按实测坐标定位，不盖按钮）
   const moreBtnRef = useRef<HTMLButtonElement>(null);
   const titleBtnRef = useRef<HTMLButtonElement>(null);
@@ -215,6 +351,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   useBackIntercept(showFiles, () => setShowFiles(false), { modal: 'workspace-files' });
   useBackIntercept(showWs, () => setShowWs(false), { modal: 'workspace' });
   useBackIntercept(slashOpen, () => setSlashDismissed(input), { modal: 'slash' });
+  useBackIntercept(showUsageSheet, () => setShowUsageSheet(false), { modal: 'session-usage' });
+  useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
   // ── 审批/提问弹窗卡 ──
   // approvals 双源（approval.list 快照 + approval.new/resolved 推送）过滤本
   // 会话，按时间取队首；新 requestId 首次出现自动弹出（引擎阻塞等待中，同
@@ -250,6 +388,32 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     },
     [sessionApprovals],
   );
+  /** 计划卡片「按此计划实施」：先落标（按钮置灰防重），有挂起审批则打开审批，否则退出 plan 模式并发送实施指令。 */
+  const handleImplementPlan = useCallback((msgId?: string) => {
+    if (msgId) {
+      // 乐观更新本地窗口状态为已实施
+      void enqueueWindowUpdate((cur) => {
+        if (cur.sessionId !== sessionId) return null;
+        return {
+          ...cur,
+          items: cur.items.map((m) => (m.kind === 'text' && m.id === msgId ? { ...m, planImplemented: true } : m)),
+        };
+      });
+      // 异步持久化到服务端
+      void client.call('session.markPlanImplemented', { sessionId, messageId: msgId }, 10_000).catch(() => undefined);
+    }
+    if (sessionApprovals.length > 0) {
+      openApprovalFor(sessionApprovals[0].requestId);
+      return;
+    }
+    void client
+      .call('session.setPlanMode', { sessionId, active: false }, 60_000)
+      .then(() => {
+        showToast(t('planModeToastOff'));
+        return client.call('session.send', { sessionId, text: isZh ? '按此计划实施' : 'Please implement this plan' }, 60_000);
+      })
+      .catch(() => showToast(t('failed')));
+  }, [sessionId, sessionApprovals, openApprovalFor, isZh, t, showToast]);
   /** 队列明细展开态：默认全量展开（不截断），header 点击整体折叠/展开。 */
   const [queueExpanded, setQueueExpanded] = useState(true);
   /** 正在请求引导的队列项（行内 spinner/禁用操作，桌面 QueuePanel 同口径）。 */
@@ -259,6 +423,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 新消息入队时头部条闪 accent（key 计数重挂重播 queue-bump）。
   const queued = queue ?? [];
   const queueVis = useEnterLeave(queued.length > 0, 180);
+  const syncVis = useEnterLeave(syncState !== 'idle', 200);
   const lastQueueRef = useRef(queued);
   if (queued.length > 0) lastQueueRef.current = queued;
   const shownQueue = queued.length > 0 ? queued : lastQueueRef.current;
@@ -373,6 +538,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const windowMergeChainRef = useRef<Promise<void>>(Promise.resolve());
   const loadingOlderRef = useRef(false);
   const autoLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const foregroundSyncRunRef = useRef(0);
+  const foregroundSyncBusyRef = useRef(false);
+  const foregroundAutoRetryAtRef = useRef(0);
   /** 前插滚动锚点：取「旧窗口第一条渲染项」的 key 与内容坐标，前插后把它
    *  拉回原位 —— 与视口/键盘高度变化无关，只补偿内容增长。 */
   const prependAnchorKeyRef = useRef<string | null>(null);
@@ -428,6 +596,25 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
   const session = sessions.find((s) => s.id === sessionId);
   const runtime = runtimeBySession[sessionId];
+  const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
+
+  const togglePlanMode = useCallback(
+    (active: boolean): void => {
+      void client
+        .call('session.setPlanMode', { sessionId, active }, 60_000)
+        .then((r) => {
+          const effective = r && typeof r === 'object' && 'planMode' in r ? Boolean(r.planMode) : active;
+          showToast(effective ? t('planModeToastOn') : t('planModeToastOff'));
+          return client.call('session.getRuntime', { sessionId }, 60_000);
+        })
+        .then((v) => {
+          if (v && typeof v === 'object') setRuntime(sessionId, v as SessionRuntimeView);
+        })
+        .catch(() => showToast(t('planModeNotSupported')));
+    },
+    [sessionId, showToast, setRuntime, t],
+  );
+
   /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */
   const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
   // ── 渐进式消息加载 ───────────────────────────────────────────
@@ -517,6 +704,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     loadingOlderRef.current = true;
     setLoadingOlder(true);
+    prependAnchorKeyRef.current = null;
+    prependAnchorTopRef.current = null;
+    prependFallbackHeightRef.current = null;
+    prependAnchorViewportRef.current = false;
     let failed = false;
     try {
       // 有内部缺口（一轮新增超过尾部刷新窗）先回填缺口；否则向窗口上方翻页。
@@ -539,9 +730,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         // finally 会按最新窗口重新调度。
         return;
       }
-      capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
       const applied = await enqueueWindowUpdate((cur) => {
         if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
+        // 提交前最后一刻再取 DOM 锚点：被尾部刷新抢跑而丢弃的本批不会留下
+        // 陈旧锚点，避免下一次无关 messages 变化时误补偿滚动位置。
+        // 贴底时不需要锚点补偿 —— 交给 ResizeObserver 稳稳钉在底部，避免
+        // 「人在底部、后台前插却把视口弹上去」的偶发跳变。
+        if (!stickToBottomRef.current) {
+          capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
+        }
         return gap
           ? mergeGapWindow(cur, fetchStart, r.items, r.total)
           : mergeOlderWindow(cur, fetchStart, r.items, r.total);
@@ -676,6 +873,48 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     [enqueueWindowUpdate, removeQueued, sessionId],
   );
 
+  /** 锁屏/后台回前台对账：先等连接恢复，再重拉当前会话尾部窗口。
+   *  成功后静默更新（贴底态继续贴底，离底态保持原位置）；超时/失败把顶部
+   *  同步胶囊切换成可点击重试，不弹窗打断用户。 */
+  const syncForeground = useCallback(async (): Promise<void> => {
+    if (foregroundSyncBusyRef.current) return;
+    foregroundSyncBusyRef.current = true;
+    const runId = ++foregroundSyncRunRef.current;
+    const gen = sessionGenRef.current;
+    setSyncState('syncing');
+    let kickedInitial = false;
+    try {
+      for (let attempt = 0; attempt < FOREGROUND_SYNC_MAX_ATTEMPTS; attempt++) {
+        if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') return;
+        const st = useRemoteStore.getState();
+        if (st.connState !== 'ready') {
+          await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
+          continue;
+        }
+        if (!tailLoadedRef.current) {
+          if (!kickedInitial) {
+            kickedInitial = true;
+            void startInitialLoad();
+          }
+          await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
+          continue;
+        }
+        const ok = await refetch();
+        if (ok) {
+          setSyncState('idle');
+          return;
+        }
+        await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
+      }
+      if (runId === foregroundSyncRunRef.current && gen === sessionGenRef.current && document.visibilityState === 'visible') {
+        foregroundAutoRetryAtRef.current = Date.now();
+        setSyncState('error');
+      }
+    } finally {
+      if (runId === foregroundSyncRunRef.current) foregroundSyncBusyRef.current = false;
+    }
+  }, [refetch, sessionId, startInitialLoad]);
+
   // 前插后保持视口停在原消息上：优先按锚点元素的内容坐标补偿；锚点因折叠/合并
   // 消失时退回 scrollHeight 差补偿。内容坐标与视口高度无关，键盘弹出/收起期间
   // 前插不会把用户视线弹走。
@@ -691,6 +930,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     const el = listRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      return;
+    }
     if (anchorKey && anchorTop != null) {
       const nodes = content.querySelectorAll<HTMLElement>('[data-item-key]');
       for (const node of Array.from(nodes)) {
@@ -703,10 +946,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           if (nextTop != null) {
             el.scrollTop += nextTop - anchorTop;
           }
+        }
         return;
       }
+      // 普通前插的锚点因折叠/合并消失了：退回 scrollHeight 差补偿，绝不能
+      // 让浏览器保持 scrollTop 数值不变（那会把视口往旧历史方向弹）。
+      if (!viewportAnchor && fallbackHeight != null) {
+        el.scrollTop += el.scrollHeight - fallbackHeight;
       }
-      return; // 视口锚点消失不强行补偿（gap 回填不会把用户视线弹走）
+      return;
     }
     if (fallbackHeight != null && !viewportAnchor) el.scrollTop += el.scrollHeight - fallbackHeight;
   }, [messages]);
@@ -731,6 +979,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     prependFallbackHeightRef.current = null;
     prependAnchorViewportRef.current = false;
     gapAnchorKeyRef.current = null;
+      foregroundSyncRunRef.current += 1;
+      foregroundSyncBusyRef.current = false;
+      setSyncState('idle');
     void startInitialLoad();
     // warmUp 唤醒引擎（新桌面还会顺带水合思考档位并回推 runtime）；
     // 再显式 getRuntime 兜底 —— 服务端会在缺 thinking 时补一次目录水合，
@@ -779,6 +1030,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     };
   }, [connState, sessionId, sessionsLoaded, applyQueuedSnapshot]);
 
+  // ── 通知源头上已读 ──
+  // 打开会话 / 会话打开期间新到通知：补发 notification.markReadForSession，
+  // 桌面铃铛与本机通知 tab 经 notification.updated 同时回显。
+  const unreadNotifForSession = useRemoteStore((s) => s.notifications.some((n) => n.sessionId === sessionId && !n.read));
+  useEffect(() => {
+    if (connState !== 'ready' || !unreadNotifForSession) return;
+    void client.call('notification.markReadForSession', { sessionId }, 8_000).catch(() => undefined);
+  }, [connState, sessionId, unreadNotifForSession]);
+
   // ── 本机已读账 ──
   // 桌面 unread 只反映「回合结束时桌面窗口失焦」：手机正看着会话时回合落地，
   // 桌面照样置未读并推送 → 返回列表黄点残留。打开期间（含查看中 updatedAt
@@ -824,7 +1084,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         const ok = await refetch(undefined);
         if (ok) return;
       }
-      showToast('同步中，可下拉刷新');
+      showToast(isZh ? '同步中，可下拉刷新' : 'Syncing, pull to refresh');
     };
     void run();
     return () => {
@@ -927,17 +1187,17 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
       const inPlace = r.inPlace === true || r.newSessionId === sessionId;
       if (inPlace) {
-        showToast('已切换引擎');
+        showToast(isZh ? '已切换引擎' : 'Engine switched');
         void loadRuntime(sessionId)
           .then((v) => setRuntime(sessionId, v))
           .catch(() => undefined);
         void refreshSessions();
       } else {
-        showToast('已创建新会话');
+        showToast(isZh ? '已创建新会话' : 'New session created');
         location.hash = `#session/${r.newSessionId}`;
       }
     } catch {
-      showToast('分叉失败');
+      showToast(isZh ? '分叉失败' : 'Fork failed');
     } finally {
       setForkingEngine(null);
     }
@@ -951,7 +1211,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     try {
       await renameSession(sessionId, next);
       setShowRename(false);
-      showToast('已重命名');
+      showToast(isZh ? '已重命名' : 'Renamed');
     } finally {
       setRenaming(false);
     }
@@ -1044,16 +1304,49 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     return () => clearInterval(t);
   }, [connState, sessionsLoaded, tailLoaded, startInitialLoad]);
 
-  // 回前台对账补拉：推送只达在线 conn，后台期间错过的 turnEnded/invalidate
-  // 不会补发；stream 累积在隐藏期也被跳过（store 注释约定「回前台由 refetch
-  // 收口」）—— 此处兑现该约定，空列表也因此多一个自愈出口。
-  useEffect(() => {
-    const onVis = (): void => {
-      if (document.visibilityState === 'visible') void refetch();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-  }, [refetch]);
+    // 回前台对账补拉：推送只达在线 conn，后台期间错过的 turnEnded/invalidate
+    // 不会补发；stream 累积在隐藏期也被跳过（store 注释约定「回前台由 refetch
+    // 收口」）—— 这里用带连接等待/重试的 syncForeground 兑现该约定，锁屏解锁
+    // 后不会因为 WebSocket 还在重连而漏掉最新内容。
+    useEffect(() => {
+      const cancel = (): void => {
+      foregroundSyncRunRef.current += 1;
+      foregroundSyncBusyRef.current = false;
+      foregroundAutoRetryAtRef.current = 0;
+      setSyncState('idle');
+      };
+      const onVis = (): void => {
+        if (document.visibilityState === 'visible') void syncForeground();
+        else cancel();
+      };
+      const onShow = (): void => {
+        if (document.visibilityState === 'visible') void syncForeground();
+      };
+      document.addEventListener('visibilitychange', onVis);
+      window.addEventListener('pageshow', onShow);
+      return () => {
+        document.removeEventListener('visibilitychange', onVis);
+        window.removeEventListener('pageshow', onShow);
+      };
+    }, [syncForeground]);
+
+    // 连接是解锁后才慢慢恢复的：若上面那次对账已超时成 error，连接变 ready
+    // 后自动再试一次（8s 节流，避免失败时无限热循环）。
+    useEffect(() => {
+      if (connState !== 'ready' || document.visibilityState !== 'visible' || syncState !== 'error') return;
+      const now = Date.now();
+      if (now - foregroundAutoRetryAtRef.current < 8000) return;
+      foregroundAutoRetryAtRef.current = now;
+      void syncForeground();
+    }, [connState, syncState, syncForeground]);
+
+    useEffect(
+      () => () => {
+        foregroundSyncRunRef.current += 1;
+        foregroundSyncBusyRef.current = false;
+      },
+      [],
+    );
 
   // busy = 真正的进行态；closed 是「只读终态」，不算 busy（否则会出现
   // 「执行中」胶囊和「会话已关闭」占位同时显示的矛盾 UI）。
@@ -1093,14 +1386,99 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     cancelSkipRef.current = true;
     try {
       await client.call('session.cancel', { sessionId }, 30_000);
-      showToast('已请求停止');
+      showToast(t('stopped'));
     } catch {
       cancelSkipRef.current = false;
-      showToast('停止失败，请重试');
+      showToast(t('failed'));
     } finally {
       setStopping(false);
     }
   };
+  // ── 「复制提问」与「回退到此处」 ──
+  const [undoTarget, setUndoTarget] = useState<{ msgId: string; text: string } | null>(null);
+  const [undoPreview, setUndoPreview] = useState<RemoteUndoPreview | null | undefined>(undefined);
+  const [undoing, setUndoing] = useState(false);
+
+  const handleCopyQuestion = useCallback(
+    (text: string) => {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => showToast(t('copied')))
+        .catch(() => showToast(t('copyFailed')));
+    },
+    [showToast, t],
+  );
+
+  const handleRequestUndo = useCallback(
+    (msgId: string, text: string) => {
+      if (busy || undoing) {
+        showToast(t('undoBusyToast'));
+        return;
+      }
+      setUndoTarget({ msgId, text });
+      setUndoPreview(undefined);
+      void client
+        .call<RemoteUndoPreview | null>('session.undoPreview', { sessionId, messageId: msgId }, 15_000)
+        .then((res) => setUndoPreview(res))
+        .catch(() => setUndoPreview(null));
+    },
+    [busy, undoing, sessionId, showToast, t],
+  );
+
+  const handleConfirmUndo = useCallback(async (): Promise<void> => {
+    if (!undoTarget || undoing) return;
+    setUndoing(true);
+    try {
+      const res = await client.call<RemoteUndoResult>('session.undo', { sessionId, messageId: undoTarget.msgId }, 30_000);
+
+      // 1. 本地窗口截断：截断当前窗口中该消息及之后的所有消息
+      const targetId = undoTarget.msgId;
+      const curWin = windowRef.current;
+      const idx = curWin.items.findIndex((m) => m.id === targetId);
+      if (idx >= 0) {
+        const truncatedItems = curWin.items.slice(0, idx);
+        const newWin: MessageWindow = {
+          sessionId,
+          start: curWin.start,
+          total: Math.max(0, curWin.total - (curWin.items.length - idx)),
+          items: truncatedItems,
+        };
+        commitWindow(newWin);
+      }
+
+      // 2. 输入框回填原提问正文
+      if (res.text) {
+        setInput(res.text);
+        setTimeout(() => {
+          const textarea = inputRef.current;
+          if (textarea) {
+            textarea.focus();
+            textarea.setSelectionRange(res.text.length, res.text.length);
+          }
+        }, 50);
+      }
+
+      showToast(t('undoSuccess'));
+      setUndoTarget(null);
+      setUndoPreview(undefined);
+
+      // 3. 异步对账刷新尾部
+      void loadTailWindow(sessionId, REFRESH_TAIL)
+        .then((r) => {
+          if (r && activeSessionIdRef.current === sessionId) {
+            const merged = mergeTailWindow(windowRef.current, r.total, r.items);
+            commitWindow(merged);
+          }
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t('undoFailed'));
+      throw err;
+    } finally {
+      setUndoing(false);
+    }
+  }, [undoTarget, undoing, sessionId, showToast, t]);
+
 
   /** 实际投递：乐观上屏 → session.send（即时返回）→ 对账阶梯。
    *  返回 {ok, code, nonce}：code 供调用方决定转排队/恢复输入；nonce 供
@@ -1231,6 +1609,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       showToast('图片处理中，请稍候');
       return;
     }
+    haptics.impact('light');
     // 未连接（桌面重启/网络切换的重连窗口）：直接进本机队列，连接恢复后派发。
     if (connState !== 'ready') {
       enqueueLocal(text, images);
@@ -1603,29 +1982,30 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // hooks，放在条件返回之后会在「列表未加载→加载完成」翻转时钩数变化崩溃
   // ——新建会话黑屏即此因）──
   // 展示列表 = 已落盘消息 + 未对账的乐观气泡（同 id 出现后自动消失）。
-  // 流式回显并入管线末尾作为「虚拟正在写 text」—— 与桌面一致，工具组按
-  // 时序出现在它之前/之后，而不是被钉死在列表最底；同回合的历史部分文本
-  // 被实时累积版取代（防重影）。
+  // 流式回显按已落盘段原位对齐：工具行与文字的交错顺序与桌面一致，不会被钉
+  // 在列表最底；同回合历史部分文本被实时累积版并入（防重影）。stream 通道给
+  // 的是整回合正文累积（段间 \n\n 分隔），mergeStreamEcho 按落盘段前缀对齐：
+  // 已落盘段原位保留、剩余尾巴以 live 流式气泡追加（同段续写则原位并入）。
   const stream = streamBySession[sessionId];
   const streamStartRef = useRef<{ turnId: number; at: number }>({ turnId: -1, at: 0 });
-  let liveText: RemoteMessage | null = null;
+  let streamForMerge: { turnId: number; text: string } | null = null;
   if (stream && stream.text.trim()) {
     if (streamStartRef.current.turnId !== stream.turnId) {
       streamStartRef.current = { turnId: stream.turnId, at: Date.now() };
     }
-    liveText = {
-      kind: 'text',
-      id: `stream-${stream.turnId}`,
-      turnId: stream.turnId,
-      text: stream.text,
-      streaming: true,
-      createdAt: streamStartRef.current.at,
-    };
+    streamForMerge = stream;
   }
-  const baseMessages = liveText
-    ? messages.filter((m) => !(m.kind === 'text' && m.turnId === stream!.turnId))
-    : messages;
-  const shown = [...baseMessages, ...pending.filter((p) => !baseMessages.some((m) => m.id === p.id)), ...(liveText ? [liveText] : [])];
+  const echo = useMemo(
+    () => mergeStreamEcho(messages, streamForMerge, streamStartRef.current.at),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [messages, streamForMerge],
+  );
+  const baseMessages = echo.base;
+  const liveText = echo.live;
+  const shown = useMemo(
+    () => [...baseMessages, ...pending.filter((p) => !baseMessages.some((m) => m.id === p.id)), ...(liveText ? [liveText] : [])],
+    [baseMessages, pending, liveText],
+  );
 
   // 历史用户消息图片懒加载：只对「有 imageCount 且还没有本地预览/缓存」的消息请求。
   const missingUserImageIds = useMemo(() => {
@@ -1643,12 +2023,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
   // ── 回合渲染管线（同桌面）：相邻 thinking/tool_call 归活动组 →
   // 已结束回合的过程块折叠成「Worked for Xm Xs」行 → 结论/trailing text 常驻。
-  // deps 用稳定引用（baseMessages 无流时 === messages）：无关重渲染不再整段重扫。
-  const items = useMemo(() => {
-    const list = [...baseMessages, ...pending.filter((p) => !baseMessages.some((m) => m.id === p.id)), ...(liveText ? [liveText] : [])];
-    return foldFinishedTurns(buildStream(list), list);
+  // deps 用稳定引用（baseMessages 无流时 === messages，echo 不变）：无关重渲染不再整段重扫。
+  const items = useMemo(
+    () => foldFinishedTurns(buildStream(shown), shown),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [baseMessages, pending, liveText]);
+    [shown],
+  );
   /** gap 回填锚点：缺口右侧（tail 段）第一条渲染项；折叠后也按消息 id 定位。 */
   const gapAnchorKey = useMemo(() => {
     const gap = msgWindow.gap;
@@ -1700,15 +2080,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       <div key={missingGraceOver ? 'gone' : 'sync'} className="view-enter flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
         {missingGraceOver ? (
           <>
-            <span className="text-[13px]">{missingNote ?? '会话已删除'}</span>
-            <button onClick={() => (location.hash = '#home')} className="rounded-lg px-3 py-1.5 text-[12px]" style={{ border: '1px solid var(--line)' }}>
-              返回列表
+            <span className="text-[13px]">{missingNote ?? t('sessionNotFound')}</span>
+            <button onClick={() => (location.hash = '#home')} className="rounded-lg border border-line bg-bg px-3 py-1.5 text-[12px] text-ink-soft shadow-sm hover:bg-bg-hover">
+              {t('backToHome')}
             </button>
           </>
         ) : (
           <>
             <BrandSpinner size={32} />
-            <span className="text-[12px]">正在同步会话…</span>
+            <span className="text-[12px]">{t('loading')}</span>
           </>
         )}
       </div>
@@ -1740,30 +2120,78 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     if (m.kind === 'permission') return <PermissionWaitRow title={m.title} onOpen={() => openApprovalFor(m.requestId)} />;
     if (m.kind === 'ask_user') return <QuestionRecordCard msg={m} onOpen={() => openApprovalFor(m.requestId)} />;
-    return <MessageBubble msg={m} previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined} />;
+    return (
+      <MessageBubble
+        msg={m}
+        previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
+        onCopyUserPrompt={handleCopyQuestion}
+        onRequestUndo={handleRequestUndo}
+        canUndo={!busy && !undoing}
+        onBusyUndoClick={() => showToast(t('undoBusyToast'))}
+        onImplementPlan={handleImplementPlan}
+        busy={busy}
+      />
+    );
   };
 
   return (
     <div className="flex h-full flex-col">
-      {/* 头部（shrink-0 固定：滚动只发生在下方内容区）—— busy 指示放右上角，同桌面 ChatView。
-          整行 items-center：标题与右侧「启动中/执行中」垂直中线对齐（不同字号混排按中线对齐）。 */}
-      <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
-        <button onClick={() => (location.hash = '#home')} className="shrink-0 rounded-lg px-2 py-1 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-          ←
+      {/* 头部（完全无缝一体化，高通透毛玻璃，零分割线零阴影） */}
+      <div
+        className="relative z-20 flex shrink-0 items-center gap-2 px-3.5 py-2.5"
+        style={{
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(20px)',
+          WebkitBackdropFilter: 'blur(20px)',
+        }}
+      >
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            location.hash = '#home';
+          }}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          aria-label="返回首页"
+        >
+          <Ic name="chevL" size={18} />
         </button>
         {/* 执行态不在左侧重复显示（右侧已有「启动中/执行中」胶囊）；
             awaiting/interrupted/error/idle 等纯状态仍保留在此。 */}
         {session.status !== 'starting' && session.status !== 'running' && (
           <StatusBadge status={session.status} interrupted={!!session.interrupted} />
         )}
-        <button
-          ref={titleBtnRef}
-          onClick={() => setShowTitleMenu(true)}
-          aria-label="对话操作"
-          className="min-w-0 flex-1 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
-        >
-          {session.title}
-        </button>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <button
+            ref={titleBtnRef}
+            onClick={() => setShowTitleMenu(true)}
+            aria-label="对话操作"
+            className="min-w-0 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
+          >
+            {session.title}
+          </button>
+          {sessionCrons.length > 0 && (
+            <button
+              onClick={() => {
+                setCronInitialCreate(false);
+                setShowCron(true);
+              }}
+              aria-label="查看本对话定时任务"
+              className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] transition active:scale-95"
+              style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+            >
+              <CalendarClock size={12} className="shrink-0 self-center" />
+              {sessionCrons.length > 1 && <span className="font-mono text-[10.5px] leading-none">{sessionCrons.length}</span>}
+            </button>
+          )}
+        </div>
+        {isPlan && (
+          <span
+            className="flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10.5px] font-medium tracking-wide shadow-sm"
+            style={{ background: 'var(--accent)', color: '#fff' }}
+          >
+            Plan
+          </span>
+        )}
         {busy && (
           <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
             <BrandSpinner size={12} /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
@@ -1776,7 +2204,33 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           剩余高度，内部滚动不撑破整页；overscroll-behavior: contain：滚到顶/底
           不再连锁触发浏览器下拉刷新） */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
-        <div ref={listRef} onScroll={onListScroll} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 py-3">
+          {syncVis.mounted && (
+            <div className={`pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-4 ${syncVis.leaving ? 'sync-pill-out' : 'sync-pill-in'}`}>
+              {shownSyncState === 'error' ? (
+                <button
+                  onClick={() => void syncForeground()}
+                  className="pointer-events-auto flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] shadow-lg"
+                  style={{
+                    border: '1px solid var(--warn)',
+                    background: 'var(--bg-panel)',
+                    color: 'var(--ink)',
+                  }}
+                >
+                  <span style={{ color: 'var(--warn)' }}>!</span>
+                  {isZh ? '同步未完成 · 点此重试' : 'Sync incomplete · Tap to retry'}
+                </button>
+              ) : (
+                <div
+                  className="pointer-events-none flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] shadow-lg"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                >
+                  <BrandSpinner size={11} />
+                  {isZh ? (connState === 'ready' ? '正在同步最新内容…' : '正在重新连接…') : connState === 'ready' ? 'Syncing latest…' : 'Reconnecting…'}
+                </div>
+              )}
+            </div>
+          )}
+        <div ref={listRef} onScroll={onListScroll} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-1">
           <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderMessages(msgWindow) && (
               <div key={loadingOlder ? 'history-loading' : 'history-more'} className="history-loader-in flex justify-center py-1">
@@ -1812,18 +2266,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                     <BrandHero size={64} />
                   </div>
                   <div className="hero-in flex flex-col items-center gap-1.5" style={{ animationDelay: '120ms' }}>
-                    <span className="text-[14px] font-medium leading-[20px]" style={{ color: 'var(--ink-soft)' }}>
-                      {session.status === 'starting' ? '引擎后台启动中' : '发送第一条消息开始对话'}
+                    <span className="text-[14px] font-medium leading-[20px] text-ink-soft">
+                      {session.status === 'starting' ? (isZh ? '引擎后台启动中' : 'Engine starting in background') : (isZh ? '发送第一条消息开始对话' : 'Send a message to start chat')}
                     </span>
-                    <span className="text-[11.5px] leading-[16px]" style={{ color: 'var(--ink-faint)' }}>
-                      {session.status === 'starting' ? '就绪后自动投递，可先输入内容' : '手机发送 · 桌面同步执行'}
+                    <span className="text-[11.5px] leading-[16px] text-ink-faint">
+                      {session.status === 'starting' ? (isZh ? '就绪后自动投递，可先输入内容' : 'Will deliver once ready') : (isZh ? '手机发送 · 桌面同步执行' : 'Sent from mobile · Executed on desktop')}
                     </span>
                   </div>
                 </div>
               ) : (
                 <div className="flex flex-col items-center justify-center gap-2 py-8 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                   <BrandSpinner size={32} />
-                  <span>正在加载…</span>
+                  <span>{t('loading')}</span>
                 </div>
               )
             ) : (
@@ -1867,7 +2321,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
-      <div className="shrink-0 px-4 pb-1.5 pt-1">
+      <div className="shrink-0 px-3.5 pb-1 pt-0.5">
         {/* 等待发送队列：桌面 TopRails 同款 —— 贴输入卡上方、比输入卡略窄的
             窄行条卡；rail-in/out 整卡进离场，collapsible 展开/折叠，行入场
             queue-row-in、单条移除 queue-row-out，新消息头部 queue-bump。 */}
@@ -1883,7 +2337,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           >
             {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
                 key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
-            <div key={queueBump} className="queue-bump flex items-center px-3 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+            <div key={queueBump} className="queue-bump flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
               <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                   <ChevronRight size={12} className={`shrink-0 transition-transform ${queueExpanded ? 'rotate-90' : ''}`} />
@@ -1898,7 +2352,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             </div>
             <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
               <div>
-                <div className="max-h-44 overflow-y-auto px-3 pb-1" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchEnd}>
+                <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchEnd}>
                   {displayQueue.map((q, i) => {
                     const leaving = leavingIds.has(q.id);
                     const steering = q.steering || steeringId === q.id;
@@ -1908,7 +2362,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                         ref={(el) => {
                           rowRefs.current[i] = el;
                         }}
-                        className={`${leaving ? 'queue-row-out' : 'queue-row-in'} flex items-center gap-1.5 py-1 text-[12px]`}
+                        className={`${leaving ? 'queue-row-out' : 'queue-row-in'} flex items-center gap-1.5 py-0.5 text-[11.5px]`}
                         style={{
                           pointerEvents: leaving ? 'none' : undefined,
                           transform: dragIndex === i ? `translateY(${dragDy}px)` : undefined,
@@ -2021,19 +2475,19 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               }
             }}
             enterKeyHint={TOUCH ? 'enter' : 'send'}
-            rows={Math.max(3, Math.min(6, input.split('\n').length))}
-            placeholder={queueBusy ? '执行中…（发送即排队）' : busy ? '引擎启动中…（发送后自动投递）' : '输入消息…'}
-            className="max-h-44 min-h-[72px] w-full resize-none bg-transparent px-3 pb-1 pt-3 text-[13px] outline-none"
+            rows={Math.max(2, Math.min(6, input.split('\n').length))}
+            placeholder={queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
+            className="max-h-44 min-h-[56px] w-full resize-none bg-transparent px-3 pb-1 pt-1.5 text-[13px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
-          {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮（窄屏可换行） */}
+          {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
           <div className="flex items-center gap-1.5 px-2 pb-2">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1">
               <button
                 ref={engineBtnRef}
                 onClick={() => setShowEnginePicker(true)}
                 aria-label={`引擎：${ENGINE_DISPLAY[session.engine] ?? session.engine}`}
-                className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg"
+                className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg transition active:scale-95"
                 style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
               >
                 <EngineIcon engine={session.engine} size={14} />
@@ -2042,21 +2496,58 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               <button
                 ref={moreBtnRef}
                 onClick={() => setShowMore(true)}
-                className="shrink-0 self-center rounded-lg px-2 py-1 text-[12px]"
-                style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+                aria-label="会话选项"
+                className="relative flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg text-[13px] font-medium transition active:scale-95"
+                style={{
+                  background: isPlan ? 'var(--bg-panel)' : 'var(--bg-active)',
+                  color: isPlan ? 'var(--accent)' : 'var(--ink-soft)',
+                  border: isPlan ? '1px solid var(--accent)' : '1px solid transparent',
+                }}
               >
                 ＋
               </button>
+              {/* 核心知情交互：Plan 激活时动态浮出高亮胶囊，提供即时状态感知与一键退出能力 */}
+              {isPlan && (
+                <button
+                  onClick={() => togglePlanMode(false)}
+                  aria-label={t('exitPlanMode')}
+                  className="flex h-7 shrink-0 items-center gap-1 self-center rounded-full px-2.5 text-[11px] font-medium transition active:scale-95 shadow-sm"
+                  style={{
+                    background: 'var(--accent)',
+                    color: '#fff',
+                  }}
+                >
+                  <span>📋 Plan</span>
+                  <span className="ml-0.5 text-[11px] leading-none opacity-80">✕</span>
+                </button>
+              )}
               {/* 弹性空位：把模型/思考深度推到发送按钮左侧（同桌面 Composer） */}
               <div className="min-w-0 flex-1" />
               {runtime && (
-                <>
+                <div className="flex min-w-0 shrink items-center gap-0.5">
                   <ModelPicker sessionId={sessionId} runtime={runtime} onToast={showToast} />
                   <EffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
                   <ContextRing runtime={runtime} />
-                </>
+                </div>
               )}
             </div>
+            {/* 语音输入按钮：点按开始，再点结束；录音中按钮变红底白方块 */}
+            {settings?.stt?.enabled && (
+              <button
+                type="button"
+                onClick={toggleVoiceInput}
+                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                aria-pressed={sttActive}
+                className="relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
+                style={{
+                  background: sttActive ? 'var(--err)' : 'var(--bg-active)',
+                  color: sttActive ? '#fff' : 'var(--ink-soft)',
+                  boxShadow: sttActive ? '0 0 0 4px rgba(239, 68, 68, 0.18)' : 'none',
+                }}
+              >
+                {sttActive ? <Square size={13} fill="currentColor" /> : <Mic size={15} />}
+              </button>
+            )}
             {/* 单按钮随状态变形（桌面 Composer 同款状态机 + 样式，仅图标）：
                 在途+有输入 = 时钟（入队，accent 圆钮）；在途+空输入+回合在跑 =
                 停止（bg-ink 深色圆钮 + 反色方块）；在途+空输入+无回合可停 =
@@ -2066,7 +2557,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 <button
                   onClick={() => void send()}
                   aria-label={queueBusy ? '排队' : '发送'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
                   style={{ background: 'var(--accent)' }}
                 >
                   <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
@@ -2076,13 +2567,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   onClick={() => void stopTurn()}
                   disabled={stopping}
                   aria-label="停止"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                   style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
                 >
                   {stopping ? <BrandSpinner size={14} /> : <Ic name="stop" size={13} />}
                 </button>
               ) : (
-                <button disabled aria-label="正在处理" className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white" style={{ background: 'var(--accent)' }}>
+                <button disabled aria-label="正在处理" className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
                   <BrandSpinner size={14} />
                 </button>
               )
@@ -2091,7 +2582,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 onClick={() => void send()}
                 disabled={!input.trim() || sending}
                 aria-label="发送"
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white"
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
                 style={{ background: 'var(--accent)', opacity: !input.trim() || sending ? 0.3 : 1 }}
               >
                 <Ic name="send" size={15} />
@@ -2128,25 +2619,24 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           onClick={() => setShowMore(false)}
         >
           <div
-            style={{ ...morePopupStyle(), border: '1px solid var(--line)', background: 'var(--bg)', pointerEvents: moreMenu.leaving ? 'none' : undefined }}
-            className={`rounded-2xl p-4 shadow-lg ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            style={{ ...morePopupStyle(), background: 'var(--bg)', pointerEvents: moreMenu.leaving ? 'none' : undefined }}
+            className={`w-64 rounded-2xl p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-[13px] font-medium">会话选项</div>
+            <div className="px-2 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
             <button
               onClick={() => {
                 setShowMore(false);
                 fileInputRef.current?.click();
               }}
-              className="mt-3 flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-left text-[13px]"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+              className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
             >
               <span>🖼 相册图片</span>
               <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>最多 {MAX_IMAGES} 张</span>
             </button>
             {runtime && (
               <>
-                <div className="mt-3 flex items-center justify-between">
+                <div className="mt-1 flex items-center justify-between px-2.5 py-1.5">
                   <span className="text-[13px]">权限模式</span>
                   <select
                     value={runtime.modes.current}
@@ -2158,8 +2648,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                         .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
                         .catch(() => showToast('切换失败'));
                     }}
-                    className="rounded-lg px-2 py-1.5 text-[12px] outline-none"
-                    style={{ background: 'var(--bg-input)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+                    className="rounded-lg px-2 py-1 text-[12px] outline-none"
+                    style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
                   >
                     {(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => (
                       <option key={m} value={m}>
@@ -2168,41 +2658,32 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                     ))}
                   </select>
                 </div>
-                <div className="mt-3 flex items-center justify-between">
-                  <span className="text-[13px]">计划模式（Plan）</span>
+                <div className="flex items-center justify-between px-2.5 py-1.5">
+                  <span className="text-[13px]">{t('planMode')}</span>
                   <button
                     onClick={() => {
-                      void client
-                        .call('session.setPlanMode', { sessionId, active: !runtime.modes.planMode }, 60_000)
-                        .then((r) => {
-                          const effective = (r as { planMode?: boolean })?.planMode;
-                          showToast(effective ? 'Plan 已开启' : 'Plan 已关闭');
-                          return client.call('session.getRuntime', { sessionId }, 60_000);
-                        })
-                        .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
-                        .catch(() => showToast('该引擎不支持 Plan'));
+                      togglePlanMode(!isPlan);
                       setShowMore(false);
                     }}
-                    className="rounded-full px-3 py-1 text-[11.5px]"
+                    className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
                     style={{
-                      background: runtime.modes.planMode ? 'var(--accent)' : 'transparent',
-                      color: runtime.modes.planMode ? '#fff' : 'var(--ink-faint)',
-                      border: '1px solid var(--line)',
+                      background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
+                      color: isPlan ? '#fff' : 'var(--ink-faint)',
                     }}
                   >
-                    {runtime.modes.planMode ? '已开启' : '已关闭'}
+                    {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
                   </button>
                 </div>
               </>
             )}
-            <p className="mt-2 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+            <p className="mt-1 px-2.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>
               可用档位以引擎实际支持为准；设置后以桌面回推为准。
             </p>
           </div>
         </div>
       )}
 
-        {/* 标题操作菜单：点击标题后在标题下方弹出；点外部关闭，离场播 pop-out 后卸载 */}
+        {/* 标题操作菜单：点击标题后在标题下方弹出；完全无缝无硬线，列表行点击微缩放 */}
         {titleMenu.mounted && (
           <div
             className={`fixed inset-0 z-30 ${titleMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
@@ -2210,41 +2691,69 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             onClick={() => setShowTitleMenu(false)}
           >
             <div
-              style={{ ...titleMenuStyle(), border: '1px solid var(--line)', background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
-              className={`w-64 rounded-2xl p-4 shadow-lg ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
+              style={{ ...titleMenuStyle(), background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
+              className={`w-64 rounded-2xl p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
               onClick={(e) => e.stopPropagation()}
             >
-              <div className="truncate text-[13px] font-medium">{session.title}</div>
-              <button
-                onClick={() => {
-                  setShowTitleMenu(false);
-                  setRenameDraft(session.title);
-                  setShowRename(true);
-                  setTimeout(() => renameInputRef.current?.select(), 60);
-                }}
-                className="mt-3 flex w-full items-center rounded-xl px-3 py-2.5 text-left text-[13px]"
-                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
-              >
-                <span>✏️ 重命名对话</span>
-              </button>
-              {session?.chatMode === 'work' && (
+              <div className="truncate px-2 pt-1 pb-1.5 text-[13px] font-semibold text-ink">{session.title}</div>
+              <div className="space-y-0.5">
                 <button
-                  onClick={() => void openFilesSheet()}
-                  className="mt-2 flex w-full items-center rounded-xl px-3 py-2.5 text-left text-[13px]"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    setRenameDraft(session.title);
+                    setShowRename(true);
+                    setTimeout(() => renameInputRef.current?.select(), 60);
+                  }}
+                  className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                 >
-                  <span>📄 文件与变更</span>
+                  <span>✏️ 重命名对话</span>
                 </button>
-              )}
-              {session?.chatMode === 'work' && (
                 <button
-                  onClick={() => void openWorkspaceSheet()}
-                  className="mt-2 flex w-full items-center rounded-xl px-3 py-2.5 text-left text-[13px]"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    setCronInitialCreate(false);
+                    setShowCron(true);
+                  }}
+                  className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                 >
-                  <span>🗂 工作区与目录</span>
+                  <span>⏰ 查看本对话定时任务</span>
                 </button>
-              )}
+                <button
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    setCronInitialCreate(true);
+                    setShowCron(true);
+                  }}
+                  className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span>➕ 给本对话配置定时任务</span>
+                </button>
+                {session?.chatMode === 'work' && (
+                  <button
+                    onClick={() => void openFilesSheet()}
+                    className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                  >
+                    <span>📄 文件与变更</span>
+                  </button>
+                )}
+                {session?.chatMode === 'work' && (
+                  <button
+                    onClick={() => void openWorkspaceSheet()}
+                    className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                  >
+                    <span>🗂 工作区与目录</span>
+                  </button>
+                )}
+                <button
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    setShowUsageSheet(true);
+                  }}
+                  className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span>📊 {t('sessUsageTitle')}</span>
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -2378,6 +2887,41 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           }}
         />
       )}
+      {/* 会话累计用量与费用详情抽屉 */}
+      <SessionUsageSheet
+        open={showUsageSheet}
+        onClose={() => setShowUsageSheet(false)}
+        sessionId={sessionId}
+        messages={messages}
+      />
+      {/* 回退到某提问确认抽屉 */}
+      <UndoSheet
+        open={!!undoTarget}
+        promptText={undoTarget?.text}
+        preview={undoPreview}
+        onConfirm={handleConfirmUndo}
+        onClose={() => {
+          if (!undoing) {
+            setUndoTarget(null);
+            setUndoPreview(undefined);
+          }
+        }}
+      />
+      {/* 实时语音输入浮层 */}
+      <VoiceInputOverlay
+        active={sttActive}
+        ready={sttReady}
+        interimText={sttInterim}
+        volume={sttVolume}
+        onComplete={stopVoiceInput}
+      />
+      {/* 定时任务弹层：查看/配置本对话绑定任务 */}
+      <CronSheet
+        open={showCron}
+        onClose={() => setShowCron(false)}
+        sessionId={sessionId}
+        initialCreate={cronInitialCreate}
+      />
     </div>
   );
 }
