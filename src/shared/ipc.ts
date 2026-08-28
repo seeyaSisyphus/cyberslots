@@ -316,6 +316,7 @@ export const IPC = {
   notificationMarkRead: 'notification:mark-read',
   notificationMarkAllRead: 'notification:mark-all-read',
   notificationClearRead: 'notification:clear-read',
+  notificationMarkReadForSession: 'notification:mark-read-session',
   // --- 远程控制（手机 PWA 经 relay；docs/远程控制实施规格.md §4.9） ---
   remoteGetStatus: 'remote:get-status',
   /** → { relayUrl, enabled }；首次启用生成 hostId/secret */
@@ -749,6 +750,10 @@ export interface RemoteConfigureRequest {
   rotateSecret?: boolean;
   /** 设备信任窗口（小时，1–8760）；省略 = 保持当前值。 */
   deviceTrustHours?: number;
+  /** 手机端首选主题（dark | light | system）；省略 = 保持当前值。 */
+  mobileTheme?: 'dark' | 'light' | 'system';
+  /** 手机端首选语言（zh | en | auto）；省略 = 保持当前值。 */
+  mobileLanguage?: 'zh' | 'en' | 'auto';
 }
 
 /** remoteGeneratePairing 返回体：QR 载荷（PairingOffer JSON）+ 过期时刻。 */
@@ -1207,6 +1212,8 @@ export interface CyberSlotsApi {
   /** ????????????? */
   notificationMarkAllRead(): Promise<NotificationCenterItem[]>;
   /** ???????????????????? */
+  /** 某会话相关通知全部置已读（打开会话/审片完成等源头上已读场景）。 */
+  notificationMarkReadForSession(sessionId: string): Promise<NotificationCenterItem[]>;
   notificationClearRead(): Promise<NotificationCenterItem[]>;
   /** ????????????/??/????????main ? renderer?? */
   onNotificationCenter(listener: (items: NotificationCenterItem[]) => void): () => void;

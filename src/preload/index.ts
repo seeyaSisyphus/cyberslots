@@ -356,6 +356,7 @@ const api: CyberSlotsApi = {
   notificationMarkRead: (id) => ipcRenderer.invoke(IPC.notificationMarkRead, id),
   notificationMarkAllRead: () => ipcRenderer.invoke(IPC.notificationMarkAllRead),
   notificationClearRead: () => ipcRenderer.invoke(IPC.notificationClearRead),
+  notificationMarkReadForSession: (sessionId) => ipcRenderer.invoke(IPC.notificationMarkReadForSession, sessionId),
   onNotificationCenter: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, items: NotificationCenterItem[]): void => listener(items);
     ipcRenderer.on(IPC.notificationCenterPush, wrapped);

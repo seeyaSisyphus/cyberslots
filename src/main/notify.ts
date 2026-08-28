@@ -13,6 +13,8 @@ export interface NotifyOptions {
   /** 点击通知时要定位到的会话；缺省则仅恢复/聚焦窗口。 */
   sessionId?: string;
   kind: NotificationKind;
+  /** question 通知对应的 permission.request 请求 id（审批完成时精确已读）。 */
+  requestId?: string;
 }
 
 /**
@@ -24,6 +26,7 @@ export function notifyWithSession(opts: NotifyOptions): void {
     kind: opts.kind,
     title: opts.title,
     body: opts.body,
+    requestId: opts.requestId,
     sessionId: opts.sessionId,
   });
 }

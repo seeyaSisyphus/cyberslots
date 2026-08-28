@@ -168,14 +168,16 @@ export function registerIpc(
   handle(IPC.sessionSetPlanMode, (_e, sessionId: string, active: boolean) =>
     sessions.setPlanMode(sessionId, active),
   );
-  handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) =>
-    sessions.answerPermission(req.sessionId, req.requestId, req.optionId, req.note),
-  );
+  handle(IPC.sessionAnswerPermission, (_e, req: AnswerPermissionRequest) => {
+    sessions.answerPermission(req.sessionId, req.requestId, req.optionId, req.note);
+    notificationCenter().markReadForRequest(req.sessionId, req.requestId);
+  });
   handle(IPC.sessionClose, (_e, sessionId: string) => sessions.close(sessionId));
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
     sessions.rename(sessionId, title),
   );
   handle(IPC.sessionDelete, (_e, sessionId: string) => {
+    notificationCenter().markReadForSession(sessionId);
     // 删除对话时级联清理其绑定的定时任务，避免孤儿任务向已删会话里发。
     cron.deleteBySession(sessionId);
     // 级联清掉赛马侧可能残留的后台挂起标记（同 cron 级联模式）。
@@ -239,9 +241,14 @@ export function registerIpc(
   handle(IPC.sessionSetSwarm, (_e, sessionId: string, active: boolean) =>
     sessions.setSwarm(sessionId, active),
   );
-  handle(IPC.sessionMarkRead, (_e, sessionId: string) => sessions.markRead(sessionId));
+  handle(IPC.sessionMarkRead, (_e, sessionId: string) => {
+    sessions.markRead(sessionId);
+    // 会话被查看/标记已读 = 关联通知在源头上已消费，通知中心同步回显。
+    notificationCenter().markReadForSession(sessionId);
+  });
   handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) => {
     sessions.setArchived(sessionId, archived);
+    if (archived) notificationCenter().markReadForSession(sessionId);
     // 归档不删任务：只暂停/恢复绑定到该会话的定时任务调度。
     cron.setSessionArchived(sessionId, archived);
   });
@@ -545,6 +552,9 @@ export function registerIpc(
   handle(IPC.raceDismissPreJudge, (_e, raceId: string) => race.dismissPreJudge(raceId));
   handle(IPC.notificationList, () => notificationCenter().list());
   handle(IPC.notificationMarkRead, (_e, id: string) => notificationCenter().markRead(id));
+  handle(IPC.notificationMarkReadForSession, (_e, sessionId: string) =>
+    notificationCenter().markReadForSession(sessionId),
+  );
   handle(IPC.notificationMarkAllRead, () => notificationCenter().markAllRead());
   handle(IPC.notificationClearRead, () => notificationCenter().clearRead());
 

@@ -29,6 +29,8 @@ interface RecordInfo {
   title: string;
   body: string;
   sessionId?: string;
+  /** question 通知对应的 permission.request 请求 id（审批完成时精确已读）。 */
+  requestId?: string;
 }
 
 export class NotificationCenter {
@@ -63,6 +65,7 @@ export class NotificationCenter {
       createdAt: Date.now(),
       read: false,
       focusedAtCreate: !!BrowserWindow.getFocusedWindow(),
+      requestId: info.requestId,
     };
     this.items.unshift(item);
     if (this.items.length > NOTIFY_CAP) this.items.length = NOTIFY_CAP;
@@ -84,6 +87,49 @@ export class NotificationCenter {
     const it = this.items.find((x) => x.id === id);
     if (it && !it.read) {
       it.read = true;
+      this.persist();
+      this.push();
+    }
+    return this.items;
+  }
+
+  /** 某会话相关通知全部置已读（打开会话 / 会话级标已读时调用）。 */
+  markReadForSession(sessionId: string): NotificationCenterItem[] {
+    this.ensureLoaded();
+    return this.markMatching((it) => it.sessionId === sessionId);
+  }
+
+  /** 某会话的某类通知置已读（回合收尾时清残留 question 等）。 */
+  markReadForKind(sessionId: string, kind: NotificationKind): NotificationCenterItem[] {
+    this.ensureLoaded();
+    return this.markMatching((it) => it.sessionId === sessionId && it.kind === kind);
+  }
+
+  /** question 通知按 permission.request id 精确置已读。
+   *  旧数据没有 requestId：仅在找不到精确匹配时，清掉同会话无 requestId 的
+   *  question 通知作为迁移兜底（不误伤已带 id 的其它待审批卡）。 */
+  markReadForRequest(sessionId: string, requestId: string): NotificationCenterItem[] {
+    this.ensureLoaded();
+    let changed = false;
+    let exactFound = false;
+    for (const it of this.items) {
+      if (it.sessionId === sessionId && it.requestId === requestId) {
+        exactFound = true;
+        if (!it.read) {
+          it.read = true;
+          changed = true;
+        }
+      }
+    }
+    if (!exactFound) {
+      for (const it of this.items) {
+        if (!it.read && it.sessionId === sessionId && it.kind === 'question' && !it.requestId) {
+          it.read = true;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
       this.persist();
       this.push();
     }
@@ -120,6 +166,20 @@ export class NotificationCenter {
   }
 
   // ------------------------------------------------------------ 内部
+  private markMatching(predicate: (item: NotificationCenterItem) => boolean): NotificationCenterItem[] {
+    let changed = false;
+    for (const it of this.items) {
+      if (!it.read && predicate(it)) {
+        it.read = true;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.persist();
+      this.push();
+    }
+    return this.items;
+  }
 
   private ensureLoaded(): void {
     if (this.loaded) return;

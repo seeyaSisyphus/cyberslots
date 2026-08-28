@@ -35,6 +35,7 @@ import {
 
 import { announceSystem, useChatStore, type TerminalTab } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
 import { useT } from '../i18n';
 import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
@@ -113,6 +114,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 标题内联重命名（⋯ 菜单触发）：Enter/blur 提交，Esc 取消，空标题不提交。
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState('');
+  // 桌面正在查看本会话 = 该会话关联通知在源头上已消费。这里补的是「通知在
+  // 会话打开之后才产生」的实时场景（打开瞬间由 sessionMarkRead 主进程处理）。
+  const unreadForSession = useNotificationStore((s) => s.items.some((n) => n.sessionId === sessionId && !n.read));
+  useEffect(() => {
+    if (!unreadForSession) return;
+    void window.cyberslots.notificationMarkReadForSession(sessionId);
+  }, [sessionId, unreadForSession]);
   const [workspaceDialog, setWorkspaceDialog] = useState<{ open: boolean; view: 'add' | 'manage' } | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
