@@ -750,7 +750,8 @@ export function decideGate(
   const autoMode = isAutoApproveMode(mode, planMode);
 
   if (def.tier === "inspect") {
-    // localStorage values 与 network response body 是不吃任何直通档的出口：逐次人工确认。
+    // localStorage values 逐次审批；network includeBody 恒审批不吃直通档，
+    // 但可经「本会话允许」记忆放行（用户主动授权的会话级许可）。
     if (
       (def.name === "get_storage" && args.values === true) ||
       (def.name === "get_network" && args.includeBody === true)
@@ -803,6 +804,9 @@ export const GRANT_MEMORY_MAX = 500;
  *   允许 evaluate_script）；
  * - navigate 白名单外：`${sessionId}|nav:${host}`（URL 取小写主机名；非法 URL
  *   不可归键，永远逐次审批）；
+ * - inspect：`${sessionId}|inspect:${tool}:${host}`（同域单工具粒度）；
+ *   get_network(includeBody) 单独归 `inspect:get_network_body:${host}`——
+ *   允许正文 ≠ 允许其他数据类别，两键互不连带；
  * - read → undefined（本就不审批，无需记忆）。
  */
 export function grantKey(
@@ -822,12 +826,15 @@ export function grantKey(
     }
   }
   if (def.tier === "inspect") {
-    // localStorage values / network includeBody 恒审批，不提供会话记忆。
-    if (
-      (def.name === "get_storage" && args.values === true) ||
-      (def.name === "get_network" && args.includeBody === true)
-    ) {
+    // localStorage values 恒审批，不提供会话记忆；get_network(includeBody)
+    // 同 host 单独归键 —— 「本会话允许响应正文」只放行同域 network 正文读取，
+    // 不连带摘要档与其他数据类别。
+    if (def.name === "get_storage" && args.values === true) {
       return undefined;
+    }
+    if (def.name === "get_network" && args.includeBody === true) {
+      const host = (contextHost ?? "").trim().toLowerCase();
+      return host ? `${sessionId}|inspect:get_network_body:${host}` : undefined;
     }
     const host = (contextHost ?? "").trim().toLowerCase();
     return host ? `${sessionId}|inspect:${def.name}:${host}` : undefined;

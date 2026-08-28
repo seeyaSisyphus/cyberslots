@@ -305,13 +305,13 @@ describe('本会话允许：记忆键 grantKey', () => {
     expect(grantKey('s1', toolDef('navigate_page')!, { url: 'https://sub.example.com:8443/' })).toBe('s1|nav:sub.example.com');
   });
 
-    it('inspect 按 `${sessionId}|inspect:${tool}:${host}` 精确归键；values/includeBody 不可归键', () => {
-      expect(grantKey('s1', toolDef('get_console')!, {}, 'Example.COM')).toBe('s1|inspect:get_console:example.com');
-      expect(grantKey('s1', toolDef('get_network')!, {}, 'api.example.com')).toBe('s1|inspect:get_network:api.example.com');
-      expect(grantKey('s1', toolDef('get_storage')!, { values: true, keys: ['token'] }, 'a.example.com')).toBeUndefined();
-      expect(grantKey('s1', toolDef('get_network')!, { includeBody: true }, 'a.example.com')).toBeUndefined();
-      expect(grantKey('s1', toolDef('get_console')!, {})).toBeUndefined();
-    });
+  it('inspect 按 `${sessionId}|inspect:${tool}:${host}` 精确归键；values 不可归键；network includeBody 单独归键', () => {
+    expect(grantKey('s1', toolDef('get_console')!, {}, 'Example.COM')).toBe('s1|inspect:get_console:example.com');
+    expect(grantKey('s1', toolDef('get_network')!, {}, 'api.example.com')).toBe('s1|inspect:get_network:api.example.com');
+    expect(grantKey('s1', toolDef('get_storage')!, { values: true, keys: ['token'] }, 'a.example.com')).toBeUndefined();
+    expect(grantKey('s1', toolDef('get_network')!, { includeBody: true }, 'a.example.com')).toBe('s1|inspect:get_network_body:a.example.com');
+    expect(grantKey('s1', toolDef('get_console')!, {})).toBeUndefined();
+  });
 
     it('非法 URL / read 工具不可归键（永不记忆，逐次审批）', () => {
       expect(grantKey('s1', toolDef('navigate_page')!, { url: 'not-a-url' })).toBeUndefined();

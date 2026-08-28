@@ -9,6 +9,7 @@
  */
 
 import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
+import type { STTSettings } from './stt';
 import type { WebBrowserSettings } from './webBrowser';
 
 // ---------------------------------------------------------------- engines
@@ -657,8 +658,9 @@ export interface BrowserActionPreview {
     keys?: string[];
     /** true = get_storage(values=true)，恒审批且不提供「本会话允许」。 */
     values?: boolean;
-      /** true = get_network(includeBody=true)，恒审批且不提供「本会话允许」。 */
-      includeBody?: boolean;
+    /** true = get_network(includeBody=true)：恒审批不吃直通档，但提供
+     *  「本会话允许所有 network」（session 记忆键 inspect:get_network_body:host）。 */
+    includeBody?: boolean;
   };
 }
 
@@ -1883,6 +1885,9 @@ export interface NotificationCenterItem {
   /** 创建时主窗是否聚焦：聚焦期由渲染层 NotificationBanner 浮出气泡，
    *  失焦才弹自绘悬浮窗 */
   focusedAtCreate: boolean;
+  /** question 类通知对应的 permission.request 的 requestId：审批/回答完成时
+   *  按此精确置已读，避免同会话多张待审批卡互相误清。 */
+  requestId?: string;
 }
 
 /** 赛马单角色默认（设置页配置，发起面板预填）：modelId/effort 空串 =
@@ -2148,6 +2153,8 @@ export interface AppSettings {
   zoomFactor?: number;
   /** 开机自启（仅打包后的 Windows/macOS 生效）。 */
   openAtLogin?: boolean;
+  /** 语音转文字（STT / Voice Input）配置。 */
+  stt?: STTSettings;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */
@@ -2188,6 +2195,10 @@ export interface RemoteSettings {
   devices: RemoteDeviceRecord[];
   /** 设备信任窗口（小时）：距 lastSeenAt 超过该值后 device token 自动失效。 */
   deviceTrustHours: number;
+  /** 手机端首选主题（dark 深色 | light 浅色纯白 | system 跟随系统；缺省 = dark）。 */
+  mobileTheme?: 'dark' | 'light' | 'system';
+  /** 手机端首选语言（zh 简体中文 | en English | auto 跟随系统/桌面；缺省 = zh）。 */
+  mobileLanguage?: 'zh' | 'en' | 'auto';
 }
 
 // ------------------------------------------------------------ cron tasks

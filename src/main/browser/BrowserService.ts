@@ -71,6 +71,7 @@ import type {
 
 import type { SettingsStore } from "../config/settings";
 import { codexMcpOverrideArgs } from "../extension/mcpProjection";
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import { ActingLedger } from "../actingLedger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
@@ -1476,13 +1477,14 @@ export class BrowserService {
         const memKey = grantKey(sessionId, def, args, contextHost);
         const remembered = !!memKey && this.grants.has(memKey);
         const forcedApproval =
-          (def.name === "get_storage" && args.values === true) ||
-          (def.name === "get_network" && args.includeBody === true);
-        // 敏感目标（password/支付字段）、localStorage values 与 network response body 是安全底线：
-        // 不吃记忆与免审批档，仍逐次审批。
+          def.name === "get_storage" && args.values === true;
+        // 敏感目标（password/支付字段）与 localStorage values 是安全底线：
+        // 不吃记忆与免审批档，仍逐次审批。get_network(includeBody) 不吃直通档
+        // 但吃「本会话允许」记忆（用户主动授权的会话级许可）。
+        const networkBody = def.name === "get_network" && args.includeBody === true;
         if (
           !forcedApproval &&
-          (autoMode || remembered) &&
+          ((autoMode && !networkBody) || remembered) &&
           !(await this.probeActionSensitive(sessionId, def, args))
         ) {
           if (autoMode) {
@@ -3229,25 +3231,26 @@ export class BrowserService {
     }
     const preview = await this.buildPreview(def, args, summary, sessionId);
     const forcedApproval =
-      (def.name === "get_storage" && args.values === true) ||
-      (def.name === "get_network" && args.includeBody === true);
+      def.name === "get_storage" && args.values === true;
     const approvalOptions: Array<{
       optionId: string;
       name: string;
       kind: "allow_once" | "allow_always" | "reject_once";
     }> = forcedApproval
       ? ([
-          { optionId: "allow", name: "本次允许", kind: "allow_once" },
-          { optionId: "reject", name: "拒绝", kind: "reject_once" },
+          { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
+          { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
         ] as const)
       : ([
-          { optionId: "allow", name: "本次允许", kind: "allow_once" },
+          { optionId: "allow", name: L("本次允许", "Allow once"), kind: "allow_once" },
           {
             optionId: "allow_session",
-            name: "本会话允许该域",
+            name: def.name === "get_network" && args.includeBody === true
+              ? L("本会话允许所有 network", "Allow all network for this session")
+              : L("本会话允许该域", "Allow this domain for session"),
             kind: "allow_always",
           },
-          { optionId: "reject", name: "拒绝", kind: "reject_once" },
+          { optionId: "reject", name: L("拒绝", "Reject"), kind: "reject_once" },
         ] as const);
     const requestId = `browser:${randomUUID()}`;
     const envelope: EngineEventEnvelope = {

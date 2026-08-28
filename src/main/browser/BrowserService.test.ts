@@ -227,7 +227,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     expect((await p4).isError).toBeUndefined();
   });
 
-  it('auto：get_console 直通；get_storage(values+keys) 与 get_network(includeBody) 仍逐次弹卡', async () => {
+  it('auto：get_console 直通；get_storage(values+keys) 仍逐次弹卡；get_network(includeBody) 弹卡且带「本会话允许所有 network」', async () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'auto' })) as never);
     const anySvc = svc as unknown as Record<string, unknown>;
@@ -245,9 +245,43 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
 
     const p2 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
     await waitRequests(send, 2);
-    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    expect(requests(send)[1]!.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    expect(requests(send)[1]!.options[1]).toMatchObject({ name: '本会话允许所有 network', kind: 'allow_always' });
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
+  });
+
+  it('default：get_network(includeBody) 本会话允许后同域直通、异域仍弹卡；不连带摘要档', async () => {
+    const { svc, send } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const anySvc = svc as unknown as Record<string, unknown>;
+    let pageUrl = 'https://a.example/';
+    anySvc.sessionPage = vi.fn(async () => ({ url: () => pageUrl }));
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+
+    // 首次：弹卡 → 选「本会话允许所有 network」
+    const p1 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options[1]!.optionId).toBe('allow_session');
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session');
+    expect((await p1).isError).toBeUndefined();
+
+    // 记忆命中：同域 includeBody 直通，无新审批卡
+    expect((await svc.execute('s1', 'get_network', { limit: 5, includeBody: true })).isError).toBeUndefined();
+    expect(requests(send).length).toBe(1);
+
+    // 记忆不连带摘要档：同域无 includeBody 仍按 default 弹卡
+    const p3 = svc.execute('s1', 'get_network', { limit: 5 });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await p3).isError).toBeUndefined();
+
+    // 异域：记忆不跨 host
+    pageUrl = 'https://b.example/';
+    const p4 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
+    await waitRequests(send, 3);
+    svc.answerPermission(requests(send)[2]!.requestId, 'allow');
+    expect((await p4).isError).toBeUndefined();
   });
 
   it("devtoolsReadPolicy='off'：inspect 工具不在 MCP manifest，read 错误摘要仍在", () => {
