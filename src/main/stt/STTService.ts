@@ -14,6 +14,7 @@ import {
   GeminiVertexLiveDriver,
 } from './vertex/GeminiVertexLiveDriver';
 import { createVertexJwtAssertion, parseVertexServiceAccountJson } from './vertex/VertexAuth';
+import { TencentAsrLiveDriver } from './tencent/TencentAsrLiveDriver';
 import { log } from '../log/logger';
 
 const SCOPE = 'stt.service';
@@ -35,6 +36,7 @@ export class STTService {
 
   constructor(private readonly settings: SettingsStore) {
     this.registerDriver(new GeminiVertexLiveDriver(() => this.settings.get().stt?.vertex));
+    this.registerDriver(new TencentAsrLiveDriver(() => this.settings.get().stt?.tencentAsr));
   }
 
   registerDriver(driver: ISTTDriver): void {

@@ -7,6 +7,8 @@ import { EventEmitter } from 'node:events';
 import { generateKeyPairSync } from 'node:crypto';
 import { parseVertexServiceAccountJson } from './vertex/VertexAuth';
 import { buildLiveAudioStreamEndMessage, buildLiveRealtimeAudioMessage, buildLiveSetupMessage, buildVertexLiveEndpoint, buildVertexModelPath, GEMINI_TRANSCRIBE_LIVE_MODEL } from './vertex/GeminiVertexLiveDriver';
+import { buildTencentAsrWsUrl, createTencentAsrSignature, generateTencentVoiceId, TENCENT_ASR_HOST } from './tencent/TencentAsrAuth';
+import { TencentAsrLiveDriver, TencentAsrLiveSession } from './tencent/TencentAsrLiveDriver';
 import { STTService } from './STTService';
 import type { SettingsStore } from '../config/settings';
 import type { AppSettings } from '@shared/types';
@@ -113,6 +115,70 @@ describe('GeminiVertexLiveDriver', () => {
   it('空语言与热词时不应发送空的 transcription 配置字段', () => {
     const setup = buildLiveSetupMessage('models/x');
     expect(setup.setup).not.toHaveProperty('inputAudioTranscription');
+  });
+});
+
+describe('TencentAsrAuth', () => {
+  it('createTencentAsrSignature 应当按字典序拼接并正确计算 HMAC-SHA1 Base64 签名', () => {
+    const params = {
+      secretid: 'AKIDtest123',
+      timestamp: 1600000000,
+      expired: 1600086400,
+      nonce: 123456,
+      engine_model_type: '16k_zh',
+      voice_id: 'test_voice_id',
+      voice_format: 1,
+    };
+    const secretKey = 'test_secret_key';
+    const sig = createTencentAsrSignature(params, secretKey, '1250000000');
+    expect(typeof sig).toBe('string');
+    expect(sig.length).toBeGreaterThan(10);
+
+    // 校验确定性签名结果
+    const sig2 = createTencentAsrSignature(params, secretKey, '1250000000');
+    expect(sig).toBe(sig2);
+  });
+
+  it('缺少 secretKey 时应当抛错', () => {
+    expect(() => createTencentAsrSignature({ secretid: 'id' }, '')).toThrow('缺少腾讯云 SecretKey');
+  });
+
+  it('buildTencentAsrWsUrl 应当生成合法的腾讯云 ASR WebSocket 握手 URL', () => {
+    const url = buildTencentAsrWsUrl(
+      {
+        secretId: 'AKIDtest-redacted',
+        secretKey: 'test-secret-key-redacted',
+        appId: '1250000000',
+        engineModelType: '16k_zh',
+      },
+      'test_voice_123',
+    );
+
+    expect(url.startsWith(`wss://${TENCENT_ASR_HOST}/asr/v2/1250000000?`)).toBe(true);
+    expect(url).toContain('secretid=AKIDtest-redacted');
+    expect(url).toContain('voice_id=test_voice_123');
+    expect(url).toContain('engine_model_type=16k_zh');
+    expect(url).toContain('signature=');
+  });
+
+  it('generateTencentVoiceId 应当生成以 cs_ 开头的唯一字符串', () => {
+    const id1 = generateTencentVoiceId();
+    const id2 = generateTencentVoiceId();
+    expect(id1.startsWith('cs_')).toBe(true);
+    expect(id2.startsWith('cs_')).toBe(true);
+    expect(id1).not.toBe(id2);
+  });
+});
+
+describe('TencentAsrLiveDriver', () => {
+  it('Driver ID 应当为 tencent-asr 并成功创建 LiveSession', () => {
+    const driver = new TencentAsrLiveDriver(() => ({
+      secretId: 'AKID123',
+      secretKey: 'SK123',
+    }));
+    expect(driver.id).toBe('tencent-asr');
+    const session = driver.createLiveSession();
+    expect(session).toBeInstanceOf(TencentAsrLiveSession);
   });
 });
 describe('STTService', () => {

@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>语音直连网络诊断</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #f7f5f2; color: #2a2521; padding: 20px 16px 40px; max-width: 640px; margin: 0 auto; }
+  h1 { font-size: 19px; margin-bottom: 6px; }
+  .sub { font-size: 13px; color: #8a8178; margin-bottom: 20px; line-height: 1.6; }
+  button { width: 100%; padding: 14px; font-size: 16px; border: none; border-radius: 14px; background: #b8892a; color: #fff; font-weight: 600; }
+  button:disabled { opacity: .5; }
+  .card { background: #fff; border-radius: 14px; padding: 14px 16px; margin-top: 14px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .card .name { font-size: 15px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; }
+  .badge { font-size: 12px; padding: 2px 10px; border-radius: 999px; font-weight: 600; }
+  .badge.run { background: #fff4d6; color: #8a6a10; }
+  .badge.ok { background: #dff3e3; color: #1d7a38; }
+  .badge.bad { background: #fde3e0; color: #c0341d; }
+  .detail { font-size: 13px; color: #6b6259; margin-top: 8px; line-height: 1.7; white-space: pre-wrap; word-break: break-all; }
+  .verdict { margin-top: 18px; font-size: 14px; line-height: 1.8; background: #eef3fb; border-radius: 14px; padding: 14px 16px; display: none; }
+</style>
+</head>
+<body>
+<h1>语音直连网络诊断</h1>
+<div class="sub">逐项测试手机浏览器到 Google 的 HTTPS、WebSocket 数据通路。测试 3 不需要令牌：Vertex 对无鉴权连接会立即回一个关闭帧——<b>能收到关闭帧 = 数据帧双向通畅</b>。</div>
+<button id="run">开始诊断</button>
+<div id="cards"></div>
+<div class="verdict" id="verdict"></div>
+<script>
+const cards = document.getElementById('cards');
+const verdictEl = document.getElementById('verdict');
+const results = {};
+
+function card(id, name) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.innerHTML = `<div class="name"><span>${name}</span><span class="badge run" id="${id}-badge">测试中…</span></div><div class="detail" id="${id}-detail"></div>`;
+  cards.appendChild(el);
+}
+function setResult(id, ok, detail) {
+  const badge = document.getElementById(id + '-badge');
+  badge.textContent = ok ? '通过' : '失败';
+  badge.className = 'badge ' + (ok ? 'ok' : 'bad');
+  document.getElementById(id + '-detail').textContent = detail;
+  results[id] = ok;
+}
+
+// 1. HTTPS 到 Google OAuth 端点（POST 垃圾数据，预期 HTTP 400 = 网络层通畅）
+async function testHttps() {
+  card('https', '① HTTPS 到 Google（oauth2.googleapis.com）');
+  const t0 = performance.now();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
+  try {
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'grant_type=diag&assertion=diag',
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    const ms = Math.round(performance.now() - t0);
+    if (res.status === 400) {
+      setResult('https', true, `端点可达，往返 ${ms}ms（HTTP 400 无效参数 = 符合预期）`);
+    } else {
+      setResult('https', true, `端点可达，往返 ${ms}ms（HTTP ${res.status}）`);
+    }
+  } catch (e) {
+    clearTimeout(timer);
+    setResult('https', false,
+      `请求失败：${e.message}\n→ 浏览器到 Google 的 HTTPS 被阻断。检查：Clash 是否在运行并接管浏览器流量；关闭浏览器「安全 DNS」；访问控制名单是否放行了浏览器。`);
+  }
+}
+
+// 2. 公共 WS echo：验证浏览器 WS 数据通路（握手 + 数据帧双向）
+function testEcho(url, id, name) {
+  return new Promise((resolve) => {
+    card(id, name);
+    const t0 = performance.now();
+    let opened = false;
+    let done = false;
+    const finish = (ok, detail) => { if (done) return; done = true; try { ws.close(); } catch {} setResult(id, ok, detail); resolve(); };
+    const timer = setTimeout(() => {
+      finish(false, opened
+        ? '握手成功但 10 秒内数据帧无回包 → WS 数据帧被中间环节吞掉'
+        : '12 秒内握手未完成 → 该主机的 WS 连不通');
+    }, 12000);
+    let ws;
+    try { ws = new WebSocket(url); } catch (e) { clearTimeout(timer); finish(false, '创建失败: ' + e.message); return; }
+    ws.onopen = () => { opened = true; ws.send('ping-' + Date.now()); };
+    ws.onmessage = (ev) => {
+      clearTimeout(timer);
+      finish(true, `回声正常，往返 ${Math.round(performance.now() - t0)}ms（收到: ${String(ev.data).slice(0, 40)}）`);
+    };
+    ws.onerror = () => {};
+    ws.onclose = (ev) => {
+      if (done) return;
+      clearTimeout(timer);
+      finish(false, `连接被关闭 code=${ev.code} ${ev.reason || ''}（握手${opened ? '完成后被关' : '阶段被拒'}）`);
+    };
+  });
+}
+
+// 3. Vertex WS 数据通路：不带 token，服务器应立即回 1008 关闭帧（收到 = 帧通畅）
+function testVertex() {
+  return new Promise((resolve) => {
+    card('vertex', '③ Vertex Live WS 数据通路（aiplatform.googleapis.com）');
+    const t0 = performance.now();
+    let opened = false;
+    let done = false;
+    const finish = (ok, detail) => { if (done) return; done = true; try { ws.close(); } catch {} setResult('vertex', ok, detail); resolve(); };
+    const timer = setTimeout(() => {
+      finish(false, opened
+        ? `握手成功（${Math.round(performance.now() - t0)}ms），但 12 秒内没有收到任何帧（连拒绝帧都没有）→ 这台手机浏览器的 WS 数据帧被吞，与语音识别「setupComplete 超时」是同一病因`
+        : '12 秒内握手未完成 → aiplatform 主机不可达（DNS/路由问题）');
+    }, 12000);
+    let ws;
+    const url = 'wss://aiplatform.googleapis.com/ws/google.cloud.aiplatform.v1beta1.LlmBidiService/BidiGenerateContent';
+    try { ws = new WebSocket(url); } catch (e) { clearTimeout(timer); finish(false, '创建失败: ' + e.message); return; }
+    ws.onopen = () => { opened = true; };
+    ws.onmessage = () => {
+      clearTimeout(timer);
+      finish(true, `收到服务器数据帧（${Math.round(performance.now() - t0)}ms）→ 数据帧双向通畅`);
+    };
+    ws.onerror = () => {};
+    ws.onclose = (ev) => {
+      if (done) return;
+      clearTimeout(timer);
+      if (opened && ev.code) {
+        finish(true, `握手成功后服务器主动关闭 code=${ev.code}（鉴权拒绝，符合预期）\n关闭原因: ${ev.reason || '(无)'}\n→ 数据帧双向通畅，直连模式应当可用`);
+      } else {
+        finish(false, `握手阶段被拒绝/关闭 code=${ev.code} ${ev.reason || ''} → 该主机 WS 不可达`);
+      }
+    };
+  });
+}
+
+function verdict() {
+  const { https, echo1, echo2, vertex } = results;
+  const echoOk = echo1 || echo2;
+  let text;
+  if (!https) {
+    text = '结论：浏览器连 Google 的 HTTPS 都不通。语音直连无从谈起——先修 Clash 对浏览器的接管（确认 VPN 运行、浏览器不在访问控制黑名单、关闭浏览器安全 DNS）。';
+  } else if (!echoOk) {
+    text = '结论：HTTPS 通，但浏览器的 WebSocket 数据通路整体是坏的（公共 echo 都不通）。这是 Clash/浏览器层面对 WS 的系统性问题：① 关闭 Clash 网络页「系统代理」开关后重启 Clash；② 换 Chrome 官方浏览器；③ 仍不行换 ClashMetaForAndroid / FlClash。';
+  } else if (!vertex) {
+    text = '结论：HTTPS 通、公共 WS 通，唯独 aiplatform 的 WS 数据帧无响应 → 是 Clash 对「aiplatform.googleapis.com」这一域名的分流/节点问题：切「全局」模式 + 选与桌面相同的节点再试；若全局模式下恢复，说明订阅规则把该域名错误分流了。';
+  } else {
+    text = '结论：全部通过——手机浏览器的 WS 数据通路正常，语音「直连模式」应当可用。如果实际语音仍失败，问题在节点质量，换一个节点即可。';
+  }
+  verdictEl.style.display = 'block';
+  verdictEl.textContent = text;
+}
+
+document.getElementById('run').addEventListener('click', async (ev) => {
+  ev.target.disabled = true;
+  cards.innerHTML = '';
+  verdictEl.style.display = 'none';
+  await testHttps();
+  await testEcho('wss://ws.postman-echo.com/raw', 'echo1', '②a WebSocket 公共回声（postman-echo）');
+  await testEcho('wss://echo.websocket.events', 'echo2', '②b WebSocket 公共回声（备用）');
+  await testVertex();
+  verdict();
+  ev.target.disabled = false;
+});
+</script>
+</body>
+</html>

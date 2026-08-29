@@ -1,10 +1,10 @@
 /**
  * stt.ts — 语音转文字（STT）共享协议与数据模型定义。
  *
- * 支持 Google Vertex AI (Gemini 3.5 Transcribe Live)、OpenAI-Compatible 及原生 Web Speech。
+ * 支持 Google Vertex AI (Gemini 3.5 Transcribe Live)、腾讯云 ASR、OpenAI-Compatible 及原生 Web Speech。
  */
 
-export type STTProviderType = 'gemini-vertex' | 'openai-compatible' | 'native';
+export type STTProviderType = 'gemini-vertex' | 'tencent-asr' | 'openai-compatible' | 'native';
 
 /** Google Cloud Vertex AI 完整服务账号证书凭据（仅存在于桌面主进程 settings.json 中）。 */
 export interface VertexCredentials {
@@ -36,6 +36,29 @@ export interface PublicOpenAICompatibleSTTCredentials {
   model: string;
 }
 
+/** 腾讯云 ASR（实时语音识别）配置。 */
+export interface TencentASRCredentials {
+  secretId: string;
+  secretKey: string;
+  appId?: string;
+  engineModelType?: string; // 默认 '16k_zh'，可选 '16k_en', '16k_zh_large' 等
+  voiceFormat?: number; // 默认 1 (16k PCM)
+  filterDirty?: number; // 0 或 1，默认 0
+  filterModal?: number; // 0 或 1，默认 0
+  filterPunc?: number; // 0 或 1，默认 0
+  convertNumMode?: number; // 0 或 1，默认 1
+  hotwordId?: string;
+  customizationId?: string;
+}
+
+/** 腾讯云 ASR 脱敏公开凭据。 */
+export interface PublicTencentASRCredentials {
+  secretId: string;
+  hasSecretKey: boolean;
+  appId?: string;
+  engineModelType?: string;
+}
+
 /** STT 完整持久化配置。 */
 export interface STTSettings {
   enabled: boolean;
@@ -43,6 +66,7 @@ export interface STTSettings {
   languageCodes: string[]; // 默认 ['cmn-Hans-CN', 'en-US']
   customVocabulary: string[]; // 领域热词
   vertex?: VertexCredentials;
+  tencentAsr?: TencentASRCredentials;
   openaiCompatible?: OpenAICompatibleSTTCredentials;
 }
 
@@ -53,6 +77,7 @@ export interface PublicSTTSettings {
   languageCodes: string[];
   customVocabulary: string[];
   vertex?: PublicVertexCredentials;
+  tencentAsr?: PublicTencentASRCredentials;
   openaiCompatible?: PublicOpenAICompatibleSTTCredentials;
 }
 
@@ -67,6 +92,18 @@ export interface PublicSTTSettingsPatch {
     location?: string;
     clientEmail?: string;
     privateKey?: string; // 仅在更新私钥时传入，不传保留原有
+  };
+  tencentAsr?: {
+    secretId?: string;
+    secretKey?: string;
+    appId?: string;
+    engineModelType?: string;
+    filterDirty?: number;
+    filterModal?: number;
+    filterPunc?: number;
+    convertNumMode?: number;
+    hotwordId?: string;
+    customizationId?: string;
   };
   openaiCompatible?: {
     baseUrl?: string;
