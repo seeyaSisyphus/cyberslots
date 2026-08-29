@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { Lock, Pin } from 'lucide-react';
 
 import type { SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -6,7 +7,7 @@ import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
 import { Ic } from './TurnParts';
 import { haptics } from '../services/haptics';
-import { useI18nStore } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
 
 /**
  * SessionCard — 会话卡 + 两段式左滑归档手势（防误操作设计）。
@@ -70,7 +71,9 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   const showToast = useRemoteStore((s) => s.showToast);
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
+  const t = useT();
 
+  const locked = !!session.locked;
   const isOpen = activeSwipeId === session.id;
   const digest = useRemoteStore((s) => s.digests[session.id]);
   const busy = session.status === 'starting' || session.status === 'running' || dispatching;
@@ -127,7 +130,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     disc.style.opacity = (0.35 + 0.65 * p).toFixed(3);
     disc.style.transform = deep ? 'scale(1.15)' : `scale(${(0.62 + 0.38 * p).toFixed(3)})`;
     label.style.opacity = (p * p).toFixed(3);
-    label.textContent = deep ? '松手归档' : '归档';
+    label.textContent = locked ? t('locked') : deep ? '松手归档' : '归档';
   };
 
   /** 全局单卡互斥：其他卡片展开或列表滚动时，当前卡片若处于展开态则自动平滑弹回 */
@@ -257,6 +260,10 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     if (busy) {
       const overCap = -x - BUSY_CAP;
       if (overCap > 0) x = -(BUSY_CAP + 10 * (1 - 1 / (1 + overCap / 24)));
+    } else if (locked) {
+      // 锁定会话最多露到「已锁定」动作区，不允许贯穿归档。
+      const overCap = -x - REVEAL_W;
+      if (overCap > 0) x = -(REVEAL_W + 10 * (1 - 1 / (1 + overCap / 24)));
     } else if (-x > COMMIT_DEEP) {
       // 贯穿深拉后的轻度弹性阻尼
       const overDeep = -x - COMMIT_DEEP;
@@ -269,7 +276,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     while (g.samples.length > 2 && now - g.samples[0].t > V_WINDOW_MS) g.samples.shift();
 
     const dist = -g.x;
-    const crossedDeep = dist >= COMMIT_DEEP && !busy;
+    const crossedDeep = dist >= COMMIT_DEEP && !busy && !locked;
     if (crossedDeep !== deepArmedRef.current) {
       deepArmedRef.current = crossedDeep;
       setDeepArmed(crossedDeep);
@@ -297,6 +304,13 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     if (busy) {
       closeReveal();
       if (dist >= REVEAL_THRESHOLD) showToast('会话进行中，无法归档');
+      return;
+    }
+
+    // 1.5 锁定对话保护：只弹提示，不进入归档。
+    if (locked) {
+      closeReveal();
+      if (dist >= REVEAL_THRESHOLD) showToast(t('archiveLockedToast'));
       return;
     }
 
@@ -380,42 +394,51 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  executeArchive();
-                }}
-                className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
-                aria-label="归档"
-              >
-                <div
-                  ref={discRef}
-                  className={`swipe-disc flex h-11 w-11 items-center justify-center rounded-full ${deepArmed ? 'disc-deep-armed' : isOpen ? 'disc-open' : ''}`}
-                  style={{
-                    background: deepArmed ? 'var(--accent)' : isOpen ? 'var(--bg-active)' : 'var(--bg)',
-                    border: `1.5px solid ${deepArmed ? 'var(--accent)' : 'var(--line)'}`,
-                    opacity: 0,
-                    transform: 'scale(0.62)',
+                    if (locked) {
+                      closeReveal();
+                      showToast(t('archiveLockedToast'));
+                      return;
+                    }
+                    executeArchive();
                   }}
+                  className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
+                  aria-label={locked ? t('lockedSwipe') : '归档'}
                 >
-                  <svg
-                    width="19"
-                    height="19"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke={deepArmed ? '#fff' : 'var(--accent)'}
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
+                  <div
+                    ref={discRef}
+                    className={`swipe-disc flex h-11 w-11 items-center justify-center rounded-full ${deepArmed ? 'disc-deep-armed' : isOpen ? 'disc-open' : ''}`}
+                    style={{
+                      background: deepArmed ? 'var(--accent)' : isOpen ? 'var(--bg-active)' : 'var(--bg)',
+                      border: `1.5px solid ${deepArmed ? 'var(--accent)' : 'var(--line)'}`,
+                      opacity: 0,
+                      transform: 'scale(0.62)',
+                    }}
                   >
-                    <rect width="20" height="5" x="2" y="3" rx="1" />
-                    <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
-                    <path d="M10 12h4" />
-                  </svg>
+                    {locked ? (
+                      <Lock size={19} color={deepArmed ? '#fff' : 'var(--accent)'} strokeWidth={2} />
+                    ) : (
+                      <svg
+                        width="19"
+                        height="19"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke={deepArmed ? '#fff' : 'var(--accent)'}
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <rect width="20" height="5" x="2" y="3" rx="1" />
+                        <path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" />
+                        <path d="M10 12h4" />
+                      </svg>
+                    )}
                 </div>
                 <div
                   ref={labelRef}
                   className="swipe-label text-[10px] font-medium leading-none"
                   style={{ color: deepArmed ? 'var(--accent)' : 'var(--ink-soft)', opacity: 0 }}
                 >
-                  {deepArmed ? '松手归档' : '归档'}
+                  {locked ? t('locked') : deepArmed ? '松手归档' : '归档'}
                 </div>
               </button>
             </div>
@@ -497,6 +520,8 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
                     </span>
+                        {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
+                        {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
                   </span>
                   {/* 元信息行（items-baseline + 非文本项 self-center）：工作区位

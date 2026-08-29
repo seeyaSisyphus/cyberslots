@@ -19,6 +19,8 @@ export interface MobileTranslations {
   tabCrons: string;
   tabUsage: string;
   newChat: string;
+  newWorkspace: string;
+  workspaceCardHint: string;
   searchPlaceholder: string;
   noSessionsFound: string;
   noSessions: string;
@@ -36,6 +38,12 @@ export interface MobileTranslations {
   sortUnread: string;
   pin: string;
   unpin: string;
+  pinnedChats: string;
+  lock: string;
+  unlock: string;
+  locked: string;
+  archiveLockedToast: string;
+  lockedSwipe: string;
   markAsRead: string;
   archive: string;
   delete: string;
@@ -58,6 +66,9 @@ export interface MobileTranslations {
   workspace: string;
   planMode: string;
   exitPlanMode: string;
+  exitPlanModeShort: string;
+  planModeTipTitle: string;
+  planModeTipDesc: string;
   planModeToastOn: string;
   planModeToastOff: string;
   planModeNotSupported: string;
@@ -121,6 +132,16 @@ export interface MobileTranslations {
   codeCollapse: string;
   codeMoreLines: string;
 
+  // Sidechat（分支对话）
+  sidechatTitle: string;
+  sidechatPlaceholder: string;
+  sidechatEmpty: string;
+  sidechatEphemeral: string;
+  sidechatDelete: string;
+  sidechatDeleteConfirm: string;
+  sidechatOpenFailed: string;
+  sidechatDeleted: string;
+
   // Settings Page
   settingsTitle: string;
   catGeneral: string;
@@ -180,6 +201,11 @@ export interface MobileTranslations {
   toolSkills: string;
   sttTitle: string;
   sttProvider: string;
+  sttProviderTencent: string;
+  sttTencentSecretId: string;
+  sttTencentSecretKey: string;
+  sttTencentAppId: string;
+  sttTencentEngine: string;
   sttProviderVertex: string;
   sttProviderOpenAI: string;
   sttProviderNative: string;
@@ -190,12 +216,17 @@ export interface MobileTranslations {
   sttCertMissing: string;
   sttCertTitle: string;
   sttLocation: string;
+  sttRoute: string;
+  sttRouteAuto: string;
+  sttRouteDirect: string;
+  sttRouteRelay: string;
   sttLanguages: string;
   sttCustomVocabulary: string;
   sttCustomVocabularyHint: string;
   voiceTapToStop: string;
   voiceListening: string;
   voiceConnecting: string;
+  voiceViaDesktop: string;
   unpairBtn: string;
   unpairConfirm: string;
   transferCode: string;
@@ -262,6 +293,25 @@ export interface MobileTranslations {
 
   // Workspace & Files
   workspaceTitle: string;
+  workspaceName: string;
+  workspaceNamePlaceholder: string;
+  workspaceNameUse: string;
+  workspaceAutoName: string;
+  workspaceEmptyHint: string;
+  workspaceFoldersTitle: string;
+  workspacePrimaryFolder: string;
+  workspaceFolderHint: string;
+  workspaceNoFolders: string;
+  workspaceAddFolder: string;
+  workspaceNeedTwoFolders: string;
+  workspaceCreateBtn: string;
+  workspaceCreating: string;
+  workspaceCreated: string;
+  workspaceReused: string;
+  workspaceDuplicateFolder: string;
+  workspaceRemoveFolder: string;
+  workspaceNestedFolder: string;
+  workspaceOldDesktop: string;
   filesTab: string;
   changesTab: string;
   browseDir: string;
@@ -319,6 +369,18 @@ export interface MobileTranslations {
   currencyUsd: string;
   currencyCny: string;
 
+  usageByModel: string;
+  usageMergedByName: string;
+  usageSort: string;
+  usageSortCost: string;
+  usageSortRequests: string;
+  usageSortFresh: string;
+  usageSortInput: string;
+  usageSortOutput: string;
+  usageSortCacheRate: string;
+  usageSortModel: string;
+  usageSortAsc: string;
+  usageSortDesc: string;
   sessUsageTitle: string;
   sessUsageCost: string;
   sessUsageTokens: string;

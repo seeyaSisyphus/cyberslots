@@ -54,6 +54,20 @@ export interface RemoteQueuedItem {
   steering?: boolean;
 }
 
+/** terminal.open 返回：replay = 既有 PTY 的原始输出回放（新建 PTY 时为空串），
+ *  手机端 xterm 据此重建滚动历史。事件流走 terminal.data（{ sessionId, data, terminalId? }：
+ *  terminalId 存在 = 桌面 tab 只读附着源的输出，缺省 = 手机自己的 remote 终端）。 */
+export interface RemoteTerminalOpenResult {
+  replay: string;
+}
+
+/** terminal.list 返回的桌面终端条目（手机端只读查看候选；id = 桌面 PTY key，
+ *  attach/detach 回传用）。 */
+export interface RemoteTerminalEntry {
+  id: string;
+  cwd: string;
+}
+
 export interface SessionSummary {
   id: string;
   engine: EngineId;
@@ -69,6 +83,8 @@ export interface SessionSummary {
   planMode: boolean;
   unread?: boolean;
   pinned: boolean;
+  /** 锁定对话：锁定时禁止归档，手机端归档入口需禁用/提示。 */
+  locked?: boolean;
   updatedAt: number;
   completedAt?: number;
   interrupted?: { at: number };
@@ -98,6 +114,13 @@ export type SafeSessionMeta = SessionSummary & {
   /** 会话级工作区（slot 顺序）；旧桌面/普通项目会话可能缺省。 */
   workspaceId?: string;
   workspaceRoots?: string[];
+};
+
+/** sidechat.open 响应：分支 meta 投影 + fork 锚点信息（手机端据此切片种子
+ *  历史、展示分叉缝）。forkSeedCount 为 fork 时从父会话继承的历史条数。 */
+export type SidechatOpenResult = SafeSessionMeta & {
+  forkSeedCount?: number;
+  forkAnchorText?: string;
 };
 
 export type ToolCallStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'canceled' | 'proposed';
@@ -254,6 +277,13 @@ export interface RemoteWorkspaceEntry {
   folderCount: number;
 }
 
+/** workspace.create 返回 — reused=true 表示该目录集合命中已有工作区实体，
+ *  桌面侧直接复用（不产生重复实体）。 */
+export interface RemoteWorkspaceCreateResult {
+  workspace: RemoteWorkspaceEntry;
+  reused: boolean;
+}
+
 /** fs.browse 条目 — 手机端目录浏览器（只列子目录，不含文件）。 */
 export interface RemoteFsEntry {
   name: string;
@@ -292,9 +322,11 @@ export interface RemoteFileContent {
   imageUrl?: string;
 }
 
-/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）。 */
+/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）+ 被忽略
+ *  路径清单（文件树置灰）。ignored 目录整条折叠、叶子文件逐条（桌面同源）。 */
 export interface RemoteGitStatusResult {
   status: Record<string, string>;
+  ignored: string[];
   truncated?: boolean;
 }
 
@@ -477,13 +509,20 @@ export interface RemoteEngineModelOption {
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
 
-export type STTProviderType = 'gemini-vertex' | 'openai-compatible' | 'native';
+export type STTProviderType = 'gemini-vertex' | 'tencent-asr' | 'openai-compatible' | 'native';
 
 export interface PublicVertexCredentials {
   projectId: string;
   location: string;
   clientEmail: string;
   hasPrivateKey: boolean;
+}
+
+export interface PublicTencentASRCredentials {
+  secretId: string;
+  hasSecretKey: boolean;
+  appId?: string;
+  engineModelType?: string;
 }
 
 export interface PublicOpenAICompatibleSTTCredentials {
@@ -498,6 +537,7 @@ export interface PublicSTTSettings {
   languageCodes: string[];
   customVocabulary: string[];
   vertex?: PublicVertexCredentials;
+  tencentAsr?: PublicTencentASRCredentials;
   openaiCompatible?: PublicOpenAICompatibleSTTCredentials;
 }
 
@@ -511,6 +551,12 @@ export interface PublicSTTSettingsPatch {
     location?: string;
     clientEmail?: string;
     privateKey?: string;
+  };
+  tencentAsr?: {
+    secretId?: string;
+    secretKey?: string;
+    appId?: string;
+    engineModelType?: string;
   };
   openaiCompatible?: {
     baseUrl?: string;

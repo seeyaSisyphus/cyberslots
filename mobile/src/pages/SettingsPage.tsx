@@ -69,6 +69,16 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
               },
             }
           : {}),
+        ...(patch.stt.tencentAsr || prev.stt?.tencentAsr
+          ? {
+              tencentAsr: {
+                secretId: patch.stt.tencentAsr?.secretId ?? prev.stt?.tencentAsr?.secretId ?? '',
+                hasSecretKey: patch.stt.tencentAsr?.secretKey ? true : (prev.stt?.tencentAsr?.hasSecretKey ?? false),
+                appId: patch.stt.tencentAsr?.appId ?? prev.stt?.tencentAsr?.appId ?? '',
+                engineModelType: patch.stt.tencentAsr?.engineModelType ?? prev.stt?.tencentAsr?.engineModelType ?? '16k_zh',
+              },
+            }
+          : {}),
         ...(patch.stt.openaiCompatible || prev.stt?.openaiCompatible
           ? {
               openaiCompatible: {
@@ -233,6 +243,8 @@ export default function SettingsPage(): JSX.Element {
   const { enabled: hapticEnabled, setEnabled: setHapticEnabled, selection: hapticSelection } = useHaptic();
   const deviceName = useRemoteStore((s) => s.deviceName);
   const deviceId = useRemoteStore((s) => s.deviceId);
+  const sttMode = useRemoteStore((s) => s.sttMode);
+  const setSttMode = useRemoteStore((s) => s.setSttMode);
   const relayUrl = useRemoteStore((s) => s.relayUrl);
   const hostId = useRemoteStore((s) => s.hostId);
   const hostInfo = useRemoteStore((s) => s.hostInfo);
@@ -704,6 +716,7 @@ export default function SettingsPage(): JSX.Element {
                       <Segmented
                         value={settings.stt.provider}
                         options={[
+                          { id: 'tencent-asr', label: t('sttProviderTencent') },
                           { id: 'gemini-vertex', label: t('sttProviderVertex') },
                           { id: 'openai-compatible', label: t('sttProviderOpenAI') },
                           { id: 'native', label: t('sttProviderNative') },
@@ -719,8 +732,84 @@ export default function SettingsPage(): JSX.Element {
                       />
                     </SettingRow>
 
+                    {settings.stt.provider === 'tencent-asr' && (
+                      <div className="space-y-3 pt-1">
+                        <SettingRow label={t('sttTencentSecretId')}>
+                          <input
+                            type="text"
+                            value={settings.stt.tencentAsr?.secretId ?? ''}
+                            onChange={(e) =>
+                              commit({
+                                stt: {
+                                  ...settings.stt,
+                                  tencentAsr: {
+                                    ...settings.stt?.tencentAsr,
+                                    secretId: e.target.value.trim(),
+                                  },
+                                },
+                              })
+                            }
+                            placeholder="AKID..."
+                            className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
+                          />
+                        </SettingRow>
+
+                        <SettingRow label={t('sttTencentSecretKey')}>
+                          <input
+                            type="password"
+                            onChange={(e) =>
+                              commit({
+                                stt: {
+                                  ...settings.stt,
+                                  tencentAsr: {
+                                    ...settings.stt?.tencentAsr,
+                                    secretKey: e.target.value.trim(),
+                                  },
+                                },
+                              })
+                            }
+                            placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
+                            className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
+                          />
+                        </SettingRow>
+
+                        <SettingRow label={t('sttTencentAppId')}>
+                          <input
+                            type="text"
+                            value={settings.stt.tencentAsr?.appId ?? ''}
+                            onChange={(e) =>
+                              commit({
+                                stt: {
+                                  ...settings.stt,
+                                  tencentAsr: {
+                                    ...settings.stt?.tencentAsr,
+                                    appId: e.target.value.trim(),
+                                  },
+                                },
+                              })
+                            }
+                            placeholder="1250000000"
+                            className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] text-ink outline-none"
+                          />
+                        </SettingRow>
+                      </div>
+                    )}
+
                     {settings.stt.provider === 'gemini-vertex' && (
                       <>
+                        {/* 连接路由偏好（本机设置，存手机 localStorage，不写桌面） */}
+                        <SettingRow label={t('sttRoute')}>
+                          <Segmented
+                            value={sttMode}
+                            options={[
+                              { id: 'auto', label: t('sttRouteAuto') },
+                              { id: 'direct', label: t('sttRouteDirect') },
+                              { id: 'relay', label: t('sttRouteRelay') },
+                            ]}
+                            onChange={(m) => setSttMode(m as 'auto' | 'direct' | 'relay')}
+                          />
+                        </SettingRow>
+
                         {/* Service Account 证书导入卡 */}
                         <div className="rounded-lg border border-line bg-bg-panel p-3">
                           <input

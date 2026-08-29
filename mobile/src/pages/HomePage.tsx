@@ -2,10 +2,11 @@
  *  头部：大标题（常驻显示品牌 logo + CyberSlots 名字，与文字齐高；连接建立中播拉霸动效）
  *  + 会话搜索（collapsible 展开）；连接态移至底部导航右下角（App.tsx）。
  *  新建对话入口 = 右下角金色 ✦ FAB（fab-in/out 进离场）；create 弹层走 Sheet 贴底抽屉动画，
- *  样式对齐桌面 NewSessionView（分段引擎选择器滑动胶囊 + Chat/Project 卡 + Projects/Workspaces），
+ *  样式对齐桌面 NewSessionView（分段引擎选择器滑动胶囊 + Chat/Project/Workspace 卡 + Projects/Workspaces），
  *  引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Pin } from 'lucide-react';
 
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -19,6 +20,7 @@ import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import UsageStatsTab from '../components/UsageStatsTab';
 import { FolderBrowser } from '../components/FolderBrowser';
+import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
 import { Sheet } from '../components/Sheet';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
@@ -177,6 +179,31 @@ function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey): Sessi
   return result;
 }
 
+/** 首页置顶对话区块：置顶会话从项目/聊天分组中提出，始终显示在列表最上方。 */
+function PinnedGroup({ sessions, label }: { sessions: SessionSummary[]; label: string }): JSX.Element {
+  return (
+    <div className="overflow-hidden rounded-xl">
+      <div
+        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2"
+        style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
+      >
+        <Pin size={14} style={{ color: 'var(--accent)' }} />
+        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+          {label}
+        </span>
+        <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
+          {sessions.length}
+        </span>
+      </div>
+      <div className="mt-1.5 space-y-2 pl-1">
+        {sessions.map((s) => (
+          <SessionCard key={s.id} session={s} onOpen={() => (location.hash = `#session/${s.id}`)} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // ── 新建对话弹层数据缓存（模块级：HomePage 重挂载不丢）──
 // 引擎可用性在桌面侧是 spawn CLI 的秒级重探测，不能每次开弹层/重挂首页都
 // 现拉。TTL 内直接同步采用缓存（零 RPC）；过期由下次打开时静默刷新兜底
@@ -228,7 +255,7 @@ export default function HomePage(): JSX.Element {
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
-  // 新建对话（同桌面 NewSessionView）：选引擎 → Chat / Project，
+  // 新建对话（同桌面 NewSessionView）：选引擎 → Chat / Project / Workspace，
   // 已有项目/工作区直接选，或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
   // 初值直接吃模块缓存：进页即有列表，不等 RPC。
@@ -239,6 +266,9 @@ export default function HomePage(): JSX.Element {
   const [engineId, setEngineId] = useState<string>('');
   const [creating, setCreating] = useState(false);
   const [showBrowser, setShowBrowser] = useState(false);
+  const [showWsCreate, setShowWsCreate] = useState(false);
+  /** workspace.list 请求代际：创建成功后 +1，使创建前发出的旧列表响应作废。 */
+  const workspaceListSeqRef = useRef(0);
   // 定时任务管理弹层（全局查看/新建/编辑/删除；首页「新建定时任务」直接进新建态）
   const [showCron, setShowCron] = useState(false);
   const [cronInitialCreate, setCronInitialCreate] = useState(false);
@@ -273,13 +303,21 @@ export default function HomePage(): JSX.Element {
       useRemoteStore.getState().setActiveSwipeId(null);
     }
   };
+  /** 关闭新建对话抽屉：内部可能还叠着 Workspace 创建抽屉，必须一起收起。 */
+  const closeCreate = (): void => {
+    setShowWsCreate(false);
+    setShowBrowser(false);
+    setTrustAsk(null);
+    setShowCreate(false);
+  };
+
   // ── 系统返回键拦截：首页任何弹层/抽屉/搜索打开时，back 只关弹层不离开首页 ──
   useBackIntercept(searchOpen, () => {
     setSearchOpen(false);
     setQuery('');
   }, { modal: 'home-search' });
   useBackIntercept(sortOpen, () => setSortOpen(false), { modal: 'home-sort' });
-  useBackIntercept(showCreate, () => setShowCreate(false), { modal: 'home-create' });
+  useBackIntercept(showCreate, closeCreate, { modal: 'home-create' });
   useBackIntercept(showCron, () => setShowCron(false), { modal: 'home-cron' });
   useBackIntercept(showBrowser, () => setShowBrowser(false), { modal: 'home-browser' });
   useBackIntercept(!!trustAsk, () => setTrustAsk(null), { modal: 'home-trust' });
@@ -356,14 +394,17 @@ export default function HomePage(): JSX.Element {
         setProjects(list);
       })
       .catch(() => undefined);
+    const wsSeq = ++workspaceListSeqRef.current;
     void client
       .call<RemoteWorkspaceEntry[]>('workspace.list', {})
       .then((list) => {
+        // 创建工作区或更新的请求已发出 → 本响应是旧快照，不能覆盖新列表。
+        if (wsSeq !== workspaceListSeqRef.current) return;
         createCache.workspaces = list;
         setWorkspaces(list);
       })
       .catch(() => undefined);
-  }, []);
+  }, [workspaceListSeqRef]);
 
   useEffect(() => {
     loadCreateData();
@@ -373,7 +414,14 @@ export default function HomePage(): JSX.Element {
     haptics.impact('light');
     loadCreateData(); // 缓存新鲜零开销；过期静默刷新（旧值先显示）
     setTrustAsk(null);
+    setShowWsCreate(false);
+    setShowBrowser(false);
     setShowCreate(true);
+  };
+  const openWsCreate = (): void => {
+    if (!engineId || creating) return;
+    haptics.impact('light');
+    setShowWsCreate(true);
   };
   const switchTab = (id: HomeTab): void => {
     haptics.selection();
@@ -414,6 +462,8 @@ export default function HomePage(): JSX.Element {
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
       void refreshSessions(); // 后台对账：拉全量列表/摘要，不阻塞跳转
       setShowCreate(false);
+      setShowWsCreate(false);
+      setShowBrowser(false);
       setTrustAsk(null);
       haptics.notification('success');
       location.hash = `#session/${r.sessionId}`;
@@ -433,6 +483,19 @@ export default function HomePage(): JSX.Element {
     } finally {
       setCreating(false);
     }
+  };
+
+  /** Workspace 卡创建成功：同步本地缓存与新建抽屉列表，然后立即在该工作区开会话。 */
+  const handleWorkspaceCreated = (workspace: RemoteWorkspaceEntry, reused: boolean): void => {
+    setShowWsCreate(false);
+    workspaceListSeqRef.current += 1; // 使创建前发出的 workspace.list 旧响应作废
+    setWorkspaces((prev) => {
+      const next = prev.some((w) => w.id === workspace.id) ? prev : [...prev, workspace];
+      createCache.workspaces = next;
+      return next;
+    });
+    showToast(reused ? t('workspaceReused') : t('workspaceCreated'));
+    void createSession({ workspaceId: workspace.id });
   };
 
   /** trustAsk 确认：写信任记录（trust.confirm）→ 原参数重试创建。 */
@@ -470,7 +533,10 @@ export default function HomePage(): JSX.Element {
   const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching), [sessions, sortKey, dispatching]);
   const q = query.trim().toLowerCase();
   const filtered = useMemo(() => (q ? visible.filter((s) => s.title.toLowerCase().includes(q)) : visible), [visible, q]);
-  const groups = useMemo(() => (groupByProject ? groupSessions(filtered, sortKey) : []), [filtered, groupByProject, sortKey]);
+  // 置顶对话独立成首页顶部区块，不参与项目/聊天分组。
+  const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
+  const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
+  const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, sortKey) : []), [regularSessions, groupByProject, sortKey]);
     // 非默认排序或切到平铺视为“筛选已生效”，筛选图标高亮。
     const filterActive = sortKey !== 'updatedAt' || !groupByProject;
 
@@ -629,6 +695,7 @@ export default function HomePage(): JSX.Element {
             <Empty text={q ? t('noSessionsFound') : t('noSessions')} />
           ) : groupByProject ? (
             <div className="space-y-3">
+                {pinnedSessions.length > 0 && <PinnedGroup sessions={pinnedSessions} label={t('pinnedChats')} />}
               {groups.map((g) => (
                 <div key={g.key} className="overflow-hidden rounded-xl">
                   <button
@@ -662,7 +729,12 @@ export default function HomePage(): JSX.Element {
               ))}
             </div>
           ) : (
-            filtered.map((s) => <SessionCard key={s.id} session={s} onOpen={() => (location.hash = `#session/${s.id}`)} />)
+              <>
+                {pinnedSessions.length > 0 && <PinnedGroup sessions={pinnedSessions} label={t('pinnedChats')} />}
+                {regularSessions.map((s) => (
+                  <SessionCard key={s.id} session={s} onOpen={() => (location.hash = `#session/${s.id}`)} />
+                ))}
+              </>
           ))}
 
         {tab === 'approvals' &&
@@ -844,9 +916,9 @@ export default function HomePage(): JSX.Element {
         </div>
       </Sheet>
 
-      {/* 新建对话（同桌面 NewSessionView：引擎分段选择器 → Chat/Project 卡 + 已有列表）——
+      {/* 新建对话（同桌面 NewSessionView：引擎分段选择器 → Chat/Project/Workspace 卡 + 已有列表）——
           Sheet dock 贴底抽屉：遮罩淡入 + 整程滑入，关闭反向播放完才卸载 */}
-      <Sheet open={showCreate} onClose={() => setShowCreate(false)} dock>
+      <Sheet open={showCreate} onClose={closeCreate} dock>
         <div className="px-4 pb-2 pt-3 text-[13px] font-medium">{t('newChat')}</div>
         {/* 引擎选择：桌面同款分段选择器（滑动高亮胶囊；未安装置灰可见不可选）。
             列表未到时占位提示（挂载已预取，正常点开即在），不再空壳突现。 */}
@@ -863,12 +935,12 @@ export default function HomePage(): JSX.Element {
           )}
         </div>
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 pb-5">
-          {/* Chat / Project 双卡（桌面同款竖排布局）：Chat 纯聊天，Project 浏览电脑文件夹选定项目 */}
-          <div className="flex gap-2.5">
+          {/* Chat / Project / Workspace 三卡（对齐桌面 NewSessionView） */}
+          <div className="grid grid-cols-3 gap-2">
             <button
               disabled={!engineId || creating}
               onClick={() => void createSession({})}
-              className="flex flex-1 flex-col items-center gap-1.5 rounded-xl px-3 py-4"
+              className="flex h-full flex-col items-center gap-1.5 rounded-xl px-2 py-4"
               style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
             >
               <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -876,19 +948,35 @@ export default function HomePage(): JSX.Element {
               </svg>
               <span className="text-[13px] font-medium">Chat</span>
               <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                不绑定项目目录，模型/权限跟随桌面默认配置
+                不绑定目录的普通聊天
               </span>
             </button>
             <button
               disabled={!engineId || creating}
               onClick={() => setShowBrowser(true)}
-              className="flex flex-1 flex-col items-center gap-1.5 rounded-xl px-3 py-4"
+              className="flex h-full flex-col items-center gap-1.5 rounded-xl px-2 py-4"
               style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
             >
               <Ic name="folder" size={20} />
               <span className="text-[13px] font-medium">Project</span>
               <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                浏览电脑文件夹，任选目录作为项目根
+                浏览并选择一个项目目录
+              </span>
+            </button>
+            <button
+              disabled={!engineId || creating}
+              onClick={openWsCreate}
+              className="flex h-full flex-col items-center gap-1.5 rounded-xl px-2 py-4"
+              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+            >
+              <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+                <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+                <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+              </svg>
+              <span className="text-[13px] font-medium">Workspace</span>
+              <span className="text-center text-[10px] leading-4" style={{ color: 'var(--ink-faint)' }}>
+                {t('workspaceCardHint')}
               </span>
             </button>
           </div>
@@ -927,7 +1015,7 @@ export default function HomePage(): JSX.Element {
             </div>
             {workspaces.length === 0 ? (
               <div className="rounded-xl px-3 py-2 text-[11.5px]" style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}>
-                暂无工作区 — 在桌面端「Workspace」卡创建后可从这里进入
+                {t('workspaceEmptyHint')}
               </div>
             ) : (
               <div className="space-y-1.5">
@@ -993,6 +1081,12 @@ export default function HomePage(): JSX.Element {
           setShowBrowser(false);
           void createSession({ cwd });
         }}
+      />
+      {/* Workspace 卡：新建多目录工作区 → workspace.create 成功后立即在其中开会话 */}
+      <WorkspaceCreateSheet
+        open={showWsCreate}
+        onClose={() => setShowWsCreate(false)}
+        onCreated={handleWorkspaceCreated}
       />
       {/* 定时任务管理弹层：首页全局入口；新建态由按钮控制 */}
       <CronSheet

@@ -23,6 +23,8 @@ import {
   GitFork,
   Layers,
   ListTodo,
+  Lock,
+  LockOpen,
   MessagesSquare,
   Monitor,
   PanelRightClose,
@@ -170,14 +172,16 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           ? t('slotBusy')
           : undefined;
   const archiveBlocked =
-    meta?.status === 'running' || meta?.status === 'starting' || dispatching || raceBusy;
-  const archiveBlockedTitle = raceBusy
-    ? t('archiveBlockedRace')
-    : meta?.status === 'starting' || dispatching
-      ? t('archiveBlockedStarting')
-      : meta?.status === 'running'
-        ? t('archiveBlockedRunning')
-        : undefined;
+    meta?.locked || meta?.status === 'running' || meta?.status === 'starting' || dispatching || raceBusy;
+  const archiveBlockedTitle = meta?.locked
+    ? t('archiveBlockedLocked')
+    : raceBusy
+      ? t('archiveBlockedRace')
+      : meta?.status === 'starting' || dispatching
+        ? t('archiveBlockedStarting')
+        : meta?.status === 'running'
+          ? t('archiveBlockedRunning')
+          : undefined;
   // 切会话时关掉上一个会话的工作区弹窗（组件实例跨会话复用）。
   useEffect(() => {
     setWorkspaceDialog(null);
@@ -621,6 +625,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           ) : (
             <span className="min-w-0 truncate text-sm font-medium">{meta?.title ?? t('sessionFallback')}</span>
           )}
+          {!renaming && meta?.locked && <Lock size={13} className="shrink-0 text-ink-faint" />}
           {!renaming && myCrons.length > 0 && (
             // 定时任务徽标：只读指示本对话挂了 N 个定时任务；hover 看数量与最近触发，
             // 点击打开「查看本会话定时任务」。下移 1px 与右侧 ⋯ 菜单同款光学校正
@@ -680,6 +685,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   disabled: archived,
                   title: archived ? t('archivedActionDisabled') : undefined,
                   onClick: () => void useChatStore.getState().pinSession(sessionId, !meta.pinned),
+                },
+                {
+                  icon: meta.locked ? <LockOpen size={13} /> : <Lock size={13} />,
+                  label: meta.locked ? t('unlockChat') : t('lockChat'),
+                  disabled: archived,
+                  title: archived ? t('archivedActionDisabled') : undefined,
+                  onClick: () => void useChatStore.getState().lockSession(sessionId, !meta.locked),
                 },
                 {
                   icon: <GitFork size={13} />,

@@ -19,7 +19,8 @@ const PING_INTERVAL_MS = 20_000;
 const TIMEOUT_OVERRIDES: Record<string, number> = {
   // session.send 桌面已即时应答（prompt 后台投递、状态走事件推送）：只覆盖
   // 附件落盘 + 网络往返。缩短到 15s，响应丢失时手机端更快降级本机队列，
-  // 同 nonce 去重保证不会重复投递。
+  // 同 nonce 去重保证不会重复投递。带附件的调用由 SessionPage 按 payload
+  // 体积显式传入缩放后的超时（sendTimeoutMs），本值只兜底无附件调用。
   'session.send': 15_000,
   'session.steerQueued': 120_000,
   'session.forkToEngine': 120_000,

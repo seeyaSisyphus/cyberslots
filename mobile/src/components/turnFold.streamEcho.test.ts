@@ -88,12 +88,70 @@ describe('mergeStreamEcho', () => {
     expect(r.base).toBe(msgs);
   });
 
-  it('内容分叉（碎段合并）：退避为整体置底，不重影', () => {
+  it('内容分叉（碎段合并）：落盘原位保留、不置底、不重影', () => {
     const merged = text(1, 'S1S2');
     const msgs = [user(1), merged];
     const r = mergeStreamEcho(msgs, streamOf(1, 'S1\n\nS2'), 0);
-    expect(r.base.find((m) => m.kind === 'text' && m.text === 'S1S2')).toBeUndefined();
-    expect(r.live).toMatchObject({ text: 'S1\n\nS2', id: 'stream-1' });
+    // 新语义：落盘是权威，合并段原位保留；末段在流里定位不到 → 静默等 refetch。
+    expect(r.base).toBe(msgs);
+    expect(r.base.find((m) => m.kind === 'text' && m.text === 'S1S2')).toBeDefined();
+    expect(r.live).toBeNull();
+  });
+
+  it('回合开头丢块（后台跳块）：落盘段原位保留，不再整体置底', () => {
+    const p0 = text(1, 'P0 开场白');
+    const p1 = text(1, 'P1 中段结论');
+    const msgs = [user(1), p0, tool(1), p1, tool(1, 'in_progress')];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'P1 中段结论'), 7);
+    expect(r.base).toBe(msgs); // 全部落盘内容保持原位（含 in_progress 工具行）
+    expect(r.live).toBeNull();
+  });
+
+  it('分叉但末段可定位：只把末段之后的新段置底', () => {
+    const p0 = text(1, 'P0');
+    const p1 = text(1, 'P1');
+    const msgs = [user(1), p0, tool(1), p1, tool(1)];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'P1\n\n正在书写的新段'), 9);
+    expect(r.base).toBe(msgs);
+    expect(r.live).toMatchObject({ text: '正在书写的新段', streaming: true, turnId: 1, createdAt: 9 });
+  });
+
+  it('分叉模式下末段续写：原位并入末段，不新增气泡', () => {
+    const p0 = text(1, 'P0');
+    const p1 = text(1, 'P1-par');
+    const msgs = [user(1), p0, tool(1), p1];
+    const r = mergeStreamEcho(msgs, streamOf(1, 'P1-partial rest'), 0);
+    expect(r.live).toBeNull();
+    const merged = r.base.find((m) => m.id === p1.id);
+    expect(merged).toMatchObject({ text: 'P1-partial rest', streaming: true });
+  });
+
+  it('末段文本是代码块子串：段边界守卫拒收，不乱接', () => {
+    const p0 = text(1, 'P0');
+    const code = text(1, 'code');
+    const msgs = [user(1), p0, code];
+    // 流里 'code' 只作为 ```ts 代码块内部行出现（前面是单 \n），守卫必须拒绝。
+    const r = mergeStreamEcho(msgs, streamOf(1, '```ts\ncode\n```'), 0);
+    expect(r.base).toBe(msgs);
+    expect(r.live).toBeNull();
+  });
+
+  it('分叉兜底端到端：文字保持落盘时序原位，后续工具不被顶到文字上方', () => {
+    const p0 = text(1, '前置段落'); // 流通道丢失（如手机后台期跳块）
+    const p1 = text(1, '中段结论');
+    const msgs = [user(1), p0, tool(1), p1, tool(1, 'in_progress')];
+    const r = mergeStreamEcho(msgs, streamOf(1, '中段结论\n\n最新一段'), 7);
+    expect(r.base).toBe(msgs);
+    expect(r.live).toMatchObject({ text: '最新一段', streaming: true });
+    const items: StreamItem[] = buildStream([...r.base, ...(r.live ? [r.live] : [])]);
+    // user → text(P0) → tools → text(P1) → tools(in_progress) → text(最新一段)
+    expect(items.map((it) => it.type)).toEqual(['msg', 'msg', 'tools', 'msg', 'tools', 'msg']);
+    const textItems = items.filter((it) => it.type === 'msg' && it.msg.kind === 'text');
+    expect(textItems.map((it) => (it.type === 'msg' && it.msg.kind === 'text' ? it.msg.text : ''))).toEqual([
+      '前置段落',
+      '中段结论',
+      '最新一段',
+    ]);
   });
 
   it('planDoc 段不参与对齐', () => {

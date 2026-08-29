@@ -180,16 +180,20 @@ function Collapsible({ open, children }: { open: boolean; children: React.ReactN
 
 // ------------------------------------------------------------ 思考块
 
-/** 思考块 — 桌面同款时序：流式中正文默认展开限高 192px 自动滚底；结束自动
- *  折叠成 "Thought for Ns"，点击展开全文（max-h-72 可滚）。用户点击覆盖默认态，
- *  流式结束复位 null 触发自动折叠。 */
+/** 思考块 — 手机端默认折叠（含流式中）：思考流不经实时通道（thinking.delta 只
+ *  触发节流 invalidate 由 refetch 分段拉取），自动展开只能看到「一大段→停顿→
+ *  又一大段」的跳动，且思考链长、流式阅读价值低 —— 折叠态 = 状态行（Thinking
+ *  流光 + 秒表），用户点击才展开查看（opt-in，展开后流式自动贴底）；结束自动
+ *  折叠成 "Thought for Ns"。与组内 ThinkRow 的点击展开行为全端一致。
+ *  用户点击覆盖默认态，流式结束复位 null 触发自动折叠。 */
 export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'thinking' }> }): JSX.Element {
   const { text, streaming, createdAt, durationMs } = msg;
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   useEffect(() => {
     if (!streaming) setUserOpen(null);
   }, [streaming]);
-  const open = userOpen ?? streaming;
+  // 默认一律折叠（含流式中）；用户点击展开/收起。
+  const open = userOpen ?? false;
 
   const bodyRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -219,7 +223,7 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
         ) : (
           <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}</span>
         )}
-        {!streaming && !!text && (
+        {!!text && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
             <Ic name={open ? 'chevD' : 'chevR'} size={12} />
           </span>
@@ -293,9 +297,15 @@ export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
   return <ToolLine msg={msg} />;
 }
 
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
+function starPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
 /** 子代理任务卡（TaskCard 移动端高科技感重塑）：
- *  科技感边框 + Bot 节点图标 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
- *  性能指标（Stats）+ 结果摘要（Summary）。进行中卡底带 card-sweep 激光扫描线。 */
+ *  左侧星环公转 Loading + 纯净宽标题 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
+ *  性能指标（Stats）+ 结果摘要（Summary）。执行中去 Delegating/免审批，完成态收敛无 Done。 */
 function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -327,16 +337,58 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           hasDetail ? 'active:bg-bg-hover' : 'cursor-default'
         }`}
       >
+        {/* 左侧 Bot 图标：执行态微型金色星环公转绕转 */}
         <span
-          className={`flex shrink-0 items-center justify-center rounded-lg p-1 ${
+          className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
             active
-              ? 'bg-accent/10 text-accent'
+              ? 'ring-1 ring-accent/35 bg-accent/10'
               : failed
                 ? 'bg-err/10 text-err'
                 : 'bg-bg-hover text-ink-faint'
           }`}
+          aria-hidden
         >
-          <Ic name="bot" size={13} />
+          <Ic name="bot" size={12} />
+          {active && (
+            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
+                {/* 金色引力星轨 */}
+                <circle
+                  cx="16"
+                  cy="16"
+                  r="14"
+                  stroke="var(--accent)"
+                  strokeWidth="0.75"
+                  strokeDasharray="1.5 2.5"
+                  opacity="0.35"
+                />
+                {/* 顺时针公转星芒群 */}
+                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
+                  {/* 主星芒 (12点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '0s' }}
+                    d={starPath(16, 2, 2.6)}
+                    fill="var(--brand-star)"
+                  />
+                  {/* 次星芒 (4点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '-0.8s' }}
+                    d={starPath(28.12, 23, 2.0)}
+                    fill="var(--brand-star)"
+                  />
+                  {/* 伴星芒 (8点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '-0.4s' }}
+                    d={starPath(3.88, 23, 1.6)}
+                    fill="var(--brand-star)"
+                  />
+                </g>
+              </svg>
+            </div>
+          )}
         </span>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
           {msg.title || t('subagentTask')}
@@ -346,29 +398,17 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             [{modelBadge}]
           </span>
         )}
-        {taskView?.autoApproved && (
-          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[9.5px] font-medium text-accent">
-            ⚡ {t('subagentAutoApproved')}
-          </span>
-        )}
-        {active ? (
-          <span className="activity-text shrink-0 text-[11.5px] font-medium" data-text="Delegating">
-            Delegating
-          </span>
-        ) : failed ? (
+        {failed ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[11.5px] text-ink-faint">Canceled</span>
-        ) : (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">Done</span>
-        )}
+        ) : null}
         {hasDetail && (
           <span className="shrink-0 text-ink-faint">
             <Ic name={open ? 'chevD' : 'chevR'} size={12} />
           </span>
         )}
       </button>
-
       {/* 在途实时指令行 */}
       {active && progressLine && (
         <div className="flex items-center gap-2 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[11px]">
@@ -504,7 +544,7 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </button>
       <Collapsible open={open && !!detail}>
         <pre
-          className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3 font-mono text-[11.5px] leading-5"
+          className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3.5 font-mono text-[11.5px] leading-5"
           style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
         >
           {detail}

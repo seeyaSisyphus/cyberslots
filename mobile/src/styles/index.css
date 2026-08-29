@@ -26,7 +26,7 @@
   --brand-mid: #96721f;
   --brand-lo: #5f460f;
   --brand-star: #a9832d;
-  --shimmer-hi: #64748b;
+  --shimmer-hi: var(--ink);
   --claude-brand: #d97757;
 }
 
@@ -321,11 +321,18 @@ body {
   color: transparent;
   -webkit-text-fill-color: transparent;
   pointer-events: none;
-  background: linear-gradient(90deg, transparent 42%, var(--shimmer-hi) 50%, transparent 58%);
+  background: linear-gradient(
+    90deg,
+    transparent 15%,
+    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
+    var(--shimmer-hi) 50%,
+    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
+    transparent 85%
+  );
   background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  animation: activity-shimmer-slide 3.6s linear infinite;
+  animation: activity-shimmer-slide 2.4s linear infinite;
 }
 
 @keyframes activity-shimmer-slide {
@@ -384,6 +391,31 @@ body {
   background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--accent) 55%, transparent) 50%, transparent 100%);
   background-size: 200% 100%;
   animation: shimmer-slide 1.6s linear infinite;
+}
+
+/* ===== 用户图片缩略图骨架占位 =====
+   与真实缩略图同尺寸同间距（h-16 w-16 rounded-lg + gap-1），图片回包后原位
+   替换、容器高度不变，滚动位置零位移。底色用 ink 低透明度混合：accent-soft
+   气泡上浅/暗主题都呈现柔和的「未加载图块」；高光扫过极轻，仅表「在途」。 */
+.img-ph {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  color: var(--ink-faint);
+  opacity: 0.75;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.img-ph::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(100deg, transparent 32%, color-mix(in srgb, var(--ink) 6%, transparent) 50%, transparent 68%);
+  background-size: 220% 100%;
+  animation: shimmer-slide 2.2s linear infinite;
 }
 
 /* 折叠容器：grid-rows 0fr↔1fr 过渡（完成态自动收起平滑合拢不跳变） */

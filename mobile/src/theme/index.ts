@@ -30,6 +30,24 @@ interface ThemeState {
 const initialTheme = getInitialTheme();
 const initialEffective = initialTheme === 'system' ? getSystemTheme() : (initialTheme as EffectiveTheme);
 
+/** 更新全部 theme-color meta（Android Chromium PWA 状态栏 / 浏览器 UI 取色）。
+ *  冷启动默认值 = --bg（首页/会话页顶部底色）；设置/配对页顶部是 --bg-canvas，
+ *  由 App 按路由再调本函数对齐，否则状态栏与页顶交界处会出现一条分隔线。 */
+export function setStatusBarThemeColor(color: string): void {
+  if (typeof document === 'undefined') return;
+  const metaList = document.querySelectorAll('meta[name="theme-color"]');
+  if (metaList.length === 0) {
+    const meta = document.createElement('meta');
+    meta.setAttribute('name', 'theme-color');
+    meta.setAttribute('content', color);
+    document.head.appendChild(meta);
+  } else {
+    metaList.forEach((meta) => {
+      meta.setAttribute('content', color);
+    });
+  }
+}
+
 export function applyThemeToDOM(effective: EffectiveTheme): void {
   if (typeof document === 'undefined') return;
   const themeColor = effective === 'light' ? '#ffffff' : '#1b1814';
@@ -41,17 +59,7 @@ export function applyThemeToDOM(effective: EffectiveTheme): void {
   }
 
   // Update all theme-color meta tags for browser & Android Chromium PWA status bars
-  const metaList = document.querySelectorAll('meta[name="theme-color"]');
-  if (metaList.length === 0) {
-    const meta = document.createElement('meta');
-    meta.setAttribute('name', 'theme-color');
-    meta.setAttribute('content', themeColor);
-    document.head.appendChild(meta);
-  } else {
-    metaList.forEach((meta) => {
-      meta.setAttribute('content', themeColor);
-    });
-  }
+  setStatusBarThemeColor(themeColor);
 
   // Update Apple status bar style
   const appleStatus = effective === 'light' ? 'default' : 'black-translucent';

@@ -208,8 +208,12 @@ const liveBubble = (turnId: number, text: string, createdAt: number): TextMsg =>
  * - 剩余尾部以段分隔（\n\n）开头 = 新段 → 作为 live 流式气泡追加列表尾；
  * - 紧接最后一段（无分隔）= 该段续写 → 原位并入最后已落盘段（气泡不重、段不裂；
  *   落盘快照滞后于流式冲刷时最后一段常是截断前缀，此分支兜住）；
- * - 首段都对不上（mergeSplitSegments 碎段合并等罕见内容分叉）→ 退回旧行为：
- *   本回合落盘正文整体隐藏、累积文本整体置底（宁可段序退化也不重影）。
+ * - 前缀对齐中断（分叉：后台跳块/重连丢 chunk、尾窗截断、turnId 重计、碎段
+ *   合并等都会让累积文本不再是落盘段的前缀）——落盘消息才是权威且时序正确的，
+ *   绝不整体隐藏置底（旧行为会把整回合正文挪到后续工具/思考之下）。改为从尾部
+ *   定位最后落盘段，只把它之后的内容接出：\n\n 开头 = 比全部落盘都新的新段 →
+ *   置底气泡；否则 = 末段续写 → 原位并入；连末段都定位不到（含段内子串误命中，
+ *   有段边界守卫）→ live=null 静默等 refetch 收口（秒级），不重影不乱序。
  * stream 为 null（未在流式 / 消息未加载完）时原样返回。
  */
 export function mergeStreamEcho(
@@ -230,14 +234,29 @@ export function mergeStreamEcho(
     pos = start + seg.text.length;
     lastMatched = seg;
   }
-  const tail = live.slice(pos);
-  if (segs.length > 0 && !lastMatched) {
-    // 分叉退避（旧行为）：本回合落盘正文整体隐藏，累积文本整体置底。
-    return {
-      base: messages.filter((m) => !(m.kind === 'text' && m.turnId === stream.turnId)),
-      live: liveBubble(stream.turnId, live, liveCreatedAt),
-    };
+
+  if (segs.length > 0 && lastMatched !== segs[segs.length - 1]) {
+    // 分叉兜底：见头部注释。lastIndexOf 倒扫 + 段边界守卫（q=0 或前面是 \n\n），
+    // 防「末段文本是正文/代码块子串」的误命中；q<pos 的命中落在已对齐前缀里，
+    // 属重复段内容，同样拒收。
+    const lastSeg = segs[segs.length - 1]!;
+    let q = live.lastIndexOf(lastSeg.text);
+    while (q >= 0 && !(q >= pos && (q === 0 || live.startsWith('\n\n', q - 2)))) {
+      q = q > 0 ? live.lastIndexOf(lastSeg.text, q - 1) : -1;
+    }
+    if (q < 0) return { base: messages, live: null };
+    const rest = live.slice(q + lastSeg.text.length);
+    if (!rest.trim()) return { base: messages, live: null };
+    if (!rest.startsWith('\n\n')) {
+      // 末段续写（落盘是截断前缀）→ 原位并入末段。
+      const merged: TextMsg = { ...lastSeg, text: live.slice(q), streaming: true };
+      return { base: messages.map((m) => (m.id === lastSeg.id ? merged : m)), live: null };
+    }
+    // 末段之后的新段：比所有落盘消息都新，列表尾即正确位置。
+    return { base: messages, live: liveBubble(stream.turnId, rest.slice(2), liveCreatedAt) };
   }
+
+  const tail = live.slice(pos);
   if (tail.trim()) {
     if (lastMatched && !tail.startsWith('\n\n')) {
       // 续写：并入最后已对齐段，原位增长（不新增气泡、段不裂）。

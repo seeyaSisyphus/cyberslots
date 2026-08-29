@@ -14,7 +14,7 @@ function locateMessage(r: SessionLocateResult, isZh: boolean): string | null {
     case 'race':
       return isZh ? '赛马角色会话不在手机展示' : 'Race subagent session not visible on mobile';
     case 'sidechat':
-      return isZh ? '分支会话不在手机展示' : 'Sidechat session not visible on mobile';
+      return isZh ? 'Sidechat 会话不在手机展示' : 'Sidechat session not visible on mobile';
     default:
       return null;
   }

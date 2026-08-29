@@ -6,6 +6,7 @@
  */
 
 import { useMemo } from 'react';
+import { Monitor } from 'lucide-react';
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 
@@ -60,6 +61,8 @@ export interface VoiceInputOverlayProps {
   ready: boolean;
   interimText: string;
   volume: number; // 0.0 ~ 1.0
+  /** 当前连接路由；relay（桌面中继）时在卡片右上角显示桌面图标指示。 */
+  mode?: 'direct' | 'relay' | null;
   onComplete?: () => void;
 }
 
@@ -68,6 +71,7 @@ export function VoiceInputOverlay({
   ready,
   interimText,
   volume,
+  mode,
   onComplete,
 }: VoiceInputOverlayProps): JSX.Element | null {
   const t = useT();
@@ -78,7 +82,7 @@ export function VoiceInputOverlay({
     <div className="pointer-events-none fixed inset-x-0 bottom-28 z-50 flex justify-center px-4">
       <div
         onClick={onComplete}
-        className="pointer-events-auto w-full max-w-sm overflow-hidden rounded-2xl p-3.5 shadow-2xl transition-all duration-200"
+        className="pointer-events-auto relative w-full max-w-sm overflow-hidden rounded-2xl p-3.5 shadow-2xl transition-all duration-200"
         style={{
           background: 'color-mix(in srgb, var(--bg-panel) 90%, transparent)',
           border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
@@ -86,9 +90,18 @@ export function VoiceInputOverlay({
           WebkitBackdropFilter: 'blur(16px)',
         }}
       >
+        {mode === 'relay' && (
+          <div
+            className="absolute right-3 top-2.5 flex items-center gap-1 text-[10.5px]"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            <Monitor size={11} />
+            <span>{t('voiceViaDesktop')}</span>
+          </div>
+        )}
         {interimText ? (
           /* 实时跳字转写预览（左侧声浪律动，右侧文字流） */
-          <div className="flex max-h-44 min-h-[36px] items-start gap-2.5 overflow-y-auto">
+          <div className={`flex max-h-44 min-h-[36px] items-start gap-2.5 overflow-y-auto ${mode === 'relay' ? 'pr-16' : ''}`}>
             <VoiceWaveform volume={volume} active={ready} bars={4} maxHeight={16} className="mt-1 shrink-0" />
             <div className="min-w-0 flex-1 text-[13.5px] leading-relaxed" style={{ color: 'var(--ink)' }}>
               <span>{interimText}</span>

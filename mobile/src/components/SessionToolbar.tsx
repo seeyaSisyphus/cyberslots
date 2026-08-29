@@ -138,8 +138,11 @@ export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string
         anchorRef={btnRef}
         onPick={(id) => {
           setOpen(false);
-          void client.call('session.setModel', { sessionId, modelId: id }, 60_000).catch(() => onToast(t('failed')));
-          onToast(t('success'));
+          // ack 后才报成功——此前先弹成功、失败再补失败的双 toast 是假成功时序。
+          void client
+            .call('session.setModel', { sessionId, modelId: id }, 60_000)
+            .then(() => onToast(t('success')))
+            .catch(() => onToast(t('failed')));
         }}
         onClose={() => setOpen(false)}
       />
@@ -358,13 +361,16 @@ export function EffortPicker({
   const select = (i: number): void => {
     const value = available[Math.max(0, Math.min(available.length - 1, i))]!;
     if (value === current) return;
-    if (!notifiedRef.current) {
-      notifiedRef.current = true;
-      onToast(t('success'));
-    }
+    // ack 后才报成功（同 ModelPicker：杜绝「成功→失败」双 toast 的假成功时序）。
     void client
       .call('session.setEffort', { sessionId, effort: value }, 60_000)
-      .then(() => client.call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000))
+      .then(() => {
+        if (!notifiedRef.current) {
+          notifiedRef.current = true;
+          onToast(t('success'));
+        }
+        return client.call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000);
+      })
       .then((v) => setRuntime(sessionId, v))
       .catch(() => onToast(t('failed')));
   };

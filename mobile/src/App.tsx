@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { useRemoteStore, type ToastItem } from './store/remoteStore';
-import { useThemeStore } from './theme';
+import { useThemeStore, setStatusBarThemeColor } from './theme';
 import { useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
 import { ConnIndicator } from './components/ConnIndicator';
@@ -48,6 +48,26 @@ export default function App(): JSX.Element {
     return () => window.removeEventListener('hashchange', onHash);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 状态栏颜色对齐「当前页顶部实际底色」，消除状态栏/页顶交界的分隔线：
+  // 设置/配对页顶是 --bg-canvas，首页/会话页顶是 --bg（毛玻璃透出 body 底色）。
+  // 切主题时 applyThemeToDOM 先写默认 --bg 色，本 effect 随 effectiveTheme 变化再校正。
+  useEffect(() => {
+    const canvasTop = route.page === 'settings' || route.page === 'pair';
+    const cssColor = getComputedStyle(document.documentElement)
+      .getPropertyValue(canvasTop ? '--bg-canvas' : '--bg')
+      .trim();
+    setStatusBarThemeColor(
+      cssColor ||
+        (canvasTop
+          ? effectiveTheme === 'light'
+            ? '#f6f7f9'
+            : '#110f0b'
+          : effectiveTheme === 'light'
+            ? '#ffffff'
+            : '#1b1814'),
+    );
+  }, [route.page, effectiveTheme]);
 
   // 未配对强制回 #pair —— 必须等 persist 水合完成再判定（F5 首帧 token 还是空）。
   useEffect(() => {

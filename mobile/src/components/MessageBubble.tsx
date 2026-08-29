@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ChevronUp, Lightbulb, Play, Copy, Check } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
@@ -25,7 +25,7 @@ const STATUS_LABEL: Record<string, string> = {
 /** MessageBubble — RemoteMessage 全类型渲染（规格 §5.4）：
  *  tool_call 只渲染标题+状态+耗时（不渲染 content/diff/patch）；
  *  历史 permission/ask_user 锁卡；markdown 走 react-markdown（默认转义 HTML）；
- *  user 消息可带本机预览图（乐观气泡）或 📷 计数徽标（历史投影只回传张数）；
+ *  user 消息可带本机预览图（乐观气泡）或等高骨架占位（历史投影只回传张数，回包后原位替换）；
  *  图片（附件预览 / 正文 markdown 图）点击全屏放大查看。 */
 export function MessageBubble({
   msg,
@@ -265,8 +265,14 @@ function UserMessageBubble({
           </div>
         )}
         {!previews?.length && !!msg.imageCount && (
-          <div className="mb-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-            📷 {msg.imageCount} 张图片
+          // 等高骨架格：与缩略图网格同容器（mb-1/flex-wrap/gap-1）同格尺寸（h-16 w-16），
+          // 图片回包后原位替换，列表高度不变、滚动零位移；桌面读不到图时定格为静态占位。
+          <div className="mb-1 flex flex-wrap gap-1">
+            {Array.from({ length: msg.imageCount }, (_, i) => (
+              <div key={i} className="img-ph h-16 w-16 rounded-lg">
+                <Image size={18} strokeWidth={1.5} />
+              </div>
+            ))}
           </div>
         )}
         <div className="relative">

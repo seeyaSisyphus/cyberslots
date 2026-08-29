@@ -17,7 +17,7 @@ import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'luc
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import MessageItem, { Collapsible, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
+import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
 import { isFenceOnlyText } from '../mdFence';
@@ -319,8 +319,10 @@ function WorkedFor({
   const [open, setOpen] = useState(false);
   return (
     <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-1.5">
-        <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
+      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
+        <RowIconSlot>
+          <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
+        </RowIconSlot>
         <span className="text-ink-faint transition group-hover:text-ink-soft">
           Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDuration(durationMs)}` : ''}
         </span>
@@ -418,7 +420,9 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
   return (
     <div className="text-ui">
       <div className="flex items-baseline gap-2" style={{ height: 22 }}>
-        <BrandSpinner size={14} className="shrink-0 self-center text-accent" />
+        <RowIconSlot className="self-center">
+          <BrandSpinner size={14} className="shrink-0 text-accent" />
+        </RowIconSlot>
         <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={gkind === 'shell' ? 'Running' : 'Exploring'}>{gkind === 'shell' ? 'Running' : 'Exploring'}</span>
         <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums text-ink-faint">
           {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
@@ -484,13 +488,15 @@ function CompactRow({
         className={`group flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`}
         style={{ height: 20 }}
       >
-        <span className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
+        <RowIconSlot className="translate-y-[1.5px]">
+          <span className={`h-[11px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
+        </RowIconSlot>
         <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
         {hasText &&
           (expanded ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+            <ChevronDown size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint" />
           ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+            <ChevronRight size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
           ))}
       </button>
     );
@@ -504,7 +510,9 @@ function CompactRow({
   const matches = entry.content?.matches;
   return (
     <div className="flex items-baseline gap-2" style={{ height: 20 }}>
-      <span className={`h-[11px] w-[3px] shrink-0 self-center rounded-full ${running ? 'bg-accent tool-tick-run' : failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+      <RowIconSlot className="translate-y-[1.5px]">
+        <span className={`h-[11px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+      </RowIconSlot>
       <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
       {object && object !== verb && (
         <span className="min-w-0 truncate font-mono text-[11.5px] leading-[1.2] text-ink-faint">{object}</span>
@@ -527,7 +535,7 @@ function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean 
   return (
     <div
       ref={ref}
-      className="ml-[5px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere]"
+      className="ml-[6px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere]"
     >
       {text}
     </div>
@@ -553,8 +561,10 @@ function ToolSummary({
   const [open, setOpen] = useState(false);
   return (
     <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-1.5">
-        <Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
+      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
+        <RowIconSlot>
+          <Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
+        </RowIconSlot>
         <span className="text-ink-faint transition group-hover:text-ink-soft">{summary}</span>
         {failed > 0 && <span className="shrink-0 text-[11.5px] text-err">{failed} failed</span>}
         {open ? (
@@ -564,7 +574,7 @@ function ToolSummary({
         )}
       </button>
       <Collapsible open={open}>
-        <div className="ml-[5px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5">
+        <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 border-line pl-3.5">
           {entries.map((e) =>
             e.kind === 'thinking' ? (
               <ThinkingBlock
@@ -622,9 +632,11 @@ function hasVisibleActivity(messages: UnifiedMessage[]): boolean {
 
 function ActivityIndicator(): JSX.Element {
   return (
-    <div className="flex items-baseline gap-1.5 text-ui">
+    <div className="flex items-baseline gap-2 text-ui">
       {/* 全局进行态指示 — 规范要求品牌 spinner，不用 lucide 图标旋转 */}
-      <BrandSpinner size={14} className="self-center" />
+      <RowIconSlot className="self-center">
+        <BrandSpinner size={14} className="shrink-0" />
+      </RowIconSlot>
       <span className="font-medium activity-text" data-text="Working…">Working…</span>
     </div>
   );

@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { rehypeCodeContext } from '../rehypeCodeContext';
@@ -1138,6 +1138,23 @@ export function Collapsible({ open, children }: { open: boolean; children: React
   );
 }
 
+/** 单行左侧对齐图标插槽（14px 定宽定高 + 居中对齐，让 13px 图标、12px/14px spinner 与 3px 竖刻度在同一垂线上中心对齐）。 */
+export function RowIconSlot({
+  children,
+  className = '',
+  style,
+}: {
+  children: ReactNode;
+  className?: string;
+  style?: CSSProperties;
+}): JSX.Element {
+  return (
+    <span className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center ${className}`} style={style}>
+      {children}
+    </span>
+  );
+}
+
 /** 思考块 — 无边框。流式中：图标 + `activity-text` 双层流光 "Thinking"，正文默认展开限高
  *  8 行自动滚底；结束后自动折叠成 "Thought for Ns"，点击展开全文。
  *  也作为 Explore 组内的 Thought 明细行复用（MessageList）。 */
@@ -1181,8 +1198,10 @@ export function ThinkingBlock({
 
   return (
     <div>
-      <button onClick={() => setUserOpen(!open)} className="group flex items-baseline gap-1.5 text-ui">
-        <Brain size={13} className={`shrink-0 self-center ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
+      <button onClick={() => setUserOpen(!open)} className="group flex items-baseline gap-2 text-ui">
+        <RowIconSlot className="translate-y-[1.5px]">
+          <Brain size={13} className={`shrink-0 ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
+        </RowIconSlot>
         {streaming ? (
           <span className="activity-text font-medium" data-text="Thinking">Thinking</span>
         ) : (
@@ -1192,15 +1211,15 @@ export function ThinkingBlock({
         )}
         {!streaming &&
           (open ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+            <ChevronDown size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint" />
           ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+            <ChevronRight size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
           ))}
       </button>
       <Collapsible open={open && !!text}>
         <div
           ref={bodyRef}
-          className={`ml-[5px] mt-1.5 whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[13px] leading-6 text-ink-soft [overflow-wrap:anywhere] ${streaming
+          className={`ml-[6px] mt-1.5 whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[13px] leading-6 text-ink-soft [overflow-wrap:anywhere] ${streaming
             ? 'max-h-[192px] overflow-hidden'
             : 'max-h-72 overflow-y-auto'
             }`}
@@ -1222,7 +1241,9 @@ function DecisionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'permiss
   if (msg.answeredOptionId !== undefined) return null;
   return (
     <div className="flex items-baseline gap-2 text-ui" style={{ minHeight: 20 }}>
-      <BrandSpinner size={12} className="shrink-0 self-center text-warn" />
+      <RowIconSlot className="translate-y-[1.5px]">
+        <BrandSpinner size={12} className="shrink-0 text-warn" />
+      </RowIconSlot>
       <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Waiting for approval">Waiting for approval</span>
       <span className="min-w-0 truncate font-mono text-[11.5px] text-ink-faint">{msg.title}</span>
     </div>
@@ -1401,15 +1422,16 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
         className={`group flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
-        {/* translate-y-[1.5px]：self-center 对齐的是行盒几何中心（= em 盒中心），
-            而 12px 拉丁文字墨迹质心比 em 盒中心低 ~1.5px（Segoe UI 度量实测
-            -1.46px，见行内混排对齐规范第 9 条语种视心差）；图标统一下移 1.5px
-            收口到 ±1px 契约内。spinner/刻度条/chevron 同槽同位移，完成切换不跳。 */}
-        {active ? (
-          <BrandSpinner size={12} className="shrink-0 translate-y-[1.5px] self-center text-accent" />
-        ) : (
-          <span className={`h-[11px] w-[3px] shrink-0 translate-y-[1.5px] self-center rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
-        )}
+        {/* RowIconSlot（14px 宽居中插槽）+ translate-y-[1.5px]：
+            水平上让 3px 刻度条、12px spinner 与 13px 图标中心线完全重合；
+            纵向上 self-center + 1.5px 补齐 12px 拉丁文字墨迹质心差（残差 ≤0.75px）。 */}
+        <RowIconSlot className="translate-y-[1.5px]">
+          {active ? (
+            <BrandSpinner size={12} className="shrink-0 text-accent" />
+          ) : (
+            <span className={`h-[11px] w-[3px] shrink-0 rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+          )}
+        </RowIconSlot>
         <span className={`shrink-0 text-[12px] ${active ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>
           {verb}
         </span>
@@ -1429,7 +1451,7 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
           ))}
       </button>
       <Collapsible open={open && !!detail}>
-        <pre className="ml-[3px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3 font-mono text-[11.5px] leading-5 text-ink-faint">
+        <pre className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 font-mono text-[11.5px] leading-5 text-ink-faint">
           {detail}
         </pre>
       </Collapsible>
@@ -1438,10 +1460,14 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
   );
 }
 
-/** 子代理（task）进度卡 — omp 子代理在卡内滚动进度流（不展开为独立
- *  消息）：运行中显最新进度行，展开看尾部输出；完成后显示 yield 摘要。
- *  卡头常驻「子代理不受审批约束」提示 — omp 对 headless 子代理强制
- *  yolo（probe-omp-findings §7），用户开着审批也拦不住它们。 */
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
+function starPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
+/** 子代理（task）进度卡 — 运行中左侧金色星环公转绕转，展开看尾部输出/过程流；
+ *  完成后显示 yield 摘要，去 Delegating/Done/免审批。 */
 function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -1458,27 +1484,68 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : msg.status === 'failed' ? 'border-err/30' : 'border-line'}`}>
       <button
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
+        className={`flex w-full items-center gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
-        <Bot size={13} className={`shrink-0 self-center ${active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}`} />
+        {/* 左侧 Bot 图标：执行态微型金色星环公转绕转 */}
+        <span
+          className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+            active
+              ? 'ring-1 ring-accent/35 bg-accent/10'
+              : msg.status === 'failed'
+                ? 'bg-err/10 text-err'
+                : 'bg-bg-hover text-ink-faint'
+          }`}
+          aria-hidden
+        >
+          <Bot size={12} className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
+          {active && (
+            <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+              <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
+                {/* 金色引力星轨 */}
+                <circle
+                  cx="16"
+                  cy="16"
+                  r="14"
+                  stroke="var(--accent)"
+                  strokeWidth="0.75"
+                  strokeDasharray="1.5 2.5"
+                  opacity="0.35"
+                />
+                {/* 顺时针公转星芒群 */}
+                <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
+                  {/* 主星芒 (12点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '0s' }}
+                    d={starPath(16, 2, 2.6)}
+                    fill="var(--brand-star)"
+                  />
+                  {/* 次星芒 (4点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '-0.8s' }}
+                    d={starPath(28.12, 23, 2.0)}
+                    fill="var(--brand-star)"
+                  />
+                  {/* 伴星芒 (8点) */}
+                  <path
+                    className="brand-sparkle"
+                    style={{ animationDelay: '-0.4s' }}
+                    d={starPath(3.88, 23, 1.6)}
+                    fill="var(--brand-star)"
+                  />
+                </g>
+              </svg>
+            </div>
+          )}
+        </span>
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('subagentTask')}</span>
         {modelBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">[{modelBadge}]</span>}
-        {c?.autoApproved && (
-          <Tip content={t('subagentAutoApprovedTitle')}>
-          <span className="shrink-0 text-[10.5px] text-ink-faint/70">
-            {t('subagentAutoApproved')}
-          </span>
-          </Tip>
-        )}
-        {active ? (
-          <span className="shrink-0 text-[11.5px] font-medium activity-text" data-text="Delegating">Delegating</span>
-        ) : msg.status === 'failed' ? (
+        {msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[11.5px] text-ink-faint">Canceled</span>
-        ) : (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">Done</span>
-        )}
+        ) : null}
         {hasDetail &&
           (open ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />

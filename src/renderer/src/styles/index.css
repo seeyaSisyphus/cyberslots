@@ -1331,6 +1331,20 @@ input[type='number']::-webkit-inner-spin-button {
   animation: brand-sparkle-pulse 1.2s ease-in-out infinite;
 }
 
+/* 引擎/子代理图标执行中星芒公转绕转轨道 */
+@keyframes engine-orbit-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.engine-orbit-ring {
+  animation: engine-orbit-rotate 3.2s linear infinite;
+}
+
 @keyframes brand-lever-pull {
 
   0%,
