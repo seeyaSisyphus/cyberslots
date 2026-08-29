@@ -14,6 +14,7 @@ import {
   grantKey,
   hostMatchesWhitelist,
   isAutoApproveMode,
+  isDevtoolsWhitelisted,
   isSensitiveStorageKey,
   isSensitiveTarget,
   maskSensitiveInlineText,
@@ -125,6 +126,27 @@ describe('navigate 域名白名单', () => {
     expect(hostMatchesWhitelist('example.com.evil.cn', wl)).toBe(false);
     expect(hostMatchesWhitelist('notfoo.bar', wl)).toBe(false);
     expect(hostMatchesWhitelist('EXAMPLE.COM', wl)).toBe(true); // 大小写不敏感
+  });
+});
+
+describe('数据采集域名白名单（devtoolsWhitelist）', () => {
+  const wl = ['example.com', '*.foo.bar'];
+
+  it('get_network / get_storage 命中白名单（含子域通配）→ 豁免', () => {
+    expect(isDevtoolsWhitelisted(toolDef('get_network')!, 'example.com', wl)).toBe(true);
+    expect(isDevtoolsWhitelisted(toolDef('get_storage')!, 'a.foo.bar', wl)).toBe(true);
+  });
+
+  it('get_console / get_console_errors 不参与豁免（console 回显不按域预授权）', () => {
+    expect(isDevtoolsWhitelisted(toolDef('get_console')!, 'example.com', wl)).toBe(false);
+    expect(isDevtoolsWhitelisted(toolDef('get_console_errors')!, 'example.com', wl)).toBe(false);
+  });
+
+  it('白名单外 / 空 host / write 工具不豁免', () => {
+    expect(isDevtoolsWhitelisted(toolDef('get_network')!, 'other.net', wl)).toBe(false);
+    expect(isDevtoolsWhitelisted(toolDef('get_storage')!, '', wl)).toBe(false);
+    expect(isDevtoolsWhitelisted(toolDef('click')!, 'example.com', wl)).toBe(false);
+    expect(isDevtoolsWhitelisted(toolDef('navigate_page')!, 'example.com', wl)).toBe(false);
   });
 });
 

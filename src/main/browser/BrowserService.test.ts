@@ -303,6 +303,42 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
 });
 
 
+describe('数据采集域名白名单（devtoolsWhitelist）豁免', () => {
+  function devtoolsHarness(devtoolsWhitelist: string[]): { svc: BrowserService; send: Send } {
+    const { svc, send } = harness({ browserUse: { enabled: true, mode: 'builtin', warmStart: true, navWhitelist: [], devtoolsWhitelist, agentTabs: true, devtoolsReadPolicy: 'ask' } });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.sessionPage = vi.fn(async () => ({ url: () => 'https://example.com/' }));
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+    return { svc, send };
+  }
+
+  it('白名单命中：get_network / get_storage（含 values/includeBody 深读档）免审批直通', async () => {
+    const { svc, send } = devtoolsHarness(['example.com']);
+    expect((await svc.execute('s1', 'get_network', { limit: 5 })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'get_network', { limit: 5, includeBody: true })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'get_storage', { values: true, keys: ['token'] })).isError).toBeUndefined();
+    expect(requests(send).length).toBe(0);
+  });
+
+  it('白名单命中不豁免 get_console：仍逐次审批', async () => {
+    const { svc, send } = devtoolsHarness(['example.com']);
+    const p = svc.execute('s1', 'get_console', { limit: 10 });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await p).isError).toBeUndefined();
+  });
+
+  it('白名单外 host：get_storage(values) 仍逐次审批（逐次审批底线）', async () => {
+    const { svc, send } = devtoolsHarness(['other.net']);
+    const p = svc.execute('s1', 'get_storage', { values: true, keys: ['token'] });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((o) => o.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    expect((await p).isError).toBe(true);
+  });
+});
+
 describe('免审批档直通（auto/yolo）', () => {
   it('yolo：write 与白名单外 navigate 免审批直接执行', async () => {
     const { svc, send } = harness();

@@ -8,6 +8,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
@@ -32,10 +33,11 @@ import { VisionSection } from './SettingsVision';
 import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
+import { VoiceSection } from './SettingsVoice';
 
 type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title' | 'tool-remote';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -59,6 +61,7 @@ const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }
 const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; hintKey: MsgKey }> = [
   { id: 'tool-browser', key: 'settingsToolBrowser', icon: <Monitor size={15} />, hintKey: 'settingsToolBrowserHint' },
   { id: 'tool-webbrowser', key: 'settingsToolWebBrowser', icon: <Globe size={15} />, hintKey: 'settingsToolWebBrowserHint' },
+  { id: 'tool-voice', key: 'settingsToolVoice', icon: <Mic size={15} />, hintKey: 'settingsToolVoiceHint' },
   { id: 'tool-vision', key: 'settingsToolVision', icon: <Eye size={15} />, hintKey: 'settingsToolVisionHint' },
   { id: 'tool-documents', key: 'settingsToolDocuments', icon: <FileText size={15} />, hintKey: 'settingsToolDocumentsHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
@@ -645,6 +648,8 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
       return <TitleGenSection settings={settings} commit={commit} />;
     case 'tool-remote':
       return <RemoteSection settings={settings} />;
+    case 'tool-voice':
+      return <VoiceSection settings={settings} commit={commit} />;
   }
 }
 
@@ -655,6 +660,10 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
     const navWhitelist = (settings.browserUse.navWhitelist ?? []).join(', ');
   const [navDraft, setNavDraft] = useState(navWhitelist);
   useEffect(() => setNavDraft(navWhitelist), [navWhitelist]);
+  // 数据采集白名单草稿：同 navWhitelist 模式（blur/Enter 提交）。
+  const devtoolsWhitelist = (settings.browserUse.devtoolsWhitelist ?? []).join(', ');
+  const [devtoolsDraft, setDevtoolsDraft] = useState(devtoolsWhitelist);
+  useEffect(() => setDevtoolsDraft(devtoolsWhitelist), [devtoolsWhitelist]);
   // 引擎支持矩阵说明：点击置灰/警示 chip 展开原因（再点收起）。
   const [explain, setExplain] = useState<EngineId | null>(null);
   const engineOrder = useEngineOrder();
@@ -662,6 +671,11 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
     const next = navDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
     if (next.join(', ') === navWhitelist) return;
       commit({ browserUse: { ...settings.browserUse, navWhitelist: next } });
+  };
+  const commitDevtoolsWhitelist = (): void => {
+    const next = devtoolsDraft.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (next.join(', ') === devtoolsWhitelist) return;
+      commit({ browserUse: { ...settings.browserUse, devtoolsWhitelist: next } });
   };
     const bu = settings.browserUse;
   return (
@@ -733,6 +747,18 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               placeholder={t('browserNavWhitelistPlaceholder')}
               onChange={(e) => setNavDraft(e.target.value)}
               onBlur={commitNavWhitelist}
+              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+            />
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('browserDevtoolsWhitelist')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserDevtoolsWhitelistHint')}</div>
+            <input
+              value={devtoolsDraft}
+              placeholder={t('browserDevtoolsWhitelistPlaceholder')}
+              onChange={(e) => setDevtoolsDraft(e.target.value)}
+              onBlur={commitDevtoolsWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
               className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
             />

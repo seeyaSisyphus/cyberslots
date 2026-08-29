@@ -421,6 +421,7 @@ function sanitizeBrowserUseSettings(
     mode?: unknown;
     warmStart?: unknown;
     navWhitelist?: unknown;
+    devtoolsWhitelist?: unknown;
     agentTabs?: unknown;
     devtoolsReadPolicy?: unknown;
   };
@@ -430,6 +431,7 @@ function sanitizeBrowserUseSettings(
   const warmStart = typeof s.warmStart === 'boolean' ? s.warmStart
     : typeof legacy.browserUseWarmStart === 'boolean' ? legacy.browserUseWarmStart : d.warmStart;
   const navRaw = Array.isArray(s.navWhitelist) ? s.navWhitelist : legacy.browserNavWhitelist;
+  const devtoolsRaw = Array.isArray(s.devtoolsWhitelist) ? s.devtoolsWhitelist : [];
   return {
     enabled: typeof s.enabled === 'boolean' ? s.enabled : legacyEnabled ?? d.enabled,
     mode,
@@ -437,6 +439,9 @@ function sanitizeBrowserUseSettings(
     navWhitelist: Array.isArray(navRaw)
       ? navRaw.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim().toLowerCase())
       : d.navWhitelist,
+    devtoolsWhitelist: devtoolsRaw
+      .filter((x): x is string => typeof x === 'string' && !!x.trim())
+      .map((x) => x.trim().toLowerCase()),
     agentTabs: typeof s.agentTabs === 'boolean' ? s.agentTabs : d.agentTabs,
     devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : d.devtoolsReadPolicy,
   };
@@ -446,7 +451,7 @@ function sanitizeSTTSettings(raw: unknown): STTSettings {
   const d = defaultSTTSettings();
   if (!raw || typeof raw !== 'object') return d;
   const s = raw as Record<string, unknown>;
-  const provider = s.provider === 'gemini-vertex' || s.provider === 'openai-compatible' || s.provider === 'native' ? s.provider : d.provider;
+  const provider = s.provider === 'gemini-vertex' || s.provider === 'tencent-asr' || s.provider === 'openai-compatible' || s.provider === 'native' ? s.provider : d.provider;
   const languageCodes = Array.isArray(s.languageCodes)
     ? s.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
     : d.languageCodes;
@@ -462,6 +467,24 @@ function sanitizeSTTSettings(raw: unknown): STTSettings {
       location: typeof v.location === 'string' && v.location.trim() ? v.location.trim() : 'global',
       clientEmail: typeof v.clientEmail === 'string' ? v.clientEmail.trim() : '',
       privateKey: typeof v.privateKey === 'string' ? v.privateKey : '',
+    };
+  }
+
+  let tencentAsr: STTSettings['tencentAsr'] = undefined;
+  if (s.tencentAsr && typeof s.tencentAsr === 'object') {
+    const t = s.tencentAsr as Record<string, unknown>;
+    tencentAsr = {
+      secretId: typeof t.secretId === 'string' ? t.secretId.trim() : '',
+      secretKey: typeof t.secretKey === 'string' ? t.secretKey.trim() : '',
+      ...(typeof t.appId === 'string' && t.appId.trim() ? { appId: t.appId.trim() } : {}),
+      engineModelType: typeof t.engineModelType === 'string' && t.engineModelType.trim() ? t.engineModelType.trim() : '16k_zh',
+      voiceFormat: typeof t.voiceFormat === 'number' ? t.voiceFormat : 1,
+      filterDirty: typeof t.filterDirty === 'number' ? t.filterDirty : 0,
+      filterModal: typeof t.filterModal === 'number' ? t.filterModal : 0,
+      filterPunc: typeof t.filterPunc === 'number' ? t.filterPunc : 0,
+      convertNumMode: typeof t.convertNumMode === 'number' ? t.convertNumMode : 1,
+      ...(typeof t.hotwordId === 'string' && t.hotwordId.trim() ? { hotwordId: t.hotwordId.trim() } : {}),
+      ...(typeof t.customizationId === 'string' && t.customizationId.trim() ? { customizationId: t.customizationId.trim() } : {}),
     };
   }
 
@@ -481,6 +504,7 @@ function sanitizeSTTSettings(raw: unknown): STTSettings {
     languageCodes: languageCodes.length > 0 ? languageCodes : d.languageCodes,
     customVocabulary,
     ...(vertex ? { vertex } : {}),
+    ...(tencentAsr ? { tencentAsr } : {}),
     ...(openaiCompatible ? { openaiCompatible } : {}),
   };
 }
@@ -513,15 +537,16 @@ const DEFAULTS: AppSettings = {
   subagentRoles: {},
 
   kimiPreferKap: true,
+  workspaceAutoTrust: false,
   dshEnabled: false,
   dshCliPath: '',
   dshSourceDir: '',
-  workspaceAutoTrust: false,
   browserUse: {
     enabled: false,
     mode: 'managed',
     warmStart: true,
     navWhitelist: [],
+    devtoolsWhitelist: [],
     agentTabs: false,
     devtoolsReadPolicy: 'ask',
   },

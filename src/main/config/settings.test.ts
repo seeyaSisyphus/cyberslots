@@ -61,6 +61,20 @@ describe('onboardingCompleted 迁移与消毒', () => {
   });
 });
 
+describe('browserUse.devtoolsWhitelist 消毒', () => {
+  it('新装与老配置缺字段 → 默认空数组', () => {
+    expect(storeWith(undefined).get().browserUse.devtoolsWhitelist).toEqual([]);
+    expect(storeWith({ browserUse: { enabled: true } }).get().browserUse.devtoolsWhitelist).toEqual([]);
+  });
+
+  it('合法条目 trim + 小写保留；非法条目（非字符串/空串）丢弃', () => {
+    const s = storeWith({
+      browserUse: { enabled: true, mode: 'builtin', devtoolsWhitelist: ['Example.COM ', ' *.Foo.Bar', '', 42, null] },
+    }).get();
+    expect(s.browserUse.devtoolsWhitelist).toEqual(['example.com', '*.foo.bar']);
+  });
+});
+
 describe('subagentRoles 消毒与默认', () => {
   it('新装默认空表（零配置零入口）', () => {
     expect(storeWith(undefined).get().subagentRoles).toEqual({});

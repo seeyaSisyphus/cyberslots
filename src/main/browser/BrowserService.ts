@@ -85,6 +85,7 @@ import {
   decideGate,
   grantKey,
   isAutoApproveMode,
+  isDevtoolsWhitelisted,
   isSensitiveTarget,
   maskSensitiveInlineText,
   redactErrorEntry,
@@ -1474,24 +1475,36 @@ export class BrowserService {
           def.tier === "inspect"
             ? await this.inspectContextHost(sessionId)
             : undefined;
+        // 数据采集域名白名单：命中站点的 get_network / get_storage 免审批
+        //（含 includeBody / values 深读档 = 用户预授权，优先于逐次审批底线；
+        //  password/支付敏感探测只针对 fill/fill_form，与 inspect 工具不相交）。
+        const devtoolsBypass =
+          isDevtoolsWhitelisted(
+            def,
+            contextHost ?? "",
+            browserUse.devtoolsWhitelist ?? [],
+          );
         const memKey = grantKey(sessionId, def, args, contextHost);
         const remembered = !!memKey && this.grants.has(memKey);
         const forcedApproval =
           def.name === "get_storage" && args.values === true;
         // 敏感目标（password/支付字段）与 localStorage values 是安全底线：
         // 不吃记忆与免审批档，仍逐次审批。get_network(includeBody) 不吃直通档
-        // 但吃「本会话允许」记忆（用户主动授权的会话级许可）。
+        // 但吃「本会话允许」记忆与数据采集白名单（均为用户主动授权）。
+        // 数据采集白名单例外：命中站点的深读档（values/includeBody）视作用户
+        // 预授权，优先于逐次审批底线（settings 页文案与工具描述同口径）。
         const networkBody = def.name === "get_network" && args.includeBody === true;
         if (
-          !forcedApproval &&
-          ((autoMode && !networkBody) || remembered) &&
+          (devtoolsBypass ||
+            (!forcedApproval && ((autoMode && !networkBody) || remembered))) &&
           !(await this.probeActionSensitive(sessionId, def, args))
         ) {
-          if (autoMode) {
-            log.info("browser", "免审批档直通：跳过审批直接执行", {
+          if (autoMode || devtoolsBypass) {
+            log.info("browser", "免审批直通：跳过审批直接执行", {
               tool: def.name,
               tier: def.tier,
               mode: sessInfo?.permissionMode,
+              devtoolsBypass,
               sessionId,
             });
           } else {
@@ -1515,7 +1528,6 @@ export class BrowserService {
           }
         }
       } else if (
-        gate.decision === "allow" &&
         def.tier === "write" &&
         autoMode
       ) {

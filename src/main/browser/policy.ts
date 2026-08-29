@@ -484,6 +484,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     description:
       "Read the builtin browser tab network ring buffer (up to 100 entries). Inspect-tier: default asks approval; auto/yolo approve. " +
       "Set includeBody=true to fetch response bodies still available in the buffer via CDP Network.getResponseBody. " +
+      "Sites in the user's devtools whitelist (settings) skip approval, including includeBody. " +
       "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked.",
     inputSchema: {
       type: "object",
@@ -506,7 +507,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     description:
       "Read localStorage data of the current builtin browser tab via CDP DOMStorage. " +
       "Default returns key names and sizes only. Pass keys[] to select explicit keys. " +
-      "values=true requires non-empty keys[] and is ALWAYS approved per call; approved key values are returned unmasked.",
+      "values=true requires non-empty keys[] and is ALWAYS approved per call unless the site is in the user's devtools whitelist (settings). " +
+      "Whitelisted-site approved key values are returned unmasked.",
     inputSchema: {
       type: "object",
       properties: {
@@ -519,7 +521,7 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         values: {
           type: "boolean",
           description:
-            "Also return values (default false). values=true requires keys[] and per-call approval in every permission mode.",
+            "Also return values (default false). values=true requires keys[]; per-call approval in every permission mode unless the site is in the user's devtools whitelist.",
         },
       },
     },
@@ -725,6 +727,18 @@ export function hostMatchesWhitelist(
     }
   }
   return false;
+}
+
+/** 数据采集白名单命中判定：仅 get_network / get_storage 参与（get_console
+ *  不参与——console 面板可能含任意站点的用户操作回显，不按域预授权）。 */
+export function isDevtoolsWhitelisted(
+  def: BrowserToolDef,
+  host: string,
+  whitelist: string[],
+): boolean {
+  if (def.tier !== "inspect") return false;
+  if (def.name !== "get_network" && def.name !== "get_storage") return false;
+  return !!host && hostMatchesWhitelist(host, whitelist);
 }
 
 // ---------------------------------------------------------- 审批分级
