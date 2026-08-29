@@ -6,7 +6,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { join } from 'node:path';
 
-import type { AnswerPermissionRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
@@ -39,7 +39,7 @@ import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
-import { copyEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatus, importPaths, isDirectory, listTree, moveEntry, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
+import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
@@ -204,6 +204,8 @@ export function registerIpc(
   handle(IPC.sessionMessagesSave, (_e, sessionId: string, messages: UnifiedMessage[]) =>
     sessions.saveMessages(sessionId, messages),
   );
+  // 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后落定 RPC 应答。
+  handle(IPC.remoteQueueOpAck, (_e, opId: string, ok: boolean) => sessions.ackRemoteQueueOp(opId, ok));
   handle(IPC.sessionFork, (_e, sessionId: string, opts?: { sidechat?: boolean }) =>
     sessions.fork(sessionId, opts),
   );
@@ -254,6 +256,9 @@ export function registerIpc(
   });
   handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
     sessions.setPinned(sessionId, pinned),
+  );
+  handle(IPC.sessionSetLocked, (_e, sessionId: string, locked: boolean) =>
+    sessions.setLocked(sessionId, locked),
   );
   handle(IPC.workspaceCreate, (_e, req: WorkspaceCreateRequest) =>
     sessions.workspaceCreate(req),
@@ -436,7 +441,7 @@ export function registerIpc(
   handle(IPC.fsWrite, (_e, path: string, text: string, root: string) =>
     writeFileChecked(path, text, root, settings.get().fsGuard),
   );
-  handle(IPC.fsGitStatus, (_e, root: string) => gitStatus(root));
+  handle(IPC.fsGitStatus, (_e, root: string) => gitStatusWithIgnored(root));
   handle(IPC.gitBaseContent, (_e, root: string, path: string) => gitBaseContent(root, path));
   handle(IPC.fsImport, (_e, root: string, srcPaths: string[]) => importPaths(root, srcPaths));
   handle(IPC.fsIsDir, (_e, path: string) => isDirectory(path));
@@ -445,6 +450,9 @@ export function registerIpc(
   handle(IPC.fsMove, (_e, root: string, oldPath: string, destDir: string) => moveEntry(root, oldPath, destDir));
   handle(IPC.fsCopy, (_e, root: string, oldPath: string, destDir: string) => copyEntry(root, oldPath, destDir));
   handle(IPC.fsDelete, (_e, root: string, path: string) => deleteEntry(root, path));
+  handle(IPC.fsCreate, (_e, root: string, parentDir: string, name: string, kind: FsCreateKind) =>
+    createEntry(root, parentDir, name, kind, settings.get().fsGuard),
+  );
   handle(IPC.openIn, (_e, target: OpenTarget, path: string) => openIn(target, path));
   handle(IPC.openersDetect, (_e, force?: boolean) => detectOpeners(force));
   handle(IPC.attachmentSaveTemp, (_e, bytes: Uint8Array, ext: string) => saveTempAttachment(bytes, ext));
@@ -522,7 +530,8 @@ export function registerIpc(
   handle(IPC.computerStop, () => computer.stop());
 
   // 面板内嵌终端：每会话一个管道式 shell（cwd = 会话目录）。
-  handle(IPC.terminalCreate, (_e, id: string, cwd: string) => terminal.create(id, cwd));
+  // owner = 所属会话 id（手机端「只读查看桌面终端」按它分组投影）。
+  handle(IPC.terminalCreate, (_e, id: string, cwd: string, owner?: string) => terminal.create(id, cwd, owner));
   handle(IPC.terminalInput, (_e, id: string, data: string) => terminal.input(id, data));
   handle(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => terminal.resize(id, cols, rows));
   handle(IPC.terminalDispose, (_e, id: string) => terminal.dispose(id));

@@ -5,11 +5,11 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, Folder, FolderOpen, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus2, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
-import type { FsNode } from '@shared/ipc';
+import type { FsCreateKind, FsNode } from '@shared/ipc';
 import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
@@ -73,6 +73,8 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
   // 多根时根分组可折叠 — 记「已折叠」而非「已展开」，默认全展开。
   const [collapsedRoots, setCollapsedRoots] = useState<Set<string>>(new Set());
   const [git, setGit] = useState<Record<string, string>>({});
+  // 被 .gitignore 忽略的路径（绝对路径，目录整条折叠 + 叶子文件逐条）— 置灰渲染。
+  const [ignored, setIgnored] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   // 拖放导入高亮（拖入区域时描边）。
   const [dragOver, setDragOver] = useState(false);
@@ -84,6 +86,11 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
   const [editingPath, setEditingPath] = useState<string | null>(null);
   // 删除确认弹窗：记录待删除的节点。
   const [deleteTarget, setDeleteTarget] = useState<FsNode | null>(null);
+  // 内联新建：父目录 + 类型（VS Code Explorer 同款 phantom row）。
+  const [creating, setCreating] = useState<{ parentDir: string; kind: FsCreateKind } | null>(null);
+  // 刷新按钮 loading：并发刷新按发起序号收敛，只有最后一次请求完成才停转。
+  const [refreshing, setRefreshing] = useState(false);
+  const refreshSeq = useRef(0);
 
   // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
   const [menu, setMenu] = useState<{ x: number; y: number; node: FsNode } | null>(null);
@@ -138,6 +145,24 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     return dirs;
   }, [git]);
 
+  // 被 git 忽略的节点判定 — ignored 里的目录整条折叠（`node_modules/`）、
+  // 叶子文件逐条；节点命中 = 自身或任一祖先（含目录子孙）在清单里，单靠
+  // 归一化字符串前缀即可覆盖（与 dirsWithChanges 同 key 空间）。
+  const ignoredKeys = useMemo<Set<string>>(() => {
+    const keys = new Set<string>();
+    for (const p of ignored) keys.add(normKey(p));
+    return keys;
+  }, [ignored]);
+  const isIgnored = useCallback(
+    (path: string): boolean => {
+      const key = normKey(path);
+      if (ignoredKeys.has(key)) return true;
+      for (const k of ignoredKeys) if (key.startsWith(`${k}/`)) return true;
+      return false;
+    },
+    [ignoredKeys],
+  );
+
   const multi = roots.length > 1;
   const rootsKey = roots.join('|');
 
@@ -155,13 +180,25 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
   );
 
   const refresh = useCallback(async (): Promise<void> => {
+    const seq = ++refreshSeq.current;
+    setRefreshing(true);
     setError(null);
-    await Promise.all(roots.map((r) => loadDir(r)));
-    // git 状态各根分别取再合并（key 是绝对路径，不会冲突）。
-    const maps = await Promise.all(roots.map((r) => window.cyberslots.fsGitStatus(r)));
-    setGit(Object.assign({}, ...maps));
-    // Reload any expanded dirs so the tree stays fresh.
-    for (const dir of expanded) void loadDir(dir);
+    try {
+      await Promise.all(roots.map((r) => loadDir(r)));
+      // git 状态各根分别取再合并（key 是绝对路径，不会冲突）；ignored 清单
+      // 同步合并（非 git 仓库为空数组，置灰自然不出现）。
+      const results = await Promise.all(roots.map((r) => window.cyberslots.fsGitStatus(r)));
+      setGit(Object.assign({}, ...results.map((res) => res.status)));
+      setIgnored(results.flatMap((res) => res.ignored));
+      // Reload any expanded dirs so the tree stays fresh — 等待全部完成，
+      // 顶部刷新按钮要转就转到整棵树（含展开层）真正刷新完为止。
+      await Promise.all(Array.from(expanded).map((dir) => loadDir(dir)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      // 有更新的刷新请求在途时，本次 finally 不提前停转。
+      if (seq === refreshSeq.current) setRefreshing(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [rootsKey, expanded, loadDir]);
 
@@ -202,6 +239,43 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       }
       return next;
     });
+  };
+
+  /** 进入内联新建模式：展开父目录、确保它已读取，并清掉搜索过滤避免新行被隐藏。 */
+  const beginCreate = (parentDir: string, kind: FsCreateKind): void => {
+    setEditingPath(null);
+    setError(null);
+    setFilter('');
+    setExpanded((prev) => new Set(prev).add(parentDir));
+    setCollapsedRoots((prev) => {
+      const next = new Set(prev);
+      next.delete(parentDir);
+      return next;
+    });
+    void loadDir(parentDir);
+    setCreating({ parentDir, kind });
+  };
+
+  const submitCreate = async (raw: string): Promise<void> => {
+    const current = creating;
+    if (!current) return;
+    const name = raw.trim();
+    if (!name) {
+      setCreating(null);
+      return;
+    }
+    try {
+      const newPath = await window.cyberslots.fsCreate(ownerRoot(current.parentDir, roots), current.parentDir, name, current.kind);
+      setCreating(null);
+      setError(null);
+      // 新建文件夹后展开它，新建文件交给右侧预览/编辑器打开（VS Code 同款）。
+      if (current.kind === 'folder') setExpanded((prev) => new Set(prev).add(newPath));
+      await refresh();
+      if (current.kind === 'file') onOpenFile(newPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setCreating(null);
+    }
   };
 
   // 拖树节点到输入框 = 插入文件/文件夹引用。自绘 ghost 胶囊：默认
@@ -320,15 +394,63 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     return matches;
   }, [children, roots, filter, filterLower]);
 
-  const renderNodes = (dir: string, depth: number): JSX.Element[] =>
-    (children[dir] ?? [])
-      .filter((n) => !filteredPaths || filteredPaths.has(n.path))
-      .map((n) => {
-      const isActive = !n.dir && activeKey !== null && normKey(n.path) === activeKey;
+  /** VS Code Explorer 同款 phantom row：在目标父目录顶部显示一个内联命名输入框。 */
+  const renderCreateRow = (dir: string, depth: number): JSX.Element | null => {
+    if (!creating || creating.parentDir !== dir) return null;
+    return (
+      <div
+        key={`__create__${dir}`}
+        className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[13px]"
+        style={{ paddingLeft: 6 + depth * 14 }}
+      >
+        {creating.kind === 'folder' ? (
+          <>
+            <ChevronRight size={12} className="shrink-0 text-ink-faint" />
+            <Folder size={13} className="shrink-0 text-accent/80" />
+          </>
+        ) : (
+          <LucideFile size={13} className="ml-[18px] shrink-0 text-ink-faint" />
+        )}
+        <input
+          autoFocus
+          placeholder={creating.kind === 'folder' ? t('treeNewFolderPlaceholder') : t('treeNewFilePlaceholder')}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              // Escape 取消 — 阻止 blur 提交（标记已取消）。
+              (e.target as HTMLInputElement).dataset.cancelled = '1';
+              setCreating(null);
+              return;
+            }
+            if (e.key === 'Enter') {
+              // Enter 确认 — 通过 blur 单一出口提交，避免双重调用。
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
+          onBlur={(e) => {
+            if (e.target.dataset.cancelled) return;
+            void submitCreate(e.target.value);
+          }}
+          className="min-w-0 flex-1 rounded border border-accent bg-bg-input px-1 py-0 text-[13px] text-ink outline-none"
+        />
+      </div>
+    );
+  };
+
+  const renderNodes = (dir: string, depth: number): JSX.Element[] => {
+    const createRow = renderCreateRow(dir, depth);
+    return [
+      ...(createRow ? [createRow] : []),
+      ...(children[dir] ?? [])
+        .filter((n) => !filteredPaths || filteredPaths.has(n.path))
+        .map((n) => {
+        const isActive = !n.dir && activeKey !== null && normKey(n.path) === activeKey;
       const fileCode = !n.dir ? git[n.path] : undefined;
       // 目录级提示：任一后代变更即在右侧显圆点；未展开子节点也照常显
       // （与 IDE 视图一致），闭包复用上面的 normKey 归一化路径。
       const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
+      // 被 .gitignore 忽略 — IDE 同款置灰（名字/图标降为 ink-faint），不抢
+      // 状态色：ignored 与 git 状态互斥（`!!` 条目不会同时出现在 status 里）。
+      const nodeIgnored = isIgnored(n.path);
       // 文件名配色：active 用 ink；文件按状态色；目录按子变更暖色
       // （text-warn/85 略降饱和，呼应 IDE 视觉而非硬撞 warn）。
       const nameColor = isActive
@@ -358,10 +480,10 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             {n.dir ? (
               <>
                 {isExpanded ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
-                {isExpanded ? <FolderOpen size={13} className="shrink-0 text-accent/80" /> : <Folder size={13} className="shrink-0 text-accent/80" />}
+                {isExpanded ? <FolderOpen size={13} className={`shrink-0 ${nodeIgnored ? 'text-ink-faint' : 'text-accent/80'}`} /> : <Folder size={13} className={`shrink-0 ${nodeIgnored ? 'text-ink-faint' : 'text-accent/80'}`} />}
               </>
             ) : (
-              <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : ''}`} />
+              <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : nodeIgnored ? 'text-ink-faint' : ''}`} />
             )}
             {/* 内联重命名模式 — 文件名变为 input */}
             {editingPath === n.path ? (
@@ -398,8 +520,9 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 className="min-w-0 flex-1 rounded border border-accent bg-bg-input px-1 py-0 text-[13px] text-ink outline-none"
               />
             ) : (
-              /* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink-soft */
-              <span className={`min-w-0 flex-1 truncate ${nameColor}`}>{n.name}</span>
+              /* 文字色按派生 nameColor 走：active / fileCode / dirChanged / ink；
+               * ignored 压过一切状态色 — 「这个文件不进版本库」是更强的语义。 */
+              <span className={`min-w-0 flex-1 truncate ${nodeIgnored ? 'text-ink-faint' : nameColor}`}>{n.name}</span>
             )}
             {editingPath !== n.path && !n.dir && fileCode && (
               <span className={`shrink-0 font-mono text-[10px] font-bold ${fileStatusColor(fileCode) || 'text-ink-faint'}`}>
@@ -418,7 +541,9 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
           {n.dir && isExpanded && renderNodes(n.path, depth + 1)}
         </div>
       );
-    });
+    }),
+    ];
+  };
 
   return (
     <div
@@ -447,9 +572,33 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             {multi ? t('treeProjectCount', { n: roots.length }) : primary.split(/[\\/]/).pop()}
           </span>
         </Tip>
-        <Tip content={t('treeRefresh')}><button onClick={() => void refresh()} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
-          <RefreshCw size={12} />
-        </button></Tip>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <Tip content={t('treeNewFile')}>
+            <button
+              onClick={() => beginCreate(primary, 'file')}
+              className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
+            >
+              <FilePlus2 size={12} />
+            </button>
+          </Tip>
+          <Tip content={t('treeNewFolder')}>
+            <button
+              onClick={() => beginCreate(primary, 'folder')}
+              className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
+            >
+              <FolderPlus size={12} />
+            </button>
+          </Tip>
+          <Tip content={t('treeRefresh')}>
+            <button
+              onClick={() => void refresh()}
+              disabled={refreshing}
+              className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50"
+            >
+              {refreshing ? <BrandSpinner size={12} /> : <RefreshCw size={12} />}
+            </button>
+          </Tip>
+        </div>
       </div>
       {/* 搜索过滤 — 顶部固定，不随树滚动 */}
       <div className="flex items-center gap-1 px-2 pb-1">
@@ -576,7 +725,32 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 </button>
               )}
               <div className="mx-2 my-1 h-px bg-line" />
-              {/* ── 3. 添加到对话 ── */}
+              {/* ── 3. 新建文件（目标为文件时取其父目录，VS Code Explorer 同款）── */}
+              <button
+                onClick={() => {
+                  const parentDir = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
+                  beginCreate(parentDir, 'file');
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FilePlus2 size={14} className="text-ink-softer" />
+                {t('treeNewFile')}
+              </button>
+              {/* ── 3b. 新建文件夹 ── */}
+              <button
+                onClick={() => {
+                  const parentDir = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
+                  beginCreate(parentDir, 'folder');
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FolderPlus size={14} className="text-ink-softer" />
+                {t('treeNewFolder')}
+              </button>
+              <div className="mx-2 my-1 h-px bg-line" />
+              {/* ── 4. 添加到对话 ── */}
               <button
                 onClick={() => {
                   useChatStore.setState((s) => ({
@@ -596,7 +770,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 {t('treeAddToChat')}
               </button>
               <div className="mx-2 my-1 h-px bg-line" />
-              {/* ── 4. 剪切 ── */}
+              {/* ── 5. 剪切 ── */}
               <button
                 onClick={() => {
                   setClipboard({ node: menu.node, op: 'cut' });
@@ -608,7 +782,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 <Scissors size={14} className="text-ink-softer" />
                 {t('treeCut')}
               </button>
-              {/* ── 5. 复制 ── */}
+              {/* ── 6. 复制 ── */}
               <button
                 onClick={() => {
                   setClipboard({ node: menu.node, op: 'copy' });
@@ -620,7 +794,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 <ClipboardCopy size={14} className="text-ink-softer" />
                 {t('treeCopy')}
               </button>
-              {/* ── 5b. 粘贴（有剪贴板内容时显示）── */}
+              {/* ── 6b. 粘贴（有剪贴板内容时显示）── */}
               {clipboard && (
                 <button
                   onClick={() => {
@@ -633,7 +807,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                   {t('treePaste')}
                 </button>
               )}
-              {/* ── 6. 复制路径 ── */}
+              {/* ── 7. 复制路径 ── */}
               <button
                 onClick={() => {
                   void navigator.clipboard.writeText(menu.node.path);
@@ -644,7 +818,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 <Copy size={14} className="text-ink-softer" />
                 {t('treeCopyPath')}
               </button>
-              {/* ── 7. 复制相对路径 ── */}
+              {/* ── 8. 复制相对路径 ── */}
               <button
                 onClick={() => {
                   void navigator.clipboard.writeText(relOf(menu.node.path));
@@ -656,7 +830,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 {t('treeCopyRelPath')}
               </button>
               <div className="mx-2 my-1 h-px bg-line" />
-              {/* ── 8. 重命名 ── */}
+              {/* ── 9. 重命名 ── */}
               <button
                 onClick={() => {
                   setEditingPath(menu.node.path);
@@ -667,7 +841,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                 <Pencil size={14} className="text-ink-softer" />
                 {t('treeRename')}
               </button>
-              {/* ── 9. 删除 ── */}
+              {/* ── 10. 删除 ── */}
               <button
                 onClick={() => {
                   setDeleteTarget(menu.node);

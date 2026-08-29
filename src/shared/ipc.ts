@@ -94,6 +94,7 @@ export const IPC = {
   sessionMarkRead: 'session:mark-read',
   sessionSetArchived: 'session:set-archived',
   sessionSetPinned: 'session:set-pinned',
+  sessionSetLocked: 'session:set-locked',
   workspaceCreate: 'workspace:create',
   workspaceRename: 'workspace:rename',
   workspaceRemove: 'workspace:remove',
@@ -168,6 +169,7 @@ export const IPC = {
   fsMove: 'fs:move',
   fsCopy: 'fs:copy',
   fsDelete: 'fs:delete',
+  fsCreate: 'fs:create',
   openIn: 'sys:open-in',
   openersDetect: 'sys:openers-detect',
   attachmentSaveTemp: 'attachment:save-temp',
@@ -296,6 +298,8 @@ export const IPC = {
   engineEvent: 'engine:event',
   sessionActivate: 'session:activate',
   sessionMetasChanged: 'session:metas-changed',
+  sessionMessagesTruncated: 'session:messages-truncated',
+  sessionPlanImplemented: 'session:plan-implemented',
   terminalData: 'terminal:data',
   raceEvent: 'race:event',
   compatAudit: 'compat:audit',
@@ -336,6 +340,10 @@ export const IPC = {
   /** renderer → main 队列快照推送（fire-and-forget）：chatStore 防抖广播全量
    *  投影，主进程转发手机（session.queued 事件）并维护 session.getQueued 镜像。 */
   remoteQueueSync: 'remote:queue-sync',
+  /** renderer → main 远程队列操作回执（invoke）：渲染层应用 remote.enqueue /
+   *  steer / remove / move 指令后回执 opId，主进程据此落定 RPC 应答（ack =
+   *  渲染层已应用，不是「已转发」）。 */
+  remoteQueueOpAck: 'remote:queue-op-ack',
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
   trustCheck: 'trust:check',
@@ -554,6 +562,9 @@ export interface AnswerPermissionRequest {
   note?: string;
 }
 
+/** FileTree 新建条目的类型（VS Code Explorer 同款「新建文件 / 新建文件夹」）。 */
+export type FsCreateKind = 'file' | 'folder';
+
 export interface FsNode {
   name: string;
   path: string;
@@ -577,6 +588,15 @@ export interface FileContent {
 export interface GitBaseContent {
   base: string | null;
   status: string;
+}
+
+/** fsGitStatus 每根结果：状态码 map + 被忽略路径清单（文件树置灰用）。
+ *  ignored 目录在 porcelain 里整条折叠（`node_modules/`），叶子文件逐条
+ *  —— 前缀匹配两端语义同构，渲染层单靠字符串前缀即可判定。 */
+export interface GitStatusWithIgnored {
+  status: Record<string, string>;
+  /** `!!` 条目的绝对路径（非 git 仓库/git 缺失为空数组）。 */
+  ignored: string[];
 }
 
 export type OpenTarget = 'vscode' | 'cursor' | 'antigravity' | 'explorer' | 'gitbash' | 'wt';
@@ -841,8 +861,10 @@ export interface CyberSlotsApi {
   sessionMarkRead(sessionId: string): Promise<void>;
   /** 归档/还原：归档仅从侧栏隐藏，数据与引擎会话全保留（区别于删除）。 */
   sessionSetArchived(sessionId: string, archived: boolean): Promise<void>;
-  /** 固定/取消固定：置顶到侧栏「固定对话」分组（纯展示态，不碰引擎进程）。 */
+  /** 置顶/取消置顶：置顶到侧栏「置顶对话」分组（纯展示态，不碰引擎进程）。 */
   sessionSetPinned(sessionId: string, pinned: boolean): Promise<void>;
+  /** 锁定/解锁对话：锁定时禁止归档，必须解锁后才能归档（纯展示态，不碰引擎进程）。 */
+  sessionSetLocked(sessionId: string, locked: boolean): Promise<void>;
   /** 新建命名工作区（同目录集合自动复用既有实体）。 */
   workspaceCreate(req: WorkspaceCreateRequest): Promise<WorkspaceCreateResult>;
   /** 重命名工作区实体；目录集合不可编辑。 */
@@ -955,7 +977,7 @@ export interface CyberSlotsApi {
   /** full = true 时忽略 512KB 预览截断读全量（进入编辑态用，防截断草稿覆盖大文件）。 */
   fsRead(path: string, full?: boolean): Promise<FileContent>;
   fsWrite(path: string, text: string, root: string): Promise<void>;
-  fsGitStatus(root: string): Promise<Record<string, string>>;
+  fsGitStatus(root: string): Promise<GitStatusWithIgnored>;
   /** 取文件相对 HEAD 的基准内容 + 变更状态（编辑器行级标记用）。 */
   gitBaseContent(root: string, path: string): Promise<GitBaseContent>;
   /** 将拖入的外部文件/文件夹拷贝进工作区根目录；返回成功个数。 */
@@ -970,8 +992,10 @@ export interface CyberSlotsApi {
   fsMove(root: string, oldPath: string, destDir: string): Promise<string>;
   /** Copy a file or directory into another directory within the workspace boundary. Returns the new absolute path. */
   fsCopy(root: string, oldPath: string, destDir: string): Promise<string>;
-  /** Delete a file or empty directory within the workspace boundary. Returns true if deleted. */
+  /** Delete a file or directory within the workspace boundary. Returns true if deleted. */
   fsDelete(root: string, path: string): Promise<boolean>;
+  /** Create a new file or folder under parentDir within the workspace boundary. Returns the new absolute path. */
+  fsCreate(root: string, parentDir: string, name: string, kind: FsCreateKind): Promise<string>;
   openIn(target: OpenTarget, path: string): Promise<void>;
   /** 探测「外部打开」目标程序的本机可用性（VS Code / Cursor / Antigravity / Git Bash）；进程级缓存。 */
   openersDetect(force?: boolean): Promise<OpenerAvailability>;
@@ -1010,8 +1034,9 @@ export interface CyberSlotsApi {
   /** 清理全部投影：按 projections 清单逐一 origin 校验后删除；幂等可重建。 */
   skillCleanupAll(): Promise<{ ok: boolean; removed: number; error?: string }>;
   /** 面板内嵌终端：确保会话 shell 存在（cwd = 会话目录）；
-   *  返回回放缓存（原始输出截尾），供重建 xterm 滚动历史。 */
-  terminalCreate(id: string, cwd: string): Promise<string>;
+   *  返回回放缓存（原始输出截尾），供重建 xterm 滚动历史。
+   *  owner = 所属会话 id（登记归属，手机端只读查看桌面终端按它分组）。 */
+  terminalCreate(id: string, cwd: string, owner?: string): Promise<string>;
   /** renderer 键入 → shell stdin。 */
   terminalInput(id: string, data: string): Promise<void>;
   /** 终端尺寸变化（xterm fit → PTY resize）。 */
@@ -1158,6 +1183,12 @@ export interface CyberSlotsApi {
   onSessionActivate(listener: (sessionId: string) => void): () => void;
   /** 会话台账变更推送（手机远程新建/归档、cron 无头会话等）→ 直接携带全量列表，渲染层即时应用。 */
   onSessionMetasChanged(listener: (metas: SessionMeta[] | undefined) => void): () => void;
+  /** 主进程侧回退完成推送（手机远程回退等不经渲染层的入口）：渲染层据此截断
+   *  内存消息列表并立即落盘，防止陈旧内存列表防抖回写把已截断文件覆盖回去。 */
+  onSessionMessagesTruncated(listener: (payload: { sessionId: string; messageId: string }) => void): () => void;
+  /** 主进程侧标记计划「已实施」（手机端入口）推送：渲染层据此同步内存中的
+   *  消息标记并落盘，防止陈旧内存防抖回写把磁盘上的标记覆盖掉。 */
+  onSessionPlanImplemented(listener: (payload: { sessionId: string; messageId: string }) => void): () => void;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败的聚合计数）。 */
   compatAuditGet(): Promise<CompatAuditSnapshot>;
   /** 订阅审计快照变更（新指纹出现/计数增长时节流推送）。 */
@@ -1241,6 +1272,8 @@ export interface CyberSlotsApi {
   /** 排队队列快照推送（fire-and-forget）：主进程转发手机 session.queued 并
    *  维护 session.getQueued 镜像；失败静默（下一轮队列变更会再推）。 */
   remoteQueueSync(entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>): void;
+  /** 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后回执 opId。 */
+  remoteQueueOpAck(opId: string, ok: boolean): Promise<void>;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

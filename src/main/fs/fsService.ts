@@ -6,13 +6,13 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { cp, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep, extname, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { app, BrowserWindow, dialog, shell } from 'electron';
 
-import type { FileContent, FsNode, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
+import type { FileContent, FsCreateKind, FsNode, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
 import type { FsGuardRule } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -157,6 +157,61 @@ export async function writeFileChecked(path: string, text: string, root: string,
   await writeFile(path, text, 'utf8');
 }
 
+/** Create a new file or folder inside `parentDir` (FileTree 的内联新建行，
+ *  VS Code Explorer 同款语义)。文件以独占方式创建（已存在则报错，不覆盖）；
+ *  文件夹要求父目录已存在，不做递归创建（防止一次输入悄悄建出多层目录）。
+ *  Returns the new absolute path. Boundary-checked to root. */
+export async function createEntry(
+  root: string,
+  parentDir: string,
+  name: string,
+  kind: FsCreateKind,
+  guardRules: FsGuardRule[] = [],
+): Promise<string> {
+  const resolvedParent = resolve(parentDir);
+  assertInside(root, resolvedParent);
+  const parentInfo = await stat(resolvedParent).catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  });
+  if (!parentInfo?.isDirectory()) {
+    throw new Error(L('目标不是目录', 'Target is not a directory'));
+  }
+
+  const safeName = name.trim();
+  if (safeName.includes('/') || safeName.includes('\\') || safeName === '.' || safeName === '..' || !safeName) {
+    throw new Error(L('无效的文件名', 'Invalid file name'));
+  }
+
+  const target = join(resolvedParent, safeName);
+  assertInside(root, target);
+  if (guardRules.length) {
+    // 判前先 realpath（不存在则祖先拼回），与 writeFileChecked 同口径防 symlink 绕过。
+    const realTarget = realpathResolved(target);
+    try {
+      assertFsEditAllowed(guardRules, realTarget);
+    } catch (err) {
+      log.warn('fs', 'create blocked by fsGuard rule', { path: realTarget });
+      throw err;
+    }
+  }
+
+  try {
+    if (kind === 'folder') {
+      await mkdir(target);
+    } else {
+      await writeFile(target, '', { encoding: 'utf8', flag: 'wx' });
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(L(`目标已存在：${safeName}`, `Target already exists: ${safeName}`));
+    }
+    throw err;
+  }
+  log.info('fs', 'created', { path: target, kind });
+  return target;
+}
+
 /** Porcelain git status keyed by absolute path → short code (M/A/D/U/R…)。
  *  `??`（未跟踪）归一化为 U —— 对用户即「新增文件」，跟 VS Code 徽标一致，
  *  避免树里出现语义不明的 `?`。
@@ -172,18 +227,115 @@ export async function gitStatus(root: string): Promise<Record<string, string>> {
       windowsHide: true,
       maxBuffer: 4 * 1024 * 1024,
     });
-    const out: Record<string, string> = {};
-    for (const entry of stdout.split('\0')) {
-      if (entry.length < 4) continue;
-      const code = entry.slice(0, 2).trim();
-      const rel = entry.slice(3);
-      const short = code[0] === ' ' ? code[1]! : code[0]!;
-      out[resolve(root, rel)] = short === '?' ? 'U' : short;
-    }
-    return out;
+    return parsePorcelainStatus(root, stdout);
   } catch {
     return {}; // not a git repo / git missing — silent
   }
+}
+
+/** git status 每根结果（状态码 map + 被忽略路径集合）。 */
+export interface GitStatusWithIgnored {
+  status: Record<string, string>;
+  ignored: string[];
+}
+
+/** 嵌套仓库发现的有界参数：深度 3 层（root 直接子目录 = 第 1 层）、仓库数
+ *  封顶 16。只列目录项、跳过 IGNORED 大目录，扫描代价有界。 */
+const NESTED_REPO_MAX_DEPTH = 3;
+const NESTED_REPO_MAX_COUNT = 16;
+
+/** 在 root 下做有界 DFS 找嵌套 git 仓库（`.git` 目录，或 worktree/submodule
+ *  的 `.git` 指针文件），返回仓库目录绝对路径。root 自身是仓库不算嵌套（主
+ *  status 已覆盖），但仍继续向其内部找嵌套；发现的仓库不再向其内部深入
+ *  （它自己的 status 覆盖整棵子树；再深一层的 submodule 不展开，保持有界）。 */
+async function findNestedRepos(root: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return; // 目录不可读 — 跳过
+    }
+    // `.git` 目录（常规仓库）或文件（worktree/submodule 指针）都算仓库标记；
+    // root 自身是仓库不算嵌套（主 status 覆盖），继续向下找嵌套。
+    if (dir !== root && entries.some((e) => e.name === '.git')) {
+      out.push(dir);
+      return; // 嵌套仓库：收编并止步，不向仓库内部深入
+    }
+    if (depth >= NESTED_REPO_MAX_DEPTH) return;
+    for (const e of entries) {
+      if (out.length >= NESTED_REPO_MAX_COUNT) return;
+      if (!e.isDirectory() || IGNORED.has(e.name)) continue;
+      await walk(join(dir, e.name), depth + 1);
+    }
+  };
+  await walk(root, 0);
+  return out;
+}
+
+/** 单仓库版 status + ignored：cwd 落在仓库内（git 向上发现 toplevel），
+ *  只跑两条 porcelain，不做嵌套发现。非仓库/单仓库失败均静默降级为空。 */
+async function gitStatusInRepo(root: string): Promise<GitStatusWithIgnored> {
+  const status = await gitStatus(root);
+  let ignored: string[] = [];
+  try {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '-z', '--ignored=matching'], {
+      cwd: root,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    ignored = parsePorcelainIgnored(root, stdout);
+  } catch {
+    /* git 缺失时 status 已是空 map，ignored 保持 [] — 同 gitStatus 静默降级 */
+  }
+  return { status, ignored };
+}
+
+/** git status + 被忽略清单（文件树把 ignore 的文件/目录置灰）。
+ *  状态仍走原 porcelain（`!!` 混入会把 U 徽标挤掉）；ignored 单独跑
+ *  `status --ignored=matching -z`：目录整条折叠（如 `node_modules/`），叶子
+ *  文件逐条 — 前缀匹配两端语义同构，解析后单靠字符串前缀即覆盖。
+ *  —— 嵌套仓库：git 只从 cwd 向上发现、从不向下，工作区根不是仓库（或根
+ *  仓库里再嵌子仓库）时根的一次扫描看不到子仓库内容；这里做有界向下发现，
+ *  每个嵌套仓库各跑一遍合并（键都是绝对路径，天然不冲突）。父仓库会把嵌套
+ *  仓库整目录报成 `?? sub/`（U），与嵌套仓库自身状态双重语义 — 合并前删掉。 */
+export async function gitStatusWithIgnored(root: string): Promise<GitStatusWithIgnored> {
+  const [self, nested] = await Promise.all([gitStatusInRepo(root), findNestedRepos(root)]);
+  if (nested.length === 0) return self;
+  const status = { ...self.status };
+  const ignored = [...self.ignored];
+  for (const repoDir of nested) delete status[repoDir];
+  const subs = await Promise.all(nested.map((repoDir) => gitStatusInRepo(repoDir)));
+  for (const r of subs) {
+    Object.assign(status, r.status);
+    ignored.push(...r.ignored);
+  }
+  return { status, ignored };
+}
+
+/** Porcelain `-z` 字节流（状态部分）→ { 绝对路径: 单字母码 }。非 git 仓库 /
+ *  git 缺失由调用方 catch，这里只做纯解析。 */
+function parsePorcelainStatus(root: string, stdout: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of stdout.split('\0')) {
+    if (entry.length < 4) continue;
+    const code = entry.slice(0, 2).trim();
+    const rel = entry.slice(3);
+    const short = code[0] === ' ' ? code[1]! : code[0]!;
+    out[resolve(root, rel)] = short === '?' ? 'U' : short;
+  }
+  return out;
+}
+
+/** Porcelain `-z` 字节流 → `!!` 条目的绝对路径列表（其余状态条目丢弃）。 */
+function parsePorcelainIgnored(root: string, stdout: string): string[] {
+  const out: string[] = [];
+  for (const entry of stdout.split('\0')) {
+    if (entry.length < 4 || entry.slice(0, 2) !== '!!') continue;
+    out.push(resolve(root, entry.slice(3)));
+  }
+  return out;
 }
 
 /** 单文件 git 基准：HEAD 版本内容 + 文件级变更状态，供编辑器逐行标记。
@@ -191,7 +343,9 @@ export async function gitStatus(root: string): Promise<Record<string, string>> {
  *  渲染端按「相对 HEAD 全新增」或「无标记」处理；失败一律静默降级。 */
 export async function gitBaseContent(root: string, path: string): Promise<GitBaseContent> {
   try {
-    const repo = await execFileAsync('git', ['-C', root, 'rev-parse', '--show-toplevel'], {
+    // 从文件所在目录向上发现仓库，而不是 -C root：root 无 git、子目录是
+    // 嵌套仓库时文件级基准照样能解析（root 是仓库时二者结果相同）。
+    const repo = await execFileAsync('git', ['-C', dirname(resolve(path)), 'rev-parse', '--show-toplevel'], {
       windowsHide: true,
       maxBuffer: 1024 * 1024,
     });

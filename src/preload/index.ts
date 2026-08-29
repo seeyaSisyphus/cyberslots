@@ -93,6 +93,7 @@ const api: CyberSlotsApi = {
   sessionMarkRead: (sessionId) => ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
   sessionSetArchived: (sessionId, archived) => ipcRenderer.invoke(IPC.sessionSetArchived, sessionId, archived),
   sessionSetPinned: (sessionId, pinned) => ipcRenderer.invoke(IPC.sessionSetPinned, sessionId, pinned),
+  sessionSetLocked: (sessionId, locked) => ipcRenderer.invoke(IPC.sessionSetLocked, sessionId, locked),
   workspaceCreate: (req) => ipcRenderer.invoke(IPC.workspaceCreate, req),
   workspaceRename: (id, name) => ipcRenderer.invoke(IPC.workspaceRename, id, name),
   workspaceRemove: (id) => ipcRenderer.invoke(IPC.workspaceRemove, id),
@@ -168,6 +169,7 @@ const api: CyberSlotsApi = {
   fsMove: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsMove, root, oldPath, destDir),
   fsCopy: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsCopy, root, oldPath, destDir),
   fsDelete: (root, path) => ipcRenderer.invoke(IPC.fsDelete, root, path),
+  fsCreate: (root, parentDir, name, kind) => ipcRenderer.invoke(IPC.fsCreate, root, parentDir, name, kind),
   openIn: (target, path) => ipcRenderer.invoke(IPC.openIn, target, path),
   openersDetect: (force) => ipcRenderer.invoke(IPC.openersDetect, force),
   attachmentSaveTemp: (bytes, ext) => ipcRenderer.invoke(IPC.attachmentSaveTemp, bytes, ext),
@@ -186,7 +188,7 @@ const api: CyberSlotsApi = {
   skillAdopt: (path) => ipcRenderer.invoke(IPC.skillAdopt, path),
   skillReproject: (id, target) => ipcRenderer.invoke(IPC.skillReproject, id, target),
   skillCleanupAll: () => ipcRenderer.invoke(IPC.skillCleanupAll),
-  terminalCreate: (id, cwd) => ipcRenderer.invoke(IPC.terminalCreate, id, cwd),
+  terminalCreate: (id, cwd, owner) => ipcRenderer.invoke(IPC.terminalCreate, id, cwd, owner),
   terminalInput: (id, data) => ipcRenderer.invoke(IPC.terminalInput, id, data),
   terminalResize: (id, cols, rows) => ipcRenderer.invoke(IPC.terminalResize, id, cols, rows),
   terminalDispose: (id) => ipcRenderer.invoke(IPC.terminalDispose, id),
@@ -210,6 +212,18 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, metas: SessionMeta[] | undefined): void => listener(metas);
     ipcRenderer.on(IPC.sessionMetasChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.sessionMetasChanged, wrapped);
+  },
+  onSessionMessagesTruncated: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, payload: { sessionId: string; messageId: string }): void =>
+      listener(payload);
+    ipcRenderer.on(IPC.sessionMessagesTruncated, wrapped);
+    return () => ipcRenderer.removeListener(IPC.sessionMessagesTruncated, wrapped);
+  },
+  onSessionPlanImplemented: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, payload: { sessionId: string; messageId: string }): void =>
+      listener(payload);
+    ipcRenderer.on(IPC.sessionPlanImplemented, wrapped);
+    return () => ipcRenderer.removeListener(IPC.sessionPlanImplemented, wrapped);
   },
   // --- 受管浏览器（browser use） ---
   browserGetState: () => ipcRenderer.invoke(IPC.browserGetState),
@@ -393,6 +407,8 @@ const api: CyberSlotsApi = {
       /* 推送通道故障静默 */
     }
   },
+  // 远程队列操作回执：渲染层应用 remote.* 队列指令后回执 opId（主进程据此落定 RPC 应答）。
+  remoteQueueOpAck: (opId, ok) => ipcRenderer.invoke(IPC.remoteQueueOpAck, opId, ok),
   logsDir: () => ipcRenderer.invoke(IPC.logsDir),
   logsOpenDir: () => ipcRenderer.invoke(IPC.logsOpenDir),
   /** Absolute path of a dropped File (drag-and-drop attachments). */
