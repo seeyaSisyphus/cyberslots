@@ -8,22 +8,18 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, GitFork, Square } from 'lucide-react';
+import { ArrowUp, GitFork, Image as ImageIcon, Square } from 'lucide-react';
 
-import { useChatStore } from '../store/chatStore';
+import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { useT } from '../i18n';
+import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
+import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
 import { EffortPicker, ModelPicker } from './Composer';
 import OpencodeModelPicker from './OpencodeModelPicker';
-
-
-/** kimi 分支的只读护栏：kimi 没有 read-only sandbox，靠每条消息前置
- *  硬指令约束（codex 分支用 plan/read-only 模式，无需此护栏）。 */
-const SIDECHAT_GUARD =
-  '【只读分支约束】本消息来自只读 sidechat：只允许阅读文件与回答问题，禁止一切写入/编辑/执行命令/创建计划文件等有副作用操作，也不要进入任何 Plan 工作流，直接用文字作答。';
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
   const t = useT();
@@ -33,13 +29,40 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   // 未发送草稿按分支会话保留（卸载时写回 store，与主 Composer 同机制）。
   const [text, setText] = useState(() => useChatStore.getState().drafts[sessionId] ?? '');
+  // 图片附件草稿（仅图片，无行内文件胶囊）：同 drafts 机制按分支会话保留。
+  const [attachments, setAttachments] = useState<DraftAttachment[]>(
+    () => (useChatStore.getState().draftAttachments[sessionId] ?? []).filter((a) => a.isImage),
+  );
+  const [lightbox, setLightbox] = useState<string | null>(null);
   const textRef = useRef(text);
   textRef.current = text;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
   useEffect(() => {
     return () => {
-      useChatStore.setState((s) => ({ drafts: { ...s.drafts, [sessionId]: textRef.current } }));
+      // 会话已删除时不再回写，避免卸载清理把刚清掉的草稿/附件复活（同主 Composer）。
+      if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
+      useChatStore.setState((s) => ({
+        drafts: { ...s.drafts, [sessionId]: textRef.current },
+        draftAttachments: { ...s.draftAttachments, [sessionId]: attachmentsRef.current },
+      }));
     };
   }, [sessionId]);
+
+  // 恢复的图片草稿缺预览时（object URL 已失效）读盘转 data URL 回填，
+  // 否则 ImageThumb 退化为空白图标占位（同主 Composer restorePaths）。
+  const restoredPreviews = useRef(false);
+  useEffect(() => {
+    if (restoredPreviews.current) return;
+    restoredPreviews.current = true;
+    for (const a of attachmentsRef.current) {
+      if (a.preview) continue;
+      window.cyberslots.attachmentDataUrl(a.path).then((dataUrl) => {
+        if (!dataUrl) return;
+        setAttachments((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, preview: dataUrl } : x)));
+      });
+    }
+  }, []);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -78,13 +101,58 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const send = (): void => {
     const value = text.trim();
     // 启动中不拦 — 主进程 prompt 会等引擎就绪后投递（与主 Composer 一致）。
-    if (!value || busy) return;
+    if ((!value && attachments.length === 0) || busy) return;
+    const paths = attachments.length ? attachments.map((a) => a.path) : undefined;
     setText('');
+    for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
+    setAttachments([]);
     // kimi/opencode 无 read-only 硬隔离（plan agent 会写计划文件），
     // 用只读指令前缀软约束；codex 已由 plan 模式沙箱硬隔离。
-    const guard = meta?.engine === 'kimi' || meta?.engine === 'opencode' ? SIDECHAT_GUARD : undefined;
-    void useChatStore.getState().sendPromptTo(sessionId, value, undefined, guard);
+    const guard = meta?.engine && sidechatNeedsGuard(meta.engine) ? SIDECHAT_GUARD : undefined;
+    void useChatStore.getState().sendPromptTo(sessionId, value, paths, guard);
   };
+
+  /** 粘贴图片（Ctrl+V）：剪贴板里是原始图像数据（无文件路径），写临时
+   *  文件拿到路径再当附件加入；预览直接用 File 生成 object URL（同主 Composer）。 */
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {
+    const imageItems = Array.from(e.clipboardData.items).filter((it) => it.type.startsWith('image/'));
+    if (imageItems.length === 0) return; // 纯文本走默认粘贴
+    e.preventDefault();
+    for (const item of imageItems) {
+      const file = item.getAsFile();
+      if (!file) continue;
+      const preview = URL.createObjectURL(file);
+      void file.arrayBuffer().then(async (buf) => {
+        const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+        const path = await window.cyberslots.attachmentSaveTemp(new Uint8Array(buf), ext);
+        setAttachments((prev) =>
+          prev.some((a) => a.path === path)
+            ? prev
+            : [...prev, { path, name: `${t('pastedImage')}.${ext}`, isImage: true, preview }],
+        );
+      });
+    }
+  };
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  /** 系统文件选择器选图（仅图片）：引用原文件绝对路径，不复制。 */
+  const addImageFiles = (fileList: File[]): void => {
+    const imgs: DraftAttachment[] = [];
+    for (const file of fileList) {
+      const path = window.cyberslots.getPathForFile(file);
+      if (!path || !IMAGE_RE.test(path)) continue;
+      if (attachments.some((a) => a.path === path)) continue;
+      imgs.push({ path, name: file.name, isImage: true, preview: URL.createObjectURL(file) });
+    }
+    if (imgs.length) setAttachments((prev) => [...prev, ...imgs]);
+  };
+
+  const removeAttachment = (path: string): void =>
+    setAttachments((prev) => {
+      const hit = prev.find((a) => a.path === path);
+      if (hit?.preview) URL.revokeObjectURL(hit.preview);
+      return prev.filter((a) => a.path !== path);
+    });
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): void => {
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
@@ -127,15 +195,50 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
       {/* mini composer：与主输入框同规格（圆角/字号/内距/按钮尺寸），pb-5 与底缘对齐 */}
       <div className="shrink-0 px-3 pb-5 pt-1">
         <div className="rounded-2xl border border-line bg-bg-input shadow-sm">
+          {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除，同主 Composer）*/}
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
+              {attachments.map((a) => (
+                <ImageThumb
+                  key={a.path}
+                  att={a}
+                  onOpen={() => a.preview && setLightbox(a.preview)}
+                  onRemove={() => removeAttachment(a.path)}
+                />
+              ))}
+            </div>
+          )}
           <textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={onKeyDown}
+            onPaste={onPaste}
             rows={Math.min(5, Math.max(1, text.split('\n').length))}
             placeholder={t('sidechatPlaceholder')}
             className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-soft"
           />
           <div className="flex items-center gap-1.5 px-3 pb-2.5">
+            <Tip content={t('addImage')}>
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ImageIcon size={15} />
+              </button>
+            </Tip>
+            {/* 隐藏的系统文件选择器（仅图片） */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                const list = Array.from(e.target.files ?? []);
+                if (list.length) addImageFiles(list);
+                e.target.value = '';
+              }}
+            />
             <div className="flex-1" />
             {meta?.engine === 'opencode' ? (
               <OpencodeModelPicker sessionId={sessionId} portal />
@@ -155,7 +258,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             ) : (
               <button
                 onClick={send}
-                disabled={!text.trim()}
+                disabled={!text.trim() && attachments.length === 0}
                 title={t('send')}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
               >
@@ -165,6 +268,8 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
           </div>
         </div>
       </div>
+
+      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
     </aside>
   );
 }
