@@ -41,6 +41,14 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 
 弹窗内「Projects」段底部固定「📂 浏览电脑上的文件夹…」入口（同桌面「Open Folder」），点开 `FolderBrowser` 弹层（`mobile/src/components/FolderBrowser.tsx`，本对话前已存在）→ 选定目录 → 走既有 `createSession({cwd})`。路径不外发：手机端只列子目录名（`name`），完整路径仅在选定时由桌面返回。
 
+## Workspaces 列表与创建入口收口（去冗余「+ 新建」）
+
+手机端新建对话抽屉中：
+1. **上方三卡分流**：`Chat` / `Project` / `Workspace` 三张模式卡常驻在抽屉顶部。其中 `Workspace` 卡点击即可直接唤起 `WorkspaceCreateSheet` 进行多目录工作区创建，并在创建后直接开启会话；
+2. **下方列表消费区**：`Projects` 与 `Workspaces` 仅作为已有项目/工作区的快速开会话入口；
+3. **去除重复入口**：移除 `Workspaces` 分组标题右侧原有的 `＋ 新建` 按钮，分组标题恢复为与 `Projects` 完全一致的纯文本小标题，消除单屏内功能入口重复与视觉混乱；
+4. **空状态引导同步**：暂无工作区时的引导文案统一收口为引导点击上方 `Workspace` 模式卡（中：`暂无工作区 — 点上方 Workspace 卡创建` / 英：`No workspaces yet — tap the Workspace card above to create one`）。
+
 ## 验证
 
 - `tsc -p tsconfig.web.json` 通过；改动文件零类型错误

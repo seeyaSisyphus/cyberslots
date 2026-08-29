@@ -1,6 +1,6 @@
 # 四、已实现功能清单（逐点，全部实测通过）
 
-本章 79 个功能模块已按模块拆分为独立文件：
+本章 83 个功能模块已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -83,6 +83,10 @@
 | 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 会话标题栏边框与 Chromium Hairline 消线收口 | [04-84-mobile-pwa-statusbar-theme-and-header-polish.md](04-84-mobile-pwa-statusbar-theme-and-header-polish.md) |
 | 4.85 跨端排队队列双向权威快照推送与实时对账 · 桌面队列 SSOT · steering 引导瞬态同构 | [04-85-mobile-queue-snapshot-sync.md](04-85-mobile-queue-snapshot-sync.md) |
 | 4.86 手机端斜线命令补全 · 跨引擎推送命令主进程缓存与生命周期同步 · 桌面 SlashMenu 同构 | [04-86-mobile-slash-commands.md](04-86-mobile-slash-commands.md) |
+| 4.87 手机端 Plan 模式交互降噪与防误触 · 控件行纯图标化 · 顶栏减负 · 气泡释义与退出按钮 | [04-87-mobile-plan-mode-ux.md](04-87-mobile-plan-mode-ux.md) |
+| 4.88 手机端 sidechat（分支对话）支持 · 独立只读分支 · 跨端协议通道 · 全屏覆层与参数独立配置 | [04-88-mobile-sidechat.md](04-88-mobile-sidechat.md) |
+| 4.89 手机端渐进式加载滚动跳拽消除 · 用户意图即时解守卫 · 异步图片等高骨架网格 | [04-89-mobile-progressive-load-smoothness-and-img-skeleton.md](04-89-mobile-progressive-load-smoothness-and-img-skeleton.md) |
+| 4.90 手机端用量统计模型聚合多列排序 · 右上角排序按钮 · 本地持久化与恢复 | [04-90-mobile-usage-model-sort.md](04-90-mobile-usage-model-sort.md) |
 
 > [← 返回总览](../index.md)
 
