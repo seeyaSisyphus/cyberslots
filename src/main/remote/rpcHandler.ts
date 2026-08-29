@@ -31,12 +31,16 @@ import {
     type RemoteSessionChangeEntry,
   type RemoteUndoPreview,
   type RemoteUndoResult,
+  type RemoteTerminalOpenResult,
+  type RemoteTerminalEntry,
   type RemoteMessage,
   type RemoteProjectEntry,
   type RemoteQueuedItem,
   type RemoteSessionWorkspaceUpdateResult,
+  type RemoteWorkspaceCreateResult,
   type RemoteWorkspaceEntry,
   type SafeSessionMeta,
+  type SidechatOpenResult,
   type SessionDigest,
   type SessionSummary,
   type RemotePushDeviceView,
@@ -47,6 +51,7 @@ import {
   type WebPushConfig,
   type WebPushPayload,
 } from '@shared/remote';
+import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalog } from '../engine/omp/resolveOmp';
@@ -65,7 +70,7 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
 import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
-import { assertInside, gitBaseContent, gitStatus, listTree, readFilePreview } from '../fs/fsService';
+import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, readFilePreview } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
@@ -77,7 +82,14 @@ import { queryOmpQuota } from '../usage/ompQuota';
 import { listSlashItems } from '../slash/slashService';
 import type { STTService } from '../stt/STTService';
 import type { STTLiveSessionOptions } from '@shared/stt';
+import type { TerminalService } from '../terminal/TerminalService';
 const SCOPE = 'remote.rpc';
+
+/** 远程终端 PTY key 前缀：与桌面 tab 的 uuid 隔离；同会话幂等复用同一 PTY。 */
+export const REMOTE_TERMINAL_PREFIX = 'remote:';
+export function remoteTerminalKey(sessionId: string): string {
+  return REMOTE_TERMINAL_PREFIX + sessionId;
+}
 
 /** session.send 附件上限：6 张 / base64 合计 ≤ 5MB（host ws maxPayload 8MB 内）。 */
 const MAX_ATTACHMENTS = 6;
@@ -99,6 +111,16 @@ function requireRemoteSession(sessions: SessionManager, sessionId: unknown): Ses
   return m;
 }
 
+/** 会话守卫（sidechat 放行版）：手机 SideChatOverlay 显式按 id 操作分支会话
+ *  （sidechat.open 返回的 id 走 send/历史/模型切换），archived/race 仍按不存在
+ *  处理。列表类投影（session.list/digests）不用它 —— sidechat 永不进列表。 */
+function requireRemoteSessionOrSidechat(sessions: SessionManager, sessionId: unknown): SessionMeta {
+  if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
+  const m = sessions.list().find((s) => s.id === sessionId);
+  if (!m || m.archived || m.raceId) throw new RemoteError(4004, 'session not found');
+  return m;
+}
+
 /**
  * 注意：「closed」在桌面语义里是内部懒挂起标记（forkToEngine 空会话切换 /
  * undo 等场景设置，首次 prompt 自动复活），不是用户可见终态 —— 桌面
@@ -113,6 +135,13 @@ function str(v: unknown, name: string, max = 4096): string {
   if (typeof v !== 'string') throw new RemoteError(-32602, `invalid_params: ${name}`);
   if (v.length > max) throw new RemoteError(-32602, `invalid_params: ${name} too long`);
   return v;
+}
+
+/** 终端行列参数：合法（有限整数 1..500）则返回，非法/缺省返回 undefined 由调用方兜底。 */
+function termDim(v: unknown): number | undefined {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;
+  const n = Math.floor(v);
+  return n >= 1 && n <= 500 ? n : undefined;
 }
 
 const NONCE_RE = /^[A-Za-z0-9_-]{8,64}$/;
@@ -234,6 +263,7 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
       const rawStt = p.stt as Record<string, unknown>;
       const curStt = current.stt;
       const curVertex = curStt?.vertex;
+      const curTencent = curStt?.tencentAsr;
       const curOpenAI = curStt?.openaiCompatible;
 
       let nextVertex = curVertex;
@@ -244,6 +274,24 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
           location: typeof v.location === 'string' && v.location.trim() ? v.location.trim() : (curVertex?.location ?? 'global'),
           clientEmail: typeof v.clientEmail === 'string' ? v.clientEmail.trim() : (curVertex?.clientEmail ?? ''),
           privateKey: typeof v.privateKey === 'string' && v.privateKey.trim().length > 0 ? v.privateKey : (curVertex?.privateKey ?? ''),
+        };
+      }
+
+      let nextTencent = curTencent;
+      if (rawStt.tencentAsr && typeof rawStt.tencentAsr === 'object' && !Array.isArray(rawStt.tencentAsr)) {
+        const t = rawStt.tencentAsr as Record<string, unknown>;
+        nextTencent = {
+          secretId: typeof t.secretId === 'string' ? t.secretId.trim() : (curTencent?.secretId ?? ''),
+          secretKey: typeof t.secretKey === 'string' && t.secretKey.trim().length > 0 ? t.secretKey : (curTencent?.secretKey ?? ''),
+          appId: typeof t.appId === 'string' ? t.appId.trim() : curTencent?.appId,
+          engineModelType: typeof t.engineModelType === 'string' && t.engineModelType.trim() ? t.engineModelType.trim() : (curTencent?.engineModelType ?? '16k_zh'),
+          voiceFormat: typeof t.voiceFormat === 'number' ? t.voiceFormat : (curTencent?.voiceFormat ?? 1),
+          filterDirty: typeof t.filterDirty === 'number' ? t.filterDirty : (curTencent?.filterDirty ?? 0),
+          filterModal: typeof t.filterModal === 'number' ? t.filterModal : (curTencent?.filterModal ?? 0),
+          filterPunc: typeof t.filterPunc === 'number' ? t.filterPunc : (curTencent?.filterPunc ?? 0),
+          convertNumMode: typeof t.convertNumMode === 'number' ? t.convertNumMode : (curTencent?.convertNumMode ?? 1),
+          hotwordId: typeof t.hotwordId === 'string' ? t.hotwordId.trim() : curTencent?.hotwordId,
+          customizationId: typeof t.customizationId === 'string' ? t.customizationId.trim() : curTencent?.customizationId,
         };
       }
 
@@ -259,10 +307,11 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
 
       patch.stt = {
         enabled: typeof rawStt.enabled === 'boolean' ? rawStt.enabled : (curStt?.enabled ?? false),
-        provider: rawStt.provider === 'gemini-vertex' || rawStt.provider === 'openai-compatible' || rawStt.provider === 'native' ? rawStt.provider : (curStt?.provider ?? 'gemini-vertex'),
+        provider: rawStt.provider === 'gemini-vertex' || rawStt.provider === 'tencent-asr' || rawStt.provider === 'openai-compatible' || rawStt.provider === 'native' ? rawStt.provider : (curStt?.provider ?? 'gemini-vertex'),
         languageCodes: Array.isArray(rawStt.languageCodes) ? rawStt.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0) : (curStt?.languageCodes ?? ['cmn-Hans-CN', 'en-US']),
         customVocabulary: Array.isArray(rawStt.customVocabulary) ? rawStt.customVocabulary.filter((w): w is string => typeof w === 'string' && w.trim().length > 0) : (curStt?.customVocabulary ?? []),
         ...(nextVertex ? { vertex: nextVertex } : {}),
+        ...(nextTencent ? { tencentAsr: nextTencent } : {}),
         ...(nextOpenAI ? { openaiCompatible: nextOpenAI } : {}),
       };
     }
@@ -352,6 +401,8 @@ export class RpcHandler {
       webPush: WebPushService;
       /** 可选：AI 标题生成的用量记账（缺省 = 跳过 AI 档，只落截取式标题）。 */
       directUsage?: DirectUsageRecorder;
+      /** 可选：远程终端 PTY 后端（缺省 = terminal.* 方法回 terminal_unavailable）。 */
+      terminal?: TerminalService;
       /** 可选：归档拦截要查宿主会话名下有无进行中赛马（同桌面口径）。 */
       race?: RaceManager;
         /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
@@ -466,6 +517,8 @@ export class RpcHandler {
         return this.projectList();
       case 'workspace.list':
         return this.workspaceList();
+      case 'workspace.create':
+        return this.workspaceCreate(params);
       case 'fs.browse':
         return this.fsBrowse(params);
       case 'fs.tree':
@@ -565,6 +618,10 @@ export class RpcHandler {
         return this.sessionMarkRead(params);
       case 'session.setArchived':
         return this.sessionSetArchived(params);
+      case 'session.setPinned':
+        return this.sessionSetPinned(params);
+      case 'session.setLocked':
+        return this.sessionSetLocked(params);
       case 'session.rename':
         return this.sessionRename(params);
       case 'session.setModel':
@@ -577,6 +634,10 @@ export class RpcHandler {
         return this.sessionSetPlanMode(params);
       case 'session.forkToEngine':
         return this.sessionForkToEngine(params);
+      case 'sidechat.open':
+        return this.sidechatOpen(params);
+      case 'sidechat.close':
+        return this.sidechatClose(params);
       case 'approval.respond':
         return this.approvalRespond(params);
       case 'notification.markRead':
@@ -589,6 +650,21 @@ export class RpcHandler {
         return this.deps.notifications.clearRead();
       case 'cron.trigger':
         return this.cronTrigger(params);
+      // ---------------------------------------------------------- 远程终端
+      case 'terminal.open':
+        return this.terminalOpen(params);
+      case 'terminal.input':
+        return this.terminalInput(params);
+      case 'terminal.resize':
+        return this.terminalResize(params);
+      case 'terminal.dispose':
+        return this.terminalDispose(params);
+      case 'terminal.list':
+        return this.terminalList(params);
+      case 'terminal.attach':
+        return this.terminalAttach(params);
+      case 'terminal.detach':
+        return this.terminalDetach(params);
       default:
         throw new RemoteError(-32601, 'method_not_found');
     }
@@ -636,7 +712,7 @@ export class RpcHandler {
   }
 
   private sessionGetMeta(params: Record<string, unknown>): SafeSessionMeta {
-    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
     return toSafeMeta(meta);
   }
 
@@ -656,7 +732,7 @@ export class RpcHandler {
   }
 
   private sessionGetMessages(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
-    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
     let offset = 0;
     if (params.offset !== undefined) {
       if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) {
@@ -679,7 +755,7 @@ export class RpcHandler {
    *  等价于 getMessages(offset=total-limit) —— 省掉先拉 total 的第二个往返，
    *  也避免把整个尾部窗口拆成两次全量 JSON 读盘。 */
   private sessionGetMessagesTail(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
-    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
     let limit = 80;
     if (params.limit !== undefined) {
       if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
@@ -693,9 +769,10 @@ export class RpcHandler {
   }
 
   /** session.getUserImages — 按 messageIds 批量回传用户消息中的图片 data URL，
-   *  供手机端历史消息缩略图/灯箱使用；只返回 2MB 内的白名单图片，不暴露附件路径。 */
+   *  供手机端历史消息缩略图/灯箱使用；只返回 2MB 内的白名单图片，不暴露附件路径。
+   *  sidechat 分支放行（手机 SideChatOverlay 重开后回读分支历史图）。 */
   private sessionGetUserImages(params: Record<string, unknown>): Record<string, string[]> {
-    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
     const rawIds = params.messageIds;
     if (!Array.isArray(rawIds)) throw new RemoteError(-32602, 'invalid_params: messageIds');
     const ids = rawIds.filter((x): x is string => typeof x === 'string');
@@ -722,24 +799,14 @@ export class RpcHandler {
     return out;
   }
 
-  /** session.markPlanImplemented — 标记某计划消息为已实施（一次性按钮状态持久化）。 */
+  /** session.markPlanImplemented — 标记某计划消息为已实施（一次性按钮状态持久化）。
+   *  委托 SessionManager：await 落盘 + 推送渲染层同步内存标记（防陈旧内存回写覆盖）。 */
   private async sessionMarkPlanImplemented(params: Record<string, unknown>): Promise<{ ok: boolean }> {
     const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
     const messageId = typeof params.messageId === 'string' ? params.messageId : undefined;
     if (!messageId) return { ok: false };
-    const all = this.deps.sessions.getMessages(meta.id);
-    let changed = false;
-    const next = all.map((m) => {
-      if (m.kind === 'text' && m.id === messageId && !m.planImplemented) {
-        changed = true;
-        return { ...m, planImplemented: true };
-      }
-      return m;
-    });
-    if (changed) {
-      await this.deps.sessions.saveMessages(meta.id, next);
-      this.deps.service.push('session.invalidate', { sessionId: meta.id });
-    }
+    const changed = await this.deps.sessions.markPlanImplemented(meta.id, messageId);
+    if (changed) this.deps.service.push('session.invalidate', { sessionId: meta.id });
     return { ok: true };
   }
 
@@ -749,7 +816,7 @@ export class RpcHandler {
    *  模型目录，这里在缺省时补一次水合再返回（warmUp 并发水合只做去重），
    *  避免手机端 warmUp 与 getRuntime 竞态拿到空 thinking 后不再重试。 */
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
-    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
     if (!view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh')) {
       await this.hydrateThinkingCatalog(meta);
@@ -938,7 +1005,7 @@ export class RpcHandler {
 
   private async sessionSend(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
     const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     const text = str(params.text, 'text', 200_000);
     if (!text.trim()) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
@@ -972,7 +1039,10 @@ export class RpcHandler {
     // 未显选时 codex/kimi/claude/omp 下发 buildRuntimeView 解析出的默认档，
     // opencode/dsh 无默认声明则不下发、跟随引擎当前档。
     const effort = this.deps.service.promptEffort(meta);
-    void sessions.prompt(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user').catch(() => undefined);
+    // sidechat 只读护栏（kimi/opencode）：投引擎文本前置只读指令，气泡仍显示原文
+    // （对齐桌面 sendPromptTo 的 enginePrefix 语义；codex 分支由 plan 模式硬隔离）。
+    const engineText = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n${text}` : text;
+    void sessions.prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user').catch(() => undefined);
     log.info(SCOPE, 'session send accepted', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
 
     const result = { accepted: true as const, messageId };
@@ -1065,7 +1135,15 @@ export class RpcHandler {
     if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
     const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 64);
     const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
-    sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, clientId);
+    // ack 红线：必须等渲染层实际应用队列变更（桌面队列是唯一权威：可见/outbox
+    // 落盘/回合结束派发）。渲染帧不可用/回执超时/应用失败 → 抛错让手机端走本机
+    // 兜底队列（带 fallbackForClientId 防双发），绝不返回「假成功」。
+    try {
+      await sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, clientId);
+    } catch (err) {
+      log.warn(SCOPE, 'session enqueue renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+      throw new RemoteError(-32000, 'desktop_queue_unavailable');
+    }
     log.info(SCOPE, 'session enqueued via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
     return { ok: true };
   }
@@ -1085,7 +1163,14 @@ export class RpcHandler {
     const id = params.id === undefined ? undefined : str(params.id, 'id', 64);
     if (params.synced === true) {
       if (!id) throw new RemoteError(-32602, 'invalid_params: id');
-      sessions.steerRemoteQueued(meta.id, id, text);
+      // 等渲染层应用回执；未命中队列项/渲染帧不可用 → 抛错让手机端清 steering
+      // 并拉权威快照对账，不再「toast 已请求引导但桌面从未收到」。
+      try {
+        await sessions.steerRemoteQueued(meta.id, id, text);
+      } catch (err) {
+        log.warn(SCOPE, 'queued steer renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+        throw new RemoteError(-32000, 'desktop_queue_unavailable');
+      }
       log.info(SCOPE, 'queued steer forwarded via remote', { sessionId: meta.id, chars: text.length });
       return { ok: true };
     }
@@ -1098,18 +1183,24 @@ export class RpcHandler {
   }
 
   /** session.removeQueued：手机端删除排队项（含已委托桌面的 synced 项）——转发
-   *  渲染层按 id 出队桌面队列；未命中（本机项桌面本无对应）静默忽略。 */
+   *  渲染层按 id 出队桌面队列；未命中（本机项桌面本无对应）幂等视为已删。
+   *  等渲染层应用回执后才返回 ok，失败抛错由手机端拉权威快照回滚。 */
   private async sessionRemoveQueued(params: Record<string, unknown>): Promise<{ ok: true }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const id = str(params.id, 'id', 64);
-    sessions.removeRemoteQueued(meta.id, id);
+    try {
+      await sessions.removeRemoteQueued(meta.id, id);
+    } catch (err) {
+      log.warn(SCOPE, 'queued remove renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+      throw new RemoteError(-32000, 'desktop_queue_unavailable');
+    }
     log.info(SCOPE, 'queued item removed via remote', { sessionId: meta.id });
     return { ok: true };
   }
 
   /** session.moveQueued：手机端拖拽排序（含 synced 项）——转发渲染层按 id 移到
-   *  同序位；两端队列顺序通常一致，分歧时以桌面重排结果为准。 */
+   *  同序位；两端队列顺序通常一致，分歧时以桌面重排结果为准。同样等回执。 */
   private async sessionMoveQueued(params: Record<string, unknown>): Promise<{ ok: true }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
@@ -1117,7 +1208,12 @@ export class RpcHandler {
     if (typeof params.to !== 'number' || !Number.isInteger(params.to) || params.to < 0) {
       throw new RemoteError(-32602, 'invalid_params: to');
     }
-    sessions.moveRemoteQueued(meta.id, id, params.to);
+    try {
+      await sessions.moveRemoteQueued(meta.id, id, params.to);
+    } catch (err) {
+      log.warn(SCOPE, 'queued move renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+      throw new RemoteError(-32000, 'desktop_queue_unavailable');
+    }
     log.info(SCOPE, 'queued item moved via remote', { sessionId: meta.id, to: params.to });
     return { ok: true };
   }
@@ -1131,7 +1227,7 @@ export class RpcHandler {
 
   private async sessionCancel(params: Record<string, unknown>): Promise<{ goalPauseFailed?: boolean }> {
     const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
     const r = await sessions.cancel(meta.id);
     return { goalPauseFailed: r.goalPauseFailed };
@@ -1139,7 +1235,7 @@ export class RpcHandler {
 
   private async sessionWarmUp(params: Record<string, unknown>): Promise<Record<string, never>> {
     const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
     await sessions.warmUp(meta.id);
     // 目录水合：codex/kimi 等引擎不发 thinking.update，思考档位从引擎目录补齐
@@ -1264,6 +1360,36 @@ export class RpcHandler {
     return this.deps.settings.get().workspaces.map((w) => ({ id: w.id, name: w.name, folderCount: w.folders.length }));
   }
 
+  /** workspace.create：手机端新建命名多目录工作区。
+   *  只做结构校验；嵌套目录 / 路径规范化 / 重复集合复用等业务规则全部
+   *  委托 SessionManager.workspaceCreate（桌面 WorkspaceDialog 同入口）。 */
+  private async workspaceCreate(params: Record<string, unknown>): Promise<RemoteWorkspaceCreateResult> {
+    let name = '';
+    if (params.name !== undefined && params.name !== null) {
+      if (typeof params.name !== 'string') throw new RemoteError(-32602, 'invalid_params: name');
+      name = params.name.trim().slice(0, 80);
+    }
+    if (!Array.isArray(params.folders)) throw new RemoteError(-32602, 'invalid_params: folders');
+    if (params.folders.length < 2) throw new RemoteError(-32602, 'invalid_params: folders_min');
+    if (params.folders.length > 32) throw new RemoteError(-32602, 'invalid_params: too many folders');
+    const folders = params.folders.map((raw) => {
+      const path = str(raw, 'folders[]', 1024);
+      if (path.includes('\0')) throw new RemoteError(-32602, 'invalid_params: folders[]');
+      return path;
+    });
+    try {
+      const r = await this.deps.sessions.workspaceCreate({ name, folders });
+      log.info(SCOPE, 'workspace created via remote', { workspaceId: r.workspace.id, reused: r.reused, folderCount: r.workspace.folders.length });
+      return {
+        workspace: { id: r.workspace.id, name: r.workspace.name, folderCount: r.workspace.folders.length },
+        reused: r.reused,
+      };
+    } catch (err) {
+      throw new RemoteError(-32603, (err instanceof Error ? err.message : String(err)).slice(0, 160));
+    }
+  }
+
+
   /** fs.browse：手机端目录浏览器。缺省 path = 根层（Windows 盘符列表）；
    *  只读列子目录，错误映射为 -32602 + 原因码（dir_not_found / dir_unavailable）。 */
   private async fsBrowse(params: Record<string, unknown>): Promise<RemoteFsListing> {
@@ -1312,16 +1438,19 @@ export class RpcHandler {
       }
     }
 
-    /** fs.gitStatus：会话全部 workspace 根合并后的 git 叶文件状态（A/M/D/U/R）。 */
+    /** fs.gitStatus：会话全部 workspace 根合并后的叶文件状态（A/M/D/U/R）
+     *  + 被忽略路径（文件树置灰）。状态与 ignored 各自计数截断（同一上限）。 */
     private async fsGitStatus(params: Record<string, unknown>): Promise<RemoteGitStatusResult> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const roots = sessionRootsOf(meta);
       const out: Record<string, string> = {};
+      const ignored: string[] = [];
       let truncated = false;
       let count = 0;
+      let ignoredCount = 0;
       for (const root of roots) {
-        const map = await gitStatus(root);
-        for (const [p, code] of Object.entries(map)) {
+        const map = await gitStatusWithIgnored(root);
+        for (const [p, code] of Object.entries(map.status)) {
           if (count >= GIT_STATUS_MAX_ENTRIES) {
             truncated = true;
             break;
@@ -1329,9 +1458,17 @@ export class RpcHandler {
           out[p] = code;
           count += 1;
         }
+        for (const p of map.ignored) {
+          if (ignoredCount >= GIT_STATUS_MAX_ENTRIES) {
+            truncated = true;
+            break;
+          }
+          ignored.push(p);
+          ignoredCount += 1;
+        }
         if (truncated) break;
       }
-      return { status: out, ...(truncated ? { truncated } : {}) };
+      return { status: out, ignored, ...(truncated ? { truncated } : {}) };
     }
 
     /** fs.gitBase：文件相对 HEAD 的基准内容与状态（预览 gutter 行级标记用）。 */
@@ -1407,6 +1544,9 @@ export class RpcHandler {
     try {
       const res = await sessions.undoToMessage(meta.id, messageId);
       log.info(SCOPE, 'session undo executed via remote', { sessionId: meta.id, messageId });
+      // 操作方手机靠 RPC 响应对账；其余在线手机需要消息级失效信号才会 refetch
+      // 尾部（listChanged 只带 meta，不触发消息窗口重拉）。
+      this.deps.service.push('session.invalidate', { sessionId: meta.id });
       return res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1482,6 +1622,8 @@ export class RpcHandler {
       : sessions.list().find((s) => s.id === sessionId && !s.sidechat && !s.raceId);
     if (!meta) throw new RemoteError(4004, 'session not found');
     if (archived) {
+      // 锁定对话不可归档：4011 让手机端明确提示「先解锁」，并回滚乐观移除。
+      if (meta.locked) throw new RemoteError(4011, 'locked');
       const raceActive =
         this.deps.race?.list().some((g) => g.parentSessionId === meta.id && isRaceActive(g)) ?? false;
       if (
@@ -1500,6 +1642,25 @@ export class RpcHandler {
     return {};
   }
 
+  /** session.setPinned — 手机端置顶/取消置顶（桌面 ChatView 标题菜单同款能力）。 */
+  private sessionSetPinned(params: Record<string, unknown>): Record<string, never> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const pinned = params.pinned !== undefined ? Boolean(params.pinned) : true;
+    this.deps.sessions.setPinned(meta.id, pinned);
+    log.info(SCOPE, pinned ? 'session pinned via remote' : 'session unpinned via remote', { sessionId: meta.id });
+    return {};
+  }
+
+  /** session.setLocked — 手机端锁定/解锁对话；锁定时禁止归档。 */
+  private sessionSetLocked(params: Record<string, unknown>): Record<string, never> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const locked = params.locked !== undefined ? Boolean(params.locked) : true;
+    this.deps.sessions.setLocked(meta.id, locked);
+    log.info(SCOPE, locked ? 'session locked via remote' : 'session unlocked via remote', { sessionId: meta.id });
+    return {};
+  }
+
+
   /** session.rename — 手机端重命名会话标题（桌面 ChatView 同款能力）。
    *  不拦 busy：重命名只改 meta 展示态，与引擎回合无冲突（同桌面口径）。
    *  成功后 touch→persistMetas→onMetasChanged 链路自动推 session.listChanged，
@@ -1517,7 +1678,7 @@ export class RpcHandler {
 
   private async sessionSetModel(params: Record<string, unknown>): Promise<Record<string, never>> {
     const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
     const modelId = str(params.modelId, 'modelId', 256);
     await sessions.setModel(meta.id, modelId);
@@ -1530,7 +1691,7 @@ export class RpcHandler {
 
   private sessionSetEffort(params: Record<string, unknown>): Record<string, never> {
     const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
     const effort = params.effort === null || params.effort === undefined ? null : str(params.effort, 'effort', 64);
     sessions.setEffort(meta.id, effort);
@@ -1557,6 +1718,40 @@ export class RpcHandler {
     const planMode = await sessions.setPlanMode(meta.id, params.active);
     this.pushRuntime(meta.id);
     return { planMode };
+  }
+
+  /** sidechat.open — 手机端打开（或复用）某会话的只读分支。幂等：同父已有活
+   *  分支直接返回（每会话一个分支，移动端语义）；否则 fork 新分支并套用桌面
+   *  同款规则（codex → plan 模式硬隔离；引擎默认 effort 优先于 fork 继承值，
+   *  对齐渲染层 openSidechat）。 */
+  private async sidechatOpen(params: Record<string, unknown>): Promise<SidechatOpenResult> {
+    const sessions = this.deps.sessions;
+    const parent = requireRemoteSession(sessions, params.parentId);
+    let meta = sessions.list().find((s) => s.sidechat && s.parentId === parent.id);
+    if (!meta) {
+      meta = await sessions.fork(parent.id, { sidechat: true });
+      if (meta.engine === 'codex') await sessions.setPlanMode(meta.id, true);
+      const engineDef = this.deps.settings.get().engineDefaults?.[meta.engine];
+      if (engineDef?.effort) sessions.setEffort(meta.id, engineDef.effort);
+      log.info(SCOPE, 'sidechat opened via remote', { sessionId: meta.id, parentId: parent.id });
+    }
+    // 打开即预热 + 水合思考档目录 + 回推 runtime：手机端选择器立即有可选项。
+    await sessions.warmUp(meta.id);
+    await this.hydrateThinkingCatalog(meta);
+    this.pushRuntime(meta.id);
+    return { ...toSafeMeta(meta), forkSeedCount: meta.forkSeedCount, forkAnchorText: meta.forkAnchorText };
+  }
+
+  /** sidechat.close — 删除分支会话（阅后即焚，同桌面关 tab 语义）。
+   *  只放行 sidechat 会话：普通会话的删除能力不开放给手机。 */
+  private async sidechatClose(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const sessions = this.deps.sessions;
+    const sessionId = str(params.sessionId, 'sessionId', 128);
+    const meta = sessions.list().find((s) => s.id === sessionId);
+    if (!meta || !meta.sidechat) throw new RemoteError(4004, 'session not found');
+    await sessions.delete(meta.id);
+    log.info(SCOPE, 'sidechat closed via remote', { sessionId: meta.id });
+    return {};
   }
 
   private async sessionForkToEngine(params: Record<string, unknown>): Promise<{ newSessionId: string; session: SessionSummary; inPlace: boolean }> {
@@ -1746,6 +1941,79 @@ export class RpcHandler {
     if (sessionId) {
       this.deps.stt.abortLive(sessionId);
     }
+    return { ok: true };
+  }
+
+  // ---------------------------------------------------------- 远程终端
+
+  private requireTerminal(): TerminalService {
+    const term = this.deps.terminal;
+    if (!term) throw new RemoteError(-32603, 'terminal_unavailable');
+    return term;
+  }
+
+  /** terminal.open — 幂等确保会话的远程 PTY 存在（cwd = 会话工作目录），
+   *  返回输出回放供手机端 xterm 重建滚动历史。cols/rows 可选：带上即建后即
+   *  resize 到手机实际尺寸（缺省保持桌面同款的 80×24 起步）。 */
+  private terminalOpen(params: Record<string, unknown>): RemoteTerminalOpenResult {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const term = this.requireTerminal();
+    const key = remoteTerminalKey(meta.id);
+    const replay = term.create(key, meta.cwd);
+    const cols = termDim(params.cols);
+    const rows = termDim(params.rows);
+    if (cols && rows) term.resize(key, cols, rows);
+    return { replay };
+  }
+
+  /** terminal.input — 手机端键入 → PTY（data 为原始控制序列文本）。 */
+  private terminalInput(params: Record<string, unknown>): { ok: true } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const data = str(params.data, 'data', 64 * 1024);
+    if (data) this.requireTerminal().input(remoteTerminalKey(meta.id), data);
+    return { ok: true };
+  }
+
+  private terminalResize(params: Record<string, unknown>): { ok: true } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const cols = termDim(params.cols);
+    const rows = termDim(params.rows);
+    if (!cols || !rows) throw new RemoteError(-32602, 'invalid_params: cols/rows');
+    this.requireTerminal().resize(remoteTerminalKey(meta.id), cols, rows);
+    return { ok: true };
+  }
+
+  /** terminal.dispose — 关覆盖层即杀 PTY（同桌面关 tab 语义）；重开走 open 重建。 */
+  private terminalDispose(params: Record<string, unknown>): { ok: true } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    this.requireTerminal().dispose(remoteTerminalKey(meta.id));
+    return { ok: true };
+  }
+
+  /** terminal.list — 本会话名下的桌面终端清单（手机端只读查看候选）。 */
+  private terminalList(params: Record<string, unknown>): { terminals: RemoteTerminalEntry[] } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    return { terminals: this.requireTerminal().listByOwner(meta.id) };
+  }
+
+  /** terminal.attach — 附着桌面终端输出流（只读查看；terminal.input 只映射
+   *  remote: key，桌面 tab 结构性写不进）。归属未登记（旧版本创建的 tab）或
+   *  非本会话的一律按不存在处理 —— 与会话可见性策略同口径，不泄露存在性。 */
+  private terminalAttach(params: Record<string, unknown>): RemoteTerminalOpenResult {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const term = this.requireTerminal();
+    const terminalId = str(params.terminalId, 'terminalId', 128);
+    if (terminalId.startsWith(REMOTE_TERMINAL_PREFIX) || term.ownerOf(terminalId) !== meta.id) {
+      throw new RemoteError(4004, 'terminal not found');
+    }
+    this.deps.service.attachTerminal(meta.id, terminalId);
+    return { replay: term.replayOf(terminalId) ?? '' };
+  }
+
+  /** terminal.detach — 解除附着停止转发（删映射是安全动作，不校验归属）。 */
+  private terminalDetach(params: Record<string, unknown>): { ok: true } {
+    requireRemoteSession(this.deps.sessions, params.sessionId);
+    this.deps.service.detachTerminal(str(params.terminalId, 'terminalId', 128));
     return { ok: true };
   }
 }

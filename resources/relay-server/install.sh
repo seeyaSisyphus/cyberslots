@@ -58,9 +58,11 @@ UNIT
 systemctl daemon-reload
 systemctl enable --now relay
 
-cat > /etc/caddy/Caddyfile <<'CADDY'
-# 裸 IP HTTP 模式（测试）。绑定域名后改为域名站点即可自动升 HTTPS。
-:80 {
+PUB_IP=$(curl -s4 --connect-timeout 3 ifconfig.me || curl -s4 --connect-timeout 3 icanhazip.com || echo "127.0.0.1")
+
+cat > /etc/caddy/Caddyfile <<CADDY
+# 仅允许 HTTPS / WSS 加密域名访问
+${PUB_IP}.sslip.io {
     handle /ws {
         reverse_proxy localhost:9090
     }

@@ -240,17 +240,27 @@ export class OmpAdapter implements EngineAdapter {
   /** 后台自发回合（异步 task/jobs 结果注入）进行中标记 + 静默收尾计时器。 */
   private backgroundTurnId = 0;
   private backgroundTimer: NodeJS.Timeout | undefined;
-  /** 后台作业存活计数（降级嗅探）。omp 工具入参无 run_in_background 形态
+  /** 后台作业存活台账（降级嗅探）：jobId → 派发回执 details.async.type
+   * （'bash'|'task'|'eval'）。omp 工具入参无 run_in_background 形态
    * （bash={command,timeout}、task={agent,task}/{context,tasks[]}，17.1.8 exe
    *  内嵌源码实证），后台化是引擎侧决策（bash.autoBackground / async.enabled /
-   *  /tan），派发回执 = 工具结果 details.async={state,jobId,type:'bash'|'task'}，
+   *  /tan），派发回执 = 工具结果 details.async={state:'running',jobId,type}，
    *  ACP mapper 把整个结果放进 tool_call_update.rawOutput（SDK zod schema 声明
-   *  rawOutput 透传）。完成无独立协议事件，唯一可观测信号是结果注入的自发接续
-   *  回合 —— ensureBackgroundTurn 开新回合时收账，不开 pendingCont（降级模式
-   *  同 KimiAdapter）。 */
-  private bgAlive = 0;
-  /** 已计数的 toolCallId：进度回执重复携带 details.async，去重防一次派发计多回。 */
+   *  rawOutput 透传）。完成无独立协议事件，收账三路径：① 结果注入的自发接续
+   *  回合开启（ensureBackgroundTurn）；② prompt 回合起点兜底（注入折进上一
+   *  活跃回合时）；③ 回合内在途终态嗅探（sniffBackgroundSettle）——模型经
+   *  hub wait/jobs/cancel 同回合轮询消费结果时 omp 会 acknowledgeDeliveries
+   *  抑制后续注入，①② 永远等不到，必须靠回执自带终态收账（否则会话永久
+   * 「后台任务运行中」）。不开 pendingCont（降级模式同 KimiAdapter）。 */
+  private readonly bgJobs = new Map<string, string>();
+  /** 无 jobId 派发回执的匿名兜底计数（omp 回执恒带 jobId，此路径仅防协议漂移）。 */
+  private bgAliveAnon = 0;
+  /** 匿名兜底的已计数 toolCallId：进度回执重复携带 details.async，去重防一次
+   *  派发计多回（有 jobId 时由 bgJobs 键天然幂等）。 */
   private readonly bgSniffedToolCalls = new Set<string>();
+  private get bgAlive(): number {
+    return this.bgJobs.size + this.bgAliveAnon;
+  }
   /** 批量 task（rawInput.tasks）拆卡台账：原始 toolCallId → 子代理槽位。
    *  omp 把一次并行 fan-out 发成单个 tool_call，ACP 面无逐 agent 事件 ——
    *  拆成 N 张独立子卡（toolCallId 后缀 ::index），后续 update 回到原
@@ -906,6 +916,8 @@ export class OmpAdapter implements EngineAdapter {
       case 'tool_call_update': {
         // 后台作业派发嗅探（rawOutput.details.async 可见引擎侧后台化决策）。
         this.sniffBackgroundDispatch(u);
+        // 回合内收账嗅探（同回合 hub 轮询消费结果后 omp 抑制注入，接续回合不来）。
+        this.sniffBackgroundSettle(u);
         const toolCallId = String(u.toolCallId ?? '');
         if (toolCallId) this.turnToolCallIds.add(toolCallId);
         let toolName = extractToolName(u);
@@ -1060,23 +1072,79 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   /** 后台派发嗅探（omp 17.1.8 exe 内嵌源码实证）：工具结果
-   *  details.async={state,jobId,type:'bash'|'task'} 是引擎侧后台化（bash
+   *  details.async={state,jobId,type:'bash'|'task'|'eval'} 是引擎侧后台化（bash
    *  autoBackground / task 异步 spawn）的派发回执，ACP mapper 把整个结果放进
    *  tool_call_update.rawOutput（SDK zod schema 声明 rawOutput 透传）——
    *  state:'running' 即后台作业在跑，记一次启动并广播计数快照。进度回执重复
-   *  携带同一 details，按 toolCallId 去重；批量 task 一次派发 N 个作业只计 1
-   * （降级账本从简，与 kimi 嗅探同粒度）。反方向（完成）协议面无独立事件，
-   *  见 bgAlive 注释。 */
+   *  携带同一 details，按 jobId 幂等去重；批量 task 一次派发 N 个作业只计 1
+   * （聚合回执 jobId=primaryJobId，降级账本从简，与 kimi 嗅探同粒度）。
+   *  反方向（完成）的收账见 bgJobs 注释与 sniffBackgroundSettle。 */
   private sniffBackgroundDispatch(u: Record<string, unknown> & { sessionUpdate: string }): void {
-    const rawOut = u.rawOutput as { details?: { async?: { state?: unknown } } } | undefined;
+    const rawOut = u.rawOutput as { details?: { async?: { state?: unknown; jobId?: unknown; type?: unknown } } } | undefined;
     if (rawOut?.details?.async?.state !== 'running') return;
-    const toolCallId = String(u.toolCallId ?? '');
-    if (this.bgSniffedToolCalls.has(toolCallId)) return;
-    this.bgSniffedToolCalls.add(toolCallId);
-    this.bgAlive += 1;
+    const jobId = rawOut.details?.async?.jobId;
+    if (typeof jobId === 'string' && jobId) {
+      if (this.bgJobs.has(jobId)) return;
+      this.bgJobs.set(jobId, String(rawOut.details?.async?.type ?? ''));
+    } else {
+      const toolCallId = String(u.toolCallId ?? '');
+      if (this.bgSniffedToolCalls.has(toolCallId)) return;
+      this.bgSniffedToolCalls.add(toolCallId);
+      this.bgAliveAnon += 1;
+    }
     const title = u.title == null ? undefined : String(u.title);
     this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
-    log.info('engine.omp', 'background job dispatch sniffed from tool result details', { alive: this.bgAlive, toolCallId });
+    log.info('engine.omp', 'background job dispatch sniffed from tool result details', { alive: this.bgAlive, jobId: typeof jobId === 'string' ? jobId : undefined });
+  }
+
+  /** 回合内收账嗅探（omp 源码实证）：模型在同回合内经 hub wait/jobs/cancel
+   *  轮询消费后台作业结果时，omp buildJobResult 对已终态作业
+   *  acknowledgeDeliveries 抑制后续注入 —— 接续回合永远不来，bg-turn /
+   *  turn-start 两个收账点都等不到，必须靠回执自带终态收账（否则 bgAlive
+   *  永久挂 1，输入框常显「后台任务运行中」、完成通知永久延迟）。
+   *  两条带内终态信号：
+   *  ① 工具回执 details.async.state 进入 completed/failed —— task fan-out
+   *    聚合回执经 onUpdate 转发 details（omp task/index.ts，全 spawn 收齐
+   *    才翻终态）；bash/eval 的完成回执 details 被 onProgress 丢弃
+   *   （omp bash.ts onProgress 只转 text），走 ②；
+   *  ② hub wait/jobs/cancel 结果快照 details.jobs[] / details.cancelled[] —
+   *    JobSnapshot.id 即派发回执的 jobId，status 非 running 即终态。task 型
+   *    作业不走此路：fan-out 聚合只计 1，主 spawn 先收不代表整批收齐，批
+   *    终态统一由 ① 的聚合回执翻转。
+   *  快照刻意用 timeout 而非 terminated：收账多在活跃回合内（结果已被模型
+   *  消费），渲染层 terminated 的「结果将自动接续」公告文案会对不上
+   * （同 settleBackgroundSniff 的考量）。 */
+  private sniffBackgroundSettle(u: Record<string, unknown> & { sessionUpdate: string }): void {
+    if (this.bgAlive === 0) return;
+    const details = (u.rawOutput as { details?: Record<string, unknown> } | undefined)?.details;
+    if (!details) return;
+    let settled = 0;
+    const asyncD = details.async as { state?: unknown; jobId?: unknown } | undefined;
+    if (asyncD && asyncD.state !== 'running' && typeof asyncD.jobId === 'string') {
+      if (this.bgJobs.delete(asyncD.jobId)) settled += 1;
+    }
+    const jobs = details.jobs;
+    if (Array.isArray(jobs)) {
+      for (const j of jobs) {
+        const id = (j as { id?: unknown } | null)?.id;
+        const status = (j as { status?: unknown } | null)?.status;
+        if (typeof id !== 'string' || typeof status !== 'string' || status === 'running') continue;
+        if (this.bgJobs.get(id) === 'task') continue; // task 批终态走聚合回执（①）
+        if (this.bgJobs.delete(id)) settled += 1;
+      }
+    }
+    const cancelled = details.cancelled;
+    if (Array.isArray(cancelled)) {
+      for (const c of cancelled) {
+        const id = (c as { id?: unknown } | null)?.id;
+        if (typeof id !== 'string') continue;
+        if (this.bgJobs.get(id) === 'task') continue;
+        if (this.bgJobs.delete(id)) settled += 1;
+      }
+    }
+    if (settled === 0) return;
+    this.emit({ type: 'background.status', change: 'timeout', alive: this.bgAlive, pending: 0 });
+    log.info('engine.omp', 'background job(s) settled in-turn', { settled, alive: this.bgAlive });
   }
 
   /** 批量 task 拆卡：为 tasks[i] 各发一张独立子卡（toolCallId 后缀 ::i），
@@ -1205,23 +1273,27 @@ export class OmpAdapter implements EngineAdapter {
     });
   }
 
-  /** 收账：bgAlive 清零并广播 timeout 兜底快照。omp 无独立 terminated 事件
+  /** 收账：台账清零并广播 timeout 兜底快照。omp 无独立 terminated 事件
    * （不开 pendingCont —— 降级模式同 KimiAdapter），两个收账点：① 自发接续
    *  回合开启（'bg-turn'，结果注入到达）；② prompt 回合起点（'turn-start'，
    *  注入恰落在上一活跃回合内被折进主回合时兜底，防账本永久挂起把完成通知
-   *  抑制到死）。快照刻意不用 'terminated'：收账时刻接续回合往往已在跑，
-   *  渲染层「结果将在本轮结束后自动接续」的 terminated 公告文案会对不上。 */
+   *  抑制到死）。回合内被 hub 轮询消费掉的作业由 sniffBackgroundSettle 提前
+   *  逐笔收账，等不到这两个点。快照刻意不用 'terminated'：收账时刻接续回合
+   *  往往已在跑，渲染层「结果将在本轮结束后自动接续」的 terminated 公告文案
+   *  会对不上。 */
   private settleBackgroundSniff(reason: 'bg-turn' | 'turn-start'): void {
     if (this.bgAlive === 0) return;
     const cleared = this.bgAlive;
-    this.bgAlive = 0;
+    this.bgJobs.clear();
+    this.bgAliveAnon = 0;
     this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
     log.info('engine.omp', 'background ledger settled', { cleared, reason });
   }
 
   /** 引擎（重）启动归零 + 广播 reset — 账本自愈点（同 kimi ACP）。 */
   private resetBackgroundSniff(): void {
-    this.bgAlive = 0;
+    this.bgJobs.clear();
+    this.bgAliveAnon = 0;
     this.bgSniffedToolCalls.clear();
     this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
     log.info('engine.omp', 'background sniff counters reset', { alive: 0, pending: 0 });

@@ -853,6 +853,7 @@ export class SessionManager {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       pinned: false,
+      locked: false,
     };
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
@@ -1985,6 +1986,7 @@ export class SessionManager {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       pinned: false,
+      locked: false,
     };
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
@@ -2115,6 +2117,7 @@ export class SessionManager {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       pinned: false,
+      locked: false,
     };
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
@@ -2281,7 +2284,20 @@ export class SessionManager {
       // 文件写链完成前后都可能被 usageStats 读到：缓存立即失效，跨来源按
       // turnId 去重兜底写链窗口，避免旧行与回退台账短暂双计。
       this.usageRowCache.delete(sessionId);
-      this.saveMessages(sessionId, truncated);
+      // 必须 await：远程回退（手机端）以本方法返回为「桌面已回退成功」的 ack，
+      // 写链未落盘就返回会让手机的对账拉取读到旧尾部、把已回退消息合并回来。
+      // 按会话串行的写链也保证先前排队的渲染层旧列表回写先于本次截断落盘。
+      await this.saveMessages(sessionId, truncated);
+      // 通知渲染层截断内存列表（手机远程回退不经渲染层，否则渲染层常驻的
+      // 回退前完整历史会随下一条消息的防抖落盘覆盖回磁盘，已回退消息复活）。
+      // 桌面本地回退已自行截断，收到本事件按 messageId 找不到即幂等跳过。
+      if (this.target && !this.target.isDestroyed()) {
+        try {
+          this.target.send(IPC.sessionMessagesTruncated, { sessionId, messageId });
+        } catch {
+          /* 渲染帧失效：磁盘已截断，下次水合读到的就是新内容 */
+        }
+      }
 
       // 3. 重置引擎绑定 — 引擎侧历史无法截断（codex/kimi 无 rollback API），
       //    统一换新会话 + contextSeed 重播，三引擎行为一致。
@@ -2801,29 +2817,88 @@ export class SessionManager {
     this.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
   }
 
+  /** 远程队列操作（enqueue/remove/move/steer）的渲染层回执台账：opId → 待命
+   *  Promise。ack 语义红线：session.enqueue 等 RPC 的 ok 必须代表「渲染层已实际
+   *  应用」（桌面队列是唯一权威：可见/outbox 落盘/回合结束派发），而非「事件已
+   *  转发」——16ms 合批窗口内渲染帧销毁会让 fire-and-forget 静默丢单，手机端
+   *  乐观 synced 镜像永远得不到纠正（用户消息无声丢失，与 undo 假成功同构）。 */
+  private remoteQueueOps = new Map<string, { settle: (ok: boolean) => void; timer: NodeJS.Timeout }>();
+
+  /** 渲染层回执入口（remote:queue-op-ack IPC）：应用结果落定 RPC 应答。 */
+  ackRemoteQueueOp(opId: string, ok: boolean): void {
+    const pending = this.remoteQueueOps.get(opId);
+    if (!pending) return;
+    this.remoteQueueOps.delete(opId);
+    clearTimeout(pending.timer);
+    pending.settle(ok);
+  }
+
+  /** 转发远程队列指令并等待渲染层应用回执；渲染帧不可用/超时/应用失败均
+   *  reject，由 RPC 层转成错误码让手机端走本机兜底/对账（绝不假成功）。 */
+  private forwardRemoteQueueOp(
+    sessionId: string,
+    event: Extract<EngineEvent, { type: 'remote.enqueue' | 'remote.steer' | 'remote.remove' | 'remote.move' }>,
+  ): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
+      if (!this.target || this.target.isDestroyed()) {
+        reject(new Error('renderer unavailable'));
+        return;
+      }
+      const opId = randomUUID();
+      const timer = setTimeout(() => {
+        this.remoteQueueOps.delete(opId);
+        reject(new Error('renderer ack timeout'));
+      }, 5_000);
+      this.remoteQueueOps.set(opId, {
+        timer,
+        settle: (ok) => (ok ? resolve(true) : reject(new Error('renderer rejected'))),
+      });
+      this.forward(sessionId, { ...event, opId });
+    });
+  }
+
+  /** 合批被丢弃（渲染帧销毁/发送抛错）时立即失败其中的远程队列操作，
+   *  让 RPC 快速返回错误走手机端兜底，而不是干等 5s 超时。 */
+  private failDroppedRemoteOps(batch: EngineEventEnvelope[]): void {
+    for (const env of batch) {
+      const ev = env.event;
+      if ((ev.type === 'remote.enqueue' || ev.type === 'remote.steer' || ev.type === 'remote.remove' || ev.type === 'remote.move') && ev.opId) {
+        const pending = this.remoteQueueOps.get(ev.opId);
+        if (pending) {
+          this.remoteQueueOps.delete(ev.opId);
+          clearTimeout(pending.timer);
+          pending.settle(false);
+        }
+      }
+    }
+  }
+
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO
    *  —— 桌面队列是唯一权威（桌面上可见、outbox.json 落盘、回合结束自动派发），
    *  手机端只做镜像展示，不重复派发。缺省 source = 用户手打。clientId = 手机端
-   *  镜像 id，桌面沿用同一 id，后续 steer/remove/move 转发按 id 精确命中。 */
-  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string): void {
-    this.forward(sessionId, { type: 'remote.enqueue', text, attachments, clientId });
+   *  镜像 id，桌面沿用同一 id，后续 steer/remove/move 转发按 id 精确命中。
+   *  返回 Promise：渲染层应用成功才 resolve（RPC 的 ok 才可信）。 */
+  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.enqueue', text, attachments, clientId });
   }
 
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC）：转发渲染层，
    *  由 chatStore 按 id 命中队列项后走桌面 steerQueued 全语义（steering 标记 /
-   *  user.echo 确认移除 / 不可注入降级队首）。text 仅为兼容旧镜像的回退匹配键。 */
-  steerRemoteQueued(sessionId: string, id: string, text: string): void {
-    this.forward(sessionId, { type: 'remote.steer', id, text });
+   *  user.echo 确认移除 / 不可注入降级队首）。text 仅为兼容旧镜像的回退匹配键。
+   *  未命中队列项时渲染层回执 ok=false（reject），RPC 层转错误让手机端对账。 */
+  steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.steer', id, text });
   }
 
-  /** 手机端删除排队项（session.removeQueued RPC）：转发渲染层按 id 出队。 */
-  removeRemoteQueued(sessionId: string, id: string): void {
-    this.forward(sessionId, { type: 'remote.remove', id });
+  /** 手机端删除排队项（session.removeQueued RPC）：转发渲染层按 id 出队
+   *  （幂等：未命中视为已删，回执 ok）。 */
+  removeRemoteQueued(sessionId: string, id: string): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.remove', id });
   }
 
   /** 手机端拖拽排序（session.moveQueued RPC）：转发渲染层按 id 移到同序位。 */
-  moveRemoteQueued(sessionId: string, id: string, to: number): void {
-    this.forward(sessionId, { type: 'remote.move', id, to });
+  moveRemoteQueued(sessionId: string, id: string, to: number): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.move', id, to });
   }
 
   rename(sessionId: string, title: string): void {
@@ -2843,6 +2918,10 @@ export class SessionManager {
   /** 归档/还原 — 只改展示态，不碰引擎进程与消息数据（区别于删除）。 */
   setArchived(sessionId: string, archived: boolean): void {
     const s = this.require(sessionId);
+    // 锁定对话不可归档：主进程兜底，必须显式解锁后才允许归档。
+    if (archived && s.meta.locked) {
+      throw new Error(L('对话已锁定，请先解锁后再归档', 'This chat is locked — unlock it before archiving'));
+    }
     s.meta.archived = archived;
     if (archived) {
       s.meta.unread = false;
@@ -2852,12 +2931,20 @@ export class SessionManager {
     this.forward(sessionId, { type: 'session.meta', patch: { archived, unread: s.meta.unread } });
   }
 
-  /** 固定/取消固定 — 只改展示态（侧栏「固定对话」置顶分组），不碰引擎进程。 */
+  /** 置顶/取消置顶 — 只改展示态（侧栏「置顶对话」分组），不碰引擎进程。 */
   setPinned(sessionId: string, pinned: boolean): void {
     const s = this.require(sessionId);
     s.meta.pinned = pinned;
     this.touch(s.meta);
     this.forward(sessionId, { type: 'session.meta', patch: { pinned } });
+  }
+
+  /** 锁定/解锁对话 — 只改展示态；锁定时禁止归档，必须解锁后才能归档。 */
+  setLocked(sessionId: string, locked: boolean): void {
+    const s = this.require(sessionId);
+    s.meta.locked = locked;
+    this.touch(s.meta);
+    this.forward(sessionId, { type: 'session.meta', patch: { locked } });
   }
 
   // ---------------------------------------------------------- session workspace
@@ -3279,6 +3366,32 @@ export class SessionManager {
     } catch {
       return [];
     }
+  }
+
+  /** 远程（手机端）标记计划消息「已实施」：主进程直写磁盘时必须同步渲染层
+   *  内存（同 undo 的 session:messages-truncated 模式）——渲染层已水合该会话时，
+   *  其内存仍是旧值，下一次防抖落盘会把磁盘上的标记覆盖回去（按钮复活）。
+   *  返回是否实际改动（消息不存在/已标记 = false，幂等）。 */
+  async markPlanImplemented(sessionId: string, messageId: string): Promise<boolean> {
+    const all = this.getMessages(sessionId);
+    let changed = false;
+    const next = all.map((m) => {
+      if (m.kind === 'text' && m.id === messageId && !m.planImplemented) {
+        changed = true;
+        return { ...m, planImplemented: true };
+      }
+      return m;
+    });
+    if (!changed) return false;
+    await this.saveMessages(sessionId, next);
+    if (this.target && !this.target.isDestroyed()) {
+      try {
+        this.target.send(IPC.sessionPlanImplemented, { sessionId, messageId });
+      } catch {
+        /* 渲染帧失效：磁盘已是新值，下次水合读到的就是新内容 */
+      }
+    }
+    return true;
   }
 
   /** 异步原子写（tmp → rename）+ 按会话串行化：不阻塞主进程事件循环，
@@ -4618,6 +4731,8 @@ export class SessionManager {
 
   /** Goal 完成通知（聚焦与否都入中心；OS toast 由中心判失焦）— 调用方已判过「曾活跃」。 */
   private notifyGoalComplete(meta: SessionMeta, objective: string): void {
+    // sidechat 分支不发系统通知（见 maybeNotify 头注释）。
+    if (meta.sidechat) return;
     const prefs = this.settings.get().notifications;
     if (!prefs.taskComplete) return;
     notifyWithSession({
@@ -4631,6 +4746,8 @@ export class SessionManager {
   /** 「任务完成」通知统一出口：turn.ended 正常路径与后台 drain（路径 B）
    *  共用 —— 先落库通知中心（永不丢），失焦弹窗由中心判定。 */
   private notifyTaskComplete(meta: SessionMeta): void {
+    // 同 maybeNotify：sidechat 分支不发系统通知（含延迟完成 drain 报喜路径）。
+    if (meta.sidechat) return;
     notifyWithSession({
       title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
       body: L('点击查看结果', 'Click to view the result'),
@@ -4641,6 +4758,10 @@ export class SessionManager {
 
   /** 事件通知：先落库通知中心（永不丢），OS toast 仅失焦时由中心补弹。 */
   private maybeNotify(meta: SessionMeta, event: EngineEvent): void {
+    // sidechat 分支不进系统通知：它是用户正在右侧面板里交互的临时只读分支，
+    // 完成/报错/提问都就地呈现（面板内有结果流与 PermissionSheet），系统
+    // 通知的点击跳转还会把分支当主对话打开，语义完全错误 —— 全部抑制。
+    if (meta.sidechat) return;
     const prefs = this.settings.get().notifications;
     if (event.type === 'turn.ended' && prefs.taskComplete && !meta.title.startsWith('⏰')) {
       // 只在真正正常完成时提醒 — 出错/手动停止的回合不算「任务完成」，
@@ -4702,14 +4823,20 @@ export class SessionManager {
     // 远程旁路先于 target 检查（规格 §4.6 #1）：窗口 reload/未就绪时事件不再丢，
     // 托盘隐藏（target 仍在）时远程审批照常可达。
     if (batch.length > 0) this.engineEventTap?.(batch);
-    if (!this.target || this.target.isDestroyed()) return;
+    if (!this.target || this.target.isDestroyed()) {
+      // 渲染帧没了 = 本批永远不会被应用：远程队列操作立即回执失败，
+      // RPC 层转错误码让手机端走本机兜底，不制造「已加入队列」假象。
+      this.failDroppedRemoteOps(batch);
+      return;
+    }
     if (batch.length === 0) return;
     // isDestroyed=false 但 render frame 已被回收（关窗/reload 竞态）时
     // Electron 的 send 会抛 "Render frame was disposed"——尽力而为，吞掉即可。
     try {
       this.target.send(IPC.engineEvent, batch);
     } catch {
-      /* 渲染层帧已失效，本批丢弃（远程旁路已兜底） */
+      /* 渲染层帧已失效，本批丢弃（远程旁路已兜底）；队列操作同样快速失败 */
+      this.failDroppedRemoteOps(batch);
     }
   }
 
@@ -4934,6 +5061,8 @@ export class SessionManager {
           meta.planMode = true;
         }
         meta.planMode = meta.planMode === true && PLAN_MODE_SUPPORT[meta.engine];
+        // 旧数据迁移：锁定字段缺省 = 未锁定。
+        meta.locked = meta.locked === true;
         // 旧数据迁移：无会话级目录快照时，从工作区实体 / cwd 回填。
         if (meta.chatMode === 'work' && !meta.workspaceRoots?.length) {
           const ws = meta.workspaceId

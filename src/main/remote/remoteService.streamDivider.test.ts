@@ -110,7 +110,7 @@ describe('RemoteService stream 段边界（手机端流式气泡分段）', () =
     expect(streams.map((s) => s.append)).toEqual(['A段', '\n\nB段']);
   });
 
-    it('过滤裸围栏 text.delta，不推给手机端流式气泡', () => {
+    it('裸围栏 text.delta 原样进流（与落盘段逐字节一致；空块渲染由手机端过滤）', () => {
       vi.useFakeTimers();
       const svc = makeService();
       const streams = captureStreams(svc);
@@ -122,7 +122,9 @@ describe('RemoteService stream 段边界（手机端流式气泡分段）', () =
       ]);
 
       vi.advanceTimersByTime(700);
-      expect(streams.map((s) => s.append).join('')).toBe('正文');
+      // 丢弃围栏碎片会让手机端 mergeStreamEcho 前缀对齐永久分叉（段序错位），
+      // 必须保留；空代码块渲染顾虑由 buildStream 围栏过滤 + MdFenceScope 兜底。
+      expect(streams.map((s) => s.append).join('')).toBe('```\n\n正文');
     });
 
 });

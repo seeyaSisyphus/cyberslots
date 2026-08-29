@@ -43,6 +43,7 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     planMode: m.planMode,
     unread: m.unread,
     pinned: m.pinned,
+      locked: m.locked,
     updatedAt: m.updatedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
@@ -66,6 +67,7 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     createdAt: m.createdAt,
     updatedAt: m.updatedAt,
     completedAt: m.completedAt,
+      locked: m.locked,
     pinned: m.pinned,
     unread: m.unread,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
@@ -371,6 +373,14 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
               location: s.stt.vertex.location,
               clientEmail: s.stt.vertex.clientEmail,
               hasPrivateKey: !!s.stt.vertex.privateKey && s.stt.vertex.privateKey.trim().length > 0,
+            }
+          : undefined,
+        tencentAsr: s.stt.tencentAsr
+          ? {
+              secretId: s.stt.tencentAsr.secretId,
+              hasSecretKey: !!s.stt.tencentAsr.secretKey && s.stt.tencentAsr.secretKey.trim().length > 0,
+              appId: s.stt.tencentAsr.appId,
+              engineModelType: s.stt.tencentAsr.engineModelType,
             }
           : undefined,
         openaiCompatible: s.stt.openaiCompatible

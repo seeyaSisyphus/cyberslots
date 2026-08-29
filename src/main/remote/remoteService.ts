@@ -25,6 +25,7 @@ import type { EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@
 import { ENGINE_LABELS } from '@shared/types';
 import {
   REMOTE_PROTOCOL_VERSION,
+  isRemoteEventVisible,
   isRemoteVisible,
   sanitizeDeviceTrustHours,
   type EngineInfo,
@@ -51,11 +52,12 @@ import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry'
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
 import { ApprovalTracker } from './approvalTracker';
-import { RpcHandler, type RpcCtx } from './rpcHandler';
+import { RpcHandler, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { STTService } from '../stt/STTService';
+import type { TerminalService } from '../terminal/TerminalService';
 const SCOPE = 'remote';
 
 /** 未认证 conn 的 auth 完成期限。 */
@@ -80,8 +82,13 @@ const TURN_ENDED_DELAY_MS = 250;
 /** session.listChanged 防抖。 */
 const LIST_CHANGED_DEBOUNCE_MS = 500;
 /** 流式快照节流：text.delta 攒批后以 append 增量推手机（实时回显）。
- *  600ms 一批把每会话广播频率压到 ~1.7 帧/s，个人 relay 带宽无压力。 */
-const STREAM_FLUSH_MS = 600;
+ *  300ms 一批（~3.3 帧/s，个人 relay 带宽仍无压力）——手机端有 drip 平滑层
+ *  （mobile/src/hooks/useDripText.ts）按 40ms 节拍匀速释放，攒批越短批次间
+ *  的空窗越小，观感越接近连续打字。 */
+const STREAM_FLUSH_MS = 300;
+/** 远程终端输出攒批：PTY 输出是高频小 chunk，逐条推会打穿 per-conn 限速；
+ *  150ms 窗口合并成一条 terminal.data（人眼感知仍近实时）。 */
+const TERMINAL_FLUSH_MS = 150;
 /** 存活超过该时长的连接才算「健康会话」：清退避特例与重连计数。
  *  relay 对坏密钥的拒绝是握手后 close(4003)，open 事件照常触发 ——
  *  若在 open 时清零计数，密钥错误会退化成 2s 级紧循环（实测踩坑）。 */
@@ -117,19 +124,6 @@ interface StreamBuffer {
   timer?: NodeJS.Timeout;
 }
 
-/** 判断文本是否只由 Markdown 围栏碎片组成（裸 ``` / ~~~ 行）。
- *  引擎在工具调用之间常吐出这类噪音；若推进手机流会渲染成空代码块，
- *  并可能让后续正文被错误吞进未闭合代码块。 */
-function isFenceOnlyText(text: string): boolean {
-  const nonEmpty = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (nonEmpty.length === 0) return false;
-  return nonEmpty.every((line) => /^(`{3,}|~{3,})/.test(line));
-}
-
-
 interface ConnState {
   connId: string;
   authed: boolean;
@@ -154,6 +148,8 @@ export interface RemoteServiceDeps {
     opencodeHost?: OpencodeServerHost;
     dshCatalog?: DshCatalogService;
     stt?: STTService;
+    /** 可选：远程终端 PTY 后端（缺省 = terminal.* RPC 回 terminal_unavailable）。 */
+    terminal?: TerminalService;
 }
 
 export class RemoteService {
@@ -207,6 +203,23 @@ export class RemoteService {
    *  流通道只有 turnId + append，边界信号必须在这里重建）。 */
   private streamBuffers = new Map<string, StreamBuffer>();
 
+  /** 远程终端输出攒批（PTY key → 待冲刷 chunk 串 + 路由信息）。断线期入栈即丢
+   *  （ingest 入口查 connected），重连后手机端重新 open/attach 拿 replay 兜底。 */
+  private terminalBuffers = new Map<string, { sessionId: string; terminalId?: string; chunks: string[]; timer?: NodeJS.Timeout }>();
+  /** 手机端附着的桌面终端（PTY key → sessionId）：附着期间的输出才转发手机，
+   *  不附着零带宽零泄露。只读由 rpcHandler 结构性保证（input 只映射 remote: key）。 */
+  private attachedTerminals = new Map<string, string>();
+
+  /** terminal.attach RPC 登记附着（幂等）。 */
+  attachTerminal(sessionId: string, terminalId: string): void {
+    this.attachedTerminals.set(terminalId, sessionId);
+  }
+
+  /** terminal.detach RPC 解除附着（幂等）。 */
+  detachTerminal(terminalId: string): void {
+    this.attachedTerminals.delete(terminalId);
+  }
+
   constructor(
     private readonly deps: RemoteServiceDeps,
     private readonly getMainWindow: () => BrowserWindow | undefined,
@@ -232,7 +245,11 @@ export class RemoteService {
       ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
       ...(deps.race ? { race: deps.race } : {}),
       ...(deps.stt ? { stt: deps.stt } : {}),
+      ...(deps.terminal ? { terminal: deps.terminal } : {}),
     });
+    // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
+    // remote: 前缀过滤后攒批推手机；dispose 时摘除。
+    deps.terminal?.setRemoteTap((id, data) => this.ingestTerminalData(id, data));
     if (deps.stt) {
       deps.stt.setEventCallback((connId, method, params) => {
         if (connId) {
@@ -478,6 +495,8 @@ export class RemoteService {
 
   dispose(): void {
     this.disposed = true;
+    this.deps.terminal?.setRemoteTap(undefined);
+    this.attachedTerminals.clear();
     this.disconnect();
     this.stopKeepalive();
     powerMonitor.off('resume', this.onPowerWake);
@@ -504,6 +523,7 @@ export class RemoteService {
       if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
     }
     this.conns.clear();
+    this.clearTerminalBuffers();
   }
 
   private ensureConn(connId: string): ConnState {
@@ -784,6 +804,52 @@ export class RemoteService {
     this.sendRaw({ v: 1, conn: connId, rpc: { jsonrpc: '2.0', method, params } });
   }
 
+  // -------------------------------------------------------- terminal tap
+
+  /** TerminalService 输出 tap：转发「手机自己的远程终端（remote: 前缀 key）+
+   *  已附着的桌面终端」两类源，150ms 攒批广播 terminal.data。事件载荷带
+   *  sessionId（+ 桌面源带 terminalId），remote: 前缀是服务端内部约定不外泄。 */
+  private ingestTerminalData(id: string, data: string): void {
+    if (this.disposed || !this.enabled() || !this.connected) return;
+    let sessionId: string;
+    let terminalId: string | undefined;
+    if (id.startsWith(REMOTE_TERMINAL_PREFIX)) {
+      sessionId = id.slice(REMOTE_TERMINAL_PREFIX.length);
+    } else {
+      const attached = this.attachedTerminals.get(id);
+      if (!attached) return; // 未附着的桌面 tab 不转发
+      sessionId = attached;
+      terminalId = id;
+    }
+    let buf = this.terminalBuffers.get(id);
+    if (!buf) {
+      buf = { sessionId, ...(terminalId ? { terminalId } : {}), chunks: [] };
+      this.terminalBuffers.set(id, buf);
+    }
+    buf.chunks.push(data);
+    if (buf.timer) return;
+    buf.timer = setTimeout(() => {
+      const cur = this.terminalBuffers.get(id);
+      if (!cur) return;
+      this.terminalBuffers.delete(id);
+      if (cur.chunks.length > 0) {
+        this.push('terminal.data', {
+          sessionId: cur.sessionId,
+          ...(cur.terminalId ? { terminalId: cur.terminalId } : {}),
+          data: cur.chunks.join(''),
+        });
+      }
+    }, TERMINAL_FLUSH_MS);
+  }
+
+  /** 清全部终端攒批（断线/禁用/销毁调用）：断线期输出直接丢，不积压。 */
+  private clearTerminalBuffers(): void {
+    for (const buf of this.terminalBuffers.values()) {
+      if (buf.timer) clearTimeout(buf.timer);
+    }
+    this.terminalBuffers.clear();
+  }
+
   // ------------------------------------------------------- engine event tap
 
   /** engine:event 旁路（SessionManager flushBatch / Browser/Computer 直发点）。
@@ -911,13 +977,13 @@ export class RemoteService {
         break;
       case 'text.delta':
         // 实时回显：仅可见会话、攒批节流推增量（规格 MVP 曾排除，应用户要求补充）。
-        if (meta && isRemoteVisible(meta)) this.noteStreamDelta(env.sessionId, ev.turnId, ev.text);
+        if (meta && isRemoteEventVisible(meta)) this.noteStreamDelta(env.sessionId, ev.turnId, ev.text);
         break;
       case 'thinking.delta':
         // 思考流不单独转发（与正文共用 session.stream 通道会互相污染）；
         // 但要触发一次节流 invalidate，让手机端 refetch 拉到思考卡，执行过程不再长时间静默。
         // 同时思考流是 text 段边界（桌面 foldMessage 同规则收尾上一段）。
-        if (meta && isRemoteVisible(meta)) {
+        if (meta && isRemoteEventVisible(meta)) {
           this.noteStreamDivider(env.sessionId, ev.turnId);
           this.noteActivityInvalidate(env.sessionId);
         }
@@ -926,13 +992,13 @@ export class RemoteService {
         // 执行过程可见性：工具行 → 节流 invalidate（手机端三段式 refetch 拉最新
         // 消息）。此前这些事件被丢弃，长工具链期间手机一片死寂。新工具行同时是
         // text 段边界（同 id 就地刷新不切，见 noteToolDivider）。
-        if (meta && isRemoteVisible(meta)) {
+        if (meta && isRemoteEventVisible(meta)) {
           this.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
           this.noteActivityInvalidate(env.sessionId);
         }
         break;
       case 'plan.update':
-        if (meta && isRemoteVisible(meta)) this.noteActivityInvalidate(env.sessionId);
+        if (meta && isRemoteEventVisible(meta)) this.noteActivityInvalidate(env.sessionId);
         break;
       case 'usage.update':
         // 上下文占用（手机端 ContextRing 数据源）：进 runtime 缓存并推送。
@@ -1108,7 +1174,7 @@ export class RemoteService {
   /** RPC 配置类写动作（setModel/setEffort/setMode/setPlanMode）后刷新推送。 */
   pushRuntimeFor(sessionId: string): void {
     const meta = this.metaOf(sessionId);
-    if (meta && isRemoteVisible(meta)) this.pushRuntime(meta);
+    if (meta && isRemoteEventVisible(meta)) this.pushRuntime(meta);
   }
 
   /** 设备撤销：在线 conn 立即单播 device.revoked 并经 relay 关闭。 */
@@ -1127,8 +1193,9 @@ export class RemoteService {
 
   private noteStreamDelta(sessionId: string, turnId: number, text: string): void {
     if (!text) return;
-      // 工具调用之间的裸 ``` / ~~~ 不是正文，不推进手机流式气泡。
-      if (isFenceOnlyText(text)) return;
+    // 裸 ``` / ~~~ 碎片也必须进流：落盘侧 foldMessage 原样保留它们，流通道若
+    // 丢弃会让手机端 mergeStreamEcho 的前缀对齐永久分叉（段序错位的源头）。
+    // 渲染层的空代码块顾虑由 buildStream 围栏过滤 + MdFenceScope 未闭合检测兜底。
     let buf = this.streamBuffers.get(sessionId);
     if (!buf || buf.turnId !== turnId) {
       // 新回合：冲刷上一回合尾巴后换新缓冲（边界状态随缓冲换代清零）。
@@ -1226,7 +1293,7 @@ export class RemoteService {
       setTimeout(() => {
         this.turnEndedTimers.delete(sessionId);
         const meta = this.metaOf(sessionId);
-        if (meta && isRemoteVisible(meta)) this.push('session.turnEnded', { sessionId, turnId });
+        if (meta && isRemoteEventVisible(meta)) this.push('session.turnEnded', { sessionId, turnId });
       }, TURN_ENDED_DELAY_MS),
     );
   }
@@ -1334,6 +1401,18 @@ export class RemoteService {
       for (const id of [...this.queueMirror.keys()]) {
         if (!alive.has(id)) this.queueMirror.delete(id);
       }
+      // 远程终端 PTY 对账：会话删除后回收 remote:<sessionId> 残留（桌面 tab 的
+      //  uuid key 不受影响）。删除动作也可能来自桌面 — 统一在此兜底。
+      if (this.deps.terminal) {
+        const reclaimed = this.deps.terminal.disposeWhere(
+          (key) => key.startsWith(REMOTE_TERMINAL_PREFIX) && !alive.has(key.slice(REMOTE_TERMINAL_PREFIX.length)),
+        );
+        if (reclaimed.length > 0) log.info(SCOPE, 'remote terminals reclaimed', { count: reclaimed.length });
+      }
+      // 桌面终端附着对账：会话删除或 PTY 已死（shell 退出/桌面关 tab）的附着摘除。
+      for (const [ptyId, sid] of [...this.attachedTerminals]) {
+        if (!alive.has(sid) || !this.deps.terminal?.has(ptyId)) this.attachedTerminals.delete(ptyId);
+      }
       this.push('session.listChanged', { reason: 'metas' });
     }, LIST_CHANGED_DEBOUNCE_MS);
   }
@@ -1389,6 +1468,7 @@ function toSummary(m: SessionMeta): SessionSummary {
     planMode: m.planMode,
     unread: m.unread,
     pinned: m.pinned,
+    locked: m.locked,
     updatedAt: m.updatedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,

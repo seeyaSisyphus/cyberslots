@@ -372,33 +372,48 @@ describe('OmpAdapter system prompt 注入（--append-system-prompt）', () => {
 
 /**
  * 后台作业账本回归锚点（降级嗅探 + 接续收账，omp 17.1.8 exe 内嵌源码实证）——
- * ① tool_call_update.rawOutput.details.async.state='running' → bgAlive+1 并广播
- *   started（按 toolCallId 去重，进度回执重复携带不重复计）；
+ * ① tool_call_update.rawOutput.details.async.state='running' → 记账并广播
+ *   started（按 jobId 幂等，进度回执重复携带不重复计）；
  * ② 收账双起点（自发接续回合开启 / prompt 回合起点）= 完成信号或兜底：清零并广播
  *   timeout 快照（不开 pendingCont；不用 terminated —— 收账时接续回合往往已在跑，
  *   渲染层 terminated 公告文案会对不上）；
- * ③ 全部 turn.ended 发射点带 backgroundPending 快照；④ 引擎（重）启动归零广播 reset。
+ * ③ 回合内在途收账（omp buildJobResult 对被 hub wait/jobs/cancel 消费的终态作业
+ *   acknowledgeDeliveries 抑制注入，接续回合永远不来）：回执 details.async 终态 /
+ *   details.jobs[] / details.cancelled[] 快照命中已跟踪 jobId 即逐笔收账；
+ * ④ 全部 turn.ended 发射点带 backgroundPending 快照；⑤ 引擎（重）启动归零广播 reset。
  */
 describe('OmpAdapter 后台作业账本', () => {
   const bgEvents = (events: EngineEvent[]) => events.filter((e) => e.type === 'background.status');
   /** 引擎侧后台化派发回执（bash autoBackground / task 异步 spawn 共用形态）。 */
-  const dispatchUpdate = (toolCallId: string, state = 'running'): { update: Json } => ({
+  const dispatchUpdate = (toolCallId: string, jobId = 'j1', state = 'running', type = 'bash'): { update: Json } => ({
     update: {
       sessionUpdate: 'tool_call_update',
       toolCallId,
       status: 'completed',
       rawOutput: {
-        content: [{ type: 'text', text: 'Backgrounded as job j1; result will be delivered automatically.' }],
-        details: { async: { state, jobId: 'j1', type: 'bash' } },
+        content: [{ type: 'text', text: `Backgrounded as job ${jobId}; result will be delivered automatically.` }],
+        details: { async: { state, jobId, type } },
+      },
+    },
+  });
+  /** hub wait/jobs 结果快照（omp CoordinationDetails.jobs：JobSnapshot 数组）。 */
+  const hubJobsUpdate = (toolCallId: string, jobs: Array<{ id: string; status: string }>): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'completed',
+      rawOutput: {
+        content: [{ type: 'text', text: '## Completed (1)' }],
+        details: { op: 'wait', jobs: jobs.map((j) => ({ type: 'bash', label: j.id, durationMs: 1, ...j })) },
       },
     },
   });
 
-  it('details.async.state=running → started 广播；同 toolCallId 进度回执去重', async () => {
+  it('details.async.state=running → started 广播；同 jobId 进度回执去重', async () => {
     const { adapter, as, events } = makeAdapter();
-    as.onSessionUpdate(dispatchUpdate('tc-bg1'));
-    as.onSessionUpdate(dispatchUpdate('tc-bg1')); // 进度/终态回执重复携带 details.async
-    as.onSessionUpdate(dispatchUpdate('tc-bg2'));
+    as.onSessionUpdate(dispatchUpdate('tc-bg1', 'j1'));
+    as.onSessionUpdate(dispatchUpdate('tc-bg1', 'j1')); // 进度/终态回执重复携带 details.async
+    as.onSessionUpdate(dispatchUpdate('tc-bg2', 'j2'));
     const bg = bgEvents(events);
     expect(bg).toHaveLength(2);
     expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0 });
@@ -409,12 +424,61 @@ describe('OmpAdapter 后台作业账本', () => {
 
   it('state 非 running（completed）/ 无 details → 不广播', async () => {
     const { adapter, as, events } = makeAdapter();
-    as.onSessionUpdate(dispatchUpdate('tc-bg3', 'completed'));
+    as.onSessionUpdate(dispatchUpdate('tc-bg3', 'j3', 'completed'));
     as.onSessionUpdate({
       update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-bg4', status: 'completed', rawOutput: { content: [] } },
     });
     expect(bgEvents(events)).toHaveLength(0);
     expect(as.bgAlive).toBe(0);
+    await adapter.dispose();
+  });
+
+  it('hub wait/jobs 快照终态 → 回合内收账（omp 抑制注入后不再永久挂「后台任务运行中」）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg9', 'bg_2'));
+    expect(as.bgAlive).toBe(1);
+    // 模型同回合内用 hub wait 收走结果：快照 details.jobs 里 bg_2 已 completed
+    //（omp buildJobResult 随之 acknowledgeDeliveries，接续注入不会再来）。
+    as.onSessionUpdate(hubJobsUpdate('tc-hub1', [{ id: 'bg_2', status: 'completed' }]));
+    expect(as.bgAlive).toBe(0);
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[1]).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('hub 快照仍 running 不收账；未跟踪 jobId 终态不广播', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg10', 'bg_1'));
+    events.length = 0;
+    as.onSessionUpdate(hubJobsUpdate('tc-hub2', [{ id: 'bg_1', status: 'running' }]));
+    as.onSessionUpdate(hubJobsUpdate('tc-hub3', [{ id: 'bg_other', status: 'completed' }]));
+    expect(as.bgAlive).toBe(1);
+    expect(bgEvents(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('task 聚合回执翻终态（details.async completed）→ 收账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg11', 'BraveFox', 'running', 'task'));
+    expect(as.bgAlive).toBe(1);
+    // task fan-out 聚合回执：全 spawn 收齐后 details.async.state 翻 completed
+    //（omp task/index.ts buildAsyncDetails，经原 tool_call 的 onUpdate 转发）。
+    as.onSessionUpdate(dispatchUpdate('tc-bg11', 'BraveFox', 'completed', 'task'));
+    expect(as.bgAlive).toBe(0);
+    expect(bgEvents(events)).toHaveLength(2);
+    expect(bgEvents(events)[1]).toMatchObject({ change: 'timeout', alive: 0 });
+    await adapter.dispose();
+  });
+
+  it('task 型作业不被 hub 快照误收（fan-out 主 spawn 先收不代表整批收齐）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg12', 'AgentA', 'running', 'task'));
+    events.length = 0;
+    // hub 快照里主 spawn 作业已 completed，但聚合台账按批计 1 —— 等①的聚合终态。
+    as.onSessionUpdate(hubJobsUpdate('tc-hub4', [{ id: 'AgentA', status: 'completed' }]));
+    expect(as.bgAlive).toBe(1);
+    expect(bgEvents(events)).toHaveLength(0);
     await adapter.dispose();
   });
 

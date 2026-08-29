@@ -1,0 +1,178 @@
+/**
+ * SessionManager.undoToMessage 回归测试 —— 手机端远程回退「假成功」修复：
+ *
+ * 1. 截断落盘必须 await：undoToMessage 返回（= 远程 RPC 的「回退成功」ack）时，
+ *    磁盘消息文件必须已是截断后内容。旧实现 saveMessages 不 await，手机紧接的
+ *    尾部对账会读到旧列表把已回退消息合并回来。
+ * 2. 写链按会话串行：回退前已发起的渲染层旧列表回写必须先于截断落盘，
+ *    不允许后到覆盖截断结果。
+ * 3. 回退成功必须向渲染层广播 session:messages-truncated：渲染层常驻的
+ *    回退前完整历史否则随下一条消息的防抖落盘覆盖回磁盘（消息复活）。
+ *
+ * 不启动 Electron，直接实例化 SessionManager（tmp userData），同 checkpoint 测试基建。
+ */
+
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { IPC } from '@shared/ipc';
+import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { WebContents } from 'electron';
+import { SessionManager } from './SessionManager';
+
+// vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'sm-undo-'));
+  dirs.push(state.dir);
+});
+
+/** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可（同 checkpoint 测试）。 */
+function makeSM(): SessionManager {
+  return new SessionManager(
+    { get: () => ({ cnyRate: 7.2 }) } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    { entries: () => [], record: () => undefined } as never,
+  );
+}
+
+function metaOf(id: string, engine: EngineId): SessionMeta {
+  return {
+    id,
+    engine,
+    title: id,
+    cwd: '',
+    chatMode: 'chat',
+    modelId: 'deepseek-chat',
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+  } as SessionMeta;
+}
+
+const userMsg = (id: string, turnId: number): UnifiedMessage => ({
+  kind: 'user',
+  id,
+  turnId,
+  text: `text of ${id}`,
+  createdAt: turnId * 100,
+});
+
+const textMsg = (id: string, turnId: number): UnifiedMessage => ({
+  kind: 'text',
+  id,
+  turnId,
+  text: `text of ${id}`,
+  streaming: false,
+  createdAt: turnId * 100 + 1,
+});
+
+function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
+  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+    meta: metaOf(id, engine),
+    adapter: null,
+    adapterLastUsedAt: Date.now(),
+    bgAlive: 0,
+    bgPending: 0,
+  });
+}
+
+function writeMessages(id: string, messages: UnifiedMessage[]): void {
+  mkdirSync(join(state.dir, 'messages'), { recursive: true });
+  writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify(messages), 'utf8');
+}
+
+function stubTarget(): { wc: WebContents; send: ReturnType<typeof vi.fn> } {
+  const send = vi.fn();
+  const wc = { isDestroyed: () => false, send } as unknown as WebContents;
+  return { wc, send };
+}
+
+describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
+  it('返回时磁盘已是截断后内容（saveMessages 已 await）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    const all = [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2), textMsg('a2', 2)];
+    writeMessages('s1', all);
+
+    const removed = await sm.undoToMessage('s1', 'u2');
+
+    expect(removed.text).toBe('text of u2');
+    // 关键回归断言：await 返回后同步读盘必须立即拿到截断结果
+    //（旧实现此处写链尚未落盘，读到的仍是 4 条旧消息）。
+    const onDisk = sm.getMessages('s1');
+    expect(onDisk.map((m) => m.id)).toEqual(['u1', 'a1']);
+    // 文件内容也已截断（不经 getMessages 缓存层直读）。
+    const raw = JSON.parse(readFileSync(join(state.dir, 'messages', 's1.json'), 'utf8')) as UnifiedMessage[];
+    expect(raw.map((m) => m.id)).toEqual(['u1', 'a1']);
+  });
+
+  it('回退前已发起的旧列表回写不得后到覆盖截断结果（写链按会话串行）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    const all = [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2), textMsg('a2', 2)];
+    writeMessages('s1', all);
+
+    // 模拟渲染层防抖定时器恰在回退前触发：旧完整列表回写先进写链。
+    void sm.saveMessages('s1', all);
+    await sm.undoToMessage('s1', 'u2');
+
+    expect(sm.getMessages('s1').map((m) => m.id)).toEqual(['u1', 'a1']);
+  });
+
+  it('回退成功向渲染层广播 session:messages-truncated', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    writeMessages('s1', [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2)]);
+    const { wc, send } = stubTarget();
+    sm.attach(wc);
+
+    await sm.undoToMessage('s1', 'u2');
+
+    expect(send).toHaveBeenCalledWith(IPC.sessionMessagesTruncated, { sessionId: 's1', messageId: 'u2' });
+  });
+
+  it('渲染层目标已销毁时不广播也不影响回退本身', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
+    const send = vi.fn();
+    sm.attach({ isDestroyed: () => true, send } as unknown as WebContents);
+
+    await sm.undoToMessage('s1', 'u2');
+
+    expect(send).not.toHaveBeenCalled();
+    expect(sm.getMessages('s1').map((m) => m.id)).toEqual(['u1']);
+  });
+
+  it('引擎绑定重置：engineSessionId 清空、contextSeed 按截断后历史固化', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    writeMessages('s1', [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2)]);
+    const entry = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    entry.meta.engineSessionId = 'engine-abc';
+
+    await sm.undoToMessage('s1', 'u2');
+
+    expect(entry.meta.engineSessionId).toBeUndefined();
+    expect(typeof entry.meta.contextSeed).toBe('string');
+    expect(entry.meta.contextSeed).toContain('text of u1');
+    expect(entry.meta.contextSeed).not.toContain('text of u2');
+  });
+});

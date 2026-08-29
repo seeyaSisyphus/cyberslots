@@ -94,6 +94,14 @@ export function isRemoteVisible(m: Pick<SessionMeta, 'archived' | 'sidechat' | '
   return !m.archived && !m.sidechat && !m.raceId;
 }
 
+/** 事件推送可见性 = 非归档、非赛马（**放行 sidechat 分支**）。sidechat 不进
+ *  手机会话列表（防幻影条目），但手机 SideChatOverlay 需要它的 stream /
+ *  invalidate / turnEnded / runtime 事件 —— 仅供事件门槛使用，列表投影
+ *  仍用 isRemoteVisible。 */
+export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>): boolean {
+  return !m.archived && !m.raceId;
+}
+
 // ─── relay 信封 ───
 
 /** relay 信封 — relay 只消费 conn/relay，不解读 rpc 业务字段 */
@@ -141,6 +149,8 @@ export interface SessionSummary {
   planMode: boolean;
   unread?: boolean;
   pinned: boolean;
+  /** 锁定对话：锁定时禁止归档，手机端归档入口需据此禁用/提示。 */
+  locked?: boolean;
   updatedAt: number;
   completedAt?: number;
   interrupted?: { at: number };
@@ -164,6 +174,7 @@ export type SafeSessionMeta = Pick<
   | 'updatedAt'
   | 'completedAt'
   | 'pinned'
+    | 'locked'
   | 'unread'
   | 'interrupted'
   | 'capabilities'
@@ -173,6 +184,13 @@ export type SafeSessionMeta = Pick<
   | 'workspaceRoots'
   | 'chained'
 >;
+
+/** sidechat.open 响应：分支 meta 投影 + fork 锚点信息（手机端据此切片种子
+ *  历史、展示分叉缝）。forkSeedCount 为 fork 时从父会话继承的历史条数。 */
+export type SidechatOpenResult = SafeSessionMeta & {
+  forkSeedCount?: number;
+  forkAnchorText?: string;
+};
 
 /** 历史消息中的工具审批预览：剥 previewImage（历史截图体积大且手机回看价值低） */
 export type RemoteBrowserActionPreview = Omit<BrowserActionPreview, 'previewImage'>;
@@ -202,6 +220,13 @@ export interface RemoteWorkspaceEntry {
   id: string;
   name: string;
   folderCount: number;
+}
+
+/** workspace.create 返回 — 只投影名称与目录数；reused=true 表示该目录集合
+ *  已存在同名工作区实体，桌面侧直接复用（不产生重复实体）。 */
+export interface RemoteWorkspaceCreateResult {
+  workspace: RemoteWorkspaceEntry;
+  reused: boolean;
 }
 
 /** fs.browse 条目 — 手机端目录浏览器（只列子目录，不含文件）。 */
@@ -253,11 +278,11 @@ export interface RemoteGitBaseContent {
   status: string;
 }
 
-/** 本会话被 AI 编辑的单个文件（只读投影，不含接受/回退动作）。 */
-
-/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）。 */
+/** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）+ 被忽略
+ *  路径清单（文件树置灰）。ignored 目录整条折叠、叶子文件逐条（桌面同源）。 */
 export interface RemoteGitStatusResult {
   status: Record<string, string>;
+  ignored: string[];
   truncated?: boolean;
 }
 
@@ -496,6 +521,22 @@ export interface RemoteQueuedItem {
   imageCount?: number;
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
+}
+
+// ─── 远程终端 ───
+
+/** terminal.open 返回：replay = 既有 PTY 的原始输出回放（新建 PTY 时为空串），
+ *  手机端 xterm 据此重建滚动历史。事件流走 terminal.data（{ sessionId, data, terminalId? }：
+ *  terminalId 存在 = 桌面 tab 只读附着源的输出，缺省 = 手机自己的 remote 终端）。 */
+export interface RemoteTerminalOpenResult {
+  replay: string;
+}
+
+/** terminal.list 返回的桌面终端条目（手机端只读查看候选；id = 桌面 PTY key，
+ *  attach/detach 回传用）。 */
+export interface RemoteTerminalEntry {
+  id: string;
+  cwd: string;
 }
 
 export interface PublicSettings {
