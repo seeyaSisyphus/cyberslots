@@ -1,0 +1,753 @@
+/**
+ * SideChatOverlay — 分支对话全屏覆盖层（桌面 SideChatPanel 的移动端对等物）。
+ *
+ * - 打开：SessionPage 标题菜单「分支对话」→ sidechat.open（服务端幂等：同父
+ *   已有活分支直接复用并返回）；分支会话永不进首页列表，事件按 id 分键推送；
+ * - 消息区：分支历史 = fork 时全量复制父会话 + 分支内新消息；种子历史仅作
+ *   上下文，UI 只渲染 forkSeedCount 之后的新消息，向上分页也止于种子边界；
+ * - 迷你 composer：textarea + 图片附件 + 发送/停止 + 模型/思考深度切换
+ *   （无语音/斜线/排队 —— session.enqueue 未对分支放行，busy 时发送钮变停止钮）；
+ * - 返回钮只关覆盖层（分支保留，下次打开幂等复用）；删除钮 sidechat.close
+ *   阅后即焚；打开期间借 session.listChanged 探活，4004 = 桌面侧已删即关层。
+ *
+ * 进出场：TerminalOverlay 同款 sheet-dock 动画，但状态机内置 —— requestClose
+ * 只播离场，动画播完（mounted=false）才回调 onClose 让父级真正卸载。
+ */
+
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { GitFork, Image as ImageIcon, Trash2 } from 'lucide-react';
+
+import type { RemoteMessage, RemoteUserAttachment, SidechatOpenResult } from '../rpc/protocol';
+import { RpcError } from '../rpc/client';
+import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } from '../store/remoteStore';
+import { MessageBubble } from './MessageBubble';
+import { Lightbox } from './Lightbox';
+import { BrandSpinner } from './BrandSpinner';
+import { EffortPicker, ModelPicker } from './SessionToolbar';
+import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
+import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from './turnFold';
+import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useDripText } from '../hooks/useDripText';
+import { useT, useI18nStore } from '../i18n';
+import { haptics } from '../services/haptics';
+import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs } from '../services/images';
+import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemKey, type MessageWindow } from '../pages/messageWindow';
+
+/** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
+const REFETCH_DELAYS = [300, 1200, 4000];
+/** 尾部刷新窗口（分支消息量小，与 SessionPage 同值即可）。 */
+const REFRESH_TAIL = 140;
+/** 历史前插分页大小。 */
+const OLDER_CHUNK = 150;
+
+/** 触屏设备不拦截 Enter（虚拟键盘无 Shift，换行只能靠 Enter；同 SessionPage）。 */
+const TOUCH = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+
+/** 是否还有更早内容可加载（止于种子边界：fork 前的父会话历史不翻页）。 */
+function hasOlderBeyondSeed(w: MessageWindow, seed: number): boolean {
+  return w.start > seed || (w.gap != null && w.gap.end > seed);
+}
+
+export default function SideChatOverlay({
+  branch,
+  onClose,
+  onToast,
+}: {
+  branch: SidechatOpenResult;
+  onClose: () => void;
+  onToast?: (msg: string) => void;
+}): JSX.Element | null {
+  const t = useT();
+  const isZh = useI18nStore((s) => s.locale) === 'zh';
+  const sessionId = branch.id;
+  /** fork 时从父会话继承的历史条数：仅作上下文，渲染与分页都止于该边界。 */
+  const seed = branch.forkSeedCount ?? 0;
+  const toast = useCallback(
+    (msg: string): void => {
+      if (onToast) onToast(msg);
+      else useRemoteStore.getState().showToast(msg);
+    },
+    [onToast],
+  );
+
+  // ── 进出场状态机（内置）：离场播 sheet-dock-out 后才真正卸载。 ──
+  const [open, setOpen] = useState(true);
+  const { mounted, leaving } = useEnterLeave(open, 220);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    if (!mounted) onCloseRef.current();
+  }, [mounted]);
+  const requestClose = useCallback((): void => setOpen(false), []);
+  useBackIntercept(open, requestClose, { modal: 'sidechat' });
+
+  // ── 数据订阅（store 天然按 id 分键，分支 id 对列表外无副作用）──
+  const stream = useRemoteStore((s) => s.streamBySession[sessionId]);
+  const dispatching = useRemoteStore((s) => !!s.dispatching[sessionId]);
+  const invalidated = useRemoteStore((s) => s.messagesInvalidated[sessionId] ?? 0);
+  const runtime = useRemoteStore((s) => s.runtimeBySession[sessionId]);
+  const setRuntime = useRemoteStore((s) => s.setRuntime);
+
+  /** 已加载消息窗口（全局下标标定；种子历史可能部分在窗内，渲染时切片）。 */
+  const [msgWindow, setMsgWindow] = useState<MessageWindow>(() => emptyWindow(sessionId));
+  const windowRef = useRef<MessageWindow>(msgWindow);
+  windowRef.current = msgWindow;
+  const messages = msgWindow.items;
+  /** 首次尾部拉取完成：区分「加载中」与「空分支」。 */
+  const [tailLoaded, setTailLoaded] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
+  /** 乐观回显：发送成功即上屏，refetch 拉到同 id / 同文本后撤下。 */
+  const [pending, setPending] = useState<RemoteMessage[]>([]);
+  const [sending, setSending] = useState(false);
+  /** 分支回合在跑：发送成功置位，session.turnEnded 复位；打开即进行中的回合
+   *  取 sidechat.open 返回的 meta 状态兜底。 */
+  const [running, setRunning] = useState(
+    () => branch.status === 'starting' || branch.status === 'running' || branch.status === 'awaiting',
+  );
+  const [stopping, setStopping] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [input, setInput] = useState('');
+  // 图片附件草稿按分支 id 存 store（切出/重开覆盖层不丢；同 SessionPage 机制）。
+  const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
+  const setDraftImages = useRemoteStore((s) => s.setDraftImages);
+  const images = draftImages ?? [];
+  const setImages = useCallback(
+    (update: Parameters<typeof setDraftImages>[1]): void => {
+      setDraftImages(sessionId, update);
+    },
+    [sessionId, setDraftImages],
+  );
+  /** 乐观气泡的本机图片预览（object URL，按 messageId 键控，同 SessionPage）。 */
+  const [previews, setPreviews] = useState<Record<string, string[]>>({});
+  /** 历史用户消息图片 data URL（session.getUserImages 拉取，按 messageId 缓存）。 */
+  const [userImages, setUserImages] = useState<Record<string, string[]>>(() => getCachedUserImages(sessionId) ?? {});
+  const userImageFetchingRef = useRef<Set<string>>(new Set());
+  const userImageMissedRef = useRef<Set<string>>(new Set());
+  /** 输入框缩略图点击后的全屏预览。 */
+  const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const listRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  /** 前插滚动补偿：插入前的 scrollHeight/scrollTop（简易版锚点）。 */
+  const prependCompRef = useRef<{ height: number; top: number } | null>(null);
+
+  const busy = sending || running || dispatching;
+
+  // ── 挂载：清该分支 id 的 stream/dispatching 残留（上次打开期间的回合收尾推送
+  //    可能在后台/断线窗口丢失，只清这一个 id），再拉尾部窗口 + runtime。 ──
+  useEffect(() => {
+    const st = useRemoteStore.getState();
+    const d = { ...st.dispatching };
+    const s = { ...st.streamBySession };
+    delete d[sessionId];
+    delete s[sessionId];
+    useRemoteStore.setState({ dispatching: d, streamBySession: s });
+    let alive = true;
+    void loadTailWindow(sessionId, REFRESH_TAIL)
+      .then((r) => {
+        if (!alive) return;
+        setMsgWindow((cur) => mergeTailWindow(cur, r.total, r.items));
+        setTailLoaded(true);
+      })
+      .catch(() => undefined);
+    void loadRuntime(sessionId)
+      .then((v) => {
+        if (alive) setRuntime(sessionId, v);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, setRuntime]);
+
+  /** 尾部刷新（invalidate/发送对账共用）：合并保留已前插历史，顺带对账乐观气泡。 */
+  const refetch = useCallback(
+    async (expectId?: string): Promise<boolean> => {
+      try {
+        const r = await loadTailWindow(sessionId, REFRESH_TAIL);
+        setMsgWindow((cur) => mergeTailWindow(cur, r.total, r.items));
+        setTailLoaded(true);
+        if (expectId && r.items.some((m) => m.id === expectId)) {
+          setPending((p) => p.filter((x) => x.id !== expectId));
+          return true;
+        }
+        // 兜底：按文本+时间窗对账，防止双气泡。
+        setPending((p) =>
+          p.filter((x) => {
+            if (x.kind !== 'user') return true;
+            return !r.items.some((m) => m.kind === 'user' && m.text === x.text && m.createdAt >= x.createdAt - 60_000);
+          }),
+        );
+        return expectId == null;
+      } catch {
+        return false;
+      }
+    },
+    [sessionId],
+  );
+
+  // 三段式：invalidate 计数变化 → 300/1200/4000ms 各试一次（同 SessionPage）。
+  useEffect(() => {
+    if (invalidated === 0) return;
+    let alive = true;
+    const run = async (): Promise<void> => {
+      for (const delay of REFETCH_DELAYS) {
+        await new Promise((r) => setTimeout(r, delay));
+        if (!alive) return;
+        if (await refetch()) return;
+      }
+    };
+    void run();
+    return () => {
+      alive = false;
+    };
+  }, [invalidated, refetch]);
+
+  // ── 事件：turnEnded 复位进行态；listChanged 探活（分支被桌面删/重启孤儿清理
+  //    时 getMeta 4004 → toast + 关层）。 ──
+  useEffect(() => {
+    const off = client.onEvent((method, params) => {
+      if (method === 'session.turnEnded') {
+        const p = (params ?? {}) as { sessionId?: string };
+        if (p.sessionId !== sessionId) return;
+        setRunning(false);
+        setSending(false);
+        return;
+      }
+      if (method === 'session.listChanged') {
+        void client.call('session.getMeta', { sessionId }, 10_000).catch((err: unknown) => {
+          if (err instanceof RpcError && err.code === 4004) {
+            toast(t('sidechatDeleted'));
+            requestClose();
+          }
+        });
+      }
+    });
+    return off;
+  }, [sessionId, toast, t, requestClose]);
+
+  /** 向上翻页：有窗口内部缺口先回填，否则补窗口紧上方一页（不下探种子历史）。 */
+  const loadOlder = useCallback(async (): Promise<void> => {
+    const snap = windowRef.current;
+    if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderBeyondSeed(snap, seed)) return;
+    const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
+    const fetchStart = gap ? Math.max(gap.start, gap.end - OLDER_CHUNK) : Math.max(seed, snap.start - OLDER_CHUNK);
+    const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
+    if (limit <= 0) return;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const r = await client.call<{ total: number; items: RemoteMessage[] }>(
+        'session.getMessages',
+        { sessionId, offset: fetchStart, limit },
+        30_000,
+      );
+      // 总数变了（流式新增）/ 窗口形状被尾部刷新改过：丢弃本批，等 invalidate 收口。
+      const cur = windowRef.current;
+      if (
+        r.items.length === 0 ||
+        r.total !== snap.total ||
+        cur.sessionId !== sessionId ||
+        cur.start !== snap.start ||
+        cur.total !== snap.total ||
+        (cur.gap?.start ?? -1) !== (snap.gap?.start ?? -1) ||
+        (cur.gap?.end ?? -1) !== (snap.gap?.end ?? -1)
+      ) {
+        return;
+      }
+      const el = listRef.current;
+      if (el && !stickToBottomRef.current) prependCompRef.current = { height: el.scrollHeight, top: el.scrollTop };
+      setMsgWindow((w) => (gap ? mergeGapWindow(w, fetchStart, r.items, r.total) : mergeOlderWindow(w, fetchStart, r.items, r.total)));
+    } catch {
+      /* 静默：滚到顶/点击可再触发 */
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [sessionId, seed]);
+
+  // 前插后保持视口位置（scrollHeight 差补偿）；贴底态则始终钉底。
+  useLayoutEffect(() => {
+    const comp = prependCompRef.current;
+    prependCompRef.current = null;
+    const el = listRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    else if (comp) el.scrollTop = el.scrollHeight - comp.height + comp.top;
+  }, [messages]);
+
+  // ResizeObserver 追高（同 SessionPage）：贴底期间内容/视口变化逐帧贴底。
+  useEffect(() => {
+    const el = listRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    const ro = new ResizeObserver(() => {
+      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(content);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const onListScroll = (): void => {
+    const el = listRef.current;
+    if (!el) return;
+    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (el.scrollTop < 80) void loadOlder();
+  };
+
+  // ── 发送 / 停止（迷你 doSend：图片走 session.send attachments；4009 busy 只提示不转队列）──
+  /** 发送后的对账阶梯：拉到 messageId 即停（乐观气泡被真实消息顶替）。 */
+  const refetchLadder = useCallback(
+    async (expectId: string): Promise<void> => {
+      for (const delay of [600, 1500, 3000, 6000, 10_000]) {
+        await new Promise((r) => setTimeout(r, delay));
+        if (await refetch(expectId)) return;
+      }
+    },
+    [refetch],
+  );
+
+  const doSend = async (text: string, imgs?: LocalImage[]): Promise<void> => {
+    // nonce 一次一换：连续发送同文本不命中服务端 120s 去重（同 SessionPage）。
+    const nonce = crypto.randomUUID();
+    setSending(true);
+    const localId = `pending-${nonce}`;
+    const attachments: RemoteUserAttachment[] | undefined = imgs?.length
+      ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
+      : undefined;
+    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined }]);
+    if (imgs?.length) setPreviews((pv) => ({ ...pv, [localId]: imgs.map((im) => im.previewUrl) }));
+    try {
+      const r = await client.call<{ accepted: true; messageId?: string }>(
+        'session.send',
+        { sessionId, text, nonce, ...(attachments ? { attachments } : {}) },
+        sendTimeoutMs(attachments),
+      );
+      const expectId = r.messageId ?? localId;
+      if (expectId !== localId) {
+        setPending((p) => p.map((x) => (x.id === localId ? { ...x, id: expectId } : x)));
+        setPreviews((pv) => {
+          if (!(localId in pv)) return pv;
+          const next = { ...pv, [expectId]: pv[localId] };
+          delete next[localId];
+          return next;
+        });
+      }
+      setRunning(true);
+      void refetchLadder(expectId);
+    } catch (err) {
+      setPending((p) => p.filter((x) => x.id !== localId)); // 失败撤下气泡
+      setPreviews((pv) => {
+        if (!(localId in pv)) return pv;
+        const next = { ...pv };
+        delete next[localId];
+        return next;
+      });
+      setInput(text); // 失败恢复输入框与图片，不丢用户内容
+      if (imgs?.length) setImages(imgs);
+      const code = err instanceof RpcError ? err.code : 0;
+      // busy（4009）不转排队（session.enqueue 未对分支放行），只提示。
+      if (code === 4009) toast(isZh ? 'Sidechat 执行中，请稍候' : 'Sidechat is busy');
+      else if (code === 4003) toast(isZh ? '会话已关闭' : 'Session closed');
+      else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) {
+        toast(isZh ? '图片过大或格式不支持' : 'Image too large or unsupported');
+      } else toast(isZh ? '发送失败，请重试' : 'Send failed, please retry');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const send = async (): Promise<void> => {
+    const text = input.trim();
+    if (!text || busy) return;
+    if (images.some((im) => !im.dataBase64)) {
+      toast(isZh ? '图片处理中，请稍候' : 'Processing images…');
+      return;
+    }
+    haptics.impact('light');
+    const imgs = images;
+    setInput('');
+    setImages([]);
+    await doSend(text, imgs);
+  };
+
+  const stopTurn = async (): Promise<void> => {
+    if (stopping || sending || !busy) return;
+    setStopping(true);
+    try {
+      await client.call('session.cancel', { sessionId }, 30_000);
+      toast(t('stopped'));
+    } catch {
+      toast(t('failed'));
+    } finally {
+      setStopping(false);
+    }
+  };
+
+  // ── 删除分支（阅后即焚；纯按钮确认，沿用移动端 window.confirm 惯例）──
+  const onDelete = async (): Promise<void> => {
+    if (deleting) return;
+    if (!window.confirm(t('sidechatDeleteConfirm'))) return;
+    haptics.impact('medium');
+    setDeleting(true);
+    try {
+      await client.call('sidechat.close', { sessionId }, 30_000);
+      toast(t('sidechatDeleted'));
+      requestClose();
+    } catch {
+      toast(t('failed'));
+      setDeleting(false);
+    }
+  };
+
+  const handleCopy = useCallback(
+    (text: string): void => {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => toast(t('copied')))
+        .catch(() => toast(t('copyFailed')));
+    },
+    [toast, t],
+  );
+
+  // ── 展示列表构建（同 SessionPage 管线）：种子历史切片 → 流式回显按落盘段
+  //    原位对齐 → 未对账乐观气泡 → 相邻过程块归组 + 已结束回合折叠。 ──
+  const seedOffset = Math.max(0, seed - msgWindow.start);
+  const visibleBase = useMemo(() => (seedOffset > 0 ? messages.slice(seedOffset) : messages), [messages, seedOffset]);
+  const streamStartRef = useRef<{ turnId: number; at: number }>({ turnId: -1, at: 0 });
+  // drip 平滑：session.stream ~300ms 攒批到达，按 40ms 节拍匀速释放成打字机。
+  // ended（回合收尾）：立即定格全量，live 气泡留到落盘 refetch 前缀覆盖后自然让位。
+  const streamText = useDripText(stream?.text ?? '', !!stream && !stream.ended);
+  let streamForMerge: { turnId: number; text: string } | null = null;
+  if (stream && streamText.trim()) {
+    if (streamStartRef.current.turnId !== stream.turnId) {
+      streamStartRef.current = { turnId: stream.turnId, at: Date.now() };
+    }
+    streamForMerge = { turnId: stream.turnId, text: streamText };
+  }
+  const echo = useMemo(
+    () => mergeStreamEcho(visibleBase, streamForMerge, streamStartRef.current.at),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [visibleBase, streamForMerge],
+  );
+  const shown = useMemo(
+    () => [...echo.base, ...pending.filter((p) => !echo.base.some((m) => m.id === p.id)), ...(echo.live ? [echo.live] : [])],
+    [echo, pending],
+  );
+
+  /** 拉取历史用户消息图片（懒加载 + 内存缓存，同 SessionPage）：分支重开后
+   *  投影只回传 imageCount，按 messageId 批量取 data URL 供缩略图/灯箱。 */
+  const loadUserImages = useCallback(
+    async (ids: string[]): Promise<void> => {
+      const missing = ids
+        .filter((id) => !userImages[id]?.length && !previews[id]?.length && !userImageFetchingRef.current.has(id) && !userImageMissedRef.current.has(id));
+      if (missing.length === 0) return;
+      for (const id of missing) userImageFetchingRef.current.add(id);
+      try {
+        const result = await client.call<Record<string, string[]>>('session.getUserImages', { sessionId, messageIds: missing }, 45_000);
+        const next: Record<string, string[]> = {};
+        for (const [id, urls] of Object.entries(result)) {
+          if (urls?.length) next[id] = urls;
+        }
+        if (Object.keys(next).length > 0) {
+          cacheUserImages(sessionId, next);
+          setUserImages((prev) => ({ ...prev, ...next }));
+        }
+        for (const id of missing) {
+          if (!next[id]) userImageMissedRef.current.add(id);
+        }
+      } catch {
+        // 老桌面没有该 RPC / 网络失败：保留 📷 计数徽标，不阻塞消息展示。
+      } finally {
+        for (const id of missing) userImageFetchingRef.current.delete(id);
+      }
+    },
+    [sessionId, previews, userImages],
+  );
+
+  // 历史用户消息图片懒加载：只对「有 imageCount 且还没有本地预览/缓存」的消息请求。
+  const missingUserImageIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const m of shown) {
+      if (m.kind === 'user' && m.imageCount && !previews[m.id]?.length && !userImages[m.id]?.length) ids.push(m.id);
+    }
+    return ids;
+  }, [shown, previews, userImages]);
+  useEffect(() => {
+    if (missingUserImageIds.length === 0) return;
+    void loadUserImages(missingUserImageIds);
+  }, [missingUserImageIds, loadUserImages]);
+  const items = useMemo(
+    () => foldFinishedTurns(buildStream(shown), shown),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [shown],
+  );
+  const turnTexts = useTurnTexts(messages);
+
+  if (!mounted) return null;
+
+  const renderItemNode = (it: RenderItem): JSX.Element => {
+    if (it.type === 'worked') {
+      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItem} />;
+    }
+    return renderItem(it);
+  };
+  const renderItem = (it: StreamItem): JSX.Element => {
+    if (it.type === 'tools') return <ActivityGroup group={it} />;
+    const m = it.msg;
+    if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
+    if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;
+    if (m.kind === 'turn_end') {
+      return (
+        <TurnStats
+          msg={m}
+          turnTexts={turnTexts.get(m.turnId) ?? []}
+          sessionEngine={branch.engine}
+          sessionModelId={branch.modelId}
+          onToast={toast}
+        />
+      );
+    }
+    // 审批/提问应答链路未对手机分支开放（分支只读护栏），记录行不在此渲染。
+    if (m.kind === 'permission' || m.kind === 'ask_user') return <></>;
+    return (
+      <MessageBubble
+        msg={m}
+        onCopyUserPrompt={handleCopy}
+        busy={busy}
+        previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
+      />
+    );
+  };
+
+  const workingRow = (
+    <div className="flex items-center gap-1.5 text-[13px]">
+      <BrandSpinner size={14} />
+      <span className="activity-text font-medium" data-text={sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}>
+        {sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}
+      </span>
+    </div>
+  );
+
+  return (
+    <div
+      className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+      style={{ background: 'var(--bg)' }}
+    >
+      {/* 头部：高通透毛玻璃、零分割线（移动端一体化规范） */}
+      <div
+        className="relative z-10 flex shrink-0 items-center gap-2 px-3.5 py-2.5"
+        style={{
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(20px)',
+          WebkitBackdropFilter: 'blur(20px)',
+        }}
+      >
+        {/* 返回：仅关覆盖层，分支保留（下次打开幂等复用） */}
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            requestClose();
+          }}
+          aria-label={t('navBack')}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+        >
+          <Ic name="chevL" size={18} />
+        </button>
+        <div className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate text-[14px] font-medium leading-tight">{t('sidechatTitle')}</span>
+          {!!branch.forkAnchorText && (
+            <span className="truncate text-[11px] leading-tight" style={{ color: 'var(--ink-faint)' }}>
+              {branch.forkAnchorText}
+            </span>
+          )}
+        </div>
+        {/* 删除分支（阅后即焚；主对话不受影响） */}
+        <button
+          onClick={() => void onDelete()}
+          disabled={deleting}
+          aria-label={t('sidechatDelete')}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-err"
+        >
+          {deleting ? <BrandSpinner size={14} /> : <Trash2 size={16} />}
+        </button>
+      </div>
+
+      {/* 消息区（min-h-0：flex 子项收缩到剩余高度；overscroll 由 session-scroll 管控） */}
+      <div className="relative min-h-0 min-w-0 w-full flex-1">
+        <div ref={listRef} onScroll={onListScroll} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
+          <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
+            {tailLoaded && hasOlderBeyondSeed(msgWindow, seed) && (
+              <div className="flex justify-center py-1">
+                {/* 点击 + 上滑双通道（同 SessionPage）：首屏不满一屏时点击是唯一入口。 */}
+                <button
+                  onClick={() => void loadOlder()}
+                  disabled={loadingOlder}
+                  className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
+                  style={{
+                    color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
+                    background: 'var(--bg-panel)',
+                    border: '1px solid var(--line)',
+                  }}
+                >
+                  {loadingOlder ? (
+                    <>
+                      <BrandSpinner size={11} /> {t('loadingOlder')}
+                    </>
+                  ) : (
+                    <span>↑ {t('loadOlderMessages')}</span>
+                  )}
+                </button>
+              </div>
+            )}
+            {items.length === 0 ? (
+              !tailLoaded ? (
+                <div className="flex flex-col items-center justify-center gap-2 py-8 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                  <BrandSpinner size={32} />
+                  <span>{t('loading')}</span>
+                </div>
+              ) : busy ? (
+                <div className="flex justify-center py-10">{workingRow}</div>
+              ) : (
+                /* 空分支：分叉缝提示（同桌面 ForkSeam 文案语义） */
+                <div className="flex flex-col items-center justify-center gap-2 px-8 py-10 text-center">
+                  <GitFork size={18} className="rotate-180" style={{ color: 'var(--ink-faint)' }} />
+                  <span className="text-[12px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                    {t('sidechatEmpty')}
+                  </span>
+                  <span className="text-[11px]" style={{ color: 'var(--ink-faint)', opacity: 0.7 }}>
+                    {t('sidechatEphemeral')}
+                  </span>
+                </div>
+              )
+            ) : (
+              <div className="view-enter space-y-2">
+                {items.map((it) => {
+                  const key = renderItemKey(it);
+                  return (
+                    <div key={key} data-item-key={key}>
+                      {renderItemNode(it)}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {/* 回合进行中指示：流尾已有可见活动则静默，防同词重复（同 SessionPage）。 */}
+            {tailLoaded && items.length > 0 && busy && !hasVisibleActivity(shown) && workingRow}
+          </div>
+        </div>
+      </div>
+
+      {/* 迷你 composer（无语音/斜线/排队）：与 SessionPage 输入区同构 ——
+          一张圆角卡片，无边框输入框 + 底部控件行融为一体；图片附件条同 SessionPage。 */}
+      <div className="shrink-0 px-3.5 pb-3 pt-1">
+        {images.length > 0 && (
+          <div className="view-enter mb-1.5 flex gap-1.5 overflow-x-auto py-0.5">
+            {images.map((im) => (
+              <div key={im.previewUrl} className="relative shrink-0">
+                <img
+                  src={im.previewUrl}
+                  alt=""
+                  onClick={() => setPreviewImage(im.previewUrl)}
+                  className="h-14 w-14 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+                  style={{ border: '1px solid var(--line)' }}
+                />
+                <button
+                  onClick={() => {
+                    URL.revokeObjectURL(im.previewUrl);
+                    setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
+                  }}
+                  className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
+                  style={{ background: 'var(--err)' }}
+                >
+                  ✕
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+        <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+        {/* 隐藏的相册选择入口（同 SessionPage）：type=file accept=image/* 唤起系统相册 */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          multiple
+          className="hidden"
+          onChange={(e) => {
+            addImageFiles(e.target.files, images, setImages, toast);
+            e.target.value = ''; // 允许连续选择同一张
+          }}
+        />
+        <div
+          className="rounded-2xl shadow-sm transition"
+          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+        >
+          <textarea
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
+                e.preventDefault();
+                void send();
+              }
+            }}
+            enterKeyHint={TOUCH ? 'enter' : 'send'}
+            rows={Math.max(2, Math.min(6, input.split('\n').length))}
+            placeholder={t('sidechatPlaceholder')}
+            className="max-h-44 min-h-[56px] w-full resize-none bg-transparent px-3 pb-1 pt-1.5 text-[13px] outline-none"
+            style={{ color: 'var(--ink)' }}
+          />
+          {/* 控件行：图片/模型/思考深度靠左，发送/停止钮靠右 */}
+          <div className="flex items-center gap-1.5 px-2 pb-2">
+            <button
+              onClick={() => {
+                haptics.impact('light');
+                fileInputRef.current?.click();
+              }}
+              aria-label={t('addImage')}
+              className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 active:bg-bg-hover"
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              <ImageIcon size={17} />
+            </button>
+            <div className="flex min-w-0 flex-1 items-center gap-0.5">
+              {runtime && (
+                <>
+                  <ModelPicker sessionId={sessionId} runtime={runtime} onToast={toast} />
+                  <EffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} />
+                </>
+              )}
+            </div>
+            {busy ? (
+              <button
+                onClick={() => void stopTurn()}
+                disabled={stopping || sending}
+                aria-label={t('stopTurn')}
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
+                style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping || sending ? 0.8 : 1 }}
+              >
+                {stopping ? <BrandSpinner size={14} /> : <Ic name="stop" size={13} />}
+              </button>
+            ) : (
+              <button
+                onClick={() => void send()}
+                disabled={!input.trim() || sending}
+                aria-label={t('send')}
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
+                style={{ background: 'var(--accent)', opacity: !input.trim() ? 0.3 : 1 }}
+              >
+                <Ic name="send" size={15} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

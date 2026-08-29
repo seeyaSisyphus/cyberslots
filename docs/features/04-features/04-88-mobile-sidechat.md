@@ -1,0 +1,104 @@
+# 4.88 手机端 sidechat（分支对话）支持 · 独立只读分支 · 跨端协议通道 · 全屏覆层与参数独立配置
+
+> 2026-08-29 落地 · 手机端（PWA `mobile/`）完整支持 sidechat 分支对话功能：**① 跨端协议与只读护栏**（新建 `src/shared/sidechat.ts` 共享 `SIDECHAT_GUARD`；`rpcHandler.ts` 放宽 9 项基础会话 RPC 守卫放行 sidechat，新增 `sidechat.open` / `sidechat.close` RPC；`session.send` 自动为 Kimi / Opencode 分支前置只读指令，Codex 分支自动开启 Plan 模式硬隔离）；**② 事件推送放行与首页列表防污染**（`remoteService.ts` 引入 `isRemoteEventVisible` 放行 `stream`/`invalidate`/`turnEnded`/`runtime` 等实时事件，保持 `session.list` 与 `session.updated` 过滤防首页列表出现幻影条目）；**③ 移动端全屏覆盖层 SideChatOverlay**（`mobile/src/components/SideChatOverlay.tsx`，进出场动效 + 种子历史边界切片 + 迷你 Composer + 独立模型选择与思考深度切换 + 探活与优雅关闭）；**④ 会话页顶栏入口与国际化**（`SessionPage.tsx` 顶栏增加 `GitFork` 分支入口，补齐中英文多语言文案）。功能设计补齐与跨端能力同构（与 §4.08、§4.53 同源）。
+
+## 背景与设计决策
+
+桌面端 sidechat 是挂载在 RightDock 标签栏的只读分支会话（底层为带 `sidechat: true` 标记的 fork 会话，具备独立模型/思考深度/上下文历史）。此前远程控制子系统出于「手机端只管理主会话」的初版假设，在共享层 `isRemoteVisible()` 和主进程 `requireRemoteSession()` 中对所有 `sidechat: true` 会话一律按「不存在」拦截，导致移动端完全无法查看或发起分支讨论。
+
+当用户在移动端长会话中需要针对局部代码或方案进行临时推演、不希望污染主会话上下文时，缺乏分支入口。
+
+经系统设计评审，确定落地原则：
+1. **服务端幂等同父单分支**：`sidechat.open { parentId }` 服务端自动检索已存在的活分支，有则直接复用、无则自动 fork，保证每主会话在移动端维持单一分支动线；
+2. **严格只读硬隔离**：Codex 分支自动激活 Plan 模式沙箱；Kimi / Opencode 分支在发送时主进程自动注入 `SIDECHAT_GUARD`（用户气泡与桌面端一致不显露护栏原文）；
+3. **首页列表防污染**：实时流式与执行事件对 sidechat 放行，但会话列表与摘要投影严格排除 sidechat，防止手机首页出现幻影会话；
+4. **全屏沉浸式覆盖层**：移动端采用 `SideChatOverlay` 全屏浮层（见 `TerminalOverlay` 模式），只展示 fork 种子边界之后的新增对话，且允许独立切换分支模型与思考深度。
+
+---
+
+## 落地细节
+
+### ① 共享只读护栏与协议扩展（`src/shared/sidechat.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`）
+
+- **抽离共享护栏**（`src/shared/sidechat.ts`）：
+  将只读指令常量 `SIDECHAT_GUARD` 从桌面 `SideChatPanel.tsx` 提升至共享层，并提供 `sidechatNeedsGuard(engine)` 判定函数：
+  ```ts
+  export const SIDECHAT_GUARD =
+    '【只读分支指令】你当前处于临时只读分支（sidechat），你的任务是回答用户问题、分析代码或提供建议。请注意：严禁调用任何写入、修改、删除文件或执行命令的工具，只允许调用只读工具（如 read/grep/glob 等）或纯文本回答。';
+
+  export function sidechatNeedsGuard(engine: string): boolean {
+    return engine === 'kimi' || engine === 'opencode';
+  }
+  ```
+- **放宽事件可见性**（`src/shared/remote.ts`）：
+  新增 `isRemoteEventVisible(m)` 判定（`!m.archived && !m.raceId`，放行 `sidechat`），与主列表可见性 `isRemoteVisible` 解耦；新增 `SidechatOpenResult` 类型。
+
+### ② 主进程 RPC 通道与服务层改造（`src/main/remote/rpcHandler.ts` / `src/main/remote/remoteService.ts`）
+
+- **守卫放宽**（`rpcHandler.ts`）：
+  新增 `requireRemoteSessionOrSidechat` 守卫函数，替换 `sessionGetMeta`、`sessionGetMessages`、`sessionGetMessagesTail`、`sessionGetRuntime`、`sessionSend`、`sessionCancel`、`sessionWarmUp`、`sessionSetModel`、`sessionSetEffort` 九个方法的入口检查，使 sidechat 分支可正常调用上述基础会话能力。
+- **新增分支专用 RPC**：
+  - `sidechat.open { parentId }`：
+    1. 查活：`sessions.list().find(s => s.sidechat && s.parentId === parentId)` 命中直接返回；
+    2. 新建：调用 `sessions.fork(parentId, { sidechat: true })` 生成分支；
+    3. 隔离：引擎为 Codex 时自动调用 `sessions.setPlanMode(branchId, true)`；
+    4. 默认档：套用 `settings.engineDefaults[engine].effort`；
+    5. 预热：执行 `warmUp` + `hydrateThinkingCatalog` 并主动向客户端推送 runtime；
+    6. 返回：`{ ...toSafeMeta(meta), forkSeedCount, forkAnchorText }`。
+  - `sidechat.close { sessionId }`：校验目标为 sidechat 后调用 `sessions.delete(branchId)` 彻底销毁分支会话。
+- **发送只读护栏注入**：
+  在 `sessionSend` 内部，若会话为 sidechat 且命中 `sidechatNeedsGuard`，实际投递给引擎的 prompt 前置 `SIDECHAT_GUARD + '\n\n'`，而 `announceUser` 仍记录用户真实输入，保证前端气泡干净。
+- **事件通道放行**（`remoteService.ts`）：
+  将 `text.delta`、`thinking.delta`、`tool.upsert`、`plan.update`、`session.turnEnded`、`pushRuntimeFor` 的门禁升级为 `isRemoteEventVisible`；`session.list`、`session.updated` 等广播仍保持 `isRemoteVisible` 拦截。
+
+### ③ 移动端全屏覆盖层（`mobile/src/components/SideChatOverlay.tsx`）
+
+- **覆盖层生命周期**：
+  采用 `useEnterLeave` 状态机管理 `sheet-dock-in` / `sheet-dock-out` 进离场动画，挂载时内置 `useBackIntercept` 拦截物理返回键（返回仅关闭覆盖层，保留分支会话）。
+- **消息流与种子历史裁切**：
+  复用 `loadTailWindow` 分页机制，通过 `messages.slice(branch.forkSeedCount ?? 0)` 仅渲染分支产生的新消息，向上滚动加载也受限于种子边界；复用 `MessageBubble` / `TurnParts` / `foldFinishedTurns` 消息渲染流水线。
+- **迷你独立 Composer**：
+  - 包含多行自适应输入框与发送/停止按钮；
+  - 复用 `ModelPicker` 与 `EffortPicker`，使移动端分支可独立选用不同模型和思考深度（直接作用于分支 sessionId，不影响主会话）；
+  - busy 状态由本地发送标记与 `session.turnEnded` / `dispatching` 事件组合推导；
+  - 顶栏提供独立删除按钮（带二次确认），调用 `sidechat.close` 彻底销毁分支。
+
+### ④ 会话页顶栏入口与多语言（`mobile/src/pages/SessionPage.tsx` / `mobile/src/i18n/`）
+
+- **顶栏入口**：在会话页顶部标题栏新增 `GitFork` 图标按钮，点击即发起 `sidechat.open`，加载完成后平滑滑入 `SideChatOverlay`；
+- **国际化**：在 `types.ts`、`zh.ts`、`en.ts` 中补齐 `sidechatTitle` / `sidechatPlaceholder` / `sidechatEmpty` / `sidechatDelete` / `sidechatDeleteConfirm` / `sidechatTooltip` 等文案。
+
+---
+
+## 改动文件清单
+
+| 文件 | 改动性质 | 关键变更 |
+|---|---|---|
+| `src/shared/sidechat.ts` | 新建模块 | 提取 `SIDECHAT_GUARD` 常量与 `sidechatNeedsGuard` 引擎判定 |
+| `src/renderer/src/components/SideChatPanel.tsx` | 依赖重构 | 改为从 `@shared/sidechat` 引用护栏常量，桌面端逻辑保持完全一致 |
+| `src/shared/remote.ts` | 协议扩展 | 新增 `isRemoteEventVisible` 判定与 `SidechatOpenResult` 类型 |
+| `src/main/remote/rpcHandler.ts` | RPC 扩展 | 新增 `requireRemoteSessionOrSidechat` 守卫，注册 `sidechat.open`/`sidechat.close`，`sessionSend` 注入只读护栏 |
+| `src/main/remote/remoteService.ts` | 事件流放行 | 事件广播放行 sidechat 会话，保持列表广播过滤 |
+| `mobile/src/rpc/protocol.ts` | 协议同构 | 镜像 `SidechatOpenResult` 类型定义 |
+| `mobile/src/components/SideChatOverlay.tsx` | 新建组件 | 移动端全屏分支覆盖层（消息流、种子裁切、独立选择器、迷你 Composer、删除与探活） |
+| `mobile/src/pages/SessionPage.tsx` | 视图入口 | 顶栏加入 `GitFork` 分支入口按钮并管理覆盖层唤起 |
+| `mobile/src/i18n/types.ts` / `zh.ts` / `en.ts` | 国际化 | 补充 sidechat 相关的多语言定义 |
+
+---
+
+## 验证情况
+
+1. **类型检查**：
+   - 桌面端：`npm run typecheck`（node + web 双配置）零错误通过；
+   - 移动端：`cd mobile && npx tsc --noEmit` 零错误通过。
+2. **自动化测试**：
+   - `npx vitest run src/main/remote src/shared` 173 个单元测试全部 PASS。
+3. **功能闭环**：
+   - 手机端从主会话顶栏一键打开分支，首开自动 fork 并预热，再开幂等复用已有分支；
+   - 消息流正常流式打印并收敛，种子历史不重复展示；
+   - 模型与思考深度可独立选择并生效；
+   - 删除分支后关闭覆盖层并同步销毁后端会话。
+
+---
+
+> [← 返回总览](../index.md)
