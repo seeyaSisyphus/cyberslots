@@ -114,6 +114,8 @@ export function WorkspaceFilesSheet({
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [collapsedRoots, setCollapsedRoots] = useState<Set<string>>(new Set());
   const [git, setGit] = useState<Record<string, string>>({});
+  // 被 .gitignore 忽略的绝对路径清单（目录整条折叠 + 叶子文件逐条）— 置灰渲染。
+  const [ignored, setIgnored] = useState<string[]>([]);
   const [gitTruncated, setGitTruncated] = useState(false);
   const [treeTruncatedDirs, setTreeTruncatedDirs] = useState<Set<string>>(new Set());
   const [treeLoading, setTreeLoading] = useState(true);
@@ -174,6 +176,7 @@ export function WorkspaceFilesSheet({
       const gitRes = await client.call<RemoteGitStatusResult>('fs.gitStatus', { sessionId }, 30_000);
       if (seq !== loadSeqRef.current) return;
       setGit(gitRes.status);
+      setIgnored(gitRes.ignored ?? []);
       setGitTruncated(!!gitRes.truncated);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
@@ -202,6 +205,7 @@ export function WorkspaceFilesSheet({
       setExpanded(new Set());
       setCollapsedRoots(new Set());
       setGit({});
+      setIgnored([]);
       setDirErrors({});
       setTreeTruncatedDirs(new Set());
       setDetail(null);
@@ -262,6 +266,19 @@ export function WorkspaceFilesSheet({
     return m;
   }, [git]);
 
+  // 被 git 忽略的节点判定：自身命中或任一 ignored 目录前缀（与桌面 FileTree 同口径）。
+  const ignoredKeys = useMemo(() => {
+    const s = new Set<string>();
+    for (const p of ignored) s.add(normKey(p));
+    return s;
+  }, [ignored]);
+  const isIgnored = (path: string): boolean => {
+    const key = normKey(path);
+    if (ignoredKeys.has(key)) return true;
+    for (const k of ignoredKeys) if (key.startsWith(`${k}/`)) return true;
+    return false;
+  };
+
   const renderNode = (dir: string, depth: number): JSX.Element[] => {
     const nodes = children[dir];
     if (nodes === undefined) {
@@ -292,7 +309,9 @@ export function WorkspaceFilesSheet({
       const fileCode = n.dir ? undefined : gitByKey.get(normKey(n.path));
       const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
       const isExpanded = n.dir && expanded.has(n.path);
-      const nameColor = isActive ? 'var(--ink)' : fileCode ? GIT_COLORS[fileCode] ?? 'var(--ink)' : dirChanged ? 'var(--warn)' : 'var(--ink)';
+      // 被 .gitignore 忽略 — 置灰压过一切状态色（ignored 与 git 状态互斥）。
+      const nodeIgnored = isIgnored(n.path);
+      const nameColor = nodeIgnored ? 'var(--ink-faint)' : isActive ? 'var(--ink)' : fileCode ? GIT_COLORS[fileCode] ?? 'var(--ink)' : dirChanged ? 'var(--warn)' : 'var(--ink)';
       return (
         <div key={n.path}>
           <button
@@ -307,13 +326,13 @@ export function WorkspaceFilesSheet({
               <>
                 {isExpanded ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
                 {isExpanded ? (
-                  <FolderOpen size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                  <FolderOpen size={13} className="shrink-0" style={{ color: nodeIgnored ? 'var(--ink-faint)' : 'var(--accent)' }} />
                 ) : (
-                  <Folder size={13} className="shrink-0" style={{ color: 'var(--accent)' }} />
+                  <Folder size={13} className="shrink-0" style={{ color: nodeIgnored ? 'var(--ink-faint)' : 'var(--accent)' }} />
                 )}
               </>
             ) : (
-              <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : ''}`} />
+              <FileIcon name={n.name} size={13} className={`ml-[18px] shrink-0 ${isActive ? 'text-accent' : nodeIgnored ? 'text-ink-faint' : ''}`} />
             )}
             <span className="min-w-0 flex-1 truncate text-[12.5px]" style={{ color: nameColor, opacity: dirChanged ? 0.85 : 1 }}>
               {n.name}
