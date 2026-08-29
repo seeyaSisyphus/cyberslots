@@ -6,13 +6,16 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, ArrowDownToLine, ArrowUpFromLine, Coins, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
-import type { OmpAccountQuota, OmpQuota, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
+import type { ModelUsageRow, OmpAccountQuota, OmpQuota, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useEnterLeave } from '../hooks/useEnterLeave';
+import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
-import { useT, useI18nStore } from '../i18n';
+import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
 const COLOR_INPUT = '#3b82f6';
 const COLOR_OUTPUT = '#22c55e';
 const COLOR_CACHE = '#a855f7';
@@ -27,6 +30,147 @@ const ENGINE_LABELS: Record<string, string> = {
   claude: 'Claude',
   dsh: 'DSH',
 };
+
+export type ModelSortKey = 'cost' | 'requests' | 'fresh' | 'input' | 'output' | 'cacheRate' | 'model';
+
+export interface ModelSortState {
+  key: ModelSortKey;
+  dir: 'asc' | 'desc';
+}
+
+const SORT_STORAGE_KEY = 'cs_mobile_usage_model_sort';
+const VALID_SORT_KEYS: ModelSortKey[] = ['cost', 'requests', 'fresh', 'input', 'output', 'cacheRate', 'model'];
+
+export function loadSavedModelSort(): ModelSortState {
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        VALID_SORT_KEYS.includes(parsed.key) &&
+        (parsed.dir === 'asc' || parsed.dir === 'desc')
+      ) {
+        return { key: parsed.key, dir: parsed.dir };
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { key: 'requests', dir: 'desc' };
+}
+
+export function saveModelSort(sort: ModelSortState): void {
+  try {
+    localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify(sort));
+  } catch {
+    // ignore
+  }
+}
+
+const SORT_OPTIONS: Array<{ key: ModelSortKey; labelKey: MobileMsgKey }> = [
+  { key: 'cost', labelKey: 'usageSortCost' },
+  { key: 'requests', labelKey: 'usageSortRequests' },
+  { key: 'fresh', labelKey: 'usageSortFresh' },
+  { key: 'input', labelKey: 'usageSortInput' },
+  { key: 'output', labelKey: 'usageSortOutput' },
+  { key: 'cacheRate', labelKey: 'usageSortCacheRate' },
+  { key: 'model', labelKey: 'usageSortModel' },
+];
+
+interface ModelSortMenuProps {
+  open: boolean;
+  current: ModelSortState;
+  anchorRect: DOMRect | null;
+  onSelect: (sort: ModelSortState) => void;
+  onClose: () => void;
+}
+
+function ModelSortMenu({ open, current, anchorRect, onSelect, onClose }: ModelSortMenuProps): JSX.Element | null {
+  const t = useT();
+  const { mounted, leaving } = useEnterLeave(open, 160);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleScroll = (): void => onClose();
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
+    window.addEventListener('resize', handleScroll);
+    return () => {
+      window.removeEventListener('scroll', handleScroll, { capture: true });
+      window.removeEventListener('resize', handleScroll);
+    };
+  }, [open, onClose]);
+
+  if (!mounted || !anchorRect) return null;
+
+  const width = 176;
+  const top = anchorRect.bottom + 6;
+  const right = Math.max(16, window.innerWidth - anchorRect.right);
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-50 select-none"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
+      onTouchStart={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
+    >
+      <div
+        className={`absolute z-50 flex flex-col overflow-hidden rounded-2xl border border-[var(--line)] p-1 shadow-2xl backdrop-blur-xl transition-transform ${
+          leaving ? 'pop-out' : 'pop-in'
+        }`}
+        style={{
+          top: `${top}px`,
+          right: `${right}px`,
+          width: `${width}px`,
+          background: 'color-mix(in srgb, var(--bg-panel) 94%, var(--bg) 6%)',
+          transformOrigin: 'top right',
+          pointerEvents: leaving ? 'none' : undefined,
+        }}
+        onClick={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+      >
+        {SORT_OPTIONS.map((opt) => {
+          const active = current.key === opt.key;
+          return (
+            <button
+              key={opt.key}
+              type="button"
+              onClick={() => {
+                haptics.selection();
+                if (active) {
+                  onSelect({ key: opt.key, dir: current.dir === 'asc' ? 'desc' : 'asc' });
+                } else {
+                  onSelect({ key: opt.key, dir: opt.key === 'model' ? 'asc' : 'desc' });
+                }
+                onClose();
+              }}
+              className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12px] font-medium transition active:scale-[0.98] ${
+                active
+                  ? 'bg-[var(--bg-active)] text-[var(--ink)]'
+                  : 'text-[var(--ink-soft)] hover:bg-[var(--bg-hover)] active:bg-[var(--bg-hover)]'
+              }`}
+            >
+              <span>{t(opt.labelKey)}</span>
+              {active && (
+                <span className="flex items-center gap-0.5 text-[10.5px] font-semibold" style={{ color: 'var(--accent)' }}>
+                  <span>{current.dir === 'asc' ? t('usageSortAsc') : t('usageSortDesc')}</span>
+                  {current.dir === 'asc' ? <ArrowUp size={11} /> : <ArrowDown size={11} />}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>,
+    document.body,
+  );
+}
 
 const DAY_MS = 86_400_000;
 const REFRESH_MS = 30_000;
@@ -115,6 +259,7 @@ function fmtAxis(v: number): string {
 }
 
 export default function UsageStatsTab(): JSX.Element {
+  const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const connState = useRemoteStore((s) => s.connState);
   const lang = settings?.language ?? 'zh';
@@ -128,7 +273,23 @@ export default function UsageStatsTab(): JSX.Element {
   const [error, setError] = useState(false);
   const [quotas, setQuotas] = useState<ProviderQuotaInfo[] | undefined>(undefined);
   const [omp, setOmp] = useState<OmpQuota | undefined>(undefined);
+  const [sort, setSort] = useState<ModelSortState>(() => loadSavedModelSort());
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const sortBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [anchorRect, setAnchorRect] = useState<DOMRect | null>(null);
 
+  const handleOpenSortMenu = (): void => {
+    if (sortBtnRef.current) {
+      setAnchorRect(sortBtnRef.current.getBoundingClientRect());
+    }
+    haptics.impact('light');
+    setSortMenuOpen(true);
+  };
+
+  const handleSortSelect = (newSort: ModelSortState): void => {
+    setSort(newSort);
+    saveModelSort(newSort);
+  };
   const load = useCallback(async (): Promise<void> => {
     const { start, end } = resolveRange(range);
     setLoading(true);
@@ -173,6 +334,36 @@ export default function UsageStatsTab(): JSX.Element {
   const hitRate = totals && totals.inputTokens > 0 ? totals.cachedTokens / totals.inputTokens : 0;
   const hitPercent = Math.max(0, Math.min(100, hitRate * 100));
 
+  const sortedByModel = useMemo(() => {
+    if (!data?.byModel) return [];
+    const pick = (mb: ModelUsageRow): number | string => {
+      switch (sort.key) {
+        case 'model':
+          return mb.model || (lang === 'zh' ? '默认模型' : 'Default Model');
+        case 'requests':
+          return mb.requests;
+        case 'input':
+          return mb.inputTokens;
+        case 'fresh':
+          return Math.max(0, mb.inputTokens - mb.cachedTokens);
+        case 'output':
+          return mb.outputTokens;
+        case 'cacheRate':
+          return mb.inputTokens > 0 ? mb.cachedTokens / mb.inputTokens : 0;
+        case 'cost':
+          return mb.costUsd;
+      }
+    };
+    const dir = sort.dir === 'asc' ? 1 : -1;
+    return [...data.byModel].sort((a, b) => {
+      const av = pick(a);
+      const bv = pick(b);
+      if (typeof av === 'string') {
+        return dir * av.localeCompare(bv as string, lang === 'zh' ? 'zh-Hans-CN' : 'en', { numeric: true, sensitivity: 'base' });
+      }
+      return dir * ((av as number) - (bv as number));
+    });
+  }, [data?.byModel, sort, lang]);
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
     background: on ? 'var(--accent-soft)' : 'var(--bg-input)',
@@ -285,20 +476,38 @@ export default function UsageStatsTab(): JSX.Element {
           </div>
 
           {/* 按模型 */}
-          {data.byModel.length > 0 && (
+          {sortedByModel.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-              <div className="mb-2 flex items-baseline justify-between">
-                <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '按模型' : 'By Model'}</h2>
-                <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>{useI18nStore.getState().locale === 'zh' ? '跨引擎同名合并' : 'Merged by name'}</span>
+              <div className="mb-2.5 flex items-center justify-between">
+                <div className="flex items-baseline gap-1.5 min-w-0">
+                  <h2 className="text-[13px] font-semibold shrink-0" style={{ color: 'var(--ink)' }}>{t('usageByModel')}</h2>
+                  <span className="text-[10.5px] truncate" style={{ color: 'var(--ink-faint)' }}>{t('usageMergedByName')}</span>
+                </div>
+                <button
+                  ref={sortBtnRef}
+                  type="button"
+                  onClick={handleOpenSortMenu}
+                  aria-label={t('usageSort')}
+                  className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-[var(--ink-soft)] transition active:scale-95 active:bg-[var(--bg-hover)]"
+                >
+                  <ArrowUpDown size={12} className="shrink-0 text-[var(--ink-faint)]" />
+                  <span>{t('usageSort')}</span>
+                </button>
               </div>
               <div className="space-y-1.5">
-                {data.byModel.map((m) => (
+                {sortedByModel.map((m) => (
                   <ModelRow key={m.model || '__default__'} row={m} lang={lang} currency={currency} cnyRate={cnyRate} />
                 ))}
               </div>
             </div>
           )}
-
+          <ModelSortMenu
+            open={sortMenuOpen}
+            current={sort}
+            anchorRect={anchorRect}
+            onSelect={handleSortSelect}
+            onClose={() => setSortMenuOpen(false)}
+          />
           {/* 趋势图 */}
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="mb-2 flex items-center justify-between">
@@ -516,7 +725,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
 
   useEffect(() => {
     const el = wrapRef.current;
-    if (!el) return;
+    if (!el || typeof ResizeObserver === 'undefined') return;
     const ro = new ResizeObserver(() => setWidth(el.clientWidth));
     ro.observe(el);
     setWidth(el.clientWidth);
