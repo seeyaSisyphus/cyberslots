@@ -489,8 +489,10 @@ interface ChatState {
   /** 原生 swarm 开关（仅 capabilities.swarm 会话；其余引擎用 swarmBoost 前缀）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
   renameSession(id: string, title: string): Promise<void>;
-  /** 固定/取消固定：置顶到侧栏「固定对话」分组（纯展示态）。 */
+  /** 置顶/取消置顶：置顶到侧栏「置顶对话」分组（纯展示态）。 */
   pinSession(id: string, pinned: boolean): Promise<void>;
+  /** 锁定/解锁对话：锁定时禁止归档，必须解锁后才能归档（纯展示态）。 */
+  lockSession(id: string, locked: boolean): Promise<void>;
   /** 归档/还原：仅影响侧栏展示，数据与引擎会话全保留（区别于删除）。 */
   archiveSession(id: string, archived: boolean): Promise<void>;
   deleteSession(id: string): Promise<void>;
@@ -709,6 +711,8 @@ let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
+let truncatedUnsubscribe: (() => void) | undefined;
+let planImplementedUnsubscribe: (() => void) | undefined;
 let queuesSyncUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
@@ -1332,6 +1336,36 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (unchanged) return;
       set({ sessions: list });
     });
+    // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息列表
+    // 并立即落盘。否则渲染层常驻的回退前完整历史会随下一条消息的流式事件
+    // 继续追加、防抖回写，把磁盘上已截断的文件覆盖回旧内容（消息复活）。
+    // 桌面本地回退已自行截断 + persistNow，这里按 messageId 找不到即幂等跳过。
+    truncatedUnsubscribe?.();
+    truncatedUnsubscribe = window.cyberslots.onSessionMessagesTruncated(({ sessionId, messageId }) => {
+      const ui = get().ui[sessionId];
+      // 未水合：内存没有完整历史，磁盘已是截断后内容，无需动作
+      //（persistNow 会把仅有的几条实时消息写回，反而截断历史）。
+      if (!ui?.hydrated) return;
+      const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
+      if (idx < 0) return;
+      mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.slice(0, idx) }));
+      // 立即落盘：顺手清掉防抖窗口内可能把旧列表回写磁盘的挂起定时器。
+      persistNow(get, sessionId);
+    });
+    // 手机端标记计划「已实施」（主进程直写磁盘后推送）→ 同步内存标记并立即
+    // 落盘。否则已水合会话的下一次防抖落盘会用旧内存把磁盘标记覆盖回去
+    // （按钮复活）。桌面本地路径（markPlanImplemented action）幂等兼容。
+    planImplementedUnsubscribe?.();
+    planImplementedUnsubscribe = window.cyberslots.onSessionPlanImplemented(({ sessionId, messageId }) => {
+      const ui = get().ui[sessionId];
+      if (!ui?.hydrated) return;
+      if (!ui.messages.some((m) => m.kind === 'text' && m.id === messageId && !m.planImplemented)) return;
+      mutateUi(set, sessionId, (u) => ({
+        ...u,
+        messages: u.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
+      }));
+      persistNow(get, sessionId);
+    });
     // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
     // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
     dshCatalogUnsubscribe?.();
@@ -1582,10 +1616,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
         return;
       }
-      if (!meta) {
-        rlog.warn('chat', 'notification activate: session not found', { sessionId });
-        return;
-      }
+    }
+    // sidechat 分支不存在「点击通知跳转」语义：它只活在右侧面板，不该被
+    // 当主对话打开。主进程已不再为 sidechat 发通知，此处防御历史残留数据。
+    if (!meta || meta.sidechat) {
+      if (!meta) rlog.warn('chat', 'notification activate: session not found', { sessionId });
+      return;
     }
     // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/看板/
     // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
@@ -3083,18 +3119,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async pinSession(id, pinned) {
-    // 已归档会话只读：不改变固定状态（菜单已禁用，这里兜底）。
+    // 已归档会话只读：不改变置顶状态（菜单已禁用，这里兜底）。
     if (get().sessions.find((m) => m.id === id)?.archived) return;
     await window.cyberslots.sessionSetPinned(id, pinned);
     set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, pinned } : m)) }));
   },
 
+  async lockSession(id, locked) {
+    // 已归档会话只读：不改变锁定状态（菜单已禁用，这里兜底）。
+    if (get().sessions.find((m) => m.id === id)?.archived) return;
+    await window.cyberslots.sessionSetLocked(id, locked);
+    set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, locked } : m)) }));
+  },
+
   async archiveSession(id, archived) {
-    // 拦截兜底：进行中的会话 / 名下有进行中赛马的宿主不可归档
+    // 拦截兜底：锁定对话 / 进行中的会话 / 名下有进行中赛马的宿主不可归档
     // （UI 入口已禁用/跳过，这里防未来新入口绕过；还原不拦）。
     if (archived) {
       const meta = get().sessions.find((m) => m.id === id);
       const busy =
+        meta?.locked ||
         meta?.status === 'running' ||
         meta?.status === 'starting' ||
         get().sending[id] ||
@@ -3979,30 +4023,42 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 排队同一 FIFO，回合结束自动出队；source:'cron' 供队列项显示 ⏰ 角标。
       get().enqueueTo(sessionId, event.text, event.attachments, undefined, { source: 'cron', cronTaskName: event.taskName });
       return;
-    case 'remote.enqueue':
+    case 'remote.enqueue': {
       // 手机端在会话忙碌时排队（session.enqueue RPC 转发）—— 折进同一 FIFO，
       // 桌面队列是唯一权威：此处可见/落盘/派发，手机端只镜像展示。
       // clientId = 手机镜像 id，桌面沿用同一 id，后续转发按 id 精确命中。
-      get().enqueueTo(sessionId, event.text, event.attachments, undefined, event.clientId ? { id: event.clientId } : undefined);
+      // 幂等：同 id 已在队列（ack 超时后手机重发）不重复入队，直接回执成功。
+      // opId 回执：主进程等它落定 RPC 应答（ack = 渲染层已应用，非「已转发」）。
+      const dup = event.clientId !== undefined && (get().queues[sessionId] ?? []).some((q) => q.id === event.clientId);
+      if (!dup) {
+        get().enqueueTo(sessionId, event.text, event.attachments, undefined, event.clientId ? { id: event.clientId } : undefined);
+      }
+      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
+    }
     case 'remote.steer': {
       // 手机端引导已委托桌面的排队消息（session.steerQueued RPC 转发）——按 id
       // 命中队列项（旧镜像无同源 id 时回退文本匹配）后走 steerQueued 全语义
-      // （steering 标记 / user.echo 确认移除 / 不可注入降级队首）；未命中静默忽略。
+      // （steering 标记 / user.echo 确认移除 / 不可注入降级队首）；未命中回执
+      // ok=false，RPC 层转错误让手机端清 steering 并拉快照对账。
       const list = get().queues[sessionId] ?? [];
       const item = list.find((q) => q.id === event.id) ?? list.find((q) => q.text === event.text);
       if (item) void get().steerQueued(sessionId, item.id);
+      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, !!item);
       return;
     }
     case 'remote.remove':
-      // 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队；未命中静默。
+      // 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队；未命中
+      // 幂等视为已删（回执 ok）。
       get().removeQueued(sessionId, event.id);
+      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
     case 'remote.move': {
       // 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。
       const list = get().queues[sessionId] ?? [];
       const from = list.findIndex((q) => q.id === event.id);
       if (from >= 0 && from !== event.to) get().moveQueued(sessionId, from, event.to);
+      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
     }
     case 'session.dispatching':

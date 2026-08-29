@@ -21,6 +21,7 @@ import {
   FolderOpen,
   Languages,
   LayoutDashboard,
+  Lock,
   Moon,
   Pencil,
   Pin,
@@ -56,10 +57,11 @@ const GROUP_VISIBLE_LIMIT = 10;
 const SWAP_MS = 200;
 
 
-/** 归档拦截：会话正在跑，或名下有进行中的赛马（被打断的不算）。
+/** 归档拦截：锁定对话、会话正在跑，或名下有进行中的赛马（被打断的不算）。
  *  非响应式取快照 — 批量归档与点击时兜底用；行内按钮的反应式
  *  禁用态在 SessionRow 里另行订阅。 */
 function archiveBlocked(meta: SessionMeta): boolean {
+  if (meta.locked) return true;
   if (meta.status === 'running' || meta.status === 'starting') return true;
   // 用户刚发送、引擎尚未回 starting/running 时 meta.status 可能仍是 idle/closed；
   // sending/dispatching 瞬态同样拦截，避免动作层把「正在启动」的会话归档。
@@ -234,7 +236,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const [wsCollapsed, setWsCollapsed] = useState(false);
   const [projCollapsed, setProjCollapsed] = useState(false);
   const [chatCollapsed, setChatCollapsed] = useState(false);
-  // 固定对话置顶组 — 无固定会话时整组不渲染（codex 同款：没 pin 就不占位）。
+  // 置顶对话组 — 无置顶会话时整组不渲染（codex 同款：没 pin 就不占位）。
   const [pinCollapsed, setPinCollapsed] = useState(false);
   // 侧栏定位请求（通知跳转等导航场景）：退出搜索面板、展开目标所在顶层分组
   // （只动包含目标的那一组），然后等展开动画/重渲染完成后滚动到该行。
@@ -447,7 +449,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 // ------------------------------------------------------------- grouping
 
 interface Groups {
-  /** 固定对话 — 置顶区，排在 Workspaces 之前；从原分组（workspace/project/chat）移出。 */
+  /** 置顶对话 — 置顶区，排在 Workspaces 之前；从原分组（workspace/project/chat）移出。 */
   pinned: SessionMeta[];
   workspaces: Array<{ workspace: WorkspaceInfo; sessions: SessionMeta[] }>;
   projects: Array<{ cwd: string; name: string; sessions: SessionMeta[] }>;
@@ -462,7 +464,7 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
   const byCwd = new Map<string, SessionMeta[]>();
 
   for (const s of sessions) {
-    // 固定的会话收纳进置顶组，不再占原分组（归类而非复制）。
+    // 置顶的会话收纳进置顶组，不再占原分组（归类而非复制）。
     if (s.pinned) {
       pinned.push(s);
       continue;
@@ -1100,14 +1102,16 @@ function SessionRow({
   // idle/closed —— 与总控台 SessionCard 的 dispatching 同源判定，按「启动中」展示，
   // 避免误显「已完成/空闲」。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
   const dispatching = useChatStore((s) => !!(s.sending[meta.id] || s.dispatching[meta.id]) && (meta.status === 'idle' || meta.status === 'closed'));
-  const blocked = meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
-  const archiveTitle = raceBusy
-    ? t('archiveBlockedRace')
-    : meta.status === 'starting' || dispatching
-      ? t('archiveBlockedStarting')
-      : meta.status === 'running'
-        ? t('archiveBlockedRunning')
-        : undefined;
+  const blocked = meta.locked || meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
+  const archiveTitle = meta.locked
+    ? t('archiveBlockedLocked')
+    : raceBusy
+      ? t('archiveBlockedRace')
+      : meta.status === 'starting' || dispatching
+        ? t('archiveBlockedStarting')
+        : meta.status === 'running'
+          ? t('archiveBlockedRunning')
+          : undefined;
   // 名下赛马状态提示（会话自身空闲时兜底显示）：等用户处理
   // （裁判阶段等决策/定稿、被打断待恢复）优先于在跑；config/done 不提示。
   const raceHint = useRaceStore((s) => {
@@ -1173,6 +1177,7 @@ function SessionRow({
         <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
       )}
       <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      {meta.locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
       {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
           报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
           未读（已完成未查看）金色实心点；否则显相对时间。 */}

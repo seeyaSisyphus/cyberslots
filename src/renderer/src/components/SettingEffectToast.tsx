@@ -67,6 +67,12 @@ export default function SettingEffectToast(): JSX.Element | null {
     if (notice) lastNotice.current = notice;
   }, [notice]);
 
+  // airspace 避让：dock「网页」tab 在屏时右缘左移一个面板宽，避免整个角标
+  // 落进原生 WebContentsView 区域被盖住（view 不在屏时 inset=0 原位不动）。
+  // 注意必须在下方所有 early return 之前调用：条件 hook 会破坏 React Hooks
+  // 顺序（气泡出现/消失时 hook 数量变化 → #310 整树卸载黑屏，2026-08-27 事故）。
+  const dockInset = useDockWebInset();
+
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => dismiss(), SETTING_EFFECT_MS);
@@ -76,10 +82,6 @@ export default function SettingEffectToast(): JSX.Element | null {
   if (!menuOpen) return null;
   const shown = notice ?? lastNotice.current;
   if (!shown) return null;
-
-  // airspace 避让：dock「网页」tab 在屏时右缘左移一个面板宽，避免整个角标
-  // 落进原生 WebContentsView 区域被盖住（view 不在屏时 inset=0 原位不动）。
-  const dockInset = useDockWebInset();
 
   return (
     <div

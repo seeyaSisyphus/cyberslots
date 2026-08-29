@@ -167,6 +167,8 @@ export interface SessionMeta {
    *  回落 updatedAt。 */
   completedAt?: number;
   pinned: boolean;
+  /** 锁定对话：锁定时禁止归档，必须解锁后才能归档（防止重要对话被误归档/删除）。 */
+  locked?: boolean;
   /** Set when this session was forked off another one. */
   parentId?: string;
   /** Sidechat 临时分支标记：不入侧栏，只活在主对话右侧 SideChatPanel；
@@ -625,6 +627,9 @@ export interface BrowserUseSettings {
   warmStart: boolean;
   /** navigate 域名白名单。 */
   navWhitelist: string[];
+  /** 数据采集域名白名单：命中站点的 get_network / get_storage 免审批
+   *  （含 includeBody / values 深读档，用户预授权）；get_console 不参与。 */
+  devtoolsWhitelist: string[];
   /** builtin 多页签能力开关：关闭 = 恢复 new_page 拒绝分支。 */
   agentTabs: boolean;
   /** 数据采集工具读取策略。 */
@@ -1088,17 +1093,18 @@ export type EngineEvent =
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
   | { type: 'cron.enqueue'; text: string; attachments?: string[]; taskName?: string }
-  | { type: 'remote.enqueue'; text: string; attachments?: string[]; clientId?: string }
+  | { type: 'remote.enqueue'; text: string; attachments?: string[]; clientId?: string; opId?: string }
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC 转发，主进程 →
    *  渲染层指令）——渲染层按 id 命中队列项后走 steerQueued 全语义（steering
    *  标记 / user.echo 确认移除 / 不可注入降级队首）。手机入队时已把镜像 id 经
-   *  clientId 传给桌面（两端同 id）；text 仅为兼容旧镜像的回退匹配键。 */
-  | { type: 'remote.steer'; id: string; text: string }
+   *  clientId 传给桌面（两端同 id）；text 仅为兼容旧镜像的回退匹配键。
+   *  opId：远程 ack 回环关联 id（渲染层应用后经 remote:queue-op-ack 回执）。 */
+  | { type: 'remote.steer'; id: string; text: string; opId?: string }
   /** 手机端删除排队项（session.removeQueued RPC 转发）——按 id 出队桌面队列；
-   *  未命中（本机项桌面本无对应）静默忽略。 */
-  | { type: 'remote.remove'; id: string }
+   *  未命中（本机项桌面本无对应）静默忽略（幂等：不存在即视为已删）。 */
+  | { type: 'remote.remove'; id: string; opId?: string }
   /** 手机端拖拽排序（session.moveQueued RPC 转发）——按 id 移到同序位。 */
-  | { type: 'remote.move'; id: string; to: number }
+  | { type: 'remote.move'; id: string; to: number; opId?: string }
   | { type: 'text.delta'; turnId: number; text: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number }
   | {
