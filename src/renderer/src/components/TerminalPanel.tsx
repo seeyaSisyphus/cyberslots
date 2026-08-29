@@ -270,7 +270,7 @@ export default function TerminalPanel({
       if (replayed) term.write(payload.data);
       else pending.push(payload.data);
     });
-    void window.cyberslots.terminalCreate(termId, cwd).then((replay) => {
+    void window.cyberslots.terminalCreate(termId, cwd, sessionId).then((replay) => {
       if (!alive) return;
       if (replay) term.write(replay);
       for (const d of pending) term.write(d);

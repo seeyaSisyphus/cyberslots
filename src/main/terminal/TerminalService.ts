@@ -26,6 +26,9 @@ interface TermSession {
   cwd: string;
   /** 原始 ANSI 输出流的截尾缓存，create 时原样返回给新 xterm 重放解析。 */
   replay: string;
+  /** 所属会话 id（桌面 tab 由渲染层建档时带入；远程终端不入此字段 ——
+   *  remote:<sessionId> key 自带归属）。手机端「只读查看桌面终端」按它分组。 */
+  owner?: string;
 }
 
 /** 交互式 shell 可执行名（真 PTY 下无需附加 stdin 命令参数）。 */
@@ -37,16 +40,27 @@ function shellCommand(): string {
 export class TerminalService {
   private readonly sessions = new Map<string, TermSession>();
   private target: WebContents | undefined;
+  /** 远程终端 tap（RemoteService 注入）：所有 PTY 输出原样旁路一份，
+   *  由订阅方按 key 前缀过滤（桌面 tab = uuid，远程 = remote:<sessionId>）。 */
+  private remoteTap: ((id: string, data: string) => void) | undefined;
 
   attach(target: WebContents): void {
     this.target = target;
   }
 
+  setRemoteTap(tap: ((id: string, data: string) => void) | undefined): void {
+    this.remoteTap = tap;
+  }
+
   /** 确保会话终端存在（幂等）；cwd 变化或进程已死则重建。
-   *  返回回放缓存（原始输出截尾），供新挂载的 xterm 重建滚动历史。 */
-  create(id: string, cwd: string): string {
+   *  返回回放缓存（原始输出截尾），供新挂载的 xterm 重建滚动历史。
+   *  owner = 所属会话 id（仅桌面 tab 建档时传入；幂等命中时补登不覆盖）。 */
+  create(id: string, cwd: string, owner?: string): string {
     const existing = this.sessions.get(id);
-    if (existing && existing.cwd === cwd) return existing.replay;
+    if (existing && existing.cwd === cwd) {
+      if (owner && !existing.owner) existing.owner = owner;
+      return existing.replay;
+    }
     if (existing) this.dispose(id);
 
     const command = shellCommand();
@@ -76,9 +90,33 @@ export class TerminalService {
       if (this.sessions.get(id)?.proc === proc) this.sessions.delete(id);
     });
 
-    this.sessions.set(id, { proc, cwd, replay: '' });
+    this.sessions.set(id, { proc, cwd, replay: '', ...(owner ? { owner } : {}) });
     log.info('terminal', 'shell created', { id, cwd, command });
     return '';
+  }
+
+  /** PTY 是否存活（attach 校验/对账用）。 */
+  has(id: string): boolean {
+    return this.sessions.has(id);
+  }
+
+  /** 读回放缓存（attach 只读查看时重建手机端滚动历史）；不存在返回 undefined。 */
+  replayOf(id: string): string | undefined {
+    return this.sessions.get(id)?.replay;
+  }
+
+  /** 读归属会话 id（attach 归属校验用）；不存在/未登记返回 undefined。 */
+  ownerOf(id: string): string | undefined {
+    return this.sessions.get(id)?.owner;
+  }
+
+  /** 按归属会话列出桌面终端（手机端「只读查看」候选清单；远程终端无 owner 天然排除）。 */
+  listByOwner(owner: string): { id: string; cwd: string }[] {
+    const out: { id: string; cwd: string }[] = [];
+    for (const [id, s] of this.sessions) {
+      if (s.owner === owner) out.push({ id, cwd: s.cwd });
+    }
+    return out;
   }
 
   /** renderer 键入 → PTY。 */
@@ -108,6 +146,18 @@ export class TerminalService {
     }
   }
 
+  /** 按谓词回收 PTY（远程对账：会话删除后回收 remote:<sessionId> 残留）。
+   *  返回被回收的 key 列表（日志摘要用）。 */
+  disposeWhere(pred: (id: string) => boolean): string[] {
+    const removed: string[] = [];
+    for (const id of [...this.sessions.keys()]) {
+      if (!pred(id)) continue;
+      this.dispose(id);
+      removed.push(id);
+    }
+    return removed;
+  }
+
   disposeAll(): void {
     for (const id of [...this.sessions.keys()]) this.dispose(id);
   }
@@ -116,5 +166,6 @@ export class TerminalService {
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.terminalData, { id, data });
     }
+    this.remoteTap?.(id, data);
   }
 }

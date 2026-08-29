@@ -1,0 +1,444 @@
+/**
+ * TerminalOverlay — 手机端远程终端全屏覆盖层（桌面 dock 终端的远程对等物）。
+ *
+ * 两种视图：
+ *  - 我的终端（默认）：terminal.open 幂等建/复用桌面侧远程 PTY（服务端 key =
+ *    remote:<sessionId>，cwd = 会话工作目录），可交互；键入 120ms 攒批上行
+ *    （防快速打字打穿 relay per-conn 限速）。
+ *  - 桌面终端（只读）：terminal.attach 附着会话名下桌面 tab 的输出流 + replay
+ *    重建历史；输入结构性不可达（terminal.input 只映射 remote: key），手机端也
+ *    不上行 resize（避免与桌面 fit 互相打架）；画面按手机宽度自行重排。
+ *
+ * 关覆盖层 = terminal.dispose 自己的远程 PTY（同桌面关 tab 语义）+ detach 桌面
+ * 附着；会话删除时服务端对账自动回收 PTY 与附着。
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import { Info, Monitor, X } from 'lucide-react';
+import { Terminal } from '@xterm/xterm';
+import { FitAddon } from '@xterm/addon-fit';
+
+import '@xterm/xterm/css/xterm.css';
+
+import type { RemoteTerminalEntry, RemoteTerminalOpenResult } from '../rpc/protocol';
+import { client } from '../store/remoteStore';
+import { haptics } from '../services/haptics';
+import { useEnterLeave } from '../hooks/useEnterLeave';
+
+/** 键入攒批窗口：xterm onData 是逐键粒度，直接发会打穿 relay 60 次/分钟限速。 */
+const INPUT_FLUSH_MS = 120;
+
+/** 辅助键条：手机键盘没有 Esc/Tab/Ctrl/方向键，按原始控制序列直发。 */
+const ACCESSORY_KEYS: { label: string; data: string }[] = [
+  { label: 'Esc', data: '\x1b' },
+  { label: 'Tab', data: '\t' },
+  { label: '↑', data: '\x1b[A' },
+  { label: '↓', data: '\x1b[B' },
+  { label: '←', data: '\x1b[D' },
+  { label: '→', data: '\x1b[C' },
+  { label: '^C', data: '\x03' },
+  { label: '^D', data: '\x04' },
+];
+
+/** 设计限制说明（头部 ⓘ 弹出）。 */
+const LIMIT_TIPS = [
+  '手机终端是主机上的独立 shell：与桌面终端互不可见，但共用同一文件系统',
+  '关闭本页即结束手机自己的 shell（同桌面关闭标签页）',
+  '断线期间的输出不补发，重连后按回放恢复',
+  '桌面终端仅只读查看，不能输入',
+];
+
+type TermViewSource = { kind: 'mine' } | { kind: 'desktop'; terminalId: string; label: string };
+
+/** xterm 主题（拷贝自桌面 TerminalPanel.readTheme）：ANSI 16 色按明暗各配一套，
+ *  CSS 变量名桌面/手机同源，直接读计算样式。 */
+function readTheme(): Record<string, string> {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string): string => cs.getPropertyValue(name).trim() || fallback;
+  const dark = document.documentElement.dataset.mode === 'dark';
+  const ansi = dark
+    ? {
+        black: '#3a3733',
+        red: '#d14d41',
+        green: '#66a06b',
+        yellow: '#cea54b',
+        blue: '#6f9fd2',
+        magenta: '#b97fb5',
+        cyan: '#5aa8a0',
+        white: '#cecdc3',
+        brightBlack: '#84817a',
+        brightRed: '#e0685c',
+        brightGreen: '#7fb984',
+        brightYellow: '#e3c078',
+        brightBlue: '#8cb4e0',
+        brightMagenta: '#cf9ccb',
+        brightCyan: '#79c2ba',
+        brightWhite: '#f1efe4',
+      }
+    : {
+        black: '#37352f',
+        red: '#b3392f',
+        green: '#34794f',
+        yellow: '#8a681c',
+        blue: '#3a6ea5',
+        magenta: '#8f4e94',
+        cyan: '#247e76',
+        white: '#6f6c64',
+        brightBlack: '#79766c',
+        brightRed: '#c5493f',
+        brightGreen: '#3a8f5f',
+        brightYellow: '#96721f',
+        brightBlue: '#2f5f94',
+        brightMagenta: '#7d4287',
+        brightCyan: '#1e6b64',
+        brightWhite: '#37352f',
+      };
+  return {
+    background: v('--bg-input', '#1e1e1e'),
+    foreground: v('--ink', '#d4d4d4'),
+    cursor: v('--accent', '#cea54b'),
+    selectionBackground: v('--bg-active', '#264f78'),
+    ...ansi,
+  };
+}
+
+function cwdBase(cwd: string): string {
+  return cwd.split(/[\\/]/).filter(Boolean).pop() ?? '';
+}
+
+/** 单个 xterm 实例的生命周期（按 view source 整棵重挂载）。 */
+function TermView({
+  sessionId,
+  source,
+  sendRef,
+}: {
+  sessionId: string;
+  source: TermViewSource;
+  sendRef: { current: ((data: string) => void) | undefined };
+}): JSX.Element {
+  const hostRef = useRef<HTMLDivElement>(null);
+  const readOnly = source.kind === 'desktop';
+  const terminalId = source.kind === 'desktop' ? source.terminalId : undefined;
+
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    let disposed = false;
+
+    const term = new Terminal({
+      fontFamily: '"Cascadia Code", Consolas, monospace',
+      fontSize: 13,
+      cursorBlink: !readOnly,
+      // 只读视图不吃键：xterm 层就断掉输入捕获（服务端另有结构性保证）。
+      disableStdin: readOnly,
+      theme: readTheme(),
+      // 手机内存远小于桌面：回滚行数取桌面（50000）的 1/5，千行级回看足够。
+      scrollback: 10000,
+    });
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(host);
+    try {
+      fit.fit();
+    } catch {
+      /* host 尚未布局完成时兜底 80×24，ResizeObserver 会随后修正 */
+    }
+
+    // 事件订阅先于 open/attach 调用：replay 快照之后的输出全走事件通道，先订阅
+    // 保证无缝；RPC 往返期间到达的事件排队，replay 写完再按序冲刷。
+    // 过滤条件：sessionId 匹配 + terminalId 精确对应（我的终端无 terminalId）。
+    let opening = true;
+    const pendingOut: string[] = [];
+    const offEvent = client.onEvent((method, params) => {
+      if (method !== 'terminal.data') return;
+      const p = (params ?? {}) as { sessionId?: string; terminalId?: string; data?: string };
+      if (p.sessionId !== sessionId || typeof p.data !== 'string') return;
+      if ((p.terminalId ?? undefined) !== terminalId) return;
+      if (opening) pendingOut.push(p.data);
+      else term.write(p.data);
+    });
+
+    const openCall = readOnly
+      ? client.call<RemoteTerminalOpenResult>('terminal.attach', { sessionId, terminalId }, 15_000)
+      : client.call<RemoteTerminalOpenResult>('terminal.open', { sessionId, cols: term.cols, rows: term.rows }, 15_000);
+    void openCall
+      .then((r) => {
+        if (disposed) return;
+        if (r.replay) term.write(r.replay);
+        opening = false;
+        if (pendingOut.length > 0) {
+          term.write(pendingOut.join(''));
+          pendingOut.length = 0;
+        }
+      })
+      .catch((err) => {
+        if (disposed) return;
+        opening = false;
+        term.write(`\r\n\x1b[31m[终端不可用：${err instanceof Error ? err.message : String(err)}]\x1b[0m\r\n`);
+      });
+
+    // 键入 → 120ms 攒批上行（只读视图不建此通道）。
+    let pendingIn = '';
+    let flushTimer: number | undefined;
+    let dataSub: { dispose: () => void } | undefined;
+    if (!readOnly) {
+      const queueInput = (data: string): void => {
+        pendingIn += data;
+        if (flushTimer != null) return;
+        flushTimer = window.setTimeout(() => {
+          flushTimer = undefined;
+          const out = pendingIn;
+          pendingIn = '';
+          if (out) void client.call('terminal.input', { sessionId, data: out }, 10_000).catch(() => undefined);
+        }, INPUT_FLUSH_MS);
+      };
+      sendRef.current = queueInput;
+      dataSub = term.onData(queueInput);
+    }
+
+    // 尺寸跟随（含虚拟键盘弹出导致的视口收缩）：本地恒 fit；行列变化上行 resize
+    // 仅限自己的远程终端 —— 桌面 tab 的尺寸由桌面自己管，手机不动它。
+    let resizeTimer: number | undefined;
+    const ro = new ResizeObserver(() => {
+      try {
+        fit.fit();
+      } catch {
+        return;
+      }
+      if (readOnly) return;
+      if (resizeTimer != null) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        void client.call('terminal.resize', { sessionId, cols: term.cols, rows: term.rows }, 10_000).catch(() => undefined);
+      }, 200);
+    });
+    ro.observe(host);
+
+    return () => {
+      disposed = true;
+      if (!readOnly) sendRef.current = undefined;
+      offEvent();
+      dataSub?.dispose();
+      ro.disconnect();
+      if (flushTimer != null) window.clearTimeout(flushTimer);
+      if (resizeTimer != null) window.clearTimeout(resizeTimer);
+      term.dispose();
+      // 切走/关层即解除桌面附着（自己的远程 PTY 由外层 unmount 统一 dispose）。
+      if (readOnly) void client.call('terminal.detach', { sessionId, terminalId }, 10_000).catch(() => undefined);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId, readOnly, terminalId]);
+
+  return <div ref={hostRef} className="min-h-0 flex-1 px-1.5 py-1" style={{ background: 'var(--bg-input)' }} />;
+}
+
+export default function TerminalOverlay({
+  sessionId,
+  cwd,
+  leaving,
+  onClose,
+}: {
+  sessionId: string;
+  cwd: string;
+  leaving: boolean;
+  onClose: () => void;
+}): JSX.Element {
+  const [view, setView] = useState<TermViewSource>({ kind: 'mine' });
+  const [showInfo, setShowInfo] = useState(false);
+  const [showDesk, setShowDesk] = useState(false);
+  const [deskTerms, setDeskTerms] = useState<RemoteTerminalEntry[] | null>(null);
+  const infoAnim = useEnterLeave(showInfo, 160);
+  const deskAnim = useEnterLeave(showDesk, 160);
+  /** 辅助键条按钮 → 当前「我的终端」视图的攒批发送器（只读/卸载期为 undefined 静默丢）。 */
+  const sendRef = useRef<((data: string) => void) | undefined>(undefined);
+
+  // 关覆盖层（组件真正卸载）才杀自己的远程 PTY；视图切换不杀。
+  useEffect(
+    () => () => {
+      void client.call('terminal.dispose', { sessionId }, 10_000).catch(() => undefined);
+    },
+    [sessionId],
+  );
+
+  const openDeskMenu = (): void => {
+    haptics.impact('light');
+    setShowInfo(false);
+    setShowDesk(true);
+    setDeskTerms(null);
+    void client
+      .call<{ terminals: RemoteTerminalEntry[] }>('terminal.list', { sessionId }, 10_000)
+      .then((r) => setDeskTerms(r.terminals))
+      .catch(() => setDeskTerms([]));
+  };
+
+  const viewing = view.kind === 'desktop';
+  const title = view.kind === 'desktop' ? view.label || '桌面终端' : '终端';
+
+  return (
+    <div
+      className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+      style={{ background: 'var(--bg)' }}
+    >
+      {/* 头部：高通透毛玻璃、零分割线（移动端一体化规范） */}
+      <div
+        className="relative z-10 flex shrink-0 items-center gap-2 px-3.5 py-2.5"
+        style={{
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(20px)',
+          WebkitBackdropFilter: 'blur(20px)',
+        }}
+      >
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            onClose();
+          }}
+          aria-label="关闭终端"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+        >
+          <X size={18} />
+        </button>
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="truncate text-[14px] font-medium">{title}</span>
+          {viewing ? (
+            <span className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
+              只读
+            </span>
+          ) : (
+            cwd && (
+              <span className="max-w-[40%] truncate text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                {cwdBase(cwd)}
+              </span>
+            )
+          )}
+        </div>
+        {/* 设计限制说明 */}
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            setShowDesk(false);
+            setShowInfo((v) => !v);
+          }}
+          aria-label="终端设计说明"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+        >
+          <Info size={17} />
+        </button>
+        {/* 桌面终端只读查看 */}
+        <button
+          onClick={() => (showDesk ? setShowDesk(false) : openDeskMenu())}
+          aria-label="查看桌面终端"
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
+          style={{ color: viewing ? 'var(--accent)' : 'var(--ink-faint)' }}
+        >
+          <Monitor size={17} />
+        </button>
+
+        {/* ⓘ 设计说明浮层（只读信息，允许点击外部关闭） */}
+        {infoAnim.mounted && (
+          <div
+            className={`fixed inset-0 z-20 ${infoAnim.leaving ? 'overlay-out' : 'overlay-in'}`}
+            style={infoAnim.leaving ? { pointerEvents: 'none' } : undefined}
+            onClick={() => setShowInfo(false)}
+          >
+            <div
+              className={`absolute right-3 top-14 w-72 rounded-2xl p-3.5 shadow-2xl ${infoAnim.leaving ? 'pop-out' : 'pop-in'}`}
+              style={{ background: 'var(--bg)', border: '1px solid var(--line)', pointerEvents: infoAnim.leaving ? 'none' : undefined }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                手机终端的设计限制
+              </div>
+              <ul className="mt-2 space-y-1.5">
+                {LIMIT_TIPS.map((tip) => (
+                  <li key={tip} className="flex gap-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                    <span style={{ color: 'var(--ink-faint)' }}>·</span>
+                    <span>{tip}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        )}
+
+        {/* 桌面终端选择浮层（只读信息列表，允许点击外部关闭） */}
+        {deskAnim.mounted && (
+          <div
+            className={`fixed inset-0 z-20 ${deskAnim.leaving ? 'overlay-out' : 'overlay-in'}`}
+            style={deskAnim.leaving ? { pointerEvents: 'none' } : undefined}
+            onClick={() => setShowDesk(false)}
+          >
+            <div
+              className={`absolute right-3 top-14 w-64 rounded-2xl p-2 shadow-2xl ${deskAnim.leaving ? 'pop-out' : 'pop-in'}`}
+              style={{ background: 'var(--bg)', border: '1px solid var(--line)', pointerEvents: deskAnim.leaving ? 'none' : undefined }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                onClick={() => {
+                  haptics.impact('light');
+                  setView({ kind: 'mine' });
+                  setShowDesk(false);
+                }}
+                className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                style={{ color: 'var(--ink)' }}
+              >
+                我的终端{!viewing && '（当前）'}
+              </button>
+              {deskTerms === null ? (
+                <div className="px-2.5 py-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                  正在查询…
+                </div>
+              ) : deskTerms.length === 0 ? (
+                <div className="px-2.5 py-2 text-[12px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                  没有运行中的桌面终端
+                </div>
+              ) : (
+                deskTerms.map((t) => {
+                  const active = view.kind === 'desktop' && view.terminalId === t.id;
+                  return (
+                    <button
+                      key={t.id}
+                      onClick={() => {
+                        haptics.impact('light');
+                        setView({ kind: 'desktop', terminalId: t.id, label: `${cwdBase(t.cwd)} · ${t.id.slice(-4)}` });
+                        setShowDesk(false);
+                      }}
+                      className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      <span className="truncate">
+                        🖥 {cwdBase(t.cwd)} · {t.id.slice(-4)}
+                        {active && '（当前）'}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* xterm 宿主（按视图整棵重挂载；只读视图不吃键） */}
+      <TermView key={viewing ? `desk:${view.terminalId}` : 'mine'} sessionId={sessionId} source={view} sendRef={sendRef} />
+
+      {/* 辅助键条（Esc/Tab/方向/^C/^D）—— 只「我的终端」可交互时出现 */}
+      {!viewing && (
+        <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto px-2.5 py-2">
+          {ACCESSORY_KEYS.map((k) => (
+            <button
+              key={k.label}
+              onClick={() => {
+                haptics.selection();
+                sendRef.current?.(k.data);
+              }}
+              className="shrink-0 rounded-lg px-3 py-1.5 text-[12px] transition active:scale-[0.94]"
+              style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+            >
+              {k.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
