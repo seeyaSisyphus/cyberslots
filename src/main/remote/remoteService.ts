@@ -56,7 +56,6 @@ import { RpcHandler, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
-import type { STTService } from '../stt/STTService';
 import type { TerminalService } from '../terminal/TerminalService';
 const SCOPE = 'remote';
 
@@ -147,7 +146,6 @@ export interface RemoteServiceDeps {
     /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
     opencodeHost?: OpencodeServerHost;
     dshCatalog?: DshCatalogService;
-    stt?: STTService;
     /** 可选：远程终端 PTY 后端（缺省 = terminal.* RPC 回 terminal_unavailable）。 */
     terminal?: TerminalService;
 }
@@ -244,21 +242,11 @@ export class RemoteService {
       webPush: this.webPush,
       ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
       ...(deps.race ? { race: deps.race } : {}),
-      ...(deps.stt ? { stt: deps.stt } : {}),
       ...(deps.terminal ? { terminal: deps.terminal } : {}),
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
     // remote: 前缀过滤后攒批推手机；dispose 时摘除。
     deps.terminal?.setRemoteTap((id, data) => this.ingestTerminalData(id, data));
-    if (deps.stt) {
-      deps.stt.setEventCallback((connId, method, params) => {
-        if (connId) {
-          this.pushTo(connId, method, params);
-        } else {
-          this.push(method, params);
-        }
-      });
-    }
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
@@ -1059,6 +1047,8 @@ export class RemoteService {
     let thinking = c.thinking ?? snap?.thinking;
     if (!thinking) thinking = this.fallbackThinking(meta);
     if (thinking) {
+      // 显式思考深度覆盖：meta.effort 是用户主动指定的 SSOT，必须优先覆盖缓存/快照中
+      // 的旧 current（若在当前可用档位内），防手机端调用 setEffort 后视图仍返回旧值。
       const explicit = meta.effort;
       if (explicit && thinking.available.includes(explicit)) {
         thinking = { ...thinking, current: explicit };

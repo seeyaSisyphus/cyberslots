@@ -8,7 +8,7 @@
  */
 
 import { createHmac, randomBytes } from 'node:crypto';
-import type { STTLiveSessionOptions, TencentASRCredentials } from '@shared/stt';
+import type { TencentASRCredentials } from '@shared/stt';
 
 export const TENCENT_ASR_HOST = 'asr.cloud.tencent.com';
 export const TENCENT_ASR_DEFAULT_ENGINE = '16k_zh';
@@ -53,11 +53,11 @@ export function createTencentAsrSignature(
 
 /**
  * 组装腾讯云 ASR WebSocket 连接 URL。
+ * APPID 必填（官方接口地址为 /asr/v2/{appid}，SDK 端同样强制校验）。
  */
 export function buildTencentAsrWsUrl(
   creds: TencentASRCredentials,
   voiceId: string,
-  options?: STTLiveSessionOptions,
 ): string {
   if (!creds.secretId.trim()) {
     throw new Error('缺少腾讯云 SecretId');
@@ -71,6 +71,9 @@ export function buildTencentAsrWsUrl(
   const nonce = Math.floor(Math.random() * 1000000);
 
   const appId = creds.appId?.trim();
+  if (!appId) {
+    throw new Error('缺少腾讯云 APPID（实时语音识别必填，请在腾讯云控制台「账号信息」页获取）');
+  }
   const engineModelType = creds.engineModelType?.trim() || TENCENT_ASR_DEFAULT_ENGINE;
 
   const params: Record<string, string | number> = {
@@ -104,8 +107,7 @@ export function buildTencentAsrWsUrl(
   );
   queryParts.push(`signature=${encodeURIComponent(signature)}`);
 
-  const pathSuffix = appId ? `/${appId}` : '';
-  return `wss://${TENCENT_ASR_HOST}/asr/v2${pathSuffix}?${queryParts.join('&')}`;
+  return `wss://${TENCENT_ASR_HOST}/asr/v2/${appId}?${queryParts.join('&')}`;
 }
 
 /**

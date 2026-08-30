@@ -6,7 +6,6 @@
  */
 
 import { useMemo } from 'react';
-import { Monitor } from 'lucide-react';
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 
@@ -18,7 +17,7 @@ export interface VoiceWaveformProps {
   className?: string;
 }
 
-/** 声音触发的动态声浪柱。 */
+/** 声音触发的动态声浪柱：以自然抛物线起伏为基底，静音时保持微波呼吸，说话时灵敏弹性响应。 */
 export function VoiceWaveform({
   volume,
   active = true,
@@ -26,29 +25,48 @@ export function VoiceWaveform({
   maxHeight = 18,
   className,
 }: VoiceWaveformProps): JSX.Element {
-  const heights = useMemo(() => {
-    const base = active ? Math.max(0.14, Math.min(1, volume)) : 0.08;
-    const ratios = [0.62, 1.05, 1.4, 1.0, 0.55];
+  const baseHeights = useMemo(() => {
+    if (bars === 5) return [5, 9, 15, 9, 5];
+    if (bars === 4) return [6, 13, 13, 6];
+    if (bars === 7) return [4, 7, 11, 16, 11, 7, 4];
+    // 默认高斯起伏分布
+    const mid = (bars - 1) / 2;
     return Array.from({ length: bars }, (_, i) => {
-      const ratio = ratios[i % ratios.length];
-      return Math.max(3, Math.round(maxHeight * Math.min(1, base * ratio + 0.12)));
+      const dist = Math.abs(i - mid) / (mid || 1);
+      const factor = Math.max(0.35, 1 - dist * 0.65);
+      return Math.round(maxHeight * factor * 0.8);
     });
-  }, [active, bars, maxHeight, volume]);
+  }, [bars, maxHeight]);
+
+  const heights = useMemo(() => {
+    const vol = Math.max(0, Math.min(1, volume));
+    return baseHeights.map((base) => {
+      if (!active) return Math.max(3, Math.round(base * 0.4));
+      // 音量放大：小音量保底自然高低，大音量灵动拉伸
+      const scale = 0.8 + vol * 1.5;
+      return Math.max(4, Math.min(maxHeight, Math.round(base * scale)));
+    });
+  }, [active, baseHeights, maxHeight, volume]);
+
+  // 音量极小时（静音/倾听中）启用 CSS 微波呼吸动效
+  const isIdle = active && volume < 0.06;
 
   return (
     <div
-      className={`flex items-center justify-center gap-[3px] ${className ?? ''}`}
+      className={`flex items-center justify-center gap-[2.5px] ${className ?? ''}`}
       style={{ height: maxHeight }}
       aria-hidden="true"
     >
       {heights.map((h, i) => (
         <div
           key={i}
-          className="w-[3px] rounded-full transition-all duration-75"
+          className={`w-[2.5px] rounded-full transition-all duration-100 ease-out ${isIdle ? 'voice-wave-bar' : ''}`}
           style={{
             height: `${h}px`,
-            background: 'var(--accent)',
-            opacity: active ? 0.95 : 0.3,
+            background: 'linear-gradient(to top, var(--brand-mid), var(--brand-hi))',
+            opacity: active ? 0.95 : 0.35,
+            filter: active ? 'drop-shadow(0 0 3px color-mix(in srgb, var(--brand-star) 45%, transparent))' : undefined,
+            animationDelay: isIdle ? `${i * 120}ms` : undefined,
           }}
         />
       ))}
@@ -61,8 +79,6 @@ export interface VoiceInputOverlayProps {
   ready: boolean;
   interimText: string;
   volume: number; // 0.0 ~ 1.0
-  /** 当前连接路由；relay（桌面中继）时在卡片右上角显示桌面图标指示。 */
-  mode?: 'direct' | 'relay' | null;
   onComplete?: () => void;
 }
 
@@ -71,7 +87,6 @@ export function VoiceInputOverlay({
   ready,
   interimText,
   volume,
-  mode,
   onComplete,
 }: VoiceInputOverlayProps): JSX.Element | null {
   const t = useT();
@@ -79,49 +94,53 @@ export function VoiceInputOverlay({
   if (!active) return null;
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-28 z-50 flex justify-center px-4">
+    <div className="voice-card-enter mb-2 w-full select-none">
       <div
         onClick={onComplete}
-        className="pointer-events-auto relative w-full max-w-sm overflow-hidden rounded-2xl p-3.5 shadow-2xl transition-all duration-200"
+        role="button"
+        tabIndex={0}
+        aria-label={t('voiceTapToStop')}
+        className="relative mx-auto w-full overflow-hidden rounded-2xl transition-all active:opacity-95"
         style={{
-          background: 'color-mix(in srgb, var(--bg-panel) 90%, transparent)',
-          border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
-          backdropFilter: 'blur(16px)',
-          WebkitBackdropFilter: 'blur(16px)',
+          background: 'color-mix(in srgb, var(--bg-panel) 84%, transparent)',
+          backdropFilter: 'blur(24px) saturate(160%)',
+          WebkitBackdropFilter: 'blur(24px) saturate(160%)',
+          border: '1px solid color-mix(in srgb, var(--accent) 22%, color-mix(in srgb, var(--line) 60%, transparent))',
+          boxShadow: '0 10px 30px -6px rgba(0, 0, 0, 0.14), inset 0 1px 0 0 rgba(255, 255, 255, 0.16)',
         }}
       >
-        {mode === 'relay' && (
-          <div
-            className="absolute right-3 top-2.5 flex items-center gap-1 text-[10.5px]"
-            style={{ color: 'var(--ink-faint)' }}
-          >
-            <Monitor size={11} />
-            <span>{t('voiceViaDesktop')}</span>
-          </div>
-        )}
         {interimText ? (
-          /* 实时跳字转写预览（左侧声浪律动，右侧文字流） */
-          <div className={`flex max-h-44 min-h-[36px] items-start gap-2.5 overflow-y-auto ${mode === 'relay' ? 'pr-16' : ''}`}>
-            <VoiceWaveform volume={volume} active={ready} bars={4} maxHeight={16} className="mt-1 shrink-0" />
-            <div className="min-w-0 flex-1 text-[13.5px] leading-relaxed" style={{ color: 'var(--ink)' }}>
+          /* 实时跳字转写预览（左侧声浪律动，右侧文字流 + 灵动金色光标） */
+          <div className="scroll-quiet flex max-h-36 min-h-[36px] items-start gap-2.5 overflow-y-auto px-3.5 py-2.5">
+            <VoiceWaveform volume={volume} active={ready} bars={5} maxHeight={16} className="mt-1 shrink-0" />
+            <div className="min-w-0 flex-1 text-[13.5px] leading-relaxed text-ink select-text">
               <span>{interimText}</span>
-              <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse rounded-sm bg-accent align-middle" />
+              <span className="voice-cursor ml-1 inline-block h-3.5 w-[2px] rounded-full bg-accent align-middle" />
             </div>
           </div>
         ) : (
-          /* 倾听/连接状态指示：左侧音频波浪脉冲 / spinner，右侧文案 */
-          <div className="flex h-7 items-center justify-center gap-2.5 text-[13px] text-ink-soft">
-            {ready ? (
-              <>
-                <VoiceWaveform volume={volume} active={true} bars={5} maxHeight={16} />
-                <span>{t('voiceListening')}</span>
-              </>
-            ) : (
-              <>
-                <BrandSpinner size={14} />
-                <span>{t('voiceConnecting')}</span>
-              </>
-            )}
+          /* 倾听/连接状态指示：左侧音频波浪脉冲 / spinner，右侧文案 + 完成提示 */
+          <div className="flex h-9 items-center justify-between px-3.5 text-[13px]">
+            <div className="flex items-center gap-2.5">
+              {ready ? (
+                <>
+                  <VoiceWaveform volume={volume} active={true} bars={5} maxHeight={16} />
+                  <span className="activity-text font-medium text-ink-soft" data-text={t('voiceListening')}>
+                    {t('voiceListening')}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <BrandSpinner size={13} />
+                  <span className="activity-text font-medium text-ink-soft" data-text={t('voiceConnecting')}>
+                    {t('voiceConnecting')}
+                  </span>
+                </>
+              )}
+            </div>
+            <span className="text-[11px] font-medium tracking-wide text-ink-faint/70">
+              {t('voiceTapToStop')}
+            </span>
           </div>
         )}
       </div>

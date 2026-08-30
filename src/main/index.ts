@@ -34,7 +34,7 @@ import { initRemoteService, registerRemoteIpc } from './remote';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
-import { STTService } from './stt/STTService';
+
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
@@ -447,8 +447,7 @@ function startApp(): void {
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
     // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
-    const stt = new STTService(settings);
-    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, opencodeHost, dshCatalog, stt, terminal, getMainWindow: () => mainWindow });
+    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, opencodeHost, dshCatalog, terminal, getMainWindow: () => mainWindow });
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
     // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，
     // NotificationCenter.push 会同时回显桌面铃铛与手机通知 tab。

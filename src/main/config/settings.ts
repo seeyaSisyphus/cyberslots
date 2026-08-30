@@ -446,29 +446,11 @@ function sanitizeBrowserUseSettings(
     devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : d.devtoolsReadPolicy,
   };
 }
-/** 语音转文字（STT）设置消毒：字段级非法回退默认值。 */
+/** 语音转文字（STT）设置消毒：字段级非法回退默认值；provider 强制收敛为 tencent-asr。 */
 function sanitizeSTTSettings(raw: unknown): STTSettings {
   const d = defaultSTTSettings();
   if (!raw || typeof raw !== 'object') return d;
   const s = raw as Record<string, unknown>;
-  const provider = s.provider === 'gemini-vertex' || s.provider === 'tencent-asr' || s.provider === 'openai-compatible' || s.provider === 'native' ? s.provider : d.provider;
-  const languageCodes = Array.isArray(s.languageCodes)
-    ? s.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
-    : d.languageCodes;
-  const customVocabulary = Array.isArray(s.customVocabulary)
-    ? s.customVocabulary.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
-    : d.customVocabulary;
-
-  let vertex: STTSettings['vertex'] = undefined;
-  if (s.vertex && typeof s.vertex === 'object') {
-    const v = s.vertex as Record<string, unknown>;
-    vertex = {
-      projectId: typeof v.projectId === 'string' ? v.projectId.trim() : '',
-      location: typeof v.location === 'string' && v.location.trim() ? v.location.trim() : 'global',
-      clientEmail: typeof v.clientEmail === 'string' ? v.clientEmail.trim() : '',
-      privateKey: typeof v.privateKey === 'string' ? v.privateKey : '',
-    };
-  }
 
   let tencentAsr: STTSettings['tencentAsr'] = undefined;
   if (s.tencentAsr && typeof s.tencentAsr === 'object') {
@@ -488,24 +470,10 @@ function sanitizeSTTSettings(raw: unknown): STTSettings {
     };
   }
 
-  let openaiCompatible: STTSettings['openaiCompatible'] = undefined;
-  if (s.openaiCompatible && typeof s.openaiCompatible === 'object') {
-    const o = s.openaiCompatible as Record<string, unknown>;
-    openaiCompatible = {
-      baseUrl: typeof o.baseUrl === 'string' ? o.baseUrl.trim() : '',
-      apiKey: typeof o.apiKey === 'string' ? o.apiKey.trim() : '',
-      model: typeof o.model === 'string' ? o.model.trim() : '',
-    };
-  }
-
   return {
     enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
-    provider,
-    languageCodes: languageCodes.length > 0 ? languageCodes : d.languageCodes,
-    customVocabulary,
-    ...(vertex ? { vertex } : {}),
+    provider: 'tencent-asr',
     ...(tencentAsr ? { tencentAsr } : {}),
-    ...(openaiCompatible ? { openaiCompatible } : {}),
   };
 }
 

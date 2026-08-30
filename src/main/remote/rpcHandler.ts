@@ -80,8 +80,7 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import { getProviderQuotas } from '../usage/providerQuota';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { listSlashItems } from '../slash/slashService';
-import type { STTService } from '../stt/STTService';
-import type { STTLiveSessionOptions } from '@shared/stt';
+import { buildTencentAsrWsUrl, generateTencentVoiceId } from '../stt/tencent/TencentAsrAuth';
 import type { TerminalService } from '../terminal/TerminalService';
 const SCOPE = 'remote.rpc';
 
@@ -262,20 +261,7 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
     if (p.stt && typeof p.stt === 'object' && !Array.isArray(p.stt)) {
       const rawStt = p.stt as Record<string, unknown>;
       const curStt = current.stt;
-      const curVertex = curStt?.vertex;
       const curTencent = curStt?.tencentAsr;
-      const curOpenAI = curStt?.openaiCompatible;
-
-      let nextVertex = curVertex;
-      if (rawStt.vertex && typeof rawStt.vertex === 'object' && !Array.isArray(rawStt.vertex)) {
-        const v = rawStt.vertex as Record<string, unknown>;
-        nextVertex = {
-          projectId: typeof v.projectId === 'string' ? v.projectId.trim() : (curVertex?.projectId ?? ''),
-          location: typeof v.location === 'string' && v.location.trim() ? v.location.trim() : (curVertex?.location ?? 'global'),
-          clientEmail: typeof v.clientEmail === 'string' ? v.clientEmail.trim() : (curVertex?.clientEmail ?? ''),
-          privateKey: typeof v.privateKey === 'string' && v.privateKey.trim().length > 0 ? v.privateKey : (curVertex?.privateKey ?? ''),
-        };
-      }
 
       let nextTencent = curTencent;
       if (rawStt.tencentAsr && typeof rawStt.tencentAsr === 'object' && !Array.isArray(rawStt.tencentAsr)) {
@@ -295,24 +281,10 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
         };
       }
 
-      let nextOpenAI = curOpenAI;
-      if (rawStt.openaiCompatible && typeof rawStt.openaiCompatible === 'object' && !Array.isArray(rawStt.openaiCompatible)) {
-        const o = rawStt.openaiCompatible as Record<string, unknown>;
-        nextOpenAI = {
-          baseUrl: typeof o.baseUrl === 'string' ? o.baseUrl.trim() : (curOpenAI?.baseUrl ?? ''),
-          apiKey: typeof o.apiKey === 'string' && o.apiKey.trim().length > 0 ? o.apiKey.trim() : (curOpenAI?.apiKey ?? ''),
-          model: typeof o.model === 'string' ? o.model.trim() : (curOpenAI?.model ?? ''),
-        };
-      }
-
       patch.stt = {
         enabled: typeof rawStt.enabled === 'boolean' ? rawStt.enabled : (curStt?.enabled ?? false),
-        provider: rawStt.provider === 'gemini-vertex' || rawStt.provider === 'tencent-asr' || rawStt.provider === 'openai-compatible' || rawStt.provider === 'native' ? rawStt.provider : (curStt?.provider ?? 'gemini-vertex'),
-        languageCodes: Array.isArray(rawStt.languageCodes) ? rawStt.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0) : (curStt?.languageCodes ?? ['cmn-Hans-CN', 'en-US']),
-        customVocabulary: Array.isArray(rawStt.customVocabulary) ? rawStt.customVocabulary.filter((w): w is string => typeof w === 'string' && w.trim().length > 0) : (curStt?.customVocabulary ?? []),
-        ...(nextVertex ? { vertex: nextVertex } : {}),
+        provider: 'tencent-asr',
         ...(nextTencent ? { tencentAsr: nextTencent } : {}),
-        ...(nextOpenAI ? { openaiCompatible: nextOpenAI } : {}),
       };
     }
   }
@@ -408,7 +380,6 @@ export class RpcHandler {
         /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
         opencodeHost?: OpencodeServerHost;
         dshCatalog?: DshCatalogService;
-        stt?: STTService;
     },
   ) {}
 
@@ -579,18 +550,8 @@ export class RpcHandler {
       case 'cron.delete':
         return this.cronDelete(params);
       // ---------------------------------------------------------- STT 语音输入
-      case 'stt.importVertexCredentials':
-        return this.sttImportVertexCredentials(params);
-      case 'stt.getToken':
-        return this.sttGetToken();
-      case 'stt.liveStart':
-        return this.sttLiveStart(params, ctx);
-      case 'stt.liveChunk':
-        return this.sttLiveChunk(params);
-      case 'stt.liveEnd':
-        return this.sttLiveEnd(params);
-      case 'stt.liveAbort':
-        return this.sttLiveAbort(params);
+      case 'stt.getTencentSignedUrl':
+        return this.sttGetTencentSignedUrl();
       case 'device.ping': {
         this.deps.registry.touchLastSeen(ctx.deviceId);
         return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
@@ -632,6 +593,8 @@ export class RpcHandler {
         return this.sessionSetMode(params);
       case 'session.setPlanMode':
         return this.sessionSetPlanMode(params);
+      case 'session.fork':
+        return this.sessionFork(params);
       case 'session.forkToEngine':
         return this.sessionForkToEngine(params);
       case 'sidechat.open':
@@ -1270,7 +1233,7 @@ export class RpcHandler {
         efforts = OMP_BASE_EFFORTS;
         defaultEffort = 'auto';
       } else if (meta.engine === 'opencode' || meta.engine === 'dsh') {
-        // 运行时目录（opencode serve /config/providers、dsh llm.models）在
+        // 运行时目录（opencode serve /config/providers、dsh session/modelCatalog）在
         // SessionManager 手里，经其统一取档；defaultEffort 一并水合，无声明
         // 时手机端显示「跟随默认」且发送侧不下发（同桌面 opencode/dsh 口径）。
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
@@ -1754,6 +1717,21 @@ export class RpcHandler {
     return {};
   }
 
+  /** session.fork — 手机端创建普通永久分支（与桌面「创建分支」同源）。
+   *  新分支会进入首页会话列表，与临时只读的 sidechat 明确区分。 */
+  private async sessionFork(params: Record<string, unknown>): Promise<{ sessionId: string; session: SessionSummary }> {
+    const sessions = this.deps.sessions;
+    const parent = requireRemoteSession(sessions, params.sessionId);
+    assertNotUndoing(sessions, parent);
+    const created = await sessions.fork(parent.id);
+    const session = toSessionSummary(created);
+    // 桌面侧栏与其它在线手机端立即看到新分支；创建端通过响应直接跳转。
+    this.deps.sessions.notifyMetasChanged();
+    this.deps.service.push('session.updated', session);
+    log.info(SCOPE, 'session forked via remote', { sessionId: created.id, parentId: parent.id, engine: created.engine });
+    return { sessionId: created.id, session };
+  }
+
   private async sessionForkToEngine(params: Record<string, unknown>): Promise<{ newSessionId: string; session: SessionSummary; inPlace: boolean }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
@@ -1859,89 +1837,32 @@ export class RpcHandler {
   }
 
   // ---------------------------------------------------------- STT 语音识别 RPC
-  private sttImportVertexCredentials(params: Record<string, unknown>): unknown {
-    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
-    const jsonContent = typeof params.jsonContent === 'string' ? params.jsonContent : '';
-    const location = typeof params.location === 'string' ? params.location : undefined;
-    if (!jsonContent.trim()) throw new RemoteError(-32602, 'missing_json_content');
-    try {
-      const vertex = this.deps.stt.importVertexCredentials(jsonContent, location);
-      return { ok: true, vertex };
-    } catch (err) {
-      throw new RemoteError(-32602, `import_failed: ${(err as Error).message}`);
-    }
-  }
-
-  private async sttGetToken(): Promise<unknown> {
-    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
-    try {
-      return await this.deps.stt.getVertexToken();
-    } catch (err) {
-      log.error(SCOPE, 'STT getToken failed', {}, err);
-      throw new RemoteError(-32603, `stt_token_failed: ${(err as Error).message}`);
-    }
-  }
-
-  private async sttLiveStart(params: Record<string, unknown>, ctx: RpcCtx): Promise<unknown> {
-    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
-    const sessionId = typeof params.sessionId === 'string' ? params.sessionId.slice(0, 128) : '';
-    if (!sessionId) throw new RemoteError(-32602, 'missing_session_id');
-
-    const options: STTLiveSessionOptions = {};
-    if (Array.isArray(params.languageCodes)) {
-      options.languageCodes = params.languageCodes.filter((c): c is string => typeof c === 'string');
-    }
-    if (Array.isArray(params.customVocabulary)) {
-      options.customVocabulary = params.customVocabulary.filter((w): w is string => typeof w === 'string');
-    }
-
-      log.info(SCOPE, 'STT liveStart request', {
-        sessionId,
-        connId: ctx.connId,
-        languageCodes: options.languageCodes ?? [],
-        customVocabulary: options.customVocabulary ?? [],
+  /** stt.getTencentSignedUrl — 桌面只签名（HMAC-SHA1 纯计算，不访问网络）；
+   *  手机拿到预签名 URL 后直连腾讯云 ASR WebSocket，音频不经过桌面中转。 */
+  private sttGetTencentSignedUrl(): unknown {
+    const creds = this.deps.settings.get().stt?.tencentAsr;
+    if (!creds?.secretId || !creds?.secretKey || !creds.appId?.trim()) {
+      log.warn(SCOPE, 'STT 签名被拒：腾讯云配置不完整', {
+        hasSecretId: !!creds?.secretId,
+        hasSecretKey: !!creds?.secretKey,
+        hasAppId: !!creds?.appId?.trim(),
       });
-      try {
-        await this.deps.stt.startLive(sessionId, ctx.connId, options);
-        log.info(SCOPE, 'STT liveStart ok', { sessionId, connId: ctx.connId });
-        return { ok: true };
-      } catch (err) {
-        log.error(SCOPE, 'STT liveStart failed', { sessionId, connId: ctx.connId }, err);
-        throw new RemoteError(-32603, `live_start_failed: ${(err as Error).message}`);
-      }
-  }
-
-  private sttLiveChunk(params: Record<string, unknown>): unknown {
-    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
-    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
-    const pcmBase64 = typeof params.pcmBase64 === 'string' ? params.pcmBase64 : '';
-    if (!sessionId || !pcmBase64) return { ok: false };
-
+      throw new RemoteError(-32603, 'stt_tencent_url_failed: 未完整配置腾讯云 ASR SecretId / SecretKey / APPID（均为必填，APPID 在腾讯云控制台「账号信息」页获取）');
+    }
     try {
-      const buf = Buffer.from(pcmBase64, 'base64');
-      this.deps.stt.sendChunk(sessionId, buf);
-      return { ok: true };
-    } catch {
-      return { ok: false };
+      const voiceId = generateTencentVoiceId();
+      const wsUrl = buildTencentAsrWsUrl(creds, voiceId);
+      log.info(SCOPE, 'STT 腾讯云预签名 URL 已签发', {
+        voiceId,
+        secretIdPrefix: creds.secretId.slice(0, 8),
+        appId: creds.appId.trim(),
+        engineModelType: creds.engineModelType ?? '16k_zh',
+      });
+      return { wsUrl, voiceId };
+    } catch (err) {
+      log.error(SCOPE, 'STT getTencentSignedUrl failed', {}, err);
+      throw new RemoteError(-32603, `stt_tencent_url_failed: ${(err as Error).message}`);
     }
-  }
-
-  private sttLiveEnd(params: Record<string, unknown>): unknown {
-    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
-    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
-    if (sessionId) {
-      this.deps.stt.endStream(sessionId);
-    }
-    return { ok: true };
-  }
-
-  private sttLiveAbort(params: Record<string, unknown>): unknown {
-    if (!this.deps.stt) throw new RemoteError(-32601, 'stt_not_supported');
-    const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
-    if (sessionId) {
-      this.deps.stt.abortLive(sessionId);
-    }
-    return { ok: true };
   }
 
   // ---------------------------------------------------------- 远程终端
