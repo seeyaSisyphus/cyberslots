@@ -7,8 +7,8 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowUp, CalendarClock, ChevronRight, ClipboardList, GripVertical, Lock, LockOpen, Mic, Paperclip, Pencil, Pin, PinOff, Square, Trash2 } from 'lucide-react';
-import type { RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
+import { ArrowUp, CalendarClock, ChevronRight, ClipboardList, GitFork, GripVertical, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, Square, Trash2, X } from 'lucide-react';
+import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
 import { MessageBubble } from '../components/MessageBubble';
@@ -18,7 +18,7 @@ import { ConnIndicator } from '../components/ConnIndicator';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
-import { ContextRing, EffortPicker, ModeSwitch, ModelPicker } from '../components/SessionToolbar';
+import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
 import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
 import { ApprovalCard } from '../components/ApprovalCard';
 import CronSheet from '../components/CronSheet';
@@ -124,11 +124,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const messagesInvalidated = useRemoteStore((s) => s.messagesInvalidated[sessionId] ?? 0);
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
-  const sttModePref = useRemoteStore((s) => s.sttMode);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const renameSession = useRemoteStore((s) => s.renameSession);
   const pinSession = useRemoteStore((s) => s.pinSession);
   const lockSession = useRemoteStore((s) => s.lockSession);
+  const archiveSession = useRemoteStore((s) => s.archiveSession);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const connState = useRemoteStore((s) => s.connState);
@@ -212,8 +212,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [showWs, setShowWs] = useState(false);
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
   const [showFiles, setShowFiles] = useState(false);
+  const [forking, setForking] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
   const [showMore, setShowMore] = useState(false);
+  const [showExpandedInput, setShowExpandedInput] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
   // 标题操作菜单（⋯）+ 重命名编辑弹层
   const [showTitleMenu, setShowTitleMenu] = useState(false);
@@ -221,6 +223,32 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [renameDraft, setRenameDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
   const renameInputRef = useRef<HTMLInputElement>(null);
+  const [manualSyncing, setManualSyncing] = useState(false);
+  const handleManualRefresh = async (): Promise<void> => {
+    if (manualSyncing || foregroundSyncBusyRef.current) return;
+    haptics.impact('light');
+    setManualSyncing(true);
+    if (connState !== 'ready') {
+      client.forceReconnect();
+    }
+    const minSpin = new Promise<void>((resolve) => setTimeout(resolve, 600));
+    try {
+      const jobs: Promise<unknown>[] = [
+        syncForeground(),
+        refreshSessions().catch(() => undefined),
+        loadRuntime(sessionId).then((rt) => {
+          if (rt) setRuntime(sessionId, rt);
+        }).catch(() => undefined),
+        refreshQueuedSnapshot().catch(() => undefined),
+        client.pingOnce().catch(() => undefined),
+      ];
+      await Promise.allSettled(jobs);
+      await minSpin;
+      haptics.notification('success');
+    } finally {
+      setManualSyncing(false);
+    }
+  };
   const [showUsageSheet, setShowUsageSheet] = useState(false);
   // 远程终端全屏覆盖层（桌面 dock 终端的远程对等物）
   const [showTerm, setShowTerm] = useState(false);
@@ -236,7 +264,6 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [sttReady, setSttReady] = useState(false);
   const [sttInterim, setSttInterim] = useState('');
   const [sttVolume, setSttVolume] = useState(0);
-  const [sttRoute, setSttRoute] = useState<'direct' | 'relay' | null>(null);
   const sttClientRef = useRef<STTClient | null>(null);
   const sttEpochRef = useRef(0);
   const sttActiveRef = useRef(false);
@@ -252,32 +279,22 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     setSttReady(false);
     setSttInterim('');
     setSttVolume(0);
-    setSttRoute(null);
     haptics.impact('light');
 
     try {
       await clientInstance.start(
         sessionId,
         {
-          languageCodes: settings?.stt?.languageCodes,
-          customVocabulary: settings?.stt?.customVocabulary,
-          mode: sttModePref,
-        },
-        {
-          onMode: (m) => {
-            if (epoch !== sttEpochRef.current) return;
-            setSttRoute(m);
-          },
           onReady: () => {
             if (epoch !== sttEpochRef.current) return;
             setSttReady(true);
             haptics.selection();
           },
-          onInterim: (text) => {
+          onInterim: (text: string) => {
             if (epoch !== sttEpochRef.current) return;
             setSttInterim(text);
           },
-          onFinal: (text) => {
+          onFinal: (text: string) => {
             if (epoch !== sttEpochRef.current) return;
             if (!text.trim()) return;
             const base = sttInputRef.current.trim();
@@ -287,11 +304,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             setSttInterim('');
             haptics.notification('success');
           },
-          onVolume: (vol) => {
+          onVolume: (vol: number) => {
             if (epoch !== sttEpochRef.current) return;
             setSttVolume(vol);
           },
-          onError: (err) => {
+          onError: (err: Error) => {
             if (epoch !== sttEpochRef.current) return;
             showToast(err.message || '语音识别出错');
             haptics.notification('error');
@@ -307,7 +324,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       sttActiveRef.current = false;
       setSttActive(false);
     }
-  }, [sessionId, settings?.stt?.languageCodes, settings?.stt?.customVocabulary, sttModePref, input, showToast]);
+  }, [sessionId, input, showToast]);
 
   const stopVoiceInput = useCallback((): void => {
     sttEpochRef.current += 1;
@@ -359,6 +376,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const engineMenu = useEnterLeave(showEnginePicker, 160);
   // ── 系统返回键拦截：对话内任何弹层打开时，back 只关弹层不退出对话 ──
   useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
+  useBackIntercept(showExpandedInput, () => setShowExpandedInput(false), { modal: 'expanded-input' });
   useBackIntercept(showPlanTip, () => setShowPlanTip(false), { modal: 'plan-tip' });
   useBackIntercept(showTitleMenu, () => setShowTitleMenu(false), { modal: 'title-menu' });
   useBackIntercept(showTerm, () => setShowTerm(false), { modal: 'terminal' });
@@ -567,6 +585,16 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   /** true = 锚点存的是视口坐标（gap 回填）；false = 内容坐标（普通前插）。 */
   const prependAnchorViewportRef = useRef(false);
   const gapAnchorKeyRef = useRef<string | null>(null);
+  /** 本次窗口提交是否应钉底：在 mutate 真正提交前按「跟随意图 + 真实贴底」采样，
+   *  layoutEffect 消费一次后清空。touch/scroll 事件在真机上可能被 touchcancel
+   *  或原生滚动吞掉，不能只信 stickToBottomRef 一个标志。 */
+  const windowCommitPinRef = useRef(false);
+  /** 手指是否正按在消息滚动区上：触摸期间禁止自动写 scrollTop 钉底，
+   *  否则程序化滚动会打断真机惯性滚动，并把后续 scroll 读数伪装成「贴底」。 */
+  const touchActiveRef = useRef(false);
+  const touchStartTopRef = useRef<number | null>(null);
+  const touchEpochRef = useRef(0);
+  const touchStartNearBottomRef = useRef(false);
   // ＋ 弹层定位：锚定触发钮上方、左缘与触发钮左缘对齐（＋ 在控件行左侧，弹层向右展开）
   const morePopupStyle = (): CSSProperties => {
     const r = moreBtnRef.current?.getBoundingClientRect();
@@ -621,6 +649,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // switchGuard：切会话/恢复位置的程序化滚动期间，屏蔽 onScroll 对贴底态的误判
   //（重渲染分帧中 scrollHeight 变化，中间帧 near 可能假 false）。
   const switchGuardRef = useRef(false);
+  // 向上打断（手指下滑 / 滚轮上滚）：userInterrupt 为粘性信号（手势结束/
+  // touchcancel 后仍有效），upwardGesture 为「本手势进行中」信号。
+  const upwardGestureRef = useRef(false);
+  const userInterruptRef = useRef(false);
+  // 明确的「向下回滚」信号（手指上滑 / 滚轮下滚）：打断后只有它 + near=true
+  // 才允许复挂贴底 —— 否则惯性残帧/前插补偿的读数会把跟随重新锁死。
+  const downwardIntentRef = useRef(false);
   // 恢复一次性标记：等本会话首批消息渲染后再应用缓存位置（手机消息是异步拉的，
   // 不能像桌面那样挂载即恢复——那时列表还是空的）。
   const restoredRef = useRef(false);
@@ -686,6 +721,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     if (!el) return null;
     return item.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
   };
+
+  /** 是否真实贴近底部（自动跟随只应在真实贴底时写 scrollTop）。 */
+  const isNearBottom = (el: HTMLElement, threshold = 80): boolean =>
+    el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
 
   /** 记录前插锚点：
    *  - 普通前插：取「旧窗口第一条渲染项」的内容坐标（插入点在它上方，它必然下移）；
@@ -769,11 +808,19 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
         // 提交前最后一刻再取 DOM 锚点：被尾部刷新抢跑而丢弃的本批不会留下
         // 陈旧锚点，避免下一次无关 messages 变化时误补偿滚动位置。
-        // 贴底时不需要锚点补偿 —— 交给 ResizeObserver 稳稳钉在底部，避免
-        // 「人在底部、后台前插却把视口弹上去」的偶发跳变。
-        if (!stickToBottomRef.current) {
-          capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
-        }
+        // 无论 stick 标志如何都记录锚点 —— 真机 touchmove 可能被原生滚动/
+        // touchcancel 吞掉，若 stick 被误留在 true，前插也仍有锚点可补偿，
+        // 不会把已离底视口拽回底部。
+        capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
+        // 是否钉底必须同时满足：跟随意图 + 提交前真实贴底。只信
+        // stickToBottomRef 一个标志，就是「用户已滑上去仍被拉回底部」的根因。
+        const el = listRef.current;
+        windowCommitPinRef.current =
+          !!el &&
+          stickToBottomRef.current &&
+          !userInterruptRef.current &&
+          !upwardGestureRef.current &&
+          isNearBottom(el);
         return gap
           ? mergeGapWindow(cur, fetchStart, r.items, r.total)
           : mergeOlderWindow(cur, fetchStart, r.items, r.total);
@@ -837,6 +884,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (cur.sessionId !== sessionId) return null;
         // 尾部刷新已经先上屏了：不拿较早的首屏快照覆盖更新数据。
         if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= totalNow)) return null;
+        // 首屏是唯一允许「从非贴底状态主动钉底」的窗口更新；用户在 loading
+        // 窗口内已上滑时（userInterrupt/upwardGesture）不得钉底。
+        windowCommitPinRef.current = !userInterruptRef.current && !upwardGestureRef.current;
         return mergeTailWindow(cur, totalNow, items);
       });
       if (gen !== sessionGenRef.current) return;
@@ -858,54 +908,63 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (gen !== sessionGenRef.current) return false;
         await enqueueWindowUpdate((cur) => {
           if (cur.sessionId !== sessionId) return null;
+          // 尾部刷新只在「提交前真实贴底」时跟随钉底；用户已离底但 stick
+          // 因事件丢失被误留在 true 时，不得把视口拉回底部。
+          const el = listRef.current;
+          windowCommitPinRef.current =
+            !!el &&
+            stickToBottomRef.current &&
+            !userInterruptRef.current &&
+            !upwardGestureRef.current &&
+            isNearBottom(el);
           return mergeTailWindow(cur, r.total, r.items);
         });
         if (gen !== sessionGenRef.current) return false;
-        setTailLoaded(true);
-        tailLoadedRef.current = true;
-        if (hasOlderMessages(windowRef.current) && document.visibilityState !== 'hidden') {
-          queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
-        }
-        if (expectId && r.items.some((m) => m.id === expectId)) {
-          setPending((p) => p.filter((x) => x.id !== expectId));
-          return true;
-        }
-        // 兜底：按文本+时间窗对账，防止双气泡。
-        setPending((p) =>
-          p.filter((x) => {
-            if (x.kind !== 'user') return true;
-            return !r.items.some((m) => m.kind === 'user' && m.text === x.text && m.createdAt >= x.createdAt - 60_000);
-          }),
-        );
-        // 已委托桌面的排队镜像：历史里出现即撤（桌面已派发，无需再镜像）。
-        // 超时兜底项（retryNonce）：历史里出现同文本且时间窗吻合，说明当时
-        // 桌面其实已接单，同样撤掉本机项，避免派发成功后等待队列残留重复行。
-        const queuedItems = useRemoteStore.getState().queues[sessionId] ?? [];
-        for (const item of queuedItems) {
-          const userMatch = (m: RemoteMessage): boolean => m.kind === 'user' && m.text === item.text;
-          if (item.synced) {
-            if (r.items.some((m) => userMatch(m) && m.createdAt >= item.createdAt - 60_000)) {
-              removeQueued(sessionId, item.id);
-            }
-          } else if (item.retryNonce) {
-            if (
-              r.items.some(
-                (m) =>
-                  userMatch(m) &&
-                  m.createdAt >= item.createdAt - TIMEOUT_FALLBACK_MATCH_BEFORE_MS &&
-                  m.createdAt <= item.createdAt + TIMEOUT_FALLBACK_MATCH_AFTER_MS,
-              )
-            ) {
-              removeQueued(sessionId, item.id);
-            }
+      setTailLoaded(true);
+      tailLoadedRef.current = true;
+      if (hasOlderMessages(windowRef.current) && document.visibilityState !== 'hidden') {
+        queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
+      }
+      if (expectId && r.items.some((m) => m.id === expectId)) {
+        setPending((p) => p.filter((x) => x.id !== expectId));
+        return true;
+      }
+      // 兜底：按文本+时间窗对账，防止双气泡。
+      setPending((p) =>
+        p.filter((x) => {
+          if (x.kind !== 'user') return true;
+          return !r.items.some((m) => m.kind === 'user' && m.text === x.text && m.createdAt >= x.createdAt - 60_000);
+        }),
+      );
+      // 已委托桌面的排队镜像：历史里出现即撤（桌面已派发，无需再镜像）。
+      // 超时兜底项（retryNonce）：历史里出现同文本且时间窗吻合，说明当时
+      // 桌面其实已接单，同样撤掉本机项，避免派发成功后等待队列残留重复行。
+      const queuedItems = useRemoteStore.getState().queues[sessionId] ?? [];
+      for (const item of queuedItems) {
+        const userMatch = (m: RemoteMessage): boolean => m.kind === 'user' && m.text === item.text;
+        if (item.synced) {
+          if (r.items.some((m) => userMatch(m) && m.createdAt >= item.createdAt - 60_000)) {
+            removeQueued(sessionId, item.id);
+          }
+        } else if (item.retryNonce) {
+          if (
+            r.items.some(
+              (m) =>
+                userMatch(m) &&
+                m.createdAt >= item.createdAt - TIMEOUT_FALLBACK_MATCH_BEFORE_MS &&
+                m.createdAt <= item.createdAt + TIMEOUT_FALLBACK_MATCH_AFTER_MS,
+            )
+          ) {
+            removeQueued(sessionId, item.id);
           }
         }
-        return expectId == null;
-      } catch {
-        return false;
       }
-    },
-    [enqueueWindowUpdate, removeQueued, sessionId],
+      return expectId == null;
+    } catch {
+      return false;
+    }
+  },
+  [enqueueWindowUpdate, removeQueued, sessionId],
   );
 
   /** 锁屏/后台回前台对账：先等连接恢复，再重拉当前会话尾部窗口。
@@ -958,14 +1017,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     const anchorTop = prependAnchorTopRef.current;
     const fallbackHeight = prependFallbackHeightRef.current;
     const viewportAnchor = prependAnchorViewportRef.current;
+    const pinToBottom = windowCommitPinRef.current;
     prependAnchorKeyRef.current = null;
     prependAnchorTopRef.current = null;
     prependFallbackHeightRef.current = null;
     prependAnchorViewportRef.current = false;
+    windowCommitPinRef.current = false;
     const el = listRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
-    if (stickToBottomRef.current) {
+    // 只有「提交前采样确认要钉底」的更新才钉底；触摸进行中不写 scrollTop
+    //（避免打断真机惯性滚动）。采样失败/被触摸打断时继续走锚点补偿。
+    if (pinToBottom && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
       el.scrollTop = el.scrollHeight;
       return;
     }
@@ -1014,9 +1077,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     prependFallbackHeightRef.current = null;
     prependAnchorViewportRef.current = false;
     gapAnchorKeyRef.current = null;
-      foregroundSyncRunRef.current += 1;
-      foregroundSyncBusyRef.current = false;
-      setSyncState('idle');
+    windowCommitPinRef.current = false;
+    touchActiveRef.current = false;
+      touchEpochRef.current += 1;
+    touchStartTopRef.current = null;
+      touchStartNearBottomRef.current = false;
+    foregroundSyncRunRef.current += 1;
+    foregroundSyncBusyRef.current = false;
+    setSyncState('idle');
     void startInitialLoad();
     // warmUp 唤醒引擎（新桌面还会顺带水合思考档位并回推 runtime）；
     // 再显式 getRuntime 兜底 —— 服务端会在缺 thinking 时补一次目录水合，
@@ -1046,6 +1114,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     setSidechatOpening(false);
     restoredRef.current = false;
     stickToBottomRef.current = true;
+    userInterruptRef.current = false;
+    upwardGestureRef.current = false;
+    downwardIntentRef.current = false;
     setAtBottom(true);
     // F5 直达详情页：列表是空的，先全量刷新（连接建立后 session.list 才有数据）
     void refreshAll();
@@ -1163,20 +1234,29 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       const timer = setTimeout(() => {
         switchGuardRef.current = false;
         const el2 = listRef.current;
-        if (el2 && !stickToBottomRef.current) {
+        // 二次校准不得盖过进入窗口内的上滑打断（用户正在手势中/已表达向上意图）。
+        if (el2 && !stickToBottomRef.current && !userInterruptRef.current) {
           el2.scrollTop = ratio * (el2.scrollHeight - el2.clientHeight);
         }
       }, 500);
       return () => clearTimeout(timer);
     }
-    // 无缓存 / 之前贴底 → 贴底
+    // 加载窗口内已在向上翻（手势可能压在 loading→首屏的 DOM 替换上被 touchcancel
+    // 吞掉后续位移）：尊重打断意图——首屏不钉底、不挂守卫，视口留在窗口顶部锚定，
+    // 「回到底部」钮给出明确回程。
+    if (userInterruptRef.current) {
+      stickToBottomRef.current = false;
+      setAtBottom(false);
+      return;
+    }
+    // 无缓存 / 之前贴底 —— 贴底
     stickToBottomRef.current = true;
     setAtBottom(true);
     switchGuardRef.current = true;
-    el.scrollTop = el.scrollHeight;
+    if (!touchActiveRef.current && !userInterruptRef.current) el.scrollTop = el.scrollHeight;
     const timer = setTimeout(() => {
       switchGuardRef.current = false;
-      if (listRef.current && stickToBottomRef.current) {
+      if (listRef.current && stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current) {
         listRef.current.scrollTop = listRef.current.scrollHeight;
       }
     }, 500);
@@ -1192,6 +1272,152 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     switchGuardRef.current = false;
   };
 
+  // 流式输出期的「上滑打断跟随」必须在手势层立即解除贴底，不能等 onScroll 判离底：
+  // drip（40ms）持续撑高内容时 ResizeObserver 每拍钉底（scrollTop=scrollHeight），
+  // 主线程写 scrollTop 会直接中断触摸惯性滚动，并把随后到达的 scroll 事件读数拉回
+  // 「贴底」（near=true）——stickToBottom 滞留 true，表现 = 上滑后 AI 再输出又被拽回
+  // 底部。scrollTop 会被钉底篡改，判方向只能用手指/滚轮自身位移（不受钉底影响）。
+  // 判定用相对手势起点的累计位移：慢速拖动单帧位移仅 1~3px，逐帧取阈值永远过不了。
+  //
+  // 打断信号分两级：
+  //  - upwardGestureRef（本手势进行中）：onScroll 据此拒绝 near=true 复挂——手势期间
+  //    的「贴底」读数可能是钉底刚落位而非用户回滚（探针实测快甩开头 oscillation 即此）。
+  //  - userInterruptRef（粘性打断）：手势结束/被 touchcancel 后仍有效。进长对话时
+  //    loading→首屏的内容树整体替换会移除触摸起点元素、触发 touchcancel，本手势后续
+  //    touchmove 全部丢失（探针实测 React onTouchMove 一个都收不到）——所以触摸监听
+  //    挂 window 捕获阶段（目标替换前已拿到足够位移），且首屏贴底恢复决策要查本标志：
+  //    加载窗口内已在向上翻的用户，首屏不得钉底。
+  // 向上翻（手指下滑 / 滚轮上滚）→ 立即解除贴底；回滚到底仍由 onScroll near=true 复挂。
+  /** 记录一次「向上翻」打断：置两级标志；内容已可滚动时立即解除贴底。
+   *  内容尚未上屏/不满一屏时只记意图，供首屏钉底决策。 */
+  const applyUpwardInterrupt = (): void => {
+    userInterruptRef.current = true;
+    upwardGestureRef.current = true;
+    downwardIntentRef.current = false;
+    switchGuardRef.current = false;
+    const el = listRef.current;
+    if (!el || el.scrollHeight <= el.clientHeight + 1) return;
+    if (stickToBottomRef.current) {
+      stickToBottomRef.current = false;
+      setAtBottom(false);
+    }
+  };
+  useEffect(() => {
+    let start: { x: number; y: number } | null = null;
+    const finishTouch = (e: TouchEvent): void => {
+      const el = listRef.current;
+      const wasActive = touchActiveRef.current;
+      if (!wasActive) {
+        start = null;
+        return;
+      }
+      const startedAt = touchStartTopRef.current;
+      const startedNearBottom = touchStartNearBottomRef.current;
+      const epoch = ++touchEpochRef.current;
+      touchStartTopRef.current = null;
+      touchStartNearBottomRef.current = false;
+      // 即使 touchmove 被原生滚动/touchcancel 吞掉，也依据手势起点/终点的
+      // 坐标差与 scrollTop 净变化补判方向（后者只在触摸期间抑制了自动钉底
+      // 时可信，因此上面的 RO/layoutEffect 都已禁止触摸中写 scrollTop）。
+      if (start) {
+        const t = e.changedTouches[0] ?? e.touches[0];
+        if (t) {
+          const dy = t.clientY - start.y;
+          const dominant = Math.abs(dy) > Math.abs(t.clientX - start.x);
+          if (dy > 8 && dominant) applyUpwardInterrupt();
+          else if (dy < -8 && dominant) {
+            downwardIntentRef.current = true;
+            upwardGestureRef.current = false;
+          }
+        }
+      }
+      if (el && startedAt != null) {
+        const scrollDelta = el.scrollTop - startedAt;
+        if (scrollDelta < -4) applyUpwardInterrupt();
+        else if (scrollDelta > 4) {
+          downwardIntentRef.current = true;
+          upwardGestureRef.current = false;
+        }
+      }
+      start = null;
+      upwardGestureRef.current = false; // 手势结束；粘性打断保留（惯性/后续钉底仍尊重）
+      // iOS 可能先派 touchend、后落 final scrollTop/momentum。这里先保持
+      // touchActive=true 一小段时间，继续禁止 RO/layoutEffect 钉底；等原生滚动
+      // 走一拍后再补判 scrollTop 净变化。无向上打断且起点本来贴底才补钉底。
+      window.setTimeout(() => {
+        if (activeSessionIdRef.current !== sessionId || touchEpochRef.current !== epoch) return;
+        const el2 = listRef.current;
+        touchActiveRef.current = false;
+        if (!el2) return;
+        if (startedAt != null) {
+          const lateDelta = el2.scrollTop - startedAt;
+          if (lateDelta < -4) applyUpwardInterrupt();
+          else if (lateDelta > 4) {
+            downwardIntentRef.current = true;
+            upwardGestureRef.current = false;
+          }
+        }
+        if (stickToBottomRef.current && !userInterruptRef.current && startedNearBottom) {
+          el2.scrollTop = el2.scrollHeight;
+        }
+      }, 80);
+    };
+    const onTouchStart = (e: TouchEvent): void => {
+      const el = listRef.current;
+      const t = e.touches[0];
+      if (!t || !el || !el.contains(e.target as Node)) {
+        start = null;
+        touchEpochRef.current += 1;
+        touchActiveRef.current = false;
+        touchStartTopRef.current = null;
+        touchStartNearBottomRef.current = false;
+        return;
+      }
+      start = { x: t.clientX, y: t.clientY };
+      touchEpochRef.current += 1;
+      touchActiveRef.current = true;
+      touchStartTopRef.current = el.scrollTop;
+      touchStartNearBottomRef.current = isNearBottom(el);
+      upwardGestureRef.current = false;
+      downwardIntentRef.current = false; // 新手势重新判定方向
+      switchGuardRef.current = false;
+    };
+    const onTouchMove = (e: TouchEvent): void => {
+      if (!start) return;
+      const t = e.touches[0];
+      if (!t) return;
+      const dy = t.clientY - start.y;
+      const dominant = Math.abs(dy) > Math.abs(t.clientX - start.x);
+      // 纵向占优才判定（代码块等横滑场景不误解除）。
+      if (dy > 8 && dominant) applyUpwardInterrupt();
+      else if (dy < -8 && dominant) {
+        downwardIntentRef.current = true; // 手指上滑 = 向底部回滚
+        upwardGestureRef.current = false;
+      }
+    };
+    const onTouchEnd = (e: TouchEvent): void => finishTouch(e);
+    window.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+    window.addEventListener('touchmove', onTouchMove, { capture: true, passive: true });
+    window.addEventListener('touchend', onTouchEnd, { capture: true });
+    window.addEventListener('touchcancel', onTouchEnd, { capture: true });
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart, { capture: true });
+      window.removeEventListener('touchmove', onTouchMove, { capture: true });
+      window.removeEventListener('touchend', onTouchEnd, { capture: true });
+      window.removeEventListener('touchcancel', onTouchEnd, { capture: true });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  const onListWheel = (e: React.WheelEvent<HTMLDivElement>): void => {
+    if (e.deltaY < 0) applyUpwardInterrupt();
+    else {
+      downwardIntentRef.current = true;
+      upwardGestureRef.current = false;
+      switchGuardRef.current = false;
+    }
+  };
+
   // onScroll：实时更新贴底态并保存位置快照（同桌面：不在 effect 里存——
   // effect 执行时 DOM 已换内容，读到的是垃圾值）。switchGuard 期间只允许
   // near→true（贴底成功），不允许误判 false。接近顶部时向上翻页加载更早消息。
@@ -1200,7 +1426,21 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     if (!el) return;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     if (!near && switchGuardRef.current) return;
+    // near=true 两种不可信情形，禁止复挂贴底：① 向上手势进行中（钉底落位伪装成
+    // 回滚到底）；② 用户打断跟随以来未明确向下回滚（惯性残帧/前插补偿把 scrollTop
+    // 推近底部而非用户意愿）。两者都保持离底、按钮可见。
+    if (near && (upwardGestureRef.current || (userInterruptRef.current && !downwardIntentRef.current))) {
+      stickToBottomRef.current = false;
+      setAtBottom(false);
+      saveScrollPos(sessionId, el, false);
+      if (el.scrollTop < 80) void loadOlder();
+      return;
+    }
     stickToBottomRef.current = near;
+    if (near) {
+      userInterruptRef.current = false; // 真实回到底部 = 恢复跟随，清除粘性打断
+      downwardIntentRef.current = false;
+    }
     setAtBottom(near);
     saveScrollPos(sessionId, el, near);
     if (el.scrollTop < 80) void loadOlder();
@@ -1211,6 +1451,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     const el = listRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
+    userInterruptRef.current = false;
+    upwardGestureRef.current = false;
+    downwardIntentRef.current = false;
     setAtBottom(true);
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
@@ -1226,7 +1469,21 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     const content = contentRef.current;
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+      if (
+        stickToBottomRef.current &&
+        !userInterruptRef.current &&
+        !upwardGestureRef.current &&
+        !touchActiveRef.current
+      ) {
+        el.scrollTop = el.scrollHeight;
+      } else if (el.scrollHeight - el.clientHeight <= 0) {
+        // 内容不满一屏：离底态失去意义，就地复位贴底（同桌面 ChatView）。
+            // 首屏恢复完成前（restoredRef=false 的加载窗口）不清粘性打断 —— 加载中的
+        // 「不满屏」是假象，用户在长对话加载窗口内的上滑意图必须存活到首屏决策。
+        stickToBottomRef.current = true;
+        if (restoredRef.current) userInterruptRef.current = false;
+        setAtBottom(true);
+      }
     });
     ro.observe(content);
     ro.observe(el);
@@ -1258,6 +1515,25 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       showToast(isZh ? '分叉失败' : 'Fork failed');
     } finally {
       setForkingEngine(null);
+    }
+  };
+
+  /** 创建普通永久分支：与 Sidechat 不同，新会话会进入手机首页会话列表。 */
+  const forkChat = async (): Promise<void> => {
+    if (forking) return;
+    haptics.impact('light');
+    setForking(true);
+    showToast(isZh ? '正在创建分支…' : 'Forking chat…');
+    try {
+      const r = await client.call<ForkChatResult>('session.fork', { sessionId }, 120_000);
+      if (r.session) useRemoteStore.getState().upsertSession(r.session);
+      void refreshSessions();
+      showToast(t('forkChatCreated'));
+      location.hash = `#session/${r.sessionId}`;
+    } catch {
+      showToast(t('forkChatFailed'));
+    } finally {
+      setForking(false);
     }
   };
 
@@ -2265,6 +2541,20 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           </span>
         )}
 
+        {/* 右上角刷新按钮：点击主动增量对账尾部消息与运行状态，并滑出同步胶囊 */}
+        <button
+          onClick={() => void handleManualRefresh()}
+          disabled={manualSyncing}
+          aria-label={t('refresh')}
+          title={t('refresh')}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
+        >
+          {manualSyncing || syncState === 'syncing' ? (
+            <BrandSpinner size={13} />
+          ) : (
+            <RefreshCw size={14} className="transition-transform duration-200" />
+          )}
+        </button>
       </div>
 
       {/* 消息区（relative 容器：承载「回到底部」悬浮钮；min-h-0：flex 子项收缩到
@@ -2297,7 +2587,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               )}
             </div>
           )}
-        <div ref={listRef} onScroll={onListScroll} onPointerDown={onListUserIntent} onWheel={onListUserIntent} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
+        <div ref={listRef} onScroll={onListScroll} onPointerDown={onListUserIntent} onWheel={onListWheel} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
           <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderMessages(msgWindow) && (
               <div key={loadingOlder ? 'history-loading' : 'history-more'} className="history-loader-in flex justify-center py-1">
@@ -2404,6 +2694,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           >
             {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
                 key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
+            {/* 图标槽与列表项拖拽手柄统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴横向错位 */}
             <div key={queueBump} className="queue-bump flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
               <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
@@ -2528,6 +2819,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             onDismiss={() => setSlashDismissed(input)}
           />
         )}
+        {/* 实时语音输入灵动微抽屉 — 贴输入卡正上方，随输入框高度自然升降，去断层与遮挡 */}
+        <VoiceInputOverlay
+          active={sttActive}
+          ready={sttReady}
+          interimText={sttInterim}
+          volume={sttVolume}
+          onComplete={stopVoiceInput}
+        />
         <div
           className="rounded-2xl shadow-sm transition"
           style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
@@ -2593,27 +2892,27 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               <div className="min-w-0 flex-1" />
               {runtime && (
                 <div className="flex min-w-0 shrink items-center gap-0.5">
-                  <ModelPicker sessionId={sessionId} runtime={runtime} onToast={showToast} />
-                  <EffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
+                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
                   <ContextRing runtime={runtime} />
                 </div>
               )}
             </div>
-            {/* 语音输入按钮：点按开始，再点结束；录音中按钮变红底白方块 */}
+            {/* 语音输入按钮：点按开始，再点结束；录音中按钮变红底白方块并带有声波雷达光晕 */}
             {settings?.stt?.enabled && (
               <button
                 type="button"
                 onClick={toggleVoiceInput}
                 aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
                 aria-pressed={sttActive}
-                className="relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                }`}
                 style={{
                   background: sttActive ? 'var(--err)' : 'var(--bg-active)',
-                  color: sttActive ? '#fff' : 'var(--ink-soft)',
-                  boxShadow: sttActive ? '0 0 0 4px rgba(239, 68, 68, 0.18)' : 'none',
+                  boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
                 }}
               >
-                {sttActive ? <Square size={13} fill="currentColor" /> : <Mic size={15} />}
+                {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
               </button>
             )}
             {/* 单按钮随状态变形（桌面 Composer 同款状态机 + 样式，仅图标）：
@@ -2701,6 +3000,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             >
               <span>🖼 相册图片</span>
               <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>最多 {MAX_IMAGES} 张</span>
+            </button>
+            <button
+              onClick={() => {
+                setShowMore(false);
+                setShowExpandedInput(true);
+              }}
+              className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+            >
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                <Maximize2 size={13} />
+              </span>
+              <span className="min-w-0 flex-1">{t('expandInput')}</span>
             </button>
             {runtime && (
               <>
@@ -2812,6 +3123,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               onClick={(e) => e.stopPropagation()}
             >
               <div className="space-y-0.5">
+                {/* 组 1：基础配置与工作区 */}
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
@@ -2822,32 +3134,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                 >
                   <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">✏️</span>
-                  <span>重命名</span>
+                  <span>{t('rename')}</span>
                 </button>
-                  <button
-                    onClick={() => {
-                      setShowTitleMenu(false);
-                      void pinSession(sessionId, !session?.pinned);
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                      {session?.pinned ? <PinOff size={14} /> : <Pin size={14} />}
-                    </span>
-                    <span>{session?.pinned ? t('unpin') : t('pin')}</span>
-                  </button>
-                  <button
-                    onClick={() => {
-                      setShowTitleMenu(false);
-                      void lockSession(sessionId, !session?.locked);
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                      {session?.locked ? <LockOpen size={14} /> : <Lock size={14} />}
-                    </span>
-                    <span>{session?.locked ? t('unlock') : t('lock')}</span>
-                  </button>
                 {session?.chatMode === 'work' && (
                   <button
                     onClick={() => void openWorkspaceSheet()}
@@ -2878,6 +3166,35 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                     <span>终端</span>
                   </button>
                 )}
+
+                {/* 分隔线 */}
+                <div className="my-1 mx-1 border-t border-line/40" />
+
+                {/* 组 2：状态、分支与归档 */}
+                <button
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    void pinSession(sessionId, !session?.pinned);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
+                    {session?.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                  </span>
+                  <span>{session?.pinned ? t('unpin') : t('pin')}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    void lockSession(sessionId, !session?.locked);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
+                    {session?.locked ? <LockOpen size={14} /> : <Lock size={14} />}
+                  </span>
+                  <span>{session?.locked ? t('unlock') : t('lock')}</span>
+                </button>
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
@@ -2891,6 +3208,40 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   </span>
                   <span>{t('sidechatTitle')}</span>
                 </button>
+                <button
+                  onClick={() => {
+                    setShowTitleMenu(false);
+                    void forkChat();
+                  }}
+                  disabled={forking}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
+                    {forking ? <BrandSpinner size={14} /> : <GitFork size={14} />}
+                  </span>
+                  <span>{t('forkChat')}</span>
+                </button>
+                <button
+                  onClick={() => {
+                    if (session?.locked) {
+                      showToast(t('archiveLockedToast'));
+                      return;
+                    }
+                    setShowTitleMenu(false);
+                    void archiveSession(sessionId).then(() => {
+                      window.location.hash = '#/';
+                    });
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗃️</span>
+                  <span>{t('archive')}</span>
+                </button>
+
+                {/* 分隔线 */}
+                <div className="my-1 mx-1 border-t border-line/40" />
+
+                {/* 组 3：定时任务 */}
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
@@ -2913,6 +3264,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
                   <span>查看定时任务</span>
                 </button>
+
+                {/* 分隔线 */}
+                <div className="my-1 mx-1 border-t border-line/40" />
+
+                {/* 组 4：用量统计 */}
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
@@ -2977,6 +3333,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
       {/* 引擎选择弹层：锚定引擎图标上方弹出（左缘与图标左缘对齐，不盖住图标）；
           离场播 pop-out 后卸载（useEnterLeave 防硬切） */}
+      <ExpandedInputSheet
+        open={showExpandedInput}
+        value={input}
+        onChange={setInput}
+        sending={sending}
+        onClose={() => setShowExpandedInput(false)}
+        onSend={() => {
+          setShowExpandedInput(false);
+          void send();
+        }}
+      />
+
       {engineMenu.mounted && (
         <div
           className={`fixed inset-0 z-30 ${engineMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
@@ -3090,15 +3458,6 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           }
         }}
       />
-      {/* 实时语音输入浮层 */}
-      <VoiceInputOverlay
-        active={sttActive}
-        ready={sttReady}
-        interimText={sttInterim}
-        volume={sttVolume}
-        mode={sttRoute}
-        onComplete={stopVoiceInput}
-      />
       {/* 定时任务弹层：查看/配置本对话绑定任务 */}
       <CronSheet
         open={showCron}
@@ -3107,6 +3466,82 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         initialCreate={cronInitialCreate}
       />
     </div>
+  );
+}
+
+function ExpandedInputSheet({
+  open,
+  value,
+  onChange,
+  sending,
+  onClose,
+  onSend,
+}: {
+  open: boolean;
+  value: string;
+  onChange: (value: string) => void;
+  sending: boolean;
+  onClose: () => void;
+  onSend: () => void;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <Sheet open={open} onClose={onClose} dock dismissable={false} cardClassName="h-[82vh]">
+      <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3">
+        {/* 顶部把手与标题栏 */}
+        <div className="mx-auto mb-2 h-1 w-9 rounded-full opacity-60" style={{ background: 'var(--line)' }} />
+        <div className="mb-2.5 flex items-center justify-between">
+          <span className="text-[14px] font-semibold text-[var(--ink)]">{t('longInputTitle')}</span>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('collapse')}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)]"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* 长文输入 textarea：撑满整页，支持自动聚焦与换行，轻柔底衬无生硬边框 */}
+        <textarea
+          autoFocus
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder={t('inputPlaceholder')}
+          enterKeyHint="enter"
+          className="min-h-0 flex-1 w-full resize-none rounded-2xl p-3.5 text-[15px] leading-relaxed outline-none transition focus:ring-1 focus:ring-[var(--accent)]"
+          style={{
+            background: 'var(--bg-panel)',
+            color: 'var(--ink)',
+          }}
+        />
+
+        {/* 底部操作区：收起 / 发送 */}
+        <div className="mt-3 flex items-center justify-end gap-2.5">
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-9 items-center justify-center rounded-xl px-4 text-[13px] font-medium text-[var(--ink)] transition active:scale-[0.98]"
+            style={{ background: 'var(--bg-panel)' }}
+          >
+            {t('collapse')}
+          </button>
+          <button
+            type="button"
+            onClick={onSend}
+            disabled={!value.trim() || sending}
+            className="flex h-9 items-center justify-center gap-1.5 rounded-xl px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
+            style={{
+              background: 'var(--accent)',
+              opacity: !value.trim() || sending ? 0.4 : 1,
+            }}
+          >
+            {sending ? <BrandSpinner size={13} /> : null}
+            {t('send')}
+          </button>
+        </div>
+      </div>
+    </Sheet>
   );
 }
 

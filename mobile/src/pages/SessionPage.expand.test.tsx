@@ -1,0 +1,208 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 手机端长文输入弹层回归：从 ＋ 菜单打开后回填当前草稿，编辑内容继续写回
+ * 同一份草稿，取消关闭后原输入框仍保留修改。
+ */
+import { createRoot } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+
+class ResizeObserverStub {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
+Element.prototype.scrollTo = (): void => undefined;
+
+vi.mock('../rpc/client', async (importOriginal) => {
+  const orig = await importOriginal<typeof import('../rpc/client')>();
+  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
+  class RpcClientMock {
+    call = vi.fn(impl);
+    onEvent(): () => void { return () => undefined; }
+    onState(): () => void { return () => undefined; }
+    onRefresh(): () => void { return () => undefined; }
+  }
+  return { ...orig, RpcClient: RpcClientMock };
+});
+
+import SessionPage from './SessionPage';
+import { useRemoteStore, client } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
+
+const callMock = vi.spyOn(client, 'call');
+const now = 1_700_000_000_000;
+
+function seedSession(id: string): void {
+  useRemoteStore.setState({
+    sessions: [
+      { id, title: '测试会话', engine: 'codex', status: 'idle', cwd: 'D:/proj', updatedAt: now, createdAt: now } as never,
+    ],
+  });
+  callMock.mockImplementation((method: string) => {
+    if (method === 'session.getMeta') {
+      return Promise.resolve({ id, title: '测试会话', engine: 'codex', status: 'idle', cwd: 'D:/proj', modelId: 'gpt-5', createdAt: now, updatedAt: now });
+    }
+    if (method === 'session.getRuntime') {
+      return Promise.resolve({
+        models: { current: 'gpt-5', available: ['gpt-5'] },
+        modes: { current: 'default', available: ['default'], planMode: false },
+      });
+    }
+    if (method === 'session.getMessagesTail') {
+      return Promise.resolve({ total: 0, items: [] });
+    }
+    if (method === 'session.getMessages') {
+      return Promise.resolve({ total: 0, items: [] });
+    }
+    return Promise.resolve({});
+  });
+}
+
+function typeIntoTextarea(el: HTMLTextAreaElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  setter.call(el, value);
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+describe('SessionPage 长文输入弹层', () => {
+  beforeEach(() => {
+    useI18nStore.getState().setLocale('zh');
+    useRemoteStore.setState({
+      connState: 'ready',
+      sessionsLoaded: true,
+      sessions: [],
+      digests: {},
+      approvals: [],
+      settings: undefined,
+      toast: null,
+      queues: {},
+      messagesInvalidated: {},
+      streamBySession: {},
+      dispatching: {},
+      runtimeBySession: {},
+    });
+    callMock.mockClear();
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('打开弹框回填草稿，收起关闭后继续保留编辑内容', async () => {
+    seedSession('s-expand');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const original = document.querySelector('textarea')!;
+      const originalText = '这是一段很长的输入，\n第二行继续写；';
+      await act(async () => { typeIntoTextarea(original, originalText); });
+
+      const moreButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '会话选项',
+      )!;
+      await act(async () => { moreButton.click(); });
+      const expandButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('放大输入框'),
+      )!;
+      await act(async () => { expandButton.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+
+      const editors = Array.from(document.querySelectorAll('textarea'));
+      expect(editors.length).toBe(2);
+      const expanded = editors[1]!;
+      expect(expanded.value).toBe(originalText);
+
+      const edited = `${originalText}\n第三行在弹框里补充；`;
+      await act(async () => { typeIntoTextarea(expanded, edited); });
+      const collapse = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '收起',
+      )!;
+      await act(async () => { collapse.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+
+      expect((document.querySelector('textarea') as HTMLTextAreaElement).value).toBe(edited);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('在弹框内发送时复用当前草稿', async () => {
+    seedSession('s-expand-send');
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'session.send') {
+        return Promise.resolve({ accepted: true, messageId: 'server-message' });
+      }
+      if (method === 'session.getMeta') {
+        return Promise.resolve({
+          id: 's-expand-send',
+          title: '测试会话',
+          engine: 'codex',
+          status: 'idle',
+          cwd: 'D:/proj',
+          modelId: 'gpt-5',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        });
+      }
+      if (method === 'session.getMessagesTail' || method === 'session.getMessages') {
+        return Promise.resolve({ total: 0, items: [] });
+      }
+      return Promise.resolve({});
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand-send" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const originalText = '弹框发送的第一行\n弹框发送的第二行';
+      await act(async () => { typeIntoTextarea(document.querySelector('textarea')!, originalText); });
+      const moreButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '会话选项',
+      )!;
+      await act(async () => { moreButton.click(); });
+      const expandButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('放大输入框'),
+      )!;
+      await act(async () => { expandButton.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+
+      const edited = `${originalText}\n第三行在弹框里补充；`;
+      await act(async () => { typeIntoTextarea(document.querySelectorAll('textarea')[1]!, edited); });
+      const sendButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '发送',
+      )!;
+      await act(async () => { sendButton.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 80)); });
+
+      const sendCall = callMock.mock.calls.find(([method]) => method === 'session.send');
+      expect(sendCall?.[1]).toMatchObject({ sessionId: 's-expand-send', text: edited });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+});

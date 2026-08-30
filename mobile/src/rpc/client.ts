@@ -23,6 +23,7 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 体积显式传入缩放后的超时（sendTimeoutMs），本值只兜底无附件调用。
   'session.send': 15_000,
   'session.steerQueued': 120_000,
+  'session.fork': 120_000,
   'session.forkToEngine': 120_000,
   'session.warmUp': 60_000,
   'session.setModel': 60_000,
@@ -199,6 +200,24 @@ export class RpcClient {
     this.connect();
   }
 
+  /** 用户手动触发强刷：若连接断开或处于重连退避，立即中断等待并重新建连。 */
+  forceReconnect(): void {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
+    this.backoffMs = 1000;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        /* ignore */
+      }
+      this.ws = null;
+    }
+    this.connect();
+  }
+
   // ----------------------------------------------------------------- auth
 
   /** 用 invite 配对：成功返回并落库 token/deviceId。 */
@@ -343,7 +362,7 @@ export class RpcClient {
   }
 
   /** 单次探测兼延迟测量：RTT 记入 latencyMs（首页「已连接 · Nms」数据源）。 */
-  private pingOnce(): Promise<void> {
+  pingOnce(): Promise<void> {
     const t0 = performance.now();
     return this.call('device.ping')
       .then(() => {

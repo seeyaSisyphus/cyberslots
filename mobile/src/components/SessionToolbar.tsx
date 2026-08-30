@@ -110,7 +110,17 @@ function groupModels(available: string[]): ModelGroup[] {
 }
 
 /** ModelPicker — 模型选择 */
-export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string; runtime: SessionRuntimeView | undefined; onToast: (s: string) => void }): JSX.Element | null {
+export function ModelPicker({
+  sessionId,
+  runtime,
+  onToast,
+  compact = false,
+}: {
+  sessionId: string;
+  runtime: SessionRuntimeView | undefined;
+  onToast: (s: string) => void;
+  compact?: boolean;
+}): JSX.Element | null {
   const t = useT();
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -119,17 +129,23 @@ export function ModelPicker({ sessionId, runtime, onToast }: { sessionId: string
   const clean = runtime.models.available.filter(Boolean);
   const available = clean.includes(current) || !current ? clean : [current, ...clean];
   const label = (id: string): string => (id ? modelDisplayLabel(undefined, id) : t('langAuto'));
+  const buttonClass = compact
+    ? 'h-full min-w-0 max-w-[25vw] shrink rounded-md px-1.5 py-1'
+    : 'min-w-0 max-w-[34vw] shrink rounded-md px-1.5 py-1';
   return (
     <>
       <button
         ref={btnRef}
         onClick={() => setOpen(true)}
-        className="flex min-w-0 max-w-[34vw] shrink items-center gap-1 self-center rounded-md px-1.5 py-1 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
+        aria-label={`${t('model')}: ${label(current)}`}
+        className={`flex items-center gap-1 self-center text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${buttonClass}`}
       >
         <span className="truncate">{label(current)}</span>
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        {!compact && (
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        )}
       </button>
       <ModelSheet
         open={open}
@@ -202,7 +218,7 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={t('searchPlaceholder')}
+            placeholder={t('modelSearchPlaceholder')}
             className="w-full rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12.5px] text-ink outline-none shadow-sm"
           />
         </div>
@@ -319,11 +335,13 @@ export function EffortPicker({
   runtime,
   engine,
   onToast,
+  compact = false,
 }: {
   sessionId: string;
   runtime: SessionRuntimeView | undefined;
   engine?: string;
   onToast: (s: string) => void;
+  compact?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const setRuntime = useRemoteStore((s) => s.setRuntime);
@@ -342,6 +360,9 @@ export function EffortPicker({
   const followDefault = !current || !available.includes(current);
   const index = followDefault ? 0 : available.indexOf(current);
   const label = followDefault ? t('langAuto') : effortLabel(current);
+  const buttonClass = compact
+    ? 'h-full min-w-0 max-w-[14vw] shrink rounded-md px-1.5 py-1'
+    : 'shrink-0 whitespace-nowrap rounded-md px-1.5 py-1';
 
   const popupStyle = (): CSSProperties => {
     const r = btnRef.current?.getBoundingClientRect();
@@ -382,12 +403,15 @@ export function EffortPicker({
       <button
         ref={btnRef}
         onClick={() => setOpen(!open)}
-        className="flex shrink-0 items-center gap-1 self-center whitespace-nowrap rounded-md px-1.5 py-1 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
+        aria-label={`${t('thinking')}: ${label}`}
+        className={`flex items-center gap-1 self-center text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${buttonClass}`}
       >
         <span className={`min-w-0 truncate ${!followDefault && index === available.length - 1 ? 'effort-max-label' : ''}`}>{label}</span>
-        <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
-          <path d="m6 9 6 6 6-6" />
-        </svg>
+        {!compact && (
+          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
+            <path d="m6 9 6 6 6-6" />
+          </svg>
+        )}
       </button>
       {popup.mounted && (
         <>
@@ -421,6 +445,37 @@ export function EffortPicker({
         </>
       )}
     </>
+  );
+}
+
+/** ModelEffortPicker — 模型/思考深度共用软胶囊：左侧模型、右侧深度，中间用 / 分隔。 */
+export function ModelEffortPicker({
+  sessionId,
+  runtime,
+  engine,
+  onToast,
+}: {
+  sessionId: string;
+  runtime: SessionRuntimeView | undefined;
+  engine?: string;
+  onToast: (s: string) => void;
+}): JSX.Element | null {
+  if (!runtime) return null;
+  const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];
+  const hasEffort = effortAvailable.length >= 2;
+
+  return (
+    <div className="flex h-7 min-w-0 max-w-[42vw] shrink items-center self-center">
+      <ModelPicker sessionId={sessionId} runtime={runtime} onToast={onToast} compact />
+      {hasEffort && (
+        <>
+          <span aria-hidden="true" className="shrink-0 px-0.5 text-[11px] font-light leading-none text-ink-faint/70">
+            /
+          </span>
+          <EffortPicker sessionId={sessionId} runtime={runtime} engine={engine} onToast={onToast} compact />
+        </>
+      )}
+    </div>
   );
 }
 

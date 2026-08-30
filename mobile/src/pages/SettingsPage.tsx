@@ -56,19 +56,7 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
-        provider: patch.stt.provider ?? prev.stt?.provider ?? 'gemini-vertex',
-        languageCodes: patch.stt.languageCodes ?? prev.stt?.languageCodes ?? ['cmn-Hans-CN'],
-        customVocabulary: patch.stt.customVocabulary ?? prev.stt?.customVocabulary ?? [],
-        ...(patch.stt.vertex || prev.stt?.vertex
-          ? {
-              vertex: {
-                projectId: patch.stt.vertex?.projectId ?? prev.stt?.vertex?.projectId ?? '',
-                location: patch.stt.vertex?.location ?? prev.stt?.vertex?.location ?? '',
-                clientEmail: patch.stt.vertex?.clientEmail ?? prev.stt?.vertex?.clientEmail ?? '',
-                hasPrivateKey: patch.stt.vertex?.privateKey ? true : (prev.stt?.vertex?.hasPrivateKey ?? false),
-              },
-            }
-          : {}),
+        provider: 'tencent-asr',
         ...(patch.stt.tencentAsr || prev.stt?.tencentAsr
           ? {
               tencentAsr: {
@@ -76,15 +64,6 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
                 hasSecretKey: patch.stt.tencentAsr?.secretKey ? true : (prev.stt?.tencentAsr?.hasSecretKey ?? false),
                 appId: patch.stt.tencentAsr?.appId ?? prev.stt?.tencentAsr?.appId ?? '',
                 engineModelType: patch.stt.tencentAsr?.engineModelType ?? prev.stt?.tencentAsr?.engineModelType ?? '16k_zh',
-              },
-            }
-          : {}),
-        ...(patch.stt.openaiCompatible || prev.stt?.openaiCompatible
-          ? {
-              openaiCompatible: {
-                baseUrl: patch.stt.openaiCompatible?.baseUrl ?? prev.stt?.openaiCompatible?.baseUrl ?? '',
-                hasApiKey: patch.stt.openaiCompatible?.apiKey ? true : (prev.stt?.openaiCompatible?.hasApiKey ?? false),
-                model: patch.stt.openaiCompatible?.model ?? prev.stt?.openaiCompatible?.model ?? '',
               },
             }
           : {}),
@@ -243,8 +222,6 @@ export default function SettingsPage(): JSX.Element {
   const { enabled: hapticEnabled, setEnabled: setHapticEnabled, selection: hapticSelection } = useHaptic();
   const deviceName = useRemoteStore((s) => s.deviceName);
   const deviceId = useRemoteStore((s) => s.deviceId);
-  const sttMode = useRemoteStore((s) => s.sttMode);
-  const setSttMode = useRemoteStore((s) => s.setSttMode);
   const relayUrl = useRemoteStore((s) => s.relayUrl);
   const hostId = useRemoteStore((s) => s.hostId);
   const hostInfo = useRemoteStore((s) => s.hostInfo);
@@ -259,41 +236,6 @@ export default function SettingsPage(): JSX.Element {
   const [selectedEngine, setSelectedEngine] = useState<string>(settings?.engineOrder[0] ?? 'codex');
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
-  const vertexFileInputRef = useRef<HTMLInputElement>(null);
-  const [importingJson, setImportingJson] = useState(false);
-
-  const handleImportVertexJson = async (e: React.ChangeEvent<HTMLInputElement>): Promise<void> => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImportingJson(true);
-    try {
-      const text = await file.text();
-      const r = await client.call<{ ok: boolean; vertex: PublicSTTSettings['vertex'] }>(
-        'stt.importVertexCredentials',
-        { jsonContent: text, location: settings?.stt?.vertex?.location || 'global' },
-        20_000,
-      );
-      if (r && r.ok && r.vertex) {
-        showToast(t('sttImportJsonSuccess'));
-        commit({
-          stt: {
-            enabled: true,
-            provider: 'gemini-vertex',
-            vertex: {
-              projectId: r.vertex.projectId,
-              location: r.vertex.location,
-              clientEmail: r.vertex.clientEmail,
-            },
-          },
-        });
-      }
-    } catch {
-      showToast(t('sttImportJsonFail'));
-    } finally {
-      setImportingJson(false);
-      if (vertexFileInputRef.current) vertexFileInputRef.current.value = '';
-    }
-  };
   const commit = (patch: PublicSettingsPatch): void => {
     if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
     void updateSettings(patch);
@@ -697,11 +639,7 @@ export default function SettingsPage(): JSX.Element {
                       onChange={(v) =>
                         commit({
                           stt: {
-                            ...(settings.stt ?? {
-                              provider: 'gemini-vertex',
-                              languageCodes: ['cmn-Hans-CN', 'en-US'],
-                              customVocabulary: [],
-                            }),
+                            provider: 'tencent-asr',
                             enabled: v,
                           },
                         })
@@ -712,212 +650,67 @@ export default function SettingsPage(): JSX.Element {
 
                 {settings.stt?.enabled && (
                   <div className="space-y-3 rounded-xl border border-line bg-bg p-3 shadow-sm">
-                    <SettingRow label={t('sttProvider')}>
-                      <Segmented
-                        value={settings.stt.provider}
-                        options={[
-                          { id: 'tencent-asr', label: t('sttProviderTencent') },
-                          { id: 'gemini-vertex', label: t('sttProviderVertex') },
-                          { id: 'openai-compatible', label: t('sttProviderOpenAI') },
-                          { id: 'native', label: t('sttProviderNative') },
-                        ]}
-                        onChange={(p) =>
-                          commit({
-                            stt: {
-                              ...settings.stt,
-                              provider: p as PublicSTTSettings['provider'],
-                            },
-                          })
-                        }
-                      />
-                    </SettingRow>
-
-                    {settings.stt.provider === 'tencent-asr' && (
-                      <div className="space-y-3 pt-1">
-                        <SettingRow label={t('sttTencentSecretId')}>
-                          <input
-                            type="text"
-                            value={settings.stt.tencentAsr?.secretId ?? ''}
-                            onChange={(e) =>
-                              commit({
-                                stt: {
-                                  ...settings.stt,
-                                  tencentAsr: {
-                                    ...settings.stt?.tencentAsr,
-                                    secretId: e.target.value.trim(),
-                                  },
+                    <div className="space-y-3 pt-1">
+                      <SettingRow label={t('sttTencentSecretId')}>
+                        <input
+                          type="text"
+                          value={settings.stt.tencentAsr?.secretId ?? ''}
+                          onChange={(e) =>
+                            commit({
+                              stt: {
+                                ...settings.stt,
+                                tencentAsr: {
+                                  ...settings.stt?.tencentAsr,
+                                  secretId: e.target.value.trim(),
                                 },
-                              })
-                            }
-                            placeholder="AKID..."
-                            className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
-                          />
-                        </SettingRow>
+                              },
+                            })
+                          }
+                          placeholder="AKID..."
+                          className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
+                        />
+                      </SettingRow>
 
-                        <SettingRow label={t('sttTencentSecretKey')}>
-                          <input
-                            type="password"
-                            onChange={(e) =>
-                              commit({
-                                stt: {
-                                  ...settings.stt,
-                                  tencentAsr: {
-                                    ...settings.stt?.tencentAsr,
-                                    secretKey: e.target.value.trim(),
-                                  },
+                      <SettingRow label={t('sttTencentSecretKey')}>
+                        <input
+                          type="password"
+                          onChange={(e) =>
+                            commit({
+                              stt: {
+                                ...settings.stt,
+                                tencentAsr: {
+                                  ...settings.stt?.tencentAsr,
+                                  secretKey: e.target.value.trim(),
                                 },
-                              })
-                            }
-                            placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
-                            className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
-                          />
-                        </SettingRow>
+                              },
+                            })
+                          }
+                          placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
+                          className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
+                        />
+                      </SettingRow>
 
-                        <SettingRow label={t('sttTencentAppId')}>
-                          <input
-                            type="text"
-                            value={settings.stt.tencentAsr?.appId ?? ''}
-                            onChange={(e) =>
-                              commit({
-                                stt: {
-                                  ...settings.stt,
-                                  tencentAsr: {
-                                    ...settings.stt?.tencentAsr,
-                                    appId: e.target.value.trim(),
-                                  },
+                      <SettingRow label={t('sttTencentAppId')}>
+                        <input
+                          type="text"
+                          value={settings.stt.tencentAsr?.appId ?? ''}
+                          onChange={(e) =>
+                            commit({
+                              stt: {
+                                ...settings.stt,
+                                tencentAsr: {
+                                  ...settings.stt?.tencentAsr,
+                                  appId: e.target.value.trim(),
                                 },
-                              })
-                            }
-                            placeholder="1250000000"
-                            className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] text-ink outline-none"
-                          />
-                        </SettingRow>
-                      </div>
-                    )}
+                              },
+                            })
+                          }
+                          placeholder="1250000000"
+                          className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] text-ink outline-none"
+                        />
+                      </SettingRow>
+                    </div>
 
-                    {settings.stt.provider === 'gemini-vertex' && (
-                      <>
-                        {/* 连接路由偏好（本机设置，存手机 localStorage，不写桌面） */}
-                        <SettingRow label={t('sttRoute')}>
-                          <Segmented
-                            value={sttMode}
-                            options={[
-                              { id: 'auto', label: t('sttRouteAuto') },
-                              { id: 'direct', label: t('sttRouteDirect') },
-                              { id: 'relay', label: t('sttRouteRelay') },
-                            ]}
-                            onChange={(m) => setSttMode(m as 'auto' | 'direct' | 'relay')}
-                          />
-                        </SettingRow>
-
-                        {/* Service Account 证书导入卡 */}
-                        <div className="rounded-lg border border-line bg-bg-panel p-3">
-                          <input
-                            ref={vertexFileInputRef}
-                            type="file"
-                            accept=".json,application/json"
-                            className="hidden"
-                            onChange={handleImportVertexJson}
-                          />
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[12px] font-medium text-ink">
-                              {settings.stt.vertex?.hasPrivateKey ? t('sttCertImported') : t('sttCertTitle')}
-                            </span>
-                            <button
-                              disabled={importingJson}
-                              onClick={() => vertexFileInputRef.current?.click()}
-                              className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95"
-                              style={{
-                                background: 'var(--accent)',
-                                color: '#fff',
-                              }}
-                            >
-                              {importingJson ? <BrandSpinner size={12} /> : '📁 ' + t('sttImportJson')}
-                            </button>
-                          </div>
-
-                          <div className="mt-2 text-[11.5px] text-ink-soft">
-                            {settings.stt.vertex?.hasPrivateKey ? (
-                              <div className="space-y-0.5 font-mono text-[11px] text-ok">
-                                <div>✓ {settings.stt.vertex.clientEmail}</div>
-                                <div className="text-ink-faint">Project: {settings.stt.vertex.projectId}</div>
-                              </div>
-                            ) : (
-                              <div className="text-[11px] text-warn">
-                                {t('sttCertMissing')}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Location 配置 */}
-                        <SettingRow label={t('sttLocation')}>
-                          <input
-                            type="text"
-                            value={settings.stt.vertex?.location ?? 'global'}
-                            onChange={(e) =>
-                              commit({
-                                stt: {
-                                  ...settings.stt,
-                                  vertex: {
-                                    ...settings.stt?.vertex,
-                                    location: e.target.value.trim(),
-                                  },
-                                },
-                              })
-                            }
-                            placeholder="global"
-                            className="w-36 rounded-lg border border-line bg-bg px-2 py-1 text-right text-[12px] text-ink outline-none"
-                          />
-                        </SettingRow>
-
-                        {/* 语言选择 */}
-                        <SettingRow label={t('sttLanguages')}>
-                          <select
-                            value={(settings.stt.languageCodes || []).join(',')}
-                            onChange={(e) => {
-                              const codes = e.target.value ? e.target.value.split(',') : ['cmn-Hans-CN', 'en-US'];
-                              commit({
-                                stt: {
-                                  ...settings.stt,
-                                  languageCodes: codes,
-                                },
-                              });
-                            }}
-                            className="rounded-lg border border-line bg-bg px-2 py-1 text-[12px] text-ink outline-none"
-                          >
-                            <option value="cmn-Hans-CN,en-US">中英混说 (cmn-Hans-CN + en-US)</option>
-                            <option value="cmn-Hans-CN">普通话 (cmn-Hans-CN)</option>
-                            <option value="en-US">English (en-US)</option>
-                            <option value="ja-JP">日本語 (ja-JP)</option>
-                          </select>
-                        </SettingRow>
-
-                        {/* 专有名词偏置 */}
-                        <div>
-                          <div className="mb-1 text-[12px] text-ink-soft">{t('sttCustomVocabulary')}</div>
-                          <input
-                            type="text"
-                            value={(settings.stt.customVocabulary || []).join(', ')}
-                            onChange={(e) => {
-                              const raw = e.target.value;
-                              const terms = raw
-                                .split(/[,，]/)
-                                .map((s) => s.trim())
-                                .filter(Boolean);
-                              commit({
-                                stt: {
-                                  ...settings.stt,
-                                  customVocabulary: terms,
-                                },
-                              });
-                            }}
-                            placeholder={t('sttCustomVocabularyHint')}
-                            className="w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-[12px] text-ink outline-none"
-                          />
-                        </div>
-                      </>
-                    )}
                   </div>
                 )}
               </div>

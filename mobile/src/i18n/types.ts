@@ -61,6 +61,7 @@ export interface MobileTranslations {
   // Session Page
   engine: string;
   model: string;
+  modelSearchPlaceholder: string;
   thinking: string;
   permission: string;
   workspace: string;
@@ -125,6 +126,8 @@ export interface MobileTranslations {
   undoBusyToast: string;
   undoPreviewLoading: string;
   expand: string;
+  expandInput: string;
+  longInputTitle: string;
   collapse: string;
   copyCode: string;
   codeBlock: string;
@@ -141,6 +144,9 @@ export interface MobileTranslations {
   sidechatDeleteConfirm: string;
   sidechatOpenFailed: string;
   sidechatDeleted: string;
+  forkChat: string;
+  forkChatCreated: string;
+  forkChatFailed: string;
 
   // Settings Page
   settingsTitle: string;
@@ -200,33 +206,12 @@ export interface MobileTranslations {
   toolMcp: string;
   toolSkills: string;
   sttTitle: string;
-  sttProvider: string;
-  sttProviderTencent: string;
   sttTencentSecretId: string;
   sttTencentSecretKey: string;
   sttTencentAppId: string;
-  sttTencentEngine: string;
-  sttProviderVertex: string;
-  sttProviderOpenAI: string;
-  sttProviderNative: string;
-  sttImportJson: string;
-  sttImportJsonSuccess: string;
-  sttImportJsonFail: string;
-  sttCertImported: string;
-  sttCertMissing: string;
-  sttCertTitle: string;
-  sttLocation: string;
-  sttRoute: string;
-  sttRouteAuto: string;
-  sttRouteDirect: string;
-  sttRouteRelay: string;
-  sttLanguages: string;
-  sttCustomVocabulary: string;
-  sttCustomVocabularyHint: string;
   voiceTapToStop: string;
   voiceListening: string;
   voiceConnecting: string;
-  voiceViaDesktop: string;
   unpairBtn: string;
   unpairConfirm: string;
   transferCode: string;

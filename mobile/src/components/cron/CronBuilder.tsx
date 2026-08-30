@@ -135,6 +135,7 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
                   </span>
                   {state.times.map((tm, i) => (
                     <span key={`${tm}-${i}`} className="flex items-center gap-0.5 rounded-md border border-line bg-bg-input shadow-xs">
+                      {/* 时间选择框：92px 保证 09:00 5字符及系统时钟控件在各类移动端 WebView 完整展示不被截断 */}
                       <input
                         type="time"
                         value={tm}

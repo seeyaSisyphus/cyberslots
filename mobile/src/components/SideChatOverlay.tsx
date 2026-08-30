@@ -23,7 +23,7 @@ import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } 
 import { MessageBubble } from './MessageBubble';
 import { Lightbox } from './Lightbox';
 import { BrandSpinner } from './BrandSpinner';
-import { EffortPicker, ModelPicker } from './SessionToolbar';
+import { ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -296,8 +296,84 @@ export default function SideChatOverlay({
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
-    stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    // near=true 两种不可信情形（同 SessionPage）：向上手势进行中（钉底落位伪装回滚）；
+    // 打断后未明确向下回滚（惯性残帧/前插补偿推近底部）。禁止复挂贴底。
+    if (near && (upwardGestureRef.current || (userInterruptRef.current && !downwardIntentRef.current))) {
+      stickToBottomRef.current = false;
+      if (el.scrollTop < 80) void loadOlder();
+      return;
+    }
+    stickToBottomRef.current = near;
+    if (near) {
+      userInterruptRef.current = false;
+      downwardIntentRef.current = false;
+    }
     if (el.scrollTop < 80) void loadOlder();
+  };
+
+  // 上滑打断跟随（同 SessionPage）：流式期 drip + ResizeObserver 每拍钉底会中断
+  // 触摸惯性滚动并把 scroll 事件读数拉回贴底——「向上翻」意图必须按手指/滚轮位移
+  // 在手势层立即解除贴底；判定用相对手势起点的累计位移（慢拖单帧位移过不了逐帧
+  // 阈值）。触摸监听挂 window 捕获：分支内容树 loading→首屏替换会移除触摸起点
+  // 元素触发 touchcancel，挂在列表 props 上的 touchmove 会整串丢失。
+  const upwardGestureRef = useRef(false);
+  const userInterruptRef = useRef(false);
+  const downwardIntentRef = useRef(false);
+  useEffect(() => {
+    let start: { x: number; y: number } | null = null;
+    const onTouchStart = (e: TouchEvent): void => {
+      const el = listRef.current;
+      const t = e.touches[0];
+      if (!t || !el || !el.contains(e.target as Node)) { start = null; return; }
+      start = { x: t.clientX, y: t.clientY };
+      upwardGestureRef.current = false;
+      downwardIntentRef.current = false;
+    };
+    const onTouchMove = (e: TouchEvent): void => {
+      if (!start) return;
+      const t = e.touches[0];
+      if (!t) return;
+      const dy = t.clientY - start.y;
+      const dominant = Math.abs(dy) > Math.abs(t.clientX - start.x);
+      if (dy > 8 && dominant) {
+        userInterruptRef.current = true;
+        upwardGestureRef.current = true;
+        downwardIntentRef.current = false;
+        const el = listRef.current;
+        if (el && el.scrollTop > 0) stickToBottomRef.current = false;
+      } else if (dy < -8 && dominant) {
+        downwardIntentRef.current = true;
+        upwardGestureRef.current = false;
+      }
+    };
+    const onTouchEnd = (): void => {
+      start = null;
+      upwardGestureRef.current = false;
+    };
+    window.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+    window.addEventListener('touchmove', onTouchMove, { capture: true, passive: true });
+    window.addEventListener('touchend', onTouchEnd, { capture: true });
+    window.addEventListener('touchcancel', onTouchEnd, { capture: true });
+    return () => {
+      window.removeEventListener('touchstart', onTouchStart, { capture: true });
+      window.removeEventListener('touchmove', onTouchMove, { capture: true });
+      window.removeEventListener('touchend', onTouchEnd, { capture: true });
+      window.removeEventListener('touchcancel', onTouchEnd, { capture: true });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  const onListWheel = (e: React.WheelEvent<HTMLDivElement>): void => {
+    if (e.deltaY < 0) {
+      userInterruptRef.current = true;
+      downwardIntentRef.current = false;
+      const el = listRef.current;
+      if (el && el.scrollTop > 0) stickToBottomRef.current = false;
+    } else {
+      downwardIntentRef.current = true;
+      upwardGestureRef.current = false;
+    }
   };
 
   // ── 发送 / 停止（迷你 doSend：图片走 session.send attachments；4009 busy 只提示不转队列）──
@@ -580,7 +656,7 @@ export default function SideChatOverlay({
 
       {/* 消息区（min-h-0：flex 子项收缩到剩余高度；overscroll 由 session-scroll 管控） */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
-        <div ref={listRef} onScroll={onListScroll} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
+        <div ref={listRef} onScroll={onListScroll} onWheel={onListWheel} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
           <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderBeyondSeed(msgWindow, seed) && (
               <div className="flex justify-center py-1">
@@ -719,8 +795,7 @@ export default function SideChatOverlay({
             <div className="flex min-w-0 flex-1 items-center gap-0.5">
               {runtime && (
                 <>
-                  <ModelPicker sessionId={sessionId} runtime={runtime} onToast={toast} />
-                  <EffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} />
+                  <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} />
                 </>
               )}
             </div>

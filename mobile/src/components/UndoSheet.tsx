@@ -157,7 +157,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
             type="button"
             disabled={busy || preview === undefined}
             onClick={handleConfirm}
-            className="flex flex-[1.4] items-center justify-center gap-1.5 rounded-xl bg-[var(--err)] py-2.5 text-center text-[13.5px] font-medium text-white shadow-sm transition active:scale-[0.98] active:opacity-90 disabled:opacity-40"
+            className="flex flex-[1.4] items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] py-2.5 text-center text-[13.5px] font-medium text-white shadow-sm transition active:scale-[0.98] active:opacity-90 disabled:opacity-40"
           >
             {busy ? (
               <>

@@ -272,7 +272,7 @@ export class SessionManager {
 
   /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
    *  水合用）。opencode = /config/providers 的 reasoning variants 键名；
-   *  dsh = llm.models 的 reasoning.efforts。目录拉取失败/模型无声明/引擎
+   *  dsh = session/modelCatalog 的 reasoning.efforts。目录拉取失败/模型无声明/引擎
    *  不适用 → undefined（手机端选择器保持隐藏）。 */
   async engineEffortsFor(engine: EngineId, modelId: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
     if (!modelId) return undefined;
@@ -1667,30 +1667,33 @@ export class SessionManager {
   private async startRuntimeInner(s: LiveSession): Promise<void> {
     const wasResume = !!s.meta.engineSessionId;
     const priorEngineSessionId = s.meta.engineSessionId;
-    const adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
-    s.adapter = adapter;
-    // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
-    this.turnIdBase.set(s.meta.id, this.sessionMaxTurnId(s.meta.id));
-    // 能力快照：单一真源 = adapter 可选方法存在性（同一引擎不同通道
-    // 能力不同，如 kimi KAP/ACP）— UI 据此显隐 goal/steer 等控件。
-    s.meta.capabilities = {
-      goal: !!adapter.setGoal,
-      steer: !!adapter.steer,
-      fork: !!adapter.fork,
-      compact: !!adapter.compact,
-      swarm: !!adapter.setSwarm,
-    };
-    // 预热/唤醒的状态过渡只持久化，不刷 updatedAt — 否则选中即预热
-    // 会把会话顶到侧栏顶部，快速连点时列表顺序乱跳。
-    s.meta.status = 'starting';
-    this.persistMetas();
-    this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
-    this.forward(s.meta.id, {
-      type: 'session.meta',
-      patch: { capabilities: s.meta.capabilities, kimiChannel: s.meta.kimiChannel },
-    });
     const startTs = Date.now();
+    // buildAdapter 也会抛（dsh 协议版本闸口、host ensure 失败等）：与 start()
+    // 纳入同一 try 做 error 收尾 —— 否则会话永远停在 starting、无日志无错误卡。
+    let adapter: EngineAdapter | undefined;
     try {
+      adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
+      s.adapter = adapter;
+      // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
+      this.turnIdBase.set(s.meta.id, this.sessionMaxTurnId(s.meta.id));
+      // 能力快照：单一真源 = adapter 可选方法存在性（同一引擎不同通道
+      // 能力不同，如 kimi KAP/ACP）— UI 据此显隐 goal/steer 等控件。
+      s.meta.capabilities = {
+        goal: !!adapter.setGoal,
+        steer: !!adapter.steer,
+        fork: !!adapter.fork,
+        compact: !!adapter.compact,
+        swarm: !!adapter.setSwarm,
+      };
+      // 预热/唤醒的状态过渡只持久化，不刷 updatedAt — 否则选中即预热
+      // 会把会话顶到侧栏顶部，快速连点时列表顺序乱跳。
+      s.meta.status = 'starting';
+      this.persistMetas();
+      this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
+      this.forward(s.meta.id, {
+        type: 'session.meta',
+        patch: { capabilities: s.meta.capabilities, kimiChannel: s.meta.kimiChannel },
+      });
       const { engineSessionId } = await adapter.start();
       // close() detached us mid-start: the session was closed/reset while
       // the engine handshake was in flight. Writing back engineSessionId /
@@ -1746,7 +1749,7 @@ export class SessionManager {
       // adapter → 迟到的启动失败。此刻 undo 已完成（消息截断、engineSessionId
       // 清空），回写 error 状态 + 红错会污染已回退干净的会话 — 静默收尾，
       // 下次 prompt 走全新启动。
-      if (s.adapter !== adapter) {
+      if (adapter !== undefined && s.adapter !== adapter) {
         log.info('session', 'engine runtime start raced close, late failure dropped', {
           sessionId: s.meta.id,
           engine: s.meta.engine,
@@ -1770,7 +1773,7 @@ export class SessionManager {
         source: 'client',
         message: `${L('会话启动失败', 'Session failed to start')}: ${err instanceof Error ? err.message : String(err)}`,
       });
-      await adapter.dispose().catch(() => undefined);
+      if (adapter) await adapter.dispose().catch(() => undefined);
       throw err;
     }
   }
@@ -2909,10 +2912,17 @@ export class SessionManager {
 
   markRead(sessionId: string): void {
     const s = this.sessions.get(sessionId);
-    if (!s || !s.meta.unread) return;
+    if (!s) return;
+    const wasUnread = !!s.meta.unread;
+    const wasInterrupted = !!s.meta.interrupted;
+    if (!wasUnread && !wasInterrupted) return;
     s.meta.unread = false;
+    s.meta.interrupted = undefined;
     this.touch(s.meta);
-    this.forward(sessionId, { type: 'session.meta', patch: { unread: false } });
+    this.forward(sessionId, {
+      type: 'session.meta',
+      patch: { unread: false, interrupted: undefined },
+    });
   }
 
   /** 归档/还原 — 只改展示态，不碰引擎进程与消息数据（区别于删除）。 */
@@ -5079,6 +5089,7 @@ export class SessionManager {
         // 提示，用户不会把半截任务误当已完成。
         const wasActive =
           meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting';
+        const alreadyRead = meta.unread === false;
         this.sessions.set(meta.id, {
           // 重启前仍活跃的会话 = 被打断：置 closed + 未读 + interrupted 标记，
           // 总控台/侧栏据此展示「被打断」；用户续跑（prompt）时清除。
@@ -5086,7 +5097,12 @@ export class SessionManager {
             ...meta,
             status: 'closed',
             unread: meta.unread || wasActive,
-            interrupted: wasActive ? { at: meta.updatedAt || Date.now() } : meta.interrupted,
+            // 兼容旧版已读状态：已读会话不应再保留被打断标记。
+            interrupted: wasActive
+              ? { at: meta.updatedAt || Date.now() }
+              : alreadyRead
+                ? undefined
+                : meta.interrupted,
           },
           adapter: undefined,
           adapterLastUsedAt: 0,
@@ -5247,4 +5263,3 @@ function readMcpServersFile(path: string, sessionId: string): Record<string, unk
     return undefined;
   }
 }
-

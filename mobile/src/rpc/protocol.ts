@@ -98,6 +98,12 @@ export interface SessionCreateResult {
   session?: SessionSummary;
 }
 
+/** session.fork 响应：普通永久分支会话（进入手机会话列表，不打开 Sidechat）。 */
+export interface ForkChatResult {
+  sessionId: string;
+  session: SessionSummary;
+}
+
 /** session.forkToEngine 响应：返回新会话投影与是否原地换引擎（空白会话切引擎
  *  时主进程不产生分支，newSessionId === 原 id，inPlace = true）。 */
 export interface SessionForkResult {
@@ -509,14 +515,7 @@ export interface RemoteEngineModelOption {
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
 
-export type STTProviderType = 'gemini-vertex' | 'tencent-asr' | 'openai-compatible' | 'native';
-
-export interface PublicVertexCredentials {
-  projectId: string;
-  location: string;
-  clientEmail: string;
-  hasPrivateKey: boolean;
-}
+export type STTProviderType = 'tencent-asr';
 
 export interface PublicTencentASRCredentials {
   secretId: string;
@@ -525,43 +524,21 @@ export interface PublicTencentASRCredentials {
   engineModelType?: string;
 }
 
-export interface PublicOpenAICompatibleSTTCredentials {
-  baseUrl: string;
-  hasApiKey: boolean;
-  model: string;
-}
-
 export interface PublicSTTSettings {
   enabled: boolean;
+  /** 固定 'tencent-asr'；保留该字段仅为兼容旧配置。 */
   provider: STTProviderType;
-  languageCodes: string[];
-  customVocabulary: string[];
-  vertex?: PublicVertexCredentials;
   tencentAsr?: PublicTencentASRCredentials;
-  openaiCompatible?: PublicOpenAICompatibleSTTCredentials;
 }
 
 export interface PublicSTTSettingsPatch {
   enabled?: boolean;
   provider?: STTProviderType;
-  languageCodes?: string[];
-  customVocabulary?: string[];
-  vertex?: {
-    projectId?: string;
-    location?: string;
-    clientEmail?: string;
-    privateKey?: string;
-  };
   tencentAsr?: {
     secretId?: string;
     secretKey?: string;
     appId?: string;
     engineModelType?: string;
-  };
-  openaiCompatible?: {
-    baseUrl?: string;
-    apiKey?: string;
-    model?: string;
   };
 }
 
@@ -759,4 +736,3 @@ export interface DeviceTransferCode {
   ticket: string;
   expiresAt: number;
 }
-

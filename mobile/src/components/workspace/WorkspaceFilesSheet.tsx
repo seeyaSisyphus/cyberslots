@@ -408,11 +408,15 @@ export function WorkspaceFilesSheet({
 
   if (!meta || roots.length === 0) {
     return (
-      <Sheet open={open} onClose={close} dock cardClassName="h-[82vh]">
+      <Sheet open={open} onClose={close} dock dismissable={false} cardClassName="h-[82vh]">
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[13px] font-medium">工作区文件</span>
-          <button onClick={close} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
-            <X size={15} />
+          <button
+            onClick={close}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
+            aria-label="关闭"
+          >
+            <X size={16} />
           </button>
         </div>
         <div className="flex flex-1 items-center justify-center px-6 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
@@ -423,7 +427,7 @@ export function WorkspaceFilesSheet({
   }
 
   return (
-    <Sheet open={open} onClose={close} dock cardClassName="h-[82vh]">
+    <Sheet open={open} onClose={close} dock dismissable={false} cardClassName="h-[82vh]">
       {detail ? (
         <>
           <div className="flex shrink-0 items-center justify-between px-4 pb-1 pt-3">

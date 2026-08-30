@@ -6,7 +6,7 @@
  *  引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Pin } from 'lucide-react';
+import { Pin, RefreshCw } from 'lucide-react';
 
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -546,6 +546,31 @@ export default function HomePage(): JSX.Element {
     await refreshAll();
   };
 
+  const [manualRefreshing, setManualRefreshing] = useState(false);
+  const handleManualRefresh = async (): Promise<void> => {
+    if (manualRefreshing) return;
+    haptics.impact('light');
+    setManualRefreshing(true);
+    triggerSlotPull();
+    if (connState !== 'ready') {
+      client.forceReconnect();
+    }
+    const minSpin = new Promise<void>((resolve) => setTimeout(resolve, 600));
+    try {
+      await Promise.allSettled([
+        refreshAll(),
+        client.pingOnce().catch(() => undefined),
+        loadCreateData(),
+      ]);
+      await minSpin;
+      haptics.notification('success');
+    } catch {
+      showToast(t('failed'));
+    } finally {
+      setManualRefreshing(false);
+    }
+  };
+
   return (
     <div className="flex h-full flex-col">
       {/* 顶部 Header：大标题行 + Tab 条（20px 高通透毛玻璃 + 不画底部分隔线） */}
@@ -557,7 +582,7 @@ export default function HomePage(): JSX.Element {
           WebkitBackdropFilter: 'blur(20px)',
         }}
       >
-        <div className="flex items-center px-4 pb-0.5 pt-3">
+        <div className="flex items-center justify-between px-4 pb-0.5 pt-3">
           <div className="flex items-center gap-2" style={{ color: 'var(--ink)' }}>
             {connWorking || pullingNonce > 0 ? (
               <BrandHero key={`hero-${pullingNonce}`} size={36} className="shrink-0 self-center" />
@@ -566,6 +591,25 @@ export default function HomePage(): JSX.Element {
             )}
             <span className="text-[21px] font-semibold leading-[30px]">CyberSlots</span>
           </div>
+
+          {/* 右上角刷新按钮：点击主动同步对账并联动拉霸动效 */}
+          <button
+            onClick={() => void handleManualRefresh()}
+            disabled={manualRefreshing}
+            aria-label={t('refresh')}
+            title={t('refresh')}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
+            style={{
+              background: 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--line) 50%, transparent)',
+            }}
+          >
+            {manualRefreshing ? (
+              <BrandSpinner size={13} />
+            ) : (
+              <RefreshCw size={14} className="transition-transform duration-200" />
+            )}
+          </button>
         </div>
 
         {/* Tab 栏：内嵌分段式底槽（Segmented Track） + 滑动高亮胶囊动效 */}
@@ -729,12 +773,14 @@ export default function HomePage(): JSX.Element {
               ))}
             </div>
           ) : (
-              <>
-                {pinnedSessions.length > 0 && <PinnedGroup sessions={pinnedSessions} label={t('pinnedChats')} />}
-                {regularSessions.map((s) => (
-                  <SessionCard key={s.id} session={s} onOpen={() => (location.hash = `#session/${s.id}`)} />
-                ))}
-              </>
+            <>
+              {pinnedSessions.map((s) => (
+                <SessionCard key={s.id} session={s} onOpen={() => (location.hash = `#session/${s.id}`)} />
+              ))}
+              {regularSessions.map((s) => (
+                <SessionCard key={s.id} session={s} onOpen={() => (location.hash = `#session/${s.id}`)} />
+              ))}
+            </>
           ))}
 
         {tab === 'approvals' &&

@@ -79,6 +79,9 @@ body {
 }
 .session-scroll {
   overscroll-behavior: contain;
+  /* 历史前插由 SessionPage 用锚点精确补偿 scrollTop；关闭浏览器 scroll anchoring，
+     避免 iOS/Chromium 在 DOM 前插后自行调整锚点，与 JS 补偿叠加把视口甩向底部。 */
+  overflow-anchor: none;
 }
 
 /* 极简轻量滚动条：超细宽度 + 半透明低对比度滑块，极低存在感，触屏滑动淡雅不抢视线 */
@@ -1124,4 +1127,104 @@ body {
 .sync-pill-out {
   animation: sync-pill-in 160ms ease-in reverse both;
   pointer-events: none;
+}
+
+/* ===== 语音输入美学动效（灵动抽屉 / 声浪微波 / 实时跳字光标 / 雷达波纹） ===== */
+
+@keyframes voice-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.voice-card-enter {
+  animation: voice-card-in 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes voice-wave-idle {
+  0%, 100% {
+    transform: scaleY(0.85);
+    opacity: 0.8;
+  }
+  50% {
+    transform: scaleY(1.22);
+    opacity: 1;
+  }
+}
+
+.voice-wave-bar {
+  animation: voice-wave-idle 1.4s ease-in-out infinite;
+  transform-origin: center center;
+}
+
+@keyframes voice-cursor-glow {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 6px var(--accent);
+  }
+  50% {
+    opacity: 0.25;
+    box-shadow: 0 0 1px var(--accent);
+  }
+}
+
+.voice-cursor {
+  animation: voice-cursor-glow 1s ease-in-out infinite;
+}
+
+@keyframes voice-ripple-1 {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.8;
+  }
+  70% {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+
+@keyframes voice-ripple-2 {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.5;
+  }
+  50% {
+    transform: scale(1.2);
+    opacity: 0.3;
+  }
+  100% {
+    transform: scale(1.6);
+    opacity: 0;
+  }
+}
+
+.voice-recording-active::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: var(--err);
+  animation: voice-ripple-1 1.8s cubic-bezier(0.2, 0.8, 0.2, 1) infinite;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.voice-recording-active::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: var(--err);
+  animation: voice-ripple-2 1.8s cubic-bezier(0.2, 0.8, 0.2, 1) 0.6s infinite;
+  pointer-events: none;
+  z-index: 0;
 }

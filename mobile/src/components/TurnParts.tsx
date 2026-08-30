@@ -395,7 +395,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         </span>
         {modelBadge && (
           <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[9.5px] text-ink-soft">
-            [{modelBadge}]
+            {modelBadge}
           </span>
         )}
         {failed ? (
@@ -873,7 +873,8 @@ function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
 
 /** 完成态摘要行 + 完整明细瀑布流（桌面 ToolSummary 像素移植）：
  *  Thought 行用 ThinkingBlock、shell 用 ShellCard（输出查看）、其余用
- *  ToolLine（可展开输出）—— 桌面同构，不再共用窗口紧凑行。 */
+ *  ToolLine（可展开输出）—— 桌面同构，不再共用窗口紧凑行。
+ *  注意：摘要文本与折叠箭头紧挨排布，禁止给 summary span 加 flex-1 或 button 加 w-full，避免折叠箭头被推至屏幕右边缘。 */
 function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | 'shell'; summary: string; failed: number; entries: ToolGroupItem['entries'] }): JSX.Element {
   const [open, setOpen] = useState(false);
   return (

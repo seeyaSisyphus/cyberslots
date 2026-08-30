@@ -240,6 +240,16 @@ describe('SessionManager 在途兜底记账', () => {
     expect((sm2 as unknown as { sessionMaxTurnId: (s: string) => number }).sessionMaxTurnId('s1')).toBeGreaterThanOrEqual(42);
   });
 
+  it('旧数据兼容：已读但遗留 interrupted 的会话在恢复时清除状态', () => {
+    const meta = { ...metaOf('s1', 'dsh'), unread: false, interrupted: { at: 123 } };
+    writeFileSync(join(state.dir, 'sessions.json'), JSON.stringify([meta]), 'utf8');
+
+    const sm = makeSM();
+
+    expect(sm.list()[0]?.unread).toBe(false);
+    expect(sm.list()[0]?.interrupted).toBeUndefined();
+  });
+
   it('disposeAll 冲账：在途回合快照在树杀前入账并 flush', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'dsh', stubAdapter({ value: { inputTokens: 70, outputTokens: 80, cachedInputTokens: 0, apiCalls: 2 } }));

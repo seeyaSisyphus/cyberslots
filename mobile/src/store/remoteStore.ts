@@ -82,8 +82,6 @@ interface PersistedState {
    *  桌面窗口焦点——手机正看着/刚看完的会话被失焦置未读时，用它压掉列表
    *  黄点。比较的是桌面时间戳本身（同源时钟），不引入跨设备钟差。 */
   locallyRead: Record<string, number>;
-  /** 语音输入连接路由偏好（本机持久化，不上桌面）：auto 直连优先 / direct 仅直连 / relay 仅桌面中继。 */
-  sttMode: 'auto' | 'direct' | 'relay';
 }
 
 interface RemoteStore extends PersistedState {
@@ -172,7 +170,6 @@ interface RemoteStore extends PersistedState {
   ) => void;
   /** 记本机已读：打开/离开会话页及查看中 updatedAt 跳变时调用。 */
   markLocallyRead: (sessionId: string, updatedAt: number) => void;
-  setSttMode: (mode: 'auto' | 'direct' | 'relay') => void;
 }
 
 let seq = 1;
@@ -216,7 +213,6 @@ export const useRemoteStore = create<RemoteStore>()(
       deviceToken: '',
       deviceId: '',
       deviceName: '',
-      sttMode: 'auto',
       hydrated: false,
       connState: 'disconnected',
       replacedNotice: false,
@@ -242,7 +238,6 @@ export const useRemoteStore = create<RemoteStore>()(
       toast: null,
       activeSwipeId: null,
       setActiveSwipeId: (id) => set({ activeSwipeId: id }),
-      setSttMode: (mode) => set({ sttMode: mode }),
 
       init: () => {
         // 监听器绑定已提到模块级 ensureClientWiring()（App effect 与 persist
@@ -681,7 +676,6 @@ export const useRemoteStore = create<RemoteStore>()(
         deviceToken: s.deviceToken,
         deviceId: s.deviceId,
         deviceName: s.deviceName,
-        sttMode: s.sttMode,
         // 排队只持久化文本；base64 图片不入 localStorage（配额风险），留 📷 计数徽标。
         queues: Object.fromEntries(
           Object.entries(s.queues).map(([sid, list]) => [
