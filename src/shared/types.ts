@@ -1598,9 +1598,10 @@ export interface OpencodeConfigSnapshot {
   error?: string;
 }
 
-/** DSH (deepseek-harness) 模型目录条目 —— 由 host 级 `llm.providers/models`
- *  归一化而来。slug = `provider/model`（cyberslots modelId 编码，opencode/omp
- *  先例）；reasoningEffort 走 SessionMeta.effort 独立轴。 */
+/** DSH (deepseek-harness) 模型目录条目 —— 由 host 级 `session/modelCatalog`
+ *  Remote（0.1.2-alpha.1；旧名 llm.models 已移除）归一化而来。slug =
+ *  `provider/model`（cyberslots modelId 编码，opencode/omp 先例）；
+ *  reasoningEffort 走 SessionMeta.effort 独立轴。 */
 export interface DshModelEntry {
   slug: string;
   provider: string;
@@ -1616,6 +1617,8 @@ export interface DshModelEntry {
 /** DSH 模型目录拉取结果（dshCatalogGet IPC 返回体）。 */
 export interface DshCatalog {
   models: DshModelEntry[];
+  /** 引擎侧默认路由（ModelCatalog.default）—— 会话无显式选择时的兜底盘。 */
+  defaultSelection?: { provider: string; model: string; reasoningEffort?: string };
   error?: string;
 }
 
@@ -2038,7 +2041,7 @@ export interface AppSettings {
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
   /** DSH (deepseek-harness) 预览引擎总开关（默认关）：关闭时新建会话/赛马等
-   *  引擎入口不展示 dsh。DSH 仍在 rc 期、web 协议无版本协商，故作预览引擎处理。 */
+   *  引擎入口不展示 dsh。web 协议无版本协商（0.1.2-alpha.1 曾整体重构），本程序侧以协议版本闸口兜底（低于它拒绝启动），故作预览引擎处理。 */
   dshEnabled?: boolean;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;

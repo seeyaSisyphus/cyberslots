@@ -1,13 +1,13 @@
 /**
  * SettingsView — full-page settings with a category rail (通用 / 权限 / 存储 /
- * 引擎 / 工具 / 上下文 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
+ * 引擎 / 工具 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
  * （~/.kimi-code、~/.codex）加每引擎一个协议路由开关 — 本程序
  * 不提供任何配置文件修改功能。
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Layers, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
@@ -35,7 +35,7 @@ import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
 import { VoiceSection } from './SettingsVoice';
 
-type MainCategory = 'general' | 'permissions' | 'context' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
+type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
 type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
@@ -46,7 +46,6 @@ const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }
   { id: 'general', key: 'settingsGeneral', icon: <Settings2 size={15} /> },
   // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在通用之后、引擎分组之前。
   { id: 'permissions', key: 'settingsPermissions', icon: <ShieldCheck size={15} /> },
-  { id: 'context', key: 'settingsContext', icon: <Layers size={15} /> },
   { id: 'race', key: 'settingsRace', icon: <RaceHorse size={16} /> },
   { id: 'notifications', key: 'settingsNotifications', icon: <Bell size={15} /> },
   { id: 'shortcuts', key: 'settingsShortcuts', icon: <Keyboard size={15} /> },
@@ -248,7 +247,6 @@ export default function SettingsView(): JSX.Element | null {
             {category === 'pricing' && <PricingPane settings={settings} commit={commit} />}
             {category === 'tools' && <ToolsOverviewPane onOpenTool={setCategory} />}
             {isTool(category) && <ToolPane tool={category} settings={settings} commit={commit} />}
-            {category === 'context' && <ContextPane settings={settings} commit={commit} />}
             {category === 'engines' && <EnginesOverviewPane settings={settings} commit={commit} onOpenEngine={setCategory} />}
             {isEngine(category) && <EnginePane engine={category} />}
             {category === 'race' && <RacePane settings={settings} commit={commit} />}
@@ -333,6 +331,9 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setCollapseDraft(String(next));
     if (next !== collapseLines) commit({ codeCollapseThreshold: next });
   };
+  // 上下文管理：满窗降切规则
+  const rules = settings.contextFallbackRules ?? [];
+  const setRules = (contextFallbackRules: ContextFallbackRule[]): void => commit({ contextFallbackRules });
   // 右侧面板宽度：设置页与面板左缘拖拽把手共用此值；非法/空输入回退默认 800。
   const panelW = settings.panelDefaultWidth ?? 800;
   const [panelWDraft, setPanelWDraft] = useState(String(panelW));
@@ -539,6 +540,58 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('codeCollapseThresholdHint')}</p>
+      </Section>
+      <Section title={t('autoCompact')}>
+        <Segmented
+          value={String(settings.autoCompactRatio)}
+          options={[
+            { id: '0', label: t('autoCompactOff') },
+            { id: '50', label: '50%' },
+            { id: '60', label: '60%' },
+            { id: '70', label: '70%' },
+            { id: '80', label: '80%' },
+            { id: '90', label: '90%' },
+            { id: '95', label: '95%' },
+          ]}
+          onChange={(v) => commit({ autoCompactRatio: Number(v) })}
+        />
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('autoCompactHint')}</p>
+      </Section>
+      <Section title={t('contextFallback')}>
+        <div className="space-y-2">
+          {rules.map((r, i) => (
+            <div key={i} className="flex items-center gap-2">
+              <input
+                value={r.match}
+                placeholder={t('contextFallbackMatch')}
+                onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, match: e.target.value } : x)))}
+                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
+              />
+              <span className="text-ink-faint">→</span>
+              <input
+                value={r.to}
+                placeholder={t('contextFallbackTo')}
+                onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))}
+                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
+              />
+              <Tip content={t('remove')}>
+              <button
+                onClick={() => setRules(rules.filter((_, j) => j !== i))}
+                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <X size={13} />
+              </button>
+              </Tip>
+            </div>
+          ))}
+          <button
+            onClick={() => setRules([...rules, { match: '', to: '' }])}
+            className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            <Plus size={13} /> {t('contextFallbackAdd')}
+          </button>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</p>
       </Section>
     </div>
   );
@@ -888,68 +941,6 @@ function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
   );
 }
 
-/** 上下文管理：自动压缩阈值 + 满窗降切规则（一对满窗处理策略）。 */
-function ContextPane({ settings, commit }: PaneProps): JSX.Element {
-  const t = useT();
-  const rules = settings.contextFallbackRules ?? [];
-  const setRules = (contextFallbackRules: ContextFallbackRule[]): void => commit({ contextFallbackRules });
-  return (
-    <div className="space-y-7">
-      <Section title={t('autoCompact')}>
-        <Segmented
-          value={String(settings.autoCompactRatio)}
-          options={[
-            { id: '0', label: t('autoCompactOff') },
-            { id: '50', label: '50%' },
-            { id: '60', label: '60%' },
-            { id: '70', label: '70%' },
-            { id: '80', label: '80%' },
-            { id: '90', label: '90%' },
-            { id: '95', label: '95%' },
-          ]}
-          onChange={(v) => commit({ autoCompactRatio: Number(v) })}
-        />
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('autoCompactHint')}</p>
-      </Section>
-      <Section title={t('contextFallback')}>
-        <div className="space-y-2">
-          {rules.map((r, i) => (
-            <div key={i} className="flex items-center gap-2">
-              <input
-                value={r.match}
-                placeholder={t('contextFallbackMatch')}
-                onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, match: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
-              />
-              <span className="text-ink-faint">→</span>
-              <input
-                value={r.to}
-                placeholder={t('contextFallbackTo')}
-                onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
-              />
-              <Tip content={t('remove')}>
-              <button
-                onClick={() => setRules(rules.filter((_, j) => j !== i))}
-                className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                <X size={13} />
-              </button>
-              </Tip>
-            </div>
-          ))}
-          <button
-            onClick={() => setRules([...rules, { match: '', to: '' }])}
-            className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            <Plus size={13} /> {t('contextFallbackAdd')}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</p>
-      </Section>
-    </div>
-  );
-}
 
 /** 费率管理：展示当前生效费率表（来源徽章 builtin/online/user）+ 用户自定义
  *  覆盖编辑（settings.userPricing，最高优先级来源）。编辑/新增走行内草稿，

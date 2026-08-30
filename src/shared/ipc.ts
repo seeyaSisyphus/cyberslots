@@ -937,7 +937,7 @@ export interface CyberSlotsApi {
   ompCatalogGet(force?: boolean): Promise<OmpCatalog>;
   /** antigravity 模型目录（主进程代理 `agy models`，带缓存）。 */
   antigravityCatalogGet(force?: boolean): Promise<AntigravityCatalog>;
-  /** dsh 模型目录（主进程代理 `llm.models`，按 server 代次缓存 + 失效信号重拉）。 */
+  /** dsh 模型目录（主进程代理 `session/modelCatalog`，按 server 代次缓存 + 失效信号重拉）。 */
   dshCatalogGet(force?: boolean): Promise<DshCatalog>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */
   onDshCatalogUpdated(listener: (catalog: DshCatalog) => void): () => void;

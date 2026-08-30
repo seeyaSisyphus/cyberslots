@@ -365,29 +365,12 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     ? {
         enabled: s.stt.enabled,
         provider: s.stt.provider,
-        languageCodes: s.stt.languageCodes,
-        customVocabulary: s.stt.customVocabulary,
-        vertex: s.stt.vertex
-          ? {
-              projectId: s.stt.vertex.projectId,
-              location: s.stt.vertex.location,
-              clientEmail: s.stt.vertex.clientEmail,
-              hasPrivateKey: !!s.stt.vertex.privateKey && s.stt.vertex.privateKey.trim().length > 0,
-            }
-          : undefined,
         tencentAsr: s.stt.tencentAsr
           ? {
               secretId: s.stt.tencentAsr.secretId,
               hasSecretKey: !!s.stt.tencentAsr.secretKey && s.stt.tencentAsr.secretKey.trim().length > 0,
               appId: s.stt.tencentAsr.appId,
               engineModelType: s.stt.tencentAsr.engineModelType,
-            }
-          : undefined,
-        openaiCompatible: s.stt.openaiCompatible
-          ? {
-              baseUrl: s.stt.openaiCompatible.baseUrl,
-              hasApiKey: !!s.stt.openaiCompatible.apiKey && s.stt.openaiCompatible.apiKey.trim().length > 0,
-              model: s.stt.openaiCompatible.model,
             }
           : undefined,
       }

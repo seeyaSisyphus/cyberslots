@@ -1587,7 +1587,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ activeSessionId: id });
     touchHistory(id); // 已水合历史切回也算最近使用，LRU 不误杀刚切走的会话
     void window.cyberslots.sessionMarkRead(id);
-    set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, unread: false } : m)) }));
+    set((s) => ({
+      sessions: s.sessions.map((m) =>
+        m.id === id ? { ...m, unread: false, interrupted: undefined } : m,
+      ),
+    }));
     get().hydrateSession(id);
     // 预热引擎：恢复态会话不再等首条消息才懒启动，选中即唤醒，
     // 模型/思考深度选择器、命令等立即就绪，首次发送也无启动延迟。
@@ -2872,7 +2876,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   async markSessionRead(id) {
     await window.cyberslots.sessionMarkRead(id);
-    set((s) => ({ sessions: s.sessions.map((m) => (m.id === id ? { ...m, unread: false } : m)) }));
+    set((s) => ({
+      sessions: s.sessions.map((m) =>
+        m.id === id ? { ...m, unread: false, interrupted: undefined } : m,
+      ),
+    }));
   },
 
   async retryLast(sessionId) {
@@ -4322,7 +4330,11 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       const completedAt = Date.now();
       set((s) => ({
         sessions: bumpSessionChain(
-          s.sessions.map((m) => (m.id === sessionId ? { ...m, unread, completedAt } : m)),
+          s.sessions.map((m) =>
+            m.id === sessionId
+              ? { ...m, unread, interrupted: active ? undefined : m.interrupted, completedAt }
+              : m,
+          ),
           sessionId,
         ),
       }));

@@ -88,10 +88,11 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
   const [deleteTarget, setDeleteTarget] = useState<FsNode | null>(null);
   // 内联新建：父目录 + 类型（VS Code Explorer 同款 phantom row）。
   const [creating, setCreating] = useState<{ parentDir: string; kind: FsCreateKind } | null>(null);
+  // 当前在文件树中选中的节点（文件或文件夹），用于背景高亮及顶部工具栏/快捷键操作的目标上下文。
+  const [selectedNode, setSelectedNode] = useState<FsNode | null>(null);
   // 刷新按钮 loading：并发刷新按发起序号收敛，只有最后一次请求完成才停转。
   const [refreshing, setRefreshing] = useState(false);
   const refreshSeq = useRef(0);
-
   // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
   const [menu, setMenu] = useState<{ x: number; y: number; node: FsNode } | null>(null);
   const [menuShown, setMenuShown] = useState(false);
@@ -241,15 +242,46 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     });
   };
 
-  /** 进入内联新建模式：展开父目录、确保它已读取，并清掉搜索过滤避免新行被隐藏。 */
+  /** 获取用于新建的目标父目录：
+   * 1. 优先使用当前选中的节点（文件夹为自身，文件为其父目录）；
+   * 2. 其次使用当前在编辑器打开的文件所在父目录；
+   * 3. 兜底到 active 根目录 primary。 */
+  const getTargetDir = useCallback((): string => {
+    if (selectedNode) {
+      if (selectedNode.dir) return selectedNode.path;
+      const parent = selectedNode.path.replace(/[\\/][^\\/]+$/, '');
+      return parent || primary;
+    }
+    if (activePath) {
+      const parent = activePath.replace(/[\\/][^\\/]+$/, '');
+      return parent || primary;
+    }
+    return primary;
+  }, [selectedNode, activePath, primary]);
+
+  /** 进入内联新建模式：展开父目录及其所有祖先目录、确保它已读取，并清掉搜索过滤避免新行被隐藏。 */
   const beginCreate = (parentDir: string, kind: FsCreateKind): void => {
     setEditingPath(null);
     setError(null);
     setFilter('');
-    setExpanded((prev) => new Set(prev).add(parentDir));
+    const root = ownerRoot(parentDir, roots);
+    // 确保从目标父目录到根目录的整条路径都被展开
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      let cur = parentDir;
+      const normRoot = normKey(root);
+      while (cur && normKey(cur).startsWith(normRoot)) {
+        next.add(cur);
+        if (normKey(cur) === normRoot) break;
+        const p = cur.replace(/[\\/][^\\/]+$/, '');
+        if (p === cur) break;
+        cur = p;
+      }
+      return next;
+    });
     setCollapsedRoots((prev) => {
       const next = new Set(prev);
-      next.delete(parentDir);
+      next.delete(root);
       return next;
     });
     void loadDir(parentDir);
@@ -268,8 +300,17 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       const newPath = await window.cyberslots.fsCreate(ownerRoot(current.parentDir, roots), current.parentDir, name, current.kind);
       setCreating(null);
       setError(null);
-      // 新建文件夹后展开它，新建文件交给右侧预览/编辑器打开（VS Code 同款）。
-      if (current.kind === 'folder') setExpanded((prev) => new Set(prev).add(newPath));
+      // 新建文件夹后展开并选中，新建文件交给右侧预览/编辑器打开并选中（VS Code 同款）。
+      if (current.kind === 'folder') {
+        setExpanded((prev) => new Set(prev).add(newPath));
+        const node: FsNode = { name, path: newPath, dir: true };
+        setSelectedNode(node);
+        focusedNode.current = node;
+      } else {
+        const node: FsNode = { name, path: newPath, dir: false };
+        setSelectedNode(node);
+        focusedNode.current = node;
+      }
       await refresh();
       if (current.kind === 'file') onOpenFile(newPath);
     } catch (err) {
@@ -347,18 +388,20 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if (!treeRef.current?.contains(e.target as Node)) return;
       if (e.key === 'c') {
-        if (focusedNode.current) {
-          setClipboard({ node: focusedNode.current, op: 'copy' });
+        const targetNode = focusedNode.current ?? selectedNode;
+        if (targetNode) {
+          setClipboard({ node: targetNode, op: 'copy' });
           e.preventDefault();
         }
       } else if (e.key === 'x') {
-        if (focusedNode.current) {
-          setClipboard({ node: focusedNode.current, op: 'cut' });
+        const targetNode = focusedNode.current ?? selectedNode;
+        if (targetNode) {
+          setClipboard({ node: targetNode, op: 'cut' });
           e.preventDefault();
         }
       } else if (e.key === 'v') {
         if (clipboard) {
-          void paste(focusedNode.current ?? null);
+          void paste(focusedNode.current ?? selectedNode);
           e.preventDefault();
         }
       }
@@ -443,40 +486,51 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       ...(children[dir] ?? [])
         .filter((n) => !filteredPaths || filteredPaths.has(n.path))
         .map((n) => {
+        const isMenuTarget = menuShown && menu !== null && normKey(menu.node.path) === normKey(n.path);
+        const isSelected = selectedNode !== null && normKey(selectedNode.path) === normKey(n.path);
         const isActive = !n.dir && activeKey !== null && normKey(n.path) === activeKey;
-      const fileCode = !n.dir ? git[n.path] : undefined;
-      // 目录级提示：任一后代变更即在右侧显圆点；未展开子节点也照常显
-      // （与 IDE 视图一致），闭包复用上面的 normKey 归一化路径。
-      const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
-      // 被 .gitignore 忽略 — IDE 同款置灰（名字/图标降为 ink-faint），不抢
-      // 状态色：ignored 与 git 状态互斥（`!!` 条目不会同时出现在 status 里）。
-      const nodeIgnored = isIgnored(n.path);
-      // 文件名配色：active 用 ink；文件按状态色；目录按子变更暖色
-      // （text-warn/85 略降饱和，呼应 IDE 视觉而非硬撞 warn）。
-      const nameColor = isActive
-        ? 'text-ink'
-        : fileCode
-          ? fileStatusColor(fileCode)
-          : dirChanged
-            ? 'text-warn/85'
-            : 'text-ink';
-      // 搜索模式下包含匹配后代的目录自动展开。
-      const isExpanded = n.dir && (expanded.has(n.path) || (filteredPaths !== null && filteredPaths.has(n.path)));
-      return (
-        <div key={n.path}>
-          <Tip content={n.path}>
-            <button
-              draggable={editingPath !== n.path}
-              onDragStart={(e) => onNodeDragStart(e, n)}
-              onFocus={() => { focusedNode.current = n; }}
-              onClick={() => { focusedNode.current = n; if (editingPath !== n.path) n.dir ? toggle(n.path) : onOpenFile(n.path); }}
-              onDoubleClick={() => editingPath !== n.path && !n.dir && onOpenFile(n.path)}
-              onContextMenu={(e) => { focusedNode.current = n; openMenu(e, n); }}
-              className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[13px] ${
-                isActive ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
-              }${clipboard?.op === 'cut' && clipboard.node.path === n.path ? ' opacity-50' : ''}`}
-              style={{ paddingLeft: 6 + depth * 14 }}
-            >
+        const isRowHighlighted = isMenuTarget || isSelected || isActive;
+        const fileCode = !n.dir ? git[n.path] : undefined;
+        // 目录级提示：任一后代变更即在右侧显圆点；未展开子节点也照常显
+        // （与 IDE 视图一致），闭包复用上面的 normKey 归一化路径。
+        const dirChanged = n.dir && dirsWithChanges.has(normKey(n.path));
+        // 被 .gitignore 忽略 — IDE 同款置灰（名字/图标降为 ink-faint），不抢
+        // 状态色：ignored 与 git 状态互斥（`!!` 条目不会同时出现在 status 里）。
+        const nodeIgnored = isIgnored(n.path);
+        // 文件名配色：active 用 ink；文件按状态色；目录按子变更暖色
+        // （text-warn/85 略降饱和，呼应 IDE 视觉而非硬撞 warn）。
+        const nameColor = isActive || isSelected || isMenuTarget
+          ? 'text-ink'
+          : fileCode
+            ? fileStatusColor(fileCode)
+            : dirChanged
+              ? 'text-warn/85'
+              : 'text-ink';
+        // 搜索模式下包含匹配后代的目录自动展开。
+        const isExpanded = n.dir && (expanded.has(n.path) || (filteredPaths !== null && filteredPaths.has(n.path)));
+        return (
+          <div key={n.path}>
+            <Tip content={n.path}>
+              <button
+                draggable={editingPath !== n.path}
+                onDragStart={(e) => onNodeDragStart(e, n)}
+                onFocus={() => { focusedNode.current = n; setSelectedNode(n); }}
+                onClick={() => {
+                  focusedNode.current = n;
+                  setSelectedNode(n);
+                  if (editingPath !== n.path) n.dir ? toggle(n.path) : onOpenFile(n.path);
+                }}
+                onDoubleClick={() => editingPath !== n.path && !n.dir && onOpenFile(n.path)}
+                onContextMenu={(e) => {
+                  focusedNode.current = n;
+                  setSelectedNode(n);
+                  openMenu(e, n);
+                }}
+                className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[3px] text-left text-[13px] ${
+                  isRowHighlighted ? 'bg-bg-active font-medium' : 'hover:bg-bg-hover'
+                }${clipboard?.op === 'cut' && clipboard.node.path === n.path ? ' opacity-50' : ''}`}
+                style={{ paddingLeft: 6 + depth * 14 }}
+              >
             {n.dir ? (
               <>
                 {isExpanded ? <ChevronDown size={12} className="shrink-0" /> : <ChevronRight size={12} className="shrink-0" />}
@@ -514,6 +568,13 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                   const newName = e.target.value.trim();
                   if (newName && newName !== n.name) {
                     void window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName).then(() => void refresh());
+                    if (selectedNode && normKey(selectedNode.path) === normKey(n.path)) {
+                      const parent = n.path.replace(/[\\/][^\\/]+$/, '');
+                      const newPath = parent ? `${parent}/${newName}` : newName;
+                      const updatedNode = { ...selectedNode, name: newName, path: newPath };
+                      setSelectedNode(updatedNode);
+                      focusedNode.current = updatedNode;
+                    }
                   }
                   setEditingPath(null);
                 }}
@@ -575,7 +636,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         <div className="flex shrink-0 items-center gap-0.5">
           <Tip content={t('treeNewFile')}>
             <button
-              onClick={() => beginCreate(primary, 'file')}
+              onClick={() => beginCreate(getTargetDir(), 'file')}
               className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
             >
               <FilePlus2 size={12} />
@@ -583,7 +644,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
           </Tip>
           <Tip content={t('treeNewFolder')}>
             <button
-              onClick={() => beginCreate(primary, 'folder')}
+              onClick={() => beginCreate(getTargetDir(), 'folder')}
               className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
             >
               <FolderPlus size={12} />
@@ -623,7 +684,25 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
           )}
         </div>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-1 pb-2">
+      <div
+        className="min-h-0 flex-1 overflow-y-auto px-1 pb-2"
+        onClick={(e) => {
+          // 点击底部空白留白区域时清除子节点选中，让新建回到根目录
+          if (e.target === e.currentTarget) {
+            setSelectedNode(null);
+            focusedNode.current = null;
+          }
+        }}
+        onContextMenu={(e) => {
+          // 在空白处右键：呼出当前根目录的右键菜单
+          if (e.target === e.currentTarget) {
+            const rootNode: FsNode = { name: primary.split(/[\\/]/).pop() ?? primary, path: primary, dir: true };
+            setSelectedNode(rootNode);
+            focusedNode.current = rootNode;
+            openMenu(e, rootNode);
+          }
+        }}
+      >
         {error && <div className="px-2 py-1 text-[11px] text-err">{error}</div>}
         {dragOver && <div className="px-2 py-1 text-[11px] text-accent">{t('treeDropImport', { name: primary.split(/[\\/]/).pop() ?? '' })}</div>}
         {/* 根目录未到达（undefined）= 读盘中，与空目录（[]）区分 — 避免初载瞬间的无指示空白 */}
@@ -639,23 +718,35 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             // 无需重复造前缀汇总。含变更时给 text-warn/85 + 圆点。
             const rootChanged = dirsWithChanges.has(normKey(r));
             const rootName = r.split(/[\\/]/).filter(Boolean).pop();
+            const rootNode: FsNode = { name: rootName ?? r, path: r, dir: true };
+            const isRootMenuTarget = menuShown && menu !== null && normKey(menu.node.path) === normKey(r);
+            const isRootSelected = selectedNode !== null && normKey(selectedNode.path) === normKey(r);
+            const isRootHighlighted = isRootMenuTarget || isRootSelected;
             return (
               <div key={r}>
                 <Tip content={r}>
                   <button
                     draggable
-                    onDragStart={(e) => onNodeDragStart(e, { name: rootName ?? r, path: r, dir: true })}
-                    onClick={() =>
+                    onDragStart={(e) => onNodeDragStart(e, rootNode)}
+                    onFocus={() => { focusedNode.current = rootNode; setSelectedNode(rootNode); }}
+                    onClick={() => {
+                      focusedNode.current = rootNode;
+                      setSelectedNode(rootNode);
                       setCollapsedRoots((prev) => {
                         const next = new Set(prev);
                         if (next.has(r)) next.delete(r);
                         else next.add(r);
                         return next;
-                      })
-                    }
-                    className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold hover:bg-bg-hover ${
-                      rootChanged ? 'text-warn/85' : 'text-ink'
-                    }`}
+                      });
+                    }}
+                    onContextMenu={(e) => {
+                      focusedNode.current = rootNode;
+                      setSelectedNode(rootNode);
+                      openMenu(e, rootNode);
+                    }}
+                    className={`flex w-full items-center gap-1.5 rounded-md px-1.5 py-[4px] text-left text-[12px] font-semibold ${
+                      isRootHighlighted ? 'bg-bg-active' : 'hover:bg-bg-hover'
+                    } ${rootChanged ? 'text-warn/85' : 'text-ink'}`}
                   >
                   {folded ? <ChevronRight size={12} className="shrink-0" /> : <ChevronDown size={12} className="shrink-0" />}
                   <span className="min-w-0 flex-1 truncate">{rootName}</span>
@@ -862,6 +953,10 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         onConfirm={() => {
           if (!deleteTarget) return;
           void window.cyberslots.fsDelete(ownerRoot(deleteTarget.path, roots), deleteTarget.path).then(() => void refresh());
+          if (selectedNode && selectedNode.path === deleteTarget.path) {
+            setSelectedNode(null);
+            focusedNode.current = null;
+          }
           setDeleteTarget(null);
         }}
         onClose={() => setDeleteTarget(null)}

@@ -1181,7 +1181,7 @@ function SessionRow({
       {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
           报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
           未读（已完成未查看）金色实心点；否则显相对时间。 */}
-      <span className="flex shrink-0 self-center items-center group-hover:hidden">
+      <span className={`flex shrink-0 self-center items-center ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
         <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
       </span>
       {meta.pinned && (
@@ -1191,7 +1191,7 @@ function SessionRow({
               e.stopPropagation();
               void useChatStore.getState().pinSession(meta.id, false);
             }}
-            className="hidden self-center rounded-md p-0.5 text-ink-faint transition group-hover:block hover:bg-bg-active hover:text-ink"
+            className="hidden h-[17px] w-[17px] self-center items-center justify-center rounded-md p-0.5 text-ink-faint transition group-hover:flex hover:bg-bg-active hover:text-ink"
           >
             <PinOff size={13} />
           </button>
@@ -1205,10 +1205,10 @@ function SessionRow({
             clearTimeout(timer.current);
             setConfirming(false);
           }}
-          className={`hidden self-center rounded-md p-0.5 transition group-hover:block ${blocked
+          className={`${confirming ? 'flex' : 'hidden group-hover:flex'} h-[17px] w-[17px] self-center items-center justify-center rounded-md p-0.5 transition ${blocked
               ? 'cursor-not-allowed text-ink-faint opacity-40'
               : confirming
-                ? 'block bg-warn/15 text-warn'
+                ? 'bg-warn/15 text-warn'
                 : 'text-ink-faint hover:text-ink'
             }`}
         >
@@ -1231,32 +1231,34 @@ function RowIndicator({ meta, raceHint, dispatching }: {
   const t = useT();
   // 引擎后台任务计数快照（回合收尾后仍存活/待接续的后台任务）。
   const bgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
+  // 定宽 17px 居中插槽：与右侧悬浮归档按钮（13px 图标 + p-0.5 = 17px）中线绝对重合（x=8.5px），
+  // 确保未读金点/被打断琥珀点与上下行的 loading 三星/报错叹号/归档按钮中线绝对贯通对齐。
+  const slot = (node: JSX.Element): JSX.Element => (
+    <span className="flex h-[17px] w-[17px] shrink-0 items-center justify-center">{node}</span>
+  );
+
   // 发送在途（引擎尚未回 starting/running）按「启动中」展示品牌三星动效。
-  if (dispatching) return <BrandSpinner size={15} className="shrink-0 text-[var(--brand-star)]" />;
+  if (dispatching) return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
   switch (meta.status) {
     case 'running':
     case 'starting':
-      return <BrandSpinner size={15} className="shrink-0 text-[var(--brand-star)]" />;
+      return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
-      return <CircleHelp size={14} className="shrink-0 animate-pulse text-warn" />;
+      return slot(<CircleHelp size={14} className="animate-pulse text-warn" />);
     case 'error':
-      return <CircleAlert size={13} className="shrink-0 text-err" />;
+      return slot(<CircleAlert size={13} className="text-err" />);
     default:
       if (raceHint === 'awaiting')
         return (
           <Tip content={t('raceAwaitingTitle')}>
-            <span className="flex shrink-0 items-center">
-              <CircleHelp size={14} className="animate-pulse text-warn" />
-            </span>
+            {slot(<CircleHelp size={14} className="animate-pulse text-warn" />)}
           </Tip>
         );
       if (raceHint === 'running')
         return (
           <Tip content={t('raceRunningTitle')}>
-            <span className="flex shrink-0 items-center">
-              <BrandSpinner size={15} className="text-[var(--brand-star)]" />
-            </span>
+            {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}
           </Tip>
         );
       // 后台任务运行中（回合已收尾）：进行中语义用品牌三星，
@@ -1264,15 +1266,22 @@ function RowIndicator({ meta, raceHint, dispatching }: {
       if (bgPending && bgPending.alive + bgPending.pending > 0)
         return (
           <Tip content={t('statusBgRunning')}>
-            <span className="flex shrink-0 items-center">
-              <BrandSpinner size={15} className="text-[var(--brand-star)]" />
-            </span>
+            {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}
           </Tip>
         );
       // 被打断：琥珀点（比「已完成未看」的蓝点语义更准）
       if (meta.interrupted)
-        return <Tip content={t('interrupted')}><span className="h-2 w-2 shrink-0 rounded-full bg-warn" /></Tip>;
-      if (meta.unread) return <Tip content={t('unreadDoneTitle')}><span className="h-2 w-2 shrink-0 rounded-full bg-accent" /></Tip>;
+        return (
+          <Tip content={t('interrupted')}>
+            {slot(<span className="h-2 w-2 rounded-full bg-warn" />)}
+          </Tip>
+        );
+      if (meta.unread)
+        return (
+          <Tip content={t('unreadDoneTitle')}>
+            {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
+          </Tip>
+        );
       return <span className="text-[10px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>;
   }
 }

@@ -220,3 +220,32 @@ describe('SessionManager.markPlanImplemented（远程标记已实施）', () => 
     expect(send).not.toHaveBeenCalled();
   });
 });
+
+describe('SessionManager.markRead（已读同时清除被打断标记）', () => {
+  it('清 unread 与 interrupted，并回推渲染层元数据补丁', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    live.meta.unread = true;
+    live.meta.interrupted = { at: 123 };
+    const { wc, send } = stubTarget();
+    sm.attach(wc);
+
+    sm.markRead('s1');
+    await flushNow();
+
+    expect(live.meta.unread).toBe(false);
+    expect(live.meta.interrupted).toBeUndefined();
+    expect(send).toHaveBeenCalledWith(
+      IPC.engineEvent,
+      expect.arrayContaining([
+        expect.objectContaining({
+          event: expect.objectContaining({
+            type: 'session.meta',
+            patch: expect.objectContaining({ unread: false, interrupted: undefined }),
+          }),
+        }),
+      ]),
+    );
+  });
+});
