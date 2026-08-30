@@ -550,7 +550,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
             </button>
           </Tip>
         )}
-        {meta.unread && (
+        {(meta.unread || meta.interrupted) && (
           <Tip content={t('mcMarkRead')}>
             <button
               onClick={() => void useChatStore.getState().markSessionRead(meta.id)}

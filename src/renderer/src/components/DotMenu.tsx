@@ -18,11 +18,12 @@ export interface DotMenuItem {
   danger?: boolean;
   disabled?: boolean;
   title?: string;
+  /** 在此项上方显示一条淡淡的分隔线（用于对菜单项进行逻辑分组）。 */
+  divider?: boolean;
   /** 需二次确认：首次点击变确认态（图标换勾 + 换文案），再点才执行。 */
   confirmLabel?: string;
   onClick: () => void;
 }
-
 export default function DotMenu({
   items,
   hoverReveal = true,
@@ -131,40 +132,43 @@ export default function DotMenu({
             <div style={dropStyle()} className={`z-20 max-h-[70vh] w-max min-w-44 max-w-64 overflow-y-auto rounded-xl border border-line bg-bg-input py-1 shadow-lg ${
               leaving ? 'pop-out pointer-events-none' : 'pop-in'
             }`}>
-              {items.map((item) => {
+              {items.map((item, idx) => {
                 const inConfirm = item.confirmLabel != null && confirming === item.label;
                 return (
-                  <Tip key={item.label} content={item.title} side="left">
-                  <button
-                    disabled={item.disabled}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (item.confirmLabel && !inConfirm) {
-                        setConfirming(item.label);
-                        return;
-                      }
-                      if (inConfirm) {
-                        // 确认态再点执行：不关菜单，仅复位确认态 —— 用户可能
-                        // 还要点菜单的其他项（如归档后再用「用外部程序打开」）。
-                        setConfirming(null);
-                      } else {
-                        close();
-                      }
-                      item.onClick();
-                    }}
-                    onMouseLeave={() => {
-                      if (inConfirm) setConfirming(null);
-                    }}
-                    className={`flex w-full items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-ui transition ${item.disabled
-                      ? 'cursor-not-allowed text-ink-faint/50'
-                      : inConfirm
-                        ? 'bg-warn/15 text-warn'
-                        : `hover:bg-bg-hover ${item.danger ? 'text-err' : 'text-ink'}`
-                      }`}
-                  >
-                    {inConfirm ? <Check size={13} /> : item.icon} {inConfirm ? item.confirmLabel : item.label}
-                  </button>
-                  </Tip>
+                  <div key={item.label}>
+                    {item.divider && idx > 0 && <div className="my-1 border-t border-line/50" />}
+                    <Tip content={item.title} side="left">
+                      <button
+                        disabled={item.disabled}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (item.confirmLabel && !inConfirm) {
+                            setConfirming(item.label);
+                            return;
+                          }
+                          if (inConfirm) {
+                            // 确认态再点执行：不关菜单，仅复位确认态 —— 用户可能
+                            // 还要点菜单的其他项（如归档后再用「用外部程序打开」）。
+                            setConfirming(null);
+                          } else {
+                            close();
+                          }
+                          item.onClick();
+                        }}
+                        onMouseLeave={() => {
+                          if (inConfirm) setConfirming(null);
+                        }}
+                        className={`flex w-full items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-ui transition ${item.disabled
+                          ? 'cursor-not-allowed text-ink-faint/50'
+                          : inConfirm
+                            ? 'bg-warn/15 text-warn'
+                            : `hover:bg-bg-hover ${item.danger ? 'text-err' : 'text-ink'}`
+                          }`}
+                      >
+                        {inConfirm ? <Check size={13} /> : item.icon} {inConfirm ? item.confirmLabel : item.label}
+                      </button>
+                    </Tip>
+                  </div>
                 );
               })}
               {footer && <div className="mt-1 border-t border-line pt-1">{footer(close)}</div>}

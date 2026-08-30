@@ -656,6 +656,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 hoverReveal={false}
                 align="left"
               items={[
+                // === 组 1：基础配置与工作区 ===
                 {
                   icon: <Pencil size={13} />,
                   label: t('renameChat'),
@@ -679,11 +680,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       },
                     ]
                   : []),
+                // === 组 2：状态、结构与生命周期 ===
                 {
                   icon: meta.pinned ? <PinOff size={13} /> : <Pin size={13} />,
                   label: meta.pinned ? t('unpinChat') : t('pinChat'),
                   disabled: archived,
                   title: archived ? t('archivedActionDisabled') : undefined,
+                  divider: true,
                   onClick: () => void useChatStore.getState().pinSession(sessionId, !meta.pinned),
                 },
                 {
@@ -707,9 +710,25 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                   title: archived ? undefined : archiveBlockedTitle,
                   onClick: () => void useChatStore.getState().archiveSession(sessionId, !archived),
                 },
+                // === 组 3：定时任务自动化 ===
+                {
+                  icon: <CalendarPlus size={13} />,
+                  label: t('cronStripAdd'),
+                  disabled: archived,
+                  title: archived ? t('archivedActionDisabled') : undefined,
+                  divider: true,
+                  onClick: () => useChatStore.getState().openCronForSession(sessionId),
+                },
+                {
+                  icon: <ListTodo size={13} />,
+                  label: t('cronViewForChat'),
+                  onClick: () => useChatStore.getState().openCronListForSession(sessionId),
+                },
+                // === 组 4：数据导出 ===
                 {
                   icon: <FileDown size={13} />,
                   label: t('exportChat'),
+                  divider: true,
                   onClick: () => {
                     void window.cyberslots
                       .sessionExport(sessionId)
@@ -741,18 +760,6 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       })
                       .catch((err) => announceSystem(sessionId, t('exportFailed', { msg: err instanceof Error ? err.message : String(err) })));
                   },
-                },
-                {
-                  icon: <CalendarPlus size={13} />,
-                  label: t('cronStripAdd'),
-                  disabled: archived,
-                  title: archived ? t('archivedActionDisabled') : undefined,
-                  onClick: () => useChatStore.getState().openCronForSession(sessionId),
-                },
-                {
-                  icon: <ListTodo size={13} />,
-                  label: t('cronViewForChat'),
-                  onClick: () => useChatStore.getState().openCronListForSession(sessionId),
                 },
               ]}
               />
