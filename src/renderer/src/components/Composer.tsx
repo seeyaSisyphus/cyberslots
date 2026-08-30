@@ -2183,7 +2183,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const isKimi = meta?.engine === 'kimi';
   const isClaude = meta?.engine === 'claude';
   const isDsh = meta?.engine === 'dsh';
-  // dsh：思考档值域 = llm.models 目录 reasoning.efforts；目录是懒加载的，
+  // dsh：思考档值域 = session/modelCatalog 目录 reasoning.efforts；目录是懒加载的，
   // 启动预拉未完成的窗口期挂载即补拉（in-flight 去重 + 主进程按代次缓存）。
   useEffect(() => {
     if (isDsh) void loadDshCatalog();

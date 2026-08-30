@@ -1,34 +1,40 @@
 /**
- * DshAdapter — 每会话一个实例，驱动共享的 `dsh web` 宿主（HTTP RPC + mux
- * WebSocket 事件流），把归一化事件（protocol.ts）翻译为引擎无关的
- * EngineEvent。协议事实全部隔离在 protocol.ts；本文件不含 wire 字段名。
+ * DshAdapter — 每会话一个实例，驱动共享的 `dsh web` 宿主（认证 HTTP RPC +
+ * /api/remote.mux 单 WS 上的 session/follow 与 $events 逻辑流），把归一化事件
+ * （protocol.ts）翻译为引擎无关的 EngineEvent。协议事实全部隔离在
+ * protocol.ts；本文件不含 wire 字段名。
  *
- * 关键契约（rc8 源码实读，详见 protocol.ts 文件头）：
- * - 回合结束权威信号 = 会话事件 `turn/end`（session.prompt 的 RPC 响应只作
- *   准入/错误通道，回合异步跑，事件流经 mux 推送）。
- * - 会话创建幂等：session.create 预分配 sessionId = cyberslots 会话 id，
+ * 关键契约（0.1.2-alpha.1 源码实读，详见 protocol.ts 文件头）：
+ * - 回合结束权威信号 = 会话事件 `turn/end`（session/prompt 的 RPC 响应只作
+ *   准入/错误通道，回合异步跑，事件流经 follow 流推送）。
+ * - 会话创建幂等：session/create 预分配 sessionId = cyberslots 会话 id，
  *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）。
  * - 权限档经 Typert Remote `commands/execute` 发 `/permission <preset>`
- *  （不经 session.prompt —— rc.1 起 prompt 通道里 '/' 开头的单文本块会被
- *   宿主直接当命令执行）；映射：default/auto →
- *   workspace-write（auto 由适配器对 approval 自动应答 allowed-once ——
- *   rc8 preset 表没有 workspace-write+never 组合），yolo →
- *   danger-full-access（approval=never，无审批帧）。
+ *  （0.1.2 起 prompt 通道不再有斜杠拦截，'/' 开头文本直接发给模型）；映射：
+ *   default/auto → workspace-write（auto 由适配器对 approval 自动应答
+ *   allowed-once —— preset 表没有 workspace-write+never 组合），yolo →
+ *   danger-full-access（approval=never，无审批瀑布帧）。
  * - cyberslots 对 dsh 固定创建 minimal preset 会话：该预设只组合
  *   bash + str_replace_editor，不挂 plan-mode 插件 —— 适配器不提供
  *   Plan 轴（始终 planMode:false），/permission 仅由权限档映射。
- * - steer 确认：prompt 的 rpcId 经 MessageSource 透传进 user/message 事件，
- *   据此发 steer.confirmed（steerConfirmable = true）。
+ * - steer 确认：prompt 必带的 requestId 落库为 user/message 事件的
+ *   source.rpcId，据此发 steer.confirmed（steerConfirmable = true）。
+ * - 审批/提问 = $events 瀑布（approval/request、user-questions/request），
+ *   应答 = host.respondEvent（$events/result，clientId 绑定本代事件流）；
+ *   瀑布撤回（cancel 帧）与他端已答同形；WS 断连广播 eventsReset 清挂起卡，
+ *   重连后服务端以新 eventId 重投。
+ * - 断线续传：follow 重开即快照（records + cursor + modelSelection 投影），
+ *   adapter 按 seq 去重补齐断档；首次订阅不回放历史（本程序自有消息存储）。
  */
 
 import { basename } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 import type {
   EngineEvent,
   PermissionMode,
   PermissionOptionView,
   ToolCallContent,
-  ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
@@ -40,30 +46,25 @@ import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
 import {
-  COMMANDS_EXECUTE_METHOD,
-  approvalAnswerValue,
-  buildClientCancel,
-  buildClientRequest,
-  buildClientResponse,
-  dshRespond,
+  COMMANDS_EXECUTE_ENDPOINT,
+  approvalOutcome,
+  commandsExecuteArgs,
   dshRpc,
-  dshRpcEnvelope,
+  isObj,
+  numOr,
   parseCommandExecution,
   parseSessionCreated,
   parseSessionForked,
-  parseSessionModels,
-  questionAnswerValue,
-  remoteCallPayload,
-  sessionCancelPayload,
-  sessionCreatePayload,
-  sessionForkPayload,
-  sessionModelsPayload,
-  sessionPromptPayload,
-  sessionSelectModelPayload,
+  questionCancelOutcome,
+  questionOutcome,
+  sessionCancelArgs,
+  sessionCreateArgs,
+  sessionForkArgs,
+  sessionPromptArgs,
+  sessionSelectModelArgs,
+  type DshModelSelection,
   type DshNormalizedEvent,
   type DshQuestion,
-  type DshTokenUsage,
-  type DshToolView,
 } from './protocol';
 
 export interface DshAdapterOptions {
@@ -85,7 +86,7 @@ export interface DshAdapterOptions {
    *  只用于 Builder，写盘本就合法。ask_user 提问整批 cancel（不造假答案、
    *  防死锁，opencode 先例）。 */
   unattended?: boolean;
-  /** 回合活性看门狗（分钟）：连续无 mux 事件判僵死并中止；0 = 关。 */
+  /** 回合活性看门狗（分钟）：连续无 follow 事件判僵死并中止；0 = 关。 */
   turnTimeoutMin?: number;
 }
 
@@ -98,21 +99,24 @@ function permissionOptions(): PermissionOptionView[] {
 }
 
 interface DshQuestionFlow {
-  /** server-request 的稳定 rpcId（应答时回显）。 */
-  rpcId: string;
+  /** $events 瀑布的 eventId（应答时回显）。 */
+  eventId: string;
   questions: DshQuestion[];
   answers: Array<{ id: string; selected: string[]; custom?: string }>;
   uiId: string;
 }
 
 export class DshAdapter implements EngineAdapter {
-  /** steer 可确认：user/message 事件的 source.rpcId 回显注入 rpcId。 */
+  /** steer 可确认：user/message 事件的 source.rpcId 回显 prompt 的 requestId。 */
   readonly steerConfirmable = true;
 
   private sessionID = '';
   private turnId = 0;
   private disposed = false;
   private modelId: string;
+  /** 用户显式选过模型（构造入参或 setModel）—— follow 快照的 modelSelection
+   *  投影不再覆盖。 */
+  private explicitModel: boolean;
   private effort: string | undefined;
   private mode: PermissionMode;
   /** server 代次绑定 — 进程更替后 prompt 前重建会话/重订阅。 */
@@ -128,6 +132,8 @@ export class DshAdapter implements EngineAdapter {
   private turnStartedAt = 0;
   /** 引擎自发回合包络标记（无 prompt 在途时出现的 turn/start）。 */
   private spontaneous = false;
+  /** follow 流已见的最大日志 seq（-1 = 首次快照前；断线重连按 seq 去重补档）。 */
+  private lastSeq = -1;
 
   /** 本回合 token 聚合（usage chunk 每条 = 一次真实 API 调用；reasoning 不单列——
    *  dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数）。 */
@@ -140,13 +146,13 @@ export class DshAdapter implements EngineAdapter {
   /** request/context 事件的实际路由（turn.ended 的 resolvedModel）。 */
   private routed: { provider: string; model: string } | undefined;
 
-  /** approvalId → server-request rpcId（应答回显用）。 */
-  private readonly pendingApprovals = new Map<string, string>();
+  /** 未决审批的瀑布 eventId 集合（应答 = host.respondEvent(eventId, …)）。 */
+  private readonly pendingApprovals = new Set<string>();
   /** ask_user 提问流（uiId → flow；minimal preset 无 ask_user，防御性处理）。 */
   private readonly questionFlows = new Map<string, DshQuestionFlow>();
   private readonly questionSteps = new Map<string, { flow: DshQuestionFlow; idx: number }>();
-  /** 待确认的 steer 注入（rpcId → SessionManager 预登记的 messageId）。 */
-  private pendingSteer: { rpcId: string; messageId: string; turnId: number } | undefined;
+  /** 待确认的 steer 注入（requestId → SessionManager 预登记的 messageId）。 */
+  private pendingSteer: { requestId: string; messageId: string; turnId: number } | undefined;
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -157,6 +163,7 @@ export class DshAdapter implements EngineAdapter {
     catalog?: DshCatalogService,
   ) {
     this.modelId = opts.modelId ?? '';
+    this.explicitModel = this.modelId.includes('/');
     this.effort = opts.effort;
     this.mode = opts.permissionMode ?? 'default';
     this.catalog = catalog ?? new DshCatalogService(host);
@@ -201,7 +208,7 @@ export class DshAdapter implements EngineAdapter {
       }
     });
 
-    // 模型目录 best effort（只服务选择器列表，不阻断启动）。rc8 首拉可能是
+    // 模型目录 best effort（只服务选择器列表，不阻断启动）。就绪即拉可能是
     // provider 未落位的残版 —— 订阅目录失效重拉广播，落位后自动补全。
     this.catalog.get().then((c) => {
       this.catalogModels = c.models.map((m) => m.slug);
@@ -229,8 +236,9 @@ export class DshAdapter implements EngineAdapter {
     this.sessionID = sid;
     this.subscribe();
 
-    // 模型绑定：显式 slug → selectModel（effort 随绑）；否则读会话当前路由。
-    if (this.modelId.includes('/')) {
+    // 模型绑定：显式 slug → selectModel（effort 随绑）；否则采用目录默认路由
+    // （follow 快照的 modelSelection 投影到达后再精化）。
+    if (this.explicitModel) {
       await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
     } else {
       await this.adoptCurrentModel().catch(() => undefined);
@@ -272,17 +280,19 @@ export class DshAdapter implements EngineAdapter {
       await this.applyEffort(effort).catch(() => undefined);
     }
     const content = this.buildContent(text, attachments);
-    await this.runTurn('queue', content);
+    await this.runTurn(content);
   }
 
   /** steer 注入在途回合；无在途回合返回 false（SessionManager 改走排队）。 */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
     if (!this.turnDone || !this.sessionID) return false;
+    const conn = this.host.conn();
+    if (!conn) return false;
     const content = this.buildContent(text, attachments);
-    // 自带信封：steer 确认靠 user/message 事件回显的 rpcId 对上预登记。
-    const envelope = buildClientRequest('session.prompt', sessionPromptPayload(this.sessionID, 'steer', content));
-    if (messageId) this.pendingSteer = { rpcId: envelope.rpcId, messageId, turnId: this.turnId };
-    const call = await dshRpcEnvelope(this.host.origin, envelope, DSH_CONTROL_TIMEOUT_MS);
+    // steer 确认靠 user/message 事件回显的 requestId 对上预登记。
+    const requestId = randomUUID();
+    if (messageId) this.pendingSteer = { requestId, messageId, turnId: this.turnId };
+    const call = await dshRpc(conn, 'session/prompt', sessionPromptArgs(requestId, this.sessionID, 'steer', content), DSH_CONTROL_TIMEOUT_MS);
     if (!call.ok) {
       this.pendingSteer = undefined;
       const message = 'transport' in call ? call.transport : call.error.message;
@@ -296,15 +306,18 @@ export class DshAdapter implements EngineAdapter {
     if (!this.sessionID) return;
     this.cancelRequested = true;
     // 挂起审批/提问先拒掉：取消后引擎不再等待应答（opencode 先例）。
-    for (const approvalId of [...this.pendingApprovals.keys()]) this.answerPermission(approvalId);
+    for (const eventId of [...this.pendingApprovals]) this.answerPermission(eventId);
     for (const requestId of [...this.questionSteps.keys()]) this.answerPermission(requestId);
-    await dshRpc(this.host.origin, 'session.cancel', sessionCancelPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
+    const conn = this.host.conn();
+    if (!conn) return;
+    await dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
       .catch(() => undefined);
   }
 
   async setModel(modelId: string): Promise<void> {
     // DSH 有会话级热切换端点（opencode 无 —— 那里只记档等下条 prompt）。
     this.modelId = modelId;
+    this.explicitModel = modelId.includes('/');
     this.emitModels();
     if (this.sessionID && modelId.includes('/')) {
       await this.applySelectModel(modelId, this.effort).catch((err) => {
@@ -319,7 +332,7 @@ export class DshAdapter implements EngineAdapter {
     await this.assertPermissionPreset();
     // auto/yolo 自动应答全部挂起审批（yolo 的 never 策略下本不会有新审批帧）。
     if (mode === 'auto' || mode === 'yolo') {
-      for (const id of [...this.pendingApprovals.keys()]) this.answerPermission(id, 'once');
+      for (const id of [...this.pendingApprovals]) this.answerPermission(id, 'once');
     }
   }
 
@@ -333,10 +346,12 @@ export class DshAdapter implements EngineAdapter {
 
   /** Native fork（服务端复制历史前缀）— sidechat 直接续接。 */
   async fork(): Promise<{ engineSessionId: string } | null> {
+    const conn = this.host.conn();
+    if (!conn) return null;
     try {
-      const call = await dshRpc(this.host.origin, 'session.fork', sessionForkPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS);
+      const call = await dshRpc(conn, 'session/fork', sessionForkArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS);
       if (!call.ok) {
-        compatAudit.record('dsh', 'rejected-method', 'session.fork', 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`);
+        compatAudit.record('dsh', 'rejected-method', 'session/fork', 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`);
         return null;
       }
       const id = parseSessionForked(call.value);
@@ -357,13 +372,12 @@ export class DshAdapter implements EngineAdapter {
       return;
     }
     // 审批应答：optionId 'once' → allowed-once，其余（含缺省）→ rejected。
-    const rpcId = this.pendingApprovals.get(requestId);
-    if (rpcId === undefined) return;
+    if (!this.pendingApprovals.has(requestId)) return;
     this.pendingApprovals.delete(requestId);
     const outcome = optionId === 'once' ? 'allowed-once' as const : 'rejected' as const;
-    void dshRespond(this.host.origin, buildClientResponse(rpcId, approvalAnswerValue(this.sessionID, requestId, outcome)))
-      .then((receipt) => {
-        if (!receipt.accepted) compatAudit.record('dsh', 'rejected-method', 'respond(approval)', receipt.reason ?? receipt.transport ?? 'unknown');
+    void this.host.respondEvent(requestId, approvalOutcome(outcome))
+      .then((r) => {
+        if (!r.ok) compatAudit.record('dsh', 'rejected-method', 'respond(approval)', r.reason ?? 'unknown');
       })
       .catch(() => undefined);
     this.emit({ type: 'permission.resolved', requestId, optionId });
@@ -374,7 +388,7 @@ export class DshAdapter implements EngineAdapter {
 
   private subscribe(): void {
     this.muxUnsub?.();
-    this.muxUnsub = this.host.subscribeMux(this.sessionID, (evt) => this.onEvent(evt));
+    this.muxUnsub = this.host.subscribeSession(this.sessionID, (evt) => this.onEvent(evt));
     this.boundGen = this.host.gen;
   }
 
@@ -388,14 +402,34 @@ export class DshAdapter implements EngineAdapter {
       this.emit({ type: 'session.meta', patch: { engineSessionId: sid } });
     }
     this.subscribe();
-    if (this.modelId.includes('/')) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
+    if (this.explicitModel) await this.applySelectModel(this.modelId, this.effort).catch(() => undefined);
     await this.assertPermissionPreset();
   }
 
   private onEvent(evt: DshNormalizedEvent): void {
     if (this.disposed) return;
     this.turnWatchdog.feed();
+    // 日志 seq 记账：断线重连的快照补档与实时帧共用此闸口去重。
+    const seq = 'seq' in evt ? evt.seq : undefined;
+    if (seq !== undefined) {
+      if (seq <= this.lastSeq) return;
+      this.lastSeq = seq;
+    }
     switch (evt.kind) {
+      case 'followSnapshot': {
+        // 断档补齐：仅重连（已有 seq 台账）时回放快照里 seq 更大的事件；
+        // 首次订阅不回放历史（本程序自有消息存储，回放会重复渲染）。
+        if (this.lastSeq >= 0) {
+          for (const e of evt.events) this.onEvent(e);
+        }
+        if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
+        // 模型路由投影：未显式选模型时采纳（adoptCurrentModel 的精化来源）。
+        if (evt.modelSelection && !this.explicitModel) {
+          this.adoptSelection(evt.modelSelection);
+          this.emitModels();
+        }
+        return;
+      }
       case 'turnStart':
         // 无 prompt 在途的回合 = 引擎自发（队列里的 followup 起跑 / 他端驱动）
         // —— 合成回合包络，UI 不装死（opencode/kimi 同族处理）。
@@ -423,9 +457,9 @@ export class DshAdapter implements EngineAdapter {
         this.emit({ type: 'thinking.delta', turnId: this.turnId, text: evt.text });
         return;
       case 'userMessage': {
-        // steer 确认：引擎真正消费（落库）了注入 —— rpcId 对上预登记。
+        // steer 确认：引擎真正消费（落库）了注入 —— requestId 对上预登记。
         const pending = this.pendingSteer;
-        if (pending && evt.rpcId && evt.rpcId === pending.rpcId) {
+        if (pending && evt.rpcId && evt.rpcId === pending.requestId) {
           this.pendingSteer = undefined;
           this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
         }
@@ -433,30 +467,28 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'toolCall': {
         if (!this.turnDone || this.cancelRequested) return;
-        const view = evt.view;
+        // 0.1.2 起无宿主 presenter view：卡片按原始事件派生（标题 = 工具名，
+        // 正文 = 完整参数 JSON；与官方 UI 的客户端侧派生同策略）。
         this.emit({
           type: 'tool.upsert',
           turnId: this.turnId,
           toolCallId: evt.callId || `call-${this.turnId}-${evt.name}`,
-          title: view?.title ?? evt.name,
-          toolKind: mapToolKind(view?.kind, evt.name),
+          title: evt.name,
+          toolKind: mapToolKind(evt.name),
           toolName: evt.name,
           status: 'in_progress',
-          content: callContent(view, evt.argumentsText),
-          locations: view?.locations?.length ? view.locations : undefined,
+          content: callContent(evt.argumentsText),
         });
         return;
       }
       case 'toolResult': {
         if (!this.turnDone || this.cancelRequested) return;
-        const view = evt.view;
         this.emit({
           type: 'tool.upsert',
           turnId: this.turnId,
           toolCallId: evt.callId || `result-${this.turnId}`,
-          title: view?.title,
           status: evt.isError ? 'failed' : 'completed',
-          content: resultContent(view, evt.text),
+          content: resultContent(evt.text, evt.meta),
         });
         return;
       }
@@ -478,18 +510,18 @@ export class DshAdapter implements EngineAdapter {
         if (evt.contextWindow) this.contextMax = evt.contextWindow;
         return;
       case 'approvalRequested': {
-        if (!evt.approvalId || !evt.rpcId) return;
-        this.pendingApprovals.set(evt.approvalId, evt.rpcId);
+        if (!evt.eventId) return;
+        this.pendingApprovals.add(evt.eventId);
         // auto/yolo/无人值守：自动 allowed-once（minimal 只用于 Builder，
         // 写盘本就合法）。
         if (this.mode === 'auto' || this.mode === 'yolo' || this.opts.unattended) {
-          this.answerPermission(evt.approvalId, 'once');
+          this.answerPermission(evt.eventId, 'once');
           return;
         }
         this.emit({
           type: 'permission.request',
           turnId: this.turnId,
-          requestId: evt.approvalId,
+          requestId: evt.eventId,
           isQuestion: false,
           title: evt.reason ? `${evt.toolName} — ${evt.reason}` : evt.toolName,
           toolCallId: evt.callId,
@@ -499,21 +531,35 @@ export class DshAdapter implements EngineAdapter {
         this.turnWatchdog.pause();
         return;
       }
-      case 'approvalResolved': {
-        // 他端应答回声 — 本端挂起的同单清账收卡。
-        if (this.pendingApprovals.delete(evt.approvalId)) {
-          this.emit({ type: 'permission.resolved', requestId: evt.approvalId, optionId: evt.outcome });
+      case 'waterfallCancelled': {
+        // 瀑布撤回（他端已答 / 回合取消）— 本端挂起的同单清账收卡。
+        if (this.pendingApprovals.delete(evt.eventId)) {
+          this.emit({ type: 'permission.resolved', requestId: evt.eventId });
           if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+          return;
+        }
+        for (const flow of [...this.questionFlows.values()]) {
+          if (flow.eventId !== evt.eventId) continue;
+          for (const [id, s] of [...this.questionSteps]) {
+            if (s.flow === flow) {
+              this.questionSteps.delete(id);
+              this.emit({ type: 'permission.resolved', requestId: id });
+            }
+          }
+          this.questionFlows.delete(flow.uiId);
         }
         return;
       }
       case 'questionRequested':
-        this.surfaceQuestionFlow(evt.rpcId, evt.questions);
+        this.surfaceQuestionFlow(evt.eventId, evt.questions);
         return;
-      case 'questionResolved': {
-        // 他端已了结 — 本端同单流清账收卡。
+      case 'eventsReset': {
+        // WS 断连/换代：旧 eventId 全废 —— 挂起卡清账（重连后服务端重投重建）。
+        for (const eventId of [...this.pendingApprovals]) {
+          this.pendingApprovals.delete(eventId);
+          this.emit({ type: 'permission.resolved', requestId: eventId });
+        }
         for (const flow of [...this.questionFlows.values()]) {
-          if (flow.rpcId !== evt.questionRpcId) continue;
           for (const [id, s] of [...this.questionSteps]) {
             if (s.flow === flow) {
               this.questionSteps.delete(id);
@@ -528,10 +574,12 @@ export class DshAdapter implements EngineAdapter {
         this.emit({ type: 'error', turnId: this.turnDone ? this.turnId : undefined, source: 'engine', message: `dsh event stream error: ${evt.message}` });
         return;
       case 'agentError':
-        // 无回合位置的活体失败（host/agent-error）：公告但不终结当前回合。
+        // 无回合位置的活体失败（api-session/error）：公告但不终结当前回合。
         this.emit({ type: 'error', source: 'engine', message: evt.message });
         return;
-      case 'subscribed':
+      case 'unknown':
+        // 快照 records 里的未知事件（实时路径的未知帧已由 host 侧记账）。
+        compatAudit.record('dsh', 'unknown-event', evt.frameType, evt.raw);
         return;
     }
   }
@@ -564,16 +612,16 @@ export class DshAdapter implements EngineAdapter {
   // 否则引擎侧永久挂起）。交互模式逐问出卡、收齐整批应答；无人值守整批
   // cancel（不造假答案、防死锁）。
 
-  private surfaceQuestionFlow(rpcId: string, questions: DshQuestion[]): void {
-    if (!rpcId || questions.length === 0) {
+  private surfaceQuestionFlow(eventId: string, questions: DshQuestion[]): void {
+    if (!eventId || questions.length === 0) {
       compatAudit.record('dsh', 'parse-error', 'question/requested:empty', questions);
       return;
     }
     if (this.opts.unattended) {
-      void dshRespond(this.host.origin, buildClientCancel(rpcId)).catch(() => undefined);
+      void this.host.respondEvent(eventId, questionCancelOutcome()).catch(() => undefined);
       return;
     }
-    const flow: DshQuestionFlow = { rpcId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${this.turnId}-${this.questionFlows.size}` };
+    const flow: DshQuestionFlow = { eventId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${this.turnId}-${this.questionFlows.size}` };
     this.questionFlows.set(flow.uiId, flow);
     this.surfaceQuestionStep(flow, 0);
   }
@@ -610,12 +658,12 @@ export class DshAdapter implements EngineAdapter {
     const noteText = note?.trim();
     this.questionSteps.delete(requestId);
     if (!noteText && (!optionId || optionId === 'skip')) {
-      // 取消整批（含未出卡步骤）：client-response 的 cancelled 错误支。
+      // 取消整批（含未出卡步骤）：rejected 支应答。
       for (const [id, s] of [...this.questionSteps]) {
         if (s.flow === flow) this.questionSteps.delete(id);
       }
       this.questionFlows.delete(flow.uiId);
-      void dshRespond(this.host.origin, buildClientCancel(flow.rpcId)).catch(() => undefined);
+      void this.host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
       this.emit({ type: 'permission.resolved', requestId, optionId });
       if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
       return;
@@ -631,9 +679,9 @@ export class DshAdapter implements EngineAdapter {
       return;
     }
     this.questionFlows.delete(flow.uiId);
-    void dshRespond(this.host.origin, buildClientResponse(flow.rpcId, questionAnswerValue(this.sessionID, flow.answers.filter(Boolean))))
-      .then((receipt) => {
-        if (!receipt.accepted) compatAudit.record('dsh', 'rejected-method', 'respond(question)', receipt.reason ?? receipt.transport ?? 'unknown');
+    void this.host.respondEvent(flow.eventId, questionOutcome(flow.answers.filter(Boolean)))
+      .then((r) => {
+        if (!r.ok) compatAudit.record('dsh', 'rejected-method', 'respond(question)', r.reason ?? 'unknown');
       })
       .catch(() => undefined);
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
@@ -641,9 +689,9 @@ export class DshAdapter implements EngineAdapter {
 
   // --------------------------------------------------------- turn plumbing
 
-  /** 共享回合生命周期：RPC 响应只作准入/错误通道 — resolve 以 mux 的
+  /** 共享回合生命周期：RPC 响应只作准入/错误通道 — resolve 以 follow 流的
    *  turn/end 为准（防时序卡死队列，opencode 同构）。 */
-  private async runTurn(mode: 'queue', content: Array<Record<string, unknown>>): Promise<void> {
+  private async runTurn(content: Array<Record<string, unknown>>): Promise<void> {
     if (this.spontaneous) this.finishTurn('background', 'task');
     const turnId = ++this.turnId;
     this.turnHadError = false;
@@ -660,7 +708,15 @@ export class DshAdapter implements EngineAdapter {
         this.turnDone = resolve;
       });
       this.turnWatchdog.arm();
-      void dshRpc(this.host.origin, 'session.prompt', sessionPromptPayload(this.sessionID, mode, content), DSH_CONTROL_TIMEOUT_MS)
+      const conn = this.host.conn();
+      if (!conn) {
+        this.turnHadError = true;
+        this.emit({ type: 'error', turnId, source: 'engine', message: L('发送失败: dsh server 未就绪', 'Send failed: dsh server not ready') });
+        this.finishTurn('error');
+        await done;
+        return;
+      }
+      void dshRpc(conn, 'session/prompt', sessionPromptArgs(randomUUID(), this.sessionID, 'queue', content), DSH_CONTROL_TIMEOUT_MS)
         .then((call) => {
           if (call.ok) return;
           // 准入失败（agent-busy/session-not-found/attachment-error 等）：
@@ -684,18 +740,20 @@ export class DshAdapter implements EngineAdapter {
     }
   }
 
-  /** 看门狗火灾 = 连续 min 分钟无本会话 mux 事件。尽力 session.cancel 唤回
+  /** 看门狗火灾 = 连续 min 分钟无本会话 follow 事件。尽力 session/cancel 唤回
    * （不设 cancelRequested —— 看门狗中止 ≠ 用户停止，赛马可自动重试）。 */
   private onTurnWatchdogFire(min: number): void {
     if (!this.turnDone) return;
-    log.warn('dsh', 'turn watchdog fired — no mux activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
+    log.warn('dsh', 'turn watchdog fired — no follow activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
     this.emit({
       type: 'error',
       turnId: this.turnId,
       source: 'client',
       message: L(`dsh 回合无响应（${min} 分钟无活动），已发送中断信号`, `dsh turn unresponsive (no activity for ${min} min) — interrupt sent`),
     });
-    void dshRpc(this.host.origin, 'session.cancel', sessionCancelPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
+    const conn = this.host.conn();
+    if (!conn) return;
+    void dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
   }
 
   /** 宽限期满仍不收尾 → 重启共享 server（onExit 广播自动收尾本回合）。 */
@@ -785,19 +843,20 @@ export class DshAdapter implements EngineAdapter {
   /** 建会话（幂等预分配 id）。agent-preset-conflict（既存会话preset不同）
    *  退化为不带 preset 收养；session-conflict（cwd 不符）等其余失败返回 ''。 */
   private async createSession(sessionId: string, withPreset: boolean): Promise<string> {
-    const payload = sessionCreatePayload({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? 'minimal' : undefined });
-    let call = await dshRpc(this.host.origin, 'session.create', payload, DSH_CONTROL_TIMEOUT_MS);
+    const conn = this.host.conn();
+    if (!conn) return '';
+    let call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? 'minimal' : undefined }), DSH_CONTROL_TIMEOUT_MS);
     if (!call.ok && 'error' in call && call.error.code === 'agent-preset-conflict') {
-      call = await dshRpc(this.host.origin, 'session.create', sessionCreatePayload({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
+      call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
     }
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      log.warn('dsh', 'session.create failed', { sessionId, message });
+      log.warn('dsh', 'session/create failed', { sessionId, message });
       return '';
     }
     const created = parseSessionCreated(call.value);
     if (!created) {
-      compatAudit.record('dsh', 'parse-error', 'session.create:value', call.value);
+      compatAudit.record('dsh', 'parse-error', 'session/create:value', call.value);
       return '';
     }
     return created.sessionId;
@@ -805,11 +864,13 @@ export class DshAdapter implements EngineAdapter {
 
   /** 权限档断言：/permission <preset> 经 Typert commands/execute 下发。 */
   private async assertPermissionPreset(): Promise<void> {
+    const conn = this.host.conn();
+    if (!conn) return;
     const preset = this.mode === 'yolo' ? 'danger-full-access' : 'workspace-write';
     const call = await dshRpc(
-      this.host.origin,
-      COMMANDS_EXECUTE_METHOD,
-      remoteCallPayload({ agentId: this.sessionID, line: `/permission ${preset}`, images: [] }),
+      conn,
+      COMMANDS_EXECUTE_ENDPOINT,
+      commandsExecuteArgs(this.sessionID, `/permission ${preset}`),
       DSH_CONTROL_TIMEOUT_MS,
     );
     if (!call.ok) {
@@ -828,20 +889,22 @@ export class DshAdapter implements EngineAdapter {
 
   /** selectModel 热切换（slug = provider/model；effort 独立轴随绑）。 */
   private async applySelectModel(slug: string, effort?: string): Promise<void> {
+    const conn = this.host.conn();
+    if (!conn) return;
     const idx = slug.indexOf('/');
     if (idx <= 0) return;
     const provider = slug.slice(0, idx);
     const model = slug.slice(idx + 1);
     const call = await dshRpc(
-      this.host.origin,
-      'session.selectModel',
-      sessionSelectModelPayload(this.sessionID, provider, model, effort),
+      conn,
+      'session/selectModel',
+      sessionSelectModelArgs(this.sessionID, provider, model, effort),
       DSH_CONTROL_TIMEOUT_MS,
     );
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      log.warn('dsh', 'session.selectModel failed', { sessionId: this.sessionID, slug, message });
-      compatAudit.record('dsh', 'rejected-method', 'session.selectModel', message);
+      log.warn('dsh', 'session/selectModel failed', { sessionId: this.sessionID, slug, message });
+      compatAudit.record('dsh', 'rejected-method', 'session/selectModel', message);
       return;
     }
     this.routed = { provider, model };
@@ -850,20 +913,24 @@ export class DshAdapter implements EngineAdapter {
 
   /** effort 轴热切换：沿当前路由重发 selectModel（只换 reasoningEffort）。 */
   private async applyEffort(effort: string): Promise<void> {
-    const slug = this.modelId.includes('/') ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
+    const slug = this.explicitModel ? this.modelId : this.routed ? `${this.routed.provider}/${this.routed.model}` : '';
     if (!slug) return;
     await this.applySelectModel(slug, effort);
   }
 
-  /** 启动时读会话当前路由（session.models）→ 本地模型态。 */
+  /** 启动时的当前路由兜底：目录 default（follow 快照 modelSelection 投影的
+   *  前菜 —— 快照到达后以其为准精化）。 */
   private async adoptCurrentModel(): Promise<void> {
-    const call = await dshRpc(this.host.origin, 'session.models', sessionModelsPayload(this.sessionID), DSH_CONTROL_TIMEOUT_MS);
-    if (!call.ok) return;
-    const models = parseSessionModels(call.value);
-    if (!models?.current) return;
-    this.routed = { provider: models.current.provider, model: models.current.model };
-    this.modelId = `${models.current.provider}/${models.current.model}`;
-    this.effort = models.current.reasoningEffort ?? this.effort;
+    const c = await this.catalog.get().catch(() => undefined);
+    const d = c?.defaultSelection;
+    if (!d || this.explicitModel) return;
+    this.adoptSelection(d);
+  }
+
+  private adoptSelection(sel: DshModelSelection): void {
+    this.routed = { provider: sel.provider, model: sel.model };
+    this.modelId = `${sel.provider}/${sel.model}`;
+    this.effort = sel.reasoningEffort ?? this.effort;
   }
 
   /** 附件装配：图片转 base64 image part（白名单与 DSH 四种 mediaType 一致），
@@ -911,9 +978,8 @@ function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Pro
   });
 }
 
-/** view.kind（ToolCallKind 词表）直接可用；缺失时按工具名兜底。 */
-function mapToolKind(kind: string | undefined, name: string): string {
-  if (kind) return kind;
+/** 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */
+function mapToolKind(name: string): string {
   const t = name.toLowerCase();
   if (t.includes('bash') || t.includes('shell') || t.includes('pwsh')) return 'execute';
   if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';
@@ -924,33 +990,22 @@ function mapToolKind(kind: string | undefined, name: string): string {
   return 'other';
 }
 
-/** tool/call 卡内容：diff 卡转结构化 diff + changeKind；rawInput 兜底文本。 */
-function callContent(view: DshToolView | undefined, argumentsText: string): ToolCallContent | undefined {
-  if (!view) return undefined;
-  const c: ToolCallContent = {};
-  const diff = view.diffs?.[0];
-  if (diff) {
-    c.diff = { path: diff.path, oldText: diff.oldText ?? undefined, newText: diff.newText ?? '' };
-    c.changeKind = diff.oldText == null ? 'add' : 'modify';
-  }
-  if (view.contentText) c.text = view.contentText.slice(0, 20_000);
-  else if (typeof view.rawInput === 'string' && view.rawInput) c.text = view.rawInput.slice(0, 20_000);
-  return Object.keys(c).length > 0 ? c : undefined;
+/** tool/call 卡内容：完整参数 JSON（截断兜底）。 */
+function callContent(argumentsText: string): ToolCallContent | undefined {
+  return argumentsText ? { text: argumentsText.slice(0, 20_000) } : undefined;
 }
 
-/** tool/result 卡内容：终末输出/退出码、diff 结果、搜索命中数、正文兜底。 */
-function resultContent(view: DshToolView | undefined, text: string): ToolCallContent | undefined {
+/** tool/result 卡内容：正文 + 工具自报 meta（presentationMeta，可选面）里的
+ *  exitCode/total。 */
+function resultContent(text: string, meta: unknown): ToolCallContent | undefined {
   const c: ToolCallContent = {};
-  if (view?.output) c.text = view.output.slice(0, 20_000);
-  else if (view?.contentText) c.text = view.contentText.slice(0, 20_000);
-  else if (text) c.text = text.slice(0, 20_000);
-  if (view?.exitCode != null) c.exitCode = view.exitCode;
-  const diff = view?.diffs?.[0];
-  if (diff) {
-    c.diff = { path: diff.path, oldText: diff.oldText ?? undefined, newText: diff.newText ?? '' };
-    c.changeKind = diff.oldText == null ? 'add' : 'modify';
+  if (text) c.text = text.slice(0, 20_000);
+  if (isObj(meta)) {
+    const exitCode = numOr(meta.exitCode);
+    if (exitCode != null) c.exitCode = exitCode;
+    const matches = numOr(meta.total);
+    if (matches != null) c.matches = matches;
   }
-  if (view?.matches != null) c.matches = view.matches;
   return Object.keys(c).length > 0 ? c : undefined;
 }
 

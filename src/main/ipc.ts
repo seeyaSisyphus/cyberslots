@@ -368,7 +368,7 @@ export function registerIpc(
   // opencode 模型目录 — 主进程代理 /config/providers（renderer 不直连
   // serve 端口，server 密码不出主进程）；按需启动 server。
   handle(IPC.opencodeCatalogGet, (_e, force?: boolean) => opencodeHost.getCatalog(force));
-  // dsh 模型目录 — 主进程代理 llm.models（renderer 不直连 server 端口）；
+  // dsh 模型目录 — 主进程代理 session/modelCatalog（renderer 不直连 server 端口）；
   // 按 server 代次缓存（force = 重拉），按需启动 server。
   handle(IPC.dshCatalogGet, (_e, force?: boolean) => dshCatalog.get(force));
   // omp 模型目录 — 主进程代理 `omp models --json`，进程级缓存（force = 重拉）。

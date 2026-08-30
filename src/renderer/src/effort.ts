@@ -97,7 +97,7 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       return finalize(undefined, options, options[0]!, false);
     }
     case 'dsh': {
-      // 值域 = llm.models 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。
+      // 值域 = session/modelCatalog 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。
       const entry = ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel);
       const options = entry?.efforts ?? [];
       if (!options.length) return undefined; // 无思考档声明 → 控件隐藏，不下发

@@ -2,27 +2,28 @@
  * DshCatalog — DSH 模型目录拉取与归一化（per-generation 缓存 + 事件驱动失效，
  * 仿 OpencodeServerHost.getCatalog 模式）。
  *
- * 数据源 = host 级 `llm.models`（全会话无关的目录；groups 按 provider 分组，
- * failures 局部失败不拖垮成功分组）。归一化：slug = `provider/model`
+ * 数据源 = host 级 `session/modelCatalog` Remote（0.1.2-alpha.1；rc8 的
+ * llm.models 已移除）：groups 按 provider 分组 + default 引擎默认路由 +
+ * failures 局部失败不拖垮成功分组。归一化：slug = `provider/model`
  * （cyberslots modelId 编码，opencode/omp 先例）；efforts 取 adapter 实报的
  * reasoning.efforts[].id（DeepSeek 档 off/low/high/max 由适配器自报，这里不
- * 硬编码）。rc8 的目录条目不带 contextWindow —— 上下文上限由会话内
+ * 硬编码）。目录条目不带 contextWindow —— 上下文上限由会话内
  * request/context 事件补（DshAdapter）。
  *
- * 失效与重拉：rc8 的 adapter 注册（llm-pi-ai 等 settings 驱动的 provider 路由）
- * 在 host.describe 可答后才陆续落位（实测滞后 ~2s）——就绪即拉会抓到
- * provider 未全量的残版目录（设置页默认模型下拉只剩 deepseek-official 两模型
- * 即此坑）。dsh 协议以宿主广播宣告拓扑/配置变更（host/remote-event 转发
- * llm/adapters-updated 与 settings/document-updated；官方 UI 模型面板同监听），
- * 故这里订阅 host.onCatalogSignal：信号到达 → 缓存失效 → 重拉 → onUpdated
- * 广播（设置页下拉 / 会话模型列表随之自动补全）。不轮询 providers 签名——
- * 轮询稳定判据会在落位前的平稳窗口假收敛。
+ * 失效与重拉：adapter 注册（llm-pi-ai 等 settings 驱动的 provider 路由）在
+ * server 就绪后仍陆续落位（实测滞后 ~2s）——就绪即拉会抓到 provider 未全量
+ * 的残版目录（设置页默认模型下拉只剩 deepseek-official 两模型即此坑）。dsh
+ * 协议以宿主广播宣告拓扑/配置变更（$events 流 emit 转发 llm/adapters-updated
+ * 与 settings/document-updated；官方 UI 模型面板同监听），故这里订阅
+ * host.onCatalogSignal：信号到达 → 缓存失效 → 重拉 → onUpdated 广播（设置页
+ * 下拉 / 会话模型列表随之自动补全）。不轮询 providers 签名——轮询稳定判据
+ * 会在落位前的平稳窗口假收敛。
  */
 
 import type { DshCatalog, DshModelEntry } from '@shared/types';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import { dshRpc, parseCatalogGroups } from './protocol';
+import { dshRpc, parseModelCatalog } from './protocol';
 import type { DshServerHost } from './DshServerHost';
 import type { DshResolveInput } from './resolveDsh';
 
@@ -40,11 +41,11 @@ export class DshCatalogService {
   constructor(
     private readonly host: DshServerHost,
     /** 最新启动解析输入（settings 热读）：设置页改了 cliPath/sourceDir 后，
-     * 目录拉取也要走新配置换代，不能停在 host 构造时的旧输入。 */
+     *  目录拉取也要走新配置换代，不能停在 host 构造时的旧输入。 */
     private readonly input?: () => DshResolveInput,
   ) {
-    // 目录失效信号订阅随服务生命周期（应用级单例，不退订）；host 侧 refcount
-    // 管理 host 事件 WS 的开合与重连。
+    // 目录失效信号订阅随服务生命周期（应用级单例，不退订）；host 侧按订阅
+    // 台账管理 WS 的开合与重连。
     this.host.onCatalogSignal((event) => {
       log.info('dsh', 'catalog invalidation signal', { event });
       this.scheduleRefresh();
@@ -89,14 +90,16 @@ export class DshCatalogService {
   }
 
   private async fetch(gen: number): Promise<DshCatalog> {
-    const call = await dshRpc(this.host.origin, 'llm.models', {}, CATALOG_TIMEOUT_MS);
+    const conn = this.host.conn();
+    if (!conn) return { models: [], error: 'dsh server not ready' };
+    const call = await dshRpc(conn, 'session/modelCatalog', {}, CATALOG_TIMEOUT_MS);
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      log.warn('dsh', 'llm.models fetch failed', { message });
-      compatAudit.record('dsh', 'rejected-method', 'llm.models', message);
+      log.warn('dsh', 'session/modelCatalog fetch failed', { message });
+      compatAudit.record('dsh', 'rejected-method', 'session/modelCatalog', message);
       return { models: [], error: message };
     }
-    const groups = parseCatalogGroups(call.value);
+    const { groups, defaultSelection } = parseModelCatalog(call.value);
     const models: DshModelEntry[] = [];
     for (const g of groups) {
       for (const m of g.models) {
@@ -110,7 +113,7 @@ export class DshCatalogService {
         });
       }
     }
-    const catalog: DshCatalog = { models };
+    const catalog: DshCatalog = { models, ...(defaultSelection ? { defaultSelection } : {}) };
     this.cache = { gen: this.host.gen, catalog };
     log.info('dsh', 'model catalog fetched', { providers: groups.length, models: models.length });
     return catalog;

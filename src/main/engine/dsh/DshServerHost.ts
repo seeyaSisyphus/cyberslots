@@ -5,20 +5,21 @@
  * 生命周期模式沿用 KapServerHost/OpencodeServerHost：starting promise 去重、
  * exit 自清理、退出树杀、代际计数 + onExit 通知 + 懒重启。
  *
- * 发现优先于 spawn：用户自己跑着的 `dsh web` 实例（默认 3080 / 常见 3090 +
- * 可配置端口）经 host.describe 探测直接复用（external，绝不杀）；都不在才
- * 自选空闲端口托管 spawn（就绪 = host.describe 轮询可答，75s 超时——源码树
- * 形态 tsx 冷编译首跑可超 30s）。
+ * 0.1.2-alpha.1 协议重构后的关键事实（rc8 面已不存在）：
+ * - 就绪信号 = stdout 的 `dsh web: http://127.0.0.1:<port>/?token=<t>` 行
+ *  （官方契约：Loader 全量落位后才打印；supervisor 见到该行即可 RPC）。
+ *   host.describe 已移除，不再有任何无认证探针 —— 外来实例（用户自跑的
+ *   dsh web）因拿不到每进程一换的 token 无法认证，收养逻辑随之移除，
+ *   一律自选空闲端口托管 spawn。
+ * - 认证 = token 换 dsh-auth Cookie（GET /?token=<t> → 303 + Set-Cookie），
+ *   此后全部 POST 与 WS upgrade 带 Cookie（401），Host 头 loopback 过 403 栅栏。
+ * - 单条 WS `/api/remote.mux` 多路复用逻辑流：`$events`（宿主广播 + 审批/提问
+ *   瀑布 + ready 帧的 clientId —— 应答瀑布的 `$events/result` 必带）与每会话
+ *   一条 `session/follow`（快照 + 无缝事件）。断线同代退避重连、重开全部
+ *   逻辑流；服务端开 $events 时先重投未决瀑布，故 WS close 即广播
+ *   eventsReset 让 adapter 清掉旧 eventId 的挂起卡（重投以新 eventId 重建）。
  *
- * mux 事件枢纽：rc8 的 events.mux 是「全会话聚合」单连接（帧携 sessionId，
- * 开流即回放全部已附着会话的 subscribed + 挂起审批/提问），故整个 server
- * 代际共享一条下行 WS，适配器按 sessionId 订阅。协议解析全部在 protocol.ts；
- * 解析失败 / 未知帧在这里记 compatAudit。
- *
- * host 事件枢纽：events.host 是宿主级广播流（host/remote-event 转发 cordis
- * 事件）；取目录失效信号（onCatalogSignal）与 host/agent-error（按 sessionId
- * 路由回会话适配器，rc.1 新增帧）——rc8 起 provider 注册落位晚于就绪应答，
- * llm.models 首拉可能是残版，靠 llm/adapters-updated 宣告收敛后重拉，不轮询。
+ * 协议解析全部在 protocol.ts；解析失败 / 未知帧在这里记 compatAudit。
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -31,21 +32,31 @@ import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { killEngineTree } from '../killTree';
 import {
-  DSH_HOST_EVENTS_PATH,
-  DSH_MUX_PATH,
-  catalogSignalOf,
-  normalizeHostFrame,
-  normalizeMuxFrame,
-  parseServerRequestFrame,
-  probeHostDescribe,
+  DSH_EVENTS_ENDPOINT,
+  DSH_EVENTS_OPEN_PAYLOAD,
+  DSH_EVENTS_RESULT_ENDPOINT,
+  DSH_EVENTS_STREAM_ID,
+  DSH_FOLLOW_ENDPOINT,
+  DSH_REMOTE_MUX_PATH,
+  buildStreamCancel,
+  buildStreamOpen,
+  dshRpc,
+  eventsResultArgs,
+  exchangeAuthToken,
+  followOpenPayload,
+  followStreamId,
+  normalizeEventsItem,
+  normalizeFollowItem,
+  parseStreamMessage,
+  type DshConnection,
   type DshNormalizedEvent,
 } from './protocol';
-import { resolveDshLaunch, assertDshNodeRuntime, type DshResolveInput } from './resolveDsh';
+import { assertDshProtocolVersion, resolveDshLaunch, assertDshNodeRuntime, type DshResolveInput } from './resolveDsh';
 
 // 源码树形态冷启动 = tsx 全量编译依赖树，首跑实测可超 30s（缓存热后 ~10-20s）；
 // 适配器外层 DSH_START_DEADLINE_MS 相应放宽，二者保持 ready < start deadline。
 const READY_TIMEOUT_MS = 75_000;
-/** 下行 WS（mux / host 事件）断线重连退避（同代 server 内）；有订阅者时才重连。 */
+/** WS 断线重连退避（同代 server 内）；有订阅者时才重连。 */
 const WS_RECONNECT_MIN_MS = 1_000;
 const WS_RECONNECT_MAX_MS = 10_000;
 
@@ -57,46 +68,41 @@ export interface DshServerInfo {
   gen: number;
 }
 
-/** mux 事件监听器（入参已按 sessionId 归属过滤，streamError 除外——它广播）。 */
+/** 会话事件监听器（入参已按 sessionId 归属过滤；eventsReset/streamError 可广播）。 */
 export type DshMuxListener = (event: DshNormalizedEvent) => void;
 
 export class DshServerHost {
   private child: ChildProcess | undefined;
   private info: DshServerInfo | undefined;
-  /** 复用的外来实例（用户自己跑的 dsh web）— 不归我们杀。 */
-  private external = false;
+  /** 本代认证 Cookie（dsh-auth-*；随 server 换代重换）。 */
+  private cookie = '';
   private generation = 0;
   private starting: Promise<DshServerInfo> | undefined;
   private readonly stderrTail: string[] = [];
   private readonly exitListeners = new Set<() => void>();
 
-  /** 本次 ensure 用的解析输入（端口/CLI/源码树变化 → 换代重启）。 */
+  /** 本次 ensure 用的解析输入（CLI/源码树变化 → 换代重启）。 */
   private inputKey = '';
   private input: DshResolveInput = {};
-  private readonly extraPorts: number[] = [];
 
-  // mux 枢纽状态
-  private mux: WebSocket | undefined;
-  private muxGen = -1;
-  private muxBackoff = WS_RECONNECT_MIN_MS;
-  private muxRetry: NodeJS.Timeout | undefined;
-  private readonly muxListeners = new Map<string, Set<DshMuxListener>>();
-
-  // host 事件枢纽状态（目录失效信号等宿主级广播；懒开，refcount 驱动）
-  private hostEvents: WebSocket | undefined;
-  private hostEventsGen = -1;
-  private hostEventsBackoff = WS_RECONNECT_MIN_MS;
-  private hostEventsRetry: NodeJS.Timeout | undefined;
+  // WS 枢纽状态（单连接多逻辑流）
+  private ws: WebSocket | undefined;
+  private wsGen = -1;
+  private wsBackoff = WS_RECONNECT_MIN_MS;
+  private wsRetry: NodeJS.Timeout | undefined;
+  /** sessionId → 监听器集合（follow 订阅的权威台账）。 */
+  private readonly sessionListeners = new Map<string, Set<DshMuxListener>>();
+  /** 本代 WS 上已开 follow 流的 streamId → sessionId。 */
+  private readonly followStreams = new Map<string, string>();
+  /** 未决瀑布 eventId → sessionId（cancel 帧无归属字段，靠它回填）。 */
+  private readonly waterfallSessions = new Map<string, string>();
+  /** 本代 $events 的 clientId（ready 帧到达后才有；应答瀑布必带）。 */
+  private eventsClientId = '';
   private readonly catalogSignalListeners = new Set<(event: string) => void>();
 
-  constructor(
-    input: DshResolveInput = {},
-    /** 额外探测端口（设置项注入；默认 3080/3090 恒在候选里）。 */
-    extraPorts: number[] = [],
-  ) {
+  constructor(input: DshResolveInput = {}) {
     this.input = input;
-    this.extraPorts = extraPorts;
-    this.inputKey = keyOf(input, extraPorts);
+    this.inputKey = keyOf(input);
   }
 
   get running(): boolean {
@@ -111,40 +117,32 @@ export class DshServerHost {
     return this.info?.origin ?? '';
   }
 
+  /** 当前连接事实（origin + 认证 Cookie）；未就绪返回 undefined。 */
+  conn(): DshConnection | undefined {
+    return this.info && this.cookie ? { origin: this.info.origin, cookie: this.cookie } : undefined;
+  }
+
   /** server 进程/连接更替时的通知（adapter 据此推 error 态 / 结束在途回合）。 */
   onExit(fn: () => void): () => void {
     this.exitListeners.add(fn);
     return () => this.exitListeners.delete(fn);
   }
 
-  /** 当前生效端口候选（可配置端口优先，默认 3080/3090 殿后）。 */
-  private candidatePorts(): number[] {
-    const out: number[] = [];
-    for (const p of [...this.extraPorts, 3080, 3090]) {
-      if (Number.isInteger(p) && p > 0 && p < 65536 && !out.includes(p)) out.push(p);
-    }
-    return out;
-  }
-
   /** 确保 server 可用（幂等；并发汇合）。解析输入变化时换代重启。 */
-  ensure(input?: DshResolveInput, extraPorts?: number[]): Promise<DshServerInfo> {
+  ensure(input?: DshResolveInput): Promise<DshServerInfo> {
     if (input) {
       this.input = input;
-      this.extraPorts.length = 0;
-      if (extraPorts) this.extraPorts.push(...extraPorts);
-      const key = keyOf(this.input, this.extraPorts);
+      const key = keyOf(this.input);
       if (key !== this.inputKey) {
         this.inputKey = key;
         this.stop();
       }
     }
     if (this.info) {
-      // 外来实例可能随时被用户停掉 — 轻量确认后返回（host.describe 轮询）。
-      return this.confirmAlive().then((ok) => {
-        if (ok && this.info) return this.info;
-        this.reset();
-        return this.ensure();
-      });
+      // 自有子进程：进程活着即可（exit 回调已负责清理）。
+      if (this.child) return Promise.resolve(this.info);
+      this.reset();
+      return this.ensure();
     }
     if (this.starting) return this.starting;
     this.starting = this.start().finally(() => {
@@ -153,22 +151,15 @@ export class DshServerHost {
     return this.starting;
   }
 
-  private async confirmAlive(): Promise<boolean> {
-    if (!this.info) return false;
-    // 自有子进程：进程活着即可（exit 回调已负责清理）。
-    if (!this.external) return !!this.child;
-    return (await probeHostDescribe(this.info.origin)) !== null;
-  }
-
   private async start(): Promise<DshServerInfo> {
-    // 1) 先发现：复用已在跑的实例（含用户自己起的 dsh web）。
-    const adopted = await this.tryAdopt();
-    if (adopted) return adopted;
+    // 协议版本闸口：0.1.2-alpha.1 重构了全部 wire 面（斜杠端点/{args} 载荷/
+    // 认证/单 WS 复用），旧版 server 一切调用只会 404 —— 提前给可读错误。
+    await assertDshProtocolVersion(this.input);
 
-    // 2) 托管 spawn：显式传自选空闲端口（不抢默认 3080），--no-open 免弹浏览器。
+    // 托管 spawn：显式传自选空闲端口（不抢默认 3080），--no-open 免弹浏览器。
     const port = await findFreePort();
     const spec = resolveDshLaunch(this.input, ['web', '--port', String(port), '--no-open']);
-    // 源码树形态：系统 Node 版本闸口（rc8 要 ^22.19 || >=24；不达标抛可读错）。
+    // 源码树形态：系统 Node 版本闸口（engines ^22.19 || >=24；不达标抛可读错）。
     if (spec.requiresNodeCheck) await assertDshNodeRuntime(spec.command);
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
@@ -178,7 +169,6 @@ export class DshServerHost {
       env: spec.env ?? process.env,
     });
     this.child = child;
-    this.external = false;
     this.stderrTail.length = 0;
     log.info('dsh.host', 'dsh web spawned', { command: spec.label, port, pid: child.pid });
 
@@ -191,14 +181,17 @@ export class DshServerHost {
       }
     });
     child.once('exit', (code) => {
-      log.warn('dsh.host', 'dsh web exited', { code, external: this.external, stderrTail: this.stderrTail.slice(-6).join(' | ') });
+      log.warn('dsh.host', 'dsh web exited', { code, stderrTail: this.stderrTail.slice(-6).join(' | ') });
       if (this.child === child) this.reset();
     });
 
-    // 就绪 = host.describe 轮询可答（30s 上限；stdout 形态不做契约依赖）。
+    // 就绪 = stdout 出现 `dsh web: <authenticatedUrl>` 行（官方契约）→ 取 token
+    // 换 Cookie。认证落位即就绪（provider 注册滞后由 llm/adapters-updated 信号补）。
     const origin = `http://127.0.0.1:${port}`;
     try {
-      await this.waitReady(origin, child);
+      const token = await this.waitReadyLine(child);
+      const cookie = await this.exchangeCookie(origin, token);
+      this.cookie = cookie;
     } catch (err) {
       if (this.child === child) this.child = undefined;
       killEngineTree(child);
@@ -207,103 +200,181 @@ export class DshServerHost {
 
     this.generation++;
     this.info = { origin, gen: this.generation };
-    log.info('dsh.host', 'dsh web ready', { origin, external: this.external });
-    this.openHostEvents(); // 有信号订阅者时随就绪开流（懒订阅发生在 server 未起时）
+    log.info('dsh.host', 'dsh web ready', { origin });
+    this.openWs(); // 有订阅者时随就绪开流（懒订阅发生在 server 未起时）
     return this.info;
   }
 
-  /** 发现并验证一个已在跑的实例；成功则采纳（external，不归我们杀）。 */
-  private async tryAdopt(): Promise<DshServerInfo | undefined> {
-    for (const port of this.candidatePorts()) {
-      const origin = `http://127.0.0.1:${port}`;
-      const desc = await probeHostDescribe(origin);
-      if (!desc) continue;
-      // WSL 实例不收留：本程序只对接 Windows 原生 dsh，Windows 盘符 cwd 会被
-      // WSL 侧绝对路径校验拒绝（session header cwd must be an absolute path）。
-      if (process.platform === 'win32' && desc.cwd?.startsWith('/')) {
-        log.warn('dsh.host', 'skip WSL-hosted dsh web', { origin, cwd: desc.cwd });
-        continue;
-      }
-      this.generation++;
-      this.info = { origin, gen: this.generation };
-      this.external = true;
-      this.child = undefined;
-      log.info('dsh.host', 'adopted external dsh web', { origin, version: desc.version });
-      this.openHostEvents();
-      return this.info;
-    }
-    return undefined;
+  /** 等 stdout 就绪行并取 token；提前退出/超时抛可读错误（附 stderr 尾）。 */
+  private waitReadyLine(child: ChildProcess): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const deadline = Date.now() + READY_TIMEOUT_MS;
+      let buf = '';
+      let settled = false;
+      const fail = (msg: string): void => {
+        if (settled) return;
+        settled = true;
+        clearInterval(timer);
+        reject(new Error(`${msg}\n${this.stderrTail.slice(-6).join('\n')}`));
+      };
+      const onData = (d: string): void => {
+        // 就绪后保持消费（排水）：stdout 无消费者时 pipe 缓冲积满会卡住子进程。
+        if (settled) return;
+        buf += d;
+        const m = /^dsh web: (\S+)/m.exec(buf);
+        if (!m) return;
+        settled = true;
+        clearInterval(timer);
+        buf = '';
+        let token: string | null = null;
+        try {
+          token = new URL(m[1]!).searchParams.get('token');
+        } catch {
+          token = null;
+        }
+        if (!token) {
+          reject(new Error(L('dsh web 就绪行缺少 token（协议漂移？）', 'dsh web ready line carries no token (protocol drift?)')));
+          return;
+        }
+        resolve(token);
+      };
+      child.stdout!.setEncoding('utf8');
+      child.stdout!.on('data', onData);
+      child.once('exit', () => fail(L('dsh web 提前退出', 'dsh web exited early')));
+      const timer = setInterval(() => {
+        if (Date.now() > deadline) fail(L('dsh web 启动超时', 'dsh web startup timed out'));
+      }, 500);
+      timer.unref?.();
+    });
   }
 
-  private async waitReady(origin: string, child: ChildProcess): Promise<void> {
-    const deadline = Date.now() + READY_TIMEOUT_MS;
-    let exited = false;
-    child.once('exit', () => {
-      exited = true;
-    });
-    for (;;) {
-      if (exited) {
-        throw new Error(`${L('dsh web 提前退出', 'dsh web exited early')}\n${this.stderrTail.slice(-6).join('\n')}`);
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`${L('dsh web 启动超时', 'dsh web startup timed out')}\n${this.stderrTail.slice(-6).join('\n')}`);
-      }
-      if ((await probeHostDescribe(origin)) !== null) return;
+  /** token 换 Cookie（小幅重试：就绪行刚打印时 / 路由挂载竟态的兜底）。 */
+  private async exchangeCookie(origin: string, token: string): Promise<string> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const cookie = await exchangeAuthToken(origin, token);
+      if (cookie) return cookie;
       await new Promise((r) => setTimeout(r, 300));
     }
+    throw new Error(L('dsh web 认证交换失败（token 换 Cookie 未获 303）', 'dsh web auth exchange failed (token exchange did not return a cookie)'));
   }
 
-  // ------------------------------------------------------------- mux 枢纽
+  // ------------------------------------------------------------- WS 枢纽
 
   /**
-   * 订阅本会话的 mux 归一化事件（按 sessionId 过滤；streamError 广播给全部
-   * 订阅者）。惰性开 WS，同代共享一条；断线在同代内自动退避重连（重连后
-   * 挂起的 approval/question 帧由服务端开流回放兜底）。返回退订函数。
+   * 订阅本会话的归一化事件（follow 流；按 sessionId 过滤）。惰性开 WS，同代
+   * 共享一条；断线在同代内自动退避重连（重开全部逻辑流：$events 重投未决
+   * 瀑布、follow 以快照续传）。返回退订函数。
    */
-  subscribeMux(sessionId: string, listener: DshMuxListener): () => void {
-    let set = this.muxListeners.get(sessionId);
-    if (!set) this.muxListeners.set(sessionId, (set = new Set()));
+  subscribeSession(sessionId: string, listener: DshMuxListener): () => void {
+    let set = this.sessionListeners.get(sessionId);
+    if (!set) this.sessionListeners.set(sessionId, (set = new Set()));
     set.add(listener);
-    this.openMux();
+    this.openWs();
+    // WS 已在开：直接补开本会话的 follow 流（onOpen 重开路径只覆盖既有台账）。
+    if (this.ws && this.wsGen === this.generation && this.ws.readyState === WebSocket.OPEN) {
+      this.openFollow(sessionId);
+    }
     return () => {
-      const s = this.muxListeners.get(sessionId);
+      const s = this.sessionListeners.get(sessionId);
       if (!s) return;
       s.delete(listener);
-      if (s.size === 0) this.muxListeners.delete(sessionId);
-      // 无订阅者 = 无活会话：关 WS，下个会话来了重开。
-      if (this.muxListeners.size === 0) this.closeMux();
+      if (s.size === 0) {
+        this.sessionListeners.delete(sessionId);
+        this.closeFollow(sessionId);
+      }
+      // 无任何订阅者（会话 + 目录信号）= 无活面：关 WS，下个会话来了重开。
+      if (this.sessionListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
     };
   }
 
-  private openMux(): void {
+  /**
+   * 订阅宿主级目录失效信号（llm/adapters-updated / settings/document-updated，
+   * 经 $events emit 转发）。provider 注册落位晚于就绪（实测 ~2s），目录消费方
+   * 靠此信号重拉而非轮询（dsh 官方 UI 同）。返回退订函数。
+   */
+  onCatalogSignal(fn: (event: string) => void): () => void {
+    this.catalogSignalListeners.add(fn);
+    this.openWs();
+    return () => {
+      this.catalogSignalListeners.delete(fn);
+      if (this.sessionListeners.size === 0 && this.catalogSignalListeners.size === 0) this.closeWs();
+    };
+  }
+
+  /**
+   * 应答一个未决瀑布（approval/question）：POST /api/$events/result，
+   * clientId 用本代 ready 帧值。WS 断开/换代中无 clientId —— 直接失败
+   * （服务端幂等无视迟到应答；重连后瀑布会以新 eventId 重投）。
+   */
+  async respondEvent(eventId: string, outcome: Record<string, unknown>): Promise<{ ok: boolean; reason?: string }> {
+    const conn = this.conn();
+    const clientId = this.eventsClientId;
+    if (!conn || !clientId) return { ok: false, reason: 'events stream not ready' };
+    const call = await dshRpc(conn, DSH_EVENTS_RESULT_ENDPOINT, eventsResultArgs(clientId, eventId, outcome));
+    if (!call.ok) {
+      return { ok: false, reason: 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}` };
+    }
+    this.waterfallSessions.delete(eventId);
+    return { ok: true };
+  }
+
+  private openWs(): void {
     if (!this.info) return;
-    if (this.mux && this.muxGen === this.generation) return;
-    if (this.muxRetry) {
-      clearTimeout(this.muxRetry);
-      this.muxRetry = undefined;
+    if (this.sessionListeners.size === 0 && this.catalogSignalListeners.size === 0) return;
+    if (this.ws && this.wsGen === this.generation) return;
+    if (this.wsRetry) {
+      clearTimeout(this.wsRetry);
+      this.wsRetry = undefined;
     }
     const gen = this.generation;
-    const url = `${this.info.origin.replace(/^http/, 'ws')}${DSH_MUX_PATH}`;
-    const ws = new WebSocket(url);
-    this.mux = ws;
-    this.muxGen = gen;
+    const url = `${this.info.origin.replace(/^http/, 'ws')}${DSH_REMOTE_MUX_PATH}`;
+    const ws = new WebSocket(url, { headers: { Cookie: this.cookie } });
+    this.ws = ws;
+    this.wsGen = gen;
     ws.on('open', () => {
-      this.muxBackoff = WS_RECONNECT_MIN_MS;
-      log.info('dsh.host', 'mux connected', { gen, url });
+      this.wsBackoff = WS_RECONNECT_MIN_MS;
+      this.eventsClientId = '';
+      this.followStreams.clear();
+      log.info('dsh.host', 'remote mux connected', { gen, url });
+      // 先开 $events（宿主广播 + 瀑布；服务端先重投未决瀑布再发 ready），
+      // 再按台账重开全部 follow。
+      ws.send(buildStreamOpen(DSH_EVENTS_STREAM_ID, DSH_EVENTS_ENDPOINT, DSH_EVENTS_OPEN_PAYLOAD));
+      for (const sessionId of this.sessionListeners.keys()) this.openFollow(sessionId);
     });
     ws.on('message', (data: WebSocket.RawData) => {
       if (typeof data !== 'string' && !Buffer.isBuffer(data)) return; // 协议只发文本帧
       const text = Buffer.isBuffer(data) ? data.toString('utf8') : data;
-      const frame = parseServerRequestFrame(text);
-      if (!frame) {
+      const msg = parseStreamMessage(text);
+      if (!msg) {
         compatAudit.record('dsh', 'parse-error', 'mux:frame', text.slice(0, 500));
         return;
       }
+      if (msg.type === 'error' || msg.type === 'end') {
+        // 逻辑流终结：error = 业务失败（session-not-found 等）；end 对
+        // follow/$events 都是异常（它们只在取消时结束）——按流错误上抛。
+        const message = msg.type === 'error' ? `${msg.code}: ${msg.message}` : 'stream ended unexpectedly';
+        if (msg.streamId === DSH_EVENTS_STREAM_ID) {
+          log.warn('dsh.host', '$events stream terminated', { message });
+          for (const set of this.sessionListeners.values()) for (const fn of [...set]) fn({ kind: 'streamError', message });
+          return;
+        }
+        const sessionId = this.followStreams.get(msg.streamId);
+        this.followStreams.delete(msg.streamId);
+        log.warn('dsh.host', 'follow stream terminated', { sessionId, message });
+        this.deliver(sessionId, { kind: 'streamError', sessionId, message });
+        return;
+      }
+      if (msg.streamId === DSH_EVENTS_STREAM_ID) {
+        this.handleEventsItem(msg.value);
+        return;
+      }
+      const sessionId = this.followStreams.get(msg.streamId);
+      if (!sessionId) return; // 迟到帧（已退订）
       let event: DshNormalizedEvent | null;
       try {
-        event = normalizeMuxFrame(frame);
+        event = normalizeFollowItem(sessionId, msg.value);
       } catch {
-        compatAudit.record('dsh', 'parse-error', `mux:${frame.method}`, text.slice(0, 500));
+        compatAudit.record('dsh', 'parse-error', 'follow:item', text.slice(0, 500));
         return;
       }
       if (!event) return; // 已知静默帧
@@ -311,45 +382,46 @@ export class DshServerHost {
         compatAudit.record('dsh', 'unknown-event', event.frameType, event.raw);
         return;
       }
-      if (event.kind === 'streamError') {
-        log.warn('dsh.host', 'mux stream error frame', { message: event.message });
-        for (const set of this.muxListeners.values()) for (const fn of [...set]) fn(event);
-        return;
-      }
-      const set = this.muxListeners.get(event.sessionId);
-      if (!set) return; // 其他会话（他端创建的）的事件与本客户端无关
-      for (const fn of [...set]) fn(event);
+      this.deliver(sessionId, event);
     });
     ws.on('close', () => {
-      if (this.mux !== ws) return;
-      this.mux = undefined;
-      this.muxGen = -1;
+      if (this.ws !== ws) return;
+      this.ws = undefined;
+      this.wsGen = -1;
+      this.eventsClientId = '';
+      this.followStreams.clear();
+      this.waterfallSessions.clear();
+      // 旧 eventId 全废：清未决瀑布卡，重连后服务端以新 eventId 重投。
+      for (const set of this.sessionListeners.values()) for (const fn of [...set]) fn({ kind: 'eventsReset' });
       // 同代内断线：有订阅者才退避重连（server 换代由 ensure/subscribe 路径重开）。
-      if (this.muxListeners.size > 0 && this.info && this.generation === gen) {
-        const wait = this.muxBackoff;
-        this.muxBackoff = Math.min(this.muxBackoff * 2, WS_RECONNECT_MAX_MS);
-        log.warn('dsh.host', 'mux closed; reconnecting', { gen, waitMs: wait });
-        this.muxRetry = setTimeout(() => {
-          this.muxRetry = undefined;
-          this.openMux();
+      if (this.sessionListeners.size + this.catalogSignalListeners.size > 0 && this.info && this.generation === gen) {
+        const wait = this.wsBackoff;
+        this.wsBackoff = Math.min(this.wsBackoff * 2, WS_RECONNECT_MAX_MS);
+        log.warn('dsh.host', 'remote mux closed; reconnecting', { gen, waitMs: wait });
+        this.wsRetry = setTimeout(() => {
+          this.wsRetry = undefined;
+          this.openWs();
         }, wait);
-        this.muxRetry.unref?.();
+        this.wsRetry.unref?.();
       }
     });
     ws.on('error', (err) => {
       // close 事件随后必达，重连逻辑集中在 close 里；这里只留摘要。
-      log.warn('dsh.host', 'mux socket error', { gen, message: err.message });
+      log.warn('dsh.host', 'remote mux socket error', { gen, message: err.message });
     });
   }
 
-  private closeMux(): void {
-    if (this.muxRetry) {
-      clearTimeout(this.muxRetry);
-      this.muxRetry = undefined;
+  private closeWs(): void {
+    if (this.wsRetry) {
+      clearTimeout(this.wsRetry);
+      this.wsRetry = undefined;
     }
-    const ws = this.mux;
-    this.mux = undefined;
-    this.muxGen = -1;
+    const ws = this.ws;
+    this.ws = undefined;
+    this.wsGen = -1;
+    this.eventsClientId = '';
+    this.followStreams.clear();
+    this.waterfallSessions.clear();
     if (ws) {
       try {
         ws.removeAllListeners();
@@ -360,112 +432,75 @@ export class DshServerHost {
     }
   }
 
-  // ------------------------------------------------------- host 事件枢纽
-
-  /**
-   * 订阅宿主级目录失效信号（llm/adapters-updated / settings/document-updated，
-   * 经 host/remote-event 转发）。rc8 的 provider 注册落位晚于 host.describe
-   * 就绪（实测 ~2s），目录消费方靠此信号重拉而非轮询（dsh 官方 UI 同）。
-   * 惰性开 host 事件 WS，refcount 归零关闭；断线同代退避重连。返回退订函数。
-   */
-  onCatalogSignal(fn: (event: string) => void): () => void {
-    this.catalogSignalListeners.add(fn);
-    this.openHostEvents();
-    return () => {
-      this.catalogSignalListeners.delete(fn);
-      if (this.catalogSignalListeners.size === 0) this.closeHostEvents();
-    };
+  /** 开一条会话 follow 逻辑流（幂等：同 sessionId 已在开则跳过）。 */
+  private openFollow(sessionId: string): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const streamId = followStreamId(sessionId);
+    if (this.followStreams.get(streamId)) return;
+    this.followStreams.set(streamId, sessionId);
+    this.ws.send(buildStreamOpen(streamId, DSH_FOLLOW_ENDPOINT, followOpenPayload(sessionId)));
   }
 
-  private openHostEvents(): void {
-    if (!this.info) return;
-    if (this.catalogSignalListeners.size === 0) return;
-    if (this.hostEvents && this.hostEventsGen === this.generation) return;
-    if (this.hostEventsRetry) {
-      clearTimeout(this.hostEventsRetry);
-      this.hostEventsRetry = undefined;
-    }
-    const gen = this.generation;
-    const url = `${this.info.origin.replace(/^http/, 'ws')}${DSH_HOST_EVENTS_PATH}`;
-    const ws = new WebSocket(url);
-    this.hostEvents = ws;
-    this.hostEventsGen = gen;
-    ws.on('open', () => {
-      this.hostEventsBackoff = WS_RECONNECT_MIN_MS;
-      log.info('dsh.host', 'host events connected', { gen });
-    });
-    ws.on('message', (data: WebSocket.RawData) => {
-      if (typeof data !== 'string' && !Buffer.isBuffer(data)) return; // 协议只发文本帧
-      const text = Buffer.isBuffer(data) ? data.toString('utf8') : data;
-      const frame = parseServerRequestFrame(text);
-      if (!frame) {
-        compatAudit.record('dsh', 'parse-error', 'host:frame', text.slice(0, 500));
-        return;
-      }
-      const signal = catalogSignalOf(frame);
-      if (signal) {
-        for (const fn of [...this.catalogSignalListeners]) fn(signal);
-        return;
-      }
-      let event: DshNormalizedEvent | null;
+  private closeFollow(sessionId: string): void {
+    const streamId = followStreamId(sessionId);
+    if (!this.followStreams.delete(streamId)) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try {
-        event = normalizeHostFrame(frame);
-      } catch {
-        compatAudit.record('dsh', 'parse-error', `host:${frame.method}`, text.slice(0, 500));
-        return;
-      }
-      if (!event) return; // 已知静默帧（session-status 等高频广播）
-      if (event.kind === 'unknown') {
-        compatAudit.record('dsh', 'unknown-event', event.frameType, event.raw);
-        return;
-      }
-      if (event.kind === 'streamError') log.warn('dsh.host', 'host events stream error frame', { message: event.message });
-      if (event.kind === 'agentError') {
-        // 无回合位置的活体失败（rc.1 新增 host/agent-error）：转投对应会话的
-        // mux 监听器（无订阅者 = 非本客户端会话，丢弃）。
-        log.warn('dsh.host', 'agent error frame', { sessionId: event.sessionId, message: event.message });
-        const set = this.muxListeners.get(event.sessionId);
-        for (const fn of [...(set ?? [])]) fn(event);
-      }
-    });
-    ws.on('close', () => {
-      if (this.hostEvents !== ws) return;
-      this.hostEvents = undefined;
-      this.hostEventsGen = -1;
-      // 同代内断线：有订阅者才退避重连（server 换代由 reset→重订阅路径重开）。
-      if (this.catalogSignalListeners.size > 0 && this.info && this.generation === gen) {
-        const wait = this.hostEventsBackoff;
-        this.hostEventsBackoff = Math.min(this.hostEventsBackoff * 2, WS_RECONNECT_MAX_MS);
-        log.warn('dsh.host', 'host events closed; reconnecting', { gen, waitMs: wait });
-        this.hostEventsRetry = setTimeout(() => {
-          this.hostEventsRetry = undefined;
-          this.openHostEvents();
-        }, wait);
-        this.hostEventsRetry.unref?.();
-      }
-    });
-    ws.on('error', (err) => {
-      // close 事件随后必达，重连逻辑集中在 close 里；这里只留摘要。
-      log.warn('dsh.host', 'host events socket error', { gen, message: err.message });
-    });
-  }
-
-  private closeHostEvents(): void {
-    if (this.hostEventsRetry) {
-      clearTimeout(this.hostEventsRetry);
-      this.hostEventsRetry = undefined;
-    }
-    const ws = this.hostEvents;
-    this.hostEvents = undefined;
-    this.hostEventsGen = -1;
-    if (ws) {
-      try {
-        ws.removeAllListeners();
-        ws.close();
+        this.ws.send(buildStreamCancel(streamId));
       } catch {
         /* best effort */
       }
     }
+  }
+
+  /** $events item 分派：ready 收 clientId；目录信号 → 目录监听器；瀑布/撤回/
+   *  agent 错误 → 按会话路由。 */
+  private handleEventsItem(value: unknown): void {
+    let item: ReturnType<typeof normalizeEventsItem>;
+    try {
+      item = normalizeEventsItem(value);
+    } catch {
+      compatAudit.record('dsh', 'parse-error', 'events:item', JSON.stringify(value)?.slice(0, 500) ?? '');
+      return;
+    }
+    if (!item) return; // 已知静默 emit
+    switch (item.kind) {
+      case 'ready':
+        this.eventsClientId = item.clientId;
+        log.info('dsh.host', 'events stream ready', { clientId: item.clientId, home: item.home });
+        return;
+      case 'catalogSignal':
+        for (const fn of [...this.catalogSignalListeners]) fn(item.event);
+        return;
+      case 'approvalRequested':
+      case 'questionRequested':
+        this.waterfallSessions.set(item.eventId, item.sessionId);
+        this.deliver(item.sessionId, item);
+        return;
+      case 'waterfallCancelled': {
+        const sessionId = this.waterfallSessions.get(item.eventId);
+        this.waterfallSessions.delete(item.eventId);
+        if (sessionId) this.deliver(sessionId, { ...item, sessionId });
+        return;
+      }
+      case 'agentError':
+        log.warn('dsh.host', 'agent error frame', { sessionId: item.sessionId, message: item.message });
+        this.deliver(item.sessionId, item);
+        return;
+      case 'unknown':
+        compatAudit.record('dsh', 'unknown-event', item.frameType, item.raw);
+        return;
+      default:
+        return;
+    }
+  }
+
+  /** 按 sessionId 投递（无订阅者 = 非本客户端会话/已退订，丢弃）。 */
+  private deliver(sessionId: string | undefined, event: DshNormalizedEvent): void {
+    if (!sessionId) return;
+    const set = this.sessionListeners.get(sessionId);
+    if (!set) return;
+    for (const fn of [...set]) fn(event);
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -473,24 +508,21 @@ export class DshServerHost {
   private reset(): void {
     this.child = undefined;
     this.info = undefined;
-    this.external = false;
+    this.cookie = '';
     this.generation++;
-    this.closeMux();
-    this.closeHostEvents();
+    this.closeWs();
     for (const fn of [...this.exitListeners]) fn();
   }
 
   stop(): void {
     const child = this.child;
-    const external = this.external;
     this.reset();
-    // 外来实例是用户的 — 只断开引用，绝不杀。
-    if (child && !external) killEngineTree(child);
+    if (child) killEngineTree(child);
   }
 }
 
-function keyOf(input: DshResolveInput, extraPorts: number[]): string {
-  return `${input.cliPath ?? ''}|${input.sourceDir ?? ''}|${extraPorts.join(',')}`;
+function keyOf(input: DshResolveInput): string {
+  return `${input.cliPath ?? ''}|${input.sourceDir ?? ''}`;
 }
 
 function findFreePort(): Promise<number> {

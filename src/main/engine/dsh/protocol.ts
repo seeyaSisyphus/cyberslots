@@ -2,28 +2,59 @@
  * dsh protocol — DSH（deepseek-harness）web 协议的全部 wire 知识。
  *
  * 唯一了解「线上字节长什么样」的模块；adapter/host 只面对归一化后的
- * DshNormalizedEvent。DSH 未来版本变动时只改这里。协议 SSOT =
- * deepseek-harness packages/host/apiproxy/src/api/（0.1.0-rc.8 实读）：
+ * DshNormalizedEvent。DSH 未来版本变动时只改这里。协议 SSOT = 0.1.2-alpha.1
+ * 实读（apiproxy 已移除）：packages/client/connection（HTTP 桥 + 认证 +
+ * 信任栅栏）、packages/api/gateway（/api/remote.mux 流复用 + $events 转发）、
+ * packages/api/session-controller（session/* Remote、follow 帧、目录投影）、
+ * packages/interaction/{commands,user-approval,user-questions}（命令与瀑布应答）。
  *
- * - 信封：POST /api/<method>，body = client-request 全型
- *   `{type:'client-request', rpcId, method, payload}`；响应恒为 200 +
- *   server-response `{type:'server-response', rpcId, result:{ok,value}|{ok:false,error}}`
- *   （HTTP 状态只描述载体：404 未知路径 / 415 非 JSON / 400 非 JSON body /
- *   500 处理器崩溃；业务错误一律走 result.error）。
- * - 事件流：WS `ws://<origin>/api/events.mux`（会话事件，全会话聚合单连接，
- *   帧携 sessionId）与 `/api/events.host`（宿主级）。每条 WS 文本消息 =
- *   server-request 全型 `{type:'server-request', rpcId, method:<frame.type>, payload:<frame>}`；
- *   下行专用（客户端上行发数据会被 1008 关断）。裸 GET = 426，无 SSE 回退
- *  （fetch 载体的 SSE 仅服务进程内同构载体）。
- * - 应答通道：approval/question 的 requested 帧是可应答 server-request
- *  （稳定 rpcId），应答 = POST /api/respond，body = client-response
- *   `{type:'client-response', rpcId:<回显>, result:{ok:true, value}}`，
- *   回执为 RpcReceipt `{accepted:true|false, reason}`。
- *   斜杠命令：rc.1 起 session.prompt 对「恰好一个以 / 开头的文本块」直接执行
- *   宿主命令注册表（mode 无关、不发给模型；未知名 → unknown-command 准入错
- *   误）——用户消息首字符为 '/' 会命中该语义（与官方 Web UI 一致）。本程序
- *   的 /permission 断言仍走 Typert Remote `commands/execute`（POST
- *   /api/commands/execute，payload = `{args:{agentId, line, images}}`，同信封）。
+ * - 认证（0.1.2 起强制，loopback 也不例外）：启动行 `dsh web:
+ *   http://127.0.0.1:<port>/?token=<t>` 是官方就绪信号（Loader 全量落位后才
+ *   打印）。GET /?token=<t>（redirect:manual）→ 303 + Set-Cookie dsh-auth-*
+ *   （authority 绑定、持久 secret 的 HMAC 签名；token 每进程一换）。此后全部
+ *   POST 与 WS upgrade 都必须带该 Cookie，否则 401；信任栅栏要求 Host 头为
+ *   loopback、无 Origin 或 Origin==Host（非浏览器进程天然满足），否则 403。
+ * - 一元 RPC：POST /api/<namespace>/<method>（斜杠端点；rc8 的点号旧形已 404），
+ *   body = client-request `{type:'client-request', rpcId, method:<必须等于 URL
+ *   端点>, payload:{args:{...}}}`（payload 必须恰好一个 args 键；args 内字段名 =
+ *   方法参数名 —— session/* 是单个 request 参数，commands/execute 是
+ *   agentId/line/images）。响应恒 200 + server-response `{type:'server-response',
+ *   rpcId, result:{ok:true, value?}|{ok:false, error:{code,message}}}`（void 结果
+ *   无 value 键；404 未认领端点 / 415 非 JSON / 400 非 JSON body 只描述载体）。
+ * - 事件流：单条 WS `/api/remote.mux` 多路复用逻辑流。上行 `{type:'open',
+ *   streamId, endpoint, payload}` / `{type:'cancel', streamId}`（exact-keys
+ *   校验，非法帧 1008 关断）；下行 `{type:'item', streamId, value}` /
+ *   `{type:'error', streamId, error:{code,message}}` / `{type:'end', streamId}`。
+ *   服务端 30s ping 心跳（ws 库自动回 pong）。断线 = 物理重连后重开全部逻辑流。
+ * - $events 逻辑流（endpoint '$events'，payload {args:{}}）= 宿主级广播 + 可应答
+ *   瀑布，item.value 四型：ready `{type:'ready', clientId, host:{home}}`（每代
+ *   首张，clientId 绑定本代全部应答）/ emit `{type:'emit', event, args}`（目录
+ *   失效信号 llm/adapters-updated、settings/document-updated 与 api-session/error
+ *   等）/ waterfall `{type:'waterfall', event, eventId, agentId, request}`
+ *   （approval/request 与 user-questions/request）/ cancel `{type:'cancel',
+ *   eventId}`（瀑布撤回：他端已答或回合取消）。开流时服务端先重投全部未决瀑布
+ *   再发 ready。
+ * - 应答通道：POST /api/$events/result，payload {args:{clientId, eventId,
+ *   outcome}}；outcome = {kind:'result', value?}（approval value =
+ *   'allowed-once'|'rejected'；ask_user value = {answers:[{id, selected,
+ *   custom?}]}）| {kind:'next'} | {kind:'rejected', error:{name, message, code?}}
+ *   （整批取消提问用）。回执 = 普通 server-response；迟到/重复应答服务端幂等无视。
+ * - 会话事件流：逻辑流 session/follow，payload {args:{request:{address:
+ *   {kind:'session', sessionId}}}}。首帧 snapshot `{type:'snapshot', header,
+ *   cursor, records, hasMore, projections}`（records = 最近窗口历史，chunk 连续段
+ *   打包为 chunkrow/* 行；projections.values.modelSelection = {lastUsed, next}
+ *   是模型路由投影），随后 `{type:'event', event:{type, seq, time, data}}` 从
+ *   cursor+1 起无缝续传（seq 跳号服务端直接断流）。重连重开后用快照按 seq 去重
+ *   补齐断档。
+ * - session/prompt 必带客户端铸造的 requestId（落库为 user/message 的
+ *   source.rpcId —— steer 确认凭据）；rc.1 的 prompt 斜杠拦截宿主端已删（'/'
+ *   开头文本现在直接发给模型），/permission 等仍走 commands/execute Remote
+ *   （未知名/非命令行 → ok:true 且无 value，不再是 unknown-command 错误）。
+ * - 已移除的 rc8 面：host.describe（就绪=启动行，宿主事实只剩 ready 帧的 home）、
+ *   session.models（当前路由 = follow 快照 modelSelection 投影）、llm.models
+ *   （= session/modelCatalog，{default, routableProviders, groups, failures}）、
+ *   /api/events.mux、/api/events.host、/api/respond、tool 事件的帧级 view 槽
+ *   （ToolEventView 取消，官方 UI 改为按原始事件客户端侧派生卡片）。
  *
  * 宽容解析约定：未知字段跳过、缺字段给默认、未知帧/事件/chunk 类型归一为
  * {kind:'unknown'}、整体解析失败返回 null —— 调用方（host/adapter）据此记
@@ -34,12 +65,22 @@ import { randomUUID } from 'node:crypto';
 
 // ---------------------------------------------------------------- envelope
 
-/** client-request 全型（POST /api/<method> 的 body）。 */
+/** 已认证连接事实（origin + dsh-auth Cookie），host 持有，调用方逐次取。 */
+export interface DshConnection {
+  /** http://127.0.0.1:PORT（无尾斜杠）。 */
+  origin: string;
+  /** `dsh-auth-…=…`（Set-Cookie 首段），所有 /api 请求与 WS upgrade 的 Cookie 头。 */
+  cookie: string;
+}
+
+/** client-request 全型（POST /api/<endpoint> 的 body）。 */
 export interface DshClientRequest {
   type: 'client-request';
   rpcId: string;
+  /** 必须等于 URL 端点（斜杠形），否则 bad-request。 */
   method: string;
-  payload: unknown;
+  /** 恒为 {args:{...}}（恰好一个 args 键；args 内字段 = 方法参数名）。 */
+  payload: { args: Record<string, unknown> };
 }
 
 /** server-response 的业务错误支（RpcError 的宽容读取面）。 */
@@ -48,26 +89,9 @@ export interface DshRpcError {
   message: string;
 }
 
-/** client-response 全型（POST /api/respond 的 body）。 */
-export interface DshClientResponse {
-  type: 'client-response';
-  rpcId: string;
-  result: { ok: true; value: unknown } | { ok: false; error: { code: string; message: string; details: Record<string, never> } };
-}
-
-/** 构造 client-request 信封（rpcId 由发起方铸造）。 */
-export function buildClientRequest(method: string, payload: unknown): DshClientRequest {
-  return { type: 'client-request', rpcId: randomUUID(), method, payload };
-}
-
-/** 构造 client-response 信封（rpcId 回显被应答的 server-request，永不新铸）。 */
-export function buildClientResponse(rpcId: string, value: unknown): DshClientResponse {
-  return { type: 'client-response', rpcId, result: { ok: true, value } };
-}
-
-/** 取消 ask_user 的 client-response（rc8 respond 实现认 `cancelled` 错误码）。 */
-export function buildClientCancel(rpcId: string): DshClientResponse {
-  return { type: 'client-response', rpcId, result: { ok: false, error: { code: 'cancelled', message: 'cancelled by user', details: {} } } };
+/** 构造 client-request 信封（rpcId 由发起方铸造；args 自动包 payload）。 */
+export function buildClientRequest(endpoint: string, args: Record<string, unknown>): DshClientRequest {
+  return { type: 'client-request', rpcId: randomUUID(), method: endpoint, payload: { args } };
 }
 
 /** server-response 宽容解析：失败（非 JSON / 非 server-response 形）返回 null。 */
@@ -94,46 +118,71 @@ export function parseServerResponse(text: string): { rpcId: string; ok: boolean;
   };
 }
 
-/** RpcReceipt（POST /api/respond 的 HTTP 响应体）宽容解析。 */
-export function parseRpcReceipt(text: string): { accepted: boolean; reason?: string } | null {
+// ------------------------------------------------------- remote stream mux
+
+/** WS 路由常量（packages/api/gateway/src/stream-protocol.ts）。 */
+export const DSH_REMOTE_MUX_PATH = '/api/remote.mux';
+export const DSH_EVENTS_ENDPOINT = '$events';
+export const DSH_EVENTS_STREAM_ID = 'events';
+export const DSH_EVENTS_RESULT_ENDPOINT = '$events/result';
+export const DSH_FOLLOW_ENDPOINT = 'session/follow';
+export const COMMANDS_EXECUTE_ENDPOINT = 'commands/execute';
+
+/** 会话 follow 逻辑流的 streamId（一路流对应一个会话订阅）。 */
+export function followStreamId(sessionId: string): string {
+  return `follow:${sessionId}`;
+}
+
+/** open 帧（上行，exact-keys：四键不多不少）。返回待发送文本。 */
+export function buildStreamOpen(streamId: string, endpoint: string, payload: unknown): string {
+  return JSON.stringify({ type: 'open', streamId, endpoint, payload });
+}
+
+/** cancel 帧（上行）。返回待发送文本。 */
+export function buildStreamCancel(streamId: string): string {
+  return JSON.stringify({ type: 'cancel', streamId });
+}
+
+/** $events 开流载荷（REMOTE_EVENT_STREAM_PAYLOAD）。 */
+export const DSH_EVENTS_OPEN_PAYLOAD: Record<string, unknown> = { args: {} };
+
+/** session/follow 开流载荷。 */
+export function followOpenPayload(sessionId: string): Record<string, unknown> {
+  return { args: { request: { address: { kind: 'session', sessionId } } } };
+}
+
+/** 下行流帧（parseStreamMessage 的宽容读取面）。 */
+export type DshStreamMessage =
+  | { type: 'item'; streamId: string; value: unknown }
+  | { type: 'error'; streamId: string; code: string; message: string }
+  | { type: 'end'; streamId: string };
+
+/** WS 文本消息宽容解析：非 JSON / 非已知帧形返回 null。 */
+export function parseStreamMessage(text: string): DshStreamMessage | null {
   let body: unknown;
   try {
     body = JSON.parse(text);
   } catch {
     return null;
   }
-  if (!isObj(body) || typeof body.accepted !== 'boolean') return null;
-  return { accepted: body.accepted, reason: typeof body.reason === 'string' ? body.reason : undefined };
+  if (!isObj(body)) return null;
+  const streamId = strOr(body.streamId) ?? '';
+  if (!streamId) return null;
+  switch (body.type) {
+    case 'item':
+      return { type: 'item', streamId, value: body.value };
+    case 'error': {
+      const err = isObj(body.error) ? body.error : {};
+      return { type: 'error', streamId, code: strOr(err.code) ?? 'internal', message: strOr(err.message) ?? 'stream error' };
+    }
+    case 'end':
+      return { type: 'end', streamId };
+    default:
+      return null;
+  }
 }
 
 // ------------------------------------------------------------- wire shapes
-
-/** mux/host 流帧的载体：WS 文本消息 = server-request 全型。 */
-export interface DshServerRequestFrame {
-  /** 应答 approval/question 时必须回显的相关 id。 */
-  rpcId: string;
-  /** = payload.type（approval/requested 等）。 */
-  method: string;
-  /** MuxFrame/HostFrame 原文（已 JSON.parse，未深校验）。 */
-  payload: Record<string, unknown>;
-}
-
-/** WS 文本消息宽容解析：非 JSON / 非 server-request 形返回 null。 */
-export function parseServerRequestFrame(text: string): DshServerRequestFrame | null {
-  let body: unknown;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (!isObj(body) || body.type !== 'server-request') return null;
-  const payload = isObj(body.payload) ? body.payload : {};
-  return {
-    rpcId: typeof body.rpcId === 'string' ? body.rpcId : '',
-    method: typeof body.method === 'string' ? body.method : String(payload.type ?? ''),
-    payload,
-  };
-}
 
 /** TokenUsage（一次真实 API 调用；三 input 字段互斥计数，billed input = 三者之和）。 */
 export interface DshTokenUsage {
@@ -144,7 +193,7 @@ export interface DshTokenUsage {
   reasoning: number;
 }
 
-/** ask_user 单问（AskUserQuestionItem 的宽容读取面）。 */
+/** ask_user 单问（user-questions 瀑布 request.questions 的宽容读取面）。 */
 export interface DshQuestion {
   id: string;
   question: string;
@@ -154,20 +203,11 @@ export interface DshQuestion {
   multiSelect?: boolean;
 }
 
-/** 工具卡渲染意图（ToolEventView 的宽容读取面：全部字段可选，card 原样透传）。 */
-export interface DshToolView {
-  card: string;
-  title?: string;
-  kind?: string;
-  rawInput?: unknown;
-  contentText?: string;
-  locations?: string[];
-  /** diff 卡：创建时 oldText 为 null。 */
-  diffs?: Array<{ path: string; oldText?: string | null; newText?: string }>;
-  output?: string;
-  exitCode?: number;
-  matches?: number;
-  truncated?: boolean;
+/** 模型路由选择（session/selectModel 请求与 modelSelection 投影共用面）。 */
+export interface DshModelSelection {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
 }
 
 /** 回合终止原因（TurnEndReasonMap 的宽容读取面；未知 kind 归 'unknown'）。 */
@@ -175,142 +215,176 @@ export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | '
 
 // ------------------------------------------------------- normalized events
 
-/** 归一化内部事件 — adapter 唯一面对的事件类型。 */
+/**
+ * 归一化内部事件 — adapter 唯一面对的事件类型。会话日志事件（follow 流）带
+ * seq（断线重连后按 seq 去重补档）；$events 瀑布/广播事件无 seq。
+ */
 export type DshNormalizedEvent =
-  | { kind: 'subscribed'; sessionId: string; lastSeq: number }
-  | { kind: 'turnStart'; sessionId: string; turn: number }
-  | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string }
-  | { kind: 'textDelta'; sessionId: string; text: string }
-  | { kind: 'thinkingDelta'; sessionId: string; text: string }
-  /** 用户消息落库回声（source.rpcId 回显 prompt/steer 的 rpcId — steer 确认用）。 */
-  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string }
-  /** 模型请求一次工具调用（参数已拼装为完整 JSON 串）。 */
-  | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; view?: DshToolView }
-  | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; view?: DshToolView }
+  /** follow 流首帧：最近窗口历史（已解包 chunkrow、过滤已知静默类型，各携 seq）
+   *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）。 */
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null }
+  | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
+  | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
+  | { kind: 'textDelta'; sessionId: string; text: string; seq?: number }
+  | { kind: 'thinkingDelta'; sessionId: string; text: string; seq?: number }
+  /** 用户消息落库回声（source.rpcId = prompt/steer 的 requestId — steer 确认用）。 */
+  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; seq?: number }
+  /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
+  | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number }
+  /** meta = 工具自报 presentationMeta（minimal preset 的 bash/editor 均未声明，防御性透传）。 */
+  | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; meta?: unknown; seq?: number }
   /** 一次真实 API 调用的 token 计量（assistant/chunk 的 usage chunk）。 */
-  | { kind: 'usage'; sessionId: string; usage: DshTokenUsage }
+  | { kind: 'usage'; sessionId: string; usage: DshTokenUsage; seq?: number }
   /** 路由元数据（request/context：provider/model/contextWindow，变化时才记）。 */
-  | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number }
-  | { kind: 'approvalRequested'; sessionId: string; rpcId: string; approvalId: string; toolName: string; callId?: string; reason?: string }
-  | { kind: 'approvalResolved'; sessionId: string; approvalId: string; outcome: string }
-  | { kind: 'questionRequested'; sessionId: string; rpcId: string; questions: DshQuestion[] }
-  | { kind: 'questionResolved'; sessionId: string; questionRpcId: string; outcome: string }
-  /** 流自身的错误帧（stream/error：impl 中途崩溃的信号，随后流关闭）。 */
-  | { kind: 'streamError'; message: string }
-  /** 宿主级 agent 错误帧（host/agent-error：无回合位置的活体失败，rc.1 新增，
-   *  随 host 流推送）。按 sessionId 路由，不终结当前回合。 */
+  | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number }
+  /** $events 瀑布：approval/request（应答 = respondEvent result:'allowed-once'|'rejected'）。 */
+  | { kind: 'approvalRequested'; sessionId: string; eventId: string; toolName: string; callId?: string; reason?: string }
+  /** $events 瀑布：user-questions/request（minimal preset 无 ask_user，防御性处理）。 */
+  | { kind: 'questionRequested'; sessionId: string; eventId: string; questions: DshQuestion[] }
+  /** $events cancel：瀑布撤回（他端已答 / 回合取消），按 eventId 收卡。 */
+  | { kind: 'waterfallCancelled'; sessionId: string; eventId: string }
+  /** WS 断连（换代前）广播：未决瀑布卡全清，重连后服务端重投重建。 */
+  | { kind: 'eventsReset' }
+  /** 宿主级 agent 错误（api-session/error emit：无回合位置的活体失败）。 */
   | { kind: 'agentError'; sessionId: string; message: string }
+  /** 逻辑流自身的错误/终结帧（impl 中途崩溃、session-not-found 等）。 */
+  | { kind: 'streamError'; sessionId?: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
-  | { kind: 'unknown'; frameType: string; raw: unknown };
+  | { kind: 'unknown'; sessionId?: string; frameType: string; raw: unknown };
 
 /**
- * 已知且刻意静默的 mux 帧类型（normalizeMuxFrame 返回 null，不进审计）：
- * session/queue 与 session/jobs 是收件箱/后台任务全量快照（本客户端不自建
- * 队列镜像 — 回合外发送由 SessionManager outbox 串行化承载）；session/projection
- * 是投影推送（标题/权限选择器等，客户端按需另拉）；host 流取目录失效信号
- * （catalogSignalOf）与 agent-error（路由回会话），其余宿主帧按
- * normalizeHostFrame 静默/审计。
+ * 已知且刻意静默的会话事件类型（SessionEventMap 中本客户端不消费的分支）：
+ * step 边界（工具卡与 usage 已覆盖可观测面）；assistant/message 是拼装完成的
+ * step 级结果（chunk 流已逐块下发，避免双计）；command/permission/sandbox/
+ * approval 审计对（/permission 断言的状态回声与审批审计，适配器以瀑布/应答
+ * 为准）；todo、end-seed、收件箱、自动标题、模型选择落库（投影已读）、
+ * preset 选中回声、PTC 派发对（minimal preset 不挂 code-mode 插件，防御性静默）。
  */
-const KNOWN_IGNORED_FRAMES = new Set(['session/queue', 'session/jobs', 'session/projection']);
-/** 已知且刻意静默的会话事件类型（SessionEventMap 中本客户端不消费的分支）。 */
 const KNOWN_IGNORED_SESSION_EVENTS = new Set([
-  'step/start', 'step/end', // 步骤边界：工具卡与 usage 已覆盖可观测面
-  'assistant/message', // 拼装完成的 assistant 消息：chunk 流已逐块下发，避免双计
+  'step/start', 'step/end',
+  'assistant/message',
   'todo/write', 'request/header', 'session/end-seed', 'command/run', 'command/done',
-  // /permission 断言的状态回声（适配器以 RPC 应答为准）+ 新会话初始三事件。
-  'permission/preset', 'sandbox/mode', 'approval/policy',
-  'agent/inbox/spliced', // 收件箱变更（session/queue 族 — 不自建镜像）
-  'session/title', 'session/title-llm-request', // DSH 自动标题（本程序自有标题体系）
+  'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
+  'agent/inbox/spliced',
+  'session/title', 'session/title-llm-request',
+  'model/selection', 'agent-preset/selected',
+  'tool/code-dispatch-start', 'tool/code-dispatch',
 ]);
 /** 已知且刻意静默的 chunk 类型（block 边界 / 工具参数增量：卡片由 tool/call 事件驱动）。 */
 const KNOWN_IGNORED_CHUNKS = new Set(['block-start', 'tool-call-delta', 'block-end', 'finish']);
 
-/** mux 帧 → 归一化事件。返回 null = 已知静默；未知返回 {kind:'unknown'}。 */
-export function normalizeMuxFrame(frame: DshServerRequestFrame): DshNormalizedEvent | null {
-  const p = frame.payload;
-  const type = typeof p.type === 'string' ? p.type : frame.method;
-  const sessionId = typeof p.sessionId === 'string' ? p.sessionId : '';
-  switch (type) {
-    case 'session/subscribed':
-      return { kind: 'subscribed', sessionId, lastSeq: numOr(p.lastSeq) ?? -1 };
-    case 'session/event':
-      return normalizeSessionEvent(sessionId, p.event, p.view);
-    case 'approval/requested':
-      return {
-        kind: 'approvalRequested',
-        sessionId,
-        rpcId: frame.rpcId,
-        approvalId: strOr(p.approvalId) ?? '',
-        toolName: strOr(p.toolName) ?? 'tool',
-        callId: strOr(p.callId),
-        reason: strOr(p.reason),
-      };
-    case 'approval/resolved':
-      return { kind: 'approvalResolved', sessionId, approvalId: strOr(p.approvalId) ?? '', outcome: strOr(p.outcome) ?? '' };
-    case 'question/requested':
-      return { kind: 'questionRequested', sessionId, rpcId: frame.rpcId, questions: parseQuestions(p.questions) };
-    case 'question/resolved':
-      return { kind: 'questionResolved', sessionId, questionRpcId: strOr(p.questionRpcId) ?? '', outcome: strOr(p.outcome) ?? '' };
-    case 'stream/error': {
-      const err = isObj(p.error) ? p.error : {};
-      return { kind: 'streamError', message: strOr(err.message) ?? 'stream error' };
-    }
-    default:
-      if (KNOWN_IGNORED_FRAMES.has(type)) return null;
-      return { kind: 'unknown', frameType: `frame:${type}`, raw: p };
-  }
-}
-
-/** host 帧 → 归一化事件（消费分支：stream/error 与 agent-error；目录失效信号由 catalogSignalOf 先行提取，其余静默或审计）。 */
-export function normalizeHostFrame(frame: DshServerRequestFrame): DshNormalizedEvent | null {
-  const p = frame.payload;
-  const type = typeof p.type === 'string' ? p.type : frame.method;
-  switch (type) {
-    case 'stream/error': {
-      const err = isObj(p.error) ? p.error : {};
-      return { kind: 'streamError', message: strOr(err.message) ?? 'stream error' };
-    }
-    case 'host/session-added':
-    case 'host/session-removed':
-    case 'host/session-status':
-    case 'host/workspace-changed':
-    case 'host/workspace-removed':
-    case 'host/workspace-order-changed':
-    case 'host/archived-sessions-changed':
-    case 'host/remote-event':
-      return null;
-    case 'host/agent-error':
-      return { kind: 'agentError', sessionId: strOr(p.sessionId) ?? '', message: strOr(p.message) ?? 'agent error' };
-    default:
-      return { kind: 'unknown', frameType: `host:${type}`, raw: p };
-  }
-}
-
-/**
- * host 帧 → 模型目录失效信号事件名（非信号帧返回 null）。
- *
- * rc8 的宿主级转发统一走 host/remote-event 包裹（apiproxy events.schema.ts：
- * payload = {type:'host/remote-event', event:<cordis 事件名>, args:[...]}，
- * 白名单 = packages/api/remotes/src/remote-events.ts）。两个信号与目录相关：
- * - llm/adapters-updated：adapter 路由/目录拓扑提交点（rc8 的 pi-ai 等 settings
- *   驱动 provider 注册落位晚于 host.describe 就绪 ~2s，落位即由它宣告；
- *   dsh 官方 UI 模型选择面板即监听它刷新 — ui-model-selection service.ts）；
- * - settings/document-updated：用户配置原文变更（改 providers/models 后目录随之变）。
- */
-export function catalogSignalOf(frame: DshServerRequestFrame): string | null {
-  const p = frame.payload;
-  if (p.type !== 'host/remote-event') return null;
-  const event = strOr(p.event);
-  return event && DSH_CATALOG_SIGNAL_EVENTS.has(event) ? event : null;
-}
-
-/** 会触发模型目录重拉的宿主转发事件子集（remote-events.ts 白名单的子集）。 */
+/** 会触发模型目录重拉的宿主转发事件子集（remote-events 白名单的子集）。 */
 const DSH_CATALOG_SIGNAL_EVENTS = new Set(['llm/adapters-updated', 'settings/document-updated']);
+/**
+ * 已知且刻意静默的 $events emit 事件（remote-events 白名单的其余成员：
+ * 会话列表/状态/活动推送、命令注册表变更、凭据引用、cordis 自检族 ——
+ * 本客户端不自建这些镜像）。
+ */
+const KNOWN_IGNORED_EMITS = new Set([
+  'agent-preset/selected',
+  'api-session/activity', 'api-session/added', 'api-session/removed', 'api-session/status',
+  'commands/change', 'credentials/reference-updated',
+  'cordis/request-run', 'cordis/request-run-resolved',
+  'cordis/dynamic-package', 'cordis/dynamic-retract',
+  'cordis/inspect-query', 'cordis/inspect-query-resolved',
+]);
 
-/** 会话事件 → 归一化事件。session/event 的 data 是宽载荷，按类型浅读取；
- *  view（帧级兄弟槽）只随 tool/call / tool/result 透出。 */
-function normalizeSessionEvent(sessionId: string, event: unknown, view?: unknown): DshNormalizedEvent | null {
-  if (!isObj(event)) return { kind: 'unknown', frameType: 'session/event(non-object)', raw: event };
+// ------------------------------------------------------- $events 帧归一化
+
+/** $events 逻辑流 item.value 的归一化结果（null = 已知静默帧）。 */
+export type DshEventsItem =
+  | DshNormalizedEvent
+  | { kind: 'ready'; clientId: string; home?: string }
+  | { kind: 'catalogSignal'; event: string };
+
+/** $events 帧 → 归一化事件 / ready / 目录失效信号 / null（已知静默）。 */
+export function normalizeEventsItem(value: unknown): DshEventsItem | null {
+  if (!isObj(value)) return null;
+  switch (value.type) {
+    case 'ready':
+      return { kind: 'ready', clientId: strOr(value.clientId) ?? '', home: isObj(value.host) ? strOr(value.host.home) : undefined };
+    case 'emit': {
+      const event = strOr(value.event) ?? '';
+      if (DSH_CATALOG_SIGNAL_EVENTS.has(event)) return { kind: 'catalogSignal', event };
+      if (event === 'api-session/error') {
+        const args = Array.isArray(value.args) ? value.args : [];
+        return { kind: 'agentError', sessionId: strOr(args[0]) ?? '', message: strOr(args[1]) ?? 'agent error' };
+      }
+      if (KNOWN_IGNORED_EMITS.has(event)) return null;
+      return { kind: 'unknown', frameType: `emit:${event}`, raw: value };
+    }
+    case 'waterfall': {
+      const event = strOr(value.event) ?? '';
+      const eventId = strOr(value.eventId) ?? '';
+      const sessionId = strOr(value.agentId) ?? '';
+      const request = isObj(value.request) ? value.request : {};
+      if (!eventId || !sessionId) return { kind: 'unknown', frameType: `waterfall:${event}:missing-id`, raw: value };
+      if (event === 'approval/request') {
+        return {
+          kind: 'approvalRequested',
+          sessionId,
+          eventId,
+          toolName: strOr(request.toolName) ?? 'tool',
+          callId: strOr(request.callId),
+          reason: strOr(request.reason),
+        };
+      }
+      if (event === 'user-questions/request') {
+        return { kind: 'questionRequested', sessionId, eventId, questions: parseQuestions(request.questions) };
+      }
+      return { kind: 'unknown', frameType: `waterfall:${event}`, raw: value };
+    }
+    case 'cancel': {
+      const eventId = strOr(value.eventId) ?? '';
+      return eventId ? { kind: 'waterfallCancelled', sessionId: '', eventId } : null;
+    }
+    default:
+      return { kind: 'unknown', frameType: `events:${String(value.type)}`, raw: value };
+  }
+}
+
+// ------------------------------------------------------- follow 帧归一化
+
+/** follow 逻辑流 item.value → 归一化事件（null = 已知静默）。 */
+export function normalizeFollowItem(sessionId: string, value: unknown): DshNormalizedEvent | null {
+  if (!isObj(value)) return null;
+  if (value.type === 'snapshot') {
+    const projections = isObj(value.projections) ? value.projections : {};
+    const values = isObj(projections.values) ? projections.values : {};
+    const modelSelection = 'modelSelection' in values ? parseModelSelection(values.modelSelection) : undefined;
+    const events: DshNormalizedEvent[] = [];
+    for (const record of Array.isArray(value.records) ? value.records : []) {
+      const evt = normalizeHistoryRecord(sessionId, record);
+      if (evt) events.push(...evt);
+    }
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection };
+  }
+  if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
+  return { kind: 'unknown', sessionId, frameType: `follow:${String(value.type)}`, raw: value };
+}
+
+/** 快照 records 条目 → 零或多个归一化事件（chunkrow 行逐成员解包）。 */
+function normalizeHistoryRecord(sessionId: string, record: unknown): DshNormalizedEvent[] | null {
+  if (!isObj(record)) return null;
+  if (record.type === 'event') {
+    const evt = normalizeWireEvent(sessionId, record.event);
+    return evt ? [evt] : null;
+  }
+  if (record.type === 'chunks') return expandChunkRow(sessionId, record.event);
+  return [{ kind: 'unknown', sessionId, frameType: `record:${String(record.type)}`, raw: record }];
+}
+
+/** SessionWireEvent {type, seq, time, data} → 归一化事件（携 seq）。 */
+function normalizeWireEvent(sessionId: string, event: unknown): DshNormalizedEvent | null {
+  if (!isObj(event)) return { kind: 'unknown', sessionId, frameType: 'event(non-object)', raw: event };
+  const seq = numOr(event.seq);
+  const evt = normalizeSessionEvent(sessionId, event);
+  if (evt && seq !== undefined && evt.kind !== 'unknown') (evt as { seq?: number }).seq = seq;
+  return evt;
+}
+
+/** 会话事件 → 归一化事件。data 是宽载荷，按类型浅读取。 */
+function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>): DshNormalizedEvent | null {
   const type = strOr(event.type) ?? '';
   const data = isObj(event.data) ? event.data : {};
   switch (type) {
@@ -321,7 +395,7 @@ function normalizeSessionEvent(sessionId: string, event: unknown, view?: unknown
     case 'assistant/chunk':
       return normalizeChunk(sessionId, data.chunk);
     case 'user/message': {
-      // source: {kind:'user', rpcId, clientTimeZone?}（user-rpc 合并声明）。
+      // source: {kind:'user', rpcId, clientTimeZone?}（user-rpc 合并声明；rpcId = prompt 的 requestId）。
       const source = isObj(data.source) ? data.source : {};
       return { kind: 'userMessage', sessionId, messageId: strOr(data.id) ?? '', rpcId: strOr(source.rpcId) };
     }
@@ -332,10 +406,9 @@ function normalizeSessionEvent(sessionId: string, event: unknown, view?: unknown
         callId: strOr(data.callId) ?? '',
         name: strOr(data.name) ?? 'tool',
         argumentsText: typeof data.arguments === 'string' ? data.arguments : '',
-        view: parseToolView(view),
       };
     case 'tool/result':
-      return normalizeToolResult(sessionId, data, view);
+      return normalizeToolResult(sessionId, data);
     case 'request/context':
       return {
         kind: 'requestContext',
@@ -346,7 +419,7 @@ function normalizeSessionEvent(sessionId: string, event: unknown, view?: unknown
       };
     default:
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
-      return { kind: 'unknown', frameType: `event:${type}`, raw: event };
+      return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };
   }
 }
 
@@ -396,13 +469,13 @@ function normalizeChunk(sessionId: string, chunk: unknown): DshNormalizedEvent |
     default: {
       const t = strOr(chunk.type) ?? '';
       if (KNOWN_IGNORED_CHUNKS.has(t)) return null;
-      return { kind: 'unknown', frameType: `chunk:${t}`, raw: chunk };
+      return { kind: 'unknown', sessionId, frameType: `chunk:${t}`, raw: chunk };
     }
   }
 }
 
-/** tool/result → 归一化（callId 从 ToolResultBlock 取，正文拼 text 块）。 */
-function normalizeToolResult(sessionId: string, data: Record<string, unknown>, view?: unknown): DshNormalizedEvent {
+/** tool/result → 归一化（callId 从 ToolResultBlock 取，正文拼 text 块；meta 透传）。 */
+function normalizeToolResult(sessionId: string, data: Record<string, unknown>): DshNormalizedEvent {
   const message = isObj(data.message) ? data.message : {};
   const content = Array.isArray(message.content) ? message.content : [];
   const block = content.find(isObj);
@@ -418,114 +491,113 @@ function normalizeToolResult(sessionId: string, data: Record<string, unknown>, v
     callId: (block && strOr(block.toolCallId)) ?? '',
     isError: (block && block.isError === true) || isObj(data.error),
     text,
-    view: parseToolView(view),
+    meta: data.meta,
   };
 }
 
-/**
- * mux 帧的 view 槽（ToolEventView：host 侧 presenter 的渲染意图派生）→
- * DshToolView。宽容读取：未知 card 原样透传，字段缺失给默认。
- */
-export function parseToolView(view: unknown): DshToolView | undefined {
-  if (!isObj(view)) return undefined;
-  const inner = isObj(view.view) ? view.view : undefined;
-  if (!inner) return undefined;
-  const card = strOr(inner.card) ?? 'generic';
-  const out: DshToolView = {
-    card,
-    title: strOr(inner.title),
-    kind: strOr(inner.kind),
-    rawInput: 'rawInput' in inner ? inner.rawInput : undefined,
-    output: strOr(inner.output),
-    exitCode: numOr(inner.exitCode),
-    matches: numOr(inner.total),
-    truncated: inner.truncated === true ? true : undefined,
-  };
-  if (Array.isArray(inner.locations)) {
-    out.locations = inner.locations.filter(isObj).map((l) => strOr(l.path) ?? '').filter(Boolean);
+/** chunkrow/* 打包行 → 逐成员解包为归一化增量事件（seq = seq0 + k）。
+ *  tool-call-chunks 行只含 tool-call-delta（已知静默类型），不解包直接跳过。 */
+function expandChunkRow(sessionId: string, event: unknown): DshNormalizedEvent[] | null {
+  if (!isObj(event)) return null;
+  const type = strOr(event.type) ?? '';
+  const chunkType =
+    type === 'chunkrow/text-chunks' ? 'text-delta'
+      : type === 'chunkrow/reasoning-chunks' ? 'reasoning-delta'
+        : '';
+  if (!chunkType) {
+    return type === 'chunkrow/tool-call-chunks' ? null : [{ kind: 'unknown', sessionId, frameType: `chunkrow:${type}`, raw: event }];
   }
-  if (Array.isArray(inner.diffs)) {
-    out.diffs = inner.diffs.filter(isObj).map((d) => ({
-      path: strOr(d.path) ?? '',
-      oldText: d.oldText === null ? null : strOr(d.oldText),
-      newText: strOr(d.newText),
-    }));
+  const seq0 = numOr(event.seq);
+  const data = isObj(event.data) ? event.data : {};
+  const index = numOr(data.index) ?? 0;
+  const texts = Array.isArray(data.texts) ? data.texts : [];
+  if (seq0 === undefined || texts.length === 0) {
+    return [{ kind: 'unknown', sessionId, frameType: `chunkrow:${type}:malformed`, raw: event }];
   }
-  if (Array.isArray(inner.content)) {
-    out.contentText = inner.content
-      .filter(isObj)
-      .filter((b) => b.type === 'text' && typeof b.text === 'string')
-      .map((b) => b.text as string)
-      .join('\n') || undefined;
+  const out: DshNormalizedEvent[] = [];
+  for (let k = 0; k < texts.length; k++) {
+    const evt = normalizeChunk(sessionId, { type: chunkType, index, text: typeof texts[k] === 'string' ? texts[k] : '' });
+    if (evt) {
+      (evt as { seq?: number }).seq = seq0 + k;
+      out.push(evt);
+    }
   }
   return out;
 }
 
+/** modelSelection 投影（{lastUsed, next}）→ 生效选择（next ?? lastUsed）。 */
+function parseModelSelection(value: unknown): DshModelSelection | null {
+  if (!isObj(value)) return null;
+  const pick = (v: unknown): DshModelSelection | null => {
+    if (!isObj(v)) return null;
+    const provider = strOr(v.provider);
+    const model = strOr(v.model);
+    return provider && model ? { provider, model, reasoningEffort: strOr(v.reasoningEffort) } : null;
+  };
+  return pick(value.next) ?? pick(value.lastUsed);
+}
+
 // ------------------------------------------------------- request payloads
 
-/** session.create 载荷（sessionId 可预分配；workspaceId/cwd 至多其一）。 */
-export function sessionCreatePayload(opts: { cwd?: string; sessionId?: string; agentPreset?: string }): Record<string, unknown> {
+/** session/create 的 args（{request:{...}}；sessionId 可预分配；cwd/preset 可选）。 */
+export function sessionCreateArgs(opts: { cwd?: string; sessionId?: string; agentPreset?: string }): Record<string, unknown> {
   return {
-    ...(opts.cwd ? { cwd: opts.cwd } : {}),
-    ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
-    ...(opts.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+    request: {
+      ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
+      ...(opts.agentPreset ? { agentPreset: opts.agentPreset } : {}),
+    },
   };
-}
-
-/** session.prompt 载荷（mode 必填：queue→send 排队/发起，steer→注入在途回合）。 */
-export function sessionPromptPayload(sessionId: string, mode: 'queue' | 'steer', content: Array<Record<string, unknown>>): Record<string, unknown> {
-  return { sessionId, mode, content };
-}
-
-export function sessionCancelPayload(sessionId: string): Record<string, unknown> {
-  return { sessionId };
-}
-
-export function sessionForkPayload(sessionId: string, atSeq?: number): Record<string, unknown> {
-  return atSeq === undefined ? { sessionId } : { sessionId, atSeq };
-}
-
-export function sessionModelsPayload(sessionId: string): Record<string, unknown> {
-  return { sessionId };
-}
-
-export function sessionSelectModelPayload(sessionId: string, provider: string, model: string, reasoningEffort?: string): Record<string, unknown> {
-  return { sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) };
-}
-
-/** approval 应答的 result.value（ApprovalResponsePayload）。 */
-export function approvalAnswerValue(sessionId: string, approvalId: string, outcome: 'allowed-once' | 'rejected'): Record<string, unknown> {
-  return { sessionId, approvalId, outcome };
-}
-
-/** ask_user 应答的 result.value（QuestionResponsePayload；整批一次作答）。 */
-export function questionAnswerValue(sessionId: string, answers: Array<{ id: string; selected: string[]; custom?: string }>): Record<string, unknown> {
-  return { sessionId, answer: { answers } };
 }
 
 /**
- * Typert Remote 调用载荷（gateway 拦截 /api/<namespace>/<method>，payload
- * 必须是恰好一个 args 键的平面对象）。rc8 的 /permission 等斜杠命令走这里：
- * `commands/execute`，args = {agentId, line, images}。
+ * session/prompt 的 args。requestId 客户端铸造（0.1.2 起必填，落库为
+ * user/message 的 source.rpcId）；mode：queue→send 排队/发起，steer→注入在途回合。
  */
-export function remoteCallPayload(args: Record<string, unknown>): Record<string, unknown> {
-  return { args };
+export function sessionPromptArgs(requestId: string, sessionId: string, mode: 'queue' | 'steer', content: Array<Record<string, unknown>>): Record<string, unknown> {
+  return { request: { requestId, sessionId, mode, content } };
 }
 
-export const COMMANDS_EXECUTE_METHOD = 'commands/execute';
-
-/** host.describe 响应值的宽容解析（就绪探测 / 外部实例发现共用）。 */
-export function parseHostDescribe(value: unknown): { version?: string; cwd?: string; provider?: string; model?: string } | null {
-  if (!isObj(value)) return null;
-  return {
-    version: strOr(value.version),
-    cwd: strOr(value.cwd),
-    provider: strOr(value.provider),
-    model: strOr(value.model),
-  };
+export function sessionCancelArgs(sessionId: string): Record<string, unknown> {
+  return { request: { sessionId } };
 }
 
-/** session.create 响应值（{sessionId, agentPreset?}）宽容解析。 */
+export function sessionForkArgs(sessionId: string, atSeq?: number): Record<string, unknown> {
+  return { request: atSeq === undefined ? { sessionId } : { sessionId, atSeq } };
+}
+
+export function sessionSelectModelArgs(sessionId: string, provider: string, model: string, reasoningEffort?: string): Record<string, unknown> {
+  return { request: { sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } };
+}
+
+/** commands/execute 的 args（位置参数 → 命名字段；/permission 等斜杠命令走这里）。 */
+export function commandsExecuteArgs(agentId: string, line: string, images: Array<Record<string, unknown>> = []): Record<string, unknown> {
+  return { agentId, line, images };
+}
+
+/** $events/result 的 args（瀑布应答；clientId = 本代 ready 帧回执值）。 */
+export function eventsResultArgs(clientId: string, eventId: string, outcome: Record<string, unknown>): Record<string, unknown> {
+  return { clientId, eventId, outcome };
+}
+
+/** approval 应答 outcome（value = ApprovalOutcome）。 */
+export function approvalOutcome(outcome: 'allowed-once' | 'rejected'): Record<string, unknown> {
+  return { kind: 'result', value: outcome };
+}
+
+/** ask_user 应答 outcome（整批一次作答）。 */
+export function questionOutcome(answers: Array<{ id: string; selected: string[]; custom?: string }>): Record<string, unknown> {
+  return { kind: 'result', value: { answers } };
+}
+
+/** 取消 ask_user 的 outcome（rejected 支；引擎侧以错误终结该工具调用，防死锁）。 */
+export function questionCancelOutcome(): Record<string, unknown> {
+  return { kind: 'rejected', error: { name: 'Error', message: 'cancelled by user', code: 'cancelled' } };
+}
+
+// --------------------------------------------------------- response shapes
+
+/** session/create 响应值（{sessionId, agentPreset?}）宽容解析。 */
 export function parseSessionCreated(value: unknown): { sessionId: string; agentPreset?: string } | null {
   if (!isObj(value)) return null;
   const sessionId = strOr(value.sessionId);
@@ -533,29 +605,12 @@ export function parseSessionCreated(value: unknown): { sessionId: string; agentP
   return { sessionId, agentPreset: strOr(value.agentPreset) };
 }
 
-/** session.fork 响应值（{sessionId}）宽容解析。 */
+/** session/fork 响应值（{sessionId}）宽容解析。 */
 export function parseSessionForked(value: unknown): string | null {
   return isObj(value) ? strOr(value.sessionId) ?? null : null;
 }
 
-/** session.models 响应值（SessionModels）宽容解析。 */
-export function parseSessionModels(value: unknown): {
-  current?: { provider: string; model: string; reasoningEffort?: string };
-  routable: boolean;
-  groups: DshCatalogGroup[];
-} | null {
-  if (!isObj(value)) return null;
-  const cur = isObj(value.current) ? value.current : undefined;
-  return {
-    current: cur && strOr(cur.provider) && strOr(cur.model)
-      ? { provider: strOr(cur.provider)!, model: strOr(cur.model)!, reasoningEffort: strOr(cur.reasoningEffort) }
-      : undefined,
-    routable: value.routable === true,
-    groups: parseCatalogGroups(value.groups),
-  };
-}
-
-/** 模型目录分组（ModelProviderGroup 的宽容读取面，llm.models / session.models 共用）。 */
+/** 模型目录分组（ModelProviderGroup 的宽容读取面）。 */
 export interface DshCatalogGroup {
   id: string;
   name: string;
@@ -568,10 +623,14 @@ export interface DshCatalogGroup {
   }>;
 }
 
+/** session/modelCatalog 响应值（ModelCatalog：groups + default + failures 局部失败不拖垮成功分组）。 */
+export function parseModelCatalog(value: unknown): { groups: DshCatalogGroup[]; defaultSelection?: DshModelSelection } {
+  if (!isObj(value)) return { groups: [] };
+  return { groups: parseCatalogGroups(value.groups), defaultSelection: parseSelectionValue(value.default) };
+}
+
 /** ModelProviderGroup[] 宽容解析（efforts 取 adapter 实报的 reasoning.efforts[].id）。 */
 export function parseCatalogGroups(value: unknown): DshCatalogGroup[] {
-  // rc8 实测形态：value = {groups:[...], failures:[...]} 信封（failures 局部失败
-  // 不拖垮成功分组，调用侧按 error 摘要感知）；裸数组形态宽容兼容（防漂移）。
   const list = Array.isArray(value) ? value : isObj(value) && Array.isArray(value.groups) ? value.groups : undefined;
   if (!list) return [];
   const out: DshCatalogGroup[] = [];
@@ -601,7 +660,17 @@ export function parseCatalogGroups(value: unknown): DshCatalogGroup[] {
   return out;
 }
 
-/** commands/execute 响应值（CommandExecution | undefined）宽容解析。 */
+function parseSelectionValue(value: unknown): DshModelSelection | undefined {
+  if (!isObj(value)) return undefined;
+  const provider = strOr(value.provider);
+  const model = strOr(value.model);
+  return provider && model ? { provider, model, reasoningEffort: strOr(value.reasoningEffort) } : undefined;
+}
+
+/**
+ * commands/execute 响应值（CommandExecution = {commandId, result}）宽容解析。
+ * 未知名/非命令行 = ok:true 且无 value → matched:false。
+ */
 export function parseCommandExecution(value: unknown): { matched: boolean; ok: boolean; text?: string } {
   if (!isObj(value)) return { matched: false, ok: false };
   const result = isObj(value.result) ? value.result : undefined;
@@ -655,24 +724,20 @@ export type DshRpcCall =
   | { ok: false; transport: string };
 
 export const DSH_API_PREFIX = '/api/';
-export const DSH_RESPOND_PATH = '/api/respond';
-export const DSH_MUX_PATH = '/api/events.mux';
-export const DSH_HOST_EVENTS_PATH = '/api/events.host';
 
 /**
- * 一次 unary RPC（调用方自带信封 — 需要预知 rpcId 的场景，如 steer 确认）：
- * POST <origin>/api/<envelope.method>。信任栅栏（Host 头 loopback +
- * Content-Type: application/json）由直连 127.0.0.1 与固定 JSON 头天然满足；
- * 无认证。响应非 server-response 形（含 404/415 等载体错误的纯文本体）归一
- * 为 transport 失败。
+ * 一次 unary RPC：POST <origin>/api/<endpoint>。认证 Cookie 与信任栅栏
+ * （Host 头 loopback + 无 Origin）由 conn.cookie 与直连 127.0.0.1 天然满足；
+ * Content-Type 恒 application/json。响应非 server-response 形（含 401/404/415
+ * 等载体错误的纯文本体）归一为 transport 失败。
  */
-export async function dshRpcEnvelope(origin: string, envelope: DshClientRequest, timeoutMs = 15_000): Promise<DshRpcCall> {
+export async function dshRpc(conn: DshConnection, endpoint: string, args: Record<string, unknown>, timeoutMs = 15_000): Promise<DshRpcCall> {
   let res: Response;
   try {
-    res = await fetch(`${origin}${DSH_API_PREFIX}${envelope.method}`, {
+    res = await fetch(`${conn.origin}${DSH_API_PREFIX}${endpoint}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(envelope),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', Cookie: conn.cookie },
+      body: JSON.stringify(buildClientRequest(endpoint, args)),
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (err) {
@@ -686,32 +751,26 @@ export async function dshRpcEnvelope(origin: string, envelope: DshClientRequest,
   return { ok: true, value: parsed.value };
 }
 
-/** 一次 unary RPC：自建信封（rpcId 内部铸造）后走 dshRpcEnvelope。 */
-export function dshRpc(origin: string, method: string, payload: unknown, timeoutMs = 15_000): Promise<DshRpcCall> {
-  return dshRpcEnvelope(origin, buildClientRequest(method, payload), timeoutMs);
-}
-
-/** POST /api/respond（client-response 信封），返回 RpcReceipt；载体失败归一 transport。 */
-export async function dshRespond(origin: string, message: DshClientResponse, timeoutMs = 15_000): Promise<{ accepted: boolean; reason?: string; transport?: string }> {
+/**
+ * 启动 token 换认证 Cookie：GET /?token=<t>（redirect:manual）→ 303 +
+ * Set-Cookie dsh-auth-*。返回 `name=value` 首段；任何一步不符返回 null
+ * （调用方按协议漂移报错）。
+ */
+export async function exchangeAuthToken(origin: string, token: string, timeoutMs = 10_000): Promise<string | null> {
   let res: Response;
   try {
-    res = await fetch(`${origin}${DSH_RESPOND_PATH}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(message),
+    res = await fetch(`${origin}/?token=${encodeURIComponent(token)}`, {
+      method: 'GET',
+      redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),
     });
-  } catch (err) {
-    return { accepted: false, transport: err instanceof Error ? err.message : String(err) };
+  } catch {
+    return null;
   }
-  const text = await res.text().catch(() => '');
-  if (!res.ok) return { accepted: false, transport: `HTTP ${res.status}` };
-  return parseRpcReceipt(text) ?? { accepted: false, transport: 'non-receipt response' };
-}
-
-/** host.describe 探测（外部实例发现 / 托管实例就绪轮询共用）。 */
-export async function probeHostDescribe(origin: string, timeoutMs = 2_000): Promise<{ version?: string; cwd?: string; provider?: string; model?: string } | null> {
-  const call = await dshRpc(origin, 'host.describe', {}, timeoutMs);
-  if (!call.ok) return null;
-  return parseHostDescribe(call.value);
+  if (res.status !== 303) return null;
+  for (const header of res.headers.getSetCookie()) {
+    const m = /^(dsh-auth-[^=]+=[^;]+)/.exec(header);
+    if (m) return m[1]!;
+  }
+  return null;
 }

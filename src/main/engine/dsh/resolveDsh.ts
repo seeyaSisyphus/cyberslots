@@ -5,7 +5,7 @@
  *   1. settings 覆盖的 cliPath（显式 dsh CLI 路径，existsSync 直用）；
  *   2. 本机源码树 sourceDir（<dir>/apps/cli/src/bin.ts 存在 →
  *      `node --import tsx/esm <bin.ts>` 形态，node = 系统 Node（resolveSystemNode：
- *      DSH_NODE > PATH > 常见安装位；rc8 engines 要求 ^22.19 || >=24，Electron
+ *      DSH_NODE > PATH > 常见安装位；engines 要求 ^22.19 || >=24，Electron
  *      自带 Node 20.x 跑不起来，仅作找不到系统 Node 时的回退），spawn 前过
  *      assertDshNodeRuntime 版本闸口；cwd 钉在 sourceDir 让 tsx 依赖解析命中
  *      源码树的 node_modules）；
@@ -13,6 +13,12 @@
  *
  * 永不写 DSH_HOME；snapshot 的 home 字段仅展示（env DSH_HOME > ~/.dsh）。
  * 源码树形态只在显式配置 sourceDir 时启用（开发期），不做任何隐式猜测。
+ *
+ * 协议版本闸口：0.1.2-alpha.1 重构了 web 协议全部 wire 面（apiproxy 移除 →
+ * 斜杠端点 + {args} 载荷 + 强制 Cookie 认证 + /api/remote.mux 单 WS 复用），
+ * 旧版 server（≤0.1.1）对本程序的一切调用只会 404/401 —— 启动前按探测到的
+ * 版本号提前拒绝（assertDshProtocolVersion；版本未知不证否，放行后由协议
+ * 调用自然失败）。
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -45,10 +51,71 @@ export interface DshLaunchSpec {
   requiresNodeCheck?: boolean;
 }
 
-// dsh rc8 源码树形态跑在系统 Node 上（engines: ^22.19 || >=24）——Electron 自带
+// dsh 源码树形态跑在系统 Node 上（engines: ^22.19 || >=24）——Electron 自带
 // Node（20.x）缺 createZstdDecompress / stripTypeScriptTypes，boot 直接崩。
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 19;
+
+/** 协议版本下限：0.1.2-alpha.1 起的新 wire 面（斜杠端点/{args}/认证/remote.mux）。 */
+export const MIN_DSH_VERSION = '0.1.2-alpha.1';
+
+/** 简易 semver 比较（含 prerelease 点段逐段数值/字典序）；a<b 返回负数。 */
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string): number[] & { pre?: string[] } => {
+    const m = v.match(/^(\d+)\.(\d+)\.(\d+)(?:-([\w.]+))?/);
+    const out = [Number(m?.[1] ?? 0), Number(m?.[2] ?? 0), Number(m?.[3] ?? 0)] as number[] & { pre?: string[] };
+    if (m?.[4]) out.pre = m[4].split('.');
+    return out;
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i]! - pb[i]!;
+  }
+  // 同主版本：无 prerelease > 有 prerelease；都有则逐段比（数值段按数值）。
+  if (!pa.pre && !pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  for (let i = 0; i < Math.max(pa.pre.length, pb.pre.length); i++) {
+    const sa = pa.pre[i];
+    const sb = pb.pre[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const na = Number(sa);
+    const nb = Number(sb);
+    if (!Number.isNaN(na) && !Number.isNaN(nb)) {
+      if (na !== nb) return na - nb;
+    } else if (sa !== sb) return sa < sb ? -1 : 1;
+  }
+  return 0;
+}
+
+/** 版本是否满足新协议下限。 */
+export function isDshProtocolCompatible(version: string): boolean {
+  return compareSemver(version, MIN_DSH_VERSION) >= 0;
+}
+
+/**
+ * 协议版本闸口（spawn 前调用）：探测到的版本低于下限抛可读错误；
+ * 探测失败（版本未知）不证否 —— 放行后由协议调用自然失败。
+ */
+export async function assertDshProtocolVersion(input: DshResolveInput): Promise<void> {
+  const version = await probeVersionAsync(input);
+  if (!version || isDshProtocolCompatible(version)) return;
+  // 来源标签与 resolveDshLaunch 同优先级（显式 CLI > 源码树 > PATH），
+  // 报错里点名旧版本来自哪里、修哪里（PATH 上的旧全局安装是最常见的坑）。
+  const cli = input.cliPath?.trim();
+  const src = input.sourceDir?.trim();
+  const from = cli && existsSync(cli)
+    ? cli
+    : src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))
+      ? L(`源码目录 ${src}`, `source dir ${src}`)
+      : 'PATH';
+  throw new Error(L(
+    `dsh 版本 ${version} 过旧（来源：${from}）：0.1.2-alpha.1 起 web 协议重构（认证/端点全变）。请升级该 dsh，或在设置页把「CLI 路径 / 源码目录」指向 ≥${MIN_DSH_VERSION} 的安装`,
+    `dsh ${version} is too old (from: ${from}): the web protocol was rebuilt in 0.1.2-alpha.1 (auth/endpoints changed). Upgrade it, or point Settings → CLI path / source dir at a ≥${MIN_DSH_VERSION} install`,
+  ));
+}
 
 let cachedNode: string | null | undefined; // undefined = 未扫描；null = 未找到
 
