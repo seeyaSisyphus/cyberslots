@@ -46,6 +46,7 @@
 | `attachmentStore.ts` | 手机图片附件落盘（`userData/remote-attachments/<sessionId>/<uuid>.<ext>`） |
 | `fsBrowse.ts` | `fs.browse` 远程目录浏览（只读、只列子目录；Windows 枚举盘符） |
 | `deviceTransfer.ts` | 已配对设备到另一个浏览器上下文的迁移票（10 分钟一次性 sha256 兑换） |
+| `webPushService.ts` | Web Push 系统级离线通知（VAPID 与 safeStorage 加密；Chrome FCM / iOS APNs 直连；订阅列表与脱敏管理，见 [04-94](04-94-web-push-mobile-notifications-and-device-manager.md)） |
 | `remoteIpc.ts` | 渲染层 IPC 桥（设置页 push、状态查询） |
 | `index.ts` | 组装入口（`initRemoteService` + `registerRemoteIpc`） |
 
@@ -211,5 +212,95 @@
 - `src/main/remote/rpcHandler.ts`（`generateTitle` / `DirectUsageRecorder` 导入 + `deps.directUsage?` 注入 + `autoTitleRemote` 私有方法 + `sessionSend` 入口调一次）
 - `src/main/remote/remoteService.ts`（`RemoteServiceDeps.directUsage?: DirectUsageRecorder` + 透传给 `RpcHandler` 构造）
 - `src/main/index.ts`（`initRemoteService({ ..., directUsage })` 启动期注入）
+
+## 15. 手机端思考深度（Effort）切换与 Runtime 状态投影 SSOT 收口（2026-08-29）
+
+**问题**：用户在手机端点击思考深度选择器（`EffortSlider` / `EffortPicker`）切换思考档位（如 `low` / `medium` / `high` / `max` 等）时，滑条界面未发生视觉变动，出现「点击无反应」的现象。
+
+**根因分析**：
+
+1. 手机端切换思考深度触发 RPC `session.setEffort`，桌面端主进程已成功将用户选择写入 `meta.effort`（`SessionManager.setEffort`）并持久化；
+2. 桌面端向手机端投影会话运行态视图（`RemoteService.buildRuntimeView(meta)`）时，优先读取的是内存缓存 `c.thinking` 或快照 `snap.thinking` 中的 `current` 字段；
+3. 由于未在 `setEffort` 时同步向内存缓存刷入新值，导致 `buildRuntimeView()` 始终返回旧的 `thinking.current`；无论手机端接收 `session.runtime` 推送还是重新发起 `session.getRuntime`，拿到的当前档位均未更新，造成滑条无法联动。
+
+属「远程会话 Runtime 状态投影只按事件/快照缓存优先规划、漏掉了『会话元数据显式 meta.effort 属于用户意图 SSOT、必须在投影时覆盖缓存旧值』」的功能设计遗漏与状态同步收口。
+
+**落地细节（`src/main/remote/remoteService.ts`）**：
+
+- **显式 `meta.effort` 优先覆盖**：在 `RemoteService.buildRuntimeView` 获取 `thinking` 视图后，增加对 `meta.effort` 的有效性校验与覆盖：
+  ```ts
+  if (thinking) {
+    // 显式思考深度覆盖：meta.effort 是用户主动指定的 SSOT，必须优先覆盖缓存/快照中
+    // 的旧 current（若在当前可用档位内），防手机端调用 setEffort 后视图仍返回旧值。
+    const explicit = meta.effort;
+    if (explicit && thinking.available.includes(explicit)) {
+      thinking = { ...thinking, current: explicit };
+    }
+  }
+  ```
+- **全链路闭环生效**：手机端通过 `session.setEffort` 修改思考深度、模型切换水合、打开会话初次 `session.getRuntime` 以及断线重连拉取快照，均能立即获得与 `meta.effort` 一致的确定视图；
+- **值域安全保护**：严格校验 `thinking.available.includes(explicit)`，当切到不支持思考或档位值域不匹配的模型时平滑回落，避免非法状态下发。
+
+**验证**：
+
+- `npm run typecheck`（node + web）双配置通过；
+- `npx vitest run src/main/remote/remoteService.multiConn.test.ts` 2 例测试全部 PASS；
+- 手机端测试套件 `npx vitest run mobile` 16 个测试套件（67 个用例）全部 PASS。
+
+**改动文件**：
+
+- `src/main/remote/remoteService.ts`（`buildRuntimeView` 增加 `meta.effort` SSOT 覆盖逻辑与防同类缺陷注释）
+
+## 16. 手机端设置页分类导航体系与引擎默认配置（2026-08-29）
+
+**问题**：手机端设置页随着功能演进变成超长一页式列表，查找不便；且手机端缺少桌面端各引擎新建会话默认模型（`modelId`）与默认思考深度（`effort`）的配置入口与数据目录支持。
+
+**根因与设计**：属「移动端设置页只按初版扁平列表规划、漏掉了『分类 Tab 换行导航架构 + 引擎默认模型与思考深度跨端同构配置』」的功能设计补齐与跨端能力同构。
+
+**落地细节**：
+- **桌面端 RPC `engine.settingsCatalog`**（`src/main/remote/rpcHandler.ts` / `remoteService.ts` / `src/main/index.ts`）：聚合各引擎可用模型列表与每个模型支持的思考深度档位（`efforts: string[]`），注入 `OpencodeServerHost` 与 `DshCatalogService` 保持动态同步；
+- **协议与安全持久化**（`src/shared/remote.ts` / `mobile/src/rpc/protocol.ts` / `src/main/remote/settingsProjection.ts`）：`PublicSettings` / `PublicSettingsPatch` 补充 `engineDefaults` 投影，`settings.update` 做白名单过滤与深层合并，手机端本地 patch 与 store 乐观更新实现按引擎深层合并防覆盖；
+- **7 大分类导航栏**（`mobile/src/pages/SettingsPage.tsx`）：通用 / 权限 / 上下文 / 引擎 / 通知 / 工具 / 设备 换行布局无横向滚动条，按需切换区块；
+- **引擎默认卡片**（`mobile/src/pages/SettingsPage.tsx`）：Segmented 切换引擎，下拉选择默认模型（含跟随默认），动态展开默认思考深度选择器并持久化。
+
+详见独立模块文档 [04-96-mobile-settings-categories-and-engine-defaults.md](04-96-mobile-settings-categories-and-engine-defaults.md)。
+
+## 17. 手机端 PWA 独立快捷方式杀后台持久化保障 · localStorage + IndexedDB + Secure Cookie 三层架构与存储诊断（2026-08-29）
+
+**问题**：用户在 Android 手机上将 CyberSlots 移动端 PWA「添加到主屏幕」作为独立应用运行。浏览器页签中直接 F5 刷新不会丢失连接，但在独立桌面快捷方式中，一旦划掉后台（杀后台进程）或系统回收进程后重新打开，经常掉回配对页（`PairPage`），提示需要重新扫码连接，即使输入设备迁移码再次进入，杀后台后仍然重现。
+
+**根因分析**：
+
+1. **移动 OS 沙箱与独立 PWA 激进清理**：Android 等移动操作系统及 Chromium PWA 独立运行时容器，在用户手动划掉多任务卡片（杀后台）或触发低内存杀进程（OOM Killer）时，会激进地清理该独立沙箱域内的 Web Storage（`localStorage`）与 `IndexedDB` 数据库；
+2. **双层存储未能抵御进程级回收**：移动端原采用 `localStorage + IndexedDB` 双写机制（`dualStorage`）；当两层存储被系统整库移除后，本地持有的 `deviceToken`、`deviceId`、`relayUrl` 等核心认证凭据完全丢失；
+3. **系统网络 Cookie 具备更强持久性**：同源 Cookie（声明 `SameSite=Strict` 与一年长有效期 `Max-Age`）属于系统网络协议栈凭据，在应用沙箱清空 Web Storage 时仍然大概率得到保留；系统此前缺乏基于 Cookie 的降级兜底与双向水合能力。
+
+**黄金判据**：属「移动端远程控制 PWA 凭据持久化设计只规划了 Web Storage 双写、未规划安全 Cookie 降级兜底与机型杀后台恢复」的**功能设计遗漏与稳定性补齐**。
+
+**落地细节**：
+
+1. **`localStorage + IndexedDB + Secure Cookie` 三层持久化架构**（`mobile/src/store/storage.ts`）：
+   - **安全子集提取（`cookieSubset`）**：针对浏览器单 Cookie 4KB 大小限制，严格仅提取认证核心字段（`relayUrl`、`hostId`、`deviceToken`、`deviceId`、`deviceName` 与 `version`），将 `queues`（发送队列）与 `drafts`（未发草稿）等易膨胀数据剥离，杜绝超限截断；
+   - **三级降级读取与双向水合（`dualStorage.getItem`）**：
+     - ① 优先从 `localStorage` 同步读取；
+     - ② 若缺失，异步查询 `IndexedDB`，命中后回填 `localStorage` 并返回；
+     - ③ 若两层皆无，调用 `readCookie()` 解析 `cyberlots_remote_v1` Cookie，命中后立即自动双向回填至 `localStorage` 与 `IndexedDB`；
+   - **Cookie 写入与注销（`writeCookie`）**：认证成功时写入 `SameSite=Strict; Max-Age=31536000${isSecure ? '; Secure' : ''}`；注销或清除凭据时通过 `Max-Age=0` 彻底抹除。
+2. **欢迎与配对页实时存储状态诊断行**（`mobile/src/pages/PairPage.tsx`）：
+   - 在配对页底部构建时间后追加动态探针诊断：`构建 ... · 存储 L:有/无 · C:有/无 · I:有/无`；
+   - 页面初始化时挂载并发探针检测 `localStorage`、`document.cookie` 与 `indexedDB.open('cyberlots-remote')` 三层存留状态，方便排查不同厂商机型的系统级清理行为。
+3. **服务器 HTTPS 泛域名与安全 Cookie 协议适配**（中继 `Caddyfile`）：
+   - 部署 sslip.io 免费泛域名自动证书与 HTTPS，配置严格的静态资源缓存控制与 WebSocket 反向代理，为移动端提供符合 RFC 6265 的安全 Cookie 运行环境。
+
+**验证**：
+
+- **Playwright 模拟断言**：运行 `probes/cookie-smoke.mjs`，模拟移动端环境在「只清空 localStorage 后重载」与「同时清空 localStorage + 删除 IndexedDB 数据库后重载」两类场景下，均成功从 Cookie 恢复 `deviceToken` 并自动完成免密认证（`hash: #home, local: true`）；
+- **真机杀后台实测**：真实 Android 10 Chrome 桌面快捷方式在多次杀后台重启后，主进程日志验证：`client connected` → `auth ok deviceId=... invite=false` 自动免密认证通过，无需重复扫码。
+
+**改动文件**：
+
+- `mobile/src/store/storage.ts`（引入 `cookieSubset`、`readCookie`、`writeCookie` 以及 `dualStorage` 三层读取与写入回填链路）
+- `mobile/src/pages/PairPage.tsx`（追加 `storageInfo` 存储三层状态探针诊断行）
+- `docs/远程控制交接.md`（更新第 12 条：Secure Cookie 三层持久化说明）
 
 > [← 返回总览](../index.md)

@@ -1,0 +1,95 @@
+# 4.99 手机端会话累计用量与费用详情抽屉（标题菜单入口 · Hero 概览看板 · 2×2 指标宫格 · 多模型细分 · 桌面 SSOT 计费 RPC 通道）
+
+> 2026-08-29 落地 · 手机端（Mobile PWA）对话级用量与费用详情抽屉体系：在会话标题操作弹窗中新增「📊 本对话累计用量」入口，点击后平滑展开底部抽屉（`SessionUsageSheet`），提供会话预估费用大字看板（支持 USD/CNY 汇率折算与错峰折算）、总 Token 消耗与上下行/缓存色带、2×2 核心指标（请求次数、缓存命中率、LLM 纯模型耗时、工具耗时）、按模型细分明细列表、以及中断/回退台账兜底合并。功能设计补齐与跨端能力同构（与桌面端 §4.16 `SessionUsageChip` 同源）。
+
+## 背景与根因
+
+用户在手机端使用 CyberSlots 进行远程会话时提请：
+「手机端可以把对话费用统计的小卡移入标题点击后弹出栏里做个入口？点击后弹出？说说你的设计」。
+
+### 根因与选型分析
+
+1. **窄屏顶栏空间约束**：手机端顶栏横向宽度（360~430px）已被返回键、状态徽章、标题文本与右侧执行态 Spinner 胶囊占满；若像桌面端那样在顶栏强塞常驻数字 chip，会严重挤压标题导致文字截断；
+2. **符合认知心智模型**：用户点击会话标题的操作菜单（`titleMenu`）的心智就是管理与查看当前对话的主体属性（重命名、工作区、变更清单），将「本对话消耗与账单」作为会话属性收纳进标题菜单，交互自然舒展；
+3. **多层级用量分层**：
+   - 单回合即时消耗：消息流末尾的 `TurnStats`（单次 Token 与耗时）；
+   - 上下文占用：输入框右侧的 `ContextRing`（当前窗口防爆仓）；
+   - 全会话累计复盘：标题菜单内唤出 `SessionUsageSheet`，按需查看。
+
+属「手机端会话级累计 Token 与费用统计此前仅桌面端顶栏有入口、移动端缺失全会话消耗聚合与明细抽屉」的功能设计补齐与跨端能力同构。
+
+---
+
+## 落地细节
+
+### ① 主进程远程 RPC 计费接口 `session.usageCost`
+
+- **文件**：`src/main/remote/rpcHandler.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`
+- **逻辑**：在远程 RPC 路由中新增 `session.usageCost` 方法，直接复用桌面端 `SessionManager.sessionUsageCost(sessionId)` 权威实现（SSOT）：
+  - 自动根据当前生效费率表（含高峰/错峰分段计费、CNY 汇率折算）计算总费用 `costUsd` 与是否有未命中费率模型 `costPartial`；
+  - 按模型聚合输出各模型的 Token 消耗与分摊费用 `byModel: SessionModelCost[]`；
+  - 自动合并中断/回退回合的检查点台账 `ledger: { calls, input, output, cached }`，确保与桌面用量统计完全对齐。
+
+### ② 标题菜单入口与系统返回键拦截
+
+- **文件**：`mobile/src/pages/SessionPage.tsx`
+- **交互**：
+  - 会话标题点击后弹出的操作菜单（`titleMenu`）中，新增「📊 本对话累计用量」选项（与工作区调整并列，保持纯左对齐单行排版）；
+  - 点击后关闭标题菜单，平滑升起底部抽屉 `SessionUsageSheet`；
+  - 接入 `useBackIntercept(showUsageSheet, () => setShowUsageSheet(false), { modal: 'session-usage' })`，用户点击 Android 物理返回键或手势返回时仅关闭抽屉，不退出对话。
+
+### ③ 移动端用量抽屉组件 `SessionUsageSheet`
+
+- **文件**：`mobile/src/components/SessionUsageSheet.tsx`
+- **结构与视觉**：
+  1. **顶部拖拽手柄与标题行**：带关闭 `✕` 按钮与 `📊 本对话累计用量` 标题；
+  2. **Hero 概览双卡**：
+     - **预估费用**：大字香槟金色金额展示（跟随设置切换 USD / CNY 汇率换算与错峰折算；如存在未命中费率模型自动标注 `≥`），下方提供「按官方 pay-as-you-go 费率折算」说明；
+     - **总 Token 消耗**：大字展示总 Token（带大数短格式如 `128.5k`），下方展示 `↑上行 · ↓下行` 紧凑标签；
+  3. **Token 构成色带**：三段式渐变进度条直观展示「实际上行（Fresh Input）」、「缓存命中（Cached Tokens）」和「模型下行（Output Tokens）」；
+  4. **2×2 核心指标宫格**：
+     - 🔄 **请求次数**：展示 API 请求总数与对话轮次（Turns）；
+     - ⚡ **缓存命中**：展示缓存命中率百分比与节省 Token 量；
+     - ⏱️ **LLM 耗时**：展示纯模型推理耗时与总墙钟时间对比；
+     - 🛠️ **工具调用**：展示工具调用总次数与工具耗时；
+  5. **按模型细分明细列表**：多模型切换或子代理并发场景下，分行展示各模型的调用量、实际上行/缓存/下行细分与分摊账单；
+  6. **台账兜底与空状态**：
+     - 若包含中断/回退台账，自动并入合计并标注「已包含中断/台账兜底消耗」；
+     - 空会话或无消耗数据时展示轻量占位与引导说明。
+
+### ④ 多语言支持与单元测试
+
+- **文件**：`mobile/src/i18n/zh.ts` / `mobile/src/i18n/en.ts` / `mobile/src/i18n/types.ts` / `mobile/src/components/SessionUsageSheet.test.tsx`
+- **内容**：补充 `sessUsageTitle`、`sessUsageCost`、`sessUsageTokens`、`sessUsageRequests`、`sessUsageCacheRate` 等多语言键值；编写完整单元测试覆盖数据汇总、指标计算、多模型明细渲染与空状态。
+
+---
+
+## 验证
+
+1. **构建与类型检查**：
+   - 移动端编译 `npm --prefix mobile run build`（包含 `tsc --noEmit -p tsconfig.json` 与 Vite production build）零错误通过；
+   - 根项目 `npm run typecheck`（node + web 双配置）零错误通过。
+2. **测试套件运行**：
+   - 专属单测 `npx vitest run mobile/src/components/SessionUsageSheet.test.tsx` 2 个用例全部 PASS；
+   - 全局 `npm test` 126 个测试文件（1234 个测试）全绿通过。
+3. **交互实测**：
+   - 手机端会话页点击标题打开菜单，点击「📊 本对话累计用量」，底部抽屉优雅滑入；
+   - 费用、Token 构成、2×2 指标与多模型分摊正确展示；
+   - 点击遮罩或 Android 返回键抽屉平滑滑出关闭。
+
+---
+
+## 改动文件
+
+- `src/main/remote/rpcHandler.ts`（新增 `session.usageCost` 远程 RPC 路由与处理方法）
+- `mobile/src/rpc/protocol.ts`（补充 `SessionUsageCost` 与 `SessionModelCost` 接口定义）
+- `mobile/src/i18n/types.ts` / `zh.ts` / `en.ts`（补充会话用量与费用多语言文案）
+- `mobile/src/components/SessionUsageSheet.tsx`（新建手机端会话用量与费用详情抽屉组件）
+- `mobile/src/components/SessionUsageSheet.test.tsx`（新建抽屉组件专属单元测试）
+- `mobile/src/pages/SessionPage.tsx`（标题菜单中接入用量入口、挂载抽屉与返回拦截）
+- `docs/features/04-features/README.md`（更新模块总表）
+- `docs/features/04-features/04-99-mobile-session-usage-sheet.md`（本模块功能详解文档）
+- `docs/features/index.md`（总指引顶部追加条目并更新最后更新行）
+- `docs/features/00-changelog.md`（变更记录顶部追加平行条目并更新最后更新行）
+
+> [← 返回总览](../index.md)

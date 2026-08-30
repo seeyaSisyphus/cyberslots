@@ -1,6 +1,4 @@
-# 四、已实现功能清单（逐点，全部实测通过）
-
-本章 83 个功能模块已按模块拆分为独立文件：
+本章 109 个功能模块（编号至 4.116）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -80,13 +78,37 @@
 | 4.81 手机端首页品牌化与拉霸动效 · 首屏占位态 · 会话转场平滑化 · 状态徽章对齐 | [04-81-mobile-home-branding-and-state-parity.md](04-81-mobile-home-branding-and-state-parity.md) |
 | 4.82 手机端图片灯箱 · 首页驾驶舱同构 · 审批所属任务 · 已连接延迟 | [04-82-mobile-lightbox-dashboard-approval-latency.md](04-82-mobile-lightbox-dashboard-approval-latency.md) |
 | 4.83 手机端弹层系统输入法避让（resizes-content 视口声明 + useKeyboardInset 双层互补补偿） | [04-83-mobile-modal-keyboard-avoidance.md](04-83-mobile-modal-keyboard-avoidance.md) |
-| 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 会话标题栏边框与 Chromium Hairline 消线收口 | [04-84-mobile-pwa-statusbar-theme-and-header-polish.md](04-84-mobile-pwa-statusbar-theme-and-header-polish.md) |
+| 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 路由级状态栏动态色彩同步 · 会话标题栏边框与 Chromium Hairline 消线收口 | [04-84-mobile-pwa-statusbar-theme-and-header-polish.md](04-84-mobile-pwa-statusbar-theme-and-header-polish.md) |
 | 4.85 跨端排队队列双向权威快照推送与实时对账 · 桌面队列 SSOT · steering 引导瞬态同构 | [04-85-mobile-queue-snapshot-sync.md](04-85-mobile-queue-snapshot-sync.md) |
 | 4.86 手机端斜线命令补全 · 跨引擎推送命令主进程缓存与生命周期同步 · 桌面 SlashMenu 同构 | [04-86-mobile-slash-commands.md](04-86-mobile-slash-commands.md) |
 | 4.87 手机端 Plan 模式交互降噪与防误触 · 控件行纯图标化 · 顶栏减负 · 气泡释义与退出按钮 | [04-87-mobile-plan-mode-ux.md](04-87-mobile-plan-mode-ux.md) |
 | 4.88 手机端 sidechat（分支对话）支持 · 独立只读分支 · 跨端协议通道 · 全屏覆层与参数独立配置 | [04-88-mobile-sidechat.md](04-88-mobile-sidechat.md) |
 | 4.89 手机端渐进式加载滚动跳拽消除 · 用户意图即时解守卫 · 异步图片等高骨架网格 | [04-89-mobile-progressive-load-smoothness-and-img-skeleton.md](04-89-mobile-progressive-load-smoothness-and-img-skeleton.md) |
 | 4.90 手机端用量统计模型聚合多列排序 · 右上角排序按钮 · 本地持久化与恢复 | [04-90-mobile-usage-model-sort.md](04-90-mobile-usage-model-sort.md) |
-
-> [← 返回总览](../index.md)
+| 4.91 手机端会话操作弹窗精简与排版对齐（去重复标题 · 图标左右对称间距 · 顺序与文案精炼重排） | [04-91-mobile-session-title-menu-polish.md](04-91-mobile-session-title-menu-polish.md) |
+| 4.92 手机端消息流与输入框 12px 呼吸间距收口（消息滚动区 pb-3 + 输入框 pt-1 · 消除输出中与回合统计栏紧贴局促感） | [04-92-mobile-session-composer-breathing-space.md](04-92-mobile-session-composer-breathing-space.md) |
+| 4.93 实时语音识别（STT）服务 · 腾讯云 ASR 独占 WebSocket 预签名直连 · 协议时序契约修正 · 移动端 16kHz PCM 实时流式转写与浮层声浪交互重构 | [04-93-voice-stt-tencent-vertex.md](04-93-voice-stt-tencent-vertex.md) |
+| 4.94 Web Push 手机系统通知与双端推送订阅设备管理 | [04-94-web-push-mobile-notifications-and-device-manager.md](04-94-web-push-mobile-notifications-and-device-manager.md) |
+| 4.95 手机端定时任务全生命周期管理 · 会话绑定与分流 · CronBuilder 可视化构建 · 附件上传落地 · 对话页双入口 | [04-95-mobile-cron.md](04-95-mobile-cron.md) |
+| 4.96 手机端设置页分类导航体系与引擎默认配置（模型与思考深度 · 跨端同构与全链路持久化） | [04-96-mobile-settings-categories-and-engine-defaults.md](04-96-mobile-settings-categories-and-engine-defaults.md) |
+| 4.97 手机端会话多阶段状态指示与流尾 Working 分层收口（发送/排队在途精确分流 + tailLoaded 门控互斥 + 引擎启动态流尾免重复展示 + 切会话状态重置） | [04-97-mobile-session-multistage-state-indicator.md](04-97-mobile-session-multistage-state-indicator.md) |
+| 4.98 跨端极简轻量滚动条体系（纤细尺寸 · 半透明低对比度 · 双轨 CSS 规范 · 静默模式适配） | [04-98-subtle-scrollbars-parity.md](04-98-subtle-scrollbars-parity.md) |
+| 4.99 手机端会话累计用量与费用详情抽屉（标题菜单入口 · Hero 概览看板 · 2×2 指标宫格 · 多模型细分 · 桌面 SSOT 计费 RPC 通道） | [04-99-mobile-session-usage-sheet.md](04-99-mobile-session-usage-sheet.md) |
+| 4.100 手机端 Composer 控件行单行自适应收口与已连接延迟指示器三色分级 | [04-100-mobile-composer-singleline-and-latency-grading.md](04-100-mobile-composer-singleline-and-latency-grading.md) |
+| 4.101 手机端国际化体系与现代纯白界面系统（双端语言与主题联动 · 设置页内嵌选项分段 i18n · PWA 状态栏消线 · 品牌 Logo 极简化收口） | [04-101-mobile-i18n-and-light-theme.md](04-101-mobile-i18n-and-light-theme.md) |
+| 4.102 手机端历史用户消息图片缩略图懒加载与全屏 Lightbox 放大预览（桌面 RPC session.getUserImages · 会话级内存缓存 · 消除仅显示“📷 N张图片”无缩略图缺陷） | [04-102-mobile-historical-user-image-preview.md](04-102-mobile-historical-user-image-preview.md) |
+| 4.103 手机端 PWA 桌面图标去渐变锐化 · 启动屏上下消线 · 纯净无色块苹果风品牌视觉重塑（Manifest Maskable 规范绑定 · 启动图 Any Icon 纯透明 SDF AA 渲染 · PairPage 原生苹果风排版） | [04-103-mobile-pwa-apple-style-icons-and-splash.md](04-103-mobile-pwa-apple-style-icons-and-splash.md) |
+| 4.104 跨端通知中心与系统通知栏全链路已读同步与对账（源头已读 SSOT · question 精确绑定 requestId · 双端实时回显 · OS Web Push 自动销毁与离线对账） | [04-104-cross-platform-notification-read-sync-and-push-dismiss.md](04-104-cross-platform-notification-read-sync-and-push-dismiss.md) |
+| 4.105 手机端会话页输入框下方极微型延迟指示器 · 精简模式与空间压缩（双模态 ConnIndicator · 零行高 text-[9.5px] · CSS 徽标小圆点 · 上下垂直留白压缩至 14px） | [04-105-mobile-session-compact-latency-indicator.md](04-105-mobile-session-compact-latency-indicator.md) |
+| 4.106 移动端 Header/Footer 去线悬浮 · 滑动高亮胶囊动效 · Composer 幽灵标签与入队触感 | [04-106-mobile-header-footer-borderless-and-sliding-pill.md](04-106-mobile-header-footer-borderless-and-sliding-pill.md) |
+| 4.107 手机端新建会话即时渲染与排队直发性能优化（session.create 快照回传 · starting 启动态直发投递 · 排队乐观上屏与同源 ID 对账 · 附件并行写入） | [04-107-mobile-instant-session-creation-and-queue-dispatch-optimizations.md](04-107-mobile-instant-session-creation-and-queue-dispatch-optimizations.md) |
+| 4.108 手机端锁屏/后台回前台自动对账与连接恢复 · 可见同步胶囊与重试状态机 · 渐进式历史首屏与回前台协同 · 静默合流防滚动跳拽 | [04-108-mobile-foreground-sync-reconciliation.md](04-108-mobile-foreground-sync-reconciliation.md) |
+| 4.109 手机端不可见会话溯源与通知定位文案精确化（桌面 session.locate 轻量 RPC · 已归档/已删除/赛马/分支多状态精准区分 · 消除「不可在手机查看」与直达页误报「会话已删除」） | [04-109-mobile-session-locate-and-invisible-reasons.md](04-109-mobile-session-locate-and-invisible-reasons.md) |
+| 4.110 手机端首页品牌大标题常驻 · Logo 墨迹文字齐高 · Tab 切换拉霸动效联动（BrandMark 36px 放大 · 消除切 Tab 标题换字 · pullingNonce 驱动 3.2s 单次拉霸开奖与静止态平滑回归） | [04-110-mobile-home-header-logo-scale-and-tab-slot-pull.md](04-110-mobile-home-header-logo-scale-and-tab-slot-pull.md) |
+| 4.111 手机端多图发送全链路高可用 · 选图 Canvas 重采样压缩 · 动态超时扩容 · 本机队列 5s 自动重派防卡死 | [04-111-mobile-image-compression-and-queue-retry.md](04-111-mobile-image-compression-and-queue-retry.md) |
+| 4.112 手机端远程流式输出平滑度升级 · 正文 Drip 打字机与收尾无缝交接 · Thinking 默认折叠 · 跨端队列 Ack 真实回环确认 | [04-112-mobile-stream-drip-handover-and-queue-ack-loop.md](04-112-mobile-stream-drip-handover-and-queue-ack-loop.md) |
+| 4.113 手机端审批与计划评审全链路体验升级 · 流内等待行交互待办卡片化 · Plan 评审抽屉卡专属排版 · 消息流计划卡文末一键实施 · planImplemented 防重置灰与全端状态机同构 | [04-113-mobile-approval-plan-review-and-implementation-state.md](04-113-mobile-approval-plan-review-and-implementation-state.md) |
+| 4.114 移动端全量抽屉去硬线与去嵌套框重构 · 等待发送队列与输入框间距紧凑化 · doc/doc-and-commit 共性规范收敛 | [04-114-mobile-borderless-sheets-and-queue-layout-compact.md](04-114-mobile-borderless-sheets-and-queue-layout-compact.md) |
+| 4.115 会话锁定保护与置顶对话跨端对齐（锁定防误归档 · 主进程兜底与 4011 错误码 · 移动端 PinnedGroup 置顶区块 · 跨端 setPinned/setLocked 协议对齐 · 置顶文案统一） | [04-115-session-lock-and-pinned-parity.md](04-115-session-lock-and-pinned-parity.md) |
+| 4.116 子代理任务卡星环公转 Loading 与极简紧凑状态重塑（去 Delegating/Done · 双端星环轨道动效同构 · 彻底移除免审批标 · 宽标题防截断） | [04-116-subagent-card-orbit-loading-and-compact-states.md](04-116-subagent-card-orbit-loading-and-compact-states.md) |
 

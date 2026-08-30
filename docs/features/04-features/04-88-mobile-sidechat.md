@@ -66,7 +66,21 @@
 ### ④ 会话页顶栏入口与多语言（`mobile/src/pages/SessionPage.tsx` / `mobile/src/i18n/`）
 
 - **顶栏入口**：在会话页顶部标题栏新增 `GitFork` 图标按钮，点击即发起 `sidechat.open`，加载完成后平滑滑入 `SideChatOverlay`；
-- **国际化**：在 `types.ts`、`zh.ts`、`en.ts` 中补齐 `sidechatTitle` / `sidechatPlaceholder` / `sidechatEmpty` / `sidechatDelete` / `sidechatDeleteConfirm` / `sidechatTooltip` 等文案。
+- **国际化与术语统一**：在 `types.ts`、`zh.ts`、`en.ts` 中将展示文案统一收敛为 **`Sidechat`**（`sidechatTitle: 'Sidechat'`、`sidechatPlaceholder: '在 Sidechat 里提问（不影响主对话）'` 等），与桌面端保持一致的心智模型，避免物理左右或 Git 永久分支概念造成的语义歧义。
+
+### ⑤ 图片附件支持与公共图片服务抽离（2026-08-29 追加，`mobile/src/services/images.ts` / `mobile/src/components/SideChatOverlay.tsx` / `src/main/remote/rpcHandler.ts`）
+
+- **公共图片服务抽离**（`mobile/src/services/images.ts`）：
+  将图片附件的核心规则与工具函数从 `SessionPage.tsx` 抽离为公共服务模块：
+  - **常量与限制**：`MAX_IMAGES = 6`、`MAX_IMAGES_BASE64_TOTAL = 5MB`；
+  - **重采样压缩**：`addImageFiles` 对静态图（含 iOS HEIC 与 Android 空 MIME）统一经 Canvas 重采样为最长边 2048 的 JPEG（q0.9），保留动图 gif/webp 首选格式，产出内存 base64 与本地预览 object URL；
+  - **动态超时与历史缓存**：提供 `sendTimeoutMs` 依附件大小动态缩放发送超时时间；提供 `userImageCache` 模块级内存缓存（`cacheUserImages` / `getCachedUserImages`）供跨组件复用历史用户图片。
+- **SideChatOverlay 图片附件与历史图接入**：
+  - 底部控制栏左侧增加相册选图按钮（`addImage`）与隐藏 `file input`，选图后直接渲染预览缩略图条；
+  - 投递消息时内联 base64 附件，立即上屏带本机预览的乐观气泡，发送失败自动恢复待发图片与输入框文本；
+  - 消息流接入 `session.getUserImages` 批量懒加载与内存缓存，分支历史中的带图消息正常展示缩略图与点击全屏灯箱。
+- **服务端 RPC 守卫放行**（`src/main/remote/rpcHandler.ts`）：
+  将 `session.getUserImages` 的守卫函数由 `requireRemoteSession` 升级为 `requireRemoteSessionOrSidechat`，解决移动端重新打开 Sidechat 分支后拉取历史图片被 4004 拒绝的设计遗漏。
 
 ---
 
@@ -75,13 +89,15 @@
 | 文件 | 改动性质 | 关键变更 |
 |---|---|---|
 | `src/shared/sidechat.ts` | 新建模块 | 提取 `SIDECHAT_GUARD` 常量与 `sidechatNeedsGuard` 引擎判定 |
-| `src/renderer/src/components/SideChatPanel.tsx` | 依赖重构 | 改为从 `@shared/sidechat` 引用护栏常量，桌面端逻辑保持完全一致 |
+| `src/renderer/src/components/SideChatPanel.tsx` | 依赖重构/功能扩展 | 从 `@shared/sidechat` 引用护栏常量；接入 Mini Composer 图片附件选图/粘贴/缩略图/灯箱/草稿 |
+| `src/renderer/src/i18n.ts` | 国际化 | 补充桌面端 `addImage` 多语言键 |
 | `src/shared/remote.ts` | 协议扩展 | 新增 `isRemoteEventVisible` 判定与 `SidechatOpenResult` 类型 |
-| `src/main/remote/rpcHandler.ts` | RPC 扩展 | 新增 `requireRemoteSessionOrSidechat` 守卫，注册 `sidechat.open`/`sidechat.close`，`sessionSend` 注入只读护栏 |
+| `src/main/remote/rpcHandler.ts` | RPC 扩展 | 新增 `requireRemoteSessionOrSidechat` 守卫，注册 `sidechat.open`/`sidechat.close`，`sessionSend` 注入只读护栏，`sessionGetUserImages` 放行 sidechat |
 | `src/main/remote/remoteService.ts` | 事件流放行 | 事件广播放行 sidechat 会话，保持列表广播过滤 |
 | `mobile/src/rpc/protocol.ts` | 协议同构 | 镜像 `SidechatOpenResult` 类型定义 |
-| `mobile/src/components/SideChatOverlay.tsx` | 新建组件 | 移动端全屏分支覆盖层（消息流、种子裁切、独立选择器、迷你 Composer、删除与探活） |
-| `mobile/src/pages/SessionPage.tsx` | 视图入口 | 顶栏加入 `GitFork` 分支入口按钮并管理覆盖层唤起 |
+| `mobile/src/services/images.ts` | 新建服务 | 抽离移动端公共图片压缩、校验、动态超时与历史图缓存服务模块 |
+| `mobile/src/components/SideChatOverlay.tsx` | 新建组件/功能扩展 | 移动端全屏分支覆盖层（消息流、种子裁切、独立选择器、迷你 Composer、图片附件、历史图懒加载、删除与探活） |
+| `mobile/src/pages/SessionPage.tsx` | 视图入口/重构 | 顶栏加入 `GitFork` 分支入口；图片处理重构为引用 `mobile/src/services/images.ts` |
 | `mobile/src/i18n/types.ts` / `zh.ts` / `en.ts` | 国际化 | 补充 sidechat 相关的多语言定义 |
 
 ---
@@ -97,6 +113,8 @@
    - 手机端从主会话顶栏一键打开分支，首开自动 fork 并预热，再开幂等复用已有分支；
    - 消息流正常流式打印并收敛，种子历史不重复展示；
    - 模型与思考深度可独立选择并生效；
+   - 桌面端与移动端 Sidechat 均支持图片附件选图/粘贴/预览，支持纯图发送；
+   - 移动端重新打开分支时历史消息中的图片可正常懒加载展示并点击灯箱放大；
    - 删除分支后关闭覆盖层并同步销毁后端会话。
 
 ---

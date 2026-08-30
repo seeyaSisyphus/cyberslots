@@ -168,9 +168,21 @@ return (
 
 验证：`npm run typecheck` 双配置通过；chatStore 相关 vitest 25/25 通过。
 
+## Hook 顺序防黑屏修复与静态守卫（2026-08-29）
+
+用户实测反馈在运行中切换模型或思考深度时桌面端窗口瞬时黑屏（底色变黑、React 根树卸载）。排查确认：
+
+- **根因**：`src/renderer/src/components/SettingEffectToast.tsx` 中 `useDockWebInset()` hook 在 `if (!menuOpen) return null` 与 `if (!shown) return null` 两个 early return 之后调用。当切换模型/思考深度调用 `raiseSettingEffectNotice()` 唤出气泡时，Hook 数量增加抛出 `Minified React error #310`；该组件位于 `App.tsx` 顶层且在 ErrorBoundary 外部，导致整棵 React 根树被卸载黑屏。
+- **修复**：将 `useDockWebInset()` 移至所有 early return 与条件分支之前，保持无论气泡显隐 Hook 执行链路恒定。
+- **静态守卫基建（`scripts/hooks-guard.mjs`）**：
+  - 基于 TypeScript Compiler API 精确遍历 `src/renderer/src` 目录下全部组件与 Hook AST，拦截在 return 之后或在 if / switch / for / while / try 等条件/循环块内部调用 Hook 的违规行为；
+  - 挂钩至 `package.json` 中的 `typecheck:web`（`npm run typecheck` 全量包含），违规直接阻断编译门禁；
+  - 在 `AGENTS.md` 沉淀「React Hook 规则与静态守卫（强制）」规范。
+
 ## 验证
 
-- `npm run typecheck` 双配置（node + web）通过；本次改动的 12 个文件零新增错误（仓库现存 46 个错误为其他会话的 `AnnotationSelection` / `goal` / `pricingContextTiersHint` 半成品，与本模块无关）
+- `npm run typecheck` 双配置（`typecheck:node` + `typecheck:web` + hooks-guard 静态扫描）零错误通过；
+- hooks-guard 守卫对条件 Hook 两种反模式（return 后 hook、条件块内 hook）正反例验证均生效拦截；
 - `npx vitest run ColumnOverlay.test.tsx` 3 条全绿：
   - 无宿主：渲染 `fixed inset-0 z-40` 全屏遮罩（行为退化验证）
   - 有宿主：portal 进会话列、改用 `absolute`、文本移出原容器
@@ -180,7 +192,7 @@ return (
 
 ## 实现
 
-- 基建：`src/renderer/src/store/overlayHostStore.ts`、`src/renderer/src/components/ColumnOverlay.tsx`、`src/renderer/src/hooks/useDockWebInset.ts`、`src/renderer/src/components/ChatView.tsx`（columnHostRef 登记）
+- 基建：`src/renderer/src/store/overlayHostStore.ts`、`src/renderer/src/components/ColumnOverlay.tsx`、`src/renderer/src/hooks/useDockWebInset.ts`、`src/renderer/src/components/ChatView.tsx`（columnHostRef 登记）、`scripts/hooks-guard.mjs`（Hook AST 静态守卫）
 - 弹窗迁移：上述 11 处（见落地清单）
 - 测试：`src/renderer/src/components/ColumnOverlay.test.tsx`
 

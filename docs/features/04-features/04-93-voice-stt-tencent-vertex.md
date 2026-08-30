@@ -1,0 +1,101 @@
+# 4.93 实时语音识别（STT）服务 · 腾讯云 ASR 独占 WebSocket 预签名直连 · 协议时序/握手契约修正 · 移动端 16kHz PCM 实时流式转写与浮层声浪交互重构
+
+> 2026-08-29 落地 · 极简轻量、零中继转发的跨端实时语音转文字（STT）体系：桌面主进程收敛为纯内存 HMAC-SHA1 预签名 URL 签发（`stt.getTencentSignedUrl` RPC），彻底移除冗余的 Vertex AI / OpenAI 兼容 / 原生驱动以及桌面音频中继代理；设置页提供独立「语音输入」配置子页与麦克风实时调试器；移动端 PWA 基于 Web Audio API 采集 16kHz 16-bit Mono PCM 音频按 200ms 分块，直接通过 WebSocket 与腾讯云 ASR v2 建立双向流式识别（零桌面带宽/CPU 转发瓶颈）；严格遵循腾讯云官方 WebSocket 协议规范，收口 AppId 必填强校验、服务端 `code=0` 握手确认首帧推流时序与错误码无损透传，配合全局 React ErrorBoundary 错误兜底卡片，提供毫秒级低延迟与高精度的中英文语音输入体验；移动端转写浮层经历纯净化与单手人体工学交互重构，左侧由音量驱动的音频波浪脉冲实时律动，录音按钮右移至发送按钮左邻大拇指黄金操作区。
+
+---
+
+## 背景与根因
+
+用户需要跨桌面端与移动端的高精度、低延迟实时语音转文字输入能力，支持中英文混说、专业术语热词识别与跨网络环境的稳定连接：
+
+### 1. 架构演进与极简预签名直连（彻底移除中继与冗余引擎）
+- **传统桌面中继瓶颈**：若移动端录音先发给桌面 Electron 主进程、再由桌面转发给云端 ASR，会造成「移动端录音 → 桌面转发 → 云端识别 → 桌面回包 → 移动端上屏」的双重网络往返与桌面 CPU/带宽额外消耗；
+- **腾讯云 ASR 预签名直连（WebSocket API v2）**：桌面端仅负责存储密钥并纯内存计算 HMAC-SHA1 预签名 WebSocket URL，移动端直接连接腾讯云 `wss://asr.cloud.tencent.com/asr/v2/{appId}`，实现零中继转发、毫秒级临时结果（`interim`）流式上屏与确定结果（`final`）上屏；
+- **架构极简收敛**：移除 Vertex AI（Gemini 驱动、VertexAuth、代理探测）、OpenAI 兼容与系统原生驱动抽象（`types.ts`、`STTService.ts`、`TencentAsrLiveDriver.ts`、中继 RPC 端点 `stt.liveStart/liveChunk/liveEnd/liveAbort/getToken/importVertexCredentials` 全部删除），全链路收敛为高可用、低延迟的腾讯云 ASR 独占预签名直连架构。
+
+### 2. 根因分析（黄金判据：功能设计遗漏与协议契约收口）
+1. **腾讯云 ASR 握手协议契约遗漏与 1006 异常断开（功能设计遗漏与协议契约收口）**：
+   - **AppId 缺失**：腾讯云 ASR WebSocket API v2 规范要求 URL 路径必须携带 AppId（`wss://asr.cloud.tencent.com/asr/v2/{appId}`），此前 AppId 被错误标记为选填导致路径残缺，触发服务端直接拒绝握手断连；
+   - **推流时序违规**：此前在 WebSocket `onopen` 触发后立即推送 PCM 音频分片，违反官方 SDK「必须等待服务端下发首帧 `{"code":0,...}` 确认（`OnRecognitionStart`）后方可开启识别推流」的时序要求，易触发服务端协议违规中断；
+   - **错误码被 1006 掩盖**：腾讯云在关闭连接前会先推送包含具体失败原因（如签名过期、参数非法、权限不足）的 JSON 帧，此前断连逻辑被 `onclose` 的 1006 异常关闭事件粗暴覆盖为「连接意外断开 (code=1006)」，掩盖了真实根因；
+   - 修复：AppId 改为强校验必填（桌面/移动设置页标注红星必填，签名与 RPC 校验兜底）；移动端重构握手状态机，等服务端首帧 `code === 0` 确认后再进入 ready 状态并启动推流；引入 `lastServerError` 缓存，在断连时精确透传服务端原始错误信息。
+2. **移动端实时语音输入链路与错误兜底缺失（功能设计遗漏）**：
+   - 移动端此前缺失 Web Audio 录音采集与云端 ASR 实时流式交互链路；
+   - 补齐：移动端 `AudioCapture.ts` 实现 16kHz PCM 麦克风重采样，`STTClient.ts` 调度预签名直连与状态机；引入 `mobile/src/components/ErrorBoundary.tsx` 错误边界组件与全局异常监听，杜绝渲染崩溃白屏。
+3. **移动端浮层层级冗余与单手操作割裂（交互设计遗漏与体验收口）**：
+   - 浮层自带多余的停止行与独立大停止按钮，录音按钮位于左侧工具栏导致声浪挤压模型选择器且单手持机大拇指无法触达；
+   - 优化：浮层彻底瘦身为单层毛玻璃卡片（`VoiceWaveform` 音量脉冲律动），录音按钮右移至发送按钮左邻 Thumb Zone 黄金热区并实现原地变形停止。
+
+---
+
+## 落地细节
+
+### ① 桌面端 HMAC-SHA1 鉴权与预签名 URL 签发（`src/main/stt/tencent/TencentAsrAuth.ts`）
+- `buildTencentAsrWsUrl` / `createTencentAsrSignature`：基于腾讯云 v2 鉴权规范，纯内存组装鉴权参数并执行 HMAC-SHA1 签名，生成带有效期的 `wss://asr.cloud.tencent.com/asr/v2/{appId}?signature=...` 直连 URL；
+- 校验强化：必须包含有效 `secretId`、`secretKey` 与 `appId`，缺任一项立即抛出明确错误提示；
+- 支持引擎模型切换（`16k_zh` / `16k_zh_large` / `16k_en` / `16k_yue` / `16k_ja` / `16k_ko`）、热词表 ID（`hotwordId`，腾讯云控制台热词表标识）、标点过滤、顺滑过滤与数字转换参数。
+
+### ② 桌面端独立设置页（`src/renderer/src/components/SettingsVoice.tsx`）
+- 设置页「工具」分组下新增「语音输入」（`tool-voice`，Mic 图标）；
+- 凭据管理：腾讯云 SecretId/SecretKey 密文切换、AppId（必填标星）、模型引擎选择、数字转换/标点过滤细项配置；
+- 麦克风实时音量调试器与设备状态监测。
+
+### ③ 远程 RPC 与移动端流式采集直连（`mobile/src/services/stt/` + `rpcHandler.ts`）
+- 远程 RPC 接口：`stt.getTencentSignedUrl`（获取预签名直连链接，主进程只计算签名，音频绝不过桌面）；
+- `AudioCapture.ts`：基于 Web Audio API `AudioContext` 与 `ScriptProcessorNode` / `AudioWorklet`，将麦克风输入重采样为 16000Hz 16-bit Mono PCM，按 200ms 分块流式输出二进制 ArrayBuffer；
+- `STTClient.ts`（协议时序与错误透传收口）：
+  - 向桌面申请预签名 URL 后建立 WebSocket 直连；
+  - **时序对齐**：监听首帧 `message`，收到 `code === 0` 服务端确认后再触发 `onReady()` 开启麦克风推流；
+  - **错误透传**：捕获服务端返回的非 0 错误帧存入 `lastServerError`，在 `onerror`/`onclose` 时完整透传服务端业务错误文案（如 `签名过期 (code=4001)`），杜绝被 1006 掩盖；
+  - 实时接收 `slice_type` 临时（`interim`）与最终（`final`）文本，流式上屏至 Composer 输入框；
+- 详尽全链路排查日志：桌面端记签发摘要（脱敏安全），移动端控制台 `[stt]` 记签名耗时、握手耗时、首帧确认与错误帧细节。
+
+### ④ 移动端 React ErrorBoundary 错误兜底（`mobile/src/components/ErrorBoundary.tsx`）
+- 新建错误边界组件，捕获所有子组件未捕获的渲染与生命周期异常；
+- 崩溃时展示品牌化错误卡片、展示错误摘要与堆栈，提供「重试」与「重新载入」操作；
+- `mobile/src/main.tsx`：根部包裹 `<ErrorBoundary><App /></ErrorBoundary>`，并注册全局未处理错误监听，方便手机 USB 调试与远程排查。
+
+### ⑤ 移动端语音输入浮层瘦身与单手黄金操作区重构（`mobile/src/components/VoiceInputOverlay.tsx` & `mobile/src/pages/SessionPage.tsx`）
+- **浮层彻底去冗余与去硬线**：彻底移除浮层底部第二行（删除「点击停止录音」文案与独立的黄色大停止圆钮），消除生硬水平分割线 `border-t`；整体采用纯净通透的单层毛玻璃圆角卡片（`color-mix(in srgb, var(--bg-panel) 90%, transparent)` + `backdrop-filter: blur(16px)`）；
+- **音频波浪脉冲律动（`VoiceWaveform`）**：
+  - **正在倾听态**：未开始说话时，左侧展示 5 根根据麦克风输入音量（0.0~1.0）实时计算高度的金色声浪律动柱，右侧居中展示 `正在倾听…`（连接语音服务时展示 `BrandSpinner` + `连接语音服务中…`）；
+  - **实时跳字转写态**：一旦识别出 interim 文本，左侧保持声浪律动，右侧流式展现转写文字并紧跟金色脉冲光标 `▌`，自适应高度并支持多行滚动；
+- **录音按钮右移至发送按钮左邻（大拇指黄金热区）**：
+  - 录音按钮从原先左侧控件行（引擎/＋旁）移出，安置在**右下角发送按钮左邻**，与 `[↑ 发送]` 并列为 `h-9 w-9 rounded-full` 统一操作群组；
+  - 左侧保持纯粹的会话配置区（`[引擎] [+] [Plan]` ... `[模型 ⌵] [深度 ⌵] [环]`），彻底解除声浪展开对模型名称与思考深度的横向挤压；
+  - 符合右手持机大拇指舒适区（Thumb Zone）习惯：大拇指原地轻点开始录音，说话完毕原地轻点就地变形的红底白方块 `[⏹]` 停止录音，或右移 20px 立即发送，实现「点按录音 → 说话审阅 → 原地停止/发送」一气呵成。
+
+---
+
+## 验证
+
+1. **单元测试验证**：
+   - 运行 STT 专用单测：`npx vitest run src/main/stt/stt.test.ts`（5 个用例全部 PASS，覆盖 HMAC-SHA1 签名算法、参数排序、AppId 必填校验、VoiceId 生成与 URL 组装）；
+   - 运行全量单元测试：全套零失败。
+2. **TypeScript 类型检查与生产构建**：
+   - 桌面端双配置：`npm run typecheck`（node + web + hooks-guard）零错误通过；
+   - 移动端类型检查：`npx tsc --noEmit -p mobile/tsconfig.json` 零错误通过；
+   - 移动端生产编译打包：`cd mobile && npm run build`（Vite 生产构建成功，所有 PWA 图标与 Splash 资源生成完备）。
+
+## 改动文件清单
+
+- `src/main/stt/tencent/TencentAsrAuth.ts`（腾讯云 ASR 鉴权、AppId 必填强校验与预签名生成）
+- `src/main/stt/stt.test.ts`（STT 鉴权与签名单元测试套件）
+- `src/main/remote/rpcHandler.ts`（`stt.getTencentSignedUrl` 远程 RPC 路由与日志记录，中继与 Vertex RPC 清理）
+- `src/shared/stt.ts`（共享 STT 类型定义收敛为腾讯云独占）
+- `src/renderer/src/components/SettingsVoice.tsx`（桌面端独立语音设置子页面，AppId 必填标星）
+- `src/renderer/src/components/SettingsView.tsx`（设置页工具分组挂载 `tool-voice`）
+- `mobile/src/services/stt/AudioCapture.ts`（移动端 16kHz PCM 麦克风采集）
+- `mobile/src/services/stt/STTClient.ts`（移动端 STT 直连协调器、code=0 首帧推流时序与错误码透传）
+- `mobile/src/components/ErrorBoundary.tsx`（移动端 React 错误边界组件）
+- `mobile/src/components/VoiceInputOverlay.tsx`（移动端转写浮层瘦身、去硬线与音频波浪脉冲律动）
+- `mobile/src/pages/SessionPage.tsx`（移动端工具栏录音按钮右移至发送按钮左邻、原位变形与停止交互收口）
+- `mobile/src/pages/SettingsPage.tsx`（移动端设置页语音配置收敛）
+- `mobile/src/store/remoteStore.ts`（移除 sttMode 路由持久化残留）
+- `mobile/src/main.tsx`（错误边界挂载与全局错误监听）
+- `docs/features/04-features/04-93-voice-stt-tencent-vertex.md`（本功能详解文档）
+- `docs/features/04-features/README.md`（模块总表 4.93 标题对齐）
+- `docs/features/index.md`（总指引更新）
+- `docs/features/00-changelog.md`（变更记录更新）
+
+> [← 返回总览](../index.md)

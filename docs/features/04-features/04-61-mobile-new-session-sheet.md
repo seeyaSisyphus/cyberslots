@@ -41,6 +41,34 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 
 弹窗内「Projects」段底部固定「📂 浏览电脑上的文件夹…」入口（同桌面「Open Folder」），点开 `FolderBrowser` 弹层（`mobile/src/components/FolderBrowser.tsx`，本对话前已存在）→ 选定目录 → 走既有 `createSession({cwd})`。路径不外发：手机端只列子目录名（`name`），完整路径仅在选定时由桌面返回。
 
+## 手机端新建多目录工作区与全流程流转（WorkspaceCreateSheet + workspace.create）
+
+### 1. 桌面端远程 RPC `workspace.create`
+
+- **路由与入参校验**（`src/main/remote/rpcHandler.ts`）：
+  - 路由：`workspace.create`，参数 `{ name?: string, folders: string[] }`；
+  - 校验：`name` 可选（截断/限制 ≤80 字符），`folders` 必须为包含 2–32 个合法非空字符串路径的数组，过滤非法字符与 NUL 字节；
+  - 业务委托：直接委托主进程 `SessionManager.workspaceCreate` 单点处理 —— 天然复用桌面端的跨平台路径规范化（`normalize`）、单目录去重、互相嵌套目录拒绝（`isSubpath`）、同目录集合指纹比对复用等全量规则；
+  - 返回结构：`RemoteWorkspaceCreateResult`（`{ workspace: { id, name, folderCount }, reused: boolean }`），当目录组合完全匹配已有工作区时 `reused = true`，前端可针对性提示「该目录组合已有工作区，已直接打开」。
+
+### 2. 手机端新建工作区抽屉 `WorkspaceCreateSheet`
+
+组件位于 `mobile/src/components/WorkspaceCreateSheet.tsx`：
+- **模式卡直达**：在新建对话抽屉（`HomePage.tsx`）顶部三卡分流中，点击 `Workspace` 模式卡直接唤起 `WorkspaceCreateSheet`；
+- **自动命名与实时预览**：名称输入框支持留空；留空时根据当前已选目录自动拼接生成（如 `cyberslots + mobile`），并在输入框下方实时以高亮文本呈现预览效果（`例如: cyberslots + mobile`）；
+- **远程目录浏览选择**：点击「＋ 浏览电脑文件夹添加」唤起 `FolderBrowser` 远程浏览宿主机文件目录，至少添加 2 个目录；
+- **主目录高亮标识**：首个目录高亮标注「主目录（新会话默认工作目录）」，并允许自由移除或重新组织；
+- **双重冲突防御**：客户端就地拦截重复添加相同目录以及互相嵌套的父子目录，服务端再次进行绝对路径规范化校验；
+- **防误触与提交锁**：进入提交状态（`busy = true` + `busyRef` 瞬时硬锁）时，锁定关闭、返回与重复点击，防止弱网连点产生重复请求；
+- **版本兼容处理**：当连接旧版本桌面端返回 `method_not_found` 时，优雅提示「桌面端版本较旧，请升级后再创建工作区」。
+
+### 3. 创建成功后即刻开会话与代际保护
+
+- **本地状态乐观同步**：创建成功后，乐观将新工作区写入 `workspaces` 状态与模块级缓存 `createCache.workspaces`；
+- **立即发起会话**：直接使用新建/复用的 `workspace.id` 调用 `createSession({ engineId, workspaceId: workspace.id })`，无缝拉起会话并跳转至 `SessionPage`；
+- **目录信任门联动**：若新工作区包含未受信任目录，服务端返回 `4030` 错误，手机端就地弹出信任确认条，点击「信任并创建」调用 `trust.confirm` 后自动无缝重试创建；
+- **请求代际保护**：在 `HomePage.tsx` 中引入 `workspaceReqSeq` 代际序号，防止抽屉打开时在途的旧 `workspace.list` 响应覆盖新建产生的最新工作区。
+
 ## Workspaces 列表与创建入口收口（去冗余「+ 新建」）
 
 手机端新建对话抽屉中：
@@ -51,9 +79,12 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 
 ## 验证
 
-- `tsc -p tsconfig.web.json` 通过；改动文件零类型错误
-- 改动 = `mobile/src/pages/HomePage.tsx`（弹层 UI + 三组 RPC 预拉 + 信任确认条 + Project/Workspace/Chat 三段）
-- 新增 RPC：`project.list` / `workspace.list` / `fs.browse` / `trust.confirm` —— `src/shared/remote.ts` 加对应类型投影（`RemoteProjectEntry` / `RemoteWorkspaceEntry` / `RemoteFsEntry` / `RemoteSessionWorkspaceUpdateResult`）
-- 桌面主进程 `session.create` 早于此轮就支持 `{cwd, workspaceId}`，本次仅补手机端 UI
-
+- `mobile/` 独立 TypeScript 类型检查（`npx tsc --noEmit -p tsconfig.json`）与 Vite 生产打包（`npx vite build`）零错误通过；
+- 桌面端与渲染端 TypeScript 类型检查（`npm run typecheck:node` 与 `npm run typecheck:web`）全零错误通过；
+- 改动文件：
+  - `src/main/remote/rpcHandler.ts`：新增 `workspace.create` 路由与参数校验
+  - `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`：新增 `RemoteWorkspaceCreateResult` 接口
+  - `mobile/src/components/WorkspaceCreateSheet.tsx`：新增工作区新建贴底抽屉组件
+  - `mobile/src/pages/HomePage.tsx`：整合 Workspace 模式卡、开会话流转与请求代际保护
+  - `mobile/src/i18n/`（`types.ts` / `zh.ts` / `en.ts`）：新增工作区创建全量中英文文案
 > [← 返回总览](../index.md)

@@ -26,7 +26,7 @@
   - 沿累积文本游标前移，消耗匹配的落盘段（兼容段间 `\n\n` 分隔）；
   - 若最后落盘段是截断前缀（落盘快照滞后于流式冲刷），将剩余尾部**原位并入最后落盘段**（`streaming: true`），气泡不重、段不裂；
   - 若剩余尾部以 `\n\n` 段分隔开头（新段产生），将剥离分隔后的尾部作为新 `live` 气泡追加在列表尾；
-  - 若首段都无法匹配（如历史碎段合并等罕见内容分叉），安全退避回整体置底旧行为，宁可段序退化也不重影。
+  - 若首段都无法匹配（如手机锁屏/后台跳过累积、VPN 丢块或尾窗截断等内容分叉），**落盘消息作为权威基准绝不隐藏、绝不挪位**；算法改从流尾部定位最后落盘段（带段边界与位置守卫，防止代码块子串误判）：其后内容若以 `\n\n` 开头则追加 live 气泡，否则原地续写并入最后落盘段，定位不到则静默等待下次 refetch（秒级）收口，彻底消除分叉导致的前置文字被整体挪到列表底端（工具反在文字上方）以及 refetch 比 drip 快瞬态下的短暂重影缺陷；
   - 同步给流式回显增加 `tailLoaded` 门控——首次拉取完成前不渲染流式文本，彻底消除进会话时的跳变。
 
 ### ② `SessionManager.getMessages` 执行中免孤儿态收敛
@@ -64,21 +64,21 @@
   - 定义 `StreamBuffer` 接口，包含 `sawDivider: boolean`、`produced: boolean` 与 `toolIds: Set<string>`；
   - 在 `thinking.delta`、新 `tool.upsert`（未见过的 `toolCallId`，过滤 Kimi 等引擎同 ID 状态刷新）、`permission.request` 到达时，通过 `noteStreamDivider` / `noteToolDivider` 标记段边界；
   - 边界判据严格基于 `produced`（本回合是否产出过正文）而非 `chunks` 长度，避免 600ms 批冲刷后 `chunks` 为空但边界事件到达导致的边界漏判；
-  - 当 `sawDivider` 为真且下一批 `text.delta` 到达时，自动在文本前注入 `\n\n`（Markdown 段落分隔符），手机端天然分段排版；换回合或回合开头事件自动复位，不带多余空行。
----
+  - 当 `sawDivider` 为真且下一批 `text.delta` 到达时，自动在文本前注入 `\n\n`（Markdown 段落分隔符），手机端天然分段排版；换回合或回合开头事件自动复位，不带多余空行；
+  - `noteStreamDelta` 移除了丢弃裸 ``` 围栏 delta 的逻辑，使 `session.stream` 累积流与渲染层 `foldMessage` 落盘消息保持**逐字节严格一致**，消除了系统性内容分叉源（空代码块的渲染顾虑由渲染层 `buildStream` 与 `MdFenceScope`/`MdCodeBlock` 统一兜底）。
 
 ## 三、代码落地清单
 
 | 文件 | 改动性质 | 核心改动说明 |
 |---|---|---|
-| `mobile/src/components/turnFold.ts` | 新增纯函数 | 新增 `mergeStreamEcho` 前缀对齐算法与 `StreamEchoMerge` 接口；支持落盘原位保留、截断续写并入、新段追加及分叉退避 |
-| `mobile/src/components/turnFold.streamEcho.test.ts` | 新增单测 | 覆盖 9 大场景：空流、快照领先、续写并入、新段追加、无落盘正文、冲刷滞后、分叉退避、planDoc 参与对齐、端到端交错渲染 |
+| `mobile/src/components/turnFold.ts` | 新增纯函数 | 新增 `mergeStreamEcho` 前缀对齐算法与 `StreamEchoMerge` 接口；支持落盘原位保留、截断续写并入、新段追加、以及落盘永不移位/尾部精准定位的分叉高可用退避 |
+| `mobile/src/components/turnFold.streamEcho.test.ts` | 新增单测 | 覆盖 17 大场景：空流、快照领先、续写并入、新段追加、无落盘正文、冲刷滞后、分叉退避落盘原位保留、开头丢块、末段定位、分叉续写、子串守卫、planDoc 参与对齐、端到端交错渲染及真实前置中文段序错位回归防御 |
 | `mobile/src/components/TurnParts.tsx` | 图标修正 | `Ic stop` 换用 lucide Square 18×18 原路径，视觉占比从 42% 提至 83% |
-| `mobile/src/pages/SessionPage.tsx` | 核心交互与渲染 | 1. 列表构建接入 `mergeStreamEcho` + `tailLoaded` 门控<br>2. 恢复路径与 RO 增加无滚动空间贴底补正<br>3. 移除 ⋯ 按钮，标题改为触发菜单按钮，重算左对齐定位<br>4. Working… 收紧为 `turnBusy` + `tailLoaded` + `items.length > 0`<br>5. 底部接入 `useKeyboardInset` 垫高与方向感知动效 |
+| `mobile/src/pages/SessionPage.tsx` | 核心交互与渲染 | 1. 列表构建全量接入 `mergeStreamEcho` 消除朴素过滤，落盘段原位保留、流尾巴精准续写追加；`items` 消费 `shown` 单一渲染管线<br>2. 恢复路径与 RO 增加无滚动空间贴底补正<br>3. 移除 ⋯ 按钮，标题改为触发菜单按钮，重算左对齐定位<br>4. Working… 收紧为 `turnBusy` + `tailLoaded` + `items.length > 0`<br>5. 底部接入 `useKeyboardInset` 垫高与方向感知动效 |
 | `src/main/engine/SessionManager.ts` | 后端读取修复 | `getMessages` 在 `this.isSessionBusy(sessionId)` 时跳过 `reconcilePersistedMessages`，保护实时进行态 |
 | `src/renderer/src/components/ChatView.tsx` | 桌面端对齐 | ResizeObserver 增加内容不满一屏时的贴底态自动收敛分支 |
-| `src/main/remote/remoteService.ts` | 主进程流通道增强 | 重构 `StreamBuffer`；新增 `noteStreamDivider` 与 `noteToolDivider`，在思考、新工具行与审批卡边界自动向 `session.stream` 增量注入 `\n\n` |
-| `src/main/remote/remoteService.streamDivider.test.ts` | 新增单测 | 覆盖思考/工具/审批边界注入、同 ID 刷新免切、换回合复位、冲刷空窗边界时序 3 项场景 |
+| `src/main/remote/remoteService.ts` | 主进程流通道增强 | 重构 `StreamBuffer`；新增 `noteStreamDivider` 与 `noteToolDivider`，在思考、新工具行与审批卡边界自动向 `session.stream` 增量注入 `\n\n`；移除围栏 delta 丢弃以保证流与落盘逐字节一致 |
+| `src/main/remote/remoteService.streamDivider.test.ts` | 新增单测 | 覆盖思考/工具/审批边界注入、同 ID 刷新免切、换回合复位、冲刷空窗边界时序、围栏 delta 原样保留 4 项场景 |
 
 ---
 
@@ -88,9 +88,9 @@
    - `npm run typecheck`（主工程 Node + Web 双配置）零报错；
    - `mobile/` 下 `npm run build`（`tsc --noEmit` + `vite build`）顺利输出产物。
 2. **算法单元测试**：
-   - `npx vitest run mobile/src/components/turnFold.streamEcho.test.ts` 9/9 全部通过。
+   - `npx vitest run mobile/src/components/turnFold.streamEcho.test.ts` 17/17 全部通过。
 3. **流缓冲段边界单测**：
-   - `npx vitest run src/main/remote/remoteService.streamDivider.test.ts` 3/3 全部通过。
+   - `npx vitest run src/main/remote/remoteService.streamDivider.test.ts` 4/4 全部通过。
 4. **视觉与几何探针**：
    - 使用构建产物 CSS 与真实定位数学在 390×844 视口下验证短标题、长标题截断、菜单弹出左对齐及执行中状态，无溢出与错位。
 

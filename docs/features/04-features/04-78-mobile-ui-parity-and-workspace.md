@@ -41,7 +41,7 @@
   - **`ToolLine`**：无框明细行，进行中 BrandSpinner（12px，`translate-y-[1.5px]` 对齐修正）/ 完成态 3px 刻度 + 动词 + mono 对象 + 命中数；有输出时点击展开 max-h-56 mono `<pre>` 手风琴（`border-l-2 pl-3`）。
   - **`ShellCard`**：圆角边框命令卡 + 终端图标 + mono 命令 + 状态机标签（`Running…` 流光 / `Failed` / `Canceled` / `Exit N` / `Ran`）；进行中卡缘 accent 35% + `card-sweep` 底缘扫描线；输出 `<pre>` max-h-64 自动贴底。
   - **`ToolStandalone`**：独立工具分派（execute → ShellCard，其余 → ToolLine）。
-  - **`ToolSummary`**：完成态摘要展开区从简版紧凑行升级为 ThinkingBlock / ShellCard / ToolLine 完整瀑布流。
+  - **`ToolSummary`**：完成态摘要展开区从简版紧凑行升级为 ThinkingBlock / ShellCard / ToolLine 完整瀑布流；**折叠箭头紧贴文本收口** —— 移除 `<button>` 的 `w-full` 与摘要 `<span>` 的 `flex-1`，折叠展开箭头（`chevR`/`chevD`）紧跟在摘要文本（`Explored N files` / `Ran N commands`）与失败数徽标后方，消除箭头被顶到视口右边缘的视觉断裂缺陷（与 `WorkedForRow` 及桌面端设计规范完全同构）。
 
 ### ③ 权限审批与 AskUserQuestion 弹窗卡
 
@@ -91,6 +91,14 @@
 - **引擎选择锚定弹出**（`SessionPage.tsx:217`）：
   - 从贴底 Sheet 改为锚定引擎图标上方 4px 弹出（`bottom = innerHeight - r.top + 4`），左缘对齐，宽 300px 封顶，永不覆盖引擎图标；接入 `useEnterLeave` 动画。
 
+
+### ⑦ 工作区文件树 .gitignore 节点置灰与嵌套 git 仓库识别（2026-08-29，桌面同构）
+
+- **双端同构置灰弱化与嵌套子仓库发现**（`WorkspaceFilesSheet.tsx` / `fsService.ts`）：
+  - 移动端工作区文件树接入远程 RPC `fs.gitStatus` 返回的 `ignored: string[]` 清单（由主进程 `git status --porcelain -z --ignored=matching` 采集，目录整条折叠、叶子逐条）；
+  - 支持外层无 git 仓库的多子项目/嵌套 git 仓库自动发现（主进程 `findNestedRepos` 3 层有界扫描 + 并行合并），子项目内部 `.gitignore` 规则与变更状态完整识别；
+  - 维护 `ignoredKeys` 归一化集合，通过自身或祖先路径前缀判定节点是否命中忽略；
+  - 命中 ignored 的文件夹图标（Folder/FolderOpen）、文件图标与节点文本统一降级为 `var(--ink-faint)` 置灰，置灰优先级压过 git 状态色；与桌面端 FileTree 体验完全对齐。
 ---
 
 ## 3. 关键改动文件清单

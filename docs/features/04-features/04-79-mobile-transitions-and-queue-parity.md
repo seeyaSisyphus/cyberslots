@@ -66,6 +66,20 @@
   1. **单行 nowrap 与段间距收敛**：容器彻底取消 `flex-wrap` 换行，统计项段间距由原先的 `gap-x-1.5` + 空格·（段间距宽达 ~19px）收紧为 `gap-x-1` + 裸 `·`（段间距紧凑收敛至 ~11px），复制结论、复制回答、信息卡按钮与统计内容永驻同行。
   2. **ResizeObserver 动态等比缩放**：引入 `useLayoutEffect` + `ResizeObserver` 动态量算外层容器可用宽度（`wrap.clientWidth`）与内层统计文本实际布局宽度（`stats.offsetWidth`）；当内容超宽时，自动计算缩放系数 `scale = Math.min(1, avail / need)`（防抖阈值 `< 0.002` 避免重渲染微震），通过 `transform: scale(scale)` 配合 `transformOrigin: 'left center'` 与外层 `overflow-hidden` 兜底进行无损等比缩小。窗口旋转或 token 数据增长时自动重算，回到可用宽度即刻恢复 1:1 原始字号，确保极端窄屏下内容完整展示、绝不折行、绝不截断丢数据。
   3. **信息卡层级隔离**：将详细用量信息卡移至单行统计行外层下方独立展开，避免受单行 nowrap 容器尺寸约束。
+
+### ⑤ TopRails 队列展开箭头与拖拽排序手柄同轴对齐（功能设计遗漏收口，`SessionPage.tsx`）
+
+- **问题根因**：
+  - 用户实操截图反馈「手机端排队队列的展开按钮要和消息排序按钮对齐」；
+  - 排查确认头部展开按钮原直接裸放 `<ChevronRight size={12} />`（无外包容器，左起距卡片边框 12px，SVG 中心 X=18px），且右侧间距为 `gap-2`（8px）；
+  - 列表项首位的拖拽排序手柄使用了 `<button className="p-0.5"><GripVertical size={13} /></button>`（带有 2px 内边距，按钮总宽 17px，手柄 SVG 中心 X=20.5px），且右侧间距为 `gap-1.5`（6px）；
+  - 二者在 X 轴上存在 2.5px 的物理错位，视觉上展开箭头明显靠左、排序手柄靠右，且展开后「等待发送 N」标题与消息文本的左起基准线也产生 3px 错位；
+  - 属移动端 TopRails 队列头部展开按钮只按裸图标规划、未与列表项拖拽手柄建立「统一定宽居中插槽 + 一致间距」规划的功能设计遗漏与样式收口。
+- **收口方案**：
+  1. **统一定宽居中插槽（`20px`）**：头部展开 Chevron 外层包裹 `<span className="flex h-5 w-5 shrink-0 items-center justify-center">`；列表项拖拽手柄按钮统一为 `flex h-5 w-5 shrink-0 cursor-grab items-center justify-center self-center rounded active:opacity-60`；
+  2. **像素级同轴对齐**：两处插槽均位于 `px-3`（12px）容器首位，宽度均为 20px，图标在槽内绝对水平居中，展开 Chevron 与六点拖拽手柄的纵向中心轴（X=22px）100% 重合；
+  3. **文字起点基准对齐**：头部与列表项统一采用 `gap-1.5`（6px），使得「等待发送 N」标题与下方每条消息内容的左边缘完全垂直对齐（X=38px）；
+  4. **规范沉淀**：已作为第 10 条强制规则沉淀至 `AGENTS.md`「移动端无硬线/无生硬嵌套框一体化规范」。
 ---
 
 ## 3. 关键改动文件清单

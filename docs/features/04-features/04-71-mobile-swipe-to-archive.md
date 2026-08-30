@@ -54,8 +54,8 @@ swipe-root ─┤
   - **过半松手 / flick(v ≤ -0.45 px/ms) 任一成立**：卡片滑出淡出（280ms）+ 圆钮完整亮相 + `setTimeout(110ms)` 后行高合拢（grid-rows 0fr → 200ms）→ 整行收拢 → `commitRef=true` + 调 `archiveSession(sessionId)`；
   - 否则：沿 house 曲线 `cubic-bezier(0.32, 0.72, 0, 1)` 280ms 弹回原位；
 - **回弹途中再按住**：摘 `.swipe-settle` 类、读 `computedTransform` 冻结为新基准 `baseX`、继续走拖拽路径，无跳变；
-- **busy 弹性墙**（`starting`/`running`/`dispatching`）：最多拖到 `BUSY_CAP=22px`（与 commit 阈 38px 留 16px 缓冲），越界橡皮筋衰减 `extra · 0.32`；用户明确推过半程松手仍走「回弹 + toast『会话进行中，无法归档』」路径（同桌面禁用按钮 + tooltip 语义）。
-
+- **busy 弹性墙**（`starting`/`running`/`dispatching`）：最多拖到 `BUSY_CAP=22px`（与 commit 阈 38px 留 16px 缓冲），越界橡皮筋衰减 `extra · 0.32`；用户明确推过半程松手仍走「回弹 + toast『会话进行中，无法归档』」路径（同桌面禁用按钮 + tooltip 语义）；
+- **locked 锁定拦截（2026-08-29 锁定保护补齐）**：当 `session.locked` 为 true 时，背景圆钮由归档图标切换为 🔒 锁图标，标签显示「已锁定」；滑动过半或点击归档圆钮均不触发归档，而是弹回并 Toast 提示「对话已锁定，请先解锁后再归档」（详见 §4.115）。
 **误触防护**：松手后 250ms 内的合成 `click` 吞掉（防拖拽结束误开会话）—— `lastSwipeAt` 短窗判定。
 
 ### 3.2 动效分层（mobile/src/styles/index.css）
@@ -73,8 +73,9 @@ swipe-root ─┤
 2. **RPC**：`client.call('session.setArchived', { sessionId })`；
 3. **失败回滚**：
    - `code === 4009` → toast「会话进行中，无法归档」（用户明确推过半程松手触发，与桌面禁用按钮语义一致）；
+   - `code === 4011` → toast「对话已锁定，请先解锁后再归档」（桌面锁定硬拦截回退）；
    - 其他错误 → toast「归档失败」；
-   - 两路都走 `refreshSessions()` 整页 refetch 与桌面对账（同 `renameSession` 失败回滚路径）。
+   - 所有失败分支均走 `refreshSessions()` 整页 refetch 恢复列表与桌面对账。
 
 ## 4. 与既有契约对齐
 

@@ -36,6 +36,7 @@
 - **新增 `visibilitychange` 监听**——effect 注册 `document.addEventListener('visibilitychange', …)`，回前台（`document.visibilityState === 'visible'`）即 `void refetch()`，依赖数组 `[refetch]`（`refetch` 已 `useCallback` 稳定、不会因重渲染重建监听）
 - **兑现 store 注释既有约定**——`mobile/src/store/remoteStore.ts` 的 `session.stream` 注释早写明「回前台由 refetch 收口」，SessionPage 此前漏接；推送只达在线 conn、后台期间错过的 `turnEnded`/`invalidate` 不会补发、流式累积在隐藏期也被跳过，回前台是唯一对账窗口
 - **附带收益**——空列表「切走切回」也能自愈（多一个出口；与 `tailLoaded` 韧性 effect、回前台事件三路并行收口）
+- **演进（2026-08-29 升级收口）**——单次脆弱 `refetch()` 已在 [04-108](04-108-mobile-foreground-sync-reconciliation.md) 升级为「8 次渐进重试等待网络恢复状态机（`syncForeground`）+ 顶部绝对定位微型悬浮胶囊 + 双轨 `visibilitychange`/`pageshow` 监听 + 连接恢复自动补偿」，彻底消除锁屏唤醒瞬间因网络未连接导致的静默失败与界面假死。
 
 ## ⑤ 推送断线后进行态残渣权威对账（mobile/src/store/remoteStore.ts）
 - **新增 `stripStaleActivity(summaries, dispatching, streamBySession)` 共享函数**——以桌面 `session.list` 返回的权威 `SessionSummary.status` 为准，凡 `idle` / `error` / `closed` 的会话就地清除本地 `dispatching[id]` 与 `streamBySession[id]`；返回 `{}` 时不打 set（防无意义重渲），有变化时一次性 `set({ dispatching, streamBySession })`

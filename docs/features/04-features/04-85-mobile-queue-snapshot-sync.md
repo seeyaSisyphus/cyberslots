@@ -177,6 +177,18 @@ export interface RemoteQueuedItem {
    - 当桌面确认将该排队消息注入为引导后，行内立即由普通文本切换为高亮 `<BrandSpinner size={11} /> 引导中` 动画；
    - 引擎消费（`user.echo`）后桌面队列移除该项，手机端随推送自动平滑卸载。
 
+
+### ⑤ 手机端新建会话首条消息直发与 starting 态排队派发闭环（2026-08-29 追加，状态机与功能设计遗漏收口）
+
+- **背景与根因**：
+  用户反馈手机端新建会话后发送第一条提问长时间卡住或失败。排查发现：
+  1. 手机端 `SessionPage.tsx` 与桌面 RPC `rpcHandler.ts` 的 `sessionSend` 之前将 `starting` 误判为 busy，在新建会话后台启动期发送消息时强制拦截并转入桌面排队队列（`session.enqueue`）；
+  2. 桌面端队列自动派发（`dispatchNextQueued`）此前仅挂载在 `turn.ended`（回合结束）、undo 回退、goal 达成等执行边界；新建会话未执行过任何回合，引擎后台冷启动完成（`starting → idle`）后缺失队列派发触发点，导致首条提问无限期滞留在 outbox 中；
+  3. 90s 超时或网络抖动后手机端转本地队列再次重发，造成卡顿或失败假象。
+- **落地收口三件套**：
+  1. **服务端放行 starting 态直发**（`src/main/remote/rpcHandler.ts`）：`sessionSend` 的 busy 预检规则调整为仅拦截 `running / awaiting`，放行 `starting` 态直接投递；底层 `SessionManager.prompt()` 内置 `ensureRuntime` 会在引擎启动完成后自动投递，与桌面端 Composer 行为同构；
+  2. **手机端 starting 态直接发送**（`mobile/src/pages/SessionPage.tsx`）：当会话为 `starting` 且无投递在途时直接调用 `session.send`，不再转桌面排队队列；
+  3. **桌面端 starting → idle 状态流转主动派发**（`src/renderer/src/store/chatStore.ts`）：在 `session.status` 事件处理中，若检测到会话由 `starting` 转为 `idle`，立即触发 `dispatchNextQueued(sessionId)`，对齐状态机触发闭环，同时为旧版本排入的滞留消息提供兜底派发能力。
 ---
 
 ## 4. 关键改动文件清单

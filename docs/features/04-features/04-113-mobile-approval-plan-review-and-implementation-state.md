@@ -1,0 +1,161 @@
+# 4.113 手机端审批与计划评审全链路体验升级 · 流内等待行交互待办卡片化 · Plan 评审抽屉卡专属排版 · 消息流计划卡文末一键实施 · planImplemented 防重置灰与全端状态机同构
+
+> 2026-08-29 落地 · 手机端（PWA `mobile/`）审批流与 Plan 计划评审全链路交互升级：**① 流内等待审批行交互待办卡片化**（`PermissionWaitRow` 从单薄纯文字行升级为带琥珀微光与精致边框的待办卡片，左侧挂琥珀 `BrandSpinner` 脉冲动效，保留双层中性墨流光，副标题清晰呈现具体请求描述，右侧配置「去审批 →」胶囊按钮一键呼起审批抽屉）；**② 计划审批抽屉卡专属 Markdown 排版**（`ApprovalCard` 区分 Plan 评审场景，头部展示 💡 计划评审标签 + 会话标题 + 复制按钮，正文采用与桌面端同构的 Markdown 渲染，支持代码高亮与表格排版；金色宽幅主操作大按钮「批准并执行 / 按此计划实施」与次级线框按钮主次分明）；**③ 消息流内计划卡文末一键实施**（`PlanDocCard` 桌面同构展示 💡 Plan 头部与复制，文末提供「按此计划实施」胶囊入口，读完无需翻找即可即时执行）；**④ planImplemented 防重置灰与全端状态机同构**（双端协议扩展 `planImplemented` 与 `planExitRequestId`，未实施可点、执行中 busy 置灰防重、已实施变更为 Check 勾选「已实施」并永久置灰禁点；点击实施立即乐观置灰本端卡片，服务端 RPC `session.markPlanImplemented` 写盘持久化并广播全端对账）。功能设计遗漏与移动端全链路交互体验收口（与 §4.78、§4.82、§4.87 同源）。
+
+---
+
+## 背景与用户反馈
+
+用户在手机端（`mobile/`）实际操作智能体审批流程以及 Plan 模式计划实施时，反馈了多项交互体验断裂与设计不一致问题：
+1. **流内等待行单薄缺乏交互引导**：在长消息流中，当 AI 请求用户审批权限时，流内仅展示一行单薄的文字 `Waiting for approval...`，在深色底上极易被误当成普通的正在运行日志滚动掠过，用户往往不知道需要去哪里点开审批；
+2. **计划评审审批抽屉排版混乱**：当模型发起 Plan 计划评审（`plan_review` / `plan_exit`）时，审批抽屉卡直接将几十行包含代码块、列表和表格的 Markdown 原始文本塞进单行纯文本展示区，无法分层阅读；且主操作（批准并开始执行代码）与次级操作（拒绝或仅批准计划）样式一致，缺乏主次层级引导；
+3. **消息流内 Plan 计划卡缺少执行闭环**：收到模型产出的计划正文卡后，用户通读完毕却必须手动向上滑动寻找权限通知或重新输入「按此计划实施」文字，交互链路脱节；
+4. **实施按钮缺少防重置灰与状态持久化**：用户提请「plan如果实施过了，plan卡里的实施按钮就要置灰不能多次点击了。桌面端有这个逻辑，移动端也同步过来」——此前移动端缺少与桌面端同构的 `planImplemented` 状态追踪，在网络在途或重进会话后实施按钮依然保持可点状态，极易造成重复发送指令与重复扣费。
+
+属「手机端审批与计划评审流只按普通权限等待规划、未按『流内待办卡片化引导 + 专属 Markdown 评审卡 + 消息流文末即时实施 + planImplemented 防重持久化双向对齐』规划」的功能设计遗漏与全链路体验收口。
+
+---
+
+## 落地细节
+
+### ① 流内等待审批行升级为交互待办卡片（`mobile/src/components/TurnParts.tsx`）
+
+将原本单薄的纯文字行重塑为视觉识别度极高的待办交互卡片：
+
+```tsx
+export function PermissionWaitRow({
+  title,
+  onOpen,
+}: {
+  title?: string;
+  onOpen?: () => void;
+}): JSX.Element {
+  const t = useT();
+  const summaryText = title?.trim() || t('permission');
+
+  return (
+    <div
+      onClick={onOpen}
+      className="my-1.5 flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2.5 transition active:scale-[0.99] cursor-pointer"
+      style={{
+        borderColor: 'color-mix(in srgb, var(--warn) 35%, transparent)',
+        background: 'color-mix(in srgb, var(--warn) 8%, var(--bg-panel))',
+      }}
+    >
+      <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex h-5 w-5 shrink-0 items-center justify-center text-warn">
+          <BrandSpinner size={14} />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[12.5px] font-medium leading-tight">
+            <span className="activity-text text-ink-soft" data-text={t('waitingForApproval')}>
+              {t('waitingForApproval')}
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-[11px] text-ink-soft opacity-85">
+            {summaryText}
+          </div>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpen?.();
+        }}
+        className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
+        style={{
+          background: 'var(--accent)',
+          color: '#fff',
+        }}
+      >
+        <span>{t('reviewApproval')}</span>
+        <Ic name="arrowR" size={11} />
+      </button>
+    </div>
+  );
+}
+```
+
+- **视觉胶囊化**：采用 `rounded-xl border` 配合琥珀暖色微光底色（`color-mix(in srgb, var(--warn) 8%, var(--bg-panel))`），与普通消息流鲜明区分；
+- **双层中性墨流光与状态指示**：左侧常驻 `BrandSpinner`（琥珀品牌脉冲），主标题采用 `.activity-text` 双层中性墨流光，副标题展示具体待批事项摘要；
+- **右侧「去审批 →」快捷按钮**：配置明亮的金色胶囊按钮，全卡可点与按钮独立点击均直接呼起对应审批抽屉，大幅缩短操作动线。
+
+---
+
+### ② 计划审批抽屉卡专属 Markdown 排版（`mobile/src/components/ApprovalCard.tsx`）
+
+针对 `plan_review` / `plan_exit` 等计划审批场景进行专属定制：
+
+- **计划评审专属头部**：显示 💡 `计划评审`（`Plan Review`）徽标 + 会话标题 + 一键「复制」计划按钮；
+- **Markdown 富文本渲染**：在 `max-h-60 overflow-y-auto` 视口中采用与桌面同构的 Markdown 引擎，支持语法高亮代码块、表格、待办清单与引用块排版；
+- **大号主操作按钮与次级按钮分层**：
+  - 主选项（「批准并执行」/「按此计划实施」）使用金色宽幅大按钮（`bg-accent text-white`，带 `Play` 图标），视觉权重居首；
+  - 次级选项（「仅批准计划，不执行代码」或「拒绝」）在下方以低调线框按钮并排分列，有效防止触屏误触。
+
+---
+
+### ③ 消息流内计划卡（`PlanDocCard`）文末一键实施（`mobile/src/components/MessageBubble.tsx`）
+
+在消息流中渲染纯文本计划内容时，识别 `msg.planDoc` 属性并升级为 `PlanDocCard`：
+
+- **桌面同构头部**：💡 `Plan` 徽标、字数统计与一键复制功能；
+- **文末一键执行入口**：卡片正文底部直接挂载「按此计划实施」胶囊按钮，用户读完长计划无需向上翻找即可原地触发执行流程。
+
+---
+
+### ④ `planImplemented` 实施状态机防重置灰与全端双向持久化
+
+彻底消除多次点击实施导致的重复请求与状态回退问题：
+
+1. **协议层字段扩充**（`src/shared/remote.ts` / `mobile/src/rpc/protocol.ts` / `src/main/remote/settingsProjection.ts`）：
+   - `RemoteMessage` 的 `text` 消息扩展 `planImplemented?: boolean` 与 `planExitRequestId?: string`；
+   - 主进程 `toRemoteMessages` 投影序列化将底层消息中的真实标记完整传给移动端；
+2. **移动端实施状态机四态流转**（`mobile/src/components/MessageBubble.tsx`）：
+   - **未实施态**：显示可点击的「按此计划实施」胶囊按钮（金色 Play 图标）；
+   - **在途/执行中（`busy === true`）**：`disabled` 且 `opacity-40` 置灰，防止连续快速点击；
+   - **已实施态（`msg.planImplemented === true`）**：按钮文字自动切换为「已实施」（`Implemented`），图标切换为绿色勾选（`Check`），`disabled` 且 `opacity-50` 永久置灰禁点；
+3. **双向持久化与广播对账**（`src/main/remote/rpcHandler.ts` / `mobile/src/pages/SessionPage.tsx`）：
+   - 用户点击「按此计划实施」时：
+     1. 本地状态乐观将当前卡片置为 `planImplemented: true`（按钮瞬间置灰）；
+     2. 异步发起 RPC `session.markPlanImplemented` 驱动服务端修改 `messages.json` 磁盘数据；
+     3. 服务端持久化后向移动端广播 `session.invalidate` 事件对账；
+     4. 若有挂起的审批请求则激活审批，否则自动退出 plan 模式并发送「按此计划实施」投递给智能体。
+
+---
+
+## 涉及文件与模块
+
+| 模块 | 核心文件 | 变更内容 |
+|---|---|---|
+| 移动端组件 | `mobile/src/components/TurnParts.tsx` | `PermissionWaitRow` 交互待办卡片化升级（微光底、BrandSpinner、流光、去审批按钮） |
+| 移动端审批 | `mobile/src/components/ApprovalCard.tsx` | 计划评审专属 Markdown 排版、💡 头部、复制、大号金色实施主按钮与次级按钮分层 |
+| 移动端消息 | `mobile/src/components/MessageBubble.tsx` | `PlanDocCard` 文末一键实施入口、`planImplemented` 已实施置灰禁点与 Check 状态机 |
+| 移动端页面 | `mobile/src/pages/SessionPage.tsx` | `handleImplementPlan` 乐观标记、防重 RPC 调用与 Plan 模式退出协同 |
+| 协议与投影 | `src/shared/remote.ts`<br>`mobile/src/rpc/protocol.ts`<br>`src/main/remote/settingsProjection.ts` | `RemoteMessage` 扩充 `planImplemented` 与 `planExitRequestId` 字段 |
+| 服务端 RPC | `src/main/remote/rpcHandler.ts` | 新增 `session.markPlanImplemented` 持久化 RPC 与 `session.invalidate` 广播 |
+| 国际化语言包 | `mobile/src/i18n/types.ts`<br>`mobile/src/i18n/zh.ts`<br>`mobile/src/i18n/en.ts` | 增加 `planReviewTitle`、`planImplement`、`planApprovedAndExecute`、`planImplementedState`、`reviewApproval` 等中英文字段 |
+| 单测套件 | `src/main/stt/stt.test.ts`<br>`mobile/src/components/SessionCard.swipe.test.tsx` | STT 语音识别单测与会话列表滑动归档测试套件维护 |
+
+---
+
+## 研发与设计规范沉淀
+
+在 `AGENTS.md` 移动端设计规范中新增第 25 条：
+
+> **25. 移动端流内审批待办引导与计划评审全链路闭环**：流内等待审批行（`PermissionWaitRow`）严禁使用单薄易被忽略的纯文字行，必须采用微光底色胶囊卡片（`BrandSpinner` 脉冲 + 双层中性墨流光 + 副标题请求描述 + 右侧「去审批 →」快捷按钮）；计划评审抽屉卡（`ApprovalCard`）必须采用富文本 Markdown 排版（代码高亮与表格）并以金色宽幅主按钮（批准并执行）与次级线框按钮分层呈现；消息流内 Plan 计划卡（`PlanDocCard`）文末必须提供「按此计划实施」执行入口；计划实施（`markPlanImplemented`）必须与桌面端同构维护 `planImplemented` 状态机（未实施可点 -> 执行中 busy 置灰防重 -> 已实施 Check 勾选永久禁点），经 RPC 持久化与广播全端对账。
+
+---
+
+## 验证与测试结果
+
+1. **类型安全检查**：
+   - `npm run typecheck`（`typecheck:node` + `typecheck:web`）：零错误通过。
+2. **移动端生产构建**：
+   - `cd mobile && npm run build`：生产环境打包顺利通过。
+3. **全量单测套件**：
+   - `npm test -- --run`：132 个测试套件，1258 个测试用例全部 PASS。
+
+---
+
+> [← 返回功能索引](../index.md)
