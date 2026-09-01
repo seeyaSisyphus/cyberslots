@@ -4,11 +4,16 @@
  *  - Markdown 默认渲染预览、可切源码；
  *  - 其他文本走 CodeViewer（语法高亮 + 行号 + git gutter）。
  * 只读：没有编辑态，因此不存在桌面端「截断文件保存丢后半段」的写路径。
+ * 「添加到对话」：头部按钮引用整个文件（`name(path)` 标记）；源码视图选中
+ * 一段文本后弹「添加到对话」气泡，引用选区快照（<selection> 块）—— 两种
+ * 片段格式与桌面 ChipInput/serializeSelections 同构，经 onAddToDraft 交
+ * 上层追加进输入框草稿。
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { MessageSquarePlus } from 'lucide-react';
 
 import type { RemoteFileContent, RemoteGitBaseContent } from '../../rpc/protocol';
 import { client } from '../../store/remoteStore';
@@ -16,6 +21,8 @@ import { rpcErrorMessage } from '../../rpc/errors';
 import FileIcon from './fileIcons';
 import { BrandSpinner } from '../BrandSpinner';
 import { CodeViewer } from './CodeViewer';
+import type { CodeViewerSelection } from './CodeViewer';
+import { fileRefSnippet, selectionSnippet } from './draftQuote';
 import { EMPTY_LINE_DIFF } from './diffRows';
 import { formatFileSize, previewLineDiff } from './sourcePreview';
 
@@ -29,7 +36,18 @@ const GIT_COLORS: Record<string, string> = {
 
 const MD_EXTS = new Set(['md', 'markdown', 'mdx']);
 
-export function FilePreviewView({ sessionId, path, refreshKey }: { sessionId: string; path: string; refreshKey: number | string }): JSX.Element {
+export function FilePreviewView({
+  sessionId,
+  path,
+  refreshKey,
+  onAddToDraft,
+}: {
+  sessionId: string;
+  path: string;
+  refreshKey: number | string;
+  /** 片段引用出口（文件引用 / 选区引用），未传则两条链路都关闭。 */
+  onAddToDraft?: (snippet: string) => void;
+}): JSX.Element {
   const [data, setData] = useState<RemoteFileContent | null>(null);
   const [gitBase, setGitBase] = useState<RemoteGitBaseContent | null>(null);
   const [loading, setLoading] = useState(true);
@@ -76,6 +94,22 @@ export function FilePreviewView({ sessionId, path, refreshKey }: { sessionId: st
   const lineDiff = useMemo(() => previewLineDiff(gitBase, data?.text ?? ''), [gitBase, data?.text]);
   const fileName = path.split(/[\\/]/).pop() ?? path;
 
+  const addFileRef = (): void => {
+    onAddToDraft?.(fileRefSnippet(path));
+  };
+  const addSelection = (sel: CodeViewerSelection): void => {
+    // CodeViewer 的行号是 number | null（行号识别失败的兜底），这里收窄成可选。
+    onAddToDraft?.(
+      selectionSnippet({
+        path,
+        ext: data?.ext,
+        text: sel.text,
+        startLine: sel.startLine ?? undefined,
+        endLine: sel.endLine ?? undefined,
+      }),
+    );
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       {/* 文件信息栏（无生硬底线，纯净排版） */}
@@ -101,6 +135,15 @@ export function FilePreviewView({ sessionId, path, refreshKey }: { sessionId: st
             className="shrink-0 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
           >
             {mode === 'preview' ? '源码' : '预览'}
+          </button>
+        )}
+        {data && onAddToDraft && (
+          <button
+            onClick={addFileRef}
+            className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
+          >
+            <MessageSquarePlus size={13} className="shrink-0" />
+            添加到对话
           </button>
         )}
       </div>
@@ -143,7 +186,7 @@ export function FilePreviewView({ sessionId, path, refreshKey }: { sessionId: st
               </div>
             </div>
           ) : (
-            <CodeViewer text={data.text} ext={data.ext} lineDiff={lineDiff} />
+            <CodeViewer text={data.text} ext={data.ext} lineDiff={lineDiff} onAddSelection={onAddToDraft ? addSelection : undefined} />
           )
         ) : null}
       </div>

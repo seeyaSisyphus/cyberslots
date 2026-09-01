@@ -83,6 +83,7 @@ export function WorkspaceFilesSheet({
   meta,
   refreshKey,
   onClose,
+  onAddToDraft,
 }: {
   open: boolean;
   sessionId: string;
@@ -90,6 +91,8 @@ export function WorkspaceFilesSheet({
   /** 会话消息/状态变化签名：文件预览与变更清单据此自动重读。 */
   refreshKey: number | string;
   onClose: () => void;
+  /** 文件/选区片段引用出口（透传 FilePreviewView）；未传则引用按钮与选区气泡关闭。 */
+  onAddToDraft?: (snippet: string) => void;
 }): JSX.Element | null {
   const showToast = useRemoteStore((s) => s.showToast);
   const roots = useMemo<string[]>(() => {
@@ -447,7 +450,7 @@ export function WorkspaceFilesSheet({
           </div>
           <div className="min-h-0 flex-1">
             {detail.kind === 'file' ? (
-              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
+              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} onAddToDraft={onAddToDraft} />
             ) : (
               <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
             )}

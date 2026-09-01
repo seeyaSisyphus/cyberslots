@@ -1,12 +1,14 @@
 /**
  * SideChatOverlay — 分支对话全屏覆盖层（桌面 SideChatPanel 的移动端对等物）。
  *
- * - 打开：SessionPage 标题菜单「分支对话」→ sidechat.open（服务端幂等：同父
- *   已有活分支直接复用并返回）；分支会话永不进首页列表，事件按 id 分键推送；
+ * - 打开：SessionPage 标题菜单「分支对话」→ 乐观挂载本层（branch=null 占位态
+ *   内 BrandHero loading），sidechat.open 返回后原地填充（服务端幂等：同父
+ *   已有活分支直接复用并返回）；失败层内错误卡 + 重试/返回，不弹回对话页；
+ *   分支会话永不进首页列表，事件按 id 分键推送；
  * - 消息区：分支历史 = fork 时全量复制父会话 + 分支内新消息；种子历史仅作
  *   上下文，UI 只渲染 forkSeedCount 之后的新消息，向上分页也止于种子边界；
- * - 迷你 composer：textarea + 图片附件 + 发送/停止 + 模型/思考深度切换
- *   （无语音/斜线/排队 —— session.enqueue 未对分支放行，busy 时发送钮变停止钮）；
+ * - 迷你 composer：textarea + 图片附件 + 语音输入 + 发送/停止 + 模型/思考深度切换
+ *   （无斜线/排队 —— session.enqueue 未对分支放行，busy 时发送钮变停止钮）；
  * - 返回钮只关覆盖层（分支保留，下次打开幂等复用）；删除钮 sidechat.close
  *   阅后即焚；打开期间借 session.listChanged 探活，4004 = 桌面侧已删即关层。
  *
@@ -15,7 +17,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, Image as ImageIcon, Trash2 } from 'lucide-react';
+import { GitFork, CircleAlert, Image as ImageIcon, Mic, Square, Trash2 } from 'lucide-react';
 
 import type { RemoteMessage, RemoteUserAttachment, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -23,6 +25,9 @@ import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } 
 import { MessageBubble } from './MessageBubble';
 import { Lightbox } from './Lightbox';
 import { BrandSpinner } from './BrandSpinner';
+import { BrandHero } from './BrandHero';
+import { VoiceInputOverlay } from './VoiceInputOverlay';
+import { STTClient } from '../services/stt/STTClient';
 import { ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from './turnFold';
@@ -51,18 +56,25 @@ function hasOlderBeyondSeed(w: MessageWindow, seed: number): boolean {
 
 export default function SideChatOverlay({
   branch,
+  opening,
+  onRetry,
   onClose,
   onToast,
 }: {
-  branch: SidechatOpenResult;
+  /** 分支 meta 投影；null = sidechat.open 在途或失败（乐观挂载占位态）。 */
+  branch: SidechatOpenResult | null;
+  /** sidechat.open 在途：占位态显示 BrandHero loading；false 且 branch=null 为失败态。 */
+  opening: boolean;
+  /** 失败态「重试」回调（父级重新发起 sidechat.open）。 */
+  onRetry: () => void;
   onClose: () => void;
   onToast?: (msg: string) => void;
 }): JSX.Element | null {
   const t = useT();
   const isZh = useI18nStore((s) => s.locale) === 'zh';
-  const sessionId = branch.id;
+  const sessionId = branch?.id ?? '';
   /** fork 时从父会话继承的历史条数：仅作上下文，渲染与分页都止于该边界。 */
-  const seed = branch.forkSeedCount ?? 0;
+  const seed = branch?.forkSeedCount ?? 0;
   const toast = useCallback(
     (msg: string): void => {
       if (onToast) onToast(msg);
@@ -102,13 +114,33 @@ export default function SideChatOverlay({
   const [pending, setPending] = useState<RemoteMessage[]>([]);
   const [sending, setSending] = useState(false);
   /** 分支回合在跑：发送成功置位，session.turnEnded 复位；打开即进行中的回合
-   *  取 sidechat.open 返回的 meta 状态兜底。 */
+   *  取 sidechat.open 返回的 meta 状态兜底（乐观挂载时初始为 null，结果到达
+   *  后由下方 [branch] 同步 effect 补判，见注释）。 */
   const [running, setRunning] = useState(
-    () => branch.status === 'starting' || branch.status === 'running' || branch.status === 'awaiting',
+    () => branch?.status === 'starting' || branch?.status === 'running' || branch?.status === 'awaiting',
   );
   const [stopping, setStopping] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [input, setInput] = useState('');
+  const settings = useRemoteStore((s) => s.settings);
+  // ── STT 语音识别状态机（与 SessionPage 同构；Sidechat 也支持语音输入）──
+  const [sttActive, setSttActive] = useState(false);
+  const [sttReady, setSttReady] = useState(false);
+  const [sttFinalText, setSttFinalText] = useState('');
+  const [sttInterim, setSttInterim] = useState('');
+  const [sttVolume, setSttVolume] = useState(0);
+  const sttClientRef = useRef<STTClient | null>(null);
+  const sttEpochRef = useRef(0);
+  const sttActiveRef = useRef(false);
+  const sttFinalTextRef = useRef('');
+  const sttInterimRef = useRef('');
+  const sttInputRef = useRef(input);
+  sttInputRef.current = input;
+  const sttLiveText = useMemo(() => {
+    const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
+    return parts.join(' ');
+  }, [sttFinalText, sttInterim]);
   // 图片附件草稿按分支 id 存 store（切出/重开覆盖层不丢；同 SessionPage 机制）。
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
@@ -136,10 +168,140 @@ export default function SideChatOverlay({
   const prependCompRef = useRef<{ height: number; top: number } | null>(null);
 
   const busy = sending || running || dispatching;
+  /** 结束语音输入：收集已识别的分句累计与最后的 interim 文本，回显到输入框并重置状态 */
+  const finishVoiceInput = useCallback((explicitBase?: string): string => {
+    sttEpochRef.current += 1;
+    const wasActive = sttActiveRef.current;
+    sttActiveRef.current = false;
+    if (wasActive) {
+      sttClientRef.current?.stop();
+    }
+    const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
+    const voiceText = voiceParts.join(' ');
+    const base = (explicitBase !== undefined ? explicitBase : sttInputRef.current).trim();
+    const next = voiceText ? (base ? `${base.trimEnd()} ${voiceText}` : voiceText) : base;
+
+    if (voiceText) {
+      sttInputRef.current = next;
+      setInput(next);
+    }
+
+    setSttActive(false);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+
+    return next;
+  }, []);
+
+  const stopVoiceInput = useCallback((): void => {
+    finishVoiceInput();
+  }, [finishVoiceInput]);
+
+  const startVoiceInput = useCallback(async (): Promise<void> => {
+    if (sttActiveRef.current) return;
+    sttActiveRef.current = true;
+    if (!sttClientRef.current) {
+      sttClientRef.current = new STTClient();
+    }
+    const epoch = ++sttEpochRef.current;
+    const clientInstance = sttClientRef.current;
+    setSttActive(true);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+    haptics.impact('light');
+
+    try {
+      await clientInstance.start(
+        sessionId,
+        {
+          onReady: () => {
+            if (epoch !== sttEpochRef.current) return;
+            setSttReady(true);
+            haptics.selection();
+          },
+          onInterim: (text: string) => {
+            if (epoch !== sttEpochRef.current) return;
+            sttInterimRef.current = text;
+            setSttInterim(text);
+          },
+          onFinal: (text: string) => {
+            if (epoch !== sttEpochRef.current) return;
+            const trimmed = text.trim();
+            if (!trimmed) return;
+            const prev = sttFinalTextRef.current.trim();
+            const next = prev ? `${prev} ${trimmed}` : trimmed;
+            sttFinalTextRef.current = next;
+            setSttFinalText(next);
+            sttInterimRef.current = '';
+            setSttInterim('');
+            haptics.notification('success');
+          },
+          onError: (err: Error) => {
+            if (epoch !== sttEpochRef.current) return;
+            toast(err.message || '语音识别出错');
+            haptics.notification('error');
+            finishVoiceInput();
+          },
+          onVolume: (level: number) => {
+            if (epoch !== sttEpochRef.current) return;
+            setSttVolume(level);
+          },
+        },
+      );
+    } catch (err) {
+      if (epoch !== sttEpochRef.current) return;
+      toast(err instanceof Error ? err.message : '语音识别出错');
+      haptics.notification('error');
+      sttActiveRef.current = false;
+      setSttActive(false);
+      setSttReady(false);
+      setSttFinalText('');
+      setSttInterim('');
+      setSttVolume(0);
+      sttFinalTextRef.current = '';
+      sttInterimRef.current = '';
+    }
+  }, [sessionId, toast, finishVoiceInput]);
+
+  const toggleVoiceInput = useCallback((): void => {
+    if (sttActiveRef.current) {
+      stopVoiceInput();
+    } else {
+      void startVoiceInput();
+    }
+  }, [startVoiceInput, stopVoiceInput]);
+
+  // 卸载/切分支时中止语音识别。
+  useEffect(() => {
+    return () => {
+      sttEpochRef.current += 1;
+      sttClientRef.current?.abort();
+      sttActiveRef.current = false;
+    };
+  }, [sessionId]);
+  // 语音输入进行中优先把系统返回键用于停止录音，而不是关闭 Sidechat。
+  useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
+  // 删除确认弹层打开时，系统返回键先关确认层。
+  useBackIntercept(showDeleteConfirm, () => setShowDeleteConfirm(false), { modal: 'sidechat-delete-confirm' });
 
   // ── 挂载：清该分支 id 的 stream/dispatching 残留（上次打开期间的回合收尾推送
-  //    可能在后台/断线窗口丢失，只清这一个 id），再拉尾部窗口 + runtime。 ──
+  //    可能在后台/断线窗口丢失，只清这一个 id），再拉尾部窗口 + runtime。
+  //    sessionId 空串 = 乐观占位态（branch 未回），不发任何 RPC；结果到达后
+  //    sessionId 变化触发本 effect 重跑走正常拉取。 ──
   useEffect(() => {
+    if (!sessionId) return;
+    // 占位态→结果到达（sessionId '' → 真实 id）：msgWindow 以空串挂载，合并
+    // 函数保序沿用旧 window.sessionId，必须先重挂新 id 的空窗口再拉取，否则
+    // loadOlder 的 `snap.sessionId !== sessionId` 守卫会永久拦掉向上分页。
+    setMsgWindow(emptyWindow(sessionId));
     const st = useRemoteStore.getState();
     const d = { ...st.dispatching };
     const s = { ...st.streamBySession };
@@ -163,6 +325,15 @@ export default function SideChatOverlay({
       alive = false;
     };
   }, [sessionId, setRuntime]);
+
+  // ── 乐观挂载补判：running 的 useState 兜底只在挂载时跑一次，而乐观流程挂载时
+  //    branch 还是 null —— 结果到达（引用变化 null→result）时按 meta 状态补一次
+  //    「打开即进行中」判定。branch 引用一次打开周期内只变一次，不会覆盖后续
+  //    发送/turnEnded 维护的进行态。 ──
+  useEffect(() => {
+    if (!branch) return;
+    setRunning(branch.status === 'starting' || branch.status === 'running' || branch.status === 'awaiting');
+  }, [branch]);
 
   /** 尾部刷新（invalidate/发送对账共用）：合并保留已前插历史，顺带对账乐观气泡。 */
   const refetch = useCallback(
@@ -208,8 +379,9 @@ export default function SideChatOverlay({
   }, [invalidated, refetch]);
 
   // ── 事件：turnEnded 复位进行态；listChanged 探活（分支被桌面删/重启孤儿清理
-  //    时 getMeta 4004 → toast + 关层）。 ──
+  //    时 getMeta 4004 → toast + 关层）。占位态（sessionId 空串）不订阅。 ──
   useEffect(() => {
+    if (!sessionId) return;
     const off = client.onEvent((method, params) => {
       if (method === 'session.turnEnded') {
         const p = (params ?? {}) as { sessionId?: string };
@@ -439,8 +611,11 @@ export default function SideChatOverlay({
   };
 
   const send = async (): Promise<void> => {
-    const text = input.trim();
-    if (!text || busy) return;
+    let text = input.trim();
+    if (sttActiveRef.current) {
+      text = finishVoiceInput().trim();
+    }
+    if ((!text && images.length === 0) || busy) return;
     if (images.some((im) => !im.dataBase64)) {
       toast(isZh ? '图片处理中，请稍候' : 'Processing images…');
       return;
@@ -465,10 +640,15 @@ export default function SideChatOverlay({
     }
   };
 
-  // ── 删除分支（阅后即焚；纯按钮确认，沿用移动端 window.confirm 惯例）──
-  const onDelete = async (): Promise<void> => {
+  // ── 删除分支（阅后即焚；自定义应用内确认弹层，不用系统原生弹窗）──
+  const onDelete = (): void => {
     if (deleting) return;
-    if (!window.confirm(t('sidechatDeleteConfirm'))) return;
+    setShowDeleteConfirm(true);
+  };
+
+  const confirmDelete = async (): Promise<void> => {
+    if (deleting) return;
+    setShowDeleteConfirm(false);
     haptics.impact('medium');
     setDeleting(true);
     try {
@@ -566,6 +746,82 @@ export default function SideChatOverlay({
   const turnTexts = useTurnTexts(messages);
 
   if (!mounted) return null;
+
+  // ── 占位态（乐观挂载）：branch 未回 = 层内 loading（BrandHero 面板级），
+  //    失败 = 层内错误卡 + 重试/返回 —— 不弹回对话页、不用 toast。无 composer、
+  //    无删除钮（分支会话 id 未知，任何操作都无从谈起）。 ──
+  if (!branch) {
+    return (
+      <div
+        className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        style={{ background: 'var(--bg)' }}
+      >
+        <div
+          className="relative z-10 flex shrink-0 items-center gap-2 px-3.5 py-2.5"
+          style={{
+            background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+            backdropFilter: 'blur(20px)',
+            WebkitBackdropFilter: 'blur(20px)',
+          }}
+        >
+          <button
+            onClick={() => {
+              haptics.impact('light');
+              requestClose();
+            }}
+            aria-label={t('navBack')}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          >
+            <Ic name="chevL" size={18} />
+          </button>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <span className="truncate text-[14px] font-medium leading-tight">{t('sidechatTitle')}</span>
+          </div>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-8 pb-16 text-center">
+          {opening ? (
+            <>
+              <BrandHero size={64} />
+              <span className="text-[12px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t('sidechatOpening')}
+              </span>
+            </>
+          ) : (
+            <div className="view-enter flex flex-col items-center gap-3">
+              <CircleAlert size={20} style={{ color: 'var(--err)' }} />
+              <span className="text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                {t('sidechatOpenFailed')}
+              </span>
+              <div className="mt-1 flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    requestClose();
+                  }}
+                  className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98]"
+                  style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+                >
+                  {t('navBack')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    onRetry();
+                  }}
+                  className="rounded-xl px-4 py-2 text-[13px] font-medium text-white transition active:scale-[0.98]"
+                  style={{ background: 'var(--accent)' }}
+                >
+                  {t('retry')}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   const renderItemNode = (it: RenderItem): JSX.Element => {
     if (it.type === 'worked') {
@@ -719,7 +975,7 @@ export default function SideChatOverlay({
         </div>
       </div>
 
-      {/* 迷你 composer（无语音/斜线/排队）：与 SessionPage 输入区同构 ——
+      {/* 迷你 composer（无斜线/排队）：与 SessionPage 输入区同构 ——
           一张圆角卡片，无边框输入框 + 底部控件行融为一体；图片附件条同 SessionPage。 */}
       <div className="shrink-0 px-3.5 pb-3 pt-1">
         {images.length > 0 && (
@@ -748,6 +1004,14 @@ export default function SideChatOverlay({
           </div>
         )}
         <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+        {/* 实时语音输入灵动微抽屉（Sidechat 迷你 composer 同款） */}
+        <VoiceInputOverlay
+          active={sttActive}
+          ready={sttReady}
+          interimText={sttLiveText}
+          volume={sttVolume}
+          onComplete={stopVoiceInput}
+        />
         {/* 隐藏的相册选择入口（同 SessionPage）：type=file accept=image/* 唤起系统相册 */}
         <input
           ref={fileInputRef}
@@ -799,6 +1063,23 @@ export default function SideChatOverlay({
                 </>
               )}
             </div>
+            {settings?.stt?.enabled && (
+              <button
+                type="button"
+                onClick={toggleVoiceInput}
+                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                aria-pressed={sttActive}
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                }`}
+                style={{
+                  background: sttActive ? 'var(--err)' : 'var(--bg-active)',
+                  boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
+                }}
+              >
+                {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
+              </button>
+            )}
             {busy ? (
               <button
                 onClick={() => void stopTurn()}
@@ -812,10 +1093,10 @@ export default function SideChatOverlay({
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!input.trim() || sending}
+                disabled={(!input.trim() && !sttActive && images.length === 0) || sending}
                 aria-label={t('send')}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--accent)', opacity: !input.trim() ? 0.3 : 1 }}
+                style={{ background: 'var(--accent)', opacity: (!input.trim() && !sttActive && images.length === 0) || sending ? 0.3 : 1 }}
               >
                 <Ic name="send" size={15} />
               </button>
@@ -823,6 +1104,46 @@ export default function SideChatOverlay({
           </div>
         </div>
       </div>
+      {/* 删除确认：应用内自定义弹层（不用系统原生 confirm/alert） */}
+      {showDeleteConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 px-8 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShowDeleteConfirm(false)}
+        >
+          <div
+            className="w-full max-w-xs rounded-2xl p-5 shadow-2xl"
+            style={{ background: 'var(--bg)', border: '1px solid var(--line)' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+              {t('sidechatDelete')}
+            </div>
+            <div className="mt-2 text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+              {t('sidechatDeleteConfirm')}
+            </div>
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowDeleteConfirm(false)}
+                className="rounded-xl px-4 py-2 text-[13px] font-medium transition active:scale-[0.98]"
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDelete()}
+                className="rounded-xl px-4 py-2 text-[13px] font-medium text-white transition active:scale-[0.98]"
+                style={{ background: 'var(--err)' }}
+              >
+                {t('confirm')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
