@@ -42,6 +42,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   const [qrCountdown, setQrCountdown] = useState(0);
   const [secretShown, setSecretShown] = useState(false);
   const [secretValue, setSecretValue] = useState<string | null>(null);
+  const [secretError, setSecretError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [pushDevices, setPushDevices] = useState<RemotePushDeviceView[] | null>(null);
   const [pushLoading, setPushLoading] = useState(false);
@@ -127,11 +128,13 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   };
 
   const showSecret = async (): Promise<void> => {
+    setSecretError(null);
     try {
       setSecretValue(await window.cyberslots.remoteGetHostSecret());
       setSecretShown(true);
     } catch (err) {
-      rlog.warn('remote', 'host secret read failed');
+      setSecretError(t('remoteSecretReadError'));
+      rlog.warn('remote', 'host secret read failed', { error: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -146,6 +149,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
    *  执行；桌面自动断开重连，用户必须同步 VPS env。 */
   const regenerateSecret = async (): Promise<void> => {
     if (!window.confirm(t('remoteRegenerateConfirm'))) return;
+    setSecretError(null);
     try {
       const next = await window.cyberslots.remoteConfigure({ enabled: true, rotateSecret: true });
       setStatus(next);
@@ -153,6 +157,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
       setSecretValue(null);
       rlog.info('remote', 'host secret regenerated');
     } catch (err) {
+      setSecretError(t('remoteSecretRegenerateError'));
       rlog.error('remote', 'host secret regenerate failed', undefined, err);
     }
   };
@@ -233,7 +238,6 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             }}
             onBlur={commitRelayUrl}
             onKeyDown={(e) => e.key === 'Enter' && commitRelayUrl()}
-            placeholder="wss://relay.example.com/ws"
             className={`${INPUT_CLS} w-full font-mono text-[12px]`}
             spellCheck={false}
           />
@@ -323,7 +327,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           <div className="mt-2 flex items-center gap-2">
             <input
               readOnly
-              value={secretShown && secretValue ? secretValue : '••••••••••••••••••••••••'}
+              value={status.hostSecretPresent ? (secretShown && secretValue ? secretValue : '••••••••••••••••••••••••') : t('remoteSecretEmpty')}
               className={`${INPUT_CLS} min-w-0 flex-1 font-mono text-[12px]`}
               spellCheck={false}
             />
@@ -337,11 +341,17 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
                 </button>
               </>
             ) : (
-              <button onClick={() => void showSecret()} disabled={!status.hostId || !status.hostSecretPresent} className={BTN_GHOST_CLS}>
-                {t('remoteShowSecret')}
-              </button>
+              <>
+                <button onClick={() => void showSecret()} disabled={!status.hostId || !status.hostSecretPresent} className={BTN_GHOST_CLS}>
+                  {t('remoteShowSecret')}
+                </button>
+                <button onClick={() => void regenerateSecret()} disabled={!status.hostId || !status.hostSecretPresent} className={BTN_GHOST_CLS}>
+                  {t('remoteRegenerateSecret')}
+                </button>
+              </>
             )}
           </div>
+          {secretError && <div className="mt-1 text-[11px] text-err">{secretError}</div>}
         </div>
 
         {/* 配对二维码 */}

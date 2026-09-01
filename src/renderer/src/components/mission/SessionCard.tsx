@@ -560,8 +560,6 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
             </button>
           </Tip>
         )}
-        <span className="flex-1" />
-        <span className="text-[10.5px] text-ink-faint">{t('mcOpenHint')}</span>
       </div>
     </div>
   );

@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { rehypeCodeContext } from '../rehypeCodeContext';
@@ -61,7 +61,7 @@ import ColumnOverlay from './ColumnOverlay';
 import { Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath } from './MdLink';
-import MdPre from './MdCodeBlock';
+import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { effortLabel, modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
@@ -230,9 +230,11 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
 
 // ------------------------------------------------------------- sub-blocks
 
-/** react-markdown v9 的 code 渲染分流：围栏块（带 language-…）保持默认；
+/** react-markdown v9 的 code 渲染分流：围栏块保持默认；
  *  行内代码若像文件路径 → 可点击文件 chip（codex 同款）。
- *  注意 v9 没有 inline 参数，只能靠 className 区分。 */
+ *  v9 没有 inline 参数，className 也不可靠（裸 ``` 围栏没有 language-
+ *  前缀，单看 className 会把块级误判成行内、把整块路径换成 chip 后又被
+ *  MdPre 吞掉），块级判定改由 MdPre 下发的 MdInPreContext 权威提供。 */
 function MdCode({
   className,
   children,
@@ -242,9 +244,9 @@ function MdCode({
   children?: ReactNode;
   sessionId: string;
 }): JSX.Element {
-  const isBlock = /language-/.test(className ?? '');
+  const inPre = useContext(MdInPreContext);
   const raw = typeof children === 'string' ? children : null;
-  if (!isBlock && raw && looksLikeFilePath(raw))
+  if (!inPre && raw && looksLikeFilePath(raw))
     return <FileChip path={raw.trim()} sessionId={sessionId} className={className} />;
   return <code className={className}>{children}</code>;
 }
@@ -1199,7 +1201,7 @@ export function ThinkingBlock({
   return (
     <div>
       <button onClick={() => setUserOpen(!open)} className="group flex items-baseline gap-2 text-ui">
-        <RowIconSlot className="translate-y-[1.5px]">
+        <RowIconSlot>
           <Brain size={13} className={`shrink-0 ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
         </RowIconSlot>
         {streaming ? (
@@ -1211,9 +1213,9 @@ export function ThinkingBlock({
         )}
         {!streaming &&
           (open ? (
-            <ChevronDown size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint" />
+            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
           ) : (
-            <ChevronRight size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
           ))}
       </button>
       <Collapsible open={open && !!text}>

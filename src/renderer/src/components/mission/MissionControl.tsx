@@ -1,6 +1,6 @@
 /**
- * MissionControl — 总控制台看板（无活动会话时的首页）。
- * 三列看板（进行中 / 等你处理 / 最近完成）+ workspace 过滤 chips + 搜索
+ * MissionControl — One-Man Army 看板（无活动会话时的首页）。
+ * 三列看板（执行中 / 等待指令 / 最近完成）+ 搜索
  * + 赛马泳道 + cron 任务条 + 键盘流（j/k/Enter/a，/ 聚焦搜索）。
  * 所有卡面操作都不必切入会话；纯增量渲染，不触碰消息持久化路径。
  */
@@ -19,7 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import type { CronTask, SessionMeta, WorkspaceInfo } from '@shared/types';
+import type { CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
 import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
@@ -33,8 +33,6 @@ import { fmtEta, nextRunAtAny } from './cronNext';
 import { useEscClose } from '../../hooks/useEscClose';
 import { Tip } from '../Tip';
 
-type ChipId = 'all' | 'projects' | 'chats' | string;
-
 /** 键盘流游标项：会话卡或赛马决策卡。 */
 interface FlatItem {
   key: string;
@@ -44,10 +42,6 @@ interface FlatItem {
 
 /** done 列懒水合帽 — 只有前 N 张卡拉取历史做成果摘要。 */
 const DONE_HYDRATE_CAP = 12;
-
-// 稳定空数组兑底 — 内联 `?? []` 每次快照产生新数组，
-// 会把 useSyncExternalStore 打进无限循环（同 Sidebar 白屏根因）。
-const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
 /**
  * 进行中泳道的稳定排序：只有「新成员」置顶，已在列内的会话保持相对顺序不动。
@@ -91,9 +85,7 @@ export default function MissionControl(): JSX.Element {
   const dispatching = useChatStore((s) => s.dispatching);
   const cancelling = useChatStore((s) => s.cancelling);
   const lastActivity = useChatStore((s) => s.lastActivity);
-  const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const races = useRaceStore((s) => s.races);
-  const [chip, setChip] = useState<ChipId>('all');
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [confirmStopAll, setConfirmStopAll] = useState(false);
@@ -117,23 +109,16 @@ export default function MissionControl(): JSX.Element {
   // 宿主对话已归档的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
   const archivedIds = useMemo(() => new Set(sessions.filter((s) => s.archived).map((s) => s.id)), [sessions]);
 
-  const chipFiltered = useMemo(() => {
-    if (chip === 'all') return visible;
-    if (chip === 'projects') return visible.filter((s) => s.chatMode === 'work' && !s.workspaceId);
-    if (chip === 'chats') return visible.filter((s) => s.chatMode === 'chat');
-    return visible.filter((s) => s.workspaceId === chip);
-  }, [visible, chip]);
-
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return chipFiltered;
-    return chipFiltered.filter(
+    if (!q) return visible;
+    return visible.filter(
       (s) =>
         s.title.toLowerCase().includes(q) ||
         s.cwd.toLowerCase().includes(q) ||
         (lastActivity[s.id] ?? '').toLowerCase().includes(q),
     );
-  }, [chipFiltered, query, lastActivity]);
+  }, [visible, query, lastActivity]);
 
   // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
   // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
@@ -258,12 +243,11 @@ export default function MissionControl(): JSX.Element {
 
   return (
     <div className="view-enter flex h-full flex-col overflow-hidden">
-      {/* 头部：标题 + 键盘提示 + 搜索 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
+      {/* 头部：标题 + 搜索 — h-12 与会话头部同高，内容中线 y=64（40 标题条 + 24），
           与侧栏新会话行按钮中线（pt-[5px] + 38/2）对齐；图标 18px 与侧栏入口图标同尺寸。 */}
       <div className="flex h-12 shrink-0 items-center gap-3 px-6">
         <LayoutDashboard size={18} className="self-center text-accent" />
         <h1 className="self-center text-[16px] font-semibold leading-[19px] text-ink">{t('mcTitle')}</h1>
-        <span className="hidden self-center text-[11px] text-ink-faint xl:block">{t('mcKeysHint')}</span>
         <span className="flex-1" />
         <div className="flex w-64 items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 transition focus-within:border-accent/60">
           <Search size={13} className="shrink-0 text-ink-faint" />
@@ -281,28 +265,6 @@ export default function MissionControl(): JSX.Element {
             className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-soft"
           />
         </div>
-      </div>
-
-      {/* workspace 过滤 chips — pt-[5px] 让胶囊中线与左侧 SESSIONS 行同高（y=107） */}
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-6 pb-3 pt-[5px]">
-        <Chip label={t('all')} count={visible.length} active={chip === 'all'} onClick={() => setChip('all')} />
-        {workspaces.map((ws) => {
-          const n = visible.filter((s) => s.workspaceId === ws.id).length;
-          if (n === 0 && chip !== ws.id) return null;
-          return <Chip key={ws.id} label={ws.name} count={n} active={chip === ws.id} onClick={() => setChip(ws.id)} />;
-        })}
-        <Chip
-          label={t('projects')}
-          count={visible.filter((s) => s.chatMode === 'work' && !s.workspaceId).length}
-          active={chip === 'projects'}
-          onClick={() => setChip('projects')}
-        />
-        <Chip
-          label={t('chats')}
-          count={visible.filter((s) => s.chatMode === 'chat').length}
-          active={chip === 'chats'}
-          onClick={() => setChip('chats')}
-        />
       </div>
 
       {/* 全局条带：赛马泳道 + cron */}
@@ -428,23 +390,6 @@ export default function MissionControl(): JSX.Element {
         </div>
       )}
     </div>
-  );
-}
-
-// ----------------------------------------------------------------- chips
-
-function Chip({ label, count, active, onClick }: { label: string; count: number; active: boolean; onClick: () => void }): JSX.Element {
-  return (
-    <button
-      onClick={onClick}
-      className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[12px] transition ${active
-          ? 'border-accent/50 bg-accent/10 font-medium text-accent'
-          : 'border-line bg-bg-panel text-ink-soft hover:bg-bg-hover hover:text-ink'
-        }`}
-    >
-      {label}
-      <span className={`tabular-nums ${active ? 'text-accent' : 'text-ink-faint'}`}>{count}</span>
-    </button>
   );
 }
 

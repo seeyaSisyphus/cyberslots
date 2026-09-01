@@ -5,7 +5,7 @@
  * 结构样式见 index.css 的 .md-code-block。
  */
 
-import { Children, Fragment, isValidElement, useContext, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
+import { Children, createContext, Fragment, isValidElement, useContext, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -14,6 +14,12 @@ import { MdFenceUnclosedContext } from '../mdFence';
 
 /** 折叠后展示的行数（视觉预览行数，非阈值本身）。 */
 const PREVIEW_LINES = 4;
+
+/** true = 当前 code 组件渲染发生在 MdPre（块级围栏）内部。react-markdown v9
+ *  的 code 覆写收不到行内/块级标记，className 也不可靠（裸 ``` 围栏没有
+ *  language- 前缀），块级判定只能由本 context 权威下发 —— 行内 code 永远
+ *  不会出现在 pre 内。MessageItem 的 MdCode 消费。 */
+export const MdInPreContext = createContext(false);
 
 function diffLineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'md-diff-hunk';
@@ -29,12 +35,16 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   const preRef = useRef<HTMLPreElement>(null);
 
   // react-markdown v9 中 code 可能被业务组件覆写（MessageItem 的 MdCode），
-  // 因此不能按元素类型找子节点，统一从子元素的 language- className 取语言。
+  // 因此不能按元素类型找子节点，统一取首个有效元素子节点，从其 props 取
+  // language- className 与正文。注意：裸 ``` 围栏的 code 元素 className 是
+  // undefined 而非字符串，绝不能按「className 是 string」筛选子节点——否则
+  // 裸围栏探测失败 → rawText 恒空 → 整块被空代码块过滤吞掉（正文里路径
+  // 凭空消失的 bug，2026-08-31）。
   const codeChild = Children.toArray(children).find(
-    (c): c is ReactElement => isValidElement(c) && typeof (c.props as { className?: unknown } | undefined)?.className === 'string',
+    (c): c is ReactElement => isValidElement(c),
   ) as ReactElement | undefined;
-  const cls = (codeChild?.props as { className?: string } | undefined)?.className ?? '';
-  const lang = /language-([\w-]+)/.exec(cls)?.[1] ?? '';
+  const clsRaw = (codeChild?.props as { className?: unknown } | undefined)?.className;
+  const lang = /language-([\w-]+)/.exec(typeof clsRaw === 'string' ? clsRaw : '')?.[1] ?? '';
   const isDiff = lang.toLowerCase() === 'diff';
   const rawText = useMemo(() => {
     const value = (codeChild?.props as { children?: unknown } | undefined)?.children;
@@ -98,7 +108,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
         ref={preRef}
         style={canCollapse && !expanded ? { maxHeight: `${PREVIEW_LINES * 1.55 * 12.5}px`, overflowY: 'hidden' } : undefined}
       >
-        {codeBody}
+        <MdInPreContext.Provider value={true}>{codeBody}</MdInPreContext.Provider>
       </pre>
       {canCollapse && (
         <button

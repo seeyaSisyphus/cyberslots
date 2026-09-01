@@ -1155,7 +1155,7 @@ export type EngineEvent =
   | { type: 'models.update'; current: string; available: string[] }
   /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize。 */
   | { type: 'subagents.update'; applied: boolean; key?: string; degraded?: boolean }
-  /** 检测到全局 env 覆盖逐角色配置（如 CLAUDE_CODE_SUBAGENT_MODEL）。 */
+  /** 检测到全局 env 覆盖逐角色配置（如 CLAUDE_CODE_SUBAGENT_MODEL）；仅 CLI <2.1.251 旧语义下可能 active（2.1.251 起该变量仅作子代理默认模型，角色 model: 优先，不再构成覆盖冲突 —— 适配层按版本门控不再上报）。 */
   | { type: 'subagents.conflict'; env?: string; active: boolean }
 
   | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
@@ -1338,12 +1338,12 @@ export interface McpServerEntry {
   tools?: McpToolInfo[];
 }
 
-/** 视觉 MCP 引擎目标：引擎 + 模型名单（支持 `*` 通配；空名单 = 该引擎全部模型）。
+/** 视觉 MCP 引擎目标：引擎 + 模型名单（设置页从该引擎 catalog 勾选；空名单 = 该引擎全部模型）。
  *  全按用户配置执行：勾选引擎 = 挂载 cyberslots-vision MCP + 允许自动转写；
  *  模型名单 = 自动转写白名单（MCP server 注入是引擎级，无法按模型区分）。 */
 export interface VisionTarget {
   engine: EngineId;
-  /** 模型 slug 或通配模式（如 deepseek-v4-*）；空数组 = 该引擎全部模型自动转写。 */
+  /** 勾选的目录模型 slug（运行时 matchVisionModel 精确匹配）。空数组 = 该引擎全部模型自动转写。 */
   models: string[];
   /** 转写失败策略：note = 图片退化为路径附注并提示（不污染会话）；
    *  block = 阻止该条消息发送（用户明确失败必须可见）。 */
@@ -1718,6 +1718,10 @@ export interface ClaudeConfigSnapshot {
    *  （下发模型 id，NAME 仅作展示名优先）
    *  推导）：别名（default/sonnet/opus/haiku/fable/custom）→ 自定义模型显示名。 */
   modelLabels?: Record<string, string>;
+  /** 别名 → 解析后的实际下发模型 id（resolveClaudeActualModelId，未经 NAME 美化）。
+   *  视觉 MCP 白名单等「按实际模型名识别」的场景用 —— 网关把 sonnet 重定向到
+   *  deepseek-chat 时，运行时匹配的是 deepseek-chat 而非别名。 */
+  actualModels?: Record<string, string>;
   error?: string;
 }
 
