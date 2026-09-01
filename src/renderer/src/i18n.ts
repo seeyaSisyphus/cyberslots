@@ -10,22 +10,22 @@
 
 import type { RaceAdoptStrategy, RaceRole, RaceStage } from '@shared/race';
 import type { EngineId } from '@shared/types';
-import { useChatStore } from '../store/chatStore';
+import { useChatStore } from './store/chatStore';
 
-import { zh as zhComposer, en as enComposer } from './domains/composer';
-import { zh as zhEngine, en as enEngine } from './domains/engine';
-import { zh as zhFiles, en as enFiles } from './domains/files';
-import { zh as zhMisc, en as enMisc } from './domains/misc';
-import { zh as zhMission, en as enMission } from './domains/mission';
-import { zh as zhOnboarding, en as enOnboarding } from './domains/onboarding';
-import { zh as zhPanels, en as enPanels } from './domains/panels';
-import { zh as zhRace, en as enRace } from './domains/race';
-import { zh as zhScheduled, en as enScheduled } from './domains/scheduled';
-import { zh as zhSettings, en as enSettings } from './domains/settings';
-import { zh as zhShell, en as enShell } from './domains/shell';
-import { zh as zhTranscript, en as enTranscript } from './domains/transcript';
-import { zh as zhUsage, en as enUsage } from './domains/usage';
-import { zh as zhWorkspace, en as enWorkspace } from './domains/workspace';
+import { zh as zhComposer, en as enComposer } from './i18n/domains/composer';
+import { zh as zhEngine, en as enEngine } from './i18n/domains/engine';
+import { zh as zhFiles, en as enFiles } from './i18n/domains/files';
+import { zh as zhMisc, en as enMisc } from './i18n/domains/misc';
+import { zh as zhMission, en as enMission } from './i18n/domains/mission';
+import { zh as zhOnboarding, en as enOnboarding } from './i18n/domains/onboarding';
+import { zh as zhPanels, en as enPanels } from './i18n/domains/panels';
+import { zh as zhRace, en as enRace } from './i18n/domains/race';
+import { zh as zhScheduled, en as enScheduled } from './i18n/domains/scheduled';
+import { zh as zhSettings, en as enSettings } from './i18n/domains/settings';
+import { zh as zhShell, en as enShell } from './i18n/domains/shell';
+import { zh as zhTranscript, en as enTranscript } from './i18n/domains/transcript';
+import { zh as zhUsage, en as enUsage } from './i18n/domains/usage';
+import { zh as zhWorkspace, en as enWorkspace } from './i18n/domains/workspace';
 
 const zh = {
   ...zhComposer,
@@ -183,4 +183,6 @@ const ENGINE_PSEUDO_WS_KEYS: Partial<Record<EngineId, MsgKey>> = {
   dsh: 'enginePseudoWsDsh',
 };
 export const enginePseudoWsKey = (engine: EngineId): MsgKey | undefined => ENGINE_PSEUDO_WS_KEYS[engine];
+
+
 
