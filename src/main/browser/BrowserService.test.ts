@@ -5,7 +5,7 @@
  * —— run/probeActionSensitive 按用例 stub，审批走真实 requestApproval 通道。
  */
 
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -498,5 +498,205 @@ describe('Chrome 进程退出自愈（用户手关受管浏览器）', () => {
     await svc.stop();
     expect(() => (svc as unknown as { host: { exitHook?: () => void } }).host.exitHook?.()).not.toThrow();
     expect(svc.getState().status).toBe('off');
+  });
+});
+
+
+// ------------------------------------------------------------ token 效率 + 可靠性改造
+
+/** 换回真实 run 执行体 + yolo 直通（harness 默认把 run 整体 stub 了）。 */
+function realRun(svc: BrowserService): Record<string, unknown> {
+  svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+  const anySvc = svc as unknown as Record<string, unknown>;
+  anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
+  return anySvc;
+}
+
+function resultText(r: { content: Array<{ type: string; text?: string }> }): string {
+  const c = r.content[0];
+  return c && c.type === 'text' ? (c.text ?? '') : '';
+}
+
+/** 从落盘回执文本里提取文件路径（`已写入文件：\n<path>\n`）。 */
+function spilledPath(text: string): string {
+  const m = /已写入文件：\n(.+)\n/.exec(text);
+  expect(m, '回执应携带落盘文件路径').toBeTruthy();
+  return m![1]!;
+}
+
+describe('大载荷落盘（extract_content / get_console / get_network）', () => {
+  it('extract_content 超落盘阈值：完整内容写文件，结果只回头部摘录+路径+总字符数', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    const big = '正文'.repeat(40_000); // 80k 字符 > 60k 落盘阈值
+    const page = { evaluate: vi.fn(async () => big), url: () => 'https://a.example/' };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'extract_content', {});
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('[已落盘]');
+    expect(text).toContain(`${big.length} 字符`);
+    expect(text).toContain('分页查看');
+    expect(text.length).toBeLessThan(6_000); // 头部摘录 4k + 说明，绝不回灌全量
+    const file = spilledPath(text);
+    expect(file).toContain('browser-payloads');
+    expect(readFileSync(file, 'utf8')).toBe(big); // 文件里是未截断全量
+  });
+
+  it('extract_content 介于截断与落盘阈值之间：既有截断行为不变（不落盘）', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    const page = { evaluate: vi.fn(async () => 'x'.repeat(30_000)), url: () => 'https://a.example/' };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const text = resultText(await svc.execute('s1', 'extract_content', {}));
+    expect(text).toContain('…[已截断');
+    expect(text).not.toContain('[已落盘]');
+  });
+
+  it('落盘写文件失败：回落既有截断兜底，不硬错', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    const page = { evaluate: vi.fn(async () => 'x'.repeat(80_000)), url: () => 'https://a.example/' };
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.spillPayload = vi.fn(() => undefined); // 模拟磁盘写失败
+
+    const text = resultText(await svc.execute('s1', 'extract_content', {}));
+    expect(text).toContain('…[已截断');
+    expect(text).not.toContain('[已落盘]');
+  });
+
+  it('get_console 超落盘阈值：脱敏后 JSON 全量写文件，回执头部保留 url/count 元信息', async () => {
+    const { svc } = harness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    const entries = Array.from({ length: 40 }, (_, i) => ({ id: i, level: 'info', text: `log-${i}-` + 'y'.repeat(2_000), ts: i }));
+    anySvc.builtinWebBrowser = () => ({
+      agentDebugSnapshot: async () => ({ url: 'https://a.example/', title: 't', console: entries }),
+    });
+    anySvc.builtinTabIdForPage = async () => 'tab-1';
+
+    const r = await (svc as unknown as { runGetConsole: (s: string, ref: unknown, p: unknown, a: unknown) => Promise<{ content: Array<{ type: string; text?: string }> }> })
+      .runGetConsole('s1', {}, {}, { limit: 40 });
+    const text = resultText(r);
+    expect(text).toContain('[已落盘]');
+    expect(text).toContain('"count": 40'); // 头部摘录保留元信息
+    expect(text.length).toBeLessThan(6_000);
+    const full = JSON.parse(readFileSync(spilledPath(text), 'utf8')) as { count: number; entries: unknown[] };
+    expect(full.count).toBe(40);
+    expect(full.entries).toHaveLength(40); // 文件里是全量条目
+  });
+});
+
+describe('snapshot 降级链（CDP 采集失败/超时绝不硬错）', () => {
+  function fakeStatePage(): Record<string, unknown> {
+    return {
+      url: () => 'https://a.example/',
+      title: async () => 'a-title',
+      evaluate: vi.fn(async () => ({ url: 'https://a.example/', title: 'a-title', readyState: 'complete' })),
+    };
+  }
+
+  it('有最近一次成功快照 → 标注 stale 返回缓存（不抛硬错误）', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    const page = fakeStatePage();
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.getPageCdp = vi.fn(async () => { throw new Error('cdp down'); });
+    // 同页二次快照（换页会清缓存，走不到 stale 分支）
+    const ref = (svc as unknown as { refFor: (id: string) => { snapPage: unknown; lastSnapshotText: string | undefined } }).refFor('s1');
+    ref.snapPage = page;
+    ref.lastSnapshotText = '# url: https://a.example/\nuid=1 button "旧按钮"';
+
+    const r = await svc.execute('s1', 'snapshot', {});
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('stale');
+    expect(text).toContain('快照采集失败');
+    expect(text).toContain('uid=1 button "旧按钮"');
+  });
+
+  it('无缓存 → 降级为 url/title/readyState 结构态文本并明确标注', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    anySvc.sessionPage = vi.fn(async () => fakeStatePage());
+    anySvc.getPageCdp = vi.fn(async () => { throw new Error('cdp down'); });
+
+    const r = await svc.execute('s1', 'snapshot', {});
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('快照不可用');
+    expect(text).toContain('降级状态');
+    expect(text).toContain('# url: https://a.example/');
+    expect(text).toContain('# title: a-title');
+    expect(text).toContain('# readyState: complete');
+  });
+
+  it('CDP 采集卡死：10s 硬预算收口走降级链，会话锁放行不挂死', async () => {
+    vi.useFakeTimers();
+    try {
+      const { svc } = harness();
+      const anySvc = realRun(svc);
+      const page = {
+        ...fakeStatePage(),
+        context: () => ({ newCDPSession: async () => ({ send: () => new Promise(() => undefined), detach: async () => {} }) }),
+      };
+      anySvc.sessionPage = vi.fn(async () => page);
+
+      const p = svc.execute('s1', 'snapshot', {});
+      await vi.advanceTimersByTimeAsync(11_000);
+      const r = await p;
+      expect(r.isError).toBeUndefined();
+      expect(resultText(r)).toContain('快照不可用');
+
+      // 锁已放行：后续调用立刻可执行（每次卡死采集都各自吃 10s 硬预算后降级）
+      const p2 = svc.execute('s1', 'snapshot', {});
+      await vi.advanceTimersByTimeAsync(11_000);
+      const r2 = await p2;
+      expect(r2.isError).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('写动作 settle（回执前有上限 DOM 静默）', () => {
+  function fakeWritePage(evaluateImpl?: () => Promise<unknown>): { page: Record<string, unknown>; evaluate: ReturnType<typeof vi.fn> } {
+    const evaluate = vi.fn(evaluateImpl ?? (async () => undefined));
+    return {
+      evaluate,
+      page: {
+        url: () => 'https://a.example/',
+        title: async () => 't',
+        keyboard: { press: vi.fn(async () => undefined) },
+        waitForNavigation: () => new Promise(() => undefined), // 不触发导航：80ms 监听窗口放行
+        evaluate,
+      },
+    };
+  }
+
+  it('press_key 回执前跑 DOM 静默探针（MutationObserver 脚本）', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    const { page, evaluate } = fakeWritePage();
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'press_key', { keys: 'Enter' });
+    expect(r.isError).toBeUndefined();
+    expect(resultText(r)).toContain('已按键 Enter');
+    expect(evaluate).toHaveBeenCalled();
+    const script = evaluate.mock.calls[0]?.[0];
+    expect(typeof script === 'string' && script.includes('MutationObserver')).toBe(true);
+  });
+
+  it('settle 探针抛错（导航中途等）不阻塞回执', async () => {
+    const { svc } = harness();
+    const anySvc = realRun(svc);
+    const { page } = fakeWritePage(async () => { throw new Error('执行上下文已销毁'); });
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'press_key', { keys: 'Tab' });
+    expect(r.isError).toBeUndefined();
+    expect(resultText(r)).toContain('已按键 Tab');
   });
 });

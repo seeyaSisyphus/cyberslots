@@ -1,7 +1,8 @@
 /**
  * snapshot 纯函数层单测：uid 注册表（复用/稳定/prune）、缩进树渲染
  * （interestingOnly 提升、depth、target 子树、属性白名单、单值截断、
- * 总量硬上限 + page_info 提示）、敏感剥离判定、find 行级搜索（±3 行上下文）。
+ * 总量硬上限 + page_info 提示）、敏感剥离判定、find 行级搜索（±3 行上下文 +
+ * 命中区间祖先路径 path 行）。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -10,6 +11,7 @@ import {
   ATTR_WHITELIST,
   SNAPSHOT_TRUNCATED_HINT,
   UidRegistry,
+  ancestorPath,
   findSubtreeByUid,
   isInteresting,
   isPasswordField,
@@ -194,12 +196,14 @@ describe('searchSnapshot', () => {
     '  uid=10 button "提交"',
   ].join('\n');
 
-  it('text 搜索：大小写不敏感子串，回匹配行 ±3 行上下文', () => {
+  it('text 搜索：大小写不敏感子串，回匹配行 ±3 行上下文（开头补 path 祖先路径）', () => {
     const r = searchSnapshot(snap, 'STATICTEXT "帮助', { maxChars: 4000 });
     expect(r.matches).toBe(1);
     const lines = r.text.split('\n');
     expect(lines).toContain('  uid=4 StaticText "帮助中心"');
-    expect(lines[0]).toBe('uid=1 RootWebArea "页面"'); // 上沿 -3 行
+    // 命中行（缩进 2）的唯一祖先是 RootWebArea；path 行在区间开头。
+    expect(lines[0]).toBe('path: uid=1 RootWebArea "页面"');
+    expect(lines[1]).toBe('uid=1 RootWebArea "页面"'); // 上沿 -3 行
     expect(lines).toContain('  uid=7 StaticText "页脚"'); // 下沿 +3
     expect(lines).not.toContain('uid=8');
   });
@@ -232,5 +236,47 @@ describe('searchSnapshot', () => {
     const r = searchSnapshot(snap, 'uid=', { maxChars: 120 });
     expect(r.text.length).toBeLessThan(200);
     expect(r.text).toContain('omitted');
+  });
+});
+
+describe('ancestorPath（find 祖先路径）', () => {
+  const tree = [
+    '# url: https://a.b/c',
+    'uid=1 RootWebArea "页面"',
+    '  uid=2 form "登录表单"',
+    '    uid=3 textbox "账号"',
+    '    uid=4 button "提交"',
+    '  uid=5 link "忘记密码"',
+  ];
+
+  it('深层命中：逐级向上拼 根 > … > 父（段去缩进）', () => {
+    expect(ancestorPath(tree, 3)).toBe('uid=1 RootWebArea "页面" > uid=2 form "登录表单"');
+    // 同级的 uid=5（缩进 2）命中：祖先是 RootWebArea，不会穿进 form 分支。
+    expect(ancestorPath(tree, 5)).toBe('uid=1 RootWebArea "页面"');
+  });
+
+  it('顶级树行 / `#` 头行命中：无祖先返回 undefined', () => {
+    expect(ancestorPath(tree, 1)).toBeUndefined();
+    expect(ancestorPath(tree, 0)).toBeUndefined();
+  });
+
+  it('每段截断到 segMaxChars（40 + …）', () => {
+    const long = ['uid=1 RootWebArea "' + '长'.repeat(60) + '"', '  uid=2 button "x"'];
+    const p = ancestorPath(long, 1)!;
+    expect(p.endsWith('…')).toBe(true);
+    expect(p.length).toBe(41);
+  });
+
+  it('命中区间开头补 path 行；path 行计入 maxChars 总预算', () => {
+    const snap = tree.join('\n');
+    const r = searchSnapshot(snap, '账号', { maxChars: 4000 });
+    const lines = r.text.split('\n');
+    expect(lines[0]).toBe('path: uid=1 RootWebArea "页面" > uid=2 form "登录表单"');
+    expect(lines).toContain('    uid=3 textbox "账号"');
+
+    // maxChars 恰好容下无 path 的正文 → 加上 path 行即超预算，整段让位并标注
+    const over = searchSnapshot(snap, '账号', { maxChars: snap.length });
+    expect(over.text).toContain('omitted');
+    expect(over.text).not.toContain('uid=3 textbox');
   });
 });

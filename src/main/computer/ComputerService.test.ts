@@ -841,3 +841,42 @@ describe('后台模式路由（computerUseMode=background）', () => {
     expect(hostCall).toHaveBeenCalledWith('scroll', { bg: true, handle: 7, wx: 400, wy: 300, delta: -120 });
   });
 });
+
+describe('前台坐标空间（tree-first：默认 screen，shot 需显式声明）', () => {
+  /** 前台 harness：恢复真实 run + host.call 打桩，yolo 直通免审批。 */
+  function fgHarness(): { svc: ComputerService; hostCall: ReturnType<typeof vi.fn> } {
+    const { svc } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
+    const hostCall = vi.fn(async () => 'ok');
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    // 模拟「本会话截过图」：屏幕 1920x1080 缩放为 1568x882
+    (svc as unknown as { lastShotScale: unknown }).lastShotScale = {
+      screenW: 1920, screenH: 1080, shotW: 1568, shotH: 882,
+    };
+    return { svc, hostCall };
+  }
+
+  it('有截图历史时裸 x/y 仍按桌面物理像素透传（tree bbox 直接用，不被旧截图误缩放）', async () => {
+    const { svc, hostCall } = fgHarness();
+    const r = await svc.execute('s1', 'click', { x: 100, y: 200 });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('click', { x: 100, y: 200 });
+  });
+
+  it('space:"shot" 显式声明才把「最近截图坐标」等比换算回桌面', async () => {
+    const { svc, hostCall } = fgHarness();
+    const r = await svc.execute('s1', 'click', { x: 784, y: 441, space: 'shot' });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('click', { x: 960, y: 540 });
+  });
+
+  it('space:"shot" 但本会话无截图 → 原样透传（无法换算的安全兜底）', async () => {
+    const { svc, hostCall } = fgHarness();
+    (svc as unknown as { lastShotScale: unknown }).lastShotScale = undefined;
+    const r = await svc.execute('s1', 'scroll', { x: 500, y: 300, delta: -120, space: 'shot' });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('scroll', { x: 500, y: 300, delta: -120 });
+  });
+});

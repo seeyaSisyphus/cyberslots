@@ -229,9 +229,43 @@ export interface FindResult {
 }
 
 /**
+ * find 命中行的祖先路径：从命中行向上逐级找「更小缩进的最近一行」（跳过 `#`
+ * 头行/page_info 提示行等非树行），拼成 `根行 > … > 父行`（每段去缩进、截断到
+ * segMaxChars）。命中行本身是顶级树行或非树行（无祖先）时返回 undefined。
+ */
+export function ancestorPath(
+  lines: string[],
+  hitIndex: number,
+  segMaxChars = 40,
+): string | undefined {
+  const hit = lines[hitIndex];
+  if (hit === undefined) return undefined;
+  let indent = treeIndent(hit);
+  if (indent <= 0) return undefined;
+  const segs: string[] = [];
+  for (let i = hitIndex - 1; i >= 0; i--) {
+    const li = treeIndent(lines[i]!);
+    if (li < 0 || li >= indent) continue;
+    segs.unshift(truncateValue(lines[i]!.slice(li), segMaxChars));
+    indent = li;
+    if (li === 0) break;
+  }
+  return segs.length ? segs.join(' > ') : undefined;
+}
+
+/** 树行缩进（行首空格数）；`#` 头行 / page_info 提示行 / 空行返回 -1（非树行，不作祖先）。 */
+function treeIndent(line: string): number {
+  if (!line.trim() || line.startsWith('#') || line.startsWith('page_info:'))
+    return -1;
+  const m = /^ */.exec(line);
+  return m ? m[0].length : 0;
+}
+
+/**
  * 对最近一次快照文本做行级搜索（text=大小写不敏感子串 / regex=RegExp('i')，
  * 非法正则抛错由调用方转为用户可读错误），回匹配行 ±contextLines 行，
- * 相邻区间合并、以 `...` 分隔，整体受 maxChars 约束。
+ * 相邻区间合并、以 `...` 分隔；每段区间开头补一行 `path: 根 > … > 父`
+ * 祖先路径（命中行无祖先时省略），整体受 maxChars 约束。
  */
 export function searchSnapshot(
   snapshot: string,
@@ -255,21 +289,23 @@ export function searchSnapshot(
   });
   if (!hits.length) return { text: '', matches: 0 };
 
-  const ranges: Array<[number, number]> = [];
+  // 区间合并；hit 记录区间首个命中行（祖先路径从它向上推）。
+  const ranges: Array<{ lo: number; hi: number; hit: number }> = [];
   for (const i of hits) {
     const lo = Math.max(0, i - context);
     const hi = Math.min(lines.length - 1, i + context);
     const last = ranges[ranges.length - 1];
-    if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
-    else ranges.push([lo, hi]);
+    if (last && lo <= last.hi + 1) last.hi = Math.max(last.hi, hi);
+    else ranges.push({ lo, hi, hit: i });
   }
 
   const chunks: string[] = [];
   let total = 0;
   let truncated = false;
-  ranges.forEach(([lo, hi], idx) => {
+  ranges.forEach(({ lo, hi, hit }, idx) => {
     if (truncated) return;
-    const chunk = `${idx > 0 ? '...\n' : ''}${lines.slice(lo, hi + 1).join('\n')}`;
+    const path = ancestorPath(lines, hit);
+    const chunk = `${idx > 0 ? '...\n' : ''}${path ? `path: ${path}\n` : ''}${lines.slice(lo, hi + 1).join('\n')}`;
     if (total + chunk.length > opts.maxChars) {
       truncated = true;
       return;

@@ -44,6 +44,12 @@ export const BUDGET = {
   networkBodyMaxChars: 4_000,
   /** get_console_errors/get_network_errors 单条错误摘要字符上限。 */
   errorEntryMaxChars: 500,
+  /** 大载荷落盘阈值：extract_content/get_console/get_network 输出超过该字符数时
+   *  完整内容写文件、结果只回头部摘录+路径（明显高于各工具现有截断预算；
+   *  未超阈值的行为不变，写文件失败时回落既有截断兜底）。 */
+  payloadSpillMinChars: 60_000,
+  /** 落盘模式下结果内联的头部摘录字符上限。 */
+  payloadHeadMaxChars: 4_000,
 } as const;
 
 export function truncate(text: string, max: number): string {
@@ -120,7 +126,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     tier: "read",
     description:
       "Extract visible text content of the current page or a CSS selector subtree as plain text. " +
-      "Use for reading long articles/tables without requiring evaluate_script approval. Truncated at 20000 chars.",
+      "Use for reading long articles/tables without requiring evaluate_script approval. Truncated at 20000 chars; " +
+      "oversized results are written to a local file and returned as a head excerpt plus the file path (read the file in pages for more).",
     inputSchema: {
       type: "object",
       properties: {
@@ -140,7 +147,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "find",
     tier: "read",
     description:
-      "Search the latest snapshot text by case-insensitive substring or regex and return only matching lines with ±3 lines of context. " +
+      "Search the latest snapshot text by case-insensitive substring or regex and return only matching lines with ±3 lines of context, " +
+      "each cluster prefixed by a `path:` ancestor breadcrumb (root > ... > parent). " +
       "PREFER this over fetching a fresh full snapshot when locating something on a large page. Requires a prior snapshot call.",
     inputSchema: {
       type: "object",
@@ -467,7 +475,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     tier: "inspect",
     description:
       "Read the builtin browser tab console ring buffer (up to 300 entries). Inspect-tier: default asks approval; auto/yolo approve. " +
-      "Sensitive URL query params and auth headers are masked before returning.",
+      "Sensitive URL query params and auth headers are masked before returning. " +
+      "Oversized results are written to a local file and returned as a head excerpt plus the file path.",
     inputSchema: {
       type: "object",
       properties: {
@@ -485,7 +494,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       "Read the builtin browser tab network ring buffer (up to 100 entries). Inspect-tier: default asks approval; auto/yolo approve. " +
       "Set includeBody=true to fetch response bodies still available in the buffer via CDP Network.getResponseBody. " +
       "Sites in the user's devtools whitelist (settings) skip approval, including includeBody. " +
-      "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked.",
+      "Sensitive URL query params and Authorization/Cookie/Set-Cookie headers are masked. " +
+      "Oversized results are written to a local file and returned as a head excerpt plus the file path.",
     inputSchema: {
       type: "object",
       properties: {

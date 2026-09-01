@@ -6,7 +6,8 @@
  *   right_click / type / scroll / hotkey / activate / launch（write）；
  * - 工具描述同时承担「使用守则」（playbook）：launch 优先于开始菜单导航、
  *   写动作前先 activate 目标窗口、标准桌面应用优先 tree+元素 id、Electron
- *   应用直接 screenshot+坐标、写后 screenshot 验证；
+ *   应用直接 screenshot+坐标、写动作结果自带像素 diff verdict（screenDiff.ts），
+ *   截图降级为按需兜底（verdict 几乎无变化 / tree 抓空 / 任务本身要视觉）；
  * - 动作分级以 schema 元数据（tier 字段）声明，审批分级唯一依据；
  * - 锁屏判定由 decideGate 的 locked 入参承载（调用方注入 isLocked() 的当前值，
  *   保持本文件纯函数可测）：锁屏下 SendInput/UIA Invoke 在 Winlogon 安全桌面
@@ -61,12 +62,12 @@ const HANDLE_PROP: Record<string, unknown> = {
 
 const TARGET_PROPS: Record<string, unknown> = {
   id: { type: 'number', description: 'Element id from tree (preferred over coordinates).' },
-  x: { type: 'number', description: 'X coordinate. Default space: coordinates of the latest screenshot (auto-scaled back to the real desktop).' },
-  y: { type: 'number', description: 'Y coordinate. Default space: coordinates of the latest screenshot (auto-scaled back to the real desktop).' },
+  x: { type: 'number', description: 'X coordinate in real desktop pixels — tree bbox values work directly.' },
+  y: { type: 'number', description: 'Y coordinate in real desktop pixels — tree bbox values work directly.' },
   space: {
     type: 'string',
     enum: ['shot', 'screen'],
-    description: "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'screen' = real desktop pixels (e.g. vision measure screen output).",
+    description: "Coordinate space: 'screen' = real desktop pixels (default; tree bbox output, vision measure screen output); 'shot' = pixel coords of the latest screenshot this session (auto-scaled back to the desktop).",
   },
 };
 
@@ -76,8 +77,11 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     tier: 'read',
     description:
       'Capture a compressed JPEG screenshot of the primary screen (scaled to <=1568px). ' +
-      'Take one after every write action to verify its effect. If computer tools are not in ' +
-      'your toolset, do not suggest shell workarounds for desktop automation.',
+      'Perception fallback, not the default: prefer tree for standard desktop apps (cheaper, no image tokens). ' +
+      'Write-action results already carry a [verify] pixel-diff verdict — screenshot only when that verdict ' +
+      'reports almost no change, when tree shows nothing (Electron/self-drawn UIs), or when the task itself ' +
+      'needs visual perception. If computer tools are not in your toolset, do not suggest shell workarounds ' +
+      'for desktop automation.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
@@ -85,7 +89,8 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     tier: 'read',
     description:
       'Enumerate interactive/informative UI elements of visible top-level windows via UI Automation. ' +
-      'Returns pipe-delimited lines: id|windowTitle|controlType|name|x,y,w,h|metadata. ' +
+      'Returns pipe-delimited lines: id|windowTitle|controlType|name|x,y,w,h|metadata — x,y,w,h are real ' +
+      'desktop pixels, pass them directly as x/y to click/scroll (no screenshot needed). ' +
       'Standard desktop apps: prefer this + element ids over coordinates. Electron apps expose no ' +
       'internals here — switch to screenshot + coordinates instead of retrying. ' +
       'Set includeShell to also cover taskbar/start-menu (XAML) elements.',
@@ -125,19 +130,24 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     tier: 'write',
     description:
       'Left-click an element by id (UIA Invoke preferred, no focus steal) or at screen coordinates. ' +
-      'Activate the target window first; verify the effect with a screenshot afterwards.',
+      'Activate the target window first. The result carries a [verify] pixel-diff verdict; take a ' +
+      'screenshot only if it reports almost no change and the action should have visibly changed something.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'double_click',
     tier: 'write',
-    description: 'Double-click an element by id (center) or at screen coordinates. Activate the target window first.',
+    description:
+      'Double-click an element by id (center) or at screen coordinates. Activate the target window first; ' +
+      'the result carries a [verify] pixel-diff verdict (screenshot only if it reports almost no change).',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'right_click',
     tier: 'write',
-    description: 'Right-click an element by id (center) or at screen coordinates. Activate the target window first.',
+    description:
+      'Right-click an element by id (center) or at screen coordinates. Activate the target window first; ' +
+      'the result carries a [verify] pixel-diff verdict (screenshot only if it reports almost no change).',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
@@ -147,7 +157,8 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
       'Type text into an element (by id: UIA ValuePattern.SetValue preferred, clipboard paste fallback), ' +
       'or at screen coordinates (click to focus, then paste), or with NO target to type into the currently ' +
       'focused element (e.g. right after hotkey ctrl+l focuses the address bar). ' +
-      'Activate the target window first; verify the typed result with a screenshot afterwards.',
+      'Activate the target window first; the result carries a [verify] pixel-diff verdict (screenshot only ' +
+      'if it reports almost no change).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -164,12 +175,12 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        x: { type: 'number', description: 'X coordinate (same shot/screen space rules as click).' },
-        y: { type: 'number', description: 'Y coordinate (same shot/screen space rules as click).' },
+        x: { type: 'number', description: 'X coordinate in real desktop pixels (same space rules as click).' },
+        y: { type: 'number', description: 'Y coordinate in real desktop pixels (same space rules as click).' },
         space: {
           type: 'string',
           enum: ['shot', 'screen'],
-          description: "Coordinate space: 'shot' = latest screenshot pixels (default, auto-scaled); 'screen' = real desktop pixels.",
+          description: "Coordinate space: 'screen' = real desktop pixels (default); 'shot' = pixel coords of the latest screenshot this session (auto-scaled).",
         },
         delta: { type: 'number', description: 'Wheel delta (120 per notch; positive = up, negative = down).' },
       },

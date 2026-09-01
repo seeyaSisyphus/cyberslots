@@ -41,7 +41,9 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -126,15 +128,32 @@ const BUILTIN_CDP_PROBE_TIMEOUT_MS = 1_000;
 const BUILTIN_CDP_DETACH_TIMEOUT_MS = 250;
 
 /** 写动作后等待策略：导航监听窗口 → domcontentloaded 封顶 → DOM 静默。禁用 networkidle。
- *  快速路径（默认）只做导航监听窗口，不跑 DOM 静默轮询 —— 页面是否稳定由模型
- *  下一次 snapshot/screenshot 的真实状态决定，动作回执先返回（提速主要来源）。 */
+ *  导航监听窗口恒有（80ms 内触发导航则等 domcontentloaded，封顶 10s）；此后一律
+ *  跑一次有上限的 DOM 静默稳定等待（settle）——消除「click 后立刻 snapshot 拿到
+ *  中间态」；includeSnapshot=true 的回灌档用完整 1.2s 静默预算，普通回执档封顶
+ *  600ms。等待失败/超时一律不阻塞结果返回。 */
 const NAV_WATCH_MS = 80;
 const NAV_LOAD_CAP_MS = 10_000;
 const DOM_QUIET_MS = 80;
 const DOM_QUIET_CAP_MS = 1_200;
+/** 普通写动作回执前的 settle 封顶（≤600ms，见 waitAfterAction/settleDomQuiet）。 */
+const SETTLE_QUIET_CAP_MS = 600;
+/** DOM 静默探针脚本：MutationObserver 静默 DOM_QUIET_MS 即 resolve（字符串形式，
+ *  tsconfig.node 无 DOM lib；quietMs 为常量注入）。waitAfterAction/settleDomQuiet 共用。 */
+const DOM_QUIET_SCRIPT = `new Promise((resolve) => {
+  let timer;
+  const done = () => { observer.disconnect(); resolve(undefined); };
+  const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, ${DOM_QUIET_MS}); });
+  timer = setTimeout(done, ${DOM_QUIET_MS});
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+})`;
 /** 导航就绪探针的轮询间隔与「新文档」年龄余量（见 gotoResolvingLostLifecycle）。 */
 const NAV_READY_POLL_MS = 500;
 const NAV_READY_FRESH_MS = 250;
+/** snapshot 单次 CDP 采集（AX 树/FrameTree/DOM.getDocument）的硬预算：超时走降级链。 */
+const SNAPSHOT_COLLECT_TIMEOUT_MS = 10_000;
+/** 大载荷落盘目录每会话保留份数（超量按 mtime 淘汰最旧，best-effort）。 */
+const PAYLOAD_KEEP_PER_SESSION = 20;
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -1088,7 +1107,9 @@ export class BrowserService {
         `http://127.0.0.1:${req.port}`,
       );
     } catch (err) {
-      log.warn("browser", "cdp app attach failed: connect over CDP", {
+      // computer 侧 launch cdp 轮询期每次尝试都会走到这里（500ms×10s），逐次记 warn
+      // 会把单次失败放大成 ~20 条告警；降为 debug，汇总 warn 由 computer 侧记。
+      log.debug("browser", "cdp app attach failed: connect over CDP", {
         port: req.port,
         label: req.label,
         sessionId: req.sessionId,
@@ -1111,7 +1132,8 @@ export class BrowserService {
     }
     if (!ctx || !bucketPages.length) {
       await appBrowser.close().catch(() => undefined);
-      log.warn("browser", "cdp app attach failed: no page within wait budget", {
+      // 同上：轮询期逐次触发，降为 debug 防日志放大。
+      log.debug("browser", "cdp app attach failed: no page within wait budget", {
         port: req.port,
         label: req.label,
         sessionId: req.sessionId,
@@ -1625,6 +1647,8 @@ export class BrowserService {
             true,
           );
         await this.gotoResolvingLostLifecycle(page, url, timeout);
+        // load 等待后补一次有上限 DOM 静默：消除「导航完立刻 snapshot 拿到中间态」。
+        await this.settleDomQuiet(page);
         await this.refreshPageInfo(ref, page);
         return textResult(
           truncate(
@@ -1634,7 +1658,7 @@ export class BrowserService {
         );
       }
       case "snapshot": {
-        const text = await this.buildSnapshot(ref, page, args);
+        const text = await this.snapshotResilient(sessionId, ref, page, args);
         return textResult(text);
       }
       case "extract_content": {
@@ -1660,6 +1684,15 @@ export class BrowserService {
           if (typeof text !== "string")
             return textResult("extract_content：未找到目标内容", true);
           if (!text) return textResult("extract_content：目标区域没有可见文本");
+          // 大载荷落盘：远超预算时完整内容写文件，结果只回头部摘录+路径；
+          // 写文件失败回落既有截断兜底。
+          const spilled = this.spillPayloadResult(
+            sessionId,
+            "extract_content",
+            text,
+            Math.min(maxChars, BUDGET.payloadHeadMaxChars),
+          );
+          if (spilled) return textResult(spilled);
           return textResult(truncate(text, maxChars));
         } catch (err) {
           return textResult(
@@ -1858,6 +1891,7 @@ export class BrowserService {
       }
       case "reload": {
         await page.reload({ waitUntil: "domcontentloaded", timeout });
+        await this.settleDomQuiet(page);
         await this.refreshPageInfo(ref, page);
         return textResult(
           truncate(
@@ -1898,6 +1932,8 @@ export class BrowserService {
             return textResult("new_page 的 url 仅允许 http(s)", true);
           }
           await np.goto(url, { waitUntil: "domcontentloaded", timeout });
+          // 带 url 的新页：load 后补有上限 DOM 静默（空白页天然稳定，不白等）。
+          await this.settleDomQuiet(np);
         }
         await this.refreshPageInfo(ref, np);
         return textResult(
@@ -1948,7 +1984,13 @@ export class BrowserService {
           (await targetPage.title().catch(() => "")) || targetPage.url();
         const wasActive = targetPage === page;
         await targetPage.close();
-        if (wasActive) this.resetRef(ref);
+        if (wasActive) {
+          this.resetRef(ref);
+        } else {
+          // 关后台页（典型如 popup 关闭联动 opener DOM 变化）：对活动页做有上限静默。
+          // wasActive 时桶已 reset、无页可等，跳过。
+          await this.settleDomQuiet(page);
+        }
         return textResult(
           truncate(
             `已关闭标签页 index=${index}（${title}）`,
@@ -2278,6 +2320,8 @@ export class BrowserService {
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
+    // 切到的既有页可能仍在加载/渲染中：有上限 DOM 静默后再回执。
+    await this.settleDomQuiet(target);
     await this.refreshPageInfo(ref, target);
     const title = (await target.title().catch(() => "")) || target.url();
     return textResult(
@@ -2323,6 +2367,7 @@ export class BrowserService {
       // 不满足（2026-08-23 sample-web 会话实测：web.nav did-finish-load 已触发、
       // goto 仍 30s 超时误报）。探针确认目标 host 新文档已 ready 即视为成功。
       await this.gotoResolvingLostLifecycle(page, url, timeout);
+      await this.settleDomQuiet(page);
     }
     await this.refreshPageInfo(ref, page);
     return textResult(
@@ -2362,6 +2407,9 @@ export class BrowserService {
     }
     const ok = await host.agentCloseTab(sessionId, target.tabId);
     if (!ok) return textResult(`关闭 agent 标签页失败：${target.tabId}`, true);
+    // 关 tab 可能联动剩余页（opener 关系等）：活动页仍在则做有上限静默。
+    const cur = ref.page;
+    if (cur && !cur.isClosed()) await this.settleDomQuiet(cur);
     return textResult(
       truncate(
         `已关闭 agent 标签页 index=${index}（${target.title || target.url}）`,
@@ -2390,6 +2438,8 @@ export class BrowserService {
       );
     // 只切 CDP 动作目标页；用户可视活动 tab 不变。
     this.setBuiltinActionPage(sessionId, ref, page);
+    // 切到的既有页可能仍在加载/渲染中：有上限 DOM 静默后再回执。
+    await this.settleDomQuiet(page);
     const title = (await page.title().catch(() => "")) || page.url();
     return textResult(
       truncate(
@@ -2588,17 +2638,24 @@ export class BrowserService {
       origin: hostOf(snap.url),
       count: entries.length,
     });
+    const full = JSON.stringify(
+      {
+        url: redactUrlForTool(snap.url),
+        title: snap.title,
+        count: entries.length,
+        entries,
+      },
+      null,
+      2,
+    );
+    // 大载荷落盘；写文件失败/未超阈值 → 原样返回（既有行为兜底）。
     return textResult(
-      JSON.stringify(
-        {
-          url: redactUrlForTool(snap.url),
-          title: snap.title,
-          count: entries.length,
-          entries,
-        },
-        null,
-        2,
-      ),
+      this.spillPayloadResult(
+        sessionId,
+        "get_console",
+        full,
+        BUDGET.payloadHeadMaxChars,
+      ) ?? full,
     );
   }
 
@@ -2658,17 +2715,24 @@ export class BrowserService {
       count: entries.length,
       includeBody,
     });
+    const full = JSON.stringify(
+      {
+        url: redactUrlForTool(snap.url),
+        title: snap.title,
+        count: entries.length,
+        entries,
+      },
+      null,
+      2,
+    );
+    // 大载荷落盘；写文件失败/未超阈值 → 原样返回（既有行为兜底）。
     return textResult(
-      JSON.stringify(
-        {
-          url: redactUrlForTool(snap.url),
-          title: snap.title,
-          count: entries.length,
-          entries,
-        },
-        null,
-        2,
-      ),
+      this.spillPayloadResult(
+        sessionId,
+        "get_network",
+        full,
+        BUDGET.payloadHeadMaxChars,
+      ) ?? full,
     );
   }
 
@@ -2717,6 +2781,79 @@ export class BrowserService {
         2,
       ),
     );
+  }
+
+  // ------------------------------------------------------------ 大载荷落盘
+
+  /** 大载荷落盘判定：输出超 BUDGET.payloadSpillMinChars 时完整内容写文件，
+   *  返回「头部摘录 + 文件路径 + 总字符数 + 分页提示」；未超阈值或写文件失败
+   *  返回 undefined，由调用方走既有出口（截断/原样）兜底。 */
+  private spillPayloadResult(
+    sessionId: string,
+    tool: string,
+    text: string,
+    headMaxChars: number,
+  ): string | undefined {
+    if (text.length <= BUDGET.payloadSpillMinChars) return undefined;
+    const file = this.spillPayload(sessionId, tool, text);
+    if (!file) return undefined;
+    const head = text.slice(0, headMaxChars);
+    return (
+      `${head}\n\n[已落盘] 完整内容共 ${text.length} 字符（本结果只含开头 ${head.length} 字符摘录），已写入文件：\n${file}\n` +
+      `请用文件读取工具按行/偏移分页查看该文件；不要重复调用本工具取全量。`
+    );
+  }
+
+  /** 完整载荷写 userData/browser-payloads/<sessionId>/<tool>-<时间戳>.txt；
+   *  成功返回绝对路径，失败返回 undefined。只记路径/字符数摘要，payload 正文
+   *  绝不入日志（scope browser 红线）。 */
+  private spillPayload(
+    sessionId: string,
+    tool: string,
+    text: string,
+  ): string | undefined {
+    try {
+      const dir = join(
+        app.getPath("userData"),
+        "browser-payloads",
+        sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon",
+      );
+      mkdirSync(dir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const file = join(dir, `${tool}-${stamp}-${randomBytes(2).toString("hex")}.txt`);
+      writeFileSync(file, text, "utf8");
+      this.prunePayloadDir(dir);
+      log.info("browser", "payload spilled to file", {
+        sessionId,
+        tool,
+        chars: text.length,
+        file,
+      });
+      return file;
+    } catch (err) {
+      log.warn("browser", "payload 落盘失败，调用方回落既有出口", {
+        sessionId,
+        tool,
+        chars: text.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return undefined;
+    }
+  }
+
+  /** 落盘目录只保留最近 PAYLOAD_KEEP_PER_SESSION 份（mtime 淘汰最旧，防无限堆积；
+   *  best-effort，失败不影响主流程）。 */
+  private prunePayloadDir(dir: string): void {
+    try {
+      const files = readdirSync(dir)
+        .filter((f) => f.endsWith(".txt"))
+        .map((f) => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
+        .sort((a, b) => b.mtime - a.mtime);
+      for (const old of files.slice(PAYLOAD_KEEP_PER_SESSION))
+        rmSync(join(dir, old.f), { force: true });
+    } catch {
+      /* best-effort 清理，不阻塞 */
+    }
   }
 
   /** 把页面绑定为会话活动页（new_page 等新建/切换路径共用）：摘旧监听、失效
@@ -2827,9 +2964,9 @@ export class BrowserService {
   /**
    * 写动作后的统一等待。明确禁用 networkidle（长连接/轮询页面永不收敛）。
    * - 导航窗口恒有（80ms 内触发导航则等 domcontentloaded，封顶 10s）；
-   * - settle=true（调用方需要立刻回灌快照）才跑 DOM 静默轮询；
-   * - settle=false（默认）直接返回，页面标题异步刷新 —— 动作回执不再被
-   *   最长 1.2s 的稳定等待拖住，下一步快照/截图读到什么就是什么。
+   * - 之后一律跑 DOM 静默 settle：settle=true（回执附快照）用完整 1.2s 预算，
+   *   settle=false（默认）封顶 600ms —— 消除「动作后立刻 snapshot 拿到中间态」，
+   *   等待失败/超时静默不阻塞回执。
    */
   private async waitAfterAction(
     ref: PageRef,
@@ -2853,26 +2990,23 @@ export class BrowserService {
     } catch {
       /* 页面在动作中关闭等，不阻塞回执 */
     }
+    await this.settleDomQuiet(page, settle ? DOM_QUIET_CAP_MS : SETTLE_QUIET_CAP_MS);
     if (!settle) {
       this.refreshPageInfoAsync(ref, page, sessionId);
       return;
     }
+    await this.refreshPageInfo(ref, page);
+  }
+
+  /** 有上限 DOM 静默稳定等待（自带 load 等待的写动作复用：navigate/reload/
+   *  new_page/select_page 等）：MutationObserver 静默 80ms 即返回，capMs 封顶；
+   *  evaluate 失败/超时一律静默吞掉，绝不阻塞动作回执。 */
+  private async settleDomQuiet(page: Page, capMs = SETTLE_QUIET_CAP_MS): Promise<void> {
     try {
-      // tsconfig.node 无 DOM lib：evaluate 走字符串形式，quietMs 为常量注入。
-      await Promise.race([
-        page.evaluate(`new Promise((resolve) => {
-          let timer;
-          const done = () => { observer.disconnect(); resolve(undefined); };
-          const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, ${DOM_QUIET_MS}); });
-          timer = setTimeout(done, ${DOM_QUIET_MS});
-          observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-        })`),
-        sleep(DOM_QUIET_CAP_MS),
-      ]);
+      await Promise.race([page.evaluate(DOM_QUIET_SCRIPT), sleep(capMs)]);
     } catch {
       /* 导航中途 evaluate 失败等，不阻塞回执 */
     }
-    await this.refreshPageInfo(ref, page);
   }
 
   // ------------------------------------------------------------ snapshot / uid 回指
@@ -2905,10 +3039,17 @@ export class BrowserService {
     // 受管 Chrome 的 context 给不了它的 CDPSession。CDP 会话缓存复用，
     // 不再每轮快照都 newCDPSession + detach。
     const cdp = await this.getPageCdp(ref, page);
-    const [axRes, frameRes] = (await Promise.all([
-      cdp.send("Accessibility.getFullAXTree"),
-      cdp.send("Page.getFrameTree"),
-    ])) as [{ nodes: AxNodeWire[] }, { frameTree: FrameTreeWire }];
+    // CDP 采集加硬预算：卡死（目标页无响应等）按失败收口，走 snapshot 降级链，
+    // 不让会话串行锁后的调用排队挂死（withTimeout 既定用途：放弃的 CDP 请求
+    // 留在会话侧自生自灭，不阻塞后续命令）。
+    const [axRes, frameRes] = (await withTimeout(
+      Promise.all([
+        cdp.send("Accessibility.getFullAXTree"),
+        cdp.send("Page.getFrameTree"),
+      ]),
+      SNAPSHOT_COLLECT_TIMEOUT_MS,
+      "快照 CDP 采集超时（AX 树/FrameTree 10s 未返回）",
+    )) as [{ nodes: AxNodeWire[] }, { frameTree: FrameTreeWire }];
 
     const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
     const signature = loaderSignature(loaderByFrame);
@@ -2927,10 +3068,14 @@ export class BrowserService {
     if (cacheHit) {
       domInfo = ref.domInfo!;
     } else {
-      const docRes = (await cdp.send("DOM.getDocument", {
-        depth: -1,
-        pierce: true,
-      })) as { root: DomNodeWire };
+      const docRes = (await withTimeout(
+        cdp.send("DOM.getDocument", {
+          depth: -1,
+          pierce: true,
+        }),
+        SNAPSHOT_COLLECT_TIMEOUT_MS,
+        "快照 CDP 采集超时（DOM.getDocument 10s 未返回）",
+      )) as { root: DomNodeWire };
       domInfo = new Map<number, DomInfoEntry>();
       collectDomInfo(
         docRes.root,
@@ -2978,6 +3123,59 @@ export class BrowserService {
     const text = `${header}\n${rendered.text}`;
     ref.lastSnapshotText = text;
     return text;
+  }
+
+  /**
+   * snapshot 降级链：CDP 采集失败/超时绝不抛硬错误让模型空转 ——
+   * (a) 有最近一次成功快照（同页缓存，buildSnapshot 换页时已清）→ 标注 stale 返回；
+   * (b) 无缓存 → 最便宜的 evaluate 拿 url/title/readyState 返回结构态文本并明确
+   *     标注「快照不可用，这是降级状态」；探针也失败（页面关闭/导航中）→ 纯文本说明。
+   */
+  private async snapshotResilient(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    args: Record<string, unknown>,
+  ): Promise<string> {
+    try {
+      return await this.buildSnapshot(ref, page, args);
+    } catch (err) {
+      const msg = truncate(err instanceof Error ? err.message : String(err), 120);
+      log.warn("browser", "snapshot 采集失败，走降级链", {
+        sessionId,
+        stale: ref.lastSnapshotText !== undefined,
+        error: msg,
+      });
+      // (a) 最近一次成功快照：uid 注册表同轮未动，回指大概率仍可用（失效时
+      // click/fill 自带「重新 snapshot」引导，自愈）。
+      if (ref.lastSnapshotText)
+        return (
+          `# page_info: 快照采集失败（${msg}）；以下为最近一次成功快照，可能已过期（stale），` +
+          `uid 回指可能失效（操作失败时请稍后重试 snapshot）：\n${ref.lastSnapshotText}`
+        );
+      // (b) 最便宜结构态探针（probeNavigatedDocument 同款 1s 预算）。
+      try {
+        const st = (await withTimeout(
+          page.evaluate(
+            `(() => ({ url: location.href, title: document.title, readyState: document.readyState }))()`,
+          ),
+          BUILTIN_CDP_PROBE_TIMEOUT_MS,
+          "降级探针超时",
+        )) as { url?: unknown; title?: unknown; readyState?: unknown };
+        return (
+          `# page_info: 快照不可用（采集失败：${msg}），这是降级状态 —— 仅页面结构信息，无 uid 树：\n` +
+          `# url: ${typeof st?.url === "string" ? st.url : page.url()}\n` +
+          `# title: ${typeof st?.title === "string" ? st.title : ""}\n` +
+          `# readyState: ${typeof st?.readyState === "string" ? st.readyState : "unknown"}\n` +
+          `请稍后重试 snapshot，或用 take_screenshot 查看页面。`
+        );
+      } catch {
+        return (
+          `# page_info: 快照不可用（采集失败：${msg}），页面状态探针亦失败（页面可能已关闭或正在导航）。` +
+          `请稍后重试 snapshot；持续失败可 navigate_page 重载页面。`
+        );
+      }
+    }
   }
 
   /** AX 节点 → SnapNode（ignored 节点跳过、子节点提升；password value 剥离）。 */

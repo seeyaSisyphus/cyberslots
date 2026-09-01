@@ -1526,7 +1526,7 @@ internal static class DesktopSidecar
         string resolved;
         if (!string.IsNullOrWhiteSpace(name))
         {
-            // 按名解析：App Paths 注册表 → 开始菜单快捷方式（找不到抛错，含已尝试路径）
+            // 按名解析：App Paths 注册表 → 开始菜单快捷方式 → System32/PATH（找不到抛错，含已尝试路径）
             file = ResolveAppByName(name.Trim());
             resolved = file;
             args = extraArgs;
@@ -1561,7 +1561,8 @@ internal static class DesktopSidecar
     }
 
     /// <summary>按应用名解析可执行文件全路径：App Paths（HKLM→HKCU）→
-    /// 开始菜单 .lnk 递归搜索（WScript.Shell 解析 TargetPath）。</summary>
+    /// 开始菜单 .lnk 递归搜索（WScript.Shell 解析 TargetPath）→
+    /// System32/PATH 回退（rundll32/taskmgr 等系统工具不注册 App Paths 也无快捷方式）。</summary>
     private static string ResolveAppByName(string name)
     {
         string exeName = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
@@ -1590,6 +1591,16 @@ internal static class DesktopSidecar
             if (!string.IsNullOrEmpty(target) && File.Exists(target)) return target;
             tried.Add(lnk + "（TargetPath 无效）");
         }
+
+        // 3) System32/PATH 回退：rundll32/taskmgr 等系统工具只存在于 System32（天然在 PATH），
+        //    不注册 App Paths、无开始菜单快捷方式，前两级必 miss。
+        string sysDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        string sysHit = Path.Combine(sysDir, exeName);
+        tried.Add(sysDir);
+        if (File.Exists(sysHit)) return sysHit;
+        string onPath = ResolveAbsolutePath(exeName);
+        tried.Add("PATH");
+        if (onPath != null) return onPath;
         throw new Exception("launch：按名称找不到应用 \"" + name + "\"，已尝试：" + string.Join("；", tried.ToArray()));
     }
 

@@ -696,7 +696,7 @@ export class ComputerService {
         this.screenshot = `data:image/jpeg;base64,${data}`;
         const sc = this.lastShotScale;
         const note = sc
-          ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}。后续 click/type/scroll 的 x/y 默认按本图坐标（自动换算回真实桌面）；若使用桌面物理坐标请传 space:"screen"。`
+          ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`
           : '[screenshot] 已捕获主屏截图';
         return {
           content: [
@@ -1111,13 +1111,14 @@ export class ComputerService {
     return b64;
   }
 
-  /** 点击/输入/滚动坐标归一：默认把模型给的「最近截图坐标」等比换算回
-   *  真实桌面；space='screen' 表示模型给的就是桌面物理坐标，原样使用。 */
+  /** 点击/输入/滚动坐标归一：默认桌面物理像素（tree bbox 直接可用，tree-first
+   *  流程不再要求先截图建立坐标系）；space='shot' 且有本会话截图时把「最近截图
+   *  坐标」等比换算回真实桌面。后台模式不走这里（routeBgTarget 按窗口图换算）。 */
   private pointerCoords(args: Record<string, unknown>): { x: number; y: number } {
     const x = num(args.x, 0);
     const y = num(args.y, 0);
-    if (args.space === 'screen' || !this.lastShotScale) return { x, y };
     const sc = this.lastShotScale;
+    if (args.space !== 'shot' || !sc) return { x, y };
     return { x: (x * sc.screenW) / sc.shotW, y: (y * sc.screenH) / sc.shotH };
   }
 
