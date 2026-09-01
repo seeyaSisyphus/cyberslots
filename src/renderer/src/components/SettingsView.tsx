@@ -26,7 +26,8 @@ import { effortLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
 import { useEscClose } from '../hooks/useEscClose';
 import { createPortal } from 'react-dom';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { VisionSection } from './SettingsVision';
@@ -69,6 +70,95 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
   { id: 'tool-remote', key: 'settingsToolRemote', icon: <Smartphone size={15} />, hintKey: 'settingsToolRemoteHint' },
 ];
 
+/** 设置搜索：每个导航分类的可搜索词条（具体配置项标题/标签的 i18n key）。
+ *  搜索时先按分类标签 + 这些词条过滤左侧导航；进入页面后再按真实 DOM
+ *  文本命中到具体配置行并高亮（见 applySettingsSearchHighlights）。 */
+const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
+  general: [
+    'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsZoom',
+    'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
+    'errorRetry', 'codeCollapseThreshold', 'autoCompact', 'contextFallback',
+    'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
+    'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
+    'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
+    'autoCompactOff', 'contextFallbackMatch', 'contextFallbackTo', 'contextFallbackAdd',
+  ],
+  permissions: [
+    'defaultPlanMode', 'defaultPermMode', 'workspaceTrustSection', 'fsGuardSection',
+    'modeAgent', 'modePlan', 'permManual', 'permAuto', 'permYolo',
+    'workspaceAutoTrustLabel', 'workspaceAutoTrustHint',
+    'fsGuardHint', 'fsGuardPatternPlaceholder', 'fsGuardOpEdit', 'fsGuardOpDelete',
+    'fsGuardEffectDeny', 'fsGuardEffectApprove', 'fsGuardAddRule',
+  ],
+  race: [
+    'raceLineup', 'raceRoleDefaults', 'raceEnableCDefault', 'raceEnableCHint',
+    'racePreJudgeDefaultMode', 'racePreJudgeDefaultModeHint', 'raceDesignateStrategyLabel',
+    'raceFollowEngineDefault', 'raceEffortDefaultMax', 'racePaneHint',
+  ],
+  notifications: [
+    'notifyTaskComplete', 'notifyQuestion', 'notifyError',
+    'petSection', 'petModeHint', 'petOff', 'petDesktop', 'petOverlay',
+  ],
+  shortcuts: [
+    'shortcutGroupComposer', 'shortcutGroupInput', 'shortcutGroupGlobal', 'shortcutGroupDashboard',
+    'shortcutModeToggle', 'shortcutCycleModel', 'shortcutCycleEffort', 'shortcutSend',
+    'shortcutPasteImage', 'shortcutNewSidechat', 'shortcutOpenDashboard', 'shortcutNewSession',
+    'shortcutToggleSidebar', 'shortcutOpenSettings', 'shortcutSaveFile', 'shortcutClose',
+    'shortcutCycleSession', 'shortcutJumpSession', 'shortcutFocusComposer', 'shortcutFocusSwitch',
+    'shortcutAnswerPermission', 'shortcutSearchNav', 'shortcutSearch', 'shortcutCancelTurn',
+    'shortcutTypeToFocus', 'shortcutDashboardNav',
+  ],
+  storage: [
+    'dataDir', 'dataDirCurrent', 'dataDirHint', 'dataDirPick', 'dataDirReset',
+    'storageUsage', 'storageUsageTotal', 'storageUsageHint',
+    'storageRescan', 'storageShadowClean', 'storageShadowGc',
+    'storageCatShadow', 'storageCatMessages', 'storageCatChanges', 'storageCatPasted',
+    'storageCatBrowser', 'storageCatVision', 'storageCatLogs', 'storageCatSkills',
+    'storageCatScratch', 'storageCatChromium', 'storageCatOther',
+  ],
+  pricing: [
+    'settingsPricing', 'pricingCurrency', 'pricingCnyRate', 'pricingModelRequired',
+    'pricingInvalid', 'pricingTimezoneBeijing', 'pricingTimezoneUtc',
+  ],
+  about: ['settingsAbout', 'aboutText', 'onboardingReplay'],
+  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag'],
+  tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
+  'tool-browser': [
+    'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
+    'browserNavWhitelist', 'browserDevtoolsWhitelist', 'computerUseLabel', 'computerUseModeLabel',
+    'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeEveryday', 'browserUseModeBuiltin',
+  ],
+  'tool-webbrowser': [
+    'webSetUrlOpen', 'webSetRules', 'webSetPwManager', 'webSecPermissions', 'webChromeImportSection',
+  ],
+  'tool-voice': [
+    'sttSection', 'sttEnableLabel', 'sttTencentSecretId', 'sttTencentSecretKey', 'sttTencentAppId',
+    'sttTencentEngine', 'sttTencentFilterPunc', 'sttTencentFilterModal', 'sttTencentConvertNum',
+  ],
+  'tool-vision': [
+    'visionSection', 'visionEnabledLabel', 'visionBaseUrl', 'visionApiKey', 'visionModel',
+    'visionTimeout', 'visionMaxTokens', 'visionMaxSide', 'visionMaxConcurrent', 'visionDeadline',
+    'visionPrompt', 'visionQueryConditioned', 'visionTargets', 'visionOnError',
+  ],
+  'tool-documents': [
+    'docSection', 'docKimiKapLabel', 'docOpencodePdfLabel', 'docOtherEnginesLabel',
+    'docOverridesLabel', 'docOverrideAdd', 'docFailureCacheHint',
+  ],
+  'tool-mcp': [
+    'mcpSection', 'mcpManagerLabel', 'mcpAddBtn', 'mcpImportCodex', 'mcpImportClaude',
+    'mcpJsonBtn', 'mcpTest', 'mcpEngines', 'mcpTools',
+  ],
+  'tool-skills': [
+    'skillSection', 'skillManagerLabel', 'skillManagedList', 'skillTargetGeneric',
+    'skillReproject', 'skillInstallBtn', 'skillEmpty',
+  ],
+  'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
+  'tool-remote': [
+    'remoteEnableLabel', 'remoteRelayUrl', 'remoteDeviceTrustLabel', 'remoteMobilePrefsTitle',
+    'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
+  ],
+};
+
 /** 透明 1px 拖影 — 隐藏系统默认的半透明行快照（拖拽重排的视觉反馈
  *  改走 FLIP 实体位移，见引擎顺序列表）。 */
 const DRAG_BLANK_IMG = new Image();
@@ -91,6 +181,11 @@ export default function SettingsView(): JSX.Element | null {
   const [navPill, setNavPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   // 跟踪打开/关闭沿 — 只在「刚打开」那一拍复位到通用页（用户页内导航不改分类）。
   const prevOpenRef = useRef(false);
+  // 设置项搜索：过滤左侧导航 + 在内容区命中具体配置行。
+  const [settingsQuery, setSettingsQuery] = useState('');
+  const settingsPaneRef = useRef<HTMLDivElement | null>(null);
+  const searchFlashTimerRef = useRef<number | null>(null);
+  const lastSearchFirstHitRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (open) {
@@ -100,16 +195,20 @@ export default function SettingsView(): JSX.Element | null {
   }, [open, refreshEngineConfigs]);
 
   useLayoutEffect(() => {
-    // 打开设置回到通用页（仅刚打开那一拍）→ 先复位再测量：重开时高亮
-    // 胶囊直接落在「通用」上，不会先亮上次的分类再滑回。
+    // 打开设置回到通用页并清空搜索（仅刚打开那一拍）→ 先复位再测量：
+    // 重开时高亮胶囊直接落在「通用」上，不会先亮上次的分类再滑回。
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
-    if (justOpened && category !== 'general') {
-      setCategory('general');
-      return;
+    if (justOpened) {
+      if (category !== 'general') setCategory('general');
+      if (settingsQuery) setSettingsQuery('');
+      if (category !== 'general') return;
     }
     const el = navRefs.current[category];
-    if (!el) return;
+    if (!el) {
+      setNavPill(null);
+      return;
+    }
     setNavPill((prev) => {
       // 胶囊向左多延伸 PILL_PAD_L，使图标左缘到背景边缘的视觉距离
       // (px-1 4px + 6px = 10px) ≈ icon-to-text gap (gap-2.5 10px)，
@@ -120,9 +219,46 @@ export default function SettingsView(): JSX.Element | null {
         ? prev
         : next;
     });
-  }, [open, category, engineOrder]);
+  }, [open, category, engineOrder, settingsQuery]);
 
   useEscClose(open, () => useChatStore.setState({ settingsOpen: false }));
+
+  // 设置搜索命中高亮 + 首项滚动。内容 pane 在分类切换后重新渲染，
+  // 这里用 rAF 等 React 提交完成后再扫描真实 DOM，避免量到旧树。
+  useEffect(() => {
+    const pane = settingsPaneRef.current;
+    if (!pane) return;
+    clearSettingsSearchHighlights(pane);
+    if (searchFlashTimerRef.current !== null) {
+      window.clearTimeout(searchFlashTimerRef.current);
+      searchFlashTimerRef.current = null;
+    }
+    const q = settingsQuery.trim();
+    if (!q) {
+      lastSearchFirstHitRef.current = null;
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const hits = applySettingsSearchHighlights(pane, q);
+      const first = hits[0];
+      if (!first) {
+        lastSearchFirstHitRef.current = null;
+        return;
+      }
+      // 仅首个命中元素变化时滚动/脉冲，避免任意设置改动重渲染后
+      // 又抢一次滚动（此时只是恢复被 React 重写的高亮类）。
+      if (first !== lastSearchFirstHitRef.current) {
+        first.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        first.classList.add('search-flash');
+        searchFlashTimerRef.current = window.setTimeout(() => {
+          first.classList.remove('search-flash');
+          searchFlashTimerRef.current = null;
+        }, 2100);
+        lastSearchFirstHitRef.current = first;
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [open, category, settingsQuery, settings]);
   const { mounted, stage } = useOverlayTransition(open);
 
   if (!mounted || !settings) return null;
@@ -134,6 +270,52 @@ export default function SettingsView(): JSX.Element | null {
 
   const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const isTool = (c: Category): c is ToolId => TOOL_CATEGORIES.some((x) => x.id === c);
+  const categoryLabel = (c: Category): string =>
+    c === 'engines'
+      ? t('settingsEngines')
+      : c === 'tools'
+        ? t('settingsTools')
+        : isEngine(c)
+          ? ENGINE_LABELS[c]
+          : isTool(c)
+            ? t(TOOL_CATEGORIES.find((x) => x.id === c)!.key)
+            : t(CATEGORIES.find((x) => x.id === c)!.key);
+  /** 分类的可搜索词条：静态表 + 工具 hint / 引擎 hint 自动并入（hint 正文很
+   *  适合做搜索摘要，且不需要为每个子页逐词维护）。 */
+  const categorySearchTerms = (c: Category): readonly MsgKey[] => {
+    const own = CATEGORY_SEARCH_TERMS[c] ?? [];
+    if (c === 'tools') {
+      return [...own, ...TOOL_CATEGORIES.flatMap((x) => [x.key, x.hintKey])];
+    }
+    if (isTool(c)) {
+      const tool = TOOL_CATEGORIES.find((x) => x.id === c)!;
+      return [...own, tool.key, tool.hintKey];
+    }
+    if (c === 'engines') {
+      return [...own, ...engineOrder.map((id) => engineHintKey(id))];
+    }
+    if (isEngine(c)) {
+      return [engineHintKey(c), 'engineDefaultTitle', 'engineDefaultHint', ...own];
+    }
+    return own;
+  };
+  const query = settingsQuery.trim().toLocaleLowerCase();
+  const categoryVisible = (c: Category): boolean => {
+    if (!query) return true;
+    if (categoryLabel(c).toLocaleLowerCase().includes(query)) return true;
+    return categorySearchTerms(c).some((key) => t(key).toLocaleLowerCase().includes(query));
+  };
+  const fixedTop = CATEGORIES.slice(0, 2).filter((c) => categoryVisible(c.id));
+  const fixedBottom = CATEGORIES.slice(2).filter((c) => categoryVisible(c.id));
+  const engineMatches = engineOrder.filter((id) => categoryVisible(id));
+  const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
+  const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0;
+  const toolsGroupVisible = categoryVisible('tools') || toolMatches.length > 0;
+  const anyNavMatch =
+    fixedTop.length > 0 ||
+    fixedBottom.length > 0 ||
+    enginesGroupVisible ||
+    toolsGroupVisible;
   const navBtnCls = (active: boolean): string =>
     `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
     }`;
@@ -152,7 +334,32 @@ export default function SettingsView(): JSX.Element | null {
         <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
           <ArrowLeft size={15} /> {t('back')}
         </button>
-        {CATEGORIES.slice(0, 2).map((c) => (
+          {/* 设置搜索 — 按分类标签 + 具体配置项词条过滤导航；内容区按真实
+              DOM 文本命中到具体行。Esc 在输入框内优先清空搜索而不是关设置。 */}
+          <div className="relative mb-3">
+            <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+            <input
+              value={settingsQuery}
+              onChange={(e) => setSettingsQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Escape' || !settingsQuery) return;
+                e.stopPropagation();
+                setSettingsQuery('');
+                (e.target as HTMLInputElement).blur();
+              }}
+              placeholder={t('settingsSearchPlaceholder')}
+              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
+            />
+            {settingsQuery && (
+              <button
+                onClick={() => setSettingsQuery('')}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        {fixedTop.map((c) => (
           <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
             {c.icon} {t(c.key)}
           </button>
@@ -160,6 +367,8 @@ export default function SettingsView(): JSX.Element | null {
         {/* 引擎分组 — 组标题本身可点 = 引擎总览页（支持哪些引擎/安装态/顺序）；
             下挂每引擎一个子页，顺序跟随设置 engineOrder。未安装只置灰
             不禁点 — 页内自带安装指引，全禁用会把指引也锁死。 */}
+        {enginesGroupVisible && (
+        <>
         <button
           onClick={() => setCategory('engines')}
           ref={(el) => { navRefs.current['engines'] = el; }}
@@ -168,7 +377,7 @@ export default function SettingsView(): JSX.Element | null {
         >
           <Box size={15} /> {t('settingsEngines')}
         </button>
-        {engineOrder.map((id) => {
+        {engineMatches.map((id) => {
           const installed = availability?.[id] ?? true;
           const hasIssue = (compatByEngine?.[id]?.length ?? 0) > 0;
           return (
@@ -192,7 +401,11 @@ export default function SettingsView(): JSX.Element | null {
             </Tip>
           );
         })}
+        </>
+        )}
         {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
+        {toolsGroupVisible && (
+        <>
         <button
           onClick={() => setCategory('tools')}
           ref={(el) => { navRefs.current['tools'] = el; }}
@@ -201,7 +414,7 @@ export default function SettingsView(): JSX.Element | null {
         >
           <Monitor size={15} /> {t('settingsTools')}
         </button>
-        {TOOL_CATEGORIES.map((c) => (
+        {toolMatches.map((c) => (
           <Tip key={c.id} content={t(c.hintKey)}>
           <button
             ref={(el) => { navRefs.current[c.id] = el; }}
@@ -214,12 +427,17 @@ export default function SettingsView(): JSX.Element | null {
           </button>
           </Tip>
         ))}
+        </>
+        )}
         <div className="mt-2" />
-        {CATEGORIES.slice(2).map((c) => (
+        {fixedBottom.map((c) => (
           <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
             {c.icon} {t(c.key)}
           </button>
         ))}
+        {!anyNavMatch && (
+          <p className="px-1 py-2 text-[11.5px] leading-5 text-ink-faint">{t('settingsSearchNoNav')}</p>
+        )}
       </aside>
 
       {/* 内容区 — 与主界面同款左上大圆角浮层 */}
@@ -230,17 +448,8 @@ export default function SettingsView(): JSX.Element | null {
             关掉锚定后展开只向下生长，点击行位置稳定。 */}
         <div className="flex-1 overflow-y-auto [overflow-anchor:none]">
           <div className="mx-auto max-w-4xl px-8 py-8">
-            <h1 className="mb-6 text-xl font-semibold">
-              {category === 'engines'
-                ? t('settingsEngines')
-                : category === 'tools'
-                  ? t('settingsTools')
-                  : isEngine(category)
-                    ? ENGINE_LABELS[category]
-                    : isTool(category)
-                      ? t(TOOL_CATEGORIES.find((c) => c.id === category)!.key)
-                      : t(CATEGORIES.find((c) => c.id === category)!.key)}
-            </h1>
+            <h1 className="mb-6 text-xl font-semibold">{categoryLabel(category)}</h1>
+            <div ref={settingsPaneRef}>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
             {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
             {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
@@ -258,6 +467,7 @@ export default function SettingsView(): JSX.Element | null {
             )}
             {category === 'shortcuts' && <ShortcutsPane />}
             {category === 'about' && <AboutPane />}
+            </div>
           </div>
         </div>
       </div>
@@ -1060,7 +1270,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
   const [draft, setDraft] = useState<PricingEditDraft | null>(null);
   const [err, setErr] = useState('');
   const [addOpen, setAddOpen] = useState(false);
-  const addTransition = useOverlayTransition(addOpen, MODAL_DURATION);
+  const addTransition = useOverlayTransition(addOpen, MOTION_MODAL);
   const closeAddModal = (): void => { setAddOpen(false); setErr(''); setEditing(null); setDraft(null); };
   useEscClose(addOpen, closeAddModal);
   const userPricing = settings.userPricing ?? [];
@@ -1925,7 +2135,7 @@ function DataDirCard(): JSX.Element {
   const [removing, setRemoving] = useState(false);
   const [removeFail, setRemoveFail] = useState(false);
   const modalOpen = migPath !== null || migDone !== null;
-  const { mounted, stage } = useOverlayTransition(modalOpen, MODAL_DURATION);
+  const { mounted, stage } = useOverlayTransition(modalOpen, MOTION_MODAL);
   useEscClose(modalOpen, () => {
     if (!migrating && !migDone) setMigPath(null);
   });
@@ -4385,11 +4595,84 @@ function ShortcutsPane(): JSX.Element {
 }
 
 // -------------------------------------------------------------- primitives
+// ---------------------------------------------------------- settings search
+
+/** 设置行候选评分：搜索命中文本后向上找最有「配置行」语义的祖先。
+ *  标题元素最高优；圆角描边卡片/分段控件其次；越细碎的元素得分越低，
+ *  避免只高亮某个单选按钮而不是整条配置。 */
+function settingsRowScore(el: HTMLElement): number {
+  if (el.hasAttribute('data-settings-section-title')) return 8;
+  if (el.hasAttribute('data-settings-section')) return 1;
+  const cls = typeof el.className === 'string' ? el.className.split(/\s+/) : [];
+  const hasAll = (...tokens: string[]): boolean => tokens.every((tok) => cls.includes(tok));
+  if (hasAll('rounded-xl', 'border-line')) return 6;
+  if (hasAll('rounded-lg', 'border-line')) return 5;
+  if (el.tagName === 'LABEL') return 4;
+  if (hasAll('flex', 'items-center', 'justify-between')) return 4;
+  if (cls.includes('rounded-lg')) return 2;
+  if (cls.includes('mb-2.5') || cls.includes('mb-1.5')) return 1;
+  return 0;
+}
+
+function settingsHitForText(start: HTMLElement, pane: HTMLElement): HTMLElement | null {
+  let cur: HTMLElement | null = start;
+  let best: HTMLElement | null = null;
+  let bestScore = 0;
+  while (cur && cur !== pane) {
+    if (cur instanceof HTMLElement) {
+      const score = settingsRowScore(cur);
+      if (score > bestScore) {
+        best = cur;
+        bestScore = score;
+      }
+      if (cur.hasAttribute('data-settings-section')) break;
+    }
+    cur = cur.parentElement;
+  }
+  return best;
+}
+
+function collectSettingsSearchHits(pane: HTMLElement, rawQuery: string): HTMLElement[] {
+  const q = rawQuery.trim().toLocaleLowerCase();
+  if (!q) return [];
+  const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
+  const hits: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+  let node: Node | null = walker.nextNode();
+  while (node) {
+    const value = node.nodeValue;
+    const parent = node.parentElement;
+    if (value && parent instanceof HTMLElement && value.toLocaleLowerCase().includes(q)) {
+      const hit = settingsHitForText(parent, pane);
+      if (hit && !seen.has(hit)) {
+        seen.add(hit);
+        hits.push(hit);
+      }
+    }
+    node = walker.nextNode();
+  }
+  return hits;
+}
+
+function clearSettingsSearchHighlights(pane: HTMLElement): void {
+  pane.querySelectorAll<HTMLElement>('.settings-search-hit, .search-flash').forEach((el) => {
+    el.classList.remove('settings-search-hit');
+    el.classList.remove('search-flash');
+  });
+}
+
+function applySettingsSearchHighlights(pane: HTMLElement, rawQuery: string): HTMLElement[] {
+  const hits = collectSettingsSearchHits(pane, rawQuery);
+  hits.forEach((hit) => hit.classList.add('settings-search-hit'));
+  return hits;
+}
+
+
 
 export function Section({ title, children }: { title: string; children: React.ReactNode }): JSX.Element {
   return (
-    <section>
-      <div className="mb-2 text-[12px] font-semibold text-ink-soft">{title}</div>
+    <section data-settings-section>
+      <div data-settings-section-title className="mb-2 text-[12px] font-semibold text-ink-soft">{title}</div>
       {children}
     </section>
   );

@@ -6,6 +6,8 @@
 export const zh = {
   back: "返回",
   settingsGeneral: "通用",
+  settingsSearchPlaceholder: "搜索设置项…",
+  settingsSearchNoNav: "没有匹配的设置分类",
   settingsOpenAtLogin: "开机自启",
   settingsOpenAtLoginHint: "仅打包安装后的 Windows / macOS 版本生效；开发模式不会写入系统登录项。",
   settingsZoom: "界面缩放",
@@ -612,6 +614,8 @@ export const zh = {
 export const en: Record<keyof typeof zh, string> = {
   back: "Back",
   settingsGeneral: "General",
+  settingsSearchPlaceholder: "Search settings…",
+  settingsSearchNoNav: "No matching settings category",
   settingsOpenAtLogin: "Launch at login",
   settingsOpenAtLoginHint: "Only works for packaged Windows / macOS builds; dev mode does not touch system login items.",
   settingsZoom: "Interface zoom",
