@@ -27,7 +27,16 @@ const MAX_CLIENTS_PER_HOST = 8; // 单 host 最多 8 台手机
 const MAX_CONNS_PER_IP = 16; // 单 IP 总连接数上限（含 host/client）
 const HOST_GONE_GRACE_MS = 5 * 60 * 1000; // host 失联后给存量 client 的宽限期
 
-const wss = new WebSocketServer({ port: PORT, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
+// perMessageDeflate：JSON 业务帧（历史分页/消息列表）压缩率约 70-90%，手机流量收益大。
+// 双端 noContextTakeover：不保留压缩上下文，内存占用低且多帧之间无状态串扰；
+// threshold 以下小帧不压（ping/ack 类不亏 CPU）。maxPayload 在解压后校验，防护不削弱。
+const PER_MESSAGE_DEFLATE = {
+  serverNoContextTakeover: true,
+  clientNoContextTakeover: true,
+  threshold: 1024,
+};
+
+const wss = new WebSocketServer({ port: PORT, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
 
 // hostId → { host, clients: Map<connId, ws>, hostGoneAt? }
 const peers = new Map();

@@ -113,7 +113,13 @@ const MAX_CLIENTS_PER_HOST = 8;
 const MAX_CONNS_PER_IP = 16;
 const HOST_GONE_GRACE_MS = 5 * 60 * 1000;
 
-const wss = new WebSocketServer({ port: PORT, maxPayload: MAX_PAYLOAD, perMessageDeflate: false });
+const PER_MESSAGE_DEFLATE = {
+  serverNoContextTakeover: true,
+  clientNoContextTakeover: true,
+  threshold: 1024,
+};
+
+const wss = new WebSocketServer({ port: PORT, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
 
 const peers = new Map();
 const ipCount = new Map();
@@ -364,13 +370,35 @@ PUB_IP=$(curl -s4 --connect-timeout 3 ifconfig.me || curl -s4 --connect-timeout 
 
 cat > /etc/caddy/Caddyfile <<CADDY
 ${PUB_IP}.sslip.io {
+    encode zstd gzip
+
     handle /ws {
         reverse_proxy localhost:9090
     }
+
     handle {
         root * /opt/relay/mobile
-        file_server
+
+        # 带内容 hash 的构建产物：长缓存 + immutable（内容变则文件名变）
+        @hashed path /assets/*
+        header @hashed Cache-Control "public, max-age=31536000, immutable"
+
+        # 入口/manifest/SW：每次回源校验（ETag 命中走 304），保证发版即生效
+        @entry path / /index.html /manifest.json /sw.js
+        header @entry Cache-Control "no-cache"
+
+        # 图标/启动图：内容基本不变，一周缓存
+        @icons path *.png
+        header @icons Cache-Control "public, max-age=604800"
+
+        # HSTS：省掉 HTTP→HTTPS 重定向的一次 RTT
+        header Strict-Transport-Security "max-age=31536000"
+
         try_files {path} /index.html
+        # 静态预压缩：mobile 构建期已生成 .br/.gz 副本，VPS 零运行时 CPU
+        file_server {
+            precompressed br gzip
+        }
     }
 }
 CADDY
@@ -401,4 +429,5 @@ echo "Host Secret (请保管好，填入客户端设置):"
 cat /etc/relay.env
 echo "=================================================="
 echo "⚠️ 提醒: 请确保云服务器安全组已开放 80、443 端口 (TCP)！"
+echo "⚠️ 另请放行 UDP 443：Caddy 默认启用 HTTP/3 (QUIC)，移动端弱网/WiFi↔蜂窝切换收益明显。"
 echo "=================================================="

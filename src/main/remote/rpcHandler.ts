@@ -573,6 +573,8 @@ export class RpcHandler {
         return this.sessionCreate(params);
       case 'session.cancel':
         return this.sessionCancel(params);
+      case 'session.compact':
+        return this.sessionCompact(params);
       case 'session.warmUp':
         return this.sessionWarmUp(params);
       case 'session.markRead':
@@ -645,6 +647,10 @@ export class RpcHandler {
   /** 摘要缓存：key = `${sessionId}`，值带消息文件签名（mtimeMs:size）——
    *  签名未变直接复用，避免每次 refreshAll 都整读+JSON.parse 全部历史。 */
   private digestCache = new Map<string, { stamp: string; digest: SessionDigest }>();
+
+  /** 远端发起中的压缩会话：防重入 —— codex/KAP 提交即返回，状态尚未翻到
+   *  running 的窗口里仅靠 meta.status 拦不住连点/多设备重复触发。 */
+  private readonly compactingSessions = new Set<string>();
 
   /** session.digests — 手机首页卡片批量摘要（上下文占用/todo 进度/当前行）。
    *  只读投影：消息经 getMessages 尾扫、usage 取 RemoteService runtime 缓存；
@@ -970,7 +976,8 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     const text = str(params.text, 'text', 200_000);
-    if (!text.trim()) throw new RemoteError(-32602, 'invalid_params: text');
+    const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
+    if (!text.trim() && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
 
@@ -1089,7 +1096,8 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const text = str(params.text, 'text', 200_000);
-    if (!text.trim()) throw new RemoteError(-32602, 'invalid_params: text');
+    const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
+    if (!text.trim() && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
     if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
     const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
     // 投递在途（dispatching）同样是忙碌态：桌面 Composer 在 dispatching 期间也会把
@@ -1121,7 +1129,10 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const text = str(params.text, 'text', 200_000);
-    if (!text.trim()) throw new RemoteError(-32602, 'invalid_params: text');
+    const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
+    // synced 项本身已在桌面队列中携带附件，手机端 guide 时不需重传附件；
+    // 因此图片-only 的排队项也允许以空文本引导。
+    if (!text.trim() && !hasAttachments && params.synced !== true) throw new RemoteError(-32602, 'invalid_params: text');
     if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
     const id = params.id === undefined ? undefined : str(params.id, 'id', 64);
     if (params.synced === true) {
@@ -1194,6 +1205,37 @@ export class RpcHandler {
     assertNotUndoing(sessions, meta);
     const r = await sessions.cancel(meta.id);
     return { goalPauseFailed: r.goalPauseFailed };
+  }
+
+  /** session.compact — 手机端主动触发上下文压缩（桌面 ContextRing 同款动作）。
+   *  压缩是独立回合：running/awaiting 或投递在途时拒绝（与桌面按钮 busy 同口径）；
+   *  starting 放行 —— SessionManager.compact 会等引擎启动完成后再执行 /compact。 */
+  private async sessionCompact(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    if (this.compactingSessions.has(meta.id)) throw new RemoteError(4009, 'busy');
+    if (
+      meta.status === 'running' ||
+      meta.status === 'awaiting' ||
+      sessions.isDispatching(meta.id)
+    ) {
+      throw new RemoteError(4009, 'busy');
+    }
+    this.compactingSessions.add(meta.id);
+    try {
+      await sessions.compact(meta.id);
+      log.info(SCOPE, 'context compaction requested via remote', { sessionId: meta.id, engine: meta.engine });
+      // 部分引擎提交即返回（codex/KAP），部分等完整回合收尾；统一补一帧
+      // runtime，让手机 ContextRing 尽快反映最新状态，后续仍有 usage.update。
+      this.pushRuntime(meta.id);
+      return {};
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new RemoteError(4000, msg.slice(0, 200));
+    } finally {
+      this.compactingSessions.delete(meta.id);
+    }
   }
 
   private async sessionWarmUp(params: Record<string, unknown>): Promise<Record<string, never>> {

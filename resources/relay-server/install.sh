@@ -63,13 +63,35 @@ PUB_IP=$(curl -s4 --connect-timeout 3 ifconfig.me || curl -s4 --connect-timeout 
 cat > /etc/caddy/Caddyfile <<CADDY
 # 仅允许 HTTPS / WSS 加密域名访问
 ${PUB_IP}.sslip.io {
+    encode zstd gzip
+
     handle /ws {
         reverse_proxy localhost:9090
     }
+
     handle {
         root * /opt/relay/mobile
-        file_server
+
+        # 带内容 hash 的构建产物：长缓存 + immutable（内容变则文件名变）
+        @hashed path /assets/*
+        header @hashed Cache-Control "public, max-age=31536000, immutable"
+
+        # 入口/manifest/SW：每次回源校验（ETag 命中走 304），保证发版即生效
+        @entry path / /index.html /manifest.json /sw.js
+        header @entry Cache-Control "no-cache"
+
+        # 图标/启动图：内容基本不变，一周缓存
+        @icons path *.png
+        header @icons Cache-Control "public, max-age=604800"
+
+        # HSTS：省掉 HTTP→HTTPS 重定向的一次 RTT
+        header Strict-Transport-Security "max-age=31536000"
+
         try_files {path} /index.html
+        # 静态预压缩：mobile 构建期已生成 .br/.gz 副本，VPS 零运行时 CPU
+        file_server {
+            precompressed br gzip
+        }
     }
 }
 CADDY

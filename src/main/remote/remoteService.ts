@@ -334,6 +334,9 @@ export class RemoteService {
       headers: { Authorization: `Bearer ${secret}` },
       handshakeTimeout: 10_000,
       maxPayload: 8 * 1024 * 1024,
+      // 与 relay 侧配置对齐（resources/relay-server/relay.js）：JSON 业务帧压缩省手机流量；
+      // 双端 noContextTakeover 不保留压缩上下文。浏览器 client 自动协商、无需配置。
+      perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 },
     });
     this.wss = wss;
     this.connectedAt = Date.now();

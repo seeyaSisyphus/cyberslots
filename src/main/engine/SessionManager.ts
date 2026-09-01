@@ -479,8 +479,8 @@ export class SessionManager {
   }
 
   /** 视觉 MCP 匹配用的模型 ID：claude 引擎把别名槽位（sonnet/haiku 等）解析为
-   *  实际模型名（ANTHROPIC_DEFAULT_*_MODEL），否则 `deepseek-*` 等名单永远
-   *  匹配不上 claude 的别名；其余引擎原样返回。 */
+   *  实际模型名（ANTHROPIC_DEFAULT_*_MODEL）—— 名单按实际模型名精确匹配，
+   *  不解析别名永远匹配不上；其余引擎原样返回。 */
   private visionModelId(engine: EngineId, modelId: string): string {
     return engine === 'claude' ? resolveClaudeActualModelId(modelId) : modelId;
   }
