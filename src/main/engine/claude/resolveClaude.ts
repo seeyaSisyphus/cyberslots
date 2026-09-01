@@ -83,6 +83,13 @@ export function claudeSpawnEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (spec.command === process.execPath) env.ELECTRON_RUN_AS_NODE = '1';
   else delete env.ELECTRON_RUN_AS_NODE;
+  // 2.1.233 起 TaskCreate/Update/Get/List（+TodoWrite）在 Opus 4.8 / Sonnet 5 /
+  // Fable 5 及更新模型上被官方移除（2.1.251 本机实测 init.tools 已无此族）——
+  // 移除后 ClaudeAdapter 的 Task* → 计划面板投射在这些模型上静默失效。
+  // 官方恢复开关 = CLAUDE_CODE_ENABLE_TODO_TOOLS=1（2.1.251 实测恢复有效）。
+  // 用户显式配置优先：进程 env 已设则不覆盖；~/.claude/settings.json 的 env 段
+  // 由 CLI 自身后读、天然压过进程 env，用户仍可在那里关掉。
+  env.CLAUDE_CODE_ENABLE_TODO_TOOLS ??= '1';
   return env;
 }
 
@@ -141,6 +148,19 @@ export function claudeSupportsForwardSubagentText(explicitEntry?: string): boole
   if (!v) return true;
   const [maj = 0, min = 0, patch = 0] = v.split('.').map((p) => Number(p) || 0);
   return maj > 2 || (maj === 2 && (min > 1 || (min === 1 && patch >= 220)));
+}
+
+/** CLAUDE_CODE_SUBAGENT_MODEL 语义版本门：2.1.251 起从「覆盖一切子代理模型」
+ *  改为「仅作默认」（角色定义的 model: 与显式 per-spawn model 优先于它 ——
+ *  官方 changelog 实锤）。返回 true = 旧语义（覆盖一切，此时逐角色模型配置
+ *  被压过、确有冲突值得警告）；false = 新语义（仅兜底默认，无冲突可报）。
+ *  探测失败返回 true（保守保留旧警告：误报一条提示无害，漏报会让旧版用户的
+ *  角色配置看似生效实则被覆盖）。 */
+export function claudeSubagentModelOverridesAll(explicitEntry?: string): boolean {
+  const v = probeVersion(explicitEntry);
+  if (!v) return true;
+  const [maj = 0, min = 0, patch = 0] = v.split('.').map((p) => Number(p) || 0);
+  return maj < 2 || (maj === 2 && (min < 1 || (min === 1 && patch < 251)));
 }
 
 
@@ -273,21 +293,54 @@ export function resolveClaudeCustomModelId(): string | undefined {
   return id || undefined;
 }
 
-/** 把 claude 别名槽位解析为实际下发的模型 ID（供视觉 MCP 匹配等场景）。
- *  claude 会话的 modelId 存的是别名（sonnet/opus/haiku/fable/default/custom），
- *  而非实际模型名 —— 视觉 MCP 用 `deepseek-*` 等名单匹配 modelId 时需先解析：
- *   - default → ANTHROPIC_MODEL；
- *   - sonnet/opus/haiku/fable → ANTHROPIC_DEFAULT_<KEY>_MODEL；
- *   - custom → ANTHROPIC_CUSTOM_MODEL_OPTION；
- *   - 其余（非别名/未配置）原样返回。
- *  读 ~/.claude/settings.json 的 env 段，与 CLI 自身生效顺序一致。 */
-export function resolveClaudeActualModelId(alias: string): string {
-  if (alias === 'custom') return resolveClaudeCustomModelId() ?? alias;
+/** 单个别名槽位的映射：实际下发模型 id + 可选展示名。 */
+export interface ClaudeAliasModelMapping {
+  /** 实际下发模型 id（env MODEL/OPTION 原值；未映射 = 别名自身）。 */
+  actualId: string;
+  /** 自定义展示名（…_NAME 优先，回退实际 id）；未映射时为 undefined。 */
+  label?: string;
+}
+
+/** 全部别名槽位 → {实际模型 id, 展示名} 的完整映射表（单次 env 读取，SSOT）。
+ *  第三方网关用户常用 ANTHROPIC_DEFAULT_SONNET/OPUS/HAIKU/FABLE_MODEL 把别名
+ *  重定向到自定义模型（可配套 …_MODEL_NAME 友好名），ANTHROPIC_MODEL（其次
+ *  ANTHROPIC_DEFAULT_MODEL，2.1.236+）决定 default 档，
+ *  ANTHROPIC_CUSTOM_MODEL_OPTION(_NAME) 决定 custom 档（未配置则无 custom 条目）。
+ *  需要整表的场景（引擎快照 modelLabels/actualModels、视觉白名单按实际模型名
+ *  识别）统一用它；单别名访问走 resolveClaudeActualModelId（本表的薄封装）。
+ *  读 ~/.claude/settings.json 的 env 段，与 CLI 自身生效顺序一致；
+ *  展示名不参与 spawn — 模型路由仍由 CLI 自身按 env 生效。 */
+export function readClaudeAliasModelMap(): Record<string, ClaudeAliasModelMapping> {
   const env = readClaudeEnv();
-  if (alias === 'default') return pickEnv(env, 'ANTHROPIC_MODEL')?.trim() || alias;
-  const key = CLAUDE_ALIAS_KEYS.find(([a]) => a === alias)?.[1];
-  if (key) return pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`)?.trim() || alias;
-  return alias;
+  const out: Record<string, ClaudeAliasModelMapping> = {};
+  for (const [alias, key] of CLAUDE_ALIAS_KEYS) {
+    const model = pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`)?.trim();
+    // 映射回别名自身（如 haiku→haiku）= 未自定义，不出展示名。
+    out[alias] =
+      model && model !== alias
+        ? { actualId: model, label: pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL_NAME`) || model }
+        : { actualId: alias };
+  }
+  // custom 槽位：存在性/下发值只看 OPTION；展示名 NAME 优先，回退 OPTION。
+  const custom = pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION')?.trim();
+  if (custom) out.custom = { actualId: custom, label: pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME')?.trim() || custom };
+  const def = pickEnv(env, 'ANTHROPIC_MODEL')?.trim() || pickEnv(env, 'ANTHROPIC_DEFAULT_MODEL')?.trim();
+  if (def) {
+    // default 档若与某别名/custom 指向同一模型（或直接写着别名名 = 跟随该档），复用其展示名。
+    const hit = Object.entries(out).find(([a, m]) => m.actualId === def || a === def);
+    out.default = { actualId: def, label: hit?.[1].label ?? def };
+  } else {
+    out.default = { actualId: 'default' };
+  }
+  return out;
+}
+
+/** 把 claude 别名槽位解析为实际下发的模型 ID（readClaudeAliasModelMap 的单别名
+ *  薄封装，供视觉 MCP 匹配等热路径；非别名/未配置原样返回）。
+ *  claude 会话的 modelId 存的是别名（sonnet/opus/haiku/fable/default/custom），
+ *  而非实际模型名 —— 名单按实际模型名精确匹配时需先解析。 */
+export function resolveClaudeActualModelId(alias: string): string {
+  return readClaudeAliasModelMap()[alias]?.actualId ?? alias;
 }
 
 /** Claude 模型下拉可用槽位：内置别名（含 fable）+ 配置了自定义模型时追加 custom。 */
@@ -295,35 +348,6 @@ export function readClaudeModelSlugs(): string[] {
   return resolveClaudeCustomModelId()
     ? ['default', ...CLAUDE_ALIAS_KEYS.map(([alias]) => alias), 'custom']
     : ['default', ...CLAUDE_ALIAS_KEYS.map(([alias]) => alias)];
-}
-
-/** 读 ~/.claude/settings.json 的 env 段，推导「别名 → 自定义模型显示名」。
- *  第三方网关用户常用 ANTHROPIC_DEFAULT_SONNET/OPUS/HAIKU/FABLE_MODEL 把别名重定向到
- *  自定义模型（可配套 …_MODEL_NAME 友好名），ANTHROPIC_MODEL 则决定 default 档，
- *  ANTHROPIC_CUSTOM_MODEL_OPTION(_NAME) 决定 custom 档。
- *  这里只读展示名不参与 spawn — 模型路由仍由 CLI 自身按 env 生效。 */
-function readModelLabels(): Record<string, string> | undefined {
-  try {
-    const env = readClaudeEnv();
-    const labels: Record<string, string> = {};
-    for (const [alias, key] of CLAUDE_ALIAS_KEYS) {
-      const model = pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`);
-      // 映射回别名自身（如 haiku→haiku）= 未自定义，不覆盖。
-      if (model && model !== alias) labels[alias] = pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL_NAME`) || model;
-    }
-    // custom 槽位：存在性/下发值只看 OPTION；展示名 NAME 优先，回退 OPTION。
-    const custom = pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION')?.trim();
-    if (custom) labels.custom = pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME')?.trim() || custom;
-    const def = pickEnv(env, 'ANTHROPIC_MODEL');
-    if (def) {
-      // default 档若与某别名指向同一模型，复用其友好名。
-      const hit = CLAUDE_ALIAS_KEYS.find(([alias, key]) => def === alias || def === pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`));
-      labels.default = (hit && labels[hit[0]]) || (custom && def === custom ? labels.custom : undefined) || def;
-    }
-    return Object.keys(labels).length ? labels : undefined;
-  } catch {
-    return undefined; // 兜底：回落内置别名展示
-  }
 }
 
 /** 静态只读快照（设置页展示用）：CLI 安装状态/版本 + 登录布尔态。永不写入。 */
@@ -341,7 +365,19 @@ function buildClaudeSnapshot(
     // shell 模式（.cmd/自定义命令名）→ 显示原始命令供诊断。
     snap.cliPath =
       spec.command === process.execPath ? spec.args[0] : spec.shell ? explicitEntry?.trim() || spec.command : spec.command;
-    snap.modelLabels = readModelLabels();
+    // 别名映射整表（SSOT：readClaudeAliasModelMap）→ 派生两个快照字段：
+    // modelLabels 只含被网关重定向的槽位（全空 = undefined 回落内置别名展示）；
+    // actualModels 是别名 → 实际下发模型 id（视觉白名单按实际模型名识别用，
+    // 与运行时 resolveClaudeActualModelId 同源同值）。
+    const map = readClaudeAliasModelMap();
+    const labels: Record<string, string> = {};
+    const actuals: Record<string, string> = {};
+    for (const [alias, m] of Object.entries(map)) {
+      if (m.label) labels[alias] = m.label;
+      actuals[alias] = m.actualId;
+    }
+    snap.modelLabels = Object.keys(labels).length ? labels : undefined;
+    snap.actualModels = actuals;
     if (snap.installed && auth) {
       snap.loggedIn = auth.loggedIn;
       snap.authMethod = auth.authMethod;

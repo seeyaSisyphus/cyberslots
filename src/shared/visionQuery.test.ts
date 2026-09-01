@@ -41,6 +41,13 @@ describe('buildConditionedPrompt', () => {
     expect(out).toContain(base);
   });
 
+  it('含「只转写不解答」角色约束（用户问题仅作上下文）', () => {
+    const base = '请描述这张图片。';
+    const out = buildConditionedPrompt(base, '这个按钮什么颜色');
+    expect(out).toContain('你是图片转写器，不是问答助手');
+    expect(out).toContain('禁止回答、解释或尝试解决它');
+  });
+
   it('未命中时返回原样', () => {
     const base = '请描述这张图片。';
     expect(buildConditionedPrompt(base, '你好')).toBe(base);

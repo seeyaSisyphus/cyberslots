@@ -10,6 +10,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, ResolvedSubagentDef } from '@shared/types';
 import { ClaudeAdapter } from './ClaudeAdapter';
 
+// CLAUDE_CODE_SUBAGENT_MODEL 语义版本门（2.1.251 起 override→default，见
+// resolveClaude.claudeSubagentModelOverridesAll）做成可控桩：真值依赖本机
+// claude 版本探测，单测不落真实 CLI；默认 true（旧语义）保持既有断言确定。
+const gate = vi.hoisted(() => ({ overridesAll: true }));
+vi.mock('./resolveClaude', async (importActual) => ({
+  ...(await importActual<typeof import('./resolveClaude')>()),
+  claudeSubagentModelOverridesAll: () => gate.overridesAll,
+}));
+
 type Json = Record<string, unknown>;
 
 interface FakeChild {
@@ -97,7 +106,7 @@ describe('ClaudeAdapter subagent roles', () => {
       expect(close?.content?.subagent?.stats).toMatchObject({ totalTokens: 123, totalDurationMs: 456, totalToolUseCount: 1 });
       await adapter.dispose();
     });
-  it('全局 env 覆盖检测：有具体模型时 emit conflict', () => {
+  it('全局 env 覆盖检测（<2.1.251 旧语义）：有具体模型时 emit conflict', () => {
       const prev = process.env.CLAUDE_CODE_SUBAGENT_MODEL;
       process.env.CLAUDE_CODE_SUBAGENT_MODEL = 'sonnet';
       try {
@@ -105,6 +114,21 @@ describe('ClaudeAdapter subagent roles', () => {
         expect(events.some((e) => e.type === 'subagents.conflict' && e.active === true && e.env === 'CLAUDE_CODE_SUBAGENT_MODEL')).toBe(true);
         void adapter.dispose();
       } finally {
+        if (prev === undefined) delete process.env.CLAUDE_CODE_SUBAGENT_MODEL;
+        else process.env.CLAUDE_CODE_SUBAGENT_MODEL = prev;
+      }
+    });
+
+    it('全局 env 语义变更（≥2.1.251 仅作默认）：不再 emit 覆盖冲突', () => {
+      gate.overridesAll = false;
+      const prev = process.env.CLAUDE_CODE_SUBAGENT_MODEL;
+      process.env.CLAUDE_CODE_SUBAGENT_MODEL = 'sonnet';
+      try {
+        const { events, adapter } = make([explorer]);
+        expect(events.some((e) => e.type === 'subagents.conflict' && e.active === true)).toBe(false);
+        void adapter.dispose();
+      } finally {
+        gate.overridesAll = true;
         if (prev === undefined) delete process.env.CLAUDE_CODE_SUBAGENT_MODEL;
         else process.env.CLAUDE_CODE_SUBAGENT_MODEL = prev;
       }

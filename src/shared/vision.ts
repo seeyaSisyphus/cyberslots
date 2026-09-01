@@ -75,26 +75,16 @@ export function normalizeVisionBaseUrl(url: string): string {
   return `${u}/v1`;
 }
 
-/** 单模式匹配：`*` 通配任意字符（大小写不敏感），其余按子串包含匹配。
- *  opencode/omp/kimi 等引擎的模型 ID 形如 `providerID/modelID`（如
- *  `gateway/deepseek-v4`、`trae/glm-5.2`），`provider/` 前缀不作为模型名本身
- *  参与匹配：`deepseek-*` 对 `gateway/deepseek-v4` 同样命中。
+/** 精确匹配（大小写不敏感）：名单条目来自设置页从引擎 catalog 勾选的完整
+ *  slug（如 `gateway/deepseek-v4`），运行时与会话 modelId 全等比较 —— 不再支持
+ *  `*` 通配与子串包含（旧配置由设置页在目录就绪后自动清理；provider/ 前缀
+ *  参与比较，`openai/gpt-4o` 与 `azure/gpt-4o` 是不同条目）。
  *  空/空白模式永不命中（避免误伤全部模型）。 */
 export function matchVisionModel(pattern: string, modelId: string): boolean {
   const p = (pattern ?? '').trim().toLowerCase();
   const m = (modelId ?? '').trim().toLowerCase();
   if (!p || !m) return false;
-  // 完整 ID + 去前缀的裸模型名（最后一个 `/` 之后）都作为匹配候选。
-  const candidates = m.includes('/') ? [m, m.slice(m.lastIndexOf('/') + 1)] : [m];
-  const matchId = (id: string): boolean => {
-    if (!p.includes('*')) return id.includes(p);
-    const esc = p
-      .split('*')
-      .map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('.*');
-    return new RegExp(`^${esc}$`).test(id);
-  };
-  return candidates.some(matchId);
+  return p === m;
 }
 
 /** 生效的发送等待上限：max(用户配置 deadlineMs, 2×timeoutMs)。
@@ -107,7 +97,7 @@ export function effectiveVisionDeadlineMs(cfg: Pick<VisionSettings, 'deadlineMs'
 
 /** 运行时判定：视觉转写是否对「引擎 + 模型」生效。
  *  总开关关 → 否；引擎无目标条目 → 否；模型名单空 = 该引擎全部模型命中；
- *  否则任一模式命中即生效。 */
+ *  否则名单精确命中（matchVisionModel）即生效。 */
 export function isVisionTarget(
   cfg: Pick<VisionSettings, 'enabled' | 'targets'>,
   engine: string,

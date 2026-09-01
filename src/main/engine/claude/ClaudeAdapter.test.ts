@@ -1599,3 +1599,51 @@ describe('ClaudeAdapter goal 生命周期', () => {
     await adapter.dispose();
   });
 });
+
+describe('ClaudeAdapter init MCP 健康回显', () => {
+  it('mcp_servers failed + mcp_server_errors（2.1.219+ 配置无效跳过）合并提示一次，init 重发不刷屏', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const init = {
+      type: 'system', subtype: 'init', session_id: 's1',
+      mcp_servers: [{ name: 'bad-conn', status: 'failed' }, { name: 'ok-srv', status: 'connected' }],
+      mcp_server_errors: [{ name: 'bad-cfg', type: 'invalid_config', message: 'Skipped — invalid MCP server config' }],
+    };
+    as.handleLine(line(init));
+    as.handleLine(line(init)); // init 每回合重发 → 仍只报一次
+    const errs = events.filter((e) => e.type === 'error');
+    expect(errs).toHaveLength(1);
+    const msg = String((errs[0] as { message?: string }).message);
+    expect(msg).toContain('bad-conn');
+    expect(msg).toContain('bad-cfg');
+    expect(msg).not.toContain('ok-srv');
+    await adapter.dispose();
+  });
+
+  it('MCP 全健康不报（含无 mcp_server_errors 字段的旧版 init）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's1', mcp_servers: [{ name: 'ok-srv', status: 'connected' }] }));
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    await adapter.dispose();
+  });
+});
+
+describe('ClaudeAdapter effort 记账（2.1.251 per-model 持久化防御）', () => {
+  it('配过 effort 的会话 setModel 后 appliedEffort 失效（下回合经 prompt() 重发 /effort 对齐）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.', effort: 'high' }, (e) => events.push(e));
+    const internals = adapter as unknown as { appliedEffort?: string };
+    expect(internals.appliedEffort).toBe('high'); // spawn 旗标初值视为已生效
+    await adapter.setModel('opus');
+    expect(internals.appliedEffort).toBeUndefined();
+    expect(events.some((e) => e.type === 'models.update' && e.current === 'opus')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('未配 effort 的会话 setModel 不动记账（无 /effort 可重发）', async () => {
+    const { adapter } = makeAdapter();
+    const internals = adapter as unknown as { appliedEffort?: string };
+    await adapter.setModel('opus');
+    expect(internals.appliedEffort).toBeUndefined();
+    await adapter.dispose();
+  });
+});

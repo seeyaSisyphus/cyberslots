@@ -51,31 +51,25 @@ describe('effectiveVisionDeadlineMs', () => {
 });
 
 describe('matchVisionModel', () => {
-  it('无通配按子串包含匹配（大小写不敏感）', () => {
+  it('精确匹配（大小写不敏感），子串不再命中', () => {
     expect(matchVisionModel('deepseek-v4-flash', 'deepseek-v4-flash')).toBe(true);
-    expect(matchVisionModel('DEEPSEEK-V4', 'deepseek-v4-flash')).toBe(true);
-    expect(matchVisionModel('minimax', 'MiniMax-M3')).toBe(true);
+    expect(matchVisionModel('DEEPSEEK-V4-FLASH', 'deepseek-v4-flash')).toBe(true);
+    expect(matchVisionModel('minimax', 'MiniMax-M3')).toBe(false);
     expect(matchVisionModel('k3', 'deepseek-v4-flash')).toBe(false);
+    // 前缀碰撞防护：gpt-5.1 不再误命中 gpt-5.1-codex（勾选语义 = 精确）。
+    expect(matchVisionModel('gpt-5.1', 'gpt-5.1-codex')).toBe(false);
   });
 
-  it('* 通配整段匹配', () => {
-    expect(matchVisionModel('deepseek-v4-*', 'deepseek-v4-flash')).toBe(true);
-    expect(matchVisionModel('deepseek-v4-*', 'deepseek-v4-pro')).toBe(true);
-    expect(matchVisionModel('*', 'anything')).toBe(true);
-    expect(matchVisionModel('deepseek-*', 'glm-4-flash')).toBe(false);
+  it('* 不再是通配符（按普通字符参与精确比较）', () => {
+    expect(matchVisionModel('deepseek-v4-*', 'deepseek-v4-flash')).toBe(false);
+    expect(matchVisionModel('*', 'anything')).toBe(false);
+    expect(matchVisionModel('deepseek-v4-flash', 'deepseek-v4-flash')).toBe(true);
   });
 
-  it('providerID 前缀不参与匹配（opencode/omp/kimi 类 gateway/deepseek-v4）', () => {
-    expect(matchVisionModel('deepseek-*', 'gateway/deepseek-v4')).toBe(true);
-    expect(matchVisionModel('deepseek-*', 'trae/DeepSeek-V4-Flash')).toBe(true);
-    expect(matchVisionModel('glm-*', 'trae/glm-5.2')).toBe(true);
-    expect(matchVisionModel('deepseek-*', 'kimi/k3-256k')).toBe(false);
-    expect(matchVisionModel('glm-*', 'google-antigravity/claude-opus-4-6')).toBe(false);
-  });
-
-  it('无通配对带前缀 ID 裸名子串同样命中', () => {
-    expect(matchVisionModel('k3', 'kimi/k3-256k')).toBe(true);
-    expect(matchVisionModel('deepseek-chat', 'deepseek/deepseek-chat')).toBe(true);
+  it('providerID 前缀参与比较（openai/gpt-4o ≠ azure/gpt-4o）', () => {
+    expect(matchVisionModel('gateway/deepseek-v4', 'gateway/deepseek-v4')).toBe(true);
+    expect(matchVisionModel('deepseek-v4', 'gateway/deepseek-v4')).toBe(false);
+    expect(matchVisionModel('openai/gpt-4o', 'azure/gpt-4o')).toBe(false);
   });
 
   it('空模式或空模型永不命中', () => {
@@ -105,27 +99,29 @@ describe('isVisionTarget', () => {
     expect(isVisionTarget(on, 'kimi', 'kimi-k3')).toBe(false);
   });
 
-  it('模型名单命中才生效，未命中原样透传', () => {
+  it('模型名单精确命中才生效，未命中原样透传', () => {
     const on = {
       ...cfg,
       enabled: true,
-      targets: [{ engine: 'codex' as const, models: ['deepseek-v4-*'], onError: 'note' as const }],
+      targets: [{ engine: 'codex' as const, models: ['deepseek-v4-flash'], onError: 'note' as const }],
     };
     expect(isVisionTarget(on, 'codex', 'deepseek-v4-flash')).toBe(true);
     expect(isVisionTarget(on, 'codex', 'gpt-4o')).toBe(false);
   });
 
-  it('带 provider 前缀的模型 ID 命中通配名单（opencode 实测场景）', () => {
+  it('带 provider 前缀的模型 ID 按完整 slug 精确命中（opencode 实测场景）', () => {
     const on = {
       ...cfg,
       enabled: true,
       targets: [
-        { engine: 'opencode' as const, models: ['deepseek-*'], onError: 'note' as const },
-        { engine: 'omp' as const, models: ['glm-*'], onError: 'note' as const },
+        { engine: 'opencode' as const, models: ['gateway/deepseek-v4'], onError: 'note' as const },
+        { engine: 'omp' as const, models: ['trae/glm-5.2'], onError: 'note' as const },
       ],
     };
     expect(isVisionTarget(on, 'opencode', 'gateway/deepseek-v4')).toBe(true);
     expect(isVisionTarget(on, 'omp', 'trae/glm-5.2')).toBe(true);
     expect(isVisionTarget(on, 'opencode', 'gateway/glm-5.2')).toBe(false);
+    // 裸名不再命中带前缀 ID（前缀参与比较）。
+    expect(isVisionTarget(on, 'opencode', 'deepseek-v4')).toBe(false);
   });
 });

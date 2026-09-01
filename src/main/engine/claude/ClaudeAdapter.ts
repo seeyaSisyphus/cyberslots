@@ -71,7 +71,7 @@ import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
-import { claudeSpawnEnv, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
+import { claudeSpawnEnv, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 
 const INIT_TIMEOUT_MS = 30_000;
 
@@ -359,8 +359,10 @@ export class ClaudeAdapter implements EngineAdapter {
       this.appliedAgentsKey = this.subagentDefs.length ? undefined : '';
       // 全局 env 覆盖逐角色配置的冲突检测：settings.env 优先级高于进程 env，
       // 与 CLI 实际解析顺序一致。truthy 即生效，不在此处假设 'inherit' 例外。
+      // 版本门：2.1.251 起该变量降级为「仅默认」（角色 model: 优先），不再构成
+      // 覆盖冲突 —— 仅旧语义（claudeSubagentModelOverridesAll）才报警告。
       const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
-      if (override && this.subagentDefs.some((d) => d.model)) {
+      if (override && claudeSubagentModelOverridesAll(opts.cliEntry) && this.subagentDefs.some((d) => d.model)) {
         this.emit({ type: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: true });
       }
 
@@ -414,6 +416,10 @@ export class ClaudeAdapter implements EngineAdapter {
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     }) as ChildProcessWithoutNullStreams;
     this.child = child;
+    // spawn 旗标已携带 --effort（buildSpawnArgs，this.effort 非空时）：新进程的
+    // 生效档即 this.effort，记账同步 —— 防（重）spawn 后记账滞留旧值，导致
+    // prompt() 漏发（respawn 丢运行时 /effort）或多发（setModel 重置后旗标已应用）。
+    this.appliedEffort = this.effort;
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
@@ -756,6 +762,11 @@ export class ClaudeAdapter implements EngineAdapter {
 
   async setModel(modelId: string): Promise<void> {
     this.modelId = modelId;
+    // 2.1.251 起 /effort 按模型持久化、切模型时 CLI 恢复该模型已存档位（changelog
+    // 实锤）—— appliedEffort 记账随之失真。会话配过 effort 时使记账失效，下个
+    // 回合边界经 prompt() 重发 /effort 对齐用户所选（stream-json 无 effort 观测
+    // 面，属防御性重发；旧版无持久化语义，重发幂等无害）。
+    if (this.effort) this.appliedEffort = undefined;
     this.emit({ type: 'models.update', current: modelId, available: readClaudeModelSlugs() });
     // 运行中热切：发 control_request(set_model)；未起进程则下次 spawn 生效。
     if (this.child) {
@@ -805,9 +816,14 @@ export class ClaudeAdapter implements EngineAdapter {
     this.subagentDefs = defs;
     this.pendingAgentsKey = next;
     if (next === this.appliedAgentsKey) return;
-    // 全局 env 覆盖仍压过逐角色配置：冲突提示按最新 defs 重算。
+    // 全局 env 覆盖仍压过逐角色配置（仅 <2.1.251 旧语义；2.1.251 起该变量仅作
+    // 默认、角色 model: 优先，不再构成覆盖冲突）：冲突提示按最新 defs 重算。
     const override = readClaudeEnv()['CLAUDE_CODE_SUBAGENT_MODEL'];
-    this.emit({ type: 'subagents.conflict', env: 'CLAUDE_CODE_SUBAGENT_MODEL', active: !!override && defs.some((d) => d.model) });
+    this.emit({
+      type: 'subagents.conflict',
+      env: 'CLAUDE_CODE_SUBAGENT_MODEL',
+      active: claudeSubagentModelOverridesAll(this.opts.cliEntry) && !!override && defs.some((d) => d.model),
+    });
     this.emit({ type: 'subagents.update', applied: false, key: next });
     log.info('engine.claude', 'subagent models staged', { roles: defs.length, pending: next !== this.appliedAgentsKey });
   }
@@ -1302,8 +1318,9 @@ export class ClaudeAdapter implements EngineAdapter {
       // 只在有值时更新：个别 init 不带 model 时保留上次捕获，避免清空。
       const resolved = str(ev.model);
       if (resolved) this.resolvedModel = resolved;
-      // MCP 服务器状态回显：失败的服务器发一次非致命提示（已连接的工具直接可用）。
-      this.reportMcpStatus(ev.mcp_servers);
+      // MCP 健康回显：连接失败（mcp_servers failed）与配置无效被跳过
+      //（mcp_server_errors，2.1.219+）合并发一次非致命提示。
+      this.reportMcpStatus(ev.mcp_servers, ev.mcp_server_errors);
       // slash_commands 由 init 携带（每回合重发，去重交给渲染层）。
       // 过滤 TUI 专属命令（headless 下无效/有害的交互式入口，2.1.220 实测清单）：
       //   color/theme/config → 交互式设置面板；heapdump → 写诊断快照文件；
@@ -1889,24 +1906,32 @@ export class ClaudeAdapter implements EngineAdapter {
     this.activeWorkflowToolUseId = undefined;
   }
 
-  /** init.mcp_servers = [{name,status}]（scripts/probe-claude-features.mjs 实测）：
-   *  失败的服务器发一次非致命 error 提示（已连接的其 mcp__ 工具直接能用）。 */
-  private reportMcpStatus(raw: unknown): void {
-    if (this.mcpFailureReported || !Array.isArray(raw)) return;
-    const failed = (raw as Array<Record<string, unknown>>)
+  /** init 的 MCP 健康回显（2.1.251 本机实测，scripts/_probe-mcp-err 形态）：
+   *  mcp_servers = [{name,status}] —— 连接失败 status='failed'；
+   *  mcp_server_errors = [{name,type:'invalid_config',message}]（2.1.219+）——
+   *  --mcp-config 里配置校验不过关被整体跳过的条目：不进 mcp_servers，不看它
+   *  就无声消失。两类合并发一次非致命 error 提示（mcpFailureReported 节流，
+   *  init 每回合重发防刷屏）；已连接服务器的 mcp__ 工具直接能用。 */
+  private reportMcpStatus(rawServers: unknown, rawErrors: unknown): void {
+    if (this.mcpFailureReported) return;
+    const failed = (Array.isArray(rawServers) ? (rawServers as Array<Record<string, unknown>>) : [])
       .filter((s) => String(s.status ?? '') === 'failed')
       .map((s) => String(s.name ?? '?'));
-    if (failed.length) {
-      this.mcpFailureReported = true;
-      this.emit({
-        type: 'error',
-        source: 'client',
-        message: L(
-          `MCP 服务器连接失败：${failed.join('、')}（不影响其余功能，检查其命令/环境后重开会话）。`,
-          `MCP server connection failed: ${failed.join(', ')} (other features unaffected — check its command/env, then reopen the session).`,
-        ),
-      });
-    }
+    const invalid = (Array.isArray(rawErrors) ? (rawErrors as Array<Record<string, unknown>>) : [])
+      .map((e) => String(e.name ?? '?'));
+    if (!failed.length && !invalid.length) return;
+    this.mcpFailureReported = true;
+    const parts: string[] = [];
+    if (failed.length) parts.push(L(`连接失败：${failed.join('、')}`, `connection failed: ${failed.join(', ')}`));
+    if (invalid.length) parts.push(L(`配置无效被跳过：${invalid.join('、')}`, `skipped (invalid config): ${invalid.join(', ')}`));
+    this.emit({
+      type: 'error',
+      source: 'client',
+      message: L(
+        `MCP 服务器${parts.join('；')}（不影响其余功能，检查其命令/环境后重开会话）。`,
+        `MCP server ${parts.join('; ')} (other features unaffected — check its command/env, then reopen the session).`,
+      ),
+    });
   }
 
   /** stream_event：Anthropic SSE 原始块。只取增量 delta 做流式展示（子代理转发的

@@ -65,17 +65,22 @@ const CLASS_INSTRUCTIONS: Record<VisionQueryClass, string> = {
 };
 
 /** 命中关键词时改写转写 prompt：前置量化指令块 + 用户问题原文 + 原 prompt；
- *  无命中返回原样。 */
+ *  无命中返回原样。
+ *
+ *  用户问题原文注入只为提示「重点转写哪些视觉属性」；视觉模型拿到问题容易
+ *  顺带把回答/建议/结论写进描述（实测出现过），故必须显式声明转写器角色并禁止解答。 */
 export function buildConditionedPrompt(basePrompt: string, userText: string): string {
   const hint = detectVisionQuery(userText);
   if (!hint.classes.length) return basePrompt;
   const lines = hint.classes.map((c) => `- ${CLASS_INSTRUCTIONS[c]}；`);
   return [
+    '你是图片转写器，不是问答助手：只客观转述图片中实际可见的内容，输出的是「图片描述」。',
     '【量化转写指令】用户在问视觉属性精确值，请针对性输出量化描述，能用数值/坐标表达的一律给数值：',
     ...lines,
     '无法确定的明确标注「不确定」，绝不猜测。',
     '',
     `【用户问题】${userText}`,
+    '（该问题只用于提示重点转写哪些视觉属性，禁止回答、解释或尝试解决它，禁止给建议、判断或结论）',
     '',
     '（以下为默认描述规则）',
     basePrompt,

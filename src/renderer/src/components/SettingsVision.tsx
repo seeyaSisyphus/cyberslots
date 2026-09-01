@@ -3,19 +3,26 @@
  *
  * 全按用户配置执行：baseUrl/apiKey/模型/提示词显式配置；引擎 + 模型名单
  * 决定挂载 cyberslots-vision MCP 与自动转写的生效范围；失败策略 per-target
- * （note = 附注提示，block = 阻止发送）。
+ * （note = 附注提示，block = 阻止发送）。模型名单从各引擎 catalog 勾选
+ * （useRoleCatalogs 目录数据源，赛马配置同款），运行时精确匹配。
  */
 
-import { useEffect, useState } from 'react';
-import { Eye, EyeOff, Plus, Trash2, Zap } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type { CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { ChevronDown, Eye, EyeOff, Plus, Search, Trash2, Zap } from 'lucide-react';
 
 import type { AppSettings, EngineId, VisionSettings, VisionTarget } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { DEFAULT_VISION_PROMPT } from '@shared/vision';
 import { useT } from '../i18n';
+import { useEscClose } from '../hooks/useEscClose';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { Section, Toggle } from './SettingsView';
+import { useRoleCatalogs } from './race/modelCatalogs';
+import type { ModelOption } from './race/modelCatalogs';
 
 interface VisionPaneProps {
   settings: AppSettings;
@@ -41,6 +48,32 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   const [showKey, setShowKey] = useState(false);
   const [testState, setTestState] = useState<'idle' | 'running' | 'ok' | 'fail'>('idle');
   const [testInfo, setTestInfo] = useState('');
+  // 模型名单从各引擎 catalog 勾选（赛马配置同款目录数据源，挂载即懒加载）。
+  const { snap, ocCatalog, ompCatalog, dshCatalog, modelOptions } = useRoleCatalogs(true);
+  const catalogReady = (engine: EngineId): boolean => {
+    if (engine === 'opencode') return ocCatalog != null;
+    if (engine === 'omp') return ompCatalog != null;
+    if (engine === 'dsh') return dshCatalog != null;
+    return snap != null;
+  };
+  // claude 对接第三方网关时按「实际下发模型 id」识别（运行时 resolveClaudeActualModelId
+  // 解析别名后再匹配）——选择器值用快照 actualModels 的实际 id 而非别名；未映射别名原样。
+  const optionsFor = (engine: EngineId): ModelOption[] => {
+    const base = modelOptions(engine);
+    if (engine !== 'claude') return base;
+    const actual = snap?.claude.actualModels;
+    if (!actual) return base;
+    const seen = new Set<string>();
+    const out: ModelOption[] = [];
+    for (const o of base) {
+      const id = actual[o.value]?.trim() || o.value;
+      // 多别名指向同一实际模型（如 default 与 sonnet 同档）只保留一项。
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(id === o.value ? o : { value: id, label: `${id}（${o.value}）` });
+    }
+    return out;
+  };
   const runTest = async (): Promise<void> => {
     if (testState === 'running') return;
     setTestState('running');
@@ -240,6 +273,8 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
               <VisionTargetRow
                 key={`${target.engine}-${i}`}
                 target={target}
+                options={optionsFor(target.engine)}
+                catalogReady={catalogReady(target.engine)}
                 onChange={(patch) =>
                   patchVision({
                     targets: vision.targets.map((t2, j) => (j === i ? { ...t2, ...patch } : t2)),
@@ -272,23 +307,27 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
 
 function VisionTargetRow({
   target,
+  options,
+  catalogReady,
   onChange,
   onRemove,
 }: {
   target: VisionTarget;
+  options: ModelOption[];
+  catalogReady: boolean;
   onChange: (patch: Partial<VisionTarget>) => void;
   onRemove: () => void;
 }): JSX.Element {
   const t = useT();
-  const [modelsDraft, setModelsDraft] = useState(target.models.join(', '));
-  useEffect(() => setModelsDraft(target.models.join(', ')), [target.models]);
-  const commitModels = (): void => {
-    const next = modelsDraft
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (next.join(', ') !== target.models.join(', ')) onChange({ models: next });
-  };
+  // 不兼容旧配置：目录就绪后把不在目录里的存量条目（旧通配模式等）一次性清掉。
+  // 目录为空（引擎未配置/无凭据）时不清 —— 无法区分「失效」与「目录没拉全」，
+  // 且清空会把语义反转为「全部模型」。
+  const optionValues = useMemo(() => new Set(options.map((o) => o.value)), [options]);
+  useEffect(() => {
+    if (!catalogReady || optionValues.size === 0) return;
+    const cleaned = target.models.filter((m) => optionValues.has(m));
+    if (cleaned.length !== target.models.length) onChange({ models: cleaned });
+  }, [catalogReady, optionValues, target.models, onChange]);
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2">
       <select
@@ -302,13 +341,11 @@ function VisionTargetRow({
           </option>
         ))}
       </select>
-      <input
-        value={modelsDraft}
-        placeholder={t('visionModelsPlaceholder')}
-        onChange={(e) => setModelsDraft(e.target.value)}
-        onBlur={commitModels}
-        onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-        className={`${MONO_INPUT_CLS} min-w-[180px] flex-1`}
+      <VisionModelPicker
+        options={options}
+        catalogReady={catalogReady}
+        selected={target.models}
+        onChange={(models) => onChange({ models })}
       />
       <Tip content={t('visionOnError')}>
       <select
@@ -323,6 +360,139 @@ function VisionTargetRow({
       <Tip content={t('visionRemoveTarget')}><button type="button" onClick={onRemove} className={ICON_BTN_CLS}>
         <Trash2 size={13} />
       </button></Tip>
+    </div>
+  );
+}
+
+/** 视觉白名单模型选择器 —— 从该引擎模型目录勾选的弹层多选（空选择 = 全部模型）。
+ *  只展示目录内条目；存量里不在目录的条目由 VisionTargetRow 在目录就绪后清理。 */
+function VisionModelPicker({
+  options,
+  catalogReady,
+  selected,
+  onChange,
+}: {
+  options: ModelOption[];
+  catalogReady: boolean;
+  selected: string[];
+  onChange: (next: string[]) => void;
+}): JSX.Element {
+  const t = useT();
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const { menuOpen, leaving } = useMenuAnimation(open);
+  useEscClose(open, () => setOpen(false));
+  const [query, setQuery] = useState('');
+
+  // 打开时重置过滤；设置页可滚动 —— 捕获阶段监听滚动即关，防 fixed 浮层错位悬挂。
+  useEffect(() => {
+    if (!open) return;
+    setQuery('');
+    const close = (): void => setOpen(false);
+    window.addEventListener('scroll', close, true);
+    return () => window.removeEventListener('scroll', close, true);
+  }, [open]);
+
+  const q = query.trim().toLowerCase();
+  const shownOptions = q
+    ? options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q))
+    : options;
+
+  const toggle = (v: string): void => {
+    onChange(selected.includes(v) ? selected.filter((s) => s !== v) : [...selected, v]);
+  };
+
+  const popupStyle = (): CSSProperties => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    const width = 320;
+    return {
+      position: 'fixed',
+      top: r.bottom + 4,
+      left: Math.max(8, Math.min(r.left, window.innerWidth - width - 8)),
+      width,
+    };
+  };
+
+  return (
+    <div className="min-w-[180px] flex-1">
+      <button
+        ref={btnRef}
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none transition hover:bg-bg-hover"
+      >
+        <span className={`min-w-0 flex-1 truncate text-left ${selected.length ? '' : 'text-ink-soft'}`}>
+          {selected.length ? t('visionModelsCount', { n: selected.length }) : t('visionModelsAll')}
+        </span>
+        <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
+      </button>
+      {menuOpen &&
+        createPortal(
+          <>
+            <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div
+              style={popupStyle()}
+              className={`z-40 flex max-h-[min(380px,70vh)] flex-col overflow-hidden rounded-xl border border-line bg-bg-input shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+            >
+              <div className="flex items-center gap-2 border-b border-line px-3 py-2">
+                <Search size={13} className="shrink-0 self-center text-ink-faint" />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t('visionModelsSearch')}
+                  className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-soft"
+                />
+              </div>
+              <div className="flex items-baseline gap-1 border-b border-line px-2 py-1 text-[12px]">
+                <button
+                  type="button"
+                  onClick={() => onChange(options.map((o) => o.value))}
+                  className="rounded px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('visionModelsSelectAll')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChange([])}
+                  className="rounded px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {t('visionModelsClearAll')}
+                </button>
+                <span className="flex-1" />
+                <span className="self-center text-ink-faint">
+                  {selected.length}/{options.length}
+                </span>
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto py-1">
+                {!catalogReady && (
+                  <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-ink-faint">
+                    <BrandSpinner size={12} />
+                    {t('visionModelsLoading')}
+                  </div>
+                )}
+                {catalogReady && options.length === 0 && !q && (
+                  <div className="px-3 py-2 text-[12px] text-ink-faint">{t('visionModelsEmpty')}</div>
+                )}
+                {catalogReady && shownOptions.length === 0 && (options.length > 0 || !!q) && (
+                  <div className="px-3 py-2 text-[12px] text-ink-faint">{t('ocNoMatch')}</div>
+                )}
+                {shownOptions.map((o) => (
+                  <label key={o.value} className="flex cursor-pointer items-center gap-2 px-3 py-1.5 transition hover:bg-bg-hover">
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(o.value)}
+                      onChange={() => toggle(o.value)}
+                      className="accent-accent"
+                    />
+                    <span className="min-w-0 flex-1 truncate text-ui">{o.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   );
 }
