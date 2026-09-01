@@ -547,24 +547,36 @@ export default function HomePage(): JSX.Element {
   };
 
   const [manualRefreshing, setManualRefreshing] = useState(false);
+  /** 手动刷新：loading 持续到对账真实成功/失败才结束 —— 断线时先强制重连并
+   *  等连接就绪（上限 15s）再拉数据，杜绝「只转一下就停」的假刷新。 */
   const handleManualRefresh = async (): Promise<void> => {
     if (manualRefreshing) return;
     haptics.impact('light');
     setManualRefreshing(true);
     triggerSlotPull();
-    if (connState !== 'ready') {
-      client.forceReconnect();
-    }
-    const minSpin = new Promise<void>((resolve) => setTimeout(resolve, 600));
     try {
-      await Promise.allSettled([
+      if (connState !== 'ready') {
+        client.forceReconnect();
+        const ready = await client.waitReady(15_000);
+        if (!ready) throw new Error('connect timeout');
+      }
+      // mobile lib 止步 ES2022、无 Promise.withResolvers —— 经典 new Promise 写法，勿升级回去。
+      const minSpin = new Promise<void>((resolve) => setTimeout(resolve, 600));
+      const [listRes] = await Promise.allSettled([
         refreshAll(),
         client.pingOnce().catch(() => undefined),
-        loadCreateData(),
       ]);
+      void loadCreateData();
       await minSpin;
-      haptics.notification('success');
+      const ok = listRes.status === 'fulfilled' && listRes.value === true;
+      if (ok) {
+        haptics.notification('success');
+      } else {
+        haptics.notification('error');
+        showToast(t('failed'));
+      }
     } catch {
+      haptics.notification('error');
       showToast(t('failed'));
     } finally {
       setManualRefreshing(false);

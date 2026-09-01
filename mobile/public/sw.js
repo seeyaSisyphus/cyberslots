@@ -15,6 +15,22 @@ self.addEventListener('activate', (event) => {
   event.waitUntil(self.clients.claim());
 });
 
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  // 关键入口与版本文件：强制网络请求，杜绝 WebAPK / PWA 磁盘缓存旧版本
+  if (
+    event.request.mode === 'navigate' ||
+    url.pathname === '/' ||
+    url.pathname.endsWith('/index.html') ||
+    url.pathname.endsWith('/manifest.json') ||
+    url.pathname.endsWith('/version.json')
+  ) {
+    event.respondWith(
+      fetch(event.request, { cache: 'no-cache' }).catch(() => fetch(event.request)),
+    );
+  }
+});
+
 self.addEventListener('push', (event) => {
   let data = {};
   try {

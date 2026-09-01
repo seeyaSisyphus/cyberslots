@@ -1,16 +1,21 @@
 /** App — hash 路由：#pair / #home / #session/:id / #settings（规格 §5.1）。 */
 
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 
 import { useRemoteStore, type ToastItem } from './store/remoteStore';
 import { useThemeStore, setStatusBarThemeColor } from './theme';
 import { useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
+import { useAutoUpdate } from './hooks/useAutoUpdate';
+import { BrandHero } from './components/BrandHero';
 import { ConnIndicator } from './components/ConnIndicator';
-import PairPage from './pages/PairPage';
 import HomePage from './pages/HomePage';
-import SessionPage from './pages/SessionPage';
-import SettingsPage from './pages/SettingsPage';
+
+// 路由级懒加载：冷启动只载壳子 + 首页；markdown/highlight 链随会话页、
+// jsQR 随配对页按需加载（原来 1.38MB 单包全量压在首屏）。
+const PairPage = lazy(() => import('./pages/PairPage'));
+const SessionPage = lazy(() => import('./pages/SessionPage'));
+const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'settings' };
 
 
@@ -34,6 +39,8 @@ export default function App(): JSX.Element {
   const effectiveTheme = useThemeStore((s) => s.effectiveTheme);
   const syncThemeFromDesktop = useThemeStore((s) => s.syncFromDesktop);
   const t = useT();
+
+  useAutoUpdate();
 
   useEffect(() => {
     if (settings?.mobileTheme) {
@@ -118,7 +125,10 @@ export default function App(): JSX.Element {
           回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
           key=page 换页重挂重播；session→session 不换 key 不重播 */}
       <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'settings' ? 'page-push' : 'page-in'}`}>
-        {body}
+        {/* 懒加载 chunk 首次拉取期的面板级等待：品牌动效兜底（见品牌 loading 规范 Lv2） */}
+        <Suspense fallback={<div className="flex h-full items-center justify-center"><BrandHero size={48} /></div>}>
+          {body}
+        </Suspense>
       </div>
 
       {/* 底部导航（仅 home；会话页返回键即导航）—— navbar-in/out 滑入滑出；

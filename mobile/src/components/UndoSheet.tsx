@@ -5,8 +5,8 @@ import type { RemoteSessionChangeEntry, RemoteUndoPreview } from '../rpc/protoco
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 import { haptics } from '../services/haptics';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
-
 const STATUS_BADGE: Record<RemoteSessionChangeEntry['status'], { label: string; color: string; bg: string }> = {
   modified: { label: 'M', color: 'var(--warn)', bg: 'color-mix(in srgb, var(--warn) 15%, transparent)' },
   added: { label: 'A', color: 'var(--ok)', bg: 'color-mix(in srgb, var(--ok) 15%, transparent)' },
@@ -27,6 +27,9 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useBackIntercept(open, () => {
+    if (!busy) onClose();
+  }, { modal: 'undo-sheet' });
   const handleConfirm = async (): Promise<void> => {
     if (busy) return;
     setBusy(true);

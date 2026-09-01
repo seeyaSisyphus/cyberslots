@@ -6,24 +6,51 @@ import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
+import { BrandSpinner } from './BrandSpinner';
+import { MobileSelect } from './SelectSheet';
 
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
- *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口）。 */
-export function ContextRing({ runtime }: { runtime: SessionRuntimeView | undefined }): JSX.Element | null {
+ *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
+ *  卡内提供主动压缩入口（桌面 ContextRing 同款能力）。 */
+export function ContextRing({
+  sessionId,
+  runtime,
+  busy = false,
+}: {
+  sessionId: string;
+  runtime: SessionRuntimeView | undefined;
+  /** 当前回合/投递在途：与桌面 ContextRing 同口径，busy 时不提供压缩按钮。 */
+  busy?: boolean;
+}): JSX.Element | null {
   const t = useT();
+  const compactSession = useRemoteStore((s) => s.compactSession);
   const [open, setOpen] = useState(false);
+  const [compacting, setCompacting] = useState(false);
   const card = useEnterLeave(open, 160);
   const usage = runtime?.usage;
   if (!usage || usage.size <= 0) return null;
+  const supportsCompact = runtime?.capabilities?.compact !== false;
   const pct = Math.min(1, usage.used / usage.size);
   const R = 6.5;
   const CIRC = 2 * Math.PI * R;
   const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-faint)';
   const barColor = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--accent)';
   const fmtTokens = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}K` : String(n));
+
+  const startCompact = (): void => {
+    if (compacting) return;
+    haptics.impact('light');
+    setCompacting(true);
+    // 成功后才收卡；失败保留卡面便于用户重试（store 内已 toast 原因）。
+    void compactSession(sessionId)
+      .then(() => setOpen(false))
+      .catch(() => undefined)
+      .finally(() => setCompacting(false));
+  };
+
   return (
     <div className="relative shrink-0 self-center">
-      <button onClick={() => setOpen(!open)} aria-label={t('contextUsage')} className="flex h-7 w-7 items-center justify-center">
+      <button onClick={() => setOpen(!open)} aria-label={t('contextUsage')} aria-busy={compacting} className="flex h-7 w-7 items-center justify-center">
         <svg width="17" height="17" viewBox="0 0 17 17">
           <circle cx="8.5" cy="8.5" r={R} fill="none" stroke="var(--line)" strokeWidth="2.5" />
           <circle
@@ -76,6 +103,28 @@ export function ContextRing({ runtime }: { runtime: SessionRuntimeView | undefin
                 <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.size)}</span>
               </div>
             </div>
+            {compacting ? (
+              <div className="flex items-center gap-2 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">
+                <BrandSpinner size={14} color="var(--accent)" />
+                <span>{t('compacting')}</span>
+              </div>
+            ) : busy ? (
+              <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5" style={{ color: 'var(--warn)' }}>
+                {t('compactBusy')}
+              </div>
+            ) : !supportsCompact ? (
+              <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactUnsupported')}</div>
+            ) : (
+              <>
+                <div className="mb-3 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactConfirm')}</div>
+                <button
+                  onClick={startCompact}
+                  className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 active:scale-[0.98]"
+                >
+                  {t('compactStart')}
+                </button>
+              </>
+            )}
           </div>
         </>
       )}
@@ -493,20 +542,19 @@ export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string;
   };
   return (
     <div className="flex items-center gap-1.5">
-      <select
+      <MobileSelect
+        title={t('permission')}
         value={runtime.modes.current}
-        onChange={(e) => {
-          haptics.impact('light');
-          void client.call('session.setMode', { sessionId, mode: e.target.value }, 60_000).then(refresh).catch(() => onToast(t('failed')));
+        options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
+          value: m,
+          label: modeLabel(m),
+        }))}
+        onChange={(mode) => {
+          void client.call('session.setMode', { sessionId, mode }, 60_000).then(refresh).catch(() => onToast(t('failed')));
         }}
-        className="rounded-lg border border-line bg-bg-input px-2 py-1 text-[11.5px] text-ink outline-none shadow-sm"
-      >
-        {(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => (
-          <option key={m} value={m}>
-            {modeLabel(m)}
-          </option>
-        ))}
-      </select>
+        searchable={false}
+        className="px-2 py-1 text-[11.5px]"
+      />
       <button
         onClick={() => {
           haptics.impact('light');

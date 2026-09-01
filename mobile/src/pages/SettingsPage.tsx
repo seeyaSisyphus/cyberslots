@@ -1,12 +1,15 @@
 /** SettingsPage — 查看 + 修改桌面公开设置（像素级对齐桌面设置页的分段控件/开关/卡片行）。 */
 
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp } from 'lucide-react';
+import { ArrowDown, ArrowUp, RotateCw } from 'lucide-react';
+import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
 import { BrandSpinner } from '../components/BrandSpinner';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
 import { PushSettings } from '../components/PushSettings';
+import { MobileSelect } from '../components/SelectSheet';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
@@ -231,6 +234,8 @@ export default function SettingsPage(): JSX.Element {
   const unpair = useRemoteStore((s) => s.unpair);
   const updateSettings = useRemoteStore((s) => s.updateSettings);
   const [copying, setCopying] = useState(false);
+  const [confirmUnpair, setConfirmUnpair] = useState(false);
+  const { checking, checkNow } = useAutoUpdate();
   const [pushRefreshKey, setPushRefreshKey] = useState(0);
   const [category, setCategory] = useState<Category>('general');
   const [selectedEngine, setSelectedEngine] = useState<string>(settings?.engineOrder[0] ?? 'codex');
@@ -524,39 +529,51 @@ export default function SettingsPage(): JSX.Element {
               ) : (
                 <div className="mt-3 space-y-3">
                   <SettingRow label={t('engineDefaultModel')}>
-                    <select
+                    <MobileSelect
+                      title={t('engineDefaultModel')}
                       value={engineDef.modelId ?? ''}
-                      onChange={(e) => {
-                        const modelId = e.target.value;
-                        commit({ engineDefaults: { ...settings.engineDefaults, [selectedEngine]: { ...engineDef, modelId: modelId || undefined, effort: '' } } });
+                      options={[
+                        { value: '', label: t('langAuto') },
+                        ...engineModels.map((m) => ({
+                          value: m.value,
+                          label: m.label,
+                        })),
+                      ]}
+                      onChange={(modelId) => {
+                        commit({
+                          engineDefaults: {
+                            ...settings.engineDefaults,
+                            [selectedEngine]: { ...engineDef, modelId: modelId || undefined, effort: '' },
+                          },
+                        });
                       }}
-                      className="max-w-full rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink outline-none"
-                    >
-                      <option value="">{t('langAuto')}</option>
-                      {engineModels.map((m) => (
-                        <option key={m.value} value={m.value}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
+                      placeholder={t('langAuto')}
+                      className="max-w-[200px]"
+                    />
                   </SettingRow>
                   <SettingRow label={t('engineDefaultEffort')}>
-                    <select
+                    <MobileSelect
+                      title={t('engineDefaultEffort')}
                       value={engineDef.effort ?? ''}
-                      onChange={(e) => {
-                        const effort = e.target.value;
-                        commit({ engineDefaults: { ...settings.engineDefaults, [selectedEngine]: { ...engineDef, effort: effort || undefined } } });
-                      }}
                       disabled={!engineEfforts.length}
-                      className="max-w-full rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink outline-none disabled:opacity-40"
-                    >
-                      <option value="">{t('langAuto')}</option>
-                      {engineEfforts.map((ef) => (
-                        <option key={ef} value={ef}>
-                          {ef}
-                        </option>
-                      ))}
-                    </select>
+                      options={[
+                        { value: '', label: t('langAuto') },
+                        ...engineEfforts.map((ef) => ({
+                          value: ef,
+                          label: ef,
+                        })),
+                      ]}
+                      onChange={(effort) => {
+                        commit({
+                          engineDefaults: {
+                            ...settings.engineDefaults,
+                            [selectedEngine]: { ...engineDef, effort: effort || undefined },
+                          },
+                        });
+                      }}
+                      placeholder={t('langAuto')}
+                      className="max-w-[140px]"
+                    />
                   </SettingRow>
                 </div>
               )}
@@ -725,11 +742,29 @@ export default function SettingsPage(): JSX.Element {
                 {rows.map(([k, v], i) => (
                   <div
                     key={k}
-                    className="flex items-baseline justify-between gap-3 px-3 py-2.5 text-[12.5px]"
+                    className="flex items-center justify-between gap-3 px-3 py-2.5 text-[12.5px]"
                     style={{ background: i % 2 === 0 ? 'var(--bg-panel)' : 'var(--bg)' }}
                   >
                     <span className="text-ink-soft">{k}</span>
-                    <span className="min-w-0 truncate font-mono text-[11px] text-ink">{v}</span>
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="min-w-0 truncate font-mono text-[11px] text-ink">{v}</span>
+                      {k === t('buildTime') && (
+                        <button
+                          onClick={async () => {
+                            showToast(t('loading'));
+                            const updated = await checkNow();
+                            if (!updated) {
+                              showToast(t('alreadyLatest'));
+                            }
+                          }}
+                          disabled={checking}
+                          title={t('checkUpdate')}
+                          className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-faint transition hover:text-ink active:scale-90"
+                        >
+                          {checking ? <BrandSpinner size={12} /> : <RotateCw size={12} />}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -749,11 +784,7 @@ export default function SettingsPage(): JSX.Element {
             </button>
 
             <button
-              onClick={() => {
-                if (!window.confirm(t('unpairConfirm'))) return;
-                unpair();
-                location.hash = '#pair';
-              }}
+              onClick={() => setConfirmUnpair(true)}
               className="mt-4 w-full rounded-xl border border-err/40 bg-bg py-2.5 text-[13.5px] font-medium text-err shadow-sm transition hover:bg-err/5 active:scale-[0.99]"
             >
               {t('unpairBtn')}
@@ -765,6 +796,20 @@ export default function SettingsPage(): JSX.Element {
           </>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmUnpair}
+        title={t('unpairBtn')}
+        message={t('unpairConfirm')}
+        danger
+        onClose={() => setConfirmUnpair(false)}
+        onConfirm={() => {
+          setConfirmUnpair(false);
+          unpair();
+          location.hash = '#pair';
+        }}
+      />
+
     </div>
   );
 }

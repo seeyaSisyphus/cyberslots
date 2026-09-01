@@ -25,6 +25,9 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.steerQueued': 120_000,
   'session.fork': 120_000,
   'session.forkToEngine': 120_000,
+  // 压缩可能等完整 /compact 回合收尾（kimi/claude/omp），也可能提交即返回
+  // （codex/KAP）；统一放宽到 180s，避免长回合被客户端误判超时。
+  'session.compact': 180_000,
   'session.warmUp': 60_000,
   'session.setModel': 60_000,
   'session.setMode': 60_000,
@@ -198,6 +201,27 @@ export class RpcClient {
     if (this.ws) return; // connecting/authenticating 中
     this.backoffMs = 1000;
     this.connect();
+  }
+
+  /** 手动刷新等待连接就绪：达到 ready resolve(true)；超时仍未就绪 resolve(false)。 */
+  waitReady(timeoutMs: number): Promise<boolean> {
+    if (this.state === 'ready') return Promise.resolve(true);
+    // mobile lib 止步 ES2022、无 Promise.withResolvers —— 经典 new Promise 写法，勿升级回去。
+    let resolve!: (ready: boolean) => void;
+    const promise = new Promise<boolean>((r) => {
+      resolve = r;
+    });
+    const off = this.onState((s) => {
+      if (s !== 'ready') return;
+      clearTimeout(timer);
+      off();
+      resolve(true);
+    });
+    const timer = setTimeout(() => {
+      off();
+      resolve(false);
+    }, timeoutMs);
+    return promise;
   }
 
   /** 用户手动触发强刷：若连接断开或处于重连退避，立即中断等待并重新建连。 */

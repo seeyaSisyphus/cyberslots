@@ -111,6 +111,13 @@ export interface MobileTranslations {
   backToHome: string;
   contextUsage: string;
   contextTokens: string;
+  compactConfirm: string;
+  compactBusy: string;
+  compactStart: string;
+  compactStarted: string;
+  compactFailed: string;
+  compactUnsupported: string;
+  compacting: string;
   copyQuestion: string;
   undoToHere: string;
   undoConfirmTitle: string;
@@ -143,6 +150,7 @@ export interface MobileTranslations {
   sidechatDelete: string;
   sidechatDeleteConfirm: string;
   sidechatOpenFailed: string;
+  sidechatOpening: string;
   sidechatDeleted: string;
   forkChat: string;
   forkChatCreated: string;
@@ -255,6 +263,8 @@ export interface MobileTranslations {
   syncingSettings: string;
   deviceInfo: string;
   buildTime: string;
+  checkUpdate: string;
+  alreadyLatest: string;
   hostName: string;
   desktopVersion: string;
   protocolVersion: string;

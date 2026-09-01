@@ -7,6 +7,7 @@ import { currentPushStatus, disablePush, enablePush, needsInstallForPush, pushSu
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
+import { ConfirmDialog } from './ConfirmDialog';
 
 type Busy = 'checking' | 'enabling' | 'testing' | 'disabling' | null;
 
@@ -16,6 +17,7 @@ export function PushSettings(): JSX.Element {
   const connState = useRemoteStore((s) => s.connState);
   const [status, setStatus] = useState<PushStatus | null>(null);
   const [busy, setBusy] = useState<Busy>('checking');
+  const [confirmDisable, setConfirmDisable] = useState(false);
 
   const refresh = async (nextBusy: Busy = 'checking'): Promise<void> => {
     setBusy(nextBusy);
@@ -57,14 +59,7 @@ export function PushSettings(): JSX.Element {
   };
 
   const onDisable = (): void => {
-    if (!window.confirm(t('pushDisableConfirm'))) return;
-    setBusy('disabling');
-    void disablePush()
-      .catch(() => undefined)
-      .finally(() => {
-        showToast(t('pushDisabledToast'));
-        void refresh(null);
-      });
+    setConfirmDisable(true);
   };
 
   const onTest = (): void => {
@@ -147,6 +142,25 @@ export function PushSettings(): JSX.Element {
           {busy === 'enabling' ? t('pushEnabling') : connected ? t('pushEnable') : t('pushConnectFirst')}
         </button>
       )}
+
+        <ConfirmDialog
+          open={confirmDisable}
+          title={t('pushDisable')}
+          message={t('pushDisableConfirm')}
+          danger
+          onClose={() => setConfirmDisable(false)}
+          onConfirm={() => {
+            setConfirmDisable(false);
+            setBusy('disabling');
+            void disablePush()
+              .catch(() => undefined)
+              .finally(() => {
+                showToast(t('pushDisabledToast'));
+                void refresh(null);
+              });
+          }}
+        />
+
     </div>
   );
 }

@@ -15,6 +15,8 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { FolderBrowser } from './FolderBrowser';
+import { MobileSelect } from './SelectSheet';
+import { ConfirmDialog } from './ConfirmDialog';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { modelDisplayLabel } from './SessionToolbar';
 import { CronBuilder } from './cron/CronBuilder';
@@ -113,6 +115,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
   const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>([]);
+  const [confirm, setConfirm] = useState<{ kind: 'run' | 'delete'; task: RemoteCronTask } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -256,20 +259,8 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
                   setError('');
                   setEditing({ ...taskItem, prompt: taskItem.prompt ?? '', crons: taskItem.crons?.length ? taskItem.crons : [taskItem.cron] });
                 }}
-                onRun={() => {
-                  if (!window.confirm(`立即运行「${taskItem.name}」？`)) return;
-                  client
-                    .call('cron.trigger', { id: taskItem.id })
-                    .then(() => {
-                      showToast(t('success'));
-                      void refreshAll();
-                    })
-                    .catch(() => showToast(t('failed')));
-                }}
-                onDelete={() => {
-                  if (!window.confirm(`${t('cronDeleteConfirm')} (${taskItem.name})`)) return;
-                  void deleteCron(taskItem.id).catch(() => undefined);
-                }}
+                onRun={() => setConfirm({ kind: 'run', task: taskItem })}
+                onDelete={() => setConfirm({ kind: 'delete', task: taskItem })}
                 onNavigate={() => {
                   if (!taskItem.sessionId) return;
                   onClose();
@@ -281,6 +272,32 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={!!confirm}
+        title={confirm ? (confirm.kind === 'run' ? '立即运行' : t('cronDelete')) : ''}
+        message={confirm ? (confirm.kind === 'run' ? `立即运行「${confirm.task.name}」？` : `${t('cronDeleteConfirm')} (${confirm.task.name})`) : ''}
+        confirmLabel={confirm?.kind === 'run' ? '立即运行' : undefined}
+        danger={confirm?.kind === 'delete'}
+        onClose={() => setConfirm(null)}
+        onConfirm={() => {
+          if (!confirm) return;
+          const c = confirm;
+          setConfirm(null);
+          if (c.kind === 'run') {
+            client
+              .call('cron.trigger', { id: c.task.id })
+              .then(() => {
+                showToast(t('success'));
+                void refreshAll();
+              })
+              .catch(() => showToast(t('failed')));
+          } else {
+            void deleteCron(c.task.id).catch(() => undefined);
+          }
+        }}
+      />
+
     </Sheet>
   );
 }
@@ -693,35 +710,35 @@ function TaskForm({
           </Field>
 
           <Field label="模型">
-            <select
+            <MobileSelect
+              title="选择模型"
               value={task.modelId ?? ''}
-              onChange={(e) => pickModel(e.target.value)}
-              className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-            >
-              <option value="">跟随默认</option>
-              {modelOptions.map((o) => (
-                <option key={o.value} value={o.value}>{o.label}</option>
-              ))}
-            </select>
+              options={[
+                { value: '', label: '跟随默认' },
+                ...modelOptions.map((o) => ({ value: o.value, label: o.label })),
+              ]}
+              onChange={(val) => pickModel(val)}
+              placeholder="跟随默认"
+              className="w-full"
+            />
           </Field>
 
           <Field label="思考深度">
             {effortOptions.length ? (
-              <select
+              <MobileSelect
+                title="选择思考深度"
                 value={task.effort ?? ''}
-                onChange={(e) => onChange({ ...task, effort: e.target.value || undefined })}
-                className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
-                style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-              >
-                <option value="">跟随默认</option>
-                {task.effort && !effortOptions.includes(task.effort) && (
-                  <option value={task.effort}>{effortLabel(task.effort)}</option>
-                )}
-                {effortOptions.map((ef) => (
-                  <option key={ef} value={ef}>{effortLabel(ef)}</option>
-                ))}
-              </select>
+                options={[
+                  { value: '', label: '跟随默认' },
+                  ...(task.effort && !effortOptions.includes(task.effort)
+                    ? [{ value: task.effort, label: effortLabel(task.effort) }]
+                    : []),
+                  ...effortOptions.map((ef) => ({ value: ef, label: effortLabel(ef) })),
+                ]}
+                onChange={(val) => onChange({ ...task, effort: val || undefined })}
+                placeholder="跟随默认"
+                className="w-full"
+              />
             ) : (
               <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
                 该模型不支持自定义思考深度
@@ -730,18 +747,18 @@ function TaskForm({
           </Field>
 
           <Field label="运行位置">
-            <select
-              value={targetMode === 'workspace' ? task.workspaceId : targetMode === 'custom' ? '__custom__' : ''}
-              onChange={(e) => selectTarget(e.target.value)}
-              className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-            >
-              <option value="">无</option>
-              {workspaces.map((w) => (
-                <option key={w.id} value={w.id}>{w.name}</option>
-              ))}
-              <option value="__custom__">自定义目录</option>
-            </select>
+            <MobileSelect
+              title="选择运行位置"
+              value={targetMode === 'workspace' ? (task.workspaceId ?? '') : targetMode === 'custom' ? '__custom__' : ''}
+              options={[
+                { value: '', label: '无' },
+                ...workspaces.map((w) => ({ value: w.id, label: w.name })),
+                { value: '__custom__', label: '自定义目录' },
+              ]}
+              onChange={(val) => selectTarget(val)}
+              placeholder="无"
+              className="w-full"
+            />
             {targetMode === 'custom' && (
               <div className="mt-1.5 flex items-center gap-2">
                 <input
@@ -792,15 +809,16 @@ function TaskForm({
               className="w-full rounded-lg border px-2.5 py-2 text-[13px] outline-none"
               style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
             />
-            <select
+            <MobileSelect
+              title="执行后操作"
               value={task.onceAfter ?? 'disable'}
-              onChange={(e) => onChange({ ...task, onceAfter: e.target.value === 'delete' ? 'delete' : 'disable' })}
-              className="w-full rounded-lg border px-2.5 py-2 text-[12px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-            >
-              <option value="disable">执行后自动停用（保留记录）</option>
-              <option value="delete">执行后自动删除</option>
-            </select>
+              options={[
+                { value: 'disable', label: '执行后自动停用（保留记录）' },
+                { value: 'delete', label: '执行后自动删除' },
+              ]}
+              onChange={(val) => onChange({ ...task, onceAfter: val === 'delete' ? 'delete' : 'disable' })}
+              className="w-full"
+            />
             {onceInvalid && <div className="text-[11px]" style={{ color: 'var(--err)' }}>请选择未来的执行时间</div>}
           </div>
         )}

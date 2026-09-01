@@ -18,6 +18,7 @@ import { ConnIndicator } from '../components/ConnIndicator';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
+import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
 import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
 import { ApprovalCard } from '../components/ApprovalCard';
@@ -32,7 +33,9 @@ import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SessionUsageSheet } from '../components/SessionUsageSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
-import TerminalOverlay from '../components/TerminalOverlay';
+import { lazy, Suspense } from 'react';
+// 远程终端为低频功能：xterm（~300KB）拆成独立 chunk，首次打开终端时才加载。
+const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
 import SideChatOverlay from '../components/SideChatOverlay';
 import { STTClient } from '../services/stt/STTClient';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -64,6 +67,8 @@ const TIMEOUT_FALLBACK_MATCH_BEFORE_MS = 20_000;
 const TIMEOUT_FALLBACK_MATCH_AFTER_MS = 120_000;
 /** 历史前插分页大小。 */
 const OLDER_CHUNK = 150;
+/** 只有贴到这个像素内才隐藏「回到底部」按钮；80px 阈值只用于自动跟随判定。 */
+const BOTTOM_EDGE_PX = 12;
 /** 首屏渲染后再开始后台续载，留出滚动位置恢复/键盘避让的稳定时间。 */
 const AUTO_LOAD_START_DELAY_MS = 700;
 const AUTO_LOAD_NEXT_DELAY_MS = 170;
@@ -147,6 +152,16 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 文字草稿持久化；图片草稿按会话留在 store —— 切换对话再切回不丢。
   const input = draft;
   const setInput = (v: string): void => setDraft(sessionId, v);
+  /** 工作区文件预览「添加到对话」：文件引用/选区引用片段追加进草稿（空行分隔）。
+   *  经 getState() 读最新草稿，规避长驻回调闭包里的过期值。 */
+  const appendDraftSnippet = useCallback(
+    (snippet: string): void => {
+      const cur = useRemoteStore.getState().drafts[sessionId] ?? '';
+      setDraft(sessionId, cur ? `${cur}\n\n${snippet}` : snippet);
+      showToast(isZh ? '已添加到输入框' : 'Added to draft');
+    },
+    [sessionId, setDraft, showToast, isZh],
+  );
   // STT 多个 final 连续到达时，用 ref 拿到最新草稿，避免互相覆盖。
   const sttInputRef = useRef(input);
   sttInputRef.current = input;
@@ -252,9 +267,16 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [showUsageSheet, setShowUsageSheet] = useState(false);
   // 远程终端全屏覆盖层（桌面 dock 终端的远程对等物）
   const [showTerm, setShowTerm] = useState(false);
-  // 分支对话全屏覆盖层（sidechat.open 幂等：同父已有活分支直接复用）
+  // 分支对话全屏覆盖层（乐观更新）：visible 控制挂载（点击即 true，层内
+  // loading），sidechat 为 sidechat.open 返回的分支投影（幂等：同父已有活分支
+  // 直接复用）；opening = RPC 在途。失败保持挂载，层内错误卡 + 重试。
   const [sidechat, setSidechat] = useState<SidechatOpenResult | null>(null);
   const [sidechatOpening, setSidechatOpening] = useState(false);
+  const [sidechatVisible, setSidechatVisible] = useState(false);
+  // ref 同步翻转：异步回调（RPC 迟到返回）据此判「用户已关层」丢弃结果，且
+  // 不受渲染时机影响。
+  const sidechatVisibleRef = useRef(false);
+  const sidechatOpeningRef = useRef(false);
   // 定时任务弹层：查看/配置对话绑定任务
   const [showCron, setShowCron] = useState(false);
   const [cronInitialCreate, setCronInitialCreate] = useState(false);
@@ -262,11 +284,54 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // ── STT 语音识别状态机 ──
   const [sttActive, setSttActive] = useState(false);
   const [sttReady, setSttReady] = useState(false);
+  const [sttFinalText, setSttFinalText] = useState('');
   const [sttInterim, setSttInterim] = useState('');
   const [sttVolume, setSttVolume] = useState(0);
   const sttClientRef = useRef<STTClient | null>(null);
   const sttEpochRef = useRef(0);
   const sttActiveRef = useRef(false);
+  const sttFinalTextRef = useRef('');
+  const sttInterimRef = useRef('');
+
+  // 转写预览实时文本：已确认的句子与正在说的词流式拼接，展示在浮层中，不回显到输入框
+  const sttLiveText = useMemo(() => {
+    const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
+    return parts.join(' ');
+  }, [sttFinalText, sttInterim]);
+
+  /** 结束语音输入：收集已识别的分句累计与最后的 interim 文本，回显到输入框并重置状态 */
+  const finishVoiceInput = useCallback((explicitBase?: string): string => {
+    sttEpochRef.current += 1;
+    const wasActive = sttActiveRef.current;
+    sttActiveRef.current = false;
+    if (wasActive) {
+      sttClientRef.current?.stop();
+    }
+    const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
+    const voiceText = voiceParts.join(' ');
+    const base = (explicitBase !== undefined ? explicitBase : sttInputRef.current).trim();
+    const next = voiceText ? (base ? `${base.trimEnd()} ${voiceText}` : voiceText) : base;
+
+    if (voiceText) {
+      sttInputRef.current = next;
+      setInput(next);
+    }
+
+    setSttActive(false);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+
+    return next;
+  }, []);
+
+  const stopVoiceInput = useCallback((): void => {
+    finishVoiceInput();
+  }, [finishVoiceInput]);
+
   const startVoiceInput = useCallback(async (): Promise<void> => {
     if (sttActiveRef.current) return;
     sttActiveRef.current = true;
@@ -277,8 +342,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     const clientInstance = sttClientRef.current;
     setSttActive(true);
     setSttReady(false);
+    setSttFinalText('');
     setSttInterim('');
     setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
     haptics.impact('light');
 
     try {
@@ -292,15 +360,19 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           },
           onInterim: (text: string) => {
             if (epoch !== sttEpochRef.current) return;
+            sttInterimRef.current = text;
             setSttInterim(text);
           },
           onFinal: (text: string) => {
             if (epoch !== sttEpochRef.current) return;
-            if (!text.trim()) return;
-            const base = sttInputRef.current.trim();
-            const next = base ? `${base.trimEnd()} ${text.trim()}` : text.trim();
-            sttInputRef.current = next;
-            setInput(next);
+            const trimmed = text.trim();
+            if (!trimmed) return;
+            // 语音输入期间不回显到输入框，仅累积并展示在语音浮层中
+            const prev = sttFinalTextRef.current.trim();
+            const next = prev ? `${prev} ${trimmed}` : trimmed;
+            sttFinalTextRef.current = next;
+            setSttFinalText(next);
+            sttInterimRef.current = '';
             setSttInterim('');
             haptics.notification('success');
           },
@@ -312,8 +384,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             if (epoch !== sttEpochRef.current) return;
             showToast(err.message || '语音识别出错');
             haptics.notification('error');
-            sttActiveRef.current = false;
-            setSttActive(false);
+            finishVoiceInput();
           },
         },
       );
@@ -323,26 +394,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       haptics.notification('error');
       sttActiveRef.current = false;
       setSttActive(false);
+      setSttReady(false);
+      setSttFinalText('');
+      setSttInterim('');
+      setSttVolume(0);
+      sttFinalTextRef.current = '';
+      sttInterimRef.current = '';
     }
-  }, [sessionId, input, showToast]);
-
-  const stopVoiceInput = useCallback((): void => {
-    sttEpochRef.current += 1;
-    sttActiveRef.current = false;
-    sttClientRef.current?.stop();
-    // 停止录音时把尚未落成 final 的 interim 文本收进输入框，避免最后半句丢失。
-    const tail = sttInterim.trim();
-    if (tail) {
-      const base = sttInputRef.current.trim();
-      const next = base ? `${base.trimEnd()} ${tail}` : tail;
-      sttInputRef.current = next;
-      setInput(next);
-    }
-    setSttActive(false);
-    setSttReady(false);
-    setSttInterim('');
-    setSttVolume(0);
-  }, [sttInterim]);
+  }, [sessionId, showToast, finishVoiceInput]);
 
   const toggleVoiceInput = useCallback((): void => {
     if (sttActiveRef.current) {
@@ -356,8 +415,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     sttActiveRef.current = false;
     setSttActive(false);
     setSttReady(false);
+    setSttFinalText('');
     setSttInterim('');
     setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
     return () => {
       sttEpochRef.current += 1;
       sttClientRef.current?.abort();
@@ -558,6 +620,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const contentRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  // 内容超过五行时（换行符 > 5 或折行撑高 > 108px），输入框加号右侧默认显示放大按钮
+  const [scrollOverFive, setScrollOverFive] = useState(false);
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    setScrollOverFive(el.scrollHeight > 108);
+  }, [input]);
+  const isOverFiveLines = (input.split('\n').length > 5) || scrollOverFive;
   // ── 渐进式加载控制 ──
   /** 会话代次：切会话后所有在途 RPC/提交全部作废。 */
   const sessionGenRef = useRef(0);
@@ -649,6 +719,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // switchGuard：切会话/恢复位置的程序化滚动期间，屏蔽 onScroll 对贴底态的误判
   //（重渲染分帧中 scrollHeight 变化，中间帧 near 可能假 false）。
   const switchGuardRef = useRef(false);
+  const lastScrollTopRef = useRef<number | null>(null);
+  const nearSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nearSettleTopRef = useRef<number | null>(null);
+  const downwardAccumRef = useRef(0);
   // 向上打断（手指下滑 / 滚轮上滚）：userInterrupt 为粘性信号（手势结束/
   // touchcancel 后仍有效），upwardGesture 为「本手势进行中」信号。
   const upwardGestureRef = useRef(false);
@@ -725,6 +799,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   /** 是否真实贴近底部（自动跟随只应在真实贴底时写 scrollTop）。 */
   const isNearBottom = (el: HTMLElement, threshold = 80): boolean =>
     el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
+
+    /** 是否真正贴到底部边缘：用于决定「回到底部」按钮显隐，比 80px 的跟随阈值严格。 */
+    const isAtBottomEdge = (el: HTMLElement): boolean => isNearBottom(el, BOTTOM_EDGE_PX);
 
   /** 记录前插锚点：
    *  - 普通前插：取「旧窗口第一条渲染项」的内容坐标（插入点在它上方，它必然下移）；
@@ -970,8 +1047,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   /** 锁屏/后台回前台对账：先等连接恢复，再重拉当前会话尾部窗口。
    *  成功后静默更新（贴底态继续贴底，离底态保持原位置）；超时/失败把顶部
    *  同步胶囊切换成可点击重试，不弹窗打断用户。 */
-  const syncForeground = useCallback(async (): Promise<void> => {
-    if (foregroundSyncBusyRef.current) return;
+  const syncForeground = useCallback(async (): Promise<boolean> => {
+    if (foregroundSyncBusyRef.current) return false;
     foregroundSyncBusyRef.current = true;
     const runId = ++foregroundSyncRunRef.current;
     const gen = sessionGenRef.current;
@@ -979,7 +1056,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     let kickedInitial = false;
     try {
       for (let attempt = 0; attempt < FOREGROUND_SYNC_MAX_ATTEMPTS; attempt++) {
-        if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') return;
+        if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') return false;
         const st = useRemoteStore.getState();
         if (st.connState !== 'ready') {
           await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
@@ -996,7 +1073,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         const ok = await refetch();
         if (ok) {
           setSyncState('idle');
-          return;
+          return true;
         }
         await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
       }
@@ -1004,6 +1081,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         foregroundAutoRetryAtRef.current = Date.now();
         setSyncState('error');
       }
+      return false;
     } finally {
       if (runId === foregroundSyncRunRef.current) foregroundSyncBusyRef.current = false;
     }
@@ -1082,6 +1160,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       touchEpochRef.current += 1;
     touchStartTopRef.current = null;
       touchStartNearBottomRef.current = false;
+      lastScrollTopRef.current = null;
+      if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
+      nearSettleTimerRef.current = null;
+      nearSettleTopRef.current = null;
+      downwardAccumRef.current = 0;
     foregroundSyncRunRef.current += 1;
     foregroundSyncBusyRef.current = false;
     setSyncState('idle');
@@ -1110,8 +1193,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     setShowApproval(false);
     setApprovalId(null);
     // 分支覆盖层属于旧会话：切会话时一并关掉（分支本身保留在桌面侧）。
+    sidechatVisibleRef.current = false;
+    setSidechatVisible(false);
     setSidechat(null);
     setSidechatOpening(false);
+    sidechatOpeningRef.current = false;
     restoredRef.current = false;
     stickToBottomRef.current = true;
     userInterruptRef.current = false;
@@ -1302,8 +1388,23 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       setAtBottom(false);
     }
   };
+
+    /** 用户已真实滚回底部：清除粘性打断并恢复贴底态（手势层也可直接调用，
+     *  避免慢速拖动时 scroll 事件步进太小、onScroll 的方向判断迟迟不成立）。 */
+    const markAtBottom = (el: HTMLElement): void => {
+      if (!isAtBottomEdge(el)) return;
+      userInterruptRef.current = false;
+      downwardIntentRef.current = false;
+      upwardGestureRef.current = false;
+      stickToBottomRef.current = true;
+      setAtBottom(true);
+      saveScrollPos(sessionId, el, true);
+    };
   useEffect(() => {
     let start: { x: number; y: number } | null = null;
+    let lastX: number | null = null;
+    let lastY: number | null = null;
+    let touchDyAccum = 0;
     const finishTouch = (e: TouchEvent): void => {
       const el = listRef.current;
       const wasActive = touchActiveRef.current;
@@ -1324,24 +1425,28 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (t) {
           const dy = t.clientY - start.y;
           const dominant = Math.abs(dy) > Math.abs(t.clientX - start.x);
-          if (dy > 8 && dominant) applyUpwardInterrupt();
-          else if (dy < -8 && dominant) {
+          if (dy > 8 && dominant) {
+            applyUpwardInterrupt();
+          } else if (dy < -8 && dominant) {
             downwardIntentRef.current = true;
             upwardGestureRef.current = false;
+            if (el) markAtBottom(el);
           }
         }
       }
       if (el && startedAt != null) {
         const scrollDelta = el.scrollTop - startedAt;
-        if (scrollDelta < -4) applyUpwardInterrupt();
-        else if (scrollDelta > 4) {
+        if (scrollDelta < -4) {
+          applyUpwardInterrupt();
+        } else if (scrollDelta > 4) {
           downwardIntentRef.current = true;
           upwardGestureRef.current = false;
+          markAtBottom(el);
         }
       }
       start = null;
       upwardGestureRef.current = false; // 手势结束；粘性打断保留（惯性/后续钉底仍尊重）
-      // iOS 可能先派 touchend、后落 final scrollTop/momentum。这里先保持
+      // iOS/Android 可能先派 touchend、后落 final scrollTop/momentum。这里先保持
       // touchActive=true 一小段时间，继续禁止 RO/layoutEffect 钉底；等原生滚动
       // 走一拍后再补判 scrollTop 净变化。无向上打断且起点本来贴底才补钉底。
       window.setTimeout(() => {
@@ -1351,10 +1456,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (!el2) return;
         if (startedAt != null) {
           const lateDelta = el2.scrollTop - startedAt;
-          if (lateDelta < -4) applyUpwardInterrupt();
-          else if (lateDelta > 4) {
+          if (lateDelta < -4) {
+            applyUpwardInterrupt();
+          } else if (lateDelta > 4) {
             downwardIntentRef.current = true;
             upwardGestureRef.current = false;
+            markAtBottom(el2);
           }
         }
         if (stickToBottomRef.current && !userInterruptRef.current && startedNearBottom) {
@@ -1367,6 +1474,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       const t = e.touches[0];
       if (!t || !el || !el.contains(e.target as Node)) {
         start = null;
+        lastX = null;
+        lastY = null;
+        touchDyAccum = 0;
         touchEpochRef.current += 1;
         touchActiveRef.current = false;
         touchStartTopRef.current = null;
@@ -1374,6 +1484,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         return;
       }
       start = { x: t.clientX, y: t.clientY };
+      lastX = t.clientX;
+      lastY = t.clientY;
+      touchDyAccum = 0;
       touchEpochRef.current += 1;
       touchActiveRef.current = true;
       touchStartTopRef.current = el.scrollTop;
@@ -1383,16 +1496,31 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       switchGuardRef.current = false;
     };
     const onTouchMove = (e: TouchEvent): void => {
-      if (!start) return;
+      if (!start || lastX == null || lastY == null) return;
       const t = e.touches[0];
       if (!t) return;
-      const dy = t.clientY - start.y;
-      const dominant = Math.abs(dy) > Math.abs(t.clientX - start.x);
-      // 纵向占优才判定（代码块等横滑场景不误解除）。
-      if (dy > 8 && dominant) applyUpwardInterrupt();
-      else if (dy < -8 && dominant) {
-        downwardIntentRef.current = true; // 手指上滑 = 向底部回滚
-        upwardGestureRef.current = false;
+      const frameDx = t.clientX - lastX;
+      const frameDy = t.clientY - lastY;
+      lastX = t.clientX;
+      lastY = t.clientY;
+      if (Math.abs(frameDy) <= Math.abs(frameDx)) return;
+      if (frameDy > 0) {
+        if (touchDyAccum < 0) touchDyAccum = 0;
+        touchDyAccum += frameDy;
+        if (touchDyAccum > 8) {
+          applyUpwardInterrupt();
+          touchDyAccum = 0;
+        }
+      } else if (frameDy < 0) {
+        if (touchDyAccum > 0) touchDyAccum = 0;
+        touchDyAccum += frameDy;
+        if (touchDyAccum < -8) {
+          downwardIntentRef.current = true;
+          upwardGestureRef.current = false;
+          const el = listRef.current;
+          if (el) markAtBottom(el);
+          touchDyAccum = 0;
+        }
       }
     };
     const onTouchEnd = (e: TouchEvent): void => finishTouch(e);
@@ -1424,25 +1552,64 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const prevTop = lastScrollTopRef.current;
+    const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+    lastScrollTopRef.current = el.scrollTop;
+    if (step < -1) downwardAccumRef.current = 0;
+    else if (step > 0) downwardAccumRef.current += step;
+    // 慢速拖动时单次 scroll 事件步进可能只有 0~1px，按累计向底位移判定。
+    const movedTowardBottom = downwardAccumRef.current >= 4;
+    const near = isNearBottom(el);
+    const atEdge = isAtBottomEdge(el);
+    if (!near) {
+      if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
+      nearSettleTimerRef.current = null;
+      nearSettleTopRef.current = null;
+    }
     if (!near && switchGuardRef.current) return;
-    // near=true 两种不可信情形，禁止复挂贴底：① 向上手势进行中（钉底落位伪装成
-    // 回滚到底）；② 用户打断跟随以来未明确向下回滚（惯性残帧/前插补偿把 scrollTop
+    // near=true 两种不可信情形，禁止复挂贴底： 向上手势进行中（钉底落位伪装成
+    // 回滚到底）； 用户打断跟随以来未明确向下回滚（惯性残帧/前插补偿把 scrollTop
     // 推近底部而非用户意愿）。两者都保持离底、按钮可见。
     if (near && (upwardGestureRef.current || (userInterruptRef.current && !downwardIntentRef.current))) {
-      stickToBottomRef.current = false;
-      setAtBottom(false);
-      saveScrollPos(sessionId, el, false);
-      if (el.scrollTop < 80) void loadOlder();
-      return;
+      // 只要 scrollTop 真实累计回到底部边缘，即使 upwardGesture 还挂着（手指未松开、
+      // touchmove 未及时翻转标志），也立即清除打断  这是「按住不放滑回底」的关键。
+      if (atEdge && movedTowardBottom) {
+        userInterruptRef.current = false;
+        downwardIntentRef.current = false;
+        upwardGestureRef.current = false;
+      } else {
+        stickToBottomRef.current = false;
+        setAtBottom(false);
+        saveScrollPos(sessionId, el, false);
+        if (el.scrollTop < 80) void loadOlder();
+        // 慢拖贴底可能既不产生 touchmove 方向信号，scroll 步进也太小。
+        // 给一个 120ms 静止确认窗口：如果确实停在底部边缘且没有重新上滑，就补判回底。
+        if (!upwardGestureRef.current) {
+          nearSettleTopRef.current = el.scrollTop;
+          if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
+          nearSettleTimerRef.current = setTimeout(() => {
+            nearSettleTimerRef.current = null;
+            const el2 = listRef.current;
+            if (!el2 || upwardGestureRef.current) return;
+            if (isAtBottomEdge(el2) && (nearSettleTopRef.current == null || el2.scrollTop >= nearSettleTopRef.current - 2)) {
+              markAtBottom(el2);
+            }
+            nearSettleTopRef.current = null;
+          }, 120);
+        }
+        return;
+      }
     }
+    if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
+    nearSettleTimerRef.current = null;
+    nearSettleTopRef.current = null;
     stickToBottomRef.current = near;
-    if (near) {
-      userInterruptRef.current = false; // 真实回到底部 = 恢复跟随，清除粘性打断
+    if (atEdge) {
+      userInterruptRef.current = false; // 真实回到底部边缘 = 恢复跟随，清除粘性打断
       downwardIntentRef.current = false;
     }
-    setAtBottom(near);
-    saveScrollPos(sessionId, el, near);
+    setAtBottom(atEdge);
+    saveScrollPos(sessionId, el, atEdge);
     if (el.scrollTop < 80) void loadOlder();
   };
 
@@ -1537,21 +1704,39 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
   };
 
-  /** 打开分支对话：sidechat.open 幂等（同父已有活分支直接复用），in-flight
-   *  期间按钮转 loading 防重复点；主会话 busy 不阻塞入口。fork + warmUp 可能
-   *  耗时较长，超时对齐 forkToEngine 的 120s。 */
-  const openSidechat = async (): Promise<void> => {
-    if (sidechatOpening || sidechat) return;
-    haptics.impact('light');
+  /** 打开分支对话（乐观更新）：点击即挂载覆盖层播进场动画，层内 BrandHero
+   *  loading；sidechat.open 幂等（同父已有活分支直接复用并返回）。fork +
+   *  warmUp 可能耗时较长，超时对齐 forkToEngine 的 120s。失败保持覆盖层挂载，
+   *  层内错误卡 + 重试（复用 runSidechatOpen）；用户在打开中途关层 = 迟到的
+   *  RPC 结果直接丢弃（分支仍在桌面侧，下次打开幂等复用）。 */
+  const runSidechatOpen = async (): Promise<void> => {
+    if (sidechatOpeningRef.current) return;
+    sidechatOpeningRef.current = true;
     setSidechatOpening(true);
     try {
       const r = await client.call<SidechatOpenResult>('sidechat.open', { parentId: sessionId }, 120_000);
-      setSidechat(r);
+      if (sidechatVisibleRef.current) setSidechat(r);
     } catch {
-      showToast(t('sidechatOpenFailed'));
+      /* 失败保持挂载：层内错误态 + 重试，不 toast 弹回 */
     } finally {
+      sidechatOpeningRef.current = false;
       setSidechatOpening(false);
     }
+  };
+
+  const openSidechat = (): void => {
+    if (sidechatVisibleRef.current) return;
+    haptics.impact('light');
+    sidechatVisibleRef.current = true;
+    setSidechatVisible(true);
+    void runSidechatOpen();
+  };
+
+  /** 关层（离场动画播完后由覆盖层回调）：复位全部乐观状态。 */
+  const closeSidechat = (): void => {
+    sidechatVisibleRef.current = false;
+    setSidechatVisible(false);
+    setSidechat(null);
   };
 
   /** 重命名提交：store action 乐观更新 + RPC，失败 toast + 回滚（action 内处理）。 */
@@ -1966,9 +2151,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
    *  running/awaiting/投递在途才委托桌面队列（session.enqueue RPC）——桌面队列
    *  是唯一权威（桌面可见/outbox 落盘/回合结束派发），手机端只镜像。
    *  4005 not_busy = 状态竞态已空闲，降级直发。 */
-  const send = async (): Promise<void> => {
-    const text = input.trim();
-    if (!text || !session || sending || enqueuing) return;
+  const send = async (explicitText?: string): Promise<void> => {
+    let text = (explicitText !== undefined ? explicitText : input).trim();
+    if (sttActiveRef.current) {
+      text = finishVoiceInput(explicitText !== undefined ? explicitText : input).trim();
+    }
+    if ((!text && images.length === 0) || !session || sending || enqueuing) return;
     if (images.some((im) => !im.dataBase64)) {
       showToast('图片处理中，请稍候');
       return;
@@ -2821,9 +3009,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         )}
         {/* 实时语音输入灵动微抽屉 — 贴输入卡正上方，随输入框高度自然升降，去断层与遮挡 */}
         <VoiceInputOverlay
-          active={sttActive}
+          active={sttActive && !showExpandedInput}
           ready={sttReady}
-          interimText={sttInterim}
+          interimText={sttLiveText}
           volume={sttVolume}
           onComplete={stopVoiceInput}
         />
@@ -2872,6 +3060,22 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               >
                 ＋
               </button>
+              {/* 框里的内容超过五行时，加号右侧默认显示放大按钮 */}
+              {isOverFiveLines && (
+                <button
+                  type="button"
+                  onClick={() => setShowExpandedInput(true)}
+                  aria-label={t('expandInput')}
+                  title={t('expandInput')}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg transition active:scale-95"
+                  style={{
+                    background: 'var(--bg-active)',
+                    color: 'var(--ink-soft)',
+                  }}
+                >
+                  <Maximize2 size={13} />
+                </button>
+              )}
               {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力 */}
               {isPlan && (
                 <button
@@ -2893,7 +3097,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               {runtime && (
                 <div className="flex min-w-0 shrink items-center gap-0.5">
                   <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
-                  <ContextRing runtime={runtime} />
+                  <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />
                 </div>
               )}
             </div>
@@ -2920,7 +3124,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 停止（bg-ink 深色圆钮 + 反色方块）；在途+空输入+无回合可停 =
                 禁用转圈；空闲 = 发送（accent 圆钮 + ↑） */}
             {inFlight ? (
-              input.trim() ? (
+              (input.trim() || sttActive || images.length > 0) ? (
                 <button
                   onClick={() => void send()}
                   aria-label={queueBusy ? '排队' : '发送'}
@@ -2947,10 +3151,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!input.trim() || sending}
+                disabled={(!input.trim() && !sttActive && images.length === 0) || sending}
                 aria-label="发送"
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--accent)', opacity: !input.trim() || sending ? 0.3 : 1 }}
+                style={{ background: 'var(--accent)', opacity: (!input.trim() && !sttActive && images.length === 0) || sending ? 0.3 : 1 }}
               >
                 <Ic name="send" size={15} />
               </button>
@@ -3017,25 +3221,24 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               <>
                 <div className="mt-1 flex items-center justify-between px-2.5 py-1.5">
                   <span className="text-[13px]">权限模式</span>
-                  <select
+                  <MobileSelect
+                    title={t('permission')}
                     value={runtime.modes.current}
-                    onChange={(e) => {
+                    options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
+                      value: m,
+                      label: { default: '普通', auto: '自动', yolo: 'YOLO' }[m] ?? m,
+                    }))}
+                    onChange={(mode) => {
                       setShowMore(false);
                       void client
-                        .call('session.setMode', { sessionId, mode: e.target.value }, 60_000)
+                        .call('session.setMode', { sessionId, mode }, 60_000)
                         .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
                         .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
                         .catch(() => showToast('切换失败'));
                     }}
-                    className="rounded-lg px-2 py-1 text-[12px] outline-none"
-                    style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
-                  >
-                    {(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => (
-                      <option key={m} value={m}>
-                        {{ default: '普通', auto: '自动', yolo: 'YOLO' }[m] ?? m}
-                      </option>
-                    ))}
-                  </select>
+                    searchable={false}
+                    className="px-2 py-1 text-[12px]"
+                  />
                 </div>
                 <div className="flex items-center justify-between px-2.5 py-1.5">
                   <span className="text-[13px]">{t('planMode')}</span>
@@ -3198,14 +3401,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
-                    void openSidechat();
+                    openSidechat();
                   }}
-                  disabled={sidechatOpening}
                   className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                 >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                    {sidechatOpening ? <BrandSpinner size={14} /> : '🌿'}
-                  </span>
+                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🌿</span>
                   <span>{t('sidechatTitle')}</span>
                 </button>
                 <button
@@ -3343,6 +3543,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           setShowExpandedInput(false);
           void send();
         }}
+        hasImages={images.length > 0}
+        sttAvailable={Boolean(settings?.stt?.enabled)}
+        sttActive={sttActive}
+        sttReady={sttReady}
+        sttVolume={sttVolume}
+        sttLiveText={sttLiveText}
+        onToggleVoice={toggleVoiceInput}
+        onStopVoice={stopVoiceInput}
       />
 
       {engineMenu.mounted && (
@@ -3411,6 +3619,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           meta={wsMeta}
           refreshKey={workspaceRefreshKey}
           onClose={() => setShowFiles(false)}
+          onAddToDraft={appendDraftSnippet}
         />
       )}
       {/* 会话工作区调整（增删目录/切换工作目录；桌面负责引擎热重启）—— open 驱动进离场动画 */}
@@ -3432,18 +3641,27 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         sessionId={sessionId}
         messages={messages}
       />
-      {/* 远程终端全屏覆盖层（work 会话；关层即 dispose 远程 PTY） */}
+      {/* 远程终端全屏覆盖层（work 会话；关层即 dispose 远程 PTY）；xterm chunk 首次打开时按需加载 */}
       {termOverlay.mounted && session && (
-        <TerminalOverlay
-          sessionId={session.id}
-          cwd={session.cwd}
-          leaving={termOverlay.leaving}
-          onClose={() => setShowTerm(false)}
-        />
+        <Suspense fallback={null}>
+          <TerminalOverlay
+            sessionId={session.id}
+            cwd={session.cwd}
+            leaving={termOverlay.leaving}
+            onClose={() => setShowTerm(false)}
+          />
+        </Suspense>
       )}
-      {/* 分支对话全屏覆盖层（进出场状态机内置，离场播完才回调 onClose 卸载） */}
-      {sidechat && (
-        <SideChatOverlay branch={sidechat} onClose={() => setSidechat(null)} onToast={showToast} />
+      {/* 分支对话全屏覆盖层（进出场状态机内置，离场播完才回调 onClose 卸载）；
+          乐观挂载：visible 即挂层，branch 未回前层内 loading / 失败错误卡 + 重试 */}
+      {sidechatVisible && (
+        <SideChatOverlay
+          branch={sidechat}
+          opening={sidechatOpening}
+          onRetry={() => void runSidechatOpen()}
+          onClose={closeSidechat}
+          onToast={showToast}
+        />
       )}
       {/* 回退到某提问确认抽屉 */}
       <UndoSheet
@@ -3476,6 +3694,14 @@ function ExpandedInputSheet({
   sending,
   onClose,
   onSend,
+  hasImages,
+  sttAvailable,
+  sttActive,
+  sttReady,
+  sttVolume,
+  sttLiveText,
+  onToggleVoice,
+  onStopVoice,
 }: {
   open: boolean;
   value: string;
@@ -3483,8 +3709,17 @@ function ExpandedInputSheet({
   sending: boolean;
   onClose: () => void;
   onSend: () => void;
+    hasImages: boolean;
+  sttAvailable?: boolean;
+  sttActive?: boolean;
+  sttReady?: boolean;
+  sttVolume?: number;
+  sttLiveText?: string;
+  onToggleVoice?: () => void;
+  onStopVoice?: () => void;
 }): JSX.Element {
   const t = useT();
+  const canSend = Boolean(value.trim() || sttActive || hasImages);
   return (
     <Sheet open={open} onClose={onClose} dock dismissable={false} cardClassName="h-[82vh]">
       <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3">
@@ -3502,6 +3737,19 @@ function ExpandedInputSheet({
           </button>
         </div>
 
+        {/* 实时语音输入灵动微抽屉（放大输入框内） */}
+        {sttActive && (
+          <div className="mb-2 shrink-0">
+            <VoiceInputOverlay
+              active={sttActive}
+              ready={sttReady ?? false}
+              interimText={sttLiveText ?? ''}
+              volume={sttVolume ?? 0}
+              onComplete={onStopVoice}
+            />
+          </div>
+        )}
+
         {/* 长文输入 textarea：撑满整页，支持自动聚焦与换行，轻柔底衬无生硬边框 */}
         <textarea
           autoFocus
@@ -3516,8 +3764,8 @@ function ExpandedInputSheet({
           }}
         />
 
-        {/* 底部操作区：收起 / 发送 */}
-        <div className="mt-3 flex items-center justify-end gap-2.5">
+        {/* 底部操作区：收起 / 语音输入 / 发送 */}
+        <div className="mt-3 flex items-center justify-between gap-2.5">
           <button
             type="button"
             onClick={onClose}
@@ -3526,19 +3774,38 @@ function ExpandedInputSheet({
           >
             {t('collapse')}
           </button>
-          <button
-            type="button"
-            onClick={onSend}
-            disabled={!value.trim() || sending}
-            className="flex h-9 items-center justify-center gap-1.5 rounded-xl px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
-            style={{
-              background: 'var(--accent)',
-              opacity: !value.trim() || sending ? 0.4 : 1,
-            }}
-          >
-            {sending ? <BrandSpinner size={13} /> : null}
-            {t('send')}
-          </button>
+          <div className="flex items-center gap-2">
+            {sttAvailable && onToggleVoice && (
+              <button
+                type="button"
+                onClick={onToggleVoice}
+                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                aria-pressed={sttActive}
+                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                }`}
+                style={{
+                  background: sttActive ? 'var(--err)' : 'var(--bg-panel)',
+                  boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
+                }}
+              >
+                {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onSend}
+              disabled={!canSend || sending}
+              className="flex h-9 items-center justify-center gap-1.5 rounded-xl px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
+              style={{
+                background: 'var(--accent)',
+                opacity: !canSend || sending ? 0.4 : 1,
+              }}
+            >
+              {sending ? <BrandSpinner size={13} /> : null}
+              {t('send')}
+            </button>
+          </div>
         </div>
       </div>
     </Sheet>

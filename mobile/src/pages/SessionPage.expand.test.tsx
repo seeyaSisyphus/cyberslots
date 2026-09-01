@@ -205,4 +205,50 @@ describe('SessionPage 长文输入弹层', () => {
       host.remove();
     }
   });
+
+  it('输入框内容超过五行时加号右侧直接显示放大按钮，点击打开放大弹层', async () => {
+    seedSession('s-expand-five-lines');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand-five-lines" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      // 内容为 3 行（<= 5 行）时，加号右侧没有放大按钮
+      await act(async () => {
+        typeIntoTextarea(textarea, '1\n2\n3');
+      });
+      let directExpandBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '放大输入框',
+      );
+      expect(directExpandBtn).toBeFalsy();
+
+      // 输入 6 行（超过五行）时，加号右侧出现放大按钮
+      await act(async () => {
+        typeIntoTextarea(textarea, '1\n2\n3\n4\n5\n6');
+      });
+      directExpandBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '放大输入框',
+      );
+      expect(directExpandBtn).toBeTruthy();
+
+      // 点击该放大按钮，直接打开长文放大弹层
+      await act(async () => {
+        directExpandBtn!.click();
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+
+      const editors = Array.from(document.querySelectorAll('textarea'));
+      expect(editors.length).toBe(2);
+      expect(editors[1]!.value).toBe('1\n2\n3\n4\n5\n6');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

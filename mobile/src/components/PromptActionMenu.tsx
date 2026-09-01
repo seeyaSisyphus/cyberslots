@@ -2,9 +2,9 @@ import { useEffect, useLayoutEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Copy, RotateCcw } from 'lucide-react';
 
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
-
 interface Props {
   open: boolean;
   targetRect: DOMRect | null;
@@ -31,6 +31,7 @@ export function PromptActionMenu({
   const t = useT();
   const [pos, setPos] = useState<{ top: number; left: number; placement: 'top' | 'bottom'; arrowLeft: number } | null>(null);
 
+  useBackIntercept(open, onClose, { modal: 'prompt-menu' });
   useLayoutEffect(() => {
     if (!open || !targetRect) {
       setPos(null);

@@ -26,6 +26,7 @@ import type {
   SessionSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
+import { rpcErrorMessage } from '../rpc/errors';
 import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 
@@ -130,7 +131,8 @@ interface RemoteStore extends PersistedState {
   setPairingTarget: (relayUrl: string, hostId: string) => void;
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
   unpair: () => void;
-  refreshAll: () => Promise<void>;
+  /** 全量对账：成功 true、失败/超时 false —— 自动刷新侧忽略返回值等下轮；手动刷新侧据此收场。 */
+  refreshAll: () => Promise<boolean>;
   refreshSessions: () => Promise<void>;
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
    *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
@@ -139,6 +141,8 @@ interface RemoteStore extends PersistedState {
   refreshDigests: () => Promise<void>;
   /** 归档会话（左滑手势）：乐观移除 + RPC，失败回滚重拉并 toast；锁定会话不可归档。 */
   archiveSession: (sessionId: string) => Promise<void>;
+  /** 主动压缩会话上下文（ContextRing 卡片按钮）：成功刷新 runtime 与消息，失败 toast。 */
+  compactSession: (sessionId: string) => Promise<void>;
   /** 重命名会话（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
   renameSession: (sessionId: string, title: string) => Promise<void>;
   /** 置顶/取消置顶（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
@@ -271,6 +275,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       refreshAll: async () => {
+        let ok = false;
         try {
           const [sessions, approvals, notifications, crons, settings] = await Promise.all([
             client.call<SessionSummary[]>('session.list'),
@@ -285,10 +290,12 @@ export const useRemoteStore = create<RemoteStore>()(
               ...notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
               ...approvals.map((a) => approvalPushTag(a.requestId)),
             ]);
+          ok = true;
         } catch (err) {
-          if (err instanceof RpcError && err.code === -32000) return; // 超时静默，等下轮刷新
+          if (err instanceof RpcError && err.code === -32000) return false; // 超时静默，等下轮刷新
         }
         void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
+        return ok;
       },
 
       refreshDigests: async () => {
@@ -364,6 +371,31 @@ export const useRemoteStore = create<RemoteStore>()(
             }
           },
         });
+      },
+
+      compactSession: async (sessionId) => {
+        try {
+          // 压缩可能是完整 /compact 回合，也可能仅提交即返回（codex/KAP）：
+          // 超时放宽到 180s，toast 用「已开始」措辞，最终结果由消息流事件呈现。
+          await client.call('session.compact', { sessionId }, 180_000);
+          get().invalidateMessages(sessionId); // 压缩回合的落盘消息由三段式 refetch 收口
+          get().showToast(translate('compactStarted'));
+          // usage.update 事件通常已推送到位；这里再显式刷一次，覆盖事件丢失窗口。
+          void client
+            .call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000)
+            .then((v) => get().setRuntime(sessionId, v))
+            .catch(() => undefined);
+          void get().refreshSessions();
+          void get().refreshDigests();
+        } catch (err) {
+          const code = err instanceof RpcError ? err.code : 0;
+          if (code === 4009) get().showToast(translate('compactBusy'));
+          else if (code === -32601) get().showToast(rpcErrorMessage(err, translate('compactFailed')));
+          else if (code === -32000 || code === -32603) get().showToast(translate('compactFailed'));
+          else if (err instanceof RpcError && err.message) get().showToast(err.message);
+          else get().showToast(translate('compactFailed'));
+          throw err;
+        }
       },
 
       renameSession: async (sessionId, title) => {

@@ -9,6 +9,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { relative } from './SessionCard';
 import { BrandSpinner } from './BrandSpinner';
+import { ConfirmDialog } from './ConfirmDialog';
 
 export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JSX.Element {
   const t = useT();
@@ -18,6 +19,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
   const [devices, setDevices] = useState<RemotePushDeviceView[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<{ id: string; name: string } | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (connState !== 'ready') {
@@ -38,8 +40,11 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
     void refresh();
   }, [refresh]);
 
-  const remove = async (deviceId: string, deviceName: string): Promise<void> => {
-    if (!window.confirm(t('pushDeviceConfirmRemove', { name: deviceName }))) return;
+  const remove = (deviceId: string, deviceName: string): void => {
+    setRemoveTarget({ id: deviceId, name: deviceName });
+  };
+
+  const confirmRemove = async (deviceId: string): Promise<void> => {
     setBusyId(deviceId);
     try {
       setDevices(await client.call<RemotePushDeviceView[]>('push.remove', { deviceId }, 15_000));
@@ -126,6 +131,22 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
           ))}
         </ul>
       )}
+
+        <ConfirmDialog
+          open={!!removeTarget}
+          title={t('pushDeviceRemove')}
+          message={removeTarget ? t('pushDeviceConfirmRemove', { name: removeTarget.name }) : ''}
+          danger
+          busy={!!removeTarget && busyId === removeTarget.id}
+          onClose={() => setRemoveTarget(null)}
+          onConfirm={() => {
+            if (!removeTarget) return;
+            const target = removeTarget;
+            setRemoveTarget(null);
+            void confirmRemove(target.id);
+          }}
+        />
+
     </div>
   );
 }

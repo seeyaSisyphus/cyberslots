@@ -1,0 +1,259 @@
+/**
+ * SelectSheet & MobileSelect — 移动端统一风格的高质感选择器抽屉与下拉组件。
+ *
+ * 彻底消除移动端浏览器原生选择控件弹出的系统白底单选框（Android/iOS native picker），
+ * 统一采用 CyberSlots 极简通透毛玻璃抽屉、触觉反馈、分组与即时搜索能力。
+ */
+
+import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { Check, ChevronDown, Search, X } from 'lucide-react';
+
+import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useT } from '../i18n';
+import { haptics } from '../services/haptics';
+import { Sheet } from './Sheet';
+export interface SelectOption<T extends string = string> {
+  value: T;
+  label: string;
+  sublabel?: string;
+  group?: string;
+  disabled?: boolean;
+}
+
+export interface SelectSheetProps<T extends string = string> {
+  open: boolean;
+  onClose: () => void;
+  title?: string;
+  value: T;
+  options: SelectOption<T>[];
+  onChange: (value: T) => void;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  emptyText?: string;
+}
+
+export function SelectSheet<T extends string = string>({
+  open,
+  onClose,
+  title,
+  value,
+  options,
+  onChange,
+  searchable,
+  searchPlaceholder,
+  emptyText,
+}: SelectSheetProps<T>): JSX.Element | null {
+  const t = useT();
+  const [query, setQuery] = useState('');
+
+  const handleClose = useCallback((): void => {
+    setQuery('');
+    onClose();
+  }, [onClose]);
+
+  useBackIntercept(open, handleClose, { modal: 'select-sheet' });
+  // 选项较多（>= 7）且未显式指定 searchable 时，自动启用搜索
+  const enableSearch = searchable ?? options.length >= 7;
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(
+      (opt) =>
+        opt.label.toLowerCase().includes(q) ||
+        (opt.sublabel && opt.sublabel.toLowerCase().includes(q)) ||
+        opt.value.toLowerCase().includes(q),
+    );
+  }, [options, query]);
+
+  // 按 group 组织选项
+  const grouped = useMemo(() => {
+    const map = new Map<string, SelectOption<T>[]>();
+    for (const opt of filtered) {
+      const g = opt.group || '';
+      const list = map.get(g) ?? [];
+      list.push(opt);
+      map.set(g, list);
+    }
+    return Array.from(map.entries()).map(([group, items]) => ({ group, items }));
+  }, [filtered]);
+
+  const handlePick = (opt: SelectOption<T>): void => {
+    if (opt.disabled) return;
+    haptics.selection();
+    onChange(opt.value);
+    handleClose();
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onClose={handleClose}
+      dock
+      cardClassName="bg-bg text-ink max-h-[82vh]"
+    >
+      {/* 顶部拉手 */}
+      <div className="flex justify-center pt-2.5 pb-1">
+        <div className="h-1 w-10 rounded-full bg-ink-faint/30" />
+      </div>
+
+      {/* 标题栏 */}
+      <div className="flex items-center justify-between px-4 py-2">
+        <h3 className="text-[15px] font-semibold tracking-tight text-ink">{title || t('model')}</h3>
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            handleClose();
+          }}
+          aria-label={t('close')}
+        >
+          <X size={16} />
+        </button>
+      </div>
+
+      {/* 搜索框 */}
+      {enableSearch && (
+        <div className="px-4 pb-2 pt-1">
+          <div className="relative flex items-center">
+            <Search size={14} className="pointer-events-none absolute left-3 text-ink-faint" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={searchPlaceholder || t('modelSearchPlaceholder')}
+              className="w-full rounded-xl border border-line bg-bg-input py-2 pl-9 pr-8 text-[12.5px] text-ink outline-none transition focus:border-accent"
+            />
+            {query && (
+              <button
+                onClick={() => setQuery('')}
+                className="absolute right-2.5 flex h-5 w-5 items-center justify-center rounded-full text-ink-faint hover:text-ink"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 选项列表 */}
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto px-3 pb-8 pt-1">
+        {filtered.length === 0 ? (
+          <div className="py-8 text-center text-[12.5px] text-ink-faint">
+            {emptyText || t('noSessionsFound')}
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {grouped.map(({ group, items }) => (
+              <div key={group || '__default__'} className="space-y-0.5">
+                {group && (
+                  <div className="px-3 pb-1 pt-2 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                    {group}
+                  </div>
+                )}
+                {items.map((opt) => {
+                  const selected = opt.value === value;
+                  return (
+                    <button
+                      key={opt.value}
+                      disabled={opt.disabled}
+                      onClick={() => handlePick(opt)}
+                      className={`flex w-full items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-left transition ${
+                        selected
+                          ? 'bg-accent-soft text-accent font-medium'
+                          : 'text-ink hover:bg-bg-hover active:bg-bg-hover active:scale-[0.99]'
+                      } ${opt.disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-[13px]">{opt.label}</div>
+                        {opt.sublabel && (
+                          <div className="truncate text-[11px] text-ink-faint">{opt.sublabel}</div>
+                        )}
+                      </div>
+                      {selected && (
+                        <Check size={16} className="shrink-0 text-accent" strokeWidth={2.5} />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+export interface MobileSelectProps<T extends string = string> {
+  title?: string;
+  value: T;
+  options: SelectOption<T>[];
+  onChange: (value: T) => void;
+  placeholder?: string;
+  disabled?: boolean;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  emptyText?: string;
+  className?: string;
+  variant?: 'default' | 'ghost';
+  renderTrigger?: (selected: SelectOption<T> | undefined, openSheet: () => void) => ReactNode;
+}
+
+export function MobileSelect<T extends string = string>({
+  title,
+  value,
+  options,
+  onChange,
+  placeholder,
+  disabled = false,
+  searchable,
+  searchPlaceholder,
+  emptyText,
+  className = '',
+  variant = 'default',
+  renderTrigger,
+}: MobileSelectProps<T>): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const selected = useMemo(() => options.find((o) => o.value === value), [options, value]);
+
+  const handleOpen = (): void => {
+    if (disabled) return;
+    haptics.impact('light');
+    setOpen(true);
+  };
+
+  return (
+    <>
+      {renderTrigger ? (
+        renderTrigger(selected, handleOpen)
+      ) : (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={handleOpen}
+          className={`flex min-w-0 items-center justify-between gap-1.5 transition active:scale-[0.98] ${
+            variant === 'ghost'
+              ? 'rounded-lg px-2 py-1 text-[12px] text-ink-soft hover:bg-bg-hover'
+              : 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-[12px] text-ink shadow-sm'
+          } ${disabled ? 'opacity-40 cursor-not-allowed' : ''} ${className}`}
+        >
+          <span className="min-w-0 flex-1 truncate text-left font-mono">
+            {selected ? selected.label : placeholder || value || '—'}
+          </span>
+          <ChevronDown size={13} className="shrink-0 text-ink-faint" />
+        </button>
+      )}
+
+      <SelectSheet
+        open={open}
+        onClose={() => setOpen(false)}
+        title={title}
+        value={value}
+        options={options}
+        onChange={onChange}
+        searchable={searchable}
+        searchPlaceholder={searchPlaceholder}
+        emptyText={emptyText}
+      />
+    </>
+  );
+}
