@@ -22,6 +22,7 @@ import { useT } from '../i18n';
 import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
+import { useEdgeFade } from '../hooks/useEdgeFade';
 import WorkspacePanel, { useChangedFiles, type ChangedFilesResult, type PanelTab } from './workspace/WorkspacePanel';
 import SideChatPanel from './SideChatPanel';
 import TerminalPanel from './TerminalPanel';
@@ -31,6 +32,7 @@ import ComputerPanel from './ComputerPanel';
 import WebBrowserPanel from './WebBrowserPanel';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
+import { EdgeFade } from './FadeScroll';
 
 /** tab id 约定：固定 tab 用字面量；动态 tab 用 `term:<id>` / `side:<会话id>`。 */
 export const TERM_PREFIX = 'term:';
@@ -86,7 +88,7 @@ interface TabDesc {
 
 const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
-/** tab 条两端渐隐宽度（px）— 与 index.css 的 .strip-fade-* 保持一致。 */
+/** tab 条两端渐隐宽度（px）— 与 FadeScroll x 轴遮罩 w-4 保持一致。 */
 const STRIP_FADE = 16;
 
 export default function RightDock({
@@ -256,9 +258,11 @@ export default function RightDock({
     tabs.push({ id: 'computer', icon: <Monitor size={13} />, label: t('tabComputer') });
   }
 
-  // tab 溢出检测：装不下时露出「全部标签页」下拉兜底；同时维护两端
-  // 渐隐态（哪侧还有被截断的 tab 就在哪侧淡出，消硬切残影）。
-  const stripRef = useRef<HTMLDivElement>(null);
+  // tab 溢出检测与两端渐隐统一走 useEdgeFade：装不下时露出「全部标签页」
+  // 下拉兜底，哪侧还有被截断的 tab 就在哪侧淡出，消硬切残影。
+  const stripFade = useEdgeFade<HTMLDivElement>('x');
+  const stripRef = stripFade.ref;
+  const overflowing = stripFade.overflowing;
   // 鼠标悬浮 tab 条滚轮 → 纵向滚轮转横向滚动（VS Code 同款交互）。
   // 原生监听 passive:false 才能 preventDefault —— 不拦截的话纵向滚动会
   // 穿透到下层内容（终端缓冲区等）；纯横向 deltaY=0 的触摸板滚动放行原生。
@@ -274,29 +278,6 @@ export default function RightDock({
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, []);
-  const [overflowing, setOverflowing] = useState(false);
-  const [fade, setFade] = useState({ l: false, r: false });
-  const tabsKey = tabs.map((tb) => tb.id).join('|');
-  useEffect(() => {
-    const el = stripRef.current;
-    if (!el) return;
-    const check = (): void => {
-      const over = el.scrollWidth > el.clientWidth + 1;
-      setOverflowing(over);
-      const l = over && el.scrollLeft > 1;
-      const r = over && el.scrollLeft < el.scrollWidth - el.clientWidth - 1;
-      setFade((prev) => (prev.l === l && prev.r === r ? prev : { l, r }));
-    };
-    check();
-    const ro = new ResizeObserver(check);
-    ro.observe(el);
-    el.addEventListener('scroll', check, { passive: true });
-    return () => {
-      ro.disconnect();
-      el.removeEventListener('scroll', check);
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabsKey]);
 
   return (
     <div className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-bg-panel">
@@ -343,12 +324,7 @@ export default function RightDock({
           </div>
           {/* tab 溢出渐隐：覆盖式渐变，不再 mask 整个 tab 条（mask 会让
               tab 小字失去 ClearType，表现为右侧顶部文字发虚）。 */}
-          {fade.l && (
-            <div className="pointer-events-none absolute inset-y-1 left-0 z-10 w-4 bg-gradient-to-r from-bg-panel to-transparent" />
-          )}
-          {fade.r && (
-            <div className="pointer-events-none absolute inset-y-1 right-0 z-10 w-4 bg-gradient-to-l from-bg-panel to-transparent" />
-          )}
+          <EdgeFade axis="x" from="panel" start={stripFade.start} end={stripFade.end} />
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5 pr-2">

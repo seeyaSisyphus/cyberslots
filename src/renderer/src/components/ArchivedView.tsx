@@ -17,7 +17,8 @@ import { ENGINE_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { useEscClose } from '../hooks/useEscClose';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
@@ -95,8 +96,8 @@ export default function ArchivedView(): JSX.Element | null {
     closeModal();
   };
   useEscClose(open, close);
-  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
-  const confirmTransition = useOverlayTransition(confirmOpen, MODAL_DURATION);
+  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
 
   if (!mounted) return null;
 

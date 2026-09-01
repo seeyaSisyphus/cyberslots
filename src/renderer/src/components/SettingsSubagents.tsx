@@ -6,7 +6,8 @@ import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel } from '@shared/subag
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT } from '../i18n';
 
 /** 设置页「子代理角色」管理卡。当前仅 claude 实现逐角色下发。 */
@@ -221,7 +222,7 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
   const t = useT();
   const [draft, setDraft] = useState<SubagentRole>(role);
   const [error, setError] = useState('');
-  const { mounted, stage } = useOverlayTransition(true, MODAL_DURATION);
+  const { mounted, stage } = useOverlayTransition(true, MOTION_MODAL);
   useEscClose(true, onClose);
   useEffect(() => setDraft(role), [role]);
   const set = (p: Partial<SubagentRole>): void => setDraft((d) => ({ ...d, ...p }));

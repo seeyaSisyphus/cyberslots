@@ -47,7 +47,8 @@ import { useT, type MsgKey } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -2751,7 +2752,7 @@ function GoalDeleteDialog({
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
-  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const [alsoStop, setAlsoStop] = useState(true);
   const [pending, setPending] = useState(false);
   useEscClose(open, onClose);

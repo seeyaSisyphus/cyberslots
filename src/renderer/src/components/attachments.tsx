@@ -10,7 +10,8 @@ import { Image as ImageIcon, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
-import { MODAL_DURATION, useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 
 /** 可作图片附件（缩略图预览）的扩展名。 */
 export const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
@@ -79,7 +80,7 @@ const FIT_VIEW: ZoomView = { scale: 1, x: 0, y: 0 };
  */
 export function Lightbox({ src, onClose }: { src: string | null; onClose: () => void }): JSX.Element | null {
   const t = useT();
-  const { mounted, stage } = useOverlayTransition(!!src, MODAL_DURATION);
+  const { mounted, stage } = useOverlayTransition(!!src, MOTION_MODAL);
   // 离场动画期间父级已把 src 置 null，缓存最后一张图避免动画中闪空。
   const lastSrc = useRef<string | null>(null);
   if (src) lastSrc.current = src;

@@ -15,7 +15,8 @@ import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
 import { useEscClose } from '../hooks/useEscClose';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
 import { Tip } from './Tip';
@@ -94,7 +95,7 @@ export default function ScheduledView(): JSX.Element | null {
       useChatStore.setState({ cronOpen: false, cronAttachSessionId: null, cronListSessionId: null, cronEditTask: null });
     }
   });
-  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
 
   if (!mounted) return null;
 

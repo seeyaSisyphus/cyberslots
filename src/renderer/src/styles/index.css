@@ -35,7 +35,21 @@
   --err: #c5493f;
   /* 文本选区背景：用 rgba 直接值（不用 color-mix —— ::selection 渲染管线
      在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
-  --selection-bg: rgba(180, 150, 70, 0.14);
+  --selection-bg: rgba(180, 150, 70, 0.14);  /* ============ Motion tokens ============
+     UI 过渡时长/缓动的单一真源：所有 overlay/menu/modal/tab/tip 动画类
+     与 hooks 均读这些变量，主题或动效包只需覆盖变量即可整体换肤。
+     品牌拉霸/流光等「运行状态语义」动画不在此列，保持各自叙事时长。 */
+  --motion-menu: 160ms;
+  --motion-fade: 160ms;
+  --motion-overlay: 280ms;
+  --motion-modal: 200ms;
+  --motion-pane: 200ms;
+  --motion-panel: 220ms;
+  --motion-view: 220ms;
+  --motion-tab: 160ms;
+  --motion-tip: 100ms;
+  --motion-chip: 180ms;
+  --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   /* 品牌 Hero 渐变三档 + 星芒色（brand.tsx BrandHero 经 var() 取用）：浅色版深金 */
   --brand-hi: #c99d3f;
   --brand-mid: #96721f;
@@ -793,7 +807,7 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* 顶部钉住的提问胶囊：浮现/换字时从上缘轻滑入（key=消息 id 触发重播） */
 .question-pin {
-  animation: question-pin-in 180ms ease-out;
+  animation: question-pin-in var(--motion-chip) ease-out;
 }
 
 @keyframes question-pin-in {
@@ -844,7 +858,7 @@ input[type='number']::-webkit-inner-spin-button {
    弹出：scale .96→1 + 轻上浮淡入；收起：反向播放（pop-out + forwards）。
    duration 与 hooks/useMenuAnimation.ts 的 MENU_SWAP_MS 同步（卸载时机）。 */
 .pop-in {
-  animation: pop-in 160ms ease-out;
+  animation: pop-in var(--motion-menu) ease-out;
 }
 
 @keyframes pop-in {
@@ -860,7 +874,7 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 .pop-out {
-  animation: pop-out 160ms ease-in forwards;
+  animation: pop-out var(--motion-menu) ease-in forwards;
 }
 
 @keyframes pop-out {
@@ -878,11 +892,11 @@ input[type='number']::-webkit-inner-spin-button {
 /* 浮层背后的点击关闭遮罩：淡入淡出；overlay-out 附 pointer-events-none
    保证收场期间点不到底下正在退出的层。 */
 .overlay-in {
-  animation: overlay-fade 160ms ease-out;
+  animation: overlay-fade var(--motion-fade) ease-out;
 }
 
 .overlay-out {
-  animation: overlay-fade 160ms ease-in forwards;
+  animation: overlay-fade var(--motion-fade) ease-in forwards;
   pointer-events: none;
 }
 
@@ -900,11 +914,11 @@ input[type='number']::-webkit-inner-spin-button {
    从右侧滑入 + 淡入；收场反向播放。duration 与
    hooks/useOverlayTransition.ts 的 OVERLAY_DURATION 同步（280ms）。 */
 .overlay-slide-in {
-  animation: overlay-slide-in 280ms cubic-bezier(0.32, 0.72, 0, 1);
+  animation: overlay-slide-in var(--motion-overlay) var(--ease-spring);
 }
 
 .overlay-slide-out {
-  animation: overlay-slide-out 280ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  animation: overlay-slide-out var(--motion-overlay) var(--ease-spring) forwards;
   pointer-events: none;
 }
 
@@ -936,20 +950,20 @@ input[type='number']::-webkit-inner-spin-button {
    中心缩放 + 淡入淡出；duration 与 MODAL_DURATION 同步（200ms）。
    遮罩用 overlay-fade-in / overlay-fade-out 配合。 */
 .modal-scale-in {
-  animation: modal-scale-in 200ms cubic-bezier(0.32, 0.72, 0, 1);
+  animation: modal-scale-in var(--motion-modal) var(--ease-spring);
 }
 
 .modal-scale-out {
-  animation: modal-scale-out 200ms ease-in forwards;
+  animation: modal-scale-out var(--motion-modal) ease-in forwards;
   pointer-events: none;
 }
 
 .overlay-fade-in {
-  animation: overlay-fade 200ms ease-out;
+  animation: overlay-fade var(--motion-modal) ease-out;
 }
 
 .overlay-fade-out {
-  animation: overlay-fade 200ms ease-in reverse forwards;
+  animation: overlay-fade var(--motion-modal) ease-in reverse forwards;
   pointer-events: none;
 }
 
@@ -979,13 +993,13 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* Right-panel slide-in (sidechat / plan preview) */
 .panel-in {
-  animation: panel-in 220ms ease-out;
+  animation: panel-in var(--motion-panel) ease-out;
 }
 
 /* 侧栏 搜索面板 ↔ 会话列表 交叉切换：进入面板淡入 + 轻微上浮（与
    pane-out 时距一致，Sidebar usePaneSwap 的 SWAP_MS 负责卸载时机） */
 .pane-in {
-  animation: pane-in 200ms ease-out;
+  animation: pane-in var(--motion-pane) ease-out;
 }
 
 @keyframes pane-in {
@@ -1002,7 +1016,7 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* 离开面板淡出 + 轻微下沉；动画结束后由 usePaneSwap 卸载 */
 .pane-out {
-  animation: pane-out 200ms ease-out forwards;
+  animation: pane-out var(--motion-pane) ease-out forwards;
 }
 
 @keyframes pane-out {
@@ -1038,7 +1052,7 @@ input[type='number']::-webkit-inner-spin-button {
 .group-collapse {
   display: grid;
   grid-template-rows: 0fr;
-  transition: grid-template-rows 200ms ease-out;
+  transition: grid-template-rows var(--motion-pane) ease-out;
 }
 
 .group-collapse.expanded {
@@ -1056,7 +1070,7 @@ input[type='number']::-webkit-inner-spin-button {
 /* ============ 主视图淡入（NewSessionView / MissionControl / ChatView / RaceView）============
    主内容区域视图切换时轻柔淡入，不影响已渲染的内容。 */
 .view-enter {
-  animation: view-enter 220ms ease-out;
+  animation: view-enter var(--motion-view) ease-out;
 }
 
 @keyframes view-enter {
@@ -1075,11 +1089,11 @@ input[type='number']::-webkit-inner-spin-button {
    新 tab 从右轻滑入 + 淡入；关闭时反向播放（RightDock 延迟卸载 160ms 后
    才真正移除，与 tab-out 时长同步）。 */
 .tab-in {
-  animation: tab-in 160ms ease-out;
+  animation: tab-in var(--motion-tab) ease-out;
 }
 
 .tab-out {
-  animation: tab-out 160ms ease-in forwards;
+  animation: tab-out var(--motion-tab) ease-in forwards;
   pointer-events: none;
 }
 
@@ -1134,7 +1148,7 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* 新消息加入等待队列时，行从上方滑入淡入 */
 .queue-row-in {
-  animation: queue-row-in 180ms ease-out;
+  animation: queue-row-in var(--motion-chip) ease-out;
 }
 
 @keyframes queue-row-in {
@@ -1747,6 +1761,15 @@ input[type='number']::-webkit-inner-spin-button {
   border-radius: 0.5rem;
 }
 
+/* ============ Settings search hit ============
+   设置搜索命中的配置行：搜索词清空/切换前常驻淡金底 + 内描边；
+   首项额外叠加 search-flash 脉冲引导视线。 */
+.settings-search-hit {
+  background-color: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 32%, transparent);
+  border-radius: 0.75rem;
+}
+
 /* ============ 控制中边缘发光（browser/computer use 执行期提示）============
    工具执行期间屏幕四周浮现品牌金脉冲阴影，提示「程序正在自动控制」。
    pointer-events-none 不挡交互；z-[90] 低于启动蒙层(100)与弹层。
@@ -1779,11 +1802,11 @@ input[type='number']::-webkit-inner-spin-button {
    弹出：opacity + scale(.96→1) + 微位移（方向由 CSS 变量 --tip-dx/--tip-dy 控制）；
    收起反向。duration 100ms，极快——tooltip 不需要仪式感。 */
 .tip-in {
-  animation: tip-in 100ms ease-out;
+  animation: tip-in var(--motion-tip) ease-out;
 }
 
 .tip-out {
-  animation: tip-out 100ms ease-in forwards;
+  animation: tip-out var(--motion-tip) ease-in forwards;
 }
 
 @keyframes tip-in {

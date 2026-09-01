@@ -46,9 +46,11 @@ import DotMenu from './DotMenu';
 import SearchPanel from './SearchPanel';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useEdgeFade } from '../hooks/useEdgeFade';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { rlog } from '../log/logger';
 import { Tip } from './Tip';
+import { EdgeFade } from './FadeScroll';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
@@ -147,37 +149,6 @@ function ArchiveAllSummary({ result }: { result: ArchiveAllResult }): JSX.Elemen
       <Tip content={text} side="bottom"><span className="min-w-0 truncate">{text}</span></Tip>
     </div>
   );
-}
-
-/** 滚动区边缘状态 — 某方向还有内容才淡出，滚到尽头恢复实边。
- *  只返回布尔状态，不再用 mask-image：mask 会把整个会话列表提成独立
- *  合成层，左侧菜单小字因此长期失去 ClearType、看起来比中间对话区糊。
- *  渐隐改由容器外的 bg-canvas 渐变遮罩绘制（见 SessionListPane 调用处）。 */
-function useEdgeFade(): { ref: React.RefObject<HTMLElement>; top: boolean; bottom: boolean } {
-  const ref = useRef<HTMLElement>(null);
-  const [edges, setEdges] = useState({ top: false, bottom: false });
-  useEffect(() => {
-    const el = ref.current;
-    if (!el) return;
-    const update = (): void => {
-      // 4px 容差 — 避免亚像素滚动/缩放下在临界点反复闪烁。
-      const top = el.scrollTop > 4;
-      const bottom = el.scrollTop + el.clientHeight < el.scrollHeight - 4;
-      setEdges((prev) => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
-    };
-    update();
-    el.addEventListener('scroll', update, { passive: true });
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
-    const mo = new MutationObserver(update);
-    mo.observe(el, { childList: true, subtree: true });
-    return () => {
-      el.removeEventListener('scroll', update);
-      ro.disconnect();
-      mo.disconnect();
-    };
-  }, []);
-  return { ref, top: edges.top, bottom: edges.bottom };
 }
 
 /** 搜索面板 ↔ 会话列表 交叉切换状态机：目标面板立即上屏（pane-in），离开的
@@ -397,14 +368,8 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             <SearchPanel onClose={() => setSearchOpen(false)} />
           </div>
         )}
-        {/* 边缘渐隐遮罩：覆盖在滚动容器之上，只淡出首/末 28px，不再 mask 整个列表。
-            pointer-events-none 不挡行点击；背景色与侧栏画布一致，深浅主题自动跟随。 */}
-        {(panel === 'nav' || leaving === 'nav') && listFade.top && (
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-7 bg-gradient-to-b from-bg-canvas to-transparent" />
-        )}
-        {(panel === 'nav' || leaving === 'nav') && listFade.bottom && (
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-7 bg-gradient-to-t from-bg-canvas to-transparent" />
-        )}
+        {/* 边缘渐隐遮罩：覆盖式渐变，不用 mask（保 ClearType）；深浅主题自动跟随。 */}
+        {(panel === 'nav' || leaving === 'nav') && <EdgeFade from="canvas" start={listFade.start} end={listFade.end} />}
       </div>
 
       {/* 左下角功能入口区 — 靠留白分隔，不用分隔线 */}
