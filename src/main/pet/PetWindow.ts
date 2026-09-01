@@ -3,13 +3,17 @@
  * 出现在桌面（透明无边框小窗，播 resources/slotbot/f1~f4 帧动画），可拖动改位置，
  * 点击恢复主窗并隐藏自身。
  *
+ * 视觉增强：
+ * - 物理接触动态阴影、果冻弹性形变呼吸、黑金 BrandSpinner 星芒光环；
+ * - 会话状态感知（idle / running / awaiting / error）实时下发。
+ *
  * 拖动手势：pet.html 里 mousedown/mouseup（指针捕获）通知 pet:drag-start/end，
  * 主进程用 screen.getCursorScreenPoint 跟随光标移动窗口（拖出窗外也不断），
  * 松手后吸附进工作区边界并把位置持久化到 settings.petPos（下次创建等同位出现）。
  *
  * 自包含子系统：页面/帧/preload 全部在 resources/slotbot/（不经过渲染层
  * 构建，dev 直接读仓库 resources，打包经 extraResources 落到 resourcesPath）。
- * 主进程只做窗口生命周期 + minimize/blur 联动 + pet:click 路由 + 拖动管理。
+ * 主进程只做窗口生命周期 + minimize/blur 联动 + pet:click 路由 + 拖动管理 + 状态同步。
  */
 
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
@@ -17,6 +21,7 @@ import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import type { PetMode } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
+import type { SessionManager } from '../engine/SessionManager';
 import { log } from '../log/logger';
 
 // 帧画布 924:889 等比缩到桌面尺寸（200x192 → 100x96，按需求减半）
@@ -34,11 +39,16 @@ export class PetWindow {
     | { wx: number; wy: number; cx: number; cy: number }
     | undefined;
   private dragTimer: NodeJS.Timeout | undefined;
+  private sessions: SessionManager | undefined;
+  private lastStatus: 'idle' | 'running' | 'awaiting' | 'error' = 'idle';
 
   constructor(
     private readonly getMain: () => BrowserWindow | undefined,
     private readonly settings: SettingsStore,
+    sessions?: SessionManager,
   ) {
+    if (sessions) this.bindSessions(sessions);
+
     // pet:click 只接受来自萌宠窗自身的消息（通道无鉴权，防主渲染进程误触发）。
     ipcMain.on(IPC.petClick, (e) => {
       if (e.sender !== this.win?.webContents) return;
@@ -59,6 +69,39 @@ export class PetWindow {
       if (e.sender !== this.win?.webContents) return;
       this.endDrag(!!moved);
     });
+  }
+
+  bindSessions(sessions: SessionManager): void {
+    this.sessions = sessions;
+    sessions.onMetasChanged(() => this.syncStatus());
+    this.syncStatus();
+  }
+
+  syncStatus(): void {
+    if (!this.sessions) return;
+    const list = this.sessions.list();
+    let nextStatus: 'idle' | 'running' | 'awaiting' | 'error' = 'idle';
+    for (const s of list) {
+      if (s.status === 'awaiting') {
+        nextStatus = 'awaiting';
+        break;
+      }
+      if (s.status === 'running' || s.status === 'starting') {
+        nextStatus = 'running';
+      } else if (s.status === 'error' && nextStatus === 'idle') {
+        nextStatus = 'error';
+      }
+    }
+    if (this.lastStatus !== nextStatus) {
+      this.lastStatus = nextStatus;
+      this.pushStatus(nextStatus);
+    }
+  }
+
+  private pushStatus(status: 'idle' | 'running' | 'awaiting' | 'error'): void {
+    if (this.win && !this.win.isDestroyed() && this.win.webContents) {
+      this.win.webContents.send('pet:status', status);
+    }
   }
 
   /** 绑定主窗生命周期：最小化 / 失焦（点窗口外空白弃、被外侧程序顶到后面）时显示萌宠，
@@ -88,9 +131,10 @@ export class PetWindow {
     if (this.mode() === 'off') return;
     if (!this.win) this.create();
     if (!this.win) return;
+    this.syncStatus();
     if (!this.win.isVisible()) {
       this.win.showInactive(); // 不抢焦点
-      log.info('pet', 'pet shown', { mode: this.mode() });
+      log.info('pet', 'pet shown', { mode: this.mode(), status: this.lastStatus });
     }
   }
 
@@ -199,6 +243,9 @@ export class PetWindow {
     });
     this.win.on('closed', () => {
       this.win = undefined;
+    });
+    this.win.webContents.on('did-finish-load', () => {
+      this.pushStatus(this.lastStatus);
     });
     void this.win.loadFile(join(dir, 'pet.html')).catch((e) => {
       log.warn('pet', 'pet page load failed', { dir }, e);
