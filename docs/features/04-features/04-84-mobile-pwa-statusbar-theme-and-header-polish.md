@@ -111,8 +111,8 @@
 2. **VPS 生产环境部署**：
    - 打包 `dist` 产物并通过 SSH 部署至中继服务器 `/opt/relay/mobile/`，重设权限并由 Caddy 提供 HTTPS 静态托管。
 3. **线上验证**：
-   - `curl -s https://relay-us.example.com/manifest.json | grep theme_color` → 返回 `"theme_color": "#1b1814"`。
-   - `curl -s https://relay-us.example.com/ | grep theme-color` → 返回 `<meta name="theme-color" content="#1b1814" />`。
+   - `curl -s https://<VPS_IP>.sslip.io/manifest.json | grep theme_color` → 返回 `"theme_color": "#1b1814"`。
+   - `curl -s https://<VPS_IP>.sslip.io/ | grep theme-color` → 返回 `<meta name="theme-color" content="#1b1814" />`。
    - 移动端 PWA 下拉刷新后，状态栏呈现无缝深色一体化，会话页 header 边框干净利落。
 
 ---
