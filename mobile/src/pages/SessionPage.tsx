@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowUp, CalendarClock, ChevronRight, ClipboardList, GitFork, GripVertical, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, Square, Trash2, X } from 'lucide-react';
+import { ArrowUp, CalendarClock, ChevronDown, ChevronRight, ClipboardList, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
@@ -33,6 +33,10 @@ import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SessionUsageSheet } from '../components/SessionUsageSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
+import MobileRaceStatusPill from '../components/RaceStatusPill';
+import { activeMobileRace } from '../components/RaceStatusPill';
+import { RaceHorse } from '../components/RaceHorse';
+import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
 // 远程终端为低频功能：xterm（~300KB）拆成独立 chunk，首次打开终端时才加载。
 const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
@@ -122,6 +126,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const t = useT();
   const isZh = useI18nStore((s) => s.locale) === 'zh';
   const sessions = useRemoteStore((s) => s.sessions);
+  const races = useRemoteStore((s) => s.races ?? []);
   const crons = useRemoteStore((s) => s.crons);
   const runtimeBySession = useRemoteStore((s) => s.runtimeBySession);
   const dispatching = useRemoteStore((s) => s.dispatching);
@@ -231,6 +236,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
   const [showMore, setShowMore] = useState(false);
   const [showExpandedInput, setShowExpandedInput] = useState(false);
+  const [raceFireOpen, setRaceFireOpen] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
   // 标题操作菜单（⋯）+ 重命名编辑弹层
   const [showTitleMenu, setShowTitleMenu] = useState(false);
@@ -669,7 +675,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const morePopupStyle = (): CSSProperties => {
     const r = moreBtnRef.current?.getBoundingClientRect();
     if (!r) return {};
-    const width = Math.min(320, window.innerWidth - 16);
+    const width = Math.min(270, window.innerWidth - 16);
     return {
       position: 'fixed',
       bottom: window.innerHeight - r.top + 4,
@@ -2544,6 +2550,19 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     [baseMessages, pending, liveText],
   );
 
+  // 发送乐观气泡、Working…/派发中指示、流式 live 气泡都只改 shown/状态而不改
+  // messages 窗口。这些内容插入尾部时若仍处贴底跟随态，必须在 paint 前同步钉底，
+  // 否则 onScroll 会在 RO 补偿前短暂判为离底，造成「发送后回到底部按钮闪一下」。
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setAtBottom(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown, sending, enqueuing, turnBusy]);
+
   // 历史用户消息图片懒加载：只对「有 imageCount 且还没有本地预览/缓存」的消息请求。
   const missingUserImageIds = useMemo(() => {
     const ids: string[] = [];
@@ -3016,9 +3035,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           onComplete={stopVoiceInput}
         />
         <div
-          className="rounded-2xl shadow-sm transition"
+          className="relative rounded-2xl shadow-sm transition"
           style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
         >
+          {/* 赛马状态浮层：绝对定位在输入卡上缘之外，不改变输入框位置 */}
+          <MobileRaceStatusPill sessionId={sessionId} />
+
           <textarea ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -3194,61 +3216,113 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             className={`w-64 rounded-2xl p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-2 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
-            <button
-              onClick={() => {
-                setShowMore(false);
-                fileInputRef.current?.click();
-              }}
-              className="flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-            >
-              <span>🖼 相册图片</span>
-              <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>最多 {MAX_IMAGES} 张</span>
-            </button>
-            <button
-              onClick={() => {
-                setShowMore(false);
-                setShowExpandedInput(true);
-              }}
-              className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-            >
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                <Maximize2 size={13} />
-              </span>
-              <span className="min-w-0 flex-1">{t('expandInput')}</span>
-            </button>
+            <div className="px-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
+
+            {/* 快捷操作组 */}
+            <div className="space-y-0.5">
+              <button
+                onClick={() => {
+                  setShowMore(false);
+                  fileInputRef.current?.click();
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                  <ImageIcon size={14} className="text-info" />
+                </span>
+                <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
+                <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                  {isZh ? `最多 ${MAX_IMAGES} 张` : `Max ${MAX_IMAGES}`}
+                </span>
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowMore(false);
+                  setShowExpandedInput(true);
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                  <Maximize2 size={14} className="text-ink-soft" />
+                </span>
+                <span className="min-w-0 flex-1 text-ink">{t('expandInput')}</span>
+              </button>
+
+              <button
+                onClick={() => {
+                  setShowMore(false);
+                  if (activeMobileRace(races, sessionId)) {
+                    showToast(t('raceFireAlreadyActive'));
+                  } else {
+                    setRaceFireOpen(true);
+                  }
+                }}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                  <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                </span>
+                <span className="min-w-0 flex-1 text-ink">{t('raceFireTitle')}</span>
+              </button>
+            </div>
+
             {runtime && (
-              <>
-                <div className="mt-1 flex items-center justify-between px-2.5 py-1.5">
-                  <span className="text-[13px]">权限模式</span>
-                  <MobileSelect
-                    title={t('permission')}
-                    value={runtime.modes.current}
-                    options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
-                      value: m,
-                      label: { default: '普通', auto: '自动', yolo: 'YOLO' }[m] ?? m,
-                    }))}
-                    onChange={(mode) => {
-                      setShowMore(false);
-                      void client
-                        .call('session.setMode', { sessionId, mode }, 60_000)
-                        .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
-                        .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
-                        .catch(() => showToast('切换失败'));
-                    }}
-                    searchable={false}
-                    className="px-2 py-1 text-[12px]"
-                  />
-                </div>
-                <div className="flex items-center justify-between px-2.5 py-1.5">
-                  <span className="text-[13px]">{t('planMode')}</span>
+              <div className="mt-1.5 pt-1 space-y-0.5">
+                {(() => {
+                  const mode = runtime.modes.current;
+                  const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
+                  const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
+                  return (
+                    <div className="flex items-center gap-2.5 px-2.5 py-1 text-[13px]">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                        <PermIcon size={14} className={permTint} />
+                      </span>
+                      <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
+                      <MobileSelect
+                        title={t('permission')}
+                        value={runtime.modes.current}
+                        options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
+                          value: m,
+                          label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
+                        }))}
+                        onChange={(m) => {
+                          setShowMore(false);
+                          void client
+                            .call('session.setMode', { sessionId, mode: m }, 60_000)
+                            .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
+                            .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
+                            .catch(() => showToast(isZh ? '切换失败' : 'Failed to switch'));
+                        }}
+                        searchable={false}
+                        renderTrigger={(selected, handleOpen) => (
+                          <button
+                            type="button"
+                            onClick={handleOpen}
+                            className="flex items-center gap-1 rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
+                          >
+                            <span className="font-mono">{selected?.label ?? runtime.modes.current}</span>
+                            <ChevronDown size={11} className="shrink-0 text-ink-faint" />
+                          </button>
+                        )}
+                      />
+                    </div>
+                  );
+                })()}
+
+                <div className="flex items-center gap-2.5 px-2.5 py-1 text-[13px]">
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                    <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
+                  </span>
+                  <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
                   <button
                     onClick={() => {
                       togglePlanMode(!isPlan);
                       setShowMore(false);
                     }}
-                    className="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
+                    className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
                     style={{
+                      borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
                       background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
                       color: isPlan ? '#fff' : 'var(--ink-faint)',
                     }}
@@ -3256,8 +3330,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                     {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
                   </button>
                 </div>
-              </>
+              </div>
             )}
+
             <p className="mt-1 px-2.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>
               可用档位以引擎实际支持为准；设置后以桌面回推为准。
             </p>
@@ -3677,6 +3752,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         }}
       />
       {/* 定时任务弹层：查看/配置本对话绑定任务 */}
+        {/* 发起赛马弹层 */}
+        <RaceFireSheet open={raceFireOpen} onClose={() => setRaceFireOpen(false)} sessionId={sessionId} />
+
       <CronSheet
         open={showCron}
         onClose={() => setShowCron(false)}

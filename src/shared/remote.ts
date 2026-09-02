@@ -24,6 +24,7 @@ import type {
   SessionStatus,
   ToolCallStatus,
 } from './types';
+import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceStage } from './race';
 import type { PublicSTTSettings } from './stt';
 export * from './stt';
 
@@ -454,6 +455,76 @@ export interface SessionRuntimeView {
   kimiChannel?: 'kap' | 'acp';
   /** 上下文占用（ContextRing 数据源）：usage.update 事件投影；首个事件前缺省。 */
   usage?: { used: number; size: number };
+}
+
+/** 赛马角色配置投影：只给手机端展示字段（引擎/模型/思考档），不泄露权限配置。 */
+export interface RemoteRaceRoleConfig {
+  engine: EngineId;
+  modelId?: string;
+  effort?: string;
+}
+
+/** 赛马角色实时视图投影：由桌面 race.list 聚合 SessionManager 状态与消息尾部。 */
+export interface RemoteRaceRoleView {
+  /** 角色会话状态；会话尚未创建时缺省。 */
+  status?: SessionStatus;
+  /** 最新活动摘要（工具/正文/思考，截 60 字）；无消息缺省。 */
+  activity?: string;
+  /** 该角色当前阶段产物已落盘（冲线判定与桌面 RacePitWall 同口径）。 */
+  finished: boolean;
+  /** 该角色在当前实际阶段是否处于工作态（用于区分等待 vs 停止）。 */
+  active: boolean;
+  /** 历史回合累计 token（kimi 无真实 token 时缺省）。 */
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+/** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
+export interface RemoteRaceGroup {
+  id: string;
+  prompt: string;
+  stage: RaceStage;
+  stageAt?: number;
+  interrupted?: boolean;
+  repairRound: number;
+  parentSessionId?: string;
+  eliminated?: RaceRole[];
+  roles: Partial<Record<RaceRole, RemoteRaceRoleConfig>>;
+  sessions: Partial<Record<RaceRole, string>>;
+  roleViews: Partial<Record<RaceRole, RemoteRaceRoleView>>;
+  /** 阶段产物是否存在的位图（只外发存在性，不外发方案全文）。 */
+  artifacts?: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
+  finalPlanVersion: number;
+  hasFinalPlan: boolean;
+  /** judging 且等待用户选采纳策略（桌面 raceAwaitingDecision 同口径）。 */
+  awaitingDecision: boolean;
+  /** judging 且最终方案已出、等待用户批注/定稿。 */
+  awaitingFinalize: boolean;
+  /** AI 初审正在评审中（不是等待用户决策）。 */
+  preJudgeReviewing: boolean;
+  delivered?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** 手机端发令面板的赛马默认配置（race.defaults 响应）。 */
+export interface RemoteRaceRoleDefault {
+  engine: EngineId;
+  modelId: string;
+  effort?: string;
+}
+
+export interface RemoteRaceDefaults {
+  enableRacerC: boolean;
+  defaultPreJudgeMode: RacePreJudgeMode;
+  defaultDesignateStrategy?: RaceAdoptStrategy;
+  roles: Partial<Record<RaceRole, RemoteRaceRoleDefault>>;
+}
+
+/** race.create 返回：raceId + 可直接插入手机 store 的投影。 */
+export interface RemoteRaceCreateResult {
+  raceId: string;
+  race: RemoteRaceGroup;
 }
 
 /** 会话摘要投影（session.digests 批量拉取；手机首页卡片 = 总控台同款驾驶舱）：

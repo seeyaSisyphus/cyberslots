@@ -1228,3 +1228,31 @@ body {
   pointer-events: none;
   z-index: 0;
 }
+
+/* Mobile RaceStatusPill 状态点呼吸（与桌面 race-pit-pulse 同谱系） */
+.race-pill {
+  animation: race-pill-in 180ms ease-out;
+}
+
+@keyframes race-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes race-pill-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.35;
+  }
+}

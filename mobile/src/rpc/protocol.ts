@@ -254,6 +254,89 @@ export interface SessionRuntimeView {
   usage?: { used: number; size: number };
 }
 
+export type RemoteRaceStage =
+  | 'config'
+  | 'planning'
+  | 'rebuttal'
+  | 'judging'
+  | 'building'
+  | 'auditing'
+  | 'repairing'
+  | 'done';
+
+export type RemoteRaceRole =
+  | 'racerA'
+  | 'racerB'
+  | 'racerC'
+  | 'judge'
+  | 'builder'
+  | 'auditor'
+  | 'preJudge';
+
+/** 赛马角色配置投影：只给显示字段。 */
+export interface RemoteRaceRoleConfig {
+  engine: EngineId;
+  modelId?: string;
+  effort?: string;
+}
+
+/** 赛马角色实时视图投影（race.list 聚合）。 */
+export interface RemoteRaceRoleView {
+  status?: SessionStatus;
+  activity?: string;
+  finished: boolean;
+  active: boolean;
+  inputTokens?: number;
+  outputTokens?: number;
+}
+
+/** 手机可渲染的赛马组投影。普通 session.list 仍排除角色会话。 */
+export interface RemoteRaceGroup {
+  id: string;
+  prompt: string;
+  stage: RemoteRaceStage;
+  stageAt?: number;
+  interrupted?: boolean;
+  repairRound: number;
+  parentSessionId?: string;
+  eliminated?: RemoteRaceRole[];
+  roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
+  sessions: Partial<Record<RemoteRaceRole, string>>;
+  roleViews: Partial<Record<RemoteRaceRole, RemoteRaceRoleView>>;
+  artifacts?: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
+  finalPlanVersion: number;
+  hasFinalPlan: boolean;
+  awaitingDecision: boolean;
+  awaitingFinalize: boolean;
+  preJudgeReviewing: boolean;
+  delivered?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+
+export type RemoteRacePreJudgeMode = 'off' | 'suggest' | 'auto' | 'designate';
+export type RemoteRaceAdoptStrategy = 'adoptA' | 'adoptB' | 'adoptC' | 'preferA' | 'preferB' | 'preferC';
+
+/** 手机端发令面板的赛马默认配置（race.defaults 响应）。 */
+export interface RemoteRaceRoleDefault {
+  engine: EngineId;
+  modelId: string;
+  effort?: string;
+}
+
+export interface RemoteRaceDefaults {
+  enableRacerC: boolean;
+  defaultPreJudgeMode: RemoteRacePreJudgeMode;
+  defaultDesignateStrategy?: RemoteRaceAdoptStrategy;
+  roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleDefault>>;
+}
+
+/** race.create 返回。 */
+export interface RemoteRaceCreateResult {
+  raceId: string;
+  race: RemoteRaceGroup;
+}
 /** 会话摘要（session.digests；桌面 src/shared/remote.ts SessionDigest 同构拷贝）：
  *  首页卡片 = 总控台同款驾驶舱的数据源 —— 上下文占用环 / todo 计划进度 /
  *  当前执行内容一行文字。全部字段可缺省，按缺省隐藏。 */

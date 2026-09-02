@@ -19,6 +19,12 @@ import type {
   RemoteMessage,
   RemoteNotificationItem,
   RemoteQueuedItem,
+  RemoteRaceCreateResult,
+  RemoteRaceDefaults,
+  RemoteRaceGroup,
+  RemoteRacePreJudgeMode,
+  RemoteRaceRole,
+  RemoteRaceRoleConfig,
   RemoteUserAttachment,
   SafeSessionMeta,
   SessionDigest,
@@ -29,6 +35,7 @@ import { RpcClient, RpcError } from '../rpc/client';
 import { rpcErrorMessage } from '../rpc/errors';
 import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
+import { sendTimeoutMs } from '../services/images';
 
 export type HomeTab = 'sessions' | 'approvals' | 'notifications' | 'crons' | 'usage';
 
@@ -40,6 +47,16 @@ export interface ToastItem {
 
 export type ToastInput = string | ToastItem;
 
+/** 手机端发起赛马的请求载荷（roles 缺省时服务端回退桌面默认）。 */
+export interface RaceFireInput {
+  parentSessionId: string;
+  prompt: string;
+  roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
+  preJudgeMode?: RemoteRacePreJudgeMode;
+  designateStrategy?: string;
+  designateComment?: string;
+  images?: { mime: string; dataBase64: string; name?: string }[];
+}
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
  *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
  *  imageDatas 只存内存（base64 体积大，持久化会撑爆 localStorage）——
@@ -102,12 +119,18 @@ interface RemoteStore extends PersistedState {
   sessions: SessionSummary[];
   /** 首页卡片摘要（session.digests）：上下文占用/todo 进度/当前执行行。 */
   digests: Record<string, SessionDigest>;
+  /** 桌面赛马默认配置（race.defaults；旧桌面无此方法时 null）。 */
+  raceDefaults: RemoteRaceDefaults | null;
   approvals: PendingApproval[];
   notifications: RemoteNotificationItem[];
   crons: RemoteCronTask[];
   settings: PublicSettings | null;
   engines: EngineInfo[];
   runtimeBySession: Record<string, SessionRuntimeView>;
+  /** 赛马组投影（race.list）：手机端 RaceStatusPill 数据源；普通会话列表不含角色会话。 */
+  races: RemoteRaceGroup[];
+  /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
+  raceMessages: Record<string, RemoteMessage[]>;
   dispatching: Record<string, boolean>;
   /** 流式回显（sessionId → 当前回合累计正文）：session.stream 增量追加。
    *  回合收尾（turnEnded / session.updated 回 idle）不再立即删除条目，只标
@@ -133,6 +156,14 @@ interface RemoteStore extends PersistedState {
   unpair: () => void;
   /** 全量对账：成功 true、失败/超时 false —— 自动刷新侧忽略返回值等下轮；手动刷新侧据此收场。 */
   refreshAll: () => Promise<boolean>;
+  /** 拉取赛马组投影（可选按会话过滤）；旧桌面无此方法时静默空数组。 */
+  refreshRaces: (sessionId?: string) => Promise<void>;
+  refreshRaceDefaults: () => Promise<void>;
+  fireRace: (input: RaceFireInput) => Promise<RemoteRaceCreateResult | null>;
+  loadRace: (raceId: string) => Promise<void>;
+  loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<void>;
+  stopRace: (raceId: string) => Promise<void>;
+  resumeRace: (raceId: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
    *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
@@ -228,9 +259,12 @@ export const useRemoteStore = create<RemoteStore>()(
       approvals: [],
       notifications: [],
       crons: [],
+      raceMessages: {},
       settings: null,
       engines: [],
       runtimeBySession: {},
+      races: [],
+      raceDefaults: null,
       dispatching: {},
       streamBySession: {},
       metaBySession: {},
@@ -271,7 +305,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', hostInfo: null, sessionsLoaded: false, sessions: [], digests: {}, approvals: [], notifications: [], crons: [], drafts: {}, draftImages: {} });
+        set({ deviceToken: '', deviceId: '', hostInfo: null, sessionsLoaded: false, sessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], raceDefaults: null, raceMessages: {}, drafts: {}, draftImages: {} });
       },
 
       refreshAll: async () => {
@@ -317,6 +351,81 @@ export const useRemoteStore = create<RemoteStore>()(
           /* 静默 */
         }
         void get().refreshDigests(); // 列表与摘要同轮（sessions tab 回访即刷新卡片）
+      },
+
+      refreshRaces: async (sessionId) => {
+        try {
+          const result = await client.call<unknown>(
+            'race.list',
+            sessionId ? { sessionId } : undefined,
+            15_000,
+          );
+          // 旧桌面 mock / 异常载荷兜底：非数组一律按空处理，pill 自然隐藏。
+          set({ races: Array.isArray(result) ? (result as RemoteRaceGroup[]) : [] });
+        } catch {
+          // 旧桌面没有 race.list（method_not_found / 超时）时静默空数组，
+          // RaceStatusPill 自然不显示；下次轮询会再试。
+          set({ races: [] });
+        }
+      },
+
+      refreshRaceDefaults: async () => {
+        try {
+          const defaults = await client.call<RemoteRaceDefaults>('race.defaults', undefined, 15_000);
+          set({ raceDefaults: defaults });
+        } catch {
+          // 旧桌面无此方法时保持 null，发令面板回退内置默认。
+          set({ raceDefaults: null });
+        }
+      },
+
+      fireRace: async (input) => {
+        const timeout = sendTimeoutMs(input.images?.map((im) => ({ dataBase64: im.dataBase64 })), 30_000);
+        const result = await client.call<RemoteRaceCreateResult>(
+          'race.create',
+          {
+            parentSessionId: input.parentSessionId,
+            prompt: input.prompt,
+            roles: input.roles,
+            preJudgeMode: input.preJudgeMode,
+            designateStrategy: input.designateStrategy,
+            designateComment: input.designateComment,
+            images: input.images,
+          },
+          timeout,
+        );
+        // 就地插入返回投影，RaceStatusPill 立即出现，无需等下一轮 5s 轮询。
+        set({ races: [result.race, ...(get().races ?? []).filter((r) => r.id !== result.race.id)] });
+        return result;
+      },
+
+      loadRace: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.get', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+        } catch {
+          // 页面仍可用本地 races 缓存；无缓存时页面自行展示空态。
+        }
+      },
+
+      loadRaceMessages: async (raceId, role) => {
+        const result = await client.call<{ total: number; items: RemoteMessage[] }>(
+          'race.messages',
+          { raceId, role, limit: 120 },
+          30_000,
+        );
+        const key = `${raceId}:${role}`;
+        set({ raceMessages: { ...get().raceMessages, [key]: result.items } });
+      },
+
+      stopRace: async (raceId) => {
+        await client.call('race.stop', { raceId }, 15_000);
+        await get().loadRace(raceId);
+      },
+
+      resumeRace: async (raceId) => {
+        await client.call('race.resume', { raceId }, 15_000);
+        await get().loadRace(raceId);
       },
 
       upsertSession: (summary) => {
@@ -483,6 +592,10 @@ export const useRemoteStore = create<RemoteStore>()(
       handleEvent: (method, paramsRaw) => {
         const p = (paramsRaw ?? {}) as Record<string, unknown>;
         switch (method) {
+          case 'race.updated':
+            // 编排器事件到达：刷新赛马投影。RacePage 也保留低频轮询兜底。
+            void get().refreshRaces();
+            break;
           case 'session.listChanged':
             void get().refreshAll();
             break;

@@ -1,0 +1,105 @@
+// @vitest-environment jsdom
+/**
+ * MobileRaceStatusPill 纯函数测试：
+ * - 归属过滤/跳过 done/config/updatedAt 排序
+ * - 色调与标题键优先级：role error > interrupted > decision/finalize > running
+ * - 阶段角色集合与成员状态
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
+import {
+  activeMobileRace,
+  mobileMemberStatus,
+  mobileRaceRolesForStage,
+  mobileRaceTitleKey,
+  mobileRaceTone,
+} from './RaceStatusPill';
+
+function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
+  return {
+    id: 'r1',
+    prompt: 'build a thing',
+    stage: 'planning',
+    repairRound: 0,
+    roles: {
+      racerA: { engine: 'codex' },
+      racerB: { engine: 'kimi' },
+      judge: { engine: 'codex' },
+      builder: { engine: 'codex' },
+      auditor: { engine: 'omp' },
+    },
+    sessions: { racerA: 'sA', racerB: 'sB' },
+    roleViews: {
+      racerA: { active: true, finished: false, status: 'running', activity: '⚙ glob' },
+      racerB: { active: true, finished: false, status: 'idle', activity: '方案起草中' },
+    },
+    artifacts: { planA: true },
+    finalPlanVersion: 0,
+    hasFinalPlan: false,
+    awaitingDecision: false,
+    awaitingFinalize: false,
+    preJudgeReviewing: false,
+    createdAt: 1,
+    updatedAt: 2,
+    ...overrides,
+  };
+}
+
+describe('MobileRaceStatusPill · activeMobileRace', () => {
+  it('宿主/角色会话归属 + updatedAt 排序 + 跳过 done/config', () => {
+    const a = makeRace({ id: 'a', parentSessionId: 'host', updatedAt: 3 });
+    const b = makeRace({ id: 'b', sessions: { racerA: 'role-session' }, updatedAt: 9 });
+    const done = makeRace({ id: 'done', parentSessionId: 'host', stage: 'done', updatedAt: 99 });
+    expect(activeMobileRace([a, b, done], 'host')?.id).toBe('a');
+    expect(activeMobileRace([a, b], 'role-session')?.id).toBe('b');
+    const newest = makeRace({ id: 'newest', parentSessionId: 'host', stage: 'building', updatedAt: 10 });
+    expect(activeMobileRace([a, newest], 'host')?.id).toBe('newest');
+    expect(activeMobileRace([done], 'host')).toBeUndefined();
+  });
+});
+
+describe('MobileRaceStatusPill · tone / title', () => {
+  it('角色 status=error 优先级最高', () => {
+    const race = makeRace({ roleViews: { racerA: { active: true, finished: false, status: 'error' } } });
+    expect(mobileRaceTone(race)).toBe('error');
+    expect(mobileRaceTitleKey(race)).toBe('racePillError');
+  });
+
+  it('interrupted / awaitingDecision / awaitingFinalize → attention', () => {
+    expect(mobileRaceTone(makeRace({ interrupted: true }))).toBe('attention');
+    expect(mobileRaceTitleKey(makeRace({ interrupted: true }))).toBe('racePillInterrupted');
+    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', awaitingDecision: true }))).toBe('racePillDecision');
+    expect(mobileRaceTitleKey(makeRace({ stage: 'judging', hasFinalPlan: true, awaitingFinalize: true }))).toBe('racePillFinalize');
+  });
+
+  it('普通运行态', () => {
+    const race = makeRace();
+    expect(mobileRaceTone(race)).toBe('running');
+    expect(mobileRaceTitleKey(race)).toBe('racePillRunning');
+  });
+});
+
+describe('MobileRaceStatusPill · roles & member status', () => {
+  it('各阶段角色集合', () => {
+    expect(mobileRaceRolesForStage(makeRace(), 'planning')).toEqual(['racerA', 'racerB']);
+    expect(mobileRaceRolesForStage(makeRace({ stage: 'judging' }), 'judging')).toEqual(['judge']);
+    expect(mobileRaceRolesForStage(makeRace({ stage: 'building' }), 'building')).toEqual(['builder']);
+    expect(mobileRaceRolesForStage(makeRace({ stage: 'done' }), 'done')).toEqual([
+      'racerA',
+      'racerB',
+      'judge',
+      'builder',
+      'auditor',
+    ] as RemoteRaceRole[]);
+  });
+
+  it('成员状态：finished > waiting > running > stopped', () => {
+    expect(mobileMemberStatus({ active: true, finished: true, status: 'idle' }, true)).toBe('finished');
+    expect(mobileMemberStatus({ active: false, finished: false }, true)).toBe('waiting');
+    expect(mobileMemberStatus(undefined, false)).toBe('waiting');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true)).toBe('running');
+    expect(mobileMemberStatus({ active: true, finished: false, status: 'idle' }, true)).toBe('stopped');
+  });
+});

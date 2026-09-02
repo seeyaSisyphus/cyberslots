@@ -15,13 +15,15 @@ import HomePage from './pages/HomePage';
 // jsQR 随配对页按需加载（原来 1.38MB 单包全量压在首屏）。
 const PairPage = lazy(() => import('./pages/PairPage'));
 const SessionPage = lazy(() => import('./pages/SessionPage'));
+const RacePage = lazy(() => import('./pages/RacePage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
-type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'settings' };
+type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'race'; id: string } | { page: 'settings' };
 
 
 function parseHash(): Route {
   const h = location.hash.replace(/^#/, '');
   if (h.startsWith('session/')) return { page: 'session', id: h.slice('session/'.length) };
+  if (h.startsWith('race/')) return { page: 'race', id: h.slice('race/'.length) };
   if (h === 'settings') return { page: 'settings' };
   if (h === 'home') return { page: 'home' };
   return { page: 'pair' };
@@ -101,6 +103,9 @@ export default function App(): JSX.Element {
     case 'session':
       body = <SessionPage sessionId={route.id} />;
       break;
+    case 'race':
+      body = <RacePage raceId={route.id} />;
+      break;
     case 'settings':
       body = <SettingsPage />;
       break;
@@ -124,7 +129,7 @@ export default function App(): JSX.Element {
       {/* 页面级切换：进入更深层页（首页→会话/设置）播 page-push 自右推入；
           回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
           key=page 换页重挂重播；session→session 不换 key 不重播 */}
-      <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'settings' ? 'page-push' : 'page-in'}`}>
+      <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'race' || route.page === 'settings' ? 'page-push' : 'page-in'}`}>
         {/* 懒加载 chunk 首次拉取期的面板级等待：品牌动效兜底（见品牌 loading 规范 Lv2） */}
         <Suspense fallback={<div className="flex h-full items-center justify-center"><BrandHero size={48} /></div>}>
           {body}

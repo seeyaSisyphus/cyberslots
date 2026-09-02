@@ -1,0 +1,151 @@
+/**
+ * raceProjection 投影测试：RaceGroup → RemoteRaceGroup 的摘要口径
+ * （状态/活动/冲线判定/等待决策位图；方案全文不外发）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { RaceGroup } from '@shared/race';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
+
+import type { SessionManager } from '../engine/SessionManager';
+import { buildRaceContextSeed, toRemoteRaceGroup } from './raceProjection';
+
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
+  return {
+    id: 'r1',
+    prompt: 'build a thing',
+    cwd: 'C:/work',
+    roles: {
+      racerA: { engine: 'codex', modelId: 'gpt-5' },
+      racerB: { engine: 'kimi', modelId: 'k3' },
+      judge: { engine: 'codex', modelId: 'gpt-5' },
+      builder: { engine: 'codex', modelId: 'gpt-5' },
+      auditor: { engine: 'omp', modelId: 'deepseek' },
+    },
+    stage: 'planning',
+    sessions: { racerA: 'sA', racerB: 'sB' },
+    finalPlanVersion: 0,
+    annotations: [],
+    repairRound: 0,
+    maxRepairRounds: 3,
+    createdAt: 1,
+    updatedAt: 2,
+    ...overrides,
+  };
+}
+
+function meta(id: string, status: SessionMeta['status']): SessionMeta {
+  return {
+    id,
+    engine: 'codex',
+    title: id,
+    cwd: 'C:/work',
+    chatMode: 'work',
+    modelId: 'gpt-5',
+    permissionMode: 'default',
+    planMode: true,
+    status,
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+  };
+}
+
+function msg(overrides: Partial<UnifiedMessage>): UnifiedMessage {
+  return overrides as UnifiedMessage;
+}
+
+function sessionsMock(messages: Record<string, UnifiedMessage[]>, metas: SessionMeta[]): SessionManager {
+  return {
+    list: () => metas,
+    getMessages: (id: string) => messages[id] ?? [],
+  } as unknown as SessionManager;
+}
+
+describe('raceProjection · toRemoteRaceGroup', () => {
+  it('planning：A 有产物/正文活动，B 无产物且 idle → finished/stopped 口径', () => {
+    const g = makeRace({ artifacts: { planA: '# plan A' } });
+    const sessions = sessionsMock(
+      {
+        sA: [
+          msg({ kind: 'text', id: 'a1', turnId: 1, text: '方案 A 正文', streaming: false, createdAt: 1 }),
+        ],
+      },
+      [meta('sA', 'idle'), meta('sB', 'idle')],
+    );
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.racerA?.finished).toBe(true);
+    expect(r.roleViews.racerA?.activity).toBe('方案 A 正文');
+    expect(r.roleViews.racerB?.finished).toBe(false);
+    expect(r.roleViews.racerB?.active).toBe(true);
+    expect(r.artifacts?.planA).toBe(true);
+    expect(r.hasFinalPlan).toBe(false);
+    expect(r.awaitingDecision).toBe(false);
+  });
+
+  it('judging：等待决策 / 待定稿位图正确；方案全文不进投影', () => {
+    const decision = makeRace({ stage: 'judging' });
+    const waiting = toRemoteRaceGroup(decision, sessionsMock({}, []));
+    expect(waiting.awaitingDecision).toBe(true);
+    expect(waiting.awaitingFinalize).toBe(false);
+
+    const finalize = makeRace({
+      stage: 'judging',
+      adopt: { strategy: 'adoptA' },
+      finalPlan: '# very long plan that must not be sent'.repeat(10),
+    });
+    const ready = toRemoteRaceGroup(finalize, sessionsMock({}, []));
+    expect(ready.awaitingDecision).toBe(false);
+    expect(ready.awaitingFinalize).toBe(true);
+    expect(ready.hasFinalPlan).toBe(true);
+    expect(JSON.stringify(ready)).not.toContain('very long plan');
+  });
+
+  it('工具活动/turn_end token 进入角色视图', () => {
+    const g = makeRace();
+    const sessions = sessionsMock(
+      {
+        sA: [
+          msg({
+            kind: 'tool_call',
+            id: 't1',
+            turnId: 1,
+            toolCallId: 'c1',
+            title: 'Bash',
+            toolName: 'glob',
+            toolKind: 'search',
+            status: 'completed',
+            createdAt: 2,
+          }),
+          msg({
+            kind: 'turn_end',
+            id: 'e1',
+            turnId: 1,
+            stopReason: 'completed',
+            createdAt: 3,
+            usage: { inputTokens: 120, outputTokens: 30 },
+          }),
+        ],
+      },
+      [meta('sA', 'running')],
+    );
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.racerA?.activity).toBe('⚙ glob');
+    expect(r.roleViews.racerA?.inputTokens).toBe(120);
+    expect(r.roleViews.racerA?.outputTokens).toBe(30);
+  });
+
+  it('buildRaceContextSeed：用户/助手正文拼接 + 尾部 8000 截断', () => {
+    const seed = buildRaceContextSeed([
+      msg({ kind: 'user', id: 'u1', turnId: 1, text: '任务是什么', createdAt: 1 }),
+      msg({ kind: 'text', id: 'a1', turnId: 1, text: '我来做', streaming: false, createdAt: 2 }),
+      msg({ kind: 'thinking', id: 't1', turnId: 1, text: '略过思考', streaming: false, createdAt: 3 }),
+    ]);
+    expect(seed).toContain('用户: 任务是什么');
+    expect(seed).toContain('助手: 我来做');
+    expect(seed).not.toContain('略过思考');
+    const long = buildRaceContextSeed([msg({ kind: 'text', id: 'a2', turnId: 1, text: 'x'.repeat(9000), streaming: false, createdAt: 1 })]);
+    expect(long.length).toBeLessThanOrEqual(8000 + '…（更早内容已截断）\n'.length);
+  });
+});

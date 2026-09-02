@@ -48,6 +48,9 @@ import {
     type RemoteEngineSettingsCatalog,
     type RemoteSlashItem,
 
+    type RemoteRaceGroup,
+      type RemoteRaceDefaults,
+      type RemoteRaceCreateResult,
   type WebPushConfig,
   type WebPushPayload,
 } from '@shared/remote';
@@ -59,7 +62,7 @@ import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
 import type { RaceManager } from '../race/RaceManager';
-import { isRaceActive } from '@shared/race';
+import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig } from '@shared/race';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log } from '../log/logger';
@@ -75,6 +78,7 @@ import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toPublicSettings, toRemoteCronTask, toRemoteMessages, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
+import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { getProviderQuotas } from '../usage/providerQuota';
@@ -94,6 +98,17 @@ export function remoteTerminalKey(sessionId: string): string {
 const MAX_ATTACHMENTS = 6;
 const MAX_ATTACHMENTS_BASE64_TOTAL = 5 * 1024 * 1024;
 /** 历史消息图片回传单文件上限：按手机上传 base64 总量折算，约 3.75MB 原图。 */
+
+
+const RACE_PRE_JUDGE_MODES: readonly RacePreJudgeMode[] = ['off', 'suggest', 'auto', 'designate'];
+const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
+  'adoptA',
+  'adoptB',
+  'adoptC',
+  'preferA',
+  'preferB',
+  'preferC',
+];
 const USER_IMAGE_RETURN_MAX_BYTES = Math.floor(MAX_ATTACHMENTS_BASE64_TOTAL * 3 / 4);
 
 export interface RpcCtx {
@@ -458,6 +473,20 @@ export class RpcHandler {
   async handle(method: string, params: Record<string, unknown>, ctx: RpcCtx): Promise<unknown> {
     switch (method) {
       // ---------------------------------------------------------- 查询
+      case 'race.list':
+        return this.raceList(params);
+      case 'race.defaults':
+        return this.raceDefaults();
+      case 'race.create':
+        return this.raceCreate(params);
+      case 'race.get':
+        return this.raceGet(params);
+      case 'race.messages':
+        return this.raceMessages(params);
+      case 'race.stop':
+        return this.raceStop(params);
+      case 'race.resume':
+        return this.raceResume(params);
       case 'session.list':
         return this.sessionList();
       case 'session.digests':
@@ -515,7 +544,7 @@ export class RpcHandler {
       case 'usage.stats':
         return this.usageStats(params);
       case 'usage.providerQuota':
-        return getProviderQuotas(params.force === true);
+        return getProviderQuotas(params.force === true, { dshEnabled: !!this.deps.settings.get().dshEnabled });
       case 'usage.ompQuota':
         return queryOmpQuota(params.force === true);
       case 'session.usageCost':
@@ -636,6 +665,171 @@ export class RpcHandler {
   }
 
   // ------------------------------------------------------------- 查询实现
+
+  /** race.list — 手机端赛马状态投影。普通 session.list 仍排除角色会话；
+   *  本 RPC 是唯一例外，只返回赛马摘要与角色实时视图（状态/活动/token）。 */
+  private raceList(params: Record<string, unknown>): RemoteRaceGroup[] {
+    if (!this.deps.race) return [];
+    let sessionId: string | undefined;
+    if (params.sessionId !== undefined) {
+      if (typeof params.sessionId !== 'string' || !params.sessionId) throw new RemoteError(-32602, 'invalid_params: sessionId');
+      sessionId = params.sessionId;
+    }
+    return this.deps.race
+      .list()
+      .filter((g) => !sessionId || g.parentSessionId === sessionId || Object.values(g.sessions).includes(sessionId))
+      .map((g) => toRemoteRaceGroup(g, this.deps.sessions));
+  }
+
+  /** race.defaults — 手机发令面板默认配置（只投影展示/回传所需字段）。 */
+  private raceDefaults(): RemoteRaceDefaults {
+    const raceSettings = this.deps.settings.get().race;
+    const roles: RemoteRaceDefaults['roles'] = {};
+    for (const [key, value] of Object.entries(raceSettings.roles)) {
+      roles[key as RaceRole] = {
+        engine: value.engine,
+        modelId: value.modelId,
+        effort: value.effort,
+      };
+    }
+    return {
+      enableRacerC: raceSettings.enableRacerC,
+      defaultPreJudgeMode: raceSettings.defaultPreJudgeMode,
+      defaultDesignateStrategy: raceSettings.defaultDesignateStrategy,
+      roles,
+    };
+  }
+
+  /** race.create — 手机端发起赛马：自动信任、自动上下文、仅图片附件。 */
+  private async raceCreate(params: Record<string, unknown>): Promise<RemoteRaceCreateResult> {
+    const race = this.deps.race;
+    if (!race) throw new RemoteError(-32603, 'race_unavailable');
+    const meta = requireRemoteSession(this.deps.sessions, params.parentSessionId);
+    const prompt = str(params.prompt, 'prompt', 50_000).trim();
+    if (!prompt) throw new RemoteError(-32602, 'invalid_params: prompt');
+
+    const defaults = this.raceDefaults();
+    const rawRoles = params.roles && typeof params.roles === 'object' ? (params.roles as Record<string, unknown>) : {};
+    const role = (key: RaceRole, fallback: RaceRoleConfig | undefined): RaceRoleConfig => {
+      const raw = rawRoles[key];
+      const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+      const engine = typeof obj.engine === 'string' && obj.engine.trim() ? (obj.engine as EngineId) : fallback?.engine ?? 'codex';
+      const modelId = typeof obj.modelId === 'string' ? obj.modelId.trim().slice(0, 200) : fallback?.modelId ?? '';
+      const effort = typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort.trim().slice(0, 64) : fallback?.effort;
+      return { engine, modelId, effort };
+    };
+    const includeC = params.racerC === undefined ? defaults.enableRacerC : params.racerC === true;
+    const cfg: RaceCreateRequest['roles'] = {
+      racerA: role('racerA', defaults.roles.racerA),
+      racerB: role('racerB', defaults.roles.racerB),
+      ...(includeC ? { racerC: role('racerC', defaults.roles.racerC) } : {}),
+      judge: role('judge', defaults.roles.judge),
+      builder: role('builder', defaults.roles.builder),
+      auditor: role('auditor', defaults.roles.auditor),
+    };
+
+    const rawMode = params.preJudgeMode === undefined ? defaults.defaultPreJudgeMode : params.preJudgeMode;
+    const preJudgeMode = RACE_PRE_JUDGE_MODES.includes(rawMode as RacePreJudgeMode)
+      ? (rawMode as RacePreJudgeMode)
+      : defaults.defaultPreJudgeMode;
+    if (preJudgeMode === 'suggest' || preJudgeMode === 'auto') {
+      cfg.preJudge = role('preJudge', defaults.roles.preJudge ?? defaults.roles.judge);
+    }
+    const rawStrategy = params.designateStrategy;
+    const designateStrategy =
+      typeof rawStrategy === 'string' && RACE_ADOPT_STRATEGIES.includes(rawStrategy as RaceAdoptStrategy)
+        ? (rawStrategy as RaceAdoptStrategy)
+        : preJudgeMode === 'designate'
+          ? defaults.defaultDesignateStrategy
+          : undefined;
+    const designateComment = typeof params.designateComment === 'string' ? params.designateComment.trim().slice(0, 2000) : undefined;
+
+    // 自动信任：与桌面 workspaceAutoTrust 同一语义，手机不弹确认。
+    const cwd = meta.cwd;
+    if (cwd) {
+      const engines = [...new Set(Object.values(cfg).map((c) => c?.engine).filter((e): e is EngineId => !!e && e !== 'antigravity'))];
+      for (const engine of engines) {
+        await trustService.confirm(engine, cwd).catch((err) => {
+          log.warn(SCOPE, 'race auto trust failed', { engine, cwd }, err instanceof Error ? err : undefined);
+        });
+      }
+    }
+
+    // 图片附件：复用 session.send 同一条落盘/校验链路（仅图片）。
+    const attachmentPaths = await this.ingestAttachments(meta.id, params.images);
+
+    // 上下文摘录默认生成（与桌面 RaceSetup 尾部 8000 字同口径）。
+    const contextSeed = buildRaceContextSeed(this.deps.sessions.getMessages(meta.id));
+
+    const group = race.create({
+      prompt,
+      cwd,
+      roles: cfg,
+      parentSessionId: meta.id,
+      contextSeed: contextSeed || undefined,
+      preJudgeMode,
+      designateStrategy,
+      designateComment,
+      attachments: attachmentPaths.length ? attachmentPaths : undefined,
+    });
+    return { raceId: group.id, race: toRemoteRaceGroup(group, this.deps.sessions) };
+  }
+
+
+  private requireRace(raceId: unknown): { race: RaceManager; group: NonNullable<ReturnType<RaceManager['get']>> } {
+    const manager = this.deps.race;
+    if (!manager) throw new RemoteError(-32603, 'race_unavailable');
+    const id = typeof raceId === 'string' ? raceId : '';
+    const group = id ? manager.get(id) : null;
+    if (!group) throw new RemoteError(4004, 'race_not_found');
+    return { race: manager, group };
+  }
+
+  private raceGet(params: Record<string, unknown>): RemoteRaceGroup {
+    const { group } = this.requireRace(params.raceId);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  private raceMessages(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
+    const { group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) {
+      throw new RemoteError(-32602, 'invalid_params: role');
+    }
+    const sessionId = group.sessions[role as RaceRole];
+    if (!sessionId) return { total: 0, items: [] };
+    let offset = 0;
+    if (params.offset !== undefined) {
+      if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) {
+        throw new RemoteError(-32602, 'invalid_params: offset');
+      }
+      offset = params.offset;
+    }
+    let limit = 120;
+    if (params.limit !== undefined) {
+      if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
+        throw new RemoteError(-32602, 'invalid_params: limit');
+      }
+      limit = params.limit;
+    }
+    const all = this.deps.sessions.getMessages(sessionId);
+    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit)) };
+  }
+
+  private raceStop(params: Record<string, unknown>): Record<string, never> {
+    const { race, group } = this.requireRace(params.raceId);
+    race.cancel(group.id);
+    return {};
+  }
+
+  private raceResume(params: Record<string, unknown>): Record<string, never> {
+    const { race, group } = this.requireRace(params.raceId);
+    race.resume(group.id);
+    return {};
+  }
+
+
+
 
   private sessionList(): SessionSummary[] {
     return this.deps.sessions

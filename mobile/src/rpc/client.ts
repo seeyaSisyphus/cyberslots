@@ -16,6 +16,13 @@ const DEFAULT_TIMEOUT_MS = 20_000;
 /** device.ping 间隔：keepalive 兼作首页延迟显示的数据源 —— 20s 足够新鲜，
  *  流量相对 relay 限速可忽略（比 60s 更频繁也降低 NAT 超时概率）。 */
 const PING_INTERVAL_MS = 20_000;
+/** 高延迟自愈：前台连续 HIGH_RTT_STRIKES 次 ping RTT 超此值 → 主动断开重连换路径。
+ *  阈值与 ConnIndicator 黄线（1500ms）同口径。烂连接（relay 侧发送积压 / 路由劣化 /
+ *  射频省电降级）只靠 keepalive 永远不死、RTT 持续挂在秒级不自愈；重连成本仅一次
+ *  握手 + auth + 全量刷新。3 次 × 20s ≈ 60s 持续劣化才动手：大历史分页/附件传输途中
+ *  的瞬时拥塞不误伤。 */
+const HIGH_RTT_MS = 1_500;
+const HIGH_RTT_STRIKES = 3;
 const TIMEOUT_OVERRIDES: Record<string, number> = {
   // session.send 桌面已即时应答（prompt 后台投递、状态走事件推送）：只覆盖
   // 附件落盘 + 网络往返。缩短到 15s，响应丢失时手机端更快降级本机队列，
@@ -66,6 +73,7 @@ export class RpcClient {
   private backoffMs = 1000;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private pingFailures = 0;
+  private highRttStrikes = 0;
   private authGeneration = 0;
 
   state: ClientState = 'disconnected';
@@ -132,6 +140,7 @@ export class RpcClient {
     ws.onopen = () => {
       this.backoffMs = 1000;
       this.pingFailures = 0;
+      this.highRttStrikes = 0;
       if (this.token) void this.authenticate();
       else this.setState('connecting'); // 配对页等用户提交 invite
     };
@@ -391,7 +400,9 @@ export class RpcClient {
     return this.call('device.ping')
       .then(() => {
         this.pingFailures = 0;
-        this.setLatency(Math.round(performance.now() - t0));
+        const rtt = Math.round(performance.now() - t0);
+        this.setLatency(rtt);
+        this.checkHighRtt(rtt);
       })
       .catch(() => {
         this.pingFailures += 1;
@@ -405,6 +416,25 @@ export class RpcClient {
           }
         }
       });
+  }
+
+  /** 高延迟自愈：仅前台计数（后台射频休眠天然高 RTT，不值得为此换连接）；
+   *  连续超限主动断开，走 onclose 统一重连路径 —— 与 ping 连续失败同策略。 */
+  private checkHighRtt(rtt: number): void {
+    if (document.visibilityState === 'visible' && rtt > HIGH_RTT_MS) {
+      this.highRttStrikes += 1;
+      if (this.highRttStrikes >= HIGH_RTT_STRIKES) {
+        this.highRttStrikes = 0;
+        this.setState('reconnecting');
+        try {
+          this.ws?.close();
+        } catch {
+          /* ignore */
+        }
+      }
+    } else {
+      this.highRttStrikes = 0;
+    }
   }
 
   private startPing(): void {
