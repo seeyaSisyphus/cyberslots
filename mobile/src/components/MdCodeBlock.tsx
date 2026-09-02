@@ -26,12 +26,16 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   const [expanded, setExpanded] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
 
-  // react-markdown 中 code 可能被覆写，统一从子元素的 language- className 取语言。
+  // react-markdown 中 code 可能被覆写，统一从首个有效元素子节点的 props 取
+  // language- className 与正文。注意：裸 ``` 围栏的 code 元素 className 是
+  // undefined 而非字符串，绝不能按「className 是 string」筛选子节点——否则
+  // 裸围栏探测失败 → rawText 恒空 → 整块被空代码块过滤吞掉（同桌面端
+  // 2026-08-31 修复，正文里代码块凭空消失的 bug）。
   const codeChild = Children.toArray(children).find(
-    (c): c is ReactElement => isValidElement(c) && typeof (c.props as { className?: unknown } | undefined)?.className === 'string',
+    (c): c is ReactElement => isValidElement(c),
   ) as ReactElement | undefined;
-  const cls = (codeChild?.props as { className?: string } | undefined)?.className ?? '';
-  const lang = /language-([\w-]+)/.exec(cls)?.[1] ?? '';
+  const clsRaw = (codeChild?.props as { className?: unknown } | undefined)?.className;
+  const lang = /language-([\w-]+)/.exec(typeof clsRaw === 'string' ? clsRaw : '')?.[1] ?? '';
   const isDiff = lang.toLowerCase() === 'diff';
   const rawText = useMemo(() => {
     const value = (codeChild?.props as { children?: unknown } | undefined)?.children;

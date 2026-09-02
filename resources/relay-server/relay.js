@@ -26,6 +26,11 @@ const MAX_PAYLOAD = 8 * 1024 * 1024; // 单帧 8MB：50 条长消息分页 + 审
 const MAX_CLIENTS_PER_HOST = 8; // 单 host 最多 8 台手机
 const MAX_CONNS_PER_IP = 16; // 单 IP 总连接数上限（含 host/client）
 const HOST_GONE_GRACE_MS = 5 * 60 * 1000; // host 失联后给存量 client 的宽限期
+// 慢消费者清场：ws 待发字节连续两拍（≈30~60s）超阈值，说明下行链路劣化或对端 doze ——
+// TCP FIFO 下所有新帧（含 ping/pong 与 ping 回包）都排在陈年老数据后面，RTT 秒级且永不自愈。
+// 阈值远低于单帧上限（8MB），合法大帧的瞬时突发不会连续两拍超限，不误杀。
+const SLOW_CONSUMER_BYTES = 2 * 1024 * 1024;
+const SLOW_CONSUMER_TICKS = 2;
 
 // perMessageDeflate：JSON 业务帧（历史分页/消息列表）压缩率约 70-90%，手机流量收益大。
 // 双端 noContextTakeover：不保留压缩上下文，内存占用低且多帧之间无状态串扰；
@@ -216,12 +221,24 @@ wss.on('connection', (ws, req) => {
   }
 });
 
-// 心跳：30s 无 pong 终止。同一计时器负责 host 失联宽限后的清场。
+// 心跳：30s 无 pong 终止。同一计时器负责 host 失联宽限后的清场与慢消费者清场。
 setInterval(() => {
   for (const ws of wss.clients) {
     if (!ws.isAlive) {
       ws.terminate();
       continue;
+    }
+    // 慢消费者：积压持续超限直接 terminate（close 帧也会排在积压后面，对端可能永远收不到）；
+    // 对端按 1006 异常断开走各自统一重连，换一条干净路径。
+    if ((ws.bufferedAmount || 0) > SLOW_CONSUMER_BYTES) {
+      ws.slowTicks = (ws.slowTicks || 0) + 1;
+      if (ws.slowTicks >= SLOW_CONSUMER_TICKS) {
+        console.warn('slow consumer terminated', { ip: ws.ip, buffered: ws.bufferedAmount });
+        ws.terminate();
+        continue;
+      }
+    } else {
+      ws.slowTicks = 0;
     }
     ws.isAlive = false;
     ws.ping();

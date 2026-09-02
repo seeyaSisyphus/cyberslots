@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { Copy, Check, Lightbulb, Play } from 'lucide-react';
@@ -12,6 +12,12 @@ import { haptics } from '../services/haptics';
 import { MdFenceScope } from './mdFence';
 import MdPre from './MdCodeBlock';
 
+
+/** 稳定 pre 渲染器：审批卡刷新时避免 ReactMarkdown 因 inline 组件函数身份变化
+ *  而重建 <pre>，导致代码块横向滚动位置归零。 */
+function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
+  return <MdPre>{children}</MdPre>;
+}
 const KIND_MAIN: Record<string, true> = { allow_once: true, allow_always: true };
 /** ApprovalCard — 审批/提问卡（规格 §5.4） */
 export function ApprovalCard({ card, onDone, showSession = true }: { card: PendingApproval; onDone: () => void; showSession?: boolean }): JSX.Element {
@@ -111,7 +117,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
                     <ReactMarkdown
                       remarkPlugins={[remarkGfm]}
                       components={{
-                        pre: (props) => <MdPre>{props.children}</MdPre>,
+                          pre: StableMdPre,
                         a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
                       }}
                     >

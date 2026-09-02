@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -413,6 +413,13 @@ function CircleCheckIcon({ size, style }: { size: number; style?: React.CSSPrope
   );
 }
 
+/** 稳定的 pre 渲染器：流式更新/渐进前插导致父级重渲染时，ReactMarkdown 的
+ *  inline components 若每次都是新函数，会被 React 当作不同类型而卸载重建 code
+ *  节点，横向滚动位置随之归零。模块级常量保证同一代码块实例在重渲染中存活。 */
+function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
+  return <MdPre>{children}</MdPre>;
+}
+
 
 function Md({ text, onImage }: { text: string; onImage: (src: string) => void }): JSX.Element {
   return (
@@ -421,7 +428,7 @@ function Md({ text, onImage }: { text: string; onImage: (src: string) => void })
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           components={{
-            pre: (props) => <MdPre>{props.children}</MdPre>,
+              pre: StableMdPre,
             a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
             img: (props) => (
               <img

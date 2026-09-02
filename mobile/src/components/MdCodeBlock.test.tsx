@@ -95,6 +95,36 @@ describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
     host.remove();
   });
 
+  it('裸围栏（code 无 className）也要正常渲染，不被空块过滤吞掉', async () => {
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 20 } as unknown as PublicSettings });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    // react-markdown 对裸 ``` 围栏产出的 <code> 没有 className
+    const ascii = '┌ TopRails 上卡 ─┐\n│ QueuePanel     │\n└────────────────┘';
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={`\`\`\`\n${ascii}\n\`\`\``}>
+          <MdPre>
+            <code>{ascii}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    const block = host.querySelector('.md-code-block');
+    expect(block).toBeTruthy();
+    // 语言标签回退为「代码」，正文完整渲染
+    expect(host.textContent).toContain('代码');
+    expect(host.querySelector('pre')?.textContent).toContain('QueuePanel');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('存在未闭合围栏时禁用自动折叠', async () => {
     useRemoteStore.setState({ settings: { codeCollapseThreshold: 5 } as unknown as PublicSettings });
 

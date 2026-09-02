@@ -112,6 +112,9 @@ const MAX_PAYLOAD = 8 * 1024 * 1024;
 const MAX_CLIENTS_PER_HOST = 8;
 const MAX_CONNS_PER_IP = 16;
 const HOST_GONE_GRACE_MS = 5 * 60 * 1000;
+// 慢消费者清场：待发字节连续两拍超阈值（≈30~60s 积压）判定烂连接，terminate 逼对端重连换路径。
+const SLOW_CONSUMER_BYTES = 2 * 1024 * 1024;
+const SLOW_CONSUMER_TICKS = 2;
 
 const PER_MESSAGE_DEFLATE = {
   serverNoContextTakeover: true,
@@ -297,6 +300,16 @@ setInterval(() => {
     if (!ws.isAlive) {
       ws.terminate();
       continue;
+    }
+    if ((ws.bufferedAmount || 0) > SLOW_CONSUMER_BYTES) {
+      ws.slowTicks = (ws.slowTicks || 0) + 1;
+      if (ws.slowTicks >= SLOW_CONSUMER_TICKS) {
+        console.warn('slow consumer terminated', { ip: ws.ip, buffered: ws.bufferedAmount });
+        ws.terminate();
+        continue;
+      }
+    } else {
+      ws.slowTicks = 0;
     }
     ws.isAlive = false;
     ws.ping();
