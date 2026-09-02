@@ -28,7 +28,9 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
+import RacePitWall from './RacePitWall';
 import RaceStatsCard from './RaceStatsCard';
+import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
 import { useEscClose } from '../../hooks/useEscClose';
 
@@ -109,6 +111,13 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
     if (race && viewStage === race.stage) setViewStage(null);
   }, [race, viewStage]);
 
+  // 态势条选手芯片 → 放大对应泳道。只在竞速阶段可用；阶段切换/回看
+  // 后自动收起，避免 overlay 落在已不存在的双泳道上。
+  const [zoomRacer, setZoomRacer] = useState<RacerRole | null>(null);
+  useEffect(() => {
+    if (race && race.stage !== 'planning' && race.stage !== 'rebuttal') setZoomRacer(null);
+  }, [race, race?.stage]);
+
   if (!race) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-[13px] text-ink-faint">
@@ -159,7 +168,11 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
       <RaceCircuit stage={stage} repairRound={race.repairRound} viewing={shown} onPick={setViewStage} />
 
-      {reviewing && (
+        {/* 全员态势条：当前/回看阶段相关角色的 frosted chips（只读缩略）。
+            live=false 时（回看已结束环节）不显示运行脉冲，不抢后台执行语义。 */}
+        <RacePitWall race={race} stage={shown} live={!reviewing} onFocusRacer={racing && !reviewing ? setZoomRacer : undefined} />
+
+        {reviewing && (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-line bg-bg-input px-3 py-2 text-[12px]">
           <span className="flex-1 text-ink-soft">
             {t('raceReviewingBanner', { stage: t(raceStageKey(shown)) })}
@@ -241,7 +254,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           <ReviewStageView race={race} stage={shown} />
         ) : (
           <>
-            {racing && <DualLanes race={race} running fill />}
+            {racing && <DualLanes race={race} running fill zoomRole={zoomRacer} onZoomRole={setZoomRacer} />}
 
             {stage === 'judging' && (
               <>
@@ -271,9 +284,20 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
  *  产物已落盘；已停止的选手就地 ↻ 单独重试（不等其它选手）；
  *  三人以上在场时可 ✂ 剔除。被剔选手不占泳道（不展示残留卡），
  *  会话与产物仍持久化保留。 */
-function DualLanes({ race, running, fill = false }: { race: RaceGroup; running: boolean; fill?: boolean }): JSX.Element {
+function DualLanes({
+  race,
+  running,
+  fill = false,
+  zoomRole,
+  onZoomRole,
+}: {
+  race: RaceGroup;
+  running: boolean;
+  fill?: boolean;
+  zoomRole: RacerRole | null;
+  onZoomRole: (role: RacerRole | null) => void;
+}): JSX.Element {
   const t = useT();
-  const [zoomIdx, setZoomIdx] = useState<number | null>(null);
   const retryRacer = useRaceStore((s) => s.retryRacer);
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
   const art = race.artifacts ?? {};
@@ -305,16 +329,16 @@ function DualLanes({ race, running, fill = false }: { race: RaceGroup; running: 
               onStop={id ? () => void useChatStore.getState().cancelSession(id) : undefined}
               onRetry={() => void retryRacer(r)}
               onEliminate={canEliminate ? () => void eliminateRacer(r) : undefined}
-              onZoom={() => setZoomIdx(i)}
+              onZoom={() => onZoomRole(r)}
             />
-            {zoomIdx === i && (
+            {zoomRole === r && (
               <LaneZoom
                 title={t(raceRoleKey(r))}
                 subtitle={roleSubtitle(t, race, r)}
                 sessionId={id}
                 tone={toneOf(r)}
                 running={running}
-                onClose={() => setZoomIdx(null)}
+                onClose={() => onZoomRole(null)}
               />
             )}
           </div>
@@ -371,7 +395,8 @@ function AuditElapsed({ since }: { since: number }): JSX.Element {
   return <span className="ml-auto font-mono text-[10.5px] font-normal tabular-nums text-ink-faint">{text}</span>;
 }
 
-/** 泳道放大弹层：ArtifactZoom 同款遮罩壳，body 复用 RaceLane 实时流。
+/** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
+ *  「直播」复用 RaceLane 实时流，「轨迹」复用 RaceTrajectory 事件时间线。
  *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
 function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClose }: {
   title: string;
@@ -381,6 +406,12 @@ function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClo
   running: boolean;
   onClose: () => void;
 }): JSX.Element {
+  const t = useT();
+  const [tab, setTab] = useState<'live' | 'trajectory'>('live');
+  // 弹层复用到不同角色时回到「直播」；同一个 session 内用户可自由切页签。
+  useEffect(() => {
+    setTab('live');
+  }, [sessionId]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onClose();
@@ -394,10 +425,26 @@ function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClo
         onClick={(e) => e.stopPropagation()}
         className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
       >
-        <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-3">
+        <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
+          <div className="flex shrink-0 items-center gap-0.5 rounded-lg border border-line bg-bg-input p-0.5">
+            <button
+              type="button"
+              onClick={() => setTab('live')}
+              className={`rounded-md px-2.5 py-1 text-[12px] transition ${tab === 'live' ? 'bg-bg-active font-medium text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+            >
+              {t('raceTrajLive')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('trajectory')}
+              className={`rounded-md px-2.5 py-1 text-[12px] transition ${tab === 'trajectory' ? 'bg-bg-active font-medium text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+            >
+              {t('raceTrajTimeline')}
+            </button>
+          </div>
           <button
-            title="关闭"
+            title={t('raceZoomClose')}
             onClick={onClose}
             className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
@@ -405,7 +452,11 @@ function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClo
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-hidden px-4 py-3">
-          <RaceLane title={title} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
+          {tab === 'live' ? (
+            <RaceLane title={title} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
+          ) : (
+            <RaceTrajectory sessionId={sessionId} />
+          )}
         </div>
       </div>
     </div>

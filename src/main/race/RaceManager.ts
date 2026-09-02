@@ -27,6 +27,8 @@ import { inlineOmpLocalArtifacts } from './engineArtifacts';
 
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
+  /** 远程手机端事件出口（index.ts 装配；缺省仅桌面渲染层收事件）。 */
+  private remoteEmitter: ((raceId: string, event: RaceEvent) => void) | undefined;
   private readonly orchestrator: RaceOrchestrator;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
   private readonly preCheckedRaces = new Set<string>();
@@ -45,6 +47,11 @@ export class RaceManager implements RaceSessionHost {
   /** Renderer webContents that receives race events. */
   attach(target: WebContents): void {
     this.target = target;
+  }
+
+  /** 装配远程推送出口：每个 race event 同时广播到手机端。 */
+  setRemoteEmitter(emitter: (raceId: string, event: RaceEvent) => void): void {
+    this.remoteEmitter = emitter;
   }
 
   // ---------------------------------------------------- public API (IPC)
@@ -320,6 +327,7 @@ export class RaceManager implements RaceSessionHost {
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.raceEvent, envelope);
     }
+    this.remoteEmitter?.(raceId, event);
   }
 
   persist(groups: RaceGroup[]): void {

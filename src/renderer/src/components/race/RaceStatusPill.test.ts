@@ -1,0 +1,170 @@
+// @vitest-environment jsdom
+/**
+ * RaceStatusPill 纯函数测试：
+ * - 归属过滤（宿主会话 / 角色会话）、done/config 跳过、updatedAt 排序
+ * - 色调/标题/操作键优先级：error > interrupted > 待决策/待定稿 > running
+ * - 成员 chip 状态：运行 / 冲线 / 等待 / 停止
+ * - 活动行：当前阶段角色中取最新一条非 turn_end 消息
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { RaceGroup, RaceRole } from '@shared/race';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
+
+import {
+  activeComposerRace,
+  pillActionKeyForRace,
+  pillActivityForRace,
+  pillMemberStatus,
+  pillShortActionKeyForRace,
+  pillTitleKeyForRace,
+  pillToneForRace,
+  racesForComposer,
+} from './RaceStatusPill';
+
+function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
+  return {
+    id: 'r1',
+    prompt: 'build a thing',
+    cwd: 'C:/work',
+    roles: {
+      racerA: { engine: 'codex', modelId: 'gpt-5' },
+      racerB: { engine: 'kimi', modelId: 'k3' },
+      judge: { engine: 'codex', modelId: 'gpt-5' },
+      builder: { engine: 'codex', modelId: 'gpt-5' },
+      auditor: { engine: 'omp', modelId: 'deepseek' },
+    },
+    stage: 'planning',
+    sessions: { racerA: 'sA', racerB: 'sB' },
+    finalPlanVersion: 0,
+    annotations: [],
+    repairRound: 0,
+    maxRepairRounds: 3,
+    createdAt: 1,
+    updatedAt: 2,
+    ...overrides,
+  };
+}
+
+function makeMeta(status: SessionMeta['status']): SessionMeta {
+  return {
+    id: 'sA',
+    engine: 'codex',
+    title: 'A',
+    cwd: 'C:/work',
+    chatMode: 'work',
+    modelId: 'gpt-5',
+    permissionMode: 'default',
+    planMode: true,
+    status,
+    createdAt: 1,
+    updatedAt: 1,
+    pinned: false,
+  };
+}
+
+function msg(overrides: Partial<UnifiedMessage>): UnifiedMessage {
+  return overrides as UnifiedMessage;
+}
+
+describe('RaceStatusPill · 归属过滤', () => {
+  it('宿主会话与任一角色会话都归属对应会话，按 updatedAt 降序', () => {
+    const a = makeRace({ id: 'a', parentSessionId: 'host', updatedAt: 3 });
+    const b = makeRace({ id: 'b', sessions: { racerA: 'role-session' }, updatedAt: 9 });
+    expect(racesForComposer([a, b], 'host').map((r) => r.id)).toEqual(['a']);
+    expect(racesForComposer([a, b], 'role-session').map((r) => r.id)).toEqual(['b']);
+    const newest = makeRace({ id: 'newest', parentSessionId: 'host', updatedAt: 10 });
+    expect(racesForComposer([a, newest], 'host').map((r) => r.id)).toEqual(['newest', 'a']);
+  });
+
+  it('activeComposerRace 跳过 done/config，返回最近未完成赛马', () => {
+    const done = makeRace({ id: 'done', parentSessionId: 'host', stage: 'done', updatedAt: 99 });
+    const config = makeRace({ id: 'config', parentSessionId: 'host', stage: 'config', updatedAt: 88 });
+    const running = makeRace({ id: 'running', parentSessionId: 'host', stage: 'building', updatedAt: 77 });
+    expect(activeComposerRace([done, config, running], 'host')?.id).toBe('running');
+    expect(activeComposerRace([done, config], 'host')).toBeUndefined();
+  });
+});
+
+describe('RaceStatusPill · 色调/标题/操作', () => {
+  it('error 优先级最高', () => {
+    const race = makeRace({ stage: 'planning' });
+    expect(pillToneForRace(race, 'boom')).toBe('error');
+    expect(pillTitleKeyForRace(race, 'boom')).toBe('raceStatusError');
+    expect(pillActionKeyForRace(race, 'error')).toBe('raceStatusActionError');
+  });
+
+  it('interrupted 优先于待决策', () => {
+    const race = makeRace({ stage: 'judging', interrupted: true });
+    expect(pillToneForRace(race, undefined)).toBe('attention');
+    expect(pillTitleKeyForRace(race, undefined)).toBe('raceStatusInterrupted');
+    expect(pillActionKeyForRace(race, 'attention')).toBe('raceStatusActionResume');
+    expect(pillShortActionKeyForRace(race, 'attention')).toBe('raceStatusGoResume');
+  });
+
+  it('judging 未采纳 = 待决策；已有 finalPlan 未交付 = 待定稿', () => {
+    const decision = makeRace({ stage: 'judging' });
+    expect(pillTitleKeyForRace(decision, undefined)).toBe('raceStatusDecision');
+    expect(pillActionKeyForRace(decision, 'attention')).toBe('raceStatusActionDecision');
+    expect(pillShortActionKeyForRace(decision, 'attention')).toBe('raceStatusGoDecision');
+    const finalize = makeRace({ stage: 'judging', finalPlan: '# plan', adopt: { strategy: 'adoptA' } });
+    expect(pillTitleKeyForRace(finalize, undefined)).toBe('raceStatusFinalize');
+    expect(pillActionKeyForRace(finalize, 'attention')).toBe('raceStatusActionFinalize');
+    expect(pillShortActionKeyForRace(finalize, 'attention')).toBe('raceStatusGoFinalize');
+  });
+
+  it('普通运行态', () => {
+    const race = makeRace({ stage: 'rebuttal' });
+    expect(pillToneForRace(race, undefined)).toBe('running');
+    expect(pillTitleKeyForRace(race, undefined)).toBe('raceStatusRunning');
+    expect(pillActionKeyForRace(race, 'running')).toBe('raceStatusActionOpen');
+    expect(pillShortActionKeyForRace(race, 'running')).toBeUndefined();
+  });
+});
+
+describe('RaceStatusPill · pillMemberStatus', () => {
+  it('产物已落盘 = finished；无会话 = waiting；运行态 = running；idle 无产物 = stopped', () => {
+    const running = makeRace({ stage: 'planning', artifacts: { planA: '# A' } });
+    expect(pillMemberStatus(running, 'racerA' as RaceRole, makeMeta('running'), 'sA')).toBe('finished');
+
+    const waiting = makeRace({ stage: 'judging', adopt: { strategy: 'adoptA' } });
+    expect(pillMemberStatus(waiting, 'judge', undefined, undefined)).toBe('waiting');
+
+    const active = makeRace({ stage: 'planning' });
+    expect(pillMemberStatus(active, 'racerA', makeMeta('running'), 'sA')).toBe('running');
+    expect(pillMemberStatus(active, 'racerA', makeMeta('idle'), 'sA')).toBe('stopped');
+  });
+
+  it('interrupted 时不显示运行态', () => {
+    const race = makeRace({ stage: 'planning', interrupted: true });
+    expect(pillMemberStatus(race, 'racerA', makeMeta('running'), 'sA')).toBe('stopped');
+  });
+});
+
+describe('RaceStatusPill · pillActivityForRace', () => {
+  it('取当前阶段所有角色中最新一条非 turn_end 消息的活动摘要', () => {
+    const race = makeRace({
+      stage: 'planning',
+      sessions: { racerA: 'sA', racerB: 'sB' },
+    });
+    const ui = {
+      sA: {
+        messages: [
+          msg({ kind: 'text', id: 'a1', turnId: 1, text: 'A 正在读文件', streaming: false, createdAt: 10 }),
+        ],
+      },
+      sB: {
+        messages: [
+          msg({ kind: 'tool_call', id: 'b1', turnId: 1, toolCallId: 'c1', title: 'Bash', toolName: 'glob', toolKind: 'search', status: 'completed', createdAt: 11 }),
+        ],
+      },
+    } as Record<string, { messages?: UnifiedMessage[] } | undefined>;
+    expect(pillActivityForRace(race, ['racerA', 'racerB'] as RaceRole[], ui)).toBe('⚙ glob');
+  });
+
+  it('无消息返回 null', () => {
+    const race = makeRace({ stage: 'planning', sessions: {} });
+    expect(pillActivityForRace(race, ['racerA', 'racerB'] as RaceRole[], {})).toBeNull();
+  });
+});
