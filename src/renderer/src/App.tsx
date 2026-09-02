@@ -32,6 +32,7 @@ import SettingEffectToast from './components/SettingEffectToast';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
+import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
 
 /** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
 function useResolvedMode(mode: ThemeMode): ResolvedMode {
@@ -90,6 +91,7 @@ export default function App(): JSX.Element {
   });
   const themeMode = useChatStore((s) => s.settings?.themeMode);
   const mode = useResolvedMode(themeMode ?? 'light');
+  const motionPack = useChatStore((s) => s.settings?.motionPack);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useChatStore((s) => s.toggleSidebar);
   const [peek, setPeek] = useState(false);
@@ -109,7 +111,7 @@ export default function App(): JSX.Element {
       if (cancelled || dismissed) return;
       dismissed = true;
       setBootPhase('leaving');
-      fadeTimer = setTimeout(() => setBootPhase('done'), 280);
+      fadeTimer = setTimeout(() => setBootPhase('done'), resolveMotionMs(MOTION_OVERLAY, 280));
       // 首启引导判定（04-48）：此刻 settings/sessions 已随 init 就绪（init
       // 失败时 settings 为 null 由守卫挡住）——「从未完成过引导 && 无任何
       // 历史会话」才弹欢迎层；老用户升级必有会话，天然免打扰。
@@ -198,11 +200,12 @@ export default function App(): JSX.Element {
     void useNotificationStore.getState().init();
   }, []);
 
-  // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层（WorkspaceDialog 等）
-  // 也能继承主题 CSS 变量；未加载完成前走 CSS :root 回退（浅色），不闪烁。
+  // 主题与动效包属性都挂 <html>（而非根 div）：portal 到 body 的弹层
+  // （WorkspaceDialog 等）也能继承 CSS 变量；未加载完成前走 CSS :root 回退。
   useEffect(() => {
     document.documentElement.dataset.mode = mode;
-  }, [mode]);
+    document.documentElement.dataset.motionPack = motionPack ?? 'standard';
+  }, [mode, motionPack]);
 
   // 已解析外观推送主进程 → 原生标题栏/窗口底色同步（含 OS 明暗切换）；
   // 设置未加载完成前不推，避免默认值盖掉建窗时从配置文件读到的正确配色。
@@ -339,7 +342,7 @@ export default function App(): JSX.Element {
       {bootPhase !== 'done' && (
         <div
           aria-hidden={bootPhase === 'leaving'}
-          className={`drag fixed inset-0 z-[100] flex flex-col items-center justify-center gap-4 bg-bg-canvas transition-opacity duration-300 ${
+          className={`drag fixed inset-0 z-[100] flex flex-col items-center justify-center gap-4 bg-bg-canvas transition-opacity duration-[var(--motion-overlay)] ${
             bootPhase === 'leaving' ? 'pointer-events-none opacity-0' : 'opacity-100'
           }`}
         >

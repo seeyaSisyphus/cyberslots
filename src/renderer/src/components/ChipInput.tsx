@@ -313,8 +313,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     insertFileChip: (name, path, dir, silent) => {
       const el = elRef.current;
       if (!el || disabled) return;
-      // 同路径只插一个（附件列表按路径去重，避免发送重复引用）。
-      if (Array.from(el.querySelectorAll<HTMLElement>('[data-filepath]')).some((n) => n.dataset.path === path)) return;
+      // 同路径允许多次插入：一条消息里可在不同位置引用同一文件/文件夹
+      // （行内胶囊按 DOM 全量同步，序列化/切分按标记逐个命中，重复无副作用）。
       insertChipNode(createFileChipElement(name, path, dir), silent);
     },
     /** 整体按 segment 顺序还原。splitChipMarkers 的 text 段里保留了
@@ -514,11 +514,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     }
     const selid = src.dataset.selid;
     const annid = src.dataset.annid;
-    // 与 insertFileChip 同规则：同路径文件胶囊只留一个，重复粘贴退回序列化文本。
-    if (!selid && !annid && elRef.current?.querySelector(`[data-filepath="${CSS.escape(path)}"]`)) {
-      putText(`${name}(${path})`);
-      return;
-    }
+    // 与 insertFileChip 同规则：同路径文件胶囊可重复（一条消息多处引用同一文件）。
     const chip = document.createElement('span');
     chip.dataset.chip = '1';
     chip.dataset.name = name;

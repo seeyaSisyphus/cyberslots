@@ -14,6 +14,9 @@ import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from 
 import { BrandHero, BrandSpinner } from './brand';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
+// 方案B：Projects/Workspaces 独立限高，超出后用内部滚动，避免把顶部引擎选择器顶出视口。
+const PROJECTS_MAX_HEIGHT = 148;
+const WORKSPACES_MAX_HEIGHT = 252;
 
 /** Derive unique project directories from sessions (same logic as sidebar groupSessions). */
 function useProjects(): Array<{ cwd: string; name: string }> {
@@ -178,7 +181,10 @@ export default function NewSessionView(): JSX.Element {
           {projects.length > 0 && (
             <div className="flex flex-col gap-1.5">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{t('projects')}</div>
-              <div className="grid grid-cols-4 gap-1.5">
+              <div
+                className="scroll-quiet grid grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
+                style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
+              >
                 {projects.map((p) => (
                   <button
                     key={p.cwd}
@@ -196,20 +202,25 @@ export default function NewSessionView(): JSX.Element {
           {workspaces.length > 0 && (
             <div className="flex flex-col gap-1.5">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Workspaces</div>
-              {workspaces.map((w) => (
-                <button
-                  key={w.id}
-                  disabled={creating}
-                  title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
-                  onClick={() => void start('', w.id)}
-                  className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50"
-                >
-                  <FolderGit2 size={14} className="shrink-0 text-accent" />
-                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
-                  {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
-                  <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
-                </button>
-              ))}
+              <div
+                className="scroll-quiet flex flex-col gap-1.5 overflow-y-auto overscroll-contain pr-1"
+                style={{ maxHeight: WORKSPACES_MAX_HEIGHT }}
+              >
+                {workspaces.map((w) => (
+                  <button
+                    key={w.id}
+                    disabled={creating}
+                    title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
+                    onClick={() => void start('', w.id)}
+                    className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50"
+                  >
+                    <FolderGit2 size={14} className="shrink-0 text-accent" />
+                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                    {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
+                    <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
+                  </button>
+                ))}
+              </div>
             </div>
           )}
         </div>

@@ -43,7 +43,7 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
-import { useT, type MsgKey } from '../i18n';
+import { useT, type MsgKey, raceStageKey } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -55,6 +55,7 @@ import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
 import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
+import RaceStatusPill, { racesForComposer } from './race/RaceStatusPill';
 import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
@@ -985,6 +986,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           }}
           className="relative rounded-2xl border border-line bg-bg-input shadow-sm"
         >
+            {/* 赛马状态浮层：绝对定位在输入卡上缘之外，不改变输入框位置 */}
+            <RaceStatusPill sessionId={sessionId} />
+
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发）*/}
           {atOpen && (
             <AtFileMenu
@@ -1693,12 +1697,19 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   // 归属判定：宿主对话本身，或身处该赛马的某个角色会话内。
-  const mine = Object.values(races)
-    .filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+  // 与 RaceStatusPill 共用 racesForComposer，保证入口与浮层永远同口径。
+  const mine = racesForComposer(Object.values(races), sessionId);
   const unfinished = mine.filter((r) => r.stage !== 'done');
   const doneOnes = mine.filter((r) => r.stage === 'done');
   const running = unfinished.some((r) => !r.interrupted);
+  // 最近一场未完成赛马：tooltip 带上真实阶段，宿主对话里无需进赛马页
+  // 就能知道「跑到哪了」；无未完成赛马时该值为 undefined。
+  const activeUnfinished = unfinished.find((r) => !r.interrupted) ?? unfinished[0];
+  const unfinishedTip = activeUnfinished
+    ? activeUnfinished.interrupted
+      ? t('composerRaceResume')
+      : `${t('composerRaceRunning')} · ${t(raceStageKey(activeUnfinished.stage))}`
+    : t('composerRaceRunning');
   // 图标与 text 着色（currentColor）：进行中=accent 色字、待继续=warn 色字。
   const tint = running
     ? 'bg-accent-soft font-medium text-accent'
@@ -1710,11 +1721,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   return (
     <div className="relative">
       <Tip content={
-          unfinished.length
-            ? (unfinished[0]!.interrupted ? t('composerRaceResume') : t('composerRaceRunning'))
-            : doneOnes.length
-              ? t('composerRaceReview')
-              : t('composerRaceStart')
+          unfinished.length ? unfinishedTip : doneOnes.length ? t('composerRaceReview') : t('composerRaceStart')
         }>
         <button
           onClick={() =>

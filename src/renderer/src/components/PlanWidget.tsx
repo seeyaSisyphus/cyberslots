@@ -10,6 +10,7 @@ import { Check, ChevronRight, X } from 'lucide-react';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
+import { HeightMorph } from './HeightMorph';
 import { planSignature, resolveVisiblePlan } from './planVisibility';
 
 export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.Element | null {
@@ -53,7 +54,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
           <X size={12} />
         </button>
       </div>
-      {open && (
+      <HeightMorph open={open}>
         <ul className="max-h-44 space-y-1 overflow-y-auto px-3 pb-2 pt-0.5">
           {plan.entries.map((e, i) => (
             <li key={i} className="flex items-start gap-2 text-ui transition hover:bg-bg-hover">
@@ -69,7 +70,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
                   )
                 ) : (
                   <span className="block h-3 w-3 rounded-full border border-ink-faint/50" />
-                )}
+                  )}
               </span>
               <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? (running ? 'font-medium text-ink' : 'text-ink') : 'text-ink'}>
                 {e.content}
@@ -77,7 +78,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
             </li>
           ))}
         </ul>
-      )}
+        </HeightMorph>
     </div>
   );
 }

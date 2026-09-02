@@ -120,4 +120,29 @@ describe('ChipInput.setSegments', () => {
 
     act(() => h.root.unmount());
   });
+
+  it('同路径文件胶囊可重复插入：一条消息多处引用同一文件', async () => {
+    const h = mount();
+    await act(async () => {});
+
+    act(() => {
+      h.ref.current?.insertFileChip('foo.ts', FILE_PATH);
+    });
+    act(() => {
+      h.ref.current?.insertFileChip('foo.ts', FILE_PATH);
+    });
+
+    const el = h.container.querySelector<HTMLElement>('[data-composer-input]')!;
+    const chips = el.querySelectorAll<HTMLElement>(`[data-filepath]`);
+    expect(chips.length).toBe(2);
+    expect(h.onFileChipsChange).toHaveBeenLastCalledWith([
+      { name: 'foo.ts', path: FILE_PATH, dir: false },
+      { name: 'foo.ts', path: FILE_PATH, dir: false },
+    ]);
+    expect(h.ref.current?.getSerializedText().replace(/\u00A0/g, ' ').trim()).toBe(
+      `foo.ts(${FILE_PATH}) foo.ts(${FILE_PATH})`,
+    );
+
+    act(() => h.root.unmount());
+  });
 });
