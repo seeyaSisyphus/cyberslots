@@ -353,7 +353,8 @@ export function registerIpc(
   // 单条回答费用：渲染层传 turn_end 快照批量计算（同费率表/归一/错峰口径）。
   handle(IPC.turnUsageCosts, (_e, sessionId: string, turns: TurnUsageCostRequest[]) => sessions.turnUsageCosts(sessionId, turns));
   // 供应商套餐余量/余额 — key 只在主进程使用，结果不含任何密钥。
-  handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force));
+  // dshEnabled 决定 deepseek 余额是否追加 dsh 凭据链探测（dshCredential.ts）。
+  handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force, { dshEnabled: !!settings.get().dshEnabled }));
   // 当前生效费率表（含来源标记）— 设置页费率管理展示。
   handle(IPC.pricingTable, () => effectivePricingTable());
   // CLI 配置只读快照 — key 从不跨进 renderer（只有 hasKey 标记）。
