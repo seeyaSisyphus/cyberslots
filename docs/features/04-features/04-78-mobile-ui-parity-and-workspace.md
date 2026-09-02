@@ -99,6 +99,18 @@
   - 支持外层无 git 仓库的多子项目/嵌套 git 仓库自动发现（主进程 `findNestedRepos` 3 层有界扫描 + 并行合并），子项目内部 `.gitignore` 规则与变更状态完整识别；
   - 维护 `ignoredKeys` 归一化集合，通过自身或祖先路径前缀判定节点是否命中忽略；
   - 命中 ignored 的文件夹图标（Folder/FolderOpen）、文件图标与节点文本统一降级为 `var(--ink-faint)` 置灰，置灰优先级压过 git 状态色；与桌面端 FileTree 体验完全对齐。
+
+### ⑧ 手机端 Markdown 裸围栏代码块渲染收口（2026-09-01，桌面同构）
+
+- **问题背景与根因**：
+  - 用户反馈手机端在查看包含 ASCII 架构/顺序结构图的回答时，结构图代码块完全消失没有渲染出来。
+  - 根因分析：模型产出的 Markdown 围栏代码块如果不带语言标识（即裸 ``` 围栏，如 ASCII 结构图、纯文本等），react-markdown 对此类裸围栏生成的 `<code>` 节点的 props 中 `className` 为 `undefined`。移动端 `mobile/src/components/MdCodeBlock.tsx` 之前在查找子节点时，错误地按 `typeof c.props?.className === 'string'` 进行了过滤，导致裸围栏子节点永远找不到，`rawText` 恒为空字符串，从而触发 `if (!rawText.trim()) return null` 兜底将整个代码块丢弃。
+  - 桌面端已在 2026-08-31 修复了相同问题，移动端移植时遗漏了这一边界。
+- **实现细节**（`mobile/src/components/MdCodeBlock.tsx` / `mobile/src/components/MdCodeBlock.test.tsx`）：
+  - 移除按 className 字符串筛选的限制，统一取首个有效 ReactElement 子节点（`isValidElement(c)`）；
+  - 仅当 `className` 为字符串时再通过正则提取 `language-`，无 className 或裸围栏时语言标签安全回退为「代码」，正文内容完整渲染；
+  - 在 `MdCodeBlock.test.tsx` 补充回归测试：断言无 className 的裸围栏 `<code>` 正常渲染且正文包含对应内容；
+  - 并在 `AGENTS.md` 沉淀移动端第 31 条 Markdown 裸围栏提取规范。
 ---
 
 ## 3. 关键改动文件清单
@@ -120,6 +132,8 @@
 | `src/shared/remote.ts` | 修改 | 共享类型同步补齐上述字段 |
 | `src/main/remote/settingsProjection.ts` | 修改 | `toRemoteMessages` 补 tool_call 明细与 requestId；`toSessionSummary` 补 `workspaceRoots` |
 | `src/main/remote/remoteService.ts` | 修改 | `toSummary` 推送投影补齐 `workspaceRoots` |
+| `mobile/src/components/MdCodeBlock.tsx` | 修改 | 修复裸围栏子节点因无 className 被过滤丢弃的缺陷（与桌面同构） |
+| `mobile/src/components/MdCodeBlock.test.tsx` | 修改 | 补充裸围栏（无 className）代码块正常渲染单测用例 |
 
 ---
 
@@ -128,3 +142,4 @@
 - **手机端编译构建**：`cd mobile && npm run build`（tsc + vite）通过，零警告/零类型错误。
 - **桌面端双配置类型检查**：`npm run typecheck`（`typecheck:node` + `typecheck:web`）双配置通过，零错误。
 - **数据流一致性**：`session.list`、`session.updated` 推送、`session.getMeta` 三通道 `workspaceRoots` 投影字段完全对齐。
+- **移动端代码块回归测试**：`npx vitest run mobile/src/components/MdCodeBlock.test.tsx` 5/5 全部 PASS。
