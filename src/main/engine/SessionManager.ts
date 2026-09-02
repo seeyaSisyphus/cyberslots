@@ -1233,7 +1233,9 @@ export class SessionManager {
       }
       const decision = classifyTurnError(err.source, err.message, quota);
       if (pending) {
-        // 与重试链无关的并发错误回合不推进该链（保持原状态）。
+        // waiting 阶段重试尚未派发，任何错误回合都与本链无关（引擎自发/后台
+        // 回合），不推进该链；running 阶段只认本链认领过的回合。
+        if (pending.phase === 'waiting') return;
         if (pending.activeTurnId !== undefined && pending.activeTurnId !== event.turnId) return;
         this.retryAttemptFailed(sessionId, err, decision.retryable);
       } else if (decision.retryable && event.backgroundPending !== true) {
@@ -1242,6 +1244,9 @@ export class SessionManager {
       return;
     }
     if (!pending) return;
+    // waiting 阶段重试尚未派发：到来的回合（引擎自发/后台）与本链无关，
+    // 既不判 recovered 也不判 user-cancel，保持原状态等定时器点火。
+    if (pending.phase === 'waiting') return;
     // 重试回合尚未真正 turn.started（dispatch 即失败的异常路径）时也接受收尾。
     if (pending.activeTurnId !== undefined && pending.activeTurnId !== event.turnId) return;
     if (event.stopReason === 'end_turn' || event.stopReason === 'background') {

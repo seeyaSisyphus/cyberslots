@@ -47,6 +47,7 @@ import SearchPanel from './SearchPanel';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEdgeFade } from '../hooks/useEdgeFade';
+import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { rlog } from '../log/logger';
 import { Tip } from './Tip';
@@ -55,7 +56,8 @@ import { EdgeFade } from './FadeScroll';
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
 const GROUP_VISIBLE_LIMIT = 10;
-/** 搜索面板 ↔ 会话列表 入场/离场动画时长（ms），与 CSS pane-in/pane-out 同步。 */
+/** 搜索面板 ↔ 会话列表 入场/离场动画时长兜底（ms）— 实际以 CSS --motion-pane 为准，
+ *  动效包覆盖 token 时 JS 卸载计时器保持同拍。 */
 const SWAP_MS = 200;
 
 
@@ -164,7 +166,8 @@ function usePaneSwap(showSearch: boolean): { panel: 'search' | 'nav'; leaving: '
     setLeaving(panel);
     setPanel(target);
     if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setLeaving(null), SWAP_MS);
+    // 切换发生的那一刻读 CSS token：动效包变更后无需等本组件重渲染即可同拍。
+    timer.current = setTimeout(() => setLeaving(null), resolveMotionMs(MOTION_PANE, SWAP_MS));
   }, [showSearch, panel]);
   useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
   return { panel, leaving };

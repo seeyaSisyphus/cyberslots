@@ -50,6 +50,7 @@ import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebu
 import type { UndoPreview } from '@shared/ipc';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
+import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
 import { isAnnotationSelection } from '../selections';
 import type { ChatSelection } from '@shared/types';
@@ -1117,8 +1118,8 @@ export function fmtDuration(ms: number): string {
 
 /** 可折叠容器 — 高度用 grid-rows 0fr↔1fr 过渡（无需测量内容高度），
  *  避免完成态自动收起时整块内容一帧内消失导致页面跳变；配合滚动区
- *  的 ResizeObserver 贴底，收起表现为平滑合拢。关闭动画跑完后再卸载
- *  children，长会话不积压隐藏 DOM。 */
+ *  的 ResizeObserver 贴底，收起表现为平滑合拢。时长读 --motion-pane，
+ *  动效包换肤时 CSS 与 JS 卸载计时器同拍。 */
 export function Collapsible({ open, children }: { open: boolean; children: ReactNode }): JSX.Element | null {
   const [mounted, setMounted] = useState(open);
   useEffect(() => {
@@ -1126,14 +1127,15 @@ export function Collapsible({ open, children }: { open: boolean; children: React
       setMounted(true);
       return;
     }
-    const id = setTimeout(() => setMounted(false), 240);
+    const ms = resolveMotionMs(MOTION_PANE, 200);
+    const id = setTimeout(() => setMounted(false), ms + 40);
     return () => clearTimeout(id);
   }, [open]);
   if (!open && !mounted) return null;
   return (
     <div
-      className="grid transition-[grid-template-rows] duration-200 ease-out"
-      style={{ gridTemplateRows: open && mounted ? '1fr' : '0fr' }}
+      className="grid transition-[grid-template-rows] ease-out"
+      style={{ gridTemplateRows: open && mounted ? '1fr' : '0fr', transitionDuration: 'var(--motion-pane)' }}
     >
       <div className="min-h-0 overflow-hidden">{mounted ? children : null}</div>
     </div>

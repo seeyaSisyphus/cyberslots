@@ -404,7 +404,21 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
   }, []);
   // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
   // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
-  const [openThink, setOpenThink] = useState<string | null>(null);
+  // 桌面端默认：流式思考自动展开；用户点击可覆盖默认态；流式结束且无用户
+  // 操作时自动收起（与独立 ThinkingBlock 行为对齐）。
+  const [userChoice, setUserChoice] = useState<{ id: string; open: boolean } | null>(null);
+  const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
+  const openThink = userChoice ? (userChoice.open ? userChoice.id : null) : autoOpenId;
+  const toggleThink = (id: string): void => {
+    if (userChoice && userChoice.id === id) {
+      setUserChoice({ id, open: !userChoice.open });
+    } else if (openThink === id) {
+      // 当前是自动展开或已由用户展开，再次点击收起。
+      setUserChoice({ id, open: false });
+    } else {
+      setUserChoice({ id, open: true });
+    }
+  };
   const steps = entries.filter((e) => e.kind === 'tool_call').length;
   const tail = entries.slice(-8);
   const openInTail = !!openThink && tail.some((e) => e.id === openThink && e.kind === 'thinking');
@@ -448,7 +462,7 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
               <CompactRow
                 entry={e}
                 expanded={openThink === e.id}
-                onToggle={() => setOpenThink((prev) => (prev === e.id ? null : e.id))}
+                onToggle={() => toggleThink(e.id)}
               />
               {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
               {openThink === e.id && e.kind === 'thinking' && <ThinkingReveal text={e.text} streaming={e.streaming} />}

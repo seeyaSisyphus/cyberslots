@@ -3826,6 +3826,13 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
   return out;
 }
 
+/** 错误回合的未读抑制判定（turn.ended 分支用）：仅当确实存在进行中的
+ *  重试链（waiting/running）才抑制未读角标；无条目（不可重试的终态错误、
+ *  重试被禁用）与 exhausted 都照常点亮，与主进程 turnRetries.has 口径一致。 */
+export function turnErrorRetryInFlight(stopReason: string, retry: TurnRetryViewState | undefined): boolean {
+  return stopReason === 'error' && !!retry && retry.phase !== 'exhausted';
+}
+
 function patchTurnErrorRetry(
   set: SetFn,
   get: GetFn,
@@ -4322,8 +4329,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       const active = get().activeSessionId === sessionId;
       if (active) void window.cyberslots.sessionMarkRead(sessionId);
       // 错误回合仍在自动重试中（waiting/running）不点亮未读图标；
-      // 重试耗尽后仍按普通错误回合点亮，提醒用户处理。
-      const retryInFlight = event.stopReason === 'error' && get().turnRetry[sessionId]?.phase !== 'exhausted';
+      // 重试耗尽或不可重试的终态错误（无重试条目）照常点亮，提醒用户处理。
+      const retryInFlight = turnErrorRetryInFlight(event.stopReason, get().turnRetry[sessionId]);
       const unread = retryInFlight ? false : !active;
       // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不沿
       // 祖先链冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
