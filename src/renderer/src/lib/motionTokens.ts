@@ -8,14 +8,26 @@
 export const MOTION_MENU = 'menu' as const;
 export const MOTION_OVERLAY = 'overlay' as const;
 export const MOTION_MODAL = 'modal' as const;
+export const MOTION_PANE = 'pane' as const;
+export const MOTION_HEIGHT = 'height' as const;
+export const MOTION_HEIGHT_MAX = 'height-max' as const;
 
-export type MotionToken = typeof MOTION_MENU | typeof MOTION_OVERLAY | typeof MOTION_MODAL;
+export type MotionToken =
+  | typeof MOTION_MENU
+  | typeof MOTION_OVERLAY
+  | typeof MOTION_MODAL
+  | typeof MOTION_PANE
+  | typeof MOTION_HEIGHT
+  | typeof MOTION_HEIGHT_MAX;
 export type MotionDuration = number | MotionToken;
 
 const TOKEN_VARS: Record<MotionToken, string> = {
   [MOTION_MENU]: '--motion-menu',
   [MOTION_OVERLAY]: '--motion-overlay',
   [MOTION_MODAL]: '--motion-modal',
+  [MOTION_PANE]: '--motion-pane',
+  [MOTION_HEIGHT]: '--motion-height',
+  [MOTION_HEIGHT_MAX]: '--motion-height-max',
 };
 
 function readCssMs(token: MotionToken): number | null {

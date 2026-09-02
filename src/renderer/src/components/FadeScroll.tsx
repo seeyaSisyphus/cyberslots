@@ -18,6 +18,7 @@ const EDGE_CLASS: Record<EdgeFadeAxis, { start: string; end: string }> = {
 const FROM_CLASS = {
   canvas: 'from-bg-canvas',
   panel: 'from-bg-panel',
+  main: 'from-bg',
 } as const;
 
 /**

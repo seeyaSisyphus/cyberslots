@@ -9,7 +9,7 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
 import { defaultSTTSettings, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
@@ -480,6 +480,7 @@ function sanitizeSTTSettings(raw: unknown): STTSettings {
 
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
+  motionPack: 'standard',
   language: 'zh',
   closeBehavior: 'tray',
   defaultPermissionMode: 'default',
@@ -595,6 +596,11 @@ const DEFAULTS: AppSettings = {
   treeMiniWidth: 240,
   stt: defaultSTTSettings(),
 };
+
+/** 动效包消毒：只接受四个已知 profile，非法/缺失回退 standard。 */
+function sanitizeMotionPack(raw: unknown): MotionPack {
+  return raw === 'snappy' || raw === 'calm' || raw === 'off' || raw === 'standard' ? raw : DEFAULTS.motionPack ?? 'standard';
+}
 
 /** 0–100 百分比取整消毒；非数值返回 undefined，由调用侧决定回退。 */
 function pct(v: unknown): number | undefined {
@@ -720,6 +726,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
   };
   return {
     themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
+    motionPack: sanitizeMotionPack(s.motionPack),
     language: s.language ?? DEFAULTS.language,
     closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
     // 旧值 'plan'（单枚举时代）归一为 default —— plan 已拆为会话级独立开关。
@@ -873,6 +880,7 @@ export class SettingsStore {
     // 注册表字段走与 migrate 同一套逐条校验（set 通道同样可能收到非法条目）。
     const clean: Partial<AppSettings> = { ...patch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
+    if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
       if (patch.subagentRoles !== undefined) clean.subagentRoles = sanitizeSubagentRoles(patch.subagentRoles);
       if (patch.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(patch.kimiSubagentModel);

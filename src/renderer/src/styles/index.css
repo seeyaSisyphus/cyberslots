@@ -49,6 +49,10 @@
   --motion-tab: 160ms;
   --motion-tip: 100ms;
   --motion-chip: 180ms;
+  /* HeightMorph 自适应高度过渡：base 时长 + 最大封顶；实际时长随高度差
+     linear 增长（delta/6 封顶），高度变化大时略慢、小时干脆。 */
+  --motion-height: 240ms;
+  --motion-height-max: 480ms;
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   /* 品牌 Hero 渐变三档 + 星芒色（brand.tsx BrandHero 经 var() 取用）：浅色版深金 */
   --brand-hi: #c99d3f;
@@ -1145,6 +1149,204 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
+/* ============ 赛马态势条（RacePitWall） ============
+   电路 HUD 下方一行 frosted 角色芯片：阶段级缩略视图。
+   只用既有 token + color-mix，不新增品牌色；运行态呼吸点与
+   RaceLane 的状态语义（进行中/已冲线/已停止/等待）同源。 */
+.race-pit-wall {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 24px 0;
+}
+
+.race-pit-chips {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  overflow-x: auto;
+  padding-bottom: 2px;
+  scrollbar-width: none;
+}
+
+.race-pit-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.race-pit-chip {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 3px;
+  width: 190px;
+  padding: 6px 9px 7px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg-panel) 84%, transparent);
+  backdrop-filter: blur(6px) saturate(1.08);
+  -webkit-backdrop-filter: blur(6px) saturate(1.08);
+  text-align: left;
+  transition:
+    border-color var(--motion-chip) ease,
+    background var(--motion-chip) ease;
+}
+
+.race-pit-chip--focusable {
+  cursor: pointer;
+}
+
+.race-pit-chip--focusable:hover {
+  border-color: var(--ink-soft);
+  background: color-mix(in srgb, var(--bg-panel) 96%, transparent);
+}
+
+.race-pit-chip--running {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 88%, var(--accent) 5%);
+}
+
+.race-pit-dot {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 9999px;
+  background: var(--ink-faint);
+}
+
+.race-pit-dot--running {
+  background: var(--accent);
+  animation: race-pit-pulse 1.2s ease-in-out infinite;
+}
+
+.race-pit-dot--finished,
+.race-pit-dot--done {
+  background: var(--accent);
+}
+
+.race-pit-dot--stopped {
+  background: var(--warn);
+}
+
+.race-pit-dot--error {
+  background: var(--err);
+}
+
+.race-pit-dot--waiting {
+  background: var(--line);
+}
+
+@keyframes race-pit-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.race-pit-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--bg-input);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.race-pit-activity {
+  min-height: 13px;
+  overflow: hidden;
+  color: var(--ink-faint);
+  font-size: 10.5px;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.race-pit-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============ RaceStatusPill — 输入卡上方的绝对定位赛马浮层 ============
+   定位在输入卡的 containing block 上缘之外：不参与文档流，出现/展开
+   均不改变输入框位置。只覆盖上方消息区，磨砂半透明保持可读。 */
+.race-status-pill {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 5px 6px 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-panel) 84%, transparent);
+  backdrop-filter: blur(6px) saturate(1.08);
+  -webkit-backdrop-filter: blur(6px) saturate(1.08);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.16);
+  animation: race-status-pill-in var(--motion-chip) ease-out;
+}
+
+.race-status-pill--attention {
+  border-color: color-mix(in srgb, var(--warn) 55%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 86%, var(--warn) 6%);
+}
+
+.race-status-pill--error {
+  border-color: color-mix(in srgb, var(--err) 55%, transparent);
+  background: color-mix(in srgb, var(--bg-panel) 86%, var(--err) 6%);
+}
+
+@keyframes race-status-pill-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* 成员网格弹层：从 pill 上缘向上展开（inline style 定位），
+   body 走 pop-in / pop-out 与现有 Dropdown 同拍。 */
+.race-status-menu {
+  display: flex;
+  flex-direction: column;
+  width: min(420px, calc(100vw - 24px));
+  max-height: 340px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-panel) 84%, transparent);
+  backdrop-filter: blur(6px) saturate(1.08);
+  -webkit-backdrop-filter: blur(6px) saturate(1.08);
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.22);
+}
+
+.race-status-menu-list {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+
 
 /* 新消息加入等待队列时，行从上方滑入淡入 */
 .queue-row-in {
@@ -1795,6 +1997,21 @@ input[type='number']::-webkit-inner-spin-button {
       inset 0 0 30px 5px color-mix(in srgb, var(--brand-star) 55%, transparent),
       inset 0 0 72px 10px color-mix(in srgb, var(--brand-star) 28%, transparent);
   }
+}
+
+
+
+/* ============ HeightMorph / Reveal（条件块高度过渡）============
+   外层由 JS 测量内层 scrollHeight 后写显式 px 高度并播 transition；
+   结束时回收为 auto/0。这里只给稳定的几何壳：overflow clip + 内层
+   最小高度归零。transition/height 全部内联在组件里写，保证 JS 的
+   时长计算（delta 自适应）与 CSS 同源同拍。 */
+.height-morph {
+  overflow: hidden;
+}
+
+.height-morph-inner {
+  min-height: 0;
 }
 
 

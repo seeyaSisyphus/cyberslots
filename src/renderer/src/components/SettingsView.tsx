@@ -35,6 +35,7 @@ import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
 import { VoiceSection } from './SettingsVoice';
+import FadeScroll from './FadeScroll';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
@@ -82,6 +83,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
     'autoCompactOff', 'contextFallbackMatch', 'contextFallbackTo', 'contextFallbackAdd',
+    'motionPack', 'motionStandard', 'motionSnappy', 'motionCalm', 'motionOff',
   ],
   permissions: [
     'defaultPlanMode', 'defaultPermMode', 'workspaceTrustSection', 'fsGuardSection',
@@ -311,134 +313,157 @@ export default function SettingsView(): JSX.Element | null {
   const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
   const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0;
   const toolsGroupVisible = categoryVisible('tools') || toolMatches.length > 0;
+  /** Enter 跳转目标：按导航视觉顺序取第一个可见分类；子页优先于其分组
+   *  总览页（如搜「Kimi」直接进 Kimi 引擎页），内容区随后自动扫描该页并
+   *  滚到首个命中的具体配置行。 */
+  const firstNavMatch: Category | null =
+    fixedTop[0]?.id ??
+    engineMatches[0] ??
+    (categoryVisible('engines') ? 'engines' : null) ??
+    toolMatches[0]?.id ??
+    (categoryVisible('tools') ? 'tools' : null) ??
+    fixedBottom[0]?.id ??
+    null;
   const anyNavMatch =
     fixedTop.length > 0 ||
     fixedBottom.length > 0 ||
     enginesGroupVisible ||
     toolsGroupVisible;
   const navBtnCls = (active: boolean): string =>
-    `relative mb-0.5 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+    `relative mb-0.5 flex w-full items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${active ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
     }`;
 
   return (
     <div className={`absolute inset-0 z-30 flex bg-bg-canvas ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
-      {/* 分类导航 — 与画布同色融合；overflow-y-auto 应对菜单项超出视口 */}
-      <aside className="relative flex w-56 shrink-0 flex-col overflow-y-auto px-3 pb-3 pt-2.5">
-        {/* 选中项滑动高亮胶囊 — 同新建会话选引擎：跟随导航项平移 */}
-        {navPill && (
-          <div
-            className="pointer-events-none absolute rounded-lg bg-bg-active shadow-sm transition-all duration-300 ease-out"
-            style={{ left: navPill.left, top: navPill.top, width: navPill.width, height: navPill.height }}
-          />
-        )}
-        <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
-          <ArrowLeft size={15} /> {t('back')}
-        </button>
-          {/* 设置搜索 — 按分类标签 + 具体配置项词条过滤导航；内容区按真实
-              DOM 文本命中到具体行。Esc 在输入框内优先清空搜索而不是关设置。 */}
-          <div className="relative mb-3">
-            <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
-            <input
-              value={settingsQuery}
-              onChange={(e) => setSettingsQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key !== 'Escape' || !settingsQuery) return;
-                e.stopPropagation();
-                setSettingsQuery('');
-                (e.target as HTMLInputElement).blur();
-              }}
-              placeholder={t('settingsSearchPlaceholder')}
-              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
-            />
-            {settingsQuery && (
-              <button
-                onClick={() => setSettingsQuery('')}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                <X size={12} />
-              </button>
-            )}
-          </div>
-        {fixedTop.map((c) => (
-          <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
-            {c.icon} {t(c.key)}
+      {/* 分类导航 — 与画布同色融合；固定“返回”和搜索，下面的设置项菜单滚动 */}
+      <aside className="relative flex w-56 shrink-0 flex-col overflow-hidden">
+        <div className="flex shrink-0 flex-col px-3 pt-2.5">
+          <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+            <ArrowLeft size={15} /> {t('back')}
           </button>
-        ))}
-        {/* 引擎分组 — 组标题本身可点 = 引擎总览页（支持哪些引擎/安装态/顺序）；
-            下挂每引擎一个子页，顺序跟随设置 engineOrder。未安装只置灰
-            不禁点 — 页内自带安装指引，全禁用会把指引也锁死。 */}
-        {enginesGroupVisible && (
-        <>
-        <button
-          onClick={() => setCategory('engines')}
-          ref={(el) => { navRefs.current['engines'] = el; }}
-          className={`relative mb-0.5 mt-2 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${category === 'engines' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
-            }`}
-        >
-          <Box size={15} /> {t('settingsEngines')}
-        </button>
-        {engineMatches.map((id) => {
-          const installed = availability?.[id] ?? true;
-          const hasIssue = (compatByEngine?.[id]?.length ?? 0) > 0;
-          return (
-            <Tip content={t('engineNotInstalledHint')} disabled={installed}>
-            <button
-              key={id}
-              ref={(el) => { navRefs.current[id] = el; }}
-              onClick={() => setCategory(id)}
-              // pl-[29px]：aside px-3(12) + 29 = 41px = 组标题「引擎」文字左缘
-              // （px-1(4) + Box 图标 15 + gap-2.5(10)），子项图标与之同线
-              className={`${navBtnCls(category === id)} pl-[29px] ${installed ? '' : 'opacity-55'}`}
-            >
-              <EngineIcon engine={id} size={14} />
-              <span className="min-w-0 flex-1 truncate text-left">{ENGINE_LABELS[id]}</span>
-              {/* 兼容性审计有条目 → 子项小黄点（承接侧栏齿轮黄点的定位链路） */}
-              {hasIssue && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />}
-              {!installed && (
-                <span className="shrink-0 rounded bg-warn/10 px-1 text-[10px] text-warn">{t('engineNotInstalled')}</span>
+            {/* 设置搜索 — 按分类标签 + 具体配置项词条过滤导航；内容区按真实
+                DOM 文本命中到具体行。Esc 在输入框内优先清空搜索而不是关设置。 */}
+            <div className="relative mb-3">
+              <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+              <input
+                value={settingsQuery}
+                onChange={(e) => setSettingsQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    if (!query) return;
+                    const next = firstNavMatch;
+                    if (next) setCategory(next);
+                    return;
+                  }
+                  if (e.key !== 'Escape' || !settingsQuery) return;
+                  e.stopPropagation();
+                  setSettingsQuery('');
+                  (e.target as HTMLInputElement).blur();
+                }}
+                placeholder={t('settingsSearchPlaceholder')}
+                aria-label={t('settingsSearchPlaceholder')}
+                className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
+              />
+              {settingsQuery && (
+                <button
+                  onClick={() => setSettingsQuery('')}
+                  aria-label={t('remove')}
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <X size={12} />
+                </button>
               )}
+            </div>
+          </div>
+        <div className="no-scrollbar relative min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+          {/* 选中项滑动高亮胶囊 — 同新建会话选引擎：跟随导航项平移 */}
+          {navPill && (
+            <div
+              className="pointer-events-none absolute rounded-none bg-bg-active transition-all duration-300 ease-out"
+              style={{ left: 0, top: navPill.top, width: '100%', height: navPill.height }}
+            />
+          )}
+          {fixedTop.map((c) => (
+            <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
+              {c.icon} {t(c.key)}
+            </button>
+          ))}
+          {/* 引擎分组 — 组标题本身可点 = 引擎总览页（支持哪些引擎/安装态/顺序）；
+              下挂每引擎一个子页，顺序跟随设置 engineOrder。未安装只置灰
+              不禁点 — 页内自带安装指引，全禁用会把指引也锁死。 */}
+          {enginesGroupVisible && (
+          <>
+          <button
+            onClick={() => setCategory('engines')}
+            ref={(el) => { navRefs.current['engines'] = el; }}
+            className={`relative mb-0.5 mt-2 flex w-full items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${category === 'engines' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+              }`}
+          >
+            <Box size={15} /> {t('settingsEngines')}
+          </button>
+          {engineMatches.map((id) => {
+            const installed = availability?.[id] ?? true;
+            const hasIssue = (compatByEngine?.[id]?.length ?? 0) > 0;
+            return (
+              <Tip content={t('engineNotInstalledHint')} disabled={installed}>
+              <button
+                key={id}
+                ref={(el) => { navRefs.current[id] = el; }}
+                onClick={() => setCategory(id)}
+                // pl-[29px]：aside px-3(12) + 29 = 41px = 组标题「引擎」文字左缘
+                // （px-1(4) + Box 图标 15 + gap-2.5(10)），子项图标与之同线
+                className={`${navBtnCls(category === id)} pl-[29px] ${installed ? '' : 'opacity-55'}`}
+              >
+                <EngineIcon engine={id} size={14} />
+                <span className="min-w-0 flex-1 truncate text-left">{ENGINE_LABELS[id]}</span>
+                {/* 兼容性审计有条目 → 子项小黄点（承接侧栏齿轮黄点的定位链路） */}
+                {hasIssue && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />}
+                {!installed && (
+                  <span className="shrink-0 rounded bg-warn/10 px-1 text-[10px] text-warn">{t('engineNotInstalled')}</span>
+                )}
+              </button>
+              </Tip>
+            );
+          })}
+          </>
+          )}
+          {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
+          {toolsGroupVisible && (
+          <>
+          <button
+            onClick={() => setCategory('tools')}
+            ref={(el) => { navRefs.current['tools'] = el; }}
+            className={`relative mb-0.5 mt-2 flex w-full items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${category === 'tools' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
+              }`}
+          >
+            <Monitor size={15} /> {t('settingsTools')}
+          </button>
+          {toolMatches.map((c) => (
+            <Tip key={c.id} content={t(c.hintKey)}>
+            <button
+              ref={(el) => { navRefs.current[c.id] = el; }}
+              onClick={() => setCategory(c.id)}
+              // 与引擎子项同线：pl-[29px] = px-1(4) + 组标题图标 15 + gap-2.5(10)
+              className={`${navBtnCls(category === c.id)} pl-[29px]`}
+            >
+              {c.icon}
+              <span className="min-w-0 flex-1 truncate text-left">{t(c.key)}</span>
             </button>
             </Tip>
-          );
-        })}
-        </>
-        )}
-        {/* 工具分组 — 同引擎分组：组标题可点 = 工具总览页（各工具子页索引），下挂每工具一个子页。 */}
-        {toolsGroupVisible && (
-        <>
-        <button
-          onClick={() => setCategory('tools')}
-          ref={(el) => { navRefs.current['tools'] = el; }}
-          className={`relative mb-0.5 mt-2 flex items-center gap-2.5 rounded-lg px-1 py-1.5 text-ui transition ${category === 'tools' ? 'font-medium text-ink' : 'text-ink-soft hover:bg-bg-hover'
-            }`}
-        >
-          <Monitor size={15} /> {t('settingsTools')}
-        </button>
-        {toolMatches.map((c) => (
-          <Tip key={c.id} content={t(c.hintKey)}>
-          <button
-            ref={(el) => { navRefs.current[c.id] = el; }}
-            onClick={() => setCategory(c.id)}
-            // 与引擎子项同线：pl-[29px] = px-1(4) + 组标题图标 15 + gap-2.5(10)
-            className={`${navBtnCls(category === c.id)} pl-[29px]`}
-          >
-            {c.icon}
-            <span className="min-w-0 flex-1 truncate text-left">{t(c.key)}</span>
-          </button>
-          </Tip>
-        ))}
-        </>
-        )}
-        <div className="mt-2" />
-        {fixedBottom.map((c) => (
-          <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
-            {c.icon} {t(c.key)}
-          </button>
-        ))}
-        {!anyNavMatch && (
-          <p className="px-1 py-2 text-[11.5px] leading-5 text-ink-faint">{t('settingsSearchNoNav')}</p>
-        )}
-      </aside>
+          ))}
+          </>
+          )}
+          <div className="mt-2" />
+          {fixedBottom.map((c) => (
+            <button key={c.id} ref={(el) => { navRefs.current[c.id] = el; }} onClick={() => setCategory(c.id)} className={navBtnCls(category === c.id)}>
+              {c.icon} {t(c.key)}
+            </button>
+          ))}
+          {!anyNavMatch && (
+            <p className="px-1 py-2 text-[11.5px] leading-5 text-ink-faint">{t('settingsSearchNoNav')}</p>
+          )}
+          </div>
+        </aside>
 
       {/* 内容区 — 与主界面同款左上大圆角浮层 */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-tl-[20px] bg-bg shadow-sm">
@@ -446,7 +471,7 @@ export default function SettingsView(): JSX.Element | null {
             锚定可能选中展开区下方的元素做补偿（scrollTop 上调），把鼠标点击的
             provider 组头往上推（opencode 卡实测、omp 卡因锚点落点不同无此现象）。
             关掉锚定后展开只向下生长，点击行位置稳定。 */}
-        <div className="flex-1 overflow-y-auto [overflow-anchor:none]">
+        <FadeScroll from="main" className="flex-1" scrollClassName="h-full [overflow-anchor:none]">
           <div className="mx-auto max-w-4xl px-8 py-8">
             <h1 className="mb-6 text-xl font-semibold">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>
@@ -469,7 +494,7 @@ export default function SettingsView(): JSX.Element | null {
             {category === 'about' && <AboutPane />}
             </div>
           </div>
-        </div>
+        </FadeScroll>
       </div>
     </div>
   );
@@ -589,6 +614,19 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           ]}
           onChange={(themeMode) => commit({ themeMode: themeMode as AppSettings['themeMode'] })}
         />
+      </Section>
+      <Section title={t('motionPack')}>
+        <Segmented
+          value={settings.motionPack ?? 'standard'}
+          options={[
+            { id: 'standard', label: t('motionStandard') },
+            { id: 'snappy', label: t('motionSnappy') },
+            { id: 'calm', label: t('motionCalm') },
+            { id: 'off', label: t('motionOff') },
+          ]}
+          onChange={(motionPack) => commit({ motionPack: motionPack as AppSettings['motionPack'] })}
+        />
+        <p className="text-[11px] leading-5 text-ink-faint">{t('motionPackHint')}</p>
       </Section>
       {/* 关闭时行为（Windows 专属）：非 Windows 不渲染，主进程也不生效。 */}
       {navigator.userAgent.includes('Windows') && (
