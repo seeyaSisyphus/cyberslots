@@ -270,6 +270,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 - **大小窗串行衔接**：`fixed z-50` 浮层与 `z-30` 覆盖层同屏时，浮层层级更高会叠在覆盖层之上——浮层收起与覆盖层开启动画必须**串行**（先播完浮层收起再开覆盖层，延迟 = 浮层收起动画时长）；悬浮触发的浮层在「覆盖层已打开、或正等串行开覆盖层的窗口期」内不得弹出（守卫在 show 的延迟回调里查覆盖层 open 状态 + 等待定时器，按同类实现`show()`/`openBig()` 的 `bigTimer` 模式）。
 - **fixed 定位必须 portal 到 body**：主视图根挂 `view-enter` 动画类；虽然该 class 已不再常驻 will-change（见上条），但动画运行中的 transform 仍会暂时让 fixed 后代相对该元素定位，按视口坐标（getBoundingClientRect）定位的浮层会偏移。主视图内任何 `position: fixed` 浮层（下拉、tooltip 等）一律 `createPortal(…, document.body)`（RightDock 下拉、DotMenu、Sidebar 菜单已接入）。
 - **已应用的组件**：SettingsView / UsageView（全屏覆盖层）、ScheduledView / ArchivedView / RaceSetup / RoleTuneDialog（模态弹窗）、Sidebar 四大分组 + WorkspaceGroup / ProjectGroup（折叠展开）、NewSessionView / MissionControl / ChatView / RaceView（主视图淡入）、Composer 全部弹出菜单（pop-in/pop-out）、RightDock tab 条 + 内容面板 + 下拉（tab-in/tab-out/panel-in/pop-in）、用量悬浮小窗（pop-in/pop-out + 大小窗串行）已全部接入。新增同类组件必须遵循。
+- **主视图动态列表独立限高与内部滚动防顶出**：主视图（如 `NewSessionView`）整体居中且主视口 `overflow-clip` 时，内部动态衍生列表（Projects/Workspaces 等）严禁无界平铺；必须抽取常量显式封顶（`maxHeight`）并开启内部静默滚动（`overflow-y-auto overscroll-contain scroll-quiet`），确保顶部引擎选择器等核心入口在任何条目数量下均锁定在可见视窗。
 
 ## 行内混排对齐规范（强制）
 
@@ -322,3 +323,5 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 30. **语音转写直连握手与错误透传规范（强制）**：移动端实时语音识别（STT）严禁在 WebSocket `onopen` 未确认阶段立即推送音频分片，必须等待服务端首帧确认（`code === 0`）后方可开启麦克风推流，防止触发服务端协议违规断连；连接关闭（如 1006 异常断开）时严禁以通用错误覆盖服务端下发的业务错误帧，必须优先透传 `lastServerError` 真实原因；腾讯云 ASR 等 URL 路径含参数的协议必须前置强校验必填参数（如 AppId），杜绝因参数残缺导致握手静默掐断。
 31. **移动端 Markdown 裸围栏代码块解析与节点提取规范（强制）**：在 Markdown 围栏代码块渲染（`MdPre`/`MdCodeBlock`）中，裸 ``` 围栏（不带语言标识）由 react-markdown 产出的 `<code>` 子节点其 `className` 为 `undefined` 而非字符串；查找代码子节点时严禁按 `typeof className === 'string'` 过滤（会导致裸围栏子节点被判空、触发空块过滤而整块消失），必须统一取首个有效 ReactElement 子节点（`isValidElement(c)`），仅当 className 为 string 时再做 `language-` 解析，确保 ASCII 结构图、纯文本与无语言标记代码块完整渲染。
 32. **移动端语音输入光标定位与选区智能替换规范（强制）**：移动端语音识别（STT）结束写回输入框时，严禁无脑追加拼接到文本末尾；必须优先基于用户当前光标位置插入（双重守卫：输入框交互实时记录 + 开始录音瞬间快照），存在选区时精准替换选中文本；纯中文相接严禁插入多余空格防汉字断裂，仅当英文/数字相接时智能补充单空格防单词粘连；写回后必须通过 setSelectionRange 将光标自动同步至插入内容末尾，实现连续无感输入。
+33. **网络延迟卡片极简化与多链路选择抽屉（强制）**：移动端连接指示器（`ConnIndicator`）在已连接（`ready`）状态下严禁堆叠冗余「已连接」文字，仅保留状态圆点与延迟数（`● Nms`）；当可用连接服务器数量 $>1$ 时，首页底栏延迟卡片自动赋予微胶囊按钮交互与微型下拉箭头（`ChevronDown size={11}`），点击通过 `ServerSelectSheet` 悬浮抽屉即时切换网络链路；选择器抽屉严禁堆砌冗余解释说明文字，严格遵循去硬线纯净排版。
+34. **跨端设置重写白名单透传守卫（强制）**：桌面端处理移动端心跳、设备注册或局部配置更新（如 `touchLastSeen` 重写 `settings.remote`）时，严禁使用排他性白名单重建配置对象，所有非受管扩展字段（如 `lanRelayEnabled`、`relayExtraUrls`、主题/语言偏好）必须全量透传保活，防止心跳节流回写时静默抹掉用户在桌面配置的独立开关与地址列表。

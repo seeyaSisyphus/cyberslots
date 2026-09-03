@@ -1,4 +1,4 @@
-本章 109 个功能模块（编号至 4.116）已按模块拆分为独立文件：
+本章 110 个功能模块（编号至 4.117）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -111,4 +111,5 @@
 | 4.114 移动端全量抽屉去硬线与去嵌套框重构 · 等待发送队列与输入框间距紧凑化 · doc/doc-and-commit 共性规范收敛 | [04-114-mobile-borderless-sheets-and-queue-layout-compact.md](04-114-mobile-borderless-sheets-and-queue-layout-compact.md) |
 | 4.115 会话锁定保护与置顶对话跨端对齐（锁定防误归档 · 主进程兜底与 4011 错误码 · 移动端 PinnedGroup 置顶区块 · 跨端 setPinned/setLocked 协议对齐 · 置顶文案统一） | [04-115-session-lock-and-pinned-parity.md](04-115-session-lock-and-pinned-parity.md) |
 | 4.116 子代理任务卡星环公转 Loading 与极简紧凑状态重塑（去 Delegating/Done · 双端星环轨道动效同构 · 彻底移除免审批标 · 宽标题防截断） | [04-116-subagent-card-orbit-loading-and-compact-states.md](04-116-subagent-card-orbit-loading-and-compact-states.md) |
+| 4.117 手机端多服务器选择器抽屉 · 首页延迟卡片交互升级 · 已连接状态文案极净化（候选链路即时切换 · ConnIndicator 多服务器下拉箭头 · 去“已连接”纯净展示 · 无硬线去注释排版） | [04-117-mobile-server-selector-and-latency-indicator-polish.md](04-117-mobile-server-selector-and-latency-indicator-polish.md) |
 
