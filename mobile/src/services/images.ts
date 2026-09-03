@@ -31,7 +31,7 @@ export function sendTimeoutMs(attachments: { dataBase64: string }[] | undefined,
  *  会在慢上行下撑爆发送超时；canvas 也解不动的（真非图片/损坏文件）才拒绝。
  *  体积复核在产出后按实际 base64 做（选图时的估算是压缩前的，靠不住）。 */
 const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: (msg: string) => void): void => {
-  const applyB64 = (b64: string, mime: string): void => {
+  const applyB64 = (b64: string, mime: string, fullDataUrl?: string): void => {
     setImages((list) => {
       const others = list.filter((im) => im.previewUrl !== slot.previewUrl);
       const total = others.reduce((n, im) => n + im.dataBase64.length, 0) + b64.length;
@@ -40,14 +40,31 @@ const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: 
         setTimeout(() => toast('图片总体积过大'), 0);
         return others;
       }
-      return list.map((im) => (im.previewUrl === slot.previewUrl ? { ...im, mime, dataBase64: b64 } : im));
+      const finalPreviewUrl = fullDataUrl || (b64 ? `data:${mime};base64,${b64}` : slot.previewUrl);
+      // 成功生成自包含 dataUrl 后，安全释放临时 blob: URL，确保存入 store 的草稿在切会话/重挂载后永不失效
+      if (finalPreviewUrl !== slot.previewUrl && slot.previewUrl.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(slot.previewUrl);
+        } catch {
+          /* ignore */
+        }
+      }
+      return list.map((im) =>
+        im.previewUrl === slot.previewUrl
+          ? { ...im, mime, dataBase64: b64, previewUrl: finalPreviewUrl }
+          : im,
+      );
     });
   };
   if (PASSTHROUGH_MIME.test(f.type)) {
     const reader = new FileReader();
     reader.onload = (): void => {
       const dataUrl = String(reader.result ?? '');
-      applyB64(dataUrl.slice(dataUrl.indexOf(',') + 1), f.type);
+      applyB64(dataUrl.slice(dataUrl.indexOf(',') + 1), f.type, dataUrl);
+    };
+    reader.onerror = (): void => {
+      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
+      toast('该图片格式不支持');
     };
     reader.readAsDataURL(f);
     return;
@@ -66,15 +83,31 @@ const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: 
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       const dataUrl = canvas.toDataURL('image/jpeg', IMAGE_JPEG_QUALITY);
-      applyB64(dataUrl.slice(dataUrl.indexOf(',') + 1), 'image/jpeg');
+      applyB64(dataUrl.slice(dataUrl.indexOf(',') + 1), 'image/jpeg', dataUrl);
     } catch {
       setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
       toast('该图片格式不支持');
     }
   };
   img.onerror = (): void => {
-    setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
-    toast('该图片格式不支持');
+    // 降级尝试 FileReader 转 dataUrl（部分移动浏览器直接解码 heic 或特殊格式时 Image.onerror 但 FileReader 可读）
+    const reader = new FileReader();
+    reader.onload = (): void => {
+      const dataUrl = String(reader.result ?? '');
+      const mime = f.type || 'image/jpeg';
+      const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+      if (b64) {
+        applyB64(b64, mime, dataUrl);
+        return;
+      }
+      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
+      toast('该图片格式不支持');
+    };
+    reader.onerror = (): void => {
+      setImages((list) => list.filter((im) => im.previewUrl !== slot.previewUrl));
+      toast('该图片格式不支持');
+    };
+    reader.readAsDataURL(f);
   };
   img.src = slot.previewUrl;
 };
@@ -82,7 +115,7 @@ const fillSlotBase64 = (slot: LocalImage, f: File, setImages: SetImages, toast: 
 /** 相册/文件选择器选图入口：张数闸口 → 占位（预览 URL 同步生成保证顺序）→
  *  异步填充 base64（fillSlotBase64）。 */
 export const addImageFiles = (
-  files: FileList | null,
+  files: FileList | File[] | null,
   images: LocalImage[],
   setImages: SetImages,
   toast: (msg: string) => void,

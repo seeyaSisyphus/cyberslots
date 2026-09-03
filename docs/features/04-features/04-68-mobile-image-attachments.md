@@ -47,10 +47,28 @@ interface RemoteUserAttachment {
 - 拉到真实 messageId 后 `pending` 中替换 id、previews 键迁移
 - 失败 → 撤下乐观气泡 + 还原输入框 + 图片列表
 
+## 图片草稿按会话保留与生命周期规范（2026-09-03 收口）
+
+用户在手机端输入框添加图片附件并输入文字后，切换到其他对话再切回时，正文文字可正常恢复，但图片缩略图会丢失。根因与收口方案如下：
+
+1. **自包含 Data URL 闭环与 blob URL 即时回收（`services/images.ts`）**：
+   - 选图时以 `URL.createObjectURL(f)` 生成占位缩略图并即时入列；
+   - 异步处理完成（Canvas 压缩生成 JPEG 或 FileReader 读取直通格式 GIF/WebP）后，**同步将 `previewUrl` 升级为自包含 Base64 Data URL（`data:${mime};base64,...`）**；
+   - 主动调用 `URL.revokeObjectURL(slot.previewUrl)` 释放临时句柄，杜绝组件卸载、相册临时授权脱离作用域后因系统注销导致切回 404 破裂；
+   - 补齐 `img.onerror` 发生时的 `FileReader` 自动降级解析逻辑，避免网络中断或页面切出时误删图片。
+2. **剪贴板直接粘贴图片支持（`onPaste`）**：
+   - `addImageFiles` 扩展支持 `FileList | File[] | null`；
+   - `SessionPage.tsx` 主输入框与长文放大输入框（`ExpandedInputSheet`）均接入 `onPaste` 监听，移动端从相册复制截图后长按粘贴可直接作为附件进入草稿。
+3. **纯内存按会话隔离生命周期（`useRemoteStore`）**：
+   - 草稿图片仅存储于 `useRemoteStore.draftImages[sessionId]` 纯内存状态字典中；
+   - 不序列化进 `localStorage`（防止大尺寸 Base64 撑爆移动端 Web Storage 配额并拖慢应用）；
+   - 切会话原位恢复，发送成功/排队即时清空，关闭应用后自然释放，与桌面端草稿附件机制严格同构。
+
 ## 验证
 
-- `tsc -p tsconfig.web.json` 通过；改动文件零类型错误
-- 改动 = `mobile/src/pages/SessionPage.tsx`（隐藏 fileInput + ＋ 菜单项 `onClick={() => { setShowMore(false); fileInputRef.current?.click(); }}`）
-- 不动：`session.send` 协议（早于此轮已支持 `attachments`）、服务端落盘逻辑
+- 单元测试：新增 `mobile/src/services/images.test.ts`（4/4 PASS），覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话（`s1 -> s2 -> s1`）草稿恢复；
+- 全量测试：`npx vitest run mobile` 38 套件 167 项单测全绿；
+- 类型检查：`npx tsc --noEmit -p mobile/tsconfig.json` 与全项目 `npm run typecheck` 零错误通过；
+- 生产打包：`npm run build:mobile` 构建成功。
 
 > [← 返回总览](../index.md)
