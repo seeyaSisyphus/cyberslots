@@ -212,11 +212,8 @@ export default function SettingsView(): JSX.Element | null {
       return;
     }
     setNavPill((prev) => {
-      // 胶囊向左多延伸 PILL_PAD_L，使图标左缘到背景边缘的视觉距离
-      // (px-1 4px + 6px = 10px) ≈ icon-to-text gap (gap-2.5 10px)，
-      // 同时按钮内容位置不变、图标仍与顶部 logo 对齐。
-      const PILL_PAD_L = 6;
-      const next = { left: el.offsetLeft - PILL_PAD_L, top: el.offsetTop, width: el.offsetWidth + PILL_PAD_L, height: el.offsetHeight };
+      // 胶囊位置与尺寸完全跟随按钮自身的盒模型，保持圆角胶囊与宽度稳定不变
+      const next = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
       return prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
         ? prev
         : next;
@@ -379,8 +376,8 @@ export default function SettingsView(): JSX.Element | null {
           {/* 选中项滑动高亮胶囊 — 同新建会话选引擎：跟随导航项平移 */}
           {navPill && (
             <div
-              className="pointer-events-none absolute rounded-none bg-bg-active transition-all duration-300 ease-out"
-              style={{ left: 0, top: navPill.top, width: '100%', height: navPill.height }}
+              className="pointer-events-none absolute rounded-lg bg-bg-active shadow-sm transition-all duration-300 ease-out"
+              style={{ left: navPill.left, top: navPill.top, width: navPill.width, height: navPill.height }}
             />
           )}
           {fixedTop.map((c) => (
@@ -4584,6 +4581,7 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+,'], key: 'shortcutOpenSettings' },
       { keys: ['Ctrl+F'], key: 'shortcutSearch' },
       { keys: ['Ctrl+S'], key: 'shortcutSaveFile' },
+      { keys: ['Ctrl+A'], key: 'shortcutSelectAllFile' },
       { keys: ['Alt+↑', 'Alt+↓'], key: 'shortcutCycleSession' },
       { keys: ['Alt+1-9'], key: 'shortcutJumpSession' },
       { keys: ['Ctrl+L'], key: 'shortcutFocusComposer' },
