@@ -64,4 +64,17 @@ describe('DeviceRegistry', () => {
     expect(sanitizeDeviceTrustHours(undefined)).toBe(168);
     expect(sanitizeDeviceTrustHours(999999)).toBe(24 * 365);
   });
+
+  it('touchLastSeen 重写设置时透传非受管字段（lanRelayEnabled 等不被抹掉）', () => {
+    const store = fakeStore(remote());
+    const reg = new DeviceRegistry(store);
+    const issued = reg.issueDeviceToken('Phone');
+    // 模拟配置页打开局域网中继后，手机 ping 触发 60s 节流的 lastSeenAt 落盘。
+    store._peek().remote.lanRelayEnabled = true;
+    reg.touchLastSeen(issued.device.deviceId);
+    // 首调必写（无节流基线）：白名单重建不得丢字段。
+    const after = store._peek().remote;
+    expect(after.lanRelayEnabled).toBe(true);
+    expect(after.devices[0]!.lastSeenAt).toBeGreaterThan(issued.device.pairedAt - 1);
+  });
 });

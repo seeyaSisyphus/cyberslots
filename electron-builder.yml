@@ -36,6 +36,14 @@ extraResources:
   - from: resources/notify-popup
     to: notify-popup
 
+  # 局域网中继（应用内置 multi-homing 本机腿；运行时 ELECTRON_RUN_AS_NODE spawn）
+  - from: resources/relay-server
+    to: relay-server
+
+  # 移动端静态页面（局域网直连 Web 访问）
+  - from: mobile/dist
+    to: relay-server/mobile
+
 win:
   # 构建产物固定为两种：NSIS 安装包 exe + 免安装绿色版 zip。
   target:

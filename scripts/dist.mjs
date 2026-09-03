@@ -80,8 +80,33 @@ function builderArgs() {
   return targets.length > 0 ? ['--win', ...targets] : ['--win'];
 }
 
+/**
+ * 内置局域网中继（resources/relay-server）随包分发、以 ELECTRON_RUN_AS_NODE 独立
+ * 运行，其运行时依赖（ws）必须存在于自己的 node_modules 里（打包产物旁没有可向上
+ * 解析的 node_modules，asar 内的依赖对 RUN_AS_NODE 子进程不可见）。electron-builder
+ * 的 extraResources 原样拷贝目录，打包前缺依赖就直接装（失败阻断——否则产物必坏）。
+ */
+function ensureRelayDeps() {
+  if (existsSync(resolve(ROOT, 'resources/relay-server/node_modules/ws'))) return Promise.resolve();
+  console.log('\n[dist] relay-server deps: npm install --omit=dev (resources/relay-server)');
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn('npm', ['install', '--omit=dev', '--no-audit', '--no-fund'], {
+      cwd: resolve(ROOT, 'resources/relay-server'),
+      shell: true,
+      stdio: 'inherit',
+    });
+    child.on('error', rejectRun);
+    child.on('exit', (code) =>
+      code === 0 ? resolveRun() : rejectRun(new Error(`relay-server npm install failed (code=${code ?? 'null'})`)),
+    );
+  });
+}
+
 try {
   await run('electron-vite build', ELECTRON_VITE_BIN, ['build']);
+  // computer-sidecar 预编译（带元数据、全用户同哈希防杀软误报）；失败仅告警不阻断。
+  await run('computer-sidecar prebuild', 'scripts/build-sidecar.mjs', []);
+  await ensureRelayDeps();
   await run('electron-builder', ELECTRON_BUILDER_BIN, [...electronDistArgs(), ...builderArgs()]);
   console.log('\n[dist] done');
 } catch (error) {

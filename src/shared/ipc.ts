@@ -312,6 +312,12 @@ export const IPC = {
       /** 桌面萌宠窗拖动开始/结束（pet-preload.cjs send，无应答；主进程跟随光标并把位置落盘）。 */
       petDragStart: 'pet:drag-start',
       petDragEnd: 'pet:drag-end',
+      /** 桌面萌宠气泡点击/关闭（bubble-preload.cjs send，主进程恢复主窗并定位会话）。 */
+      petBubbleClick: 'pet:bubble-click',
+      petBubbleDismiss: 'pet:bubble-dismiss',
+      /** 桌面萌宠状态与气泡下发。 */
+      petMood: 'pet:mood',
+      petBubbleShow: 'pet:bubble-show',
   // 日志：renderer → main 批量落盘（send，无应答）；打开日志目录。
   logWrite: 'log:write',
   logsDir: 'log:dir',
@@ -329,6 +335,8 @@ export const IPC = {
   remoteGetHostSecret: 'remote:get-host-secret',
   /** → { pairingCode, expiresAt }；新码作废旧码 */
   remoteGeneratePairing: 'remote:generate-pairing',
+  /** 导出内置局域网中继的手机端安装证书（保存对话框；取消返回 null）。 */
+  remoteExportLanCert: 'remote:export-lan-cert',
   /** → (deviceId)；移除 + 在线则推 device.revoked 并 close */
   remoteRevokeDevice: 'remote:revoke-device',
   /**  RemotePushDeviceView[]；仅移除 Web Push 订阅，不影响设备配对 */
@@ -748,6 +756,8 @@ export interface SearchHit {
   kind: 'title' | 'content';
   /** 匹配上下文摘要（标题匹配时 = 标题全文；内容匹配时 = 关键词前后 ~60 字）。 */
   snippet: string;
+  /** 命中的消息类型（如 'user' | 'text' | 'tool_call' 等，标题命中时为空）。 */
+  msgKind?: string;
 }
 
 /** workspaceTrust：会话创建前的目录信任预查（trust.check）。 */
@@ -766,6 +776,10 @@ export interface RemoteConfigureRequest {
   enabled: boolean;
   /** 省略 = 保持当前值；仅接受 ws:// 或 wss://。 */
   relayUrl?: string;
+  /** 额外中继地址（多归）：整体替换；仅 ws:// wss://、与主地址去重、最多 4 条。省略 = 保持当前值。 */
+  relayExtraUrls?: string[];
+  /** 内置局域网中继开关；省略 = 保持当前值。 */
+  lanRelayEnabled?: boolean;
   /** true = 强制生成新 hostSecret 覆盖旧值（旧密钥立即失效，需同步 VPS env）。 */
   rotateSecret?: boolean;
   /** 设备信任窗口（小时，1–8760）；省略 = 保持当前值。 */
@@ -1259,6 +1273,8 @@ export interface CyberSlotsApi {
   remoteGeneratePairing(): Promise<RemotePairingResult>;
   /** 撤销已配对设备（在线则立即 device.revoked + 关闭连接）。 */
   remoteRevokeDevice(deviceId: string): Promise<RemoteStatusView>;
+  /** 导出内置局域网中继的手机端安装证书（保存对话框）；取消返回 null。 */
+  remoteExportLanCert(): Promise<string | null>;
   /** 列出已开启 Web Push 系统通知的设备（含 endpoint 主机，不含完整订阅）。 */
   remotePushList(): Promise<RemotePushDeviceView[]>;
   /** 仅移除指定设备的 Web Push 订阅，不影响设备配对；返回最新列表。 */

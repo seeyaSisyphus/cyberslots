@@ -383,6 +383,7 @@ const api: CyberSlotsApi = {
   remoteConfigure: (req: RemoteConfigureRequest) => ipcRenderer.invoke(IPC.remoteConfigure, req) as Promise<RemoteStatusView>,
   remoteGetHostSecret: () => ipcRenderer.invoke(IPC.remoteGetHostSecret),
   remoteGeneratePairing: () => ipcRenderer.invoke(IPC.remoteGeneratePairing),
+  remoteExportLanCert: () => ipcRenderer.invoke(IPC.remoteExportLanCert) as Promise<string | null>,
   remoteRevokeDevice: (deviceId) => ipcRenderer.invoke(IPC.remoteRevokeDevice, deviceId) as Promise<RemoteStatusView>,
   remotePushList: () => ipcRenderer.invoke(IPC.remotePushList) as Promise<RemotePushDeviceView[]>,
   remotePushRemove: (deviceId) => ipcRenderer.invoke(IPC.remotePushRemove, deviceId) as Promise<RemotePushDeviceView[]>,

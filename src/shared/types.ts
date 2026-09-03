@@ -518,6 +518,8 @@ export type UnifiedMessage =
       computerAction?: ComputerActionPreview;
       /** Filled once answered — UI locks the card. */
       answeredOptionId?: string;
+      /** 用户在审批/提问卡输入框里的自定义回答/批注原文。 */
+      answeredNote?: string;
       /** 审批作答时刻（会话用量里的独立审批等待计时用）。 */
       resolvedAt?: number;
       createdAt: number;
@@ -703,6 +705,27 @@ export type ComputerUseMode = 'foreground' | 'background';
  *  desktop = 桌面模式：不置顶，只出现在桌面、被打开的程序自然遮挡；
  *  off = 关闭萌宠（不创建、不显示）。 */
 export type PetMode = 'overlay' | 'desktop' | 'off';
+
+/** 桌面萌宠运行状态心境。 */
+export type PetMood =
+  | 'idle'
+  | 'running'
+  | 'analyzing'
+  | 'awaiting'
+  | 'completed'
+  | 'error'
+  | 'dragging';
+
+/** 桌面萌宠气泡提示载荷。 */
+export interface PetBubblePayload {
+  id: string;
+  kind: 'info' | 'working' | 'analyzing' | 'awaiting' | 'completed' | 'error';
+  title: string;
+  body?: string;
+  sessionId?: string;
+  requestId?: string;
+  duration?: number;
+}
 
 /** 渲染层「浏览器」面板状态快照（browserGetState 返回 / browserEvent 全量推送）。 */
 export interface BrowserPanelState {
@@ -1055,7 +1078,7 @@ export type EngineEvent =
   /** Echo of a user prompt injected outside the renderer (remote direct send /
    *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
    *  （steer / 远程直发才有）。 */
-  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; messageId?: string }
+  | { type: 'user.echo'; turnId: number; text: string; attachments?: string[]; messageId?: string; sentAsGoal?: boolean }
   /** 引擎确认已真正消费一次 steer 注入（codex：pending input 被 drain 并产出
    *  匹配 client_user_message_id 的 userMessage item）。此前 steer 只是被 RPC
    *  接受、尚未发给 LLM —— 消费方（SessionManager）应借此延迟 user.echo，
@@ -1093,7 +1116,7 @@ export type EngineEvent =
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
   | { type: 'cron.enqueue'; text: string; attachments?: string[]; taskName?: string }
-  | { type: 'remote.enqueue'; text: string; attachments?: string[]; clientId?: string; opId?: string }
+  | { type: 'remote.enqueue'; text: string; attachments?: string[]; clientId?: string; goal?: boolean; opId?: string }
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC 转发，主进程 →
    *  渲染层指令）——渲染层按 id 命中队列项后走 steerQueued 全语义（steering
    *  标记 / user.echo 确认移除 / 不可注入降级队首）。手机入队时已把镜像 id 经
@@ -1150,7 +1173,7 @@ export type EngineEvent =
       /** origin='computer' 时的动作回放/外发知悉信息。 */
       computerAction?: ComputerActionPreview;
     }
-  | { type: 'permission.resolved'; requestId: string; optionId?: string | string[] }
+  | { type: 'permission.resolved'; requestId: string; optionId?: string | string[]; note?: string }
   | { type: 'commands.update'; commands: SlashCommandInfo[] }
   | { type: 'models.update'; current: string; available: string[] }
   /** 子代理模型配置下发状态：key 为当前 defs 指纹；degraded = 旧 CLI 拒绝 initialize。 */
@@ -1794,8 +1817,12 @@ export interface AgyActiveQuota {
   queriedAt: number;
 }
 
-/** omp (_omp/usage) 返回的单个时间窗 Claude 额度条目。 */
+export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
+
+/** omp (_omp/usage) 返回的单个时间窗额度条目（Claude / Gemini 等）。 */
 export interface OmpQuotaWindow {
+  /** 模型系列：'claude' | 'gemini' | 'openai' */
+  family?: OmpModelFamily;
   /** "5h" | "daily" | "weekly" | … (来自 limit.window.id) */
   windowId: string;
   /** 人类可读标签，如 "Daily" / "Weekly" */
@@ -1808,15 +1835,15 @@ export interface OmpQuotaWindow {
   status: string;
 }
 
-/** omp 单个账号的 Claude 余量。 */
+/** omp 单个账号的额度余量（含 Claude / Gemini 系列时间窗）。 */
 export interface OmpAccountQuota {
   /** 账号 email；undefined = 接口未返回 */
   email?: string;
-  /** Claude backend counter 各时间窗余量（5h + 7d 各一条）。 */
+  /** 各模型系列及时间窗余量。 */
   windows: OmpQuotaWindow[];
 }
 
-/** omp via `omp usage --json` 查到的全部 Google 账号 Claude 余量。 */
+/** omp via `omp usage --json` 查到的全部 Google 账号额度余量。 */
 export interface OmpQuota {
   ok: boolean;
   error?: string;
@@ -2208,6 +2235,11 @@ export interface RemoteSettings {
   enabled: boolean;
   /** 仅 wss://（生产）或 ws://（本机调试）；path 建议 /ws。 */
   relayUrl: string;
+  /** 额外中继地址（多归 multi-homing）：桌面同时连接 relayUrl + 本列表全部地址；
+   *  手机端经配对码/auth 响应获得候选列表，可手动切换（如家中局域网 relay / 外出 VPS relay）。 */
+  relayExtraUrls?: string[];
+  /** 应用内置局域网中继开关（本机腿；自签证书 + 内置 spawn relay.js，见 lanRelay.ts）。 */
+  lanRelayEnabled?: boolean;
   /** 本机在 relay 侧的标识（首次启用 randomUUID()，非秘密；注册权在 hostSecret）。 */
   hostId: string;
   /** Electron safeStorage 加密后的 base64；解密失败 = 远程拒绝启用（fail closed）。 */

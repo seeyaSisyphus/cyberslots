@@ -38,7 +38,7 @@ export class PairingManager {
 
   constructor(
     private readonly registry: DeviceRegistry,
-    private readonly getConfig: () => { relayUrl: string; hostId: string },
+    private readonly getConfig: () => { relayUrl: string; hostId: string; relays: string[] },
   ) {}
 
   /** 生成新配对码：作废旧码。返回可直接编码成 QR 的 PairingOffer。 */
@@ -51,6 +51,8 @@ export class PairingManager {
       v: 1,
       protocolVersion: REMOTE_PROTOCOL_VERSION,
       relay: cfg.relayUrl,
+      // 多归候选列表（含主地址）：手机端据此保存全部可切换地址；单地址时不带该字段。
+      ...(cfg.relays.length > 0 ? { relays: cfg.relays } : {}),
       hostId: cfg.hostId,
       invite,
       expiresAt,

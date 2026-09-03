@@ -114,6 +114,12 @@ export class DeviceRegistry {
       hostSecretEncrypted: r?.hostSecretEncrypted ?? '',
       devices: Array.isArray(r?.devices) ? [...r.devices] : [],
       deviceTrustHours: sanitizeDeviceTrustHours(r?.deviceTrustHours),
+      // 非受管字段必须透传 —— 白名单重建会丢字段（relayExtraUrls/mobileTheme/
+      // mobileLanguage/lanRelayEnabled 曾被每次 touchLastSeen 静默抹掉）。
+      ...(Array.isArray(r?.relayExtraUrls) && r.relayExtraUrls.length ? { relayExtraUrls: [...r.relayExtraUrls] } : {}),
+      ...(r?.mobileTheme ? { mobileTheme: r.mobileTheme } : {}),
+      ...(r?.mobileLanguage ? { mobileLanguage: r.mobileLanguage } : {}),
+      ...(r?.lanRelayEnabled ? { lanRelayEnabled: true } : {}),
     };
   }
 

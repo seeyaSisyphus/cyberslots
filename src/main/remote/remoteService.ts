@@ -2,8 +2,10 @@
  * RemoteService — 到 relay 的出站 WSS 连接 + 信封解析 + per-conn 认证状态机
  * （docs/远程控制实施规格.md §4.3）。
  *
- * 使用仓库现有依赖 ws@8.21.1（不新增依赖）。桌面只维持一条出站连接；
- * 多台手机在 relay 侧汇聚，靠 connId 区分逻辑通道。
+ * 使用仓库现有依赖 ws@8.21.1（不新增依赖）。桌面支持多归（multi-homing）：
+ * 每个中继地址一条出站连接（RelayLeg，见 relayLeg.ts，生命周期/重连自理）；
+ * 多台手机在各 relay 侧汇聚，conn 表以「腿 tag + connId」命名空间区分逻辑
+ * 通道（跨腿同 id 不互通，防慢 relay 注入帧冒名其他腿的已认证 conn）。
  *
  * 硬规则（v3）：
  *  - push/pushTo 只遍历 authed conn；未认证 conn 只能收到自己的 auth 响应/错误
@@ -19,7 +21,7 @@ import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
 
 import { app, BrowserWindow, powerMonitor } from 'electron';
-import WebSocket from 'ws';
+import type WebSocket from 'ws';
 
 import type { EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
@@ -51,6 +53,8 @@ import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
 import { DeviceTransferManager } from './deviceTransfer';
 import { PairingManager } from './pairingManager';
+import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
+import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
 import { RpcHandler, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
@@ -69,11 +73,7 @@ const MAX_AUTH_FAILURES = 5;
 const RATE_BURST = 90;
 const RATE_REFILL_PER_SEC = 3;
 const RATE_OVER_LIMIT_CLOSE = 50;
-/** 断线重连退避：1s→2s→4s→8s→16s 上限 30s（±20% jitter）。 */
-const RECONNECT_BASE_MS = 1_000;
-const RECONNECT_MAX_MS = 30_000;
-/** host 被顶替（同 hostId 双实例）时的固定起步退避。 */
-const REPLACED_BACKOFF_MS = 30_000;
+/** 重连退避/被顶替/健康会话/keepalive 常量已随连接生命周期移入 relayLeg.ts（每腿一份）。 */
 /** session.updated 合批窗口。 */
 const UPDATED_FLUSH_MS = 16;
 /** turnEnded 下发延迟（给渲染层落盘留时间）。 */
@@ -88,15 +88,6 @@ const STREAM_FLUSH_MS = 300;
 /** 远程终端输出攒批：PTY 输出是高频小 chunk，逐条推会打穿 per-conn 限速；
  *  150ms 窗口合并成一条 terminal.data（人眼感知仍近实时）。 */
 const TERMINAL_FLUSH_MS = 150;
-/** 存活超过该时长的连接才算「健康会话」：清退避特例与重连计数。
- *  relay 对坏密钥的拒绝是握手后 close(4003)，open 事件照常触发 ——
- *  若在 open 时清零计数，密钥错误会退化成 2s 级紧循环（实测踩坑）。 */
-const HEALTHY_SESSION_MS = 60_000;
-/** keepalive：主动 ping relay 的周期；超过该时长无任何 pong/入站数据判半开连接。
- *  睡眠/断网后 TCP 半开不会自动触发 close —— 没有应用层活性检测，唤醒后
- *  会长时间挂着「假在线」，手机端一直看不到 host 回来（实测反馈）。 */
-const KEEPALIVE_INTERVAL_MS = 20_000;
-const KEEPALIVE_DEAD_MS = 60_000;
 
 /** 思考深度兜底值域（与桌面 src/renderer/src/effort.ts 保持同口径）。 */
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
@@ -124,7 +115,12 @@ interface StreamBuffer {
 }
 
 interface ConnState {
+  /** 内部键 = `${leg.tag}:${rawConnId}` —— 跨腿命名空间隔离，同名 id 不互通。 */
   connId: string;
+  /** 该 conn 所属的 relay 腿（测试构造的裸 conn 可为空 → 发送静默丢弃）。 */
+  leg?: RelayLeg;
+  /** relay 视角的原始 connId（回包 / relay.closeClient 帧使用）。 */
+  rawConnId?: string;
   authed: boolean;
   deviceId?: string;
   deviceName?: string;
@@ -159,14 +155,16 @@ export class RemoteService {
   /** Web Push 系统通知发送器（手机 PWA）。 */
   readonly webPush: WebPushService;
 
-  private wss?: WebSocket;
-  private connected = false;
+  /** 多归腿表：key = relay URL；每条腿一条出站连接（生命周期/重连自理，relayLeg.ts）。 */
+  private legs = new Map<string, RelayLeg>();
+  private legSeq = 0;
+  /** 内置局域网中继（initRemoteService 组装后注入；关停/IP 变化经 onStateChange 回调 syncLegs）。 */
+  private lanRelay?: LanRelayService;
+  /** 凭据/开关指纹（enabled|hostId|hostSecretEncrypted）：变化 → syncLegs 全腿重建
+   *  （hostSecret 轮换必须用新 Authorization 重握手；无关设置变更保活既有连接）。 */
+  private credsFingerprint = '';
   private disposed = false;
   private startedOnce = false;
-  private reconnectAttempt = 0;
-  private replacedBackoff = false;
-  private reconnectTimer?: NodeJS.Timeout;
-  private lastError?: string;
   /** 已见过的通知中心条目 id：handleNotificationsChanged 据此识别新记录并补发
    *  系统通知（构造时用存量 id 种子，重启/回调接管不会把历史通知当新事件推）。 */
   private knownNotificationIds = new Set<string>();
@@ -186,11 +184,6 @@ export class RemoteService {
   private turnEndedTimers = new Map<string, NodeJS.Timeout>();
   private listChangedTimer?: NodeJS.Timeout;
 
-  /** keepalive 活性时间戳：收到 pong 或任何入站帧即刷新。 */
-  private lastRelayPong = 0;
-  private keepaliveTimer?: NodeJS.Timeout;
-  /** 当前连接的建立时刻（onOpen）；用于 onClose 判定会话是否健康存活过。 */
-  private connectedAt = 0;
   /** powerMonitor 唤醒/解锁即时重连（dispose 时摘除）。 */
   private readonly onPowerWake = (): void => this.handlePowerWake();
 
@@ -227,6 +220,7 @@ export class RemoteService {
     this.pairing = new PairingManager(this.registry, () => ({
       relayUrl: this.settings().relayUrl,
       hostId: this.settings().hostId,
+      relays: this.advertisedRelayUrls(),
     }));
     this.webPush = new WebPushService();
     for (const item of deps.notifications.list?.() ?? []) this.knownNotificationIds.add(item.id);
@@ -254,34 +248,18 @@ export class RemoteService {
 
   private handlePowerWake(): void {
     if (this.disposed || !this.enabled()) return;
-    log.info(SCOPE, 'system wake — checking relay connection');
-    const ws = this.wss;
-    if (!ws) {
-      // 睡眠期间退避定时器可能仍在排队：清掉并立即连接（重置退避计数）。
-      this.clearReconnectTimer();
-      this.reconnectAttempt = 0;
-      this.connect();
-      return;
-    }
-    if (Date.now() - this.lastRelayPong > KEEPALIVE_INTERVAL_MS + KEEPALIVE_DEAD_MS / 2) {
-      log.warn(SCOPE, 'stale relay socket after wake, forcing reconnect');
-      try {
-        ws.terminate(); // onClose → scheduleReconnect
-      } catch {
-        /* onClose 兜底 */
-      }
-    }
+    log.info(SCOPE, 'system wake — checking relay connections');
+    for (const leg of this.legs.values()) leg.checkWake();
   }
 
   // ------------------------------------------------------------- lifecycle
 
-  /** createWindow 后调用（did-finish-load）：enabled 且 secret 可解密才 connect。 */
+  /** createWindow 后调用（did-finish-load）：enabled 且 secret 可解密才建腿连接。 */
   start(): void {
     if (this.disposed || this.startedOnce) return;
     this.startedOnce = true;
     if (!this.enabled()) return;
-    this.connect();
-    this.pushStatus();
+    this.syncLegs();
   }
 
   private enabled(): boolean {
@@ -289,7 +267,7 @@ export class RemoteService {
     return !!r?.enabled && !!r.hostSecretEncrypted && isSecretStorageAvailable();
   }
 
-  private settings(): NonNullable<ReturnType<SettingsStore['get']>['remote']> {
+  private settings(): NonNullable<ReturnType<SettingsStore['get']>['remote']> & { relayExtraUrls: string[] } {
     const r = this.deps.settings.get().remote;
     return {
       enabled: r?.enabled ?? false,
@@ -298,177 +276,96 @@ export class RemoteService {
       hostSecretEncrypted: r?.hostSecretEncrypted ?? '',
       devices: Array.isArray(r?.devices) ? r.devices : [],
       deviceTrustHours: sanitizeDeviceTrustHours(r?.deviceTrustHours),
+      relayExtraUrls: Array.isArray(r?.relayExtraUrls) ? r.relayExtraUrls.filter((u): u is string => typeof u === 'string' && !!u) : [],
+      ...(r?.mobileTheme ? { mobileTheme: r.mobileTheme } : {}),
+      ...(r?.mobileLanguage ? { mobileLanguage: r.mobileLanguage } : {}),
     };
   }
 
-  private connect(): void {
-    if (this.disposed || this.wss) return;
+  /** 生效中继列表（桌面腿）= 主地址 + 内置局域网中继（环回，运行中才有）+ 额外地址；
+   *  去重、剔空；主地址永远第一。 */
+  private effectiveRelayUrls(): string[] {
     const cfg = this.settings();
-    let secret: string;
-    try {
-      secret = decryptSecret(cfg.hostSecretEncrypted);
-    } catch (err) {
-      // fail closed：secret 解不开绝不回退明文/明文存储。
-      this.lastError = 'host secret unavailable';
-      log.warn(SCOPE, 'host secret decrypt failed; remote stays offline', undefined, err);
-      this.pushStatus();
-      return;
-    }
-    let url: URL;
-    try {
-      url = new URL(cfg.relayUrl);
-    } catch {
-      this.lastError = 'invalid relay url';
-      log.warn(SCOPE, 'invalid relay url; remote stays offline', { relayUrl: cfg.relayUrl });
-      this.pushStatus();
-      return;
-    }
-    if (url.protocol !== 'wss:' && url.protocol !== 'ws:') {
-      this.lastError = 'invalid relay url scheme';
-      this.pushStatus();
-      return;
-    }
-    url.searchParams.set('role', 'host');
-    url.searchParams.set('id', cfg.hostId.toLowerCase());
-    const wss = new WebSocket(url.toString(), {
-      headers: { Authorization: `Bearer ${secret}` },
-      handshakeTimeout: 10_000,
-      maxPayload: 8 * 1024 * 1024,
-      // 与 relay 侧配置对齐（resources/relay-server/relay.js）：JSON 业务帧压缩省手机流量；
-      // 双端 noContextTakeover 不保留压缩上下文。浏览器 client 自动协商、无需配置。
-      perMessageDeflate: { serverNoContextTakeover: true, clientNoContextTakeover: true, threshold: 1024 },
-    });
-    this.wss = wss;
-    this.connectedAt = Date.now();
-    wss.on('open', () => this.onOpen());
-    wss.on('close', (code, reason) => this.onClose(code, reason.toString('utf8')));
-    wss.on('error', (err) => {
-      log.warn(SCOPE, 'relay connection error', { message: err.message });
-      this.lastError = err.message.slice(0, 120);
-    });
-    wss.on('message', (data) => this.onMessage(data));
-    // 主动 ping 的回包（relay 对 ping 自动 pong）：活性判定数据源。
-    wss.on('pong', () => {
-      this.lastRelayPong = Date.now();
-    });
-    this.lastRelayPong = Date.now();
+    const lanUrl = this.lanRelay?.activeUrl();
+    return [...new Set([cfg.relayUrl, ...(lanUrl ? [lanUrl] : []), ...cfg.relayExtraUrls].filter((u) => !!u))];
   }
 
-  private clearReconnectTimer(): void {
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = undefined;
+  /** 手机端候选列表（配对码 / auth 响应）：主地址 + 本机中继的全部 LAN 地址 + 额外地址。
+   *  与桌面腿列表分开 —— 环回地址对手机无意义，手机要用 LAN IP。 */
+  private advertisedRelayUrls(): string[] {
+    const cfg = this.settings();
+    const lanUrls = this.lanRelay?.phoneUrls() ?? [];
+    return [...new Set([cfg.relayUrl, ...lanUrls, ...cfg.relayExtraUrls].filter((u) => !!u))];
   }
 
-  private scheduleReconnect(): void {
-    if (this.disposed || !this.enabled()) return;
-    this.clearReconnectTimer();
-    const base = this.replacedBackoff ? REPLACED_BACKOFF_MS : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempt);
-    const jitter = base * (0.8 + Math.random() * 0.4);
-    this.reconnectAttempt += 1;
-    log.info(SCOPE, 'reconnect scheduled', { attempt: this.reconnectAttempt, delayMs: Math.round(jitter) });
-    this.pushStatus();
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined;
-      this.connect();
-    }, jitter);
+  /** 任一腿连通即在线（聚合状态）。 */
+  private anyConnected(): boolean {
+    for (const leg of this.legs.values()) if (leg.connected) return true;
+    return false;
   }
 
-  private onOpen(): void {
-    log.info(SCOPE, 'relay connected');
-    this.connected = true;
-    this.connectedAt = Date.now();
-    // 注意：不在此处清 replacedBackoff / reconnectAttempt —— relay 对坏密钥的
-    // 拒绝是「先完成握手再 close(4003)」，open 事件照常触发；若在这里重置，
-    // 密钥错误会退化成 ~2s 一次的紧循环（实测 6 分钟锤出 201 次）。
-    // 清零时机移到 onClose：连接存活超过 HEALTHY_SESSION_MS 才视为真正健康。
-    this.lastError = undefined;
-    // 重连后所有旧 conn 状态失效；手机收到 relay.peerConnected 会重新 auth。
-    this.clearConns();
-    this.startKeepalive();
+  /** RelayLeg 事件回调（全腿共享一份；腿经 leg 参数区分来源）。 */
+  private readonly legCallbacks: RelayLegCallbacks = {
+    resolveAuth: () => {
+      const cfg = this.settings();
+      try {
+        return { hostId: cfg.hostId, secret: decryptSecret(cfg.hostSecretEncrypted) };
+      } catch (err) {
+        // fail closed：secret 解不开绝不回退明文/明文存储。
+        log.warn(SCOPE, 'host secret decrypt failed; remote stays offline', undefined, err);
+        return undefined;
+      }
+    },
+    alive: () => !this.disposed && this.enabled(),
+    // 内置局域网中继的自签证书逐腿注入（其余腿走默认证书库）。
+    resolveCa: (url) => this.lanRelay?.caFor(url),
+    onMessage: (leg, data) => this.onLegMessage(leg, data),
+    // 重连后该腿所有旧 conn 状态失效；手机收到 relay.peerConnected 会重新 auth。
+    onOpen: (leg) => {
+      this.clearConnsForLeg(leg);
+      this.pushStatus();
+    },
+    onClose: (leg) => {
+      this.clearConnsForLeg(leg);
+      this.pushStatus();
+    },
+    onState: () => this.pushStatus(),
+  };
+
+  /** 以当前设置为准对账腿集合：凭据/开关指纹变化 → 全腿重建（新 secret 重握手）；
+   *  地址列表变化 → 增删对应腿；无关设置变更（主题/信任时长等）保活既有连接，
+   *  手机端不再被全场踢下线重认证。public：LanRelayService 状态变化时回调对齐。 */
+  syncLegs(): void {
+    const cfg = this.settings();
+    const enabled = this.enabled();
+    const fp = `${enabled}|${cfg.hostId}|${cfg.hostSecretEncrypted}`;
+    const restartAll = fp !== this.credsFingerprint;
+    this.credsFingerprint = fp;
+    const urls = enabled ? this.effectiveRelayUrls() : [];
+    const keep = new Set(urls);
+    for (const [url, leg] of [...this.legs]) {
+      if (restartAll || !keep.has(url)) {
+        leg.dispose();
+        this.clearConnsForLeg(leg);
+        this.legs.delete(url);
+      }
+    }
+    for (const url of urls) {
+      let leg = this.legs.get(url);
+      if (!leg) {
+        leg = new RelayLeg(url, `r${this.legSeq++}`, this.legCallbacks);
+        this.legs.set(url, leg);
+      }
+      leg.connect();
+    }
     this.pushStatus();
   }
 
-  /** 应用层活性检测：睡眠/断网后的半开 TCP 不会自己触发 close，
-   *  60s 无 pong 即 terminate 走 onClose 重连，不等 OS 超时。 */
-  private startKeepalive(): void {
-    this.stopKeepalive();
-    this.keepaliveTimer = setInterval(() => {
-      const ws = this.wss;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - this.lastRelayPong > KEEPALIVE_DEAD_MS) {
-        log.warn(SCOPE, 'relay connection dead (no pong), reconnecting');
-        try {
-          ws.terminate();
-        } catch {
-          /* onClose 兜底 */
-        }
-        return;
-      }
-      try {
-        ws.ping();
-      } catch {
-        /* 发送失败走 error/close 路径 */
-      }
-    }, KEEPALIVE_INTERVAL_MS);
-    this.keepaliveTimer.unref();
-  }
-
-  private stopKeepalive(): void {
-    if (this.keepaliveTimer) clearInterval(this.keepaliveTimer);
-    this.keepaliveTimer = undefined;
-  }
-
-  private onClose(code: number, reason: string): void {
-    if (!this.wss) return;
-    const livedMs = Date.now() - this.connectedAt;
-    log.info(SCOPE, 'relay closed', { code, livedMs, replaced: code === 4001 && reason.includes('replaced') });
-    this.wss = undefined;
-    this.connected = false;
-    this.stopKeepalive();
-    this.clearConns();
-    // 健康长连接：清退避特例与计数，恢复正常指数曲线起点。
-    if (livedMs > HEALTHY_SESSION_MS) {
-      this.replacedBackoff = false;
-      this.reconnectAttempt = 0;
-    }
-    // 握手即被拒（4003 密钥错 / 4000 参数错）：固定 30s 档慢速重试，
-    // 并把原因顶到设置页 —— 用户需要去同步 VPS env，而不是看它疯狂重试。
-    if (code === 4003 || code === 4000) {
-      this.replacedBackoff = true;
-      this.lastError =
-        code === 4003 ? 'host secret rejected by relay — 请核对 VPS /etc/relay.env 与设置页 Secret 是否一致' : 'relay rejected host params';
-      this.pushStatus();
-    }
-    if (this.disposed) return;
-    // 同 hostId 被新连接顶替 → 固定 30s 起步，避免双实例互相抢位。
-    if (code === 4001 && reason.includes('replaced')) {
-      this.replacedBackoff = true;
-      this.lastError = 'replaced by another host connection';
-    }
-    this.scheduleReconnect();
-  }
-
-  private disconnect(): void {
-    this.clearReconnectTimer();
-    const wss = this.wss;
-    this.wss = undefined;
-    this.connected = false;
-    if (wss) {
-      wss.removeAllListeners();
-      try {
-        wss.close();
-      } catch {
-        /* already gone */
-      }
-    }
-  }
-
-  /** 设置变更后调用：断开 → 按新配置决定是否重连；禁用时清空全部状态。 */
+  /** 设置变更后调用：按新配置对账腿集合（syncLegs 内含增删/重建与 pushStatus）；
+   *  无关设置变更保活既有连接，禁用时全腿拆除并清空全部状态。 */
   updateConfig(): void {
     // 通知中心全量对账：禁用期间积压的旧通知不补发系统通知。
     this.knownNotificationIds = new Set(this.deps.notifications.list?.().map((i) => i.id) ?? []);
-    this.disconnect();
-    this.clearConns();
     this.runtimeCache.clear();
     this.runtimeCacheEngine.clear();
     this.runtimePushedJson.clear();
@@ -476,20 +373,29 @@ export class RemoteService {
     this.turnEndedTimers.clear();
     for (const t of this.activityTimers.values()) clearTimeout(t);
     this.activityTimers.clear();
-    if (!this.enabled()) {
-      this.tracker.reconcile([]);
-      this.reconnectAttempt = 0;
-    }
-    if (this.enabled()) this.connect();
-    this.pushStatus();
+    if (!this.enabled()) this.tracker.reconcile([]);
+    this.lanRelay?.sync(); // 内置局域网中继按开关对账（异步就绪后 onStateChange → syncLegs）
+    this.syncLegs();
+  }
+
+  /** initRemoteService 组装后注入内置局域网中继（可选）。 */
+  setLanRelay(lanRelay: LanRelayService): void {
+    this.lanRelay = lanRelay;
+  }
+
+  /** 导出内置局域网中继的手机端安装证书；未启用/未生成时抛错。 */
+  exportLanCert(): string {
+    if (!this.lanRelay) throw new Error('lan relay unavailable');
+    return this.lanRelay.exportCertPem();
   }
 
   dispose(): void {
     this.disposed = true;
     this.deps.terminal?.setRemoteTap(undefined);
     this.attachedTerminals.clear();
-    this.disconnect();
-    this.stopKeepalive();
+    this.lanRelay?.dispose();
+    for (const leg of this.legs.values()) leg.dispose();
+    this.legs.clear();
     powerMonitor.off('resume', this.onPowerWake);
     powerMonitor.off('unlock-screen', this.onPowerWake);
     for (const [sid, buf] of this.streamBuffers) clearTimeout(buf.timer);
@@ -517,17 +423,31 @@ export class RemoteService {
     this.clearTerminalBuffers();
   }
 
-  private ensureConn(connId: string): ConnState {
-    let conn = this.conns.get(connId);
+  /** 清某条腿的全部 conn（腿断开/拆除时调用）；攒批终端输出一并丢弃（不积压）。 */
+  private clearConnsForLeg(leg: RelayLeg): void {
+    for (const [key, conn] of [...this.conns]) {
+      if (conn.leg === leg) {
+        if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
+        this.conns.delete(key);
+      }
+    }
+    this.clearTerminalBuffers();
+  }
+
+  private ensureConn(leg: RelayLeg, rawConnId: string): ConnState {
+    const key = `${leg.tag}:${rawConnId}`;
+    let conn = this.conns.get(key);
     if (!conn) {
       conn = {
-        connId,
+        connId: key,
+        rawConnId,
+        leg,
         authed: false,
         authFailures: 0,
         lastSeenAt: Date.now(),
         rate: { tokens: RATE_BURST, lastAt: Date.now(), overLimitStreak: 0 },
       };
-      this.conns.set(connId, conn);
+      this.conns.set(key, conn);
       this.startUnauthTimer(conn);
     }
     return conn;
@@ -544,31 +464,24 @@ export class RemoteService {
     }, UNAUTH_TIMEOUT_MS);
   }
 
-  /** 经 relay 管理帧让 relay 关闭指定 client（host 唯一管理帧）。 */
+  /** 经 relay 管理帧让 relay 关闭指定 client（host 唯一管理帧）：走该 conn 所属腿。 */
   private closeClient(connId: string): void {
     const conn = this.conns.get(connId);
     if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
     this.conns.delete(connId);
-    this.sendRaw({
-      v: 1,
-      relay: true,
-      rpc: { jsonrpc: '2.0', method: 'relay.closeClient', params: { conn: connId } },
-    });
-  }
-
-  private sendRaw(frame: RelayEnvelope): void {
-    if (!this.wss || this.wss.readyState !== WebSocket.OPEN) return;
-    try {
-      this.wss.send(JSON.stringify(frame));
-    } catch (err) {
-      log.warn(SCOPE, 'send failed', undefined, err instanceof Error ? err : undefined);
+    if (conn?.leg && conn.rawConnId !== undefined) {
+      conn.leg.sendRaw({
+        v: 1,
+        relay: true,
+        rpc: { jsonrpc: '2.0', method: 'relay.closeClient', params: { conn: conn.rawConnId } },
+      });
     }
   }
 
   // -------------------------------------------------------------- messages
 
-  private onMessage(data: WebSocket.RawData): void {
-    this.lastRelayPong = Date.now(); // 任何入站帧都证明连接活着
+  /** 腿入站帧入口（pong 活性已在腿内刷新）。 */
+  private onLegMessage(leg: RelayLeg, data: WebSocket.RawData): void {
     let frame: RelayEnvelope;
     try {
       frame = JSON.parse(String(data)) as RelayEnvelope;
@@ -579,19 +492,20 @@ export class RemoteService {
     const rpcFrame = frame.rpc as { jsonrpc?: string; method?: unknown; id?: unknown; params?: unknown };
 
     if (frame.relay === true) {
-      this.handleRelayControl(rpcFrame.method as string, rpcFrame.params);
+      this.handleRelayControl(leg, rpcFrame.method as string, rpcFrame.params);
       return;
     }
-    if (typeof frame.conn !== 'string' || !this.conns.has(frame.conn)) return; // 未知 conn：丢弃
-    void this.handleClientRpc(frame.conn, rpcFrame);
+    // 命名空间键查找：跨腿同 connId 不命中（防串腿冒名）；未知 conn 丢弃。
+    if (typeof frame.conn !== 'string' || !this.conns.has(`${leg.tag}:${frame.conn}`)) return;
+    void this.handleClientRpc(`${leg.tag}:${frame.conn}`, rpcFrame);
   }
 
-  private handleRelayControl(method: string | undefined, params: unknown): void {
+  private handleRelayControl(leg: RelayLeg, method: string | undefined, params: unknown): void {
     const p = (params ?? {}) as { role?: string; conn?: string; clients?: unknown };
     if (method === 'relay.peerConnected') {
       if (p.role === 'client' && typeof p.conn === 'string') {
-        this.ensureConn(p.conn);
-        log.info(SCOPE, 'client connected', { conn: p.conn });
+        this.ensureConn(leg, p.conn);
+        log.info(SCOPE, 'client connected', { leg: leg.tag, conn: p.conn });
       }
       return;
     }
@@ -600,18 +514,19 @@ export class RemoteService {
       //（已存在且已 auth 的状态保留）。
       if (Array.isArray(p.clients)) {
         for (const c of p.clients) {
-          if (typeof c === 'string') this.ensureConn(c);
+          if (typeof c === 'string') this.ensureConn(leg, c);
         }
-        log.info(SCOPE, 'peer snapshot applied', { count: p.clients.length });
+        log.info(SCOPE, 'peer snapshot applied', { leg: leg.tag, count: p.clients.length });
       }
       return;
     }
     if (method === 'relay.peerGone') {
       if (p.role === 'client' && typeof p.conn === 'string') {
-        const conn = this.conns.get(p.conn);
+        const key = `${leg.tag}:${p.conn}`;
+        const conn = this.conns.get(key);
         if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
-        this.conns.delete(p.conn);
-        log.info(SCOPE, 'client gone', { conn: p.conn });
+        this.conns.delete(key);
+        log.info(SCOPE, 'client gone', { leg: leg.tag, conn: p.conn });
       }
       return;
     }
@@ -767,32 +682,41 @@ export class RemoteService {
       hostName: hostname(),
       appVersion: app.getVersion(),
       ...(deviceToken ? { deviceToken } : {}),
+      // 多归候选列表：手机端每次认证成功即刷新地址切换列表（含主地址与 LAN 地址）。
+      relays: this.advertisedRelayUrls(),
     });
   }
 
   // ------------------------------------------------------------- responses
 
+  /** 应答/事件帧都经 conn 所属腿单播（frame.conn 用 relay 视角的原始 connId）。 */
   private respond(connId: string, id: number, result: unknown): void {
-    this.sendRaw({ v: 1, conn: connId, rpc: { jsonrpc: '2.0', id, result } });
+    const conn = this.conns.get(connId);
+    if (!conn?.leg || conn.rawConnId === undefined) return;
+    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', id, result } });
   }
 
   private respondError(connId: string, id: number, code: number, message: string, data?: unknown): void {
-    this.sendRaw({ v: 1, conn: connId, rpc: { jsonrpc: '2.0', id, error: { code, message, data } } });
+    const conn = this.conns.get(connId);
+    if (!conn?.leg || conn.rawConnId === undefined) return;
+    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', id, error: { code, message, data } } });
   }
 
-  /** 广播事件：仅遍历 authed conn（未认证 conn 收不到业务事件）。 */
+  /** 广播事件：仅发 authed conn，逐 conn 经其所属腿单播 —— 不用 relay 的
+   *  conn=undefined 广播（那会把业务事件漏给未认证 conn、且随在线 conn 数重复
+   *  送达；多归下各腿 client 也需各自精确送达）。 */
   push(method: string, params: unknown): void {
-    if (!this.connected) return;
     for (const conn of this.conns.values()) {
-      if (conn.authed) this.sendRaw({ v: 1, rpc: { jsonrpc: '2.0', method, params } });
+      if (!conn.authed || !conn.leg || conn.rawConnId === undefined) continue;
+      conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params } });
     }
   }
 
   /** 单播事件：仅当目标 conn 已认证。 */
   pushTo(connId: string, method: string, params: unknown): void {
     const conn = this.conns.get(connId);
-    if (!conn?.authed) return;
-    this.sendRaw({ v: 1, conn: connId, rpc: { jsonrpc: '2.0', method, params } });
+    if (!conn?.authed || !conn.leg || conn.rawConnId === undefined) return;
+    conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params } });
   }
 
   // -------------------------------------------------------- terminal tap
@@ -801,7 +725,7 @@ export class RemoteService {
    *  已附着的桌面终端」两类源，150ms 攒批广播 terminal.data。事件载荷带
    *  sessionId（+ 桌面源带 terminalId），remote: 前缀是服务端内部约定不外泄。 */
   private ingestTerminalData(id: string, data: string): void {
-    if (this.disposed || !this.enabled() || !this.connected) return;
+    if (this.disposed || !this.enabled() || !this.anyConnected()) return;
     let sessionId: string;
     let terminalId: string | undefined;
     if (id.startsWith(REMOTE_TERMINAL_PREFIX)) {
@@ -1360,6 +1284,7 @@ export class RemoteService {
           text: it.text,
           imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
           steering: it.steering === true ? true : undefined,
+          goal: it.goal === true ? true : undefined,
         }));
       this.queueMirror.set(entry.sessionId, items);
       this.push('session.queued', { sessionId: entry.sessionId, items });
@@ -1414,19 +1339,29 @@ export class RemoteService {
 
   statusView(): RemoteStatusView {
     const cfg = this.settings();
+    const legs = [...this.legs.values()];
+    const connected = legs.some((l) => l.connected);
     return {
       enabled: cfg.enabled,
-      connected: this.connected,
+      connected,
       relayUrl: cfg.relayUrl,
+      relayExtraUrls: cfg.relayExtraUrls,
+      relays: legs.map((l) => ({
+        url: l.url,
+        connected: l.connected,
+        reconnectAttempt: l.connected ? 0 : l.reconnectAttempt,
+        ...(l.lastError ? { lastError: l.lastError } : {}),
+      })),
       hostId: cfg.hostId,
       hostSecretPresent: !!cfg.hostSecretEncrypted,
+      lanRelay: this.lanRelay?.view() ?? { enabled: false, running: false, url: null },
       devices: this.registry.list(),
       deviceTrustHours: cfg.deviceTrustHours,
       mobileTheme: cfg.mobileTheme ?? 'dark',
       mobileLanguage: cfg.mobileLanguage ?? 'zh',
-      lastError: this.lastError,
+      lastError: legs.map((l) => l.lastError).find((e) => !!e),
       protocolVersion: REMOTE_PROTOCOL_VERSION,
-      reconnectAttempt: this.connected ? 0 : this.reconnectAttempt,
+      reconnectAttempt: connected ? 0 : legs.reduce((m, l) => Math.max(m, l.reconnectAttempt), 0),
       safeStorageAvailable: isSecretStorageAvailable(),
     };
   }

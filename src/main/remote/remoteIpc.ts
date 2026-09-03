@@ -7,8 +7,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
 
-import { ipcMain } from 'electron';
+import { BrowserWindow, dialog, ipcMain } from 'electron';
 
 import { sanitizeDeviceTrustHours, type RemotePushDeviceView, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult } from '@shared/ipc';
@@ -68,8 +69,23 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
       if (!url) throw new Error('invalid relayUrl');
       next = { ...next, relayUrl: url };
     }
+    if (req.relayExtraUrls !== undefined) {
+      if (!Array.isArray(req.relayExtraUrls)) throw new Error('invalid relayExtraUrls');
+      // 多归额外地址：逐条校验（任一非法整批拒绝），去重/排除主地址，上限 4 条。
+      const extras: string[] = [];
+      for (const raw of req.relayExtraUrls) {
+        const url = sanitizeRelayUrl(raw);
+        if (!url) throw new Error('invalid relayExtraUrls');
+        if (url !== next.relayUrl && !extras.includes(url)) extras.push(url);
+        if (extras.length >= 4) break;
+      }
+      next = { ...next, relayExtraUrls: extras };
+    }
     if (req.deviceTrustHours !== undefined) {
       next = { ...next, deviceTrustHours: sanitizeDeviceTrustHours(req.deviceTrustHours) };
+    }
+    if (req.lanRelayEnabled !== undefined) {
+      next = { ...next, lanRelayEnabled: req.lanRelayEnabled === true || undefined };
     }
     if (req.mobileTheme !== undefined) {
       next = { ...next, mobileTheme: req.mobileTheme };
@@ -106,6 +122,21 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
     if (!sanitizeRelayUrl(cfg.relayUrl)) throw new Error('relayUrl invalid');
     const { pairingCode, expiresAt } = service.pairing.generateInvite(); // 新码作废旧码
     return { pairingCode, expiresAt };
+  });
+
+  /** 导出内置局域网中继证书（手机安装用）：保存对话框落盘 cert.pem；取消返回 null。 */
+  handle(IPC.remoteExportLanCert, async (e): Promise<string | null> => {
+    const pem = service.exportLanCert(); // 未启用/未生成时向上抛
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const res = await dialog.showSaveDialog(win ?? BrowserWindow.getAllWindows()[0]!, {
+      title: 'CyberSlots LAN Relay Certificate',
+      defaultPath: 'cyberslots-lan-relay.crt',
+      filters: [{ name: 'Certificate', extensions: ['crt', 'pem'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    writeFileSync(res.filePath, pem, 'utf8');
+    log.info(SCOPE, 'lan relay cert exported', { filePath: res.filePath });
+    return res.filePath;
   });
 
   handle(IPC.remoteRevokeDevice, (_e, deviceId: unknown): RemoteStatusView => {

@@ -54,6 +54,8 @@ interface Listeners {
   revoked: Set<() => void>;
   event: Set<(method: string, params: unknown) => void>;
   latency: Set<(ms: number | null) => void>;
+  /** auth 成功响应携带的桌面中继候选列表（多归地址切换数据源）。 */
+  relays: Set<(relays: string[]) => void>;
 }
 
 function deviceNameFromUA(): string {
@@ -68,7 +70,7 @@ export class RpcClient {
   private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
-  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set() };
+  private listeners: Listeners = { state: new Set(), refresh: new Set(), replaced: new Set(), revoked: new Set(), event: new Set(), latency: new Set(), relays: new Set() };
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private backoffMs = 1000;
   private pingTimer: ReturnType<typeof setInterval> | undefined;
@@ -112,6 +114,18 @@ export class RpcClient {
   onLatency(cb: (ms: number | null) => void): () => void {
     this.listeners.latency.add(cb);
     return () => this.listeners.latency.delete(cb);
+  }
+  /** auth 成功响应带来桌面中继候选列表时触发（多归地址切换数据源）。 */
+  onRelays(cb: (relays: string[]) => void): () => void {
+    this.listeners.relays.add(cb);
+    return () => this.listeners.relays.delete(cb);
+  }
+
+  private emitRelays(relays: string[] | undefined): void {
+    if (!relays || relays.length === 0) return;
+    const clean = [...new Set(relays.filter((u) => typeof u === 'string' && !!u.trim()))];
+    if (clean.length === 0) return;
+    for (const cb of this.listeners.relays) cb(clean);
   }
 
   private setState(s: ClientState): void {
@@ -274,6 +288,7 @@ export class RpcClient {
     if (gen !== this.authGeneration) throw new Error('stale auth response');
     this.token = res.deviceToken!;
     this.deviceId = res.deviceId;
+    this.emitRelays(res.relays);
     this.setState('ready');
     this.startPing();
     return res;
@@ -290,6 +305,7 @@ export class RpcClient {
       )) as AuthResult;
       if (gen !== this.authGeneration) return; // 已被 peerConnected 作废
       this.deviceId = res.deviceId;
+      this.emitRelays(res.relays);
       this.setState('ready');
       this.startPing();
       this.emitRefresh();

@@ -45,6 +45,7 @@ function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
     ...(mobileLanguage ? { mobileLanguage } : {}),
   };
   out.enabled = r.enabled === true; // 非布尔一律 false
+  if (r.lanRelayEnabled === true) out.lanRelayEnabled = true;
   if (typeof r.relayUrl === 'string') {
     try {
       const u = new URL(r.relayUrl);
@@ -52,6 +53,24 @@ function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
     } catch {
       /* 非法 → 空串（启用时设置页会要求重填） */
     }
+  }
+  // 多归额外地址：逐条校验（ws/wss + hostname），剔空/去重/排除主地址，上限 4 条。
+  if (Array.isArray(r.relayExtraUrls)) {
+    const extras: string[] = [];
+    for (const raw of r.relayExtraUrls) {
+      if (typeof raw !== 'string') continue;
+      const v = raw.trim();
+      try {
+        const u = new URL(v);
+        if ((u.protocol !== 'wss:' && u.protocol !== 'ws:') || !u.hostname) continue;
+      } catch {
+        continue;
+      }
+      if (!v || v === out.relayUrl || extras.includes(v)) continue;
+      if (extras.length >= 4) break;
+      extras.push(v);
+    }
+    if (extras.length) out.relayExtraUrls = extras;
   }
   if (typeof r.hostId === 'string' && UUID_RE.test(r.hostId)) out.hostId = r.hostId.toLowerCase();
   if (typeof r.hostSecretEncrypted === 'string' && r.hostSecretEncrypted.length >= 64 && r.hostSecretEncrypted.length <= 4096) {

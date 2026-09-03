@@ -303,4 +303,55 @@
 - `mobile/src/pages/PairPage.tsx`（追加 `storageInfo` 存储三层状态探针诊断行）
 - `docs/远程控制交接.md`（更新第 12 条：Secure Cookie 三层持久化说明）
 
+## 18. 内置局域网中继与多归连接（Multi-homing & Built-in LAN Relay）（2026-09-03）
+
+**问题与诉求**：
+用户在手机远程控制桌面客户端时，提出在家中同一 WiFi 局域网下无需经过外网公网中继的需求：「远程连接，如果在同一局域网下是不是不需要经过中继？」「桌面不用改配置，出门了改手机上的地址就可以了？」「本机可以做 relay 吗？」「做成应用内开关，手机安装证书可以接受」。
+
+**根因分析与判据**：
+1. **单一出站中继假定**：此前 `RemoteService` 设计只维护一条到固定 `relayUrl` 的单一出站 WebSocket 连接，未规划多归（multi-homing）并发接入能力；用户在不同网络环境（家中内网 vs 外出公网）切换时必须手动修改配置并重连；
+2. **缺乏内建中继基础设施**：此前 relay 仅支持部署在 Linux VPS 上配合 Caddy 反代，Windows 本机缺乏开箱即用的轻量中继托管能力；
+3. **设备台账非受管配置抹掉缺陷**：`deviceRegistry.ts` 在手机端心跳触发 `touchLastSeen` 重写配置时按严格字段白名单重建，遗漏了新加的 `lanRelayEnabled` 开关，导致用户打开局域网中继后不到 1 分钟即被心跳回写静默关闭，属功能设计遗漏与状态同步缺陷；
+4. **打包运行时依赖缺失**：内置中继以 `ELECTRON_RUN_AS_NODE` 模式启动 `resources/relay-server/relay.js`，依赖外部 `ws` 模块，打包时未随包捆绑 `node_modules` 导致子进程启动即退出（exit code 1）。
+
+**黄金判据**：属「远程控制通道只按单公共中继规划、漏掉了『多归并发接入 + 内置局域网自签 TLS 中继 + 手机端候选漫游切换 + 设备台账白名单透传』」的**功能设计补齐与架构多归扩展**。
+
+**落地细节**：
+
+1. **多归出站连接与通道隔离架构（`RelayLeg` + `RemoteService`）**（`src/main/remote/relayLeg.ts` / `src/main/remote/remoteService.ts` / `src/shared/types.ts` / `src/shared/remote.ts`）：
+   - 抽象出独立出站连接单位 `RelayLeg`，独立维护握手鉴权（Bearer hostSecret）、指数退避重连（1s~30s）、keepalive 半开 TCP 活性检测（20s ping / 60s dead）、健康会话判定（60s 存活才清计数，防坏密钥紧循环）；
+   - 多归连接汇聚：桌面维持主地址 `relayUrl` + 最多 4 个额外地址 `relayExtraUrls` + 运行态局域网中继 `activeUrl` 并发在线；
+   - 客户端通道采用 `${leg.tag}:${rawConnId}` 命名空间强隔离，彻底防范跨中继同名 connId 碰撞或慢 relay 冒名注入；事件广播与通知自动扇出所有已连接腿；
+2. **应用内建局域网中继与自签证书轮转（`LanRelayService`）**（`src/main/remote/lanRelay.ts` / `resources/relay-server/relay.js` / `src/main/remote/remoteIpc.ts` / `src/preload/index.ts` / `src/renderer/src/i18n/domains/settings.ts`）：
+   - 一键开关 `settings.remote.lanRelayEnabled`；运行时以 `ELECTRON_RUN_AS_NODE` spawn 本地轻量中继进程（固定端口 9190，内置 TLS 支持）；
+   - `selfsigned` 自动生成自签 SAN 证书（覆盖本机当前全部局域网 IPv4、127.0.0.1 及 localhost，有效期 825 天兼容 iOS 证书策略）；局域网 IP 变动时自动重签并通知前端；
+   - 提供 `remote:export-lan-cert` IPC，一键导出 CA 证书（.crt）供手机导入信任；桌面端腿直通信任本地证书，免除系统证书库污染；
+3. **手机端多归候选漫游与平滑切换**（`mobile/src/rpc/protocol.ts` / `mobile/src/rpc/client.ts` / `src/main/remote/pairingManager.ts`）：
+   - 配对二维码（`invite.relays`）与每次 `auth` 握手成功响应携带桌面当前全部就绪中继地址（主地址 + 额外地址 + 局域网地址）；
+   - 手机端 `RpcClient` 派发 `onRelays` 事件，设置「设备」页「连接服务器」支持一键切换活跃连接地址（绿点指示当前通道），实现外出 VPS / 在家局域网无缝漫游；后续更演进支持了连接指示器点击唤起 `ServerSelectSheet` 快速切换抽屉；
+4. **打包与依赖交付保障（`scripts/dist.mjs` + `electron-builder.yml`）**：
+   - `resources/relay-server` 随包打包至 extraResources；`scripts/dist.mjs` 打包前自动执行 `npm install --omit=dev` 安装 `ws` 独立依赖，避免生产环境无法解析 node_modules；优化子进程崩溃错误提取（捕获首个 Error 行）；
+5. **设备台账非受管字段白名单透传修复（防开关被抹掉）**（`src/main/remote/deviceRegistry.ts` / `src/main/remote/deviceRegistry.test.ts`）：
+   - `touchLastSeen` 在重建配置时全量透传 `lanRelayEnabled`、`relayExtraUrls`、`mobileTheme` 与 `mobileLanguage` 等非受管扩展字段；补充防回归单元测试；
+6. **研发规范沉淀**：
+   - 在 `AGENTS.md` 移动端设计规范中沉淀第 34 条「跨端设置重写白名单透传守卫（强制）」。
+
+**验证**：
+- **单元测试**：`src/main/remote/remoteService.multiRelay.test.ts`（4/4 PASS）、`src/main/remote/deviceRegistry.test.ts`（4/4 PASS）、`src/main/remote/remoteService.terminal.test.ts`（11/11 PASS）；
+- **类型检查**：全项目 `npm run typecheck`（node + web + hooks-guard）双配置零错误通过，移动端 `npx tsc --noEmit -p mobile/tsconfig.json` 零错误通过；
+- **局域网实测打通**：通过 TLS 诊断探针打通电脑端自签证书与手机端信任，手机端成功完成 TLS 握手返回 `CYBERSLOTS-OK`，中继子进程稳定监听 `:9190 (tls)`。
+
+**改动文件**：
+- `src/main/remote/lanRelay.ts`（新建：内置局域网中继服务，负责子进程拉起、自签证书轮转与生命周期）
+- `src/main/remote/relayLeg.ts`（新建：单个中继连接腿抽象，封装重连退避、心跳探活与健康判定）
+- `src/main/remote/remoteService.ts`（重构为多归多腿连接池与 `${leg.tag}:${rawConnId}` 命名空间路由）
+- `src/main/remote/deviceRegistry.ts`（白名单重建透传 `lanRelayEnabled` 防抹掉）
+- `src/main/remote/pairingManager.ts`（配对邀请携带 `relays` 候选列表）
+- `src/main/remote/remoteIpc.ts`（新增 `remoteExportLanCert` 与 `relayExtraUrls` 参数校验）
+- `resources/relay-server/relay.js`（支持 RELAY_TLS_* 内置 TLS 模式与静态目录托管）
+- `scripts/dist.mjs` / `electron-builder.yml`（打包前依赖安装与 extraResources 配置）
+- `src/shared/types.ts` / `src/shared/remote.ts` / `src/shared/ipc.ts`（多归配置与 IPC 接口定义）
+- `src/main/remote/remoteService.multiRelay.test.ts` / `src/main/remote/deviceRegistry.test.ts`（防回归与多归测试）
+- `AGENTS.md`（沉淀第 34 条跨端设置白名单透传强制规范）
+
 > [← 返回总览](../index.md)

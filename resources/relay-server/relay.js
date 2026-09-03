@@ -8,13 +8,20 @@
  *
  * 部署见规格 §2.4-2.6（Caddy wss 反代 + systemd + /etc/relay.env）。
  * 只记连接/异常摘要日志，不打任何业务 payload、不打 header 与 URL query。
+ *
+ * 可选内置 TLS：RELAY_TLS_CERT + RELAY_TLS_KEY（PEM 路径）同时提供时监听 wss
+ * —— 局域网多归场景自带证书，无需前置 Caddy；缺省保持 ws（由外部反代终结 TLS）。
  */
 
 const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
 const { WebSocketServer } = require('ws');
-
 const PORT = parseInt(process.env.RELAY_PORT || '9090', 10);
 const HOST_SECRET = process.env.RELAY_HOST_SECRET || '';
+// 可选内置 TLS（局域网多归 wss）：两个 PEM 路径同时提供才生效。
+const TLS_CERT = process.env.RELAY_TLS_CERT || '';
+const TLS_KEY = process.env.RELAY_TLS_KEY || '';
 if (!HOST_SECRET || HOST_SECRET.length < 24) {
   console.error('RELAY_HOST_SECRET env is required and must be >= 24 chars');
   process.exit(1);
@@ -41,8 +48,127 @@ const PER_MESSAGE_DEFLATE = {
   threshold: 1024,
 };
 
-const wss = new WebSocketServer({ port: PORT, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
+// 静态资源根目录：优先环境变量 RELAY_STATIC_DIR，次选同级 mobile 目录，再兜底开发目录 ../../mobile/dist
+const STATIC_DIR = (() => {
+  if (process.env.RELAY_STATIC_DIR && fs.existsSync(process.env.RELAY_STATIC_DIR)) {
+    return process.env.RELAY_STATIC_DIR;
+  }
+  const sibling = path.join(__dirname, 'mobile');
+  if (fs.existsSync(sibling)) return sibling;
+  const devDist = path.join(__dirname, '..', '..', 'mobile', 'dist');
+  if (fs.existsSync(devDist)) return devDist;
+  return null;
+})();
 
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+function serveStatic(req, res) {
+  if (!STATIC_DIR) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('CyberSlots Relay — No static web directory configured');
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Method Not Allowed');
+    return;
+  }
+
+  const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+  let safePath = path.normalize(urlPath).replace(/^(\.\.[/\\])+/, '');
+  if (safePath === '/' || safePath === '\\' || !safePath) safePath = '/index.html';
+
+  let targetFile = path.join(STATIC_DIR, safePath);
+  try {
+    if (fs.existsSync(targetFile) && fs.statSync(targetFile).isDirectory()) {
+      targetFile = path.join(targetFile, 'index.html');
+    }
+  } catch {}
+
+  let isFallback = false;
+  if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
+    targetFile = path.join(STATIC_DIR, 'index.html');
+    isFallback = true;
+  }
+
+  if (!fs.existsSync(targetFile)) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Not Found');
+    return;
+  }
+
+  const ext = path.extname(targetFile).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const acceptEnc = req.headers['accept-encoding'] || '';
+
+  const isNoCache =
+    isFallback ||
+    targetFile.endsWith('index.html') ||
+    targetFile.endsWith('sw.js') ||
+    targetFile.endsWith('version.json') ||
+    targetFile.endsWith('manifest.json');
+  const cacheControl = isNoCache ? 'no-cache' : 'public, max-age=31536000, immutable';
+
+  let sendFile = targetFile;
+  const headers = {
+    'Content-Type': contentType,
+    'Cache-Control': cacheControl,
+  };
+
+  if (/\bbr\b/.test(acceptEnc) && fs.existsSync(`${targetFile}.br`)) {
+    sendFile = `${targetFile}.br`;
+    headers['Content-Encoding'] = 'br';
+    headers['Vary'] = 'Accept-Encoding';
+  } else if (/\bgzip\b/.test(acceptEnc) && fs.existsSync(`${targetFile}.gz`)) {
+    sendFile = `${targetFile}.gz`;
+    headers['Content-Encoding'] = 'gzip';
+    headers['Vary'] = 'Accept-Encoding';
+  }
+
+  try {
+    const stat = fs.statSync(sendFile);
+    headers['Content-Length'] = stat.size;
+    res.writeHead(200, headers);
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(sendFile).pipe(res);
+  } catch {
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Internal Server Error');
+  }
+}
+
+const wss = (() => {
+  if (TLS_CERT && TLS_KEY) {
+    const https = require('https');
+    const server = https.createServer({ cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) }, serveStatic);
+    server.listen(PORT);
+    return new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
+  }
+  const http = require('http');
+  const server = http.createServer(serveStatic);
+  server.listen(PORT);
+  return new WebSocketServer({ server, maxPayload: MAX_PAYLOAD, perMessageDeflate: PER_MESSAGE_DEFLATE });
+})();
 // hostId → { host, clients: Map<connId, ws>, hostGoneAt? }
 const peers = new Map();
 const ipCount = new Map();
@@ -251,4 +377,4 @@ setInterval(() => {
   }
 }, 30_000);
 
-console.log(`relay listening on :${PORT}`);
+console.log(`relay listening on :${PORT}${TLS_CERT ? ' (tls)' : ''}`);

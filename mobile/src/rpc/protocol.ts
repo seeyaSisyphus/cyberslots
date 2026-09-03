@@ -52,6 +52,8 @@ export interface RemoteQueuedItem {
   imageCount?: number;
   /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
   steering?: boolean;
+  /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
+  goal?: boolean;
 }
 
 /** terminal.open 返回：replay = 既有 PTY 的原始输出回放（新建 PTY 时为空串），
@@ -98,6 +100,14 @@ export interface SessionCreateResult {
   session?: SessionSummary;
 }
 
+
+export interface SearchHit {
+  sessionId: string;
+  messageId?: string;
+  kind: 'title' | 'content';
+  snippet: string;
+  msgKind?: string;
+}
 /** session.fork 响应：普通永久分支会话（进入手机会话列表，不打开 Sidechat）。 */
 export interface ForkChatResult {
   sessionId: string;
@@ -189,6 +199,15 @@ export type RemoteMessage =
       locations?: string[];
       /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
       task?: RemoteTaskCardView;
+      /** 编辑类工具文件变更性质（A/M/D 徽章）。 */
+      changeKind?: 'add' | 'modify' | 'delete';
+      /** 行数变更统计（+N / -N 徽章）。 */
+      additions?: number;
+      deletions?: number;
+      /** Unified patch 文本片段。 */
+      patch?: string;
+      /** 结构化 diff 片段。 */
+      diff?: { path: string; oldText?: string; newText?: string };
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
   | {
@@ -309,6 +328,18 @@ export interface RemoteRaceGroup {
   awaitingDecision: boolean;
   awaitingFinalize: boolean;
   preJudgeReviewing: boolean;
+  adoptStrategy?: RemoteRaceAdoptStrategy;
+  lastAnnotation?: string;
+  /** 最新审计结论摘要（正文经 race.artifact kind='audit' 拉取）。 */
+  audit?: { passed: boolean; issues: string[]; hasBody: boolean };
+  /** 审计未通过但用户已人工放行交付。 */
+  auditOverridden?: boolean;
+  /** 各阶段累计用时/token/费用（纯数字摘要）。 */
+  stats?: RemoteRaceStats;
+  /** AI 初审推荐一行结论（detail 经 race.artifact kind='preJudgeDetail' 拉取）。 */
+  preJudgeRecommendation?: { strategy: RemoteRaceAdoptStrategy; summary: string };
+  /** 审计↔修复回环上限（配合 repairRound）。 */
+  maxRepairRounds: number;
   delivered?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -337,6 +368,37 @@ export interface RemoteRaceCreateResult {
   raceId: string;
   race: RemoteRaceGroup;
 }
+
+/** 赛马产物类别（race.artifact 按需拉取；投影只外发存在性位图）。 */
+export type RemoteRaceArtifactKind =
+  | 'planA'
+  | 'planB'
+  | 'planC'
+  | 'rebuttalA'
+  | 'rebuttalB'
+  | 'rebuttalC'
+  | 'finalPlan'
+  | 'audit'
+  | 'preJudgeDetail';
+
+/** race.artifact 响应：kind 回显 + 正文（尚未产出时 text 为空串）。 */
+export interface RemoteRaceArtifact {
+  kind: RemoteRaceArtifactKind;
+  text: string;
+}
+
+/** 赛马单阶段累计统计（与桌面 RaceStageStats 同构；kimi 会话不计 token）。 */
+export interface RemoteRaceStageStats {
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  costUsd?: number;
+}
+
+export type RemoteRaceStats = Partial<
+  Record<'planning' | 'rebuttal' | 'judging' | 'building' | 'auditing' | 'repairing', RemoteRaceStageStats>
+>;
 /** 会话摘要（session.digests；桌面 src/shared/remote.ts SessionDigest 同构拷贝）：
  *  首页卡片 = 总控台同款驾驶舱的数据源 —— 上下文占用环 / todo 计划进度 /
  *  当前执行内容一行文字。全部字段可缺省，按缺省隐藏。 */
@@ -400,7 +462,8 @@ export interface RemoteFsTreeResult {
   truncated?: boolean;
 }
 
-/** fs.read 返回 — 手机端只读文件预览。imageUrl 命中时优先渲染图片。 */
+/** fs.read 返回 — 手机端文件预览/编辑读取（默认截断 512KB；full=true 全量读，
+ *  超 2MB 拒回 file_too_large 由手机端拒绝进入编辑）。imageUrl 命中时优先渲染图片。 */
 export interface RemoteFileContent {
   path: string;
   text: string;
@@ -455,6 +518,8 @@ export interface RemoteUndoPreview {
 export interface RemoteUndoResult {
   text: string;
   attachments?: string[];
+  /** 附件中图片的 data URL（attachments 是桌面磁盘路径手机不可读，用此字段回填）。 */
+  images?: string[];
 }
 
 /** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */
@@ -770,8 +835,10 @@ export interface ProviderQuotaInfo {
   balances?: Array<{ currency: string; amount: number }>;
   queriedAt: number;
 }
+export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
 
 export interface OmpQuotaWindow {
+  family?: OmpModelFamily;
   windowId: string;
   windowLabel: string;
   remainingFraction: number | undefined;
@@ -799,12 +866,16 @@ export interface AuthResult {
   hostName: string;
   appVersion: string;
   deviceToken?: string;
+  /** 桌面当前生效的全部中继候选（多归）；每次 auth 成功刷新本机候选列表。 */
+  relays?: string[];
 }
 
 export interface PairingOffer {
   v: 1;
   protocolVersion: 1;
   relay: string;
+  /** 全部候选中继（含主地址，多归）；缺省回退 [relay]。 */
+  relays?: string[];
   hostId: string;
   invite: string;
   expiresAt: number;
@@ -815,6 +886,8 @@ export interface PairingOffer {
 export interface DeviceTransferCode {
   v: 1;
   relay: string;
+  /** 全部候选中继（含主地址，多归）；缺省回退 [relay]。 */
+  relays?: string[];
   hostId: string;
   ticket: string;
   expiresAt: number;

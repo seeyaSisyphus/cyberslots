@@ -181,7 +181,7 @@ describe('远程终端输出攒批', () => {
 
   function connectedSvc(metas: SessionMeta[]): { svc: RemoteService; term: FakeTerminal; pushes: { method: string; params: unknown }[] } {
     const { svc, term } = makeService(metas);
-    (svc as unknown as { connected: boolean }).connected = true;
+    (svc as unknown as { legs: Map<string, { connected: boolean; dispose: () => void }> }).legs.set('test-leg', { connected: true, dispose: () => undefined });
     const pushes: { method: string; params: unknown }[] = [];
     (svc as unknown as { push: (m: string, p: unknown) => void }).push = (method, params) => pushes.push({ method, params });
     return { svc, term, pushes };
@@ -200,7 +200,7 @@ describe('远程终端输出攒批', () => {
 
   it('断线期输出直接丢（connected=false 不入栈）', () => {
     const { svc, pushes } = connectedSvc([meta({})]);
-    (svc as unknown as { connected: boolean }).connected = false;
+    (svc as unknown as { legs: Map<string, unknown> }).legs.clear();
     (svc as unknown as { ingestTerminalData: (id: string, d: string) => void }).ingestTerminalData.call(svc, 'remote:s1', 'a');
     vi.advanceTimersByTime(200);
     expect(pushes).toEqual([]);
@@ -227,7 +227,7 @@ describe('桌面终端只读查看（attach 模型）', () => {
 
   function connectedSvc(metas: SessionMeta[]): { svc: RemoteService; term: FakeTerminal; pushes: { method: string; params: unknown }[] } {
     const { svc, term } = makeService(metas);
-    (svc as unknown as { connected: boolean }).connected = true;
+    (svc as unknown as { legs: Map<string, { connected: boolean; dispose: () => void }> }).legs.set('test-leg', { connected: true, dispose: () => undefined });
     const pushes: { method: string; params: unknown }[] = [];
     (svc as unknown as { push: (m: string, p: unknown) => void }).push = (method, params) => pushes.push({ method, params });
     return { svc, term, pushes };
