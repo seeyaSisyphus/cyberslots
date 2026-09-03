@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowUp, CalendarClock, ChevronDown, ChevronRight, ClipboardList, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Trash2, X } from 'lucide-react';
+import { ArrowUp, CalendarClock, ChevronRight, ClipboardList, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
@@ -42,6 +42,7 @@ import { lazy, Suspense } from 'react';
 const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
 import SideChatOverlay from '../components/SideChatOverlay';
 import { STTClient } from '../services/stt/STTClient';
+import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
@@ -145,6 +146,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const deviceToken = useRemoteStore((s) => s.deviceToken);
   const setRuntime = useRemoteStore((s) => s.setRuntime);
   const queue = useRemoteStore((s) => s.queues[sessionId]);
+  const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
+  const hasRace = activeRace != null;
   const enqueueTo = useRemoteStore((s) => s.enqueueTo);
   const removeQueued = useRemoteStore((s) => s.removeQueued);
   const moveQueued = useRemoteStore((s) => s.moveQueued);
@@ -298,6 +301,20 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const sttActiveRef = useRef(false);
   const sttFinalTextRef = useRef('');
   const sttInterimRef = useRef('');
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const expandedInputRef = useRef<HTMLTextAreaElement>(null);
+  const sttSelectionRef = useRef<TextSelection | null>(null);
+
+  /** 实时记录用户在输入框（主输入框或长文放大框）中的光标/选区位置 */
+  const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
+    const el = targetEl ?? (showExpandedInput ? expandedInputRef.current : inputRef.current);
+    if (el) {
+      sttSelectionRef.current = {
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+    }
+  }, [showExpandedInput]);
 
   // 转写预览实时文本：已确认的句子与正在说的词流式拼接，展示在浮层中，不回显到输入框
   const sttLiveText = useMemo(() => {
@@ -305,7 +322,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     return parts.join(' ');
   }, [sttFinalText, sttInterim]);
 
-  /** 结束语音输入：收集已识别的分句累计与最后的 interim 文本，回显到输入框并重置状态 */
+  /** 结束语音输入：收集已识别分句与 interim 文本，插入至光标所在位置并恢复光标 */
   const finishVoiceInput = useCallback((explicitBase?: string): string => {
     sttEpochRef.current += 1;
     const wasActive = sttActiveRef.current;
@@ -315,12 +332,27 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     }
     const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
     const voiceText = voiceParts.join(' ');
-    const base = (explicitBase !== undefined ? explicitBase : sttInputRef.current).trim();
-    const next = voiceText ? (base ? `${base.trimEnd()} ${voiceText}` : voiceText) : base;
+    const base = explicitBase !== undefined ? explicitBase : sttInputRef.current;
+    let next = base;
 
     if (voiceText) {
+      const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
+      next = spliceRes.text;
       sttInputRef.current = next;
       setInput(next);
+      const nextCursor = spliceRes.cursor;
+      sttSelectionRef.current = { start: nextCursor, end: nextCursor };
+
+      const targetEl = showExpandedInput ? expandedInputRef.current : inputRef.current;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          try {
+            targetEl.setSelectionRange(nextCursor, nextCursor);
+          } catch {
+            // ignore
+          }
+        });
+      }
     }
 
     setSttActive(false);
@@ -332,7 +364,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     sttInterimRef.current = '';
 
     return next;
-  }, []);
+  }, [showExpandedInput]);
 
   const stopVoiceInput = useCallback((): void => {
     finishVoiceInput();
@@ -341,6 +373,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const startVoiceInput = useCallback(async (): Promise<void> => {
     if (sttActiveRef.current) return;
     sttActiveRef.current = true;
+    // 开始录音前主动快照一次当前输入框光标位置
+    const targetEl = showExpandedInput ? expandedInputRef.current : inputRef.current;
+    if (targetEl) {
+      sttSelectionRef.current = {
+        start: targetEl.selectionStart,
+        end: targetEl.selectionEnd,
+      };
+    }
     if (!sttClientRef.current) {
       sttClientRef.current = new STTClient();
     }
@@ -426,6 +466,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     setSttVolume(0);
     sttFinalTextRef.current = '';
     sttInterimRef.current = '';
+    sttSelectionRef.current = null;
     return () => {
       sttEpochRef.current += 1;
       sttClientRef.current?.abort();
@@ -625,15 +666,35 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  // 内容超过五行时（换行符 > 5 或折行撑高 > 108px），输入框加号右侧默认显示放大按钮
-  const [scrollOverFive, setScrollOverFive] = useState(false);
-  useEffect(() => {
+  // ── 输入框高度随行数自适应（最大 3.5 行）与超出 3 行放大按钮显示 ──
+  const [scrollOverThree, setScrollOverThree] = useState(false);
+  const adjustInputHeight = useCallback(() => {
     const el = inputRef.current;
     if (!el) return;
-    setScrollOverFive(el.scrollHeight > 108);
-  }, [input]);
-  const isOverFiveLines = (input.split('\n').length > 5) || scrollOverFive;
+    const prevScrollTop = el.scrollTop;
+    el.style.height = 'auto';
+    // 行高 20px，上下 padding 共 12px (pt-1.5 pb-1.5)
+    // 初始保底 2 行: 52px; 3 行: 72px; 最大 3.5 行: 82px; 4 行: 92px
+    const nextHeight = Math.min(82, Math.max(52, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+    if (prevScrollTop > 0) {
+      el.scrollTop = prevScrollTop;
+    }
+    // 3 行完整内容高度为 72px，超出 3 行（折行撑高 > 72px）标记为 true
+    setScrollOverThree(el.scrollHeight > 72);
+  }, []);
+
+  useLayoutEffect(() => {
+    adjustInputHeight();
+  }, [input, adjustInputHeight]);
+
+  useEffect(() => {
+    window.addEventListener('resize', adjustInputHeight);
+    return () => window.removeEventListener('resize', adjustInputHeight);
+  }, [adjustInputHeight]);
+
+  // 超出三行即大于等于四行时显示放大按钮（回车换行或折行撑高）
+  const isOverThreeLines = input.split('\n').length >= 4 || scrollOverThree;
   // ── 渐进式加载控制 ──
   /** 会话代次：切会话后所有在途 RPC/提交全部作废。 */
   const sessionGenRef = useRef(0);
@@ -744,8 +805,17 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const runtime = runtimeBySession[sessionId];
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
+  // ── 目标模式（同桌面 Composer 🎯）：模式开关而非即时发送 —— 开启后点发送才把
+  // 输入作为 objective 提交引擎原生 Goal（session.goalSet RPC）。与 Plan 互斥。
+  // 能力判定同桌面口径：会话能力快照优先，未启动过按 codex 兜底；不支持的引擎
+  // 菜单行置灰但可点（弹「不支持」提示，显式告知而非隐藏）。
+  const [goalMode, setGoalMode] = useState(false);
+  const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
+  useEffect(() => setGoalMode(false), [sessionId]);
+
   const togglePlanMode = useCallback(
     (active: boolean): void => {
+      if (active) setGoalMode(false); // 进入 Plan → 退出目标模式（二者互斥）
       void client
         .call('session.setPlanMode', { sessionId, active }, 60_000)
         .then((r) => {
@@ -763,6 +833,25 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   useEffect(() => {
     if (!isPlan) setShowPlanTip(false);
   }, [isPlan, sessionId]);
+
+  /** 目标模式开关：不支持置灰可点（toast 告知）；开启时静默退出 Plan（互斥），
+   *  失败不阻塞模式切换（桌面侧 Plan 状态随后经 runtime 推送回声纠正）。 */
+  const toggleGoalMode = (active: boolean): void => {
+    if (!goalCapable) {
+      showToast(t('goalUnsupported'));
+      return;
+    }
+    if (active && isPlan) {
+      void client
+        .call('session.setPlanMode', { sessionId, active: false }, 60_000)
+        .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
+        .then((v) => {
+          if (v && typeof v === 'object') setRuntime(sessionId, v as SessionRuntimeView);
+        })
+        .catch(() => undefined);
+    }
+    setGoalMode(active);
+  };
 
 
   /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */
@@ -1988,7 +2077,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         commitWindow(newWin);
       }
 
-      // 2. 输入框回填原提问正文
+      // 2. 输入框回填原提问正文与图片（data URL 拆回 mime+base64，同队列失败回填范式）
       if (res.text) {
         setInput(res.text);
         setTimeout(() => {
@@ -1998,6 +2087,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
             textarea.setSelectionRange(res.text.length, res.text.length);
           }
         }, 50);
+      }
+      if (res.images?.length) {
+        setImages(res.images.map((url) => {
+          const mime = url.slice(url.indexOf(':') + 1, url.indexOf(';'));
+          return { mime, dataBase64: url.slice(url.indexOf(',') + 1), previewUrl: url };
+        }));
       }
 
       showToast(t('undoSuccess'));
@@ -2100,11 +2195,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   /** 本机排队入列（RPC 委托失败/直发撞忙的兜底；持久化，刷新不丢）。
    *  fallback 只用于「不确定是否送达」的超时兜底：retryNonce 供补发时复用，
    *  fallbackForClientId 供桌面快照确认原委托已入队时撤销本机兜底。
+   *  goal：目标模式提交的条目，补发时走 session.goalSet 而非 session.send。
    *  返回 false = 队列满未入列（enqueueTo 已 toast），调用方必须保留用户文本。 */
   const enqueueLocal = (
     text: string,
     imgs?: { mime: string; dataBase64: string }[],
     fallback?: { retryNonce?: string; fallbackForClientId?: string },
+    goal?: boolean,
   ): boolean => {
     const ok = enqueueTo(sessionId, {
       id: crypto.randomUUID(),
@@ -2114,9 +2211,62 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       imageDatas: imgs?.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
       retryNonce: fallback?.retryNonce,
       fallbackForClientId: fallback?.fallbackForClientId,
+      goal: goal || undefined,
     });
     if (ok) setQueueExpanded(true);
     return ok;
+  };
+
+  /** Goal 直发（目标模式空闲提交）：乐观气泡 → session.goalSet（等目标创建落地，
+   *  含引擎懒启动/视觉转写）→ 对账阶梯。目标内容经桌面 user.echo(sentAsGoal)
+   *  落账，messageId 对账语义与 doSend 一致。失败撤气泡恢复输入；撞忙（4009）
+   *  或断连/超时（-32000/非 RpcError）带 goal 标记入本机队列，空闲后按 goal 补发。 */
+  const sendGoal = async (text: string): Promise<void> => {
+    const imgs = images;
+    setImages([]);
+    setInput('');
+    const nonce = crypto.randomUUID();
+    const attachments: RemoteUserAttachment[] | undefined = imgs.length
+      ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
+      : undefined;
+    const localId = `pending-${nonce}`;
+    setSending(true);
+    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs.length || undefined, sentAsGoal: true }]);
+    try {
+      const r = await client.call<{ accepted: true; messageId?: string }>('session.goalSet', {
+        sessionId,
+        text,
+        nonce,
+        ...(attachments ? { attachments } : {}),
+      }, sendTimeoutMs(attachments));
+      const expectId = r.messageId ?? localId;
+      setPending((p) => p.map((x) => (x.id === localId ? { ...x, id: expectId } : x)));
+      void refetchLadder(expectId);
+    } catch (err) {
+      setPending((p) => p.filter((x) => x.id !== localId)); // 失败撤下乐观气泡
+      const code = err instanceof RpcError ? err.code : undefined;
+      if (code === 4009) {
+        // 竞态撞忙：本机队列带 goal 标记，回合结束空闲后按 goal 补发。
+        if (enqueueLocal(text, imgs, undefined, true)) showToast('会话正忙 · 已加入队列');
+        else {
+          setInput(text);
+          setImages(imgs);
+        }
+      } else if (code === -32000 || code === undefined) {
+        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true)) showToast('连接不稳定 · 已加入队列');
+        else {
+          setInput(text);
+          setImages(imgs);
+        }
+      } else {
+        setInput(text); // 失败恢复输入框与图片
+        setImages(imgs);
+        if (code === 4003) showToast('会话已关闭');
+        else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : (isZh ? '目标创建失败，请重试' : 'Failed to set goal'));
+      }
+    } finally {
+      setSending(false);
+    }
   };
 
   /** 空闲直发路径：撞忙（4009 竞态）→ 本机排队；断连或超时（-32000/非 RpcError）
@@ -2156,7 +2306,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   /** 发送入口：空闲/starting 直接投递（starting 由桌面 prompt 等待引擎就绪）；
    *  running/awaiting/投递在途才委托桌面队列（session.enqueue RPC）——桌面队列
    *  是唯一权威（桌面可见/outbox 落盘/回合结束派发），手机端只镜像。
-   *  4005 not_busy = 状态竞态已空闲，降级直发。 */
+   *  4005 not_busy = 状态竞态已空闲，降级直发。
+   *  目标模式（goalMode）：发送 = 把输入作为 objective 提交（session.goalSet），
+   *  busy 时 goal 标记随队列项落桌面 FIFO（派发时走 setGoalTo），与桌面 Composer 同语义。 */
   const send = async (explicitText?: string): Promise<void> => {
     let text = (explicitText !== undefined ? explicitText : input).trim();
     if (sttActiveRef.current) {
@@ -2167,11 +2319,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       showToast('图片处理中，请稍候');
       return;
     }
+    const asGoal = goalMode && goalCapable;
+    // 目标必须有文本（goal API 无附件载体，图片只是附注材料，不能单独成目标）。
+    if (asGoal && !text) return;
+    if (asGoal) setGoalMode(false); // 提交即退出模式（桌面 Composer 同语义）
     haptics.impact('light');
     // 未连接（桌面重启/网络切换的重连窗口）：直接进本机队列，连接恢复后派发。
     // 队列满未入列时保留输入框与图片，不丢用户文本。
     if (connState !== 'ready') {
-      if (!enqueueLocal(text, images)) return;
+      if (!enqueueLocal(text, images, undefined, asGoal)) return;
       setInput('');
       setImages([]);
       showToast('未连接 · 已加入本机队列');
@@ -2194,6 +2350,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         createdAt: Date.now(),
         imageCount: imgs.length || undefined,
         imageDatas: imgs.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+        goal: asGoal || undefined,
         synced: true,
       });
       if (!enqueued) return;
@@ -2202,13 +2359,16 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       setImages([]);
       setEnqueuing(true);
       try {
-        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}) }, sendTimeoutMs(atts, 20_000));
+        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}), ...(asGoal ? { goal: true } : {}) }, sendTimeoutMs(atts, 20_000));
         showToast('已加入队列 · 桌面同步可见');
       } catch (err) {
         removeQueued(sessionId, clientId); // 委托失败：撤下乐观 synced 镜像
         const code = err instanceof RpcError ? err.code : undefined;
-        if (code === 4005) void sendDirect(text, { quiet: true }); // 刚好空闲：直接投递（quiet 防再撞忙时闪泡）
-        else if (code === 4003) {
+        if (code === 4005) {
+          // 刚好空闲：直接投递（quiet 防再撞忙时闪泡）
+          if (asGoal) void sendGoal(text);
+          else void sendDirect(text, { quiet: true });
+        } else if (code === 4003) {
           setInput(text);
           setImages(imgs);
           showToast('会话已关闭');
@@ -2222,7 +2382,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           // 原 clientId，后续桌面快照一旦包含它即撤掉本机项，避免重复行。
           const uncertain = code === -32000 || code === undefined;
           // 本机兜底也满：恢复输入框与图片，不丢用户文本。
-          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined)) {
+          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal)) {
             setInput(text);
             setImages(imgs);
           } else {
@@ -2232,6 +2392,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       } finally {
         setEnqueuing(false);
       }
+      return;
+    }
+    if (asGoal) {
+      void sendGoal(text);
       return;
     }
     void sendDirect(text);
@@ -2248,6 +2412,20 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const dispatchLocalQueued = (head: QueuedMessage): void => {
     if (localDispatchInFlightRef.current === head.id) return;
     localDispatchInFlightRef.current = head.id;
+    /** goal 队列项补发：走 session.goalSet（引擎原生 Goal），nonce 去重语义同 send。 */
+    const resendGoal = async (): Promise<{ ok: boolean; code?: number }> => {
+      try {
+        await client.call('session.goalSet', {
+          sessionId,
+          text: head.text,
+          nonce: head.retryNonce ?? crypto.randomUUID(),
+          ...(head.imageDatas?.length ? { attachments: head.imageDatas } : {}),
+        }, sendTimeoutMs(head.imageDatas));
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, code: err instanceof RpcError ? err.code : undefined };
+      }
+    };
     const sendHead = (): void => {
       if (!stillQueued(head.id)) {
         clearLocalDispatchInFlight(head.id);
@@ -2255,7 +2433,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       }
       removeQueued(sessionId, head.id);
       clearLocalDispatchInFlight(head.id);
-      void doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true).then((r) => {
+      const attempt = head.goal
+        ? resendGoal()
+        : doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true);
+      void attempt.then((r) => {
         if (r.ok) return;
         // 自动重派由退避表驱动：失败提示只在首轮出现一次，之后静默重试防刷屏。
         const attempts = localRetryRef.current.get(head.id)?.attempts ?? 0;
@@ -2373,13 +2554,15 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   };
 
   /** 编辑队列项：与桌面 QueuePanel 编辑同语义 —— 回填输入框并移出队列。
-   *  手机自己上传的图片（imageDatas 仍在内存）可完整回填；桌面来源只回填正文。 */
+   *  手机自己上传的图片（imageDatas 仍在内存）可完整回填；桌面来源只回填正文。
+   *  goal 队列项编辑后仍以 goal 提交（恢复目标模式开关，同桌面 Composer）。 */
   const editQueuedItem = (q: QueuedMessage): void => {
     if (q.synced && connState !== 'ready') {
       showToast('未连接，无法同步编辑');
       return;
     }
     setInput(q.text);
+    if (q.goal && goalCapable) setGoalMode(true);
     if (q.imageDatas?.length) {
       setImages(
         q.imageDatas.map((im) => ({
@@ -2886,21 +3069,27 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
       <div className="shrink-0 px-3.5 pb-1 pt-1">
-        {/* 等待发送队列：桌面 TopRails 同款 —— 贴输入卡上方、比输入卡略窄的
-            窄行条卡；rail-in/out 整卡进离场，collapsible 展开/折叠，行入场
-            queue-row-in、单条移除 queue-row-out，新消息头部 queue-bump。 */}
-        {queueVis.mounted && (
+        {/* 输入框上方的叠层行条卡（等待发送队列、赛马状态）：桌面 TopRails 同款 ——
+            贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
+        {(queueVis.mounted || hasRace) && (
           <div
-            className={`mx-3 -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving ? 'rail-out' : 'rail-in'}`}
+            className={`mx-3 -mb-px overflow-hidden rounded-t-[22px] ${queueVis.leaving && !hasRace ? 'rail-out' : 'rail-in'}`}
             style={{
-              border: '1px solid var(--line)',
+              border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
               borderBottom: 'none',
               background: 'var(--bg-panel)',
-              pointerEvents: queueVis.leaving ? 'none' : undefined,
+              pointerEvents: queueVis.leaving && !hasRace ? 'none' : undefined,
             }}
           >
-            {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
-                key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
+            {queueVis.mounted && (
+              <div
+                style={{
+                  borderBottom: hasRace ? '1px solid var(--line)' : undefined,
+                  pointerEvents: queueVis.leaving ? 'none' : undefined,
+                }}
+              >
+                {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
+                    key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
             {/* 图标槽与列表项拖拽手柄统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴横向错位 */}
             <div key={queueBump} className="queue-bump flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
               <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
@@ -2945,6 +3134,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                         <span className="min-w-0 flex-1 truncate leading-[20px]" style={{ color: 'var(--ink)' }}>
                           {q.text}
                         </span>
+                        {!!q.goal && (
+                          <span className="flex shrink-0 items-center self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
+                            <Target size={10} />
+                          </span>
+                        )}
                         {!!q.imageCount && (
                           <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
                             <Paperclip size={10} className="translate-y-[0.5px]" />
@@ -2988,6 +3182,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 </div>
               </div>
             </div>
+              </div>
+            )}
+            {hasRace && <MobileRaceStatusPill sessionId={sessionId} />}
           </div>
         )}
         {images.length > 0 && (
@@ -2998,12 +3195,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   src={im.previewUrl}
                   alt=""
                   onClick={() => setPreviewImage(im.previewUrl)}
-                  className="h-14 w-14 cursor-zoom-in rounded-lg object-cover active:opacity-70"
-                  style={{ border: '1px solid var(--line)' }}
+                  className="h-14 w-14 cursor-zoom-in rounded-xl object-cover active:opacity-70"
+                  style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
                 />
                 <button
                   onClick={() => {
-                    URL.revokeObjectURL(im.previewUrl);
+                    if (im.previewUrl.startsWith('blob:')) {
+                      try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
+                    }
                     setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
                   }}
                   className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
@@ -3035,15 +3234,28 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           onComplete={stopVoiceInput}
         />
         <div
-          className="relative rounded-2xl shadow-sm transition"
-          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+          className="relative rounded-[26px] shadow-sm transition"
+          style={{
+            border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+            background: 'var(--bg-input)',
+          }}
         >
-          {/* 赛马状态浮层：绝对定位在输入卡上缘之外，不改变输入框位置 */}
-          <MobileRaceStatusPill sessionId={sessionId} />
-
           <textarea ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onSelect={(e) => recordSelection(e.currentTarget)}
+            onClick={(e) => recordSelection(e.currentTarget)}
+            onKeyUp={(e) => recordSelection(e.currentTarget)}
+            onFocus={(e) => recordSelection(e.currentTarget)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const imageItems = items.filter((it) => it.type.startsWith('image/'));
+              if (imageItems.length > 0) {
+                e.preventDefault();
+                const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
+                addImageFiles(files, images, setImages, showToast);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
                 e.preventDefault();
@@ -3051,9 +3263,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               }
             }}
             enterKeyHint={TOUCH ? 'enter' : 'send'}
-            rows={Math.max(2, Math.min(6, input.split('\n').length))}
-            placeholder={queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className="max-h-44 min-h-[56px] w-full resize-none bg-transparent px-3 pb-1 pt-1.5 text-[13px] outline-none"
+            rows={1}
+            placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
+            className="max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 py-1.5 text-[13px] leading-[20px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
@@ -3063,39 +3275,32 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 ref={engineBtnRef}
                 onClick={() => setShowEnginePicker(true)}
                 aria-label={`引擎：${ENGINE_DISPLAY[session.engine] ?? session.engine}`}
-                className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg transition active:scale-95"
-                style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
               >
-                <EngineIcon engine={session.engine} size={14} />
+                <EngineIcon engine={session.engine} size={15.5} />
               </button>
               {/* 权限/Plan/附件收进 ＋ 菜单（手机宽度有限） */}
               <button
                 ref={moreBtnRef}
                 onClick={() => setShowMore(true)}
                 aria-label="会话选项"
-                className="relative flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg text-[13px] font-medium transition active:scale-95"
+                className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
                 style={{
-                  background: isPlan ? 'var(--bg-panel)' : 'var(--bg-active)',
                   color: isPlan ? 'var(--accent)' : 'var(--ink-soft)',
-                  border: isPlan ? '1px solid var(--accent)' : '1px solid transparent',
                 }}
               >
                 ＋
               </button>
-              {/* 框里的内容超过五行时，加号右侧默认显示放大按钮 */}
-              {isOverFiveLines && (
+              {/* 框里的内容超出三行（大于等于四行）时，加号右侧默认显示放大按钮 */}
+              {isOverThreeLines && (
                 <button
                   type="button"
                   onClick={() => setShowExpandedInput(true)}
                   aria-label={t('expandInput')}
                   title={t('expandInput')}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg transition active:scale-95"
-                  style={{
-                    background: 'var(--bg-active)',
-                    color: 'var(--ink-soft)',
-                  }}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:text-ink active:scale-90"
                 >
-                  <Maximize2 size={13} />
+                  <Maximize2 size={13.5} />
                 </button>
               )}
               {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力 */}
@@ -3105,13 +3310,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   type="button"
                   onClick={() => setShowPlanTip((v) => !v)}
                   aria-label={t('planMode')}
-                  className="relative flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-lg transition active:scale-95 shadow-xs"
+                  className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
-                    background: 'var(--accent)',
-                    color: '#fff',
+                    color: 'var(--accent)',
                   }}
                 >
-                  <ClipboardList size={14} />
+                  <ClipboardList size={14.5} />
                 </button>
               )}
               {/* 弹性空位：把模型/思考深度推到发送按钮左侧（同桌面 Composer） */}
@@ -3134,7 +3338,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
                 }`}
                 style={{
-                  background: sttActive ? 'var(--err)' : 'var(--bg-active)',
+                  background: sttActive ? 'var(--err)' : 'transparent',
                   boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
                 }}
               >
@@ -3174,11 +3378,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               <button
                 onClick={() => void send()}
                 disabled={(!input.trim() && !sttActive && images.length === 0) || sending}
-                aria-label="发送"
+                aria-label={goalMode ? t('goalMode') : '发送'}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
                 style={{ background: 'var(--accent)', opacity: (!input.trim() && !sttActive && images.length === 0) || sending ? 0.3 : 1 }}
               >
-                <Ic name="send" size={15} />
+                {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
+                    Target 是三层同心圆，保持描边不靠 fill。 */}
+                {goalMode && goalCapable ? <Target size={15} /> : <Ic name="send" size={15} />}
               </button>
             )}
           </div>
@@ -3213,12 +3419,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         >
           <div
             style={{ ...morePopupStyle(), background: 'var(--bg)', pointerEvents: moreMenu.leaving ? 'none' : undefined }}
-            className={`w-64 rounded-2xl p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`w-64 rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
 
-            {/* 快捷操作组 */}
+            {/* 选项列表：统一单项尺寸与纵向网格节奏 */}
             <div className="space-y-0.5">
               <button
                 onClick={() => {
@@ -3265,73 +3471,96 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 </span>
                 <span className="min-w-0 flex-1 text-ink">{t('raceFireTitle')}</span>
               </button>
+
+              {runtime && (
+                <>
+                  {(() => {
+                    const mode = runtime.modes.current;
+                    const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
+                    const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
+                    return (
+                      <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                          <PermIcon size={14} className={permTint} />
+                        </span>
+                        <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
+                        <MobileSelect
+                          title={t('permission')}
+                          value={runtime.modes.current}
+                          options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
+                            value: m,
+                            label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
+                          }))}
+                          onChange={(m) => {
+                            setShowMore(false);
+                            void client
+                              .call('session.setMode', { sessionId, mode: m }, 60_000)
+                              .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
+                              .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
+                              .catch(() => showToast(isZh ? '切换失败' : 'Failed to switch'));
+                          }}
+                          searchable={false}
+                          renderTrigger={(selected, handleOpen) => (
+                            <button
+                              type="button"
+                              onClick={handleOpen}
+                              className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
+                            >
+                              <span className="font-mono">{selected?.label ?? runtime.modes.current}</span>
+                            </button>
+                          )}
+                        />
+                      </div>
+                    );
+                  })()}
+
+                  <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
+                    </span>
+                    <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
+                    <button
+                      onClick={() => {
+                        togglePlanMode(!isPlan);
+                        setShowMore(false);
+                      }}
+                      className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                      style={{
+                        borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                        background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
+                        color: isPlan ? '#fff' : 'var(--ink-faint)',
+                      }}
+                    >
+                      {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
+                    </button>
+                  </div>
+
+                  {/* 目标模式：不支持原生 Goal 的引擎整行置灰但胶囊仍可点 ——
+                      点击弹「不支持」提示（显式告知而非隐藏，同桌面 Composer 决策）。 */}
+                  <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <Target size={14} className={!goalCapable ? 'text-ink-faint/50' : goalMode ? 'text-accent' : 'text-ink-soft'} />
+                    </span>
+                    <span className={`min-w-0 flex-1 ${goalCapable ? 'text-ink' : 'text-ink-faint/60'}`}>{t('goalMode')}</span>
+                    <button
+                      onClick={() => {
+                        toggleGoalMode(!goalMode);
+                        if (goalCapable) setShowMore(false);
+                      }}
+                      className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                      style={{
+                        borderColor: goalMode && goalCapable ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                        background: goalMode && goalCapable ? 'var(--accent)' : 'var(--bg-panel)',
+                        color: goalMode && goalCapable ? '#fff' : 'var(--ink-faint)',
+                        ...(goalCapable ? {} : { opacity: 0.5 }),
+                      }}
+                    >
+                      {goalMode && goalCapable ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
+                    </button>
+                  </div>
+                </>
+              )}
             </div>
-
-            {runtime && (
-              <div className="mt-1.5 pt-1 space-y-0.5">
-                {(() => {
-                  const mode = runtime.modes.current;
-                  const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
-                  const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
-                  return (
-                    <div className="flex items-center gap-2.5 px-2.5 py-1 text-[13px]">
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                        <PermIcon size={14} className={permTint} />
-                      </span>
-                      <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
-                      <MobileSelect
-                        title={t('permission')}
-                        value={runtime.modes.current}
-                        options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
-                          value: m,
-                          label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
-                        }))}
-                        onChange={(m) => {
-                          setShowMore(false);
-                          void client
-                            .call('session.setMode', { sessionId, mode: m }, 60_000)
-                            .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
-                            .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
-                            .catch(() => showToast(isZh ? '切换失败' : 'Failed to switch'));
-                        }}
-                        searchable={false}
-                        renderTrigger={(selected, handleOpen) => (
-                          <button
-                            type="button"
-                            onClick={handleOpen}
-                            className="flex items-center gap-1 rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
-                          >
-                            <span className="font-mono">{selected?.label ?? runtime.modes.current}</span>
-                            <ChevronDown size={11} className="shrink-0 text-ink-faint" />
-                          </button>
-                        )}
-                      />
-                    </div>
-                  );
-                })()}
-
-                <div className="flex items-center gap-2.5 px-2.5 py-1 text-[13px]">
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
-                  </span>
-                  <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
-                  <button
-                    onClick={() => {
-                      togglePlanMode(!isPlan);
-                      setShowMore(false);
-                    }}
-                    className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                    style={{
-                      borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                      background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
-                      color: isPlan ? '#fff' : 'var(--ink-faint)',
-                    }}
-                  >
-                    {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
-                  </button>
-                </div>
-              </div>
-            )}
 
             <p className="mt-1 px-2.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>
               可用档位以引擎实际支持为准；设置后以桌面回推为准。
@@ -3349,13 +3578,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         >
           <div
             style={{ ...planPopupStyle(), background: 'var(--bg)', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
-            className={`rounded-2xl p-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2.5">
               <div className="flex min-w-0 items-center gap-2">
                 <div
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg"
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
                   style={{ background: 'var(--accent)', color: '#fff' }}
                 >
                   <ClipboardList size={13} />
@@ -3397,7 +3626,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           >
             <div
               style={{ ...titleMenuStyle(), background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
-              className={`w-64 rounded-2xl p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
+              className={`w-64 rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="space-y-0.5">
@@ -3571,8 +3800,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           }}
           maxLength={80}
           autoFocus
-          className="mt-3 w-full rounded-xl px-3 py-2.5 text-[13px] outline-none"
-          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+          className="mt-3 w-full rounded-xl px-3.5 py-2.5 text-[13px] outline-none"
+          style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)', background: 'var(--bg-input)', color: 'var(--ink)' }}
         />
         <p className="mt-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
           最长 80 字；桌面端会话列表同步更新。
@@ -3580,7 +3809,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         <div className="mt-3 flex justify-end gap-2">
           <button
             onClick={() => setShowRename(false)}
-            className="rounded-lg px-3 py-1.5 text-[12px]"
+            className="rounded-full px-3.5 py-1.5 text-[12px]"
             style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
           >
             取消
@@ -3588,7 +3817,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           <button
             onClick={() => void submitRename()}
             disabled={renaming || !renameDraft.trim()}
-            className="flex h-[30px] items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12px]"
+            className="flex h-[30px] items-center gap-1.5 rounded-full px-4 py-1.5 text-[12px]"
             style={{
               background: 'var(--accent)',
               color: '#fff',
@@ -3619,6 +3848,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           void send();
         }}
         hasImages={images.length > 0}
+        onPasteImages={(files) => addImageFiles(files, images, setImages, showToast)}
         sttAvailable={Boolean(settings?.stt?.enabled)}
         sttActive={sttActive}
         sttReady={sttReady}
@@ -3626,8 +3856,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         sttLiveText={sttLiveText}
         onToggleVoice={toggleVoiceInput}
         onStopVoice={stopVoiceInput}
+        textareaRef={expandedInputRef}
+        onRecordSelection={(el) => recordSelection(el)}
       />
-
       {engineMenu.mounted && (
         <div
           className={`fixed inset-0 z-30 ${engineMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
@@ -3635,8 +3866,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            style={{ ...enginePopupStyle(), border: '1px solid var(--line)', background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
-            className={`rounded-2xl p-4 shadow-lg ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            style={{ ...enginePopupStyle(), border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            className={`rounded-[24px] p-4 shadow-2xl ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="text-[13px] font-medium">切换引擎（将 fork 新会话）</div>
@@ -3644,21 +3875,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               当前对话上下文完整保留在新分支中；原会话不受影响。
             </p>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              {engines.map((e) => (
+              {engines.filter((e) => e.available).map((e) => (
                 <button
                   key={e.id}
-                  disabled={!e.available || forkingEngine !== null}
+                  disabled={forkingEngine !== null}
                   onClick={() => void forkToEngine(e.id)}
-                  className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px]"
-                  style={{ border: '1px solid var(--line)', opacity: e.available ? 1 : 0.4 }}
+                  className="flex items-center gap-2 rounded-2xl px-3 py-2 text-left text-[13px] transition active:scale-[0.98]"
+                  style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
                 >
                   <span className="shrink-0" style={{ color: 'var(--ink)' }}>
                     <EngineIcon engine={e.id} size={14} />
                   </span>
-                  <span className="min-w-0 flex-1">
-                    {e.label}
-                    {!e.available && <div className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>未安装</div>}
-                  </span>
+                  <span className="min-w-0 flex-1">{e.label}</span>
                   {forkingEngine === e.id && <BrandSpinner size={12} />}
                 </button>
               ))}
@@ -3686,7 +3914,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           />
         )}
       </Sheet>
-      {/* 工作区只读浏览：文件树/文件预览/变更清单/diff（不提供编辑与接受/回退） */}
+      {/* 工作区浏览与文件编辑：文件树/文件预览（可编辑）/变更清单/diff（不提供变更接受/回退） */}
       {wsMeta && (
         <WorkspaceFilesSheet
           open={showFiles}
@@ -3773,6 +4001,7 @@ function ExpandedInputSheet({
   onClose,
   onSend,
   hasImages,
+  onPasteImages,
   sttAvailable,
   sttActive,
   sttReady,
@@ -3780,6 +4009,8 @@ function ExpandedInputSheet({
   sttLiveText,
   onToggleVoice,
   onStopVoice,
+  textareaRef,
+  onRecordSelection,
 }: {
   open: boolean;
   value: string;
@@ -3787,7 +4018,8 @@ function ExpandedInputSheet({
   sending: boolean;
   onClose: () => void;
   onSend: () => void;
-    hasImages: boolean;
+  hasImages: boolean;
+  onPasteImages?: (files: File[]) => void;
   sttAvailable?: boolean;
   sttActive?: boolean;
   sttReady?: boolean;
@@ -3795,6 +4027,8 @@ function ExpandedInputSheet({
   sttLiveText?: string;
   onToggleVoice?: () => void;
   onStopVoice?: () => void;
+  textareaRef?: React.RefObject<HTMLTextAreaElement>;
+  onRecordSelection?: (el: HTMLTextAreaElement) => void;
 }): JSX.Element {
   const t = useT();
   const canSend = Boolean(value.trim() || sttActive || hasImages);
@@ -3830,12 +4064,25 @@ function ExpandedInputSheet({
 
         {/* 长文输入 textarea：撑满整页，支持自动聚焦与换行，轻柔底衬无生硬边框 */}
         <textarea
+          ref={textareaRef}
           autoFocus
           value={value}
           onChange={(e) => onChange(e.target.value)}
+          onSelect={(e) => onRecordSelection?.(e.currentTarget)}
+          onClick={(e) => onRecordSelection?.(e.currentTarget)}
+          onKeyUp={(e) => onRecordSelection?.(e.currentTarget)}
+          className="min-h-0 flex-1 w-full resize-none rounded-[22px] p-3.5 text-[15px] leading-relaxed outline-none transition focus:ring-1 focus:ring-[var(--accent)]"
+          onPaste={(e) => {
+            const items = Array.from(e.clipboardData?.items ?? []);
+            const imageItems = items.filter((it) => it.type.startsWith('image/'));
+            if (imageItems.length > 0) {
+              e.preventDefault();
+              const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
+              onPasteImages?.(files);
+            }
+          }}
           placeholder={t('inputPlaceholder')}
           enterKeyHint="enter"
-          className="min-h-0 flex-1 w-full resize-none rounded-2xl p-3.5 text-[15px] leading-relaxed outline-none transition focus:ring-1 focus:ring-[var(--accent)]"
           style={{
             background: 'var(--bg-panel)',
             color: 'var(--ink)',
@@ -3847,7 +4094,7 @@ function ExpandedInputSheet({
           <button
             type="button"
             onClick={onClose}
-            className="flex h-9 items-center justify-center rounded-xl px-4 text-[13px] font-medium text-[var(--ink)] transition active:scale-[0.98]"
+            className="flex h-9 items-center justify-center rounded-full px-4 text-[13px] font-medium text-[var(--ink)] transition active:scale-[0.98]"
             style={{ background: 'var(--bg-panel)' }}
           >
             {t('collapse')}
@@ -3872,9 +4119,9 @@ function ExpandedInputSheet({
             )}
             <button
               type="button"
+              className="flex h-9 items-center justify-center gap-1.5 rounded-full px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
               onClick={onSend}
               disabled={!canSend || sending}
-              className="flex h-9 items-center justify-center gap-1.5 rounded-xl px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
               style={{
                 background: 'var(--accent)',
                 opacity: !canSend || sending ? 0.4 : 1,

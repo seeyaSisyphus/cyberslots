@@ -65,12 +65,26 @@
   - 左侧保持纯粹的会话配置区（`[引擎] [+] [Plan]` ... `[模型 ⌵] [深度 ⌵] [环]`），彻底解除声浪展开对模型名称与思考深度的横向挤压；
   - 符合右手持机大拇指舒适区（Thumb Zone）习惯：大拇指原地轻点开始录音，说话完毕原地轻点就地变形的红底白方块 `[⏹]` 停止录音，或右移 20px 立即发送，实现「点按录音 → 说话审阅 → 原地停止/发送」一气呵成。
 
----
+### ⑥ 移动端语音输入光标定位插入与选区智能替换（`mobile/src/services/stt/sttInsert.ts` / `SessionPage.tsx` / `SideChatOverlay.tsx`）
+- **问题根因**：此前语音识别结束时，简单采用 `base ? \`${base.trimEnd()} \${voiceText}\` : voiceText` 强行追加拼接在文本末尾；当用户在长文或句子中间调整了光标想要语音补词、或选中某段文字想语音替换时，转写结果被丢到最末尾，用户不得不手动剪切粘贴，体验严重割裂。属「移动端语音输入回显只按末尾追加规划、漏掉了光标定位与选区替换」的功能设计遗漏。
+- **双重守卫光标与选区追踪（`recordSelection`）**：
+  - **实时事件监听**：在 `<textarea>` 的 `onSelect`、`onClick`、`onKeyUp`、`onFocus` 事件上实时记录当前 `selectionStart` 与 `selectionEnd` 至 `sttSelectionRef`；
+  - **启动主动快照**：在用户点击麦克风触发 `startVoiceInput` 时，主动对当前活跃输入框（主输入框或长文放大框）再次捕获光标，确保 100% 锁死录音前编辑点；未聚焦时兜底为末尾追加。
+- **智能切片与语种分词防粘连算法（`spliceVoiceText`）**：
+  - **光标在文本中间**：基于光标点拆分为 `before` 与 `after`，将语音文本插入其中；
+  - **选区精准替换**：当 `start !== end` 时，选中的内容被语音识别结果直接覆盖替换；
+  - **智能语种分词**：纯中文汉字相接时绝不添加多余空格，避免中文断裂；仅当英文/数字相邻相接时智能补充单空格（`padLeft`/`padRight`），防止英文单词与标识符粘连；已有空白符不重复添加；
+  - **末尾追加兼容**：光标在末尾时保持追加分词空格，完全兼容历史行为与既有用例。
+- **光标自动重定位与焦点同步**：
+  - 语音回写后通过 `requestAnimationFrame` 自动调用 `setSelectionRange(newCursor, newCursor)`，光标无缝停驻在刚刚插入的语音文本末尾，用户可立即连贯打字或继续说下一句；
+  - 全量覆盖主输入框、长文放大弹层（`ExpandedInputSheet`）与分支侧聊（`SideChatOverlay`）全部三个语音入口。
 
+---
 ## 验证
 
 1. **单元测试验证**：
    - 运行 STT 专用单测：`npx vitest run src/main/stt/stt.test.ts`（5 个用例全部 PASS，覆盖 HMAC-SHA1 签名算法、参数排序、AppId 必填校验、VoiceId 生成与 URL 组装）；
+   - 运行移动端光标插入与端到端单测：`npx vitest run mobile/src/services/stt/sttInsert.test.ts mobile/src/pages/SessionPage.voice.test.tsx`（14 个用例全部 PASS，覆盖光标位置插入、选区精准替换、中英文防粘连空格、放大框录音及防打扰回显）；
    - 运行全量单元测试：全套零失败。
 2. **TypeScript 类型检查与生产构建**：
    - 桌面端双配置：`npm run typecheck`（node + web + hooks-guard）零错误通过；
@@ -93,6 +107,10 @@
 - `mobile/src/pages/SettingsPage.tsx`（移动端设置页语音配置收敛）
 - `mobile/src/store/remoteStore.ts`（移除 sttMode 路由持久化残留）
 - `mobile/src/main.tsx`（错误边界挂载与全局错误监听）
+- `mobile/src/services/stt/sttInsert.ts`（移动端语音输入光标定位与选区智能切片算法）
+- `mobile/src/services/stt/sttInsert.test.ts`（光标插入算法 9 项全覆盖单元测试）
+- `mobile/src/components/SideChatOverlay.tsx`（分支侧聊输入框光标追踪与位置插入支持）
+- `mobile/src/pages/SessionPage.voice.test.tsx`（移动端语音交互回归与光标插入/选区替换单测）
 - `docs/features/04-features/04-93-voice-stt-tencent-vertex.md`（本功能详解文档）
 - `docs/features/04-features/README.md`（模块总表 4.93 标题对齐）
 - `docs/features/index.md`（总指引更新）

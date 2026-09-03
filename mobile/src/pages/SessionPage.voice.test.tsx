@@ -328,4 +328,113 @@ describe('SessionPage 语音输入交互', () => {
       host.remove();
     }
   });
+
+  it('语音输入结果按用户光标位置插入，而非一律追加到末尾', async () => {
+    seedSession('s-voice-cursor');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-cursor" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      // 输入文字 "你好世界"
+      await act(async () => {
+        typeIntoTextarea(textarea, '你好世界');
+      });
+      expect(textarea.value).toBe('你好世界');
+
+      // 用户将光标停留在 "你好" 与 "世界" 中间 (index 2)
+      await act(async () => {
+        textarea.setSelectionRange(2, 2);
+        textarea.dispatchEvent(new Event('select', { bubbles: true }));
+      });
+
+      // 点击开始录音
+      const micButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      )!;
+      await act(async () => {
+        micButton.click();
+      });
+      expect(mockStart).toHaveBeenCalled();
+
+      // 模拟语音输入 "美丽漂亮的"
+      await act(async () => {
+        latestCallbacks?.onFinal?.('美丽漂亮的');
+      });
+
+      // 点击停止录音
+      const stopButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '点击停止录音',
+      )!;
+      await act(async () => {
+        stopButton.click();
+      });
+
+      // 验证结果插入到了光标位置："你好美丽漂亮的世界" 而非末尾追加 "你好世界 美丽漂亮的"
+      expect(textarea.value).toBe('你好美丽漂亮的世界');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('选区范围会被语音输入内容精准替换', async () => {
+    seedSession('s-voice-replace');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-replace" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      // 输入文字 "你好错误世界"
+      await act(async () => {
+        typeIntoTextarea(textarea, '你好错误世界');
+      });
+      expect(textarea.value).toBe('你好错误世界');
+
+      // 用户选中 "错误" 两个字 (index 2 到 4)
+      await act(async () => {
+        textarea.setSelectionRange(2, 4);
+        textarea.dispatchEvent(new Event('select', { bubbles: true }));
+      });
+
+      // 点击开始录音
+      const micButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      )!;
+      await act(async () => {
+        micButton.click();
+      });
+
+      // 语音输入 "美丽"
+      await act(async () => {
+        latestCallbacks?.onFinal?.('美丽');
+      });
+
+      // 点击停止录音
+      const stopButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '点击停止录音',
+      )!;
+      await act(async () => {
+        stopButton.click();
+      });
+
+      // 验证选中的 "错误" 被精准替换为 "美丽"
+      expect(textarea.value).toBe('你好美丽世界');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

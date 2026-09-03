@@ -28,6 +28,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { STTClient } from '../services/stt/STTClient';
+import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
 import { ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from './turnFold';
@@ -123,6 +124,25 @@ export default function SideChatOverlay({
   const [deleting, setDeleting] = useState(false);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [input, setInput] = useState('');
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const adjustInputHeight = useCallback(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    const prevScrollTop = el.scrollTop;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(82, Math.max(52, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+    if (prevScrollTop > 0) {
+      el.scrollTop = prevScrollTop;
+    }
+  }, []);
+  useLayoutEffect(() => {
+    adjustInputHeight();
+  }, [input, adjustInputHeight]);
+  useEffect(() => {
+    window.addEventListener('resize', adjustInputHeight);
+    return () => window.removeEventListener('resize', adjustInputHeight);
+  }, [adjustInputHeight]);
   const settings = useRemoteStore((s) => s.settings);
   // ── STT 语音识别状态机（与 SessionPage 同构；Sidechat 也支持语音输入）──
   const [sttActive, setSttActive] = useState(false);
@@ -135,8 +155,21 @@ export default function SideChatOverlay({
   const sttActiveRef = useRef(false);
   const sttFinalTextRef = useRef('');
   const sttInterimRef = useRef('');
+  const sttSelectionRef = useRef<TextSelection | null>(null);
   const sttInputRef = useRef(input);
   sttInputRef.current = input;
+
+  /** 实时记录用户在 Sidechat 输入框中的光标/选区位置 */
+  const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
+    const el = targetEl ?? inputRef.current;
+    if (el) {
+      sttSelectionRef.current = {
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+    }
+  }, []);
+
   const sttLiveText = useMemo(() => {
     const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
     return parts.join(' ');
@@ -168,7 +201,7 @@ export default function SideChatOverlay({
   const prependCompRef = useRef<{ height: number; top: number } | null>(null);
 
   const busy = sending || running || dispatching;
-  /** 结束语音输入：收集已识别的分句累计与最后的 interim 文本，回显到输入框并重置状态 */
+  /** 结束语音输入：收集已识别分句与 interim 文本，插入至光标所在位置并恢复光标 */
   const finishVoiceInput = useCallback((explicitBase?: string): string => {
     sttEpochRef.current += 1;
     const wasActive = sttActiveRef.current;
@@ -178,12 +211,27 @@ export default function SideChatOverlay({
     }
     const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
     const voiceText = voiceParts.join(' ');
-    const base = (explicitBase !== undefined ? explicitBase : sttInputRef.current).trim();
-    const next = voiceText ? (base ? `${base.trimEnd()} ${voiceText}` : voiceText) : base;
+    const base = explicitBase !== undefined ? explicitBase : sttInputRef.current;
+    let next = base;
 
     if (voiceText) {
+      const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
+      next = spliceRes.text;
       sttInputRef.current = next;
       setInput(next);
+      const nextCursor = spliceRes.cursor;
+      sttSelectionRef.current = { start: nextCursor, end: nextCursor };
+
+      const targetEl = inputRef.current;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          try {
+            targetEl.setSelectionRange(nextCursor, nextCursor);
+          } catch {
+            // ignore
+          }
+        });
+      }
     }
 
     setSttActive(false);
@@ -204,6 +252,14 @@ export default function SideChatOverlay({
   const startVoiceInput = useCallback(async (): Promise<void> => {
     if (sttActiveRef.current) return;
     sttActiveRef.current = true;
+    // 开始录音前主动快照一次当前输入框光标位置
+    const targetEl = inputRef.current;
+    if (targetEl) {
+      sttSelectionRef.current = {
+        start: targetEl.selectionStart,
+        end: targetEl.selectionEnd,
+      };
+    }
     if (!sttClientRef.current) {
       sttClientRef.current = new STTClient();
     }
@@ -279,8 +335,17 @@ export default function SideChatOverlay({
     }
   }, [startVoiceInput, stopVoiceInput]);
 
-  // 卸载/切分支时中止语音识别。
+  // 卸载/切分支时中止语音识别并清空状态与选区。
   useEffect(() => {
+    sttActiveRef.current = false;
+    setSttActive(false);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+    sttSelectionRef.current = null;
     return () => {
       sttEpochRef.current += 1;
       sttClientRef.current?.abort();
@@ -991,7 +1056,9 @@ export default function SideChatOverlay({
                 />
                 <button
                   onClick={() => {
-                    URL.revokeObjectURL(im.previewUrl);
+                    if (im.previewUrl.startsWith('blob:')) {
+                      try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
+                    }
                     setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
                   }}
                   className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
@@ -1029,8 +1096,22 @@ export default function SideChatOverlay({
           style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
         >
           <textarea
+            ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
+            onSelect={(e) => recordSelection(e.currentTarget)}
+            onClick={(e) => recordSelection(e.currentTarget)}
+            onKeyUp={(e) => recordSelection(e.currentTarget)}
+            onFocus={(e) => recordSelection(e.currentTarget)}
+            onPaste={(e) => {
+              const items = Array.from(e.clipboardData?.items ?? []);
+              const imageItems = items.filter((it) => it.type.startsWith('image/'));
+              if (imageItems.length > 0) {
+                e.preventDefault();
+                const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
+                addImageFiles(files, images, setImages, toast);
+              }
+            }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
                 e.preventDefault();
@@ -1038,9 +1119,9 @@ export default function SideChatOverlay({
               }
             }}
             enterKeyHint={TOUCH ? 'enter' : 'send'}
-            rows={Math.max(2, Math.min(6, input.split('\n').length))}
+            rows={1}
             placeholder={t('sidechatPlaceholder')}
-            className="max-h-44 min-h-[56px] w-full resize-none bg-transparent px-3 pb-1 pt-1.5 text-[13px] outline-none"
+            className="max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 py-1.5 text-[13px] leading-[20px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：图片/模型/思考深度靠左，发送/停止钮靠右 */}
