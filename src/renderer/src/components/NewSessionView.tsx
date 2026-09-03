@@ -109,11 +109,11 @@ export default function NewSessionView(): JSX.Element {
         <p className="text-ui text-ink-soft">{t('newSessionHint')}</p>
       </div>
 
-      <div className="relative flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
+      <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
         {/* 滑动高亮胶囊：跟随选中项平移，替代逐按钮背景的瞬移切换 */}
         {pill && (
           <div
-            className="pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-300 ease-out"
+            className="pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-300 ease-out"
             style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
           />
         )}
@@ -127,7 +127,7 @@ export default function NewSessionView(): JSX.Element {
               title={unavailable ? `${engineHintTooltip(t, id)}${t('engineNotDetectedSuffix')}` : engineHintTooltip(t, id)}
               disabled={unavailable}
               onClick={() => setEngine(id)}
-              className={`relative flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-ui transition ${unavailable
+              className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
                 ? 'cursor-not-allowed text-ink-faint opacity-40'
                 : engine === id
                   ? 'font-medium text-ink'
@@ -149,7 +149,7 @@ export default function NewSessionView(): JSX.Element {
         <button
           disabled={creating}
           onClick={() => void start('')}
-          className="flex w-40 flex-col items-center gap-2 rounded-xl border border-line bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+          className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
         >
           <MessageCircle size={20} className="text-accent" />
           <div className="text-sm font-medium">Chat</div>
@@ -158,7 +158,7 @@ export default function NewSessionView(): JSX.Element {
         <button
           disabled={creating}
           onClick={() => void pickFolder()}
-          className="flex w-40 flex-col items-center gap-2 rounded-xl border border-line bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+          className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
         >
           <FolderOpen size={20} className="text-accent" />
           <div className="text-sm font-medium">Project</div>
@@ -167,7 +167,7 @@ export default function NewSessionView(): JSX.Element {
         <button
           disabled={creating}
           onClick={() => void setWsDialogOpen(true)}
-          className="flex w-40 flex-col items-center gap-2 rounded-xl border border-line bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+          className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
         >
           <Layers size={20} className="text-accent" />
           <div className="text-sm font-medium">Workspace</div>
