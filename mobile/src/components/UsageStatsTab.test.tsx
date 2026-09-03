@@ -263,4 +263,58 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('正确渲染包含 Claude 与 Gemini 系列的 Oh My Pi 账号配额卡片', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({
+      settings: { language: 'zh', displayCurrency: 'usd', cnyRate: 7.2 } as unknown as PublicSettings,
+    });
+
+    const mockUsageStats: UsageStatsResult = {
+      bucketMs: 86400000,
+      buckets: [],
+      totals: { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, requests: 0, questions: 0, costUsd: 0, costPartial: false },
+      byModel: [],
+      byEngine: [],
+    };
+
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockUsageStats;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') {
+        return {
+          ok: true,
+          queriedAt: Date.now(),
+          accounts: [
+            {
+              email: 'test-google@example.com',
+              windows: [
+                { family: 'claude', windowId: 'daily', windowLabel: 'Daily', remainingFraction: 1, resetsAt: Date.now() + 3600000, status: 'ok' },
+                { family: 'gemini', windowId: 'daily', windowLabel: 'Daily', remainingFraction: 0.79, resetsAt: Date.now() + 7200000, status: 'ok' },
+              ],
+            },
+          ],
+        };
+      }
+      return null;
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<UsageStatsTab />);
+    });
+
+    expect(host.textContent).toContain('Oh My Pi');
+    expect(host.textContent).toContain('test-google@example.com');
+    expect(host.textContent).toContain('Claude');
+    expect(host.textContent).toContain('Gemini');
+    expect(host.textContent).toContain('100%');
+    expect(host.textContent).toContain('79%');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

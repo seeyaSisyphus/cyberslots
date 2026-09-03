@@ -15,8 +15,9 @@ import type { RemoteMessage } from '../rpc/protocol';
 import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
 import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
+import { FileTypeIcon } from './fileBrandLogos';
+import { buildRows, foldRows, type Row } from './workspace/diffRows';
 import { useT } from '../i18n';
-
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
@@ -196,10 +197,18 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
   const open = userOpen ?? false;
 
   const bodyRef = useRef<HTMLDivElement>(null);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
   useEffect(() => {
     const el = bodyRef.current;
-    if (streaming && open && el) el.scrollTop = el.scrollHeight;
+    if (el) {
+      if (streaming && open) el.scrollTop = el.scrollHeight;
+      setHasScrolledTop(el.scrollTop > 2);
+    }
   }, [text, streaming, open]);
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
+    const scrolled = e.currentTarget.scrollTop > 2;
+    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
+  };
 
   // 流式中每秒走表；结束后用定格的 durationMs
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -230,14 +239,29 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
         )}
       </button>
       <Collapsible open={open && !!text}>
-        <div
-          ref={bodyRef}
-          className={`ml-[6px] mt-1.5 whitespace-pre-wrap border-l-2 pl-3.5 text-[13px] leading-6 ${
-            streaming ? 'max-h-[192px] overflow-hidden' : 'max-h-72 overflow-y-auto'
-          }`}
-          style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
-        >
-          {text}
+        {/* 外层容器维持边框与左缩进；渐隐遮罩只作用于正文（不作用于此层，左边线保持实色连续） */}
+        <div className="ml-[6px] mt-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+          {/* 滚动视窗：思考过程最大展开 5 行（5 * 24px = 120px，不足 5 行高度自适应紧凑无空白），自动贴底滚动，无滚动条。
+              向上卷入顶部时以柔和文字渐隐遮罩柔化，避免半截字硬切（低浓度 + 宽羽化带，不产生生硬暗带）。 */}
+          <div
+            ref={bodyRef}
+            onScroll={handleScroll}
+            className={`no-scrollbar h-auto whitespace-pre-wrap text-[13px] leading-6 ${
+              streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
+            }`}
+            style={{
+              color: 'var(--ink-soft)',
+              overflowWrap: 'anywhere',
+              WebkitMaskImage: hasScrolledTop
+                ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
+                : undefined,
+              maskImage: hasScrolledTop
+                ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
+                : undefined,
+            }}
+          >
+            {text.trimEnd()}
+          </div>
         </div>
       </Collapsible>
     </div>
@@ -256,7 +280,7 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
     <div className={`flex items-baseline gap-2 text-left ${inWindow ? '' : 'py-0.5'}`} style={{ minHeight: 20 }}>
       <RowIconSlot>
         <span
-          className={`h-[11px] w-[3px] rounded-full ${active ? 'tool-tick-run' : ''}`}
+          className={`h-[12px] w-[3px] rounded-full ${active ? 'tool-tick-run' : ''}`}
           style={{ background: failed ? 'var(--err)' : active ? 'var(--accent)' : 'var(--ink-faint)', opacity: active || failed ? 1 : 0.5 }}
         />
       </RowIconSlot>
@@ -264,22 +288,22 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
         {verb}
       </span>
       {object && object !== verb && (
-        <span className="min-w-0 truncate font-mono text-[11.5px] leading-[1.2]" style={{ color: 'var(--ink-faint)' }}>
+        <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
           {object}
         </span>
       )}
       {msg.matches != null && !active && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-none tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
+        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
           {msg.matches}
         </span>
       )}
       {failed && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-none" style={{ color: 'var(--err)' }}>
+        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--err)' }}>
           failed
         </span>
       )}
       {msg.status === 'canceled' && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
           canceled
         </span>
       )}
@@ -293,6 +317,7 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
  *  execute → ShellCard（命令卡带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
 export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
   if (msg.toolKind === 'task' || msg.task) return <TaskCard msg={msg} />;
+  if (msg.toolKind === 'edit') return <EditCard msg={msg} />;
   if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
   return <ToolLine msg={msg} />;
 }
@@ -504,35 +529,35 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
             <BrandSpinner size={12} />
           ) : (
             <span
-              className="h-[11px] w-[3px] rounded-full"
+              className="h-[12px] w-[3px] rounded-full"
               style={{ background: failed ? 'var(--err)' : 'var(--ink-faint)', opacity: failed ? 1 : 0.5 }}
             />
           )}
         </RowIconSlot>
         <span
-          className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`}
+          className={`min-w-0 max-w-[240px] truncate text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`}
           data-text={verb}
           style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}
         >
           {verb}
         </span>
         {object && object !== verb && (
-          <span className="min-w-0 truncate font-mono text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+          <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
             {object}
           </span>
         )}
         {matches != null && !active && (
-          <span className="shrink-0 text-[10.5px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
+          <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
             {matches}
           </span>
         )}
         {failed && (
-          <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--err)' }}>
+          <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--err)' }}>
             failed
           </span>
         )}
         {msg.status === 'canceled' && (
-          <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+          <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
             canceled
           </span>
         )}
@@ -570,7 +595,7 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   }, [out, open, active]);
   return (
     <div
-      className="overflow-hidden rounded-lg border transition"
+      className="overflow-hidden rounded-xl border transition"
       style={{ borderColor: active ? 'color-mix(in srgb, var(--accent) 35%, transparent)' : 'var(--line)' }}
     >
       <button
@@ -622,6 +647,216 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     </div>
   );
 }
+/** 文件编辑卡片（桌面 EditCard 移动端像素级移植）：
+ *  - 矩形框圆角边框：编辑中卡面扫光 + 右侧 "Generating…" 流光动词；
+ *  - 完成后右侧 +N -N 行数变更 + A/M/D 徽章；失败显 Failed；
+ *  - 左侧展示语言官方品牌/类型图标（FileTypeIcon），中间显示文件名（截断保护）；
+ *  - 点击折叠展开卡内 patch / diff / detail 内容。 */
+function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const proposed = msg.status === 'proposed';
+  const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify)\s+/i, '')).trim();
+  const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
+  const hasDetail = !active && !!(msg.patch || msg.diff || msg.detail);
+  const counts = useMemo(() => (active ? null : changeCounts(msg)), [active, msg]);
+  const [letter, letterTone] =
+    msg.changeKind === 'add' ? ['A', 'text-ok'] : msg.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
+
+  return (
+    <div
+      className={`overflow-hidden rounded-xl border transition ${
+        active
+          ? 'border-accent/35'
+          : proposed
+            ? 'border-warn/40'
+            : msg.status === 'failed'
+              ? 'border-err/30'
+              : 'border-line'
+      }`}
+    >
+      <button
+        onClick={() => hasDetail && setOpen(!open)}
+        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
+          active ? 'card-sweep' : ''
+        } ${hasDetail ? 'active:bg-bg-hover' : 'cursor-default'}`}
+      >
+        <FileTypeIcon name={file} size={13} />
+        <span className="min-w-0 flex-1 truncate font-mono text-ink">{file}</span>
+        {active ? (
+          <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Generating…">
+            Generating…
+          </span>
+        ) : proposed ? (
+          <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warn">
+            Preview
+          </span>
+        ) : msg.status === 'failed' ? (
+          <span className="shrink-0 text-[12px] font-medium text-err">Failed</span>
+        ) : msg.status === 'canceled' ? (
+          <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
+        ) : (
+          <span className="flex shrink-0 items-baseline gap-1.5 self-center">
+            {counts && (counts.adds > 0 || counts.dels > 0) ? (
+              <>
+                <span
+                  className={`inline-block min-w-[3ch] text-right font-mono text-[12px] tabular-nums text-ok ${
+                    counts.adds > 0 ? '' : 'invisible'
+                  }`}
+                  aria-hidden={counts.adds > 0 ? undefined : 'true'}
+                >
+                  {counts.adds > 0 ? `+${counts.adds}` : '+0'}
+                </span>
+                <span
+                  className={`inline-block min-w-[3ch] text-right font-mono text-[12px] tabular-nums text-err ${
+                    counts.dels > 0 ? '' : 'invisible'
+                  }`}
+                  aria-hidden={counts.dels > 0 ? undefined : 'true'}
+                >
+                  {counts.dels > 0 ? `−${counts.dels}` : '−0'}
+                </span>
+              </>
+            ) : null}
+            <span className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${letterTone}`}>
+              {letter}
+            </span>
+          </span>
+        )}
+        {hasDetail && (
+          <span className="shrink-0 self-center text-ink-faint">
+            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+          </span>
+        )}
+      </button>
+      <Collapsible open={open && hasDetail}>
+        <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2 text-[12px]">
+          {msg.patch ? (
+            <PatchView patch={msg.patch} />
+          ) : msg.diff ? (
+            <DiffView oldText={msg.diff.oldText} newText={msg.diff.newText} path={msg.diff.path} />
+          ) : (
+            <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">{msg.detail}</pre>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+/** unified diff 逐行着色渲染（+绿 / -红 / @@ 浅色）。 */
+function PatchView({ patch }: { patch: string }): JSX.Element {
+  const lines = patch
+    .split('\n')
+    .filter((l) => !l.startsWith('---') && !l.startsWith('+++') && !l.startsWith('Index:') && !l.startsWith('='));
+  return (
+    <div className="font-mono text-[11.5px] leading-5">
+      {lines.map((l, i) => {
+        const isAdd = l.startsWith('+');
+        const isDel = l.startsWith('-');
+        const isHunk = l.startsWith('@@');
+        const color = isAdd ? 'text-ok' : isDel ? 'text-err' : isHunk ? 'text-accent' : 'text-ink-soft';
+        const bg = isAdd ? 'bg-ok/10' : isDel ? 'bg-err/10' : undefined;
+        return (
+          <div key={i} className={`whitespace-pre-wrap rounded-sm px-1 ${color} ${bg ?? ''}`}>
+            {l || '\u00A0'}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** 编辑卡内 diff：oldText/newText 行级 LCS + hunk 折叠（复用 workspace/diffRows，
+ *  与桌面 MessageItem DiffView 同构）。引擎上报口径不一——片段对或整文件前后文
+ *  （omp ACP diff 带全文 before/after）——统一折叠未改动区，只平铺改动 hunk，
+ *  避免整文件红绿双块平铺。片段对的行号是片段相对值，故不渲染行号。 */
+function DiffView({ path, oldText, newText }: { path: string; oldText?: string; newText?: string }): JSX.Element {
+  const t = useT();
+  const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
+  const segments = useMemo(() => foldRows(buildRows(oldText ?? null, newText ?? null)), [oldText, newText]);
+  const toggleGap = (idx: number): void =>
+    setExpanded((prev) => {
+      const next = new Set(prev);
+      if (next.has(idx)) next.delete(idx);
+      else next.add(idx);
+      return next;
+    });
+  const renderRows = (rows: Row[]): JSX.Element[] =>
+    rows.map((r, i) => {
+      const tint = r.t === 'add' ? 'text-ok bg-ok/10' : r.t === 'del' ? 'text-err bg-err/10' : 'text-ink-soft';
+      return (
+        <div key={i} className={`flex whitespace-pre-wrap rounded-sm px-1 ${tint}`}>
+          <span className={`w-3 shrink-0 select-none ${r.t === 'ctx' ? 'text-transparent' : ''}`}>
+            {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
+          </span>
+          <span className="min-w-0">{r.text || ' '}</span>
+        </div>
+      );
+    });
+  return (
+    <div>
+      {path && <div className="mb-1 font-mono text-[11px] text-ink-faint">{path}</div>}
+      <div className="font-mono text-[11.5px] leading-5">
+        {segments.map((seg, si) =>
+          seg.t === 'hunk' ? (
+            <div key={si}>{renderRows(seg.rows)}</div>
+          ) : (
+            <div key={si}>
+              <button
+                onClick={() => toggleGap(si)}
+                className="flex w-full items-center gap-1 rounded bg-bg-hover/50 px-1 py-0.5 text-left font-sans text-[11px] text-ink-faint transition active:bg-bg-hover"
+              >
+                <span className={`inline-block shrink-0 transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`}>
+                  <Ic name="chevR" size={11} />
+                </span>
+                {t('diffUnmodifiedLines', { n: seg.rows.length })}
+              </button>
+              {expanded.has(si) && renderRows(seg.rows)}
+            </div>
+          ),
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** 编辑卡行数统计：引擎给的 additions/deletions 优先；缺省时从 patch 或 diff 推算。 */
+function changeCounts(msg: ToolCallMsg): { adds: number; dels: number } | null {
+  if (msg.additions != null || msg.deletions != null) {
+    return { adds: msg.additions ?? 0, dels: msg.deletions ?? 0 };
+  }
+  if (msg.patch) {
+    let adds = 0;
+    let dels = 0;
+    for (const l of msg.patch.split('\n')) {
+      if (l.startsWith('+++') || l.startsWith('---')) continue;
+      if (l.startsWith('+')) adds++;
+      else if (l.startsWith('-')) dels++;
+    }
+    return { adds, dels };
+  }
+  if (msg.diff && (msg.diff.oldText != null || msg.diff.newText != null)) {
+    return countLineDiff(msg.diff.oldText ?? '', msg.diff.newText ?? '');
+  }
+  return null;
+}
+
+function countLineDiff(oldText: string, newText: string): { adds: number; dels: number } | null {
+  const a = oldText ? oldText.split('\n') : [];
+  const b = newText ? newText.split('\n') : [];
+  if (a.length > 2000 || b.length > 2000) return null;
+  let prev = new Array<number>(b.length + 1).fill(0);
+  let curr = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      curr[j] = a[i - 1] === b[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, curr[j - 1]!);
+    }
+    [prev, curr] = [curr, prev.fill(0)];
+  }
+  const lcs = prev[b.length]!;
+  return { adds: b.length - lcs, dels: a.length - lcs };
+}
+
 
 // ------------------------------------------------- 审批 / 提问（流内记录）
 
@@ -658,7 +893,7 @@ export function PermissionWaitRow({ title, onOpen }: { title: string; onOpen: ()
           </div>
         </div>
         <div
-          className="flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium shadow-2xs transition"
+          className="flex shrink-0 items-center gap-1 rounded-full border px-3 py-1 text-[11.5px] font-medium shadow-2xs transition"
           style={{
             borderColor: 'color-mix(in srgb, var(--accent) 30%, var(--line))',
             background: 'var(--bg)',
@@ -685,7 +920,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
       : undefined;
   const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
   return (
-    <div className="overflow-hidden rounded-lg border" style={{ borderColor: 'var(--line)' }}>
+    <div className="overflow-hidden rounded-xl border" style={{ borderColor: 'var(--line)' }}>
       <button
         onClick={() => !answered && onOpen()}
         className={`flex w-full items-center gap-2 border-b px-3 py-2 text-left ${answered ? 'cursor-default' : ''}`}
@@ -749,7 +984,7 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
       <button onClick={() => hasText && onToggle()} className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ minHeight: 20 }}>
         <RowIconSlot>
           <span
-            className={`h-[11px] w-[3px] rounded-full ${running ? 'tool-tick-run' : ''}`}
+            className={`h-[12px] w-[3px] rounded-full ${running ? 'tool-tick-run' : ''}`}
             style={{ background: running ? 'var(--accent)' : 'var(--ink-faint)', opacity: running ? 1 : 0.5 }}
           />
         </RowIconSlot>
@@ -767,19 +1002,43 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
   );
 }
 
-/** 展开的思考正文（组内手风琴）：流式自动贴底。 */
+/** 展开的思考正文（组内手风琴）：流式自动贴底。最大展开 5 行，不足 5 行高度自适应紧凑
+ *  无空白；无滚动条，向上卷入顶部时以柔和文字渐隐遮罩柔化（不加块状阴影）。 */
 function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
   useEffect(() => {
-    if (streaming && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+    const el = ref.current;
+    if (el) {
+      if (streaming) el.scrollTop = el.scrollHeight;
+      setHasScrolledTop(el.scrollTop > 2);
+    }
   }, [text, streaming]);
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
+    const scrolled = e.currentTarget.scrollTop > 2;
+    if (scrolled !== hasScrolledTop) setHasScrolledTop(scrolled);
+  };
   return (
-    <div
-      ref={ref}
-      className="ml-[6px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 pl-3.5 text-[12.5px] leading-6"
-      style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
-    >
-      {text}
+    <div className="ml-[6px] mt-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+      <div
+        ref={ref}
+        onScroll={handleScroll}
+        className={`no-scrollbar h-auto whitespace-pre-wrap text-[12.5px] leading-6 ${
+          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
+        }`}
+        style={{
+          color: 'var(--ink-faint)',
+          overflowWrap: 'anywhere',
+          WebkitMaskImage: hasScrolledTop
+            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
+            : undefined,
+          maskImage: hasScrolledTop
+            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
+            : undefined,
+        }}
+      >
+        {text.trimEnd()}
+      </div>
     </div>
   );
 }
@@ -853,7 +1112,7 @@ function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
           maskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
         }}
       >
-        <div className="flex min-h-full flex-col justify-end">
+        <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
           {visibleTail.map((e) =>
             e.kind === 'thinking' ? (
               <div key={e.id}>

@@ -108,6 +108,7 @@ export const zh = {
   usageColCacheRate: "缓存率",
   usageDefaultModel: "默认模型",
   quotaTitle: "套餐余量",
+  quotaDaily: "每日",
   quota5h: "5小时",
   quota7d: "7天",
   quotaBalance: "余额",
@@ -115,6 +116,7 @@ export const zh = {
   quotaLoading: "余量查询中…",
   quotaRefresh: "刷新余量",
   quotaLeft: "剩",
+  quotaResetsIn: "恢复",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -222,6 +224,7 @@ export const en: Record<keyof typeof zh, string> = {
   usageColCacheRate: "Cache rate",
   usageDefaultModel: "Default model",
   quotaTitle: "Plan quota",
+  quotaDaily: "Daily",
   quota5h: "5h",
   quota7d: "7d",
   quotaBalance: "Balance",
@@ -229,4 +232,5 @@ export const en: Record<keyof typeof zh, string> = {
   quotaLoading: "Checking quota…",
   quotaRefresh: "Refresh quota",
   quotaLeft: "left",
+  quotaResetsIn: "Resets in",
 };

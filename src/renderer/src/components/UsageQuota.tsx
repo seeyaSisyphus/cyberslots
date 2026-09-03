@@ -10,11 +10,11 @@ import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
 import { Tip } from './Tip';
 
 
-import type { AgyActiveQuota, OmpQuota, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
+import type { AgyActiveQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
-import { agyWindowLabel, useT } from '../i18n';
+import { agyWindowLabel, useT, type MsgKey } from '../i18n';
 
 export const QUOTA_LABELS: Record<QuotaProviderId, string> = {
   kimi: 'Kimi',
@@ -175,18 +175,62 @@ export function useOmpQuota(active: boolean): {
   }, [active, refresh]);
   return { quota, refreshing, refresh };
 }
-/** windowId → 是否为 7d/weekly 窗口。 */
-function isWeekly(id: string): boolean {
-  const lo = id.toLowerCase();
-  return lo === 'weekly' || lo === '7d' || lo === '7day';
+/** windowId/resetsAt → 是否为 7d/weekly 周额度窗口。 */
+function isWeekly(w: OmpQuotaWindow): boolean {
+  const lo = w.windowId.toLowerCase();
+  if (lo === 'weekly' || lo === '7d' || lo === '7day') return true;
+  if (w.resetsAt && w.resetsAt - Date.now() > 86_400_000) return true;
+  return false;
 }
 
-/** windowId → 本地化标签。 */
-function windowLabel(id: string, t: ReturnType<typeof useT>): string {
-  const lo = id.toLowerCase();
-  if (lo === 'daily' || lo === '5h' || lo === '5hour') return t('quota5h');
-  if (isWeekly(lo)) return t('quota7d');
-  return id;
+/** window 智能本地化标签（区分 5小时 与 7天周额度）。 */
+function windowLabel(w: OmpQuotaWindow, t: (k: MsgKey) => string): string {
+  if (isWeekly(w)) return t('quota7d');
+  const lo = w.windowId.toLowerCase();
+  if (lo === '5h' || lo === '5hour') return t('quota5h');
+  if (lo === 'daily') {
+    // 重置倒计时在 5.5 小时内，实际即对应 Google Antigravity 的 5小时配额桶
+    if (w.resetsAt && w.resetsAt - Date.now() <= 5.5 * 3_600_000) return t('quota5h');
+    return t('quotaDaily');
+  }
+  return w.windowLabel || w.windowId;
+}
+
+function familyTheme(family?: string): { badge: string; name: string } {
+  if (family === 'gemini') {
+    return {
+      badge: 'border border-blue-500/25 bg-blue-500/10 text-blue-600 dark:text-blue-400',
+      name: 'Gemini',
+    };
+  }
+  if (family === 'claude') {
+    return {
+      badge: 'border border-amber-500/25 bg-amber-500/10 text-amber-600 dark:text-amber-400',
+      name: 'Claude',
+    };
+  }
+  return {
+    badge: 'border border-line bg-bg-hover text-ink-soft',
+    name: family ? family.toUpperCase() : 'Model',
+  };
+}
+
+interface AccountFamilyGroup {
+  family: string;
+  windows: OmpQuotaWindow[];
+}
+
+const FAMILY_ORDER: Record<string, number> = { claude: 0, gemini: 1, openai: 2 };
+
+function groupWindowsByFamily(windows: OmpQuotaWindow[]): AccountFamilyGroup[] {
+  const grouped: Record<string, OmpQuotaWindow[]> = {};
+  for (const w of windows) {
+    const f = w.family ?? 'claude';
+    (grouped[f] ??= []).push(w);
+  }
+  return Object.keys(grouped)
+    .sort((a, b) => (FAMILY_ORDER[a] ?? 99) - (FAMILY_ORDER[b] ?? 99))
+    .map((family) => ({ family, windows: grouped[family]! }));
 }
 
 /** omp Claude 余量行：全量列出所有已登录 Google 账号，每账号 email + 时间窗余量。
@@ -201,24 +245,28 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
         {!data.ok ? (
           <div className="truncate text-ink-faint">{t('quotaFailed')}</div>
         ) : data.accounts.length > 0 ? (
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-1.5">
             {data.accounts.map((account, ai) => (
               <div key={account.email ?? ai} className="flex min-w-0 flex-col">
                 {account.email && (
                   <Tip content={account.email} side="bottom">
-                    <div className="truncate text-ink-faint">{account.email}</div>
+                    <div className="truncate font-medium text-ink-faint">{account.email}</div>
                   </Tip>
                 )}
-                <div className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
+                <div className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-1' : 'flex-col gap-1'}`}>
                   {account.windows.map((w) => {
                     const remain = Math.max(0, Math.round((w.remainingFraction ?? 0) * 100));
                     const cd = countdown(w.resetsAt);
-                    const label = windowLabel(w.windowId, t);
-                    const weekly = isWeekly(w.windowId);
+                    const label = windowLabel(w, t);
+                    const weekly = isWeekly(w);
                     const WinIcon = weekly ? CalendarDays : Clock;
+                    const famTheme = familyTheme(w.family);
                     return roomy ? (
-                      <span key={w.windowId} className="flex w-52 items-center whitespace-nowrap">
-                        <span className={`flex w-14 items-center gap-1 ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                      <span key={`${w.family ?? ''}-${w.windowId}`} className="flex w-64 items-center whitespace-nowrap">
+                        <span className={`mr-1.5 inline-flex items-center rounded px-1.5 text-[9.5px] font-semibold leading-4 ${famTheme.badge}`}>
+                          {famTheme.name}
+                        </span>
+                        <span className={`flex w-12 items-center gap-1 ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
                           <WinIcon size={11} className="shrink-0 self-center" />
                           {label}
                         </span>
@@ -229,8 +277,11 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
                         {cd && <span className="ml-2 flex items-center gap-0.5 text-ink-faint"><Clock size={12} className="shrink-0 translate-y-[1.5px] self-center" />{cd}</span>}
                       </span>
                     ) : (
-                      <span key={w.windowId} className="flex items-center whitespace-nowrap">
-                        <span className={`flex w-[52px] items-center gap-1 ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                      <span key={`${w.family ?? ''}-${w.windowId}`} className="flex items-center whitespace-nowrap">
+                        <span className={`mr-1.5 inline-flex items-center rounded px-1 text-[9px] font-semibold leading-3.5 ${famTheme.badge}`}>
+                          {famTheme.name}
+                        </span>
+                        <span className={`flex w-10 items-center gap-0.5 ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
                           <WinIcon size={9} className="shrink-0 self-center" />
                           {label}
                         </span>
@@ -267,57 +318,85 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
     return <div className="text-[12px] text-ink-faint">—</div>;
   }
   return (
-    <div className="grid grid-cols-2 gap-2 lg:grid-cols-3">
+    <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
       {data.accounts.map((account, i) => {
         const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
-        const cols = account.windows.length <= 1 ? 'grid-cols-1' : 'grid-cols-2';
+        const groups = groupWindowsByFamily(account.windows);
         return (
           <div
             key={account.email ?? i}
-            className={`flex flex-col rounded-xl border p-2.5 ${hasRemain ? 'border-accent/50 bg-accent/5' : 'border-line bg-bg'}`}
+            className={`flex flex-col rounded-xl border p-3 transition-colors ${
+              hasRemain ? 'border-accent/40 bg-accent/[0.03]' : 'border-line bg-bg'
+            }`}
           >
-            <Tip content={account.email} side="bottom">
-              <div className="mb-1.5 min-w-0 truncate text-[12px] font-semibold">
-                {account.email ?? '—'}
-              </div>
-            </Tip>
-            <div className="flex-1 rounded-lg bg-bg-panel px-2.5 py-2">
-              {account.windows.length > 0 ? (
-                <div className={`grid ${cols} gap-x-3 gap-y-2`}>
-                  {account.windows.map((w) => {
-                    const remain = w.remainingFraction !== undefined
-                      ? Math.max(0, Math.round(w.remainingFraction * 100))
-                      : undefined;
-                    const color = remain === undefined ? 'text-ink-faint'
-                      : remain > 30 ? 'text-ok' : remain > 10 ? 'text-warn' : 'text-err';
-                    const bar = remain === undefined ? 'bg-ink-faint/20'
-                      : remain > 30 ? 'bg-ok' : remain > 10 ? 'bg-warn' : 'bg-err';
-                    const label = windowLabel(w.windowId, t);
-                    const weekly = isWeekly(w.windowId);
-                    const WinIcon = weekly ? CalendarDays : Clock;
-                    const cd = countdown(w.resetsAt);
-                    return (
-                      <div key={w.windowId} className="min-w-0">
-                        <div className="flex items-baseline justify-between gap-1">
-                          <span className={`flex min-w-0 items-center gap-1 truncate text-[11px] font-medium ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
-                            <WinIcon size={10} className="shrink-0 self-center" />
-                            {label}
-                          </span>
-                          <span className={`shrink-0 font-mono text-[11px] ${color}`}>
-                            {remain !== undefined ? `${remain}%` : '—'}
-                          </span>
-                        </div>
-                        <div className="relative mt-1 h-1.5 overflow-hidden rounded-full bg-bg-active/60">
-                          <span
-                            className={`absolute inset-y-0 left-0 rounded-full ${bar} transition-[width] duration-500`}
-                            style={{ width: `${remain ?? 0}%` }}
-                          />
-                        </div>
-                        {cd && <div className="mt-0.5 truncate text-[10px] text-ink-faint">{cd}</div>}
-                      </div>
-                    );
-                  })}
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <Tip content={account.email} side="bottom">
+                <div className="min-w-0 truncate text-[12px] font-semibold text-ink">
+                  {account.email ?? '—'}
                 </div>
+              </Tip>
+              {hasRemain && (
+                <Tip content={t('quotaLeft')}>
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
+                </Tip>
+              )}
+            </div>
+
+            <div className="flex flex-1 flex-col gap-2.5 rounded-lg bg-bg-panel/80 p-2.5">
+              {groups.length > 0 ? (
+                groups.map((g) => {
+                  const theme = familyTheme(g.family);
+                  return (
+                    <div key={g.family} className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold ${theme.badge}`}>
+                          {theme.name}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2">
+                        {g.windows.map((w) => {
+                          const remain = w.remainingFraction !== undefined
+                            ? Math.max(0, Math.round(w.remainingFraction * 100))
+                            : undefined;
+                          const color = remain === undefined ? 'text-ink-faint'
+                            : remain > 30 ? 'text-ok' : remain > 10 ? 'text-warn' : 'text-err';
+                          const bar = remain === undefined ? 'bg-ink-faint/20'
+                            : remain > 30 ? 'bg-ok' : remain > 10 ? 'bg-warn' : 'bg-err';
+                          const label = windowLabel(w, t);
+                          const weekly = isWeekly(w);
+                          const WinIcon = weekly ? CalendarDays : Clock;
+                          const cd = countdown(w.resetsAt);
+                          return (
+                            <div key={w.windowId} className="min-w-0">
+                              <div className="flex items-baseline justify-between gap-1 text-[11px]">
+                                <span className={`flex min-w-0 items-center gap-1 truncate font-medium ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                                  <WinIcon size={10} className="shrink-0 self-center" />
+                                  {label}
+                                </span>
+                                <span className="flex items-center gap-1.5">
+                                  <span className={`shrink-0 font-mono font-semibold ${color}`}>
+                                    {remain !== undefined ? `${remain}%` : '—'}
+                                  </span>
+                                  {cd && (
+                                    <span className="text-[10px] text-ink-faint">
+                                      ({cd})
+                                    </span>
+                                  )}
+                                </span>
+                              </div>
+                              <div className="relative mt-1 h-1.5 overflow-hidden rounded-full bg-bg-active/60">
+                                <span
+                                  className={`absolute inset-y-0 left-0 rounded-full ${bar} transition-[width] duration-500`}
+                                  style={{ width: `${remain ?? 0}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })
               ) : (
                 <div className="text-[11px] text-ink-faint">—</div>
               )}

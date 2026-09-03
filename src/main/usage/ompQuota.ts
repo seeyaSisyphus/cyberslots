@@ -4,10 +4,8 @@
  *
  * 带 5 min TTL 缓存；force=true 跳过缓存。
  */
-
 import { spawn } from 'node:child_process';
-
-import type { OmpAccountQuota, OmpQuota, OmpQuotaWindow } from '@shared/types';
+import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow } from '@shared/types';
 import { resolveOmpCli } from '../engine/omp/resolveOmp';
 import { log } from '../log/logger';
 
@@ -51,7 +49,7 @@ function fetchAndParse(): Promise<OmpQuota> {
     fail('omp usage --json timed out');
   }, 20_000);
 
-  child.on('error', (e) => {
+  child.on('error', (e: Error) => {
     clearTimeout(timer);
     fail(`omp CLI spawn error: ${e.message}`);
   });
@@ -73,20 +71,33 @@ function fetchAndParse(): Promise<OmpQuota> {
 
 type Json = Record<string, unknown>;
 
-/** 解析一条 report 的 limits，返回 Claude counter 各时间窗余量。 */
+function resolveFamily(id: string): OmpModelFamily | undefined {
+  const lo = id.toLowerCase();
+  if (lo.includes(':anthropic:') || lo.includes('anthropic') || lo.includes('claude')) return 'claude';
+  if (lo.includes(':google:') || lo.includes('gemini') || lo.includes('google')) return 'gemini';
+  return undefined;
+}
+
+function familyRank(f?: OmpModelFamily): number {
+  if (f === 'claude') return 0;
+  if (f === 'gemini') return 1;
+  return 2;
+}
+
+/** 解析一条 report 的 limits，返回 Claude 与 Gemini 各时间窗余量。 */
 function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
   const windows: OmpQuotaWindow[] = [];
   for (const limit of limits) {
     const id = typeof limit.id === 'string' ? limit.id : '';
-    // 只保留 Anthropic/Claude 后端 counter
-    if (!id.toLowerCase().includes(':anthropic:')) continue;
+    const family = resolveFamily(id);
+    if (!family) continue;
 
     const win = (typeof limit.window === 'object' && limit.window ? limit.window : {}) as Json;
     const windowId = typeof win.id === 'string' && win.id ? win.id
       : typeof win.label === 'string' && win.label ? win.label : 'default';
 
-    // 同 windowId 去重（每账号每窗口只取第一条）
-    if (windows.some((w) => w.windowId === windowId)) continue;
+    // 同 family + windowId 去重（每账号每系列每窗口只取第一条）
+    if (windows.some((w) => w.family === family && w.windowId === windowId)) continue;
 
     const amount = (typeof limit.amount === 'object' && limit.amount ? limit.amount : {}) as Json;
     const remainingFraction = typeof amount.remainingFraction === 'number' && Number.isFinite(amount.remainingFraction)
@@ -94,6 +105,7 @@ function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
     const resetsAt = typeof win.resetsAt === 'number' && win.resetsAt > now ? win.resetsAt : undefined;
 
     windows.push({
+      family,
       windowId,
       windowLabel: typeof win.label === 'string' && win.label ? win.label : windowId,
       remainingFraction,
@@ -102,8 +114,12 @@ function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
     });
   }
 
-  // daily/5h 在前，weekly/7d 在后
-  return windows.sort((a, b) => windowRank(a.windowId) - windowRank(b.windowId));
+  // 先 Claude、后 Gemini；窗口 daily/5h 在前，weekly/7d 在后
+  return windows.sort((a, b) => {
+    const fDiff = familyRank(a.family) - familyRank(b.family);
+    if (fDiff !== 0) return fDiff;
+    return windowRank(a.windowId) - windowRank(b.windowId);
+  });
 }
 
 function windowRank(id: string): number {
@@ -119,7 +135,7 @@ function windowRank(id: string): number {
  * 每个登录的 Google 账号对应一条 report（metadata.email 不同），
  * 全部迭代，每条转为一个 OmpAccountQuota。
  */
-function normalizeCliResponse(raw: Json, now: number): OmpQuota {
+export function normalizeCliResponse(raw: Json, now: number): OmpQuota {
   const reports = Array.isArray(raw.reports) ? (raw.reports as Json[]) : [];
 
   const accounts: OmpAccountQuota[] = [];

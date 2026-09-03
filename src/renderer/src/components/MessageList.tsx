@@ -438,7 +438,7 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
           <BrandSpinner size={14} className="shrink-0 text-accent" />
         </RowIconSlot>
         <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={gkind === 'shell' ? 'Running' : 'Exploring'}>{gkind === 'shell' ? 'Running' : 'Exploring'}</span>
-        <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums text-ink-faint">
+        <span className="ml-auto shrink-0 font-mono text-[11px] leading-[22px] tabular-nums text-ink-faint">
           {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
           {fmtElapsed(now - start)}
         </span>
@@ -456,7 +456,7 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
           maskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
         }}
       >
-        <div className="flex min-h-full flex-col justify-end">
+        <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
           {visibleTail.map((e) => (
             <div key={e.id}>
               <CompactRow
@@ -502,15 +502,15 @@ function CompactRow({
         className={`group flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`}
         style={{ height: 20 }}
       >
-        <RowIconSlot className="translate-y-[1.5px]">
-          <span className={`h-[11px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
+        <RowIconSlot>
+          <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
         </RowIconSlot>
         <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
         {hasText &&
           (expanded ? (
-            <ChevronDown size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint" />
+            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
           ) : (
-            <ChevronRight size={12} className="shrink-0 translate-y-[1.5px] self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
+            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
           ))}
       </button>
     );
@@ -524,34 +524,64 @@ function CompactRow({
   const matches = entry.content?.matches;
   return (
     <div className="flex items-baseline gap-2" style={{ height: 20 }}>
-      <RowIconSlot className="translate-y-[1.5px]">
-        <span className={`h-[11px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
+      <RowIconSlot>
+        <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
       </RowIconSlot>
       <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
       {object && object !== verb && (
-        <span className="min-w-0 truncate font-mono text-[11.5px] leading-[1.2] text-ink-faint">{object}</span>
+        <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
       )}
       {matches != null && !running && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-none tabular-nums text-ink-faint/80">{matches}</span>
+        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">{matches}</span>
       )}
-      {failed && <span className="ml-auto shrink-0 text-[10.5px] leading-none text-err">failed</span>}
+      {failed && <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
     </div>
   );
 }
 
-/** 活动窗内思考行展开后的推理正文（内联在该行正下方，不受遮罩限高）：
- *  流式中自动贴底，与 ThinkingBlock 正文同样式。 */
+/** 活动窗内思考行展开后的推理正文（内联在该行正下方，不受视窗定高遮罩限制）：
+ *  流式思考过程最大展开 5 行，自动贴底，无滚动条，顶部文字渐隐柔化防硬切、不加块状阴影，与 ThinkingBlock 正文同构。 */
 function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean }): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
+
   useEffect(() => {
-    if (streaming && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+    const el = ref.current;
+    if (el) {
+      if (streaming) {
+        el.scrollTop = el.scrollHeight;
+      }
+      setHasScrolledTop(el.scrollTop > 2);
+    }
   }, [text, streaming]);
+
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
+    const scrolled = e.currentTarget.scrollTop > 2;
+    if (scrolled !== hasScrolledTop) {
+      setHasScrolledTop(scrolled);
+    }
+  };
+
   return (
-    <div
-      ref={ref}
-      className="ml-[6px] mt-1.5 max-h-56 overflow-y-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere]"
-    >
-      {text}
+    <div className="ml-[6px] mt-1.5 border-l-2 border-line pl-3.5">
+      {/* 滚动视窗：最大展开 5 行自动贴底、无滚动条；向上卷入顶部时以柔和文字渐隐遮罩柔化（不加块状阴影层） */}
+      <div
+        ref={ref}
+        onScroll={handleScroll}
+        className={`no-scrollbar h-auto whitespace-pre-wrap text-[12.5px] leading-6 text-ink-faint [overflow-wrap:anywhere] ${
+          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
+        }`}
+        style={{
+          WebkitMaskImage: hasScrolledTop
+            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
+            : undefined,
+          maskImage: hasScrolledTop
+            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
+            : undefined,
+        }}
+      >
+        {text.trimEnd()}
+      </div>
     </div>
   );
 }
