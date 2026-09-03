@@ -14,6 +14,7 @@ import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
+import type { SearchHit } from '@shared/ipc';
 import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
@@ -51,6 +52,8 @@ import {
     type RemoteRaceGroup,
       type RemoteRaceDefaults,
       type RemoteRaceCreateResult,
+      type RemoteRaceArtifact,
+      type RemoteRaceArtifactKind,
   type WebPushConfig,
   type WebPushPayload,
 } from '@shared/remote';
@@ -62,7 +65,7 @@ import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
 import type { RaceManager } from '../race/RaceManager';
-import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig } from '@shared/race';
+import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log } from '../log/logger';
@@ -73,10 +76,10 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
 import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
-import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, readFilePreview } from '../fs/fsService';
+import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, readFilePreview, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
-import { DIFF_REMOTE_MAX_CHARS, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
+import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toPublicSettings, toRemoteCronTask, toRemoteMessages, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { generateTitle } from '../titleGen';
@@ -109,6 +112,7 @@ const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
   'preferB',
   'preferC',
 ];
+const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = ['planA', 'planB', 'planC', 'rebuttalA', 'rebuttalB', 'rebuttalC', 'finalPlan', 'audit', 'preJudgeDetail'];
 const USER_IMAGE_RETURN_MAX_BYTES = Math.floor(MAX_ATTACHMENTS_BASE64_TOTAL * 3 / 4);
 
 export interface RpcCtx {
@@ -320,6 +324,8 @@ interface SendInFlightEntry {
 /** 同 nonce 重试去重键必须含 deviceId 与 sessionId。 */
 const sendInFlight = new Map<string, SendInFlightEntry>();
 const SEND_DEDUPE_TTL_MS = 120_000;
+/** goal 提交的同 nonce 去重（独立于 send：同 nonce 语义各管各的通道）。 */
+const goalInFlight = new Map<string, SendInFlightEntry>();
 
 /** 引擎目录快照缓存（engine.listAvailable）。SWR 口径：
  *  - 新鲜窗口（60s）内直接命中；
@@ -414,10 +420,11 @@ export class RpcHandler {
       fetchOmpCatalog().catch(() => null),
       this.deps.dshCatalog ? this.deps.dshCatalog.get(force).catch(() => null) : Promise.resolve(null),
     ]);
-    const hidden = new Set<string>();
-    const ompHidden = new Set<string>();
-    const agyHidden = new Set<string>();
-    const out: RemoteEngineSettingsCatalog = {};
+      const settings = this.deps.settings.get();
+      const hidden = new Set(settings.opencodeHiddenModels ?? []);
+      const ompHidden = new Set(settings.ompHiddenModels ?? []);
+      const agyHidden = new Set(settings.antigravityHiddenModels ?? []);
+      const out: RemoteEngineSettingsCatalog = {};
 
     const modelOption = (value: string, label: string, efforts: string[]): RemoteEngineModelOption => ({ value, label, efforts });
 
@@ -487,10 +494,30 @@ export class RpcHandler {
         return this.raceStop(params);
       case 'race.resume':
         return this.raceResume(params);
+      case 'race.adopt':
+        return this.raceAdopt(params);
+      case 'race.revise':
+        return this.raceRevise(params);
+      case 'race.finalize':
+        return this.raceFinalize(params);
+      case 'race.artifact':
+        return this.raceArtifact(params);
+      case 'race.overrideAudit':
+        return this.raceOverrideAudit(params);
+      case 'race.eliminateRacer':
+        return this.raceEliminateRacer(params);
+      case 'race.retryRacer':
+        return this.raceRetryRacer(params);
+      case 'race.acceptPreJudge':
+        return this.raceAcceptPreJudge(params);
+      case 'race.dismissPreJudge':
+        return this.raceDismissPreJudge(params);
       case 'session.list':
         return this.sessionList();
       case 'session.digests':
         return this.sessionDigests();
+      case 'session.search':
+        return this.sessionSearch(params);
       case 'session.getMeta':
         return this.sessionGetMeta(params);
       case 'session.getMessages':
@@ -525,6 +552,8 @@ export class RpcHandler {
         return this.fsTree(params);
       case 'fs.read':
         return this.fsRead(params);
+      case 'fs.write':
+        return this.fsWrite(params);
       case 'fs.gitStatus':
         return this.fsGitStatus(params);
       case 'fs.gitBase':
@@ -590,6 +619,8 @@ export class RpcHandler {
       // ---------------------------------------------------------- 动作
       case 'session.send':
         return this.sessionSend(params, ctx);
+      case 'session.goalSet':
+        return this.sessionGoalSet(params, ctx);
       case 'session.enqueue':
         return this.sessionEnqueue(params);
       case 'session.steerQueued':
@@ -813,6 +844,10 @@ export class RpcHandler {
       limit = params.limit;
     }
     const all = this.deps.sessions.getMessages(sessionId);
+    // tail=true：取末尾 limit 条（手机 lane 直播只关心最新尾巴；长回合从头分页永远拉不到新内容）。
+    if (params.tail === true) {
+      return { total: all.length, items: toRemoteMessages(all.slice(-limit)) };
+    }
     return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit)) };
   }
 
@@ -828,6 +863,107 @@ export class RpcHandler {
     return {};
   }
 
+  /** race.adopt — 手机端裁判决策：选定采纳策略（+可选评语）→ 裁判出最终方案。
+   *  状态门槛与桌面 JudgePanel 入口一致（judging 且未采纳），不满足按无效状态拒绝。 */
+  private raceAdopt(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const raw = params.strategy;
+    if (typeof raw !== 'string' || !RACE_ADOPT_STRATEGIES.includes(raw as RaceAdoptStrategy)) {
+      throw new RemoteError(-32602, 'invalid_params: strategy');
+    }
+    if (group.stage !== 'judging' || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    const comment = params.comment === undefined ? undefined : str(params.comment, 'comment', 4000).trim() || undefined;
+    race.adopt(group.id, raw as RaceAdoptStrategy, comment);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.revise — 提交批注 → 裁判修订出 v+1（须已有最终方案）。 */
+  private raceRevise(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const annotation = str(params.annotation, 'annotation', 8000).trim();
+    if (!annotation) throw new RemoteError(-32602, 'invalid_params: annotation');
+    if (group.stage !== 'judging' || !group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    race.revise(group.id, annotation);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.finalize — 定稿当前最终方案 → 进入 Builder 执行。 */
+  private raceFinalize(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    if (group.stage !== 'judging' || !group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    race.finalize(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.artifact — 产物正文按需拉取（投影只外发存在性位图，正文走这里）。 */
+  private raceArtifact(params: Record<string, unknown>): RemoteRaceArtifact {
+    const { group } = this.requireRace(params.raceId);
+    const raw = params.kind;
+    if (typeof raw !== 'string' || !RACE_ARTIFACT_KINDS.includes(raw as RemoteRaceArtifactKind)) {
+      throw new RemoteError(-32602, 'invalid_params: kind');
+    }
+    const kind = raw as RemoteRaceArtifactKind;
+    const text =
+      kind === 'finalPlan'
+        ? group.finalPlan ?? ''
+        : kind === 'audit'
+          ? group.audit?.body ?? ''
+          : kind === 'preJudgeDetail'
+            ? group.preJudgeRecommendation?.detail ?? ''
+            : group.artifacts?.[kind] ?? '';
+    return { kind, text };
+  }
+
+  /** race.overrideAudit — 审计未通过时人工放行交付（编排器叫停审计/修复回合后按已交付收官）。 */
+  private raceOverrideAudit(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    if (group.stage === 'done' || !group.audit || group.audit.passed || group.delivered) throw new RemoteError(4009, 'race_invalid_state');
+    race.overrideAudit(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.eliminateRacer — 剔除选手。窗口：planning/rebuttal/judging 未采纳；
+   *  剩余 ≥2 铁规与编排器一致（此处提前拒绝给手机端真实反馈，编排器侧仍是最终门禁）。 */
+  private raceEliminateRacer(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (typeof role !== 'string' || !(RACER_ROLES as readonly string[]).includes(role)) throw new RemoteError(-32602, 'invalid_params: role');
+    const racer = role as RacerRole;
+    const window = group.stage === 'planning' || group.stage === 'rebuttal' || (group.stage === 'judging' && !group.adopt);
+    const remaining = RACER_ROLES.filter((r) => group.roles[r] && !group.eliminated?.includes(r));
+    if (!window || !group.roles[racer] || group.eliminated?.includes(racer) || remaining.length <= 2) {
+      throw new RemoteError(4009, 'race_invalid_state');
+    }
+    race.eliminateRacer(group.id, racer);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.retryRacer — 单选手重试当前阶段回合（清历史白纸重跑；编排器校验产物缺失）。 */
+  private raceRetryRacer(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (typeof role !== 'string' || !(RACER_ROLES as readonly string[]).includes(role)) throw new RemoteError(-32602, 'invalid_params: role');
+    if (group.stage !== 'planning' && group.stage !== 'rebuttal') throw new RemoteError(4009, 'race_invalid_state');
+    race.retryRacer(group.id, role as RacerRole);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.acceptPreJudge — 采纳 AI 初审推荐（等同用推荐策略 adopt）。 */
+  private raceAcceptPreJudge(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    if (group.stage !== 'judging' || !group.preJudgeRecommendation || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    race.acceptPreJudge(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.dismissPreJudge — 忽略 AI 初审推荐，回到纯人工选择。 */
+  private raceDismissPreJudge(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    if (group.stage !== 'judging' || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    race.dismissPreJudge(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
 
 
 
@@ -836,6 +972,23 @@ export class RpcHandler {
       .list()
       .filter((m) => isRemoteVisible(m))
       .map(toSessionSummary);
+  }
+
+  /** session.search — 跨会话搜索。必须严格经过 isRemoteVisible 过滤，排除 archived/sidechat/race 会话。 */
+  private sessionSearch(params: Record<string, unknown>): SearchHit[] {
+    const query = str(params.query, 'query', 200).trim();
+    if (!query) return [];
+    const limit =
+      typeof params.limit === 'number' && Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(100, Math.floor(params.limit)))
+        : 50;
+
+    const hits = this.deps.sessions.search({ query, limit });
+    const sessionMap = new Map(this.deps.sessions.list().map((s) => [s.id, s]));
+    return hits.filter((h) => {
+      const meta = sessionMap.get(h.sessionId);
+      return meta && isRemoteVisible(meta);
+    });
   }
 
   /** 摘要缓存：key = `${sessionId}`，值带消息文件签名（mtimeMs:size）——
@@ -1218,6 +1371,49 @@ export class RpcHandler {
     return result;
   }
 
+  /** session.goalSet：手机端提交引擎原生 Goal（桌面 Composer 目标模式发送同语义）。
+   *  busy 预检同 session.send（4009 → 手机转排队，goal 标记随队列项落桌面 FIFO，
+   *  派发时走 setGoalTo）；nonce 去重同 send（超时重试复用原 nonce 防重复创建）。
+   *  objective 先经 user.echo(sentAsGoal) 落账再下发 —— 引擎 goal 通道不产出用户
+   *  消息，不落账则目标文本在手机/桌面消息流里都不可见（渲染层无远程撤气泡通道，
+   *  故顺序同 send：先 echo 后投递，失败后残留气泡仍是用户真实输入）。
+   *  与 prompt 不同，setGoal await 的只是目标创建（含懒启动/视觉转写/首回合认领），
+   *  不是回合执行，可直接随 RPC 返回结果让手机端感知失败。 */
+  private async sessionGoalSet(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const objective = str(params.text, 'text', 200_000);
+    if (!objective.trim()) throw new RemoteError(-32602, 'invalid_params: text');
+    const nonce = str(params.nonce, 'nonce', 64);
+    if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
+    if (meta.status === 'running' || meta.status === 'awaiting') {
+      throw new RemoteError(4009, 'busy');
+    }
+    if (sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'busy');
+    const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
+    const existing = goalInFlight.get(key);
+    if (existing) return existing.promise;
+    const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
+    const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
+      const messageId = randomUUID();
+      this.autoTitleRemote(meta.id, objective);
+      sessions.announceUser(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId, { sentAsGoal: true });
+      await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined);
+      log.info(SCOPE, 'session goal set via remote', { sessionId: meta.id, chars: objective.length, attachments: attachmentPaths.length });
+      return { accepted: true as const, messageId };
+    })();
+    const entry: SendInFlightEntry = { promise };
+    goalInFlight.set(key, entry);
+    // 去重台账只承担「网络层重试窗口」——失败结果不应被后续重试复用，立即撤账。
+    promise.catch(() => {
+      if (goalInFlight.get(key) === entry) goalInFlight.delete(key);
+    });
+    setTimeout(() => {
+      if (goalInFlight.get(key) === entry) goalInFlight.delete(key);
+    }, SEND_DEDUPE_TTL_MS).unref();
+    return promise;
+  }
+
   /** 首条消息自动命名（远端路径补齐）：桌面渲染层在 sendPromptTo 里做这件事，
    *  手机 session.send 直达主进程不经渲染层 —— 这里同口径复刻（chatStore.
    *  autoTitleSession）：仍是默认标题哨兵（新会话 / New chat）时命名；设置为
@@ -1299,17 +1495,20 @@ export class RpcHandler {
     // 产生「主对话气泡闪一下再进等待队列」的双跳。
     if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
     const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 64);
+    // goal 标记随队列项落桌面 FIFO（桌面 QueuedMessage.goal），回合结束派发时
+    // 走 setGoalTo 而非普通 prompt —— 与桌面 Composer 目标模式 busy 入队同语义。
+    const goal = params.goal === true;
     const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
     // ack 红线：必须等渲染层实际应用队列变更（桌面队列是唯一权威：可见/outbox
     // 落盘/回合结束派发）。渲染帧不可用/回执超时/应用失败 → 抛错让手机端走本机
     // 兜底队列（带 fallbackForClientId 防双发），绝不返回「假成功」。
     try {
-      await sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, clientId);
+      await sessions.enqueueRemote(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, clientId, goal);
     } catch (err) {
       log.warn(SCOPE, 'session enqueue renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
       throw new RemoteError(-32000, 'desktop_queue_unavailable');
     }
-    log.info(SCOPE, 'session enqueued via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
+    log.info(SCOPE, 'session enqueued via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, goal });
     return { ok: true };
   }
 
@@ -1614,11 +1813,14 @@ export class RpcHandler {
       }
     }
 
-    /** fs.read：手机端只读文件预览。文本文件截断 512KB；白名单小图回 data URL；
+    /** fs.read：手机端文件预览/编辑读取。默认文本截断 512KB；full=true 读全量
+     *  （手机端进入编辑态前调用）——超 FS_EDIT_MAX_BYTES 报 file_too_large 拒入编辑，
+     *  绝不拿截断文本当草稿（保存会把文件后半段静默删掉）。白名单小图回 data URL；
      *  二进制首 8KB 含 NUL 判不可渲染（图片除外）。 */
     private async fsRead(params: Record<string, unknown>): Promise<RemoteFileContent> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
+      const full = params.full === true;
       const { root, target } = resolveSessionFs(meta, raw);
       try {
         assertInside(root, target);
@@ -1629,11 +1831,34 @@ export class RpcHandler {
           const imageUrl = st.size <= IMAGE_INLINE_MAX_BYTES ? inlineImageDataUrl(target) : undefined;
           return { path: target, text: '', truncated: false, ext: mime.split('/')[1] ?? '', size: st.size, binary: true, ...(imageUrl ? { imageUrl } : {}) };
         }
-        const content = await readFilePreview(target);
+        if (full && st.size > FS_EDIT_MAX_BYTES) throw new RemoteError(-32602, 'file_too_large');
+        const content = await readFilePreview(target, full);
         const binary = content.text.slice(0, 8192).includes('\0');
         return { path: content.path, text: binary ? '' : content.text, truncated: content.truncated, ext: content.ext, size: st.size, ...(binary ? { binary } : {}) };
       } catch (err) {
+        if (err instanceof RemoteError) throw err;
         throw remoteFsError(err, 'file_unavailable');
+      }
+    }
+
+    /** fs.write：手机端文件编辑保存。与桌面 IPC fs:write 同口径——resolveSessionFs
+     *  词法边界 + writeFileChecked 内部 realpath assertInside + settings.fsGuard
+     *  敏感目录闸口。fsGuard 拦截原因透传给手机端展示（消息只含路径与规则）。 */
+    private async fsWrite(params: Record<string, unknown>): Promise<{ ok: true }> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const raw = str(params.path, 'path', 1024);
+      // 与 fs.read full 上限同档（+64 余量给末尾换行等），超限参数层直接拒。
+      const text = str(params.text, 'text', FS_EDIT_MAX_BYTES + 64);
+      const { root, target } = resolveSessionFs(meta, raw);
+      try {
+        await writeFileChecked(target, text, root, this.deps.settings.get().fsGuard);
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('敏感目录') || msg.includes('protected-directory')) {
+          throw new RemoteError(-32602, msg.slice(0, 200));
+        }
+        throw remoteFsError(err, 'file_write_failed');
       }
     }
 
@@ -1732,7 +1957,8 @@ export class RpcHandler {
   }
 
   /** session.undo：执行回退（还原影子 Git 快照 + 截断消息 + 沉淀 Token 台账 + 重置引擎）。
-   *  返回被移除的提问文本与附件供手机端输入框回填。 */
+   *  返回被移除的提问文本与附件供手机端输入框回填；attachments 是桌面磁盘路径
+   *  手机端读不了，白名单图片就地转 data URL 一并返回（与 sessionGetUserImages 同规则）。 */
   private async sessionUndo(params: Record<string, unknown>): Promise<RemoteUndoResult> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
@@ -1746,7 +1972,19 @@ export class RpcHandler {
       // 操作方手机靠 RPC 响应对账；其余在线手机需要消息级失效信号才会 refetch
       // 尾部（listChanged 只带 meta，不触发消息窗口重拉）。
       this.deps.service.push('session.invalidate', { sessionId: meta.id });
-      return res;
+      // undoToMessage 只截断消息不删附件文件，转 data URL 安全；文件被移动/删除时跳过该图。
+      const images: string[] = [];
+      for (const p of res.attachments ?? []) {
+        if (!inlineImageMime(p)) continue;
+        try {
+          if (statSync(p).size > USER_IMAGE_RETURN_MAX_BYTES) continue;
+          const url = inlineImageDataUrl(p);
+          if (url) images.push(url);
+        } catch {
+          // 保留其它图。
+        }
+      }
+      return images.length > 0 ? { ...res, images } : res;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       throw new RemoteError(4000, msg);
