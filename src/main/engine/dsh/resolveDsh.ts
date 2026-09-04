@@ -23,7 +23,9 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
+
+import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
 
 import type { DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
@@ -117,31 +119,12 @@ export async function assertDshProtocolVersion(input: DshResolveInput): Promise<
   ));
 }
 
-let cachedNode: string | null | undefined; // undefined = 未扫描；null = 未找到
-
 /**
  * 解析系统 Node 运行时绝对路径（进程级缓存）。
  * 顺序：DSH_NODE 环境变量（显式逃生门）→ PATH 扫描 → Windows 常见安装位。
  */
 export function resolveSystemNode(): string | undefined {
-  if (cachedNode === undefined) cachedNode = findSystemNode();
-  return cachedNode ?? undefined;
-}
-
-function findSystemNode(): string | null {
-  const fromEnv = process.env.DSH_NODE?.trim();
-  if (fromEnv && existsSync(fromEnv)) return fromEnv;
-  const exe = process.platform === 'win32' ? 'node.exe' : 'node';
-  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-    if (!dir) continue;
-    const p = join(dir, exe);
-    if (existsSync(p)) return p;
-  }
-  if (process.platform === 'win32') {
-    const pf = 'C:\\Program Files\\nodejs\\node.exe';
-    if (existsSync(pf)) return pf;
-  }
-  return null;
+  return sharedResolveSystemNode('DSH_NODE');
 }
 
 // 版本闸口结果按 runtime 路径缓存（成功常驻；失败不缓存，用户装好 Node 后

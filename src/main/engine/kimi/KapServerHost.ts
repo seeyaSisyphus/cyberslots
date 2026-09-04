@@ -188,7 +188,7 @@ export class KapServerHost {
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
         env: (() => {
-          const env = kimiSpawnEnv(explicitOrUndefined(home));
+          const env = kimiSpawnEnv(explicitOrUndefined(home), spec.command);
           if (this.secondaryModel) env.KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = '1';
           return env;
         })(),
