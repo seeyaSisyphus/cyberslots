@@ -354,4 +354,57 @@
 - `src/main/remote/remoteService.multiRelay.test.ts` / `src/main/remote/deviceRegistry.test.ts`（防回归与多归测试）
 - `AGENTS.md`（沉淀第 34 条跨端设置白名单透传强制规范）
 
+## 19. 手机端 Header 刷新按钮 Loading 持续态与真实成败反馈收口 + 锁屏回前台僵尸 Socket 探活自愈（2026-09-03）
+
+**问题与诉求**：
+1. 用户在手机端点击 Header 刷新按钮时反馈：「这两个刷新按钮，应该是点击后一直loading到成功/失败才结束，现在首页只loading一下」；
+2. 随后在会话页测试锁屏后再进入时反馈关键稳定性问题：「我离开pwa，去其他app或者锁屏，再进入pwa就要重连吗？能常驻后台吗？好像在对话页锁屏再进来，更新对话就总失败呢，要去首页更新同步后再进入对话？」。
+
+**根因分析与判据**：
+1. **刷新按钮假刷新与成败反馈遗漏**：首页与会话页手动刷新按钮此前仅设计了固定的 600ms 最小旋转动画；断线时 `refreshAll` 或 RPC 立即报错被吞，按钮转 600ms 即停止，给用户造成「只转一下就停」的假刷新错觉；且未根据请求真实成败给予触感反馈（`haptics.notification`）与失败 Toast 提示；
+2. **锁屏切后台产生「僵尸 Socket」假就绪态**：移动端操作系统（Android Chrome / iOS PWA）出于省电策略，在锁屏或应用切后台后会挂起页面并强行掐断底层 TCP/WebSocket 连接；但前端浏览器未派发 `onclose` 事件，客户端 `client.state` 仍停留在 `ready` 的虚假就绪态；
+3. **盲目全量广播导致 RPC 请求落入黑洞**：原 `ensureForegroundConnection()` 在检测到 `state === 'ready'` 时未加验证便盲目调用 `emitRefresh()` 广播全量刷新，导致大量 RPC 请求直接发往已死连接，每个请求死等 20s 默认超时；
+4. **常规心跳判死严重滞后（约 60s）**：客户端 `pingOnce` 必须累积 3 次连续失败（每 20s 一次心跳，总计约 60s）才会触发断线重连；
+5. **会话页对账循环早早耗尽报错**：`SessionPage.tsx` 的 `syncForeground()` 仅规划了 8 次 700ms（约 5.6s）的重试窗口，在僵尸 Socket 的 20s 黑洞中早早耗尽报错并弹出「同步未完成 · 点此重试」错误胶囊；用户走到首页时 60s 恰好过去、重连刚好完成，导致误以为「会话页总失败、必须去首页同步才能进对话」；
+6. **重连竞态污染**：`forceReconnect()` 在发起关闭旧连接时未摘除 `onopen/onclose/onerror/onmessage` 回调，旧连接异步触发的 `onclose` 事件会把已创建的新连接 `this.ws` 置空并误打回 `reconnecting` 状态。
+
+**黄金判据**：属「Header 刷新按钮只规划静态计时器、未与真实对账结果及成败反馈联动，且移动端回前台机制未防范系统挂起造成的僵尸 Socket 假就绪死锁」的**功能设计遗漏与连接自愈缺陷收口**。
+
+**落地细节**：
+
+1. **短超时探活（`probeAlive`）与僵尸 Socket 识别（`mobile/src/rpc/client.ts`）**：
+   - 引入 `probeAlive(timeoutMs: number): Promise<boolean>` 方法；单次发送 `device.ping`（默认 2.5s~3s 短超时）；
+   - 探活成功时更新 RTT 延迟并清除失败计数；失败返回 false，且不累积常规失败计数（避免干扰正常心跳退避逻辑）。
+2. **回前台探活自愈机制（`mobile/src/rpc/client.ts`）**：
+   - 改造 `ensureForegroundConnection()`：检测到 `ready` 状态时，严禁直接广播刷新，先调用 3000ms `probeAlive` 探活；
+   - 存活才广播 `emitRefresh()`；探活失败判定为僵尸连接，立即触发 `forceReconnect()` 重建连接，将断线发现与恢复由 ~60s 压缩至 3s 内。
+3. **`forceReconnect` 重建加固与旧事件隔离（`mobile/src/rpc/client.ts`）**：
+   - 重置重连退避为 1000ms；在调用 `ws.close()` 前彻底摘除旧 WebSocket 的全部事件回调，防范旧 `onclose` 污染新连接；
+   - 调用 `rejectAllPending('connection reset')` 快速失败在途黑洞请求，消除 20s 空耗。
+4. **会话页对账循环防黑洞与主动建连（`mobile/src/pages/SessionPage.tsx`）**：
+   - `syncForeground()` 状态机加固：断线/重连退避时主动调用 `client.ensureForegroundConnection()` 踢掉盲等；
+   - ready 态在拉取尾窗前先执行 2500ms `probeAlive`，探死立即 `forceReconnect()` 重新建连并等待重试，彻底杜绝尾窗请求耗满 20s 导致窗口耗尽；
+   - `handleManualRefresh` 持续锁定 `manualSyncing` 状态至尾窗增量对账与运行时/队列快照真实收场，并提供真实成败反馈。
+5. **Header 刷新按钮 Loading 持续态与真实成败反馈（`mobile/src/pages/HomePage.tsx` / `mobile/src/store/remoteStore.ts`）**：
+   - `remoteStore.refreshAll` 改造为返回 `Promise<boolean>` 传递真实成败，失败/超时捕获返回 false；
+   - 首页手动刷新按钮在断线时均先执行 `client.forceReconnect()` 并通过 `waitReady(15_000)` 等待连接就绪；
+   - loading 状态锁定至对账与心跳全部落地；成功给予 `success` 触感，失败/超时给予 `error` 触感与 `showToast(t('failed'))` 提示。
+6. **研发规范沉淀**：
+   - 在 `AGENTS.md` 移动端无硬线/无生硬嵌套框一体化规范第 18 条中增补「回前台僵尸 Socket 探活自愈与重建规范」。
+
+**验证**：
+
+- **单元测试**：`mobile/src/pages/HeaderRefresh.test.tsx` 补充 `probeAlive`、`waitReady`、`ensureForegroundConnection` 插桩与探活断言，2/2 PASS；`mobile/src/pages/SessionPage.searchHighlight.test.tsx` 1/1 PASS；
+- **生产构建**：`npm run build:mobile` 顺利通过（PWA 图标生成、`tsc` 零错误、`vite build` 产出正常）；
+- **类型检查**：全项目 `npm run typecheck`（node + web + hooks-guard 191 个文件）双配置零错误通过。
+
+**改动文件**：
+
+- `mobile/src/rpc/client.ts`（引入 `probeAlive` 短超时探活，`ensureForegroundConnection` 探活后分流，`forceReconnect` 摘除旧 handlers 防污染）
+- `mobile/src/pages/HomePage.tsx`（`handleManualRefresh` 增加 `waitReady` 连接等待，loading 持续至真实落地与成败反馈）
+- `mobile/src/pages/SessionPage.tsx`（`syncForeground` 循环增加未就绪主动踢建连与 ready 态 2.5s 探活防黑洞，`handleManualRefresh` 增加真实成败反馈）
+- `mobile/src/store/remoteStore.ts`（`refreshAll` 改造为返回 `Promise<boolean>` 传递真实网络成败）
+- `mobile/src/pages/HeaderRefresh.test.tsx`（补全 mock 插桩与探活断言）
+- `AGENTS.md`（更新第 18 条移动端回前台对账与僵尸 Socket 探活规范）
+
 > [← 返回总览](../index.md)

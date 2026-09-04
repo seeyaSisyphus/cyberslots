@@ -1,4 +1,4 @@
-本章 110 个功能模块（编号至 4.117）已按模块拆分为独立文件：
+本章 114 个功能模块（编号至 4.121）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -112,4 +112,8 @@
 | 4.115 会话锁定保护与置顶对话跨端对齐（锁定防误归档 · 主进程兜底与 4011 错误码 · 移动端 PinnedGroup 置顶区块 · 跨端 setPinned/setLocked 协议对齐 · 置顶文案统一） | [04-115-session-lock-and-pinned-parity.md](04-115-session-lock-and-pinned-parity.md) |
 | 4.116 子代理任务卡星环公转 Loading 与极简紧凑状态重塑（去 Delegating/Done · 双端星环轨道动效同构 · 彻底移除免审批标 · 宽标题防截断） | [04-116-subagent-card-orbit-loading-and-compact-states.md](04-116-subagent-card-orbit-loading-and-compact-states.md) |
 | 4.117 手机端多服务器选择器抽屉 · 首页延迟卡片交互升级 · 已连接状态文案极净化（候选链路即时切换 · ConnIndicator 多服务器下拉箭头 · 去“已连接”纯净展示 · 无硬线去注释排版） | [04-117-mobile-server-selector-and-latency-indicator-polish.md](04-117-mobile-server-selector-and-latency-indicator-polish.md) |
+| 4.118 手机端输入框行数自适应增高与长文放大按钮阈值优化（初始保底 2 行 · 3.5 行最大高度截断透出 · $\ge 4$ 行出现放大按钮 · 桌面端高度同构） | [04-118-mobile-composer-autogrow-and-expand-threshold.md](04-118-mobile-composer-autogrow-and-expand-threshold.md) |
+| 4.119 手机端文件编辑卡片 EditCard 桌面同构 · 官方品牌 Logo 识别体系 · Diff/Patch 折叠展开 · 长路径截断与折叠箭头防漂移收口 | [04-119-mobile-edit-card-parity-and-path-truncation.md](04-119-mobile-edit-card-parity-and-path-truncation.md) |
+| 4.120 手机端会话选项加号菜单纵向网格节奏与等高对齐收口（单项高度 36px 绝对等高 · px-2.5 py-2 对称内边距 · 单容器 space-y-0.5 统一 2px 间隙 · 消除 mt-1.5 pt-1 组间断层与上疏下密视觉失衡） | [04-120-mobile-session-options-grid-rhythm-polish.md](04-120-mobile-session-options-grid-rhythm-polish.md) |
+| 4.121 手机端向用户提问卡片单行贯穿排布与桌面端同构收口 · 序号徽标与长文本自适应换行 · 兜底跳过抽离与多选确认链路 · 自定义输入平滑切换 | [04-121-mobile-question-card-singleline-parity.md](04-121-mobile-question-card-singleline-parity.md) |
 

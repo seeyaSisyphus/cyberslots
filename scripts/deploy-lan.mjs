@@ -1,0 +1,146 @@
+/**
+ * CyberSlots — 本地局域网部署脚本 (deploy-lan.mjs)
+ *
+ * 1. 构建 mobile/dist（或复用最新产物）
+ * 2. 同步 mobile/dist 至:
+ *    - resources/relay-server/mobile
+ *    - dist/win-unpacked/resources/relay-server/mobile（若存在）
+ * 3. 同步 resources/relay-server/relay.js 至 dist/win-unpacked
+ * 5. 校验本地局域网 HTTPS Web 访问与版本对账
+ */
+
+import { execSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import https from 'node:https';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const MOBILE_DIST = path.join(ROOT, 'mobile', 'dist');
+const RELAY_MOBILE_SRC = path.join(ROOT, 'resources', 'relay-server', 'mobile');
+const RELAY_JS_SRC = path.join(ROOT, 'resources', 'relay-server', 'relay.js');
+
+const WIN_UNPACKED = path.join(ROOT, 'dist', 'win-unpacked');
+const WIN_RELAY_DIR = path.join(WIN_UNPACKED, 'resources', 'relay-server');
+const WIN_RELAY_MOBILE = path.join(WIN_RELAY_DIR, 'mobile');
+const WIN_RELAY_JS = path.join(WIN_RELAY_DIR, 'relay.js');
+
+console.log('== [1/5] 检查/构建移动端产物 ==');
+if (!existsSync(path.join(MOBILE_DIST, 'index.html')) || !existsSync(path.join(MOBILE_DIST, 'version.json'))) {
+  console.log('执行 mobile 构建...');
+  execSync('npm --prefix mobile run build', { cwd: ROOT, stdio: 'inherit' });
+} else {
+  console.log('复用现有 mobile/dist 最新构建产物。');
+}
+
+const versionJson = JSON.parse(readFileSync(path.join(MOBILE_DIST, 'version.json'), 'utf8'));
+console.log('当前构建时间戳:', versionJson.buildAt);
+
+console.log('\n== [2/5] 同步静态资源至本地局域网中继目录 ==');
+// 同步到 resources/relay-server/mobile
+rmSync(RELAY_MOBILE_SRC, { recursive: true, force: true });
+mkdirSync(RELAY_MOBILE_SRC, { recursive: true });
+cpSync(MOBILE_DIST, RELAY_MOBILE_SRC, { recursive: true });
+console.log('✓ 已同步至 resources/relay-server/mobile');
+
+// 同步到 dist/win-unpacked (若存在)
+if (existsSync(WIN_RELAY_DIR)) {
+  rmSync(WIN_RELAY_MOBILE, { recursive: true, force: true });
+  mkdirSync(WIN_RELAY_MOBILE, { recursive: true });
+  cpSync(MOBILE_DIST, WIN_RELAY_MOBILE, { recursive: true });
+  cpSync(RELAY_JS_SRC, WIN_RELAY_JS);
+  console.log('✓ 已同步至 dist/win-unpacked/resources/relay-server/');
+}
+
+console.log('\n== [3/5] 局域网静态资源即时生效检测 ==');
+const needRestart = process.argv.includes('--restart');
+if (needRestart) {
+  try {
+    const output = execSync('wmic process where "Name=\'CyberSlots.exe\' or Name=\'node.exe\'" get ProcessId,CommandLine', {
+      encoding: 'utf8',
+    });
+    const lines = output.split('\n');
+    for (const line of lines) {
+      if (/relay(-server)?[\\/]relay\.js/i.test(line)) {
+        const match = line.trim().match(/(\d+)$/);
+        if (match) {
+          const pid = match[1];
+          console.log(`发现正在运行的局域网中继进程 (PID: ${pid})，正在终止重启...`);
+          try { process.kill(parseInt(pid, 10), 'SIGTERM'); } catch {}
+        }
+      }
+    }
+    console.log('等待局域网中继重新拉起...');
+    await new Promise((r) => setTimeout(r, 3000));
+  } catch (e) {
+    console.log('未发现运行中的中继进程或重启跳过:', e.message);
+  }
+} else {
+  console.log('✓ 静态资源采用动态磁盘按需读取，已即时热生效（无需中断中继连接）。');
+}
+console.log('\n== [4/5] 验证本地局域网服务响应 ==');
+const certPath = path.join(process.env.APPDATA || '', 'CyberSlots', 'remote-lan', 'cert.pem');
+const ca = existsSync(certPath) ? readFileSync(certPath) : undefined;
+
+function testGet(urlStr) {
+  return new Promise((resolve) => {
+    const req = https.get(
+      urlStr,
+      {
+        rejectUnauthorized: false,
+        ca,
+        headers: { 'Accept-Encoding': 'br, gzip' },
+        timeout: 4000,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks);
+          let body = '';
+          const enc = res.headers['content-encoding'];
+          try {
+            if (enc === 'br') {
+              body = zlib.brotliDecompressSync(raw).toString('utf8');
+            } else if (enc === 'gzip') {
+              body = zlib.gunzipSync(raw).toString('utf8');
+            } else {
+              body = raw.toString('utf8');
+            }
+          } catch {
+            body = raw.toString('utf8');
+          }
+          resolve({ ok: true, status: res.statusCode, headers: res.headers, body });
+        });
+      }
+    );
+    req.on('error', (err) => resolve({ ok: false, error: err.message }));
+    req.on('timeout', () => {
+      req.destroy();
+      resolve({ ok: false, error: 'timeout' });
+    });
+  });
+}
+
+
+// 测试 index.html
+const homeRes = await testGet('https://127.0.0.1:9190/');
+if (homeRes.ok && homeRes.status === 200) {
+  const entry = homeRes.body.match(/index-[^"]*\.js/)?.[0] || 'unknown';
+  console.log(`✓ 局域网 HTTPS Web 根路径访问成功！HTTP 200，入口脚本: ${entry}`);
+} else {
+  console.log(`⚠️ 根路径访问未就绪或未启用局域网中继:`, homeRes);
+}
+
+// 测试 version.json
+const verRes = await testGet('https://127.0.0.1:9190/version.json');
+if (verRes.ok && verRes.status === 200) {
+  console.log(`✓ 局域网版本对账接口正常！返回:`, verRes.body.trim());
+} else {
+  console.log(`⚠️ 版本接口访问未就绪:`, verRes);
+}
+
+console.log('\n== [5/5] 本地局域网部署完成 ==');
+console.log(`手机同一 WiFi 访问: https://192.168.1.100:9190/`);
+console.log(`局域网 WSS 中继: wss://192.168.1.100:9190`);
+process.exit(0);
