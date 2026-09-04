@@ -616,6 +616,17 @@ export async function renameEntry(root: string, oldPath: string, newName: string
   return newPath;
 }
 
+/** True when `path` exists; ENOENT is treated as false, other stat errors propagate. */
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch (e: unknown) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw e;
+  }
+}
+
 /** Resolve a target path inside destDir, keeping the source basename.
  *  Throws a localized error when the target already exists. */
 async function targetPathFor(root: string, source: string, destDir: string): Promise<{ resolvedSource: string; resolvedDest: string; target: string }> {
@@ -628,14 +639,46 @@ async function targetPathFor(root: string, source: string, destDir: string): Pro
     throw new Error(L('目标不是目录', 'Target is not a directory'));
   }
   const target = join(resolvedDest, basename(resolvedSource));
-  const exists = await stat(target).then(
-    () => true,
-    (e: unknown) => ((e as NodeJS.ErrnoException).code === 'ENOENT' ? false : Promise.reject(e)),
-  );
-  if (exists) {
+  if (await pathExists(target)) {
     throw new Error(L(`目标已存在：${basename(target)}`, `Target already exists: ${basename(target)}`));
   }
   return { resolvedSource, resolvedDest, target };
+}
+
+/** Resolve the destination for a copy. When the plain basename is available it is
+ *  used unchanged; otherwise an Explorer-style localized “name - 副本 (n)” /
+ *  “name - copy (n)” name is generated so in-place paste never fails. */
+async function copyTargetFor(root: string, source: string, destDir: string): Promise<{ resolvedSource: string; resolvedDest: string; target: string }> {
+  const resolvedSource = resolve(source);
+  assertInside(root, resolvedSource);
+  const resolvedDest = resolve(destDir);
+  assertInside(root, resolvedDest);
+  const destInfo = await stat(resolvedDest).catch(() => null);
+  if (!destInfo?.isDirectory()) {
+    throw new Error(L('目标不是目录', 'Target is not a directory'));
+  }
+
+  const sourceName = basename(resolvedSource);
+  const plainTarget = join(resolvedDest, sourceName);
+  if (!(await pathExists(plainTarget))) {
+    return { resolvedSource, resolvedDest, target: plainTarget };
+  }
+
+  // Collision: derive “name - 副本”/“name - copy”, then “(2)”, “(3)”, …
+  // Directories keep their whole name as the stem (including dots).
+  const sourceInfo = await stat(resolvedSource).catch(() => null);
+  const isDirectory = sourceInfo?.isDirectory() ?? false;
+  const ext = isDirectory ? '' : extname(sourceName);
+  const stem = sourceName.slice(0, sourceName.length - ext.length);
+  const suffix = L('副本', 'copy');
+  for (let n = 1; n <= 9999; n++) {
+    const candidateName = n === 1 ? `${stem} - ${suffix}${ext}` : `${stem} - ${suffix} (${n})${ext}`;
+    const candidate = join(resolvedDest, candidateName);
+    if (!(await pathExists(candidate))) {
+      return { resolvedSource, resolvedDest, target: candidate };
+    }
+  }
+  throw new Error(L('无法生成不冲突的副本名称', 'Could not generate a unique copy name'));
 }
 
 /** Move a file/directory into another directory inside the workspace boundary.
@@ -648,10 +691,11 @@ export async function moveEntry(root: string, oldPath: string, destDir: string):
 }
 
 /** Copy a file/directory into another directory inside the workspace boundary.
- *  Returns the new absolute path. */
+ *  Returns the new absolute path. Name collisions get a localized “副本/copy”
+ *  suffix instead of failing, which makes in-place paste behave like Explorer. */
 export async function copyEntry(root: string, oldPath: string, destDir: string): Promise<string> {
-  const { resolvedSource, target } = await targetPathFor(root, oldPath, destDir);
-  await cp(resolvedSource, target, { recursive: true, errorOnExist: true });
+  const { resolvedSource, target } = await copyTargetFor(root, oldPath, destDir);
+  await cp(resolvedSource, target, { recursive: true, force: false, errorOnExist: true });
   log.info('fs', 'copied', { from: resolvedSource, to: target });
   return target;
 }
