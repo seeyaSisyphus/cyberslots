@@ -3483,10 +3483,12 @@ export class SessionManager {
     if (!q) return [];
     const limit = req.limit ?? 50;
     const hits: SearchHit[] = [];
+    const scope = req.sessionIds ? new Set(req.sessionIds) : undefined;
 
-    // 按 updatedAt 降序排列会话（最近的优先）
+    // 按 updatedAt 降序排列会话（最近的优先）；传了 sessionIds 时只扫指定范围。
     const sorted = [...this.sessions.values()]
       .map((s) => s.meta)
+      .filter((meta) => !scope || scope.has(meta.id))
       .sort((a, b) => b.updatedAt - a.updatedAt);
 
     // 1. 标题匹配

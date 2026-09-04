@@ -6,7 +6,7 @@
  *  引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Pin, RefreshCw } from 'lucide-react';
+import { Archive, Pin, RefreshCw } from 'lucide-react';
 
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -833,6 +833,19 @@ export default function HomePage(): JSX.Element {
       }}
     >
       <Ic name="search" size={15} />
+    </button>
+
+    {/* 🗂️ 已归档入口 */}
+    <button
+      onClick={() => {
+        haptics.impact('light');
+        location.hash = '#archive';
+      }}
+      aria-label={t('archivedTitle')}
+      className="flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
+      style={{ background: 'transparent', color: 'var(--ink-soft)' }}
+    >
+      <Archive size={15} />
     </button>
 
     {/* 🎛️ 筛选/排序按钮 */}

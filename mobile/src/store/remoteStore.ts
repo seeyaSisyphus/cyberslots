@@ -123,6 +123,9 @@ interface RemoteStore extends PersistedState {
    *  防 F5 直达详情页时拿空列表误判成「会话已删除」。 */
   sessionsLoaded: boolean;
   sessions: SessionSummary[];
+  /** 已归档会话投影（session.listArchived；归档页专用，普通首页列表不含）。 */
+  archivedLoaded: boolean;
+  archivedSessions: SessionSummary[];
   /** 首页卡片摘要（session.digests）：上下文占用/todo 进度/当前执行行。 */
   digests: Record<string, SessionDigest>;
   /** 桌面赛马默认配置（race.defaults；旧桌面无此方法时 null）。 */
@@ -194,6 +197,12 @@ interface RemoteStore extends PersistedState {
   /** 忽略 AI 初审推荐（race.dismissPreJudge）。 */
   dismissPreJudge: (raceId: string) => Promise<boolean>;
   refreshSessions: () => Promise<void>;
+  /** 拉取已归档会话（归档页；旧桌面无此方法时静默空数组并标记已加载）。 */
+  refreshArchivedSessions: () => Promise<void>;
+  /** 还原归档到普通会话列表；成功返回 true 并刷新首页列表。 */
+  restoreArchivedSession: (sessionId: string) => Promise<boolean>;
+  /** 彻底删除已归档会话；成功返回 true。 */
+  deleteArchivedSession: (sessionId: string) => Promise<boolean>;
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
    *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
   upsertSession: (summary: SessionSummary) => void;
@@ -285,6 +294,8 @@ export const useRemoteStore = create<RemoteStore>()(
       latencyMs: null,
       sessionsLoaded: false,
       sessions: [],
+      archivedLoaded: false,
+      archivedSessions: [],
       digests: {},
       approvals: [],
       notifications: [],
@@ -349,21 +360,21 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {} });
       },
 
       refreshAll: async () => {
         let ok = false;
         try {
-          const [sessions, approvals, notifications, crons, settings] = await Promise.all([
+          const [sessions, archivedSessions, approvals, notifications, crons, settings] = await Promise.all([
             client.call<SessionSummary[]>('session.list'),
+            client.call<SessionSummary[]>('session.listArchived').catch(() => [] as SessionSummary[]),
             client.call<PendingApproval[]>('approval.list'),
             client.call<RemoteNotificationItem[]>('notification.list'),
             client.call<RemoteCronTask[]>('cron.list'),
             client.call<PublicSettings>('settings.getPublic'),
           ]);
-          set({ sessions, approvals, notifications, crons, settings, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
-            // 页面重开/回前台对账：系统通知栏只保留应用内仍未读或仍待审批的 tag。
+          set({ sessions, archivedSessions, archivedLoaded: true, approvals, notifications, crons, settings, sessionsLoaded: true, ...stripStaleActivity(sessions, get().dispatching, get().streamBySession) });
             void reconcilePushNotifications([
               ...notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
               ...approvals.map((a) => approvalPushTag(a.requestId)),
@@ -395,6 +406,17 @@ export const useRemoteStore = create<RemoteStore>()(
           /* 静默 */
         }
         void get().refreshDigests(); // 列表与摘要同轮（sessions tab 回访即刷新卡片）
+      },
+
+      refreshArchivedSessions: async () => {
+        try {
+          const archivedSessions = await client.call<SessionSummary[]>('session.listArchived');
+          set({ archivedSessions, archivedLoaded: true });
+        } catch {
+          // 旧桌面没有 session.listArchived / 断连窗口：标记已加载；已有旧列表时保留，避免网络抖动清空页面。
+          const prev = get().archivedSessions;
+          set({ archivedSessions: Array.isArray(prev) ? prev : [], archivedLoaded: true });
+        }
       },
 
       refreshRaces: async (sessionId) => {
@@ -617,6 +639,43 @@ export const useRemoteStore = create<RemoteStore>()(
             }
           },
         });
+      },
+
+      restoreArchivedSession: async (sessionId) => {
+        const prev = Array.isArray(get().archivedSessions) ? get().archivedSessions : [];
+        const target = prev.find((s) => s.id === sessionId);
+        if (!target) return false;
+        // 乐观移除归档卡；成功后普通列表由 session.listChanged 推送刷新，
+        // 这里再显式刷一次覆盖事件丢失窗口。
+        set({ archivedSessions: prev.filter((s) => s.id !== sessionId) });
+        try {
+          await client.call('session.setArchived', { sessionId, archived: false });
+          set({ sessions: [target, ...get().sessions.filter((s) => s.id !== sessionId)] });
+          get().showToast(translate('archivedRestoreToast'));
+          void get().refreshSessions();
+          void get().refreshArchivedSessions();
+          return true;
+        } catch {
+          get().showToast(translate('archivedRestoreFailed'));
+          void get().refreshArchivedSessions();
+          return false;
+        }
+      },
+
+      deleteArchivedSession: async (sessionId) => {
+        const prev = Array.isArray(get().archivedSessions) ? get().archivedSessions : [];
+        const target = prev.find((s) => s.id === sessionId);
+        if (!target) return false;
+        set({ archivedSessions: prev.filter((s) => s.id !== sessionId) });
+        try {
+          await client.call('session.delete', { sessionId }, 120_000);
+          get().showToast(translate('archivedDeleteToast'));
+          return true;
+        } catch {
+          get().showToast(translate('archivedDeleteFailed'));
+          void get().refreshArchivedSessions();
+          return false;
+        }
       },
 
       compactSession: async (sessionId) => {

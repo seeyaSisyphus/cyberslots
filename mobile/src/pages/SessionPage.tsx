@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArrowUp, CalendarClock, ChevronRight, ClipboardList, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, CalendarClock, ChevronRight, ClipboardList, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
@@ -22,6 +22,7 @@ import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
 import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
 import { ApprovalCard } from '../components/ApprovalCard';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
@@ -100,6 +101,10 @@ const ENGINE_DISPLAY: Record<string, string> = {
   dsh: 'DSH',
 };
 
+/** 持久化水合竞态兜底：数组字段若被旧版本 localStorage 覆盖为对象/缺失，
+ *  选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
+const EMPTY_ARR: never[] = [];
+
 // ── 切会话滚动位置记忆（同桌面 ChatView）─────────────────────
 // 模块级 LRU Map：记住每个会话离开时的滚动位置，切回时恢复。
 // 只保留最近 50 个会话的位置，防止内存无限增长。
@@ -123,12 +128,17 @@ function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
 
 
 
-export default function SessionPage({ sessionId }: { sessionId: string }): JSX.Element {
+export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
   const t = useT();
   const isZh = useI18nStore((s) => s.locale) === 'zh';
-  const sessions = useRemoteStore((s) => s.sessions);
-  const races = useRemoteStore((s) => s.races ?? []);
-  const crons = useRemoteStore((s) => s.crons);
+  const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
+  const races = useRemoteStore((s) => (Array.isArray(s.races) ? s.races : (EMPTY_ARR as never)));
+  const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
+  const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
+  const refreshArchivedSessions = useRemoteStore((s) => s.refreshArchivedSessions);
+  const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
+  const deleteArchivedSession = useRemoteStore((s) => s.deleteArchivedSession);
+  const crons = useRemoteStore((s) => (Array.isArray(s.crons) ? s.crons : (EMPTY_ARR as never)));
   const runtimeBySession = useRemoteStore((s) => s.runtimeBySession);
   const dispatching = useRemoteStore((s) => s.dispatching);
   const streamBySession = useRemoteStore((s) => s.streamBySession);
@@ -142,6 +152,8 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const archiveSession = useRemoteStore((s) => s.archiveSession);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
+  /** 归档只读页使用 archivedLoaded 作为可渲染门槛（普通页仍看 sessionsLoaded）。 */
+  const listLoaded = archivedView ? archivedLoaded : sessionsLoaded;
   const connState = useRemoteStore((s) => s.connState);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
   const setRuntime = useRemoteStore((s) => s.setRuntime);
@@ -186,19 +198,27 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   );
   // F5 直达：连接就绪但列表未拉到（挂载时连接尚未建立）→ 立即补拉，防卡同步。
   useEffect(() => {
-    if (connState === 'ready' && !sessionsLoaded) void refreshAll();
-  }, [connState, sessionsLoaded, refreshAll]);
+    if (connState !== 'ready') return;
+    if (archivedView) {
+      // 归档会话可能刚被桌面还原/删除：每次进入都刷新一次归档投影。
+      void refreshArchivedSessions();
+      return;
+    }
+    if (!sessionsLoaded) void refreshAll();
+  }, [connState, sessionsLoaded, archivedView, archivedLoaded, refreshAll, refreshArchivedSessions]);
   // 同步兜底重试：连接建立晚于挂载时（认证/退避），每 2.5s 重拉一次直到成功。
   useEffect(() => {
-    if (sessionsLoaded || !deviceToken) return;
+    const loaded = archivedView ? archivedLoaded : sessionsLoaded;
+    if (loaded || !deviceToken) return;
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
-      void refreshAll();
+      if (archivedView) void refreshArchivedSessions();
+      else void refreshAll();
       if (tries >= 24) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
-  }, [sessionsLoaded, deviceToken, refreshAll]);
+  }, [sessionsLoaded, archivedView, archivedLoaded, deviceToken, refreshAll, refreshArchivedSessions]);
   /** 已加载消息窗口（可能从历史中间开始；start 为 items[0] 的全局下标）。 */
   const [msgWindow, setMsgWindow] = useState<MessageWindow>(() => emptyWindow(sessionId));
   const windowRef = useRef<MessageWindow>(msgWindow);
@@ -239,6 +259,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [forking, setForking] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
   const [showMore, setShowMore] = useState(false);
+  // 归档只读页：还原/删除管理动作（删除走 ConfirmDialog 二次确认）。
+  const [archivedBusy, setArchivedBusy] = useState(false);
+  const [confirmArchivedDelete, setConfirmArchivedDelete] = useState(false);
   const [showExpandedInput, setShowExpandedInput] = useState(false);
   const [raceFireOpen, setRaceFireOpen] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
@@ -519,7 +542,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // approvals 双源（approval.list 快照 + approval.new/resolved 推送）过滤本
   // 会话，按时间取队首；新 requestId 首次出现自动弹出（引擎阻塞等待中，同
   // 桌面 PermissionSheet 常驻语义）。用户关掉后不重复弹，流内记录行可再开。
-  const approvals = useRemoteStore((s) => s.approvals);
+  const approvals = useRemoteStore((s) => (Array.isArray(s.approvals) ? s.approvals : (EMPTY_ARR as never)));
   const sessionApprovals = useMemo(
     () => approvals.filter((a) => a.sessionId === sessionId).sort((a, b) => a.createdAt - b.createdAt),
     [approvals, sessionId],
@@ -833,9 +856,28 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 不能像桌面那样挂载即恢复——那时列表还是空的）。
   const restoredRef = useRef(false);
 
-  const session = sessions.find((s) => s.id === sessionId);
+  const session = sessions.find((s) => s.id === sessionId) ?? (archivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
   const runtime = runtimeBySession[sessionId];
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
+
+  const handleArchivedRestore = async (): Promise<void> => {
+    if (archivedBusy) return;
+    setArchivedBusy(true);
+    const ok = await restoreArchivedSession(sessionId);
+    setArchivedBusy(false);
+    if (ok) location.hash = `#session/${sessionId}`; // 还原后进入正常会话页继续对话
+  };
+
+  const handleArchivedDelete = async (): Promise<void> => {
+    if (archivedBusy) return;
+    setArchivedBusy(true);
+    const ok = await deleteArchivedSession(sessionId);
+    setArchivedBusy(false);
+    if (ok) {
+      setConfirmArchivedDelete(false);
+      location.hash = '#archive';
+    }
+  };
 
   // ── 目标模式（同桌面 Composer 🎯）：模式开关而非即时发送 —— 开启后点发送才把
   // 输入作为 objective 提交引擎原生 Goal（session.goalSet RPC）。与 Plan 互斥。
@@ -1310,6 +1352,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     foregroundSyncBusyRef.current = false;
     setSyncState('idle');
     void startInitialLoad();
+    if (!archivedView) {
     // warmUp 唤醒引擎（新桌面还会顺带水合思考档位并回推 runtime）；
     // 再显式 getRuntime 兜底 —— 服务端会在缺 thinking 时补一次目录水合，
     // 避免手机端拿到空壳视图后思考深度选择器消失。
@@ -1322,6 +1365,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       .call<EngineInfo[]>('engine.listAvailable', {})
       .then(setEngines)
       .catch(() => undefined);
+    }
     // 切会话：清空上一会话的乐观气泡（防串台），复位贴底态等待恢复。
     setPending([]);
       setUserImages(getCachedUserImages(sessionId) ?? {});
@@ -1348,12 +1392,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     // F5 直达详情页：列表是空的，先全量刷新（连接建立后 session.list 才有数据）
     void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+  }, [sessionId, archivedView]);
 
   // ── 队列冷启动对账：进页/重连/切会话时主动拉一次桌面权威快照。后台断线期间
   //    丢掉的 session.queued 推送不靠猜测，直接以 session.getQueued 覆盖 synced 段。 ──
   useEffect(() => {
-    if (connState !== 'ready' || !sessionsLoaded) return;
+    if (archivedView || connState !== 'ready' || !sessionsLoaded) return;
     let alive = true;
     void client
       .call<{ sessionId: string; items: RemoteQueuedItem[] }>('session.getQueued', { sessionId }, 20_000)
@@ -1371,12 +1415,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     return () => {
       alive = false;
     };
-  }, [connState, sessionId, sessionsLoaded, applyQueuedSnapshot, loadRuntime, setRuntime]);
+  }, [archivedView, connState, sessionId, sessionsLoaded, applyQueuedSnapshot, loadRuntime, setRuntime]);
 
   // ── 通知源头上已读 ──
   // 打开会话 / 会话打开期间新到通知：补发 notification.markReadForSession，
   // 桌面铃铛与本机通知 tab 经 notification.updated 同时回显。
-  const unreadNotifForSession = useRemoteStore((s) => s.notifications.some((n) => n.sessionId === sessionId && !n.read));
+  const unreadNotifForSession = useRemoteStore((s) => (Array.isArray(s.notifications) ? s.notifications : (EMPTY_ARR as never)).some((n) => n.sessionId === sessionId && !n.read));
   useEffect(() => {
     if (connState !== 'ready' || !unreadNotifForSession) return;
     void client.call('notification.markReadForSession', { sessionId }, 8_000).catch(() => undefined);
@@ -1827,7 +1871,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 流式增长、图片加载、键盘顶起视口）都逐帧贴底，离底则完全不干预。
   // 注意依赖可渲染状态：sessionsLoaded/session 就绪前列表未挂载（refs 为
   // null），就绪后必须重挂观察器 —— 只依赖 sessionId 会错过这次重挂。
-  const canRenderList = sessionsLoaded && !!session;
+  const canRenderList = listLoaded && !!session;
   useEffect(() => {
     if (!canRenderList) return;
     const el = listRef.current;
@@ -2013,7 +2057,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   // 在断线窗口丢失 —— ready 且无 runtime 时每 2.5s 补拉（拿到即停）。
   const hasRuntime = !!runtimeBySession[sessionId];
   useEffect(() => {
-    if (connState !== 'ready' || !sessionsLoaded || hasRuntime) return;
+    if (archivedView || connState !== 'ready' || !sessionsLoaded || hasRuntime) return;
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
@@ -2023,12 +2067,12 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       if (tries >= 12) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
-  }, [connState, sessionsLoaded, hasRuntime, sessionId, setRuntime]);
+  }, [archivedView, connState, sessionsLoaded, hasRuntime, sessionId, setRuntime]);
 
   // 消息韧性：首次拉取失败（断连窗口 / 超时 / 限速被静默吞）时每 2.5s 补拉
   //（拿到即停）—— 否则空列表会一直停在「正在加载」，直到切会话/刷新才有出口。
   useEffect(() => {
-    if (connState !== 'ready' || !sessionsLoaded || tailLoaded) return;
+    if (connState !== 'ready' || !listLoaded || tailLoaded) return;
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
@@ -2036,7 +2080,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       if (tries >= 12) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
-  }, [connState, sessionsLoaded, tailLoaded, startInitialLoad]);
+  }, [connState, listLoaded, tailLoaded, startInitialLoad]);
 
     // 回前台对账补拉：推送只达在线 conn，后台期间错过的 turnEnded/invalidate
     // 不会补发；stream 累积在隐藏期也被跳过（store 注释约定「回前台由 refetch
@@ -2892,7 +2936,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   useEffect(() => {
     setMissingGraceOver(false);
     setMissingNote(null);
-    if (session || !sessionsLoaded) return;
+    if (session || !listLoaded) return;
     const t = setTimeout(() => {
       setMissingGraceOver(true);
       client
@@ -2905,10 +2949,10 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         .catch(() => undefined);
     }, 4000);
     return () => clearTimeout(t);
-  }, [session, sessionsLoaded, sessionId]);
+  }, [session, listLoaded, sessionId]);
 
   // 列表尚未加载（F5 直达 / 重连中）：不能据此判定「已删除」。
-  if (!sessionsLoaded) {
+  if (!listLoaded) {
     return (
       <div className="view-enter flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
         <BrandSpinner size={32} />
@@ -2968,9 +3012,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
         onCopyUserPrompt={handleCopyQuestion}
         onRequestUndo={handleRequestUndo}
-        canUndo={!busy && !undoing}
+        canUndo={!archivedView && !busy && !undoing}
         onBusyUndoClick={() => showToast(t('undoBusyToast'))}
-        onImplementPlan={handleImplementPlan}
+        onImplementPlan={archivedView ? undefined : handleImplementPlan}
         busy={busy}
       />
     );
@@ -2990,7 +3034,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         <button
           onClick={() => {
             haptics.impact('light');
-            location.hash = '#home';
+            location.hash = archivedView ? '#archive' : '#home';
           }}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label="返回首页"
@@ -3005,7 +3049,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <button
             ref={titleBtnRef}
-            onClick={() => setShowTitleMenu(true)}
+            onClick={() => { if (!archivedView) setShowTitleMenu(true); }}
             aria-label="对话操作"
             className="min-w-0 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
           >
@@ -3032,6 +3076,27 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
             <BrandSpinner size={12} /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
           </span>
+        )}
+
+        {archivedView && (
+          <>
+            <button
+              onClick={() => void handleArchivedRestore()}
+              disabled={archivedBusy}
+              aria-label={t('archivedRestore')}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-accent transition active:scale-90 active:bg-bg-hover disabled:opacity-50"
+            >
+              {archivedBusy ? <BrandSpinner size={13} /> : <ArchiveRestore size={15} />}
+            </button>
+            <button
+              onClick={() => setConfirmArchivedDelete(true)}
+              disabled={archivedBusy}
+              aria-label={t('archivedDelete')}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-err transition active:scale-90 active:bg-bg-hover disabled:opacity-50"
+            >
+              <Trash2 size={15} />
+            </button>
+          </>
         )}
 
         {/* 右上角刷新按钮：点击主动增量对账尾部消息与运行状态，并滑出同步胶囊 */}
@@ -3177,6 +3242,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
 
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
+      {!archivedView && (
       <div className="shrink-0 px-3.5 pb-1 pt-1">
         {/* 输入框上方的叠层行条卡（等待发送队列、赛马状态）：桌面 TopRails 同款 ——
             贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
@@ -3518,6 +3584,38 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
           <ConnIndicator compact />
         </div>
       </div>
+      )}
+
+      {archivedView && (
+        <div className="shrink-0 px-3.5 pb-2 pt-1">
+          <div
+            className="rounded-[20px] px-3 py-2 text-[11.5px] leading-5"
+            style={{ background: 'var(--bg-panel)', border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
+          >
+            {t('archivedReadOnly')}
+          </div>
+          <div className="mt-1.5 flex items-center gap-2">
+            <button
+              onClick={() => void handleArchivedRestore()}
+              disabled={archivedBusy}
+              className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-50"
+              style={{ background: 'var(--accent)' }}
+            >
+              <ArchiveRestore size={14} />
+              {t('archivedRestore')}
+            </button>
+            <button
+              onClick={() => setConfirmArchivedDelete(true)}
+              disabled={archivedBusy}
+              className="flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-50"
+              style={{ background: 'var(--bg-hover)', color: 'var(--err)' }}
+            >
+              <Trash2 size={14} />
+              {t('archivedDelete')}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* 隐藏的相册选择入口：type=file accept=image/* 在手机浏览器/PWA 上
           直接唤起系统相册/照片选择器 */}
@@ -4160,6 +4258,18 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         onClose={() => setShowCron(false)}
         sessionId={sessionId}
         initialCreate={cronInitialCreate}
+      />
+      <ConfirmDialog
+        open={confirmArchivedDelete}
+        title={t('archivedDeleteConfirmTitle')}
+        message={t('archivedDeleteConfirmMessage')}
+        confirmLabel={t('archivedDelete')}
+        danger
+        busy={archivedBusy}
+        onConfirm={() => void handleArchivedDelete()}
+        onClose={() => {
+          if (!archivedBusy) setConfirmArchivedDelete(false);
+        }}
       />
     </div>
   );

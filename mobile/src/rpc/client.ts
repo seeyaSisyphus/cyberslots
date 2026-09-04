@@ -29,6 +29,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 同 nonce 去重保证不会重复投递。带附件的调用由 SessionPage 按 payload
   // 体积显式传入缩放后的超时（sendTimeoutMs），本值只兜底无附件调用。
   'session.send': 15_000,
+  // 删除会话会级联清理定时任务/赛马/消息文件，给足磁盘与引擎清理时间。
+  'session.delete': 120_000,
   'session.steerQueued': 120_000,
   'session.fork': 120_000,
   'session.forkToEngine': 120_000,

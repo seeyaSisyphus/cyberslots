@@ -740,6 +740,8 @@ export interface SessionSearchRequest {
   query: string;
   /** 最多返回几条结果（默认 50）。 */
   limit?: number;
+  /** 可选：只在指定会话 id 内搜索（归档页限定已归档会话时使用）。 */
+  sessionIds?: string[];
 }
 
 /** 单条搜索命中（标题匹配 or 消息内容匹配）。 */

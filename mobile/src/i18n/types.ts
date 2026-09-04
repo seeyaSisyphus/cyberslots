@@ -59,6 +59,18 @@ export interface MobileTranslations {
   archiveLockedToast: string;
   archiveBusyToast: string;
   archiveBlockedRace: string;
+  archivedTitle: string;
+  archivedEmpty: string;
+  archivedHint: string;
+  archivedRestore: string;
+  archivedDelete: string;
+  archivedDeleteConfirmTitle: string;
+  archivedDeleteConfirmMessage: string;
+  archivedRestoreToast: string;
+  archivedRestoreFailed: string;
+  archivedDeleteToast: string;
+  archivedDeleteFailed: string;
+  archivedReadOnly: string;
   lockedSwipe: string;
   markAsRead: string;
   archive: string;

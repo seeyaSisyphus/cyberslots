@@ -139,6 +139,23 @@ function requireRemoteSessionOrSidechat(sessions: SessionManager, sessionId: unk
   return m;
 }
 
+
+/** 会话守卫（sidechat + 归档放行版）：读历史/图片/运行时等只读投影用；race 仍拒绝。 */
+function requireRemoteSessionOrSidechatAllowArchived(sessions: SessionManager, sessionId: unknown): SessionMeta {
+  if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
+  const m = sessions.list().find((s) => s.id === sessionId);
+  if (!m || m.raceId) throw new RemoteError(4004, 'session not found');
+  return m;
+}
+
+/** 会话守卫（已归档专用）：只允许操作真实处于归档态的普通会话。 */
+function requireArchivedRemoteSession(sessions: SessionManager, sessionId: unknown): SessionMeta {
+  if (typeof sessionId !== 'string' || !sessionId) throw new RemoteError(-32602, 'invalid_params');
+  const m = sessions.list().find((s) => s.id === sessionId);
+  if (!m || !m.archived || m.sidechat || m.raceId) throw new RemoteError(4004, 'session not found');
+  return m;
+}
+
 /**
  * 注意：「closed」在桌面语义里是内部懒挂起标记（forkToEngine 空会话切换 /
  * undo 等场景设置，首次 prompt 自动复活），不是用户可见终态 —— 桌面
@@ -514,6 +531,8 @@ export class RpcHandler {
         return this.raceDismissPreJudge(params);
       case 'session.list':
         return this.sessionList();
+      case 'session.listArchived':
+        return this.sessionListArchived();
       case 'session.digests':
         return this.sessionDigests();
       case 'session.search':
@@ -641,6 +660,8 @@ export class RpcHandler {
         return this.sessionMarkRead(params);
       case 'session.setArchived':
         return this.sessionSetArchived(params);
+      case 'session.delete':
+        return this.sessionDelete(params);
       case 'session.setPinned':
         return this.sessionSetPinned(params);
       case 'session.setLocked':
@@ -974,6 +995,15 @@ export class RpcHandler {
       .map(toSessionSummary);
   }
 
+  /** session.listArchived — 手机归档页列表：只投影已归档的普通会话（不含赛马/sidechat）。 */
+  private sessionListArchived(): SessionSummary[] {
+    return this.deps.sessions
+      .list()
+      .filter((m) => m.archived && !m.sidechat && !m.raceId)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map(toSessionSummary);
+  }
+
   /** session.search — 跨会话搜索。必须严格经过 isRemoteVisible 过滤，排除 archived/sidechat/race 会话。 */
   private sessionSearch(params: Record<string, unknown>): SearchHit[] {
     const query = str(params.query, 'query', 200).trim();
@@ -1028,7 +1058,7 @@ export class RpcHandler {
   }
 
   private sessionGetMeta(params: Record<string, unknown>): SafeSessionMeta {
-    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     return toSafeMeta(meta);
   }
 
@@ -1048,7 +1078,7 @@ export class RpcHandler {
   }
 
   private sessionGetMessages(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
-    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let offset = 0;
     if (params.offset !== undefined) {
       if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) {
@@ -1071,7 +1101,7 @@ export class RpcHandler {
    *  等价于 getMessages(offset=total-limit) —— 省掉先拉 total 的第二个往返，
    *  也避免把整个尾部窗口拆成两次全量 JSON 读盘。 */
   private sessionGetMessagesTail(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
-    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let limit = 80;
     if (params.limit !== undefined) {
       if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
@@ -1088,7 +1118,7 @@ export class RpcHandler {
    *  供手机端历史消息缩略图/灯箱使用；只返回 2MB 内的白名单图片，不暴露附件路径。
    *  sidechat 分支放行（手机 SideChatOverlay 重开后回读分支历史图）。 */
   private sessionGetUserImages(params: Record<string, unknown>): Record<string, string[]> {
-    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     const rawIds = params.messageIds;
     if (!Array.isArray(rawIds)) throw new RemoteError(-32602, 'invalid_params: messageIds');
     const ids = rawIds.filter((x): x is string => typeof x === 'string');
@@ -1132,7 +1162,7 @@ export class RpcHandler {
    *  模型目录，这里在缺省时补一次水合再返回（warmUp 并发水合只做去重），
    *  避免手机端 warmUp 与 getRuntime 竞态拿到空 thinking 后不再重试。 */
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
-    const meta = requireRemoteSessionOrSidechat(this.deps.sessions, params.sessionId);
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
     if (!view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh')) {
       await this.hydrateThinkingCatalog(meta);
@@ -2076,6 +2106,18 @@ export class RpcHandler {
     sessions.setArchived(meta.id, archived);
     if (archived) this.deps.notifications.markReadForSession(meta.id);
     log.info(SCOPE, archived ? 'session archived via remote' : 'session unarchived via remote', { sessionId: meta.id });
+    return {};
+  }
+
+  /** session.delete — 手机归档页彻底删除。只允许删除已归档普通会话，并复用
+   *  桌面 IPC 删除链路的级联清理：通知已读、定时任务、赛马侧后台挂起标记。 */
+  private async sessionDelete(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const meta = requireArchivedRemoteSession(this.deps.sessions, params.sessionId);
+    this.deps.notifications.markReadForSession(meta.id);
+    this.deps.cron.deleteBySession(meta.id);
+    this.deps.race?.onSessionDeleted(meta.id);
+    await this.deps.sessions.delete(meta.id);
+    log.info(SCOPE, 'session deleted via remote', { sessionId: meta.id });
     return {};
   }
 

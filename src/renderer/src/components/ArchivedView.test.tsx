@@ -1,0 +1,165 @@
+// @vitest-environment jsdom
+/**
+ * ArchivedView 契约测试：
+ * 1. 文件夹组头可折叠（aria-expanded 翻转，CollapsibleGroup 展开态切换）；
+ * 2. 排序下拉会在分组内按所选字段重排会话；
+ * 3. 全文搜索复用主进程 sessionSearch（限定 archived sessionIds），
+ *    标题/正文命中按会话聚合展示，点击正文命中可直达并高亮消息。
+ */
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { SearchHit } from '@shared/ipc';
+import type { SessionMeta } from '@shared/types';
+import { useChatStore } from '../store/chatStore';
+import ArchivedView from './ArchivedView';
+
+const roots: Root[] = [];
+
+async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElement; root: Root }> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  roots.push(root);
+  await act(async () => {
+    root.render(ui);
+  });
+  return { container, root };
+}
+
+function typeInput(input: HTMLInputElement, value: string): void {
+  const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  nativeSetter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+const baseSession = (overrides: Partial<SessionMeta>): SessionMeta => ({
+  id: 's-1',
+  engine: 'kimi',
+  title: '默认会话',
+  createdAt: 300,
+  updatedAt: 300,
+  status: 'idle',
+  cwd: '',
+  chatMode: 'chat',
+  modelId: 'default',
+  permissionMode: 'default',
+  planMode: false,
+  pinned: false,
+  archived: true,
+  ...overrides,
+});
+
+const mockSessions: SessionMeta[] = [
+  baseSession({ id: 's-1', title: 'A 归档会话', createdAt: 300, updatedAt: 300 }),
+  baseSession({ id: 's-2', title: 'B 归档会话', createdAt: 200, updatedAt: 200 }),
+];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  useChatStore.setState({
+    sessions: mockSessions,
+    activeSessionId: null,
+    searchHighlight: null,
+    archivedOpen: true,
+    settings: { ...useChatStore.getState().settings!, workspaces: [] },
+  });
+
+  window.cyberslots = {
+    ...window.cyberslots,
+    sessionMarkRead: vi.fn().mockResolvedValue(undefined),
+    sessionMessagesGet: vi.fn().mockResolvedValue([]),
+    sessionWarmUp: vi.fn().mockResolvedValue(undefined),
+    sessionSearch: vi.fn().mockImplementation(async ({ query }: { query: string }): Promise<SearchHit[]> => {
+      if (query === 'needle') {
+        return [
+          { sessionId: 's-1', kind: 'title', snippet: 'A 归档会话 needle 标题' },
+          {
+            sessionId: 's-1',
+            kind: 'content',
+            messageId: 'm-1',
+            snippet: '正文命中 needle 的上下文',
+            msgKind: 'user',
+          },
+          { sessionId: 's-2', kind: 'content', messageId: 'm-2', snippet: '另一条 needle', msgKind: 'text' },
+        ];
+      }
+      return [];
+    }),
+  } as unknown as typeof window.cyberslots;
+});
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+  useChatStore.setState({ sessions: [], archivedOpen: false, activeSessionId: null, searchHighlight: null });
+  vi.useRealTimers();
+});
+
+describe('ArchivedView', () => {
+  it('supports folder collapse and sorting', async () => {
+    await mount(<ArchivedView />);
+
+    const rows = () => [...document.body.querySelectorAll<HTMLElement>('[data-session-id]')];
+    expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
+
+    // 标题 A→Z：顺序翻转。
+    const select = document.body.querySelector('select')!;
+    await act(async () => {
+      select.value = 'title-asc';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
+    // 标题字符串 A/B 在默认 updated 下已经同序，换 Z→A 验证排序真正生效。
+    await act(async () => {
+      select.value = 'title-desc';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-2', 's-1']);
+
+    const groupToggle = document.body.querySelector<HTMLButtonElement>('button[aria-expanded]');
+    expect(groupToggle?.getAttribute('aria-expanded')).toBe('true');
+    await act(async () => {
+      groupToggle!.click();
+    });
+    expect(groupToggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(document.body.querySelector('.group-collapse')?.className).not.toContain('expanded');
+  });
+
+  it('searches archived titles and messages, and opens a content hit with highlight', async () => {
+    await mount(<ArchivedView />);
+    const input = document.body.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, 'needle');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+
+    expect(window.cyberslots.sessionSearch).toHaveBeenCalledWith(
+      expect.objectContaining({ query: 'needle', limit: 200, sessionIds: ['s-1', 's-2'] }),
+    );
+    expect(document.body.textContent).toContain('标题匹配');
+    expect(document.body.textContent).toContain('正文命中 needle 的上下文');
+
+    const contentButton = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+      btn.textContent?.includes('正文命中 needle 的上下文'),
+    );
+    expect(contentButton).toBeDefined();
+    await act(async () => {
+      contentButton!.click();
+    });
+
+    expect(useChatStore.getState().activeSessionId).toBe('s-1');
+    const highlight = useChatStore.getState().searchHighlight;
+    expect(highlight?.sessionId).toBe('s-1');
+    expect(highlight?.messageId).toBe('m-1');
+    expect(highlight?.query).toBe('needle');
+  });
+});

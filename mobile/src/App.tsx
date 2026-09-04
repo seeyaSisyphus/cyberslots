@@ -1,4 +1,4 @@
-/** App — hash 路由：#pair / #home / #session/:id / #settings（规格 §5.1）。 */
+/** App —— hash 路由：#pair / #home / #archive / #session/:id[?archive=1] / #settings（规格 §5.1）。 */
 
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 
@@ -17,13 +17,27 @@ const PairPage = lazy(() => import('./pages/PairPage'));
 const SessionPage = lazy(() => import('./pages/SessionPage'));
 const RacePage = lazy(() => import('./pages/RacePage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
-type Route = { page: 'pair' } | { page: 'home' } | { page: 'session'; id: string } | { page: 'race'; id: string } | { page: 'settings' };
+const ArchivePage = lazy(() => import('./pages/ArchivePage'));
+type Route =
+  | { page: 'pair' }
+  | { page: 'home' }
+  | { page: 'archive' }
+  | { page: 'session'; id: string; archived?: boolean }
+  | { page: 'race'; id: string }
+  | { page: 'settings' };
 
 
 function parseHash(): Route {
   const h = location.hash.replace(/^#/, '');
-  if (h.startsWith('session/')) return { page: 'session', id: h.slice('session/'.length) };
+  if (h.startsWith('session/')) {
+    const raw = h.slice('session/'.length);
+    const q = raw.indexOf('?');
+    const id = q >= 0 ? raw.slice(0, q) : raw;
+    const archived = q >= 0 && new URLSearchParams(raw.slice(q + 1)).get('archive') === '1';
+    return { page: 'session', id, archived };
+  }
   if (h.startsWith('race/')) return { page: 'race', id: h.slice('race/'.length) };
+  if (h === 'archive') return { page: 'archive' };
   if (h === 'settings') return { page: 'settings' };
   if (h === 'home') return { page: 'home' };
   return { page: 'pair' };
@@ -101,7 +115,10 @@ export default function App(): JSX.Element {
   let body: JSX.Element;
   switch (route.page) {
     case 'session':
-      body = <SessionPage sessionId={route.id} />;
+      body = <SessionPage sessionId={route.id} archivedView={route.archived === true} />;
+      break;
+    case 'archive':
+      body = <ArchivePage />;
       break;
     case 'race':
       body = <RacePage raceId={route.id} />;
@@ -129,7 +146,7 @@ export default function App(): JSX.Element {
       {/* 页面级切换：进入更深层页（首页→会话/设置）播 page-push 自右推入；
           回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
           key=page 换页重挂重播；session→session 不换 key 不重播 */}
-      <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'race' || route.page === 'settings' ? 'page-push' : 'page-in'}`}>
+      <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'race' || route.page === 'settings' || route.page === 'archive' ? 'page-push' : 'page-in'}`}>
         {/* 懒加载 chunk 首次拉取期的面板级等待：品牌动效兜底（见品牌 loading 规范 Lv2） */}
         <Suspense fallback={<div className="flex h-full items-center justify-center"><BrandHero size={48} /></div>}>
           {body}

@@ -32,6 +32,8 @@ const ENGINE_DISPLAY: Record<string, string> = {
   dsh: 'DSH',
 };
 
+const EMPTY_ARR: never[] = [];
+
 interface CronDraftAttachment {
   key: string;
   name: string;
@@ -101,8 +103,8 @@ function fromDateTimeLocal(v: string): number | undefined {
 }
 
 export default function CronSheet({ open, onClose, sessionId, initialCreate = false }: CronSheetProps): JSX.Element | null {
-  const crons = useRemoteStore((s) => s.crons);
-  const sessions = useRemoteStore((s) => s.sessions);
+  const crons = useRemoteStore((s) => (Array.isArray(s.crons) ? s.crons : (EMPTY_ARR as never)));
+  const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const saveCron = useRemoteStore((s) => s.saveCron);
   const deleteCron = useRemoteStore((s) => s.deleteCron);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
@@ -317,7 +319,7 @@ function TaskRow({
   onDelete: () => void;
   onNavigate: () => void;
 }): JSX.Element {
-  const sessions = useRemoteStore((s) => s.sessions);
+  const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const boundSession = task.sessionId ? sessions.find((s) => s.id === task.sessionId) : undefined;
   const schedule = task.onceAt ? describeOnce(task.onceAt) : describeCrons(task.crons?.length ? task.crons : [task.cron]);
   return (

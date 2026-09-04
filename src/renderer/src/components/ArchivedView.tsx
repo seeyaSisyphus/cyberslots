@@ -2,14 +2,33 @@
  * ArchivedView —— 「已归档会话」viewer modal。归档会话从侧栏隐藏但数据
  * 全保留（消息 + 引擎会话），在这里可打开查看、还原到侧栏、或彻底删除
  * （两步确认，与侧栏同一套交互 idiom）。列表按 workspace / project / chats
- * 分组（谓词与侧栏 groupSessions 同源），支持标题过滤、一键清空全部、
- * 按组清空、以及按天数批量清理（默认 30 天前，手动触发，无自动删除）。
+ * 分组（谓词与侧栏 groupSessions 同源），组头可折叠；支持更新时间/创建
+ * 时间/标题排序；搜索走主进程 sessionSearch 做标题 + 正文全文检索（与
+ * GlobalSearchDialog 同一后端与命中结构，结果按会话聚合、可直达命中消息）；
+ * 另有按天批量清理（默认 30 天前，手动触发，无自动删除）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ArchiveRestore, CalendarX2, Check, Eye, Folder, Layers, MessageCircle, Search, Trash2, X } from 'lucide-react';
+import {
+  Archive,
+  ArchiveRestore,
+  CalendarX2,
+  Check,
+  ChevronRight,
+  Eye,
+  FileText,
+  Folder,
+  Layers,
+  MessageCircle,
+  Search,
+  Sparkles,
+  Trash2,
+  User,
+  X,
+} from 'lucide-react';
 
+import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
@@ -22,6 +41,19 @@ import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
+const SEARCH_DEBOUNCE_MS = 120;
+const SEARCH_LIMIT = 200;
+let searchNonce = 0;
+
+type ArchiveSearchMode = 'all' | 'titles' | 'messages';
+type ArchiveSortMode = 'updated-desc' | 'updated-asc' | 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
+
+/** 单个归档会话在当前搜索词下的聚合命中（与 GlobalSearchDialog 同构）。 */
+interface SessionSearchResult {
+  titleHit?: SearchHit;
+  contentHits: SearchHit[];
+  totalMatches: number;
+}
 
 export default function ArchivedView(): JSX.Element | null {
   const t = useT();
@@ -31,13 +63,18 @@ export default function ArchivedView(): JSX.Element | null {
   // Stable fallback —— 与侧栏同理：内联 `?? []` 每次快照都是新数组，
   // 会把 useSyncExternalStore 送进无限重渲染。
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
-  const archived = useMemo(
-    () => sessions.filter((s) => s.archived).sort((a, b) => b.updatedAt - a.updatedAt),
-    [sessions],
-  );
-  // 标题过滤（客户端子串匹配，与分组同源）：内容搜索走侧栏全局搜索
-  // （Ctrl+F），主进程 search() 本就不排除归档会话，这里不重复造轮子。
+  const archived = useMemo(() => sessions.filter((s) => s.archived), [sessions]);
+  // 排序：默认与侧栏一致（最近更新在前），支持创建时间与标题正倒序。
+  const [sortMode, setSortMode] = useState<ArchiveSortMode>('updated-desc');
+  const sortedArchived = useMemo(() => sortArchived(archived, sortMode), [archived, sortMode]);
+  // 全文搜索：与 GlobalSearchDialog 相同，请求主进程 sessionSearch 后按
+  // archived sessionIds 过滤。标题与内容均命中同一会话时按会话聚合展示。
   const [query, setQuery] = useState('');
+  const [searchMode, setSearchMode] = useState<ArchiveSearchMode>('all');
+  const [rawHits, setRawHits] = useState<SearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
+  const debounceTimer = useRef<number | null>(null);
+  const reqSeqRef = useRef(0);
   // 按天清理：手动触发（无自动删除——归档的承诺是「数据全保留」）。
   // days 默认 30；cutoff 以 updatedAt（最近活跃）为准。
   const [cleanupOpen, setCleanupOpen] = useState(false);
@@ -55,18 +92,76 @@ export default function ArchivedView(): JSX.Element | null {
   const listRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTop = useRef(0);
 
+  const archiveScopeKey = useMemo(() => archived.map((s) => s.id).join('|'), [archived]);
+
+  // 防抖搜索（scope 变化时也重查，保证新归档/刚删除的会话与结果一致）。
+  const triggerSearch = useCallback((text: string) => {
+    if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current);
+    const q = text.trim();
+    if (!q) {
+      reqSeqRef.current += 1; // 作废在途请求，防止清空后旧结果回流。
+      setRawHits([]);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    const seq = ++reqSeqRef.current;
+    const sessionIds = useChatStore.getState().sessions.filter((s) => s.archived).map((s) => s.id);
+    debounceTimer.current = window.setTimeout(async () => {
+      try {
+        const hits = await window.cyberslots.sessionSearch({ query: q, limit: SEARCH_LIMIT, sessionIds });
+        if (seq !== reqSeqRef.current) return;
+        setRawHits(hits);
+      } catch {
+        if (seq !== reqSeqRef.current) return;
+        setRawHits([]);
+      } finally {
+        if (seq === reqSeqRef.current) setSearching(false);
+      }
+    }, SEARCH_DEBOUNCE_MS);
+  }, []);
+
   const cutoff = Date.now() - days * 86_400_000;
   const cleanupMatches = useMemo(
-    () => archived.filter((s) => s.updatedAt < cutoff),
-    [archived, cutoff],
+    () => sortedArchived.filter((s) => s.updatedAt < cutoff),
+    [sortedArchived, cutoff],
   );
   const matchCount = cleanupMatches.length;
   const q = query.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    const base = preview ? cleanupMatches : archived;
-    return q ? base.filter((s) => s.title.toLowerCase().includes(q)) : base;
-  }, [archived, cleanupMatches, preview, q]);
+  const baseSessions = useMemo(
+    () => (preview ? cleanupMatches : sortedArchived),
+    [preview, cleanupMatches, sortedArchived],
+  );
+  const baseSessionIds = useMemo(() => new Set(baseSessions.map((s) => s.id)), [baseSessions]);
+  const { filtered, hitsBySession } = useMemo(() => {
+    if (!q) return { filtered: baseSessions, hitsBySession: new Map<string, SessionSearchResult>() };
+
+    const map = new Map<string, SessionSearchResult>();
+    for (const hit of rawHits) {
+      if (!baseSessionIds.has(hit.sessionId)) continue;
+      if (searchMode === 'titles' && hit.kind !== 'title') continue;
+      if (searchMode === 'messages' && hit.kind !== 'content') continue;
+
+      let result = map.get(hit.sessionId);
+      if (!result) {
+        result = { contentHits: [], totalMatches: 0 };
+        map.set(hit.sessionId, result);
+      }
+      result.totalMatches += 1;
+      if (hit.kind === 'title') result.titleHit = hit;
+      else result.contentHits.push(hit);
+    }
+    return { filtered: baseSessions.filter((s) => map.has(s.id)), hitsBySession: map };
+  }, [q, rawHits, searchMode, baseSessions, baseSessionIds]);
   const groups = useMemo(() => groupArchived(filtered, workspaces), [filtered, workspaces]);
+
+  // 搜索时只在 query / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
+  useEffect(() => {
+    if (!open) return;
+    triggerSearch(query);
+  }, [open, query, archiveScopeKey, triggerSearch]);
+
+
   // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
   // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
   // 重开时突然弹出一个旧确认框。
@@ -95,6 +190,17 @@ export default function ArchivedView(): JSX.Element | null {
     }
     closeModal();
   };
+  // 分类 tab 的命中计数：只看当前归档范围（普通/按天预览子集）内的命中。
+  const searchCounts = useMemo(() => {
+    let titles = 0;
+    let messages = 0;
+    for (const hit of rawHits) {
+      if (!baseSessionIds.has(hit.sessionId)) continue;
+      if (hit.kind === 'title') titles += 1;
+      else messages += 1;
+    }
+    return { all: titles + messages, titles, messages };
+  }, [rawHits, baseSessionIds]);
   useEscClose(open, close);
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
@@ -152,6 +258,24 @@ export default function ArchivedView(): JSX.Element | null {
     } finally {
       setCleaning(false);
     }
+  };
+
+
+  /** 打开命中项：与 GlobalSearchDialog 同构 —— 选中会话，若命中具体消息则
+   *  发出一次性 searchHighlight 信号，由 ChatView 滚动定位并闪烁。 */
+  const openHit = (sessionId: string, messageId?: string): void => {
+    useChatStore.getState().selectSession(sessionId);
+    if (messageId) {
+      useChatStore.setState({
+        searchHighlight: {
+          sessionId,
+          messageId,
+          query: query.trim(),
+          nonce: ++searchNonce,
+        },
+      });
+    }
+    closeModal();
   };
 
   return (
@@ -222,6 +346,11 @@ export default function ArchivedView(): JSX.Element | null {
                     placeholder={preview ? t('archivedCleanupSearch') : t('searchPlaceholder')}
                     className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-soft"
                   />
+                  {searching && (
+                    <span className="shrink-0 self-center text-ink-faint">
+                      <BrandSpinner size={13} />
+                    </span>
+                  )}
                   {query && (
                     <button
                       onClick={() => setQuery('')}
@@ -230,6 +359,45 @@ export default function ArchivedView(): JSX.Element | null {
                       <X size={12} />
                     </button>
                   )}
+                </div>
+
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-0.5">
+                    <SearchModeButton
+                      active={searchMode === 'all'}
+                      label={t('searchAll')}
+                      count={searchCounts.all}
+                      showCount={!!q}
+                      onClick={() => setSearchMode('all')}
+                    />
+                    <SearchModeButton
+                      active={searchMode === 'titles'}
+                      label={t('searchTitlesOnly')}
+                      count={searchCounts.titles}
+                      showCount={!!q}
+                      onClick={() => setSearchMode('titles')}
+                    />
+                    <SearchModeButton
+                      active={searchMode === 'messages'}
+                      label={t('searchMessagesOnly')}
+                      count={searchCounts.messages}
+                      showCount={!!q}
+                      onClick={() => setSearchMode('messages')}
+                    />
+                  </div>
+                  <select
+                    value={sortMode}
+                    onChange={(e) => setSortMode(e.target.value as ArchiveSortMode)}
+                    className="h-[24px] shrink-0 rounded-md border border-line bg-bg-input px-1 text-[11px] text-ink-soft outline-none focus:border-accent"
+                    aria-label={t('archivedSort')}
+                  >
+                    <option value="updated-desc">{t('archivedSortUpdatedDesc')}</option>
+                    <option value="updated-asc">{t('archivedSortUpdatedAsc')}</option>
+                    <option value="created-desc">{t('archivedSortCreatedDesc')}</option>
+                    <option value="created-asc">{t('archivedSortCreatedAsc')}</option>
+                    <option value="title-asc">{t('archivedSortTitleAsc')}</option>
+                    <option value="title-desc">{t('archivedSortTitleDesc')}</option>
+                  </select>
                 </div>
               </div>
             )}
@@ -332,14 +500,25 @@ export default function ArchivedView(): JSX.Element | null {
             )}
 
             <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+              {q && searching && (
+                <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-ink-faint">
+                  <BrandSpinner size={13} />
+                  <span>{t('archivedSearchLoading')}</span>
+                </div>
+              )}
               {archived.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('archivedEmpty')}</div>
               ) : preview && cleanupMatches.length === 0 ? (
                 <div className="flex h-full items-center justify-center text-ui text-ink-faint">
                   {t('archivedCleanupPreviewEmpty', { n: days })}
                 </div>
+              ) : q && searching && filtered.length === 0 ? (
+                  <div className="flex h-full flex-col items-center justify-center gap-2 text-ui text-ink-faint">
+                    <BrandSpinner size={16} />
+                    <span>{t('archivedSearchLoading')}</span>
+                  </div>
               ) : filtered.length === 0 ? (
-                <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
+                  <div className="flex h-full items-center justify-center text-ui text-ink-faint">{t('searchNoResults')}</div>
               ) : (
                 <>
                   {groups.workspaces.map(({ workspace, sessions: list }) => (
@@ -349,6 +528,10 @@ export default function ArchivedView(): JSX.Element | null {
                       label={workspace.name}
                       hint={t('workspaces')}
                       sessions={list}
+                      searchResults={hitsBySession}
+                      searchMode={searchMode}
+                      searchQuery={query}
+                      onOpenHit={openHit}
                       collect={() =>
                         useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
                       }
@@ -362,6 +545,10 @@ export default function ArchivedView(): JSX.Element | null {
                       label={name}
                       hint={cwd}
                       sessions={list}
+                      searchResults={hitsBySession}
+                      searchMode={searchMode}
+                      searchQuery={query}
+                      onOpenHit={openHit}
                       collect={() => {
                         // 谓词与 groupArchived 的项目分组规则一致：无 workspaceId
                         // 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员。
@@ -381,6 +568,10 @@ export default function ArchivedView(): JSX.Element | null {
                       icon={<MessageCircle size={12} />}
                       label={t('chats')}
                       sessions={groups.chats}
+                      searchResults={hitsBySession}
+                      searchMode={searchMode}
+                      searchQuery={query}
+                      onOpenHit={openHit}
                       collect={() => {
                         const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
                         return useChatStore
@@ -465,6 +656,22 @@ export default function ArchivedView(): JSX.Element | null {
   );
 }
 
+
+// ------------------------------------------------------------- sorting
+
+function sortArchived(list: SessionMeta[], mode: ArchiveSortMode): SessionMeta[] {
+  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'created' : 'updated';
+  const ascending = mode.endsWith('-asc');
+  return [...list].sort((a, b) => {
+    let diff = 0;
+    if (base === 'title') {
+      diff = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+    } else {
+      diff = (base === 'created' ? a.createdAt : a.updatedAt) - (base === 'created' ? b.createdAt : b.updatedAt);
+    }
+    return ascending ? diff : -diff;
+  });
+}
 // ------------------------------------------------------------- grouping
 
 interface ArchivedGroups {
@@ -474,9 +681,9 @@ interface ArchivedGroups {
 }
 
 /** 分组谓词与侧栏 groupSessions 同源：有效 workspaceId → workspace 组（按
- *  设置里的工作区顺序）；其余 chatMode=work → 按 cwd 归 project 组（按组内
- *  最新活跃排序，入参已按 updatedAt 降序，组内首条即最新）；剩下的纯聊天进
- *  chats 组。空组不渲染。 */
+ *  设置里的工作区顺序）；其余 chatMode=work → 按 cwd 归 project 组（组顺序
+ *  跟随入参排序，入参已按用户选择的排序条件排好）；剩下的纯聊天进 chats 组。
+ *  空组不渲染。 */
 function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): ArchivedGroups {
   const wsIds = new Set(workspaces.map((w) => w.id));
   const chats: SessionMeta[] = [];
@@ -497,35 +704,49 @@ function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): Ar
     workspaces: workspaces
       .map((workspace) => ({ workspace, sessions: byWs.get(workspace.id) ?? [] }))
       .filter((g) => g.sessions.length > 0),
-    projects: [...byCwd.entries()]
-      .map(([cwd, list]) => ({ cwd, name: cwd.split(/[\/]/).pop() ?? cwd, sessions: list }))
-      .sort((a, b) => (b.sessions[0]?.updatedAt ?? 0) - (a.sessions[0]?.updatedAt ?? 0)),
+    // 项目组顺序跟随入参排序：Map 按首个插入顺序，即组内排在第一的会话所
+    // 在的 cwd；默认 updatedAt 降序时与旧的「组内最新活跃」排序完全一致。
+    projects: [...byCwd.entries()].map(([cwd, list]) => ({
+      cwd,
+      name: cwd.split(/[\/]/).pop() ?? cwd,
+      sessions: list,
+    })),
     chats,
   };
 }
 
 // ------------------------------------------------------------- blocks
 
-/** 单个分组块：组头（图标 + 名称 + 计数 + hover 显示的「清空本组」）+ 会话行。 */
+/** 单个分组块：组头（点击整行折叠/展开 + 图标 + 名称 + 计数 + hover 显示的
+ *  「清空本组」）+ 可折叠会话行。搜索命中详情直接挂在对应会话行下方。 */
 function GroupBlock({
   icon,
   label,
   hint,
   sessions: list,
+  searchResults,
+  searchMode,
+  searchQuery,
   collect,
   onOpen,
+  onOpenHit,
 }: {
   icon: React.ReactNode;
   label: string;
   /** 悬浮提示（project 组传完整 cwd）。 */
   hint?: string;
   sessions: SessionMeta[];
+  searchResults: Map<string, SessionSearchResult>;
+  searchMode: ArchiveSearchMode;
+  searchQuery: string;
   /** 清空时取全量快照重算本组成员（与侧栏批量操作同 idiom，防列表中途变化）。 */
   collect: () => SessionMeta[];
   onOpen: () => void;
+  onOpenHit: (sessionId: string, messageId?: string) => void;
 }): JSX.Element {
   const t = useT();
   const [clearing, setClearing] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
 
   const clearGroup = async (): Promise<void> => {
     setClearing(true);
@@ -539,11 +760,22 @@ function GroupBlock({
   return (
     <div className="pb-1">
       <div className="group flex items-center gap-1.5 px-2.5 pb-1 pt-3">
-        <Tip content={hint} side="bottom"><span className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] font-semibold text-ink-faint">
-          {icon}
-          <span className="min-w-0 truncate">{label}</span>
-          <span className="shrink-0 font-normal tabular-nums text-ink-faint/70">{list.length}</span>
-        </span></Tip>
+        <Tip content={hint} side="bottom">
+          <button
+            type="button"
+            onClick={() => setCollapsed((c) => !c)}
+            aria-expanded={!collapsed}
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] font-semibold text-ink-faint transition hover:text-ink"
+          >
+            <ChevronRight
+              size={12}
+              className={`shrink-0 transition-transform duration-200 ${collapsed ? '' : 'rotate-90'}`}
+            />
+            {icon}
+            <span className="min-w-0 truncate">{label}</span>
+            <span className="shrink-0 font-normal tabular-nums text-ink-faint/70">{list.length}</span>
+          </button>
+        </Tip>
         <ConfirmTrashButton
           title={t('archivedClearGroup')}
           confirmTitle={t('confirmDelete')}
@@ -552,14 +784,40 @@ function GroupBlock({
           onConfirm={() => void clearGroup()}
         />
       </div>
-      {list.map((meta) => (
-        <ArchivedRow key={meta.id} meta={meta} onOpen={onOpen} />
-      ))}
+      <CollapsibleGroup expanded={!collapsed}>
+        <div>
+          {list.map((meta) => (
+            <ArchivedRow
+              key={meta.id}
+              meta={meta}
+              result={searchResults.get(meta.id)}
+              searchMode={searchMode}
+              searchQuery={searchQuery}
+              onOpen={onOpen}
+              onOpenHit={onOpenHit}
+            />
+          ))}
+        </div>
+      </CollapsibleGroup>
     </div>
   );
 }
 
-function ArchivedRow({ meta, onOpen }: { meta: SessionMeta; onOpen: () => void }): JSX.Element {
+function ArchivedRow({
+  meta,
+  result,
+  searchMode,
+  searchQuery,
+  onOpen,
+  onOpenHit,
+}: {
+  meta: SessionMeta;
+  result?: SessionSearchResult;
+  searchMode: ArchiveSearchMode;
+  searchQuery: string;
+  onOpen: () => void;
+  onOpenHit: (sessionId: string, messageId?: string) => void;
+}): JSX.Element {
   const t = useT();
   const selectSession = useChatStore((s) => s.selectSession);
   const archiveSession = useChatStore((s) => s.archiveSession);
@@ -572,43 +830,132 @@ function ArchivedRow({ meta, onOpen }: { meta: SessionMeta; onOpen: () => void }
     onOpen();
   };
 
+  const searching = searchQuery.trim().length > 0;
+
   return (
-    <Tip content={t('archivedOpenSession')} side="bottom">
-      <div
-        onClick={openSession}
-        className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition hover:bg-bg-hover"
-      >
-      {/* 引擎标签定宽居中 —— 不同长度引擎名（Codex ~ Antigravity）行间对齐。
-          文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
-          仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
-      <span className="w-[74px] shrink-0 truncate rounded-md bg-bg-panel px-1.5 py-0.5 text-center text-[10px] text-ink-soft">
-        {ENGINE_LABELS[meta.engine]}
-      </span>
-      <span className="min-w-0 flex-1 truncate text-ui text-ink">{meta.title}</span>
-      <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>
-      <Tip content={t('unarchive')}>
-        <button
-          onClick={(e) => {
-            e.stopPropagation();
-            void archiveSession(meta.id, false);
-          }}
-          className="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-accent group-hover:opacity-100"
+    <div>
+      <Tip content={t('archivedOpenSession')} side="bottom">
+        <div
+          onClick={openSession}
+          data-session-id={meta.id}
+          className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition hover:bg-bg-hover"
         >
-          <ArchiveRestore size={14} />
-        </button>
+          {/* 引擎标签定宽居中 —— 不同长度引擎名（Codex ~ Antigravity）行间对齐。
+              文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
+              仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
+          <span className="w-[74px] shrink-0 truncate rounded-md bg-bg-panel px-1.5 py-0.5 text-center text-[10px] text-ink-soft">
+            {ENGINE_LABELS[meta.engine]}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-ui text-ink">
+            {searching && result ? <HighlightText text={meta.title} query={searchQuery} /> : meta.title}
+          </span>
+            {searching && result && (
+              <span className="shrink-0 rounded-full bg-bg-panel px-1.5 py-0.5 text-[9.5px] tabular-nums text-ink-faint">
+                {result.totalMatches}
+              </span>
+            )}
+          <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>
+          <Tip content={t('unarchive')}>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void archiveSession(meta.id, false);
+              }}
+              className="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-accent group-hover:opacity-100"
+            >
+              <ArchiveRestore size={14} />
+            </button>
+          </Tip>
+          <ConfirmTrashButton
+            title={t('remove')}
+            confirmTitle={t('confirmDelete')}
+            hoverReveal
+            busy={deleting}
+            onConfirm={() => {
+              setDeleting(true);
+              void deleteSession(meta.id).finally(() => setDeleting(false));
+            }}
+          />
+        </div>
       </Tip>
-      <ConfirmTrashButton
-        title={t('remove')}
-        confirmTitle={t('confirmDelete')}
-        hoverReveal
-        busy={deleting}
-        onConfirm={() => {
-          setDeleting(true);
-          void deleteSession(meta.id).finally(() => setDeleting(false));
-        }}
-      />
-      </div>
-    </Tip>
+
+      {searching && result && (
+        <div className="ml-[94px] mr-2.5 mt-0.5 flex flex-col gap-0.5">
+          {searchMode !== 'messages' && result.titleHit && (
+            <button
+              type="button"
+              onClick={() => onOpenHit(meta.id)}
+              className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left transition hover:bg-bg-hover"
+            >
+              <span className="flex shrink-0 items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                <FileText size={10} className="self-center" />
+                {t('searchTitleMatch')}
+              </span>
+              <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">
+                <HighlightText text={meta.title} query={searchQuery} />
+              </span>
+            </button>
+          )}
+          {searchMode !== 'titles' &&
+            result.contentHits.map((hit, idx) => {
+              const isUser = hit.msgKind === 'user';
+              return (
+                <button
+                  key={`${meta.id}-${hit.messageId ?? idx}`}
+                  type="button"
+                  onClick={() => onOpenHit(meta.id, hit.messageId)}
+                  className="flex min-w-0 flex-col gap-0.5 rounded-md px-2 py-1 text-left transition hover:bg-bg-hover"
+                >
+                  <span
+                    className={`flex w-max max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      isUser ? 'bg-accent/15 text-accent' : 'bg-bg-active text-ink-soft'
+                    }`}
+                  >
+                    {isUser ? (
+                      <User size={10} className="shrink-0 self-center" />
+                    ) : (
+                      <Sparkles size={10} className="shrink-0 self-center" />
+                    )}
+                    <span className="truncate">{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
+                  </span>
+                  <span className="line-clamp-2 text-[11.5px] leading-4 text-ink-soft">
+                    <HighlightText text={hit.snippet} query={searchQuery} />
+                  </span>
+                </button>
+              );
+            })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SearchModeButton({
+  active,
+  label,
+  count,
+  showCount,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  count: number;
+  showCount: boolean;
+  onClick: () => void;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-medium transition ${
+        active ? 'bg-bg-active text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+      }`}
+    >
+      <span>{label}</span>
+      {showCount && (
+        <span className="rounded-full bg-bg-active px-1 text-[9.5px] tabular-nums text-ink-faint">{count}</span>
+      )}
+    </button>
   );
 }
 
@@ -687,4 +1034,34 @@ function timeAgo(ts: number): string {
   if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
   if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
   return `${Math.floor(diff / 86_400_000)}d`;
+}
+
+/** 关键词高亮渲染组件（与 GlobalSearchDialog 同款微光强调）。 */
+function HighlightText({ text, query }: { text: string; query: string }): JSX.Element {
+  const q = query.trim().toLowerCase();
+  if (!q) return <>{text}</>;
+
+  const parts: JSX.Element[] = [];
+  const lower = text.toLowerCase();
+  let pos = 0;
+  let partIndex = 0;
+
+  while (pos < text.length) {
+    const idx = lower.indexOf(q, pos);
+    if (idx < 0) {
+      parts.push(<span key={partIndex++}>{text.slice(pos)}</span>);
+      break;
+    }
+    if (idx > pos) {
+      parts.push(<span key={partIndex++}>{text.slice(pos, idx)}</span>);
+    }
+    parts.push(
+      <mark key={partIndex++} className="rounded-[3px] bg-accent/20 px-1 py-0.5 font-medium text-accent">
+        {text.slice(idx, idx + q.length)}
+      </mark>,
+    );
+    pos = idx + q.length;
+  }
+
+  return <>{parts}</>;
 }
