@@ -18,6 +18,7 @@ import ScheduledView from './components/ScheduledView';
 import CronMigrateDialog from './components/CronMigrateDialog';
 import ArchivedView from './components/ArchivedView';
 import AntigravityAccountDialog from './components/AntigravityAccountDialog';
+import GlobalSearchDialog from './components/GlobalSearchDialog';
 import TrustDialog from './components/TrustDialog';
 import WebPasswordSaveDialog from './components/WebPasswordSaveDialog';
 import WebSendConfirmDialog from './components/WebSendConfirmDialog';
@@ -94,6 +95,7 @@ export default function App(): JSX.Element {
   const motionPack = useChatStore((s) => s.settings?.motionPack);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useChatStore((s) => s.toggleSidebar);
+  const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const [peek, setPeek] = useState(false);
   const [bootPhase, setBootPhase] = useState<'boot' | 'leaving' | 'done'>('boot');
   const peekTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -184,10 +186,7 @@ export default function App(): JSX.Element {
         useChatStore.setState({ settingsOpen: true });
       } else if (key === 'f') {
         e.preventDefault();
-        // 打开侧栏搜索（侧栏折叠时先展开）
-        const s = useChatStore.getState();
-        if (s.sidebarCollapsed) s.toggleSidebar();
-        useChatStore.setState({ sidebarSearchOpen: !s.sidebarSearchOpen });
+        useChatStore.setState({ sidebarSearchOpen: !useChatStore.getState().sidebarSearchOpen });
       }
     };
     window.addEventListener('keydown', onKey);
@@ -325,6 +324,7 @@ export default function App(): JSX.Element {
       <CronMigrateDialog />
       <ArchivedView />
       <RaceSetup />
+      <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.setState({ sidebarSearchOpen: false })} />
       <AntigravityAccountDialog />
       <TrustDialog />
       {passwordAskPopped && <WebPasswordSaveDialog anchor="global" />}

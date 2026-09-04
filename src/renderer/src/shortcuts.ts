@@ -129,8 +129,9 @@ const dismissPending = (): boolean => {
 
 // ------------------------------------------------------------ 覆盖层
 
-/** store 级覆盖层任一开 = 裸键静默（弹层自身的 Esc 关闭优先，不双重触发）。 */
-const anyOverlayOpen = (): boolean => {
+/** store 级覆盖层任一开 = 裸键静默（弹层自身的 Esc 关闭优先，不双重触发）。
+ *  文件预览的 Ctrl+A 等局部快捷键也复用本守卫，避免在覆盖层之上抢键。 */
+export const anyOverlayOpen = (): boolean => {
   const c = useChatStore.getState();
   const r = useRaceStore.getState();
   return (
