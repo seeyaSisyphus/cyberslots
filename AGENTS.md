@@ -273,6 +273,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 - **已应用的组件**：SettingsView / UsageView（全屏覆盖层）、ScheduledView / ArchivedView / RaceSetup / RoleTuneDialog（模态弹窗）、Sidebar 四大分组 + WorkspaceGroup / ProjectGroup（折叠展开）、NewSessionView / MissionControl / ChatView / RaceView（主视图淡入）、Composer 全部弹出菜单（pop-in/pop-out）、RightDock tab 条 + 内容面板 + 下拉（tab-in/tab-out/panel-in/pop-in）、用量悬浮小窗（pop-in/pop-out + 大小窗串行）已全部接入。新增同类组件必须遵循。
 - **主视图动态列表独立限高与内部滚动防顶出**：主视图（如 `NewSessionView`）整体居中且主视口 `overflow-clip` 时，内部动态衍生列表（Projects/Workspaces 等）严禁无界平铺；必须抽取常量显式封顶（`maxHeight`）并开启内部静默滚动（`overflow-y-auto overscroll-contain scroll-quiet`），确保顶部引擎选择器等核心入口在任何条目数量下均锁定在可见视窗。
 - **滑动高亮胶囊几何与宽度同构（导航/分段选择器）**：选项切换的平移高亮胶囊（如 `SettingsView` 侧栏导航、`NewSessionView` 引擎选择、`Segmented` 组件）必须严格基于选中按钮真实 DOM 测量（`left: el.offsetLeft, width: el.offsetWidth`）并保持 `rounded-lg/rounded-md` 圆角；严禁改写为 `left: 0; width: 100%` 直角通栏或添加单边偏移（如 `PILL_PAD_L`），确保未选中 hover 态与选中态的背景尺寸、位置与圆角 100% 同构对齐，切项与悬停期间宽度恒定无跳变。
+- **浮层防悬空 scroll 监听与内部滚动穿透隔离**：为防止页面滚动时 fixed 浮层与锚点脱节悬空而在 `window` 上捕获监听 `scroll` 关闭浮层时，回调必须首先判断事件源是否位于浮层内部（`popRef.current?.contains(e.target as Node)`），若在内部必须直接忽略，严禁将浮层自身内容滚动误判为页面滚动而意外收起；同时浮层内可滚动列表必须挂载 `overscroll-contain`，杜绝边缘滑动穿透联动外部页面。
 
 ## 行内混排对齐规范（强制）
 
@@ -334,3 +335,4 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 38. **移动端 Popover 操作菜单等高与单容器纵向网格节奏（强制）**：移动端浮层选项菜单（如会话选项 ＋ 菜单）内部所有选项无论交互形式（整行点击按钮或内嵌胶囊选择器），必须使用统一的单项对称内边距（`px-2.5 py-2`）与绝对等高设计（`h-5` 插槽 + 内边距 = 36px），消除上疏下密；所有选项必须平铺在同一个父级单层容器下（`space-y-0.5` 统一 2px 垂直间隙），严禁在中间套层或硬塞额外的 `mt-*`/`pt-*` 导致行间距断层与不规则视觉断裂。
 39. **移动端提问卡单行贯穿与双端同构规范（强制）**：向用户提问卡片（`card.isQuestion`）严禁复用权限审批的横向挤压按钮（`flex-wrap flex-1`），每个预设选项必须独立占满一行（`w-full`），左侧统一为 22px 序号徽标（单选 1,2,3... / 多选未选序号、已选实色 `<Check>` 勾选），中间方案文本允许自然换行（`break-words leading-snug`）杜绝截断变形，右侧单选常驻浅色向右箭头；跳过选项（`reject_once`）自动抽离移至底部输入栏右侧，与自定义回答输入框（带文字变金色发送，空文字展示跳过/确认）动态联动。
 40. **供应商凭据链探测与用量配额跨端同构（强制）**：供应商套餐余量与余额探测（`providerQuota`）由主进程作为 SSOT 统筹拉取，密钥只读探测必须覆盖全量受支持引擎配置链（含 DSH `.credentials.yaml`），严禁向渲染层或移动端泄露密钥明文；远程 RPC（`usage.providerQuota`）必须与桌面 IPC 保持同构参数透传（如 `dshEnabled`），确保双端配额展示数据源与生命周期绝对一致。
+41. **已归档会话远程搜索白名单放行与归档专属作用域（强制）**：移动端检索已归档会话时严禁破坏 `isRemoteVisible` 普通活跃会话安全白名单；必须通过 `SearchSheet` 的 `archivedOnly` 模式携带归档 `sessionIds` 作用域向服务端发起 `session.search`，RPC 服务端定向放行该作用域内的已归档普通会话（仍排除 sidechat 与 race 角色会话）；正文命中跳转至 `#session/:id?archive=1` 携带 `searchHighlight` 实现只读消息平滑滚动与高亮引导。

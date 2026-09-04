@@ -86,11 +86,11 @@ describe('isVisionTarget', () => {
     expect(isVisionTarget(cfg, 'codex', 'deepseek-v4-flash')).toBe(false);
   });
 
-  it('开关开 + 空名单 = 该引擎全部模型生效', () => {
+  it('开关开 + 空名单 = 不生效（不选就是没有，而非全部模型）', () => {
     const on = { ...cfg, enabled: true };
-    expect(isVisionTarget(on, 'codex', 'deepseek-v4-flash')).toBe(true);
-    expect(isVisionTarget(on, 'claude', 'deepseek-v4-flash')).toBe(true);
-    expect(isVisionTarget(on, 'omp', 'any-model')).toBe(true);
+    expect(isVisionTarget(on, 'codex', 'deepseek-v4-flash')).toBe(false);
+    expect(isVisionTarget(on, 'claude', 'deepseek-v4-flash')).toBe(false);
+    expect(isVisionTarget(on, 'omp', 'any-model')).toBe(false);
   });
 
   it('未配置的引擎不生效（antigravity 天然排除）', () => {

@@ -64,4 +64,24 @@
 ## 直连 API 调用记账（视觉转写 / 标题生成进用量页 + 按模型聚合）
 
 视觉转写（`VisionService.doFetch`：transcribe / measure / compare 三场景共用内核，单图/多图均经此调用户配置的视觉端点）走 OpenAI 兼容 `/chat/completions`，**每次成功返回都会顺手沉淀到 `usage-direct-ledger.json` 直连台账**（详见 §4.16「直连 API 调用记账 `usage-direct-ledger.json`」）——用量页总额 / 按模型聚合卡因此能含视觉模型调用次数与 token；缓存命中 / 401 / 端点失败 / 重试 attempt 失败不记账（无 usage 数据可取），记账失败仅 `log.warn('vision')` 不影响转写主链路。SSE 流式路径由 `readChatCompletionStream` 改返回 `{ text, usage? }`（`extractStreamUsage` 解析端点自发回报的 usage 帧，不主动加 `stream_options.include_usage`，与三方兼容端点对未知字段的容忍度达成妥协）。
+
+## 目标模型名单收紧为「不选即不生效」与选择器滚动隔离（2026-09-04 追加）
+
+- **背景与设计遗漏**：用户在视觉 MCP（Vision Bridge）设置页反馈两项交互与行为痛点：
+  1. **模型白名单空名单语义反直觉**：「视觉mcp的模型选择器，不选就是没有，而非全部模型」。此前系统设计中，当某个引擎条目的模型名单（`target.models`）为空时，被默认设计为通配该引擎下的「全部模型」，且只要引擎在 targets 里即挂载 MCP 服务。这与用户的精准控制心智相悖——未勾选任何模型代表用户尚未完成该引擎的具体模型配置或暂未启用，却导致该引擎下所有模型的提问均被拦截转写并强制注入 MCP 工具。
+  2. **浮层滚轮滚动意外收起**：「弹出的选择器有滚动条的话，一滑鼠标滚轮选择器就收起了」。模型选择器展开后，为了在用户滚动设置页时防止浮层悬空脱节，组件在 `window` 上以捕获阶段监听了 `scroll` 事件执行关闭。但当弹层内部选项较多出现垂直滚动条时，用户在列表内部滑动滚轮产生的 `scroll` 事件在捕获阶段同样被 window 截获，误将弹层内部滚动识别为背景页面滚动而瞬间收起弹层，且列表缺少触顶/触底边缘隔离。
+- **改动与实现细节**：
+  - **判定语义翻转为「不选即不生效」**（`src/shared/vision.ts`）：`isVisionTarget` 纯函数中针对 `!target.models.length` 的判定彻底翻转：由原先的 `return true` 改为 `return false`。只有当用户在目标引擎中显式勾选了至少一个模型时，且运行时模型 ID 命中白名单规则，才判定为有效目标并放行图片转写。
+  - **MCP 工具挂载门禁同步收紧**（`src/main/engine/SessionManager.ts`）：在 `buildAdapter` 中组装引擎工具链时，针对视觉 MCP 的挂载判定由原先的仅检查引擎存在升级为同时校验 `t.models.length > 0`。空名单引擎既不自动转写，也不向该引擎注入 `cyberslots-vision` MCP 服务。
+  - **类型定义与设置页文案多语言同步**（`src/shared/types.ts` / `src/renderer/src/components/SettingsVision.tsx` / `src/renderer/src/i18n/domains/settings.ts`）：
+    - `VisionTarget.models` 类型注释同步明确：空数组 = 不生效（不选就是没有）；
+    - 选择器触发按钮在未选择时由展示「全部模型」重构为展示「未选择（不生效）」（`visionModelsNone`，英文 `None (inactive)`）；
+    - 下拉面板清空按钮文案由「清空（= 全部模型）」更新为「清空（= 不生效）」（`visionModelsClearAll`，英文 `Clear (= inactive)`）；
+    - 引擎名单区域辅助提示文字同步调整为「不选 = 不生效」（`visionTargetsHint`）。
+  - **选择器内部滚动捕获过滤与边缘穿透隔离**（`src/renderer/src/components/SettingsVision.tsx`）：
+    - 弹层容器绑定 `popRef`，在 `window.addEventListener('scroll', close, true)` 监听回调中加入节点包含判定：`if (popRef.current?.contains(e.target as Node)) return;`，精确放行弹层内部的滚轮滚动；
+    - 滚动列表容器加上 `overscroll-contain`，杜绝触顶/触底时的手势穿透与链式滚动。
+- **验证结果**：
+  - 单元测试 `src/shared/vision.test.ts` 更新空名单用例断言（15/15 PASS）；
+  - 全量 `npm run typecheck`（Node + Web + hooks-guard）双配置零错误通过。
 [← 返回总览](../index.md)

@@ -756,7 +756,7 @@ export class SessionManager {
   ): Promise<string | undefined> {
     const s = this.sessions.get(sessionId);
     if (!s) return undefined;
-    // 空 modelId 不拦（配置里模型名单为空 = 全部模型，空串同样命中；
+    // 空 modelId 不拦（空名单 = 不生效；名单非空时空串模型也永不命中 matchVisionModel；
     // 命中判定交给 transcribeHistoryImages 内部 isVisionTarget 统一处理）。
     const history = this.getMessages(sessionId);
     const excludeSet = excludePaths?.length ? new Set(excludePaths) : undefined;
@@ -4053,10 +4053,10 @@ export class SessionManager {
     const browserTools = settings.browserUse.enabled ? this.browserTools : undefined;
     // computer use 工具服务：同双门；与 browser 独立/可同时开启，引擎侧并列注入。
     const computerTools = settings.computerUse ? this.computerTools : undefined;
-    // 视觉 MCP 工具服务：三门（settings.vision.enabled + 引擎在 targets 名单 +
-    // provider）—— 引擎不在用户配置的名单里，既不挂载 MCP 也不自动转写。
+    // 视觉 MCP 工具服务：三门（settings.vision.enabled + 引擎在 targets 名单且
+    // 模型名单非空 + provider）—— 空名单 = 不生效（不选就是没有），既不挂载 MCP 也不自动转写。
     const visionTools =
-      settings.vision.enabled && settings.vision.targets.some((t) => t.engine === meta.engine)
+      settings.vision.enabled && settings.vision.targets.some((t) => t.engine === meta.engine && t.models.length > 0)
         ? this.visionTools
         : undefined;
     // ACP（kimi/omp）mcpServers：各 provider 输出并列 concat；全空保持

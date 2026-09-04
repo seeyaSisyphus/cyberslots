@@ -1361,12 +1361,13 @@ export interface McpServerEntry {
   tools?: McpToolInfo[];
 }
 
-/** 视觉 MCP 引擎目标：引擎 + 模型名单（设置页从该引擎 catalog 勾选；空名单 = 该引擎全部模型）。
- *  全按用户配置执行：勾选引擎 = 挂载 cyberslots-vision MCP + 允许自动转写；
+/** 视觉 MCP 引擎目标：引擎 + 模型名单（设置页从该引擎 catalog 勾选；空名单 = 不生效，
+ *  不选就是没有，而非全部模型）。
+ *  全按用户配置执行：勾选引擎且名单非空 = 挂载 cyberslots-vision MCP + 允许自动转写；
  *  模型名单 = 自动转写白名单（MCP server 注入是引擎级，无法按模型区分）。 */
 export interface VisionTarget {
   engine: EngineId;
-  /** 勾选的目录模型 slug（运行时 matchVisionModel 精确匹配）。空数组 = 该引擎全部模型自动转写。 */
+  /** 勾选的目录模型 slug（运行时 matchVisionModel 精确匹配）。空数组 = 该目标不生效。 */
   models: string[];
   /** 转写失败策略：note = 图片退化为路径附注并提示（不污染会话）；
    *  block = 阻止该条消息发送（用户明确失败必须可见）。 */

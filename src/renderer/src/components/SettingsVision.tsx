@@ -321,7 +321,7 @@ function VisionTargetRow({
   const t = useT();
   // 不兼容旧配置：目录就绪后把不在目录里的存量条目（旧通配模式等）一次性清掉。
   // 目录为空（引擎未配置/无凭据）时不清 —— 无法区分「失效」与「目录没拉全」，
-  // 且清空会把语义反转为「全部模型」。
+  // 误清会把该引擎目标静默变为不生效（空名单 = 不选就是没有）。
   const optionValues = useMemo(() => new Set(options.map((o) => o.value)), [options]);
   useEffect(() => {
     if (!catalogReady || optionValues.size === 0) return;
@@ -364,7 +364,8 @@ function VisionTargetRow({
   );
 }
 
-/** 视觉白名单模型选择器 —— 从该引擎模型目录勾选的弹层多选（空选择 = 全部模型）。
+/** 视觉白名单模型选择器 —— 从该引擎模型目录勾选的弹层多选（空选择 = 不生效，
+ *  不选就是没有，而非全部模型）。
  *  只展示目录内条目；存量里不在目录的条目由 VisionTargetRow 在目录就绪后清理。 */
 function VisionModelPicker({
   options,
@@ -379,16 +380,21 @@ function VisionModelPicker({
 }): JSX.Element {
   const t = useT();
   const btnRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   useEscClose(open, () => setOpen(false));
   const [query, setQuery] = useState('');
 
   // 打开时重置过滤；设置页可滚动 —— 捕获阶段监听滚动即关，防 fixed 浮层错位悬挂。
+  // 弹层内部列表自身的滚动不关（滚列表的 scroll 同样走 window 捕获阶段）。
   useEffect(() => {
     if (!open) return;
     setQuery('');
-    const close = (): void => setOpen(false);
+    const close = (e: Event): void => {
+      if (popRef.current && e.target instanceof Node && popRef.current.contains(e.target)) return;
+      setOpen(false);
+    };
     window.addEventListener('scroll', close, true);
     return () => window.removeEventListener('scroll', close, true);
   }, [open]);
@@ -429,7 +435,7 @@ function VisionModelPicker({
         className="flex w-full items-center gap-1.5 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none transition hover:bg-bg-hover"
       >
         <span className={`min-w-0 flex-1 truncate text-left ${selected.length ? '' : 'text-ink-soft'}`}>
-          {selected.length ? t('visionModelsCount', { n: selected.length }) : t('visionModelsAll')}
+          {selected.length ? t('visionModelsCount', { n: selected.length }) : t('visionModelsNone')}
         </span>
         <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
       </button>
@@ -438,6 +444,7 @@ function VisionModelPicker({
           <>
             <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div
+              ref={popRef}
               style={popupStyle()}
               className={`z-40 flex flex-col overflow-hidden rounded-xl border border-line bg-bg-input shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
             >
@@ -470,7 +477,7 @@ function VisionModelPicker({
                   {selected.length}/{options.length}
                 </span>
               </div>
-              <div className="min-h-0 flex-1 overflow-y-auto py-1">
+              <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
                 {!catalogReady && (
                   <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-ink-faint">
                     <BrandSpinner size={12} />

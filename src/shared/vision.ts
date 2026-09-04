@@ -39,7 +39,8 @@ export const DEFAULT_VISION_PROMPT = [
 ].join('\n');
 
 /** 默认引擎目标：codex / claude / omp / dsh（antigravity 无注入面不纳入；kimi/opencode
- *  用户可按需添加；dsh 的 DeepSeek 模型为纯文本，图片一律转写）。空模型名单 = 该引擎全部模型。 */
+ *  用户可按需添加；dsh 的 DeepSeek 模型为纯文本，图片一律转写）。空模型名单 = 不生效
+ *  （不选就是没有，而非全部模型）—— 默认条目只是占位行，用户须从目录勾选后才生效。 */
 export function defaultVisionTargets(): VisionTarget[] {
   return [
     { engine: 'codex', models: [], onError: 'note' },
@@ -79,7 +80,7 @@ export function normalizeVisionBaseUrl(url: string): string {
  *  slug（如 `gateway/deepseek-v4`），运行时与会话 modelId 全等比较 —— 不再支持
  *  `*` 通配与子串包含（旧配置由设置页在目录就绪后自动清理；provider/ 前缀
  *  参与比较，`openai/gpt-4o` 与 `azure/gpt-4o` 是不同条目）。
- *  空/空白模式永不命中（避免误伤全部模型）。 */
+ *  空/空白模式永不命中。 */
 export function matchVisionModel(pattern: string, modelId: string): boolean {
   const p = (pattern ?? '').trim().toLowerCase();
   const m = (modelId ?? '').trim().toLowerCase();
@@ -96,8 +97,8 @@ export function effectiveVisionDeadlineMs(cfg: Pick<VisionSettings, 'deadlineMs'
 }
 
 /** 运行时判定：视觉转写是否对「引擎 + 模型」生效。
- *  总开关关 → 否；引擎无目标条目 → 否；模型名单空 = 该引擎全部模型命中；
- *  否则名单精确命中（matchVisionModel）即生效。 */
+ *  总开关关 → 否；引擎无目标条目 → 否；模型名单空 = 不生效（不选就是没有，
+ *  而非全部模型）；否则名单精确命中（matchVisionModel）即生效。 */
 export function isVisionTarget(
   cfg: Pick<VisionSettings, 'enabled' | 'targets'>,
   engine: string,
@@ -106,6 +107,6 @@ export function isVisionTarget(
   if (!cfg.enabled) return false;
   const target = cfg.targets.find((t) => t.engine === engine);
   if (!target) return false;
-  if (!target.models.length) return true;
+  if (!target.models.length) return false;
   return target.models.some((p) => matchVisionModel(p, modelId));
 }
