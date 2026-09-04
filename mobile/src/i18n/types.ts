@@ -19,7 +19,6 @@ export interface MobileTranslations {
   // Home Page
   tabSessions: string;
   tabApprovals: string;
-  tabNotifications: string;
   tabCrons: string;
   tabUsage: string;
   newChat: string;
@@ -72,15 +71,12 @@ export interface MobileTranslations {
   archivedDeleteFailed: string;
   archivedReadOnly: string;
   lockedSwipe: string;
-  markAsRead: string;
   archive: string;
   delete: string;
   rename: string;
   renamePrompt: string;
   noApprovals: string;
   noApprovalsHint: string;
-  noNotifications: string;
-  noNotificationsHint: string;
   noCrons: string;
   noCronsHint: string;
   batchDelete: string;

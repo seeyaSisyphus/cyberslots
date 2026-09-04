@@ -40,7 +40,7 @@ import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
 
-export type HomeTab = 'sessions' | 'approvals' | 'notifications' | 'crons' | 'usage';
+export type HomeTab = 'sessions' | 'approvals' | 'crons' | 'usage';
 
 export interface ToastItem {
   message: string;

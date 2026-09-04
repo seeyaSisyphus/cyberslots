@@ -179,7 +179,7 @@ export function ModelPicker({
   const available = clean.includes(current) || !current ? clean : [current, ...clean];
   const label = (id: string): string => (id ? modelDisplayLabel(undefined, id) : t('langAuto'));
   const buttonClass = compact
-    ? 'h-full min-w-0 max-w-[36vw] shrink rounded-md px-1.5 py-1'
+    ? 'h-full min-w-0 max-w-[38vw] shrink rounded-full px-2 py-0.5'
     : 'min-w-0 max-w-[48vw] shrink rounded-md px-1.5 py-1';
   return (
     <>
@@ -410,7 +410,7 @@ export function EffortPicker({
   const index = followDefault ? 0 : available.indexOf(current);
   const label = followDefault ? t('langAuto') : effortLabel(current);
   const buttonClass = compact
-    ? 'h-full min-w-0 max-w-[14vw] shrink rounded-md px-1.5 py-1'
+    ? 'h-full shrink-0 whitespace-nowrap rounded-full px-2 py-0.5'
     : 'shrink-0 whitespace-nowrap rounded-md px-1.5 py-1';
 
   const popupStyle = (): CSSProperties => {
@@ -453,7 +453,7 @@ export function EffortPicker({
         ref={btnRef}
         onClick={() => setOpen(!open)}
         aria-label={`${t('thinking')}: ${label}`}
-        className={`flex items-center gap-1 self-center text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${buttonClass}`}
+        className={`flex items-center gap-1 self-center text-[11.5px] font-semibold text-accent transition hover:opacity-85 active:scale-95 active:bg-bg-hover ${buttonClass}`}
       >
         <span className={`min-w-0 truncate ${!followDefault && index === available.length - 1 ? 'effort-max-label' : ''}`}>{label}</span>
         {!compact && (
@@ -497,7 +497,7 @@ export function EffortPicker({
   );
 }
 
-/** ModelEffortPicker — 模型/思考深度共用软胶囊：左侧模型、右侧深度，中间用 / 分隔。 */
+/** ModelEffortPicker — 模型/思考深度一体化幽灵微胶囊（无斜线、无箭头，色彩分层对齐 Codex 体验） */
 export function ModelEffortPicker({
   sessionId,
   runtime,
@@ -514,15 +514,14 @@ export function ModelEffortPicker({
   const hasEffort = effortAvailable.length >= 2;
 
   return (
-    <div className={`flex h-7 min-w-0 ${hasEffort ? 'max-w-[54vw]' : 'max-w-[48vw]'} shrink items-center self-center`}>
+    <div
+      className={`flex h-7 min-w-0 ${
+        hasEffort ? 'max-w-[58vw]' : 'max-w-[48vw]'
+      } shrink items-center self-center rounded-full bg-bg-panel/75 p-0.5 transition`}
+    >
       <ModelPicker sessionId={sessionId} runtime={runtime} onToast={onToast} compact />
       {hasEffort && (
-        <>
-          <span aria-hidden="true" className="shrink-0 px-0.5 text-[11px] font-light leading-none text-ink-faint/70">
-            /
-          </span>
-          <EffortPicker sessionId={sessionId} runtime={runtime} engine={engine} onToast={onToast} compact />
-        </>
+        <EffortPicker sessionId={sessionId} runtime={runtime} engine={engine} onToast={onToast} compact />
       )}
     </div>
   );

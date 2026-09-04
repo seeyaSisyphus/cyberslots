@@ -1,4 +1,4 @@
-/** HomePage — 五个 tab：会话 / 审批 / 通知 / 定时 / 用量（规格 §5.4）。
+/** HomePage — 四个 tab：会话 / 审批 / 定时 / 用量（规格 §5.4）。
  *  头部：大标题（常驻显示品牌 logo + CyberSlots 名字，与文字齐高；连接建立中播拉霸动效）
  *  + 会话搜索（collapsible 展开）；连接态移至底部导航右下角（App.tsx）。
  *  新建对话入口 = 右下角金色 ✦ FAB（fab-in/out 进离场）；create 弹层走 Sheet 贴底抽屉动画，
@@ -14,7 +14,7 @@ import { client } from '../store/remoteStore';
 import { useRemoteStore, type HomeTab } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
 import { ApprovalCard } from '../components/ApprovalCard';
-import { CronCard, NotificationCard } from '../components/NotificationCard';
+import { CronCard } from '../components/CronCard';
 import CronSheet from '../components/CronSheet';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -34,7 +34,6 @@ import { haptics } from '../services/haptics';
 const TAB_KEYS: Array<{ id: HomeTab; key: MobileMsgKey }> = [
   { id: 'sessions', key: 'tabSessions' },
   { id: 'approvals', key: 'tabApprovals' },
-  { id: 'notifications', key: 'tabNotifications' },
   { id: 'crons', key: 'tabCrons' },
   { id: 'usage', key: 'tabUsage' },
 ];
@@ -248,7 +247,6 @@ export default function HomePage(): JSX.Element {
   const sessions = useRemoteStore((s) => s.sessions);
   const dispatching = useRemoteStore((s) => s.dispatching);
   const approvals = useRemoteStore((s) => s.approvals);
-  const notifications = useRemoteStore((s) => s.notifications);
   const crons = useRemoteStore((s) => s.crons);
   // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效；已连接/掉线 → 静态 mark
   const connState = useRemoteStore((s) => s.connState);
@@ -542,11 +540,6 @@ export default function HomePage(): JSX.Element {
     const filterActive = sortKey !== 'updatedAt' || !groupByProject;
 
 
-  const markAllRead = async (): Promise<void> => {
-    await client.call('notification.markAllRead');
-    await refreshAll();
-  };
-
   const [manualRefreshing, setManualRefreshing] = useState(false);
   /** 手动刷新：loading 持续到对账真实成功/失败才结束 —— 断线时先强制重连并
    *  等连接就绪（上限 15s）再拉数据，杜绝「只转一下就停」的假刷新。 */
@@ -671,9 +664,6 @@ export default function HomePage(): JSX.Element {
                       {approvals.length}
                     </span>
                   )}
-                  {tb.id === 'notifications' && notifications.some((n) => !n.read) && (
-                    <span className="inline-block h-1.5 w-1.5 rounded-full" style={{ background: 'var(--accent)' }} />
-                  )}
                 </button>
               );
             })}
@@ -762,19 +752,6 @@ export default function HomePage(): JSX.Element {
                 <ApprovalCard key={`${card.sessionId}/${card.requestId}`} card={card} onDone={() => undefined} />
               ))
           ))}
-
-        {tab === 'notifications' && (
-          <>
-            {notifications.some((n) => n.read) && (
-              <div className="flex justify-end">
-                <button onClick={() => void markAllRead()} className="rounded-lg border border-line px-2 py-1 text-[11px] text-ink-soft hover:bg-bg-hover">
-                  {t('markAsRead')}
-                </button>
-              </div>
-            )}
-            {notifications.length === 0 ? <Empty text={t('noNotifications')} /> : notifications.map((n) => <NotificationCard key={n.id} item={n} />)}
-          </>
-        )}
 
         {tab === 'crons' && (
           <>

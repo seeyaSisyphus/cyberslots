@@ -48,20 +48,20 @@ describe('HomePage 顶部 Tab 切换测试', () => {
 
     // 默认在 sessions tab，寻找 Tab 按钮
     const buttons = Array.from(container.querySelectorAll('button')).filter((b) =>
-      ['会话', '审批', '通知', '定时', '用量'].some((txt) => b.textContent?.includes(txt)),
+      ['会话', '审批', '定时', '用量'].some((txt) => b.textContent?.includes(txt)),
     );
-    expect(buttons.length).toBe(5);
+    expect(buttons.length).toBe(4);
 
-    // 点击“通知”Tab
-    const notifBtn = buttons.find((b) => b.textContent?.includes('通知'));
-    expect(notifBtn).toBeDefined();
+    // 点击“待审批”Tab
+    const approvalBtn = buttons.find((b) => b.textContent?.includes('审批'));
+    expect(approvalBtn).toBeDefined();
 
     await act(async () => {
-      notifBtn!.click();
+      approvalBtn!.click();
     });
 
-    // 检查“全部已读”或空通知说明出现，证明 tab 成功切换至 notifications
-    expect(container.textContent).toContain('通知');
+    // 证明 tab 成功切换至 approvals
+    expect(container.textContent).toContain('审批');
 
     // 点击“用量”Tab
     const usageBtn = buttons.find((b) => b.textContent?.includes('用量'));

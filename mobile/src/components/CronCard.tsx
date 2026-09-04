@@ -1,74 +1,11 @@
 import { useRef, useState } from 'react';
 
-import type { RemoteCronTask, RemoteNotificationItem, SessionLocateResult } from '../rpc/protocol';
+import type { RemoteCronTask } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { relative } from './SessionCard';
 import { describeCrons, describeOnce } from './cron/cronFmt';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
-function locateMessage(r: SessionLocateResult, isZh: boolean): string | null {
-  if (!r.found) return isZh ? '该会话已删除' : 'Session deleted';
-  switch (r.reason) {
-    case 'archived':
-      return isZh ? '该会话已归档，请在电脑端还原后再查看' : 'Session archived, restore on desktop to view';
-    case 'race':
-      return isZh ? '赛马角色会话不在手机展示' : 'Race subagent session not visible on mobile';
-    case 'sidechat':
-      return isZh ? 'Sidechat 会话不在手机展示' : 'Sidechat session not visible on mobile';
-    default:
-      return null;
-  }
-}
-
-/** NotificationCard — 通知行 */
-export function NotificationCard({ item }: { item: RemoteNotificationItem }): JSX.Element {
-  const t = useT();
-  const isZh = useI18nStore((s) => s.locale) === 'zh';
-  const sessions = useRemoteStore((s) => s.sessions);
-  const showToast = useRemoteStore((s) => s.showToast);
-  const refreshSessions = useRemoteStore((s) => s.refreshSessions);
-  const onClick = (): void => {
-    if (!item.read) void client.call('notification.markRead', { id: item.id }).catch(() => undefined);
-    if (!item.sessionId) {
-      showToast(isZh ? '该通知未关联会话' : 'Notification has no linked session');
-      return;
-    }
-    if (sessions.some((x) => x.id === item.sessionId)) {
-      location.hash = `#session/${item.sessionId}`;
-      return;
-    }
-    client
-      .call<SessionLocateResult>('session.locate', { sessionId: item.sessionId }, 10_000)
-      .then((r) => {
-        const msg = locateMessage(r, isZh);
-        if (msg) {
-          showToast(msg);
-          return;
-        }
-        void refreshSessions();
-        location.hash = `#session/${item.sessionId}`;
-      })
-      .catch(() => showToast(isZh ? '该会话不可在手机查看' : 'Session cannot be viewed on mobile'));
-  };
-  return (
-    <button
-      onClick={onClick}
-      className="w-full rounded-xl border border-line bg-bg p-3.5 text-left shadow-sm transition active:scale-[0.99]"
-      style={{ opacity: item.read ? 0.6 : 1 }}
-    >
-      <div className="flex items-baseline gap-2">
-        {!item.read && <span className="h-2 w-2 shrink-0 self-center rounded-full bg-accent" />}
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{item.title}</span>
-        <span className="shrink-0 text-[10.5px] text-ink-faint">
-          {relative(item.createdAt)}
-        </span>
-      </div>
-      <p className="mt-1 line-clamp-2 text-[11.5px] text-ink-soft">
-        {item.body}
-      </p>
-    </button>
-  );
-}
 
 /** CronCard — 首页定时任务卡片 */
 export function CronCard({ task }: { task: RemoteCronTask }): JSX.Element {
