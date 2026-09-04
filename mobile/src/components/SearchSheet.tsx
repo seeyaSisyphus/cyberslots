@@ -1,0 +1,517 @@
+/**
+ * SearchSheet — 移动端沉浸式全局搜索抽屉。
+ *
+ * 遵循移动端设计规范：
+ * 1. 无硬线、无生硬嵌套框一体化设计：以自然留白、通透底衬（bg-bg-panel/90 + backdrop-blur）过渡；
+ * 2. 跨会话全文检索：直连桌面端 RPC session.search，未连接或离线时自动降级到本地会话标题过滤；
+ * 3. 智能会话聚合：按 Session 归集多条匹配，消除同一个会话重复刷屏；
+ * 4. 身份角色与关键词微光高亮：区分提问（User）与回复（AI），宽幅两行舒展预览；
+ * 5. 全流程无缝键盘与手势支持：软键盘自动避让，返回键（useBackIntercept）安全收起，轻量触觉反馈。
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Clock,
+  FileText,
+  MessageSquare,
+  Search,
+  Sparkles,
+  User,
+  X,
+} from 'lucide-react';
+
+import type { SearchHit, SessionSummary } from '../rpc/protocol';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { useT } from '../i18n';
+import { haptics } from '../services/haptics';
+import { useBackIntercept } from '../hooks/useBackIntercept';
+import { Sheet } from './Sheet';
+import { EngineIcon } from './EngineIcon';
+import { BrandSpinner } from './BrandSpinner';
+
+const DEBOUNCE_MS = 160;
+
+type FilterMode = 'all' | 'titles' | 'messages';
+
+interface AggregatedGroup {
+  sessionId: string;
+  session?: SessionSummary;
+  titleHit?: SearchHit;
+  contentHits: SearchHit[];
+  totalMatches: number;
+}
+
+function timeAgo(ts: number): string {
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
+  return `${Math.floor(diff / 86_400_000)}d`;
+}
+
+export function SearchSheet({
+  open,
+  onClose,
+  onSelectSession,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onSelectSession: (sessionId: string, messageId?: string) => void;
+}) {
+  const t = useT();
+  const sessions = useRemoteStore((s) => s.sessions);
+  const connState = useRemoteStore((s) => s.connState);
+
+  const [query, setQuery] = useState('');
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [rawHits, setRawHits] = useState<SearchHit[]>([]);
+  const [searching, setSearching] = useState(false);
+
+  const inputRef = useRef<HTMLInputElement>(null);
+  const debounceTimer = useRef<number | null>(null);
+  const reqSeqRef = useRef(0);
+  // 系统返回键拦截：搜索抽屉打开时返回只关搜索
+  useBackIntercept(open, onClose, { modal: 'mobile-search' });
+
+  // 展开时清空并自动聚焦
+  useEffect(() => {
+    if (open) {
+      const timer = window.setTimeout(() => inputRef.current?.focus(), 150);
+      return () => window.clearTimeout(timer);
+    } else {
+      setQuery('');
+      setRawHits([]);
+      setSearching(false);
+      setFilterMode('all');
+    }
+  }, [open]);
+
+  // 执行防抖搜索
+  const doSearch = useCallback(
+    (text: string) => {
+      if (debounceTimer.current !== null) {
+        window.clearTimeout(debounceTimer.current);
+      }
+      const q = text.trim();
+      if (!q) {
+        setRawHits([]);
+        setSearching(false);
+        return;
+      }
+
+      setSearching(true);
+      const seq = ++reqSeqRef.current;
+      debounceTimer.current = window.setTimeout(async () => {
+        try {
+          if (connState === 'ready') {
+            // 在线状态：RPC 请求桌面端全量跨会话全文检索
+            const hits = await client.call<SearchHit[]>('session.search', { query: q, limit: 50 });
+            if (seq !== reqSeqRef.current) return;
+            setRawHits(hits || []);
+          } else {
+            // 离线/连接中降级：仅对本地已缓存的会话标题进行过滤
+            const localHits: SearchHit[] = sessions
+              .filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
+              .map((s) => ({ sessionId: s.id, kind: 'title', snippet: s.title }));
+            if (seq !== reqSeqRef.current) return;
+            setRawHits(localHits);
+          }
+        } catch {
+          if (seq !== reqSeqRef.current) return;
+          // RPC 失败降级到本地匹配
+          const fallbackHits: SearchHit[] = sessions
+            .filter((s) => s.title.toLowerCase().includes(q.toLowerCase()))
+            .map((s) => ({ sessionId: s.id, kind: 'title', snippet: s.title }));
+          setRawHits(fallbackHits);
+        } finally {
+          if (seq === reqSeqRef.current) setSearching(false);
+        }
+      }, DEBOUNCE_MS);
+    },
+    [connState, sessions],
+  );
+
+  const handleInputChange = (val: string): void => {
+    setQuery(val);
+    doSearch(val);
+  };
+
+  // 会话字典
+  const sessionMap = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    for (const s of sessions) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [sessions]);
+
+  // 聚合逻辑
+  const { groups, counts } = useMemo(() => {
+    const groupMap = new Map<string, AggregatedGroup>();
+    let titleCount = 0;
+    let messageCount = 0;
+
+    for (const hit of rawHits) {
+      const sess = sessionMap.get(hit.sessionId);
+
+      if (!groupMap.has(hit.sessionId)) {
+        groupMap.set(hit.sessionId, {
+          sessionId: hit.sessionId,
+          session: sess,
+          contentHits: [],
+          totalMatches: 0,
+        });
+      }
+      const g = groupMap.get(hit.sessionId)!;
+      g.totalMatches += 1;
+
+      if (hit.kind === 'title') {
+        titleCount += 1;
+        g.titleHit = hit;
+      } else {
+        messageCount += 1;
+        g.contentHits.push(hit);
+      }
+    }
+
+    const filtered: AggregatedGroup[] = [];
+    for (const g of groupMap.values()) {
+      if (filterMode === 'titles' && !g.titleHit) continue;
+      if (filterMode === 'messages' && g.contentHits.length === 0) continue;
+      filtered.push(g);
+    }
+
+    return {
+      groups: filtered,
+      counts: {
+        all: rawHits.length,
+        titles: titleCount,
+        messages: messageCount,
+      },
+    };
+  }, [rawHits, sessionMap, filterMode]);
+
+  // 最近活跃对话（空搜索态展示）
+  const recentSessions = useMemo(() => {
+    return [...sessions]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 5);
+  }, [sessions]);
+
+  const handlePick = (sessionId: string, messageId?: string): void => {
+    haptics.impact('light');
+    onSelectSession(sessionId, messageId);
+    onClose();
+  };
+
+  return (
+    <Sheet
+      open={open}
+      onClose={onClose}
+      dock
+      dismissable={false}
+      cardClassName="h-[88vh] flex flex-col rounded-t-[28px] bg-bg/95 backdrop-blur-2xl overflow-hidden"
+    >
+      {/* ── 顶部拖拽把手 ── */}
+      <div className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-ink/15" />
+
+      {/* ── 顶栏搜索框（去硬线，通透胶囊） ── */}
+      <div className="flex shrink-0 items-center gap-2.5 px-4 pb-2 pt-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[22px] bg-bg-panel px-3.5 py-2.5 transition focus-within:ring-1 focus-within:ring-accent/40">
+          <Search size={16} className="shrink-0 self-center text-accent" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => handleInputChange(e.target.value)}
+            placeholder={t('searchPlaceholder')}
+            className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-ink-soft/70"
+          />
+
+          {searching && (
+            <div className="flex shrink-0 items-center self-center px-0.5">
+              <BrandSpinner size={15} />
+            </div>
+          )}
+
+          {query && !searching && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setRawHits([]);
+                inputRef.current?.focus();
+              }}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink/10 text-ink-soft active:scale-90"
+              aria-label="清空"
+            >
+              <X size={11} />
+            </button>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            onClose();
+          }}
+          className="shrink-0 px-1 py-1 text-[14px] font-medium text-ink-soft active:scale-[0.98] active:opacity-70"
+        >
+          {t('cancel')}
+        </button>
+      </div>
+
+      {/* ── 次顶部分类胶囊栏 ── */}
+      <div className="flex shrink-0 items-center gap-1.5 px-4 pb-2.5 pt-0.5">
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            setFilterMode('all');
+          }}
+          className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+            filterMode === 'all'
+              ? 'bg-accent/15 text-accent shadow-sm'
+              : 'bg-bg-panel/50 text-ink-soft'
+          }`}
+        >
+          <span>{t('searchAll')}</span>
+          {query.trim() && counts.all > 0 && (
+            <span className="rounded-full bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
+              {counts.all}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            setFilterMode('titles');
+          }}
+          className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+            filterMode === 'titles'
+              ? 'bg-accent/15 text-accent shadow-sm'
+              : 'bg-bg-panel/50 text-ink-soft'
+          }`}
+        >
+          <FileText size={12} className="self-center" />
+          <span>{t('searchTitlesOnly')}</span>
+          {query.trim() && counts.titles > 0 && (
+            <span className="rounded-full bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
+              {counts.titles}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            haptics.impact('light');
+            setFilterMode('messages');
+          }}
+          className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+            filterMode === 'messages'
+              ? 'bg-accent/15 text-accent shadow-sm'
+              : 'bg-bg-panel/50 text-ink-soft'
+          }`}
+        >
+          <MessageSquare size={12} className="self-center" />
+          <span>{t('searchMessagesOnly')}</span>
+          {query.trim() && counts.messages > 0 && (
+            <span className="rounded-full bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
+              {counts.messages}
+            </span>
+          )}
+        </button>
+      </div>
+
+      {/* ── 内容列表区（去嵌套框，纯净呼吸） ── */}
+      <div className="scroll-quiet min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-8 pt-1">
+        {/* 1. 空输入状态：最近活跃会话 */}
+        {!query.trim() && (
+          <div className="space-y-2 pt-1">
+            <div className="flex items-center justify-between px-1 text-xs font-medium text-ink-soft">
+              <span className="flex items-center gap-1.5">
+                <Clock size={13} className="self-center text-ink-faint" />
+                <span>{t('searchRecent')}</span>
+              </span>
+              <span className="text-[11px] font-normal text-ink-faint">{t('searchHint')}</span>
+            </div>
+
+            <div className="space-y-1.5">
+              {recentSessions.map((sess) => (
+                <button
+                  key={sess.id}
+                  type="button"
+                  onClick={() => handlePick(sess.id)}
+                  className="flex w-full items-center justify-between rounded-2xl bg-bg-panel/70 p-3 text-left transition active:scale-[0.98] active:bg-bg-panel"
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <EngineIcon engine={sess.engine} size={15} className="shrink-0 self-center text-ink-faint" />
+                    <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink">
+                      {sess.title}
+                    </span>
+                  </div>
+                  <span className="shrink-0 pl-2 text-[11px] tabular-nums text-ink-faint">
+                    {timeAgo(sess.updatedAt)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* 2. 搜索中占位 */}
+        {searching && query.trim() && (
+          <div className="flex flex-col items-center justify-center gap-2.5 py-20">
+            <BrandSpinner size={22} />
+            <span className="text-xs text-ink-soft">{t('searchSearching')}</span>
+          </div>
+        )}
+
+        {/* 3. 搜索无结果 */}
+        {!searching && query.trim() && groups.length === 0 && (
+          <div className="flex flex-col items-center justify-center gap-2 py-20 text-center">
+            <div className="flex h-12 w-12 items-center justify-center rounded-full bg-bg-panel text-ink-faint">
+              <Search size={20} />
+            </div>
+            <p className="text-sm font-medium text-ink-soft">{t('noSessionsFound')}</p>
+            <p className="text-xs text-ink-faint">请检查关键词拼写或尝试其他词汇</p>
+          </div>
+        )}
+
+        {/* 4. 搜索结果呈现：按会话智能聚合的大圆角卡片 */}
+        {!searching && query.trim() && groups.length > 0 && (
+          <div className="space-y-2.5">
+            {groups.map((group) => {
+              const sess = group.session;
+              const title = sess?.title || group.titleHit?.snippet || 'Untitled';
+              const engine = sess?.engine || 'codex';
+
+              return (
+                <div
+                  key={group.sessionId}
+                  className="rounded-2xl bg-bg-panel/70 p-3.5 space-y-2 transition"
+                >
+                  {/* 会话头 */}
+                  <div
+                    onClick={() => handlePick(group.sessionId)}
+                    className="flex cursor-pointer items-center justify-between active:opacity-70"
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      <EngineIcon engine={engine} size={14} className="shrink-0 self-center text-ink-faint" />
+                      <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">
+                        <HighlightText text={title} query={query} />
+                      </span>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2 pl-2">
+                      {sess && (
+                        <span className="text-[10.5px] tabular-nums text-ink-faint">
+                          {timeAgo(sess.updatedAt)}
+                        </span>
+                      )}
+                      <span className="rounded-full bg-bg/80 px-2 py-0.5 text-[10px] font-medium text-ink-soft">
+                        {group.totalMatches} {t('searchMatchesCount')}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 命中详情条目 */}
+                  <div className="space-y-1.5 pt-0.5">
+                    {/* 标题匹配 */}
+                    {filterMode !== 'messages' && group.titleHit && (
+                      <button
+                        type="button"
+                        onClick={() => handlePick(group.sessionId)}
+                        className="flex w-full items-center justify-between rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                            {t('searchTitleMatch')}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
+                            <HighlightText text={title} query={query} />
+                          </span>
+                        </div>
+                      </button>
+                    )}
+
+                    {/* 正文消息命中 */}
+                    {filterMode !== 'titles' &&
+                      group.contentHits.map((hit, idx) => {
+                        const isUser = hit.msgKind === 'user';
+
+                        return (
+                          <button
+                            key={`${group.sessionId}-${hit.messageId || idx}`}
+                            type="button"
+                            onClick={() => handlePick(group.sessionId, hit.messageId)}
+                            className="flex w-full flex-col gap-1 rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span
+                                className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                  isUser
+                                    ? 'bg-accent/15 text-accent'
+                                    : 'bg-bg-panel text-ink-soft'
+                                }`}
+                              >
+                                {isUser ? (
+                                  <User size={10} className="self-center" />
+                                ) : (
+                                  <Sparkles size={10} className="self-center" />
+                                )}
+                                <span>{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
+                              </span>
+                            </div>
+
+                            <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
+                              <HighlightText text={hit.snippet} query={query} />
+                            </div>
+                          </button>
+                        );
+                      })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}
+
+/** 关键词高亮渲染组件：柔和微光高亮强调 */
+function HighlightText({ text, query }: { text: string; query: string }): JSX.Element {
+  const q = query.trim().toLowerCase();
+  if (!q) return <>{text}</>;
+
+  const parts: JSX.Element[] = [];
+  const lower = text.toLowerCase();
+  let pos = 0;
+
+  while (pos < text.length) {
+    const idx = lower.indexOf(q, pos);
+    if (idx < 0) {
+      parts.push(<span key={pos}>{text.slice(pos)}</span>);
+      break;
+    }
+    if (idx > pos) {
+      parts.push(<span key={pos}>{text.slice(pos, idx)}</span>);
+    }
+    parts.push(
+      <mark
+        key={`m-${idx}`}
+        className="rounded-[3px] bg-accent/20 px-1 py-0.2 font-medium text-accent"
+      >
+        {text.slice(idx, idx + q.length)}
+      </mark>,
+    );
+    pos = idx + q.length;
+  }
+
+  return <>{parts}</>;
+}
