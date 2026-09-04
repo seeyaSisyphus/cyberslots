@@ -621,7 +621,7 @@ export class OpencodeAdapter implements EngineAdapter {
       method: 'POST',
       body: JSON.stringify({ response }),
     }).catch(() => undefined);
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -796,7 +796,7 @@ export class OpencodeAdapter implements EngineAdapter {
     }
     // 多选：string[] 原生多值（opencode answers 按问对齐 string[][]）。
     flow.answers[idx] = noteText ? [noteText] : Array.isArray(optionId) ? optionId : [String(optionId)];
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;

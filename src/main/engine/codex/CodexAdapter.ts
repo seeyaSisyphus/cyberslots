@@ -679,7 +679,7 @@ export class CodexAdapter implements EngineAdapter {
     this.pendingApprovals.delete(requestId);
     // 审批卡恒单值；数组只会来自提问卡（上面已路由走），这里防御性取首项。
     pending.resolve(Array.isArray(optionId) ? (optionId[0] ?? 'cancel') : (optionId ?? 'cancel'));
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
     // 无论哪类回合都要把状态从 awaiting 拉回来 — 此前只认 prompt 回合
     // （turnDone），goal continuation 里答完授权后右上角永远卡「等待授权」。
     if (this.turnDone || this.backgroundTurnActive) {
@@ -1620,7 +1620,7 @@ export class CodexAdapter implements EngineAdapter {
     }
     // codex 协议选项互斥（无多选），数组仅作防御性透传。
     flow.answers[flow.questions[idx]!.questionId] = { answers: noteText ? [noteText] : Array.isArray(optionId) ? optionId : [String(optionId)] };
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;

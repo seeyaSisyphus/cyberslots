@@ -243,6 +243,8 @@ interface ChatState {
   planDismissed: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的变更栏签名（清单内容快照）；清单真正更新后自动恢复显示。localStorage 持久。 */
   dismissedChanges: Record<string, string | undefined>;
+  /** 会话 → 变更清单手动刷新 nonce（接受/回退后 +1）；useChangedFiles 内部订阅，全实例同步重取。 */
+  changesRefreshTick: Record<string, number>;
   /** 会话 → diff 行批注（评审意见 + 是否已发回 agent）。localStorage 持久。 */
   diffComments: Record<string, DiffComment[]>;
   /** 会话 → 待右侧打开的文件预览（AI 正文文件 chip 点击；nonce 驱动重复点击）。
@@ -383,6 +385,8 @@ interface ChatState {
   dismissPlan(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的变更栏（记录当前清单签名；清单内容变化后自动恢复显示）。 */
   dismissChanges(sessionId: string, signature: string): void;
+  /** 触发该会话变更清单重取（接受/回退后调用；所有 useChangedFiles 实例同步刷新）。 */
+  refreshSessionChanges(sessionId: string): void;
   /** 在变更 diff 的某行添加批注（line=0 表示文件级）。 */
   addDiffComment(sessionId: string, path: string, line: number, body: string): void;
   /** 删除单条 diff 批注。 */
@@ -766,8 +770,8 @@ const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 /** dispatchNextQueued 的空闲重试定时器（sessionId → timer）：队列已就绪但会话
  *  仍 sending/dispatching 时保留队首，等待这些瞬态结束再补发。 */
 const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
-/** 自动压缩冷却：触发后 usage 未见明显下降（omp 等不回推 usage 的通道）时
- *  跳过接下来 N 个回合，防连环触发；下降即解除。 */
+/** 自动压缩冷却：触发后 usage 未见明显下降（压缩后水位回推缺失/解析失败的
+ *  通道）时跳过接下来 N 个回合，防连环触发；下降即解除。 */
 const autoCompactGuard = new Map<string, { baselineUsed: number; skipTurns: number }>();
 const PERSIST_DEBOUNCE = 400;
 // 连续流式（每个 delta 都重置防抖）时最长 2s 强制落盘一次，
@@ -931,6 +935,7 @@ function flushQueueSync(get: () => ChatState): void {
       text: q.text,
       imageCount: q.attachments?.length,
       steering: q.steering || undefined,
+      goal: q.goal || undefined,
     })),
   }));
   try {
@@ -1106,6 +1111,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   snoozedDecisions: {},
   planDismissed: readPlanDismissed(),
   dismissedChanges: readChangesDismissed(),
+  changesRefreshTick: {},
   diffComments: readDiffComments(),
   pendingFilePreview: {},
   pendingChangePreview: {},
@@ -2086,6 +2092,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ dismissedChanges: next });
   },
 
+  refreshSessionChanges(sessionId) {
+    set((s) => ({ changesRefreshTick: { ...s.changesRefreshTick, [sessionId]: (s.changesRefreshTick[sessionId] ?? 0) + 1 } }));
+  },
+
   addDiffComment(sessionId, path, line, body) {
     const text = body.trim();
     if (!text) return;
@@ -2835,17 +2845,31 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async answerPermissionTo(sessionId, requestId, optionId, note) {
     await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
+    const cleanNote = note?.trim();
     mutateUi(set, sessionId, (ui) => ({
       ...ui,
       messages: ui.messages.map((m) => {
         if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== requestId || m.answeredOptionId !== undefined) return m;
         // 多选作答：留 id 集；首项落 answeredOptionId 作未答哨兵。
-        if (Array.isArray(optionId)) {
-          return m.kind === 'ask_user'
-            ? { ...m, answeredOptionIds: optionId, answeredOptionId: optionId[0] ?? '__cancelled__' }
-            : m;
+        if (m.kind === 'ask_user') {
+          if (Array.isArray(optionId)) {
+            return {
+              ...m,
+              answeredOptionIds: optionId,
+              answeredOptionId: optionId[0] ?? (cleanNote ? '__note__' : '__cancelled__'),
+              answeredNote: cleanNote ?? m.answeredNote,
+            };
+          }
+          return {
+            ...m,
+            answeredOptionId: optionId ?? (cleanNote ? '__note__' : '__cancelled__'),
+            answeredNote: cleanNote ?? m.answeredNote,
+          };
         }
-        return { ...m, answeredOptionId: optionId ?? '__cancelled__' };
+        return {
+          ...m,
+          answeredOptionId: Array.isArray(optionId) ? optionId[0] ?? '__cancelled__' : optionId ?? '__cancelled__',
+        };
       }),
     }));
   },
@@ -3209,6 +3233,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
+      changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
       diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
       sidechats: Object.fromEntries(
         Object.entries(s.sidechats).map(([k, v]) => [k, k === id ? undefined : v?.filter((x) => x !== id)]),
@@ -4046,7 +4071,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // opId 回执：主进程等它落定 RPC 应答（ack = 渲染层已应用，非「已转发」）。
       const dup = event.clientId !== undefined && (get().queues[sessionId] ?? []).some((q) => q.id === event.clientId);
       if (!dup) {
-        get().enqueueTo(sessionId, event.text, event.attachments, undefined, event.clientId ? { id: event.clientId } : undefined);
+        get().enqueueTo(sessionId, event.text, event.attachments, undefined, { ...(event.clientId ? { id: event.clientId } : {}), ...(event.goal ? { goal: true } : {}) });
       }
       if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, true);
       return;
@@ -4453,8 +4478,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         const u = get().ui[sessionId]?.usage;
         if (ratio > 0 && u && u.size > 0 && u.used / u.size >= ratio / 100) {
           const isRaceRole = !!get().sessions.find((m) => m.id === sessionId)?.raceId;
-          // 冷却：上次触发后 usage 未见下降（omp 等不回推 usage 的通道）时
-          // 跳过接下来 3 个回合，防连环压缩；下降即解除（与无队列路径同规则）。
+          // 冷却：上次触发后 usage 未见下降（压缩后水位回推缺失/解析失败的
+          // 通道）时跳过接下来 3 个回合，防连环压缩；下降即解除（与无队列路径同规则）。
           const guard = autoCompactGuard.get(sessionId);
           let guarded = false;
           if (guard) {
@@ -4494,8 +4519,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
           // transcript（编排器拿它交棒），交给引擎内部压缩兜底。模型降切
           // 不产生任何文本、对 transcript 无害，赛马角色照常放行。
           const isRaceRole = !!get().sessions.find((m) => m.id === sessionId)?.raceId;
-          // 冷却：上次触发后 usage 未见下降（omp 等不回推 usage 的通道）时
-          // 跳过接下来 3 个回合，防连环触发；下降即解除。
+          // 冷却：上次触发后 usage 未见下降（压缩后水位回推缺失/解析失败的
+          // 通道）时跳过接下来 3 个回合，防连环触发；下降即解除。
           const guard = autoCompactGuard.get(sessionId);
           let guarded = false;
           if (guard) {
@@ -4900,6 +4925,9 @@ export function foldMessage(
           turnId: event.turnId,
           text: event.text,
           attachments: event.attachments,
+          // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注，
+          // 与桌面渲染层 setGoalTo 本地插入的气泡同构。
+          sentAsGoal: event.sentAsGoal || undefined,
           createdAt: now,
         },
       ];
@@ -5145,18 +5173,29 @@ export function foldMessage(
     case 'permission.resolved':
       return messages.map((m) => {
         if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== event.requestId) return m;
-        // 多选作答：留 id 集；首项落 answeredOptionId 作未答哨兵。
-        if (Array.isArray(event.optionId)) {
-          return m.kind === 'ask_user'
-            ? {
-                ...m,
-                answeredOptionIds: event.optionId,
-                answeredOptionId: event.optionId[0] ?? '__cancelled__',
-                resolvedAt: now,
-              }
-            : m;
+        const effectiveNote = event.note?.trim() || (m.kind === 'ask_user' ? m.answeredNote : undefined);
+        if (m.kind === 'ask_user') {
+          if (Array.isArray(event.optionId)) {
+            return {
+              ...m,
+              answeredOptionIds: event.optionId,
+              answeredOptionId: event.optionId[0] ?? (effectiveNote ? '__note__' : '__cancelled__'),
+              answeredNote: effectiveNote,
+              resolvedAt: now,
+            };
+          }
+          return {
+            ...m,
+            answeredOptionId: event.optionId ?? (effectiveNote ? '__note__' : '__cancelled__'),
+            answeredNote: effectiveNote,
+            resolvedAt: now,
+          };
         }
-        return { ...m, answeredOptionId: event.optionId ?? '__cancelled__', resolvedAt: now };
+        return {
+          ...m,
+          answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? '__cancelled__' : event.optionId ?? '__cancelled__',
+          resolvedAt: now,
+        };
       });
 
     case 'turn.ended': {

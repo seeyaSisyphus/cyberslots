@@ -380,7 +380,7 @@ export class DshAdapter implements EngineAdapter {
         if (!r.ok) compatAudit.record('dsh', 'rejected-method', 'respond(approval)', r.reason ?? 'unknown');
       })
       .catch(() => undefined);
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -673,7 +673,7 @@ export class DshAdapter implements EngineAdapter {
       selected: noteText ? [] : Array.isArray(optionId) ? optionId : [String(optionId)],
       ...(noteText ? { custom: noteText } : {}),
     };
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;

@@ -2809,14 +2809,41 @@ export class SessionManager {
     // 工具服务层（browser use）审批应答按 requestId 前缀路由，不进引擎通道。
     //（数组只会来自引擎提问卡；拦截器恒单值 — 防御性取首项。）
     if (this.permissionInterceptor?.(requestId, Array.isArray(optionId) ? optionId[0] : optionId)) return;
+    const cleanNote = note?.trim();
+    if (cleanNote || optionId !== undefined) {
+      try {
+        const all = this.getMessages(sessionId);
+        let changed = false;
+        const next = all.map((m) => {
+          if (m.kind === 'ask_user' && m.requestId === requestId) {
+            changed = true;
+            return {
+              ...m,
+              answeredNote: cleanNote || m.answeredNote,
+              answeredOptionId:
+                (Array.isArray(optionId) ? optionId[0] : optionId) ??
+                (cleanNote ? (m.answeredOptionId && m.answeredOptionId !== '__cancelled__' ? m.answeredOptionId : '__note__') : '__cancelled__'),
+              answeredOptionIds: Array.isArray(optionId) ? optionId : m.answeredOptionIds,
+              resolvedAt: Date.now(),
+            };
+          }
+          return m;
+        });
+        if (changed) void this.saveMessages(sessionId, next);
+      } catch {
+        /* best effort */
+      }
+    }
     this.require(sessionId).adapter?.answerPermission(requestId, optionId, note);
   }
 
   /** Push a user-message echo to the renderer for prompts sent from main (cron/race/remote).
    *  messageId 可选：远端发送传与 prompt(...) 相同的 id，使 user.echo 落盘后
-   *  undo-to-prompt 链路完整（cron/race 老调用方不传，行为不变）。 */
-  announceUser(sessionId: string, text: string, attachments?: string[], messageId?: string): void {
-    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments, ...(messageId ? { messageId } : {}) });
+   *  undo-to-prompt 链路完整（cron/race 老调用方不传，行为不变）。
+   *  sentAsGoal：远程 goal 提交（session.goalSet）的目标内容回显 —— 引擎 goal
+   *  通道不产出用户消息，不落 echo 的话目标文本在两端消息流里都不可见。 */
+  announceUser(sessionId: string, text: string, attachments?: string[], messageId?: string, opts?: { sentAsGoal?: boolean }): void {
+    this.forward(sessionId, { type: 'user.echo', turnId: 0, text, attachments, ...(messageId ? { messageId } : {}), ...(opts?.sentAsGoal ? { sentAsGoal: true } : {}) });
   }
 
   /** 定时任务在绑定会话忙碌时改为插入渲染层排队队列（与用户手打排队同一
@@ -2886,8 +2913,8 @@ export class SessionManager {
    *  手机端只做镜像展示，不重复派发。缺省 source = 用户手打。clientId = 手机端
    *  镜像 id，桌面沿用同一 id，后续 steer/remove/move 转发按 id 精确命中。
    *  返回 Promise：渲染层应用成功才 resolve（RPC 的 ok 才可信）。 */
-  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string): Promise<boolean> {
-    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.enqueue', text, attachments, clientId });
+  enqueueRemote(sessionId: string, text: string, attachments?: string[], clientId?: string, goal?: boolean): Promise<boolean> {
+    return this.forwardRemoteQueueOp(sessionId, { type: 'remote.enqueue', text, attachments, clientId, ...(goal ? { goal: true } : {}) });
   }
 
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC）：转发渲染层，
@@ -3270,6 +3297,7 @@ export class SessionManager {
     // 影响，usageStats 叠加台账 — 归档/删除统一保留已发生消耗），再删文件。
     const rows = this.usageRows(sessionId, modelId);
     this.usageRowCache.delete(sessionId);
+    this.searchIndexCache.delete(sessionId);
     if (rows.length > 0) {
       await this.usageLedger.append(sessionId, engine, rows);
       // 卫生清理：被删消息文件覆盖到的回合若残留作废检查点（同 turnId），
@@ -3420,8 +3448,8 @@ export class SessionManager {
         await writeFileAsync(tmp, JSON.stringify(messages), 'utf8');
         await renameWithRetry(tmp, file);
         // turn_end 抽取行按 mtime 缓存：本会话消息已变，下一份 usageStats
-        // 必须重扫（undo 截断/普通落盘都不允许旧行缓存继续参与聚合）。
         this.usageRowCache.delete(sessionId);
+        this.searchIndexCache.delete(sessionId);
       } catch (err) {
         log.error('session', 'save messages failed', { sessionId }, err);
       }
@@ -3432,6 +3460,14 @@ export class SessionManager {
     // 链上错误已在 run 内记日志，这里吞掉防 unhandled rejection。
     void next.catch(() => undefined);
     return next;
+  }
+
+  async flushMessageWrites(sessionId?: string): Promise<void> {
+    if (sessionId) {
+      await (this.messageWriteChains.get(sessionId) ?? Promise.resolve());
+    } else {
+      await Promise.allSettled([...this.messageWriteChains.values()]);
+    }
   }
 
   private messagesFile(sessionId: string): string {
@@ -3461,31 +3497,54 @@ export class SessionManager {
       }
     }
 
-    // 2. 消息内容匹配
+    // 2. 消息内容匹配（纯内存索引缓存，极速遍历）
     for (const meta of sorted) {
       if (hits.length >= limit) break;
-      let messages: UnifiedMessage[];
+      const f = this.messagesFile(meta.id);
+      let mtimeMs = 0;
       try {
-        const f = this.messagesFile(meta.id);
-        if (!existsSync(f)) continue;
-        messages = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
-      } catch { continue; }
+        const stat = statSync(f);
+        mtimeMs = stat.mtimeMs;
+      } catch {
+        continue;
+      }
 
-      for (const msg of messages) {
+      let entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
+      const cached = this.searchIndexCache.get(meta.id);
+      if (cached && cached.mtimeMs === mtimeMs) {
+        entries = cached.entries;
+      } else {
+        try {
+          const messages = JSON.parse(readFileSync(f, 'utf8')) as UnifiedMessage[];
+          entries = [];
+          for (const msg of messages) {
+            const text = this.extractSearchText(msg);
+            if (!text) continue;
+            entries.push({
+              messageId: msg.id,
+              kind: msg.kind,
+              text,
+              lowerText: text.toLowerCase(),
+            });
+          }
+          this.searchIndexCache.set(meta.id, { mtimeMs, entries });
+        } catch {
+          continue;
+        }
+      }
+
+      for (const entry of entries) {
         if (hits.length >= limit) break;
-        const text = this.extractSearchText(msg);
-        if (!text) continue;
-        const lower = text.toLowerCase();
-        const idx = lower.indexOf(q);
+        const idx = entry.lowerText.indexOf(q);
         if (idx < 0) continue;
-        // 构造摘要：关键词前后各取 ~30 字
-        const start = Math.max(0, idx - 30);
-        const end = Math.min(text.length, idx + q.length + 30);
+        // 构造摘要：关键词前后各取 ~45 字
+        const start = Math.max(0, idx - 45);
+        const end = Math.min(entry.text.length, idx + q.length + 45);
         let snippet = '';
         if (start > 0) snippet += '…';
-        snippet += text.slice(start, end);
-        if (end < text.length) snippet += '…';
-        hits.push({ sessionId: meta.id, messageId: msg.id, kind: 'content', snippet });
+        snippet += entry.text.slice(start, end);
+        if (end < entry.text.length) snippet += '…';
+        hits.push({ sessionId: meta.id, messageId: entry.messageId, kind: 'content', snippet, msgKind: entry.kind });
       }
     }
     return hits;
@@ -3532,6 +3591,12 @@ export class SessionManager {
   /** turn_end 抽取行缓存 — mtime + fallback model 命中直接复用；模型名变化会
    *  影响无快照旧行的归属，因此 fallback model 也参与缓存键。 */
   private readonly usageRowCache = new Map<string, { mtimeMs: number; fallbackModel: string | undefined; rows: UsageRow[] }>();
+  /** 全文搜索纯文本索引缓存：key = sessionId，缓存 mtime + 预提小写文本条目。
+   *  命中时 0 磁盘 IO、0 JSON.parse，纯内存检索毫秒级返回，彻底根除搜索卡顿。 */
+  private readonly searchIndexCache = new Map<string, {
+    mtimeMs: number;
+    entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
+  }>();
 
   /** 单个会话累计估算费用（会话顶栏「本对话累计用量」）：
    *  与该会话 usageRows 完全同口径；fork / 切引擎复制来的历史 turn_end 行
