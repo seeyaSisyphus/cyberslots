@@ -78,3 +78,11 @@
     - **② IPC 与 Preload 契约同构**（`src/shared/ipc.ts` / `src/preload/index.ts`）—— 接口签名升级为 `onSessionMetasChanged(listener: (sessions: SessionMeta[]) => void)`；
     - **③ 渲染层零延迟差异应用**（`src/renderer/src/store/chatStore.ts`）—— 移除 `metasPullTimer` 定时器与 `sessionList()` 反向调用，收到事件直接比对当前 `get().sessions` 与入参 `list`（长度与各项 `id`/`updatedAt`），有变化立即 `set({ sessions: list })`，消除一切后台定时器节流；
     - **④ 验证**：`npm run typecheck`（node + web 双配置）零错误通过，窗口最小化到托盘状态下手机端新建会话桌面侧栏毫秒级即时同步。
+- **「已归档」会话全文搜索与多维排序、分组折叠大升级（2026-09-04，功能设计补齐）**：原归档会话弹窗仅支持简单的本地标题子串过滤与固定时间倒序，面对大量归档历史时无法检索具体的代码段、技术方案或工具产物，定位历史信息极为低效，且缺乏分类折叠与多维排序。本轮大升级彻底打通归档深度检索能力：
+  - **① 主进程 `sessionSearch` 扩展范围限定**（`src/main/engine/SessionManager.ts` / `src/shared/ipc.ts`）—— 请求载荷新增 `sessionIds?: string[]` 可选范围，传入时构造 `Set<string>` 仅扫描指定已归档会话，复用主进程高性能索引与高亮分词管线；
+  - **② 全文检索模式与按会话聚合渲染**（`src/renderer/src/components/ArchivedView.tsx`）—— 引入 120ms 防抖异步搜索，支持「全部 / 标题 / 消息」三档模式切换并展示精确命中计数；搜索结果按会话聚合为卡片（`SearchSessionCard`），卡内展示匹配的标题行与各条命中消息行（含 `Turn N` 轮次标记、正文摘要与命中关键词高亮）；
+  - **③ 点击命中项直达高亮定位**（`ArchivedView.tsx`）—— 点击具体消息命中行直接调用 `selectSession(sessionId)` 打开会话，并派发一次性 `searchHighlight: { sessionId, messageId, nonce }` 信号，由 `ChatView` 自动平滑滚动居中并播放 2.1s `search-flash` 脉冲视线引导；
+  - **④ 多维排序机制**（`ArchivedView.tsx`）—— 增加排序选择器，支持：按更新时间（最新/最旧）、按创建时间（最新/最旧）、按标题（A-Z / Z-A）共 6 种排序模式；
+  - **⑤ 工作区/项目分组折叠展开**（`ArchivedView.tsx`）—— 各分组（Workspaces / Projects / Chats）头支持点击折叠与展开记忆，并展示各自包含的会话计数；
+  - **⑥ 兼容保留按天批量清理** —— 原「按天清理预览」与二次确认物理删除机制完整保留，与全文搜索互不干扰独立运作；
+  - **⑦ 自动化测试** —— 补充单测 `src/renderer/src/components/ArchivedView.test.tsx`（2/2 PASS：全文检索模式切换、按会话聚合展示、消息命中直达高亮）与 `src/main/engine/SessionManager.search.test.ts`。

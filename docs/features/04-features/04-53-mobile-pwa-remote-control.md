@@ -407,4 +407,56 @@
 - `mobile/src/pages/HeaderRefresh.test.tsx`（补全 mock 插桩与探活断言）
 - `AGENTS.md`（更新第 18 条移动端回前台对账与僵尸 Socket 探活规范）
 
+## 20. 手机端已归档会话独立管理页（#archive）与只读查看（2026-09-04）
+
+**问题与诉求**：
+1. 此前手机端（PWA）仅拉取并展示未归档的普通会话，一旦会话在电脑端或手机端被归档，在手机端无法查看；
+2. 当用户在手机端通过历史通知、浏览器外链或直达路由访问已归档会话时，RPC 抛出 4004 异常并提示「会话不存在」，给用户造成数据丢失的严重误解；
+3. 手机端缺少统一的归档会话浏览、还原激活以及二次确认彻底删除的完整管理闭环。
+
+**根因分析与判据**：
+1. **RPC 访问拦截一刀切**：原 `requireRemoteSessionOrSidechat` 守卫直接过滤了 `meta.archived` 会话，导致读取历史消息等只读操作被直接拦截；
+2. **无归档列表 RPC 与客户端路由**：此前服务端仅提供 `session.list`（只返回未归档普通会话），客户端路由仅有 `#home` / `#session/:id` / `#settings` / `#race/:id`，漏掉了归档列表 `#archive` 与只读查看模式的设计；
+3. **黄金判据**：属「远程控制协议与移动端视图只规划了未归档活跃会话、未规划已归档历史沉淀与生命周期管理闭环」的**功能设计遗漏与跨端补齐**。
+
+**落地细节**：
+
+1. **服务端 RPC 接口扩充与只读放行（`src/main/remote/rpcHandler.ts`）**：
+   - 新增 `session.listArchived` RPC 方法：仅过滤出 `m.archived && !m.sidechat && !m.raceId` 的已归档普通会话，按 `updatedAt` 降序返回；
+   - 新增 `session.delete` RPC 方法：执行 `this.deps.sessions.delete(sessionId)` 彻底物理删除会话与引擎数据；
+   - 放宽只读读取守卫：引入 `requireRemoteSessionOrSidechatAllowArchived`，放行 `session.getMessages`、`session.tail`、`session.runtime`、`session.userImages` 等只读数据拉取，使归档会话能够在手机端正常还原历史对话气泡与图文产物。
+2. **手机端独立路由与页面（`mobile/src/App.tsx` / `mobile/src/pages/ArchivePage.tsx`）**：
+   - `App.tsx` 扩展 `Route` 类型，支持 `#archive` 页面路由；
+   - 首页 `HomePage.tsx` 列表底部常驻「已归档会话」快捷入口，并带条数徽标，点击进入 `#archive`；
+   - `ArchivePage.tsx` 页面采用移动端无硬线毛玻璃设计，列表支持下拉刷新、引擎 Chip、更新时间、快速还原与删除入口；空态展示「暂无已归档会话」居中引导。
+3. **归档会话只读查看页（`mobile/src/pages/SessionPage.tsx`）**：
+   - 传入 `archivedView=true` 标记；顶栏展示「已归档」标签与轻柔说明横幅，彻底隐藏输入框与工具栏；
+   - 底部常驻「还原会话」与「彻底删除」双操作按钮，提供平滑单手操作体验。
+4. **彻底删除防误删二次确认（`mobile/src/components/ConfirmDialog.tsx`）**：
+   - 点击彻底删除呼出 `ConfirmDialog`，明确告知「将永久删除此会话及其全部聊天记录与文件变更，不可恢复」，点击确认后方调用 `session.delete`；
+   - 还原操作直接调用 `session.setArchived(false)`，成功后乐观更新状态并触发列表刷新。
+5. **状态层持久化与加载隔离（`mobile/src/store/remoteStore.ts`）**：
+   - 增加 `archivedSessions`、`archivedLoaded`，在 `refreshAll` 与 `refreshArchivedSessions` 中维护；
+   - 增加 `restoreArchivedSession` 与 `deleteArchivedSession` 乐观状态机。
+
+**验证**：
+
+- **单元测试**：新增 `mobile/src/pages/ArchivePage.test.tsx`（2/2 PASS：归档列表渲染、空态展示、还原与二次确认删除拦截）与 `mobile/src/pages/SessionPage.archived.test.tsx`；全量 `mobile/src` 40 个测试文件 172 项用例 100% 通过；
+- **类型检查**：`npx tsc --noEmit -p mobile/tsconfig.json` 与全项目 `npm run typecheck` 零错误通过；
+- **生产构建**：`npm run build:mobile` 顺利构建，静态资源生成完毕。
+
+**改动文件**：
+
+- `src/main/remote/rpcHandler.ts`（新增 `session.listArchived` 与 `session.delete`，只读历史接口放行归档会话）
+- `src/main/engine/SessionManager.ts`（`sessionSearch` 扩展 `sessionIds` 白名单过滤）
+- `src/shared/ipc.ts`（`SessionSearchRequest` 声明 `sessionIds` 可选参数）
+- `mobile/src/App.tsx`（支持 `#archive` 路由分发）
+- `mobile/src/pages/ArchivePage.tsx`（新增：手机端已归档会话列表与管理页）
+- `mobile/src/pages/HomePage.tsx`（首页底部增加「已归档会话」入口）
+- `mobile/src/pages/SessionPage.tsx`（支持 `archivedView` 只读查看模式、顶部提示与底部还原/删除）
+- `mobile/src/store/remoteStore.ts`（维护已归档会话数据与还原/删除乐观状态机）
+- `mobile/src/rpc/client.ts`（增加 `listArchived` 等 RPC 封装）
+- `mobile/src/i18n/zh.ts` / `en.ts` / `types.ts`（补齐归档相关多语言文案）
+- `mobile/src/pages/ArchivePage.test.tsx` / `SessionPage.archived.test.tsx`（自动化测试套件）
+
 > [← 返回总览](../index.md)
