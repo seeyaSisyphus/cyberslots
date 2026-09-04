@@ -228,6 +228,7 @@ export class ChangeTracker {
 
   /** 标记本会话编辑过某文件（fileChange 事件驱动）；重复编辑刷新最后编辑 ts。 */
   noteEdit(sessionId: string, rawPath: string, root: string): void {
+    if (!rawPath || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) return;
     this.ensureLoaded(sessionId);
     const abs = isAbsolute(rawPath) ? rawPath : join(root, rawPath);
     const s = this.state(sessionId);

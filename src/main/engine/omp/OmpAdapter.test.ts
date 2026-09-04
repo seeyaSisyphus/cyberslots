@@ -301,6 +301,116 @@ describe('OmpAdapter 批量 task 拆卡回执分派', () => {
 });
 
 /**
+ * 子代理模型徽标回归锚点（omp ≥15.5 TaskToolDetails.progress/results[].resolvedModel
+ * 经 tool_call_update.rawOutput 透传，<provider>/<id>[:level]）—— ① 单发 task 卡
+ * content.subagent.model；② fanout 子卡按 agentId（Spawned 已关联）→ tasks 下标
+ * 两级匹配；③ 同模型去重不重复 upsert；④ 进度/终态 upsert 复挂徽标；
+ * ⑤ 非 task 工具带 details 也不误挂。
+ */
+describe('OmpAdapter 子代理模型徽标（resolvedModel）', () => {
+  const lastOf = (events: EngineEvent[], id: string) => upserts(events).filter((e) => e.toolCallId === id).at(-1);
+
+  it('单发 task：details.progress[0].resolvedModel → subagent.model', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-m1', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'explore', task: '摸底' } },
+    });
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-m1',
+        status: 'in_progress',
+        rawInput: { agent: 'explore', task: '摸底' },
+        content: [{ type: 'content', content: { type: 'text', text: 'Running background task BraveFox...' } }],
+        rawOutput: { details: { progress: [{ index: 0, id: 'BraveFox', agent: 'explore', resolvedModel: 'openai/gpt-5-mini' }] } },
+      },
+    });
+    expect(lastOf(events, 'tc-m1')?.content?.subagent?.model).toBe('openai/gpt-5-mini');
+    await adapter.dispose();
+  });
+
+  it('批量 fanout：按 agentId 匹配子卡、同模型去重、终态 upsert 复挂徽标', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-m2', title: 'task', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '调查A' }, { task: '调查B' }] } },
+    });
+    const details = {
+      progress: [
+        { index: 0, id: 'RefProjects', agent: 'default', resolvedModel: 'openai/gpt-5-mini' },
+        { index: 1, id: 'BraveFox', agent: 'default', resolvedModel: 'deepseek/deepseek-chat:high' },
+      ],
+    };
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-m2',
+        status: 'in_progress',
+        content: [{ type: 'content', content: { type: 'text', text: 'Spawned 2 background agents using default.\n- `RefProjects` (job `j1`)\n- `BraveFox` (job `j2`)' } }],
+        rawOutput: { details },
+      },
+    });
+    expect(lastOf(events, 'tc-m2::0')?.content?.subagent?.model).toBe('openai/gpt-5-mini');
+    expect(lastOf(events, 'tc-m2::1')?.content?.subagent?.model).toBe('deepseek/deepseek-chat:high');
+    // 同一模型再次到达不重复 upsert（::0 的 upsert 计数不变）。
+    const before = upserts(events).filter((e) => e.toolCallId === 'tc-m2::0').length;
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-m2', status: 'in_progress', rawOutput: { details } },
+    });
+    expect(upserts(events).filter((e) => e.toolCallId === 'tc-m2::0').length).toBe(before);
+    // 终态 upsert 复挂徽标。
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-m2', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Background task RefProjects complete.' } }] },
+    });
+    const settled = lastOf(events, 'tc-m2::0');
+    expect(settled).toMatchObject({ status: 'completed' });
+    expect(settled?.content?.subagent?.model).toBe('openai/gpt-5-mini');
+    await adapter.dispose();
+  });
+
+  it('results 兜底 + 无 agentId 关联时按 tasks 下标匹配', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-m3', title: 'task', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '甲' }, { task: '乙' }] } },
+    });
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-m3',
+        status: 'completed',
+        rawOutput: {
+          details: {
+            results: [
+              { index: 0, id: 'a1', agent: 'default', resolvedModel: 'anthropic/claude-haiku' },
+              { index: 1, id: 'a2', agent: 'default', resolvedModel: 'anthropic/claude-sonnet' },
+            ],
+          },
+        },
+      },
+    });
+    expect(lastOf(events, 'tc-m3::0')?.content?.subagent?.model).toBe('anthropic/claude-haiku');
+    expect(lastOf(events, 'tc-m3::1')?.content?.subagent?.model).toBe('anthropic/claude-sonnet');
+    await adapter.dispose();
+  });
+
+  it('非 task 工具：details 带 resolvedModel 也不挂 subagent', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-m4',
+        title: 'ls',
+        kind: 'execute',
+        status: 'completed',
+        rawInput: { command: 'ls' },
+        rawOutput: { details: { progress: [{ index: 0, id: 'x', resolvedModel: 'openai/gpt-5-mini' }] } },
+      },
+    });
+    expect(upserts(events).find((e) => e.toolCallId === 'tc-m4')?.content?.subagent).toBeUndefined();
+    await adapter.dispose();
+  });
+});
+
+/**
  * 两轴（permissionMode × planMode）回归锚点：plan 从权限枚举拆为独立开关后 ——
  * ① approvalBucket 只按权限档分桶（plan 不再是输入，类型层面已不可传）；
  * ② 引擎回声只动 plan 轴，权限轴恒以适配器记档为准；
@@ -959,6 +1069,84 @@ describe('OmpAdapter plan 审批 elicitation 通道', () => {
     expect(req.body).toBe('# Auth 计划');
     adapter.answerPermission(req.requestId, 'Approve and execute');
     await answerP;
+    await adapter.dispose();
+  });
+});
+
+/**
+ * /compact 压缩后水位回填回归锚点 —— omp ACP 内建命令路径压缩后不推
+ * usage_update（usage_update 仅 agent_end 发，slash 命令回合没有 agent_end），
+ * 适配器从结果文本「Compaction complete. Tokens: before -> after (saved N).」
+ * 解析压缩后水位：回填 lastUsage + 补发 usage.update（ContextRing 立即刷新，
+ * 不等下个回合），turn.ended 统计行的 contextUsed 同为新值。护栏：仅
+ * compact 回合解析（普通回合模型复述同形文本不误伤）、after < before 才采信、
+ * 解析失败静默降级维持旧行为。
+ */
+describe('OmpAdapter /compact 压缩后水位回填', () => {
+  const mockCompactTurn = (as: AdapterInternals, text: string): void => {
+    as.client = {
+      prompt: async () => {
+        if (text) as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+  };
+
+  it('压缩结果文本 → 补发 usage.update（after 值）+ turn.ended 携带新水位', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete. Tokens: 201210 -> 90500 (saved 110710).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    const upd = events.find((e) => e.type === 'usage.update');
+    expect(upd).toMatchObject({ used: 90500, size: 1048576 });
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
+    expect(end?.usage).toMatchObject({ contextUsed: 90500, contextMax: 1048576 });
+    expect(as.lastUsage).toEqual({ used: 90500, size: 1048576 });
+    await adapter.dispose();
+  });
+
+  it('千分位数字同样解析（Tokens: 201,210 -> 90,500）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete. Tokens: 201,210 -> 90,500 (saved 110,710).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    expect(events.find((e) => e.type === 'usage.update')).toMatchObject({ used: 90500 });
+    await adapter.dispose();
+  });
+
+  it('无 token 计数的结果（"Compaction complete."）不回填、维持旧值', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete.');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    expect(events.find((e) => e.type === 'usage.update')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')?.usage).toMatchObject({ contextUsed: 201210 });
+    await adapter.dispose();
+  });
+
+  it('护栏：after >= before（未降反升）不采信', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 90500, size: 1048576 };
+    mockCompactTurn(as, 'Compaction complete. Tokens: 90500 -> 201210 (saved -110710).');
+    events.length = 0;
+    await adapter.prompt('/compact');
+    expect(events.find((e) => e.type === 'usage.update')).toBeUndefined();
+    expect(as.lastUsage?.used).toBe(90500);
+    await adapter.dispose();
+  });
+
+  it('护栏：普通回合复述同形文本不触发回填', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.lastUsage = { used: 201210, size: 1048576 };
+    mockCompactTurn(as, '上次压缩的输出是：Compaction complete. Tokens: 201210 -> 90500 (saved 110710).');
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'usage.update')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')?.usage).toMatchObject({ contextUsed: 201210 });
     await adapter.dispose();
   });
 });

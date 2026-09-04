@@ -35,6 +35,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { ThinkSplitter } from '../thinkSplitter';
 import { readInlineImage } from '../attachments';
@@ -147,7 +148,7 @@ export class KimiAdapter implements EngineAdapter {
     const child = spawn(spec.command, spec.args, {
       cwd: this.opts.cwd,
       shell: spec.shell ?? false,
-      env: kimiSpawnEnv(this.opts.kimiHome),
+      env: kimiSpawnEnv(this.opts.kimiHome, spec.command),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     });
@@ -809,6 +810,7 @@ function mapToolContent(raw: unknown): ToolCallContent | undefined {
     }
   }
   if (texts.length > 0) out.text = texts.join('\n');
+  fillEditCounts(out);
   return out.text || out.diff ? out : undefined;
 }
 

@@ -58,6 +58,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { ThinkSplitter } from '../thinkSplitter';
 import { readInlineImageCapped } from '../imageCap';
@@ -75,6 +76,11 @@ const BACKGROUND_QUIET_MS = 1_500;
  *  把这句错误当正常文本流回、prompt 正常 resolve —— 协议层无 error 信号，
  *  只能做文本后置识别；配合 detectUpstreamSessionConflict 的护栏防误伤）。 */
 const UPSTREAM_SESSION_CONFLICT_RE = /^session\s+\S+\s+is already in use\b/i;
+/** /compact 结果文本签名（omp builtin-lifecycle.ts 的 runtime.output，实测
+ *  17.1.8 / 18.1.4 同格式）：omp ACP 内建命令路径压缩后不推 usage_update
+ * （usage_update 仅 agent_end 发，slash 命令回合没有 agent_end），压缩后水位
+ *  只能从这句文本解析回填 —— 否则 ContextRing 要等下个回合才刷新。 */
+const COMPACT_RESULT_RE = /Compaction complete\.\s*Tokens:\s*([\d,]+)\s*(?:->|→)\s*([\d,]+)/;
 /** 错误签名检测的文本缓冲封顶（正常错误回执远小于此；防超大回复白占内存）。 */
 const TURN_TEXT_BUFFER_CAP = 8 * 1024;
 
@@ -195,6 +201,9 @@ interface TaskFanoutSlot {
   agent?: string;
   /** 已收到终态（complete/failed/aborted 回执或整卡失败）。 */
   settled: boolean;
+  /** 已上卡的引擎实测模型（回执 details progress/results[].resolvedModel，omp ≥15.5）——
+   *  去重防重复 upsert，并供后续进度/终态 upsert 复挂徽标。 */
+  model?: string;
 }
 
 export class OmpAdapter implements EngineAdapter {
@@ -505,8 +514,9 @@ export class OmpAdapter implements EngineAdapter {
     await this.applyThinking(effort).catch(() => undefined);
 
     // /compact 命令回合（compact() 触发或用户手输）：omp 的 ACP 内建命令路径
-    // 执行压缩后不推 usage_update（实测 17.1.8：usage_update 仅 agent_end 发），
-    // 若按普通回合(end_turn)收尾，chatStore 会拿着旧 usage 再次触发自动压缩
+    // 执行压缩后不推 usage_update（实测 17.1.8：usage_update 仅 agent_end 发；
+    // 压缩后水位由下方 COMPACT_RESULT_RE 文本解析回填），若按普通回合(end_turn)
+    // 收尾，chatStore 会拿着旧 usage 再次触发自动压缩
     // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
     const turnId = ++this.turnId;
@@ -546,6 +556,19 @@ export class OmpAdapter implements EngineAdapter {
       const res = await client.prompt({ sessionId: this.sessionId, prompt: blocks as never });
       for (const part of this.splitter.flush()) {
         this.emit({ type: part.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId, text: part.text });
+      }
+      // /compact 回合：omp 不推压缩后 usage_update（见 COMPACT_RESULT_RE 注释）——
+      // 从结果文本解析压缩后水位，回填 lastUsage 并补发 usage.update，ContextRing
+      // 立即刷新；下方 usage 构造读到的 lastUsage 也是压缩后新值。解析失败（旧版
+      // 无 token 计数、格式变更）静默降级，维持旧行为等下个回合回推。
+      if (compactTurn) {
+        const m = COMPACT_RESULT_RE.exec(this.turnTextBuffer);
+        const after = m ? Number(m[2]!.replace(/,/g, '')) : NaN;
+        const before = m ? Number(m[1]!.replace(/,/g, '')) : NaN;
+        if (this.lastUsage && Number.isFinite(after) && after >= 0 && after < before) {
+          this.lastUsage = { used: after, size: this.lastUsage.size };
+          this.emit({ type: 'usage.update', used: after, size: this.lastUsage.size });
+        }
       }
       // 优先级：prompt 响应的真实 usage（实测 17.1.8 带 inputTokens/
       // outputTokens/totalTokens/cachedReadTokens）> usage_update 快照 > 估算。
@@ -823,7 +846,7 @@ export class OmpAdapter implements EngineAdapter {
     }
   }
 
-  answerPermission(requestId: string, optionId?: string | string[], _note?: string): void {
+  answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
     // 用户应答 = 离开等待态：恢复看门狗计时。
     this.turnWatchdog.resume();
     const selected = Array.isArray(optionId) ? optionId[0] : optionId;
@@ -834,7 +857,7 @@ export class OmpAdapter implements EngineAdapter {
       this.pendingElicitations.delete(requestId);
       const value = toElicitationValue(elicitation.valueKind, selected);
       elicitation.resolve(value === undefined ? { action: 'cancel' } : { action: 'accept', content: { value } });
-      this.emit({ type: 'permission.resolved', requestId, optionId: selected });
+      this.emit({ type: 'permission.resolved', requestId, optionId: selected, note: note?.trim() });
       if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
       return;
     }
@@ -847,7 +870,7 @@ export class OmpAdapter implements EngineAdapter {
         ? { outcome: { outcome: 'cancelled' } }
         : { outcome: { outcome: 'selected', optionId: selected } },
     );
-    this.emit({ type: 'permission.resolved', requestId, optionId: selected });
+    this.emit({ type: 'permission.resolved', requestId, optionId: selected, note: note?.trim() });
     if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -945,7 +968,7 @@ export class OmpAdapter implements EngineAdapter {
         }
         const fanout = this.taskFanouts.get(toolCallId);
         if (fanout) {
-          this.fanoutUpdate(turnId, fanout, content, mapStatus(String(u.status ?? 'in_progress')) as ToolCallStatus);
+          this.fanoutUpdate(turnId, fanout, content, mapStatus(String(u.status ?? 'in_progress')) as ToolCallStatus, taskModelEntries(u));
           return;
         }
         let title = u.title == null ? undefined : String(u.title);
@@ -974,6 +997,14 @@ export class OmpAdapter implements EngineAdapter {
         } else if (toolCallId && (status === 'completed' || status === 'failed' || status === 'canceled')) {
           this.settledTools.set(toolCallId, status);
         }
+        // task 卡附引擎实测模型徽标：omp ≥15.5 起 task 工具回执 details
+        // （TaskToolDetails.progress/results[].resolvedModel，<provider>/<id>[:level]）
+        // 经 tool_call_update.rawOutput 透传 —— 比 CyberSlots 侧配置映射更准确。
+        let outContent = isTask ? taskContent(content) : content;
+        if (isTask) {
+          const m = taskModelEntries(u)[0]?.model;
+          if (m) outContent = { ...(outContent ?? {}), subagent: { model: m } };
+        }
         this.emit({
           type: 'tool.upsert',
           turnId,
@@ -982,7 +1013,7 @@ export class OmpAdapter implements EngineAdapter {
           toolKind: u.kind == null ? undefined : String(u.kind),
           toolName,
           status,
-          content: isTask ? taskContent(content) : content,
+          content: outContent,
           locations: mapLocations(u.locations),
         });
         return;
@@ -1181,6 +1212,7 @@ export class OmpAdapter implements EngineAdapter {
     slots: TaskFanoutSlot[],
     content: ToolCallContent | undefined,
     status: ToolCallStatus,
+    models: OmpTaskModelEntry[],
   ): void {
     const text = content?.text ?? '';
     // ① Spawned 列表（"- `X` (job `Y`)" 逐行）→ 依序关联未关联槽位的 agent。
@@ -1223,11 +1255,35 @@ export class OmpAdapter implements EngineAdapter {
           toolKind: 'task',
           toolName: 'task',
           status: 'in_progress',
-          content: { autoApproved: true, background: true, progress: { line: text.slice(0, 160) } },
+          content: {
+            autoApproved: true,
+            background: true,
+            progress: { line: text.slice(0, 160) },
+            ...(slot.model ? { subagent: { model: slot.model } } : {}),
+          },
         });
       }
     }
-    // ⑤ 整卡终态：failed → 未收终态的子卡全标失败；completed（同步 fan-out
+    // ⑤ 引擎实测模型徽标（omp ≥15.5 details progress/results[].resolvedModel）：
+    //    agentId（Spawned 回执已关联）→ tasks 下标两级匹配子卡；按槽位去重，
+    //    已知或不变不重复 upsert。不带 status —— 不干扰终态防回退登记。
+    for (const m of models) {
+      const slot =
+        (m.id ? slots.find((s) => s.agent === m.id) : undefined) ??
+        (m.index != null && m.index >= 0 && m.index < slots.length ? slots[m.index] : undefined);
+      if (!slot || slot.model === m.model) continue;
+      slot.model = m.model;
+      this.emit({
+        type: 'tool.upsert',
+        turnId,
+        toolCallId: slot.toolCallId,
+        title: slot.title,
+        toolKind: 'task',
+        toolName: 'task',
+        content: { autoApproved: true, background: true, subagent: { model: m.model } },
+      });
+    }
+    // ⑥ 整卡终态：failed → 未收终态的子卡全标失败；completed（同步 fan-out
     // 结果已由 ③ settle）→ 无 agent 关联、无从跟踪的槽位收敛完成防挂死，
     // 有关联但未收回执的保持挂起（后台模式等各自回执）。
     if (status === 'failed' || status === 'canceled') {
@@ -1269,7 +1325,12 @@ export class OmpAdapter implements EngineAdapter {
       toolKind: 'task',
       toolName: 'task',
       status,
-      content: { autoApproved: true, background: true, text: text.slice(0, 4000) },
+      content: {
+        autoApproved: true,
+        background: true,
+        text: text.slice(0, 4000),
+        ...(slot.model ? { subagent: { model: slot.model } } : {}),
+      },
     });
   }
 
@@ -1658,6 +1719,41 @@ function taskContent(content: ToolCallContent | undefined): ToolCallContent {
   return out;
 }
 
+/** omp task 工具回执 details（TaskToolDetails）里逐子代理解析模型条目的消费子集。 */
+interface OmpTaskModelEntry {
+  /** tasks 数组下标（spawn 序）—— fanout 槽位按位匹配键。 */
+  index?: number;
+  /** 引擎侧 agentId（Spawned / "Background task X" 回执名）。 */
+  id?: string;
+  /** 解析模型显示串 `<provider>/<id>[:thinkingLevel]`（omp ≥15.5 resolvedModel）。 */
+  model: string;
+}
+
+/** 从 tool_call_update.rawOutput.details 提取逐子代理实测模型：omp ≥15.5 起
+ *  TaskToolDetails.progress（进行中快照，模型解析完成即出现）与 results（终态
+ *  收账）均带 resolvedModel，ACP mapper 把整个结果经 rawOutput 透传。progress
+ *  优先、results 兜底，按 agentId/index 去重；无模型信息返回空数组。 */
+function taskModelEntries(u: Record<string, unknown>): OmpTaskModelEntry[] {
+  const details = (u.rawOutput as { details?: { progress?: unknown; results?: unknown } } | undefined)?.details;
+  if (!details) return [];
+  const out: OmpTaskModelEntry[] = [];
+  const seen = new Set<string>();
+  for (const list of [details.progress, details.results]) {
+    if (!Array.isArray(list)) continue;
+    for (const e of list as Array<Record<string, unknown>>) {
+      const model = typeof e.resolvedModel === 'string' && e.resolvedModel ? e.resolvedModel : undefined;
+      if (!model) continue;
+      const index = typeof e.index === 'number' ? e.index : undefined;
+      const id = typeof e.id === 'string' && e.id ? e.id : undefined;
+      const key = id ?? `idx:${index ?? '?'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ index, id, model });
+    }
+  }
+  return out;
+}
+
 function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined {
   const raw = u.content;
   const out: ToolCallContent = {};
@@ -1691,6 +1787,7 @@ function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined
   const imgs = collectImages(raw);
   if (imgs.length) out.images = imgs;
   if (texts.length > 0) out.text = texts.join('\n');
+  fillEditCounts(out);
   return out.text || out.diff || out.patch || out.progress || out.images ? out : undefined;
 }
 

@@ -66,6 +66,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { fillEditCounts } from '../editCounts';
 import { readInlineImage } from '../attachments';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
@@ -1216,7 +1217,7 @@ export class ClaudeAdapter implements EngineAdapter {
               (optionId === undefined ? L('用户取消', 'User cancelled') : L('用户拒绝', 'User rejected')),
           },
     );
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
     // 无论回合是否已收尾都要把状态从 awaiting 拉回来 —— 只认 promptActive
     // 会在 CLI 已先发 result 收尾（AskUserQuestion 等交互工具）时永久卡「等待操作」。
     this.emitStatusAfterAnswer();
@@ -2596,7 +2597,7 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // 多选：选项 label 集 join 成单值（claude answers 是 question→string 形态）。
     flow.answers[flow.questions[idx]!.question] = noteText ?? (Array.isArray(optionId) ? optionId.join(', ') : String(optionId));
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
@@ -2982,6 +2983,7 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
     const cmd = str(input.command) ?? str(input.cmd);
     if (cmd) out.text = cmd;
   }
+  fillEditCounts(out);
   return out.text || out.diff ? out : undefined;
 }
 

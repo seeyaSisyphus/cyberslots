@@ -421,6 +421,18 @@ describe('ChangeTracker scoped revert safety', () => {
     expect(tracker.revertSafety('undo-last')).toBeNull();
     expect(await tracker.undoLastRevert('undo-last', root)).toEqual([]);
   }, 20000);
+
+  it('虚拟协议路径（agent://, artifact://, xd://）不进入变更台账与快照', async () => {
+    const tracker = new ChangeTracker();
+    await tracker.onTurnStart('virtual-uri-session', root);
+    tracker.noteEdit('virtual-uri-session', 'agent://subagent-1/output', root);
+    tracker.noteEdit('virtual-uri-session', 'artifact://art-123', root);
+    tracker.noteEdit('virtual-uri-session', 'xd://report_issue', root);
+    await tracker.scanTurnEnd('virtual-uri-session', root);
+
+    const list = await tracker.list('virtual-uri-session', root);
+    expect(list).toEqual([]);
+  }, 20000);
 });
 
 describe('ShadowGit diffStat 行尾内容口径', () => {

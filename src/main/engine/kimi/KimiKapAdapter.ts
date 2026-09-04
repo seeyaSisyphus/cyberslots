@@ -36,6 +36,7 @@ import type {
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
 import { compatAudit } from '../compatAudit';
@@ -863,7 +864,7 @@ export class KimiKapAdapter implements EngineAdapter {
           : item.multi_select === true
             ? { kind: 'multi', option_ids: Array.isArray(optionId) ? optionId : [optionId] }
             : { kind: 'single', option_id: optionId };
-      this.emit({ type: 'permission.resolved', requestId, optionId });
+      this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
       // 还有后续子问题 → 继续出下一张卡（保持 awaiting）；否则整体提交。
       if (idx + 1 < flow.items.length) {
         this.surfaceQuestionStep(flow, idx + 1);
@@ -879,7 +880,7 @@ export class KimiKapAdapter implements EngineAdapter {
     } else {
       return;
     }
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
     if (this.active || this.bgTurn) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -1999,16 +2000,21 @@ function displayView(display: Json | undefined): {
             newText: display.after == null ? undefined : String(display.after),
           },
         };
+        fillEditCounts(view.content);
       }
       return view;
     }
     case 'diff': {
       const path = String(display.path ?? '');
+      const content: ToolCallContent = {
+        diff: { path, oldText: String(display.before ?? ''), newText: String(display.after ?? '') },
+      };
+      fillEditCounts(content);
       return {
         title: `edit ${path}`,
         toolKind: 'edit',
         locations: path ? [path] : undefined,
-        content: { diff: { path, oldText: String(display.before ?? ''), newText: String(display.after ?? '') } },
+        content,
       };
     }
     case 'search':
