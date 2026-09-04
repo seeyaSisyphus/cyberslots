@@ -5,7 +5,7 @@
  * 只读：不提供文件编辑、接受、回退（与桌面 ChangesList/FileTree 的写入口刻意区分）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
 
 import type { RemoteFsNode, RemoteFsTreeResult, RemoteGitStatusResult, RemoteSessionChangeEntry, SafeSessionMeta } from '../../rpc/protocol';
@@ -104,12 +104,24 @@ export function WorkspaceFilesSheet({
 
   const [tab, setTab] = useState<'files' | 'changes'>('files');
   const [detail, setDetail] = useState<{ kind: 'file' | 'diff'; path: string } | null>(null);
+  // 文件预览编辑态的未保存拦截（FilePreviewView 注册；无 guard 或无脏草稿时直接放行）。
+  const leaveGuardRef = useRef<((proceed: () => void) => void) | null>(null);
+  const requestLeave = (proceed: () => void): void => {
+    const g = leaveGuardRef.current;
+    if (g) g(proceed);
+    else proceed();
+  };
+  const registerLeaveGuard = useCallback((g: ((proceed: () => void) => void) | null): void => {
+    leaveGuardRef.current = g;
+  }, []);
   // 文件/变更详情打开时，系统返回先回到文件树/变更列表，再关整个抽屉。
-  useBackIntercept(!!detail && open, () => setDetail(null), { modal: 'workspace-file-detail' });
+  useBackIntercept(!!detail && open, () => requestLeave(() => setDetail(null)), { modal: 'workspace-file-detail' });
   // 关闭整个抽屉时同步收起内部详情，避免“父弹层关了、子详情还挂在历史栈”的错位。
   const close = (): void => {
-    setDetail(null);
-    onClose();
+    requestLeave(() => {
+      setDetail(null);
+      onClose();
+    });
   };
 
   // -------------------------------------------------------------- 文件树
@@ -435,7 +447,7 @@ export function WorkspaceFilesSheet({
         <>
           <div className="flex shrink-0 items-center justify-between px-4 pb-1 pt-3">
             <button
-              onClick={() => setDetail(null)}
+              onClick={() => requestLeave(() => setDetail(null))}
               className="flex items-center gap-1 rounded-xl bg-bg-panel px-3 py-1.5 text-[12px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
             >
               ← 返回
@@ -450,7 +462,7 @@ export function WorkspaceFilesSheet({
           </div>
           <div className="min-h-0 flex-1">
             {detail.kind === 'file' ? (
-              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} onAddToDraft={onAddToDraft} />
+              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} onAddToDraft={onAddToDraft} registerLeaveGuard={registerLeaveGuard} />
             ) : (
               <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
             )}
