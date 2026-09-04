@@ -5,12 +5,22 @@ contextBridge.exposeInMainWorld('petAPI', {
   clicked: () => ipcRenderer.send('pet:click'),
   dragStart: () => ipcRenderer.send('pet:drag-start'),
   dragEnd: (moved) => ipcRenderer.send('pet:drag-end', !!moved),
+  hover: (hovering) => ipcRenderer.send('pet:hover', !!hovering),
   onStatus: (callback) => {
     ipcRenderer.on('pet:status', (_event, status) => {
       try {
         callback(status);
       } catch (err) {
         console.error('pet status callback error:', err);
+      }
+    });
+  },
+  onMood: (callback) => {
+    ipcRenderer.on('pet:mood', (_event, mood) => {
+      try {
+        callback(mood);
+      } catch (err) {
+        console.error('pet mood callback error:', err);
       }
     });
   },

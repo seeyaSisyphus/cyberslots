@@ -312,6 +312,8 @@ export const IPC = {
       /** 桌面萌宠窗拖动开始/结束（pet-preload.cjs send，无应答；主进程跟随光标并把位置落盘）。 */
       petDragStart: 'pet:drag-start',
       petDragEnd: 'pet:drag-end',
+      /** 桌面萌宠鼠标悬停/离开（pet-preload.cjs send，主进程展示状态说明气泡）。 */
+      petHover: 'pet:hover',
       /** 桌面萌宠气泡点击/关闭（bubble-preload.cjs send，主进程恢复主窗并定位会话）。 */
       petBubbleClick: 'pet:bubble-click',
       petBubbleDismiss: 'pet:bubble-dismiss',

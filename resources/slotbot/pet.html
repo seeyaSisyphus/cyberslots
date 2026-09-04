@@ -4,9 +4,12 @@
      1. 脚底动态物理接触阴影（随呼吸/下蹲/起跳/抓起动态缩放与虚化）；
      2. Squash & Stretch 果冻弹性形变与自然悬浮呼吸律动；
      3. 拖拽抓起的力学反馈（纵向拎起拉伸 + 左右惯性微倾 + 落地弹性回弹）；
-     4. 黑金星芒光环（BrandSpinner ✦✦✦ 错峰脉冲）与全壁纸自适应双层外发光；
-     5. 点击起跳金粉星芒粒子爆发；
-     6. 运行状态监听（idle / running / awaiting / error）实时响应。 -->
+     4. 赛博动态面屏（LED Face Screen）：随 idle / running / analyzing / awaiting / completed / error / dragging
+        即时切换专属神态（微笑眨眼、专注扫描激光、雷达波思考、大眼期待、狂喜大笑、眩晕故障眼、惊恐张嘴）；
+     5. 专属动态光效：思考同心圆脑电波、故障轻烟雾、黑金星芒光环；
+     6. 金粉星芒粒子爆发系统（Canvas 硬件加速），任务完成时触发大奖庆祝连跳与璀璨礼花；
+     7. 双通道心境状态监听（pet:mood / pet:status）；
+     8. 触控/点击零延迟唤醒主程序窗口。 -->
 <html>
 <head>
 <meta charset="utf-8">
@@ -30,6 +33,10 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    cursor: grab;
+  }
+  #stage:active {
+    cursor: grabbing;
   }
 
   /* 1. 脚底物理接触阴影：随角色状态同步缩放与衰减，营造地面接触实体感 */
@@ -56,16 +63,60 @@
     justify-content: center;
     transform-origin: 50% 88%;
     transition: transform 0.2s cubic-bezier(0.34, 1.56, 0.64, 1);
+    pointer-events: none;
   }
 
-  /* 站立待机时的自然呼吸律动 */
-  #stage.status-idle #body,
-  #stage.status-running #body {
+  /* 待机状态：平静慢速呼吸律动 (2.6s 周期) */
+  #stage.mood-idle #body,
+  #stage.status-idle #body {
     animation: pet-breathe 2.6s ease-in-out infinite;
   }
   @keyframes pet-breathe {
     0%, 100% { transform: translateY(0) scale(1, 1); }
     50% { transform: translateY(-2px) scale(0.985, 1.015); }
+  }
+
+  /* 执行状态：专注紧凑呼吸 (0.9s 周期) */
+  #stage.mood-running #body,
+  #stage.status-running #body {
+    animation: pet-running-breathe 0.9s ease-in-out infinite;
+  }
+  @keyframes pet-running-breathe {
+    0%, 100% { transform: translateY(0) scale(1, 1); }
+    50% { transform: translateY(-3px) scale(0.97, 1.03); }
+  }
+
+  /* 思考状态：微幅浮空起伏 */
+  #stage.mood-analyzing #body {
+    animation: pet-analyze-float 2s ease-in-out infinite;
+  }
+  @keyframes pet-analyze-float {
+    0%, 100% { transform: translateY(-4px) scale(1.02, 0.98); }
+    50% { transform: translateY(-1.5px) scale(0.99, 1.01); }
+  }
+
+  /* 等待审批状态：身体前倾期待微晃 */
+  #stage.mood-awaiting #body,
+  #stage.status-awaiting #body {
+    animation: pet-await-lean 1.6s ease-in-out infinite;
+  }
+  @keyframes pet-await-lean {
+    0%, 100% { transform: translateY(-1px) scale(1.02, 1) rotate(0deg); }
+    30% { transform: translateY(-3px) scale(1.03, 1.02) rotate(-2deg); }
+    70% { transform: translateY(-3px) scale(1.03, 1.02) rotate(2deg); }
+  }
+
+  /* 出错状态：左右急促震颤抖动 */
+  #stage.mood-error #body,
+  #stage.status-error #body {
+    animation: pet-error-shiver 0.35s ease-in-out infinite;
+  }
+  @keyframes pet-error-shiver {
+    0%, 100% { transform: translate(0, 0) rotate(0deg); }
+    20% { transform: translate(-2px, -1px) rotate(-3deg); }
+    40% { transform: translate(2px, 0) rotate(3deg); }
+    60% { transform: translate(-2px, 1px) rotate(-2deg); }
+    80% { transform: translate(2px, -1px) rotate(2deg); }
   }
 
   /* 3. 图像渲染与双层环境外发光（兼顾深色/浅色/杂色桌面壁纸清晰度） */
@@ -74,12 +125,12 @@
     height: 100%;
     padding: 9px 8px 6px 8px;
     display: block;
+    pointer-events: auto;
     cursor: grab;
     -webkit-user-drag: none;
     filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.32)) drop-shadow(0 0 1.5px rgba(245, 208, 111, 0.35));
     transition: filter 0.3s ease;
   }
-  #pet:active { cursor: grabbing; }
 
   /* 悬停微动反馈：身体轻微抬升，阴影微收 */
   #stage:not(.is-dragging):hover #body {
@@ -101,11 +152,22 @@
 
   /* 跳跃悬空态（f4 帧） */
   #stage.is-jumping #body {
-    transform: translateY(-9px) scale(0.95, 1.07) !important;
+    transform: translateY(-10px) scale(0.95, 1.07) !important;
   }
   #stage.is-jumping #shadow {
-    transform: scale(0.38, 0.38) !important;
-    opacity: 0.12 !important;
+    transform: scale(0.36, 0.36) !important;
+    opacity: 0.10 !important;
+  }
+
+  /* 着陆落地果冻弹性回弹态 */
+  #stage.is-landing #body {
+    animation: pet-land-rebound 0.38s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
+  }
+  @keyframes pet-land-rebound {
+    0% { transform: translateY(0) scale(1.08, 0.92); }
+    40% { transform: translateY(-3px) scale(0.96, 1.04); }
+    70% { transform: translateY(1px) scale(1.02, 0.98); }
+    100% { transform: translateY(0) scale(1, 1); }
   }
 
   /* 抓起拖拽态：纵向拉伸，阴影大幅缩小衰减 */
@@ -117,28 +179,102 @@
     opacity: 0.16 !important;
   }
 
-  /* 落地果冻弹性回弹动效 */
-  #stage.is-landing #body {
-    animation: pet-land-bounce 0.38s cubic-bezier(0.34, 1.56, 0.64, 1) !important;
-  }
-  @keyframes pet-land-bounce {
-    0% { transform: translateY(-7px) scale(0.95, 1.07); }
-    35% { transform: translateY(3px) scale(1.1, 0.9); }
-    65% { transform: translateY(-1.5px) scale(0.98, 1.02); }
-    100% { transform: translateY(0) scale(1, 1); }
-  }
-
-  /* 出错震颤动效 */
-  #stage.status-error #body {
-    animation: pet-error-shiver 0.4s ease-in-out infinite;
-  }
-  @keyframes pet-error-shiver {
-    0%, 100% { transform: translateX(0) scale(1, 1); }
-    25% { transform: translateX(-2px) rotate(-1.5deg); }
-    75% { transform: translateX(2px) rotate(1.5deg); }
+  /* -------------------------------------------------------------
+     4. 赛博动态面屏层 (Face Screen Overlay)
+     位于机器人头部面屏正上方，精确覆盖屏幕区域
+     ------------------------------------------------------------- */
+  #face-screen {
+    position: absolute;
+    top: 25px;
+    left: 50%;
+    width: 44px;
+    height: 24px;
+    margin-left: -22px;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    z-index: 5;
   }
 
-  /* 4. 黑金星芒光环层（BrandSpinner 同款四角星 ✦✦✦） */
+  .face-svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* 专注扫描数码横光束（执行中） */
+  .scanline {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, transparent 0%, rgba(245, 208, 111, 0.28) 50%, transparent 100%);
+    opacity: 0;
+    pointer-events: none;
+  }
+  #stage.mood-running .scanline,
+  #stage.status-running .scanline {
+    opacity: 0.85;
+    animation: scan-vertical 1.2s linear infinite;
+  }
+  @keyframes scan-vertical {
+    0% { transform: translateY(-100%); }
+    100% { transform: translateY(100%); }
+  }
+
+  /* 待机：柔和眨眼弧线 */
+  .eye-idle {
+    fill: none;
+    stroke: #fcd34d;
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    filter: drop-shadow(0 0 2px rgba(252, 211, 77, 0.85));
+  }
+
+  /* 运行中：专注锋利眼神 [> <] */
+  .eye-work {
+    fill: none;
+    stroke: #fef08a;
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    filter: drop-shadow(0 0 2px rgba(254, 240, 138, 0.9));
+  }
+
+  /* 思考中：雷达多点扫描 [· · ·] */
+  .eye-think {
+    fill: #fcd34d;
+    filter: drop-shadow(0 0 2.5px rgba(252, 211, 77, 0.9));
+  }
+
+  /* 任务完成庆祝：弯弯狂喜笑脸 [^ ▽ ^] */
+  .eye-happy {
+    fill: none;
+    stroke: #fde047;
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    filter: drop-shadow(0 0 3px rgba(253, 224, 71, 0.95));
+  }
+
+  /* 故障报错：红黄交错错乱眩晕叉号 */
+  .eye-error {
+    stroke: #ef4444;
+    stroke-width: 2.4;
+    stroke-linecap: round;
+    filter: drop-shadow(0 0 3px rgba(239, 68, 68, 0.95));
+  }
+
+  /* 拖拽抓起中：惊恐大圆眼 [O O] */
+  .eye-drag {
+    fill: none;
+    stroke: #fcd34d;
+    stroke-width: 2.2;
+    filter: drop-shadow(0 0 2px rgba(252, 211, 77, 0.8));
+  }
+
+  /* -------------------------------------------------------------
+     5. 黑金星芒光环层（BrandSpinner 同款四角星 ✦✦✦）
+     ------------------------------------------------------------- */
   #halo {
     position: absolute;
     top: 2px;
@@ -153,6 +289,7 @@
     transition: opacity 0.35s ease, transform 0.35s ease;
     transform: translateY(2px);
   }
+  #stage.mood-running #halo,
   #stage.status-running #halo {
     opacity: 1;
     transform: translateY(0);
@@ -161,41 +298,75 @@
   .star-svg {
     width: 72px;
     height: 26px;
-    overflow: visible;
+    display: block;
+    filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
   }
+
   .sparkle-star {
     fill: #f5d06f;
-    filter: drop-shadow(0 0 3.5px rgba(245, 208, 111, 0.85));
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: star-pulse 1.2s ease-in-out infinite;
   }
-  .sp-1 { animation: star-orbit-1 1.2s ease-in-out infinite -0.8s; transform-origin: 22px 14px; }
-  .sp-2 { animation: star-orbit-2 1.2s ease-in-out infinite -0.4s; transform-origin: 36px 8px; }
-  .sp-3 { animation: star-orbit-3 1.2s ease-in-out infinite 0s; transform-origin: 50px 14px; }
+  .sp-1 { animation-delay: 0s; fill: #ffd700; }
+  .sp-2 { animation-delay: 0.4s; fill: #fff1b8; }
+  .sp-3 { animation-delay: 0.8s; fill: #e2b243; }
 
-  @keyframes star-orbit-1 {
-    0%, 100% { transform: translate(0, 0) scale(0.75); opacity: 0.35; }
-    50% { transform: translate(-1.5px, -3px) scale(1.15); opacity: 1; }
-  }
-  @keyframes star-orbit-2 {
-    0%, 100% { transform: translate(0, 0) scale(0.85); opacity: 0.45; }
-    50% { transform: translate(0, -3.5px) scale(1.25); opacity: 1; }
-  }
-  @keyframes star-orbit-3 {
-    0%, 100% { transform: translate(0, 0) scale(0.75); opacity: 0.35; }
-    50% { transform: translate(1.5px, -3px) scale(1.15); opacity: 1; }
+  @keyframes star-pulse {
+    0%, 100% {
+      transform: scale(0.65) rotate(0deg);
+      opacity: 0.35;
+      filter: drop-shadow(0 0 1px rgba(245, 208, 111, 0.3));
+    }
+    50% {
+      transform: scale(1.22) rotate(45deg);
+      opacity: 1;
+      filter: drop-shadow(0 0 6px rgba(255, 215, 0, 0.95));
+    }
   }
 
-  /* 等待操作黄色问号呼吸徽标 */
+  /* 思考状态脑电波雷达扩散环 */
+  #radar-halo {
+    position: absolute;
+    top: 6px;
+    left: 50%;
+    width: 48px;
+    height: 20px;
+    margin-left: -24px;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.3s ease;
+  }
+  #stage.mood-analyzing #radar-halo {
+    opacity: 1;
+  }
+  .radar-ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    border: 1.5px solid #fcd34d;
+    opacity: 0;
+  }
+  #stage.mood-analyzing .rr-1 { animation: radar-wave 1.8s ease-out infinite; }
+  #stage.mood-analyzing .rr-2 { animation: radar-wave 1.8s ease-out infinite 0.6s; }
+  #stage.mood-analyzing .rr-3 { animation: radar-wave 1.8s ease-out infinite 1.2s; }
+  @keyframes radar-wave {
+    0% { transform: scale(0.3); opacity: 0.9; }
+    100% { transform: scale(1.5); opacity: 0; }
+  }
+
+  /* 等待操作琥珀色问号呼吸微章 */
   #awaiting-badge {
     position: absolute;
-    top: 4px;
-    right: 18px;
+    top: 10px;
+    right: 12px;
     width: 17px;
     height: 17px;
     border-radius: 50%;
-    background: #d97706;
-    color: #fff;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+    color: #ffffff;
     font-size: 11px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     font-weight: bold;
     display: flex;
     align-items: center;
@@ -205,7 +376,9 @@
     transform: scale(0.5);
     transition: opacity 0.3s ease, transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
     pointer-events: none;
+    z-index: 8;
   }
+  #stage.mood-awaiting #awaiting-badge,
   #stage.status-awaiting #awaiting-badge {
     opacity: 1;
     transform: scale(1);
@@ -216,7 +389,30 @@
     50% { transform: scale(1.15); box-shadow: 0 0 12px rgba(245, 158, 11, 0.95); }
   }
 
-  /* 5. 粒子画布（金粉星芒爆炸） */
+  /* 故障轻烟雾效果 */
+  #smoke-puff {
+    position: absolute;
+    top: 4px;
+    left: 36px;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: rgba(160, 160, 160, 0.55);
+    filter: blur(2px);
+    opacity: 0;
+    pointer-events: none;
+  }
+  #stage.mood-error #smoke-puff,
+  #stage.status-error #smoke-puff {
+    animation: smoke-rise 1.6s ease-out infinite;
+  }
+  @keyframes smoke-rise {
+    0% { transform: translateY(0) scale(0.6); opacity: 0.7; }
+    50% { opacity: 0.4; }
+    100% { transform: translateY(-16px) scale(2.2); opacity: 0; }
+  }
+
+  /* 6. 粒子画布（金粉星芒爆炸） */
   #particles {
     position: absolute;
     inset: 0;
@@ -228,29 +424,44 @@
 </style>
 </head>
 <body>
-<div id="stage" class="status-idle">
+<div id="stage" class="mood-idle status-idle">
   <!-- 接触投影 -->
   <div id="shadow"></div>
 
   <!-- 角色身体 -->
   <div id="body">
     <img id="pet" src="f1.png" alt="">
+
+    <!-- 动态面屏：表情随运行状态灵动切换 -->
+    <div id="face-screen">
+      <div class="scanline"></div>
+      <svg id="face-svg" class="face-svg" viewBox="0 0 44 24">
+        <!-- 动态表情内容由 JS 根据 mood 渲染 -->
+      </svg>
+    </div>
   </div>
 
   <!-- 黑金星芒光环（BrandSpinner 算法） -->
   <div id="halo">
     <svg class="star-svg" viewBox="0 0 72 26">
-      <!-- ✦ 1 左星 (cx=22, cy=14, r=2.6) -->
       <path class="sparkle-star sp-1" d="M 22 11.4 C 22.27 12.51 23.09 13.33 24.6 13.6 C 23.09 13.87 22.27 14.69 22 15.8 C 21.73 14.69 20.91 13.87 19.4 13.6 C 20.91 13.33 21.73 12.51 22 11.4 Z" />
-      <!-- ✦ 2 中主星 (cx=36, cy=8, r=3.8) -->
       <path class="sparkle-star sp-2" d="M 36 4.2 C 36.4 5.82 37.6 7.02 39.8 7.42 C 37.6 7.82 36.4 9.02 36 10.64 C 35.6 9.02 34.4 7.82 32.2 7.42 C 34.4 7.02 35.6 5.82 36 4.2 Z" />
-      <!-- ✦ 3 右星 (cx=50, cy=14, r=2.6) -->
       <path class="sparkle-star sp-3" d="M 50 11.4 C 50.27 12.51 51.09 13.33 52.6 13.6 C 51.09 13.87 50.27 14.69 50 15.8 C 49.73 14.69 48.91 13.87 47.4 13.6 C 48.91 13.33 49.73 12.51 50 11.4 Z" />
     </svg>
   </div>
 
+  <!-- 思考中同心圆雷达脑电波 -->
+  <div id="radar-halo">
+    <div class="radar-ring rr-1"></div>
+    <div class="radar-ring rr-2"></div>
+    <div class="radar-ring rr-3"></div>
+  </div>
+
   <!-- 等待操作呼吸指示徽标 -->
   <div id="awaiting-badge">?</div>
+
+  <!-- 故障轻烟雾 -->
+  <div id="smoke-puff"></div>
 
   <!-- 粒子特效画布 -->
   <canvas id="particles" width="100" height="96"></canvas>
@@ -261,13 +472,36 @@
   var stage = document.getElementById('stage');
   var body = document.getElementById('body');
   var img = document.getElementById('pet');
+  var faceSvg = document.getElementById('face-svg');
   var canvas = document.getElementById('particles');
   var ctx = canvas.getContext('2d');
 
   // 预加载所有帧图，避免切帧闪白
   Object.keys(FRAMES).forEach(function (k) { var i = new Image(); i.src = FRAMES[k]; });
 
-  var timer = 0, clicked = false, currentStatus = 'idle';
+  var timer = 0, currentMood = 'idle';
+
+  // -------------------------------------------------------------
+  // 面屏动态表情库 (根据心境渲染精巧的 SVG 表情)
+  // -------------------------------------------------------------
+  var FACES = {
+    idle: '<path class="eye-idle" d="M 12 12 Q 17 8 22 12" /><path class="eye-idle" d="M 22 12 Q 27 8 32 12" />',
+    running: '<path class="eye-work" d="M 12 9 L 18 12 L 12 15" /><path class="eye-work" d="M 32 9 L 26 12 L 32 15" />',
+    analyzing: '<circle class="eye-think" cx="15" cy="12" r="2.2" /><circle class="eye-think" cx="22" cy="12" r="2.2" /><circle class="eye-think" cx="29" cy="12" r="2.2" />',
+    awaiting: '<circle class="eye-think" cx="15" cy="12" r="3.2" /><circle class="eye-think" cx="29" cy="12" r="3.2" />',
+    completed: '<path class="eye-happy" d="M 12 13 Q 16 7 20 13" /><path class="eye-happy" d="M 24 13 Q 28 7 32 13" />',
+    error: '<g transform="translate(15, 12)"><line class="eye-error" x1="-3.5" y1="-3.5" x2="3.5" y2="3.5" /><line class="eye-error" x1="3.5" y1="-3.5" x2="-3.5" y2="3.5" /></g><g transform="translate(29, 12)"><line class="eye-error" x1="-3.5" y1="-3.5" x2="3.5" y2="3.5" /><line class="eye-error" x1="3.5" y1="-3.5" x2="-3.5" y2="3.5" /></g>',
+    dragging: '<ellipse class="eye-drag" cx="15" cy="12" rx="3" ry="4" /><ellipse class="eye-drag" cx="29" cy="12" rx="3" ry="4" />'
+  };
+
+  function updateFaceScreen(mood) {
+    if (FACES[mood]) {
+      faceSvg.innerHTML = FACES[mood];
+    } else {
+      faceSvg.innerHTML = FACES.idle;
+    }
+  }
+  updateFaceScreen('idle');
 
   function setStageFrame(frameName, nextFn, durationMs) {
     img.src = FRAMES[frameName];
@@ -282,14 +516,18 @@
       stage.classList.remove('is-jumping');
     }
     clearTimeout(timer);
-    if (nextFn && durationMs) {
-      timer = setTimeout(nextFn, durationMs);
+    if (nextFn) {
+      if (durationMs) {
+        timer = setTimeout(nextFn, durationMs);
+      } else {
+        nextFn();
+      }
     }
   }
 
   // 待机自发循环：呼吸站立 -> 偶发眨眼 -> 呼吸站立 -> 弹性下压蓄力 -> 回环
   function loop() {
-    if (clicked) return;
+    if (currentMood === 'completed') return;
     setStageFrame('idle', function () {
       setStageFrame('blink', function () {
         setStageFrame('idle', function () {
@@ -317,7 +555,7 @@
         x: originX,
         y: originY,
         vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed - 1.2, // 初始微向上扬起
+        vy: Math.sin(angle) * speed - 1.2,
         size: 1.8 + Math.random() * 2.2,
         alpha: 1,
         color: colors[Math.floor(Math.random() * colors.length)],
@@ -335,8 +573,8 @@
       var p = particles[i];
       p.x += p.vx;
       p.y += p.vy;
-      p.vy += 0.08; // 重力微加速度
-      p.vx *= 0.97; // 空气阻力
+      p.vy += 0.08;
+      p.vx *= 0.97;
       p.alpha -= p.decay;
       p.rotation += p.spin;
 
@@ -353,7 +591,6 @@
       ctx.shadowColor = p.color;
       ctx.shadowBlur = 4;
 
-      // 绘制微型 4 角星芒 ✦
       var s = p.size;
       ctx.beginPath();
       ctx.moveTo(0, -s);
@@ -375,12 +612,14 @@
   }
 
   // -------------------------------------------------------------
-  // 拖动与点击手势物理响应
+  // 拖动与点击手势物理响应（零延迟唤醒主程序）
   // -------------------------------------------------------------
   var dragging = false, dragged = false, sx = 0, sy = 0, lastX = 0;
 
   function press(e) {
-    if (clicked) return;
+    if (e.button !== 0 && e.button !== undefined) return;
+    clearTimeout(hoverTimer);
+    if (window.petAPI && window.petAPI.hover) window.petAPI.hover(false);
     dragging = true;
     dragged = false;
     sx = e.screenX;
@@ -390,9 +629,10 @@
     // 抓起瞬间拉伸力学反馈
     stage.classList.add('is-dragging');
     stage.classList.remove('is-landing');
+    updateFaceScreen('dragging');
 
     if (window.petAPI) window.petAPI.dragStart();
-    try { if (img.setPointerCapture) img.setPointerCapture(e.pointerId); } catch (err) {}
+    try { if (stage.setPointerCapture) stage.setPointerCapture(e.pointerId); } catch (err) {}
   }
 
   function move(e) {
@@ -404,7 +644,7 @@
     // 拖动惯性左右倾斜
     var deltaX = e.screenX - lastX;
     lastX = e.screenX;
-    var tilt = Math.max(-5, Math.min(5, deltaX * 1.5));
+    var tilt = Math.max(-6, Math.min(6, deltaX * 1.5));
     body.style.transform = 'translateY(-6px) scale(0.92, 1.08) rotate(' + tilt + 'deg)';
   }
 
@@ -413,8 +653,9 @@
     dragging = false;
     stage.classList.remove('is-dragging');
     body.style.transform = '';
+    updateFaceScreen(currentMood);
 
-    try { if (e && img.releasePointerCapture) img.releasePointerCapture(e.pointerId); } catch (err) {}
+    try { if (e && stage.releasePointerCapture) stage.releasePointerCapture(e.pointerId); } catch (err) {}
 
     if (dragged) {
       if (window.petAPI) window.petAPI.dragEnd(true);
@@ -424,55 +665,106 @@
       return;
     }
 
-    // 点击（非拖动）：触发蓄力跳跃 + 金粉星芒粒子 + 回传恢复主窗
-    if (window.petAPI) window.petAPI.dragEnd(false);
-    if (clicked) return;
-    clicked = true;
+    // 点击（非拖动）：立即同步通知主进程恢复并唤起主窗口！
+    if (window.petAPI) {
+      window.petAPI.dragEnd(false);
+      window.petAPI.clicked();
+    }
+
+    // 视觉反馈：金粉星芒爆炸 + 腾空起跳
     clearTimeout(timer);
-
-    // 下蹲 80ms -> 腾空并爆散星芒 320ms -> 落地弹性
-    setStageFrame('squash', function () {
-      setStageFrame('jump', function () {
-        // 腾空瞬间在身体中上方发射金粉粒子
-        spawnSparkleBurst(50, 42, 10);
-
-        setTimeout(function () {
-          if (window.petAPI) window.petAPI.clicked();
-          setStageFrame('idle');
-          stage.classList.add('is-landing');
-          setTimeout(function () {
-            stage.classList.remove('is-landing');
-            clicked = false;
-            clearTimeout(timer);
-            loop();
-          }, 380);
-        }, 220);
-      });
-    }, 80);
+    spawnSparkleBurst(50, 42, 14);
+    setStageFrame('jump', function () {
+      setStageFrame('idle');
+      stage.classList.add('is-landing');
+      setTimeout(function () {
+        stage.classList.remove('is-landing');
+        loop();
+      }, 350);
+    }, 240);
   }
 
-  img.addEventListener('mousedown', press);
-  img.addEventListener('mousemove', move);
-  img.addEventListener('mouseup', release);
-  img.addEventListener('pointercancel', release);
+  stage.addEventListener('pointerdown', press);
+  stage.addEventListener('pointermove', move);
+  stage.addEventListener('pointerup', release);
+  stage.addEventListener('pointercancel', release);
+  window.addEventListener('mouseup', release);
 
-  // -------------------------------------------------------------
-  // 状态监听（idle / running / awaiting / error）
-  // -------------------------------------------------------------
-  function setStatus(st) {
-    if (!st || st === currentStatus) return;
-    currentStatus = st;
-    stage.classList.remove('status-idle', 'status-running', 'status-awaiting', 'status-error');
-    stage.classList.add('status-' + st);
+  // 鼠标悬停感知：防抖向主进程请求展示当前状态文字说明
+  var hoverTimer = null;
+  stage.addEventListener('pointerenter', function () {
+    if (dragging) return;
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(function () {
+      if (window.petAPI && window.petAPI.hover) {
+        window.petAPI.hover(true);
+      }
+    }, 180);
+  });
 
-    if (st === 'running') {
-      // 正在运行/思考中：适度激发头顶星芒
-      spawnSparkleBurst(50, 16, 4);
+  stage.addEventListener('pointerleave', function () {
+    clearTimeout(hoverTimer);
+    if (window.petAPI && window.petAPI.hover) {
+      window.petAPI.hover(false);
+    }
+  });
+  // -------------------------------------------------------------
+  // 心境与状态响应机 (idle / running / analyzing / awaiting / completed / error)
+  // -------------------------------------------------------------
+  function setMood(mood) {
+    if (!mood || mood === currentMood) return;
+    currentMood = mood;
+
+    stage.className = '';
+    stage.classList.add('mood-' + mood, 'status-' + mood);
+    updateFaceScreen(mood);
+
+    if (mood === 'running') {
+      spawnSparkleBurst(50, 16, 6);
+    } else if (mood === 'completed') {
+      // 任务完成大奖庆祝：连跳两次 + 双重金粉星芒爆炸
+      clearTimeout(timer);
+      setStageFrame('squash', function () {
+        setStageFrame('jump', function () {
+          spawnSparkleBurst(50, 40, 20);
+          setTimeout(function () {
+            setStageFrame('idle');
+            stage.classList.add('is-landing');
+            setTimeout(function () {
+              stage.classList.remove('is-landing');
+              // 第二次小跳
+              setStageFrame('squash', function () {
+                setStageFrame('jump', function () {
+                  spawnSparkleBurst(50, 36, 16);
+                  setTimeout(function () {
+                    setStageFrame('idle');
+                    stage.classList.add('is-landing');
+                    setTimeout(function () {
+                      stage.classList.remove('is-landing');
+                      loop();
+                    }, 350);
+                  }, 200);
+                }, 70);
+              }, 70);
+            }, 300);
+          }, 240);
+        }, 80);
+      }, 70);
     }
   }
 
-  if (window.petAPI && window.petAPI.onStatus) {
-    window.petAPI.onStatus(setStatus);
+  // 优先监听新心境通道，兼容原有状态通道
+  if (window.petAPI) {
+    if (window.petAPI.onMood) {
+      window.petAPI.onMood(setMood);
+    }
+    if (window.petAPI.onStatus) {
+      window.petAPI.onStatus(function (st) {
+        if (!currentMood || currentMood === 'idle' || currentMood === st) {
+          setMood(st);
+        }
+      });
+    }
   }
 </script>
 </body>
