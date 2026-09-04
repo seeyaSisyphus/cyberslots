@@ -179,8 +179,8 @@ export function ModelPicker({
   const available = clean.includes(current) || !current ? clean : [current, ...clean];
   const label = (id: string): string => (id ? modelDisplayLabel(undefined, id) : t('langAuto'));
   const buttonClass = compact
-    ? 'h-full min-w-0 max-w-[25vw] shrink rounded-md px-1.5 py-1'
-    : 'min-w-0 max-w-[34vw] shrink rounded-md px-1.5 py-1';
+    ? 'h-full min-w-0 max-w-[36vw] shrink rounded-md px-1.5 py-1'
+    : 'min-w-0 max-w-[48vw] shrink rounded-md px-1.5 py-1';
   return (
     <>
       <button
@@ -189,7 +189,7 @@ export function ModelPicker({
         aria-label={`${t('model')}: ${label(current)}`}
         className={`flex items-center gap-1 self-center text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${buttonClass}`}
       >
-        <span className="truncate">{label(current)}</span>
+        <span className="fade-text-right font-medium" title={label(current)}>{label(current)}</span>
         {!compact && (
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
             <path d="m6 9 6 6 6-6" />
@@ -254,12 +254,12 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
       />
       <div
         style={{ ...popupStyle(), pointerEvents: leaving ? 'none' : undefined }}
-        className={`z-40 flex flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-xl ${leaving ? 'pop-out' : 'pop-in'}`}
+        className={`z-40 flex flex-col overflow-hidden rounded-[24px] border border-line/60 bg-bg shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 px-4 pb-2 pt-3">
           <div className="flex-1 text-[13px] font-medium text-ink">{t('model')}</div>
-          <button onClick={onClose} className="rounded-lg px-2 py-1 text-[12px] text-ink-faint hover:bg-bg-hover">
+          <button onClick={onClose} className="rounded-full px-2.5 py-1 text-[12px] text-ink-faint hover:bg-bg-hover">
             {t('close')}
           </button>
         </div>
@@ -268,7 +268,7 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('modelSearchPlaceholder')}
-            className="w-full rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12.5px] text-ink outline-none shadow-sm"
+            className="w-full rounded-xl border border-line/70 bg-bg-input px-3 py-1.5 text-[12.5px] text-ink outline-none shadow-sm"
           />
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto pb-3">
@@ -471,7 +471,7 @@ export function EffortPicker({
           />
           <div
             style={{ ...popupStyle(), pointerEvents: popup.leaving ? 'none' : undefined }}
-            className={`z-40 rounded-2xl border border-line bg-bg p-4 shadow-xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`z-40 rounded-[24px] border border-line/60 bg-bg p-4 shadow-2xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center">
@@ -514,7 +514,7 @@ export function ModelEffortPicker({
   const hasEffort = effortAvailable.length >= 2;
 
   return (
-    <div className="flex h-7 min-w-0 max-w-[42vw] shrink items-center self-center">
+    <div className={`flex h-7 min-w-0 ${hasEffort ? 'max-w-[54vw]' : 'max-w-[48vw]'} shrink items-center self-center`}>
       <ModelPicker sessionId={sessionId} runtime={runtime} onToast={onToast} compact />
       {hasEffort && (
         <>

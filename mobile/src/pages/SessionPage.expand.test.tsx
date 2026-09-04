@@ -206,20 +206,20 @@ describe('SessionPage 长文输入弹层', () => {
     }
   });
 
-  it('输入框内容超过五行时加号右侧直接显示放大按钮，点击打开放大弹层', async () => {
-    seedSession('s-expand-five-lines');
+  it('输入框内容超出三行（大于等于四行）时加号右侧直接显示放大按钮，点击打开放大弹层', async () => {
+    seedSession('s-expand-four-lines');
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
 
     try {
       await act(async () => {
-        root.render(<SessionPage sessionId="s-expand-five-lines" />);
+        root.render(<SessionPage sessionId="s-expand-four-lines" />);
       });
       await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
 
       const textarea = document.querySelector('textarea')!;
-      // 内容为 3 行（<= 5 行）时，加号右侧没有放大按钮
+      // 内容为 3 行（<= 3 行）时，加号右侧没有放大按钮
       await act(async () => {
         typeIntoTextarea(textarea, '1\n2\n3');
       });
@@ -228,16 +228,32 @@ describe('SessionPage 长文输入弹层', () => {
       );
       expect(directExpandBtn).toBeFalsy();
 
-      // 输入 6 行（超过五行）时，加号右侧出现放大按钮
+      // 输入 4 行（超出三行，即大于等于四行）时，加号右侧出现放大按钮
       await act(async () => {
-        typeIntoTextarea(textarea, '1\n2\n3\n4\n5\n6');
+        typeIntoTextarea(textarea, '1\n2\n3\n4');
       });
       directExpandBtn = Array.from(document.querySelectorAll('button')).find(
         (b) => b.getAttribute('aria-label') === '放大输入框',
       );
       expect(directExpandBtn).toBeTruthy();
 
-      // 点击该放大按钮，直接打开长文放大弹层
+      // 删除回 3 行时，放大按钮自动消失
+      await act(async () => {
+        typeIntoTextarea(textarea, '1\n2\n3');
+      });
+      directExpandBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '放大输入框',
+      );
+      expect(directExpandBtn).toBeFalsy();
+
+      // 再次输入 4 行并点击该放大按钮，直接打开长文放大弹层
+      await act(async () => {
+        typeIntoTextarea(textarea, '1\n2\n3\n4');
+      });
+      directExpandBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '放大输入框',
+      );
+      expect(directExpandBtn).toBeTruthy();
       await act(async () => {
         directExpandBtn!.click();
       });
@@ -245,7 +261,65 @@ describe('SessionPage 长文输入弹层', () => {
 
       const editors = Array.from(document.querySelectorAll('textarea'));
       expect(editors.length).toBe(2);
-      expect(editors[1]!.value).toBe('1\n2\n3\n4\n5\n6');
+      expect(editors[1]!.value).toBe('1\n2\n3\n4');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('输入框随输入行数自适应增高，最大高度为三行半（82px）', async () => {
+    seedSession('s-expand-height-grow');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand-height-grow" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      let mockedScrollHeight = 32;
+      Object.defineProperty(textarea, 'scrollHeight', {
+        get: () => mockedScrollHeight,
+        configurable: true,
+      });
+
+      // 单行或空内容（scrollHeight <= 52px）-> 初始保底 2 行高度 52px
+      await act(async () => {
+        mockedScrollHeight = 32;
+        typeIntoTextarea(textarea, '第一行');
+      });
+      expect(textarea.style.height).toBe('52px');
+      // 两行（scrollHeight = 52px）-> 高度 52px
+      await act(async () => {
+        mockedScrollHeight = 52;
+        typeIntoTextarea(textarea, '第一行\n第二行');
+      });
+      expect(textarea.style.height).toBe('52px');
+
+      // 三行（scrollHeight = 72px）-> 高度 72px
+      await act(async () => {
+        mockedScrollHeight = 72;
+        typeIntoTextarea(textarea, '第一行\n第二行\n第三行');
+      });
+      expect(textarea.style.height).toBe('72px');
+
+      // 四行及以上（scrollHeight = 92px）-> 高度被 clamp 在三行半（82px）
+      await act(async () => {
+        mockedScrollHeight = 92;
+        typeIntoTextarea(textarea, '第一行\n第二行\n第三行\n第四行');
+      });
+      expect(textarea.style.height).toBe('82px');
+
+      // 删除回两行 -> 高度自动收缩回 52px
+      await act(async () => {
+        mockedScrollHeight = 52;
+        typeIntoTextarea(textarea, '第一行\n第二行');
+      });
+      expect(textarea.style.height).toBe('52px');
     } finally {
       await act(async () => root.unmount());
       host.remove();

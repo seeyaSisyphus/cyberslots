@@ -1229,22 +1229,6 @@ body {
   z-index: 0;
 }
 
-/* Mobile RaceStatusPill 状态点呼吸（与桌面 race-pit-pulse 同谱系） */
-.race-pill {
-  animation: race-pill-in 180ms ease-out;
-}
-
-@keyframes race-pill-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
 
 @keyframes race-pill-pulse {
   0%,
@@ -1255,4 +1239,35 @@ body {
   50% {
     opacity: 0.35;
   }
+}
+
+/* 手机端 xterm 触摸滚动：.xterm-screen 浮在原生滚动容器 .xterm-viewport 之上，
+   触摸命中永远落在 screen 上，浏览器手势滚动只能认领「最近的祖先滚动容器」——
+   viewport 是兄弟节点够不着，手势被不可滚动的根吃掉，xterm 自带的
+   touchmove 兜底（scrollTop+=delta）每段滑动只收到零星事件，表现为又卡又「滚不回去」。
+   屏层 pointer-events:none 后触摸直达 viewport：原生手势滚动接管（1:1 跟踪 +
+   平台惯性 fling），scroll 事件驱动 xterm 渲染同步，与桌面 wheel 路径同源。
+   代价：screen 上的鼠标选择/链接点击在手机端让位（链接本就没注册 provider）；
+   点按聚焦由 TerminalOverlay 宿主 onClick 补偿（只读视图不聚焦）。 */
+.mobile-term-host .xterm-screen {
+  pointer-events: none;
+}
+
+/* 文本末尾右侧平滑渐隐遮罩：替代硬生生吃掉 3 个字符空间的省略号（...）
+ * 允许文字贴满全部可用宽度，溢出时最后 14px 自然羽化透明消失 */
+.fade-text-right {
+  overflow: hidden;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%);
+}
+
+/* 搜索高亮脉冲：搜索结果点击跳转后，目标消息背景闪烁高亮 2 秒引导视线 */
+@keyframes search-flash-pulse {
+  0%, 100% { background-color: transparent; }
+  25%, 75% { background-color: var(--accent-soft); }
+}
+.search-flash {
+  animation: search-flash-pulse 2s ease-out;
+  border-radius: 1rem;
 }

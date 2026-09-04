@@ -63,4 +63,37 @@ describe('UndoSheet 移动端回退确认抽屉', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('畸形 preview（{}，旧桌面 null→{} 改写残骸）按无快照渲染、不崩溃', async () => {
+    useI18nStore.getState().setLocale('zh');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const errors: unknown[] = [];
+    const origError = console.error;
+    console.error = (...args: unknown[]) => {
+      if (args[0] instanceof Error) errors.push(args[0]);
+    };
+    try {
+      await act(async () => {
+        root.render(
+          <UndoSheet
+            open={true}
+            promptText="测试提问"
+            preview={{} as RemoteUndoPreview}
+            onConfirm={vi.fn().mockResolvedValue(undefined)}
+            onClose={vi.fn()}
+          />,
+        );
+      });
+      // 降级为「无快照」分支（仅消息级回退文案），不抛 TypeError
+      expect(document.body.textContent).toContain('未找到此提问的代码快照');
+      expect(errors).toEqual([]);
+    } finally {
+      console.error = origError;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

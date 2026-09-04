@@ -19,6 +19,9 @@ import type {
   RemoteMessage,
   RemoteNotificationItem,
   RemoteQueuedItem,
+  RemoteRaceAdoptStrategy,
+  RemoteRaceArtifact,
+  RemoteRaceArtifactKind,
   RemoteRaceCreateResult,
   RemoteRaceDefaults,
   RemoteRaceGroup,
@@ -78,6 +81,9 @@ export interface QueuedMessage {
   /** session.enqueue 超时兜底项关联的原 clientId：桌面快照若包含该 id，说明委托
    *  实际成功，对账时撤掉本机兜底项，防止同一条消息出现 synced/本机两个重复行。 */
   fallbackForClientId?: string;
+  /** 目标模式提交的队列项：派发时走 session.goalSet（引擎原生 Goal）而非
+   *  session.send；synced 项由桌面队列自带 goal 标记经快照投影回来。 */
+  goal?: boolean;
 }
 
 /** 本地待发图片附件（按会话内存草稿，切会话不丢；base64 不持久化到 localStorage）。 */
@@ -89,6 +95,7 @@ export interface LocalImage {
 
 interface PersistedState {
   relayUrl: string;
+  relayCandidates: string[];
   hostId: string;
   deviceToken: string;
   deviceId: string;
@@ -101,7 +108,6 @@ interface PersistedState {
    *  黄点。比较的是桌面时间戳本身（同源时钟），不引入跨设备钟差。 */
   locallyRead: Record<string, number>;
 }
-
 interface RemoteStore extends PersistedState {
   /** persist 水合是否完成：zustand v5 水合是微任务异步 —— F5 首帧读到的是
    *  空默认值，路由守卫/连接引导必须等本标记，否则误判「未配对」。 */
@@ -131,6 +137,8 @@ interface RemoteStore extends PersistedState {
   races: RemoteRaceGroup[];
   /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
   raceMessages: Record<string, RemoteMessage[]>;
+  /** 赛马产物正文缓存（key = raceId:kind；race.artifact 按需拉取，冻结产物不变、finalPlan 随版本重拉）。 */
+  raceArtifacts: Record<string, string>;
   dispatching: Record<string, boolean>;
   /** 流式回显（sessionId → 当前回合累计正文）：session.stream 增量追加。
    *  回合收尾（turnEnded / session.updated 回 idle）不再立即删除条目，只标
@@ -148,13 +156,16 @@ interface RemoteStore extends PersistedState {
   toast: ToastItem | null;
   /** 当前展开露出动作区的卡片 ID（全局单卡互斥）。 */
   activeSwipeId: string | null;
+  searchHighlight: { sessionId: string; messageId?: string; nonce: number } | null;
+  setSearchHighlight: (h: { sessionId: string; messageId?: string; nonce: number } | null) => void;
   // actions
   setActiveSwipeId: (id: string | null) => void;
   init: () => void;
-  setPairingTarget: (relayUrl: string, hostId: string) => void;
+  setPairingTarget: (relayUrl: string, hostId: string, relays?: string[]) => void;
+  /** 手动切换连接地址（多归）：持久化选择并重连。 */
+  switchRelay: (url: string) => void;
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
   unpair: () => void;
-  /** 全量对账：成功 true、失败/超时 false —— 自动刷新侧忽略返回值等下轮；手动刷新侧据此收场。 */
   refreshAll: () => Promise<boolean>;
   /** 拉取赛马组投影（可选按会话过滤）；旧桌面无此方法时静默空数组。 */
   refreshRaces: (sessionId?: string) => Promise<void>;
@@ -164,6 +175,24 @@ interface RemoteStore extends PersistedState {
   loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<void>;
   stopRace: (raceId: string) => Promise<void>;
   resumeRace: (raceId: string) => Promise<void>;
+  /** 裁判决策：选定采纳策略（+可选评语）→ 裁判出最终方案。失败返回 false（状态门槛不满足/网络错误）。 */
+  adoptRace: (raceId: string, strategy: RemoteRaceAdoptStrategy, comment?: string) => Promise<boolean>;
+  /** 提交批注 → 裁判修订出 v+1（须已有最终方案）。 */
+  reviseRace: (raceId: string, annotation: string) => Promise<boolean>;
+  /** 定稿当前最终方案 → 进入 Builder 执行。 */
+  finalizeRace: (raceId: string) => Promise<boolean>;
+  /** 按需拉取产物正文（race.artifact），结果缓存进 raceArtifacts；失败返回 false。 */
+  loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind) => Promise<boolean>;
+  /** 审计未通过时人工放行交付（race.overrideAudit）。 */
+  overrideRaceAudit: (raceId: string) => Promise<boolean>;
+  /** 剔除选手（race.eliminateRacer；窗口与剩余 ≥2 约束由服务端硬校验）。 */
+  eliminateRacer: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
+  /** 单选手重试当前阶段回合（race.retryRacer）。 */
+  retryRacer: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
+  /** 采纳 AI 初审推荐（race.acceptPreJudge）。 */
+  acceptPreJudge: (raceId: string) => Promise<boolean>;
+  /** 忽略 AI 初审推荐（race.dismissPreJudge）。 */
+  dismissPreJudge: (raceId: string) => Promise<boolean>;
   refreshSessions: () => Promise<void>;
   /** 就地插入/更新单条会话投影（session.create 响应 / session.updated 推送）。
    *  新建对话后无需等待 session.list 往返即可渲染 SessionPage 并发消息。 */
@@ -244,6 +273,7 @@ export const useRemoteStore = create<RemoteStore>()(
   persist(
     (set, get) => ({
       relayUrl: '',
+      relayCandidates: [],
       hostId: '',
       deviceToken: '',
       deviceId: '',
@@ -260,6 +290,7 @@ export const useRemoteStore = create<RemoteStore>()(
       notifications: [],
       crons: [],
       raceMessages: {},
+      raceArtifacts: {},
       settings: null,
       engines: [],
       runtimeBySession: {},
@@ -275,6 +306,8 @@ export const useRemoteStore = create<RemoteStore>()(
       locallyRead: {},
       toast: null,
       activeSwipeId: null,
+      searchHighlight: null,
+      setSearchHighlight: (h) => set({ searchHighlight: h }),
       setActiveSwipeId: (id) => set({ activeSwipeId: id }),
 
       init: () => {
@@ -283,16 +316,27 @@ export const useRemoteStore = create<RemoteStore>()(
         ensureClientWiring();
       },
 
-      setPairingTarget: (relayUrl, hostId) => {
+      setPairingTarget: (relayUrl, hostId, relays) => {
         // 配对 = 明确的换设备意图：无条件清旧 token，防止 connect() 的 onopen
         // 用旧 token 抢先 auth 与 invite 认证在同一连接上赛跑（后到者 -32600）。
-        set({ deviceToken: '', deviceId: '', relayUrl, hostId });
+        const relayCandidates = [...new Set([relayUrl, ...(relays ?? [])].filter((u) => !!u))];
+        set({ deviceToken: '', deviceId: '', relayUrl, hostId, relayCandidates });
         client.clearToken();
         client.configure(relayUrl, hostId, '');
         client.disconnect();
         client.connect();
       },
 
+      switchRelay: (url) => {
+        const s = get();
+        if (!url || url === s.relayUrl || !s.hostId) return;
+        // 候选列表与活跃地址一起持久化；重连后 auth 响应会再刷新候选。
+        const relayCandidates = s.relayCandidates.includes(url) ? s.relayCandidates : [...s.relayCandidates, url];
+        set({ relayUrl: url, relayCandidates });
+        client.configure(url, s.hostId, s.deviceToken, s.deviceId);
+        client.disconnect();
+        client.connect();
+      },
       onPaired: (token, deviceId, deviceName, info) => {
         set({ deviceToken: token, deviceId, deviceName, hostInfo: info });
         void get().refreshAll();
@@ -305,7 +349,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', hostInfo: null, sessionsLoaded: false, sessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], raceDefaults: null, raceMessages: {}, drafts: {}, draftImages: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {} });
       },
 
       refreshAll: async () => {
@@ -409,9 +453,10 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       loadRaceMessages: async (raceId, role) => {
+        // tail 模式拉最新窗口：lane 直播只关心尾部；长回合从头分页永远拉不到新内容。
         const result = await client.call<{ total: number; items: RemoteMessage[] }>(
           'race.messages',
-          { raceId, role, limit: 120 },
+          { raceId, role, limit: 120, tail: true },
           30_000,
         );
         const key = `${raceId}:${role}`;
@@ -426,6 +471,98 @@ export const useRemoteStore = create<RemoteStore>()(
       resumeRace: async (raceId) => {
         await client.call('race.resume', { raceId }, 15_000);
         await get().loadRace(raceId);
+      },
+
+      /** 决策类操作共用：响应即最新投影（编排器同步落状态），就地覆盖无需等轮询。 */
+      adoptRace: async (raceId, strategy, comment) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.adopt', { raceId, strategy, comment }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      reviseRace: async (raceId, annotation) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.revise', { raceId, annotation }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      finalizeRace: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.finalize', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      loadRaceArtifact: async (raceId, kind) => {
+        try {
+          const result = await client.call<RemoteRaceArtifact>('race.artifact', { raceId, kind }, 30_000);
+          set({ raceArtifacts: { ...get().raceArtifacts, [`${raceId}:${kind}`]: result.text } });
+          return true;
+        } catch {
+          // 旧桌面无此方法（method_not_found）时保持缓存缺省，查看器显示空态。
+          return false;
+        }
+      },
+
+      overrideRaceAudit: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.overrideAudit', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      eliminateRacer: async (raceId, role) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.eliminateRacer', { raceId, role }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      retryRacer: async (raceId, role) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.retryRacer', { raceId, role }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      acceptPreJudge: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.acceptPreJudge', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      dismissPreJudge: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.dismissPreJudge', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
       },
 
       upsertSession: (summary) => {
@@ -787,6 +924,7 @@ export const useRemoteStore = create<RemoteStore>()(
             imageCount: it.imageCount ?? old?.imageDatas?.length,
             imageDatas: old?.imageDatas,
             steering: it.steering,
+            goal: it.goal || undefined,
             synced: true,
           };
         });
@@ -817,11 +955,11 @@ export const useRemoteStore = create<RemoteStore>()(
       storage: createJSONStorage(() => dualStorage),
       partialize: (s): PersistedState => ({
         relayUrl: s.relayUrl,
+        relayCandidates: s.relayCandidates,
         hostId: s.hostId,
         deviceToken: s.deviceToken,
         deviceId: s.deviceId,
         deviceName: s.deviceName,
-        // 排队只持久化文本；base64 图片不入 localStorage（配额风险），留 📷 计数徽标。
         queues: Object.fromEntries(
           Object.entries(s.queues).map(([sid, list]) => [
             sid,
@@ -887,6 +1025,11 @@ function ensureClientWiring(): void {
     wiringDone = true;
     client.onState((st) => useRemoteStore.setState({ connState: st }));
     client.onLatency((ms) => useRemoteStore.setState({ latencyMs: ms }));
+    client.onRelays((relays) => {
+      const s = useRemoteStore.getState();
+      // 服务端候选为准（含主地址）+ 当前活跃地址兜底（防切换中态被清掉）。
+      useRemoteStore.setState({ relayCandidates: [...new Set([...relays, s.relayUrl].filter((u) => !!u))] });
+    });
     client.onRefresh(() => void useRemoteStore.getState().refreshAll());
     client.onReplaced(() => useRemoteStore.setState({ replacedNotice: true }));
     client.onRevoked(() => {

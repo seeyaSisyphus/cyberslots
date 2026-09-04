@@ -217,8 +217,17 @@ export class RpcClient {
   /** 前台恢复三通道：visibilitychange / pageshow(bfcache) / online。 */
   ensureForegroundConnection(): void {
     if (this.isConnected() && this.state === 'ready') {
-      this.emitRefresh(); // 回前台即全量刷新兜底
-      void this.pingOnce(); // 顺带刷新延迟显示（后台期间 RTT 可能已变化）
+      // 回前台 ready 态可能是僵尸 socket：系统挂起期间链路已被掐死但浏览器
+      // 未派发 onclose（state 仍停在 ready）。直接广播刷新会让全部 RPC 在
+      // 黑洞里各耗 20s 超时，ping 要 3 次失败（约 60s）才判死重连。先短超时
+      // 探活：活着才广播全量刷新；死了立即重建连接。
+      void this.probeAlive(3000).then((alive) => {
+        if (!alive) {
+          this.forceReconnect();
+          return;
+        }
+        this.emitRefresh();
+      });
       return;
     }
     if (this.ws) return; // connecting/authenticating 中
@@ -247,21 +256,30 @@ export class RpcClient {
     return promise;
   }
 
-  /** 用户手动触发强刷：若连接断开或处于重连退避，立即中断等待并重新建连。 */
+  /** 立即重建连接：清重连退避、丢弃当前（疑似僵尸/退避中的）socket、
+   *  踢掉全部在途请求后重新建连。手动强刷与探活失败共用。 */
   forceReconnect(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
     this.backoffMs = 1000;
-    if (this.ws) {
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      // 先摘 handlers 再 close：旧 socket 的 onclose 会异步派发，不摘会把
+      // 新连接的 this.ws 置空、reject 全部新在途请求并打回 reconnecting。
+      ws.onopen = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      ws.onmessage = null;
       try {
-        this.ws.close();
+        ws.close();
       } catch {
         /* ignore */
       }
-      this.ws = null;
     }
+    this.rejectAllPending('connection reset');
     this.connect();
   }
 
@@ -408,6 +426,21 @@ export class RpcClient {
     if (this.latencyMs === ms) return;
     this.latencyMs = ms;
     for (const cb of this.listeners.latency) cb(ms);
+  }
+
+  /** 短超时探活（僵尸 socket 检测）：成功顺带清 ping 失败计数并刷新延迟
+   *  显示；失败只返回 false、不累计 pingFailures（是否重建由调用方决定）。 */
+  probeAlive(timeoutMs: number): Promise<boolean> {
+    const t0 = performance.now();
+    return this.call('device.ping', undefined, timeoutMs)
+      .then(() => {
+        this.pingFailures = 0;
+        const rtt = Math.round(performance.now() - t0);
+        this.setLatency(rtt);
+        this.checkHighRtt(rtt);
+        return true;
+      })
+      .catch(() => false);
   }
 
   /** 单次探测兼延迟测量：RTT 记入 latencyMs（首页「已连接 · Nms」数据源）。 */

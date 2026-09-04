@@ -81,7 +81,7 @@ export function MessageBubble({
       const color =
         msg.status === 'completed' ? 'var(--ok)' : msg.status === 'failed' || msg.status === 'canceled' ? 'var(--err)' : 'var(--warn)';
       return (
-        <div className="flex items-baseline gap-2 rounded-lg border px-2 py-1.5 text-[11.5px]" style={{ borderColor: 'var(--line)' }}>
+        <div className="flex items-baseline gap-2 rounded-xl border px-2.5 py-1.5 text-[11.5px]" style={{ borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)' }}>
           <span style={{ color }}>●</span>
           <span className="min-w-0 flex-1 truncate">{msg.title || msg.toolName || msg.toolKind}</span>
           <span style={{ color: 'var(--ink-faint)' }}>{STATUS_LABEL[msg.status] ?? msg.status}</span>
@@ -95,7 +95,7 @@ export function MessageBubble({
       return <TodoCard entries={msg.entries} />;
     case 'error':
       return (
-        <div className="rounded-lg px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>
+        <div className="rounded-xl px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>
           ✗ {msg.message}
         </div>
       );
@@ -134,7 +134,7 @@ function PlanDocCard({
   };
 
   return (
-    <div className="overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-sm">
+    <div className="overflow-hidden rounded-[22px] border border-line/70 bg-bg-panel shadow-sm">
       {/* 头部：💡 Plan + 复制按钮 */}
       <div className="flex items-center justify-between border-b border-line px-3.5 py-2.5">
         <div className="flex items-center gap-2">
@@ -151,7 +151,7 @@ function PlanDocCard({
           <button
             type="button"
             onClick={copy}
-            className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+            className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
             <span>{copied ? t('copied') : t('planCopy')}</span>
@@ -237,7 +237,7 @@ function UserMessageBubble({
     <div className="flex justify-end">
       <div
         {...longPress}
-        className="max-w-[85%] select-none rounded-2xl px-3 py-2 text-[13.5px]"
+        className="max-w-[85%] select-none rounded-[22px] px-3.5 py-2.5 text-[13.5px]"
         style={{
           background: 'var(--accent-soft)',
           color: 'var(--ink)',
@@ -248,6 +248,7 @@ function UserMessageBubble({
         }}
       >
         {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
+        {msg.sentAsGoal && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>Sent as goal</div>}
         {previews && previews.length > 0 && (
           <div className="mb-1 flex flex-wrap gap-1">
             {previews.map((u) => (
@@ -259,7 +260,7 @@ function UserMessageBubble({
                   e.stopPropagation();
                   setZoom(u);
                 }}
-                className="h-16 w-16 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+                className="h-16 w-16 cursor-zoom-in rounded-xl object-cover active:opacity-70"
               />
             ))}
           </div>
@@ -269,7 +270,7 @@ function UserMessageBubble({
           // 图片回包后原位替换，列表高度不变、滚动零位移；桌面读不到图时定格为静态占位。
           <div className="mb-1 flex flex-wrap gap-1">
             {Array.from({ length: msg.imageCount }, (_, i) => (
-              <div key={i} className="img-ph h-16 w-16 rounded-lg">
+              <div key={i} className="img-ph h-16 w-16 rounded-xl">
                 <Image size={18} strokeWidth={1.5} />
               </div>
             ))}
@@ -285,7 +286,7 @@ function UserMessageBubble({
           </div>
           {overflowing && !textExpanded && (
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 rounded-b-2xl"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 rounded-b-[22px]"
               style={{ background: 'linear-gradient(to top, var(--accent-soft), transparent)' }}
             />
           )}
@@ -297,7 +298,7 @@ function UserMessageBubble({
               e.stopPropagation();
               setTextExpanded((v) => !v);
             }}
-            className="mt-1 flex items-center gap-1 rounded-md text-[11.5px] transition active:opacity-70"
+            className="mt-1 flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] transition active:opacity-70"
             style={{ color: 'var(--ink-faint)' }}
           >
             {textExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
@@ -327,7 +328,7 @@ function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' 
   const total = entries.length;
 
   return (
-    <div className="overflow-hidden rounded-lg border text-[13px] transition" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+    <div className="overflow-hidden rounded-xl border text-[13px] transition" style={{ borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)', background: 'var(--bg-panel)' }}>
       <button
         onClick={() => setOpen(!open)}
         className="flex w-full items-center gap-2 px-3 py-2 text-left"
@@ -434,7 +435,7 @@ function Md({ text, onImage }: { text: string; onImage: (src: string) => void })
               <img
                 {...props}
                 onClick={() => typeof props.src === 'string' && onImage(props.src)}
-                className="max-w-full cursor-zoom-in rounded-lg"
+                className="max-w-full cursor-zoom-in rounded-xl"
                 style={{ maxHeight: 320, objectFit: 'contain' }}
               />
             ),

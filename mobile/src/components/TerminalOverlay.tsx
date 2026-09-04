@@ -11,9 +11,16 @@
  *
  * 关覆盖层 = terminal.dispose 自己的远程 PTY（同桌面关 tab 语义）+ detach 桌面
  * 附着；会话删除时服务端对账自动回收 PTY 与附着。
+ *
+ * 触摸滚动：.xterm-screen 已 pointer-events:none（index.css `.mobile-term-host`），
+ * 触摸直达屏下原生滚动容器 .xterm-viewport，由浏览器手势滚动接管（1:1 跟踪 +
+ * 惯性 fling，scroll 事件驱动 xterm 渲染）——xterm 自带 touchmove 兜底在移动端
+ * 会被浏览器手势认领饿死（每段滑动只收到首个事件，又卡又滚不回去）。点按聚焦
+ * 由宿主 onClick 补偿。
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Info, Monitor, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -117,6 +124,7 @@ function TermView({
   sendRef: { current: ((data: string) => void) | undefined };
 }): JSX.Element {
   const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
   const readOnly = source.kind === 'desktop';
   const terminalId = source.kind === 'desktop' ? source.terminalId : undefined;
 
@@ -135,6 +143,7 @@ function TermView({
       // 手机内存远小于桌面：回滚行数取桌面（50000）的 1/5，千行级回看足够。
       scrollback: 10000,
     });
+    termRef.current = term;
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
@@ -216,6 +225,7 @@ function TermView({
     return () => {
       disposed = true;
       if (!readOnly) sendRef.current = undefined;
+      termRef.current = null;
       offEvent();
       dataSub?.dispose();
       ro.disconnect();
@@ -228,7 +238,18 @@ function TermView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, readOnly, terminalId]);
 
-  return <div ref={hostRef} className="min-h-0 flex-1 px-1.5 py-1" style={{ background: 'var(--bg-input)' }} />;
+  return (
+    <div
+      ref={hostRef}
+      className="mobile-term-host min-h-0 flex-1 px-1.5 py-1"
+      style={{ background: 'var(--bg-input)' }}
+      // screen 已 pointer-events:none（见 index.css），点按落到原生滚动容器上；
+      // 在此补偿点按聚焦唤起键盘（只读视图不聚——输入结构性不可达）。
+      onClick={() => {
+        if (!readOnly) termRef.current?.focus();
+      }}
+    />
+  );
 }
 
 export default function TerminalOverlay({
@@ -332,91 +353,99 @@ export default function TerminalOverlay({
         >
           <Monitor size={17} />
         </button>
-
-        {/* ⓘ 设计说明浮层（只读信息，允许点击外部关闭） */}
-        {infoAnim.mounted && (
-          <div
-            className={`fixed inset-0 z-20 ${infoAnim.leaving ? 'overlay-out' : 'overlay-in'}`}
-            style={infoAnim.leaving ? { pointerEvents: 'none' } : undefined}
-            onClick={() => setShowInfo(false)}
-          >
-            <div
-              className={`absolute right-3 top-14 w-72 rounded-2xl p-3.5 shadow-2xl ${infoAnim.leaving ? 'pop-out' : 'pop-in'}`}
-              style={{ background: 'var(--bg)', border: '1px solid var(--line)', pointerEvents: infoAnim.leaving ? 'none' : undefined }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-                手机终端的设计限制
-              </div>
-              <ul className="mt-2 space-y-1.5">
-                {LIMIT_TIPS.map((tip) => (
-                  <li key={tip} className="flex gap-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-                    <span style={{ color: 'var(--ink-faint)' }}>·</span>
-                    <span>{tip}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          </div>
-        )}
-
-        {/* 桌面终端选择浮层（只读信息列表，允许点击外部关闭） */}
-        {deskAnim.mounted && (
-          <div
-            className={`fixed inset-0 z-20 ${deskAnim.leaving ? 'overlay-out' : 'overlay-in'}`}
-            style={deskAnim.leaving ? { pointerEvents: 'none' } : undefined}
-            onClick={() => setShowDesk(false)}
-          >
-            <div
-              className={`absolute right-3 top-14 w-64 rounded-2xl p-2 shadow-2xl ${deskAnim.leaving ? 'pop-out' : 'pop-in'}`}
-              style={{ background: 'var(--bg)', border: '1px solid var(--line)', pointerEvents: deskAnim.leaving ? 'none' : undefined }}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <button
-                onClick={() => {
-                  haptics.impact('light');
-                  setView({ kind: 'mine' });
-                  setShowDesk(false);
-                }}
-                className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                style={{ color: 'var(--ink)' }}
-              >
-                我的终端{!viewing && '（当前）'}
-              </button>
-              {deskTerms === null ? (
-                <div className="px-2.5 py-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                  正在查询…
-                </div>
-              ) : deskTerms.length === 0 ? (
-                <div className="px-2.5 py-2 text-[12px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-                  没有运行中的桌面终端
-                </div>
-              ) : (
-                deskTerms.map((t) => {
-                  const active = view.kind === 'desktop' && view.terminalId === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      onClick={() => {
-                        haptics.impact('light');
-                        setView({ kind: 'desktop', terminalId: t.id, label: `${cwdBase(t.cwd)} · ${t.id.slice(-4)}` });
-                        setShowDesk(false);
-                      }}
-                      className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                      style={{ color: 'var(--ink)' }}
-                    >
-                      <span className="truncate">
-                        🖥 {cwdBase(t.cwd)} · {t.id.slice(-4)}
-                        {active && '（当前）'}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </div>
-        )}
       </div>
+
+      {/* 两个浮层必须 portal 到 body：头部有 backdrop-filter 会形成 fixed 包含块，
+          留在头部内会让 fixed inset-0 遮罩塌缩成头部一条，点击外部永远落不到遮罩上
+          （实测：点终端区域穿透到 xterm 还把键盘误唤起）。portal 后 z-50 压过本层 z-40。 */}
+      {createPortal(
+        <>
+          {/* ⓘ 设计说明浮层（只读信息，允许点击外部关闭） */}
+          {infoAnim.mounted && (
+            <div
+              className={`fixed inset-0 z-50 ${infoAnim.leaving ? 'overlay-out' : 'overlay-in'}`}
+              style={infoAnim.leaving ? { pointerEvents: 'none' } : undefined}
+              onClick={() => setShowInfo(false)}
+            >
+              <div
+                className={`absolute right-3 top-14 w-72 rounded-2xl p-3.5 shadow-2xl ${infoAnim.leaving ? 'pop-out' : 'pop-in'}`}
+                style={{ background: 'var(--bg)', border: '1px solid var(--line)', pointerEvents: infoAnim.leaving ? 'none' : undefined }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                  手机终端的设计限制
+                </div>
+                <ul className="mt-2 space-y-1.5">
+                  {LIMIT_TIPS.map((tip) => (
+                    <li key={tip} className="flex gap-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                      <span style={{ color: 'var(--ink-faint)' }}>·</span>
+                      <span>{tip}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          )}
+
+          {/* 桌面终端选择浮层（只读信息列表，允许点击外部关闭） */}
+          {deskAnim.mounted && (
+            <div
+              className={`fixed inset-0 z-50 ${deskAnim.leaving ? 'overlay-out' : 'overlay-in'}`}
+              style={deskAnim.leaving ? { pointerEvents: 'none' } : undefined}
+              onClick={() => setShowDesk(false)}
+            >
+              <div
+                className={`absolute right-3 top-14 w-64 rounded-2xl p-2 shadow-2xl ${deskAnim.leaving ? 'pop-out' : 'pop-in'}`}
+                style={{ background: 'var(--bg)', border: '1px solid var(--line)', pointerEvents: deskAnim.leaving ? 'none' : undefined }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <button
+                  onClick={() => {
+                    haptics.impact('light');
+                    setView({ kind: 'mine' });
+                    setShowDesk(false);
+                  }}
+                  className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                  style={{ color: 'var(--ink)' }}
+                >
+                  我的终端{!viewing && '（当前）'}
+                </button>
+                {deskTerms === null ? (
+                  <div className="px-2.5 py-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+                    正在查询…
+                  </div>
+                ) : deskTerms.length === 0 ? (
+                  <div className="px-2.5 py-2 text-[12px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                    没有运行中的桌面终端
+                  </div>
+                ) : (
+                  deskTerms.map((t) => {
+                    const active = view.kind === 'desktop' && view.terminalId === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        onClick={() => {
+                          haptics.impact('light');
+                          setView({ kind: 'desktop', terminalId: t.id, label: `${cwdBase(t.cwd)} · ${t.id.slice(-4)}` });
+                          setShowDesk(false);
+                        }}
+                        className="flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                        style={{ color: 'var(--ink)' }}
+                      >
+                        <span className="truncate">
+                          🖥 {cwdBase(t.cwd)} · {t.id.slice(-4)}
+                          {active && '（当前）'}
+                        </span>
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </>,
+        document.body,
+      )}
 
       {/* xterm 宿主（按视图整棵重挂载；只读视图不吃键） */}
       <TermView key={viewing ? `desk:${view.terminalId}` : 'mine'} sessionId={sessionId} source={view} sendRef={sendRef} />

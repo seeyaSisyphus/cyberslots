@@ -649,7 +649,9 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 }
 /** 文件编辑卡片（桌面 EditCard 移动端像素级移植）：
  *  - 矩形框圆角边框：编辑中卡面扫光 + 右侧 "Generating…" 流光动词；
- *  - 完成后右侧 +N -N 行数变更 + A/M/D 徽章；失败显 Failed；
+ *  - 完成后右侧 +N -N 行数变更（引擎直给或主进程从 diff 补算）+ A/M/D 徽章
+ *    （仅引擎显式上报 changeKind 时展示字母；未上报 invisible 占位，不显示伪 M）；
+ *  - 失败显 Failed；
  *  - 左侧展示语言官方品牌/类型图标（FileTypeIcon），中间显示文件名（截断保护）；
  *  - 点击折叠展开卡内 patch / diff / detail 内容。 */
 function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
@@ -717,7 +719,12 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 </span>
               </>
             ) : null}
-            <span className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${letterTone}`}>
+            {/* 状态字母仅在引擎显式上报 changeKind 时展示（目前仅 opencode）；
+                未上报时用 invisible 占位保三槽列对齐，绝不显示兜底的伪 M。 */}
+            <span
+              className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${msg.changeKind ? letterTone : 'invisible'}`}
+              aria-hidden={msg.changeKind ? undefined : 'true'}
+            >
               {letter}
             </span>
           </span>

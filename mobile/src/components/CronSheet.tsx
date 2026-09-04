@@ -688,17 +688,15 @@ function TaskForm({
               {engines.length === 0 ? (
                 <span className="rounded-lg px-2.5 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>正在获取引擎…</span>
               ) : (
-                engines.map((e) => (
+                engines.filter((e) => e.available).map((e) => (
                   <button
                     key={e.id}
-                    disabled={!e.available}
                     onClick={() => onChange({ ...task, engine: e.id, modelId: undefined, effort: undefined })}
-                    className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[12px] transition"
+                    className="flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] transition"
                     style={{
                       borderColor: task.engine === e.id ? 'var(--accent)' : 'var(--line)',
                       background: task.engine === e.id ? 'var(--accent-soft)' : 'var(--bg-active)',
                       color: task.engine === e.id ? 'var(--accent)' : 'var(--ink-soft)',
-                      opacity: e.available ? 1 : 0.4,
                     }}
                   >
                     <EngineIcon engine={e.id} size={13} />

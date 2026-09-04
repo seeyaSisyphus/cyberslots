@@ -8,23 +8,28 @@
     <!-- interactive-widget=resizes-content：Android Chromium 键盘弹出时收缩布局视口，
          fixed 贴底弹层/输入条自动落在键盘上方（iOS 等走 useKeyboardInset 兜底） -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1814" />
+    <!-- 状态栏烘焙色已锁白：当前 Chrome WebAPK 背景只认安装时烘焙的 manifest 色
+         （edge-to-edge 过渡态，运行时改 meta 不染色），meta 恒白让状态栏图标保持深色
+         可读；浏览器标签页染色链路正常，由运行时按主题动态改写 -->
+    <meta name="theme-color" content="#ffffff" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <script>
       (function() {
         try {
-          // 与 theme/index.ts 的默认主题保持一致：冷启动先按深色铺底，
-          // 让 Android 启动屏/状态栏与首帧背景同色，避免顶部出现对比接缝线。
+          // 首帧铺底与 theme/index.ts 默认主题一致，避免页面首帧与启动屏之间闪色
           var mode = localStorage.getItem('cs_mobile_theme') || 'dark';
           if (mode === 'system') {
             mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
           }
           document.documentElement.setAttribute('data-mode', mode);
-          var tc = mode === 'light' ? '#ffffff' : '#1b1814';
-          document.documentElement.style.backgroundColor = tc;
+          var bg = mode === 'light' ? '#ffffff' : '#1b1814';
+          document.documentElement.style.backgroundColor = bg;
+          // 已安装 PWA 状态栏背景锁烘焙白（见上方 meta 注释），meta 恒白保深色图标可读；
+          // 浏览器标签页按主题动态
+          var standalone = window.matchMedia && window.matchMedia('(display-mode: standalone)').matches;
+          var tc = standalone ? '#ffffff' : bg;
           var metas = document.querySelectorAll('meta[name="theme-color"]');
           for (var i = 0; i < metas.length; i++) {
             metas[i].setAttribute('content', tc);

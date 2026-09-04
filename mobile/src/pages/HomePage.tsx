@@ -18,6 +18,7 @@ import { CronCard, NotificationCard } from '../components/NotificationCard';
 import CronSheet from '../components/CronSheet';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
+import { SearchSheet } from '../components/SearchSheet';
 import UsageStatsTab from '../components/UsageStatsTab';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
@@ -182,9 +183,9 @@ function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey): Sessi
 /** 首页置顶对话区块：置顶会话从项目/聊天分组中提出，始终显示在列表最上方。 */
 function PinnedGroup({ sessions, label }: { sessions: SessionSummary[]; label: string }): JSX.Element {
   return (
-    <div className="overflow-hidden rounded-xl">
+    <div className="overflow-hidden rounded-[20px]">
       <div
-        className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2"
+        className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2"
         style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
       >
         <Pin size={14} style={{ color: 'var(--accent)' }} />
@@ -255,6 +256,7 @@ export default function HomePage(): JSX.Element {
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
+  const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat / Project / Workspace，
   // 已有项目/工作区直接选，或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
@@ -275,10 +277,8 @@ export default function HomePage(): JSX.Element {
   /** 4030 未信任目录：记录 engine/cwd 与原参数，确认后 trust.confirm 再重试。 */
   const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string; opts: { cwd?: string; workspaceId?: string } } | null>(null);
   const showToast = useRemoteStore((s) => s.showToast);
-  // 会话搜索（仅 sessions tab）：collapsible 展开输入，按标题过滤
+  // 会话全局搜索抽屉开关
   const [searchOpen, setSearchOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const searchRef = useRef<HTMLInputElement>(null);
   // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、最近更新）
   // 初始值从 localStorage 恢复，用户选择后写回，下次进入首页保持同一视图偏好。
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
@@ -311,10 +311,8 @@ export default function HomePage(): JSX.Element {
     setShowCreate(false);
   };
 
-  // ── 系统返回键拦截：首页任何弹层/抽屉/搜索打开时，back 只关弹层不离开首页 ──
   useBackIntercept(searchOpen, () => {
     setSearchOpen(false);
-    setQuery('');
   }, { modal: 'home-search' });
   useBackIntercept(sortOpen, () => setSortOpen(false), { modal: 'home-sort' });
   useBackIntercept(showCreate, closeCreate, { modal: 'home-create' });
@@ -426,24 +424,19 @@ export default function HomePage(): JSX.Element {
   const switchTab = (id: HomeTab): void => {
     haptics.selection();
     if (id !== tab) {
+      setTab(id);
       triggerSlotPull();
       lastHomeTab = id;
       // 手动切 tab 仍按原语义重置该分区滚动位置，避免把上次访问的旧位置带回来。
       homeScrollByTab.set(id, 0);
     }
-    setTab(id);
     setSearchOpen(false);
     setSortOpen(false);
-    setQuery('');
   };
   const toggleSearch = (): void => {
     haptics.impact('light');
-    const opening = !searchOpen;
-    setSearchOpen(opening);
-    if (opening) setSortOpen(false);
-    if (!opening) setQuery('');
-    // 等展开动画走出高度再聚焦，避免键盘把还在 0fr 的输入框顶飞
-    if (opening) setTimeout(() => searchRef.current?.focus(), 180);
+    setSearchOpen((prev) => !prev);
+    if (!searchOpen) setSortOpen(false);
   };
   const toggleSort = (): void => {
     haptics.impact('light');
@@ -530,9 +523,17 @@ export default function HomePage(): JSX.Element {
     if (tab === 'sessions') void refreshSessions();
   }, [tab, refreshSessions]);
 
+  // 赛马状态轮询：race.updated 推送之外的首页兜底（角色回合期间无逐条事件推送，
+  // 宿主会话卡片要靠 races 投影表达「赛马进行中/待决策」）。
+  useEffect(() => {
+    if (tab !== 'sessions') return;
+    void refreshRaces();
+    const timer = window.setInterval(() => void refreshRaces(), 5000);
+    return () => window.clearInterval(timer);
+  }, [tab, refreshRaces]);
+
   const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching), [sessions, sortKey, dispatching]);
-  const q = query.trim().toLowerCase();
-  const filtered = useMemo(() => (q ? visible.filter((s) => s.title.toLowerCase().includes(q)) : visible), [visible, q]);
+  const filtered = visible;
   // 置顶对话独立成首页顶部区块，不参与项目/聊天分组。
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
@@ -627,7 +628,7 @@ export default function HomePage(): JSX.Element {
         {/* Tab 栏：内嵌分段式底槽（Segmented Track） + 滑动高亮胶囊动效 */}
         <div className="px-4 pb-2 pt-1.5">
           <div
-            className="relative flex items-center gap-0.5 rounded-xl p-1"
+            className="relative flex items-center gap-0.5 rounded-full p-1"
             style={{
               background: 'color-mix(in srgb, var(--bg-panel) 82%, var(--bg))',
               border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
@@ -636,7 +637,7 @@ export default function HomePage(): JSX.Element {
             {/* 滑动高亮胶囊：跟随选中项平移，替代逐按钮背景的瞬移切换 */}
             {pill && (
               <div
-                className="pointer-events-none absolute rounded-lg transition-all duration-200 ease-out"
+                className="pointer-events-none absolute rounded-full transition-all duration-200 ease-out"
                 style={{
                   left: pill.left,
                   top: pill.top,
@@ -658,7 +659,7 @@ export default function HomePage(): JSX.Element {
                     tabRefs.current[tb.id] = el;
                   }}
                   onClick={() => switchTab(tb.id)}
-                  className="relative z-10 flex flex-1 items-center justify-center gap-0.5 rounded-lg py-1.5 text-[12px] font-medium tracking-tight transition-colors duration-150 active:scale-[0.97]"
+                  className="relative z-10 flex flex-1 items-center justify-center gap-0.5 rounded-full py-1.5 text-[12px] font-medium tracking-tight transition-colors duration-150 active:scale-[0.97]"
                   style={{
                     background: 'transparent',
                     color: active ? 'var(--ink)' : 'var(--ink-faint)',
@@ -679,54 +680,6 @@ export default function HomePage(): JSX.Element {
           </div>
         </div>
 
-        {/* 搜索展开区：只在会话 tab 内展开，优雅通栏输入框 + 清空/取消 + 平滑高度动画 */}
-        {tab === 'sessions' && (
-          <div className={`collapsible ${searchOpen ? 'open' : ''}`}>
-            <div>
-              <div className="flex items-center gap-2 px-4 pb-2 pt-1">
-                <div
-                  className="flex flex-1 items-center gap-2 rounded-xl px-3 py-2"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
-                >
-                  <span style={{ color: 'var(--ink-faint)' }}>
-                    <Ic name="search" size={14} />
-                  </span>
-                  <input
-                    ref={searchRef}
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder={t('searchPlaceholder')}
-                    className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
-                    style={{ color: 'var(--ink)' }}
-                  />
-                  {query && (
-                    <button
-                      onClick={() => {
-                        setQuery('');
-                        searchRef.current?.focus();
-                      }}
-                      className="flex h-4 w-4 items-center justify-center rounded-full text-white active:scale-95"
-                      style={{ background: 'var(--ink-faint)' }}
-                      aria-label="清空"
-                    >
-                      <Ic name="x" size={10} />
-                    </button>
-                  )}
-                </div>
-                <button
-                  onClick={() => {
-                    setSearchOpen(false);
-                    setQuery('');
-                  }}
-                  className="shrink-0 px-1 text-[13px] active:opacity-70"
-                  style={{ color: 'var(--ink-soft)' }}
-                >
-                  {t('cancel')}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
 {/* 内容区：key=tab 重挂播 view-enter（轻微上浮淡入）；手动切 tab 滚动位置
     随分区重置，但离开首页再回来会恢复离开前的 tab 与滚动位置 */}
@@ -735,6 +688,10 @@ export default function HomePage(): JSX.Element {
         ref={listRef}
         onScroll={handleHomeScroll}
         className={`view-enter min-h-0 flex-1 space-y-2 overflow-y-auto px-4 py-3 pb-32 ${tab === 'sessions' && !sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
+        style={{
+          WebkitMaskImage: 'linear-gradient(to bottom, #000 calc(100% - 36px), transparent 100%)',
+          maskImage: 'linear-gradient(to bottom, #000 calc(100% - 36px), transparent 100%)',
+        }}
       >
         {tab === 'sessions' &&
           (!sessionsLoaded ? (
@@ -748,16 +705,16 @@ export default function HomePage(): JSX.Element {
               </span>
             </div>
           ) : filtered.length === 0 ? (
-            <Empty text={q ? t('noSessionsFound') : t('noSessions')} />
+            <Empty text={t('noSessions')} />
           ) : groupByProject ? (
             <div className="space-y-3">
                 {pinnedSessions.length > 0 && <PinnedGroup sessions={pinnedSessions} label={t('pinnedChats')} />}
               {groups.map((g) => (
-                <div key={g.key} className="overflow-hidden rounded-xl">
+                <div key={g.key} className="overflow-hidden rounded-[20px]">
                   <button
                     onClick={() => toggleGroup(g.key)}
                     title={g.key || '聊天'}
-                    className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left"
+                    className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2 text-left"
                     style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
                   >
                     <Ic name="folder" size={14} />
@@ -858,7 +815,7 @@ export default function HomePage(): JSX.Element {
       background: 'color-mix(in srgb, var(--bg-panel) 92%, transparent)',
       backdropFilter: 'blur(12px)',
       WebkitBackdropFilter: 'blur(12px)',
-      border: '1px solid var(--line)',
+      border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
       boxShadow: '0 8px 24px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.08)',
       pointerEvents: fab.leaving ? 'none' : undefined,
     }}
@@ -998,8 +955,8 @@ export default function HomePage(): JSX.Element {
             <button
               disabled={!engineId || creating}
               onClick={() => void createSession({})}
-              className="flex h-full flex-col items-center gap-1.5 rounded-xl px-2 py-4"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
+              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
             >
               <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
                 <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
@@ -1012,8 +969,8 @@ export default function HomePage(): JSX.Element {
             <button
               disabled={!engineId || creating}
               onClick={() => setShowBrowser(true)}
-              className="flex h-full flex-col items-center gap-1.5 rounded-xl px-2 py-4"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
+              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
             >
               <Ic name="folder" size={20} />
               <span className="text-[13px] font-medium">Project</span>
@@ -1024,8 +981,8 @@ export default function HomePage(): JSX.Element {
             <button
               disabled={!engineId || creating}
               onClick={openWsCreate}
-              className="flex h-full flex-col items-center gap-1.5 rounded-xl px-2 py-4"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
+              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
             >
               <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
                 <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
@@ -1056,7 +1013,7 @@ export default function HomePage(): JSX.Element {
                     disabled={!engineId || creating}
                     onClick={() => void createSession({ cwd: p.cwd })}
                     title={p.cwd}
-                    className="truncate rounded-lg border px-3 py-1.5 text-[12px] font-medium"
+                    className="truncate rounded-xl border px-3 py-1.5 text-[12px] font-medium"
                     style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
                   >
                     {p.name}
@@ -1082,7 +1039,7 @@ export default function HomePage(): JSX.Element {
                     key={w.id}
                     disabled={!engineId || creating}
                     onClick={() => void createSession({ workspaceId: w.id })}
-                    className="flex w-full items-center gap-2.5 rounded-lg border px-3 py-2 text-left"
+                    className="flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left"
                     style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
                   >
                     <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
@@ -1152,6 +1109,21 @@ export default function HomePage(): JSX.Element {
         onClose={() => setShowCron(false)}
         initialCreate={cronInitialCreate}
       />
+      {/* 全局搜索抽屉：无硬线通透设计 + 跨会话全文检索 + 会话聚合卡片 */}
+      <SearchSheet
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        onSelectSession={(id, msgId) => {
+          if (msgId) {
+            useRemoteStore.getState().setSearchHighlight({
+              sessionId: id,
+              messageId: msgId,
+              nonce: Date.now(),
+            });
+          }
+          location.hash = `#session/${id}`;
+        }}
+      />
     </div>
   );
 }
@@ -1189,20 +1161,21 @@ function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNo
 function EnginePicker({ engines, engineId, onSelect }: { engines: EngineInfo[]; engineId: string; onSelect: (id: string) => void }): JSX.Element {
   const refs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
   useLayoutEffect(() => {
     const el = refs.current[engineId];
     if (!el) return;
     setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [engineId, engines]);
+  }, [engineId, availableEngines]);
   return (
-    <div className="relative flex flex-wrap gap-1 rounded-xl p-1" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+    <div className="relative flex flex-wrap gap-1 rounded-2xl p-1.5" style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-panel)' }}>
       {pill && (
         <div
-          className="pointer-events-none absolute rounded-lg transition-all duration-300 ease-out"
+          className="pointer-events-none absolute rounded-full transition-all duration-300 ease-out"
           style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height, background: 'var(--bg)', boxShadow: '0 1px 4px rgba(0,0,0,.18)' }}
         />
       )}
-      {engines.map((e) => {
+      {availableEngines.map((e) => {
         const selected = engineId === e.id;
         return (
           <button
@@ -1210,13 +1183,10 @@ function EnginePicker({ engines, engineId, onSelect }: { engines: EngineInfo[]; 
             ref={(el) => {
               refs.current[e.id] = el;
             }}
-            disabled={!e.available}
             onClick={() => onSelect(e.id)}
-            className={`relative z-10 flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] transition ${e.available ? '' : 'cursor-not-allowed'}`}
+            className="relative z-10 flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] font-medium transition"
             style={{
-              color: e.available ? (selected ? 'var(--ink)' : 'var(--ink-soft)') : 'var(--ink-faint)',
-              fontWeight: selected ? 500 : 400,
-              opacity: e.available ? 1 : 0.4,
+              color: selected ? 'var(--ink)' : 'var(--ink-soft)',
             }}
           >
             <EngineIcon engine={e.id} size={14} />

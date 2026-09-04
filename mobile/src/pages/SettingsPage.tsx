@@ -226,6 +226,8 @@ export default function SettingsPage(): JSX.Element {
   const deviceName = useRemoteStore((s) => s.deviceName);
   const deviceId = useRemoteStore((s) => s.deviceId);
   const relayUrl = useRemoteStore((s) => s.relayUrl);
+  const relayCandidates = useRemoteStore((s) => s.relayCandidates);
+  const switchRelay = useRemoteStore((s) => s.switchRelay);
   const hostId = useRemoteStore((s) => s.hostId);
   const hostInfo = useRemoteStore((s) => s.hostInfo);
   const settings = useRemoteStore((s) => s.settings);
@@ -264,7 +266,7 @@ export default function SettingsPage(): JSX.Element {
     setCopying(true);
     try {
       const r = await client.call<{ ticket: string; expiresAt: number }>('device.createTransfer', {}, 20_000);
-      const code = `cyberslots-transfer:v1:${encodeBase64Url(JSON.stringify({ v: 1, relay: relayUrl, hostId, ticket: r.ticket, expiresAt: r.expiresAt }))}`;
+      const code = `cyberslots-transfer:v1:${encodeBase64Url(JSON.stringify({ v: 1, relay: relayUrl, ...(relayCandidates.length ? { relays: relayCandidates } : {}), hostId, ticket: r.ticket, expiresAt: r.expiresAt }))}`;
       await navigator.clipboard.writeText(code);
       showToast(t('copied'));
     } catch {
@@ -769,6 +771,35 @@ export default function SettingsPage(): JSX.Element {
                 ))}
               </div>
             </Section>
+
+            {relayCandidates.length > 0 && (
+              <Section title={t('relaySwitchTitle')}>
+                <div className="overflow-hidden rounded-xl border border-line bg-bg shadow-sm">
+                  {relayCandidates.map((url) => {
+                    const active = url === relayUrl;
+                    return (
+                      <button
+                        key={url}
+                        disabled={active}
+                        onClick={() => {
+                          haptics.impact('light');
+                          switchRelay(url);
+                          showToast(t('relaySwitchDone'));
+                        }}
+                        className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left transition active:bg-bg-hover disabled:cursor-default"
+                      >
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? 'bg-ok' : 'bg-ink-faint'}`} />
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink">{url}</span>
+                        {active && (
+                          <span className="shrink-0 rounded-full bg-bg-active px-1.5 py-0.5 text-[10px] leading-[14px] text-ink-soft">{t('relayActiveBadge')}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-2 text-[11.5px] leading-relaxed text-ink-faint">{t('relaySwitchHint')}</div>
+              </Section>
+            )}
 
             <div className="mt-5 rounded-xl border border-line bg-bg p-3 text-[11.5px] text-ink-faint shadow-sm">
               {t('transferCodeHint')}

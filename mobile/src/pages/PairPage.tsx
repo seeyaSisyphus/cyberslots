@@ -119,11 +119,11 @@ export default function PairPage(): JSX.Element {
     setError('');
     try {
       if (code.kind === 'pair') {
-        setPairingTarget(code.offer.relay.replace(/^ws/, 'ws'), code.offer.hostId);
+        setPairingTarget(code.offer.relay.replace(/^ws/, 'ws'), code.offer.hostId, code.offer.relays);
         await waitForRelay();
         finishPair(await client.pairWithInvite(code.offer.invite, deviceName.trim() || 'phone'));
       } else {
-        setPairingTarget(code.transfer.relay.replace(/^ws/, 'ws'), code.transfer.hostId);
+        setPairingTarget(code.transfer.relay.replace(/^ws/, 'ws'), code.transfer.hostId, code.transfer.relays);
         await waitForRelay();
         finishPair(await client.pairWithTransfer(code.transfer.ticket, deviceName.trim() || 'phone'));
       }

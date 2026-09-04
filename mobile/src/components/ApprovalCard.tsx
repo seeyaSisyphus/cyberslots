@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Copy, Check, Lightbulb, Play } from 'lucide-react';
+import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -19,6 +19,16 @@ function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
   return <MdPre>{children}</MdPre>;
 }
 const KIND_MAIN: Record<string, true> = { allow_once: true, allow_always: true };
+function isRejectOption(o: { optionId: string; kind: string; name: string }): boolean {
+  return (
+    o.kind.startsWith('reject') ||
+    o.optionId === 'skip' ||
+    o.optionId === '__cancel__' ||
+    o.optionId === '__reject__' ||
+    o.name === '跳过' ||
+    o.name === 'Skip'
+  );
+}
 /** ApprovalCard — 审批/提问卡（规格 §5.4） */
 export function ApprovalCard({ card, onDone, showSession = true }: { card: PendingApproval; onDone: () => void; showSession?: boolean }): JSX.Element {
   const t = useT();
@@ -28,6 +38,10 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
   const [copied, setCopied] = useState(false);
   const [answered, setAnswered] = useState<string | null>(null);
   const host = useRemoteStore((s) => s.sessions.find((x) => x.id === card.sessionId));
+  const isZh = useI18nStore.getState().locale === 'zh';
+  const foundSkip = card.isQuestion ? card.options.find(isRejectOption) : undefined;
+  const skipOption = foundSkip && card.options.length > 1 ? foundSkip : undefined;
+  const choices = card.isQuestion ? (skipOption ? card.options.filter((o) => o !== skipOption) : card.options) : card.options;
   const respond = async (optionId: string | string[] | null, withNote?: string): Promise<void> => {
     if (busy) return;
     setBusy(true);
@@ -54,7 +68,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
 
   if (answered !== null) {
     return (
-      <div className="rounded-xl border border-line bg-bg-panel p-3 opacity-60 shadow-sm">
+      <div className="rounded-2xl border border-line bg-bg-panel p-3 opacity-60 shadow-sm">
         <div className="text-[12px] text-ink-faint">
           {t('answered')} {answered}
         </div>
@@ -64,7 +78,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
 
   return (
     <div
-      className="rounded-xl border p-3.5 shadow-sm transition"
+      className="rounded-2xl border p-3.5 shadow-sm transition"
       style={{
         borderColor: card.dangerous ? 'var(--err)' : 'var(--line)',
         background: 'var(--bg)',
@@ -80,9 +94,21 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
           </span>
         </div>
       )}
-      <div className="flex items-baseline gap-2">
+      <div className="flex items-center gap-2">
         {card.dangerous && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-err" />}
-        <span className="min-w-0 flex-1 text-[13px] font-medium text-ink">{card.title}</span>
+        <span className="min-w-0 flex-1 text-[13px] font-semibold leading-snug text-ink">{card.title}</span>
+        {card.isQuestion && card.canBack && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void respond('__back__')}
+            className="flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+            title={isZh ? '上一题' : 'Back'}
+          >
+            <ChevronLeft size={13} />
+            <span>{isZh ? '上一题' : 'Back'}</span>
+          </button>
+        )}
         <span className="shrink-0 text-[10px] uppercase text-ink-faint">
           {card.origin ?? 'engine'}
         </span>
@@ -91,7 +117,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
       {card.planDocument || card.planReview ? (
         <div className="mt-2 space-y-2.5">
           {card.body && (
-            <div className="relative overflow-hidden rounded-xl border border-line bg-bg-panel p-3">
+            <div className="relative overflow-hidden rounded-2xl border border-line bg-bg-panel p-3">
               <div className="mb-1.5 flex items-center justify-between border-b border-line pb-1.5 text-[11px] text-ink-faint">
                 <span className="flex items-center gap-1 font-medium text-ink-soft">
                   <Lightbulb size={12} className="text-accent" />
@@ -133,7 +159,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
             <button
               disabled={busy}
               onClick={() => void respond('Yes')}
-              className="flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+              className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
               style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
             >
               <Play size={14} fill="currentColor" />
@@ -151,7 +177,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
                         key={o.optionId}
                         disabled={busy}
                         onClick={() => void respond(o.optionId)}
-                        className="flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+                        className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
                         style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
                       >
                         <Play size={14} fill="currentColor" />
@@ -165,7 +191,7 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
                             key={o.optionId}
                             disabled={busy}
                             onClick={() => void respond(o.optionId)}
-                            className="flex-1 rounded-xl border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+                            className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
                             style={{ opacity: busy ? 0.5 : 1 }}
                           >
                             {o.name}
@@ -179,6 +205,131 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
             </div>
           )}
         </div>
+      ) : card.isQuestion ? (
+        <div className="mt-1">
+          {card.body && (
+            <div className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft">
+              {card.body}
+            </div>
+          )}
+
+          {/* 选项列表：每一个选项占用一行，带序号圆圈/复选勾选，与桌面端 QuestionCard 布局结构类似 */}
+          <div className="mt-2.5 max-h-[48vh] space-y-1.5 overflow-y-auto pr-0.5">
+            {choices.map((o, i) => {
+              const isChecked = Boolean(card.multiSelect && checked.includes(o.optionId));
+              return (
+                <button
+                  key={o.optionId}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    if (card.multiSelect) {
+                      setChecked((prev) =>
+                        prev.includes(o.optionId)
+                          ? prev.filter((x) => x !== o.optionId)
+                          : [...prev, o.optionId]
+                      );
+                    } else {
+                      void respond(o.optionId);
+                    }
+                  }}
+                  className={`flex w-full items-start gap-2.5 rounded-xl border px-3 py-2.5 text-left transition active:scale-[0.99] ${
+                    isChecked
+                      ? 'border-accent/60 bg-accent/10 text-ink shadow-sm'
+                      : 'border-line/70 bg-bg-panel/60 text-ink hover:bg-bg-hover active:bg-bg-hover'
+                  }`}
+                >
+                  {card.multiSelect ? (
+                    <span
+                      className={`mt-[1px] flex h-4 w-4 shrink-0 items-center justify-center rounded-[4px] border transition ${
+                        isChecked
+                          ? 'border-accent bg-accent text-white'
+                          : 'border-line bg-bg'
+                      }`}
+                    >
+                      {isChecked && <Check size={11} strokeWidth={3} />}
+                    </span>
+                  ) : (
+                    <span
+                      className="flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-line text-ink-soft bg-bg text-[11.5px] font-medium"
+                    >
+                      {i + 1}
+                    </span>
+                  )}
+                  <span className="min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink break-words">
+                    {o.name}
+                  </span>
+                  {!card.multiSelect && (
+                    <ChevronRight size={14} className="mt-0.5 shrink-0 text-ink-faint opacity-60" />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          {card.multiSelect && (
+            <button
+              type="button"
+              disabled={busy || checked.length === 0}
+              onClick={() => {
+                const ids = choices.filter((o) => checked.includes(o.optionId)).map((o) => o.optionId);
+                void respond(ids);
+              }}
+              className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
+              style={{ background: 'var(--accent)' }}
+            >
+              <Check size={14} />
+              <span>{t('confirm')}</span>
+            </button>
+          )}
+
+          {/* 底部输入框与操作按钮（发送 / 跳过 / 多选确认） */}
+          <div className="mt-2.5 flex items-center gap-2">
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && note.trim()) {
+                  void respond(null, note.trim());
+                }
+              }}
+              placeholder={isZh ? '或输入自定义回答…' : 'Or type custom reply…'}
+              className="min-w-0 flex-1 rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
+            />
+            {note.trim() ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void respond(null, note.trim())}
+                className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3.5 py-2 text-[12px] font-medium text-white shadow-sm transition hover:opacity-90 active:scale-95"
+              >
+                <SendHorizonal size={12} />
+                <span>{t('send')}</span>
+              </button>
+            ) : (
+              <div className="flex shrink-0 items-center gap-1.5">
+                {skipOption && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void respond(skipOption.optionId)}
+                    className="shrink-0 rounded-full border border-line bg-bg-panel px-3.5 py-2 text-[12px] font-medium text-ink-soft shadow-sm transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                  >
+                    {skipOption.name || (isZh ? '跳过' : 'Skip')}
+                  </button>
+                )}
+                {!skipOption && !card.multiSelect && (
+                  <button
+                    type="button"
+                    disabled
+                    className="shrink-0 rounded-full border border-line bg-bg px-3.5 py-2 text-[12px] text-ink opacity-40"
+                  >
+                    {t('send')}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
       ) : (
         <>
           {(card.browserAction || card.computerAction) && <ActionPreview card={card} />}
@@ -189,79 +340,37 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
             </p>
           )}
 
-          {card.isQuestion && card.multiSelect ? (
-            <div className="mt-2 space-y-1.5">
-              {card.options.map((o) => (
-                <label key={o.optionId} className="flex items-baseline gap-2 text-[13px] text-ink">
-                  <input
-                    type="checkbox"
-                    checked={checked.includes(o.optionId)}
-                    onChange={(e) => setChecked(e.target.checked ? [...checked, o.optionId] : checked.filter((x) => x !== o.optionId))}
-                  />
-                  <span>{o.name}</span>
-                </label>
-              ))}
-              <button
-                disabled={busy || checked.length === 0}
-                onClick={() => void respond(checked)}
-                className="w-full rounded-lg py-1.5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.99]"
-                style={{ background: 'var(--accent)', opacity: busy || checked.length === 0 ? 0.4 : 1 }}
-              >
-                {t('confirm')}
-              </button>
-            </div>
-          ) : (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {card.options.map((o) => {
-                const main = Boolean(KIND_MAIN[o.kind]);
-                return (
-                  <button
-                    key={o.optionId}
-                    disabled={busy}
-                    onClick={() => void respond(o.optionId)}
-                    className={`flex-1 rounded-lg px-2 py-1.5 text-[12.5px] font-medium shadow-sm transition active:scale-[0.99] ${
-                      main ? 'text-white' : 'border border-line bg-bg-panel text-ink-soft hover:bg-bg-hover'
-                    }`}
-                    style={
-                      main
-                        ? { background: o.kind === 'allow_always' ? '#8a7a52' : 'var(--accent)', opacity: busy ? 0.5 : 1 }
-                        : undefined
-                    }
-                  >
-                    {o.name}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {card.options.map((o) => {
+              const main = Boolean(KIND_MAIN[o.kind]);
+              return (
+                <button
+                  key={o.optionId}
+                  disabled={busy}
+                  onClick={() => void respond(o.optionId)}
+                  className={`flex-1 rounded-full px-3 py-1.5 text-[12.5px] font-medium shadow-sm transition active:scale-[0.99] ${
+                    main ? 'text-white' : 'border border-line bg-bg-panel text-ink-soft hover:bg-bg-hover'
+                  }`}
+                  style={
+                    main
+                      ? { background: o.kind === 'allow_always' ? '#8a7a52' : 'var(--accent)', opacity: busy ? 0.5 : 1 }
+                      : undefined
+                  }
+                >
+                  {o.name}
+                </button>
+              );
+            })}
+          </div>
 
           {card.canBack && (
             <button
               disabled={busy}
               onClick={() => void respond('__back__')}
-              className="mt-1.5 w-full rounded-lg py-1 text-[11.5px] text-ink-faint hover:text-ink-soft"
+              className="mt-1.5 w-full rounded-full py-1 text-[11.5px] text-ink-faint hover:text-ink-soft"
             >
-              ← {useI18nStore.getState().locale === 'zh' ? '上一题' : 'Back'}
+              ← {isZh ? '上一题' : 'Back'}
             </button>
-          )}
-
-          {card.isQuestion && (
-            <div className="mt-2 flex gap-1.5">
-              <input
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                placeholder={useI18nStore.getState().locale === 'zh' ? '或输入自定义回答…' : 'Or type custom reply…'}
-                className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-[12px] text-ink outline-none shadow-sm"
-              />
-              <button
-                disabled={busy || !note.trim()}
-                onClick={() => void respond(null, note.trim())}
-                className="shrink-0 rounded-lg border border-line bg-bg px-3 py-1.5 text-[12px] text-ink shadow-sm hover:bg-bg-hover"
-                style={{ opacity: !note.trim() ? 0.4 : 1 }}
-              >
-                {t('send')}
-              </button>
-            </div>
           )}
         </>
       )}

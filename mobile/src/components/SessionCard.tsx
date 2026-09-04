@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Pin } from 'lucide-react';
 
 import type { SessionSummary } from '../rpc/protocol';
@@ -6,6 +6,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
 import { Ic } from './TurnParts';
+import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { useI18nStore, useT } from '../i18n';
 
@@ -76,7 +77,16 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   const locked = !!session.locked;
   const isOpen = activeSwipeId === session.id;
   const digest = useRemoteStore((s) => s.digests[session.id]);
-  const busy = session.status === 'starting' || session.status === 'running' || dispatching;
+  // 赛马寄生会话：宿主自身无回合（idle），但赛马在进行 → 与桌面侧栏 RowIndicator
+  // 同口径，用轨道环/黄问号表达赛马状态（raceHint 仅在同名自身无状态时生效）。
+  const races = useRemoteStore((s) => s.races);
+  const raceHint = useMemo(() => mobileRaceHintForSession(races, session.id), [races, session.id]);
+  const baseBusy = session.status === 'starting' || session.status === 'running' || dispatching;
+  const busy = baseBusy || raceHint === 'running';
+  const raceAwaiting = raceHint === 'awaiting' && !busy && session.status !== 'error';
+  // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
+  // 与会话自身忙碌同等对待；locked 走独立分支，勿并入。
+  const archiveBlocked = busy || raceHint !== null;
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
   const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;
   const extraRoots = session.workspaceRoots
@@ -256,8 +266,8 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     if (x > 0) {
       x = 12 * (1 - 1 / (1 + x / 20));
     }
-    // busy 会话阻尼墙
-    if (busy) {
+    // busy / 赛马在档 会话阻尼墙
+    if (archiveBlocked) {
       const overCap = -x - BUSY_CAP;
       if (overCap > 0) x = -(BUSY_CAP + 10 * (1 - 1 / (1 + overCap / 24)));
     } else if (locked) {
@@ -276,7 +286,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     while (g.samples.length > 2 && now - g.samples[0].t > V_WINDOW_MS) g.samples.shift();
 
     const dist = -g.x;
-    const crossedDeep = dist >= COMMIT_DEEP && !busy && !locked;
+    const crossedDeep = dist >= COMMIT_DEEP && !archiveBlocked && !locked;
     if (crossedDeep !== deepArmedRef.current) {
       deepArmedRef.current = crossedDeep;
       setDeepArmed(crossedDeep);
@@ -300,10 +310,10 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     const flickLeft = v < -0.35;
     const flickRight = v > 0.35;
 
-    // 1. Busy 会话保护
-    if (busy) {
+    // 1. Busy / 赛马在档 会话保护
+    if (archiveBlocked) {
       closeReveal();
-      if (dist >= REVEAL_THRESHOLD) showToast('会话进行中，无法归档');
+      if (dist >= REVEAL_THRESHOLD) showToast(!baseBusy && raceHint ? t('archiveBlockedRace') : t('archiveBusyToast'));
       return;
     }
 
@@ -455,9 +465,9 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                   }
                   onOpen();
                 }}
-                className="flex w-full items-center gap-2.5 rounded-xl border p-3 text-left active:opacity-70"
+                className="flex w-full items-center gap-2.5 rounded-[20px] border p-3 text-left active:opacity-70"
                 style={{
-                  borderColor: 'var(--line)',
+                  borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)',
                   background: 'var(--bg-panel)',
                   boxShadow: dragging ? '0 6px 18px rgba(0,0,0,0.14)' : undefined,
                   transitionProperty: 'box-shadow',
@@ -516,7 +526,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-2">
-                    <StatusBadge status={session.status} interrupted={!!session.interrupted} />
+                    <StatusBadge status={raceAwaiting ? 'awaiting' : session.status} interrupted={!!session.interrupted} />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
                     </span>
@@ -543,13 +553,14 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                   </span>
                   {/* 「正在做什么」一行（总控台同款语义）：执行中走双层流光
                       （activity-text，正文实色保 LCD 清晰）；等待操作琥珀、
-                      出错红墨、被打断/完成弱墨。 */}
+                      出错红墨、被打断/完成弱墨。赛马衍生的 busy 只驱动轨道环，
+                      不让宿主的陈旧活动行流光（baseBusy 才是真实回合）。 */}
                   {digest?.activity && (
                     <span
-                      className={`mt-1 block truncate text-[11.5px] ${busy && session.status !== 'awaiting' ? 'activity-text' : ''}`}
+                      className={`mt-1 block truncate text-[11.5px] ${baseBusy && session.status !== 'awaiting' ? 'activity-text' : ''}`}
                       data-text={digest.activity}
                       style={
-                        busy && session.status !== 'awaiting'
+                        baseBusy && session.status !== 'awaiting'
                           ? undefined
                           : {
                               color:

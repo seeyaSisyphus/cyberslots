@@ -26,6 +26,10 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 畸形 preview 防御：旧版桌面会把 null 结果改写成 {} 下发（remoteService result ?? {}），
+  // preview 为真值但 files 缺失时按「无快照」分支渲染，绝不能让整页崩到错误边界。
+  const files = preview != null && Array.isArray(preview.files) ? preview.files : undefined;
+  const unattributed = preview != null && typeof preview.unattributed === 'number' ? preview.unattributed : 0;
 
   useBackIntercept(open, () => {
     if (!busy) onClose();
@@ -85,16 +89,16 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
               <BrandSpinner size={16} />
               <span>{t('undoPreviewLoading')}</span>
             </div>
-          ) : preview === null ? (
+          ) : preview === null || files === undefined ? (
             <p className="px-1 py-1 text-[13px] leading-relaxed text-[var(--ink-soft)]">
               {t('undoConfirmNoSnapshot')}
             </p>
-          ) : preview.files.length === 0 ? (
+          ) : files.length === 0 ? (
             <div className="space-y-1.5 px-1 py-1 text-[13px] leading-relaxed text-[var(--ink-soft)]">
               <p>{t('undoConfirmNoFiles')}</p>
-              {preview.unattributed > 0 && (
+              {unattributed > 0 && (
                 <p className="text-[11.5px] text-[var(--ink-faint)]">
-                  {t('undoConfirmUnattributed', { n: preview.unattributed })}
+                  {t('undoConfirmUnattributed', { n: unattributed })}
                 </p>
               )}
             </div>
@@ -103,7 +107,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
               <div className="px-1 text-[12.5px] font-medium text-[var(--ink)]">{t('undoConfirmFiles')}</div>
               {/* 文件清单（无硬线圆角列表） */}
               <div className="max-h-48 space-y-0.5 overflow-y-auto rounded-2xl bg-[var(--bg-panel)] p-2">
-                {preview.files.map((f) => {
+                {files.map((f) => {
                   const badge = STATUS_BADGE[f.status] ?? STATUS_BADGE.modified;
                   return (
                     <div key={f.path} className="flex items-center gap-2 rounded-xl px-2.5 py-2 text-[12px]">
@@ -129,7 +133,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
               </div>
 
               {/* 多会话共编警示 */}
-              {preview.files.some((f) => f.sessions > 1) && (
+              {files.some((f) => f.sessions > 1) && (
                 <div className="flex items-start gap-2 rounded-xl bg-[var(--warn)]/10 p-3 text-[12px] leading-5 text-[var(--warn)]">
                   <AlertTriangle size={15} className="mt-0.5 shrink-0" />
                   <span>{t('undoConfirmShared')}</span>

@@ -85,7 +85,7 @@ export function PromptActionMenu({
       }}
     >
       <div
-        className="absolute z-50 flex items-center gap-0.5 rounded-xl border border-[var(--line)] px-1.5 py-1 text-[13px] shadow-2xl backdrop-blur-md transition-transform"
+        className="absolute z-50 flex items-center gap-0.5 rounded-full border border-[var(--line)]/70 px-2 py-1 text-[13px] shadow-2xl backdrop-blur-md transition-transform"
         style={{
           top: `${pos.top}px`,
           left: `${pos.left}px`,
@@ -106,7 +106,7 @@ export function PromptActionMenu({
             onCopy();
             onClose();
           }}
-          className="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12.5px] font-medium text-[var(--ink)] active:bg-[var(--bg-hover)]"
+          className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium text-[var(--ink)] active:bg-[var(--bg-hover)]"
         >
           <Copy size={13} className="shrink-0 text-[var(--ink-soft)]" />
           <span>{t('copyQuestion')}</span>
@@ -130,7 +130,7 @@ export function PromptActionMenu({
             onUndo();
             onClose();
           }}
-          className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12.5px] font-medium transition-opacity ${
+          className={`flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium transition-opacity ${
             canUndo
               ? 'text-[var(--ink)] active:bg-[var(--bg-hover)]'
               : 'opacity-40 active:opacity-60'

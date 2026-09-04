@@ -340,22 +340,37 @@ const TOOL_VERBS: Array<[RegExp, string]> = [
   [/ast_grep/, 'Matched'],
   [/inspect_image|vision/, 'Inspected'],
   [/generate_image/, 'Generated'],
+  [/edit|patch/, 'Edited'],
+  [/write/, 'Wrote'],
 ];
 
-/** 桌面 toolLabel 同构：动词位 + 对象位（read 取 locations 首个文件名）。 */
+/** 桌面 toolLabel 同构：动词位 + 对象位（文件类提取纯文件名，防止全路径撑爆排版）。 */
 export function toolLabel(m: ToolCallMsg): { verb: string; object?: string } {
   const name = (m.toolName ?? '').toLowerCase();
-  const object = m.toolKind === 'read' ? (m.locations?.[0] ?? m.title).split(/[\\/]/).pop() : m.title;
-  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return { verb, object };
+  const rawTarget = m.locations?.[0] ?? m.diff?.path ?? m.title.replace(/^(?:edit|write|patch|modify|read)\s+/i, '').trim();
+  const cleanFile = rawTarget.split(/[\\/]/).pop() || rawTarget;
+
+  for (const [re, verb] of TOOL_VERBS) {
+    if (name && re.test(name)) return { verb, object: cleanFile };
+  }
   switch (m.toolKind) {
     case 'read':
-      return { verb: 'Read', object };
+      return { verb: 'Read', object: cleanFile };
+    case 'edit':
+      return { verb: 'Edited', object: cleanFile };
+    case 'write':
+      return { verb: 'Wrote', object: cleanFile };
     case 'search':
-      return { verb: 'Searched', object };
+      return { verb: 'Searched', object: m.title };
     case 'fetch':
-      return { verb: 'Fetched', object };
-    default:
-      // 未知工具（mcp 等）：标题即动词位，不重复对象。
+      return { verb: 'Fetched', object: m.title };
+    default: {
+      const verbMatch = m.title.match(/^(\w+)\s+(.+)$/);
+      if (verbMatch && verbMatch[2] && (verbMatch[2].includes('/') || verbMatch[2].includes('\\'))) {
+        const obj = verbMatch[2].split(/[\\/]/).pop() || verbMatch[2];
+        return { verb: verbMatch[1]!, object: obj };
+      }
       return { verb: m.title };
+    }
   }
 }

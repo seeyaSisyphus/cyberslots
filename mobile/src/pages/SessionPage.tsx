@@ -214,6 +214,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const lastSyncStateRef = useRef<'syncing' | 'error'>('syncing');
   if (syncState !== 'idle') lastSyncStateRef.current = syncState;
   const shownSyncState = syncState !== 'idle' ? syncState : lastSyncStateRef.current;
+  const searchHighlight = useRemoteStore((s) => s.searchHighlight);
   /** 乐观回显：发送成功即上屏（id = 服务端 messageId），refetch 拉到同 id 后移除。
    *  previews 记录本机待发图片的本地预览（历史投影只回传 imageCount）。 */
   const [pending, setPending] = useState<RemoteMessage[]>([]);
@@ -241,6 +242,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [showExpandedInput, setShowExpandedInput] = useState(false);
   const [raceFireOpen, setRaceFireOpen] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
+  const [showGoalTip, setShowGoalTip] = useState(false);
   // 标题操作菜单（⋯）+ 重命名编辑弹层
   const [showTitleMenu, setShowTitleMenu] = useState(false);
   const [showRename, setShowRename] = useState(false);
@@ -254,21 +256,35 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     setManualSyncing(true);
     if (connState !== 'ready') {
       client.forceReconnect();
+      const ready = await client.waitReady(15_000);
+      if (!ready) {
+        setManualSyncing(false);
+        haptics.notification('error');
+        showToast(t('failed'));
+        return;
+      }
     }
     const minSpin = new Promise<void>((resolve) => setTimeout(resolve, 600));
     try {
-      const jobs: Promise<unknown>[] = [
-        syncForeground(),
+      const ok = await syncForeground();
+      await Promise.allSettled([
         refreshSessions().catch(() => undefined),
         loadRuntime(sessionId).then((rt) => {
           if (rt) setRuntime(sessionId, rt);
         }).catch(() => undefined),
         refreshQueuedSnapshot().catch(() => undefined),
         client.pingOnce().catch(() => undefined),
-      ];
-      await Promise.allSettled(jobs);
+      ]);
       await minSpin;
-      haptics.notification('success');
+      if (ok) {
+        haptics.notification('success');
+      } else {
+        haptics.notification('error');
+        showToast(t('failed'));
+      }
+    } catch {
+      haptics.notification('error');
+      showToast(t('failed'));
     } finally {
       setManualSyncing(false);
     }
@@ -477,9 +493,11 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const titleBtnRef = useRef<HTMLButtonElement>(null);
   const engineBtnRef = useRef<HTMLButtonElement>(null);
   const planBtnRef = useRef<HTMLButtonElement>(null);
+  const goalBtnRef = useRef<HTMLButtonElement>(null);
   // 锚定菜单进/离场动画状态机：关闭先播 pop-out，播完才卸载（防硬切）
   const moreMenu = useEnterLeave(showMore, 160);
   const planTipMenu = useEnterLeave(showPlanTip, 160);
+  const goalTipMenu = useEnterLeave(showGoalTip, 160);
   const titleMenu = useEnterLeave(showTitleMenu, 160);
   const termOverlay = useEnterLeave(showTerm, 220);
   const engineMenu = useEnterLeave(showEnginePicker, 160);
@@ -487,6 +505,7 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
   useBackIntercept(showExpandedInput, () => setShowExpandedInput(false), { modal: 'expanded-input' });
   useBackIntercept(showPlanTip, () => setShowPlanTip(false), { modal: 'plan-tip' });
+  useBackIntercept(showGoalTip, () => setShowGoalTip(false), { modal: 'goal-tip' });
   useBackIntercept(showTitleMenu, () => setShowTitleMenu(false), { modal: 'title-menu' });
   useBackIntercept(showTerm, () => setShowTerm(false), { modal: 'terminal' });
   useBackIntercept(showEnginePicker, () => setShowEnginePicker(false), { modal: 'engine-picker' });
@@ -758,6 +777,19 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       zIndex: 40,
     };
   };
+  // Goal 模式提示浮层定位：同 Plan，锚定 Goal 图标上方
+  const goalPopupStyle = (): CSSProperties => {
+    const r = goalBtnRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    const width = Math.min(270, window.innerWidth - 16);
+    return {
+      position: 'fixed',
+      bottom: window.innerHeight - r.top + 6,
+      left: Math.max(8, Math.min(r.left - 4, window.innerWidth - width - 8)),
+      width,
+      zIndex: 40,
+    };
+  };
   // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）
   const enginePopupStyle = (): CSSProperties => {
     const r = engineBtnRef.current?.getBoundingClientRect();
@@ -812,6 +844,9 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
   const [goalMode, setGoalMode] = useState(false);
   const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
   useEffect(() => setGoalMode(false), [sessionId]);
+  useEffect(() => {
+    if (!goalMode) setShowGoalTip(false);
+  }, [goalMode]);
 
   const togglePlanMode = useCallback(
     (active: boolean): void => {
@@ -1154,6 +1189,17 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
         if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') return false;
         const st = useRemoteStore.getState();
         if (st.connState !== 'ready') {
+          // 断线/重连退避中：踢掉退避等待立即建连（幂等）
+          client.ensureForegroundConnection();
+          await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
+          continue;
+        }
+        // ready 也可能是僵尸 socket（锁屏挂起后常见）：先短探活再拉尾窗，
+        // 避免请求在黑洞里耗满 20s；探死立即重建，下一轮等 ready 重试。
+        const alive = await client.probeAlive(2500);
+        if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') return false;
+        if (!alive) {
+          client.forceReconnect();
           await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
           continue;
         }
@@ -1430,6 +1476,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
       setAtBottom(false);
       return;
     }
+    const highlight = useRemoteStore.getState().searchHighlight;
+    if (highlight?.sessionId === sessionId && highlight?.messageId) {
+      stickToBottomRef.current = false;
+      userInterruptRef.current = true;
+      switchGuardRef.current = false;
+      setAtBottom(false);
+      return;
+    }
     // 无缓存 / 之前贴底 —— 贴底
     stickToBottomRef.current = true;
     setAtBottom(true);
@@ -1444,6 +1498,55 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasMessages, sessionId]);
+
+  // 搜索定位与高亮：点击搜索结果进入会话后，平滑居中滚动到目标消息并高亮闪烁
+  useEffect(() => {
+    if (!searchHighlight || searchHighlight.sessionId !== sessionId) return;
+    if (!searchHighlight.messageId) return;
+
+    const targetId = searchHighlight.messageId;
+    let attempts = 0;
+    const maxAttempts = 15;
+    let timer: number | undefined;
+
+    const tryLocate = (): void => {
+      const el = listRef.current;
+      if (!el) return;
+
+      const node = el.querySelector<HTMLElement>(
+        `[data-msg-id="${targetId}"], [data-item-key="${targetId}"], [data-message-ids~="${targetId}"]`,
+      );
+
+      if (node) {
+        stickToBottomRef.current = false;
+        userInterruptRef.current = true;
+        switchGuardRef.current = false;
+        setAtBottom(false);
+
+        node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        node.classList.add('search-flash');
+        window.setTimeout(() => node.classList.remove('search-flash'), 2000);
+
+        useRemoteStore.getState().setSearchHighlight(null);
+        return;
+      }
+
+      if (attempts < maxAttempts) {
+        attempts += 1;
+        if (hasOlderMessages(windowRef.current) && !loadingOlderRef.current) {
+          void loadOlder();
+        }
+        timer = window.setTimeout(tryLocate, 250);
+      } else {
+        useRemoteStore.getState().setSearchHighlight(null);
+      }
+    };
+
+    timer = window.setTimeout(tryLocate, 120);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [searchHighlight, sessionId, loadOlder]);
 
   // 用户手指落屏/滚轮 = 后续滚动是真实用户意图：立即解除 switchGuard，让
   // onScroll 正常判定离底。否则进长对话立刻上划会被守卫吞掉（stickToBottom
@@ -3034,7 +3137,13 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   const headId = renderItemHeadId(it);
                   const fresh = headId != null && prependFreshIds.has(headId);
                   return (
-                    <div key={key} data-item-key={key} className={fresh ? 'history-row-in' : undefined}>
+                    <div
+                      key={key}
+                      data-item-key={key}
+                      data-msg-id={headId ?? key}
+                      data-message-ids={renderItemMessageIds(it).join(' ')}
+                      className={fresh ? 'history-row-in' : undefined}
+                    >
                       {renderItemNode(it)}
                     </div>
                   );
@@ -3279,14 +3388,14 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
               >
                 <EngineIcon engine={session.engine} size={15.5} />
               </button>
-              {/* 权限/Plan/附件收进 ＋ 菜单（手机宽度有限） */}
+              {/* 权限/Plan/附件收进 ＋ 菜单（手机宽度有限）；菜单内有激活的模式（Plan/Goal）时金色提示 */}
               <button
                 ref={moreBtnRef}
                 onClick={() => setShowMore(true)}
                 aria-label="会话选项"
                 className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
                 style={{
-                  color: isPlan ? 'var(--accent)' : 'var(--ink-soft)',
+                  color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
                 }}
               >
                 ＋
@@ -3316,6 +3425,21 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                   }}
                 >
                   <ClipboardList size={14.5} />
+                </button>
+              )}
+              {/* Goal 模式同款：激活时浮出金色 Target 图标，点击弹 Tip 浮层可退出（与 Plan 互斥不会同现） */}
+              {goalMode && goalCapable && (
+                <button
+                  ref={goalBtnRef}
+                  type="button"
+                  onClick={() => setShowGoalTip((v) => !v)}
+                  aria-label={t('goalMode')}
+                  className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                  style={{
+                    color: 'var(--accent)',
+                  }}
+                >
+                  <Target size={14.5} />
                 </button>
               )}
               {/* 弹性空位：把模型/思考深度推到发送按钮左侧（同桌面 Composer） */}
@@ -3603,6 +3727,54 @@ export default function SessionPage({ sessionId }: { sessionId: string }): JSX.E
                 onClick={() => {
                   setShowPlanTip(false);
                   togglePlanMode(false);
+                }}
+                className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
+                style={{
+                  background: 'var(--bg-active)',
+                  color: 'var(--ink)',
+                }}
+              >
+                {t('exitPlanModeShort')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Goal 模式状态 Tip 浮层：与 Plan 同款纯净卡片，说明当前处于目标模式并提供退出按钮 */}
+      {goalTipMenu.mounted && (
+        <div
+          className={`fixed inset-0 z-30 ${goalTipMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+          style={goalTipMenu.leaving ? { pointerEvents: 'none' } : undefined}
+          onClick={() => setShowGoalTip(false)}
+        >
+          <div
+            style={{ ...goalPopupStyle(), background: 'var(--bg)', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
+            className={`rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <div
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+                  style={{ background: 'var(--accent)', color: '#fff' }}
+                >
+                  <Target size={13} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[12.5px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+                    {t('goalModeTipTitle')}
+                  </div>
+                  <div className="truncate text-[11px] leading-tight mt-0.5" style={{ color: 'var(--ink-soft)' }}>
+                    {t('goalModeTipDesc')}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGoalTip(false);
+                  setGoalMode(false);
                 }}
                 className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
                 style={{
@@ -4034,9 +4206,8 @@ function ExpandedInputSheet({
   const canSend = Boolean(value.trim() || sttActive || hasImages);
   return (
     <Sheet open={open} onClose={onClose} dock dismissable={false} cardClassName="h-[82vh]">
-      <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3">
-        {/* 顶部把手与标题栏 */}
-        <div className="mx-auto mb-2 h-1 w-9 rounded-full opacity-60" style={{ background: 'var(--line)' }} />
+      <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3.5">
+        {/* 顶部标题栏 */}
         <div className="mb-2.5 flex items-center justify-between">
           <span className="text-[14px] font-semibold text-[var(--ink)]">{t('longInputTitle')}</span>
           <button

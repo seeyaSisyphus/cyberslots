@@ -27,6 +27,9 @@ vi.mock('../rpc/client', async (importOriginal) => {
     call = vi.fn(impl);
     forceReconnect = vi.fn();
     pingOnce = vi.fn(() => Promise.resolve());
+    probeAlive = vi.fn(() => Promise.resolve(true));
+    waitReady = vi.fn(() => Promise.resolve(true));
+    ensureForegroundConnection = vi.fn();
     onEvent(): () => void { return () => undefined; }
     onState(): () => void { return () => undefined; }
     onRefresh(): () => void { return () => undefined; }
@@ -42,6 +45,8 @@ import { useI18nStore } from '../i18n';
 const callMock = vi.spyOn(client, 'call');
 const forceReconnectMock = vi.spyOn(client, 'forceReconnect');
 const pingOnceMock = vi.spyOn(client, 'pingOnce');
+const probeAliveMock = vi.spyOn(client, 'probeAlive');
+
 
 const now = 1_700_000_000_000;
 
@@ -133,5 +138,6 @@ describe('Header 右上角主动刷新与对账', () => {
 
     expect(callMock).toHaveBeenCalledWith('session.getMessagesTail', expect.objectContaining({ sessionId: 'sess-1' }), expect.any(Number));
     expect(pingOnceMock).toHaveBeenCalled();
+    expect(probeAliveMock).toHaveBeenCalled();
   });
 });
