@@ -187,12 +187,8 @@ function isWeekly(w: OmpQuotaWindow): boolean {
 function windowLabel(w: OmpQuotaWindow, t: (k: MsgKey) => string): string {
   if (isWeekly(w)) return t('quota7d');
   const lo = w.windowId.toLowerCase();
-  if (lo === '5h' || lo === '5hour') return t('quota5h');
-  if (lo === 'daily') {
-    // 重置倒计时在 5.5 小时内，实际即对应 Google Antigravity 的 5小时配额桶
-    if (w.resetsAt && w.resetsAt - Date.now() <= 5.5 * 3_600_000) return t('quota5h');
-    return t('quotaDaily');
-  }
+  // OMP 对接 Google Antigravity 的短期滚动窗（命名为 daily）统一恒定归一为 5小时
+  if (lo === '5h' || lo === '5hour' || lo === 'daily') return t('quota5h');
   return w.windowLabel || w.windowId;
 }
 

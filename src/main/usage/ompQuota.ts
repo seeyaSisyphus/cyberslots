@@ -102,7 +102,7 @@ function extractWindows(limits: Json[], now: number): OmpQuotaWindow[] {
     const amount = (typeof limit.amount === 'object' && limit.amount ? limit.amount : {}) as Json;
     const remainingFraction = typeof amount.remainingFraction === 'number' && Number.isFinite(amount.remainingFraction)
       ? amount.remainingFraction : undefined;
-    const resetsAt = typeof win.resetsAt === 'number' && win.resetsAt > now ? win.resetsAt : undefined;
+    const resetsAt = typeof win.resetsAt === 'number' && Number.isFinite(win.resetsAt) ? win.resetsAt : undefined;
 
     windows.push({
       family,

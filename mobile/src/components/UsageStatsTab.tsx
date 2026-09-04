@@ -14,6 +14,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
+import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
 const COLOR_INPUT = '#3b82f6';
@@ -428,9 +429,11 @@ export default function UsageStatsTab(): JSX.Element {
       </div>
 
       {!data && loading ? (
-        <div className="flex flex-col items-center gap-2 py-12">
-          <BrandSpinner size={32} />
-          <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+        <div className="flex flex-col items-center gap-3 py-16">
+          <div className="hero-in">
+            <BrandHero size={56} />
+          </div>
+          <span className="hero-in text-[12px]" style={{ color: 'var(--ink-faint)', animationDelay: '120ms' }}>
             {useI18nStore.getState().locale === 'zh' ? '正在加载用量统计…' : 'Loading usage statistics…'}
           </span>
         </div>
@@ -647,10 +650,9 @@ function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
   if (lo === 'weekly' || lo === '7d' || lo === '7day' || (w.resetsAt && w.resetsAt - Date.now() > 86_400_000)) {
     return lang === 'zh' ? '7天' : '7d';
   }
-  if (lo === '5h' || lo === '5hour' || (lo === 'daily' && w.resetsAt && w.resetsAt - Date.now() <= 5.5 * 3_600_000)) {
+  if (lo === '5h' || lo === '5hour' || lo === 'daily') {
     return lang === 'zh' ? '5小时' : '5h';
   }
-  if (lo === 'daily') return lang === 'zh' ? '每日' : 'Daily';
   return w.windowLabel || w.windowId;
 }
 
