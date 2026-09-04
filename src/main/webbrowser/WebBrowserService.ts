@@ -33,6 +33,7 @@ import { log } from '../log/logger';
 import { L } from '../i18n';
 import { applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
+import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
@@ -117,6 +118,9 @@ interface WebGroup {
    *  多 tab × popup 语义 V1.5 不碰（§4）：popup 只承载弹出时的活动 tab。 */
   popped: boolean;
   popup: BrowserWindow | null;
+  /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
+   *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
+  popupGuests: Set<BrowserWindow>;
 }
 
 const OFF = { x: 0, y: 0, width: 0, height: 0 };
@@ -320,6 +324,7 @@ export class WebBrowserService {
       dockRect: null, visible: false, narrowViewport: false,
       viewportPreset: this.cfg().viewportDefault,
       debugWatchWanted: false, popped: false, popup: null,
+      popupGuests: new Set(),
     };
     this.groups.set(sessionId, g);
     this.newTab(g, url);
@@ -701,37 +706,20 @@ export class WebBrowserService {
       this.pushState(g);
     });
 
-    // window.open / target=_blank 三分类（§8.1）：SSO 小窗放行 / 同源新 tab / 外部 → 系统浏览器
-    wc.setWindowOpenHandler(({ url, features }) => {
-      const target = normalizeNavUrl(url);
-      const looksSso = /auth|sso|login|oauth|saml|cas/i.test(url) && /width=\d{2,4},height=\d{2,4}/i.test(features);
-      if (looksSso) {
-        return {
-          action: 'allow' as const,
-          overrideBrowserWindowOptions: {
-            width: 520, height: 720, autoHideMenuBar: true,
-            // SSO 小窗同样是登录密码高发场景：挂同一个密码 preload（沙箱 + CJS 产物）
-            webPreferences: {
-              session: this.sessionFor(g.partition), sandbox: true, contextIsolation: true,
-              preload: join(import.meta.dirname, '../preload/webview.cjs'),
-            },
-          },
-        };
-      }
-      const classified = target ? classifyWebUrl(target, g.root, this.cfg().ownershipRules) : 'external';
-      if (target && sameOrigin(wc.getURL(), target)) {
-        // 同源 → 内置浏览器新 tab（§8.1 多 tab ready）；超限（tabLimit）回退当前 tab 导航
-        if (!this.newTab(g, target)) this.loadTabUrl(g, tab, target);
-        return { action: 'deny' as const };
-      }
-      if (classified === 'local') {
-        // 跨源的工程本地 URL（如另一 dev server 端口）：维持当前 tab 导航
-        if (target) this.loadTabUrl(g, tab, target);
-        return { action: 'deny' as const };
-      }
-      void shell.openExternal(url);
-      return { action: 'deny' as const };
+    // window.open / target=_blank（§8.1 扩展）：纯函数 windowOpenPolicy 出决策
+    // （真实 popup 客窗 / 新 tab / 当前 tab 导航 / 交系统），这里只执行副作用。
+    wc.setWindowOpenHandler((details) => {
+      const decision = decideWindowOpen({
+        url: details.url, features: details.features, disposition: details.disposition,
+        hasPostBody: details.postBody != null,
+        openerUrl: wc.getURL(), root: g.root, rules: this.cfg().ownershipRules,
+        tabFull: g.tabs.length >= (this.cfg().tabLimit || 8),
+        popupFull: g.popupGuests.size >= POPUP_LIMIT,
+      });
+      return this.executeWindowOpen(g, decision, tab);
     });
+    // 放行的真实 popup 客窗入组跟踪（关闭摘除、嵌套弹窗递归、组销毁统一收）。
+    wc.on('did-create-window', (win) => this.trackGuestPopup(g, win));
 
     // 键盘白名单（§8.2）：view 获焦时渲染层快捷键全失效，主进程 before-input-event 拦
     wc.on('before-input-event', (event, input) => {
@@ -747,6 +735,89 @@ export class WebBrowserService {
       if (mod && key === 'l') { event.preventDefault(); emit('addressbar'); return; }
       if (mod && !input.shift && key === 'f') { event.preventDefault(); emit('find'); return; }
       if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
+    });
+  }
+
+  /** popup 客窗窗口参数：同 partition session + 沙箱 preload（密码捕获同 SSO 旧分支），
+   *  尺寸按决策并 clamp 到最近显示器工作区。 */
+  private popupWindowOptions(g: WebGroup, d: Extract<WindowOpenDecision, { kind: 'allow-popup' }>): Electron.BrowserWindowConstructorOptions {
+    const wa = screen.getDisplayNearestPoint({ x: d.x ?? 0, y: d.y ?? 0 }).workArea;
+    const width = Math.min(d.width, wa.width);
+    const height = Math.min(d.height, wa.height);
+    const opts: Electron.BrowserWindowConstructorOptions = {
+      width, height,
+      autoHideMenuBar: true,
+      webPreferences: {
+        session: this.sessionFor(g.partition), sandbox: true, contextIsolation: true,
+        preload: join(import.meta.dirname, '../preload/webview.cjs'),
+      },
+    };
+    if (d.x !== undefined && d.y !== undefined) {
+      opts.x = Math.min(Math.max(d.x, wa.x), wa.x + wa.width - width);
+      opts.y = Math.min(Math.max(d.y, wa.y), wa.y + wa.height - height);
+    }
+    return opts;
+  }
+
+  /** windowOpenPolicy 决策的副作用执行（tab 的 handler 与客窗递归 handler 共用）。
+   *  navigate-current：tab 上下文走 loadTabUrl；客窗上下文降级为客窗就地导航。 */
+  private executeWindowOpen(g: WebGroup, d: WindowOpenDecision, tab?: WebTab, guestWin?: BrowserWindow): Electron.WindowOpenHandlerResponse {
+    const navCurrent = (target: string): void => {
+      if (tab) this.loadTabUrl(g, tab, target);
+      else if (guestWin && !guestWin.isDestroyed()) void guestWin.webContents.loadURL(target).catch(() => undefined);
+    };
+    switch (d.kind) {
+      case 'allow-popup':
+        log.info('web.pop', 'window.open → popup guest', { sessionId: g.sessionId, sso: d.sso, width: d.width, height: d.height });
+        return {
+          action: 'allow',
+          // opener（tab view）关闭/冻结销毁不连坐客窗；组销毁由 destroyGroup 统一收。
+          outlivesOpener: true,
+          overrideBrowserWindowOptions: this.popupWindowOptions(g, d),
+        };
+      case 'new-tab':
+        log.info('web.pop', 'window.open → new tab', { sessionId: g.sessionId, target: d.target });
+        // 决策已按 tabFull 分流，超限理论不可达；兜底回退当前上下文导航。
+        if (!this.newTab(g, d.target)) navCurrent(d.target);
+        return { action: 'deny' };
+      case 'navigate-current':
+        log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: d.target });
+        navCurrent(d.target);
+        return { action: 'deny' };
+      case 'open-external':
+        log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: d.url });
+        void shell.openExternal(d.url);
+        return { action: 'deny' };
+      default:
+        log.warn('web.pop', 'window.open denied', { sessionId: g.sessionId, reason: d.kind === 'deny' ? d.reason : 'unknown' });
+        return { action: 'deny' };
+    }
+  }
+
+  /** 真实 popup 客窗接管：入组计数、嵌套弹窗递归同一决策、关闭摘除、崩溃留痕。 */
+  private trackGuestPopup(g: WebGroup, win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
+    g.popupGuests.add(win);
+    const gwc = win.webContents;
+    log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size });
+    gwc.setWindowOpenHandler((details) => {
+      const decision = decideWindowOpen({
+        url: details.url, features: details.features, disposition: details.disposition,
+        hasPostBody: details.postBody != null,
+        openerUrl: gwc.getURL(), root: g.root, rules: this.cfg().ownershipRules,
+        tabFull: g.tabs.length >= (this.cfg().tabLimit || 8),
+        popupFull: g.popupGuests.size >= POPUP_LIMIT,
+      });
+      return this.executeWindowOpen(g, decision, undefined, win);
+    });
+    // 客窗再开客窗同样入组（did-create-window 挂在 opener 的 webContents 上）。
+    gwc.on('did-create-window', (child) => this.trackGuestPopup(g, child));
+    win.on('closed', () => {
+      g.popupGuests.delete(win);
+      log.info('web.pop', 'guest popup closed', { sessionId: g.sessionId, count: g.popupGuests.size });
+    });
+    gwc.on('render-process-gone', (_e, details) => {
+      log.warn('web.pop', 'guest popup render gone', { sessionId: g.sessionId, reason: details.reason });
     });
   }
 
@@ -810,6 +881,9 @@ export class WebBrowserService {
   private destroyGroup(g: WebGroup): void {
     // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
+    // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
+    for (const p of g.popupGuests) { try { if (!p.isDestroyed()) p.destroy(); } catch { /* noop */ } }
+    g.popupGuests.clear();
     for (const tab of g.tabs) this.destroyView(g, tab);
     g.tabs = [];
     this.groups.delete(g.sessionId);
@@ -2494,10 +2568,6 @@ export class WebBrowserService {
 
 function safeHost(url: string): string {
   try { return new URL(url).hostname; } catch { return ''; }
-}
-
-function sameOrigin(a: string, b: string): boolean {
-  try { return new URL(a).origin === new URL(b).origin; } catch { return false; }
 }
 
 /** 弹出位置屏幕外校验（§3.3）：与任一显示器 workArea 交集 ≥100×100 才算可见，否则 null（回默认摆放）。 */
