@@ -1072,21 +1072,24 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
   // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。把两个视图
   // 的展开状态提升到 ActivityGroup 级，active 边界切换不再吞掉用户选择。
   const [summaryOpen, setSummaryOpen] = useState(false);
-  const [thinkChoice, setThinkChoice] = useState<{ id: string; open: boolean } | null>(null);
+  const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
+  const setThinkOverride = (id: string, open: boolean): void => {
+    setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
+  };
 
   // 组从活动态收拢为摘要的那一刻，若用户正展开着某条已结束的思考，
   // 保持摘要打开，让正在阅读的正文连续可见。useLayoutEffect 与本次渲染
   // 同帧修正，避免先闪一帧折叠摘要再展开。
   const prevActive = useRef(active);
   useLayoutEffect(() => {
-    if (prevActive.current && !active && thinkChoice?.open) {
+    if (prevActive.current && !active && Object.values(thinkOverrides).some(Boolean)) {
       setSummaryOpen(true);
     }
     prevActive.current = active;
-  }, [active, thinkChoice]);
+  }, [active, thinkOverrides]);
 
   if (active) {
-    return <ActivityWindow group={group} thinkChoice={thinkChoice} onThinkChoice={setThinkChoice} />;
+    return <ActivityWindow group={group} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
   }
 
   // 已完成 → 单行摘要（桌面同款文案），点击展开完整历史。
@@ -1110,8 +1113,8 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
       entries={group.entries}
       open={summaryOpen}
       onOpenChange={setSummaryOpen}
-      thinkChoice={thinkChoice}
-      onThinkChoice={setThinkChoice}
+      thinkOverrides={thinkOverrides}
+      onThinkOverride={setThinkOverride}
     />
   );
 }
@@ -1120,12 +1123,12 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
  *  底部对齐；折叠态只 render 最后 N 条 → 底部行严格 = 最新条目）。 */
 function ActivityWindow({
   group,
-  thinkChoice,
-  onThinkChoice,
+  thinkOverrides,
+  onThinkOverride,
 }: {
   group: ToolGroupItem;
-  thinkChoice: { id: string; open: boolean } | null;
-  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
   const start = group.entries[0]?.createdAt ?? Date.now();
   const [now, setNow] = useState(() => Date.now());
@@ -1135,23 +1138,18 @@ function ActivityWindow({
   }, []);
   // 手机端默认全部折叠；用户点击才展开。选择由 ActivityGroup 持有，
   // 避免 active 边界切换卸载本组件时丢失。
-  const openThink = thinkChoice?.open ? thinkChoice.id : null;
-  const toggleThink = (id: string): void => {
-    if (thinkChoice?.id === id) {
-      onThinkChoice({ id, open: !thinkChoice.open });
-    } else {
-      onThinkChoice({ id, open: true });
-    }
-  };
+  const isThinkOpen = (id: string): boolean => thinkOverrides[id] === true;
+  const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
   const steps = group.entries.filter((e) => e.kind === 'tool_call').length;
   const tail = group.entries.slice(-8);
-  const openInTail = !!openThink && tail.some((e) => e.id === openThink);
+  const tailIds = new Set(tail.map((e) => e.id));
+  const openInTail = tail.some((e) => e.kind === 'thinking' && isThinkOpen(e.id));
   const windowRows = Math.min(tail.length, 3);
   const visibleTail = openInTail ? tail : tail.slice(-windowRows);
   const rows = visibleTail.length;
-  const revealed = openThink
-    ? group.entries.find((e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.id === openThink && e.kind === 'thinking')
-    : undefined;
+  const revealed = group.entries.filter(
+    (e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
+  );
 
   return (
     <div className="text-[13px]">
@@ -1180,7 +1178,7 @@ function ActivityWindow({
           {visibleTail.map((e) =>
             e.kind === 'thinking' ? (
               <div key={e.id}>
-                <ThinkRow msg={e} expanded={openThink === e.id} onToggle={() => toggleThink(e.id)} />
+                <ThinkRow msg={e} expanded={isThinkOpen(e.id)} onToggle={() => toggleThink(e.id)} />
               </div>
             ) : (
               <ToolRow key={e.id} msg={e} inWindow />
@@ -1189,7 +1187,9 @@ function ActivityWindow({
         </div>
       </div>
       {/* 兜底：被展开的思考行滚出尾部视窗时，正文渲染到视窗下方 */}
-      {revealed && !openInTail && <ThinkReveal text={revealed.text} streaming={revealed.streaming} />}
+      {revealed.map((r) => (
+        <ThinkReveal key={r.id} text={r.text} streaming={r.streaming} />
+      ))}
     </div>
   );
 }
@@ -1205,8 +1205,8 @@ function ToolSummary({
   entries,
   open,
   onOpenChange,
-  thinkChoice,
-  onThinkChoice,
+  thinkOverrides,
+  onThinkOverride,
 }: {
   gkind: 'explore' | 'shell';
   summary: string;
@@ -1214,8 +1214,8 @@ function ToolSummary({
   entries: ToolGroupItem['entries'];
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  thinkChoice: { id: string; open: boolean } | null;
-  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
   return (
     <div className="text-[13px]">
@@ -1240,8 +1240,8 @@ function ToolSummary({
               <ThinkingBlock
                 key={e.id}
                 msg={e}
-                expanded={thinkChoice?.id === e.id ? thinkChoice.open : false}
-                onExpandedChange={(next) => onThinkChoice({ id: e.id, open: next })}
+                expanded={thinkOverrides[e.id] === true}
+                onExpandedChange={(next) => onThinkOverride(e.id, next)}
               />
             ) : (
               <ToolStandalone key={e.id} msg={e} />

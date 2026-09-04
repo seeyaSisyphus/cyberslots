@@ -162,4 +162,23 @@ describe('thinking expand survives activity collapse', () => {
     expect(container.textContent).toContain('Explored 1 file');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
+
+  it('shows a user-expanded historical thought and the auto-opened streaming thought at the same time', async () => {
+    const oldThought = thinking('th1', 1, false, 'OLD REASONING BODY', 1100);
+    const doneTool = readTool('t1', 1, 'completed', 1000);
+    const runningTool = readTool('t2', 1, 'in_progress', 1200);
+    const streamingThought = thinking('th2', 1, true, 'NEW REASONING BODY', 2000);
+
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), doneTool, oldThought, runningTool, streamingThought]} />,
+    );
+
+    // 最新流式思考默认自动展开。
+    expect(container.textContent).toContain('NEW REASONING BODY');
+
+    // 点击历史已结束思考：两条正文应同时可见，而不是互相挤占。
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.textContent).toContain('OLD REASONING BODY');
+    expect(container.textContent).toContain('NEW REASONING BODY');
+  });
 });

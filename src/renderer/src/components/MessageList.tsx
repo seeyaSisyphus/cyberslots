@@ -363,28 +363,31 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
   );
 
-  // 活动窗 ↔ 完成摘要按 active 条件渲染会卸载/重挂载子树：用户在摘要里
-  // 手动展开的思考正文（ThinkingBlock 本地 userOpen）会在迟到的 thinking
-  // 流式开始→结束的往返切换中丢失。因此把两个视图的展开状态都提升到
-  // ToolGroup 级，active 边界切换不再吞掉用户手动展开。
+  // 活动窗 ↔ 完成摘要按 active 条件渲染会卸载/重挂载子树：用户手动展开的
+  // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。因此把两个
+  // 视图的展开状态都提升到 ToolGroup 级，active 边界切换不再吞掉用户展开。
+  // 用 Record 保存每条 thinking 的用户显式开合（默认态之外），天然支持
+  // 多条思考同时展开 —— 点开历史思考不会挤掉正在流式自动展开的思考。
   const [summaryOpen, setSummaryOpen] = useState(false);
-  const [thinkChoice, setThinkChoice] = useState<{ id: string; open: boolean } | null>(null);
+  const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
+  const setThinkOverride = (id: string, open: boolean): void => {
+    setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
+  };
 
-  // 组从活动态收拢为摘要的那一刻，若用户正展开着某条已结束的思考，
-  // 保持摘要打开，让正在阅读的正文连续可见，而不是随新 thinking 落幕
-  // 一起被自动折回单行摘要。useLayoutEffect 与本次渲染同帧修正，
-  // 避免先闪一帧折叠摘要再展开。
+  // 组从活动态收拢为摘要的那一刻，若用户正展开着任意一条思考，保持摘要
+  // 打开，让正在阅读的正文连续可见，而不是随新 thinking 落幕一起被自动折回
+  // 单行摘要。useLayoutEffect 与本次渲染同帧修正，避免先闪一帧折叠再展开。
   const prevActive = useRef(active);
   useLayoutEffect(() => {
-    if (prevActive.current && !active && thinkChoice?.open) {
+    if (prevActive.current && !active && Object.values(thinkOverrides).some(Boolean)) {
       setSummaryOpen(true);
     }
     prevActive.current = active;
-  }, [active, thinkChoice]);
+  }, [active, thinkOverrides]);
 
   // 进行中 → 活动窗（不可折叠；1~3 行渐进增高，3 行后恒定）。
   if (active) {
-    return <ActivityWindow gkind={gkind} entries={entries} thinkChoice={thinkChoice} onThinkChoice={setThinkChoice} />;
+    return <ActivityWindow gkind={gkind} entries={entries} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
   }
 
   // 已完成 → 单行摘要，点击展开完整历史。
@@ -409,8 +412,8 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
       gkind={gkind}
       open={summaryOpen}
       onOpenChange={setSummaryOpen}
-      thinkChoice={thinkChoice}
-      onThinkChoice={setThinkChoice}
+      thinkOverrides={thinkOverrides}
+      onThinkOverride={setThinkOverride}
     />
   );
 }
@@ -431,13 +434,13 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
 function ActivityWindow({
   gkind,
   entries,
-  thinkChoice,
-  onThinkChoice,
+  thinkOverrides,
+  onThinkOverride,
 }: {
   gkind: GroupKind;
   entries: GroupEntry[];
-  thinkChoice: { id: string; open: boolean } | null;
-  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
   const start = entries[0]?.createdAt ?? Date.now();
   const [now, setNow] = useState(() => Date.now());
@@ -447,33 +450,27 @@ function ActivityWindow({
   }, []);
   // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
   // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
-  // 桌面端默认：流式思考自动展开；用户点击可覆盖默认态；流式结束且无用户
-  // 操作时自动收起（与独立 ThinkingBlock 行为对齐）。用户选择由 ToolGroup
+  // 桌面端默认：流式思考自动展开；用户点击仅覆盖被点的那一条；流式结束且
+  // 无用户操作时自动收起（与独立 ThinkingBlock 行为对齐）。多条思考可同时
+  // 展开（历史手动展开 + 最新流式自动展开互不挤占）。展开状态由 ToolGroup
   // 持有，避免 active 边界切换卸载本组件时丢失。
   const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
-  const openThink = thinkChoice ? (thinkChoice.open ? thinkChoice.id : null) : autoOpenId;
-  const toggleThink = (id: string): void => {
-    if (thinkChoice && thinkChoice.id === id) {
-      onThinkChoice({ id, open: !thinkChoice.open });
-    } else if (openThink === id) {
-      // 当前是自动展开或已由用户展开，再次点击收起。
-      onThinkChoice({ id, open: false });
-    } else {
-      onThinkChoice({ id, open: true });
-    }
-  };
+  const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? (id === autoOpenId);
+  const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
   const steps = entries.filter((e) => e.kind === 'tool_call').length;
   const tail = entries.slice(-8);
-  const openInTail = !!openThink && tail.some((e) => e.id === openThink && e.kind === 'thinking');
+  const tailIds = new Set(tail.map((e) => e.id));
+  const openInTail = tail.some((e) => e.kind === 'thinking' && isThinkOpen(e.id));
   // 视窗行数封顶 3 行。折叠态 only render 最后 N 条 → 底部行严格 = 最新条目；
   // 展开态 render 全 tail（行数仍按 min(8,3) 用于高度 fallback，正式高度靠内容自决）。
   const windowRows = Math.min(tail.length, 3);
   const visibleTail = openInTail ? tail : tail.slice(-windowRows);
   const rows = visibleTail.length;
 
-  const revealed = openThink
-    ? (entries.find((e) => e.id === openThink && e.kind === 'thinking') as ThinkMsg | undefined)
-    : undefined;
+  // 被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。
+  const revealed = entries.filter(
+    (e): e is ThinkMsg => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
+  );
   return (
     <div className="text-ui">
       <div className="flex items-baseline gap-2" style={{ height: 22 }}>
@@ -504,17 +501,19 @@ function ActivityWindow({
             <div key={e.id}>
               <CompactRow
                 entry={e}
-                expanded={openThink === e.id}
+                expanded={isThinkOpen(e.id)}
                 onToggle={() => toggleThink(e.id)}
               />
               {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
-              {openThink === e.id && e.kind === 'thinking' && <ThinkingReveal text={e.text} streaming={e.streaming} />}
+              {isThinkOpen(e.id) && e.kind === 'thinking' && <ThinkingReveal text={e.text} streaming={e.streaming} />}
             </div>
           ))}
         </div>
       </div>
       {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
-      {revealed && !openInTail && <ThinkingReveal text={revealed.text} streaming={revealed.streaming} />}
+      {revealed.map((r) => (
+        <ThinkingReveal key={r.id} text={r.text} streaming={r.streaming} />
+      ))}
     </div>
   );
 }
@@ -640,8 +639,8 @@ function ToolSummary({
   gkind,
   open,
   onOpenChange,
-  thinkChoice,
-  onThinkChoice,
+  thinkOverrides,
+  onThinkOverride,
 }: {
   Icon: typeof Telescope;
   summary: string;
@@ -650,8 +649,8 @@ function ToolSummary({
   gkind: GroupKind;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  thinkChoice: { id: string; open: boolean } | null;
-  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
   return (
     <div className="text-ui">
@@ -677,8 +676,8 @@ function ToolSummary({
                 streaming={e.streaming}
                 createdAt={e.createdAt}
                 durationMs={e.durationMs}
-                expanded={thinkChoice?.id === e.id ? thinkChoice.open : false}
-                onExpandedChange={(next) => onThinkChoice({ id: e.id, open: next })}
+                expanded={thinkOverrides[e.id] === true}
+                onExpandedChange={(next) => onThinkOverride(e.id, next)}
               />
             ) : gkind === 'shell' ? (
               <ShellCard key={e.id} msg={e} />

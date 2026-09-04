@@ -138,4 +138,20 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(container.textContent).toContain('Explored 1 file');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
+
+  it('shows multiple user-expanded thoughts at the same time', async () => {
+    const oldThought = thinking('th1', false, 'OLD REASONING BODY', 1100);
+    const doneTool = readTool('t1', 'completed', 1000);
+    const runningTool = readTool('t2', 'in_progress', 1200);
+    const streamingThought = thinking('th2', true, 'NEW REASONING BODY', 2000);
+    const initial = group([doneTool, oldThought, runningTool, streamingThought]);
+
+    const { container } = await mount(<ActivityGroup group={initial} />);
+
+    // 手机端默认全折叠；先后展开历史思考和流式思考，两条正文应同时可见。
+    clickButtonWithText(container, 'Thought for 1s');
+    clickButtonWithText(container, 'Thinking');
+    expect(container.textContent).toContain('OLD REASONING BODY');
+    expect(container.textContent).toContain('NEW REASONING BODY');
+  });
 });
