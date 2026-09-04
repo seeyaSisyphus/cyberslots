@@ -105,6 +105,7 @@ export const zh = {
   fpFindRegexp: "使用正则表达式",
   fpFindPrevious: "上一个匹配",
   fpFindNext: "下一个匹配",
+  fpCopiedAll: "已复制全部 {n} 行",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -209,4 +210,5 @@ export const en: Record<keyof typeof zh, string> = {
   fpFindRegexp: "Use regular expression",
   fpFindPrevious: "Previous match",
   fpFindNext: "Next match",
+  fpCopiedAll: "Copied all {n} lines",
 };

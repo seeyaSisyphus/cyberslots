@@ -28,6 +28,7 @@ import { FileLabel } from '../changedFilePath';
 import { translate, useT, type MsgKey, type TParams } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
+import { anyOverlayOpen } from '../../shortcuts';
 import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
 import MdLink from '../MdLink';
 import { Tip } from '../Tip';
@@ -1328,6 +1329,34 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     });
   }, [findData.matches.length]);
 
+  /** 虚拟化大文件 Ctrl+A 直复制全文的完成提示（行数；null = 不显示）。 */
+  const [copiedAllLines, setCopiedAllLines] = useState<number | null>(null);
+
+  /** Ctrl+A 全选【文件内容】（而非整页 DOM）。编辑态转发给 CodeMirror（焦点不在编辑器时）；
+   *  md 渲染预览选渲染区，源码视图选区钳在代码列（行号列 select-none 天然排除）。
+   *  虚拟化大文件 DOM 只有可视窗口、做不出整文 DOM 选区 → 直接复制全文并给完成提示。 */
+  const selectAllContent = useCallback((): void => {
+    if (mode === 'edit') {
+      const view = editorViewRef.current;
+      if (!view) return;
+      view.focus();
+      view.dispatch({ selection: { anchor: 0, head: view.state.doc.length } });
+      return;
+    }
+    const zone = contentScrollRef.current?.querySelector<HTMLElement>(isMd && mode === 'preview' ? '.md-body' : '[data-pv-code]');
+    if (!zone) return;
+    if (zone.hasAttribute('data-pv-virtual')) {
+      const full = textRef.current ?? '';
+      window.getSelection()?.removeAllRanges();
+      void navigator.clipboard.writeText(full).then(() => {
+        setCopiedAllLines(countTextLines(full));
+        setTimeout(() => setCopiedAllLines(null), 1600);
+      });
+      return;
+    }
+    window.getSelection()?.selectAllChildren(zone);
+  }, [isMd, mode]);
+
   // 隐藏时收起浮层与文件内搜索：它们不能跟着挂载态泄漏到其他 tab；
   // 未保存草稿仍留在本组件状态中，切回后原样恢复。
   useEffect(() => {
@@ -1366,6 +1395,14 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         setFindFocusNonce((n) => n + 1);
         return;
       }
+      // Ctrl+A：全选【文件内容】，不再让浏览器默认把整个页面（侧栏/文件树/头部）都选上。
+      // 覆盖层（设置/定时任务等）打开时不抢键，让覆盖层保持原生全选。
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && key === 'a') {
+        if (text === null || binary || imageUrl || anyOverlayOpen()) return;
+        e.preventDefault();
+        selectAllContent();
+        return;
+      }
       if (!findOpen) return;
       if (e.key === 'F3') {
         e.preventDefault();
@@ -1377,7 +1414,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hidden, mode, isMd, text, binary, imageUrl, findOpen, goFind]);
+  }, [hidden, mode, isMd, text, binary, imageUrl, findOpen, goFind, selectAllContent]);
 
   // 当前命中滚动到视口中线（源码视图行高恒定 20px）。折叠态由 NumberedSource
   // 收到 activeFind.line 后自动展开该行所在折叠块。
@@ -1769,6 +1806,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       {/* 外层不滚动：给 DiffOverview 一个「视口等高」的定位锚（VS Code overview ruler
           语义——整文档按行号比例映射到可见高度）；内层才是唯一滚动容器。 */}
       <div className="relative min-h-0 flex-1">
+        {/* 虚拟化大文件 Ctrl+A 无整文 DOM 选区，直复制全文后的完成提示（1.6s 自消）。 */}
+        {copiedAllLines !== null && (
+          <div className="pointer-events-none absolute left-1/2 top-2 z-40 -translate-x-1/2 animate-[sel-pop_.14s_ease-out] rounded-full bg-ink px-3 py-1 text-[11px] text-bg shadow-lg">
+            {t('fpCopiedAll', { n: copiedAllLines })}
+          </div>
+        )}
         {findOpen && mode !== 'edit' && text !== null && !imageUrl && !binary && (
           <PreviewFindBar
             query={findQuery}
@@ -2546,6 +2589,10 @@ function NumberedSource({
       </div>
       <div
         ref={preRef}
+        // data-pv-code：FilePreview 的 Ctrl+A 全选定位代码列（排除行号列/胶囊按钮）；
+        // data-pv-virtual：虚拟化时 DOM 只有可视窗口，全选退化为「直复制全文 + 提示」。
+        data-pv-code=""
+        {...(virtual ? { 'data-pv-virtual': '' } : {})}
         className="hljs grow bg-transparent px-3 pb-2 pt-2"
         style={virtual ? { minWidth: `calc(${Math.max(maxLineCols, 1)}ch + 24px)` } : undefined}
       >

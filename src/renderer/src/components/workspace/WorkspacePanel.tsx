@@ -75,7 +75,7 @@ interface Props {
   changes: SessionChangeEntry[];
   changesLoading: boolean;
   changesNonce: number;
-  /** 接受/回退后触发变更清单重取（nonce+1，由 RightDock 持有）。 */
+  /** 接受/回退后触发变更清单重取（chatStore 刷新 nonce+1，useChangedFiles 全实例同步重取）。 */
   onRefreshChanges: () => void;
   /** 新开终端 tab（文件树右键「通过终端打开」）。 */
   onAddTerminal?: (cwd: string) => void;
@@ -293,11 +293,12 @@ export interface ChangedFilesResult {
 /** 变更清单来自主进程台账（ChangeTracker）：真实基线 diff + 可回退。
  *  编辑/写文件类工具「新增」与「终态」都会触发重取——AI 自己改完又回退时，
  *  工具卡先出现（in_progress）再完成（completed），仅按数量计算会漏掉后者，
- *  面板可能停留在回退前的旧清单。接受/回退后由 onRefresh 触发重取。
+ *  面板可能停留在回退前的旧清单。接受/回退后由 chatStore 刷新 nonce 触发重取，
+ *  所有实例（右侧面板 / Composer 变更栏）同步刷新。
  *  由 RightDock 调用（tab 栏徽标 + 本面板共用一份数据）。
  *  返回 { entries, loading }：首次拉取完成前 loading=true，面板可
  *  据此展示加载指示器而非误导性的"无文件变更"。 */
-export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesResult {
+export function useChangedFiles(sessionId: string): ChangedFilesResult {
   const editTick = useChatStore((s) => {
     let n = 0;
     for (const m of s.ui[sessionId]?.messages ?? []) {
@@ -341,6 +342,9 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
   const raceBuilderStatus = useChatStore((s) =>
     raceBuilderIds.map((id) => s.sessions.find((x) => x.id === id)?.status ?? '').join('|'),
   );
+  // 手动刷新 nonce（接受/回退由右侧面板触发）：提升到 chatStore，
+  // 本 hook 所有挂载实例（RightDock / Composer 变更栏）同步重取。
+  const refreshTick = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
   useEffect(() => {
     let alive = true;
     // 依赖变化时仅在无缓存时标记 loading（有缓存则静默刷新，不闪屏）。
@@ -361,7 +365,7 @@ export function useChangedFiles(sessionId: string, nonce: number): ChangedFilesR
       clearTimeout(timer);
       clearTimeout(settleTimer);
     };
-  }, [sessionId, editTick, settledFileToolTick, status, raceTick, raceBuilderStatus, nonce]);
+  }, [sessionId, editTick, settledFileToolTick, status, raceTick, raceBuilderStatus, refreshTick]);
   return { entries, loading };
 }
 
