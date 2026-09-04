@@ -25,6 +25,8 @@ dist-electron/
 build/
 release/
 *.tsbuildinfo
+# relay-server 移动端静态构建产物（scripts/deploy-*.mjs 生成）
+resources/relay-server/mobile/
 
 # ==== Runtime data (default %APPDATA%\CyberSlots; custom pointer via .data-path.json) ====
 
