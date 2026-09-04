@@ -142,18 +142,19 @@ export default function App(): JSX.Element {
         <div
           className={`flex items-center justify-between px-4 pb-4 pt-2 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
           style={{
-            background: 'color-mix(in srgb, var(--bg) 92%, transparent)',
-            backdropFilter: 'blur(16px)',
-            WebkitBackdropFilter: 'blur(16px)',
+            background: 'color-mix(in srgb, var(--bg) 85%, transparent)',
+            backdropFilter: 'blur(20px)',
+            WebkitBackdropFilter: 'blur(20px)',
+            boxShadow: '0 -4px 20px color-mix(in srgb, var(--ink) 3%, transparent)',
           }}
         >
           <button
             onClick={() => (location.hash = '#settings')}
-            className="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[12px] font-medium transition-all duration-150 active:scale-95"
+            className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition-all duration-150 active:scale-95"
             style={{
               color: 'var(--ink-soft)',
               background: 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
-              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--line) 30%, transparent)',
             }}
           >
             <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
