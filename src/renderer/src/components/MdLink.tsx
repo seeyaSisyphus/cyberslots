@@ -112,14 +112,50 @@ function isUnder(path: string, root: string): boolean {
  *   打开并滚到行号；工作区外绝对路径转资源管理器定位。
  */
 export default function MdLink({ href, children, sessionId }: { href?: string; children?: ReactNode; sessionId?: string }): JSX.Element {
-  const parsed = parseLocalFileHref(href ?? '');
+  const trimmed = (href ?? '').trim();
+  const decoded = safeDecode(trimmed);
+
+  // 网页链接：
+  // - Alt+点击：在右侧内置浏览器面板打开（对齐终端 TerminalLinkProvider 行为）
+  // - Ctrl+Shift+点击：在右侧内置浏览器打开并进入放大模式
+  // - 默认点击（含普通点击、Ctrl+点击）：保持 target=_blank 默认导航，由主进程 setWindowOpenHandler 拦截交系统默认浏览器
+  if (WEB_URL_RE.test(decoded)) {
+    const onWebClick = (e: MouseEvent<HTMLAnchorElement>): void => {
+      const store = useChatStore.getState();
+      const targetSessionId = sessionId || store.activeSessionId;
+      if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
+        if (targetSessionId) {
+          e.preventDefault();
+          store.webOpenInPanel(targetSessionId, href, true);
+          return;
+        }
+      }
+      if (e.altKey && !e.ctrlKey && !e.metaKey) {
+        if (targetSessionId) {
+          e.preventDefault();
+          store.webOpenInPanel(targetSessionId, href);
+          return;
+        }
+      }
+    };
+
+    return (
+      <Tip content={href}>
+        <a href={href} target="_blank" rel="noreferrer" onClick={onWebClick}>
+          {children}
+        </a>
+      </Tip>
+    );
+  }
+
+  const parsed = parseLocalFileHref(trimmed);
   if (parsed === null) {
     // 无法识别为文件的非 http 链接：原地拦下，绝不让相对 href 默认导航。
     return (
       <Tip content={href}>
-      <a href={href} onClick={(e: MouseEvent<HTMLAnchorElement>) => e.preventDefault()}>
-        {children}
-      </a>
+        <a href={href} onClick={(e: MouseEvent<HTMLAnchorElement>) => e.preventDefault()}>
+          {children}
+        </a>
       </Tip>
     );
   }
