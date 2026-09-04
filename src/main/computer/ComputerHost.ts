@@ -1,9 +1,12 @@
 /**
  * ComputerHost —— 托管 Windows 桌面侧车（DesktopSidecar.cs 编译产物）子进程。
  * 生命周期照 BrowserHost/OpencodeServerHost：懒启动单例（starting 去重）→
- * 首次运行用 .NET Framework 4.x 自带 csc.exe 把 resources/computer-sidecar/
- * DesktopSidecar.cs 编译到 userData/computer-sidecar/sidecar.exe（源文件
- * mtime+大小指纹未变且 exe 存在则跳过）→ spawn → 就绪探测 → stop() 树杀。
+ * 优先复用随包预编译的 sidecar.exe（scripts/build-sidecar.mjs 产物，
+ * sidecar.dist.json 记源码 sha1，匹配即拷贝免编译、全用户同哈希便于
+ * 杀软误报提交）→ 缺失/不匹配回退 .NET Framework 4.x 自带 csc.exe 把
+ * resources/computer-sidecar/DesktopSidecar.cs 运行时编译到
+ * userData/computer-sidecar/sidecar.exe（源文件 mtime+大小指纹未变且
+ * exe 存在则跳过）→ spawn → 就绪探测 → stop() 树杀。
  *
  * 协议：stdio JSON Lines（每行 {"id",method,params} → {"id",result|error}），
  * 请求带超时（get_tree 5s、其余动作 3s）；进程崩溃自动标记 error 并拒绝全部
@@ -11,7 +14,8 @@
  */
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -229,13 +233,38 @@ export class ComputerHost {
       }
     }
 
+    // 随包预编译 exe：源码 sha1 匹配则直接拷贝（免编译，且全用户同哈希，
+    // 杀软云信誉/误报白名单可跨用户积累）；不匹配回退下方运行时 csc 编译。
+    // 用内容哈希而非 mtime —— 安装器会刷新文件 mtime。
+    const distExe = join(this.sourceDir(), 'sidecar.exe');
+    const distStamp = join(this.sourceDir(), 'sidecar.dist.json');
+    if (existsSync(distExe) && existsSync(distStamp)) {
+      try {
+        const { sha1 } = JSON.parse(readFileSync(distStamp, 'utf8')) as { sha1?: string };
+        if (sha1 && sha1 === sha1File(src)) {
+          copyFileSync(distExe, exe);
+          writeFileSync(stampFile, JSON.stringify(current), 'utf8');
+          log.info(SCOPE, 'sidecar copied from bundled prebuilt', { exe });
+          return exe;
+        }
+      } catch {
+        /* 预编译副本不可用 → 回退编译 */
+      }
+    }
+
     const csc = locateCsc();
     const fwDir = dirname(csc);
     log.info(SCOPE, 'compiling sidecar', { csc, src });
+    // 清单/图标嵌入（存在才加，防旧资源目录缺文件编译失败）——
+    // 裸 PE 是杀软启发式误报的扣分项。参数与 scripts/build-sidecar.mjs 保持同步。
+    const manifest = join(this.sourceDir(), 'sidecar.manifest');
+    const icon = join(this.sourceDir(), '..', 'icon.ico');
     const args = [
       '/nologo',
       '/target:exe',
       '/optimize+',
+      ...(existsSync(manifest) ? [`/win32manifest:${manifest}`] : []),
+      ...(existsSync(icon) ? [`/win32icon:${icon}`] : []),
       `/out:${exe}`,
       `/r:${join(fwDir, 'WPF', 'UIAutomationClient.dll')}`,
       `/r:${join(fwDir, 'WPF', 'UIAutomationTypes.dll')}`,
@@ -258,6 +287,11 @@ export class ComputerHost {
     log.info(SCOPE, 'sidecar compiled', { exe });
     return exe;
   }
+}
+
+/** 文件内容 sha1（随包预编译指纹：安装器刷新 mtime，只能用内容哈希）。 */
+function sha1File(p: string): string {
+  return createHash('sha1').update(readFileSync(p)).digest('hex');
 }
 
 /** 定位 .NET Framework 4.x 自带 csc.exe（Framework64 优先，32 位回退）。 */

@@ -1,7 +1,10 @@
 // DesktopSidecar —— CyberSlots computer use 的 Windows 桌面侧车。
 //
-// 由主进程 ComputerHost 在首次使用时用 .NET Framework 4.x 自带 csc.exe 编译
-// （无 NuGet 依赖），编译产物落在 userData/computer-sidecar/sidecar.exe。
+// 打包期由 scripts/build-sidecar.mjs 预编译随包分发（带版本资源/清单/图标，
+// 全用户同哈希，便于杀软误报提交）；用户机上 ComputerHost 校验
+// sidecar.dist.json 源码指纹，匹配则直接拷贝，否则回退 .NET Framework 4.x
+// 自带 csc.exe 运行时编译（无 NuGet 依赖），产物落在
+// userData/computer-sidecar/sidecar.exe。
 //
 // 协议：stdio JSON Lines —— 每行一个 {"id",method,params} 请求，
 // 回一行 {"id",result} 或 {"id",error}。所有 UIA / Clipboard / 键鼠注入
@@ -87,6 +90,17 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 using System.Drawing;
 using System.Drawing.Imaging;
+
+// 程序集元数据：无版本资源/公司名的裸 PE 是杀软启发式误报的重要扣分项。
+// 保持纯 ASCII（旧版 csc 对无 BOM 源文件按 ANSI 解读字符串字面量）。
+// 版本号与 package.json 同步。
+[assembly: AssemblyTitle("CyberSlots Desktop Sidecar")]
+[assembly: AssemblyDescription("CyberSlots computer use desktop sidecar (UIA tree, input injection, screenshot), driven by the main process over stdio JSON lines.")]
+[assembly: AssemblyCompany("CyberSlots")]
+[assembly: AssemblyProduct("CyberSlots")]
+[assembly: AssemblyCopyright("Copyright (c) CyberSlots contributors")]
+[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyFileVersion("0.1.0.0")]
 
 internal static class DesktopSidecar
 {
