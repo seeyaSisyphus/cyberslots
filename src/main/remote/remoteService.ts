@@ -584,7 +584,10 @@ export class RemoteService {
     const ctx: RpcCtx = { connId, deviceId: conn.deviceId!, deviceName: conn.deviceName };
     try {
       const result = await this.rpc.handle(method, params, ctx);
-      this.respond(connId, id, result ?? {});
+      // null 是合法结果（如 session.undoPreview 无快照时返回 null），必须原样下发；
+      // 仅 undefined（void 方法）补空对象，保证响应帧始终带 result 字段。
+      // 历史 bug：result ?? {} 把 null 改成 {}，手机端 UndoSheet 读 preview.files.length 直接崩到错误边界。
+      this.respond(connId, id, result === undefined ? {} : result);
       log.info(SCOPE, 'rpc ok', { method, ms: Date.now() - started, conn: connId });
     } catch (err) {
       if (err instanceof RemoteError) {

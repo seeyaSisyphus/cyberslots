@@ -402,15 +402,21 @@ function VisionModelPicker({
     onChange(selected.includes(v) ? selected.filter((s) => s !== v) : [...selected, v]);
   };
 
+  // 空间不足时向上翻（下方 <240px 且上方更宽裕），高度按实际可用空间收敛，
+  // 防按钮靠近窗口底部时弹层顶出视口被截断。
   const popupStyle = (): CSSProperties => {
     const r = btnRef.current?.getBoundingClientRect();
     if (!r) return {};
     const width = 320;
+    const spaceBelow = window.innerHeight - r.bottom - 8;
+    const spaceAbove = r.top - 8;
+    const up = spaceBelow < 240 && spaceAbove > spaceBelow;
     return {
       position: 'fixed',
-      top: r.bottom + 4,
       left: Math.max(8, Math.min(r.left, window.innerWidth - width - 8)),
       width,
+      maxHeight: Math.min(380, window.innerHeight * 0.7, up ? spaceAbove : spaceBelow),
+      ...(up ? { bottom: window.innerHeight - r.top + 4 } : { top: r.bottom + 4 }),
     };
   };
 
@@ -433,7 +439,7 @@ function VisionModelPicker({
             <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div
               style={popupStyle()}
-              className={`z-40 flex max-h-[min(380px,70vh)] flex-col overflow-hidden rounded-xl border border-line bg-bg-input shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+              className={`z-40 flex flex-col overflow-hidden rounded-xl border border-line bg-bg-input shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
             >
               <div className="flex items-center gap-2 border-b border-line px-3 py-2">
                 <Search size={13} className="shrink-0 self-center text-ink-faint" />

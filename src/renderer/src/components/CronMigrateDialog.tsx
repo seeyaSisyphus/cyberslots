@@ -47,14 +47,14 @@ export default function CronMigrateDialog(): JSX.Element | null {
     <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/30" onClick={close}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-[420px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+        className="w-[420px] max-w-full rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
       >
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-2 text-sm font-semibold">
             <Copy size={15} />
             {t('cronMigrateTitle')}
           </span>
-          <button onClick={close} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+          <button onClick={close} className="rounded-full p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
         </div>
@@ -64,7 +64,7 @@ export default function CronMigrateDialog(): JSX.Element | null {
         <div className="mt-4 space-y-1.5">
           <button
             onClick={() => act('move')}
-            className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover"
+            className="flex w-full items-center gap-2 rounded-xl border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover"
           >
             <Move size={13} className="shrink-0 self-center text-accent" />
             <span className="min-w-0">
@@ -74,7 +74,7 @@ export default function CronMigrateDialog(): JSX.Element | null {
           </button>
           <button
             onClick={() => act('copy')}
-            className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover"
+            className="flex w-full items-center gap-2 rounded-xl border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover"
           >
             <Copy size={13} className="shrink-0 self-center text-ink-soft" />
             <span className="min-w-0">
@@ -88,7 +88,7 @@ export default function CronMigrateDialog(): JSX.Element | null {
           <button
             onClick={close}
             disabled={busy}
-            className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+            className="rounded-full border border-line px-3.5 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
           >
             {t('cronMigrateNone')}
           </button>

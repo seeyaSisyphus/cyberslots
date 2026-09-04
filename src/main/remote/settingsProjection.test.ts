@@ -78,3 +78,31 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(bare.task?.subagent).toBeUndefined();
   });
 });
+
+describe('toRemoteMessages 编辑类工具投影', () => {
+  it('edit 类调用携带 changeKind / additions / deletions / patch / diff', () => {
+    const msg = toolMsg({
+      toolKind: 'edit',
+      toolName: 'edit',
+      title: 'edit src/index.ts',
+      locations: ['src/index.ts'],
+      content: {
+        changeKind: 'modify',
+        additions: 10,
+        deletions: 2,
+        patch: '--- a/src/index.ts\n+++ b/src/index.ts\n@@ -1,2 +1,3 @@\n+line1\n-line2',
+        diff: { path: 'src/index.ts', oldText: 'line2', newText: 'line1' },
+        text: 'edited',
+      },
+    });
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.toolKind).toBe('edit');
+    expect(out.changeKind).toBe('modify');
+    expect(out.additions).toBe(10);
+    expect(out.deletions).toBe(2);
+    expect(out.patch).toContain('+line1');
+    expect(out.diff?.path).toBe('src/index.ts');
+    expect(out.locations).toEqual(['src/index.ts']);
+  });
+});

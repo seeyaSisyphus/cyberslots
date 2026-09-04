@@ -63,7 +63,7 @@ function probeCliVersion(key: 'codex' | 'kimi'): string | undefined {
   }
   try {
     const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
-    const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv();
+    const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv(undefined, spec.command);
     const res = spawnSync(spec.command, spec.args, {
       shell: spec.shell ?? false,
       windowsHide: true,
@@ -99,7 +99,7 @@ function probeCliVersionAsync(key: 'codex' | 'kimi'): Promise<string | undefined
     }
     try {
       const spec = key === 'codex' ? resolveCodexCli(['--version']) : resolveKimiCli(['--version']);
-      const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv();
+      const env = key === 'codex' ? codexSpawnEnv((spec as { managedRoot?: string }).managedRoot) : kimiSpawnEnv(undefined, spec.command);
       const res = await spawnProbe({ command: spec.command, args: spec.args, shell: spec.shell, env }, 10_000);
       // 输出形如 `codex-cli 0.48.0` / `kimi-code 0.30.1` — 抠第一个版本号。
       const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);

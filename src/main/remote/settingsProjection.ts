@@ -190,10 +190,11 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
         break;
       case 'tool_call': {
         // 展开明细投影（手机端 function-call 展开瀑布流，样式对齐桌面
-        // ToolLine/ShellCard）：输出正文尾截 4KB（shell 输出可达数百 KB，
-        // 手机只留尾部、截断加 … 前缀）；命中数/退出码原样；locations 供
-        // read 行对象位显示文件名（toolLabel 同桌面口径）。
+        // ToolLine/ShellCard/EditCard）：输出正文尾截 4KB（shell 输出可达数百 KB，
+        // 手机只留尾部、截断加 … 前缀）；patch 尾截 8KB；命中数/退出码原样；locations 供
+        // 对象位显示文件名（toolLabel 同桌面口径）；edit 卡片携带增删行与 diff 视图。
         const text = raw.content?.text;
+        const patch = raw.content?.patch;
         out.push({
           kind: 'tool_call',
           id: raw.id,
@@ -209,6 +210,11 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           exitCode: raw.content?.exitCode,
           locations: raw.locations,
           task: toRemoteTaskView(raw),
+          changeKind: raw.content?.changeKind,
+          additions: raw.content?.additions,
+          deletions: raw.content?.deletions,
+          patch: patch == null ? undefined : patch.length > 8192 ? `…${patch.slice(-8192)}` : patch,
+          diff: raw.content?.diff,
         });
         break;
       }

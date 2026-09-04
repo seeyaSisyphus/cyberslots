@@ -21,7 +21,7 @@ interface Props {
 export default function AtFileMenu({ query, items, active, loading, onActiveChange, onPick }: Props): JSX.Element {
   const t = useT();
   return (
-    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-2xl border border-line bg-bg-input shadow-lg">
+    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-[20px] border border-line/70 bg-bg-input shadow-lg">
       <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-[10.5px] text-ink-faint">
         <span className="font-mono text-accent">@{query || '*'}</span>
         <span className="min-w-0 flex-1 truncate">{t('atFilesHint')}</span>

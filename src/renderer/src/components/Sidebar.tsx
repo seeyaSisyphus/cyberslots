@@ -43,11 +43,9 @@ import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from 
 import { UsageQuickButton } from './UsageQuota';
 import { BrandMark, BrandSpinner } from './brand';
 import DotMenu from './DotMenu';
-import SearchPanel from './SearchPanel';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEdgeFade } from '../hooks/useEdgeFade';
-import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { rlog } from '../log/logger';
 import { Tip } from './Tip';
@@ -56,10 +54,6 @@ import { EdgeFade } from './FadeScroll';
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 /** 分组内默认可见的会话上限，超出后折叠并显示"展开更多"按钮。 */
 const GROUP_VISIBLE_LIMIT = 10;
-/** 搜索面板 ↔ 会话列表 入场/离场动画时长兜底（ms）— 实际以 CSS --motion-pane 为准，
- *  动效包覆盖 token 时 JS 卸载计时器保持同拍。 */
-const SWAP_MS = 200;
-
 
 /** 归档拦截：锁定对话、会话正在跑，或名下有进行中的赛马（被打断的不算）。
  *  非响应式取快照 — 批量归档与点击时兜底用；行内按钮的反应式
@@ -153,25 +147,6 @@ function ArchiveAllSummary({ result }: { result: ArchiveAllResult }): JSX.Elemen
   );
 }
 
-/** 搜索面板 ↔ 会话列表 交叉切换状态机：目标面板立即上屏（pane-in），离开的
- *  面板保留 SWAP_MS 播放收场动画（pane-out + pointer-events-none）后卸载，
- *  双向切换都能看到过渡。往返快速切换时旧计时被清、以最新方向收场。 */
-function usePaneSwap(showSearch: boolean): { panel: 'search' | 'nav'; leaving: 'search' | 'nav' | null } {
-  const [panel, setPanel] = useState<'search' | 'nav'>(showSearch ? 'search' : 'nav');
-  const [leaving, setLeaving] = useState<'search' | 'nav' | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
-  useEffect(() => {
-    const target: 'search' | 'nav' = showSearch ? 'search' : 'nav';
-    if (target === panel) return;
-    setLeaving(panel);
-    setPanel(target);
-    if (timer.current) clearTimeout(timer.current);
-    // 切换发生的那一刻读 CSS token：动效包变更后无需等本组件重渲染即可同拍。
-    timer.current = setTimeout(() => setLeaving(null), resolveMotionMs(MOTION_PANE, SWAP_MS));
-  }, [showSearch, panel]);
-  useEffect(() => () => void (timer.current && clearTimeout(timer.current)), []);
-  return { panel, leaving };
-}
 
 export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element {
   const t = useT();
@@ -185,7 +160,6 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const [wsDialog, setWsDialog] = useState<{ open: boolean; editing: WorkspaceInfo | null }>({ open: false, editing: null });
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const setSearchOpen = (v: boolean): void => useChatStore.setState({ sidebarSearchOpen: v });
-  const { panel, leaving } = usePaneSwap(searchOpen);
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
@@ -304,75 +278,60 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         </div>
       </div>
 
-      {/* 搜索面板 ↔ 会话列表 — absolute 叠层交叉切换：进入面板立即上屏（pane-in），
-          离开面板保留 SWAP_MS 播放收场动画（pane-out + pointer-events-none）后卸载，
-          双向切换都有过渡。 */}
+      {/* 会话列表导航 */}
       <div className="relative min-h-0 flex-1">
-        {(panel === 'nav' || leaving === 'nav') && (
-          <nav
-            ref={listFade.ref}
-            className={`absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2 ${
-              leaving === 'nav' ? 'pane-out pointer-events-none' : leaving !== null ? 'pane-in' : ''
-            }`}
-          >
-            {groups.pinned.length > 0 && (
-              <>
-                <GroupHeader label={t('pinnedChats')} collapsed={pinCollapsed} onToggle={() => setPinCollapsed(!pinCollapsed)} />
-                <CollapsibleGroup expanded={!pinCollapsed}>
-                  <ArrangedRows rows={arrange(groups.pinned, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
-                </CollapsibleGroup>
-              </>
-            )}
+        <nav
+          ref={listFade.ref}
+          className="absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2"
+        >
+          {groups.pinned.length > 0 && (
+            <>
+              <GroupHeader label={t('pinnedChats')} collapsed={pinCollapsed} onToggle={() => setPinCollapsed(!pinCollapsed)} />
+              <CollapsibleGroup expanded={!pinCollapsed}>
+                <ArrangedRows rows={arrange(groups.pinned, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
+              </CollapsibleGroup>
+            </>
+          )}
 
-            <GroupHeader label={t('workspaces')} addTitle={t('newWorkspace')} onAdd={() => setWsDialog({ open: true, editing: null })} collapsed={wsCollapsed} onToggle={() => setWsCollapsed(!wsCollapsed)} />
-            <CollapsibleGroup expanded={!wsCollapsed}>
-              {groups.workspaces.length === 0
-                ? <EmptyHint />
-                : groups.workspaces.map(({ workspace, sessions: list }) => (
-                  <WorkspaceGroup
-                    key={workspace.id}
-                    workspace={workspace}
-                    sessions={list}
-                    allSessions={sessions}
-                    activeSessionId={activeSessionId}
-                    onSelect={selectSession}
-                    onEdit={() => setWsDialog({ open: true, editing: workspace })}
-                    reveal={reveal}
-                  />
-                ))
-              }
-            </CollapsibleGroup>
+          <GroupHeader label={t('workspaces')} addTitle={t('newWorkspace')} onAdd={() => setWsDialog({ open: true, editing: null })} collapsed={wsCollapsed} onToggle={() => setWsCollapsed(!wsCollapsed)} />
+          <CollapsibleGroup expanded={!wsCollapsed}>
+            {groups.workspaces.length === 0
+              ? <EmptyHint />
+              : groups.workspaces.map(({ workspace, sessions: list }) => (
+                <WorkspaceGroup
+                  key={workspace.id}
+                  workspace={workspace}
+                  sessions={list}
+                  allSessions={sessions}
+                  activeSessionId={activeSessionId}
+                  onSelect={selectSession}
+                  onEdit={() => setWsDialog({ open: true, editing: workspace })}
+                  reveal={reveal}
+                />
+              ))
+            }
+          </CollapsibleGroup>
 
-            <GroupHeader label={t('projects')} addTitle={t('newProject')} onAddEngine={(engine) => void quickNewProject(engine)} collapsed={projCollapsed} onToggle={() => setProjCollapsed(!projCollapsed)} />
-            <CollapsibleGroup expanded={!projCollapsed}>
-              {groups.projects.length === 0
-                ? <EmptyHint />
-                : groups.projects.map(({ cwd, name, sessions: list }) => (
-                  <ProjectGroup key={cwd} cwd={cwd} name={name} sessions={list} allSessions={sessions} activeSessionId={activeSessionId} onSelect={selectSession} reveal={reveal} />
-                ))
-              }
-            </CollapsibleGroup>
+          <GroupHeader label={t('projects')} addTitle={t('newProject')} onAddEngine={(engine) => void quickNewProject(engine)} collapsed={projCollapsed} onToggle={() => setProjCollapsed(!projCollapsed)} />
+          <CollapsibleGroup expanded={!projCollapsed}>
+            {groups.projects.length === 0
+              ? <EmptyHint />
+              : groups.projects.map(({ cwd, name, sessions: list }) => (
+                <ProjectGroup key={cwd} cwd={cwd} name={name} sessions={list} allSessions={sessions} activeSessionId={activeSessionId} onSelect={selectSession} reveal={reveal} />
+              ))
+            }
+          </CollapsibleGroup>
 
-            <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
-            <CollapsibleGroup expanded={!chatCollapsed}>
-              {groups.chats.length === 0
-                ? <EmptyHint />
-                : <ArrangedRows rows={arrange(groups.chats, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
-              }
-            </CollapsibleGroup>
-          </nav>
-        )}
-        {(panel === 'search' || leaving === 'search') && (
-          <div
-            className={`absolute inset-0 flex flex-col overflow-hidden ${
-              leaving === 'search' ? 'pane-out pointer-events-none' : leaving !== null ? 'pane-in' : ''
-            }`}
-          >
-            <SearchPanel onClose={() => setSearchOpen(false)} />
-          </div>
-        )}
+          <GroupHeader label={t('chats')} addTitle={t('newChat')} onAddEngine={quickNewChat} collapsed={chatCollapsed} onToggle={() => setChatCollapsed(!chatCollapsed)} />
+          <CollapsibleGroup expanded={!chatCollapsed}>
+            {groups.chats.length === 0
+              ? <EmptyHint />
+              : <ArrangedRows rows={arrange(groups.chats, sessions)} activeSessionId={activeSessionId} onSelect={(id) => selectSession(id)} reveal={reveal} />
+            }
+          </CollapsibleGroup>
+        </nav>
         {/* 边缘渐隐遮罩：覆盖式渐变，不用 mask（保 ClearType）；深浅主题自动跟随。 */}
-        {(panel === 'nav' || leaving === 'nav') && <EdgeFade from="canvas" start={listFade.start} end={listFade.end} />}
+        <EdgeFade from="canvas" start={listFade.start} end={listFade.end} />
       </div>
 
       {/* 左下角功能入口区 — 靠留白分隔，不用分隔线 */}

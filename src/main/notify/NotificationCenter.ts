@@ -40,6 +40,7 @@ export class NotificationCenter {
   /** 远程控制旁路（docs/远程控制实施规格.md §4.6 #4）：push() 开头用最新
    *  items 回调一次，RemoteService 据此向手机推 notification.updated。 */
   private onChanged?: (items: NotificationCenterItem[]) => void;
+  private onNotifyListeners = new Set<(item: NotificationCenterItem) => void>();
 
   constructor(
     settings: SettingsStore,
@@ -51,6 +52,12 @@ export class NotificationCenter {
   /** 注册全量变更回调（RemoteService；undefined = 取消）。 */
   setOnChanged(cb: ((items: NotificationCenterItem[]) => void) | undefined): void {
     this.onChanged = cb;
+  }
+
+  /** 订阅单条新增通知事件（桌面萌宠等旁路消费）。返回取消订阅函数。 */
+  onNotification(cb: (item: NotificationCenterItem) => void): () => void {
+    this.onNotifyListeners.add(cb);
+    return () => this.onNotifyListeners.delete(cb);
   }
 
   /** 记录一条通知：落库 + 推送渲染层 + 失焦时弹品牌化悬浮窗。 */
@@ -72,6 +79,13 @@ export class NotificationCenter {
     this.persist();
     this.push();
     if (!item.focusedAtCreate) this.toast(item);
+    for (const listener of this.onNotifyListeners) {
+      try {
+        listener(item);
+      } catch (err) {
+        log.warn(SCOPE, 'onNotification listener error', undefined, err);
+      }
+    }
     log.info(SCOPE, 'recorded', { kind: info.kind, total: this.items.length, focused: item.focusedAtCreate });
   }
 

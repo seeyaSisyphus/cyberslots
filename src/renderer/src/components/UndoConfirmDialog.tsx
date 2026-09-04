@@ -140,7 +140,7 @@ export default function UndoConfirmDialog({
                     </span>
                   )}
                   <span className="font-mono text-[11px] text-ok">+{c.adds}</span>
-                  <span className="relative top-[0.2px] font-mono text-[11px] text-err">-{c.dels}</span>
+                  <span className="font-mono text-[11px] text-err">−{c.dels}</span>
                 </div>
               ))}
             </div>

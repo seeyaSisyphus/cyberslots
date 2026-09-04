@@ -130,6 +130,40 @@ describe('RemoteService 多归（multi-homing）', () => {
     svc.dispose();
   });
 
+  it('RPC 结果为 null 时原样下发（不改写为 {}）——session.undoPreview 无快照场景', async () => {
+    const svc = makeService();
+    const sent: unknown[] = [];
+    const conn: ConnStateLike = {
+      connId: 'r0:c1',
+      rawConnId: 'c1',
+      leg: { sendRaw: (f) => sent.push(f) },
+      authed: true,
+      deviceId: 'd1',
+      deviceName: 'Phone',
+      authFailures: 0,
+      lastSeenAt: Date.now(),
+      rate: { tokens: 90, lastAt: Date.now(), overLimitStreak: 0 },
+    };
+    (svc as unknown as { conns: Map<string, ConnStateLike> }).conns.set(conn.connId, conn);
+    // 2026-09-03 事故：result ?? {} 把 undoPreview 的 null 改成 {}，手机端
+    // UndoSheet 读 preview.files.length 崩到错误边界（"reading 'length'"）。
+    (svc as unknown as { rpc: { handle: (m: string) => Promise<unknown> } }).rpc = {
+      handle: async (m: string) => (m === 'session.undoPreview' ? null : undefined),
+    };
+    const handle = (svc as unknown as {
+      handleClientRpc: (connId: string, rpc: { jsonrpc: string; id: number; method: string; params?: Record<string, unknown> }) => Promise<void>;
+    }).handleClientRpc.bind(svc);
+
+    await handle('r0:c1', { jsonrpc: '2.0', id: 1, method: 'session.undoPreview' });
+    await handle('r0:c1', { jsonrpc: '2.0', id: 2, method: 'session.markRead' });
+    expect(sent).toHaveLength(2);
+    const nullFrame = sent[0] as { rpc: { id: number; result?: unknown } };
+    const voidFrame = sent[1] as { rpc: { id: number; result?: unknown } };
+    expect(nullFrame.rpc.result).toBeNull(); // null 保真：手机端据此走「无快照」分支
+    expect(voidFrame.rpc.result).toEqual({}); // undefined（void 方法）仍补空对象，帧形不变
+    svc.dispose();
+  });
+
   it('syncLegs 对账：地址列表增删对应腿；禁用全拆；凭据轮换全腿重建', () => {
     const svc = makeService(['wss://lan.example.com/ws']);
     svc.updateConfig();

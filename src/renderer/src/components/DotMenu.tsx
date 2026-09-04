@@ -129,7 +129,7 @@ export default function DotMenu({
             <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />
             {/* 宽度自适应最长项（min-w 保 44 下限，max-w 兜底防超长项）：
                 项文字 nowrap，避免「添加文件夹转为工作区…」这类长项换行。 */}
-            <div style={dropStyle()} className={`z-20 max-h-[70vh] w-max min-w-44 max-w-64 overflow-y-auto rounded-xl border border-line bg-bg-input py-1 shadow-lg ${
+            <div style={dropStyle()} className={`z-20 max-h-[70vh] w-max min-w-44 max-w-64 overflow-y-auto rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${
               leaving ? 'pop-out pointer-events-none' : 'pop-in'
             }`}>
               {items.map((item, idx) => {

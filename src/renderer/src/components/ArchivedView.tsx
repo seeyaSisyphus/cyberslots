@@ -162,7 +162,7 @@ export default function ArchivedView(): JSX.Element | null {
               列表区 flex-1 吸收剩余空间自行滚动。
               编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
           <div
-            className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+            className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
           >
             <div className="flex items-center justify-between px-5 pb-1 pt-4">
               <span className="flex items-center gap-2 text-sm font-semibold">
@@ -401,7 +401,7 @@ export default function ArchivedView(): JSX.Element | null {
         createPortal(
           <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
-              className={`w-[420px] overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+              className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
               <div className="flex items-start gap-3 px-5 pt-4">
                 <span className="mt-0.5 shrink-0 rounded-lg bg-err/15 p-1.5 text-err">
@@ -429,13 +429,13 @@ export default function ArchivedView(): JSX.Element | null {
                   <>
                     <button
                       onClick={() => setConfirmOpen(false)}
-                      className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      className="rounded-full px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                     >
                       {t('archivedCleanupCancel')}
                     </button>
                     <button
                       onClick={() => void runCleanup()}
-                      className="rounded-lg bg-err px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                      className="rounded-full bg-err px-3.5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
                       {t('archivedCleanupRetry', { n: matchCount })}
                     </button>
@@ -444,13 +444,13 @@ export default function ArchivedView(): JSX.Element | null {
                   <>
                     <button
                       onClick={() => setConfirmOpen(false)}
-                      className="rounded-lg px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      className="rounded-full px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                     >
                       {t('archivedCleanupCancel')}
                     </button>
                     <button
                       onClick={() => void runCleanup()}
-                      className="rounded-lg bg-err px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                      className="rounded-full bg-err px-3.5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
                       {t('archivedCleanupConfirmRun')}
                     </button>

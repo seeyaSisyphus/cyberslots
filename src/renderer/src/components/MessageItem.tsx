@@ -1859,7 +1859,9 @@ export function FileTypeIcon({ name, size = 13 }: { name: string; size?: number 
 }
 
 /** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating…"；
- *  完成后右侧 +N -N 行数变更 + A/M/D 徽章；失败显 Failed。
+ *  完成后右侧 +N −N 行数变更（引擎直给或主进程从 diff 补算）+ A/M/D 徽章
+ *  （仅引擎显式上报 changeKind 时展示字母——目前仅 opencode；未上报 invisible
+ *  占位保列对齐，绝不显示兜底伪 M）；失败显 Failed。
  *  行数优先用引擎给的 additions/deletions，缺省时从 patch/diff 片段推算。
  *  点击卡片就地展开「当次编辑」的 diff（与 +N −N 统计同口径）；无明细可看时
  *  （无 patch/diff/text）才回退为打开变更面板。work 会话完成态右侧另有 FileDiff
@@ -1884,13 +1886,26 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const [letter, letterTone] =
     c?.changeKind === 'add' ? ['A', 'text-ok'] : c?.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
   const clickable = canOpenPanel || hasDetail;
+  // 完成态但引擎既没给行数也没给 changeKind（omp/kimi/claude 的纯文本回执）：
+  // 卡面只余文件名，Tip 里诚实注明缺明细，避免「光秃秃」被误读为展示 bug。
+  const noChangeInfo =
+    msg.status === 'completed' && c?.changeKind == null && !(counts && (counts.adds > 0 || counts.dels > 0));
   return (
     <div
       className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : proposed ? 'border-warn/40' : 'border-line'
         }`}
     >
       <div className="flex items-stretch">
-      <Tip content={!hasDetail && canOpenPanel ? `${panelPath} — ${t('openFileInPanel')}` : fullPath} side="bottom">
+      <Tip
+        content={
+          !hasDetail && canOpenPanel
+            ? `${panelPath} — ${t('openFileInPanel')}`
+            : noChangeInfo
+              ? `${fullPath} — ${t('editNoChangeDetail')}`
+              : fullPath
+        }
+        side="bottom"
+      >
       <button
         onClick={() => {
           if (hasDetail) setOpen(!open);
@@ -1932,7 +1947,14 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
                 </span>
               </>
             ) : null}
-            <span className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${letterTone}`}>{letter}</span>
+            {/* 状态字母仅在引擎显式上报 changeKind 时展示（目前仅 opencode）；
+                未上报时用 invisible 占位保三槽列对齐，绝不显示兜底的伪 M。 */}
+            <span
+              className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${c?.changeKind ? letterTone : 'invisible'}`}
+              aria-hidden={c?.changeKind ? undefined : 'true'}
+            >
+              {letter}
+            </span>
           </span>
         )}
         {hasDetail &&

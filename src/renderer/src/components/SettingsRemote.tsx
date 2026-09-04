@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Bell, BellOff, RefreshCw } from 'lucide-react';
+import { Bell, BellOff, RefreshCw, X } from 'lucide-react';
 import QRCode from 'qrcode';
 
 import type { AppSettings } from '@shared/types';
@@ -46,6 +46,11 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   const [copied, setCopied] = useState(false);
   const [pushDevices, setPushDevices] = useState<RemotePushDeviceView[] | null>(null);
   const [pushLoading, setPushLoading] = useState(false);
+  // 额外中继地址草稿（多归）：输入过程不落盘，Enter/点按「添加」提交。
+  const [extraDraft, setExtraDraft] = useState('');
+  // 局域网中继：地址复制反馈 + 证书导出落盘路径回显。
+  const [lanCopied, setLanCopied] = useState(false);
+  const [lanCertSaved, setLanCertSaved] = useState<string | null>(null);
 
   useEffect(() => {
     // 先订阅再拉取：订阅前的状态变更不会漏（规格 4.9）。
@@ -99,6 +104,54 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         rlog.info('remote', 'relay url updated');
       })
       .catch((err) => rlog.error('remote', 'relay url update failed', undefined, err));
+  };
+
+  const extraDraftValid = /^wss?:\/\/[^\s]+$/i.test(extraDraft.trim());
+
+  const configureExtras = (extras: string[]): void => {
+    void window.cyberslots
+      .remoteConfigure({ enabled: status?.enabled ?? false, relayExtraUrls: extras })
+      .then((next) => {
+        setStatus(next);
+        rlog.info('remote', 'extra relays updated', { count: next.relayExtraUrls.length });
+      })
+      .catch((err) => rlog.error('remote', 'extra relays update failed', undefined, err));
+  };
+
+  const addExtraRelay = (): void => {
+    const url = extraDraft.trim();
+    if (!url || !extraDraftValid || !status) return;
+    if (url === status.relayUrl || status.relayExtraUrls.includes(url)) return;
+    configureExtras([...status.relayExtraUrls, url]);
+    setExtraDraft('');
+  };
+
+  const configureLanRelay = (v: boolean): void => {
+    void window.cyberslots
+      .remoteConfigure({ enabled: status?.enabled ?? false, lanRelayEnabled: v })
+      .then((next) => {
+        setStatus(next);
+        setLanCertSaved(null);
+        rlog.info('remote', 'lan relay toggled', { enabled: v });
+      })
+      .catch((err) => rlog.error('remote', 'lan relay toggle failed', undefined, err));
+  };
+
+  const copyLanAddr = async (): Promise<void> => {
+    const url = status?.lanRelay.url;
+    if (!url) return;
+    await navigator.clipboard.writeText(url).catch(() => undefined);
+    setLanCopied(true);
+    setTimeout(() => setLanCopied(false), 1500);
+  };
+
+  const exportLanCert = async (): Promise<void> => {
+    try {
+      const p = await window.cyberslots.remoteExportLanCert();
+      if (p) setLanCertSaved(p);
+    } catch (err) {
+      rlog.warn('remote', 'lan cert export failed', { error: err instanceof Error ? err.message : String(err) });
+    }
   };
 
   const commitDeviceTrust = (): void => {
@@ -244,8 +297,80 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           <div className="mt-1 text-[11px] text-ink-faint">{t('remoteRelayUrlHint')}</div>
           {(relayInvalid || isWs) && <div className="mt-1 text-[11px] text-warn">{t('remoteRelayUrlHint')}</div>}
           {status.lastError && <div className="mt-1 truncate text-[11px] text-err">{status.lastError}</div>}
+
+          {/* 额外中继地址（多归）：每条地址一腿，状态点来自 status.relays */}
+          <div className="mt-2.5 border-t border-line/60 pt-2.5">
+            <div className="text-[12px] text-ink-soft">{t('remoteExtraRelaysLabel')}</div>
+            <div className="mt-0.5 text-[11px] text-ink-faint">{t('remoteExtraRelaysHint')}</div>
+            {status.relayExtraUrls.length > 0 && (
+              <ul className="mt-1.5 space-y-1">
+                {status.relayExtraUrls.map((url) => {
+                  const leg = status.relays.find((l) => l.url === url);
+                  return (
+                    <li key={url} className="flex items-center gap-2">
+                      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${leg?.connected ? 'bg-ok' : 'bg-ink-faint'}`} />
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{url}</span>
+                      <button
+                        onClick={() => configureExtras(status.relayExtraUrls.filter((u) => u !== url))}
+                        className="shrink-0 rounded-md border border-line p-1 text-ink-soft transition hover:bg-bg-hover"
+                        aria-label="remove extra relay"
+                      >
+                        <X size={12} />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            <div className="mt-1.5 flex items-center gap-2">
+              <input
+                value={extraDraft}
+                onChange={(e) => setExtraDraft(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && addExtraRelay()}
+                placeholder="wss://relay-lan.example.com/ws"
+                className={`${INPUT_CLS} min-w-0 flex-1 font-mono text-[12px]`}
+                spellCheck={false}
+              />
+              <button onClick={addExtraRelay} disabled={!extraDraftValid} className={BTN_GHOST_CLS}>
+                {t('remoteExtraRelaysAdd')}
+              </button>
+            </div>
+          </div>
         </div>
 
+        {/* 局域网中继（内置本机腿）：wss 自签证书，手机安装一次证书后局域网直连 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-ui font-medium">{t('remoteLanRelayLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteLanRelayHint')}</div>
+            </div>
+            <Toggle checked={status.lanRelay.enabled} disabled={!status.enabled} onChange={(v) => configureLanRelay(v)} />
+          </div>
+          {status.lanRelay.enabled && (
+            <div className="mt-2.5 border-t border-line/60 pt-2.5">
+              <div className="flex items-center gap-2">
+                {status.lanRelay.running && status.lanRelay.url ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
+                ) : (
+                  <BrandSpinner size={12} />
+                )}
+                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{status.lanRelay.url ?? t('remoteLanRelayStarting')}</span>
+                {status.lanRelay.url && (
+                  <button onClick={() => void copyLanAddr()} className={BTN_GHOST_CLS}>
+                    {lanCopied ? t('remoteCopyOk') : t('remoteCopy')}
+                  </button>
+                )}
+                <button onClick={() => void exportLanCert()} className={BTN_GHOST_CLS}>
+                  {t('remoteLanRelayExportCert')}
+                </button>
+              </div>
+              {status.lanRelay.error && <div className="mt-1 text-[11px] text-err">{status.lanRelay.error}</div>}
+              {lanCertSaved && <div className="mt-1 text-[11px] text-ok">{t('remoteLanRelayExportDone').replace('{path}', lanCertSaved)}</div>}
+              <div className="mt-1.5 text-[11px] leading-relaxed text-ink-faint">{t('remoteLanRelayCertHint')}</div>
+            </div>
+          )}
+        </div>
 
         {/* 设备信任时长（小时） */}
         <div className="rounded-xl border border-line px-4 py-3">

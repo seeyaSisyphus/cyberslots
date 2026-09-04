@@ -55,7 +55,7 @@ import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
 import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
-import RaceStatusPill, { racesForComposer } from './race/RaceStatusPill';
+import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
 import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
@@ -984,11 +984,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             e.preventDefault();
             e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
           }}
-          className="relative rounded-2xl border border-line bg-bg-input shadow-sm"
+          className="relative rounded-[24px] border border-line/70 bg-bg-input shadow-sm"
         >
-            {/* 赛马状态浮层：绝对定位在输入卡上缘之外，不改变输入框位置 */}
-            <RaceStatusPill sessionId={sessionId} />
-
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发）*/}
           {atOpen && (
             <AtFileMenu
@@ -1098,7 +1095,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <Tip content={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}>
               <button
                 onClick={toggleGoalMode}
-                className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${!goalCapable
+                className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${!goalCapable
                   ? 'cursor-not-allowed text-ink-faint/50'
                   : goalMode || goalActive
                     ? 'bg-accent-soft font-medium text-accent'
@@ -1205,8 +1202,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
 // ------------------------------------------------------------ top rails
 
-/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 等待发送 → 待办 → Goal
- *  三者都无内容时整体不渲染，避免空卡片残边。 */
+/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 等待发送 → 待办 → 赛马 → 变更 → Goal
+ *  均无内容时整体不渲染，避免空卡片残边。 */
 function TopRails({
   sessionId,
   onEditGoal,
@@ -1226,15 +1223,17 @@ function TopRails({
     return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]) !== null;
   });
   // 与 ChangesBar 共用同一可见性判定（数据同右侧面板的 useChangedFiles，
-  // 编辑/回合结束自动重取；nonce 用 0 — 手动刷新由右侧面板持有）。
-  const { entries: changeEntries } = useChangedFiles(sessionId, 0);
+  // 编辑/回合结束自动重取；接受/回退的手动刷新走 chatStore nonce，全实例同步）。
+  const { entries: changeEntries } = useChangedFiles(sessionId);
   const changesDismissed = useChatStore((s) => s.dismissedChanges[sessionId]);
   const visibleChanges = resolveVisibleChanges(changeEntries, changesDismissed);
-  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges) return null;
+  const hasRace = useRaceStore((s) => !!activeComposerRace(Object.values(s.races), sessionId));
+  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace) return null;
   return (
-    <div className="mx-4 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+    <div className="mx-4 -mb-px overflow-hidden rounded-t-[20px] border border-b-0 border-line bg-bg-panel">
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} />
       <PlanWidget sessionId={sessionId} />
+      <RaceStatusPill sessionId={sessionId} />
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
@@ -1431,11 +1430,11 @@ function ModeSwitch({
   if (compact) {
     return (
       <Tip content={tooltip} side="bottom">
-        <div className="flex shrink-0 items-center rounded-lg border border-line bg-bg-panel p-0.5">
+        <div className="flex shrink-0 items-center rounded-full border border-line/70 bg-bg-panel p-0.5">
           <button
             onClick={onCycle}
             disabled={!planSupported}
-            className={`whitespace-nowrap rounded-md bg-bg px-2 py-0.5 text-[11px] font-medium text-ink shadow-sm ${
+            className={`whitespace-nowrap rounded-full bg-bg px-2.5 py-0.5 text-[11px] font-medium text-ink shadow-sm ${
               planSupported ? '' : 'cursor-not-allowed opacity-50'
             }`}
           >
@@ -1447,17 +1446,17 @@ function ModeSwitch({
   }
   return (
     <Tip content={tooltip} side="bottom">
-      <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5">
+      <div className="flex items-center gap-0.5 rounded-full border border-line/70 bg-bg-panel p-0.5">
         <button
           onClick={() => void setPlanMode(false)}
-          className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${!isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
+          className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] transition ${!isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
         >
           {t('modeAgent')}
         </button>
         <button
           onClick={() => void setPlanMode(true)}
           disabled={!planSupported}
-          className={`whitespace-nowrap rounded-md px-2 py-0.5 text-[11px] transition ${
+          className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] transition ${
             planSupported
               ? isPlan
                 ? 'bg-bg font-medium text-ink shadow-sm'
@@ -1504,7 +1503,7 @@ function EngineBadge({
         <button
           disabled={switching}
           onClick={() => setOpen(!open)}
-          className={`flex items-center rounded-lg px-2 py-1 text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover'}`}
+          className={`flex items-center rounded-full px-2.5 py-1 text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover'}`}
         >
           {switching ? <BrandSpinner size={14} /> : <EngineIcon engine={meta.engine} size={14} />}
         </button>
@@ -1585,7 +1584,7 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
       <Tip content={label(current)}>
         <button
           onClick={() => setOpen(!open)}
-          className="flex items-center whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          className="flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
           {/* 选中态只显示档位图标，完整文案进 Tip */}
           <CurrentIcon size={13} />
@@ -1674,7 +1673,7 @@ function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element {
       <button
         onClick={toggle}
         disabled={disabled}
-        className={`flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${disabled
+        className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${disabled
           ? 'cursor-not-allowed text-ink-faint opacity-50'
           : on ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
           }`}
@@ -1727,7 +1726,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
           onClick={() =>
             unfinished.length ? openRace(unfinished[0]!.id) : doneOnes.length ? setOpen(!open) : openSetup()
           }
-          className={`group flex items-center gap-1 rounded-lg px-2 py-1 text-ui transition ${tint}`}
+        className={`group flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${tint}`}
         >
           <RaceHorse size={15} className={plain ? 'opacity-70 transition group-hover:opacity-100' : ''} />
         </button>
@@ -1985,7 +1984,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
             if (!open) void maybeRefreshEngineConfigs();
             setOpen(!open);
           }}
-          className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          className="flex w-full min-w-0 items-center gap-1 rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
         {/* min-w-0 + truncate：宽度不够时模型名截断省略，不撑出输入框 */}
         <span className="min-w-0 truncate font-medium">
@@ -2298,7 +2297,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <button
             ref={btnRef}
             onClick={() => setOpen(!open)}
-            className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+            className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
             <span className={ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
             <ChevronDown size={11} />
@@ -2307,7 +2306,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
         {menuOpen && (
           <>
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
                 <span className={`text-ui font-medium ${ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}`} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
               </div>
@@ -2340,7 +2339,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <button
             ref={btnRef}
             onClick={() => setOpen(!open)}
-            className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+            className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
             <span className={cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
             <ChevronDown size={11} />
@@ -2349,7 +2348,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
         {menuOpen && (
           <>
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-            <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+            <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
                 <span className={`text-ui font-medium ${cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}`} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
               </div>
@@ -2390,7 +2389,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             if (!open) void maybeRefreshEngineConfigs();
             setOpen(!open);
           }}
-          className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
           <span className={!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
             {showFollowDefault ? t('effortFollowDefault') : label(effort)}
@@ -2401,7 +2400,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
       {menuOpen && (
         <>
           <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-          <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
+          <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
                 <span className={`text-ui font-medium ${!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}`} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
                   {showFollowDefault ? t('effortFollowDefault') : label(effort)}
@@ -2971,7 +2970,7 @@ function ExpandDialog({
 function IconBtn({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }): JSX.Element {
   return (
     <Tip content={title}>
-      <button onClick={onClick} className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+      <button onClick={onClick} className="flex items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
         {children}
       </button>
     </Tip>
@@ -3014,7 +3013,7 @@ function Dropdown({
       <div className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={overlayOnClose ?? onClose} />
       <div
         style={anchor ? anchorStyle() : undefined}
-        className={`z-40 min-w-40 rounded-xl border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
+        className={`z-40 min-w-40 rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
       >
         {children}
       </div>

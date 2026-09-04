@@ -163,8 +163,11 @@ export default function RightDock({
   };
 
   // 变更数据提升到此处：tab 徽标与内容面板共用一份（避免双拉取）。
-  const [changesNonce, setChangesNonce] = useState(0);
-  const { entries: changes, loading: changesLoading } = useChangedFiles(sessionId, changesNonce);
+  // 刷新 nonce 存 chatStore（changesRefreshTick）：接受/回退触发后
+  // 本实例与 Composer 变更栏的 useChangedFiles 同步重取；同时经 props
+  // 透传给 DiffView/FilePreview 作磁盘重读信号。
+  const changesNonce = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
+  const { entries: changes, loading: changesLoading } = useChangedFiles(sessionId);
   // tab 徽标只统计待接受文件；已接受文件保留在面板内展示，不再增加待办角标。
   const pendingChanges = changes.filter((c) => c.status !== 'accepted').length;
   // 验收闭环引导标记（§5.6：批注批次转待验收时 changes tab 出计数，不强制自动切 tab）。
@@ -450,7 +453,7 @@ export default function RightDock({
             changes={changes}
             changesLoading={changesLoading}
             changesNonce={changesNonce}
-            onRefreshChanges={() => setChangesNonce((n) => n + 1)}
+            onRefreshChanges={() => useChatStore.getState().refreshSessionChanges(sessionId)}
             onAddTerminal={onAddTerminal}
           />
         )}
