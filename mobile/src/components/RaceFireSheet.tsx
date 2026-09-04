@@ -13,6 +13,7 @@ import { useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { addImageFiles } from '../services/images';
+import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Sheet } from './Sheet';
@@ -42,9 +43,10 @@ const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
 };
 
 const ROLE_ORDER: RemoteRaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'];
+const ALL_ROLES: RemoteRaceRole[] = [...ROLE_ORDER, 'preJudge'];
 
 function roleDefaults(defaults: RemoteRaceDefaults, role: RemoteRaceRole): RemoteRaceRoleConfig {
-  const d = defaults.roles[role];
+  const d = role === 'preJudge' ? defaults.roles.preJudge ?? defaults.roles.judge : defaults.roles[role];
   return { engine: d?.engine ?? 'codex', modelId: d?.modelId ?? '', effort: d?.effort || '' };
 }
 
@@ -65,7 +67,7 @@ export default function RaceFireSheet({
 
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RemoteRaceRole, RemoteRaceRoleConfig>>(
-    () => Object.fromEntries(ROLE_ORDER.map((r) => [r, roleDefaults(FALLBACK_DEFAULTS, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>,
+      () => Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(FALLBACK_DEFAULTS, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>,
   );
   const [racerC, setRacerC] = useState(false);
   const [preJudgeMode, setPreJudgeMode] = useState<RemoteRacePreJudgeMode>('off');
@@ -77,6 +79,8 @@ export default function RaceFireSheet({
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
+  const [defaultsApplied, setDefaultsApplied] = useState(false);
+  const [loading, setLoading] = useState(true);
 
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -85,23 +89,38 @@ export default function RaceFireSheet({
     if (!open) return;
     const defaults = raceDefaults ?? FALLBACK_DEFAULTS;
     setPrompt('');
-    setRoles(Object.fromEntries(ROLE_ORDER.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
+    setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
     setRacerC(defaults.enableRacerC);
     setPreJudgeMode(defaults.defaultPreJudgeMode);
-    setDesignateStrategy(defaults.defaultDesignateStrategy ?? '');
+    setDesignateStrategy(defaults.defaultDesignateStrategy ?? 'adoptA');
     setDesignateComment('');
     setImages([]);
     setSending(false);
     setPicker(null);
     setStrategyOpen(false);
-    void refreshRaceDefaults();
-    void client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000).then(setEngines).catch(() => undefined);
-    void client
-      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
-      .then((cat) => setCatalog(cat ?? {}))
-      .catch(() => undefined);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setDefaultsApplied(!!raceDefaults);
+    setLoading(true);
+    // 等 defaults / 引擎列表 / 模型目录全部收口后再展示表单，避免选项闪动。
+    void Promise.allSettled([
+      refreshRaceDefaults(),
+      client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000).then(setEngines).catch(() => undefined),
+      client
+        .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
+        .then((cat) => setCatalog(cat ?? {}))
+        .catch(() => undefined),
+    ]).finally(() => setLoading(false));
   }, [open, sessionId]);
+
+  // race.defaults 异步到达后的补种：面板已打开且尚未应用过真实默认时才回填，
+  // 不会覆盖用户随后做的选择。
+  useEffect(() => {
+    if (!open || !raceDefaults || defaultsApplied) return;
+    setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(raceDefaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
+    setRacerC(raceDefaults.enableRacerC);
+    setPreJudgeMode(raceDefaults.defaultPreJudgeMode);
+    setDesignateStrategy(raceDefaults.defaultDesignateStrategy ?? 'adoptA');
+    setDefaultsApplied(true);
+  }, [open, raceDefaults, defaultsApplied]);
 
   // 目录到达后把空模型/思考深度物化为实际值（不再显示「引擎默认」）。
   useEffect(() => {
@@ -109,7 +128,7 @@ export default function RaceFireSheet({
     setRoles((prev) => {
       let changed = false;
       const next = { ...prev };
-      for (const role of ROLE_ORDER) {
+      for (const role of ALL_ROLES) {
         const cfg = next[role];
         const models = catalog[cfg.engine]?.models ?? [];
         if (!cfg.modelId && models[0]) {
@@ -209,12 +228,15 @@ export default function RaceFireSheet({
     }
     setSending(true);
     try {
-      const payloadRoles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>> = {};
-      for (const role of ROLE_ORDER) {
-        if (role === 'racerC' && !racerC) continue;
-        payloadRoles[role] = roles[role];
-      }
-      await fireRace({
+        const payloadRoles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>> = {};
+        for (const role of ROLE_ORDER) {
+          if (role === 'racerC' && !racerC) continue;
+          payloadRoles[role] = roles[role];
+        }
+        if (preJudgeMode === 'suggest' || preJudgeMode === 'auto') {
+          payloadRoles.preJudge = roles.preJudge;
+        }
+      const result = await fireRace({
         parentSessionId: sessionId,
         prompt: prompt.trim(),
         roles: payloadRoles,
@@ -225,6 +247,8 @@ export default function RaceFireSheet({
       });
       onClose();
       showToast(t('raceFireSuccess'));
+      // 发起成功直达赛马页（投影已就地入 store，页面立即可渲染）。
+      if (result) location.hash = `race/${result.raceId}`;
     } catch (err) {
       showToast(err instanceof Error ? err.message : t('raceFireError'));
     } finally {
@@ -232,14 +256,14 @@ export default function RaceFireSheet({
     }
   };
 
-  const visibleRoles = ROLE_ORDER.filter((r) => r !== 'racerC' || racerC);
+  const visibleRoles = [...ROLE_ORDER.filter((r) => r !== 'racerC' || racerC), ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? (['preJudge'] as RemoteRaceRole[]) : [])];
   const pickerRole = picker?.role;
   const pickerField = picker?.field;
 
   return (
     <>
       <Sheet open={open} onClose={sending ? () => undefined : onClose} dock dismissable={!sending && !picker && !strategyOpen} cardClassName="min-h-[45vh]">
-        <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+          <div className="flex items-center justify-between px-4 py-2.5">
           <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>🏇 {t('raceFireTitle')}</span>
           <button
             type="button"
@@ -253,7 +277,14 @@ export default function RaceFireSheet({
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
+          <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-3">
+            {loading && (
+              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2" style={{ background: 'var(--bg)' }}>
+                <BrandHero size={44} />
+                <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('loading')}</span>
+              </div>
+            )}
+
           <textarea
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -295,7 +326,9 @@ export default function RaceFireSheet({
                     <button
                       type="button"
                       onClick={() => {
-                        URL.revokeObjectURL(im.previewUrl);
+                        if (im.previewUrl.startsWith('blob:')) {
+                          try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
+                        }
                         setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
                       }}
                       className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
@@ -337,24 +370,26 @@ export default function RaceFireSheet({
                     >
                       {engineLabel(cfg.engine)}
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setPicker({ role, field: 'model' })}
-                      className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                      style={{ color: 'var(--ink-soft)' }}
-                    >
-                      {modelLabel(cfg)}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPicker({ role, field: 'effort' })}
-                      className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                      style={{ color: 'var(--ink-soft)' }}
-                    >
-                      {effortLabel(cfg)}
-                    </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setPicker({ role, field: 'model' })}
+                          className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
+                          style={{ color: 'var(--ink-soft)' }}
+                        >
+                          {modelLabel(cfg)}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPicker({ role, field: 'effort' })}
+                          className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
+                          style={{ color: 'var(--ink-soft)' }}
+                        >
+                          {effortLabel(cfg)}
+                        </button>
+                      </>
                     <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
-                  </div>
+                    </div>
                 );
               })}
             </div>
@@ -389,7 +424,7 @@ export default function RaceFireSheet({
                   style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
                 >
                   <span>{t('raceFireDesignateStrategy')}</span>
-                  <span>{designateStrategy || t('raceFireEngineDefault')}</span>
+                  <span>{adoptOptions.find((o) => o.value === designateStrategy)?.label ?? designateStrategy}</span>
                 </button>
                 <textarea
                   value={designateComment}
@@ -412,12 +447,12 @@ export default function RaceFireSheet({
         <div className="border-t px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
           <button
             type="button"
-            disabled={sending}
+              disabled={sending || loading}
             onClick={() => void submit()}
             className="flex h-9 w-full items-center justify-center rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-50"
             style={{ background: 'var(--accent)' }}
           >
-            {sending ? t('raceFireFiring') : t('raceFireSubmit')}
+            {loading ? t('loading') : sending ? t('raceFireFiring') : t('raceFireSubmit')}
           </button>
         </div>
       </Sheet>

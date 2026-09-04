@@ -163,6 +163,15 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
     awaitingFinalize: g.stage === 'judging' && !!g.finalPlan && !g.delivered,
     preJudgeReviewing:
       !!g.preJudgeMode && g.preJudgeMode !== 'off' && !g.preJudgeSettled && !g.preJudgeRecommendation && !g.adopt,
+    adoptStrategy: g.adopt?.strategy,
+    lastAnnotation: g.annotations.length ? g.annotations[g.annotations.length - 1] : undefined,
+    audit: g.audit ? { passed: g.audit.passed, issues: g.audit.issues, hasBody: !!g.audit.body } : undefined,
+    auditOverridden: g.auditOverridden || undefined,
+    stats: g.stats,
+    preJudgeRecommendation: g.preJudgeRecommendation
+      ? { strategy: g.preJudgeRecommendation.strategy, summary: g.preJudgeRecommendation.summary }
+      : undefined,
+    maxRepairRounds: g.maxRepairRounds,
     delivered: g.delivered,
     createdAt: g.createdAt,
     updatedAt: g.updatedAt,

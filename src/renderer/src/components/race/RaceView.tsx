@@ -28,7 +28,6 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
-import RacePitWall from './RacePitWall';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
@@ -167,10 +166,6 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       </div>
 
       <RaceCircuit stage={stage} repairRound={race.repairRound} viewing={shown} onPick={setViewStage} />
-
-        {/* 全员态势条：当前/回看阶段相关角色的 frosted chips（只读缩略）。
-            live=false 时（回看已结束环节）不显示运行脉冲，不抢后台执行语义。 */}
-        <RacePitWall race={race} stage={shown} live={!reviewing} onFocusRacer={racing && !reviewing ? setZoomRacer : undefined} />
 
         {reviewing && (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-line bg-bg-input px-3 py-2 text-[12px]">

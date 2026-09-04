@@ -1,0 +1,129 @@
+/**
+ * RaceAuditCard — 手机端审计卡（与桌面 RaceView.AuditCard 同语义）：
+ *  审计中等待 / 未通过（issues 摘要 + 查看报告 + 人工放行二段确认）/ 通过一行。
+ *  人工放行按钮窗口与桌面一致：audit 存在 && 未通过 && 未收官 && 未交付。
+ *  审计正文经 race.artifact kind='audit' 全屏查看（onViewArtifact）。
+ */
+
+import { useEffect, useState } from 'react';
+
+import { useT } from '../i18n';
+import { useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
+import type { RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
+
+export default function RaceAuditCard({
+  race,
+  onViewArtifact,
+}: {
+  race: RemoteRaceGroup;
+  onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
+}): JSX.Element | null {
+  const t = useT();
+  const overrideRaceAudit = useRemoteStore((s) => s.overrideRaceAudit);
+  const showToast = useRemoteStore((s) => s.showToast);
+  const [armed, setArmed] = useState(false);
+  const [sending, setSending] = useState(false);
+
+  // 二段确认武装态 3s 未确认自动复位（同桌面 EliminateButton 交互）。
+  useEffect(() => {
+    if (!armed) return;
+    const timer = window.setTimeout(() => setArmed(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [armed]);
+
+  const audit = race.audit;
+  const stage = race.stage;
+  if (stage !== 'auditing' && stage !== 'repairing' && !audit && !race.auditOverridden) return null;
+
+  const submitOverride = async (): Promise<void> => {
+    if (sending) return;
+    setSending(true);
+    const ok = await overrideRaceAudit(race.id);
+    setSending(false);
+    if (!ok) showToast(t('raceDecisionError'));
+  };
+
+  return (
+    <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+      <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+        <span>🛡</span> {t('raceStageAuditing')}
+        {stage === 'repairing' && (
+          <span className="text-[10.5px] font-normal" style={{ color: 'var(--warn)' }}>
+            {t('raceAuditRepairing', { n: race.repairRound, max: race.maxRepairRounds })}
+          </span>
+        )}
+        {audit?.hasBody && (
+          <button
+            type="button"
+            onClick={() => onViewArtifact('audit', t('raceAuditReport'))}
+            className="ml-auto rounded-lg px-1.5 py-0.5 text-[10.5px]"
+            style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+          >
+            {t('raceAuditViewReport')}
+          </button>
+        )}
+      </div>
+
+      {stage === 'auditing' && !audit ? (
+        <div className="mt-2 flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
+          <BrandSpinner size={13} /> {t('raceAuditRunning')}
+        </div>
+      ) : audit ? (
+        <>
+          <div className="mt-1.5 text-[12.5px] font-semibold" style={{ color: audit.passed ? 'var(--accent)' : 'var(--err)' }}>
+            {audit.passed ? t('racePageAuditPassed') : t('raceAuditFailedN', { n: audit.issues.length })}
+          </div>
+          {!audit.passed && audit.issues.length > 0 && (
+            <div className="mt-1.5 space-y-1">
+              {audit.issues.slice(0, 5).map((issue, i) => (
+                <div key={i} className="text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                  · {issue}
+                </div>
+              ))}
+              {audit.issues.length > 5 && audit.hasBody && (
+                <button
+                  type="button"
+                  onClick={() => onViewArtifact('audit', t('raceAuditReport'))}
+                  className="text-[11px]"
+                  style={{ color: 'var(--accent)' }}
+                >
+                  {t('raceAuditViewReport')} →
+                </button>
+              )}
+            </div>
+          )}
+          {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；二段确认防误触 */}
+          {!audit.passed && stage !== 'done' && !race.delivered && (
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => {
+                if (armed) {
+                  setArmed(false);
+                  void submitOverride();
+                } else {
+                  setArmed(true);
+                }
+              }}
+              className="mt-2 flex h-8 items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-semibold transition active:scale-[0.98] disabled:opacity-40"
+              style={
+                armed
+                  ? { background: 'var(--err)', color: '#fff' }
+                  : { border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }
+              }
+            >
+              {sending && <BrandSpinner size={12} color={armed ? '#fff' : undefined} />}
+              {armed ? t('raceAuditOverrideArmed') : t('raceAuditOverride')}
+            </button>
+          )}
+        </>
+      ) : null}
+      {race.auditOverridden && (
+        <div className="mt-1.5 text-[11.5px]" style={{ color: 'var(--warn)' }}>
+          {t('raceAuditOverriddenRow')}
+        </div>
+      )}
+    </div>
+  );
+}

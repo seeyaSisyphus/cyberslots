@@ -4,6 +4,7 @@
  * - 归属过滤/跳过 done/config/updatedAt 排序
  * - 色调与标题键优先级：role error > interrupted > decision/finalize > running
  * - 阶段角色集合与成员状态
+ * - mobileRaceHintForSession：首页会话卡的赛马状态提示（running/awaiting/null）
  */
 
 import { describe, expect, it } from 'vitest';
@@ -12,6 +13,7 @@ import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceStage } from '../rpc/pr
 import {
   activeMobileRace,
   mobileMemberStatus,
+  mobileRaceHintForSession,
   mobileRaceRolesForStage,
   mobileRaceTitleKey,
   mobileRaceTone,
@@ -41,6 +43,7 @@ function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
     awaitingDecision: false,
     awaitingFinalize: false,
     preJudgeReviewing: false,
+    maxRepairRounds: 3,
     createdAt: 1,
     updatedAt: 2,
     ...overrides,
@@ -101,5 +104,26 @@ describe('MobileRaceStatusPill · roles & member status', () => {
     expect(mobileMemberStatus(undefined, false)).toBe('waiting');
     expect(mobileMemberStatus({ active: true, finished: false, status: 'running' }, true)).toBe('running');
     expect(mobileMemberStatus({ active: true, finished: false, status: 'idle' }, true)).toBe('stopped');
+  });
+});
+
+describe('MobileRaceStatusPill · mobileRaceHintForSession（首页卡片状态）', () => {
+  it('宿主赛马进行中 → running；待决策/待定稿 → awaiting 优先', () => {
+    const race = makeRace({ parentSessionId: 'host' });
+    expect(mobileRaceHintForSession([race], 'host')).toBe('running');
+    expect(
+      mobileRaceHintForSession([race, makeRace({ id: 'r2', parentSessionId: 'host', stage: 'judging', awaitingDecision: true })], 'host'),
+    ).toBe('awaiting');
+    expect(
+      mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'judging', hasFinalPlan: true, awaitingFinalize: true })], 'host'),
+    ).toBe('awaiting');
+  });
+
+  it('done/config/interrupted/非宿主 → null；空列表安全', () => {
+    expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'done' })], 'host')).toBeNull();
+    expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', stage: 'config' as RemoteRaceStage })], 'host')).toBeNull();
+    expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'host', interrupted: true })], 'host')).toBeNull();
+    expect(mobileRaceHintForSession([makeRace({ parentSessionId: 'other' })], 'host')).toBeNull();
+    expect(mobileRaceHintForSession(undefined, 'host')).toBeNull();
   });
 });
