@@ -69,6 +69,7 @@ export const zh: MobileTranslations = {
   archivedDeleteToast: '已删除归档会话',
   archivedDeleteFailed: '删除失败，请重试',
   archivedReadOnly: '归档会话为只读，还原后即可继续对话',
+  archivedSearch: '搜索归档会话',
   lockedSwipe: '已锁定，无法归档',
   archive: '归档',
   delete: '删除',

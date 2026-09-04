@@ -1,10 +1,12 @@
 /** ArchivePage — 手机端已归档会话列表与管理。
  *  - 列表数据来自 session.listArchived（桌面只投影已归档普通会话）；
+ *  - 支持标题/正文全文搜索（session.search + 归档 sessionIds 范围）；
+ *  - 支持最近更新 / 最早更新 / 标题排序；
  *  - 点卡片进入归档只读查看（#session/:id?archive=1）；
  *  - 卡片上可直接「还原」回会话列表或「删除」彻底清除（二次确认）。 */
 
-import { useEffect, useState } from 'react';
-import { Archive, ArchiveRestore, RefreshCw, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Archive, ArchiveRestore, RefreshCw, Search, Trash2 } from 'lucide-react';
 
 import type { SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -12,9 +14,13 @@ import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { MobileSelect } from '../components/SelectSheet';
+import { SearchSheet } from '../components/SearchSheet';
 import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
 import { useI18nStore, useT } from '../i18n';
+
+type ArchiveSortKey = 'updatedAt' | 'updatedAtAsc' | 'title';
 
 function baseName(p: string): string {
   const norm = p.replace(/[\\/]+$/, '');
@@ -47,7 +53,7 @@ function ArchivedCard({
   const locale = useI18nStore((s) => s.locale);
   const zh = locale === 'zh';
   return (
-    <div className="rounded-[20px] p-3" style={{ background: 'var(--bg-panel)', border: '1px solid var(--line)' }}>
+    <div data-session-id={session.id} className="rounded-[20px] p-3" style={{ background: 'var(--bg-panel)', border: '1px solid var(--line)' }}>
       <button type="button" onClick={onOpen} className="flex w-full items-center gap-2.5 text-left active:opacity-70">
         <EngineIcon engine={session.engine} size={16} className="shrink-0 self-center text-ink-faint" />
         <span className="min-w-0 flex-1">
@@ -91,8 +97,8 @@ function ArchivedCard({
 
 export default function ArchivePage(): JSX.Element {
   const t = useT();
-  const archivedLoaded = useRemoteStore((s) => s.archivedLoaded);
-  const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
+  const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : []));
   const refreshArchivedSessions = useRemoteStore((s) => s.refreshArchivedSessions);
   const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
   const deleteArchivedSession = useRemoteStore((s) => s.deleteArchivedSession);
@@ -102,6 +108,15 @@ export default function ArchivePage(): JSX.Element {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<SessionSummary | null>(null);
 
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [sortKey, setSortKey] = useState<ArchiveSortKey>('updatedAt');
+
+  const sortedArchived = useMemo(() => {
+    const arr = [...archivedSessions];
+    if (sortKey === 'title') arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
+    else arr.sort((a, b) => (sortKey === 'updatedAtAsc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt));
+    return arr;
+  }, [archivedSessions, sortKey]);
   useEffect(() => {
     // 进入归档页即拉最新列表：覆盖 archive/unarchive 事件在断线窗口丢失的情况。
     if (connState === 'ready') void refreshArchivedSessions();
@@ -166,12 +181,34 @@ export default function ArchivePage(): JSX.Element {
         <span className="flex min-w-0 flex-1 items-center gap-2 text-[15px] font-semibold" style={{ color: 'var(--ink)' }}>
           <Archive size={16} className="shrink-0 self-center text-ink-faint" />
           <span className="min-w-0 truncate">{t('archivedTitle')}</span>
-          {archivedLoaded && archivedSessions.length > 0 && (
+          {archivedLoaded && sortedArchived.length > 0 && (
             <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
-              {archivedSessions.length}
+              {sortedArchived.length}
             </span>
           )}
         </span>
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            setSearchOpen(true);
+          }}
+          aria-label={t('archivedSearch')}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+        >
+          <Search size={15} />
+        </button>
+        <MobileSelect<ArchiveSortKey>
+          title={t('sortAndView')}
+          value={sortKey}
+          options={[
+            { value: 'updatedAt', label: t('sortRecent') },
+            { value: 'updatedAtAsc', label: t('sortOldest') },
+            { value: 'title', label: t('sortTitle') },
+          ]}
+          onChange={setSortKey}
+          variant="ghost"
+          className="w-[96px] shrink-0"
+        />
         <button
           onClick={() => void handleRefresh()}
           disabled={refreshing}
@@ -192,13 +229,13 @@ export default function ArchivePage(): JSX.Element {
             <BrandSpinner size={32} />
             <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
           </div>
-        ) : archivedSessions.length === 0 ? (
+        ) : sortedArchived.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
             <Archive size={28} className="opacity-60" />
             <span className="text-[13px]">{t('archivedEmpty')}</span>
           </div>
         ) : (
-          archivedSessions.map((s) => (
+          sortedArchived.map((s) => (
             <ArchivedCard
               key={s.id}
               session={s}
@@ -217,6 +254,22 @@ export default function ArchivePage(): JSX.Element {
         )}
       </div>
 
+
+      <SearchSheet
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        archivedOnly
+        onSelectSession={(id, msgId) => {
+          if (msgId) {
+            useRemoteStore.getState().setSearchHighlight({
+              sessionId: id,
+              messageId: msgId,
+              nonce: Date.now(),
+            });
+          }
+          location.hash = `#session/${id}?archive=1`;
+        }}
+      />
       <ConfirmDialog
         open={confirmTarget !== null}
         title={t('archivedDeleteConfirmTitle')}

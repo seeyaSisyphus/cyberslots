@@ -16,5 +16,6 @@
 - **实现**：新增 `src/renderer/src/components/SearchPanel.tsx`（含 `HighlightText` 高亮组件）；改动 `src/shared/ipc.ts`（IPC 常量 + 类型）、`src/main/engine/SessionManager.ts`（`search()` / `extractSearchText()`）、`src/main/ipc.ts`（handler）、`src/preload/index.ts`（桥接）、`src/renderer/src/store/chatStore.ts`（`searchHighlight` / `sidebarSearchOpen`）、`src/renderer/src/components/Sidebar.tsx`（搜索按钮 + 面板切换）、`src/renderer/src/components/ChatView.tsx`（跳转高亮 effect）、`src/renderer/src/App.tsx` / `shortcuts.ts`（Ctrl+F 快捷键）、`src/renderer/src/styles/index.css`（`search-flash` 动画）、`src/renderer/src/components/SettingsView.tsx`（Ctrl+F 快捷键列表条目）、`src/renderer/src/i18n.ts`（zh/en 搜索文案 + `shortcutSearch`）
 - **i18n**：`search` / `searchPlaceholder` / `searchNoResults` / `searchTitleMatch` / `searchContentMatch` / `shortcutSearch`（zh/en）
 - **验证**：`npm run typecheck`（node + web 双配置）通过
+- **跨端与归档范围限定（2026-09-04 补充）**：主进程 `SessionManager.search` 与远程 RPC `session.search` 扩展 `sessionIds?: string[]` 可选参数，手机端（`mobile/src/components/SearchSheet.tsx`）通过 `archivedOnly` 模式传入归档 sessionIds 集合，在服务端定向放行归档普通会话检索，详见 [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) 第 21 节。
 
 > [← 返回总览](../index.md)

@@ -459,4 +459,60 @@
 - `mobile/src/i18n/zh.ts` / `en.ts` / `types.ts`（补齐归档相关多语言文案）
 - `mobile/src/pages/ArchivePage.test.tsx` / `SessionPage.archived.test.tsx`（自动化测试套件）
 
+## 21. 手机端已归档会话全文检索与多维排序（2026-09-04）
+
+**问题与诉求**：
+1. 手机端已归档会话管理页（`#archive`）上线后，在归档会话数量较多时，缺乏搜索与排序能力，翻找特定历史结论与方案耗时费力；
+2. 移动端需要一套既能进行全文检索，又不会将普通活跃会话与已归档会话混杂在一起的轻量搜索通道；
+3. 需要与桌面端对齐的多维排序机制（最近更新、最早更新、标题 A-Z），便于快速按时间或标题查找与整理历史资产。
+
+**根因分析与判据**：
+1. **搜索作用域缺失**：桌面远程 RPC `session.search` 默认通过 `isRemoteVisible` 强过滤仅保留未归档普通活跃会话，已归档普通会话被一刀切拦截，移动端如果直接调用查不到任何归档数据；
+2. **移动端搜索抽屉缺少归档限定模式**：通用的 `SearchSheet` 此前固定绑定 `sessions` 活跃列表，未支持切换至 `archivedSessions` 数据源；
+3. **缺少排序状态机与选择器组件集成**：`ArchivePage` 此前写死按服务端返回顺序平铺，缺少多维排序交互；
+4. **黄金判据**：属「移动端已归档会话管理页只规划了基础列表与还原/删除操作、漏掉了全文检索与多维排序整理能力」的**功能设计遗漏与补齐**。
+
+**落地细节**：
+
+1. **服务端 RPC `session.search` 作用域限定与归档定向放行（`src/main/remote/rpcHandler.ts`）**：
+   - 入参扩展 `sessionIds?: string[]` 可选字段；
+   - 未传入时保持原逻辑：严格经过 `isRemoteVisible` 过滤，排除 archived/sidechat/race 会话；
+   - 传入时构造 `scope = new Set(ids.slice(0, 1000))`，仅扫描该范围内的会话，并允许属于该 scope 的已归档普通会话返回结果（仍排除 sidechat 与 race 角色会话）。
+2. **`SearchSheet` 全局搜索抽屉支持 `archivedOnly` 模式（`mobile/src/components/SearchSheet.tsx`）**：
+   - 属性新增 `archivedOnly?: boolean`；
+   - 启用时数据源（本地降级标题过滤、最近会话列表展示）自动切换至 `archivedSessions`；
+   - 在线搜索 RPC 调用时自动拼接 `archivedOnly ? { query: q, limit: 100, sessionIds: sessions.map((s) => s.id) } : { query: q, limit: 50 }`，确保搜索范围精确限定在手机端当前的归档会话子集，不挤占普通活跃会话命中名额；
+   - 增加 `EMPTY_ARR` 空数组引用守卫，彻底消除 `useSyncExternalStore` 在极端水合竞态下缺失数组可能引发的死循环。
+3. **正文命中消息级跳转与高亮引导（`mobile/src/pages/ArchivePage.tsx`）**：
+   - 归档页头部右上角新增搜索按钮（`<Search size={16} />`），唤起 `SearchSheet`；
+   - 点击正文命中项时，写入 `useRemoteStore.getState().setSearchHighlight({ sessionId, messageId, nonce: Date.now() })`，并导航至 `#session/:id?archive=1`；
+   - 归档只读会话页自动挂载 `searchHighlight` 监听，平滑滚动至目标消息并播放视线引导高亮。
+4. **移动端归档多维排序选择器（`mobile/src/pages/ArchivePage.tsx`）**：
+   - 引入通透毛玻璃抽屉选择器 `MobileSelect`；
+   - 提供 3 种排序模式：最近更新（`updatedAt`，默认）、最早更新（`updatedAtAsc`）、标题 A-Z（`title`，拼音与字母排序）；
+   - 基于 `useMemo` 驱动 `sortedArchived` 即时重排，保持流畅触觉反馈（`haptics.impact`）。
+5. **多语言词条补齐（`mobile/src/i18n/`）**：
+   - 补齐 `archivedSearch` 词条（中：`搜索归档会话`，英：`Search archived sessions`）。
+6. **研发规范沉淀**：
+   - 在 `AGENTS.md` 移动端无硬线/无生硬嵌套框一体化规范中沉淀第 41 条「已归档会话远程搜索白名单放行与归档专属作用域（强制）」。
+
+**验证**：
+
+- **单元测试**：
+  - `mobile/src/pages/ArchivePage.test.tsx`：验证归档多维排序即时重排交互，3/3 PASS；
+  - `mobile/src/components/SearchSheet.test.tsx`：验证 `archivedOnly` 模式切换至归档会话并携带 `sessionIds` 限定服务端检索，5/5 PASS；
+  - 相关测试 5 个文件 13 项用例全部通过（`npm test -- ArchivePage SearchSheet`）。
+- **类型检查与构建**：
+  - `npm run typecheck`（Node + Web 双配置 + hooks-guard 静态守卫）零错误通过；
+  - `npm run build`（桌面端）与 `npm run build --prefix mobile`（移动端 PWA）均顺利打包通过。
+
+**改动文件**：
+
+- `src/main/remote/rpcHandler.ts`（`session.search` 支持可选 `sessionIds` 范围并放行归档普通会话）
+- `mobile/src/components/SearchSheet.tsx`（新增 `archivedOnly` 模式、`sessionIds` 传参、`EMPTY_ARR` 竞态守卫）
+- `mobile/src/pages/ArchivePage.tsx`（头部搜索按钮、`MobileSelect` 排序切换、正文命中带 `searchHighlight` 跳转）
+- `mobile/src/i18n/types.ts` / `zh.ts` / `en.ts`（新增 `archivedSearch` 多语言词条）
+- `mobile/src/components/SearchSheet.test.tsx` / `mobile/src/pages/ArchivePage.test.tsx`（单测用例覆盖）
+- `AGENTS.md`（沉淀第 41 条规范）
+
 > [← 返回总览](../index.md)

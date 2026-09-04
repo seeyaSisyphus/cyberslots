@@ -70,6 +70,7 @@ export interface MobileTranslations {
   archivedDeleteToast: string;
   archivedDeleteFailed: string;
   archivedReadOnly: string;
+  archivedSearch: string;
   lockedSwipe: string;
   archive: string;
   delete: string;

@@ -1004,7 +1004,8 @@ export class RpcHandler {
       .map(toSessionSummary);
   }
 
-  /** session.search — 跨会话搜索。必须严格经过 isRemoteVisible 过滤，排除 archived/sidechat/race 会话。 */
+  /** session.search  跨会话搜索。默认仍严格经过 isRemoteVisible 过滤；
+   *  手机归档页传入 sessionIds 时只搜该范围，并放行其中的已归档普通会话。 */
   private sessionSearch(params: Record<string, unknown>): SearchHit[] {
     const query = str(params.query, 'query', 200).trim();
     if (!query) return [];
@@ -1013,11 +1014,20 @@ export class RpcHandler {
         ? Math.max(1, Math.min(100, Math.floor(params.limit)))
         : 50;
 
-    const hits = this.deps.sessions.search({ query, limit });
+    let scope: Set<string> | undefined;
+    if (params.sessionIds !== undefined) {
+      if (!Array.isArray(params.sessionIds)) throw new RemoteError(-32602, 'invalid_params: sessionIds');
+      const ids = params.sessionIds.filter((x): x is string => typeof x === 'string' && !!x);
+      scope = new Set(ids.slice(0, 1000));
+    }
+
+    const hits = this.deps.sessions.search(scope ? { query, limit, sessionIds: [...scope] } : { query, limit });
     const sessionMap = new Map(this.deps.sessions.list().map((s) => [s.id, s]));
     return hits.filter((h) => {
       const meta = sessionMap.get(h.sessionId);
-      return meta && isRemoteVisible(meta);
+      if (!meta || meta.sidechat || meta.raceId) return false;
+      if (scope) return scope.has(meta.id) && (isRemoteVisible(meta) || meta.archived);
+      return isRemoteVisible(meta);
     });
   }
 

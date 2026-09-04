@@ -31,6 +31,9 @@ import { BrandSpinner } from './BrandSpinner';
 
 const DEBOUNCE_MS = 160;
 
+/** 水合竞态兜底：数组字段缺失时返回稳定引用，避免 useSyncExternalStore 无限重渲染。 */
+const EMPTY_ARR: never[] = [];
+
 type FilterMode = 'all' | 'titles' | 'messages';
 
 interface AggregatedGroup {
@@ -53,13 +56,18 @@ export function SearchSheet({
   open,
   onClose,
   onSelectSession,
+  archivedOnly = false,
 }: {
   open: boolean;
   onClose: () => void;
   onSelectSession: (sessionId: string, messageId?: string) => void;
+  /** 归档页专用：搜索范围与本地降级/最近列表都使用已归档会话投影。 */
+  archivedOnly?: boolean;
 }) {
   const t = useT();
-  const sessions = useRemoteStore((s) => s.sessions);
+  const visibleSessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
+  const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
+  const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
 
   const [query, setQuery] = useState('');
@@ -105,7 +113,7 @@ export function SearchSheet({
         try {
           if (connState === 'ready') {
             // 在线状态：RPC 请求桌面端全量跨会话全文检索
-            const hits = await client.call<SearchHit[]>('session.search', { query: q, limit: 50 });
+            const hits = await client.call<SearchHit[]>('session.search', archivedOnly ? { query: q, limit: 100, sessionIds: sessions.map((s) => s.id) } : { query: q, limit: 50 });
             if (seq !== reqSeqRef.current) return;
             setRawHits(hits || []);
           } else {
@@ -128,7 +136,7 @@ export function SearchSheet({
         }
       }, DEBOUNCE_MS);
     },
-    [connState, sessions],
+    [connState, sessions, archivedOnly],
   );
 
   const handleInputChange = (val: string): void => {

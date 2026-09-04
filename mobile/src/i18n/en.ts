@@ -69,6 +69,7 @@ export const en: MobileTranslations = {
   archivedDeleteToast: 'Archived session deleted',
   archivedDeleteFailed: 'Delete failed — try again',
   archivedReadOnly: 'Archived sessions are read-only — restore to continue chatting',
+  archivedSearch: 'Search archived sessions',
   lockedSwipe: 'Locked — cannot archive',
   archive: 'Archive',
   delete: 'Delete',

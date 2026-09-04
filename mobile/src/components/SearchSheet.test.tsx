@@ -65,6 +65,7 @@ beforeEach(() => {
   useI18nStore.setState({ locale: 'zh' });
   useRemoteStore.setState({
     sessions: mockSessions,
+    archivedSessions: [],
     connState: 'ready',
   });
 
@@ -203,5 +204,29 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     // 此时两个会话都有消息命中，但标题匹配标签不显示
     expect(container.textContent).toContain('重构通知中心气泡');
     expect(container.textContent).not.toContain('标题匹配');
+  });
+
+  it('archivedOnly 模式使用归档会话并携带 sessionIds 限定搜索范围', async () => {
+    useRemoteStore.setState({ sessions: [], archivedSessions: mockSessions });
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} archivedOnly />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+
+    expect(client.call).toHaveBeenCalledWith('session.search', {
+      query: '搜索',
+      limit: 100,
+      sessionIds: ['s-mobile-1', 's-mobile-2'],
+    });
+    // 空输入态最近列表与结果卡片都来自归档投影。
+    expect(container.textContent).toContain('移动端搜索体验升级');
+    expect(container.textContent).toContain('重构通知中心气泡');
   });
 });

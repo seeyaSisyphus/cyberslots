@@ -87,4 +87,24 @@ describe('ArchivePage', () => {
     });
     expect(useRemoteStore.getState().deleteArchivedSession).toHaveBeenCalledWith('a-1');
   });
+
+  it('sorts archived sessions by the selected order', async () => {
+    const container = await mount();
+    const ids = () => [...container.querySelectorAll<HTMLElement>('[data-session-id]')].map((el) => el.dataset.sessionId);
+    expect(ids()).toEqual(['a-1', 'a-2']);
+
+    // 打开排序选择器并选择「最早更新」。
+    const sortTrigger = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('最近更新'));
+    expect(sortTrigger).toBeTruthy();
+    await act(async () => {
+      sortTrigger!.click();
+    });
+    const oldestOption = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent?.trim() === '最早更新');
+    expect(oldestOption).toBeTruthy();
+    await act(async () => {
+      oldestOption!.click();
+    });
+
+    expect(ids()).toEqual(['a-2', 'a-1']);
+  });
 });
