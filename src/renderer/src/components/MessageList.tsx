@@ -11,7 +11,7 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
@@ -363,8 +363,29 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
   );
 
+  // 活动窗 ↔ 完成摘要按 active 条件渲染会卸载/重挂载子树：用户在摘要里
+  // 手动展开的思考正文（ThinkingBlock 本地 userOpen）会在迟到的 thinking
+  // 流式开始→结束的往返切换中丢失。因此把两个视图的展开状态都提升到
+  // ToolGroup 级，active 边界切换不再吞掉用户手动展开。
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [thinkChoice, setThinkChoice] = useState<{ id: string; open: boolean } | null>(null);
+
+  // 组从活动态收拢为摘要的那一刻，若用户正展开着某条已结束的思考，
+  // 保持摘要打开，让正在阅读的正文连续可见，而不是随新 thinking 落幕
+  // 一起被自动折回单行摘要。useLayoutEffect 与本次渲染同帧修正，
+  // 避免先闪一帧折叠摘要再展开。
+  const prevActive = useRef(active);
+  useLayoutEffect(() => {
+    if (prevActive.current && !active && thinkChoice?.open) {
+      setSummaryOpen(true);
+    }
+    prevActive.current = active;
+  }, [active, thinkChoice]);
+
   // 进行中 → 活动窗（不可折叠；1~3 行渐进增高，3 行后恒定）。
-  if (active) return <ActivityWindow gkind={gkind} entries={entries} />;
+  if (active) {
+    return <ActivityWindow gkind={gkind} entries={entries} thinkChoice={thinkChoice} onThinkChoice={setThinkChoice} />;
+  }
 
   // 已完成 → 单行摘要，点击展开完整历史。
   const failed = tools.filter((m) => m.status === 'failed').length;
@@ -379,7 +400,19 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
     if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
     summary = `Explored ${parts.join(' · ')}`;
   }
-  return <ToolSummary Icon={gkind === 'shell' ? TerminalSquare : Telescope} summary={summary} failed={failed} entries={entries} gkind={gkind} />;
+  return (
+    <ToolSummary
+      Icon={gkind === 'shell' ? TerminalSquare : Telescope}
+      summary={summary}
+      failed={failed}
+      entries={entries}
+      gkind={gkind}
+      open={summaryOpen}
+      onOpenChange={setSummaryOpen}
+      thinkChoice={thinkChoice}
+      onThinkChoice={setThinkChoice}
+    />
+  );
 }
 
 /** 进行中的活动窗：状态行（品牌 spinner + `activity-text` 双层流光动词 + 步数·用时）
@@ -395,7 +428,17 @@ function ToolGroup({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[]
  *  一行 tool_call」。修法：折叠态 `.slice(-rows)`，bottom-aligned 后
  *  底部行 = `tail[tail.length-1]` = 真正最新；展开态（手风琴在尾部视窗内）
  *  回落到 render 全 tail + 解除定高，让内联正文落地。 */
-function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEntry[] }): JSX.Element {
+function ActivityWindow({
+  gkind,
+  entries,
+  thinkChoice,
+  onThinkChoice,
+}: {
+  gkind: GroupKind;
+  entries: GroupEntry[];
+  thinkChoice: { id: string; open: boolean } | null;
+  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+}): JSX.Element {
   const start = entries[0]?.createdAt ?? Date.now();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -405,18 +448,18 @@ function ActivityWindow({ gkind, entries }: { gkind: GroupKind; entries: GroupEn
   // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
   // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
   // 桌面端默认：流式思考自动展开；用户点击可覆盖默认态；流式结束且无用户
-  // 操作时自动收起（与独立 ThinkingBlock 行为对齐）。
-  const [userChoice, setUserChoice] = useState<{ id: string; open: boolean } | null>(null);
+  // 操作时自动收起（与独立 ThinkingBlock 行为对齐）。用户选择由 ToolGroup
+  // 持有，避免 active 边界切换卸载本组件时丢失。
   const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
-  const openThink = userChoice ? (userChoice.open ? userChoice.id : null) : autoOpenId;
+  const openThink = thinkChoice ? (thinkChoice.open ? thinkChoice.id : null) : autoOpenId;
   const toggleThink = (id: string): void => {
-    if (userChoice && userChoice.id === id) {
-      setUserChoice({ id, open: !userChoice.open });
+    if (thinkChoice && thinkChoice.id === id) {
+      onThinkChoice({ id, open: !thinkChoice.open });
     } else if (openThink === id) {
       // 当前是自动展开或已由用户展开，再次点击收起。
-      setUserChoice({ id, open: false });
+      onThinkChoice({ id, open: false });
     } else {
-      setUserChoice({ id, open: true });
+      onThinkChoice({ id, open: true });
     }
   };
   const steps = entries.filter((e) => e.kind === 'tool_call').length;
@@ -595,17 +638,24 @@ function ToolSummary({
   failed,
   entries,
   gkind,
+  open,
+  onOpenChange,
+  thinkChoice,
+  onThinkChoice,
 }: {
   Icon: typeof Telescope;
   summary: string;
   failed: number;
   entries: GroupEntry[];
   gkind: GroupKind;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  thinkChoice: { id: string; open: boolean } | null;
+  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
 }): JSX.Element {
-  const [open, setOpen] = useState(false);
   return (
     <div className="text-ui">
-      <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
+      <button onClick={() => onOpenChange(!open)} className="group flex items-center gap-2">
         <RowIconSlot>
           <Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
         </RowIconSlot>
@@ -627,6 +677,8 @@ function ToolSummary({
                 streaming={e.streaming}
                 createdAt={e.createdAt}
                 durationMs={e.durationMs}
+                expanded={thinkChoice?.id === e.id ? thinkChoice.open : false}
+                onExpandedChange={(next) => onThinkChoice({ id: e.id, open: next })}
               />
             ) : gkind === 'shell' ? (
               <ShellCard key={e.id} msg={e} />

@@ -1169,18 +1169,24 @@ export function ThinkingBlock({
   streaming,
   createdAt,
   durationMs,
+  expanded,
+  onExpandedChange,
 }: {
   text: string;
   streaming: boolean;
   createdAt: number;
   durationMs?: number;
+  /** 受控展开态（ToolSummary 用）：由父级跨 active 边界持有，避免子树卸载丢用户选择。 */
+  expanded?: boolean;
+  onExpandedChange?: (open: boolean) => void;
 }): JSX.Element {
+  const controlled = expanded !== undefined;
   // 用户点击覆盖默认态；流式结束时复位 null → 自动折叠。
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   useEffect(() => {
-    if (!streaming) setUserOpen(null);
-  }, [streaming]);
-  const open = userOpen ?? streaming;
+    if (!streaming && !controlled) setUserOpen(null);
+  }, [streaming, controlled]);
+  const open = controlled ? expanded : userOpen ?? streaming;
 
   // 流式中新增内容自动滚到底部（no-scrollbar 隐藏滚动条，仍可正常滚动）。
   // 顶部阴影模糊遮罩仅在内容超出可视高度且发生向上滚动（顶部确有被卷入的行）时启用，
@@ -1216,7 +1222,7 @@ export function ThinkingBlock({
 
   return (
     <div>
-      <button onClick={() => setUserOpen(!open)} className="group flex items-baseline gap-2 text-ui">
+      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="group flex items-baseline gap-2 text-ui">
         <RowIconSlot>
           <Brain size={13} className={`shrink-0 ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
         </RowIconSlot>

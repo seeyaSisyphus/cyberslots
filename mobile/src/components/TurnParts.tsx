@@ -9,7 +9,7 @@
  *  - TurnStats：复制结论/回答 + 信息卡 + ↑↓·t/s·用时统计。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { RemoteMessage } from '../rpc/protocol';
 import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
@@ -187,14 +187,24 @@ function Collapsible({ open, children }: { open: boolean; children: React.ReactN
  *  流光 + 秒表），用户点击才展开查看（opt-in，展开后流式自动贴底）；结束自动
  *  折叠成 "Thought for Ns"。与组内 ThinkRow 的点击展开行为全端一致。
  *  用户点击覆盖默认态，流式结束复位 null 触发自动折叠。 */
-export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'thinking' }> }): JSX.Element {
+export function ThinkingBlock({
+  msg,
+  expanded,
+  onExpandedChange,
+}: {
+  msg: Extract<RemoteMessage, { kind: 'thinking' }>;
+  /** 受控展开态（ToolSummary 用）：由父级跨 active 边界持有，避免子树卸载丢用户选择。 */
+  expanded?: boolean;
+  onExpandedChange?: (open: boolean) => void;
+}): JSX.Element {
   const { text, streaming, createdAt, durationMs } = msg;
+  const controlled = expanded !== undefined;
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   useEffect(() => {
-    if (!streaming) setUserOpen(null);
-  }, [streaming]);
+    if (!streaming && !controlled) setUserOpen(null);
+  }, [streaming, controlled]);
   // 默认一律折叠（含流式中）；用户点击展开/收起。
-  const open = userOpen ?? false;
+  const open = controlled ? expanded : userOpen ?? false;
 
   const bodyRef = useRef<HTMLDivElement>(null);
   const [hasScrolledTop, setHasScrolledTop] = useState(false);
@@ -221,7 +231,7 @@ export function ThinkingBlock({ msg }: { msg: Extract<RemoteMessage, { kind: 'th
 
   return (
     <div>
-      <button onClick={() => setUserOpen(!open)} className="flex items-center gap-2 py-0.5 text-left text-[13px]">
+      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="flex items-center gap-2 py-0.5 text-left text-[13px]">
         <RowIconSlot style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
           <Ic name="brain" size={13} />
         </RowIconSlot>
@@ -1058,7 +1068,26 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
   );
 
-  if (active) return <ActivityWindow group={group} />;
+  // 活动窗 ↔ 完成摘要按 active 条件渲染会卸载/重挂载子树：用户手动展开的
+  // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。把两个视图
+  // 的展开状态提升到 ActivityGroup 级，active 边界切换不再吞掉用户选择。
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [thinkChoice, setThinkChoice] = useState<{ id: string; open: boolean } | null>(null);
+
+  // 组从活动态收拢为摘要的那一刻，若用户正展开着某条已结束的思考，
+  // 保持摘要打开，让正在阅读的正文连续可见。useLayoutEffect 与本次渲染
+  // 同帧修正，避免先闪一帧折叠摘要再展开。
+  const prevActive = useRef(active);
+  useLayoutEffect(() => {
+    if (prevActive.current && !active && thinkChoice?.open) {
+      setSummaryOpen(true);
+    }
+    prevActive.current = active;
+  }, [active, thinkChoice]);
+
+  if (active) {
+    return <ActivityWindow group={group} thinkChoice={thinkChoice} onThinkChoice={setThinkChoice} />;
+  }
 
   // 已完成 → 单行摘要（桌面同款文案），点击展开完整历史。
   const failed = tools.filter((m) => m.status === 'failed').length;
@@ -1073,19 +1102,47 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
     if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
     summary = `Explored ${parts.join(' · ')}`;
   }
-  return <ToolSummary gkind={group.gkind} summary={summary} failed={failed} entries={group.entries} />;
+  return (
+    <ToolSummary
+      gkind={group.gkind}
+      summary={summary}
+      failed={failed}
+      entries={group.entries}
+      open={summaryOpen}
+      onOpenChange={setSummaryOpen}
+      thinkChoice={thinkChoice}
+      onThinkChoice={setThinkChoice}
+    />
+  );
 }
 
 /** 进行中活动窗：状态行 + 扫描线 + 渐隐历史视窗（1~3 行渐进、3 行封顶、
  *  底部对齐；折叠态只 render 最后 N 条 → 底部行严格 = 最新条目）。 */
-function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
+function ActivityWindow({
+  group,
+  thinkChoice,
+  onThinkChoice,
+}: {
+  group: ToolGroupItem;
+  thinkChoice: { id: string; open: boolean } | null;
+  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+}): JSX.Element {
   const start = group.entries[0]?.createdAt ?? Date.now();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
-  const [openThink, setOpenThink] = useState<string | null>(null);
+  // 手机端默认全部折叠；用户点击才展开。选择由 ActivityGroup 持有，
+  // 避免 active 边界切换卸载本组件时丢失。
+  const openThink = thinkChoice?.open ? thinkChoice.id : null;
+  const toggleThink = (id: string): void => {
+    if (thinkChoice?.id === id) {
+      onThinkChoice({ id, open: !thinkChoice.open });
+    } else {
+      onThinkChoice({ id, open: true });
+    }
+  };
   const steps = group.entries.filter((e) => e.kind === 'tool_call').length;
   const tail = group.entries.slice(-8);
   const openInTail = !!openThink && tail.some((e) => e.id === openThink);
@@ -1123,7 +1180,7 @@ function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
           {visibleTail.map((e) =>
             e.kind === 'thinking' ? (
               <div key={e.id}>
-                <ThinkRow msg={e} expanded={openThink === e.id} onToggle={() => setOpenThink((p) => (p === e.id ? null : e.id))} />
+                <ThinkRow msg={e} expanded={openThink === e.id} onToggle={() => toggleThink(e.id)} />
               </div>
             ) : (
               <ToolRow key={e.id} msg={e} inWindow />
@@ -1141,11 +1198,28 @@ function ActivityWindow({ group }: { group: ToolGroupItem }): JSX.Element {
  *  Thought 行用 ThinkingBlock、shell 用 ShellCard（输出查看）、其余用
  *  ToolLine（可展开输出）—— 桌面同构，不再共用窗口紧凑行。
  *  注意：摘要文本与折叠箭头紧挨排布，禁止给 summary span 加 flex-1 或 button 加 w-full，避免折叠箭头被推至屏幕右边缘。 */
-function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | 'shell'; summary: string; failed: number; entries: ToolGroupItem['entries'] }): JSX.Element {
-  const [open, setOpen] = useState(false);
+function ToolSummary({
+  gkind,
+  summary,
+  failed,
+  entries,
+  open,
+  onOpenChange,
+  thinkChoice,
+  onThinkChoice,
+}: {
+  gkind: 'explore' | 'shell';
+  summary: string;
+  failed: number;
+  entries: ToolGroupItem['entries'];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  thinkChoice: { id: string; open: boolean } | null;
+  onThinkChoice: (choice: { id: string; open: boolean } | null) => void;
+}): JSX.Element {
   return (
     <div className="text-[13px]">
-      <button onClick={() => setOpen(!open)} className="flex items-center gap-2 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
+      <button onClick={() => onOpenChange(!open)} className="flex items-center gap-2 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
         <RowIconSlot>
           <Ic name={gkind === 'shell' ? 'terminalSquare' : 'telescope'} size={13} />
         </RowIconSlot>
@@ -1162,7 +1236,16 @@ function ToolSummary({ gkind, summary, failed, entries }: { gkind: 'explore' | '
       <Collapsible open={open}>
           <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
           {entries.map((e) =>
-            e.kind === 'thinking' ? <ThinkingBlock key={e.id} msg={e} /> : <ToolStandalone key={e.id} msg={e} />,
+            e.kind === 'thinking' ? (
+              <ThinkingBlock
+                key={e.id}
+                msg={e}
+                expanded={thinkChoice?.id === e.id ? thinkChoice.open : false}
+                onExpandedChange={(next) => onThinkChoice({ id: e.id, open: next })}
+              />
+            ) : (
+              <ToolStandalone key={e.id} msg={e} />
+            ),
           )}
         </div>
       </Collapsible>
