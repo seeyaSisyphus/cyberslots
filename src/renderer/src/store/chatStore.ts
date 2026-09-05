@@ -4814,6 +4814,17 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
   const [next] = queue.splice(idx, 1);
   set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
   scheduleOutboxPersist(get);
+  // 手机端桥接信号：队列行随快照消失到气泡经历史落账之间有空窗（手机只剩
+  // Working…）。显式推送「派发消费」让手机端先补 pending 气泡——手动删除/编辑
+  // 出队不发此信号，手机端据此精确区分，不会为删除补出幽灵气泡。
+  try {
+    window.cyberslots.remoteQueueConsumed({
+      sessionId,
+      item: { id: next!.id, text: next!.text, imageCount: next!.attachments?.length, goal: next!.goal || undefined },
+    });
+  } catch {
+    /* 推送失败静默：空窗不补气泡，回显经 refetch 落账（旧行为） */
+  }
   setTimeout(() => {
     if (next!.goal) {
       void get().setGoalTo(sessionId, next!.text, next!.attachments);
@@ -5246,6 +5257,7 @@ export function foldMessage(
           usage: event.usage,
           durationMs: event.durationMs,
           apiDurationMs: event.apiDurationMs,
+          outputDurationMs: event.outputDurationMs,
           engine: stamp?.engine,
           modelId: stamp?.modelId,
           resolvedModel: event.resolvedModel,

@@ -47,7 +47,7 @@ import type {
   WorkspaceInfo,
 } from './types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
-import type { RemotePushDeviceView, RemoteQueuedItem, RemoteStatusView } from './remote';
+import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteStatusView } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
@@ -350,6 +350,10 @@ export const IPC = {
   /** renderer → main 队列快照推送（fire-and-forget）：chatStore 防抖广播全量
    *  投影，主进程转发手机（session.queued 事件）并维护 session.getQueued 镜像。 */
   remoteQueueSync: 'remote:queue-sync',
+  /** renderer → main 队列项派发消费通知（fire-and-forget）：dispatchNextQueued
+   *  消费队列项时发出，主进程转发手机（session.queueConsumed）供桥接 pending
+   *  气泡；手动删除/编辑出队不发，手机端据此精确区分。 */
+  remoteQueueConsumed: 'remote:queue-consumed',
   /** renderer → main 远程队列操作回执（invoke）：渲染层应用 remote.enqueue /
    *  steer / remove / move 指令后回执 opId，主进程据此落定 RPC 应答（ack =
    *  渲染层已应用，不是「已转发」）。 */
@@ -1292,6 +1296,9 @@ export interface CyberSlotsApi {
   /** 排队队列快照推送（fire-and-forget）：主进程转发手机 session.queued 并
    *  维护 session.getQueued 镜像；失败静默（下一轮队列变更会再推）。 */
   remoteQueueSync(entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>): void;
+  /** 队列项派发消费通知（fire-and-forget）：主进程转发手机 session.queueConsumed，
+   *  供手机端把消失的队列行桥接成消息流 pending 气泡；失败静默。 */
+  remoteQueueConsumed(entry: { sessionId: string; item: RemoteQueueConsumedItem }): void;
   /** 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后回执 opId。 */
   remoteQueueOpAck(opId: string, ok: boolean): Promise<void>;
   /** Absolute path of a dropped File (drag-and-drop attachments). */

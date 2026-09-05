@@ -11,7 +11,7 @@ import { writeFileSync } from 'node:fs';
 
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 
-import { sanitizeDeviceTrustHours, type RemotePushDeviceView, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
+import { sanitizeDeviceTrustHours, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
 import type { RemoteConfigureRequest, RemotePairingResult } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { RemoteSettings } from '@shared/types';
@@ -163,5 +163,10 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
   // 渲染层队列快照推送（send/on 无应答）：转发手机 session.queued + 维护镜像。
   ipcMain.on(IPC.remoteQueueSync, (_e, entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>) => {
     service.handleQueuesSync(entries);
+  });
+
+  // 渲染层队列项派发消费通知（send/on 无应答）：转发手机 session.queueConsumed。
+  ipcMain.on(IPC.remoteQueueConsumed, (_e, entry: { sessionId: string; item: RemoteQueueConsumedItem }) => {
+    service.handleQueueConsumed(entry);
   });
 }

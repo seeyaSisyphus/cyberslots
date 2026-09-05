@@ -34,6 +34,7 @@ import {
   type PendingApproval,
   type RelayEnvelope,
   type RemoteNotificationItem,
+  type RemoteQueueConsumedItem,
   type RemoteQueuedItem,
   type RemoteStatusView,
   type SessionRuntimeView,
@@ -1297,6 +1298,25 @@ export class RemoteService {
   /** session.getQueued 拉取：最近一次推送的快照（渲染层启动恢复后全量推过一次）。 */
   getQueuedSnapshot(sessionId: string): RemoteQueuedItem[] {
     return this.queueMirror.get(sessionId) ?? [];
+  }
+
+  /** 渲染层队列项派发消费通知（remote:queue-consumed IPC）：广播 session.queueConsumed
+   *  —— 仅 dispatchNextQueued 消费时发出（手动删除/编辑出队不发），手机端据此把消失
+   *  的队列行桥接成消息流 pending 气泡。disabled 时既不推也不缓存（手机本就收不到）。 */
+  handleQueueConsumed(entry: { sessionId: string; item: RemoteQueueConsumedItem }): void {
+    if (this.disposed || !this.enabled()) return;
+    if (!entry || typeof entry.sessionId !== 'string' || !entry.item) return;
+    const it = entry.item;
+    if (typeof it.id !== 'string' || typeof it.text !== 'string') return;
+    this.push('session.queueConsumed', {
+      sessionId: entry.sessionId,
+      item: {
+        id: it.id,
+        text: it.text.slice(0, 200_000),
+        imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
+        goal: it.goal === true ? true : undefined,
+      },
+    });
   }
 
   /** onMetasChanged 订阅入口：防抖后推 listChanged 并对账 tracker/缓存。 */

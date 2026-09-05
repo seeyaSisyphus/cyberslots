@@ -408,6 +408,14 @@ const api: CyberSlotsApi = {
       /* 推送通道故障静默 */
     }
   },
+  // 队列项派发消费通知：转发主进程推手机桥接 pending 气泡（同 snapshot 通道语义）。
+  remoteQueueConsumed: (entry) => {
+    try {
+      ipcRenderer.send(IPC.remoteQueueConsumed, entry);
+    } catch {
+      /* 推送通道故障静默 */
+    }
+  },
   // 远程队列操作回执：渲染层应用 remote.* 队列指令后回执 opId（主进程据此落定 RPC 应答）。
   remoteQueueOpAck: (opId, ok) => ipcRenderer.invoke(IPC.remoteQueueOpAck, opId, ok),
   logsDir: () => ipcRenderer.invoke(IPC.logsDir),
