@@ -243,10 +243,10 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
   if (!mounted) return <></>;
   return (
     <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
-      <div className={`max-h-[86vh] w-[520px] overflow-y-auto rounded-2xl bg-bg p-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+      <div className={`max-h-[86vh] w-[520px] overflow-y-auto rounded-[24px] bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-3 flex items-center justify-between">
           <span className="text-[14px] font-semibold">{isNew ? t('subagentRoleAdd') : t('subagentRoleEdit')}</span>
-          <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"><X size={14} /></button>
+          <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"><X size={15} /></button>
         </div>
         <div className="space-y-2.5">
           <label className="block">

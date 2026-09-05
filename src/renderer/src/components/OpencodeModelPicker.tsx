@@ -275,24 +275,37 @@ export default function OpencodeModelPicker({
           </div>
         )}
         <div className="flex w-80 flex-col overflow-hidden rounded-xl border border-line bg-bg-input shadow-lg">
-          {/* 搜索框 */}
-          <div className="flex items-center gap-2 border-b border-line px-3 py-2">
-            <Search size={12} className="shrink-0 text-ink-faint" />
-            <input
-              autoFocus
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t("ocSearchModel")}
-              className="w-full bg-transparent text-ui outline-none placeholder:text-ink-soft"
-            />
-            <button
-              title={t("ocRefreshCatalog")}
-              onClick={() => void loadCatalog(true)}
-              className="shrink-0 rounded p-0.5 text-ink-faint transition hover:text-ink"
-            >
-              <RefreshCw size={11} />
-            </button>
-          </div>
+          {/* 搜索框：仅当设置里最终可见模型数 > 8 时展示 */}
+          {models.length > 8 ? (
+            <div className="flex items-center gap-2 border-b border-line px-3 py-2">
+              <Search size={12} className="shrink-0 text-ink-faint" />
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t("ocSearchModel")}
+                className="w-full bg-transparent text-ui outline-none placeholder:text-ink-soft"
+              />
+              <button
+                title={t("ocRefreshCatalog")}
+                onClick={() => void loadCatalog(true)}
+                className="shrink-0 rounded p-0.5 text-ink-faint transition hover:text-ink"
+              >
+                <RefreshCw size={11} />
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between border-b border-line px-3 py-1.5 text-ui">
+              <span className="text-[11px] font-medium text-ink-faint">{t("model")}</span>
+              <button
+                title={t("ocRefreshCatalog")}
+                onClick={() => void loadCatalog(true)}
+                className="shrink-0 rounded p-0.5 text-ink-faint transition hover:text-ink"
+              >
+                <RefreshCw size={11} />
+              </button>
+            </div>
+          )}
           {/* 列表 */}
           <div className="max-h-72 overflow-y-auto py-1">
             {catalog?.error && (
@@ -359,12 +372,11 @@ export default function OpencodeModelPicker({
         ref={btnRef}
         onClick={() => setOpen(!open)}
         title={activeEntry?.displayName ?? current}
-        className="flex w-full min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+        className="flex h-8 w-full min-w-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
       >
-        <span className="min-w-0 truncate font-medium">
+        <span className="min-w-0 truncate font-medium text-ink">
           {activeEntry?.displayName ?? (current || t("ocPickModel"))}
         </span>
-        <ChevronDown size={12} className="shrink-0" />
       </button>
       {menuOpen && (portal ? createPortal(panel, document.body) : panel)}
     </div>

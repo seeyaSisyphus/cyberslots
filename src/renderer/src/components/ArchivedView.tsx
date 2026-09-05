@@ -15,7 +15,9 @@ import {
   ArchiveRestore,
   CalendarX2,
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronsUpDown,
   Eye,
   FileText,
   Folder,
@@ -154,6 +156,31 @@ export default function ArchivedView(): JSX.Element | null {
     return { filtered: baseSessions.filter((s) => map.has(s.id)), hitsBySession: map };
   }, [q, rawHits, searchMode, baseSessions, baseSessionIds]);
   const groups = useMemo(() => groupArchived(filtered, workspaces), [filtered, workspaces]);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+
+  const allGroupKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const w of groups.workspaces) keys.push(w.workspace.id);
+    for (const p of groups.projects) keys.push(p.cwd);
+    if (groups.chats.length > 0) keys.push('__chats__');
+    return keys;
+  }, [groups]);
+
+  const allCollapsed = allGroupKeys.length > 0 && allGroupKeys.every((k) => !!collapsedGroups[k]);
+
+  const toggleCollapseAll = (): void => {
+    if (allCollapsed) {
+      setCollapsedGroups({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const k of allGroupKeys) next[k] = true;
+      setCollapsedGroups(next);
+    }
+  };
+
+  const toggleGroup = (key: string): void => {
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   // 搜索时只在 query / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
   useEffect(() => {
@@ -330,8 +357,8 @@ export default function ArchivedView(): JSX.Element | null {
 
             {archived.length > 0 && (
               <div className="px-5 pb-2">
-                <div className="flex items-center gap-2 rounded-lg bg-bg-input px-2.5 py-1.5">
-                  <Search size={13} className="shrink-0 self-center text-ink-faint" />
+                <div className="flex items-center gap-2 rounded-xl border border-line/60 bg-bg-input px-3 py-1.5 shadow-sm">
+                  <Search size={14} className="shrink-0 self-center text-ink-faint" />
                   <input
                     autoFocus
                     value={query}
@@ -359,10 +386,7 @@ export default function ArchivedView(): JSX.Element | null {
                       <X size={12} />
                     </button>
                   )}
-                </div>
-
-                <div className="mt-2 flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-0.5">
+                  <div className="ml-0.5 flex shrink-0 items-center gap-0.5 border-l border-line/60 pl-1.5">
                     <SearchModeButton
                       active={searchMode === 'all'}
                       label={t('searchAll')}
@@ -385,19 +409,39 @@ export default function ArchivedView(): JSX.Element | null {
                       onClick={() => setSearchMode('messages')}
                     />
                   </div>
-                  <select
-                    value={sortMode}
-                    onChange={(e) => setSortMode(e.target.value as ArchiveSortMode)}
-                    className="h-[24px] shrink-0 rounded-md border border-line bg-bg-input px-1 text-[11px] text-ink-soft outline-none focus:border-accent"
-                    aria-label={t('archivedSort')}
-                  >
-                    <option value="updated-desc">{t('archivedSortUpdatedDesc')}</option>
-                    <option value="updated-asc">{t('archivedSortUpdatedAsc')}</option>
-                    <option value="created-desc">{t('archivedSortCreatedDesc')}</option>
-                    <option value="created-asc">{t('archivedSortCreatedAsc')}</option>
-                    <option value="title-asc">{t('archivedSortTitleAsc')}</option>
-                    <option value="title-desc">{t('archivedSortTitleDesc')}</option>
-                  </select>
+                </div>
+
+                <div className="mt-2 flex items-center justify-between">
+                  {allGroupKeys.length > 1 ? (
+                    <button
+                      type="button"
+                      onClick={toggleCollapseAll}
+                      className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      title={allCollapsed ? t('expandAll') : t('collapseAll')}
+                      aria-label={allCollapsed ? t('expandAll') : t('collapseAll')}
+                    >
+                      <ChevronsUpDown size={13} className="shrink-0" />
+                      <span>{allCollapsed ? t('expandAll') : t('collapseAll')}</span>
+                    </button>
+                  ) : (
+                    <div />
+                  )}
+                  <div className="relative flex items-center">
+                    <select
+                      value={sortMode}
+                      onChange={(e) => setSortMode(e.target.value as ArchiveSortMode)}
+                      className="h-[26px] shrink-0 appearance-none cursor-pointer rounded-lg border border-line bg-bg-input pl-2 pr-6 text-[11.5px] text-ink-soft outline-none transition hover:border-line/80 hover:text-ink focus:border-accent"
+                      aria-label={t('archivedSort')}
+                    >
+                      <option value="updated-desc">{t('archivedSortUpdatedDesc')}</option>
+                      <option value="updated-asc">{t('archivedSortUpdatedAsc')}</option>
+                      <option value="created-desc">{t('archivedSortCreatedDesc')}</option>
+                      <option value="created-asc">{t('archivedSortCreatedAsc')}</option>
+                      <option value="title-asc">{t('archivedSortTitleAsc')}</option>
+                      <option value="title-desc">{t('archivedSortTitleDesc')}</option>
+                    </select>
+                    <ChevronDown size={11} className="pointer-events-none absolute right-1.5 text-ink-faint" />
+                  </div>
                 </div>
               </div>
             )}
@@ -410,7 +454,7 @@ export default function ArchivedView(): JSX.Element | null {
                     否则 baseline 文本组顶格打包、self-center 控件居中，二者错位）。
                     非文本项（输入框 / 按钮wrapper）挂 self-center。 */}
                 <div className="flex items-baseline gap-1.5 px-5 pb-1 text-[11.5px] text-ink-soft">
-                  <span className="shrink-0 leading-[24px]">{t('archivedCleanupPrefix')}</span>
+                  <span className="shrink-0 leading-[26px]">{t('archivedCleanupPrefix')}</span>
                   <input
                     type="number"
                     min={1}
@@ -419,10 +463,10 @@ export default function ArchivedView(): JSX.Element | null {
                       setDays(Math.max(1, Math.floor(Number(e.target.value)) || 30));
                       setCleanupResult(null);
                     }}
-                    className="h-[24px] w-14 shrink-0 self-center rounded-md border border-line bg-bg-input px-1.5 text-center text-[11.5px] tabular-nums leading-none text-ink outline-none"
+                    className="h-[26px] w-14 shrink-0 self-center rounded-lg border border-line bg-bg-input px-1.5 text-center text-[11.5px] tabular-nums leading-none text-ink outline-none focus:border-accent"
                   />
-                  <span className="shrink-0 leading-[24px]">{t('archivedCleanupSuffix')}</span>
-                  <span className="min-w-0 flex-1 truncate text-right leading-[24px] text-ink-faint">
+                  <span className="shrink-0 leading-[26px]">{t('archivedCleanupSuffix')}</span>
+                  <span className="min-w-0 flex-1 truncate text-right leading-[26px] text-ink-faint">
                     {cleanupResult !== null
                       ? t('archivedCleanupDone', { n: cleanupResult.deleted })
                       : t('archivedCleanupMatch', { n: matchCount })}
@@ -431,7 +475,7 @@ export default function ArchivedView(): JSX.Element | null {
                     <button
                       onClick={openConfirm}
                       disabled={cleaning}
-                      className="flex h-[24px] shrink-0 items-center gap-1 self-center rounded-md px-1.5 py-1 text-[11px] text-ink-faint transition hover:bg-bg-active hover:text-err disabled:opacity-50"
+                      className="flex h-[26px] shrink-0 items-center gap-1 self-center rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-active hover:text-err disabled:opacity-50"
                     >
                       <Trash2 size={14} />
                       <span>{t('archivedCleanupRun')}</span>
@@ -440,13 +484,10 @@ export default function ArchivedView(): JSX.Element | null {
                 </div>
                 {cleanupResult?.failed ? (
                   <div className="flex items-center gap-2 px-5 pb-2">
-                    <span className="min-w-0 flex-1 truncate text-[11px] leading-4 text-err">
-                      {t('archivedCleanupFailedPartial', { deleted: cleanupResult.deleted, failed: cleanupResult.failed })}
-                    </span>
                     <button
                       onClick={openConfirm}
                       disabled={cleaning || matchCount === 0}
-                      className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-err transition hover:bg-bg-active disabled:opacity-50"
+                      className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] text-err transition hover:bg-bg-active disabled:opacity-50"
                     >
                       {t('archivedCleanupRetry', { n: matchCount })}
                     </button>
@@ -455,7 +496,7 @@ export default function ArchivedView(): JSX.Element | null {
                   <div className="px-5 pb-2">
                     <button
                       onClick={() => setPreview(true)}
-                      className="flex h-[24px] items-center gap-1.5 rounded-md px-1.5 text-[11.5px] text-accent transition hover:bg-bg-hover"
+                      className="flex h-[26px] items-center gap-1.5 rounded-lg px-2 text-[11.5px] text-accent transition hover:bg-bg-hover"
                     >
                       <Eye size={13} />
                       {t('archivedCleanupPreview', { n: matchCount })}
@@ -466,7 +507,7 @@ export default function ArchivedView(): JSX.Element | null {
             )}
 
             {archived.length > 0 && preview && (
-              <div className="mx-5 mb-2 rounded-lg border border-warn/30 bg-warn/10 px-3 py-2">
+              <div className="mx-5 mb-2 rounded-xl border border-warn/30 bg-warn/10 px-3.5 py-2.5 shadow-sm">
                 <div className="flex items-center gap-1.5">
                   <CalendarX2 size={13} className="shrink-0 text-warn" />
                   <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-warn">
@@ -476,7 +517,7 @@ export default function ArchivedView(): JSX.Element | null {
                   </span>
                   <button
                     onClick={() => setPreview(false)}
-                    className="shrink-0 rounded-md px-1.5 py-0.5 text-[11px] text-warn transition hover:bg-bg-hover hover:text-ink"
+                    className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] text-warn transition hover:bg-bg-hover hover:text-ink"
                   >
                     {t('archivedCleanupPreviewExit')}
                   </button>
@@ -499,7 +540,7 @@ export default function ArchivedView(): JSX.Element | null {
               </div>
             )}
 
-            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3 pb-3">
+            <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
               {q && searching && (
                 <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-ink-faint">
                   <BrandSpinner size={13} />
@@ -535,6 +576,8 @@ export default function ArchivedView(): JSX.Element | null {
                       collect={() =>
                         useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
                       }
+                      collapsed={!!collapsedGroups[workspace.id]}
+                      onToggleCollapse={() => toggleGroup(workspace.id)}
                       onOpen={closeModal}
                     />
                   ))}
@@ -560,6 +603,8 @@ export default function ArchivedView(): JSX.Element | null {
                               s.archived && s.chatMode === 'work' && s.cwd === cwd && (!s.workspaceId || !wsIds.has(s.workspaceId)),
                           );
                       }}
+                      collapsed={!!collapsedGroups[cwd]}
+                      onToggleCollapse={() => toggleGroup(cwd)}
                       onOpen={closeModal}
                     />
                   ))}
@@ -578,6 +623,8 @@ export default function ArchivedView(): JSX.Element | null {
                           .getState()
                           .sessions.filter((s) => s.archived && s.chatMode !== 'work' && !(s.workspaceId && wsIds.has(s.workspaceId)));
                       }}
+                      collapsed={!!collapsedGroups['__chats__']}
+                      onToggleCollapse={() => toggleGroup('__chats__')}
                       onOpen={closeModal}
                     />
                   )}
@@ -595,7 +642,7 @@ export default function ArchivedView(): JSX.Element | null {
               className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
               <div className="flex items-start gap-3 px-5 pt-4">
-                <span className="mt-0.5 shrink-0 rounded-lg bg-err/15 p-1.5 text-err">
+                <span className="mt-0.5 shrink-0 rounded-xl bg-err/15 p-2 text-err">
                   <Trash2 size={15} />
                 </span>
                 <div className="min-w-0 flex-1">
@@ -620,13 +667,13 @@ export default function ArchivedView(): JSX.Element | null {
                   <>
                     <button
                       onClick={() => setConfirmOpen(false)}
-                      className="rounded-full px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      className="rounded-xl px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                     >
                       {t('archivedCleanupCancel')}
                     </button>
                     <button
                       onClick={() => void runCleanup()}
-                      className="rounded-full bg-err px-3.5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                      className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
                       {t('archivedCleanupRetry', { n: matchCount })}
                     </button>
@@ -635,13 +682,13 @@ export default function ArchivedView(): JSX.Element | null {
                   <>
                     <button
                       onClick={() => setConfirmOpen(false)}
-                      className="rounded-full px-3.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      className="rounded-xl px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                     >
                       {t('archivedCleanupCancel')}
                     </button>
                     <button
                       onClick={() => void runCleanup()}
-                      className="rounded-full bg-err px-3.5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                      className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
                       {t('archivedCleanupConfirmRun')}
                     </button>
@@ -730,6 +777,8 @@ function GroupBlock({
   collect,
   onOpen,
   onOpenHit,
+  collapsed,
+  onToggleCollapse,
 }: {
   icon: React.ReactNode;
   label: string;
@@ -743,10 +792,17 @@ function GroupBlock({
   collect: () => SessionMeta[];
   onOpen: () => void;
   onOpenHit: (sessionId: string, messageId?: string) => void;
+  collapsed?: boolean;
+  onToggleCollapse?: () => void;
 }): JSX.Element {
   const t = useT();
   const [clearing, setClearing] = useState(false);
-  const [collapsed, setCollapsed] = useState(false);
+  const [localCollapsed, setLocalCollapsed] = useState(false);
+  const isCollapsed = collapsed !== undefined ? collapsed : localCollapsed;
+  const handleToggle = (): void => {
+    if (onToggleCollapse) onToggleCollapse();
+    else setLocalCollapsed((c) => !c);
+  };
 
   const clearGroup = async (): Promise<void> => {
     setClearing(true);
@@ -763,13 +819,13 @@ function GroupBlock({
         <Tip content={hint} side="bottom">
           <button
             type="button"
-            onClick={() => setCollapsed((c) => !c)}
-            aria-expanded={!collapsed}
+            onClick={handleToggle}
+            aria-expanded={!isCollapsed}
             className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11px] font-semibold text-ink-faint transition hover:text-ink"
           >
             <ChevronRight
               size={12}
-              className={`shrink-0 transition-transform duration-200 ${collapsed ? '' : 'rotate-90'}`}
+              className={`shrink-0 transition-transform duration-200 ${isCollapsed ? '' : 'rotate-90'}`}
             />
             {icon}
             <span className="min-w-0 truncate">{label}</span>
@@ -784,8 +840,8 @@ function GroupBlock({
           onConfirm={() => void clearGroup()}
         />
       </div>
-      <CollapsibleGroup expanded={!collapsed}>
-        <div>
+      <CollapsibleGroup expanded={!isCollapsed}>
+        <div className="pl-[18px]">
           {list.map((meta) => (
             <ArchivedRow
               key={meta.id}
@@ -838,12 +894,12 @@ function ArchivedRow({
         <div
           onClick={openSession}
           data-session-id={meta.id}
-          className="group flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition hover:bg-bg-hover"
+          className="group flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 transition hover:bg-bg-hover"
         >
           {/* 引擎标签定宽居中 —— 不同长度引擎名（Codex ~ Antigravity）行间对齐。
               文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
               仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
-          <span className="w-[74px] shrink-0 truncate rounded-md bg-bg-panel px-1.5 py-0.5 text-center text-[10px] text-ink-soft">
+          <span className="w-[74px] shrink-0 truncate rounded-lg border border-line/40 bg-bg-panel/90 px-1.5 py-0.5 text-center font-mono text-[10px] text-ink-soft">
             {ENGINE_LABELS[meta.engine]}
           </span>
           <span className="min-w-0 flex-1 truncate text-ui text-ink">
@@ -861,7 +917,7 @@ function ArchivedRow({
                 e.stopPropagation();
                 void archiveSession(meta.id, false);
               }}
-              className="rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-accent group-hover:opacity-100"
+              className="rounded-lg p-1 text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-active hover:text-accent group-hover:opacity-100"
             >
               <ArchiveRestore size={14} />
             </button>
@@ -885,9 +941,9 @@ function ArchivedRow({
             <button
               type="button"
               onClick={() => onOpenHit(meta.id)}
-              className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1 text-left transition hover:bg-bg-hover"
+              className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left transition hover:bg-bg-hover"
             >
-              <span className="flex shrink-0 items-center gap-1 rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+              <span className="flex shrink-0 items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
                 <FileText size={10} className="self-center" />
                 {t('searchTitleMatch')}
               </span>
@@ -904,10 +960,10 @@ function ArchivedRow({
                   key={`${meta.id}-${hit.messageId ?? idx}`}
                   type="button"
                   onClick={() => onOpenHit(meta.id, hit.messageId)}
-                  className="flex min-w-0 flex-col gap-0.5 rounded-md px-2 py-1 text-left transition hover:bg-bg-hover"
+                  className="flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1 text-left transition hover:bg-bg-hover"
                 >
                   <span
-                    className={`flex w-max max-w-full items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    className={`flex w-max max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
                       isUser ? 'bg-accent/15 text-accent' : 'bg-bg-active text-ink-soft'
                     }`}
                   >
@@ -946,14 +1002,13 @@ function SearchModeButton({
   return (
     <button
       type="button"
-      onClick={onClick}
-      className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[10.5px] font-medium transition ${
+      className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition ${
         active ? 'bg-bg-active text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
       }`}
     >
       <span>{label}</span>
       {showCount && (
-        <span className="rounded-full bg-bg-active px-1 text-[9.5px] tabular-nums text-ink-faint">{count}</span>
+        <span className="rounded-full bg-bg-active px-1.5 text-[9.5px] tabular-nums text-ink-faint">{count}</span>
       )}
     </button>
   );
@@ -1006,7 +1061,7 @@ function ConfirmTrashButton({
           setConfirming(false);
         }}
         disabled={busy}
-        className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 transition ${
+        className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 transition ${
           busy
             ? 'cursor-default opacity-100'
             : confirming

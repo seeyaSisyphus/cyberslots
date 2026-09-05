@@ -428,14 +428,13 @@ export default function GlobalSearchDialog({
         {/* 1. 空查询提示：展示最近活跃会话 */}
         {!query.trim() && (
           <div className="flex flex-col gap-3 py-1">
-            <div className="flex items-center justify-between px-2 text-xs font-medium text-ink-soft">
-              <span className="flex items-center gap-1.5">
-                <Clock size={13} className="self-center text-ink-faint" />
+            <div className="flex items-center px-3.5 text-xs font-medium text-ink-soft">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                  <Clock size={13} className="text-ink-faint" />
+                </div>
                 <span>{t('searchRecent')}</span>
-              </span>
-              <span className="text-[11px] font-normal text-ink-faint">
-                {t('searchHint')}
-              </span>
+              </div>
             </div>
 
             <div className="flex flex-col gap-1.5">
@@ -457,21 +456,23 @@ export default function GlobalSearchDialog({
                       <span className="min-w-0 flex-1 truncate text-[13.5px] font-medium text-ink">
                         {meta.title}
                       </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-3 pl-3">
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-faint sm:flex">
                           <FolderGit2 size={11} className="self-center text-ink-softer" />
                           <span className="max-w-[140px] truncate">{meta.cwd.split(/[\\/]/).pop()}</span>
                         </span>
                       )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-3 pl-3">
-                      <span className="text-[11px] tabular-nums text-ink-faint">
+                      <span className="w-[62px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
                         {timeAgo(meta.updatedAt)}
                       </span>
-                      <CornerDownLeft
-                        size={12}
-                        className={`transition ${isSelected ? 'text-accent opacity-100' : 'opacity-0'}`}
-                      />
+                      <div className="flex w-3.5 shrink-0 items-center justify-center">
+                        <CornerDownLeft
+                          size={12}
+                          className={`transition ${isSelected ? 'text-accent opacity-100' : 'opacity-0'}`}
+                        />
+                      </div>
                     </div>
                   </button>
                 );
@@ -552,7 +553,7 @@ export default function GlobalSearchDialog({
                           data-hit-index={itemIndex}
                           onClick={() => handleOpenHit(selectableItems[itemIndex]!)}
                           onMouseEnter={() => setCursor(itemIndex)}
-                          className={`group relative flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition ${
+                          className={`group relative flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition ${
                             isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
                           }`}
                         >
@@ -595,10 +596,10 @@ export default function GlobalSearchDialog({
                             type="button"
                             data-hit-index={itemIndex}
                             onClick={() => handleOpenHit(selectableItems[itemIndex]!)}
-                            onMouseEnter={() => setCursor(itemIndex)}
-                            className={`group relative flex w-full flex-col gap-1 rounded-lg px-2.5 py-2 text-left transition ${
-                              isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
-                            }`}
+                          onMouseEnter={() => setCursor(itemIndex)}
+                          className={`group relative flex w-full flex-col gap-1 rounded-xl px-2.5 py-2 text-left transition ${
+                            isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
+                          }`}
                           >
                             <div className="flex items-center justify-between">
                               <span

@@ -33,7 +33,7 @@ export default function TrustDialog(): JSX.Element | null {
       closeOnBackdrop
       ariaLabel={t('trustDialogTitle')}
       onEnter={() => void confirmTrust()}
-      className="w-[520px] rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+      className="w-[520px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
     >
       {pending && consequenceKey && (
         <>
@@ -47,13 +47,13 @@ export default function TrustDialog(): JSX.Element | null {
             {ENGINE_LABELS[pending.engine]}  {t(consequenceKey)}
           </div>
           <div className="mt-5 flex justify-end gap-2">
-            <button onClick={cancelTrust} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
+            <button onClick={cancelTrust} className="rounded-full border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
               {t('cancel')}
             </button>
             <button
               data-autofocus
               onClick={() => void confirmTrust()}
-              className="rounded-lg bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+              className="rounded-full bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
             >
               {t('trustConfirmBtn')}
             </button>

@@ -247,11 +247,11 @@ export default function RaceSetup(): JSX.Element | null {
     <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[86vh] w-[720px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[86vh] w-[720px] flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="mb-3 flex items-center justify-between">
           <span className="flex items-center gap-2 text-sm font-semibold"><RaceHorse size={16} className="shrink-0" />{t('raceSetupTitle')}</span>
-          <button onClick={closeSetup} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+          <button onClick={closeSetup} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
         </div>

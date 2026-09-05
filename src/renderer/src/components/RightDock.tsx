@@ -338,7 +338,7 @@ export default function RightDock({
               <button
                 ref={listBtnRef}
                 onClick={() => setListOpen(!listOpen)}
-                className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
               >
                 <ChevronDown size={14} />
               </button>
@@ -390,9 +390,9 @@ export default function RightDock({
             <button
               ref={menuBtnRef}
               onClick={() => setMenuOpen(!menuOpen)}
-              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
-              <Plus size={14} />
+              <Plus size={15} strokeWidth={2.25} />
             </button>
             </Tip>
             {menuShown &&

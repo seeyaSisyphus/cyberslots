@@ -146,7 +146,7 @@ export default function ScheduledView(): JSX.Element | null {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[88vh] w-[780px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[88vh] w-[780px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="flex items-center justify-between border-b border-line px-5 py-3">
           {/* 新建/编辑时标题直接切到「新建定时任务」，不再在右侧放个看着像按钮的图标 */}
@@ -831,19 +831,22 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
 
 /**
  * 思考深度滑块 — 与对话输入框 EffortPicker 同款（Composer.tsx 的 EffortSlider
- * 样式镜像，复用全局 effort-max-badge CSS）：拖拽/点选取档。
+ * 样式镜像）：星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。
  */
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
-  const maxed = index === count - 1;
+  const steps = Math.max(1, count - 1);
+  const safeIndex = Math.max(0, Math.min(steps, index));
+  const safeRatio = safeIndex / steps;
+  const maxed = index >= steps;
 
   const pick = (clientX: number): void => {
     const el = trackRef.current;
-    if (!el) return;
+    if (!el || count < 2) return;
     const rect = el.getBoundingClientRect();
-    const ratio = (clientX - rect.left) / rect.width;
-    onSelect(Math.round(ratio * (count - 1)));
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    onSelect(Math.round(ratio * steps));
   };
 
   return (
@@ -856,23 +859,34 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
       }}
       onPointerMove={(e) => dragging.current && pick(e.clientX)}
       onPointerUp={() => (dragging.current = false)}
-      className="relative h-6 cursor-pointer touch-none select-none"
+      className="relative h-7 cursor-pointer touch-none select-none"
     >
-      <div className="absolute left-0 right-0 top-1/2 h-3.5 -translate-y-1/2 rounded-full bg-bg-active" />
+      <div className="effort-track-base absolute left-0 right-0 top-1/2 h-5 -translate-y-1/2 rounded-full" />
       <div
-        className={`absolute left-0 top-1/2 h-3.5 -translate-y-1/2 rounded-full transition-all duration-150 ${maxed ? 'effort-max-fill' : 'bg-accent'}`}
-        style={{ width: `calc(${(index / (count - 1)) * 100}% + ${index === 0 ? 12 : 0}px)`, minWidth: 22 }}
-      />
+        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full transition-all duration-200 ease-out ${
+          maxed ? 'effort-max-fill' : 'effort-energy-fill'
+        }`}
+        style={{
+          width: `calc(${safeRatio} * (100% - 20px) + 20px)`,
+          minWidth: 20,
+        }}
+      >
+        <div className="effort-stardust-particles absolute inset-0 opacity-40" />
+      </div>
       {Array.from({ length: count }).map((_, i) => (
         <span
-          key={i}
-          className={`absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition ${i <= index ? 'bg-white/70' : 'bg-ink-faint/40'}`}
-          style={{ left: `${(i / (count - 1)) * 92 + 4}%` }}
+          key={`${count}-${i}`}
+          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${
+            i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
+          }`}
+          style={{ left: `calc(${(i / steps)} * (100% - 20px) + 10px)` }}
         />
       ))}
       <span
-        className={`absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-line bg-white shadow-md transition-all duration-150 ${maxed ? 'effort-max-thumb' : ''}`}
-        style={{ left: `${(index / (count - 1)) * 100}%` }}
+        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ease-out ${
+          maxed ? 'effort-max-thumb' : ''
+        }`}
+        style={{ left: `calc(${safeRatio} * (100% - 20px) + 10px)` }}
       />
     </div>
   );

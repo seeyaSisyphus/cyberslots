@@ -99,12 +99,12 @@ export default function UndoConfirmDialog({
 
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={close}>
-      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button
             onClick={close}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <X size={16} />
           </button>

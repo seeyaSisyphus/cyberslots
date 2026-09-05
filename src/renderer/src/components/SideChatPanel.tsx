@@ -241,11 +241,13 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             />
             <div className="flex-1" />
             {meta?.engine === 'opencode' ? (
-              <OpencodeModelPicker sessionId={sessionId} portal />
+              <>
+                <OpencodeModelPicker sessionId={sessionId} portal />
+                <EffortPicker sessionId={sessionId} align="right" />
+              </>
             ) : (
               <ModelPicker sessionId={sessionId} portal />
             )}
-            {(meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'kimi' || meta?.engine === 'omp' || meta?.engine === 'claude' || meta?.engine === 'dsh') && <EffortPicker sessionId={sessionId} align="right" />}
             {busy ? (
               <button
                 onClick={() => void useChatStore.getState().cancelSession(sessionId)}

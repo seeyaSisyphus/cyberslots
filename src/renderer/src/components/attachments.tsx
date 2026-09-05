@@ -140,7 +140,7 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
       onClick={onClose}
     >
       <div
-        className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-[24px] border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 工具条：缩放百分比 / 重置 / 关闭 */}
@@ -156,7 +156,7 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
           <button
             title={t('close')}
             onClick={onClose}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <X size={15} />
           </button>

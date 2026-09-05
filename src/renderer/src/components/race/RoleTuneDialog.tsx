@@ -98,11 +98,11 @@ export default function RoleTuneDialog(): JSX.Element | null {
     <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-[620px] rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`w-[620px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="mb-1 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('raceTuneDialogTitle')}</span>
-          <button onClick={closeTune} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+          <button onClick={closeTune} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
         </div>
