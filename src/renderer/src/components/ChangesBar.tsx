@@ -34,6 +34,9 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
 
   return (
     <div className="group border-b border-line bg-bg-panel">
+      {/* 【水平对齐契约守卫】：pr-8 (32px) 为右侧 X 关闭按钮预留槽位，
+          与 MessageItem 的 EditCard 右侧 32px 动作槽位绝对对齐，确保两卡数字列在同一垂线贯通。
+          严禁随意改动此处的 pr-8 或 button 内边距！ */}
       <div className="relative flex items-center py-1.5 pr-8">
         <button
           onClick={() => setOpen(!open)}
@@ -76,7 +79,7 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
                       onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
                       className="flex min-w-0 flex-1 items-baseline gap-2 text-left"
                     >
-                      <FileLabel path={e.path} name={e.name} root={cwd} />
+                      <FileLabel path={e.path} name={e.name} root={cwd} tip={false} />
                       {e.status === 'accepted' && (
                         <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
                       )}

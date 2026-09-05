@@ -283,7 +283,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
 }
 
 /** 模块级缓存：同 sessionId 切换 tab / 面板重挂载时直接命中，不闪空。 */
-const changesCache = new Map<string, SessionChangeEntry[]>();
+export const changesCache = new Map<string, SessionChangeEntry[]>();
 
 export interface ChangedFilesResult {
   entries: SessionChangeEntry[];
@@ -572,7 +572,7 @@ function ChangesList({
                   <span className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
                     <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
                     <span className="min-w-0 flex-1 overflow-hidden">
-                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} />
+                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} tip={false} />
                     </span>
                     {c.status === 'accepted' && (
                       <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
@@ -589,7 +589,7 @@ function ChangesList({
                   <button onClick={() => onOpen(c.path, c.status === 'accepted')} className="flex min-w-0 flex-1 items-baseline gap-2 text-left">
                     <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
                     <span className="min-w-0 flex-1 overflow-hidden">
-                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} />
+                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} tip={false} />
                     </span>
                     {diffComments.some((cm) => cm.path === c.path) && (
                       <Tip content={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })}>

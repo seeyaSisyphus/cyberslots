@@ -31,15 +31,30 @@ export function relativeDirLabel(path: string, root: string, showRootName = fals
 }
 
 /** 行内路径标签（行容器需 items-baseline，文本项天然基线对齐）。
- *  faint = tracked:false 条目整行弱化；showRootName = 多根 workspace 补项目名前缀。 */
-export function FileLabel({ path, name, root, faint, showRootName }: { path: string; name: string; root: string; faint?: boolean; showRootName?: boolean }): JSX.Element {
+ *  faint = tracked:false 条目整行弱化；showRootName = 多根 workspace 补项目名前缀。
+ *  tip = 是否自带悬浮完整路径 Tip（外层整行已套 Tip 时可设为 false 防双弹窗重叠）。 */
+export function FileLabel({
+  path,
+  name,
+  root,
+  faint,
+  showRootName,
+  tip = true,
+}: {
+  path: string;
+  name: string;
+  root: string;
+  faint?: boolean;
+  showRootName?: boolean;
+  tip?: boolean;
+}): JSX.Element {
   const dir = relativeDirLabel(path, root, showRootName);
-  return (
-    <Tip content={path}>
+  const label = (
     <span className="flex min-w-0 flex-1 items-baseline">
       {dir !== '' && <span className="min-w-0 truncate text-ink-faint">{dir}</span>}
       <span className={`shrink-0 ${faint ? 'text-ink-faint' : ''}`}>{name}</span>
     </span>
-    </Tip>
   );
+  if (!tip) return label;
+  return <Tip content={path}>{label}</Tip>;
 }

@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus2, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
@@ -94,19 +94,61 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
   const [refreshing, setRefreshing] = useState(false);
   const refreshSeq = useRef(0);
   // 右键菜单：menu 数据在离场动画期间保留（leaving 时不清空），menuShown 驱动开合。
-  const [menu, setMenu] = useState<{ x: number; y: number; node: FsNode } | null>(null);
+  const [menu, setMenu] = useState<{
+    x: number;
+    y?: number;
+    bottom?: number;
+    maxHeight?: number;
+    node: FsNode;
+  } | null>(null);
   const [menuShown, setMenuShown] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(menuShown);
   useEscClose(menuShown, () => setMenuShown(false));
   const closeMenu = useCallback((): void => setMenuShown(false), []);
   const openMenu = useCallback((e: React.MouseEvent, n: FsNode): void => {
     e.preventDefault();
-    // 贴边时向左/上翻，避免溢出视口（菜单约 208px 宽、12 行 ≈ 420px 高）。
-    setMenu({
-      x: Math.min(e.clientX, window.innerWidth - 220),
-      y: Math.min(e.clientY, window.innerHeight - 420),
-      node: n,
-    });
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const MARGIN = 8;
+    const GAP = 4;
+    const MENU_APPROX_H = 430; // 菜单约 11~12 项，高约 380~430px
+    const MENU_W = 224; // 菜单约 208px 宽 + 边距/阴影预留
+
+    // 水平位置防溢出视口
+    const x = Math.max(MARGIN, Math.min(e.clientX, vw - MENU_W));
+
+    // 探测触发事件的目标行：是文件/目录行按钮还是树容器空白区
+    const targetEl = (e.currentTarget as HTMLElement | null) ?? null;
+    const rowEl = targetEl ? (targetEl.tagName === 'BUTTON' ? targetEl : targetEl.closest('button')) : null;
+    const rect = rowEl?.getBoundingClientRect() ?? null;
+
+    // 当命中具体文件行时，top/bottom 锚定在文件行上/下边缘；空白处则以鼠标 y 坐标为锚点
+    const topAnchor = rect ? rect.top : e.clientY;
+    const bottomAnchor = rect ? rect.bottom : e.clientY;
+    const spaceBelow = vh - (bottomAnchor + GAP) - MARGIN;
+    const spaceAbove = topAnchor - GAP - MARGIN;
+    // 下方空间不足以容纳完整菜单且上方空间更大时向上翻转：
+    // - 向上翻转：菜单底部锚定在目标行顶边上方（topAnchor 之上 GAP 间隙）；
+    // - 向下展开：菜单顶部锚定在目标行底边下方（bottomAnchor 之下 GAP 间隙）；
+    // 任何时候右键菜单都绝对不遮挡源文件那行。
+    const flipUp = spaceBelow < MENU_APPROX_H && spaceAbove > spaceBelow;
+
+    if (flipUp) {
+      setMenu({
+        x,
+        bottom: Math.max(MARGIN, vh - topAnchor + GAP),
+        maxHeight: Math.max(160, spaceAbove),
+        node: n,
+      });
+    } else {
+      const y = bottomAnchor + GAP;
+      setMenu({
+        x,
+        y,
+        maxHeight: Math.max(160, vh - y - MARGIN),
+        node: n,
+      });
+    }
     setMenuShown(true);
   }, []);
 
@@ -637,26 +679,26 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
           <Tip content={t('treeNewFile')}>
             <button
               onClick={() => beginCreate(getTargetDir(), 'file')}
-              className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
-              <FilePlus2 size={12} />
+              <FilePlus size={14} />
             </button>
           </Tip>
           <Tip content={t('treeNewFolder')}>
             <button
               onClick={() => beginCreate(getTargetDir(), 'folder')}
-              className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
-              <FolderPlus size={12} />
+              <FolderPlus size={14} />
             </button>
           </Tip>
           <Tip content={t('treeRefresh')}>
             <button
               onClick={() => void refresh()}
               disabled={refreshing}
-              className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50"
             >
-              {refreshing ? <BrandSpinner size={12} /> : <RefreshCw size={12} />}
+              {refreshing ? <BrandSpinner size={13} /> : <RefreshCw size={14} />}
             </button>
           </Tip>
         </div>
@@ -787,61 +829,14 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               }}
             />
             <div
-              className={`fixed z-50 min-w-52 rounded-lg border border-line bg-bg-input py-1 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
-              style={{ left: menu.x, top: menu.y }}
+              className={`fixed z-50 min-w-52 overflow-y-auto overscroll-contain rounded-lg border border-line bg-bg-input py-1 shadow-lg scroll-quiet ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+              style={{
+                left: menu.x,
+                ...(menu.bottom != null ? { bottom: menu.bottom } : { top: menu.y }),
+                ...(menu.maxHeight != null ? { maxHeight: menu.maxHeight } : {}),
+              }}
             >
-              {/* ── 1. 在文件管理器中显示 ── */}
-              <button
-                onClick={() => {
-                  void window.cyberslots.openIn('explorer', menu.node.path);
-                  closeMenu();
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-              >
-                <FolderSearch size={14} className="text-ink-softer" />
-                {t('treeReveal')}
-              </button>
-              {/* ── 2. 通过终端打开 ── */}
-              {onAddTerminal && (
-                <button
-                  onClick={() => {
-                    const cwd = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
-                    onAddTerminal(cwd);
-                    closeMenu();
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-                >
-                  <Terminal size={14} className="text-ink-softer" />
-                  {t('treeOpenInTerminal')}
-                </button>
-              )}
-              <div className="mx-2 my-1 h-px bg-line" />
-              {/* ── 3. 新建文件（目标为文件时取其父目录，VS Code Explorer 同款）── */}
-              <button
-                onClick={() => {
-                  const parentDir = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
-                  beginCreate(parentDir, 'file');
-                  closeMenu();
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-              >
-                <FilePlus2 size={14} className="text-ink-softer" />
-                {t('treeNewFile')}
-              </button>
-              {/* ── 3b. 新建文件夹 ── */}
-              <button
-                onClick={() => {
-                  const parentDir = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
-                  beginCreate(parentDir, 'folder');
-                  closeMenu();
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-              >
-                <FolderPlus size={14} className="text-ink-softer" />
-                {t('treeNewFolder')}
-              </button>
-              <div className="mx-2 my-1 h-px bg-line" />
-              {/* ── 4. 添加到对话 ── */}
+              {/* ── 1. 添加到对话 ── */}
               <button
                 onClick={() => {
                   useChatStore.setState((s) => ({
@@ -859,6 +854,57 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               >
                 <MessageSquarePlus size={14} className="text-ink-softer" />
                 {t('treeAddToChat')}
+              </button>
+              <div className="mx-2 my-1 h-px bg-line" />
+              {/* ── 2. 在文件管理器中显示 ── */}
+              <button
+                onClick={() => {
+                  void window.cyberslots.openIn('explorer', menu.node.path);
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FolderSearch size={14} className="text-ink-softer" />
+                {t('treeReveal')}
+              </button>
+              {/* ── 3. 通过终端打开 ── */}
+              {onAddTerminal && (
+                <button
+                  onClick={() => {
+                    const cwd = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
+                    onAddTerminal(cwd);
+                    closeMenu();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+                >
+                  <Terminal size={14} className="text-ink-softer" />
+                  {t('treeOpenInTerminal')}
+                </button>
+              )}
+              <div className="mx-2 my-1 h-px bg-line" />
+              {/* ── 4. 新建文件（目标为文件时取其父目录，VS Code Explorer 同款）── */}
+              <button
+                onClick={() => {
+                  const parentDir = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
+                  beginCreate(parentDir, 'file');
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FilePlus size={14} className="text-ink-softer" />
+                {t('treeNewFile')}
+              </button>
+              {/* ── 4b. 新建文件夹 ── */}
+              <button
+                onClick={() => {
+                  const parentDir = menu.node.dir ? menu.node.path : menu.node.path.replace(/[\\/][^\\/]+$/, '');
+                  beginCreate(parentDir, 'folder');
+                  closeMenu();
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <FolderPlus size={14} className="text-ink-softer" />
+                {t('treeNewFolder')}
               </button>
               <div className="mx-2 my-1 h-px bg-line" />
               {/* ── 5. 剪切 ── */}

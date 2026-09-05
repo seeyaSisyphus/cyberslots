@@ -2844,23 +2844,23 @@ function UnsavedChangesDialog({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-[320px] rounded-2xl border border-line bg-bg px-5 pb-4 pt-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`w-[320px] rounded-[24px] border border-line bg-bg px-5 pb-4 pt-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="text-sm font-semibold">{t('fpUnsavedTitle')}</div>
         <div className="mt-2 text-[12px] leading-5 text-ink-soft">
           {t(variant === 'close' ? 'fpUnsavedHint' : 'fpUnsavedExitHint', { name: fileName })}
         </div>
         <div className="mt-4 flex items-center justify-end gap-2">
-          <button onClick={onCancel} disabled={saving} className="rounded-lg px-3 py-1.5 text-ui text-ink-soft hover:bg-bg-hover disabled:opacity-40">
+          <button onClick={onCancel} disabled={saving} className="rounded-full px-3.5 py-1.5 text-ui text-ink-soft hover:bg-bg-hover disabled:opacity-40">
             {t('cancel')}
           </button>
-          <button onClick={onDiscard} disabled={saving} className="rounded-lg px-3 py-1.5 text-ui text-err hover:bg-err/10 disabled:opacity-40">
+          <button onClick={onDiscard} disabled={saving} className="rounded-full px-3.5 py-1.5 text-ui text-err hover:bg-err/10 disabled:opacity-40">
             {t(variant === 'close' ? 'fpDiscardClose' : 'fpDiscardExit')}
           </button>
           <button
             onClick={onSaveConfirm}
             disabled={saving}
-            className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+            className="flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
           >
             {saving && <BrandSpinner size={12} />}
             {saving ? t('fpSaving') : t(variant === 'close' ? 'fpSaveClose' : 'fpSaveExit')}
