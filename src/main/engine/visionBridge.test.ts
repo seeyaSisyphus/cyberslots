@@ -29,7 +29,16 @@ function txtPath(): string {
 }
 
 function cfg(partial?: Partial<VisionSettings>): VisionSettings {
-  return { ...defaultVisionSettings(), ...partial };
+  return {
+    ...defaultVisionSettings(),
+    targets: [
+      { engine: 'codex', models: ['deepseek-v4-flash'], onError: 'note' },
+      { engine: 'claude', models: ['claude-3-5-sonnet'], onError: 'note' },
+      { engine: 'omp', models: ['omp-model'], onError: 'note' },
+      { engine: 'dsh', models: ['deepseek-v4-flash'], onError: 'note' },
+    ],
+    ...partial,
+  };
 }
 
 const okDescriber: ImageDescriber = {
@@ -77,7 +86,7 @@ describe('transcribeForModel', () => {
     const png = pngPath();
     const c = cfg({
       enabled: true,
-      targets: [{ engine: 'codex', models: ['deepseek-v4-*'], onError: 'note' }],
+      targets: [{ engine: 'codex', models: ['deepseek-v4-flash'], onError: 'note' }],
     });
     const res = await transcribeForModel(c, 'codex', 'gpt-4o', 'hi', [png], okDescriber);
     expect(res.transcribed).toBe(false);
@@ -110,7 +119,7 @@ describe('transcribeForModel', () => {
     const png = pngPath();
     const c = cfg({
       enabled: true,
-      targets: [{ engine: 'codex', models: [], onError: 'block' }],
+      targets: [{ engine: 'codex', models: ['deepseek-v4-flash'], onError: 'block' }],
     });
     const failing: ImageDescriber = {
       async describeImagePath() {

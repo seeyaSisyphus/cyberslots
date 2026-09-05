@@ -42,6 +42,9 @@ export interface UsageRow {
   contextUsed?: number;
   /** 模型名（turn_end 快照 modelId，回退会话 meta.modelId；空 = 引擎默认）。 */
   model: string;
+  /** 回合真实发生的引擎快照（turn_end 快照 engine，回退会话 meta.engine）。
+   *  支持会话切引擎/分叉后跨引擎用量精准归属；旧数据缺省由条目级 engine 兜底。 */
+  engine?: LedgerEngineId;
   /** 该回合对应提问的发起时刻（ms）。无对应提问的引擎自发回合缺省。 */
   questionTs?: number;
   /** 该回合对应提问的消息 id（回退台账幂等合并用）。 */

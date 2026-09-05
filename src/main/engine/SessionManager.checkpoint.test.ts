@@ -390,4 +390,44 @@ describe('SessionManager 在途兜底记账', () => {
     expect(stats.totals.requests).toBe(1);
     expect(stats.buckets[0]?.questions).toBe(1);
   });
+
+  it('会话切换引擎后：各回合按 turn_end.engine 精准归属原引擎，不随会话当前 engine 漂移', () => {
+    const sm = makeSM();
+    // 会话当前已切到 omp
+    injectSession(sm, 's1', 'omp');
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const now = Date.now();
+    // 回合 1 发生在 dsh，回合 2 发生在 omp
+    writeFileSync(
+      join(msgDir, 's1.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: now - 2000 },
+        { kind: 'turn_end', id: 'te1', turnId: 1, stopReason: 'end_turn', engine: 'dsh', modelId: 'deepseek-v4-pro', usage: { inputTokens: 100, outputTokens: 20, cachedInputTokens: 80, apiCalls: 1 }, createdAt: now - 1500 },
+        { kind: 'user', id: 'u2', turnId: 2, text: 'next', createdAt: now - 1000 },
+        { kind: 'turn_end', id: 'te2', turnId: 2, stopReason: 'end_turn', engine: 'omp', modelId: 'gemini-3.8-flash', usage: { inputTokens: 200, outputTokens: 40, cachedInputTokens: 0, apiCalls: 1 }, createdAt: now - 500 },
+      ]),
+      'utf8',
+    );
+
+    // 查 DSH：精确只出回合 1，不因当前会话是 omp 而被整会话排除
+    const dshStats = statsOf(sm, { engine: 'dsh' });
+    expect(dshStats.totals.requests).toBe(1);
+    expect(dshStats.totals.inputTokens).toBe(100);
+    expect(dshStats.byModel.map((m) => m.model)).toEqual(['deepseek-v4-pro']);
+    expect(dshStats.byEngine.map((e) => e.engine)).toEqual(['dsh']);
+
+    // 查 OMP：精确只出回合 2，不误吞历史 DSH 回合
+    const ompStats = statsOf(sm, { engine: 'omp' });
+    expect(ompStats.totals.requests).toBe(1);
+    expect(ompStats.totals.inputTokens).toBe(200);
+    expect(ompStats.byModel.map((m) => m.model)).toEqual(['gemini-3.8-flash']);
+    expect(ompStats.byEngine.map((e) => e.engine)).toEqual(['omp']);
+
+    // 查 全部：回合 1 + 2 同时在账
+    const allStats = statsOf(sm);
+    expect(allStats.totals.requests).toBe(2);
+    expect(allStats.totals.inputTokens).toBe(300);
+    expect(allStats.byModel.map((m) => m.model).sort()).toEqual(['deepseek-v4-pro', 'gemini-3.8-flash'].sort());
+  });
 });
