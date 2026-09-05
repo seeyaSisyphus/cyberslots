@@ -1316,17 +1316,64 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
-/* ============ effort maxed (xhigh) — 拉满档的骰子就要发光 ============
-   轨道金色流光扫过 + 滑块脉冲光环；档位文字与 activity-text 同款中性墨
-   双层流光（2026-08-21 定案，定义在上方选择器组），仅 font-weight 600 区分。 */
-.effort-max-fill {
-  background: linear-gradient(90deg, var(--accent) 0%, #f6e2a4 25%, var(--accent) 50%, #f6e2a4 75%, var(--accent) 100%);
-  background-size: 200% 100%;
-  animation: effort-shimmer 1.6s linear infinite;
+/* ============ Cosmic Stardust Track & Nebula Thumb (思考深度星尘能量轨) ============
+   滑轨从单调填充条升级为星尘能量轨；滑块聚光，拉满档白矮星高能脉冲。
+   纯 CSS 渐变与粒子点阵，无常驻 3D transform，保 Windows ClearType 文字清晰度。 */
+
+/* 底轨凹槽：深邃内嵌质感 */
+.effort-track-base {
+  background-color: var(--bg-active);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.16), inset 0 0 0 1px color-mix(in srgb, var(--line) 60%, transparent);
 }
 
+/* 基础能量填充层：深金到高亮香槟金能量阶梯 + 柔金端点微光 */
+.effort-energy-fill {
+  background: linear-gradient(90deg, var(--brand-lo) 0%, var(--brand-mid) 40%, var(--accent) 75%, var(--brand-hi) 100%);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--brand-hi) 40%, transparent);
+}
+
+/* 星尘微粒层：纯 CSS 多重微径向点阵，散布微光星点与星尘，右侧高档位区自然更致密 */
+.effort-stardust-particles {
+  background-image:
+    radial-gradient(1px 1px at 12% 40%, rgba(255, 255, 255, 0.85) 100%, transparent),
+    radial-gradient(1.2px 1.2px at 28% 65%, rgba(255, 248, 220, 0.7) 100%, transparent),
+    radial-gradient(0.8px 0.8px at 48% 28%, rgba(255, 255, 255, 0.8) 100%, transparent),
+    radial-gradient(1.3px 1.3px at 68% 70%, rgba(255, 245, 210, 0.95) 100%, transparent),
+    radial-gradient(1.1px 1.1px at 84% 32%, rgba(255, 255, 255, 0.9) 100%, transparent),
+    radial-gradient(1.4px 1.4px at 94% 58%, rgba(255, 250, 230, 0.98) 100%, transparent);
+  background-size: 52px 100%;
+  animation: effort-stardust-flow 5.6s linear infinite;
+}
+
+/* 拉满档能量流动：柔和香槟波浪，慢速沉稳（彻底去除硬白刺眼光带，放缓流速） */
+.effort-max-fill {
+  background: linear-gradient(
+    90deg,
+    var(--brand-lo) 0%,
+    var(--brand-mid) 28%,
+    color-mix(in srgb, var(--brand-hi) 65%, var(--accent)) 50%,
+    var(--brand-mid) 72%,
+    var(--brand-lo) 100%
+  );
+  background-size: 200% 100%;
+  box-shadow: 0 0 4px color-mix(in srgb, var(--brand-hi) 20%, transparent);
+  animation: effort-shimmer 4.6s ease-in-out infinite;
+}
+/* 滑块 Thumb：Codex 同款极简实心纯白圆钮（纯净单一表面，杜绝多层同心环） */
+.effort-thumb {
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  transition: box-shadow 180ms ease, transform 180ms ease;
+}
+
+.effort-thumb:hover {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28), 0 0 4px 1px color-mix(in srgb, var(--brand-hi) 30%, transparent);
+}
+
+/* 拉满档滑块：保持纯白实心钮体，仅外围带柔和香槟呼吸光晕 */
 .effort-max-thumb {
-  animation: effort-thumb-pulse 1.2s ease-in-out infinite;
+  background: #ffffff;
+  animation: effort-thumb-pulse 1.8s ease-in-out infinite;
 }
 
 /* 拉满档档位文字：与 activity-text 同款中性墨双层流光（2026-08-21 用户定案：
@@ -1336,21 +1383,49 @@ input[type='number']::-webkit-inner-spin-button {
   font-weight: 600;
 }
 
-@keyframes effort-shimmer {
+/* 星座刻度节点 */
+.effort-node-active {
+  background-color: #ffffff;
+  box-shadow: 0 0 3px rgba(255, 255, 255, 0.9);
+}
+
+.effort-node-inactive {
+  background-color: color-mix(in srgb, var(--ink-faint) 35%, transparent);
+}
+
+.effort-node-maxed {
+  background-color: #fffcee;
+  box-shadow: 0 0 5px rgba(246, 226, 164, 0.95);
+}
+
+@keyframes effort-stardust-flow {
   to {
-    background-position: -200% 0;
+    background-position: 52px 0;
+  }
+}
+
+@keyframes effort-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+
+  to {
+    background-position: 0% 0;
   }
 }
 
 @keyframes effort-thumb-pulse {
-
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgb(255 200 60 / 55%);
+    box-shadow:
+      0 1px 4px rgba(0, 0, 0, 0.25),
+      0 0 4px 1px color-mix(in srgb, var(--brand-hi) 30%, transparent);
   }
 
   50% {
-    box-shadow: 0 0 0 8px rgb(255 200 60 / 0%);
+    box-shadow:
+      0 2px 6px rgba(0, 0, 0, 0.3),
+      0 0 8px 2px color-mix(in srgb, var(--brand-hi) 50%, transparent);
   }
 }
 

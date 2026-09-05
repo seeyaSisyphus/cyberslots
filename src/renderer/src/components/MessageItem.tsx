@@ -70,6 +70,8 @@ import { Tip } from './Tip';
 import { fmtCostNative } from './UsageQuota';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from './workspace/diffRows';
+import { changeStatCh, DiffStat } from './changeStats';
+import { changesCache } from './workspace/WorkspacePanel';
 
 function MessageItem({
   msg,
@@ -753,8 +755,10 @@ function TurnStats({
   // 估算值（approx，kimi ACP 不推真实 usage）不展示 token 数——只留用时。
   if (showTokens && !u?.approx) {
     if (u?.outputTokens != null && u.outputTokens > 0) parts.push(`↓ ${fmtK(u.outputTokens)}`);
-    // t/s 按纯 API/模型时间算（不含工具执行与审批等待），拿不到才退回回合墙钟。
-    const rateMs = msg.apiDurationMs ?? msg.durationMs;
+    // t/s 只按 LLM 实际输出流耗时算（首 token → 末 token，多段求和；
+    // 不含首 token 等待 / 网络与接口调用 / 工具执行与审批等待）。
+    // 旧消息没有 outputDurationMs 时退回 apiDurationMs / 回合墙钟。
+    const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
     if (u?.outputTokens && rateMs && rateMs > 500) {
       parts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
     }
@@ -1064,7 +1068,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/40" onClick={() => setModalOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
           >
             <div className="mb-3 flex items-center justify-between">
               <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">
@@ -1075,14 +1079,14 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
                 <Tip content={t('planDownload')}>
                 <button
                   onClick={() => downloadMarkdown(title, msg.text)}
-                  className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <Download size={14} />
                 </button>
                 </Tip>
                 <button
                   onClick={() => setModalOpen(false)}
-                  className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <X size={15} />
                 </button>
@@ -1367,13 +1371,15 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
         <div className="flex flex-col gap-1.5 border-t border-line px-3 py-2.5">
           {entries.map((e, i) => (
             <div key={i} className="flex items-baseline gap-2 text-ui">
-              {e.status === 'completed' ? (
-                <CircleCheck size={13} className="shrink-0 self-center text-ink-faint" />
-              ) : e.status === 'in_progress' ? (
-                <BrandSpinner size={13} className="shrink-0 self-center text-accent" />
-              ) : (
-                <Circle size={11} className="shrink-0 self-center text-ink-faint" />
-              )}
+              <RowIconSlot>
+                {e.status === 'completed' ? (
+                  <CircleCheck size={13} className="shrink-0 text-ink-faint" />
+                ) : e.status === 'in_progress' ? (
+                  <BrandSpinner size={13} className="shrink-0 text-accent" />
+                ) : (
+                  <Circle size={13} className="shrink-0 text-ink-faint" />
+                )}
+              </RowIconSlot>
               <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? 'font-medium text-ink' : 'text-ink'}>{e.content}</span>
             </div>
           ))}
@@ -1463,6 +1469,7 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
+  const hasObject = !!object && object !== verb;
   const detail = msg.content?.text;
   const matches = msg.content?.matches;
   return (
@@ -1479,10 +1486,10 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
             <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
           )}
         </RowIconSlot>
-        <span className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>
+        <span className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>
           {verb}
         </span>
-        {object && object !== verb && (
+        {hasObject && (
           <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
         )}
         {matches != null && !active && (
@@ -1528,7 +1535,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
   const stats = sub?.stats;
   const hasDetail = !!(tail?.length || events.length || summary || stats);
   return (
-    <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : msg.status === 'failed' ? 'border-err/30' : 'border-line'}`}>
+    <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
         onClick={() => hasDetail && setOpen(!open)}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
@@ -1671,7 +1678,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
   return (
     <div
       className={`overflow-hidden rounded-lg border transition ${
-        active ? 'border-accent/35' : msg.status === 'failed' ? 'border-err/30' : 'border-line'
+        active ? 'border-accent/35' : 'border-line'
       }`}
     >
       <button
@@ -1865,14 +1872,17 @@ export function FileTypeIcon({ name, size = 13 }: { name: string; size?: number 
 }
 
 /** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating…"；
- *  完成后右侧 +N −N 行数变更（引擎直给或主进程从 diff 补算）+ A/M/D 徽章
- *  （仅引擎显式上报 changeKind 时展示字母——目前仅 opencode；未上报 invisible
- *  占位保列对齐，绝不显示兜底伪 M）；失败显 Failed。
- *  行数优先用引擎给的 additions/deletions，缺省时从 patch/diff 片段推算。
- *  点击卡片就地展开「当次编辑」的 diff（与 +N −N 统计同口径）；无明细可看时
- *  （无 patch/diff/text）才回退为打开变更面板。work 会话完成态右侧另有 FileDiff
- *  图标钮，跳右侧变更面板看该文件的会话累计 diff（基线口径，新建文件为全绿新增）。
- *  proposed（omp ast_edit 两阶段预览）：琥珀色 "Preview" 标签，落盘前可先看 diff。 */
+ *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。
+ * 
+ *  【核心排版契约与防破坏守卫 — 严禁非主动要求修改】：
+ *  1. 左侧折叠指示器：hasDetail 折叠箭头必须保持在左侧（与全应用 CollapsibleGroup、ChangesBar、TodoCard 规范 100% 同构）；
+ *     严禁将折叠箭头移至数字右侧，否则会导致右侧堆积控件将数字向左大幅推开（相差 43px），破坏与 ChangesBar 的水平对齐！
+ *  2. 右侧 32px 恒定槽位：右侧动作区无论 canOpenPanel 为 true 还是 false，必须保持固定的 32px（w-8）尺寸！
+ *     严禁去除无 panel 时的 w-8 占位，该占位与 ChangesBar 的 pr-8（32px 关闭钮区）几何同构，确保全卡片共享同一条右基线！
+ *  3. 数字网格对齐：数字展示必须使用 DiffStat 网格并共享 sessionStatCh（保底 4ch 4ch），严禁倒退为平铺的 min-w-[3ch] 伪对齐，
+ *     彻底防止单数时出现 13.2px 幽灵空格及三位数时将加号列向左挤推错位！
+ *  除非用户在后续会话中明确主动要求重构，否则严禁修改此处布局结构与边距契约！
+ */
 function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -1896,10 +1906,26 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 卡面只余文件名，Tip 里诚实注明缺明细，避免「光秃秃」被误读为展示 bug。
   const noChangeInfo =
     msg.status === 'completed' && c?.changeKind == null && !(counts && (counts.adds > 0 || counts.dels > 0));
+  // 当前会话统计列宽：与 ChangesBar 及 WorkspacePanel 保持完全相同的列宽口径
+  const statCh = useMemo(() => {
+    const entries = changesCache.get(sessionId);
+    if (entries && entries.length > 0) {
+      const tracked = entries.filter((e) => e.tracked !== false);
+      const totalAdds = tracked.reduce((n, e) => n + e.adds, 0);
+      const totalDels = tracked.reduce((n, e) => n + e.dels, 0);
+      return changeStatCh([...tracked, { adds: totalAdds, dels: totalDels }, counts ?? { adds: 0, dels: 0 }], 4);
+    }
+    return changeStatCh(counts ? [counts] : [], 4);
+  }, [sessionId, counts]);
   return (
     <div
-      className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : proposed ? 'border-warn/40' : 'border-line'
-        }`}
+      className={`overflow-hidden rounded-lg border transition ${
+        active
+          ? 'border-accent/25 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
+          : proposed
+            ? 'border-warn/40'
+            : 'border-line'
+      }`}
     >
       <div className="flex items-stretch">
       <Tip
@@ -1917,70 +1943,50 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           if (hasDetail) setOpen(!open);
           else if (canOpenPanel) useChatStore.getState().requestChangePreview(sessionId, panelPath!);
         }}
-        className={`flex min-w-0 flex-1 items-baseline gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${active ? 'card-sweep' : ''} ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
+        className={`flex min-w-0 flex-1 items-center gap-2 pl-3 pr-0 py-1.5 text-left text-[12px] leading-[16px] ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
+        {hasDetail && (
+          <ChevronRight
+            size={12}
+            className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
+          />
+        )}
         <FileTypeIcon name={file} />
-        <span className="min-w-0 flex-1 truncate font-mono text-ink">{file}</span>
+        <span className="min-w-0 truncate font-mono text-ink">{file}</span>
+        {c?.changeKind && (
+          <span className={`shrink-0 font-mono text-[11px] font-medium ${letterTone}`}>
+            {letter}
+          </span>
+        )}
+        <span className="flex-1" />
         {active ? (
-          <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
+          <span className="flex shrink-0 items-center gap-1.5 self-center">
+            <BrandSpinner size={12} className="text-accent" />
+            <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
+          </span>
         ) : proposed ? (
           <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[12px] font-medium leading-none text-warn">{t('previewPending')}</span>
         ) : msg.status === 'failed' ? (
           <span className="shrink-0 text-[12px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
-        ) : (
-          <span className="flex shrink-0 items-baseline gap-1.5 self-center">
-            {/* 三槽固定位（+N / −N / 状态字母）：min-w-[3ch] 右对齐让个位数严格对齐成列，
-                缺省通过 invisible 占位保基线与列位，多卡纵向不产生锯齿；负号用 U+2212 真减号保中带对齐 */}
-            {counts && (counts.adds > 0 || counts.dels > 0) ? (
-              <>
-                <span
-                  className={`inline-block min-w-[3ch] text-right font-mono text-[12px] tabular-nums text-ok ${
-                    counts.adds > 0 ? '' : 'invisible'
-                  }`}
-                  aria-hidden={counts.adds > 0 ? undefined : 'true'}
-                >
-                  {counts.adds > 0 ? `+${counts.adds}` : '+0'}
-                </span>
-                <span
-                  className={`inline-block min-w-[3ch] text-right font-mono text-[12px] tabular-nums text-err ${
-                    counts.dels > 0 ? '' : 'invisible'
-                  }`}
-                  aria-hidden={counts.dels > 0 ? undefined : 'true'}
-                >
-                  {counts.dels > 0 ? `−${counts.dels}` : '−0'}
-                </span>
-              </>
-            ) : null}
-            {/* 状态字母仅在引擎显式上报 changeKind 时展示（目前仅 opencode）；
-                未上报时用 invisible 占位保三槽列对齐，绝不显示兜底的伪 M。 */}
-            <span
-              className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${c?.changeKind ? letterTone : 'invisible'}`}
-              aria-hidden={c?.changeKind ? undefined : 'true'}
-            >
-              {letter}
-            </span>
-          </span>
-        )}
-        {hasDetail &&
-          (open ? (
-            <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
-          ) : (
-            <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
-          ))}
+        ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
+          <DiffStat adds={counts.adds} dels={counts.dels} ch={statCh} hideZero={true} />
+        ) : null}
       </button>
       </Tip>
-      {canOpenPanel && (
+      {canOpenPanel ? (
         <Tip content={`${panelPath} — ${t('openFileInPanel')}`} side="bottom">
         <button
           onClick={() => useChatStore.getState().requestChangePreview(sessionId, panelPath!)}
           aria-label={t('openFileInPanel')}
-          className="flex shrink-0 items-center justify-center border-l border-line/60 px-2 text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+          className="flex w-8 shrink-0 items-center justify-center border-l border-line/60 text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
         >
           <FileDiff size={13} />
         </button>
         </Tip>
+      ) : (
+        <span className="w-8 shrink-0" aria-hidden="true" />
       )}
       </div>
       <Collapsible open={open && hasDetail}>

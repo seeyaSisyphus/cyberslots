@@ -563,14 +563,15 @@ function CompactRow({
   const label = toolLabel(entry);
   const verb = isShell ? (running ? 'Running' : 'Ran') : label.verb;
   const object = isShell ? entry.title : label.object;
+  const hasObject = !!object && object !== verb;
   const matches = entry.content?.matches;
   return (
     <div className="flex items-baseline gap-2" style={{ height: 20 }}>
       <RowIconSlot>
         <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : failed ? 'bg-err' : 'bg-ink-faint/50'}`} />
       </RowIconSlot>
-      <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
-      {object && object !== verb && (
+      <span className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : failed ? 'text-err' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
+      {hasObject && (
         <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
       )}
       {matches != null && !running && (
@@ -659,7 +660,7 @@ function ToolSummary({
           <Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
         </RowIconSlot>
         <span className="text-ink-faint transition group-hover:text-ink-soft">{summary}</span>
-        {failed > 0 && <span className="shrink-0 text-[11.5px] text-err">{failed} failed</span>}
+        {failed > 0 && <span className="shrink-0 text-err">{failed} failed</span>}
         {open ? (
           <ChevronDown size={12} className="shrink-0 text-ink-faint" />
         ) : (

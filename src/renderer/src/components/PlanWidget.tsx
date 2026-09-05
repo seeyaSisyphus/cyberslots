@@ -58,7 +58,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
         <ul className="max-h-44 space-y-1 overflow-y-auto px-3 pb-2 pt-0.5">
           {plan.entries.map((e, i) => (
             <li key={i} className="flex items-start gap-2 text-ui transition hover:bg-bg-hover">
-              <span className="mt-0.5 shrink-0">
+              <span className="mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                 {e.status === 'completed' ? (
                   <Check size={13} className="text-ok" />
                 ) : e.status === 'in_progress' ? (

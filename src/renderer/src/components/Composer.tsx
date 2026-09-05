@@ -9,12 +9,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
+import { HeightMorph } from './HeightMorph';
 import {
   ArrowUp,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Clock,
   CircleAlert,
+  ClipboardList,
+  Cpu,
   Flame,
   Globe,
   GripVertical,
@@ -27,10 +31,12 @@ import {
   Pencil,
   Play,
   Plus,
+  Search,
   ShieldCheck,
   Square,
   Target,
   Trash2,
+  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -61,7 +67,7 @@ import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
 import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
-import { resolveEffectiveEffort } from '../effort';
+import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
 import { activeFirstRoots } from '../workspaceContext';
 import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
@@ -178,8 +184,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 控件条响应式收缩（codex 风）：右侧面板挤压到窄宽时，按优先级依次退避
   // —— level 越大越窄。引擎图标 / + 菜单（含放大输入框） / 发送按钮永不退避。
-  //   level>=1 模式开关变紧凑 → >=2 隐思考深度 → >=3 隐模型名 → >=4 隐权限图标
-  //   → >=5 隐 Agent/Plan（权限选择器恒为图标态，不参与宽→窄降级）。
+  //   level>=1 隐思考深度 → >=2 计划胶囊变纯图标 → >=3 隐模型名 → >=4 隐权限图标
+  //   → >=5 隐 Plan 开关。
   const cardRef = useRef<HTMLDivElement>(null);
   const [level, setLevel] = useState(0);
   const ui = useChatStore((s) => s.ui[sessionId]);
@@ -948,6 +954,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     ? t('inputArchived')
     : goalMode
       ? t('goalPlaceholder')
+      : isPlan && !inFlight && !starting && !bgRunning
+        ? t('planPlaceholder')
       : starting && !inFlight
         ? t('inputStarting')
         : inFlight
@@ -1073,7 +1081,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框。承接了原右侧
                 独立放大按钮的功能，与引擎图标同为永不退避项（引擎仍最左）。 */}
-            <AddMenu sessionId={sessionId} disabled={archived} onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
+            <AddMenu sessionId={sessionId} disabled={archived} className="ml-1.5" onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
             {/* 隐藏的系统文件选择器 — 选中后走与拖拽同一条 addFiles 链路 */}
             <input
               ref={fileInputRef}
@@ -1087,8 +1095,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 e.target.value = '';
               }}
             />
-            {level < 5 && <ModeSwitch isPlan={isPlan} onCycle={cycleMode} compact={level >= 1} planSupported={planSupported} />}
-            {!isPlan && level < 4 && <PermissionPicker sessionId={sessionId} />}
+            {level < 4 && <PermissionPicker sessionId={sessionId} />}
+            {level < 5 && (
+              <PlanToggle
+                isPlan={isPlan}
+                onToggle={cycleMode}
+                planSupported={planSupported}
+              />
+            )}
             <SwarmToggle sessionId={sessionId} />
             <RaceToggle sessionId={sessionId} />
             {/* 始终展示：不支持的引擎置灰（不用 disabled —— 仍可点击，点击弹「不支持」提示，显式告知而非隐藏）*/}
@@ -1111,11 +1125,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
             {level < 3 &&
               (meta?.engine === 'opencode' ? (
-                <OpencodeModelPicker sessionId={sessionId} />
+                <>
+                  <OpencodeModelPicker sessionId={sessionId} />
+                  {level < 2 && <EffortPicker sessionId={sessionId} />}
+                </>
               ) : (
                 <ModelPicker sessionId={sessionId} />
               ))}
-            {level < 2 && (meta?.engine === 'codex' || meta?.engine === 'opencode' || meta?.engine === 'omp' || meta?.engine === 'kimi' || meta?.engine === 'claude' || meta?.engine === 'dsh') && <EffortPicker sessionId={sessionId} />}
             <ContextRing sessionId={sessionId} />
             {inFlight ? (
               text.trim() || attachments.length > 0 || selections.length > 0 ? (
@@ -1412,61 +1428,39 @@ function QueuePanel({
 
 // ------------------------------------------------------------ mode/engine
 
-function ModeSwitch({
+export function PlanToggle({
   isPlan,
-  onCycle,
-  compact,
+  onToggle,
   planSupported,
 }: {
   isPlan: boolean;
-  onCycle: () => void;
+  onToggle: () => void;
   compact?: boolean;
   planSupported: boolean;
 }): JSX.Element {
   const t = useT();
-  const setPlanMode = useChatStore((s) => s.setPlanMode);
-  const tooltip = planSupported ? t('shiftTabToggle') : t('planUnsupportedDsh');
-  // 窄宽只显当前激活模式（codex 小窗同款），点击在两模式间循环。
-  if (compact) {
-    return (
-      <Tip content={tooltip} side="bottom">
-        <div className="flex shrink-0 items-center rounded-full border border-line/70 bg-bg-panel p-0.5">
-          <button
-            onClick={onCycle}
-            disabled={!planSupported}
-            className={`whitespace-nowrap rounded-full bg-bg px-2.5 py-0.5 text-[11px] font-medium text-ink shadow-sm ${
-              planSupported ? '' : 'cursor-not-allowed opacity-50'
-            }`}
-          >
-            {isPlan ? t('modePlan') : t('modeAgent')}
-          </button>
-        </div>
-      </Tip>
-    );
-  }
+  const tooltip = !planSupported
+    ? t('planUnsupportedDsh')
+    : isPlan
+      ? t('planModeActiveTip')
+      : t('planModeEnterTip');
+
   return (
-    <Tip content={tooltip} side="bottom">
-      <div className="flex items-center gap-0.5 rounded-full border border-line/70 bg-bg-panel p-0.5">
-        <button
-          onClick={() => void setPlanMode(false)}
-          className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] transition ${!isPlan ? 'bg-bg font-medium text-ink shadow-sm' : 'text-ink-faint hover:text-ink'}`}
-        >
-          {t('modeAgent')}
-        </button>
-        <button
-          onClick={() => void setPlanMode(true)}
-          disabled={!planSupported}
-          className={`whitespace-nowrap rounded-full px-2.5 py-0.5 text-[11px] transition ${
-            planSupported
-              ? isPlan
-                ? 'bg-bg font-medium text-ink shadow-sm'
-                : 'text-ink-faint hover:text-ink'
-              : 'cursor-not-allowed text-ink-faint/40'
-          }`}
-        >
-          {t('modePlan')}
-        </button>
-      </div>
+    <Tip content={tooltip}>
+      <button
+        onClick={onToggle}
+        disabled={!planSupported}
+        aria-label={t('modePlan')}
+        className={`flex items-center rounded-full px-2.5 py-1 text-ui transition active:scale-[0.98] ${
+          !planSupported
+            ? 'cursor-not-allowed text-ink-faint/40'
+            : isPlan
+              ? 'bg-accent-soft font-medium text-accent shadow-xs hover:opacity-90'
+              : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+        }`}
+      >
+        <ClipboardList size={13} className="shrink-0" />
+      </button>
     </Tip>
   );
 }
@@ -1768,7 +1762,8 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
 // -------------------------------------------------------- model & effort
 
 /** 导出供单测：hook 顺序稳定性（切引擎瞬时模型列表为空时早期 return
- *  不得跳过 useMemo——曾触发 "Rendered fewer hooks than expected"）。 */
+ *  不得跳过 useMemo——曾触发 "Rendered fewer hooks than expected"）。
+ *  复合算力卡片（Compound Card）：主控模型 + 星尘能量轨 + 子代理拓扑三位一体。 */
 export function ModelPicker({ sessionId, align = 'right', portal = false }: { sessionId: string; align?: 'left' | 'right'; portal?: boolean }): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -1779,17 +1774,17 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
     return st === 'running' || st === 'awaiting';
   });
   const setModel = useChatStore((s) => s.setModel);
-    const setSubagentModel = useChatStore((s) => s.setSubagentModel);
-    const saveSettings = useChatStore((s) => s.saveSettings);
-    const kimiUnified = useChatStore((s) => s.settings?.kimiSubagentModel);
-    const subagentEngine = meta?.engine;
-    const subagentRoles = useChatStore((s): SubagentRole[] | undefined => (subagentEngine ? s.settings?.subagentRoles?.[subagentEngine] : undefined));
-    const subagentUi = useChatStore((s) => s.ui[sessionId]?.subagents);
-    const subagentRows = useMemo(() => {
-      const cap = subagentCapability(subagentEngine);
-      const overrides = subagentEngine && meta && cap?.scope !== 'global' ? (meta.subagentOverrides?.[subagentEngine] ?? {}) : {};
-      return mergedSubagentRoles(subagentEngine, subagentRoles).map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
-    }, [subagentRoles, meta, subagentEngine]);
+  const setSubagentModel = useChatStore((s) => s.setSubagentModel);
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const kimiUnified = useChatStore((s) => s.settings?.kimiSubagentModel);
+  const subagentEngine = meta?.engine;
+  const subagentRoles = useChatStore((s): SubagentRole[] | undefined => (subagentEngine ? s.settings?.subagentRoles?.[subagentEngine] : undefined));
+  const subagentUi = useChatStore((s) => s.ui[sessionId]?.subagents);
+  const subagentRows = useMemo(() => {
+    const cap = subagentCapability(subagentEngine);
+    const overrides = subagentEngine && meta && cap?.scope !== 'global' ? (meta.subagentOverrides?.[subagentEngine] ?? {}) : {};
+    return mergedSubagentRoles(subagentEngine, subagentRoles).map((role) => ({ ...role, effective: overrides[role.slug] ?? role.model }));
+  }, [subagentRoles, meta, subagentEngine]);
 
   const catalog = useChatStore((s) => s.codexCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
@@ -1802,18 +1797,23 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const isOmp = meta?.engine === 'omp';
-  // omp：引擎启动前 models.update 未到，模型列表用目录兜底（懒加载）。
-  // 加载行占位直到引擎真正上报完整可选模型列表——仅目录就绪但引擎尚未
-  // 推送 models.update（available 仍空）时继续展示，避免「加载中」过早消失。
-  // closed/error 态不展示（恢复态会话未唤醒 / 引擎出错，不应永远 loading）。
   useEffect(() => {
     if (isOmp) void loadOmpCatalog();
   }, [isOmp, loadOmpCatalog]);
   const ompLoading =
     isOmp && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
 
-  // 引擎未运行（会话恢复/懒启动）时不会有 models.update 事件。
-  // 此时用持久化的 meta.modelId + catalog 兑底，避免选择器消失。
+  // 思考深度（Effort）状态与数据源
+  const override = useChatStore((s) => s.efforts[sessionId]);
+  const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
+  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
+  const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  const isDsh = meta?.engine === 'dsh';
+  useEffect(() => {
+    if (isDsh) void loadDshCatalog();
+  }, [isDsh, loadDshCatalog]);
+
   const catalogSlugs = catalog.map((c) => c.slug);
   const current = uiModels?.current || meta?.modelId || '';
   const ompSlugs = isOmp ? (ompCatalog?.models ?? []).map((m) => m.slug) : [];
@@ -1829,7 +1829,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
         : meta?.engine === 'omp'
           ? current
             ? [current]
-            : [] // ACP 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）
+            : []
           : ompSlugs.length
             ? current && !ompSlugs.includes(current)
               ? [current, ...ompSlugs]
@@ -1837,9 +1837,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
             : current
               ? [current]
               : [];
-  // omp：运行时扩展模型（codebuddy/*）由目录全量发现提供；无扩展启动的
-  // 引擎进程 models.update 不会包含它们，但仍要可见可选 —— 选择时
-  // OmpAdapter.setModel 会触发去 --no-extensions 的 respawn。
+
   if (isOmp) {
     const runtimeSlugs = (ompCatalog?.models ?? [])
       .filter((m) => (OMP_RUNTIME_PROVIDERS as readonly string[]).includes(m.provider.toLowerCase()))
@@ -1850,7 +1848,7 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
       rawAvailable = merged;
     }
   }
-  // antigravity/omp：按设置页隐藏黑名单过滤选择器（始终保留当前模型，避免选中项消失）。
+
   const available =
     meta?.engine === 'antigravity' && agyHiddenList?.length
       ? rawAvailable.filter((m) => m === current || !agyHiddenList.includes(m))
@@ -1858,34 +1856,43 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
         ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
         : rawAvailable;
 
-  // omp 引擎：模型按 provider 分组（保持 available 顺序），其余引擎返回 null 走平铺。
-  //  provider 标题优先 OMP_PROVIDER_LABELS，回落 catalog.providerName ?? provider。
-  //  ⚠️ 必须位于下方早期 return 之前——hook 数量跨渲染必须恒定，否则切引擎时
-  //  模型列表短暂为空走 return 分支会触发 "Rendered fewer hooks than expected"。
-	const ompGroups = useMemo(() => {
-		if (!isOmp || !ompCatalog) return null;
-		const out = new Map<string, string[]>();
-		for (const slug of available) {
-			const entry = ompCatalog.models.find((m) => m.slug === slug);
-			// 目录缺条目（扩展模型超时未拉全时 ACP 已推送）→ 从 slug 前缀兜底
-			// provider，保证 codebuddy/... 这类条目也能落进正确的分组标题。
-			const pid =
-				entry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')).toLowerCase() : '');
-			const list = out.get(pid) ?? [];
-			list.push(slug);
-			out.set(pid, list);
+  const ompGroups = useMemo(() => {
+    if (!isOmp || !ompCatalog) return null;
+    const out = new Map<string, string[]>();
+    for (const slug of available) {
+      const entry = ompCatalog.models.find((m) => m.slug === slug);
+      const pid =
+        entry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')).toLowerCase() : '');
+      const list = out.get(pid) ?? [];
+      list.push(slug);
+      out.set(pid, list);
     }
     return out;
   }, [isOmp, ompCatalog, available]);
 
   const [open, setOpen] = useState(false);
-    const [subagentView, setSubagentView] = useState(false);
-    const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+  const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
+  const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+  const [modelQuery, setModelQuery] = useState('');
 
   const btnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
+
+  // 重置子视图
+  useEffect(() => {
+    if (!open) {
+      setCardView('dashboard');
+      setExpandedSlug(null);
+      setModelQuery('');
+    }
+  }, [open]);
+
+  const effortNotified = useRef(false);
+  useEffect(() => {
+    if (open) effortNotified.current = false;
+  }, [open]);
+
   if (!current && !available.length) {
-    // omp 目录未就绪或引擎尚未推送 models.update 且无任何可展示项 → BrandSpinner 占位。
     if (ompLoading) {
       return (
         <Tip content={t('ocModelLoading')}>
@@ -1898,77 +1905,127 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
     return null;
   }
 
-  const entryOf = (id: string): ReturnType<typeof catalog.find> => catalog.find((c) => c.slug === id);
+  const entryOf = (id: string): CodexCatalogModel | undefined => catalog.find((c) => c.slug === id);
   const ompEntryOf = (id: string): OmpModelEntry | undefined => (isOmp ? ompCatalog?.models.find((c) => c.slug === id) : undefined);
-  // claude：自定义模型映射（第三方网关 env）优先，回落内置别名友好名；
-  // antigravity：codexCatalog 条目 → 用 slug→友好名映射展示（否则显示原始 slug）。
-  // 展示名解析链与回答信息 tooltip 共用（modelDisplayLabel）；claude 'default'
-  // 无自定义映射时的文案即 claudeDefaultFollow（claudeModelLabel 内置同款）。
   const labelFor = (id: string): string =>
     modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, dshCatalog, claudeLabels, lang });
   const activeId = current || available[0]!;
-    const subagentCap = subagentCapability(meta?.engine);
-    const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
-    const kimiUnifiedVisible = subagentCap?.level === 'unified';
-    const subagentSpecificCount = subagentRows.filter((r) => r.effective !== 'inherit').length;
-    const subagentPending = subagentUi?.pendingKey !== undefined;
-    const subagentConflict = subagentUi?.conflictActive === true && !!subagentUi?.conflictEnv;
 
+  const subagentCap = subagentCapability(meta?.engine);
+  const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
+  const kimiUnifiedVisible = subagentCap?.level === 'unified';
+  const subagentSpecificCount = subagentRows.filter((r) => r.effective !== 'inherit').length;
+  const subagentPending = subagentUi?.pendingKey !== undefined;
+  const subagentConflict = subagentUi?.conflictActive === true && !!subagentUi?.conflictEnv;
+
+  // 生效思考深度解析
+  const resolved = resolveEffectiveEffort({
+    engine: meta?.engine,
+    override,
+    activeModel: activeId,
+    kimiModels,
+    codexCatalog: catalog,
+    codexDefaultEffort: cfgDefault,
+    opencodeCatalog: ocCatalog,
+    ompCatalog,
+    dshCatalog,
+    ompThinking,
+  });
+
+  const notifyEffortIfBusy = (changed: boolean): void => {
+    if (!changed || effortNotified.current) return;
+    effortNotified.current = true;
+    if (effectBusy) useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'effort');
+  };
+
+  const handleEffortSelect = (i: number): void => {
+    if (!resolved) return;
+    const value = resolved.options[Math.max(0, Math.min(resolved.options.length - 1, i))]!;
+    notifyEffortIfBusy(value !== resolved.value);
+    useChatStore.getState().setSessionEffort(sessionId, value);
+  };
+
+  const effortItemLabel = (e: string): string => (EFFORT_LABEL_KEYS[e] ? t(EFFORT_LABEL_KEYS[e]!) : e);
+  const showFollowDefault = resolved ? !resolved.explicit : false;
+  const effortDisplay = resolved
+    ? showFollowDefault
+      ? t('effortFollowDefault')
+      : effortItemLabel(resolved.value)
+    : '';
+  const effortMaxed = resolved ? !showFollowDefault && resolved.index === resolved.options.length - 1 : false;
 
   const pick = (id: string): void => {
-    // 运行中切换模型 → 弹出生效说明（选当前模型不算切换，不弹）
     if (effectBusy && id !== activeId) {
       useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'model');
     }
-    // 显式带 sessionId — sidechat 面板复用本选择器时主会话才是
-    // activeSessionId，缺省会把模型切到主会话、分支收不到。
     void setModel(id, sessionId);
-    // 换模型后若已显式选过的思考深度不在新模型支持列表里，重置为其
-    // 默认档；未显式选过则继续跟随 codex 默认解析（不写入覆盖值）。
-    const cur = useChatStore.getState().efforts[sessionId];
-    if (!cur) return;
-    let efforts: string[] | undefined;
+
+    // 解析新模型的思考深度合法值域与默认档
+    let newOptions: string[] = [];
     let defaultEffort: string | undefined;
+
     if (isOmp) {
-      efforts = ompEntryOf(id)?.efforts; // omp 目录无默认档字段 → 重置取末档
+      const oEntry = ompEntryOf(id);
+      if (oEntry?.reasoning !== false) {
+        newOptions = oEntry?.efforts?.length
+          ? [...OMP_BASE_EFFORTS, ...oEntry.efforts]
+          : OMP_BASE_EFFORTS;
+        defaultEffort = newOptions[newOptions.length - 1];
+      }
     } else if (meta?.engine === 'dsh') {
       const dEntry = dshCatalog?.models.find((m) => m.slug === id);
-      efforts = dEntry?.efforts;
+      newOptions = dEntry?.efforts ?? [];
       defaultEffort = dEntry?.defaultEffort;
     } else if (meta?.engine === 'kimi') {
       const kEntry = kimiModels.find((m) => m.alias === id);
-      efforts = kEntry?.efforts;
+      newOptions = kEntry?.efforts ?? [];
       defaultEffort = kEntry?.defaultEffort;
+    } else if (meta?.engine === 'claude') {
+      newOptions = [...CLAUDE_EFFORTS];
+      defaultEffort = 'max';
     } else {
       const entry = entryOf(id);
-      efforts = entry?.efforts;
-      defaultEffort = entry?.defaultEffort;
+      newOptions = entry?.efforts ?? EFFORTS;
+      defaultEffort = entry?.defaultEffort ?? cfgDefault ?? 'medium';
     }
-    if (efforts?.length && !efforts.includes(cur)) {
-      const next = defaultEffort ?? efforts[efforts.length - 1]!;
+
+    const cur = useChatStore.getState().efforts[sessionId];
+    if (newOptions.length < 2) {
+      // 新模型不支持思考：清除显式 override，避免残留脏配置
+      if (cur) {
+        useChatStore.getState().setSessionEffort(sessionId, null);
+      }
+    } else if (cur && !newOptions.includes(cur)) {
+      // 之前选过深度但新模型不支持该档：安全回落到新模型默认档或末档
+      const next = defaultEffort && newOptions.includes(defaultEffort)
+        ? defaultEffort
+        : newOptions[newOptions.length - 1]!;
       useChatStore.getState().setSessionEffort(sessionId, next);
     }
   };
 
-    /** Esc 分级退出：展开项 → 二级视图 → 关闭菜单；遮罩点击整单关闭。 */
-    const closeMenu = (): void => {
-      if (expandedSlug) setExpandedSlug(null);
-      else if (subagentView) setSubagentView(false);
-      else setOpen(false);
-    };
-      const claudeSubagentOptions: string[] =
-        meta?.engine === 'claude'
-          ? [
-              ...(uiModels?.available?.length
-                ? CLAUDE_SUBAGENT_MODEL_SLUGS.filter((m) => uiModels.available.includes(m))
-                : [...CLAUDE_SUBAGENT_MODEL_SLUGS]),
-              ...(uiModels?.available?.includes('custom') ? ['custom'] : []),
-            ]
-          : available.filter((m) => m !== 'default');
-      const subagentOptions = claudeSubagentOptions;
+  const closeMenu = (): void => {
+    if (expandedSlug) {
+      setExpandedSlug(null);
+    } else if (cardView !== 'dashboard') {
+      setCardView('dashboard');
+      setModelQuery('');
+    } else {
+      setOpen(false);
+    }
+  };
 
-  /** omp 引擎：模型按 provider 分组（保持 available 顺序），其余引擎返回 null 走平铺。
-   *  provider 标题优先 OMP_PROVIDER_LABELS，回落 catalog.providerName ?? provider。 */
+  const claudeSubagentOptions: string[] =
+    meta?.engine === 'claude'
+      ? [
+          ...(uiModels?.available?.length
+            ? CLAUDE_SUBAGENT_MODEL_SLUGS.filter((m) => uiModels.available.includes(m))
+            : [...CLAUDE_SUBAGENT_MODEL_SLUGS]),
+          ...(uiModels?.available?.includes('custom') ? ['custom'] : []),
+        ]
+      : available.filter((m) => m !== 'default');
+  const subagentOptions = claudeSubagentOptions;
+
   const ompGroupLabel = (pid: string): string => {
     const entry = ompCatalog?.models.find((m) => m.provider === pid);
     return OMP_PROVIDER_LABELS[pid] ?? entry?.providerName ?? pid;
@@ -1976,30 +2033,263 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
 
   return (
     <div className="relative min-w-0">
-      <>
-        <button
-          ref={btnRef}
-          onClick={() => {
-            // 展开时后台重读配置目录（TTL 节流）→ 换 catalog 后无需重启应用即可看到新模型。
-            if (!open) void maybeRefreshEngineConfigs();
-            setOpen(!open);
-          }}
-          className="flex w-full min-w-0 items-center gap-1 rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
-        >
-        {/* min-w-0 + truncate：宽度不够时模型名截断省略，不撑出输入框 */}
-        <span className="min-w-0 truncate font-medium">
+      {/* 复合触发胶囊 (Compound Trigger Pill) */}
+      <button
+        ref={btnRef}
+        onClick={() => {
+          if (!open) void maybeRefreshEngineConfigs();
+          setOpen(!open);
+        }}
+        className="group flex h-8 max-w-[44vw] min-w-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      >
+        <span className="min-w-0 truncate font-medium text-ink">
           {labelFor(activeId)}
         </span>
-        <ChevronDown size={12} className="shrink-0" />
-        </button>
-      </>
-        {menuOpen && (
-          <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
-            {subagentView ? (
-              <div className="min-w-60 max-h-80 overflow-y-auto py-1">
-                <DropdownItem active={false} onClick={() => { setSubagentView(false); setExpandedSlug(null); }}>
-                  <span className="flex items-center gap-2 text-ink-soft">{t('subagentBackToMain')}</span>
-                </DropdownItem>
+        {resolved && (
+          <span className="flex shrink-0 items-center gap-1 text-ink-soft">
+            <span className="h-2.5 w-px bg-line/80" />
+            <span className={`text-[11px] ${effortMaxed ? 'effort-max-label font-semibold' : 'text-ink-soft'}`} data-text={effortDisplay}>
+              {effortDisplay}
+            </span>
+          </span>
+        )}
+        {(subagentEntryVisible || kimiUnifiedVisible) && subagentSpecificCount > 0 && (
+          <span className="flex shrink-0 items-center gap-0.5 rounded bg-bg-hover px-1 py-0.2 text-[10px] font-medium text-accent">
+            <Users size={10} />
+            <span>{subagentSpecificCount}</span>
+          </span>
+        )}
+      </button>
+
+      {menuOpen && (
+        <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
+          <div className="w-[316px] overflow-hidden text-ui">
+            {/* 状态 A: 默认复合总控态 (Dashboard View) */}
+            {cardView === 'dashboard' && (
+              <div className="space-y-2 p-2.5">
+                {/* 顶部标题栏（无硬线，留白呼吸） */}
+                <div className="flex items-center justify-between px-1 pb-1">
+                  <div className="flex items-center gap-1.5">
+                    <Cpu size={13} className="text-accent" />
+                    <span className="text-[11.5px] font-semibold text-ink">{t('model')} & {t('effort')}</span>
+                  </div>
+                  <span className="rounded bg-bg-hover px-1.5 py-0.2 font-mono text-[9.5px] uppercase tracking-wider text-ink-faint">
+                    {meta?.engine}
+                  </span>
+                </div>
+
+                {/* 1. 主控模型卡片（整卡切换，极简无多余箭头文字） */}
+                <button
+                  onClick={() => setCardView('models')}
+                  className="group flex w-full cursor-pointer flex-col rounded-xl border border-line/70 bg-bg p-2.5 text-left transition hover:border-accent/50 hover:bg-bg-hover/60 hover:shadow-sm"
+                >
+                  <div className="mb-1 flex w-full items-center justify-between">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                      {t('model')}
+                    </span>
+                  </div>
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <span className="min-w-0 flex-1 truncate font-medium text-[13px] text-ink">
+                      {labelFor(activeId)}
+                    </span>
+                    {(() => {
+                      const entry = entryOf(activeId);
+                      const oEntry = ompEntryOf(activeId);
+                      const ctx = entry?.contextWindow ?? oEntry?.contextWindow;
+                      const hasImg = entry?.inputModalities?.includes('image');
+                      return (
+                        <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-ink-faint">
+                          {ctx ? <span className="font-mono">{fmtCtxWindow(ctx)}</span> : null}
+                          {hasImg ? <ImageIcon size={12} className="text-accent/80" /> : null}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                </button>
+
+                {/* 2. 思考深度星尘能量轨卡片 (带自适应高度平滑过渡) */}
+                <HeightMorph open={!!resolved} duration={180}>
+                  {resolved ? (
+                    <div className="rounded-xl border border-line/70 bg-bg p-2.5 transition-all duration-200">
+                      <div className="mb-2 flex items-center justify-between">
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                          {t('effort')}
+                        </span>
+                        <span
+                          className={`text-[11.5px] font-medium transition-colors duration-200 ${
+                            effortMaxed ? 'effort-max-label' : 'text-ink'
+                          }`}
+                          data-text={effortDisplay}
+                        >
+                          {effortDisplay}
+                        </span>
+                      </div>
+                      <div className="px-1 py-1">
+                        <EffortSlider
+                          index={resolved.index}
+                          count={resolved.options.length}
+                          onSelect={handleEffortSelect}
+                        />
+                      </div>
+                      <div className="mt-1 flex justify-between px-0.5 text-[10px] text-ink-faint transition-opacity duration-200">
+                        {resolved.options.map((e) => (
+                          <span
+                            key={e}
+                            className={`transition-colors duration-150 ${e === resolved.value ? 'font-medium text-ink' : ''}`}
+                          >
+                            {effortItemLabel(e)}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </HeightMorph>
+
+                {/* 3. 子代理模型矩阵卡片 */}
+                {(subagentEntryVisible || kimiUnifiedVisible) && (
+                  <button
+                    onClick={() => setCardView('subagents')}
+                    className="group flex w-full flex-col gap-1 rounded-xl border border-line/70 bg-bg p-2.5 text-left transition hover:border-accent/40"
+                  >
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-1.5">
+                        <Users size={12} className="text-ink-faint" />
+                        <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                          {t('subagentModels')}
+                        </span>
+                      </div>
+                      <span className="text-[10.5px] font-medium text-ink-soft">
+                        {kimiUnifiedVisible
+                          ? ((kimiUnified?.model ?? 'inherit') === 'inherit' ? '0' : '1') + '/1'
+                          : subagentSpecificCount + '/' + subagentRows.length}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 text-[10.5px] text-ink-soft">
+                      <span className="truncate">
+                        {subagentSpecificCount === 0
+                          ? t('subagentFollowMain')
+                          : `${subagentSpecificCount} 个角色独立指定`}
+                      </span>
+                    </div>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* 状态 B: 主模型选择列表 (Model Catalog View) */}
+            {cardView === 'models' && (
+              <div className="max-h-80 overflow-y-auto py-1">
+                <div className="flex items-center gap-1.5 border-b border-line/60 px-2 pb-1.5 pt-1">
+                  <button
+                    onClick={() => {
+                      setCardView('dashboard');
+                      setModelQuery('');
+                    }}
+                    className="group flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-left text-ui transition hover:bg-bg-hover"
+                  >
+                    <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
+                    <span className="font-medium text-ink">返回</span>
+                  </button>
+                  {/* 仅当设置后最终可见模型数 > 8 时才透出搜索框 */}
+                  {available.length > 8 && (
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        autoFocus
+                        value={modelQuery}
+                        onChange={(e) => setModelQuery(e.target.value)}
+                        placeholder="搜索模型…"
+                        className="h-7 w-full rounded-lg border border-line/60 bg-bg pl-7 pr-6 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60"
+                      />
+                      <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
+                      {modelQuery && (
+                        <button
+                          onClick={() => setModelQuery('')}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {(() => {
+                  const mq = modelQuery.trim().toLowerCase();
+                  const matches = (slug: string): boolean =>
+                    !mq || slug.toLowerCase().includes(mq) || labelFor(slug).toLowerCase().includes(mq);
+
+                  const modelRow = (m: string): JSX.Element => {
+                    const entry = entryOf(m);
+                    const oEntry = ompEntryOf(m);
+                    return (
+                      <DropdownItem
+                        key={m}
+                        active={m === activeId}
+                        onClick={() => {
+                          pick(m);
+                          setCardView('dashboard');
+                          setModelQuery('');
+                        }}
+                      >
+                        <span className="flex min-w-44 items-center gap-2">
+                          <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
+                          {entry && (
+                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
+                              {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
+                              {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
+                            </span>
+                          )}
+                          {!entry && oEntry?.contextWindow ? (
+                            <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
+                          ) : null}
+                        </span>
+                      </DropdownItem>
+                    );
+                  };
+
+                  if (ompGroups) {
+                    const rendered = [...ompGroups.entries()]
+                      .map(([pid, slugs]) => {
+                        const matchedSlugs = slugs.filter(matches);
+                        if (matchedSlugs.length === 0) return null;
+                        return (
+                          <div key={pid}>
+                            <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                              {ompGroupLabel(pid)}
+                            </div>
+                            {matchedSlugs.map(modelRow)}
+                          </div>
+                        );
+                      })
+                      .filter(Boolean);
+                    if (rendered.length === 0) {
+                      return <div className="px-3 py-4 text-center text-ui text-ink-faint">无匹配模型</div>;
+                    }
+                    return rendered;
+                  }
+
+                  const filteredAvailable = available.filter(matches);
+                  if (filteredAvailable.length === 0) {
+                    return <div className="px-3 py-4 text-center text-ui text-ink-faint">无匹配模型</div>;
+                  }
+                  return filteredAvailable.map(modelRow);
+                })()}
+              </div>
+            )}
+
+            {/* 状态 C: 子代理分配列表 (Subagents View) */}
+            {cardView === 'subagents' && (
+              <div className="max-h-80 overflow-y-auto py-1">
+                <button
+                  onClick={() => {
+                    setCardView('dashboard');
+                    setExpandedSlug(null);
+                  }}
+                  className="group mb-1 flex w-full items-center gap-1.5 border-b border-line/60 px-3 pb-2 pt-1 text-left text-ui transition hover:bg-bg-hover"
+                >
+                  <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
+                  <span className="font-medium text-ink">{t('subagentModels')}</span>
+                </button>
                 {subagentConflict && (
                   <div className="mx-3 my-1 rounded-md bg-warn/10 px-2 py-1.5 text-[10.5px] leading-4 text-warn">
                     {t('subagentEnvConflict', { env: String(subagentUi?.conflictEnv ?? '') })}
@@ -2007,9 +2297,8 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
                 )}
                 {kimiUnifiedVisible && (
                   <div className="px-1 py-1">
-                    <div className="px-3 py-1.5">
-                      <span className="text-ui font-medium text-ink">{t('subagentModels')}</span>
-                      <span className="mt-0.5 block text-[10px] text-ink-faint">{t('kimiSubagentCardHint')}</span>
+                    <div className="px-3 pb-1 pt-0.5">
+                      <span className="block text-[10px] text-ink-faint">{t('kimiSubagentCardHint')}</span>
                     </div>
                     <DropdownItem active={(kimiUnified?.model ?? 'inherit') === 'inherit'} onClick={() => void saveSettings({ kimiSubagentModel: { model: 'inherit', force: false } })}>
                       <span className="pl-6">{t('subagentFollowMain')}</span>
@@ -2057,75 +2346,18 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
                     </div>
                   );
                 })}
-                <div className="mt-1 border-t border-line px-3 pt-1.5 text-[10px] leading-4 text-ink-faint">{t('subagentBuiltinNote')}</div>
-                <DropdownItem active={false} onClick={() => { useChatStore.setState({ settingsOpen: true }); setOpen(false); setSubagentView(false); }}>
-                  <span className="text-ink-soft">{t('subagentManageSettings')}</span>
-                </DropdownItem>
               </div>
-            ) : (
-              <>
-                {(() => {
-                  const modelRow = (m: string): JSX.Element => {
-                    const entry = entryOf(m);
-                    const oEntry = ompEntryOf(m);
-                    return (
-                      <DropdownItem
-                        key={m}
-                        active={m === activeId}
-                        onClick={() => {
-                          setOpen(false);
-                          pick(m);
-                        }}
-                      >
-                        <span className="flex min-w-44 items-center gap-2">
-                          <span className="min-w-0 flex-1 truncate">{labelFor(m)}</span>
-                          {entry && (
-                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
-                              {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
-                              {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                            </span>
-                          )}
-                          {!entry && oEntry?.contextWindow ? (
-                            <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
-                          ) : null}
-                        </span>
-                      </DropdownItem>
-                    );
-                  };
-                  if (ompGroups) {
-                    return [...ompGroups.entries()].map(([pid, slugs]) => (
-                      <div key={pid}>
-                        <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                          {ompGroupLabel(pid)}
-                        </div>
-                        {slugs.map(modelRow)}
-                      </div>
-                    ));
-                  }
-                  return available.map(modelRow);
-                })()}
-                {(subagentEntryVisible || kimiUnifiedVisible) && (
-                  <>
-                    <div className="my-1 border-t border-line" />
-                    <DropdownItem active={false} onClick={() => { setSubagentView(true); setExpandedSlug(null); }}>
-                      <span className="flex min-w-44 items-center gap-2">
-                        <span className="min-w-0 flex-1 truncate">{t('subagentModels')}</span>
-                        <span className="shrink-0 rounded bg-bg-hover px-1.5 text-[10px] text-ink-faint">{kimiUnifiedVisible ? ((kimiUnified?.model ?? 'inherit') === 'inherit' ? '0' : '1') + '/1' : subagentSpecificCount + '/' + subagentRows.length}</span>
-                        {subagentPending && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />}
-                      </span>
-                    </DropdownItem>
-                  </>
-                )}
-              </>
             )}
+
             {ompLoading && (
               <div className="flex items-center gap-2 px-3 py-2 text-[11px] text-ink-faint">
                 <BrandSpinner size={12} />
                 <span>{t('ocModelLoading')}</span>
               </div>
             )}
-          </Dropdown>
-        )}
+          </div>
+        </Dropdown>
+      )}
     </div>
   );
 }
@@ -2248,7 +2480,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
             <span className={kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''} data-text={kLabel(kEffort)}>{kLabel(kEffort)}</span>
-            <ChevronDown size={11} />
           </button>
         </>
         {menuOpen && (
@@ -2300,7 +2531,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
             <span className={ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
-            <ChevronDown size={11} />
           </button>
         </>
         {menuOpen && (
@@ -2342,7 +2572,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
             <span className={cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
-            <ChevronDown size={11} />
           </button>
         </>
         {menuOpen && (
@@ -2394,7 +2623,6 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <span className={!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
             {showFollowDefault ? t('effortFollowDefault') : label(effort)}
           </span>
-          <ChevronDown size={11} />
         </button>
       </>
       {menuOpen && (
@@ -2408,8 +2636,9 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             </div>
             <EffortSlider index={idx} count={efforts.length} onSelect={select} />
             <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-              <span>{label(efforts[0]!)}</span>
-              <span>{label(efforts[efforts.length - 1]!)}</span>
+              {efforts.map((e) => (
+                <span key={e}>{label(e)}</span>
+              ))}
             </div>
           </div>
         </>
@@ -2418,19 +2647,22 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   );
 }
 
-/** 4-stop slider: filled accent track up to the thumb, dots on the rest.
- *  拉满档（xhigh）时轨道流光 + 滑块脉冲光环（index.css effort-max-*）。 */
+/** 4-stop slider: filled cosmic stardust track up to the thumb, dots on the rest.
+ *  星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。 */
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
-  const maxed = index === count - 1;
+  const steps = Math.max(1, count - 1);
+  const safeIndex = Math.max(0, Math.min(steps, index));
+  const safeRatio = safeIndex / steps;
+  const maxed = index >= steps;
 
   const pick = (clientX: number): void => {
     const el = trackRef.current;
-    if (!el) return;
+    if (!el || count < 2) return;
     const rect = el.getBoundingClientRect();
-    const ratio = (clientX - rect.left) / rect.width;
-    onSelect(Math.round(ratio * (count - 1)));
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    onSelect(Math.round(ratio * steps));
   };
 
   return (
@@ -2443,24 +2675,34 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
       }}
       onPointerMove={(e) => dragging.current && pick(e.clientX)}
       onPointerUp={() => (dragging.current = false)}
-      className="relative h-6 cursor-pointer touch-none select-none"
+      className="relative h-7 cursor-pointer touch-none select-none"
     >
-      <div className="absolute left-0 right-0 top-1/2 h-3.5 -translate-y-1/2 rounded-full bg-bg-active" />
+      <div className="effort-track-base absolute left-0 right-0 top-1/2 h-5 -translate-y-1/2 rounded-full" />
       <div
-        className={`absolute left-0 top-1/2 h-3.5 -translate-y-1/2 rounded-full transition-all duration-150 ${maxed ? 'effort-max-fill' : 'bg-accent'}`}
-        style={{ width: `calc(${(index / (count - 1)) * 100}% + ${index === 0 ? 12 : 0}px)`, minWidth: 22 }}
-      />
+        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full transition-all duration-200 ease-out ${
+          maxed ? 'effort-max-fill' : 'effort-energy-fill'
+        }`}
+        style={{
+          width: `calc(${safeRatio} * (100% - 20px) + 20px)`,
+          minWidth: 20,
+        }}
+      >
+        <div className="effort-stardust-particles absolute inset-0 opacity-40" />
+      </div>
       {Array.from({ length: count }).map((_, i) => (
         <span
-          key={i}
-          className={`absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition ${i <= index ? 'bg-white/70' : 'bg-ink-faint/40'
-            }`}
-          style={{ left: `${(i / (count - 1)) * 92 + 4}%` }}
+          key={`${count}-${i}`}
+          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${
+            i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
+          }`}
+          style={{ left: `calc(${(i / steps)} * (100% - 20px) + 10px)` }}
         />
       ))}
       <span
-        className={`absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-line bg-white shadow-md transition-all duration-150 ${maxed ? 'effort-max-thumb' : ''}`}
-        style={{ left: `${(index / (count - 1)) * 100}%` }}
+        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ease-out ${
+          maxed ? 'effort-max-thumb' : ''
+        }`}
+        style={{ left: `calc(${safeRatio} * (100% - 20px) + 10px)` }}
       />
     </div>
   );
@@ -2581,7 +2823,7 @@ function CtxFullDialog({
   useEscClose(true, onClose);
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-[24px] border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <CircleAlert size={16} className="text-err" />
           {t('ctxFullTitle')}
@@ -2783,7 +3025,7 @@ function GoalDeleteDialog({
 
   return (
     <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-2xl border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-[24px] border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Target size={15} className="text-accent" />
           {t('goalDeleteTitle')}
@@ -2822,7 +3064,7 @@ function GoalDeleteDialog({
 
 /** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
  *  位置固定在引擎图标之后，不参与响应式退避。 */
-function AddMenu({ sessionId, disabled = false, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; disabled?: boolean; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
+function AddMenu({ sessionId, disabled = false, className, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; disabled?: boolean; className?: string; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -2868,7 +3110,7 @@ function AddMenu({ sessionId, disabled = false, onExpand, onPickFiles, onToolBlo
     void (kind === 'browser' ? window.cyberslots.browserEnsure() : window.cyberslots.computerEnsure()).catch(() => undefined);
   };
   return (
-    <div className="relative">
+    <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
         <button
           onClick={() => setOpen(!open)}
@@ -2935,10 +3177,10 @@ function ExpandDialog({
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
-      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>
-          <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+          <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
         </div>
