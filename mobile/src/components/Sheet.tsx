@@ -10,11 +10,11 @@
  * 零补偿；iOS 等无该声明的内核由 visualViewport 兜底，输入框与按钮完整落在键盘上方。
  */
 import { useRef, useState, type ReactNode, type TouchEvent } from 'react';
+import { createPortal } from 'react-dom';
 
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { haptics } from '../services/haptics';
-
 interface SheetProps {
   open: boolean;
   onClose: () => void;
@@ -25,8 +25,11 @@ interface SheetProps {
   dock?: boolean;
   /** 追加到卡片根元素的类（dock 变体传内部布局类）。 */
   cardClassName?: string;
+  /** 顶格通栏抽屉（高度占满视口、吸顶 Header、顶沿与状态栏无缝对接）；默认 false（82vh 贴底抽屉）。 */
+  fullHeight?: boolean;
+  /** 是否挂载到 document.body（防父级 transform/overflow 裁剪）；默认 false。 */
+  portal?: boolean;
 }
-
 export function Sheet({
   open,
   onClose,
@@ -34,6 +37,8 @@ export function Sheet({
   dismissable = true,
   dock = false,
   cardClassName = '',
+  fullHeight = false,
+  portal = false,
 }: SheetProps): JSX.Element | null {
   const { mounted, leaving } = useEnterLeave(open, 240);
   const kbInset = useKeyboardInset();
@@ -43,10 +48,11 @@ export function Sheet({
   const draggingRef = useRef(false);
   const armedRef = useRef(false);
 
+
   if (!mounted) return null;
 
   const onTouchStart = (e: TouchEvent<HTMLDivElement>): void => {
-    if (!dock || !dismissable) return;
+    if (!dock || !dismissable || fullHeight) return;
     const t = e.touches[0];
     if (!t) return;
     startYRef.current = t.clientY;
@@ -88,11 +94,13 @@ export function Sheet({
   const overlayCls = dock
     ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
     : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
+  const hasCustomRounded = cardClassName.includes('rounded-');
   const cardCls = dock
-    ? `flex max-h-[82vh] w-full max-w-md flex-col rounded-t-[28px] shadow-2xl border-t border-white/10 ${cardClassName}`
-    : `w-full max-w-md rounded-[24px] p-4 shadow-2xl border border-white/10 ${cardClassName}`;
-
-  return (
+    ? fullHeight
+      ? `flex h-[100dvh] max-h-[100dvh] w-full max-w-md flex-col shadow-2xl ${cardClassName}`
+      : `flex max-h-[82vh] w-full max-w-md flex-col ${hasCustomRounded ? '' : 'rounded-t-[20px]'} shadow-2xl border-t border-white/10 ${cardClassName}`
+    : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-[20px]'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
+  const content = (
     <div
       className={`${overlayCls} ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
@@ -102,8 +110,8 @@ export function Sheet({
         className={`${cardCls} ${leaving ? (dock ? 'sheet-dock-out' : 'sheet-card-out') : dock ? 'sheet-dock-in' : 'sheet-card-in'}`}
         style={{
           background: 'var(--bg)',
-          marginBottom: kbInset || undefined,
-          maxHeight: dock && kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
+          marginBottom: fullHeight ? undefined : kbInset || undefined,
+          maxHeight: dock && !fullHeight && kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
           transition: draggingRef.current ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
         }}
@@ -116,4 +124,6 @@ export function Sheet({
       </div>
     </div>
   );
+
+  return portal ? createPortal(content, document.body) : content;
 }

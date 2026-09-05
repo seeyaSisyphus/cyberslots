@@ -20,6 +20,20 @@ import { useHaptic, haptics } from '../hooks/useHaptic';
 function encodeBase64Url(json: string): string {
   return btoa(unescape(encodeURIComponent(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
 }
+function formatBuildTime(raw: string): string {
+  if (!raw) return '';
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return raw;
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const y = d.getFullYear();
+  const m = pad(d.getMonth() + 1);
+  const date = pad(d.getDate());
+  const h = pad(d.getHours());
+  const min = pad(d.getMinutes());
+  const s = pad(d.getSeconds());
+  return `${y}-${m}-${date} ${h}:${min}:${s}`;
+}
+
 
 const ENGINE_LABELS: Record<string, string> = {
   codex: 'Codex',
@@ -85,11 +99,11 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
 
 function Section({ title, children }: { title: string; children: ReactNode }): JSX.Element {
   return (
-    <section className="mt-5">
-      <div className="mb-2 text-[12px] font-semibold text-ink-soft">
+    <section className="mt-5 first:mt-1">
+      <div className="mb-2 px-1 text-[12px] font-semibold text-ink-soft">
         {title}
       </div>
-      {children}
+      <div className="space-y-2">{children}</div>
     </section>
   );
 }
@@ -113,10 +127,10 @@ function Segmented({
   }, [value, options]);
 
   return (
-    <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-1 shadow-sm">
+    <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-xl bg-bg-hover/80 p-0.5 select-none">
       {pill && (
         <div
-          className="pointer-events-none absolute rounded-md bg-bg shadow-sm transition-all duration-300 ease-out"
+          className="pointer-events-none absolute rounded-lg bg-bg shadow-xs transition-all duration-200 ease-out"
           style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
         />
       )}
@@ -125,6 +139,7 @@ function Segmented({
         return (
           <button
             key={o.id}
+            type="button"
             ref={(el) => {
               btnRefs.current[o.id] = el;
             }}
@@ -132,7 +147,7 @@ function Segmented({
               haptics.selection();
               onChange(o.id);
             }}
-            className={`relative rounded-md px-3 py-1.5 text-[12.5px] transition ${
+            className={`relative z-10 rounded-lg px-3 py-1.5 text-[12px] transition ${
               active ? 'font-medium text-ink' : 'font-normal text-ink-soft'
             }`}
           >
@@ -163,21 +178,30 @@ function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (
     </button>
   );
 }
+function SettingGroup({ children, className = '' }: { children: ReactNode; className?: string }): JSX.Element {
+  return (
+    <div
+      className={`overflow-hidden rounded-2xl bg-bg-panel/75 divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] ${className}`}
+    >
+      {children}
+    </div>
+  );
+}
 
 function SettingRow({ label, hint, children }: { label: string; hint?: string; children: ReactNode }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-bg px-4 py-3 shadow-[0_1px_3px_rgba(0,0,0,0.03)]">
-      <div className="min-w-0">
-        <div className="text-[13px] font-medium text-ink">
+    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition">
+      <div className="min-w-0 flex-1">
+        <div className="text-[13px] font-medium text-ink leading-snug">
           {label}
         </div>
         {hint && (
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">
+          <div className="mt-0.5 text-[11.5px] text-ink-faint leading-normal">
             {hint}
           </div>
         )}
       </div>
-      <div className="min-w-0 max-w-full">{children}</div>
+      <div className="shrink-0">{children}</div>
     </div>
   );
 }
@@ -211,7 +235,7 @@ function NumberField({
       onKeyDown={(e) => {
         if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
       }}
-      className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-right font-mono text-[12.5px] text-ink outline-none"
+      className="w-20 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-right font-mono text-[12.5px] text-ink outline-none transition focus:ring-1 focus:ring-accent"
     />
   );
 }
@@ -249,7 +273,7 @@ export default function SettingsPage(): JSX.Element {
   };
 
   const rows: Array<[string, string]> = [
-    [t('buildTime'), __BUILD_AT__],
+    [t('buildTime'), formatBuildTime(__BUILD_AT__)],
     [t('hostName'), hostInfo?.hostName ?? ''],
     [t('desktopVersion'), hostInfo?.appVersion ?? ''],
     [t('protocolVersion'), String(settings ? 1 : '')],
@@ -319,41 +343,57 @@ export default function SettingsPage(): JSX.Element {
   const engineEfforts = selectedModel?.efforts ?? [];
 
   return (
-    <div className="mx-auto flex h-full w-full max-w-md flex-col bg-canvas px-5 py-5 text-ink">
-      <div className="flex items-center justify-between">
-        <h1 className="text-lg font-semibold tracking-tight">{t('settingsTitle')}</h1>
-        <button
-          onClick={() => (location.hash = '#home')}
-          className="rounded-lg border border-line bg-bg px-3 py-1.5 text-[12.5px] font-medium text-ink-soft shadow-sm transition active:scale-95"
-        >
-          {t('navBack')}
-        </button>
-      </div>
-
-      <div className="no-scrollbar mt-3 flex gap-1.5 overflow-x-auto pb-1">
-        {CATEGORIES.map((c) => (
+    <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
+      {/* 顶部 Header：大标题行 + Tab 条（20px 高通透毛玻璃 + 零分割线，完全吸顶） */}
+      <div
+        className="shrink-0 select-none z-20"
+        style={{
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(20px)',
+          WebkitBackdropFilter: 'blur(20px)',
+        }}
+      >
+        <div className="flex items-center justify-between px-5 pt-3.5 pb-2">
+          <h1 className="text-[19px] font-semibold tracking-tight text-ink">{t('settingsTitle')}</h1>
           <button
-            key={c.id}
-            onClick={() => {
-              hapticSelection();
-              setCategory(c.id);
-            }}
-            className={`shrink-0 rounded-lg border border-line px-3 py-1.5 text-[12.5px] transition ${
-              category === c.id
-                ? 'bg-bg-active font-medium text-ink shadow-sm'
-                : 'bg-bg-panel font-normal text-ink-soft hover:bg-bg-hover'
-            }`}
+            type="button"
+            onClick={() => (location.hash = '#home')}
+            className="flex items-center gap-1 rounded-full px-3 py-1 text-[12.5px] font-medium text-ink-soft transition active:scale-95 active:bg-bg-hover"
+            style={{ background: 'var(--bg-panel)' }}
           >
-            {t(c.key)}
+            {t('navBack')}
           </button>
-        ))}
+        </div>
+
+        <div className="no-scrollbar flex gap-1.5 overflow-x-auto px-5 pb-2.5 pt-0.5">
+          {CATEGORIES.map((c) => (
+            <button
+              key={c.id}
+              type="button"
+              onClick={() => {
+                hapticSelection();
+                setCategory(c.id);
+              }}
+              className={`shrink-0 rounded-full px-3.5 py-1.5 text-[12.5px] transition active:scale-95 ${
+                category === c.id
+                  ? 'font-medium text-ink shadow-xs'
+                  : 'font-normal text-ink-soft hover:bg-bg-hover'
+              }`}
+              style={{
+                background: category === c.id ? 'var(--bg-active)' : 'var(--bg-panel)',
+              }}
+            >
+              {t(c.key)}
+            </button>
+          ))}
+        </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto pb-6">
+      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-16 pt-1">
         {category === 'general' && (
           <>
             <Section title={t('catGeneral')}>
-              <div className="space-y-3">
+              <SettingGroup>
                 <SettingRow label={t('langLabel')}>
                   <Segmented
                     value={currentLocale}
@@ -388,7 +428,6 @@ export default function SettingsPage(): JSX.Element {
                   <Toggle checked={hapticEnabled} onChange={setHapticEnabled} />
                 </SettingRow>
 
-
                 <SettingRow label={t('closeBehaviorLabel')} hint={t('closeBehaviorHint')}>
                   <Segmented
                     value={settings.closeBehavior}
@@ -408,7 +447,7 @@ export default function SettingsPage(): JSX.Element {
                     onCommit={(engineTurnTimeoutMin) => commit({ engineTurnTimeoutMin })}
                   />
                 </SettingRow>
-              </div>
+              </SettingGroup>
             </Section>
           </>
         )}
@@ -416,7 +455,7 @@ export default function SettingsPage(): JSX.Element {
         {category === 'permissions' && (
           <>
             <Section title={t('catPermissions')}>
-              <div className="space-y-3">
+              <SettingGroup>
                 <SettingRow label={t('permDefaultPlan')}>
                   <Segmented
                     value={settings.defaultPlanMode ? 'plan' : 'agent'}
@@ -438,7 +477,7 @@ export default function SettingsPage(): JSX.Element {
                     onChange={(defaultPermissionMode) => commit({ defaultPermissionMode: defaultPermissionMode as PublicSettings['defaultPermissionMode'] })}
                   />
                 </SettingRow>
-              </div>
+              </SettingGroup>
             </Section>
           </>
         )}
@@ -446,7 +485,7 @@ export default function SettingsPage(): JSX.Element {
         {category === 'context' && (
           <>
             <Section title={t('catContext')}>
-              <div className="space-y-3">
+              <SettingGroup>
                 <SettingRow label={t('autoCompactRatio')} hint={t('autoCompactRatioHint')}>
                   <Segmented
                     value={String(settings.autoCompactRatio)}
@@ -462,7 +501,7 @@ export default function SettingsPage(): JSX.Element {
                     onChange={(v) => commit({ autoCompactRatio: Number(v) })}
                   />
                 </SettingRow>
-              </div>
+              </SettingGroup>
             </Section>
           </>
         )}
@@ -470,30 +509,31 @@ export default function SettingsPage(): JSX.Element {
         {category === 'engines' && (
           <>
             <Section title={t('engineOrder')}>
-              <div className="overflow-hidden rounded-xl border border-line bg-bg shadow-sm">
+              <SettingGroup>
                 {settings.engineOrder.map((id, i) => (
                   <div
                     key={id}
-                    className="flex items-center justify-between gap-2 px-3 py-2.5"
-                    style={{ borderTop: i > 0 ? '1px solid var(--line)' : undefined, background: i % 2 === 0 ? 'var(--bg-panel)' : 'var(--bg)' }}
+                    className="flex items-center justify-between gap-2.5 px-4 py-3 transition hover:bg-bg-hover/30"
                   >
-                    <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-ink">
-                      <EngineIcon engine={id} size={14} className="shrink-0" />
+                    <span className="flex min-w-0 items-center gap-2.5 text-[13px] text-ink">
+                      <EngineIcon engine={id} size={15} className="shrink-0" />
                       <span className="truncate font-medium">{ENGINE_LABELS[id] ?? id}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
                       <button
+                        type="button"
                         onClick={() => moveEngine(i, -1)}
                         disabled={i === 0}
-                        className="rounded-md p-1 text-ink-soft hover:bg-bg-hover disabled:opacity-30"
+                        className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
                         aria-label="上移"
                       >
                         <ArrowUp size={14} />
                       </button>
                       <button
+                        type="button"
                         onClick={() => moveEngine(i, 1)}
                         disabled={i === settings.engineOrder.length - 1}
-                        className="rounded-md p-1 text-ink-soft hover:bg-bg-hover disabled:opacity-30"
+                        className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
                         aria-label="下移"
                       >
                         <ArrowDown size={14} />
@@ -501,8 +541,8 @@ export default function SettingsPage(): JSX.Element {
                     </span>
                   </div>
                 ))}
-              </div>
-              <p className="mt-1.5 text-[11px] text-ink-faint">
+              </SettingGroup>
+              <p className="mt-1.5 px-1 text-[11px] text-ink-faint">
                 {t('engineOrderHint')}
               </p>
             </Section>
@@ -512,12 +552,16 @@ export default function SettingsPage(): JSX.Element {
                 {settings.engineOrder.map((id) => (
                   <button
                     key={id}
+                    type="button"
                     onClick={() => setSelectedEngine(id)}
-                    className={`shrink-0 rounded-lg border border-line px-3 py-1.5 text-[12.5px] transition ${
+                    className={`shrink-0 rounded-full px-3.5 py-1.5 text-[12px] transition active:scale-95 ${
                       selectedEngine === id
-                        ? 'bg-bg-active font-medium text-ink shadow-sm'
-                        : 'bg-bg-panel font-normal text-ink-soft hover:bg-bg-hover'
+                        ? 'font-medium text-ink shadow-xs'
+                        : 'font-normal text-ink-soft hover:bg-bg-hover'
                     }`}
+                    style={{
+                      background: selectedEngine === id ? 'var(--bg-active)' : 'var(--bg-panel)',
+                    }}
                   >
                     {ENGINE_LABELS[id] ?? id}
                   </button>
@@ -525,11 +569,12 @@ export default function SettingsPage(): JSX.Element {
               </div>
 
               {catalogLoading ? (
-                <div className="mt-3 rounded-xl border border-line bg-bg px-4 py-4 text-[12px] text-ink-faint shadow-sm">
-                  {t('loading')}
+                <div className="flex items-center justify-center gap-2 rounded-2xl bg-bg-panel/75 px-4 py-6 text-[12.5px] text-ink-faint">
+                  <BrandSpinner size={14} />
+                  <span>{t('loading')}</span>
                 </div>
               ) : (
-                <div className="mt-3 space-y-3">
+                <SettingGroup className="mt-1">
                   <SettingRow label={t('engineDefaultModel')}>
                     <MobileSelect
                       title={t('engineDefaultModel')}
@@ -577,7 +622,7 @@ export default function SettingsPage(): JSX.Element {
                       className="max-w-[140px]"
                     />
                   </SettingRow>
-                </div>
+                </SettingGroup>
               )}
             </Section>
           </>
@@ -586,7 +631,7 @@ export default function SettingsPage(): JSX.Element {
         {category === 'notifications' && (
           <>
             <Section title={t('catNotifications')}>
-              <div className="space-y-3">
+              <SettingGroup>
                 <SettingRow label={t('notiTaskComplete')}>
                   <Toggle checked={settings.notifications.taskComplete} onChange={(v) => commit({ notifications: { ...settings.notifications, taskComplete: v } })} />
                 </SettingRow>
@@ -596,9 +641,8 @@ export default function SettingsPage(): JSX.Element {
                 <SettingRow label={t('notiError')}>
                   <Toggle checked={settings.notifications.error} onChange={(v) => commit({ notifications: { ...settings.notifications, error: v } })} />
                 </SettingRow>
-              </div>
+              </SettingGroup>
             </Section>
-
             <PushSettings key={pushRefreshKey} />
             <PushDeviceManager onChanged={() => setPushRefreshKey((k) => k + 1)} />
           </>
@@ -607,7 +651,7 @@ export default function SettingsPage(): JSX.Element {
         {category === 'tools' && (
           <>
             <Section title={t('catTools')}>
-              <div className="space-y-3">
+              <SettingGroup>
                 <SettingRow label={t('toolVision')}>
                   <Toggle checked={settings.vision.enabled} onChange={(v) => commit({ vision: { ...settings.vision, enabled: v } })} />
                 </SettingRow>
@@ -650,89 +694,90 @@ export default function SettingsPage(): JSX.Element {
                     <Toggle checked={settings.dshEnabled} onChange={(v) => commit({ dshEnabled: v })} />
                   </SettingRow>
                 )}
+              </SettingGroup>
+            </Section>
 
-                <div className="pt-2">
-                  <SettingRow label={t('sttTitle')}>
-                    <Toggle
-                      checked={!!settings.stt?.enabled}
-                      onChange={(v) =>
-                        commit({
-                          stt: {
-                            provider: 'tencent-asr',
-                            enabled: v,
-                          },
-                        })
-                      }
-                    />
-                  </SettingRow>
-                </div>
-
+            <Section title={t('sttTitle')}>
+              <SettingGroup>
+                <SettingRow label={t('sttTitle')}>
+                  <Toggle
+                    checked={!!settings.stt?.enabled}
+                    onChange={(v) =>
+                      commit({
+                        stt: {
+                          provider: 'tencent-asr',
+                          enabled: v,
+                        },
+                      })
+                    }
+                  />
+                </SettingRow>
                 {settings.stt?.enabled && (
-                  <div className="space-y-3 rounded-xl border border-line bg-bg p-3 shadow-sm">
-                    <div className="space-y-3 pt-1">
-                      <SettingRow label={t('sttTencentSecretId')}>
-                        <input
-                          type="text"
-                          value={settings.stt.tencentAsr?.secretId ?? ''}
-                          onChange={(e) =>
-                            commit({
-                              stt: {
-                                ...settings.stt,
-                                tencentAsr: {
-                                  ...settings.stt?.tencentAsr,
-                                  secretId: e.target.value.trim(),
-                                },
+                  <>
+                    <div className="flex items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-[12.5px] font-medium text-ink">{t('sttTencentSecretId')}</span>
+                      <input
+                        type="text"
+                        value={settings.stt.tencentAsr?.secretId ?? ''}
+                        onChange={(e) =>
+                          commit({
+                            stt: {
+                              ...settings.stt,
+                              tencentAsr: {
+                                ...settings.stt?.tencentAsr,
+                                secretId: e.target.value.trim(),
                               },
-                            })
-                          }
-                          placeholder="AKID..."
-                          className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
-                        />
-                      </SettingRow>
-
-                      <SettingRow label={t('sttTencentSecretKey')}>
-                        <input
-                          type="password"
-                          onChange={(e) =>
-                            commit({
-                              stt: {
-                                ...settings.stt,
-                                tencentAsr: {
-                                  ...settings.stt?.tencentAsr,
-                                  secretKey: e.target.value.trim(),
-                                },
-                              },
-                            })
-                          }
-                          placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
-                          className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] font-mono text-ink outline-none"
-                        />
-                      </SettingRow>
-
-                      <SettingRow label={t('sttTencentAppId')}>
-                        <input
-                          type="text"
-                          value={settings.stt.tencentAsr?.appId ?? ''}
-                          onChange={(e) =>
-                            commit({
-                              stt: {
-                                ...settings.stt,
-                                tencentAsr: {
-                                  ...settings.stt?.tencentAsr,
-                                  appId: e.target.value.trim(),
-                                },
-                              },
-                            })
-                          }
-                          placeholder="1250000000"
-                          className="w-48 rounded-lg border border-line bg-bg px-2.5 py-1 text-[12px] text-ink outline-none"
-                        />
-                      </SettingRow>
+                            },
+                          })
+                        }
+                        placeholder="AKID..."
+                        className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
+                      />
                     </div>
 
-                  </div>
+                    <div className="flex items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-[12.5px] font-medium text-ink">{t('sttTencentSecretKey')}</span>
+                      <input
+                        type="password"
+                        onChange={(e) =>
+                          commit({
+                            stt: {
+                              ...settings.stt,
+                              tencentAsr: {
+                                ...settings.stt?.tencentAsr,
+                                secretKey: e.target.value.trim(),
+                              },
+                            },
+                          })
+                        }
+                        placeholder={settings.stt.tencentAsr?.hasSecretKey ? '已配置 (输入可覆盖)' : '••••••••••••••••'}
+                        className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
+                      />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-[12.5px] font-medium text-ink">{t('sttTencentAppId')}</span>
+                      <input
+                        type="text"
+                        value={settings.stt.tencentAsr?.appId ?? ''}
+                        onChange={(e) =>
+                          commit({
+                            stt: {
+                              ...settings.stt,
+                              tencentAsr: {
+                                ...settings.stt?.tencentAsr,
+                                appId: e.target.value.trim(),
+                              },
+                            },
+                          })
+                        }
+                        placeholder="1250000000"
+                        className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] text-ink outline-none transition focus:ring-1 focus:ring-accent"
+                      />
+                    </div>
+                  </>
                 )}
-              </div>
+              </SettingGroup>
             </Section>
           </>
         )}
@@ -740,22 +785,26 @@ export default function SettingsPage(): JSX.Element {
         {category === 'info' && (
           <>
             <Section title={t('deviceInfo')}>
-              <div className="overflow-hidden rounded-xl border border-line bg-bg shadow-sm">
-                {rows.map(([k, v], i) => (
+              <SettingGroup>
+                {rows.map(([k, v]) => (
                   <div
                     key={k}
-                    className="flex items-center justify-between gap-3 px-3 py-2.5 text-[12.5px]"
-                    style={{ background: i % 2 === 0 ? 'var(--bg-panel)' : 'var(--bg)' }}
+                    className="flex items-center justify-between gap-3 px-4 py-3 text-[12.5px]"
                   >
-                    <span className="text-ink-soft">{k}</span>
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="min-w-0 truncate font-mono text-[11px] text-ink">{v}</span>
+                    <span className="shrink-0 text-ink-soft">{k}</span>
+                    <div className="flex min-w-0 items-center justify-end gap-1.5">
+                      <span className="truncate font-mono text-[11.5px] text-ink" title={v}>
+                        {v}
+                      </span>
                       {k === t('buildTime') && (
                         <button
+                          type="button"
                           onClick={async () => {
                             showToast(t('loading'));
                             const updated = await checkNow();
-                            if (!updated) {
+                            if (updated) {
+                              showToast(t('versionUpdateAvailable'));
+                            } else {
                               showToast(t('alreadyLatest'));
                             }
                           }}
@@ -769,54 +818,59 @@ export default function SettingsPage(): JSX.Element {
                     </div>
                   </div>
                 ))}
-              </div>
+              </SettingGroup>
             </Section>
 
             {relayCandidates.length > 0 && (
               <Section title={t('relaySwitchTitle')}>
-                <div className="overflow-hidden rounded-xl border border-line bg-bg shadow-sm">
+                <SettingGroup>
                   {relayCandidates.map((url) => {
                     const active = url === relayUrl;
                     return (
                       <button
                         key={url}
+                        type="button"
                         disabled={active}
                         onClick={() => {
                           haptics.impact('light');
                           switchRelay(url);
                           showToast(t('relaySwitchDone'));
                         }}
-                        className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left transition active:bg-bg-hover disabled:cursor-default"
+                        className="flex w-full items-center gap-2.5 px-4 py-3 text-left transition hover:bg-bg-hover/40 active:bg-bg-hover/70 disabled:cursor-default"
                       >
                         <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? 'bg-ok' : 'bg-ink-faint'}`} />
                         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink">{url}</span>
                         {active && (
-                          <span className="shrink-0 rounded-full bg-bg-active px-1.5 py-0.5 text-[10px] leading-[14px] text-ink-soft">{t('relayActiveBadge')}</span>
+                          <span className="shrink-0 rounded-full bg-bg-active px-2 py-0.5 text-[10px] font-medium leading-[14px] text-ink-soft">
+                            {t('relayActiveBadge')}
+                          </span>
                         )}
                       </button>
                     );
                   })}
-                </div>
-                <div className="mt-2 text-[11.5px] leading-relaxed text-ink-faint">{t('relaySwitchHint')}</div>
+                </SettingGroup>
+                <div className="mt-2 px-1 text-[11.5px] leading-relaxed text-ink-faint">{t('relaySwitchHint')}</div>
               </Section>
             )}
 
-            <div className="mt-5 rounded-xl border border-line bg-bg p-3 text-[11.5px] text-ink-faint shadow-sm">
+            <div className="mt-4 rounded-2xl bg-bg-panel/75 p-3.5 text-[11.5px] leading-relaxed text-ink-faint">
               {t('transferCodeHint')}
             </div>
 
             <button
+              type="button"
               onClick={() => void copyTransferCode()}
               disabled={copying || connState !== 'ready'}
-              className="mt-3 w-full rounded-xl py-2.5 text-[13.5px] font-medium text-white shadow-sm transition active:scale-[0.99]"
+              className="mt-3 w-full rounded-2xl py-3 text-[13.5px] font-medium text-white shadow-xs transition active:scale-[0.99]"
               style={{ background: 'var(--accent)', opacity: copying || connState !== 'ready' ? 0.5 : 1 }}
             >
               {copying ? t('loading') : t('copyTransfer')}
             </button>
 
             <button
+              type="button"
               onClick={() => setConfirmUnpair(true)}
-              className="mt-4 w-full rounded-xl border border-err/40 bg-bg py-2.5 text-[13.5px] font-medium text-err shadow-sm transition hover:bg-err/5 active:scale-[0.99]"
+              className="mt-3 w-full rounded-2xl bg-bg-panel/75 py-3 text-[13.5px] font-medium text-err transition active:scale-[0.99] active:bg-err/10"
             >
               {t('unpairBtn')}
             </button>

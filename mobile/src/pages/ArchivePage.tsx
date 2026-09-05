@@ -2,12 +2,13 @@
  *  - 列表数据来自 session.listArchived（桌面只投影已归档普通会话）；
  *  - 支持标题/正文全文搜索（session.search + 归档 sessionIds 范围）；
  *  - 支持最近更新 / 最早更新 / 标题排序；
+ *  - 支持项目文件夹分组（Group by Project）与折叠/展开记忆；
+ *  - 卡片左滑（Swipe to Reveal）露出还原与删除操作，右侧常驻幽灵更多按钮；
  *  - 点卡片进入归档只读查看（#session/:id?archive=1）；
  *  - 卡片上可直接「还原」回会话列表或「删除」彻底清除（二次确认）。 */
 
-import { useEffect, useMemo, useState } from 'react';
-import { Archive, ArchiveRestore, RefreshCw, Search, Trash2 } from 'lucide-react';
-
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Archive, ArchiveRestore, ArrowUpDown, ChevronsUpDown, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -20,7 +21,35 @@ import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
 import { useI18nStore, useT } from '../i18n';
 
-type ArchiveSortKey = 'updatedAt' | 'updatedAtAsc' | 'title';
+type ArchiveSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'titleDesc';
+
+const REVEAL_W = 80;
+const REVEAL_THRESHOLD = 32;
+const COMMIT_DEEP = 135;
+const LOCK_AT = 8;
+const V_WINDOW_MS = 140;
+const FLAT_PAGE_SIZE = 50;
+const GROUP_PAGE_SIZE = 50;
+
+const GROUP_STORAGE_KEY = 'cs.mobile.archive.groupByProject';
+const COLLAPSED_STORAGE_KEY = 'cs.mobile.archive.collapsed';
+
+function readStoredGroup(): boolean {
+  try {
+    return localStorage.getItem(GROUP_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function readStoredCollapsed(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+}
 
 function baseName(p: string): string {
   const norm = p.replace(/[\\/]+$/, '');
@@ -36,7 +65,39 @@ function timeAgo(ts: number, zh: boolean): string {
   return `${Math.floor(diff / 86_400_000)}d`;
 }
 
-function ArchivedCard({
+interface SessionGroup {
+  key: string;
+  label: string;
+  sessions: SessionSummary[];
+}
+
+function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): SessionGroup[] {
+  const groups = new Map<string, SessionSummary[]>();
+  for (const s of sorted) {
+    const key = s.chatMode === 'work' && s.cwd ? s.cwd : '';
+    const list = groups.get(key);
+    if (list) list.push(s);
+    else groups.set(key, [s]);
+  }
+  const result = [...groups.entries()].map(([key, sessions]) => ({
+    key,
+    label: key ? baseName(key) : '聊天',
+    sessions,
+  }));
+  if (sortKey === 'title') {
+    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
+  } else if (sortKey === 'titleDesc') {
+    result.sort((a, b) => b.label.localeCompare(a.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
+  }
+  return result;
+}
+
+interface Sample {
+  x: number;
+  t: number;
+}
+
+const ArchivedCard = memo(function ArchivedCard({
   session,
   busy,
   onOpen,
@@ -52,48 +113,595 @@ function ArchivedCard({
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
   const zh = locale === 'zh';
-  return (
-    <div data-session-id={session.id} className="rounded-[20px] p-3" style={{ background: 'var(--bg-panel)', border: '1px solid var(--line)' }}>
-      <button type="button" onClick={onOpen} className="flex w-full items-center gap-2.5 text-left active:opacity-70">
-        <EngineIcon engine={session.engine} size={16} className="shrink-0 self-center text-ink-faint" />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-[13.5px] font-medium" style={{ color: 'var(--ink)' }}>
-            {session.title}
-          </span>
-          <span className="mt-0.5 flex items-center gap-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-            {session.chatMode === 'work' && session.cwd ? <span className="min-w-0 truncate">{baseName(session.cwd)}</span> : <span>{t('tabSessions')}</span>}
-            <span>·</span>
-            <span className="shrink-0">{timeAgo(session.updatedAt, zh)}</span>
-          </span>
-        </span>
-        <StatusBadge status={session.status} interrupted={!!session.interrupted} />
-      </button>
+  const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
+  const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
+  const isOpen = activeSwipeId === session.id;
 
-      <div className="mt-2 flex items-center justify-end gap-2">
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onRestore}
-          className="flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 disabled:opacity-40"
-          style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+  const rootRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const hintLeftRef = useRef<HTMLDivElement>(null);
+  const hintRightRef = useRef<HTMLDivElement>(null);
+  const discLeftRef = useRef<HTMLDivElement>(null);
+  const discRightRef = useRef<HTMLDivElement>(null);
+  const labelLeftRef = useRef<HTMLSpanElement>(null);
+  const labelRightRef = useRef<HTMLSpanElement>(null);
+
+  const lastSwipeAt = useRef(0);
+  const committingRef = useRef(false);
+  const deepArmedRef = useRef<'restore' | 'delete' | null>(null);
+  const [deepArmed, setDeepArmed] = useState<'restore' | 'delete' | null>(null);
+  const [collapsed, setCollapsed] = useState(false);
+
+  const gesture = useRef<{
+    x0: number;
+    y0: number;
+    locked: null | 'h' | 'v';
+    baseX: number;
+    x: number;
+    samples: Sample[];
+  }>({ x0: 0, y0: 0, locked: null, baseX: 0, x: 0, samples: [] });
+
+  const timers = useRef<number[]>([]);
+  useEffect(() => {
+    const pending = timers.current;
+    return () => {
+      for (const tm of pending) clearTimeout(tm);
+      pending.length = 0;
+    };
+  }, []);
+
+  /** 位移绘制到 DOM：卡片平移 + 左侧还原 / 右侧删除背景圆钮与文本生长 */
+  const paint = (x: number, fade = 1, deep: 'restore' | 'delete' | null = null): void => {
+    const track = trackRef.current;
+    const hintLeft = hintLeftRef.current;
+    const hintRight = hintRightRef.current;
+    const discLeft = discLeftRef.current;
+    const discRight = discRightRef.current;
+    const labelLeft = labelLeftRef.current;
+    const labelRight = labelRightRef.current;
+    if (!track) return;
+
+    track.style.transform = `translateX(${x}px)`;
+    track.style.opacity = String(fade);
+
+    // 右滑（x > 0）：露出左侧金色还原区
+    if (x > 0 && hintLeft && discLeft && labelLeft) {
+      if (hintRight) hintRight.style.opacity = '0';
+      const p = Math.min(1, Math.max(0, x / REVEAL_W));
+      hintLeft.style.opacity = (p * 0.98).toFixed(3);
+      discLeft.style.opacity = (0.35 + 0.65 * p).toFixed(3);
+      discLeft.style.transform = deep === 'restore' ? 'scale(1.08)' : `scale(${(0.70 + 0.30 * p).toFixed(3)})`;
+      labelLeft.style.opacity = (p * p).toFixed(3);
+      labelLeft.textContent = deep === 'restore' ? t('releaseToRestore') : t('archivedRestore');
+    }
+    // 左滑（x < 0）：露出右侧红色删除区
+    else if (x < 0 && hintRight && discRight && labelRight) {
+      if (hintLeft) hintLeft.style.opacity = '0';
+      const p = Math.min(1, Math.max(0, -x / REVEAL_W));
+      hintRight.style.opacity = (p * 0.98).toFixed(3);
+      discRight.style.opacity = (0.35 + 0.65 * p).toFixed(3);
+      discRight.style.transform = deep === 'delete' ? 'scale(1.08)' : `scale(${(0.70 + 0.30 * p).toFixed(3)})`;
+      labelRight.style.opacity = (p * p).toFixed(3);
+      labelRight.textContent = deep === 'delete' ? t('releaseToDelete') : t('archivedDelete');
+    }
+    // 归零
+    else {
+      if (hintLeft) hintLeft.style.opacity = '0';
+      if (hintRight) hintRight.style.opacity = '0';
+    }
+  };
+
+  /** 全局单卡互斥与弹回原位 */
+  useEffect(() => {
+    if (!isOpen && !committingRef.current && !collapsed) {
+      const root = rootRef.current;
+      const track = trackRef.current;
+      if (root && track) {
+        const m = getComputedStyle(track).transform;
+        let curX = 0;
+        try {
+          curX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
+        } catch {
+          curX = 0;
+        }
+        if (Math.abs(curX) > 1) {
+          root.classList.add('swipe-settle');
+          paint(0);
+          timers.current.push(
+            window.setTimeout(() => {
+              root.classList.remove('swipe-settle');
+              deepArmedRef.current = null;
+              setDeepArmed(null);
+            }, 340),
+          );
+        }
+      }
+    }
+  }, [isOpen, collapsed]);
+
+  /** 收拢弹回原位 */
+  const closeReveal = (): void => {
+    setActiveSwipeId(null);
+    const root = rootRef.current;
+    if (!root) return;
+    root.classList.add('swipe-settle');
+    paint(0);
+    timers.current.push(
+      window.setTimeout(() => {
+        root.classList.remove('swipe-settle');
+        deepArmedRef.current = null;
+        setDeepArmed(null);
+      }, 340),
+    );
+  };
+
+  /** 执行还原操作（深滑直接贯穿滑出并提交） */
+  const executeRestore = (fromDeepSwipe = false): void => {
+    if (committingRef.current || collapsed) return;
+    committingRef.current = true;
+    setActiveSwipeId(null);
+    const root = rootRef.current;
+    const track = trackRef.current;
+    if (!root || !track) return;
+
+    root.classList.add('swipe-settle');
+    const w = track.offsetWidth || 280;
+    paint(w + 36, 0, fromDeepSwipe ? 'restore' : null);
+    timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
+    timers.current.push(window.setTimeout(() => onRestore(), 340));
+  };
+
+  /** 执行删除操作（深滑直接贯穿滑出并提交） */
+  const executeDelete = (fromDeepSwipe = false): void => {
+    if (committingRef.current || collapsed) return;
+    committingRef.current = true;
+    setActiveSwipeId(null);
+    const root = rootRef.current;
+    const track = trackRef.current;
+    if (!root || !track) return;
+
+    root.classList.add('swipe-settle');
+    const w = track.offsetWidth || 280;
+    paint(-(w + 36), 0, fromDeepSwipe ? 'delete' : null);
+    timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
+    timers.current.push(window.setTimeout(() => onDelete(), 340));
+  };
+
+  const onTouchStart = (e: React.TouchEvent): void => {
+    if (committingRef.current || collapsed) return;
+    const root = rootRef.current;
+    const track = trackRef.current;
+    if (!root || !track) return;
+
+    let baseX = 0;
+    if (root.classList.contains('swipe-settle')) {
+      root.classList.remove('swipe-settle');
+      const m = getComputedStyle(track).transform;
+      try {
+        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
+      } catch {
+        baseX = 0;
+      }
+    } else if (isOpen) {
+      const m = getComputedStyle(track).transform;
+      try {
+        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
+      } catch {
+        baseX = 0;
+      }
+    }
+
+    const t0 = e.touches[0];
+    const now = performance.now();
+    gesture.current = {
+      x0: t0.clientX,
+      y0: t0.clientY,
+      locked: null,
+      baseX,
+      x: baseX,
+      samples: [{ x: baseX, t: now }],
+    };
+  };
+
+  const onTouchMove = (e: React.TouchEvent): void => {
+    if (committingRef.current || collapsed) return;
+    const g = gesture.current;
+    if (!g.samples.length) return;
+    const t0 = e.touches[0];
+    const dxRaw = t0.clientX - g.x0;
+    const dyRaw = t0.clientY - g.y0;
+
+    if (g.locked === null) {
+      if (Math.abs(dxRaw) < LOCK_AT && Math.abs(dyRaw) < LOCK_AT) return;
+      if (Math.abs(dxRaw) >= LOCK_AT && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.5) {
+        g.locked = 'h';
+        if (!isOpen) setActiveSwipeId(session.id);
+      } else {
+        g.locked = 'v';
+        return;
+      }
+    }
+    if (g.locked !== 'h') return;
+
+    lastSwipeAt.current = Date.now();
+    let x = g.baseX + dxRaw;
+
+    // 深滑阻尼：右滑还原阻尼
+    if (x > COMMIT_DEEP) {
+      const over = x - COMMIT_DEEP;
+      x = COMMIT_DEEP + 24 * (1 - 1 / (1 + over / 48));
+    }
+    // 左滑删除阻尼
+    else if (-x > COMMIT_DEEP) {
+      const over = -x - COMMIT_DEEP;
+      x = -(COMMIT_DEEP + 24 * (1 - 1 / (1 + over / 48)));
+    }
+
+    g.x = x;
+    const now = performance.now();
+    g.samples.push({ x: g.x, t: now });
+    while (g.samples.length > 2 && now - g.samples[0].t > V_WINDOW_MS) g.samples.shift();
+
+    let crossedDeep: 'restore' | 'delete' | null = null;
+    if (x >= COMMIT_DEEP) crossedDeep = 'restore';
+    else if (-x >= COMMIT_DEEP) crossedDeep = 'delete';
+
+    if (crossedDeep !== deepArmedRef.current) {
+      deepArmedRef.current = crossedDeep;
+      setDeepArmed(crossedDeep);
+      if (crossedDeep) haptics.impact('medium');
+    }
+
+    paint(g.x, 1, crossedDeep);
+  };
+
+  const onTouchEnd = (): void => {
+    const g = gesture.current;
+    if (g.locked !== 'h' || committingRef.current || collapsed) return;
+
+    const first = g.samples[0];
+    const last = g.samples[g.samples.length - 1];
+    const stale = performance.now() - last.t > V_WINDOW_MS;
+    const span = last.t - first.t;
+    const v = !stale && span > 1 ? (last.x - first.x) / span : 0;
+    const flickLeft = v < -0.35;
+    const flickRight = v > 0.35;
+
+    // 1. 深滑贯穿触发
+    if (g.x >= COMMIT_DEEP) {
+      executeRestore(true);
+      return;
+    }
+    if (-g.x >= COMMIT_DEEP) {
+      executeDelete(true);
+      return;
+    }
+
+    // 2. 右滑（还原）
+    if (g.x > 0) {
+      if (g.baseX > 10) {
+        if (g.x < REVEAL_W - 16 || flickLeft) {
+          closeReveal();
+        } else {
+          const root = rootRef.current;
+          if (root) {
+            root.classList.add('swipe-settle');
+            paint(REVEAL_W);
+            timers.current.push(window.setTimeout(() => root.classList.remove('swipe-settle'), 340));
+          }
+        }
+        return;
+      }
+      if (g.x >= REVEAL_THRESHOLD || flickRight) {
+        setActiveSwipeId(session.id);
+        const root = rootRef.current;
+        if (root) {
+          root.classList.add('swipe-settle');
+          paint(REVEAL_W);
+          timers.current.push(window.setTimeout(() => root.classList.remove('swipe-settle'), 340));
+        }
+      } else {
+        closeReveal();
+      }
+      return;
+    }
+
+    // 3. 左滑（删除）
+    if (g.x < 0) {
+      if (g.baseX < -10) {
+        if (-g.x < REVEAL_W - 16 || flickRight) {
+          closeReveal();
+        } else {
+          const root = rootRef.current;
+          if (root) {
+            root.classList.add('swipe-settle');
+            paint(-REVEAL_W);
+            timers.current.push(window.setTimeout(() => root.classList.remove('swipe-settle'), 340));
+          }
+        }
+        return;
+      }
+      if (-g.x >= REVEAL_THRESHOLD || flickLeft) {
+        setActiveSwipeId(session.id);
+        const root = rootRef.current;
+        if (root) {
+          root.classList.add('swipe-settle');
+          paint(-REVEAL_W);
+          timers.current.push(window.setTimeout(() => root.classList.remove('swipe-settle'), 340));
+        }
+      } else {
+        closeReveal();
+      }
+      return;
+    }
+
+    closeReveal();
+  };
+
+  return (
+    <div className={`collapsible ${collapsed ? '' : 'open'}`}>
+      <div>
+        <div
+          ref={rootRef}
+          data-session-id={session.id}
+          className="relative select-none overflow-hidden rounded-[20px]"
+          style={{ touchAction: 'pan-y', WebkitTouchCallout: 'none' } as React.CSSProperties}
+          onTouchStart={onTouchStart}
+          onTouchMove={onTouchMove}
+          onTouchEnd={onTouchEnd}
+          onTouchCancel={() => { if (gesture.current.locked === 'h') closeReveal(); }}
+        onClickCapture={(e) => {
+          if (Date.now() - lastSwipeAt.current < 320) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+        }}
+      >
+        {/* 左侧背景动作区：右滑露出「还原」 */}
+        <div
+          ref={hintLeftRef}
+          className={`swipe-hint absolute inset-0 flex items-center justify-start pl-[16px] ${
+            isOpen ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+          style={{
+            opacity: 0,
+            background: 'linear-gradient(270deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)',
+          }}
         >
-          <ArchiveRestore size={13} />
-          {t('archivedRestore')}
-        </button>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onDelete}
-          className="flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 disabled:opacity-40"
-          style={{ background: 'var(--bg-hover)', color: 'var(--err)' }}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              closeReveal();
+              onRestore();
+            }}
+            className="flex flex-col items-center gap-1 active:scale-95 transition-transform"
+            aria-label={t('archivedRestore')}
+          >
+            <div
+              ref={discLeftRef}
+              className={`swipe-disc flex h-[34px] w-[34px] items-center justify-center rounded-full ${
+                deepArmed === 'restore' ? 'disc-deep-armed' : isOpen ? 'disc-open' : ''
+              }`}
+              style={{
+                background: deepArmed === 'restore' ? 'var(--accent)' : 'var(--accent-soft)',
+                border: `1.5px solid ${deepArmed === 'restore' ? 'var(--accent)' : 'color-mix(in srgb, var(--accent) 40%, transparent)'}`,
+                color: deepArmed === 'restore' ? '#fff' : 'var(--accent)',
+              }}
+            >
+              <ArchiveRestore size={15} />
+            </div>
+            <span
+              ref={labelLeftRef}
+              className="swipe-label text-[10px] font-medium leading-none"
+              style={{ color: deepArmed === 'restore' ? 'var(--accent)' : 'var(--ink-soft)', opacity: 0 }}
+            >
+              {deepArmed === 'restore' ? t('releaseToRestore') : t('archivedRestore')}
+            </span>
+          </button>
+        </div>
+
+        {/* 右侧背景动作区：左滑露出「删除」 */}
+        <div
+          ref={hintRightRef}
+          className={`swipe-hint absolute inset-0 flex items-center justify-end pr-[16px] ${
+            isOpen ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+          style={{
+            opacity: 0,
+            background: 'linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--err) 14%, transparent) 100%)',
+          }}
         >
-          <Trash2 size={13} />
-          {t('archivedDelete')}
-        </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={(e) => {
+              e.stopPropagation();
+              closeReveal();
+              onDelete();
+            }}
+            className="flex flex-col items-center gap-1 active:scale-95 transition-transform"
+            aria-label={t('archivedDelete')}
+          >
+            <div
+              ref={discRightRef}
+              className={`swipe-disc flex h-[34px] w-[34px] items-center justify-center rounded-full ${
+                deepArmed === 'delete' ? 'disc-deep-armed-err' : isOpen ? 'disc-open' : ''
+              }`}
+              style={{
+                background: deepArmed === 'delete' ? 'var(--err)' : 'color-mix(in srgb, var(--err) 14%, transparent)',
+                border: `1.5px solid ${deepArmed === 'delete' ? 'var(--err)' : 'color-mix(in srgb, var(--err) 40%, transparent)'}`,
+                color: deepArmed === 'delete' ? '#fff' : 'var(--err)',
+              }}
+            >
+              <Trash2 size={15} />
+            </div>
+            <span
+              ref={labelRightRef}
+              className="swipe-label text-[10px] font-medium leading-none"
+              style={{ color: deepArmed === 'delete' ? 'var(--err)' : 'var(--ink-soft)', opacity: 0 }}
+            >
+              {deepArmed === 'delete' ? t('releaseToDelete') : t('archivedDelete')}
+            </span>
+          </button>
+        </div>
+
+        {/* 卡片正面：点击直达会话，若处于展开态则点击收拢 */}
+        <div
+          ref={trackRef}
+          className="swipe-track relative"
+          style={{ transform: 'translateX(0px)', opacity: 1 }}
+        >
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              if (isOpen) {
+                e.preventDefault();
+                e.stopPropagation();
+                closeReveal();
+                return;
+              }
+              onOpen();
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onOpen();
+              }
+            }}
+            className="flex w-full items-center gap-3 rounded-[20px] p-3 text-left transition active:opacity-75 cursor-pointer"
+            style={{
+              background: 'var(--bg-panel)',
+              border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
+            }}
+          >
+            {/* 引擎图标圆片 */}
+            <span
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full"
+              style={{ background: 'var(--bg-hover)' }}
+              aria-hidden
+            >
+              <EngineIcon engine={session.engine} size={15} />
+            </span>
+
+            {/* 标题与元数据 */}
+            <span className="min-w-0 flex-1">
+              <span className="flex items-center gap-1.5">
+                <StatusBadge status={session.status} interrupted={!!session.interrupted} />
+                <span className="truncate text-[13.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                  {session.title}
+                </span>
+              </span>
+              <span className="mt-0.5 flex items-baseline gap-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                <span className="flex shrink-0 self-center">
+                  <Ic name="folder" size={11} />
+                </span>
+                <span className="min-w-0 truncate font-mono">
+                  {session.chatMode === 'work' && session.cwd ? baseName(session.cwd) : t('tabSessions')}
+                </span>
+              </span>
+            </span>
+
+            {/* 右侧相对时间戳 */}
+            <span className="shrink-0 self-center pr-1 text-right font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              {timeAgo(session.updatedAt, zh)}
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+);
+});
+
+/** 分组内容折叠容器：高度平滑过渡；折叠后延迟卸载内部卡片，彻底释放几百个 DOM 节点的重排与绘制开销。 */
+function FolderCollapsibleGroup({
+  open,
+  skipAnim,
+  children,
+}: {
+  open: boolean;
+  skipAnim?: boolean;
+  children: ReactNode;
+}): JSX.Element {
+  const [mounted, setMounted] = useState(open);
+
+  useLayoutEffect(() => {
+    if (open) {
+      setMounted(true);
+      return;
+    }
+    if (skipAnim) {
+      setMounted(false);
+      return;
+    }
+    const id = setTimeout(() => setMounted(false), 220);
+    return () => clearTimeout(id);
+  }, [open, skipAnim]);
+
+  return (
+    <div
+      className={`collapsible ${open && mounted ? 'open' : ''}`}
+      style={skipAnim ? { transition: 'none' } : undefined}
+    >
+      <div>
+        <div
+          className="folder-collapsible-inner"
+          style={skipAnim ? { transition: 'none' } : undefined}
+        >
+          {mounted ? children : null}
+        </div>
       </div>
     </div>
   );
 }
+
+/** 文件夹内部会话列表：支持首屏 50 条快速上屏，超大项目支持渐进展开剩余项。 */
+function GroupSessionList({
+  sessions,
+  busyId,
+  onOpen,
+  onRestore,
+  onDelete,
+}: {
+  sessions: SessionSummary[];
+  busyId: string | null;
+  onOpen: (id: string) => void;
+  onRestore: (id: string) => void;
+  onDelete: (s: SessionSummary) => void;
+}): JSX.Element {
+  const [limit, setLimit] = useState(GROUP_PAGE_SIZE);
+  const visible = sessions.slice(0, limit);
+  const remaining = sessions.length - limit;
+
+  return (
+    <div className="space-y-2 pt-0.5">
+      {visible.map((s) => (
+        <ArchivedCard
+          key={s.id}
+          session={s}
+          busy={busyId === s.id}
+          onOpen={() => onOpen(s.id)}
+          onRestore={() => onRestore(s.id)}
+          onDelete={() => onDelete(s)}
+        />
+      ))}
+      {remaining > 0 && (
+        <button
+          type="button"
+          onClick={() => setLimit((prev) => prev + 100)}
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-[12px] text-ink-faint transition active:scale-[0.98] active:bg-bg-hover active:text-ink"
+          style={{ background: 'color-mix(in srgb, var(--bg-hover) 65%, transparent)' }}
+        >
+          <span>显示剩余 {remaining} 个会话…</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
 
 export default function ArchivePage(): JSX.Element {
   const t = useT();
@@ -110,13 +718,69 @@ export default function ArchivePage(): JSX.Element {
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortKey, setSortKey] = useState<ArchiveSortKey>('updatedAt');
+  const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
+  const [flatLimit, setFlatLimit] = useState(FLAT_PAGE_SIZE);
+  const [skipGroupAnim, setSkipGroupAnim] = useState(false);
+  const skipTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    setFlatLimit(FLAT_PAGE_SIZE);
+  }, [sortKey, groupByProject]);
+  useEffect(() => {
+    try {
+      localStorage.setItem(GROUP_STORAGE_KEY, groupByProject ? '1' : '0');
+    } catch {
+      /* 隐私模式等静默忽略 */
+    }
+  }, [groupByProject]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(collapsedGroups));
+    } catch {
+      /* 隐私模式等静默忽略 */
+    }
+  }, [collapsedGroups]);
+
+  const toggleGroup = (key: string): void => {
+    haptics.impact('light');
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const sortedArchived = useMemo(() => {
     const arr = [...archivedSessions];
     if (sortKey === 'title') arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
+    else if (sortKey === 'titleDesc') arr.sort((a, b) => b.title.localeCompare(a.title, 'zh') || b.updatedAt - a.updatedAt);
     else arr.sort((a, b) => (sortKey === 'updatedAtAsc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt));
     return arr;
   }, [archivedSessions, sortKey]);
+  const groups = useMemo(() => {
+    return groupByProject ? groupSessions(sortedArchived, sortKey) : [];
+  }, [sortedArchived, sortKey, groupByProject]);
+
+  const displayedFlat = useMemo(() => {
+    return sortedArchived.slice(0, flatLimit);
+  }, [sortedArchived, flatLimit]);
+  const allGroupKeys = useMemo(() => groups.map((g) => g.key), [groups]);
+  const allCollapsed = allGroupKeys.length > 0 && allGroupKeys.every((k) => !!collapsedGroups[k]);
+
+  const toggleCollapseAll = (): void => {
+    haptics.impact('light');
+    // 批量切换时临时跳过逐帧 CSS 过渡，直接瞬时完成，彻底消灭几百个子项逐帧重排引起的卡顿
+    setSkipGroupAnim(true);
+    clearTimeout(skipTimerRef.current);
+    skipTimerRef.current = window.setTimeout(() => setSkipGroupAnim(false), 120);
+
+    if (allCollapsed) {
+      setCollapsedGroups({});
+    } else {
+      const next: Record<string, boolean> = {};
+      for (const k of allGroupKeys) next[k] = true;
+      setCollapsedGroups(next);
+    }
+  };
+
   useEffect(() => {
     // 进入归档页即拉最新列表：覆盖 archive/unarchive 事件在断线窗口丢失的情况。
     if (connState === 'ready') void refreshArchivedSessions();
@@ -160,55 +824,36 @@ export default function ArchivePage(): JSX.Element {
 
   return (
     <div className="flex h-full flex-col">
+      {/* 顶部通透导航栏：第一排纯粹标题栏，绝不挤占标题 */}
       <div
-        className="flex shrink-0 items-center gap-2 px-3.5 py-2.5"
+        className="flex shrink-0 items-center justify-between px-3.5 py-2.5"
         style={{
           background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
           backdropFilter: 'blur(20px)',
           WebkitBackdropFilter: 'blur(20px)',
         }}
       >
-        <button
-          onClick={() => {
-            haptics.impact('light');
-            location.hash = '#home';
-          }}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          aria-label={t('navBack')}
-        >
-          <Ic name="chevL" size={18} />
-        </button>
-        <span className="flex min-w-0 flex-1 items-center gap-2 text-[15px] font-semibold" style={{ color: 'var(--ink)' }}>
-          <Archive size={16} className="shrink-0 self-center text-ink-faint" />
-          <span className="min-w-0 truncate">{t('archivedTitle')}</span>
-          {archivedLoaded && sortedArchived.length > 0 && (
-            <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
-              {sortedArchived.length}
-            </span>
-          )}
-        </span>
-        <button
-          onClick={() => {
-            haptics.impact('light');
-            setSearchOpen(true);
-          }}
-          aria-label={t('archivedSearch')}
-          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-        >
-          <Search size={15} />
-        </button>
-        <MobileSelect<ArchiveSortKey>
-          title={t('sortAndView')}
-          value={sortKey}
-          options={[
-            { value: 'updatedAt', label: t('sortRecent') },
-            { value: 'updatedAtAsc', label: t('sortOldest') },
-            { value: 'title', label: t('sortTitle') },
-          ]}
-          onChange={setSortKey}
-          variant="ghost"
-          className="w-[96px] shrink-0"
-        />
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <button
+            onClick={() => {
+              haptics.impact('light');
+              location.hash = '#home';
+            }}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            aria-label={t('navBack')}
+          >
+            <Ic name="chevL" size={18} />
+          </button>
+          <span className="flex min-w-0 items-center gap-2 text-[16px] font-semibold" style={{ color: 'var(--ink)' }}>
+            <span className="truncate">{t('archivedTitle')}</span>
+            {archivedLoaded && sortedArchived.length > 0 && (
+              <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10.5px] font-mono font-medium" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
+                {sortedArchived.length}
+              </span>
+            )}
+          </span>
+        </div>
+
         <button
           onClick={() => void handleRefresh()}
           disabled={refreshing}
@@ -219,41 +864,276 @@ export default function ArchivePage(): JSX.Element {
         </button>
       </div>
 
-      <div className="px-4 py-2 text-[11.5px] leading-5" style={{ color: 'var(--ink-faint)' }}>
-        {t('archivedHint')}
+      {/* 第二排：操作工具栏，左侧为直观的分段视图切换，右侧为搜索与排序 */}
+      <div
+        className="flex shrink-0 items-center justify-between px-4 pb-2 pt-1"
+        style={{
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(20px)',
+          WebkitBackdropFilter: 'blur(20px)',
+        }}
+      >
+        {/* 左侧：文件夹 / 平铺 视图分段选择器，语义彻底透明 */}
+        <div className="flex items-center gap-2">
+          <div
+            className="flex items-center rounded-full p-0.5 shadow-sm"
+            style={{
+              background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (!groupByProject) {
+                  haptics.selection();
+                  setGroupByProject(true);
+                }
+              }}
+              className="flex h-[28px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-all duration-150 active:scale-95"
+              style={
+                groupByProject
+                  ? {
+                      background: 'var(--bg)',
+                      color: 'var(--ink)',
+                      boxShadow: '0 1px 4px rgba(0, 0, 0, 0.08)',
+                    }
+                  : {
+                      background: 'transparent',
+                      color: 'var(--ink-faint)',
+                    }
+              }
+              aria-pressed={groupByProject}
+            >
+              <Ic name="folder" size={13} />
+              <span>{t('viewFolders')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (groupByProject) {
+                  haptics.selection();
+                  setGroupByProject(false);
+                }
+              }}
+              className="flex h-[28px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-all duration-150 active:scale-95"
+              style={
+                !groupByProject
+                  ? {
+                      background: 'var(--bg)',
+                      color: 'var(--ink)',
+                      boxShadow: '0 1px 4px rgba(0, 0, 0, 0.08)',
+                    }
+                  : {
+                      background: 'transparent',
+                      color: 'var(--ink-faint)',
+                    }
+              }
+              aria-pressed={!groupByProject}
+            >
+              <Ic name="list" size={13} />
+              <span>{t('viewFlat')}</span>
+            </button>
+          </div>
+
+          {/* 全部折叠/展开：仅在文件夹模式且有多组时平滑呈现 */}
+          {groupByProject && groups.length > 1 && (
+            <button
+              type="button"
+              onClick={toggleCollapseAll}
+              className="flex h-[32px] w-[32px] items-center justify-center rounded-full text-ink-soft transition active:scale-90 active:bg-bg-hover"
+              style={{
+                background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+              }}
+              title={allCollapsed ? t('expandAll') : t('collapseAll')}
+              aria-label={allCollapsed ? t('expandAll') : t('collapseAll')}
+            >
+              <ChevronsUpDown size={15} className="shrink-0" />
+            </button>
+          )}
+        </div>
+
+        {/* 右侧：搜索 + 排序（34px 舒适触控圆钮） */}
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              haptics.impact('light');
+              setSearchOpen(true);
+            }}
+            aria-label={t('archivedSearch')}
+            title={t('archivedSearch')}
+            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
+            style={{
+              background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+              color: 'var(--ink-soft)',
+              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+            }}
+          >
+            <Search size={16} className="shrink-0" />
+          </button>
+
+          <MobileSelect<ArchiveSortKey>
+            title={t('sortAndView')}
+            value={sortKey}
+            options={[
+              { value: 'updatedAt', label: t('sortRecent') },
+              { value: 'updatedAtAsc', label: t('sortOldest') },
+              { value: 'title', label: t('sortTitle') },
+              { value: 'titleDesc', label: t('sortTitleDesc') },
+            ]}
+            onChange={setSortKey}
+            renderTrigger={(selected, openSheet) => {
+              const isDefaultSort = sortKey === 'updatedAt';
+              return (
+                <button
+                  type="button"
+                  onClick={openSheet}
+                  aria-label={selected?.label || t('sortAndView')}
+                  title={selected?.label || t('sortAndView')}
+                  className="relative flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
+                  style={
+                    !isDefaultSort
+                      ? {
+                          background: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                          border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
+                          boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 15%, transparent)',
+                        }
+                      : {
+                          background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+                          color: 'var(--ink-soft)',
+                          border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+                        }
+                  }
+                >
+                  <ArrowUpDown size={16} className="shrink-0" />
+                  {!isDefaultSort && (
+                    <span
+                      className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full ring-2 ring-[var(--bg)]"
+                      style={{ background: 'var(--accent)' }}
+                    />
+                  )}
+                  <span style={{ position: 'absolute', width: 1, height: 1, padding: 0, margin: -1, overflow: 'hidden', clip: 'rect(0, 0, 0, 0)', whiteSpace: 'nowrap', border: 0 }}>
+                    {selected?.label || t('sortRecent')}
+                  </span>
+                </button>
+              );
+            }}
+          />
+        </div>
       </div>
 
-      <div className="min-h-0 flex-1 space-y-2 overflow-y-auto px-4 pb-4">
+      {/* 滚动列表区：滚动时自动收起在途滑动展开态 */}
+      <div
+        onScroll={(e) => {
+          if (useRemoteStore.getState().activeSwipeId) {
+            useRemoteStore.getState().setActiveSwipeId(null);
+          }
+          if (!groupByProject && flatLimit < sortedArchived.length) {
+            const el = e.currentTarget;
+            if (el.scrollHeight - el.scrollTop - el.clientHeight < 350) {
+              setFlatLimit((prev) => Math.min(prev + FLAT_PAGE_SIZE, sortedArchived.length));
+            }
+          }
+        }}
+        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-6"
+      >
+
         {!archivedLoaded ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={32} />
             <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
           </div>
         ) : sortedArchived.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
-            <Archive size={28} className="opacity-60" />
+          <div className="flex h-full flex-col items-center justify-center gap-2 py-16" style={{ color: 'var(--ink-faint)' }}>
+            <Archive size={32} className="opacity-40" />
             <span className="text-[13px]">{t('archivedEmpty')}</span>
           </div>
+        ) : groupByProject ? (
+          <div className="space-y-3">
+            {groups.map((g) => (
+              <div key={g.key} className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => toggleGroup(g.key)}
+                  className="flex w-full items-center gap-2 rounded-[16px] px-3 py-2 text-left transition-all duration-150 active:scale-[0.985]"
+                  style={{
+                    background: !collapsedGroups[g.key]
+                      ? 'color-mix(in srgb, var(--bg-hover) 85%, transparent)'
+                      : 'color-mix(in srgb, var(--bg-hover) 50%, transparent)',
+                    color: 'var(--ink-soft)',
+                  }}
+                >
+                  <span className={`flex shrink-0 self-center transition-colors duration-200 ${!collapsedGroups[g.key] ? 'text-accent' : 'text-ink-faint'}`}>
+                    <Ic name="folder" size={13} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                    {g.label}
+                  </span>
+                  <span
+                    className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-mono"
+                    style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}
+                  >
+                    {g.sessions.length}
+                  </span>
+                  <span
+                    className="shrink-0 text-ink-faint"
+                    style={{
+                      transform: collapsedGroups[g.key] ? 'rotate(0deg)' : 'rotate(90deg)',
+                      transition: 'transform 240ms cubic-bezier(0.32, 0.72, 0, 1)',
+                    }}
+                  >
+                    <Ic name="chevR" size={12} />
+                  </span>
+                </button>
+                <FolderCollapsibleGroup open={!collapsedGroups[g.key]} skipAnim={skipGroupAnim}>
+                  <GroupSessionList
+                    sessions={g.sessions}
+                    busyId={busyId}
+                    onOpen={(id) => {
+                      haptics.impact('light');
+                      location.hash = `#session/${id}?archive=1`;
+                    }}
+                    onRestore={(id) => void handleRestore(id)}
+                    onDelete={(s) => {
+                      haptics.impact('light');
+                      setConfirmTarget(s);
+                    }}
+                  />
+                </FolderCollapsibleGroup>
+              </div>
+            ))}
+          </div>
         ) : (
-          sortedArchived.map((s) => (
-            <ArchivedCard
-              key={s.id}
-              session={s}
-              busy={busyId === s.id}
-              onOpen={() => {
-                haptics.impact('light');
-                location.hash = `#session/${s.id}?archive=1`;
-              }}
-              onRestore={() => void handleRestore(s.id)}
-              onDelete={() => {
-                haptics.impact('light');
-                setConfirmTarget(s);
-              }}
-            />
-          ))
+          <>
+            {displayedFlat.map((s) => (
+              <ArchivedCard
+                key={s.id}
+                session={s}
+                busy={busyId === s.id}
+                onOpen={() => {
+                  haptics.impact('light');
+                  location.hash = `#session/${s.id}?archive=1`;
+                }}
+                onRestore={() => void handleRestore(s.id)}
+                onDelete={() => {
+                  haptics.impact('light');
+                  setConfirmTarget(s);
+                }}
+              />
+            ))}
+            {flatLimit < sortedArchived.length && (
+              <div className="flex items-center justify-center py-2 text-[11px] text-ink-faint">
+                <BrandSpinner size={13} />
+                <span className="ml-1.5">已加载 {displayedFlat.length} / {sortedArchived.length}，滑动加载更多…</span>
+              </div>
+            )}
+          </>
         )}
       </div>
-
 
       <SearchSheet
         open={searchOpen}

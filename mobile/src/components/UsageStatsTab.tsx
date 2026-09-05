@@ -5,7 +5,7 @@
  * 分模型明细 + 自绘 SVG 趋势图。数据通过远程 RPC `usage.stats` 从桌面主进程获取。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
@@ -534,7 +534,7 @@ export default function UsageStatsTab(): JSX.Element {
               <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '套餐余量' : 'Quota'}</h2>
               <div className="space-y-1.5">
                 {quotas.map((q) => (
-                  <ProviderQuotaRow key={q.provider} q={q} />
+                  <ProviderQuotaRow key={q.provider} q={q} lang={lang} />
                 ))}
               </div>
             </div>
@@ -577,12 +577,12 @@ const QUOTA_PROVIDER_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek',
 };
 
-function ProviderQuotaRow({ q }: { q: ProviderQuotaInfo }): JSX.Element {
+function ProviderQuotaRow({ q, lang = 'zh' }: { q: ProviderQuotaInfo; lang?: string }): JSX.Element {
   const label = QUOTA_PROVIDER_LABELS[q.provider] ?? q.provider;
   if (!q.ok) {
     return (
       <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink-faint)' }}>
-        <span className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</span> 查询失败
+        <span className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</span> {lang === 'zh' ? '查询失败' : 'Query failed'}
       </div>
     );
   }
@@ -592,7 +592,7 @@ function ProviderQuotaRow({ q }: { q: ProviderQuotaInfo }): JSX.Element {
         <div className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</div>
         {q.balances.map((b, i) => (
           <div key={i} className="mt-0.5 flex items-center justify-between tabular-nums">
-            <span style={{ color: 'var(--ink-faint)' }}>余额</span>
+            <span style={{ color: 'var(--ink-faint)' }}>{lang === 'zh' ? '余额' : 'Balance'}</span>
             <span style={{ color: 'var(--ink)' }}>
               {b.currency === 'CNY' || b.currency === 'RMB' ? '¥' : b.currency === 'USD' ? '$' : `${b.currency} `}
               {b.amount.toFixed(2)}
@@ -602,26 +602,40 @@ function ProviderQuotaRow({ q }: { q: ProviderQuotaInfo }): JSX.Element {
       </div>
     );
   }
+  const tiers = q.tiers ?? [];
+  const tierCds = tiers.map((tier) => countdown(tier.resetsAt));
+  const hasAnyCd = tierCds.some((cd) => Boolean(cd));
+
   return (
     <div className="rounded-xl border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
       <div className="font-medium" style={{ color: 'var(--ink-soft)' }}>{label}</div>
-      <div className="mt-1 space-y-1">
-        {(q.tiers ?? []).map((tier) => {
-          const cd = countdown(tier.resetsAt);
-          return (
-            <div key={tier.name} className="flex items-center justify-between gap-2 tabular-nums">
-              <span style={{ color: 'var(--ink-faint)' }}>{tier.name === 'five_hour' ? '5小时' : '7天'}</span>
-              <span className="flex items-center gap-1.5">
-                <span style={{ color: tier.utilization >= 90 ? 'var(--err)' : tier.utilization >= 70 ? 'var(--warn)' : 'var(--ok)' }}>
+      {tiers.length === 0 ? (
+        <span className="mt-1 inline-block" style={{ color: 'var(--ink-faint)' }}>—</span>
+      ) : (
+        <div className={`mt-1 grid ${hasAnyCd ? 'grid-cols-[1fr_auto_auto]' : 'grid-cols-[1fr_auto]'} items-center gap-x-2.5 gap-y-1 tabular-nums`}>
+          {tiers.map((tier, idx) => {
+            const cd = tierCds[idx];
+            return (
+              <Fragment key={tier.name}>
+                <span style={{ color: 'var(--ink-faint)' }}>
+                  {tier.name === 'five_hour' ? (lang === 'zh' ? '5小时' : '5h') : (lang === 'zh' ? '7天' : '7d')}
+                </span>
+                <span
+                  className="justify-self-end text-right font-medium"
+                  style={{ color: tier.utilization >= 90 ? 'var(--err)' : tier.utilization >= 70 ? 'var(--warn)' : 'var(--ok)' }}
+                >
                   {Math.round(tier.utilization)}%
                 </span>
-                {cd && <span style={{ color: 'var(--ink-faint)' }}>恢复 {cd}</span>}
-              </span>
-            </div>
-          );
-        })}
-        {(q.tiers ?? []).length === 0 && <span style={{ color: 'var(--ink-faint)' }}>—</span>}
-      </div>
+                {hasAnyCd && (
+                  <span className="justify-self-start text-left" style={{ color: 'var(--ink-faint)' }}>
+                    {cd ? (lang === 'zh' ? `恢复 ${cd}` : `resets ${cd}`) : ''}
+                  </span>
+                )}
+              </Fragment>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }
@@ -705,7 +719,7 @@ function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: stri
                       <div className="flex items-center justify-between gap-2 tabular-nums text-[11px]">
                         <span style={{ color: 'var(--ink-faint)' }}>{label}</span>
                         <span className="flex items-center gap-1.5">
-                          <span className="font-semibold" style={{ color }}>
+                          <span className="min-w-[3ch] text-right font-semibold" style={{ color }}>
                             {remain != null ? `${remain}%` : '—'}
                           </span>
                           {cd && (

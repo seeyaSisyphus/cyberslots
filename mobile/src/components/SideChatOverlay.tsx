@@ -17,7 +17,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitFork, CircleAlert, Image as ImageIcon, Mic, Square, Trash2 } from 'lucide-react';
+import { GitFork, CircleAlert, Image as ImageIcon, Mic, Square, Trash2, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteUserAttachment, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -197,6 +197,7 @@ export default function SideChatOverlay({
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
   /** 前插滚动补偿：插入前的 scrollHeight/scrollTop（简易版锚点）。 */
   const prependCompRef = useRef<{ height: number; top: number } | null>(null);
 
@@ -533,6 +534,8 @@ export default function SideChatOverlay({
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
+    const scrolled = el.scrollTop > 2;
+    setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
     // near=true 两种不可信情形（同 SessionPage）：向上手势进行中（钉底落位伪装回滚）；
     // 打断后未明确向下回滚（惯性残帧/前插补偿推近底部）。禁止复挂贴底。
@@ -977,7 +980,20 @@ export default function SideChatOverlay({
 
       {/* 消息区（min-h-0：flex 子项收缩到剩余高度；overscroll 由 session-scroll 管控） */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
-        <div ref={listRef} onScroll={onListScroll} onWheel={onListWheel} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
+        <div
+          ref={listRef}
+          onScroll={onListScroll}
+          onWheel={onListWheel}
+          className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3"
+          style={{
+            WebkitMaskImage: hasScrolledTop
+              ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 100%)'
+              : undefined,
+            maskImage: hasScrolledTop
+              ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 100%)'
+              : undefined,
+          }}
+        >
           <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderBeyondSeed(msgWindow, seed) && (
               <div className="flex justify-center py-1">
@@ -1044,9 +1060,9 @@ export default function SideChatOverlay({
           一张圆角卡片，无边框输入框 + 底部控件行融为一体；图片附件条同 SessionPage。 */}
       <div className="shrink-0 px-3.5 pb-3 pt-1">
         {images.length > 0 && (
-          <div className="view-enter mb-1.5 flex gap-1.5 overflow-x-auto py-0.5">
+          <div className="view-enter mb-1 flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
             {images.map((im) => (
-              <div key={im.previewUrl} className="relative shrink-0">
+              <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
                 <img
                   src={im.previewUrl}
                   alt=""
@@ -1055,16 +1071,19 @@ export default function SideChatOverlay({
                   style={{ border: '1px solid var(--line)' }}
                 />
                 <button
-                  onClick={() => {
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
                     if (im.previewUrl.startsWith('blob:')) {
                       try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
                     }
                     setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
                   }}
-                  className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
+                  className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
                   style={{ background: 'var(--err)' }}
+                  aria-label="移除图片"
                 >
-                  ✕
+                  <X size={10} strokeWidth={2.5} />
                 </button>
               </div>
             ))}
@@ -1085,7 +1104,17 @@ export default function SideChatOverlay({
           type="file"
           accept="image/*"
           multiple
-          className="hidden"
+          tabIndex={-1}
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            top: '-9999px',
+            left: '-9999px',
+            opacity: 0,
+            width: '1px',
+            height: '1px',
+            pointerEvents: 'none',
+          }}
           onChange={(e) => {
             addImageFiles(e.target.files, images, setImages, toast);
             e.target.value = ''; // 允许连续选择同一张

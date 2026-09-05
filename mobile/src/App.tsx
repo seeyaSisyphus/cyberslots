@@ -1,6 +1,7 @@
 /** App —— hash 路由：#pair / #home / #archive / #session/:id[?archive=1] / #settings（规格 §5.1）。 */
 
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LayoutGrid } from 'lucide-react';
 
 import { useRemoteStore, type ToastItem } from './store/remoteStore';
 import { useThemeStore, setStatusBarThemeColor } from './theme';
@@ -10,6 +11,9 @@ import { useAutoUpdate } from './hooks/useAutoUpdate';
 import { BrandHero } from './components/BrandHero';
 import { ConnIndicator } from './components/ConnIndicator';
 import HomePage from './pages/HomePage';
+import { HomeMoreMenu } from './components/HomeMoreMenu';
+import CronSheet from './components/CronSheet';
+import { UsageSheet } from './components/UsageSheet';
 
 // 路由级懒加载：冷启动只载壳子 + 首页；markdown/highlight 链随会话页、
 // jsQR 随配对页按需加载（原来 1.38MB 单包全量压在首屏）。
@@ -44,6 +48,31 @@ function parseHash(): Route {
 }
 
 export default function App(): JSX.Element {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreLastCloseRef = useRef(0);
+
+  const handleCloseMore = useCallback(() => {
+    moreLastCloseRef.current = Date.now();
+    setMoreOpen(false);
+  }, []);
+
+  const handleToggleMore = useCallback(() => {
+    // 移动端防穿透与防二次触发：若 350ms 内刚刚发生过关闭（如遮罩点击关闭），绝不反向重新打开
+    if (!moreOpen && Date.now() - moreLastCloseRef.current < 350) {
+      return;
+    }
+    if (moreOpen) {
+      handleCloseMore();
+    } else {
+      setMoreOpen(true);
+    }
+  }, [moreOpen, handleCloseMore]);
+  const [cronOpen, setCronOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  const crons = useRemoteStore((s) => s.crons);
+  const activeCronCount = useMemo(() => (Array.isArray(crons) ? crons.filter((c) => c.enabled).length : 0), [crons]);
+  const archivedCount = Array.isArray(archivedSessions) ? archivedSessions.length : 0;
   const [route, setRoute] = useState<Route>(parseHash);
   const init = useRemoteStore((s) => s.init);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
@@ -56,7 +85,7 @@ export default function App(): JSX.Element {
   const syncThemeFromDesktop = useThemeStore((s) => s.syncFromDesktop);
   const t = useT();
 
-  useAutoUpdate();
+  const { hasUpdate, applyUpdate, dismissUpdate } = useAutoUpdate();
 
   useEffect(() => {
     if (settings?.mobileTheme) {
@@ -73,10 +102,10 @@ export default function App(): JSX.Element {
   }, []);
 
   // 状态栏颜色对齐「当前页顶部实际底色」，消除状态栏/页顶交界的分隔线：
-  // 设置/配对页顶是 --bg-canvas，首页/会话页顶是 --bg（毛玻璃透出 body 底色）。
-  // 切主题时 applyThemeToDOM 先写默认 --bg 色，本 effect 随 effectiveTheme 变化再校正。
+  // 配对页顶是 --bg-canvas，首页/会话页/设置页顶是 --bg（一体化纯净底色）。
+  // 切主题时 applyThemeToDOM 先写默认 --bg 色，本 effect 随 route/theme 变化再校正。
   useEffect(() => {
-    const canvasTop = route.page === 'settings' || route.page === 'pair';
+    const canvasTop = route.page === 'pair';
     const cssColor = getComputedStyle(document.documentElement)
       .getPropertyValue(canvasTop ? '--bg-canvas' : '--bg')
       .trim();
@@ -146,7 +175,7 @@ export default function App(): JSX.Element {
       {/* 页面级切换：进入更深层页（首页→会话/设置）播 page-push 自右推入；
           回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
           key=page 换页重挂重播；session→session 不换 key 不重播 */}
-      <div key={route.page} className={`min-h-0 flex-1 ${route.page === 'session' || route.page === 'race' || route.page === 'settings' || route.page === 'archive' ? 'page-push' : 'page-in'}`}>
+      <div key={route.page} className={`min-h-0 flex-1 h-full ${route.page === 'session' || route.page === 'race' || route.page === 'settings' || route.page === 'archive' ? 'page-push' : 'page-in'}`}>
         {/* 懒加载 chunk 首次拉取期的面板级等待：品牌动效兜底（见品牌 loading 规范 Lv2） */}
         <Suspense fallback={<div className="flex h-full items-center justify-center"><BrandHero size={48} /></div>}>
           {body}
@@ -157,28 +186,28 @@ export default function App(): JSX.Element {
           纯毛玻璃底栏，不画顶部分隔线（冷启动时会被看成多余横线） */}
       {navBar.mounted && (
         <div
-          className={`flex items-center justify-between px-4 pb-4 pt-2 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
+          className={`flex items-center justify-between px-4 pt-2 ${navBar.leaving ? 'navbar-out' : 'navbar-in'}`}
           style={{
             background: 'color-mix(in srgb, var(--bg) 85%, transparent)',
             backdropFilter: 'blur(20px)',
             WebkitBackdropFilter: 'blur(20px)',
             boxShadow: '0 -4px 20px color-mix(in srgb, var(--ink) 3%, transparent)',
+            paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
           }}
         >
           <button
-            onClick={() => (location.hash = '#settings')}
-            className="flex items-center gap-1.5 rounded-full px-3 py-1 text-[12px] font-medium transition-all duration-150 active:scale-95"
+            onClick={handleToggleMore}
+            className="flex h-8 w-8 items-center justify-center rounded-full transition-all duration-150 active:scale-90"
             style={{
-              color: 'var(--ink-soft)',
-              background: 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
+              color: moreOpen ? 'var(--accent)' : 'var(--ink-soft)',
+              background: moreOpen ? 'var(--accent-soft)' : 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
               border: '1px solid color-mix(in srgb, var(--line) 30%, transparent)',
             }}
+            aria-label={t('navManageTools')}
+            aria-expanded={moreOpen}
+            title={t('navManageTools')}
           >
-            <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-              <circle cx="12" cy="12" r="3" />
-              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-            </svg>
-            <span>{t('navSettings')}</span>
+            <LayoutGrid size={15} className="shrink-0" />
           </button>
           <ConnIndicator />
         </div>
@@ -218,6 +247,57 @@ export default function App(): JSX.Element {
           </div>
         </div>
       )}
+      {/* 发现新版本非侵入式更新提示：用户自主决定何时更新，绝不静默刷新打断输入 */}
+      {hasUpdate && (
+        <div className="fixed left-0 right-0 top-3 z-50 flex justify-center px-4 pointer-events-none">
+          <div
+            className="pointer-events-auto flex items-center gap-2.5 rounded-full py-1.5 pl-3.5 pr-2 text-[12px] shadow-lg animate-fade-in"
+            style={{
+              background: 'var(--bg-panel)',
+              color: 'var(--ink)',
+              border: '1px solid color-mix(in srgb, var(--accent) 55%, var(--line))',
+              boxShadow: '0 4px 20px rgba(0,0,0,.25)',
+            }}
+          >
+            <span className="flex h-2 w-2 shrink-0 rounded-full bg-accent animate-pulse" />
+            <span className="font-medium text-ink">{t('versionUpdateAvailable')}</span>
+            <button
+              type="button"
+              onClick={applyUpdate}
+              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold text-white transition active:scale-95"
+              style={{ background: 'var(--accent)' }}
+            >
+              {t('updateNow')}
+            </button>
+            <button
+              type="button"
+              onClick={dismissUpdate}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] text-ink-faint hover:text-ink transition active:scale-90"
+              aria-label={t('updateLater')}
+              title={t('updateLater')}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+      <HomeMoreMenu
+        open={moreOpen}
+        onClose={handleCloseMore}
+        archivedCount={archivedCount}
+        activeCronCount={activeCronCount}
+        onOpenCron={() => setCronOpen(true)}
+        onOpenUsage={() => setUsageOpen(true)}
+      />
+      <CronSheet
+        open={cronOpen}
+        onClose={() => setCronOpen(false)}
+        initialCreate={false}
+      />
+      <UsageSheet
+        open={usageOpen}
+        onClose={() => setUsageOpen(false)}
+      />
     </div>
   );
 }

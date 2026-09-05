@@ -7,7 +7,7 @@ import type { RemoteMessage } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
-import { ThinkingBlock } from './TurnParts';
+import { RowIconSlot, ThinkingBlock } from './TurnParts';
 import { useLongPress } from '../hooks/useLongPress';
 import { useT } from '../i18n';
 import { MdFenceScope } from './mdFence';
@@ -350,13 +350,15 @@ function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' 
         <div className="flex flex-col gap-1.5 border-t px-3 py-2.5" style={{ borderColor: 'var(--line)' }}>
           {entries.map((e, i) => (
             <div key={i} className="flex items-baseline gap-2 text-[13px]">
-              {e.status === 'completed' ? (
-                <CircleCheckIcon size={13} style={{ color: 'var(--ink-faint)' }} />
-              ) : e.status === 'in_progress' ? (
-                <BrandSpinner size={13} color="var(--accent)" />
-              ) : (
-                <CircleIcon size={11} style={{ color: 'var(--ink-faint)' }} />
-              )}
+              <RowIconSlot>
+                {e.status === 'completed' ? (
+                  <CircleCheckIcon size={13} style={{ color: 'var(--ink-faint)' }} />
+                ) : e.status === 'in_progress' ? (
+                  <BrandSpinner size={13} color="var(--accent)" />
+                ) : (
+                  <CircleIcon size={13} style={{ color: 'var(--ink-faint)' }} />
+                )}
+              </RowIconSlot>
               <span
                 style={{
                   color: e.status === 'completed' ? 'var(--ink-soft)' : e.status === 'in_progress' ? 'var(--ink)' : 'var(--ink)',

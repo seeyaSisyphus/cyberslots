@@ -80,14 +80,14 @@ export function PushSettings(): JSX.Element {
 
   if (!supported) {
     return (
-      <div className="mt-4 rounded-xl border p-3 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
+      <div className="mt-4 rounded-2xl bg-bg-panel/75 p-3.5 text-[11.5px] leading-relaxed text-ink-faint">
         {t('pushNotSupported')}
       </div>
     );
   }
 
   return (
-    <div className="mt-4 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+    <div className="mt-4 rounded-2xl bg-bg-panel/75 p-3.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13px] font-medium">{t('pushSectionTitle')}</span>
         <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>

@@ -82,10 +82,45 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
 
     expect(host.textContent).toContain('index.ts');
     expect(host.textContent).toContain('Generating…');
+    // 进行态渲染 12px BrandSpinner，且移除生硬重叠的 card-sweep 底部扫描线
+    expect(host.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    expect(host.querySelector('.card-sweep')).toBeNull();
+    const cardOuter = host.firstElementChild as HTMLElement;
+    expect(cardOuter.className).toContain('border-accent/25');
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  it('ToolStandalone 在 EditCard 处于 failed 态时边框保持中性 border-line，仅右侧渲染 Failed 红色状态文字', async () => {
+    const failedMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc3-failed',
+      turnId: 1,
+      title: 'edit D:/ai-agent/cyberslots/src/components/ArchivedView.tsx',
+      toolKind: 'edit',
+      status: 'failed',
+      createdAt: 1000,
+      locations: ['D:/ai-agent/cyberslots/src/components/ArchivedView.tsx'],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={failedMsg} />);
+    });
+
+    expect(host.textContent).toContain('ArchivedView.tsx');
+    expect(host.textContent).toContain('Failed');
+
+    const cardOuter = host.firstElementChild as HTMLElement;
+    // 边框必须保持普通中性 border-line，严禁使用刺眼的 border-err
+    expect(cardOuter.className).toContain('border-line');
+    expect(cardOuter.className).not.toContain('border-err');
 
     await act(async () => root.unmount());
     host.remove();
   });
+
 
   it('ToolLine 针对普通工具的长路径不会撑爆单行', async () => {
     const longReadMsg: ToolCallMsg = {
@@ -108,6 +143,73 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
 
     expect(host.textContent).toContain('Read');
     expect(host.textContent).toContain('file.txt');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('ToolLine 针对超长搜索文本时动词保持 shrink-0 绝不截断，对象负责 min-w-0 truncate', async () => {
+    const searchMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc5',
+      turnId: 1,
+      title: 'Finding mobile archived page components and session cards',
+      toolKind: 'search',
+      status: 'completed',
+      createdAt: 1000,
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolLine msg={searchMsg} />);
+    });
+
+    expect(host.textContent).toContain('Searched');
+    expect(host.textContent).toContain('Finding mobile archived page components and session cards');
+
+    // 检查动词 span 与对象 span 的 class 分工
+    const spans = host.querySelectorAll('button > span');
+    // spans[0] 是 RowIconSlot, spans[1] 是 verb span, spans[2] 是 object span
+    const verbSpan = spans[1] as HTMLElement;
+    const objectSpan = spans[2] as HTMLElement;
+    expect(verbSpan.textContent).toBe('Searched');
+    expect(verbSpan.className).toContain('shrink-0');
+    expect(verbSpan.className).not.toContain('truncate');
+    expect(verbSpan.className).not.toContain('min-w-0');
+
+    expect(objectSpan.textContent).toBe('Finding mobile archived page components and session cards');
+    expect(objectSpan.className).toContain('min-w-0');
+    expect(objectSpan.className).toContain('truncate');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('ToolLine 在无独立对象时动词 span 承担 min-w-0 truncate 防止撑爆单行', async () => {
+    const rawMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc6',
+      turnId: 1,
+      title: 'custom_very_long_command_or_unknown_action_without_target_object_that_might_overflow',
+      toolKind: 'tool',
+      status: 'completed',
+      createdAt: 1000,
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolLine msg={rawMsg} />);
+    });
+
+    const spans = host.querySelectorAll('button > span');
+    const verbSpan = spans[1] as HTMLElement;
+    expect(verbSpan.className).toContain('min-w-0');
+    expect(verbSpan.className).toContain('truncate');
+    expect(verbSpan.className).not.toContain('shrink-0');
 
     await act(async () => root.unmount());
     host.remove();

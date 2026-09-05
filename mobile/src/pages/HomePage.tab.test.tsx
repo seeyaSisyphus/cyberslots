@@ -40,39 +40,83 @@ describe('HomePage 顶部 Tab 切换测试', () => {
     vi.restoreAllMocks();
   });
 
-  it('点击顶部不同 Tab 按钮能正确切换激活状态与内容区', async () => {
+  it('在有待审批项时列表顶部动态渲染审批提醒卡片，无审批时自然隐去', async () => {
+    // 设置含有 1 条待审批
+    useRemoteStore.setState({
+      approvals: [
+        {
+          sessionId: 's-1',
+          requestId: 'req-1',
+          isQuestion: false,
+          title: '执行危险命令',
+          dangerous: false,
+          options: [],
+          createdAt: Date.now(),
+        },
+      ] as never,
+    });
+
     const root = createRoot(container);
     await act(async () => {
       root.render(<HomePage />);
     });
 
-    // 默认在 sessions tab，寻找 Tab 按钮
-    const buttons = Array.from(container.querySelectorAll('button')).filter((b) =>
-      ['会话', '审批', '定时', '用量'].some((txt) => b.textContent?.includes(txt)),
-    );
-    expect(buttons.length).toBe(4);
+    // 证明列表顶部渲染了待审批提醒
+    expect(container.textContent).toContain('等待授权审批');
+    expect(container.textContent).toContain('执行危险命令');
 
-    // 点击“待审批”Tab
-    const approvalBtn = buttons.find((b) => b.textContent?.includes('审批'));
-    expect(approvalBtn).toBeDefined();
+    // 清空审批后自动隐去
+    await act(async () => {
+      useRemoteStore.setState({ approvals: [] });
+    });
+    expect(container.textContent).not.toContain('等待授权审批');
 
     await act(async () => {
-      approvalBtn!.click();
+      root.unmount();
     });
+  });
 
-    // 证明 tab 成功切换至 approvals
-    expect(container.textContent).toContain('审批');
-
-    // 点击“用量”Tab
-    const usageBtn = buttons.find((b) => b.textContent?.includes('用量'));
-    expect(usageBtn).toBeDefined();
-
+  it('首页内容列表滚动时动态激活顶部羽化遮罩防硬切，滚回顶部自动恢复', async () => {
+    const root = createRoot(container);
     await act(async () => {
-      usageBtn!.click();
+      root.render(<HomePage />);
     });
 
-    // 证明切换到 usage
-    expect(container.textContent).toContain('用量');
+    // 找到可滚动的列表容器
+    const scrollEl = container.querySelector('.overflow-y-auto') as HTMLDivElement | null;
+    expect(scrollEl).toBeTruthy();
+
+    const getMask = (el: HTMLElement | null): string => {
+      if (!el) return '';
+      const key = Object.keys(el).find((k) => k.startsWith('__reactProps'));
+      const style = (key ? (el as unknown as Record<string, { style?: Record<string, string> }>)[key]?.style : {}) ?? {};
+      return style.maskImage || style.WebkitMaskImage || el.style.maskImage || el.style.webkitMaskImage || '';
+    };
+
+    // 1. 初始未滚动状态（scrollTop = 0）：仅底部羽化，顶部不羽化保证卡片清晰
+    const initialMask = getMask(scrollEl);
+    expect(initialMask).toContain('calc(100% - 36px)');
+    expect(initialMask).not.toContain('transparent 0px');
+
+    // 2. 模拟向上滚动（scrollTop = 20）：触发顶部 36px 羽化渐变
+    Object.defineProperty(scrollEl, 'scrollTop', { value: 20, writable: true, configurable: true });
+    await act(async () => {
+      scrollEl?.dispatchEvent(new Event('scroll'));
+    });
+
+    const scrolledMask = getMask(scrollEl);
+    expect(scrolledMask).toContain('transparent 0px');
+    expect(scrolledMask).toContain('36px');
+
+    // 3. 模拟滚回顶部（scrollTop = 0）：恢复仅底部羽化
+    Object.defineProperty(scrollEl, 'scrollTop', { value: 0, writable: true, configurable: true });
+    await act(async () => {
+      scrollEl?.dispatchEvent(new Event('scroll'));
+    });
+
+    const resetMask = getMask(scrollEl);
+    expect(resetMask).toContain('calc(100% - 36px)');
+    expect(resetMask).not.toContain('transparent 0px');
 
     await act(async () => {
       root.unmount();

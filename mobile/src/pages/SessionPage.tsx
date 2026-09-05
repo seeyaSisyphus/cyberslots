@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, CalendarClock, ChevronRight, ClipboardList, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
@@ -33,6 +33,7 @@ import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTi
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SessionUsageSheet } from '../components/SessionUsageSheet';
+import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
 import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
@@ -152,12 +153,29 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const archiveSession = useRemoteStore((s) => s.archiveSession);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
+  // ── 权威归档状态校验 ──
+  // 1. 若会话已存在于活跃 sessions 列表中，证明会话未归档或已还原，绝不能被 URL 历史栈残留的 ?archive=1 误导；
+  // 2. 若会话存在于 archivedSessions 列表中，确认为归档只读会话；
+  // 3. 否则 fallback 至 URL 参数 archivedView。
+  const isLiveActive = sessions.some((s) => s.id === sessionId);
+  const isArchived = archivedSessions.some((s) => s.id === sessionId);
+  const effectiveArchivedView = isLiveActive ? false : isArchived ? true : archivedView;
+
+  useEffect(() => {
+    // 自动纠偏：若路由带有 ?archive=1 但会话真实状态为活跃（如刚被还原），
+    // 立即以 replaceState 抹除 ?archive=1，防止后退键再次回溯到已失效的只读历史帧。
+    if (archivedView && isLiveActive) {
+      history.replaceState(null, '', `#session/${sessionId}`);
+    }
+  }, [archivedView, isLiveActive, sessionId]);
+
   /** 归档只读页使用 archivedLoaded 作为可渲染门槛（普通页仍看 sessionsLoaded）。 */
-  const listLoaded = archivedView ? archivedLoaded : sessionsLoaded;
+  const listLoaded = effectiveArchivedView ? archivedLoaded : sessionsLoaded;
   const connState = useRemoteStore((s) => s.connState);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
   const setRuntime = useRemoteStore((s) => s.setRuntime);
   const queue = useRemoteStore((s) => s.queues[sessionId]);
+  const consumedQueuedList = useRemoteStore((s) => s.consumedQueued[sessionId]);
   const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
   const hasRace = activeRace != null;
   const enqueueTo = useRemoteStore((s) => s.enqueueTo);
@@ -165,6 +183,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const moveQueued = useRemoteStore((s) => s.moveQueued);
   const setQueuedSteering = useRemoteStore((s) => s.setQueuedSteering);
   const applyQueuedSnapshot = useRemoteStore((s) => s.applyQueuedSnapshot);
+  const dismissConsumedQueued = useRemoteStore((s) => s.dismissConsumedQueued);
   const draft = useRemoteStore((s) => s.drafts[sessionId] ?? '');
   const setDraft = useRemoteStore((s) => s.setDraft);
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
@@ -199,26 +218,26 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // F5 直达：连接就绪但列表未拉到（挂载时连接尚未建立）→ 立即补拉，防卡同步。
   useEffect(() => {
     if (connState !== 'ready') return;
-    if (archivedView) {
+    if (effectiveArchivedView) {
       // 归档会话可能刚被桌面还原/删除：每次进入都刷新一次归档投影。
       void refreshArchivedSessions();
       return;
     }
     if (!sessionsLoaded) void refreshAll();
-  }, [connState, sessionsLoaded, archivedView, archivedLoaded, refreshAll, refreshArchivedSessions]);
+  }, [connState, sessionsLoaded, effectiveArchivedView, archivedLoaded, refreshAll, refreshArchivedSessions]);
   // 同步兜底重试：连接建立晚于挂载时（认证/退避），每 2.5s 重拉一次直到成功。
   useEffect(() => {
-    const loaded = archivedView ? archivedLoaded : sessionsLoaded;
+    const loaded = effectiveArchivedView ? archivedLoaded : sessionsLoaded;
     if (loaded || !deviceToken) return;
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
-      if (archivedView) void refreshArchivedSessions();
+      if (effectiveArchivedView) void refreshArchivedSessions();
       else void refreshAll();
       if (tries >= 24) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
-  }, [sessionsLoaded, archivedView, archivedLoaded, deviceToken, refreshAll, refreshArchivedSessions]);
+  }, [sessionsLoaded, effectiveArchivedView, archivedLoaded, deviceToken, refreshAll, refreshArchivedSessions]);
   /** 已加载消息窗口（可能从历史中间开始；start 为 items[0] 的全局下标）。 */
   const [msgWindow, setMsgWindow] = useState<MessageWindow>(() => emptyWindow(sessionId));
   const windowRef = useRef<MessageWindow>(msgWindow);
@@ -266,6 +285,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [raceFireOpen, setRaceFireOpen] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
   const [showGoalTip, setShowGoalTip] = useState(false);
+  const [showExport, setShowExport] = useState(false);
   // 标题操作菜单（⋯）+ 重命名编辑弹层
   const [showTitleMenu, setShowTitleMenu] = useState(false);
   const [showRename, setShowRename] = useState(false);
@@ -537,6 +557,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useBackIntercept(showWs, () => setShowWs(false), { modal: 'workspace' });
   useBackIntercept(slashOpen, () => setSlashDismissed(input), { modal: 'slash' });
   useBackIntercept(showUsageSheet, () => setShowUsageSheet(false), { modal: 'session-usage' });
+  useBackIntercept(showExport, () => setShowExport(false), { modal: 'export' });
   useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
   // ── 审批/提问弹窗卡 ──
   // approvals 双源（approval.list 快照 + approval.new/resolved 推送）过滤本
@@ -603,6 +624,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [queueExpanded, setQueueExpanded] = useState(true);
   /** 正在请求引导的队列项（行内 spinner/禁用操作，桌面 QueuePanel 同口径）。 */
   const [steeringId, setSteeringId] = useState<string | null>(null);
+  /** steer 桥接排除表：steer 撞空闲降级直发（4005）时 doSend 已自建乐观气泡，
+   *  队列移除观察者不得再为该 id 补桥接气泡（防双泡）。id 一次性使用，无需清理。 */
+  const steerBridgeSkipRef = useRef<Set<string>>(new Set());
   // ── 队列框进/离场状态机（同桌面 QueuePanel 动效口径）──
   // 清空后先播 rail-out 再卸载；离场期 queued 已空，渲染最后一份快照续显。
   // 新消息入队时头部条闪 accent（key 计数重挂重播 queue-bump）。
@@ -642,6 +666,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const curIds = new Set(queued.map((q) => q.id));
     const removed = prev.filter((q) => !curIds.has(q.id));
     if (removed.length > 0) {
+      // steer 桥接：带 steering 标记的队列项从快照消失 = 桌面 user.echo 已确认
+      // 消费（引擎落账 → 队列行移除），而消息流里的用户气泡要等下轮 invalidate +
+      // refetch 才到——空窗期先补 pending 气泡，杜绝「队列行消失后只剩 Working…、
+      // 气泡后到」的顺序倒置。气泡由 refetch 既有的文本+时间窗对账撤下；
+      // 回显已抢先落进历史窗口时不再补（防双泡），4005 降级直发走排除表同理。
+      for (const q of removed) {
+        if (!q.steering || steerBridgeSkipRef.current.has(q.id)) continue;
+        if (windowRef.current.items.some((m) => m.kind === 'user' && m.text === q.text && m.createdAt >= q.createdAt - 60_000)) continue;
+        const bridgeId = `steer-${q.id}`;
+        setPending((p) =>
+          p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === q.text))
+            ? p
+            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount }],
+        );
+      }
       const removedIds = removed.map((q) => q.id);
       removed.forEach((q) => leavingRowsRef.current.set(q.id, { item: q, index: prev.indexOf(q) }));
       setLeavingIds((prevIds) => {
@@ -680,6 +719,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     prevQueueRef.current = queued;
   }, [queued, sessionId]);
+  // ── 桌面派发消费桥接（session.queueConsumed）──
+  // 回合结束桌面自动派发队列项时，队列行随快照消失、回显要等 invalidate+refetch
+  // 才落账——空窗期只剩 Working…（顺序倒置观感）。这里把被消费的队列项先补成
+  // 消息流 pending 气泡（disp-<id>，goal 项带 sentAsGoal），refetch 既有的
+  // 文本+时间窗对账会在回显落账后自动撤下。与 steer 桥接（移除观察者走
+  // steering 标记）互补；手动删除/编辑不发此事件，不会误补幽灵气泡。
+  // 进页/切会话前积压的通知一律丢弃不桥接：回显多半已落账，历史窗 60s 匹配
+  // 上限盖不住陈旧回显，桥接会留下永不消散的幽灵气泡。
+  const consumedInitRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (consumedInitRef.current !== sessionId) {
+      consumedInitRef.current = sessionId;
+      if (consumedQueuedList?.length) dismissConsumedQueued(sessionId, consumedQueuedList.map((x) => x.id));
+      return;
+    }
+    if (!consumedQueuedList?.length) return;
+    const dismissIds: string[] = [];
+    for (const item of consumedQueuedList) {
+      dismissIds.push(item.id);
+      // 回显已抢先落账（历史窗口已有同文本用户消息）或气泡已在场：只清理不补泡。
+      if (windowRef.current.items.some((m) => m.kind === 'user' && m.text === item.text && m.createdAt >= Date.now() - 60_000)) continue;
+      const bridgeId = `disp-${item.id}`;
+      setPending((p) =>
+        p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
+          ? p
+          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, sentAsGoal: item.goal || undefined }],
+      );
+    }
+    dismissConsumedQueued(sessionId, dismissIds);
+  }, [consumedQueuedList, sessionId, dismissConsumedQueued]);
   const displayQueue = useMemo(() => {
     if (leavingIds.size === 0) return shownQueue;
     const rows = [...shownQueue];
@@ -838,6 +907,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // stickToBottom：贴底才自动跟随；atBottom state 镜像仅驱动「回到底部」按钮显隐。
   const stickToBottomRef = useRef(true);
   const [atBottom, setAtBottom] = useState(true);
+  const [hasScrolledTop, setHasScrolledTop] = useState(false);
   // switchGuard：切会话/恢复位置的程序化滚动期间，屏蔽 onScroll 对贴底态的误判
   //（重渲染分帧中 scrollHeight 变化，中间帧 near 可能假 false）。
   const switchGuardRef = useRef(false);
@@ -856,7 +926,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 不能像桌面那样挂载即恢复——那时列表还是空的）。
   const restoredRef = useRef(false);
 
-  const session = sessions.find((s) => s.id === sessionId) ?? (archivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
+  const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
   const runtime = runtimeBySession[sessionId];
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
@@ -865,7 +935,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setArchivedBusy(true);
     const ok = await restoreArchivedSession(sessionId);
     setArchivedBusy(false);
-    if (ok) location.hash = `#session/${sessionId}`; // 还原后进入正常会话页继续对话
+    if (ok) {
+      history.replaceState(null, '', `#session/${sessionId}`);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    }
   };
 
   const handleArchivedDelete = async (): Promise<void> => {
@@ -875,7 +948,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setArchivedBusy(false);
     if (ok) {
       setConfirmArchivedDelete(false);
-      location.hash = '#archive';
+      history.replaceState(null, '', '#archive');
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
     }
   };
 
@@ -1352,7 +1426,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     foregroundSyncBusyRef.current = false;
     setSyncState('idle');
     void startInitialLoad();
-    if (!archivedView) {
+    if (!effectiveArchivedView) {
     // warmUp 唤醒引擎（新桌面还会顺带水合思考档位并回推 runtime）；
     // 再显式 getRuntime 兜底 —— 服务端会在缺 thinking 时补一次目录水合，
     // 避免手机端拿到空壳视图后思考深度选择器消失。
@@ -1389,15 +1463,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     upwardGestureRef.current = false;
     downwardIntentRef.current = false;
     setAtBottom(true);
+    setHasScrolledTop(false);
     // F5 直达详情页：列表是空的，先全量刷新（连接建立后 session.list 才有数据）
     void refreshAll();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId, archivedView]);
+  }, [sessionId, effectiveArchivedView]);
 
   // ── 队列冷启动对账：进页/重连/切会话时主动拉一次桌面权威快照。后台断线期间
   //    丢掉的 session.queued 推送不靠猜测，直接以 session.getQueued 覆盖 synced 段。 ──
   useEffect(() => {
-    if (archivedView || connState !== 'ready' || !sessionsLoaded) return;
+    if (effectiveArchivedView || connState !== 'ready' || !sessionsLoaded) return;
     let alive = true;
     void client
       .call<{ sessionId: string; items: RemoteQueuedItem[] }>('session.getQueued', { sessionId }, 20_000)
@@ -1415,7 +1490,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return () => {
       alive = false;
     };
-  }, [archivedView, connState, sessionId, sessionsLoaded, applyQueuedSnapshot, loadRuntime, setRuntime]);
+  }, [effectiveArchivedView, connState, sessionId, sessionsLoaded, applyQueuedSnapshot, loadRuntime, setRuntime]);
 
   // ── 通知源头上已读 ──
   // 打开会话 / 会话打开期间新到通知：补发 notification.markReadForSession，
@@ -1532,7 +1607,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     stickToBottomRef.current = true;
     setAtBottom(true);
     switchGuardRef.current = true;
-    if (!touchActiveRef.current && !userInterruptRef.current) el.scrollTop = el.scrollHeight;
+    if (!touchActiveRef.current && !userInterruptRef.current) {
+      el.scrollTop = el.scrollHeight;
+      if (el.scrollTop > 2) setHasScrolledTop(true);
+    }
     const timer = setTimeout(() => {
       switchGuardRef.current = false;
       if (listRef.current && stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current) {
@@ -1794,6 +1872,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
+    const scrolled = el.scrollTop > 2;
+    setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
     const prevTop = lastScrollTopRef.current;
     const step = prevTop == null ? 0 : el.scrollTop - prevTop;
     lastScrollTopRef.current = el.scrollTop;
@@ -2057,7 +2137,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 在断线窗口丢失 —— ready 且无 runtime 时每 2.5s 补拉（拿到即停）。
   const hasRuntime = !!runtimeBySession[sessionId];
   useEffect(() => {
-    if (archivedView || connState !== 'ready' || !sessionsLoaded || hasRuntime) return;
+    if (effectiveArchivedView || connState !== 'ready' || !sessionsLoaded || hasRuntime) return;
     let tries = 0;
     const t = setInterval(() => {
       tries += 1;
@@ -2067,7 +2147,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (tries >= 12) clearInterval(t);
     }, 2500);
     return () => clearInterval(t);
-  }, [archivedView, connState, sessionsLoaded, hasRuntime, sessionId, setRuntime]);
+  }, [effectiveArchivedView, connState, sessionsLoaded, hasRuntime, sessionId, setRuntime]);
 
   // 消息韧性：首次拉取失败（断连窗口 / 超时 / 限速被静默吞）时每 2.5s 补拉
   //（拿到即停）—— 否则空列表会一直停在「正在加载」，直到切会话/刷新才有出口。
@@ -2768,6 +2848,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setQueuedSteering(sessionId, q.id, false);
       if (err instanceof RpcError && err.code === 4005) {
         // 本机项 steer 时桌面刚好空闲：与桌面 steerQueued 同语义，直接发送。
+        // doSend 自建乐观气泡 → 入桥接排除表，防移除观察者补出双泡。
+        steerBridgeSkipRef.current.add(q.id);
         removeQueued(sessionId, q.id);
         void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce).then((r) => {
           if (!r.ok) enqueueTo(sessionId, q);
@@ -2954,16 +3036,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 列表尚未加载（F5 直达 / 重连中）：不能据此判定「已删除」。
   if (!listLoaded) {
     return (
-      <div className="view-enter flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
-        <BrandSpinner size={32} />
-        <span className="text-[12px]">{connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}</span>
+      <div className="view-enter flex h-full flex-col items-center justify-center gap-3" style={{ color: 'var(--ink-faint)' }}>
+        <div className="hero-in">
+          <BrandHero size={56} />
+        </div>
+        <span className="hero-in text-[12px]" style={{ animationDelay: '120ms' }}>
+          {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
+        </span>
       </div>
     );
   }
 
   if (!session) {
     return (
-      <div key={missingGraceOver ? 'gone' : 'sync'} className="view-enter flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
+      <div key={missingGraceOver ? 'gone' : 'sync'} className="view-enter flex h-full flex-col items-center justify-center gap-3" style={{ color: 'var(--ink-faint)' }}>
         {missingGraceOver ? (
           <>
             <span className="text-[13px]">{missingNote ?? t('sessionNotFound')}</span>
@@ -2973,8 +3059,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </>
         ) : (
           <>
-            <BrandSpinner size={32} />
-            <span className="text-[12px]">{t('loading')}</span>
+            <div className="hero-in">
+              <BrandHero size={56} />
+            </div>
+            <span className="hero-in text-[12px]" style={{ animationDelay: '120ms' }}>
+              {t('loading')}
+            </span>
           </>
         )}
       </div>
@@ -3012,9 +3102,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
         onCopyUserPrompt={handleCopyQuestion}
         onRequestUndo={handleRequestUndo}
-        canUndo={!archivedView && !busy && !undoing}
+        canUndo={!effectiveArchivedView && !busy && !undoing}
         onBusyUndoClick={() => showToast(t('undoBusyToast'))}
-        onImplementPlan={archivedView ? undefined : handleImplementPlan}
+        onImplementPlan={effectiveArchivedView ? undefined : handleImplementPlan}
         busy={busy}
       />
     );
@@ -3034,7 +3124,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         <button
           onClick={() => {
             haptics.impact('light');
-            location.hash = archivedView ? '#archive' : '#home';
+            location.hash = effectiveArchivedView ? '#archive' : '#home';
           }}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label="返回首页"
@@ -3049,7 +3139,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <button
             ref={titleBtnRef}
-            onClick={() => { if (!archivedView) setShowTitleMenu(true); }}
+            onClick={() => setShowTitleMenu(true)}
             aria-label="对话操作"
             className="min-w-0 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
           >
@@ -3068,7 +3158,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
             >
               <CalendarClock size={12} className="shrink-0 self-center" />
-              {sessionCrons.length > 1 && <span className="font-mono text-[10.5px] leading-none">{sessionCrons.length}</span>}
+              <span className="font-mono text-[10.5px] leading-none">{sessionCrons.length}</span>
             </button>
           )}
         </div>
@@ -3078,8 +3168,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </span>
         )}
 
-        {archivedView && (
+        {effectiveArchivedView && (
           <>
+            <button
+              onClick={() => setShowExport(true)}
+              aria-label={t('exportChat')}
+              title={t('exportChat')}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            >
+              <FileDown size={15} />
+            </button>
             <button
               onClick={() => void handleArchivedRestore()}
               disabled={archivedBusy}
@@ -3145,7 +3243,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               )}
             </div>
           )}
-        <div ref={listRef} onScroll={onListScroll} onPointerDown={onListUserIntent} onWheel={onListWheel} className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3">
+        <div
+          ref={listRef}
+          onScroll={onListScroll}
+          onPointerDown={onListUserIntent}
+          onWheel={onListWheel}
+          className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3"
+          style={{
+            WebkitMaskImage: hasScrolledTop
+              ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 100%)'
+              : undefined,
+            maskImage: hasScrolledTop
+              ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 100%)'
+              : undefined,
+          }}
+        >
           <div ref={contentRef} className={`space-y-2 ${items.length === 0 ? 'flex min-h-full flex-col items-center justify-center' : ''}`}>
             {tailLoaded && hasOlderMessages(msgWindow) && (
               <div key={loadingOlder ? 'history-loading' : 'history-more'} className="history-loader-in flex justify-center py-1">
@@ -3242,8 +3354,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
-      {!archivedView && (
-      <div className="shrink-0 px-3.5 pb-1 pt-1">
+      {!effectiveArchivedView && (
+      <div
+        className="shrink-0 px-3.5 pt-1"
+        style={{
+          paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
+        }}
+      >
         {/* 输入框上方的叠层行条卡（等待发送队列、赛马状态）：桌面 TopRails 同款 ——
             贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
         {(queueVis.mounted || hasRace) && (
@@ -3363,9 +3480,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </div>
         )}
         {images.length > 0 && (
-          <div className="view-enter mb-1.5 flex gap-1.5 overflow-x-auto py-0.5">
+          <div className="view-enter mb-1 flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
             {images.map((im) => (
-              <div key={im.previewUrl} className="relative shrink-0">
+              <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
                 <img
                   src={im.previewUrl}
                   alt=""
@@ -3374,16 +3491,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
                 />
                 <button
-                  onClick={() => {
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
                     if (im.previewUrl.startsWith('blob:')) {
                       try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
                     }
                     setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
                   }}
-                  className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
+                  className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
                   style={{ background: 'var(--err)' }}
+                  aria-label="移除图片"
                 >
-                  ✕
+                  <X size={10} strokeWidth={2.5} />
                 </button>
               </div>
             ))}
@@ -3409,7 +3529,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onComplete={stopVoiceInput}
         />
         <div
-          className="relative rounded-[26px] shadow-sm transition"
+          className="relative rounded-[24px] shadow-sm transition"
           style={{
             border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
             background: 'var(--bg-input)',
@@ -3440,12 +3560,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className="max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 py-1.5 text-[13px] leading-[20px] outline-none"
+            className="max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 pt-3 pb-1 text-[13px] leading-[20px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
-          <div className="flex items-center gap-1.5 px-2 pb-2">
-            <div className="flex min-w-0 flex-1 items-center gap-1">
+          <div className="flex items-center px-2 pb-2">
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 ref={engineBtnRef}
                 onClick={() => setShowEnginePicker(true)}
@@ -3459,7 +3579,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 ref={moreBtnRef}
                 onClick={() => setShowMore(true)}
                 aria-label="会话选项"
-                className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
+                className="relative ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
                 style={{
                   color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
                 }}
@@ -3508,15 +3628,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <Target size={14.5} />
                 </button>
               )}
-              {/* 弹性空位：把模型/思考深度推到发送按钮左侧（同桌面 Composer） */}
-              <div className="min-w-0 flex-1" />
+            </div>
+            {/* 弹性空位：把模型/思考深度/上下文/语音/发送推到右侧 */}
+            <div className="min-w-0 flex-1" />
+            {/* 右侧控制组：思考深度、上下文、语音、发送按钮严格等距对齐 */}
+            <div className="flex min-w-0 shrink items-center gap-1.5">
               {runtime && (
-                <div className="flex min-w-0 shrink items-center gap-0.5">
+                <>
                   <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={session.engine} onToast={showToast} />
                   <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />
-                </div>
+                </>
               )}
-            </div>
             {/* 语音输入按钮：点按开始，再点结束；录音中按钮变红底白方块并带有声波雷达光晕 */}
             {settings?.stt?.enabled && (
               <button
@@ -3577,6 +3699,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 {goalMode && goalCapable ? <Target size={15} /> : <Ic name="send" size={15} />}
               </button>
             )}
+            </div>
           </div>
         </div>
         {/* 输入框下方细小延迟与连接状态指示 */}
@@ -3586,7 +3709,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       </div>
       )}
 
-      {archivedView && (
+      {effectiveArchivedView && (
         <div className="shrink-0 px-3.5 pb-2 pt-1">
           <div
             className="rounded-[20px] px-3 py-2 text-[11.5px] leading-5"
@@ -3624,7 +3747,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         type="file"
         accept="image/*"
         multiple
-        className="hidden"
+        tabIndex={-1}
+        aria-hidden="true"
+        style={{
+          position: 'fixed',
+          top: '-9999px',
+          left: '-9999px',
+          opacity: 0,
+          width: '1px',
+          height: '1px',
+          pointerEvents: 'none',
+        }}
         onChange={(e) => {
           addImageFiles(e.target.files, images, setImages, showToast);
           e.target.value = ''; // 允许连续选择同一张
@@ -3641,7 +3774,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           <div
             style={{ ...morePopupStyle(), background: 'var(--bg)', pointerEvents: moreMenu.leaving ? 'none' : undefined }}
-            className={`w-64 rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`w-64 rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
@@ -3649,9 +3782,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {/* 选项列表：统一单项尺寸与纵向网格节奏 */}
             <div className="space-y-0.5">
               <button
+                type="button"
                 onClick={() => {
-                  setShowMore(false);
+                  haptics.impact('light');
+                  // 必须首先在当前纯粹的用户手势上下文中同步触发文件选择器，
+                  // 严禁在此之前调用 setShowMore(false) 等状态更新（否则会触发离开动画，
+                  // 为浮层挂上 pointer-events: none，导致 WebKit/Blink 安全策略拦截 file input click）。
                   fileInputRef.current?.click();
+                  setShowMore(false);
                 }}
                 className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
               >
@@ -3800,7 +3938,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           <div
             style={{ ...planPopupStyle(), background: 'var(--bg)', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
-            className={`rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2.5">
@@ -3848,7 +3986,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           <div
             style={{ ...goalPopupStyle(), background: 'var(--bg)', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
-            className={`rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-2.5">
@@ -3896,153 +4034,186 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           >
             <div
               style={{ ...titleMenuStyle(), background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
-              className={`w-64 rounded-[24px] p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
+              className={`w-64 rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="space-y-0.5">
-                {/* 组 1：基础配置与工作区 */}
-                <button
-                  onClick={() => {
-                    setShowTitleMenu(false);
-                    setRenameDraft(session?.title ?? '');
-                    setShowRename(true);
-                    setTimeout(() => renameInputRef.current?.select(), 60);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">✏️</span>
-                  <span>{t('rename')}</span>
-                </button>
-                {session?.chatMode === 'work' && (
-                  <button
-                    onClick={() => void openWorkspaceSheet()}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗂</span>
-                    <span>工作区与目录</span>
-                  </button>
+                {!effectiveArchivedView ? (
+                  <>
+                    {/* 组 1：基础配置与工作区 */}
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        setRenameDraft(session?.title ?? '');
+                        setShowRename(true);
+                        setTimeout(() => renameInputRef.current?.select(), 60);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">✏️</span>
+                      <span>{t('rename')}</span>
+                    </button>
+                    {session?.chatMode === 'work' && (
+                      <button
+                        onClick={() => void openWorkspaceSheet()}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                      >
+                        <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗂</span>
+                        <span>工作区与目录</span>
+                      </button>
+                    )}
+                    {session?.chatMode === 'work' && (
+                      <button
+                        onClick={() => void openFilesSheet()}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                      >
+                        <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📄</span>
+                        <span>文件与变更</span>
+                      </button>
+                    )}
+                    {session?.chatMode === 'work' && (
+                      <button
+                        onClick={() => {
+                          setShowTitleMenu(false);
+                          setShowTerm(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                      >
+                        <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🖥</span>
+                        <span>终端</span>
+                      </button>
+                    )}
+
+                    {/* 分隔线 */}
+                    <div className="my-1 mx-1 border-t border-line/40" />
+
+                    {/* 组 2：状态、分支与归档 */}
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        void pinSession(sessionId, !session?.pinned);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
+                        {session?.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                      </span>
+                      <span>{session?.pinned ? t('unpin') : t('pin')}</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        void lockSession(sessionId, !session?.locked);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
+                        {session?.locked ? <LockOpen size={14} /> : <Lock size={14} />}
+                      </span>
+                      <span>{session?.locked ? t('unlock') : t('lock')}</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        openSidechat();
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🌿</span>
+                      <span>{t('sidechatTitle')}</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        void forkChat();
+                      }}
+                      disabled={forking}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
+                        {forking ? <BrandSpinner size={14} /> : <GitFork size={14} />}
+                      </span>
+                      <span>{t('forkChat')}</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        if (session?.locked) {
+                          showToast(t('archiveLockedToast'));
+                          return;
+                        }
+                        setShowTitleMenu(false);
+                        void archiveSession(sessionId).then(() => {
+                          window.location.hash = '#/';
+                        });
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗃️</span>
+                      <span>{t('archive')}</span>
+                    </button>
+
+                    {/* 分隔线 */}
+                    <div className="my-1 mx-1 border-t border-line/40" />
+
+                    {/* 组 3：定时任务 */}
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        setCronInitialCreate(true);
+                        setShowCron(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">➕</span>
+                      <span>新建定时任务</span>
+                    </button>
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        setCronInitialCreate(false);
+                        setShowCron(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
+                      <span>查看定时任务</span>
+                    </button>
+
+                    {/* 分隔线 */}
+                    <div className="my-1 mx-1 border-t border-line/40" />
+                  </>
+                ) : (
+                  <>
+                    {/* 已归档会话可用只读菜单项 */}
+                    <button
+                      onClick={() => {
+                        setShowTitleMenu(false);
+                        setCronInitialCreate(false);
+                        setShowCron(true);
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
+                      <span>查看定时任务</span>
+                    </button>
+                    {/* 分隔线 */}
+                    <div className="my-1 mx-1 border-t border-line/40" />
+                  </>
                 )}
-                {session?.chatMode === 'work' && (
-                  <button
-                    onClick={() => void openFilesSheet()}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📄</span>
-                    <span>文件与变更</span>
-                  </button>
-                )}
-                {session?.chatMode === 'work' && (
-                  <button
-                    onClick={() => {
-                      setShowTitleMenu(false);
-                      setShowTerm(true);
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🖥</span>
-                    <span>终端</span>
-                  </button>
-                )}
 
-                {/* 分隔线 */}
-                <div className="my-1 mx-1 border-t border-line/40" />
-
-                {/* 组 2：状态、分支与归档 */}
+                {/* 组 4：数据导出与用量 */}
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
-                    void pinSession(sessionId, !session?.pinned);
+                    setShowExport(true);
                   }}
                   className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                 >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                    {session?.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px] text-accent">
+                    <FileDown size={15} />
                   </span>
-                  <span>{session?.pinned ? t('unpin') : t('pin')}</span>
+                  <span className="font-medium text-ink">{t('exportChat')}</span>
                 </button>
-                <button
-                  onClick={() => {
-                    setShowTitleMenu(false);
-                    void lockSession(sessionId, !session?.locked);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                    {session?.locked ? <LockOpen size={14} /> : <Lock size={14} />}
-                  </span>
-                  <span>{session?.locked ? t('unlock') : t('lock')}</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setShowTitleMenu(false);
-                    openSidechat();
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🌿</span>
-                  <span>{t('sidechatTitle')}</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setShowTitleMenu(false);
-                    void forkChat();
-                  }}
-                  disabled={forking}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                    {forking ? <BrandSpinner size={14} /> : <GitFork size={14} />}
-                  </span>
-                  <span>{t('forkChat')}</span>
-                </button>
-                <button
-                  onClick={() => {
-                    if (session?.locked) {
-                      showToast(t('archiveLockedToast'));
-                      return;
-                    }
-                    setShowTitleMenu(false);
-                    void archiveSession(sessionId).then(() => {
-                      window.location.hash = '#/';
-                    });
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗃️</span>
-                  <span>{t('archive')}</span>
-                </button>
-
-                {/* 分隔线 */}
-                <div className="my-1 mx-1 border-t border-line/40" />
-
-                {/* 组 3：定时任务 */}
-                <button
-                  onClick={() => {
-                    setShowTitleMenu(false);
-                    setCronInitialCreate(true);
-                    setShowCron(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">➕</span>
-                  <span>新建定时任务</span>
-                </button>
-                <button
-                  onClick={() => {
-                    setShowTitleMenu(false);
-                    setCronInitialCreate(false);
-                    setShowCron(true);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">⏰</span>
-                  <span>查看定时任务</span>
-                </button>
-
-                {/* 分隔线 */}
-                <div className="my-1 mx-1 border-t border-line/40" />
-
-                {/* 组 4：用量统计 */}
                 <button
                   onClick={() => {
                     setShowTitleMenu(false);
@@ -4128,6 +4299,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onStopVoice={stopVoiceInput}
         textareaRef={expandedInputRef}
         onRecordSelection={(el) => recordSelection(el)}
+        onPickImages={() => fileInputRef.current?.click()}
       />
       {engineMenu.mounted && (
         <div
@@ -4137,7 +4309,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           <div
             style={{ ...enginePopupStyle(), border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
-            className={`rounded-[24px] p-4 shadow-2xl ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-[20px] p-4 shadow-2xl ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="text-[13px] font-medium">切换引擎（将 fork 新会话）</div>
@@ -4150,7 +4322,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   key={e.id}
                   disabled={forkingEngine !== null}
                   onClick={() => void forkToEngine(e.id)}
-                  className="flex items-center gap-2 rounded-2xl px-3 py-2 text-left text-[13px] transition active:scale-[0.98]"
+                  className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition active:scale-[0.98]"
                   style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
                 >
                   <span className="shrink-0" style={{ color: 'var(--ink)' }}>
@@ -4178,6 +4350,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           <ApprovalCard
             key={currentApproval.requestId}
             card={currentApproval}
+            onClose={() => setShowApproval(false)}
             onDone={() => {
               /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
             }}
@@ -4213,6 +4386,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onClose={() => setShowUsageSheet(false)}
         sessionId={sessionId}
         messages={messages}
+      />
+      {/* 对话导出抽屉 */}
+      <ExportSheet
+        open={showExport}
+        onClose={() => setShowExport(false)}
+        sessionId={sessionId}
+        sessionTitle={session?.title}
+        sessionCwd={session?.cwd}
       />
       {/* 远程终端全屏覆盖层（work 会话；关层即 dispose 远程 PTY）；xterm chunk 首次打开时按需加载 */}
       {termOverlay.mounted && session && (
@@ -4293,6 +4474,7 @@ function ExpandedInputSheet({
   onStopVoice,
   textareaRef,
   onRecordSelection,
+  onPickImages,
 }: {
   open: boolean;
   value: string;
@@ -4311,25 +4493,25 @@ function ExpandedInputSheet({
   onStopVoice?: () => void;
   textareaRef?: React.RefObject<HTMLTextAreaElement>;
   onRecordSelection?: (el: HTMLTextAreaElement) => void;
+  onPickImages?: () => void;
 }): JSX.Element {
   const t = useT();
   const canSend = Boolean(value.trim() || sttActive || hasImages);
   return (
-    <Sheet open={open} onClose={onClose} dock dismissable={false} cardClassName="h-[82vh]">
+    <Sheet open={open} onClose={onClose} dock fullHeight dismissable={false} cardClassName="h-[100dvh] flex flex-col">
       <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3.5">
         {/* 顶部标题栏 */}
-        <div className="mb-2.5 flex items-center justify-between">
-          <span className="text-[14px] font-semibold text-[var(--ink)]">{t('longInputTitle')}</span>
+        <div className="mb-2.5 flex shrink-0 items-center justify-between select-none">
+          <span className="text-[15px] font-semibold text-[var(--ink)]">{t('longInputTitle')}</span>
           <button
             type="button"
             onClick={onClose}
             aria-label={t('collapse')}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)]"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)] active:text-ink"
           >
-            <X size={16} />
+            <X size={17} />
           </button>
         </div>
-
         {/* 实时语音输入灵动微抽屉（放大输入框内） */}
         {sttActive && (
           <div className="mb-2 shrink-0">
@@ -4381,6 +4563,17 @@ function ExpandedInputSheet({
             {t('collapse')}
           </button>
           <div className="flex items-center gap-2">
+            {onPickImages && (
+              <button
+                type="button"
+                onClick={onPickImages}
+                aria-label={t('addImage')}
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition-all duration-150 active:scale-90"
+                style={{ background: 'var(--bg-panel)' }}
+              >
+                <ImageIcon size={15} />
+              </button>
+            )}
             {sttAvailable && onToggleVoice && (
               <button
                 type="button"

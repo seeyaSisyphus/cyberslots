@@ -3,11 +3,14 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObjec
 import type { PermissionMode, SessionRuntimeView } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { MobileSelect } from './SelectSheet';
+import { Sheet } from './Sheet';
+import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
@@ -26,8 +29,9 @@ export function ContextRing({
   const compactSession = useRemoteStore((s) => s.compactSession);
   const [open, setOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
-  const card = useEnterLeave(open, 160);
   const usage = runtime?.usage;
+  const card = useEnterLeave(open, 160);
+  useBackIntercept(open, () => setOpen(false), { modal: 'context-ring' });
   if (!usage || usage.size <= 0) return null;
   const supportsCompact = runtime?.capabilities?.compact !== false;
   const pct = Math.min(1, usage.used / usage.size);
@@ -179,7 +183,7 @@ export function ModelPicker({
   const available = clean.includes(current) || !current ? clean : [current, ...clean];
   const label = (id: string): string => (id ? modelDisplayLabel(undefined, id) : t('langAuto'));
   const buttonClass = compact
-    ? 'h-full min-w-0 max-w-[38vw] shrink rounded-full px-2 py-0.5'
+    ? 'h-full min-w-0 max-w-[44vw] shrink rounded-md px-1.5 py-0.5'
     : 'min-w-0 max-w-[48vw] shrink rounded-md px-1.5 py-1';
   return (
     <>
@@ -189,7 +193,7 @@ export function ModelPicker({
         aria-label={`${t('model')}: ${label(current)}`}
         className={`flex items-center gap-1 self-center text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${buttonClass}`}
       >
-        <span className="fade-text-right font-medium" title={label(current)}>{label(current)}</span>
+        <span className="truncate font-medium" title={label(current)}>{label(current)}</span>
         {!compact && (
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
             <path d="m6 9 6 6 6-6" />
@@ -222,6 +226,7 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
     if (!open) setQuery('');
   }, [open]);
   const { mounted, leaving } = useEnterLeave(open, 160);
+  useBackIntercept(open, onClose, { modal: 'model-sheet' });
   const kbInset = useKeyboardInset();
   const q = query.trim().toLowerCase();
   const filtered = useMemo(
@@ -231,6 +236,7 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
         .filter((g) => g.models.length > 0),
     [groups, q],
   );
+  const totalModels = useMemo(() => groups.reduce((acc, g) => acc + g.models.length, 0), [groups]);
   if (!mounted) return null;
   const popupStyle = (): CSSProperties => {
     const r = anchorRef.current?.getBoundingClientRect();
@@ -254,7 +260,7 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
       />
       <div
         style={{ ...popupStyle(), pointerEvents: leaving ? 'none' : undefined }}
-        className={`z-40 flex flex-col overflow-hidden rounded-[24px] border border-line/60 bg-bg shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
+        className={`z-40 flex flex-col overflow-hidden rounded-[20px] border border-line/60 bg-bg shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 px-4 pb-2 pt-3">
@@ -263,14 +269,16 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
             {t('close')}
           </button>
         </div>
-        <div className="px-4 pb-2">
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t('modelSearchPlaceholder')}
-            className="w-full rounded-xl border border-line/70 bg-bg-input px-3 py-1.5 text-[12.5px] text-ink outline-none shadow-sm"
-          />
-        </div>
+        {totalModels > 8 && (
+          <div className="px-4 pb-2">
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t('modelSearchPlaceholder')}
+              className="w-full rounded-xl border border-line/70 bg-bg-input px-3 py-1.5 text-[12.5px] text-ink outline-none shadow-sm"
+            />
+          </div>
+        )}
         <div className="min-h-0 flex-1 overflow-y-auto pb-3">
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-center text-[12px] text-ink-faint">
@@ -322,14 +330,17 @@ function effortLabel(id: string): string {
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const dragging = useRef(false);
-  const maxed = index === count - 1;
+  const steps = Math.max(1, count - 1);
+  const safeIndex = Math.max(0, Math.min(steps, index));
+  const safeRatio = safeIndex / steps;
+  const maxed = index >= steps;
 
   const pick = (clientX: number): void => {
     const el = trackRef.current;
     if (!el || count < 2) return;
     const rect = el.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
-    const target = Math.round(ratio * (count - 1));
+    const target = Math.round(ratio * steps);
     if (target !== index) {
       if (target === count - 1 || target === 0) {
         haptics.impact('heavy');
@@ -353,27 +364,34 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
       }}
       onPointerUp={() => (dragging.current = false)}
       onPointerCancel={() => (dragging.current = false)}
-      className="relative h-6 cursor-pointer touch-none select-none"
+      className="relative h-8 cursor-pointer touch-none select-none"
     >
-      <div className="absolute left-0 right-0 top-1/2 h-3.5 -translate-y-1/2 rounded-full bg-bg-active" />
+      <div className="effort-track-base absolute left-0 right-0 top-1/2 h-6 -translate-y-1/2 rounded-full" />
       <div
-        className={`absolute left-0 top-1/2 h-3.5 -translate-y-1/2 rounded-full transition-all duration-150 ${maxed ? 'effort-max-fill' : ''}`}
+        className={`absolute left-0 top-1/2 h-6 -translate-y-1/2 overflow-hidden rounded-full transition-all duration-200 ease-out ${
+          maxed ? 'effort-max-fill' : 'effort-energy-fill'
+        }`}
         style={{
-          width: `calc(${(index / (count - 1)) * 100}% + ${index === 0 ? 12 : 0}px)`,
-          minWidth: 22,
-          ...(maxed ? {} : { background: 'var(--accent)' }),
+          width: `calc(${safeRatio} * (100% - 24px) + 24px)`,
+          minWidth: 24,
         }}
-      />
+      >
+        <div className="effort-stardust-particles absolute inset-0 opacity-40" />
+      </div>
       {Array.from({ length: count }).map((_, i) => (
         <span
-          key={i}
-          className={`effort-dot absolute top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full transition ${i <= index ? 'effort-dot-on' : 'effort-dot-off'}`}
-          style={{ left: `${(i / (count - 1)) * 92 + 4}%` }}
+          key={`${count}-${i}`}
+          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${
+            i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
+          }`}
+          style={{ left: `calc(${(i / steps)} * (100% - 24px) + 12px)` }}
         />
       ))}
       <span
-        className={`absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-line bg-white shadow-md transition-all duration-150 ${maxed ? 'effort-max-thumb' : ''}`}
-        style={{ left: `${(index / (count - 1)) * 100}%` }}
+        className={`effort-thumb absolute top-1/2 h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ease-out ${
+          maxed ? 'effort-max-thumb' : ''
+        }`}
+        style={{ left: `calc(${safeRatio} * (100% - 24px) + 12px)` }}
       />
     </div>
   );
@@ -401,7 +419,7 @@ export function EffortPicker({
     if (open) notifiedRef.current = false;
   }, [open]);
   const popup = useEnterLeave(open, 160);
-
+  useBackIntercept(open, () => setOpen(false), { modal: 'effort-picker' });
   if (!runtime?.thinking) return null;
   const available = runtime.thinking.available.filter(Boolean);
   if (available.length < 2) return null;
@@ -409,8 +427,9 @@ export function EffortPicker({
   const followDefault = !current || !available.includes(current);
   const index = followDefault ? 0 : available.indexOf(current);
   const label = followDefault ? t('langAuto') : effortLabel(current);
+  const isMax = !followDefault && index === available.length - 1;
   const buttonClass = compact
-    ? 'h-full shrink-0 whitespace-nowrap rounded-full px-2 py-0.5'
+    ? 'h-full shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5'
     : 'shrink-0 whitespace-nowrap rounded-md px-1.5 py-1';
 
   const popupStyle = (): CSSProperties => {
@@ -433,15 +452,14 @@ export function EffortPicker({
     if (value === current) return;
     // ack 后才报成功（同 ModelPicker：杜绝「成功→失败」双 toast 的假成功时序）。
     void client
-      .call('session.setEffort', { sessionId, effort: value }, 60_000)
-      .then(() => {
+      .call<SessionRuntimeView>('session.setEffort', { sessionId, effort: value }, 60_000)
+      .then((v) => {
         if (!notifiedRef.current) {
           notifiedRef.current = true;
           onToast(t('success'));
         }
-        return client.call<SessionRuntimeView>('session.getRuntime', { sessionId }, 60_000);
+        setRuntime(sessionId, v);
       })
-      .then((v) => setRuntime(sessionId, v))
       .catch(() => onToast(t('failed')));
   };
 
@@ -453,9 +471,13 @@ export function EffortPicker({
         ref={btnRef}
         onClick={() => setOpen(!open)}
         aria-label={`${t('thinking')}: ${label}`}
-        className={`flex items-center gap-1 self-center text-[11.5px] font-semibold text-accent transition hover:opacity-85 active:scale-95 active:bg-bg-hover ${buttonClass}`}
+        className={`flex items-center gap-1 self-center transition active:scale-95 active:bg-bg-hover ${
+          isMax
+            ? 'text-[11px] font-semibold text-accent hover:opacity-85'
+            : 'text-[10.5px] font-medium text-ink-soft hover:text-ink'
+        } ${buttonClass}`}
       >
-        <span className={`min-w-0 truncate ${!followDefault && index === available.length - 1 ? 'effort-max-label' : ''}`}>{label}</span>
+        <span className={`min-w-0 truncate ${isMax ? 'effort-max-label' : ''}`}>{label}</span>
         {!compact && (
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
             <path d="m6 9 6 6 6-6" />
@@ -471,7 +493,7 @@ export function EffortPicker({
           />
           <div
             style={{ ...popupStyle(), pointerEvents: popup.leaving ? 'none' : undefined }}
-            className={`z-40 rounded-[24px] border border-line/60 bg-bg p-4 shadow-2xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`z-40 rounded-[20px] border border-line/60 bg-bg p-4 shadow-2xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center">
@@ -497,7 +519,7 @@ export function EffortPicker({
   );
 }
 
-/** ModelEffortPicker — 模型/思考深度一体化幽灵微胶囊（无斜线、无箭头，色彩分层对齐 Codex 体验） */
+/** ModelEffortPicker — 移动端复合算力抽屉（单胶囊合并 · 贴底抽屉 · 宽管星尘能量舱） */
 export function ModelEffortPicker({
   sessionId,
   runtime,
@@ -509,21 +531,253 @@ export function ModelEffortPicker({
   engine?: string;
   onToast: (s: string) => void;
 }): JSX.Element | null {
+  const t = useT();
+  const setRuntime = useRemoteStore((s) => s.setRuntime);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [view, setView] = useState<'dashboard' | 'models'>('dashboard');
+  const [query, setQuery] = useState('');
+
+  useEffect(() => {
+    if (!sheetOpen) {
+      setView('dashboard');
+      setQuery('');
+    }
+  }, [sheetOpen]);
+
+  useBackIntercept(
+    sheetOpen,
+    () => {
+      if (view !== 'dashboard') setView('dashboard');
+      else setSheetOpen(false);
+    },
+    { modal: 'model-effort-drawer' }
+  );
+
   if (!runtime) return null;
+
+  const currentModel = runtime.models.current;
+  const cleanModels = runtime.models.available.filter(Boolean);
+  const availableModels = cleanModels.includes(currentModel) || !currentModel ? cleanModels : [currentModel, ...cleanModels];
+  const modelName = currentModel ? modelDisplayLabel(undefined, currentModel) : t('langAuto');
+
   const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];
   const hasEffort = effortAvailable.length >= 2;
+  const currentEffort = runtime.thinking?.current ?? '';
+  const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
+  const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
+  const effortName = followDefaultEffort ? t('langAuto') : effortLabel(currentEffort);
+  const isMaxEffort = !followDefaultEffort && effortIndex === effortAvailable.length - 1;
+
+  const groups = groupModels(availableModels);
+  const q = query.trim().toLowerCase();
+  const filteredGroups = q
+    ? groups
+        .map((g) => ({
+          ...g,
+          models: g.models.filter(
+            (m) => m.toLowerCase().includes(q) || modelDisplayLabel(undefined, m).toLowerCase().includes(q)
+          ),
+        }))
+        .filter((g) => g.models.length > 0)
+    : groups;
+
+  const handleSelectEffort = (i: number): void => {
+    const value = effortAvailable[Math.max(0, Math.min(effortAvailable.length - 1, i))]!;
+    if (value === currentEffort) return;
+    void client
+      .call<SessionRuntimeView>('session.setEffort', { sessionId, effort: value }, 60_000)
+      .then((v) => {
+        onToast(t('success'));
+        setRuntime(sessionId, v);
+      })
+      .catch(() => onToast(t('failed')));
+  };
+
+  const handlePickModel = (id: string): void => {
+    haptics.impact('light');
+    setView('dashboard');
+    void client
+      .call('session.setModel', { sessionId, modelId: id }, 60_000)
+      .then(() => onToast(t('success')))
+      .catch(() => onToast(t('failed')));
+  };
+
+  const allLabels = engine === 'kimi' || engine === 'omp' || engine === 'claude';
 
   return (
-    <div
-      className={`flex h-7 min-w-0 ${
-        hasEffort ? 'max-w-[58vw]' : 'max-w-[48vw]'
-      } shrink items-center self-center rounded-full bg-bg-panel/75 p-0.5 transition`}
-    >
-      <ModelPicker sessionId={sessionId} runtime={runtime} onToast={onToast} compact />
-      {hasEffort && (
-        <EffortPicker sessionId={sessionId} runtime={runtime} engine={engine} onToast={onToast} compact />
-      )}
-    </div>
+    <>
+      {/* 单一幽灵触发胶囊 (Ghost Capsule Pill)，无右侧箭头，单行防折行 */}
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          setSheetOpen(true);
+        }}
+        aria-label={`${t('model')}: ${modelName}`}
+        className="flex h-7 max-w-[50vw] min-w-0 shrink items-center gap-1.5 self-center rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
+      >
+        <span className="min-w-0 truncate font-medium text-ink">{modelName}</span>
+        {hasEffort && (
+          <span className="flex shrink-0 items-center gap-1 text-ink-soft">
+            <span className="h-2.5 w-px bg-line/80" />
+            <span className={`text-[10.5px] ${isMaxEffort ? 'effort-max-label font-semibold' : ''}`} data-text={effortName}>
+              {effortName}
+            </span>
+          </span>
+        )}
+      </button>
+
+      {/* 贴底复合算力抽屉 (Sheet Dock) */}
+      <Sheet
+        open={sheetOpen}
+        onClose={() => setSheetOpen(false)}
+        dock
+        portal
+        cardClassName="max-h-[78vh] flex flex-col bg-bg border-t border-line/60 rounded-t-[28px] overflow-hidden"
+      >
+        {/* 顶部指示手柄与标头 */}
+        <div className="flex flex-col px-4 pb-1.5 pt-2 shrink-0">
+          <div className="mx-auto mb-2 h-1 w-8 rounded-full bg-line/80" />
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Cpu size={14} className="text-accent" />
+              <span className="text-[13px] font-semibold text-ink">算力与模型配置</span>
+            </div>
+            {engine && (
+              <span className="rounded-md bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-ink-faint">
+                {engine}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* 抽屉内容区：Dashboard 或 Model List */}
+        <div className="flex-1 overflow-y-auto px-4 py-3">
+          {view === 'dashboard' ? (
+            <div className="space-y-3">
+              {/* 1. 主控模型卡片 */}
+              <div
+                onClick={() => {
+                  haptics.impact('light');
+                  setView('models');
+                }}
+                className="flex cursor-pointer flex-col gap-1 rounded-2xl border border-line/60 bg-bg-panel p-3.5 transition active:scale-[0.99] active:bg-bg-hover"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                    {t('model')}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between pt-0.5">
+                  <span className="text-[14px] font-semibold text-ink truncate pr-2">
+                    {modelName}
+                  </span>
+                </div>
+              </div>
+
+              {/* 2. 思考深度星尘能量舱 (24px 宽管 Codex 质感) */}
+              {hasEffort && (
+                <div className="flex flex-col gap-2 rounded-2xl border border-line/60 bg-bg-panel p-3.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                      {t('thinking')}
+                    </span>
+                    <span
+                      className={`text-[12px] font-medium ${
+                        isMaxEffort ? 'effort-max-label' : 'text-ink'
+                      }`}
+                      data-text={effortName}
+                    >
+                      {effortName}
+                    </span>
+                  </div>
+                  <div className="py-1">
+                    <EffortSlider
+                      index={effortIndex}
+                      count={effortAvailable.length}
+                      onSelect={handleSelectEffort}
+                    />
+                  </div>
+                  <div className="flex justify-between px-0.5 text-[10px] text-ink-faint">
+                    {allLabels ? (
+                      effortAvailable.map((e, i) => (
+                        <span key={`${e}-${i}`}>{effortLabel(e)}</span>
+                      ))
+                    ) : (
+                      <>
+                        <span>{effortLabel(effortAvailable[0]!)}</span>
+                        <span>{effortLabel(effortAvailable[effortAvailable.length - 1]!)}</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-col -mx-2">
+              {/* 返回与搜索行 */}
+              <div className="mb-2 flex items-center justify-between gap-2 px-2">
+                <button
+                  onClick={() => setView('dashboard')}
+                  className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75"
+                >
+                  <ChevronLeft size={16} />
+                  <span>返回</span>
+                </button>
+                {/* 仅当设置后最终可见模型数 > 8 时展示搜索框 */}
+                {availableModels.length > 8 ? (
+                  <div className="relative flex-1">
+                    <input
+                      type="text"
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder={t('modelSearchPlaceholder')}
+                      className="h-8 w-full rounded-full border border-line/60 bg-bg-panel pl-8 pr-3 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60"
+                    />
+                    <Search size={12} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+                    {query && (
+                      <button
+                        onClick={() => setQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint active:text-ink"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-[12px] font-semibold text-ink-faint pr-1">{t('model')}</span>
+                )}
+              </div>
+
+              {/* 模型列表 */}
+              <div className="divide-y divide-line/40">
+                {filteredGroups.map((g) => (
+                  <div key={g.provider} className="py-1.5">
+                    <div className="px-2 pb-1 pt-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                      {g.provider}
+                    </div>
+                    {g.models.map((m) => {
+                      const isCur = m === currentModel;
+                      return (
+                        <button
+                          key={m}
+                          onClick={() => handlePickModel(m)}
+                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:bg-bg-hover ${
+                            isCur ? 'font-semibold text-accent' : 'text-ink'
+                          }`}
+                        >
+                          <span className="min-w-0 flex-1 truncate">{modelDisplayLabel(undefined, m)}</span>
+                          {isCur && <span className="shrink-0 text-[11px] text-accent">✓</span>}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </Sheet>
+    </>
   );
 }
 

@@ -60,7 +60,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
   const online = (lastSeenAt?: number): boolean => !!lastSeenAt && Date.now() - lastSeenAt < 120_000;
 
   return (
-    <div className="mt-4 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+    <div className="mt-4 rounded-2xl bg-bg-panel/75 p-3.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <Bell size={14} style={{ color: 'var(--ink-soft)' }} />
@@ -72,10 +72,11 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
           )}
         </div>
         <button
+          type="button"
           onClick={() => void refresh()}
           disabled={loading || connState !== 'ready'}
-          className="shrink-0 rounded-lg p-1.5"
-          style={{ border: '1px solid var(--line)', opacity: loading || connState !== 'ready' ? 0.45 : 1 }}
+          className="shrink-0 rounded-full p-1.5 transition active:scale-90 active:bg-bg-hover"
+          style={{ opacity: loading || connState !== 'ready' ? 0.45 : 1 }}
           aria-label="刷新"
         >
           <RefreshCw size={13} className={loading ? 'opacity-40' : ''} style={{ color: 'var(--ink-soft)' }} />

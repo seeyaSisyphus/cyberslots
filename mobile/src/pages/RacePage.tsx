@@ -245,7 +245,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   return (
     <div className="flex h-full flex-col" style={{ background: 'var(--bg)' }}>
       {/* 顶栏 */}
-      <div className="flex shrink-0 items-center gap-2 border-b px-3 py-2.5" style={{ borderColor: 'var(--line)' }}>
+      <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
         <button type="button" onClick={goBack} className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
           <ArrowLeft size={14} /> {t('racePageBack')}
         </button>
@@ -396,7 +396,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
       {/* 单角色直播内容 Sheet */}
       <Sheet open={!!laneRole} onClose={() => setLaneRole(null)} dock>
-        <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+        <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
             {laneRole ? t(ROLE_KEYS[laneRole]) : ''} · {t('racePageLaneMessages')}
           </span>

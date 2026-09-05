@@ -53,7 +53,7 @@ export function FolderBrowser({ open, onClose, onPick }: { open: boolean; onClos
       onClick={onClose}
     >
       <div
-        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-2xl ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-[20px] ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
         style={{
           background: 'var(--bg)',
           marginBottom: kbInset || undefined,
@@ -63,7 +63,7 @@ export function FolderBrowser({ open, onClose, onPick }: { open: boolean; onClos
       >
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[13px] font-medium">选择电脑上的文件夹</span>
-          <button onClick={onClose} className="px-1 text-[15px]" style={{ color: 'var(--ink-faint)' }}>
+          <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label="关闭">
             ✕
           </button>
         </div>

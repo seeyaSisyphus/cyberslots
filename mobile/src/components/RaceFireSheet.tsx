@@ -262,21 +262,35 @@ export default function RaceFireSheet({
 
   return (
     <>
-      <Sheet open={open} onClose={sending ? () => undefined : onClose} dock dismissable={!sending && !picker && !strategyOpen} cardClassName="min-h-[45vh]">
-          <div className="flex items-center justify-between px-4 py-2.5">
-          <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>🏇 {t('raceFireTitle')}</span>
+      <Sheet
+        open={open}
+        onClose={sending ? () => undefined : onClose}
+        dock
+        fullHeight
+        dismissable={!sending && !picker && !strategyOpen}
+        cardClassName="h-[100dvh] flex flex-col"
+      >
+        <div
+          className="flex shrink-0 items-center justify-between px-4 py-3 select-none z-10"
+          style={{
+            background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+            backdropFilter: 'blur(20px)',
+            WebkitBackdropFilter: 'blur(20px)',
+          }}
+        >
+          <span className="text-[16px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
+            🏇 {t('raceFireTitle')}
+          </span>
           <button
             type="button"
             onClick={onClose}
             disabled={sending}
-            className="rounded-lg p-1"
-            style={{ color: 'var(--ink-faint)' }}
+            className="flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
             aria-label={t('close')}
           >
-            <X size={15} />
+            <X size={17} />
           </button>
         </div>
-
           <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-3">
             {loading && (
               <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2" style={{ background: 'var(--bg)' }}>
@@ -312,29 +326,41 @@ export default function RaceFireSheet({
               type="file"
               accept="image/*"
               multiple
-              className="hidden"
+              tabIndex={-1}
+              aria-hidden="true"
+              style={{
+                position: 'fixed',
+                top: '-9999px',
+                left: '-9999px',
+                opacity: 0,
+                width: '1px',
+                height: '1px',
+                pointerEvents: 'none',
+              }}
               onChange={(e) => {
                 addImageFiles(e.target.files, images, setImages, showToast);
                 e.target.value = '';
               }}
             />
             {images.length > 0 && (
-              <div className="flex gap-1.5 overflow-x-auto py-0.5">
+              <div className="flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
                 {images.map((im) => (
-                  <div key={im.previewUrl} className="relative shrink-0">
+                  <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
                     <img src={im.previewUrl} alt="" className="h-14 w-14 rounded-lg object-cover" style={{ border: '1px solid var(--line)' }} />
                     <button
                       type="button"
-                      onClick={() => {
+                      onClick={(e) => {
+                        e.stopPropagation();
                         if (im.previewUrl.startsWith('blob:')) {
                           try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
                         }
                         setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
                       }}
-                      className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full text-[9px] text-white"
+                      className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
                       style={{ background: 'var(--err)' }}
+                      aria-label="移除图片"
                     >
-                      ✕
+                      <X size={10} strokeWidth={2.5} />
                     </button>
                   </div>
                 ))}

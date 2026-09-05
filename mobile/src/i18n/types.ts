@@ -3,6 +3,7 @@ export type MobileLocale = 'zh' | 'en';
 export interface MobileTranslations {
   // Navigation & Connection
   navSettings: string;
+  navManageTools: string;
   navBack: string;
   connConnected: string;
   connConnecting: string;
@@ -47,6 +48,7 @@ export interface MobileTranslations {
   sortRecent: string;
   sortOldest: string;
   sortTitle: string;
+  sortTitleDesc: string;
   sortStatus: string;
   sortUnread: string;
   pin: string;
@@ -59,6 +61,8 @@ export interface MobileTranslations {
   archiveBusyToast: string;
   archiveBlockedRace: string;
   archivedTitle: string;
+  collapseAll: string;
+  expandAll: string;
   archivedEmpty: string;
   archivedHint: string;
   archivedRestore: string;
@@ -73,6 +77,11 @@ export interface MobileTranslations {
   archivedSearch: string;
   lockedSwipe: string;
   archive: string;
+  releaseToArchive: string;
+  releaseToRestore: string;
+  releaseToDelete: string;
+  viewFolders: string;
+  viewFlat: string;
   delete: string;
   rename: string;
   renamePrompt: string;
@@ -171,6 +180,10 @@ export interface MobileTranslations {
   codeExpand: string;
   codeCollapse: string;
   codeMoreLines: string;
+  mermaidRendering: string;
+  mermaidInvalid: string;
+  mermaidExportPng: string;
+  mermaidExportSvg: string;
 
   // Sidechat（分支对话）
   sidechatTitle: string;
@@ -295,6 +308,9 @@ export interface MobileTranslations {
   buildTime: string;
   checkUpdate: string;
   alreadyLatest: string;
+  versionUpdateAvailable: string;
+  updateNow: string;
+  updateLater: string;
   hostName: string;
   desktopVersion: string;
   protocolVersion: string;
@@ -539,6 +555,27 @@ export interface MobileTranslations {
     racePageDoneEnded: string;
     racePageAuditPassed: string;
     racePageAuditFailed: string;
+  // Export
+  exportChat: string;
+  exportLocation: string;
+  exportToLocal: string;
+  exportToHost: string;
+  exportFileName: string;
+  exportFormat: string;
+  exportOptions: string;
+  exportIncludeThinking: string;
+  exportIncludeTools: string;
+  exportPreview: string;
+  exportCopy: string;
+  exportCopySuccess: string;
+  exportSaveLocal: string;
+  exportSaveHost: string;
+  exportSavedToHost: string;
+  exportSelectHostDir: string;
+  exportCurrentHostDir: string;
+  exportLoading: string;
+  exportStats: string;
+  exportLocalHint: string;
   // Common
   confirm: string;
   cancel: string;

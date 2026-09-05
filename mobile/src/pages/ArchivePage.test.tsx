@@ -107,4 +107,41 @@ describe('ArchivePage', () => {
 
     expect(ids()).toEqual(['a-2', 'a-1']);
   });
+
+  it('支持在「文件夹」与「平铺」分段选择器之间切换视图模式', async () => {
+    const container = await mount();
+    const folderBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('文件夹'));
+    const flatBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('平铺'));
+    expect(folderBtn).toBeTruthy();
+    expect(flatBtn).toBeTruthy();
+
+    // 默认开启文件夹分组
+    expect(folderBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(flatBtn?.getAttribute('aria-pressed')).toBe('false');
+
+    // 点击平铺
+    await act(async () => {
+      flatBtn!.click();
+    });
+    expect(folderBtn?.getAttribute('aria-pressed')).toBe('false');
+    expect(flatBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    // 点击切回文件夹
+    await act(async () => {
+      folderBtn!.click();
+    });
+    expect(folderBtn?.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('卡片双向手势结构：左滑区包含删除与松手删除，右滑区包含还原与松手还原', async () => {
+    const container = await mount();
+    const firstCard = container.querySelector('[data-session-id="a-1"]');
+    expect(firstCard).toBeTruthy();
+
+    // 验证包含左侧金色还原区（右滑露出）和右侧红色删除区（左滑露出）
+    const restoreBtn = firstCard?.querySelector('button[aria-label="还原"]');
+    const deleteBtn = firstCard?.querySelector('button[aria-label="删除"]');
+    expect(restoreBtn).toBeTruthy();
+    expect(deleteBtn).toBeTruthy();
+  });
 });

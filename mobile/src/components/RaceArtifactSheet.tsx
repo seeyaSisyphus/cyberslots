@@ -63,7 +63,7 @@ export default function RaceArtifactSheet({
     <Sheet open={!!kind} onClose={onClose} dock>
       <div className="flex items-center justify-between px-4 py-2.5">
         <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>{lastTitleRef.current}</span>
-        <button type="button" onClick={onClose} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }} aria-label={t('close')}>
+        <button type="button" onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label={t('close')}>
           <X size={15} />
         </button>
       </div>

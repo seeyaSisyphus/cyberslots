@@ -207,9 +207,8 @@ export function SessionUsageSheet({
 
   return (
     <Sheet open={open} onClose={onClose} dock cardClassName="min-h-[48vh] max-h-[82vh]">
-      {/* 顶部手柄 + 标题（完全无缝一体化，零分隔线） */}
-      <div className="px-4 pb-1 pt-2.5">
-        <div className="mx-auto mb-2 h-1 w-9 rounded-full opacity-60" style={{ background: 'var(--line)' }} />
+      {/* 顶部标题（完全无缝一体化，零分隔线） */}
+      <div className="px-4 pb-1 pt-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <span className="flex h-6 w-6 items-center justify-center rounded-lg bg-accent/10 text-[13px] text-accent">

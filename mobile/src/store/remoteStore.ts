@@ -19,6 +19,7 @@ import type {
   RemoteMessage,
   RemoteNotificationItem,
   RemoteQueuedItem,
+  RemoteQueueConsumedItem,
   RemoteRaceAdoptStrategy,
   RemoteRaceArtifact,
   RemoteRaceArtifactKind,
@@ -153,6 +154,9 @@ interface RemoteStore extends PersistedState {
   messagesInvalidated: Record<string, number>; // sessionId → 递增序号，SessionPage 订阅后 refetch
   /** 发送排队（busy 时入队，回合结束自动出队；同桌面 outbox 语义）。 */
   queues: Record<string, QueuedMessage[]>;
+  /** 桌面派发消费通知暂存（session.queueConsumed）：SessionPage 桥接成 pending
+   *  气泡后随即 dismiss；纯内存瞬态，不持久化。 */
+  consumedQueued: Record<string, RemoteQueueConsumedItem[]>;
   drafts: Record<string, string>;
   /** 输入框未发送图片草稿（按会话记忆，切会话不丢；纯内存，重启不保留）。 */
   draftImages: Record<string, LocalImage[]>;
@@ -236,6 +240,10 @@ interface RemoteStore extends PersistedState {
   /** 桌面队列快照对账（session.queued 推送 / session.getQueued 拉取共用）：
    *  以桌面投影替换本会话 synced 镜像，保留本机未委托条目。 */
   applyQueuedSnapshot: (sessionId: string, items: RemoteQueuedItem[]) => void;
+  /** 登记桌面派发消费的队列项（session.queueConsumed 推送；去重 + 上限 10 防堆积）。 */
+  noteQueueConsumed: (sessionId: string, item: RemoteQueueConsumedItem) => void;
+  /** 移除已桥接/已失效的消费通知（SessionPage 桥接成 pending 气泡后调用）。 */
+  dismissConsumedQueued: (sessionId: string, ids: string[]) => void;
   setDraft: (sessionId: string, text: string) => void;
   setDraftImages: (
     sessionId: string,
@@ -312,6 +320,7 @@ export const useRemoteStore = create<RemoteStore>()(
       metaBySession: {},
       messagesInvalidated: {},
       queues: {},
+      consumedQueued: {},
       drafts: {},
       draftImages: {},
       locallyRead: {},
@@ -907,6 +916,17 @@ export const useRemoteStore = create<RemoteStore>()(
             if (qsid) get().applyQueuedSnapshot(qsid, qitems);
             break;
           }
+          case 'session.queueConsumed': {
+            // 桌面派发消费通知（精确信号，先于快照到达）：仅 dispatchNextQueued
+            // 消费时推送，手动删除/编辑不推——SessionPage 据此把消失的队列行
+            // 桥接成消息流 pending 气泡，消除「先 Working… 后气泡」空窗。
+            const csid = typeof p.sessionId === 'string' ? p.sessionId : '';
+            const citem = p.item as RemoteQueueConsumedItem | undefined;
+            if (csid && citem && typeof citem.id === 'string' && typeof citem.text === 'string') {
+              get().noteQueueConsumed(csid, citem);
+            }
+            break;
+          }
           default:
             break;
         }
@@ -988,6 +1008,25 @@ export const useRemoteStore = create<RemoteStore>()(
           };
         });
         set({ queues: { ...get().queues, [sessionId]: [...locals, ...projected] } });
+      },
+
+      noteQueueConsumed: (sessionId, item) => {
+        const list = get().consumedQueued[sessionId] ?? [];
+        if (list.some((x) => x.id === item.id)) return;
+        // 上限保护：未查看会话的通知不无限堆积（溢出弃最旧）。
+        const next = [...list, item].slice(-10);
+        set({ consumedQueued: { ...get().consumedQueued, [sessionId]: next } });
+      },
+
+      dismissConsumedQueued: (sessionId, ids) => {
+        const list = get().consumedQueued[sessionId];
+        if (!list?.length) return;
+        const drop = new Set(ids);
+        const next = list.filter((x) => !drop.has(x.id));
+        const consumedQueued = { ...get().consumedQueued };
+        if (next.length > 0) consumedQueued[sessionId] = next;
+        else delete consumedQueued[sessionId];
+        set({ consumedQueued });
       },
 
       setDraft: (sessionId, text) => {

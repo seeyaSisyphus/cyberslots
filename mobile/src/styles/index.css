@@ -60,13 +60,12 @@ html,
 body,
 #root {
   height: 100%;
-  min-height: 100%;
-  min-height: 100dvh;
+  max-height: 100%;
   margin: 0;
   padding: 0;
   border: none;
   outline: none;
-  overflow-x: hidden;
+  overflow: hidden;
   background: var(--bg);
   background-color: var(--bg);
   -webkit-tap-highlight-color: transparent;
@@ -283,6 +282,61 @@ body {
   border-radius: 0;
 }
 
+/* Markdown mermaid 图表块（MdMermaid）— 与 .md-code-block 同构容器内渲染 SVG；
+   svg 等比缩放防溢出，横向超宽时可触摸滚动。 */
+.md-mermaid {
+  display: flex;
+  justify-content: center;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  padding: 12px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.md-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.md-mermaid-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  padding: 18px 12px;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+
+/* 解析失败回退：提示行 + 源码裸排（压过 .md-code-block pre 的边框 chrome） */
+.md-mermaid-failed {
+  align-items: stretch;
+  gap: 4px;
+}
+
+.md-mermaid-failed span {
+  text-align: center;
+}
+
+.md-mermaid-failed pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  background: none;
+  padding: 0;
+  white-space: pre-wrap;
+}
+
+
 .md-code-block pre code > .md-diff-add {
   display: inline;
   white-space: pre-wrap;
@@ -421,12 +475,12 @@ body {
   animation: shimmer-slide 2.2s linear infinite;
 }
 
-/* 折叠容器：grid-rows 0fr↔1fr 过渡（完成态自动收起平滑合拢不跳变） */
+/* 折叠容器：grid-rows 0fr↔1fr 物理过渡（桌面与移动端同款 house curve） */
 .collapsible {
   display: grid;
   transition:
-    grid-template-rows 200ms ease-out,
-    opacity 200ms ease-out;
+    grid-template-rows 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 180ms ease-out;
 }
 
 .collapsible.open {
@@ -440,6 +494,24 @@ body {
 .collapsible > div {
   min-height: 0;
   overflow: hidden;
+}
+
+/* 文件夹折叠内层内容视差滑动淡入（Parallax Slide & Fade） */
+.folder-collapsible-inner {
+  transition:
+    transform 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 180ms ease-out;
+  transform-origin: top center;
+}
+
+.collapsible.open .folder-collapsible-inner {
+  transform: translateY(0);
+  opacity: 1;
+}
+
+.collapsible:not(.open) .folder-collapsible-inner {
+  transform: translateY(-8px);
+  opacity: 0;
 }
 
 /* ===== 左滑归档手势（SessionCard）===== */
@@ -486,7 +558,14 @@ body {
 .disc-deep-armed {
   background: var(--accent) !important;
   border-color: var(--accent) !important;
-  box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 26%, transparent), 0 4px 14px rgba(0, 0, 0, 0.18) !important;
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--accent) 30%, transparent), 0 2px 10px rgba(0, 0, 0, 0.2) !important;
+}
+
+/* 贯穿长滑深拉准备态（Deep Armed - 删除）：红色实心 + 红色光晕 */
+.disc-deep-armed-err {
+  background: var(--err) !important;
+  border-color: var(--err) !important;
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--err) 30%, transparent), 0 2px 10px rgba(0, 0, 0, 0.2) !important;
 }
 
 /* ===== EffortPicker 思考深度滑轨（拷贝桌面 index.css，样式逐像素对齐）===== */
@@ -522,47 +601,115 @@ body {
   }
 }
 
-/* 拉满档：轨道金色流光 + 拇指脉冲光环 + 档位文字加粗（同桌面定案） */
+/* ============ Cosmic Stardust Track & Nebula Thumb (思考深度星尘能量轨) ============
+   滑轨从单调填充条升级为星尘能量轨；滑块聚光，拉满档白矮星高能脉冲。
+   纯 CSS 渐变与粒子点阵，无常驻 3D transform，保移动端流畅与字迹清晰。 */
+
+/* 底轨凹槽：深邃内嵌质感 */
+.effort-track-base {
+  background-color: var(--bg-active);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.16), inset 0 0 0 1px color-mix(in srgb, var(--line) 60%, transparent);
+}
+
+/* 基础能量填充层：深金到高亮香槟金能量阶梯 + 柔金端点微光 */
+.effort-energy-fill {
+  background: linear-gradient(90deg, var(--brand-lo) 0%, var(--brand-mid) 40%, var(--accent) 75%, var(--brand-hi) 100%);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--brand-hi) 40%, transparent);
+}
+
+/* 星尘微粒层：纯 CSS 多重微径向点阵，散布微光星点与星尘，右侧高档位区自然更致密 */
+.effort-stardust-particles {
+  background-image:
+    radial-gradient(1px 1px at 12% 40%, rgba(255, 255, 255, 0.85) 100%, transparent),
+    radial-gradient(1.2px 1.2px at 28% 65%, rgba(255, 248, 220, 0.7) 100%, transparent),
+    radial-gradient(0.8px 0.8px at 48% 28%, rgba(255, 255, 255, 0.8) 100%, transparent),
+    radial-gradient(1.3px 1.3px at 68% 70%, rgba(255, 245, 210, 0.95) 100%, transparent),
+    radial-gradient(1.1px 1.1px at 84% 32%, rgba(255, 255, 255, 0.9) 100%, transparent),
+    radial-gradient(1.4px 1.4px at 94% 58%, rgba(255, 250, 230, 0.98) 100%, transparent);
+  background-size: 52px 100%;
+  animation: effort-stardust-flow 5.6s linear infinite;
+}
+
+/* 拉满档能量流动：柔和香槟波浪，慢速沉稳（彻底去除硬白刺眼光带，放缓流速） */
 .effort-max-fill {
-  background: linear-gradient(90deg, var(--accent) 0%, #f6e2a4 25%, var(--accent) 50%, #f6e2a4 75%, var(--accent) 100%);
+  background: linear-gradient(
+    90deg,
+    var(--brand-lo) 0%,
+    var(--brand-mid) 28%,
+    color-mix(in srgb, var(--brand-hi) 65%, var(--accent)) 50%,
+    var(--brand-mid) 72%,
+    var(--brand-lo) 100%
+  );
   background-size: 200% 100%;
-  animation: effort-shimmer 1.6s linear infinite;
+  box-shadow: 0 0 4px color-mix(in srgb, var(--brand-hi) 20%, transparent);
+  animation: effort-shimmer 4.6s ease-in-out infinite;
 }
 
+/* 滑块 Thumb：Codex 同款极简实心纯白圆钮（纯净单一表面，杜绝多层同心环） */
+.effort-thumb {
+  background: #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
+  transition: box-shadow 180ms ease, transform 180ms ease;
+}
+
+/* 拉满档滑块：保持纯白实心钮体，仅外围带柔和香槟呼吸光晕 */
 .effort-max-thumb {
-  animation: effort-thumb-pulse 1.2s ease-in-out infinite;
+  background: #ffffff;
+  animation: effort-thumb-pulse 1.8s ease-in-out infinite;
 }
 
+/* 拉满档档位文字 */
 .effort-max-label {
   font-weight: 600;
 }
 
-@keyframes effort-shimmer {
+/* 星座刻度节点 */
+.effort-node-active,
+.effort-dot-on {
+  background-color: #ffffff;
+  box-shadow: 0 0 3px rgba(255, 255, 255, 0.9);
+}
+
+.effort-node-inactive,
+.effort-dot-off {
+  background-color: color-mix(in srgb, var(--ink-faint) 35%, transparent);
+}
+
+.effort-node-maxed {
+  background-color: #fffcee;
+  box-shadow: 0 0 5px rgba(246, 226, 164, 0.95);
+}
+
+@keyframes effort-stardust-flow {
   to {
-    background-position: -200% 0;
+    background-position: 52px 0;
+  }
+}
+
+@keyframes effort-shimmer {
+  from {
+    background-position: 200% 0;
+  }
+
+  to {
+    background-position: 0% 0;
   }
 }
 
 @keyframes effort-thumb-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgb(255 200 60 / 55%);
+    box-shadow:
+      0 1px 4px rgba(0, 0, 0, 0.25),
+      0 0 4px 1px color-mix(in srgb, var(--brand-hi) 30%, transparent);
   }
 
   50% {
-    box-shadow: 0 0 0 8px rgb(255 200 60 / 0%);
+    box-shadow:
+      0 2px 6px rgba(0, 0, 0, 0.3),
+      0 0 8px 2px color-mix(in srgb, var(--brand-hi) 50%, transparent);
   }
 }
-
-/* 滑轨档位圆点：已选白点、未选弱墨点（桌面 bg-white/70 与 bg-ink-faint/40） */
-.effort-dot-on {
-  background: rgb(255 255 255 / 70%);
-}
-
-.effort-dot-off {
-  background: color-mix(in srgb, var(--ink-faint) 40%, transparent);
-}
-
 /* ===== 品牌大场面（BrandHero）—— 拷贝自桌面 index.css 同名段 ===== */
 
 @keyframes brand-lever-pull {

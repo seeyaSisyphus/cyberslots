@@ -286,6 +286,7 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
+  const hasObject = !!object && object !== verb;
   return (
     <div className={`flex items-baseline gap-2 text-left ${inWindow ? '' : 'py-0.5'}`} style={{ minHeight: 20 }}>
       <RowIconSlot>
@@ -294,10 +295,10 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
           style={{ background: failed ? 'var(--err)' : active ? 'var(--accent)' : 'var(--ink-faint)', opacity: active || failed ? 1 : 0.5 }}
         />
       </RowIconSlot>
-      <span className={`shrink-0 text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}>
+      <span className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}>
         {verb}
       </span>
-      {object && object !== verb && (
+      {hasObject && (
         <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
           {object}
         </span>
@@ -361,9 +362,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       className={`overflow-hidden rounded-xl border transition-all duration-200 ${
         active
           ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
-          : failed
-            ? 'border-err/30 bg-bg-panel'
-            : 'border-line bg-bg-panel/60'
+          : 'border-line bg-bg-panel/60'
       }`}
     >
       <button
@@ -525,6 +524,7 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
+  const hasObject = !!object && object !== verb;
   const detail = msg.detail;
   const matches = msg.matches;
   return (
@@ -545,13 +545,13 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
           )}
         </RowIconSlot>
         <span
-          className={`min-w-0 max-w-[240px] truncate text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`}
+          className={`${hasObject ? 'shrink-0' : 'min-w-0 truncate'} text-[12px] leading-[20px] ${active ? 'activity-text font-medium' : ''}`}
           data-text={verb}
           style={{ color: failed ? 'var(--err)' : active ? undefined : 'var(--ink-soft)' }}
         >
           {verb}
         </span>
-        {object && object !== verb && (
+        {hasObject && (
           <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
             {object}
           </span>
@@ -657,13 +657,13 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     </div>
   );
 }
-/** 文件编辑卡片（桌面 EditCard 移动端像素级移植）：
+/** 文件编辑卡片（桌面 EditCard 移动端同构移植）：
  *  - 矩形框圆角边框：编辑中卡面扫光 + 右侧 "Generating…" 流光动词；
- *  - 完成后右侧 +N -N 行数变更（引擎直给或主进程从 diff 补算）+ A/M/D 徽章
- *    （仅引擎显式上报 changeKind 时展示字母；未上报 invisible 占位，不显示伪 M）；
- *  - 失败显 Failed；
- *  - 左侧展示语言官方品牌/类型图标（FileTypeIcon），中间显示文件名（截断保护）；
- *  - 点击折叠展开卡内 patch / diff / detail 内容。 */
+ *  - 完成后右侧 +N -N 行数变更（引擎直给或主进程从 diff 补算）+ A/M/D 徽章；
+ *  - 【对齐守卫 — 严禁非主动要求修改】：行数变更必须采用 inline-grid 双列网格
+ *    （gridTemplateColumns: '4ch 4ch' + gap-x-2），严禁倒退为平铺的 min-w-[3ch] 伪对齐，
+ *    防止单数字时出现 13.2px 幽灵空格及三位数挤推错位；
+ *  - 失败显 Failed，点击折叠展开卡内 patch / diff / detail 内容。 */
 function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
@@ -679,25 +679,32 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     <div
       className={`overflow-hidden rounded-xl border transition ${
         active
-          ? 'border-accent/35'
+          ? 'border-accent/25 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
           : proposed
             ? 'border-warn/40'
-            : msg.status === 'failed'
-              ? 'border-err/30'
-              : 'border-line'
+            : 'border-line'
       }`}
     >
       <button
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
-          active ? 'card-sweep' : ''
-        } ${hasDetail ? 'active:bg-bg-hover' : 'cursor-default'}`}
+        className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
+          hasDetail ? 'active:bg-bg-hover' : 'cursor-default'
+        }`}
       >
         <FileTypeIcon name={file} size={13} />
-        <span className="min-w-0 flex-1 truncate font-mono text-ink">{file}</span>
+        <span className="min-w-0 truncate font-mono text-ink">{file}</span>
+        {msg.changeKind && (
+          <span className={`shrink-0 font-mono text-[10px] font-medium ${letterTone}`}>
+            {letter}
+          </span>
+        )}
+        <span className="flex-1" />
         {active ? (
-          <span className="activity-text shrink-0 text-[12px] font-medium" data-text="Generating…">
-            Generating…
+          <span className="flex shrink-0 items-center gap-1.5 self-center">
+            <BrandSpinner size={12} />
+            <span className="activity-text text-[12px] font-medium" data-text="Generating…">
+              Generating…
+            </span>
           </span>
         ) : proposed ? (
           <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[11px] font-medium leading-none text-warn">
@@ -707,43 +714,28 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <span className="shrink-0 text-[12px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
-        ) : (
-          <span className="flex shrink-0 items-baseline gap-1.5 self-center">
-            {counts && (counts.adds > 0 || counts.dels > 0) ? (
-              <>
-                <span
-                  className={`inline-block min-w-[3ch] text-right font-mono text-[12px] tabular-nums text-ok ${
-                    counts.adds > 0 ? '' : 'invisible'
-                  }`}
-                  aria-hidden={counts.adds > 0 ? undefined : 'true'}
-                >
-                  {counts.adds > 0 ? `+${counts.adds}` : '+0'}
-                </span>
-                <span
-                  className={`inline-block min-w-[3ch] text-right font-mono text-[12px] tabular-nums text-err ${
-                    counts.dels > 0 ? '' : 'invisible'
-                  }`}
-                  aria-hidden={counts.dels > 0 ? undefined : 'true'}
-                >
-                  {counts.dels > 0 ? `−${counts.dels}` : '−0'}
-                </span>
-              </>
-            ) : null}
-            {/* 状态字母仅在引擎显式上报 changeKind 时展示（目前仅 opencode）；
-                未上报时用 invisible 占位保三槽列对齐，绝不显示兜底的伪 M。 */}
+        ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
+          <span
+            className="inline-grid shrink-0 self-center gap-x-2 font-mono text-[11px] tabular-nums"
+            style={{ gridTemplateColumns: '4ch 4ch' }}
+          >
             <span
-              className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${msg.changeKind ? letterTone : 'invisible'}`}
-              aria-hidden={msg.changeKind ? undefined : 'true'}
+              className={`text-right text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
+              aria-hidden={counts.adds > 0 ? undefined : 'true'}
             >
-              {letter}
+              +{counts.adds}
+            </span>
+            <span
+              className={`relative top-[0.3px] text-right text-err ${counts.dels > 0 ? '' : 'invisible'}`}
+              aria-hidden={counts.dels > 0 ? undefined : 'true'}
+            >
+              −{counts.dels}
             </span>
           </span>
-        )}
-        {hasDetail && (
-          <span className="shrink-0 self-center text-ink-faint">
-            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
-          </span>
-        )}
+        ) : null}
+        <span className="flex w-4 shrink-0 items-center justify-end self-center text-ink-faint">
+          {hasDetail && <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
+        </span>
       </button>
       <Collapsible open={open && hasDetail}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2 text-[12px]">
@@ -1225,7 +1217,7 @@ function ToolSummary({
         </RowIconSlot>
         <span className="truncate">{summary}</span>
         {failed > 0 && (
-          <span className="shrink-0 text-[11.5px]" style={{ color: 'var(--err)' }}>
+          <span className="shrink-0" style={{ color: 'var(--err)' }}>
             {failed} failed
           </span>
         )}
@@ -1314,7 +1306,8 @@ export function TurnStats({
   }
   if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
     parts.push(`↓ ${fmtK(u.outputTokens)}`);
-    const rateMs = msg.apiDurationMs ?? msg.durationMs;
+    // 同桌面：t/s 只按 LLM 实际输出流耗时；旧消息退回 apiDurationMs / 墙钟。
+    const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
     if (rateMs != null && rateMs > 500) parts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
   }
   if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));

@@ -53,10 +53,10 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
   return (
     <Sheet open={open} onClose={onClose} dock dismissable={!busy}>
       <div className="flex flex-col overflow-hidden text-[13.5px]">
-        {/* 顶部把手与标题（无生硬底线） */}
+        {/* 顶部标题（无生硬底线） */}
         <div className="flex items-center justify-between px-4 pb-1 pt-3">
           <div className="flex items-center gap-2 font-semibold text-[var(--ink)]">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent)]/15 text-[var(--accent)]">
+            <div className="flex h-7 w-7 items-center justify-center rounded-full bg-[var(--accent)]/15 text-[var(--accent)]">
               <RotateCcw size={15} />
             </div>
             <span>{t('undoConfirmTitle')}</span>

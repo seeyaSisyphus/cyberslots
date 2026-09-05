@@ -317,4 +317,62 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+  it('正确渲染 Kimi 套餐余量并保证百分比与恢复时间网格结构对齐', async () => {
+    const mockUsageStats: UsageStatsResult = {
+      bucketMs: 86400000,
+      buckets: [],
+      totals: { totalTokens: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, questions: 0, requests: 0, costUsd: 0, costPartial: false },
+      byModel: [],
+      byEngine: [],
+    };
+
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockUsageStats;
+      if (method === 'usage.ompQuota') return { ok: true, accounts: [] };
+      if (method === 'usage.providerQuota') {
+        return [
+          {
+            provider: 'kimi',
+            ok: true,
+            queriedAt: Date.now(),
+            tiers: [
+              { name: 'five_hour', utilization: 0, resetsAt: Date.now() + 17640000 }, // 4h54m
+              { name: 'weekly', utilization: 23, resetsAt: Date.now() + 518400000 },  // 6d0h
+            ],
+          },
+        ];
+      }
+      return null;
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<UsageStatsTab />);
+    });
+
+    expect(host.textContent).toContain('Kimi');
+    expect(host.textContent).toContain('5小时');
+    expect(host.textContent).toContain('7天');
+    expect(host.textContent).toContain('0%');
+    expect(host.textContent).toContain('23%');
+    expect(host.textContent).toContain('恢复');
+
+    // 验证 Grid 布局与两列对齐类名
+    const grid = host.querySelector('.grid-cols-\\[1fr_auto_auto\\]');
+    expect(grid).toBeTruthy();
+
+    const percentSpans = grid?.querySelectorAll('.justify-self-end.text-right');
+    expect(percentSpans?.length).toBe(2);
+
+    const resetSpans = grid?.querySelectorAll('.justify-self-start.text-left');
+    expect(resetSpans?.length).toBe(2);
+    expect(resetSpans?.[0]?.textContent).toContain('恢复');
+    expect(resetSpans?.[1]?.textContent).toContain('恢复');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

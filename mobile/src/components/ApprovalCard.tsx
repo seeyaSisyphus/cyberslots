@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal } from 'lucide-react';
+import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -30,7 +30,17 @@ function isRejectOption(o: { optionId: string; kind: string; name: string }): bo
   );
 }
 /** ApprovalCard — 审批/提问卡（规格 §5.4） */
-export function ApprovalCard({ card, onDone, showSession = true }: { card: PendingApproval; onDone: () => void; showSession?: boolean }): JSX.Element {
+export function ApprovalCard({
+  card,
+  onDone,
+  onClose,
+  showSession = true,
+}: {
+  card: PendingApproval;
+  onDone: () => void;
+  onClose?: () => void;
+  showSession?: boolean;
+}): JSX.Element {
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
@@ -112,6 +122,16 @@ export function ApprovalCard({ card, onDone, showSession = true }: { card: Pendi
         <span className="shrink-0 text-[10px] uppercase text-ink-faint">
           {card.origin ?? 'engine'}
         </span>
+        {onClose && (
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={t('close')}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          >
+            <X size={14} />
+          </button>
+        )}
       </div>
 
       {card.planDocument || card.planReview ? (

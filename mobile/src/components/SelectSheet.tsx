@@ -30,6 +30,7 @@ export interface SelectSheetProps<T extends string = string> {
   searchable?: boolean;
   searchPlaceholder?: string;
   emptyText?: string;
+  portal?: boolean;
 }
 
 export function SelectSheet<T extends string = string>({
@@ -42,6 +43,7 @@ export function SelectSheet<T extends string = string>({
   searchable,
   searchPlaceholder,
   emptyText,
+  portal = true,
 }: SelectSheetProps<T>): JSX.Element | null {
   const t = useT();
   const [query, setQuery] = useState('');
@@ -90,21 +92,18 @@ export function SelectSheet<T extends string = string>({
       open={open}
       onClose={handleClose}
       dock
+      portal={portal}
       cardClassName="bg-bg text-ink max-h-[82vh]"
     >
-      {/* 顶部拉手 */}
-      <div className="flex justify-center pt-2.5 pb-1">
-        <div className="h-1 w-10 rounded-full bg-ink-faint/30" />
-      </div>
-
       {/* 标题栏 */}
-      <div className="flex items-center justify-between px-4 py-2">
+      <div className="flex items-center justify-between px-4 pb-2 pt-3">
         <h3 className="text-[15px] font-semibold tracking-tight text-ink">{title || t('model')}</h3>
         <button
           onClick={() => {
             haptics.impact('light');
             handleClose();
           }}
+          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label={t('close')}
         >
           <X size={16} />
@@ -196,6 +195,7 @@ export interface MobileSelectProps<T extends string = string> {
   className?: string;
   variant?: 'default' | 'ghost';
   renderTrigger?: (selected: SelectOption<T> | undefined, openSheet: () => void) => ReactNode;
+  portal?: boolean;
 }
 
 export function MobileSelect<T extends string = string>({
@@ -211,6 +211,7 @@ export function MobileSelect<T extends string = string>({
   className = '',
   variant = 'default',
   renderTrigger,
+  portal = true,
 }: MobileSelectProps<T>): JSX.Element {
   const [open, setOpen] = useState(false);
   const selected = useMemo(() => options.find((o) => o.value === value), [options, value]);
@@ -253,6 +254,7 @@ export function MobileSelect<T extends string = string>({
         searchable={searchable}
         searchPlaceholder={searchPlaceholder}
         emptyText={emptyText}
+        portal={portal}
       />
     </>
   );

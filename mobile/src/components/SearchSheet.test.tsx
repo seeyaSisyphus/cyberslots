@@ -164,6 +164,34 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it('点击聚合会话头时携带首个正文命中 messageId 直达对应消息', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+
+    // 会话头是结果卡内可点击的标题行（cursor-pointer），不是正文命中按钮。
+    const header = Array.from(container.querySelectorAll('div')).find(
+      (d) => d.className.includes('cursor-pointer') && d.textContent?.includes('移动端搜索体验升级'),
+    );
+    expect(header).toBeTruthy();
+
+    await act(async () => {
+      header!.click();
+    });
+
+    expect(onSelect).toHaveBeenCalledWith('s-mobile-1', 'm-1');
+    expect(onClose).toHaveBeenCalled();
+  });
+
+
   it('点击过滤标签可以在全部/仅标题/仅消息之间切换', async () => {
     const onClose = vi.fn();
     const onSelect = vi.fn();

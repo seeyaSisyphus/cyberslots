@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
   FileText,
+  FolderGit2,
   MessageSquare,
   Search,
   Sparkles,
@@ -218,14 +219,11 @@ export function SearchSheet({
       onClose={onClose}
       dock
       dismissable={false}
-      cardClassName="h-[88vh] flex flex-col rounded-t-[28px] bg-bg/95 backdrop-blur-2xl overflow-hidden"
+      cardClassName="h-[88vh] flex flex-col rounded-t-[20px] bg-bg/95 backdrop-blur-2xl overflow-hidden"
     >
-      {/* ── 顶部拖拽把手 ── */}
-      <div className="mx-auto mt-2.5 h-1 w-9 shrink-0 rounded-full bg-ink/15" />
-
-      {/* ── 顶栏搜索框（去硬线，通透胶囊） ── */}
-      <div className="flex shrink-0 items-center gap-2.5 px-4 pb-2 pt-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[22px] bg-bg-panel px-3.5 py-2.5 transition focus-within:ring-1 focus-within:ring-accent/40">
+      {/* ── 顶栏搜索框（去硬线，通透同心圆角） ── */}
+      <div className="flex shrink-0 items-center gap-2.5 px-4 pb-2 pt-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-[14px] bg-bg-panel px-3.5 py-2.5 transition focus-within:ring-1 focus-within:ring-accent/40">
           <Search size={16} className="shrink-0 self-center text-accent" />
           <input
             ref={inputRef}
@@ -339,12 +337,13 @@ export function SearchSheet({
         {/* 1. 空输入状态：最近活跃会话 */}
         {!query.trim() && (
           <div className="space-y-2 pt-1">
-            <div className="flex items-center justify-between px-1 text-xs font-medium text-ink-soft">
-              <span className="flex items-center gap-1.5">
-                <Clock size={13} className="self-center text-ink-faint" />
+            <div className="flex items-center px-3 text-xs font-medium text-ink-soft">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-[15px] w-[15px] shrink-0 items-center justify-center">
+                  <Clock size={13.5} className="text-ink-faint" />
+                </div>
                 <span>{t('searchRecent')}</span>
-              </span>
-              <span className="text-[11px] font-normal text-ink-faint">{t('searchHint')}</span>
+              </div>
             </div>
 
             <div className="space-y-1.5">
@@ -361,9 +360,17 @@ export function SearchSheet({
                       {sess.title}
                     </span>
                   </div>
-                  <span className="shrink-0 pl-2 text-[11px] tabular-nums text-ink-faint">
-                    {timeAgo(sess.updatedAt)}
-                  </span>
+                  <div className="flex shrink-0 items-center gap-2.5 pl-2.5">
+                    {sess.cwd && (
+                      <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">
+                        <FolderGit2 size={10} className="self-center text-ink-softer" />
+                        <span className="max-w-[84px] truncate">{sess.cwd.split(/[\\/]/).pop()}</span>
+                      </span>
+                    )}
+                    <span className="w-[58px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
+                      {timeAgo(sess.updatedAt)}
+                    </span>
+                  </div>
                 </button>
               ))}
             </div>
@@ -397,14 +404,16 @@ export function SearchSheet({
               const title = sess?.title || group.titleHit?.snippet || 'Untitled';
               const engine = sess?.engine || 'codex';
 
+              const firstContentHit = filterMode !== 'titles' ? group.contentHits[0] : undefined;
+
               return (
                 <div
                   key={group.sessionId}
                   className="rounded-2xl bg-bg-panel/70 p-3.5 space-y-2 transition"
                 >
-                  {/* 会话头 */}
+                  {/* 会话头：有正文命中时也携带首个命中消息，点击聚合卡头同样能直达对应消息，而不是只打开会话末尾。 */}
                   <div
-                    onClick={() => handlePick(group.sessionId)}
+                    onClick={() => handlePick(group.sessionId, firstContentHit?.messageId)}
                     className="flex cursor-pointer items-center justify-between active:opacity-70"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2">

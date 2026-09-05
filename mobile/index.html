@@ -34,10 +34,6 @@
           for (var i = 0; i < metas.length; i++) {
             metas[i].setAttribute('content', tc);
           }
-          var appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
-          if (appleMeta) {
-            appleMeta.setAttribute('content', mode === 'light' ? 'default' : 'black-translucent');
-          }
         } catch (e) {}
       })();
     </script>
