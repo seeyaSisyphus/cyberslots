@@ -1,6 +1,6 @@
 /**
  * MdPre — 手机端 markdown 围栏代码块（桌面端 MdCodeBlock 像素级移植）：
- * 顶部语言标签 + 一键复制 + 超长代码折叠 + diff 行着色。
+ * 顶部语言标签 + 一键复制 + 超长代码折叠 + diff 行着色 + mermaid 图表渲染。
  */
 
 import { Children, Fragment, isValidElement, useContext, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
@@ -8,6 +8,7 @@ import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { MdFenceUnclosedContext } from './mdFence';
+import MdMermaid from './MdMermaid';
 import { haptics } from '../services/haptics';
 
 /** 折叠后展示的行数（视觉预览行数，非阈值本身）。 */
@@ -49,6 +50,9 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
 
   // 空代码块没有可读内容，直接隐藏（引擎裸 ``` 工具噪音的兜底）
   if (!rawText.trim()) return null;
+
+  // mermaid 围栏走图表渲染（解析失败/流式半截在组件内回退源码）
+  if (lang.toLowerCase() === 'mermaid' && rawText) return <MdMermaid code={rawText} />;
 
   const copy = (e: React.MouseEvent): void => {
     e.stopPropagation();
