@@ -56,6 +56,16 @@ export interface RemoteQueuedItem {
   goal?: boolean;
 }
 
+/** 队列项被桌面派发消费的通知载荷（session.queueConsumed 推送；桌面
+ *  shared/remote.ts RemoteQueueConsumedItem 同构拷贝）。仅派发消费时推送，
+ *  手动删除/编辑不推——供消息流桥接 pending 气泡精确区分两者。 */
+export interface RemoteQueueConsumedItem {
+  id: string;
+  text: string;
+  imageCount?: number;
+  goal?: boolean;
+}
+
 /** terminal.open 返回：replay = 既有 PTY 的原始输出回放（新建 PTY 时为空串），
  *  手机端 xterm 据此重建滚动历史。事件流走 terminal.data（{ sessionId, data, terminalId? }：
  *  terminalId 存在 = 桌面 tab 只读附着源的输出，缺省 = 手机自己的 remote 终端）。 */
@@ -90,6 +100,10 @@ export interface SessionSummary {
   updatedAt: number;
   completedAt?: number;
   interrupted?: { at: number };
+  /** 父会话 ID（fork 或切引擎产生）。 */
+  parentId?: string;
+  /** 切换引擎接管标记（forkToEngine 产物）。 */
+  chained?: boolean;
 }
 
 /** session.create 响应：桌面直接回传新会话投影，手机端插入本地列表即可
@@ -250,6 +264,7 @@ export type RemoteMessage =
       stopReason: string;
       durationMs?: number;
       apiDurationMs?: number;
+      outputDurationMs?: number;
       createdAt: number;
       usage?: {
         inputTokens?: number;
@@ -891,4 +906,36 @@ export interface DeviceTransferCode {
   hostId: string;
   ticket: string;
   expiresAt: number;
+}
+
+export type SessionExportFormat = 'markdown' | 'json' | 'text';
+
+export interface SessionExportDataRequest {
+  sessionId: string;
+  format?: SessionExportFormat;
+  includeThinking?: boolean;
+  includeTools?: boolean;
+}
+
+export interface SessionExportDataResult {
+  content: string;
+  fileName: string;
+  size: number;
+  format: SessionExportFormat;
+  defaultHostDir: string;
+  messageCount: number;
+  totalTurns: number;
+}
+
+export interface SessionExportToHostRequest {
+  sessionId: string;
+  targetDir: string;
+  fileName: string;
+  content: string;
+}
+
+export interface SessionExportToHostResult {
+  ok: boolean;
+  path?: string;
+  bytes?: number;
 }

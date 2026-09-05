@@ -18,6 +18,18 @@ export interface SessionExportResult {
   error?: string;
 }
 
+export interface SessionExportOptions {
+  format?: 'markdown' | 'json' | 'text';
+  includeThinking?: boolean;
+  includeTools?: boolean;
+}
+
+export function exportFormatExtension(format?: string): string {
+  if (format === 'json') return 'json';
+  if (format === 'text') return 'txt';
+  return 'md';
+}
+
 const TOOL_KIND_LABEL: Record<string, string> = {
   read: 'Read',
   edit: 'Edit',
@@ -57,7 +69,11 @@ function permissionSummary(m: Extract<UnifiedMessage, { kind: 'permission' | 'as
 }
 
 /** 把统一消息流序列化为可读 Markdown（含工具/审批/计划/思考摘要）。 */
-export function buildSessionMarkdown(meta: SessionMeta, messages: UnifiedMessage[]): string {
+export function buildSessionMarkdown(
+  meta: SessionMeta,
+  messages: UnifiedMessage[],
+  options?: SessionExportOptions,
+): string {
   const lines: string[] = [];
   lines.push(`# ${meta.title || 'CyberSlots chat'}`);
   lines.push('');
@@ -89,6 +105,7 @@ export function buildSessionMarkdown(meta: SessionMeta, messages: UnifiedMessage
         lines.push('');
         break;
       case 'thinking':
+        if (options?.includeThinking === false) break;
         lines.push('<details>');
         lines.push('<summary>Thinking</summary>');
         lines.push('');
@@ -106,6 +123,7 @@ export function buildSessionMarkdown(meta: SessionMeta, messages: UnifiedMessage
         lines.push('');
         break;
       case 'tool_call':
+        if (options?.includeTools === false) break;
         lines.push('### Tool');
         lines.push('');
         lines.push('```');
@@ -139,6 +157,123 @@ export function buildSessionMarkdown(meta: SessionMeta, messages: UnifiedMessage
     }
   }
   return lines.join('\n').trimEnd() + '\n';
+}
+
+/** 把统一消息流序列化为格式化 JSON。 */
+export function buildSessionJson(
+  meta: SessionMeta,
+  messages: UnifiedMessage[],
+  options?: SessionExportOptions,
+): string {
+  const filtered = messages.filter((m) => {
+    if (options?.includeThinking === false && m.kind === 'thinking') return false;
+    if (options?.includeTools === false && m.kind === 'tool_call') return false;
+    return true;
+  });
+  return JSON.stringify(
+    {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      session: {
+        id: meta.id,
+        title: meta.title,
+        engine: meta.engine,
+        chatMode: meta.chatMode,
+        cwd: meta.cwd,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+      },
+      messages: filtered,
+    },
+    null,
+    2,
+  );
+}
+
+/** 把统一消息流序列化为结构清晰的纯文本聊天记录。 */
+export function buildSessionPlainText(
+  meta: SessionMeta,
+  messages: UnifiedMessage[],
+  options?: SessionExportOptions,
+): string {
+  const lines: string[] = [];
+  lines.push('================================================================');
+  lines.push(meta.title || 'CyberSlots chat');
+  lines.push(`Session: ${meta.id} | Engine: ${meta.engine} | ${new Date().toISOString()}`);
+  lines.push('================================================================');
+  lines.push('');
+  for (const m of messages) {
+    switch (m.kind) {
+      case 'user': {
+        lines.push('[User]');
+        if (m.steer) lines.push('(steered while the turn was running)');
+        if (m.text) lines.push(m.text);
+        if (m.attachments?.length) lines.push(`Attachments: ${m.attachments.join(', ')}`);
+        lines.push('');
+        break;
+      }
+      case 'text':
+        lines.push(m.planDoc ? '[Plan]' : '[Assistant]');
+        lines.push(m.text);
+        lines.push('');
+        break;
+      case 'thinking':
+        if (options?.includeThinking === false) break;
+        lines.push('[Thinking]');
+        lines.push(m.text);
+        lines.push('');
+        break;
+      case 'tool_call':
+        if (options?.includeTools === false) break;
+        lines.push(`[Tool: ${m.toolName ?? m.toolKind ?? 'tool'}${m.title ? ` · ${m.title}` : ''}]`);
+        if (m.content?.text) {
+          lines.push(String(m.content.text).slice(0, 1000));
+        }
+        lines.push('');
+        break;
+      case 'plan':
+        lines.push('[Plan]');
+        for (const entry of m.entries) {
+          lines.push(`- [${entry.status}] ${entry.content}${entry.priority ? ` · ${entry.priority}` : ''}`);
+        }
+        lines.push('');
+        break;
+      case 'permission':
+      case 'ask_user':
+        lines.push(`[Approval: ${permissionSummary(m)}]`);
+        lines.push('');
+        break;
+      case 'error':
+        lines.push(`[Error: ${m.message}]`);
+        lines.push('');
+        break;
+      case 'system':
+        if (m.text.trim()) {
+          lines.push(`[System: ${m.text}]`);
+          lines.push('');
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return lines.join('\n').trimEnd() + '\n';
+}
+
+/** 统一导出派发：根据 format 输出对应字符串内容。 */
+export function buildSessionExportContent(
+  meta: SessionMeta,
+  messages: UnifiedMessage[],
+  options?: SessionExportOptions,
+): string {
+  const format = options?.format ?? 'markdown';
+  if (format === 'json') {
+    return buildSessionJson(meta, messages, options);
+  }
+  if (format === 'text') {
+    return buildSessionPlainText(meta, messages, options);
+  }
+  return buildSessionMarkdown(meta, messages, options);
 }
 
 /** 弹保存对话框并写入 Markdown；canceled/错误均结构化返回。 */

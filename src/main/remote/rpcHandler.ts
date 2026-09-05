@@ -8,8 +8,8 @@
 
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { join, relative, resolve } from 'node:path';
-import { stat } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { stat, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 
 import { app } from 'electron';
@@ -62,6 +62,8 @@ import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalog } from '../engine/omp/resolveOmp';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
+import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
+import { assertFsEditAllowed } from '../fs/guard';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
 import type { RaceManager } from '../race/RaceManager';
@@ -543,6 +545,10 @@ export class RpcHandler {
         return this.sessionGetMessages(params);
         case 'session.getMessagesTail':
           return this.sessionGetMessagesTail(params);
+      case 'session.exportData':
+        return this.sessionExportData(params);
+      case 'session.exportToHost':
+        return this.sessionExportToHost(params);
         case 'session.getUserImages':
           return this.sessionGetUserImages(params);
       case 'session.getRuntime':
@@ -1122,6 +1128,95 @@ export class RpcHandler {
     const all = this.deps.sessions.getMessages(meta.id);
     const count = Math.min(limit, all.length);
     return { total: all.length, items: toRemoteMessages(all.slice(all.length - count)) };
+  }
+
+  /** session.exportData — 获取会话导出数据（含完整消息序列化结果与建议文件名）。 */
+  private sessionExportData(params: Record<string, unknown>): {
+    content: string;
+    fileName: string;
+    size: number;
+    format: 'markdown' | 'json' | 'text';
+    defaultHostDir: string;
+    messageCount: number;
+    totalTurns: number;
+  } {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    const messages = this.deps.sessions.getMessages(meta.id);
+    const formatRaw = typeof params.format === 'string' ? params.format : 'markdown';
+    const format: 'markdown' | 'json' | 'text' =
+      formatRaw === 'json' ? 'json' : formatRaw === 'text' ? 'text' : 'markdown';
+    const includeThinking = params.includeThinking !== false;
+    const includeTools = params.includeTools !== false;
+
+    const content = buildSessionExportContent(meta, messages, { format, includeThinking, includeTools });
+    const ext = exportFormatExtension(format);
+    const titleClean = safeFileName(meta.title) || 'chat';
+    const fileName = `${titleClean}.${ext}`;
+
+    let defaultHostDir = '';
+    if (meta.cwd) {
+      defaultHostDir = meta.cwd;
+    } else {
+      try {
+        defaultHostDir = app.getPath('documents');
+      } catch {
+        defaultHostDir = '';
+      }
+    }
+
+    let totalTurns = 0;
+    for (const m of messages) {
+      if (m.kind === 'user') totalTurns += 1;
+    }
+
+    return {
+      content,
+      fileName,
+      size: Buffer.byteLength(content, 'utf8'),
+      format,
+      defaultHostDir,
+      messageCount: messages.length,
+      totalTurns,
+    };
+  }
+
+  /** session.exportToHost — 保存导出文件至电脑主机指定目录。 */
+  private async sessionExportToHost(params: Record<string, unknown>): Promise<{ ok: true; path: string; bytes: number }> {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    const targetDir = str(params.targetDir, 'targetDir', 1024).trim();
+    if (!targetDir || targetDir.includes('\0') || !isAbsolute(targetDir)) {
+      throw new RemoteError(-32602, 'invalid_params: targetDir must be an absolute path');
+    }
+
+    const st = await stat(targetDir).catch(() => null);
+    if (!st || !st.isDirectory()) {
+      throw new RemoteError(-32602, 'target directory does not exist or is not a directory');
+    }
+
+    const rawFileName = str(params.fileName, 'fileName', 255).trim();
+    const cleanFileName = safeFileName(rawFileName.replace(/[/\\]/g, '_'));
+    if (!cleanFileName) {
+      throw new RemoteError(-32602, 'invalid_params: fileName');
+    }
+
+    const fullPath = join(targetDir, cleanFileName);
+    const rel = relative(targetDir, fullPath);
+    if (rel.startsWith('..') || isAbsolute(rel) || rel.includes('..')) {
+      throw new RemoteError(-32602, 'path traversal blocked');
+    }
+
+    try {
+      assertFsEditAllowed(this.deps.settings.get().fsGuard, fullPath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new RemoteError(-32602, msg);
+    }
+
+    const content = str(params.content, 'content', 50 * 1024 * 1024);
+    await writeFile(fullPath, content, 'utf8');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    log.info(SCOPE, 'session exported to host via remote', { sessionId: meta.id, path: fullPath, bytes });
+    return { ok: true, path: fullPath, bytes };
   }
 
   /** session.getUserImages — 按 messageIds 批量回传用户消息中的图片 data URL，
