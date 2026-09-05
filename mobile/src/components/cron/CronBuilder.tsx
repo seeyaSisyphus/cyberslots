@@ -2,7 +2,9 @@
  * CronBuilder — 手机端定时任务「可视化 cron」配置器
  */
 import { useMemo, useState } from 'react';
-import { CalendarClock, ChevronDown, Plus, X } from 'lucide-react';
+import { CalendarClock, ChevronDown, Clock, Plus, X } from 'lucide-react';
+import { TimePickerSheet } from './TimePickerSheet';
+import { haptics } from '../../services/haptics';
 
 import {
   cronsFromState,
@@ -35,7 +37,7 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
   const init = (): ScheduleBuilderState => parseCronsToState(crons);
   const [state, setState] = useState<ScheduleBuilderState>(init);
   const [rawTab, setRawTab] = useState<boolean>(() => init().preset === 'custom');
-
+  const [editingTimeIdx, setEditingTimeIdx] = useState<number | null>(null);
   const patch = (p: Partial<ScheduleBuilderState>): void => {
     const next = { ...state, ...p };
     setState(next);
@@ -135,19 +137,28 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
                   </span>
                   {state.times.map((tm, i) => (
                     <span key={`${tm}-${i}`} className="flex items-center gap-0.5 rounded-md border border-line bg-bg-input shadow-xs">
-                      {/* 时间选择框：92px 保证 09:00 5字符及系统时钟控件在各类移动端 WebView 完整展示不被截断 */}
-                      <input
-                        type="time"
-                        value={tm}
-                        onChange={(e) => updateTime(i, e.target.value)}
-                        className="w-[92px] bg-transparent px-1.5 py-0.5 font-mono text-[12px] text-ink outline-none"
-                      />
-                      <button onClick={() => removeTime(tm)} className="rounded p-0.5 pr-1 text-ink-faint hover:text-err">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptics.impact('light');
+                          setEditingTimeIdx(i);
+                        }}
+                        className="flex items-center gap-1 px-2 py-0.5 font-mono text-[12px] text-ink transition active:scale-95 hover:text-accent"
+                      >
+                        <Clock size={11} className="text-accent" />
+                        {tm}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeTime(tm)}
+                        className="rounded p-0.5 pr-1 text-ink-faint transition hover:text-err active:scale-90"
+                      >
                         <X size={10} />
                       </button>
                     </span>
                   ))}
                   <button
+                    type="button"
                     onClick={addTime}
                     className="flex items-center gap-1 rounded-md border border-dashed border-line px-1.5 py-0.5 text-[11.5px] text-ink-faint hover:text-ink-soft"
                   >
@@ -229,6 +240,17 @@ export function CronBuilder({ crons, onChange }: { crons: string[]; onChange: (c
               {scheduleText}
             </span>
           </div>
+
+          <TimePickerSheet
+            open={editingTimeIdx !== null}
+            onClose={() => setEditingTimeIdx(null)}
+            initial={editingTimeIdx !== null ? state.times[editingTimeIdx] : '09:00'}
+            onConfirm={(nextTime) => {
+              if (editingTimeIdx !== null) {
+                updateTime(editingTimeIdx, nextTime);
+              }
+            }}
+          />
         </>
       )}
     </div>

@@ -204,11 +204,48 @@ export function describeCrons(crons: string[], _lang: 'zh' | 'en' = 'zh'): strin
   return describeState(s, 'zh');
 }
 
-export function describeOnce(onceAt: number, _lang: 'zh' | 'en' = 'zh'): string {
+function startOfDay(ts: number): number {
+  const d = new Date(ts);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+const MON_EN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function describeOnce(onceAt: number, lang: 'zh' | 'en' = 'zh', now = Date.now()): string {
   const d = new Date(onceAt);
   const time = `${two(d.getHours())}:${two(d.getMinutes())}`;
-  const day = `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`;
-  return `一次性 · ${day} ${time}`;
+  const dayDiff = Math.round((startOfDay(d.getTime()) - startOfDay(now)) / 86_400_000);
+  const wd = lang === 'zh' ? WD_ZH[d.getDay()] : WD_EN[d.getDay()];
+  let day: string;
+  if (dayDiff === 0) {
+    day = lang === 'zh' ? '今天' : 'today';
+  } else if (dayDiff === 1) {
+    day = lang === 'zh' ? '明天' : 'tomorrow';
+  } else if (d.getFullYear() === new Date(now).getFullYear()) {
+    day =
+      lang === 'zh'
+        ? `${d.getMonth() + 1}月${d.getDate()}日（周${wd}）`
+        : `${MON_EN[d.getMonth()]} ${d.getDate()} (${wd})`;
+  } else {
+    day =
+      lang === 'zh'
+        ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+        : `${MON_EN[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+  }
+  return lang === 'zh' ? `一次性 · ${day} ${time}` : `Once · ${day} ${time}`;
+}
+
+export function fmtEta(ts: number, now = Date.now(), isZh = true): string {
+  const diff = Math.max(0, ts - now);
+  const m = Math.ceil(diff / 60_000);
+  if (m < 60) return isZh ? `${m}分钟` : `${m}m`;
+  const h = Math.floor(m / 60);
+  const remM = m % 60;
+  if (h < 24) return isZh ? (remM ? `${h}小时${remM}分` : `${h}小时`) : (remM ? `${h}h${remM}m` : `${h}h`);
+  const d = Math.floor(h / 24);
+  const remH = h % 24;
+  return isZh ? (remH ? `${d}天${remH}小时` : `${d}天`) : (remH ? `${d}d${remH}h` : `${d}d`);
 }
 
 export function validateCronExpr(expr: string): boolean {

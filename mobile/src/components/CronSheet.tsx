@@ -20,6 +20,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { modelDisplayLabel } from './SessionToolbar';
 import { CronBuilder } from './cron/CronBuilder';
+import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
 
 const ENGINE_DISPLAY: Record<string, string> = {
@@ -88,20 +89,6 @@ function blankTask(sessionId?: string, session?: SessionSummary): RemoteCronTask
     createdAt: Date.now(),
   };
 }
-
-function toDateTimeLocal(ts?: number): string {
-  if (!ts) return '';
-  const d = new Date(ts);
-  const pad = (n: number): string => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function fromDateTimeLocal(v: string): number | undefined {
-  if (!v) return undefined;
-  const t = new Date(v).getTime();
-  return Number.isFinite(t) ? t : undefined;
-}
-
 export default function CronSheet({ open, onClose, sessionId, initialCreate = false }: CronSheetProps): JSX.Element | null {
   const crons = useRemoteStore((s) => (Array.isArray(s.crons) ? s.crons : (EMPTY_ARR as never)));
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
@@ -190,7 +177,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       : t('cronTitle');
   return (
     <Sheet open={open} onClose={close} dock dismissable={!editing} cardClassName="min-h-[40vh]">
-      <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+      <div className="flex items-center justify-between px-4 pb-2 pt-3">
         <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
           <CalendarClock size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
           <span className="truncate">{title}</span>
@@ -630,8 +617,7 @@ function TaskForm({
   const switchKind = (k: 'repeat' | 'once'): void => {
     setKind(k);
     if (k === 'once' && task.onceAt == null) {
-      // 默认 1 小时后
-      onChange({ ...task, onceAt: Date.now() + 3_600_000, onceAfter: 'disable' });
+      onChange({ ...task, onceAt: defaultOnceAt(), onceAfter: 'disable' });
     } else if (k === 'repeat' && !task.crons?.length) {
       onChange({ ...task, crons: ['0 9 * * *'], cron: '0 9 * * *', onceAt: undefined, onceAfter: undefined });
     }
@@ -801,26 +787,13 @@ function TaskForm({
         {kind === 'repeat' ? (
           <CronBuilder crons={crons} onChange={(next) => onChange({ ...task, crons: next, cron: next[0] ?? '' })} />
         ) : (
-          <div className="space-y-2 rounded-xl border p-3" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-            <input
-              type="datetime-local"
-              value={toDateTimeLocal(onceAt)}
-              onChange={(e) => onChange({ ...task, onceAt: fromDateTimeLocal(e.target.value) })}
-              className="w-full rounded-lg border px-2.5 py-2 text-[13px] outline-none"
-              style={{ borderColor: 'var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-            />
-            <MobileSelect
-              title="执行后操作"
-              value={task.onceAfter ?? 'disable'}
-              options={[
-                { value: 'disable', label: '执行后自动停用（保留记录）' },
-                { value: 'delete', label: '执行后自动删除' },
-              ]}
-              onChange={(val) => onChange({ ...task, onceAfter: val === 'delete' ? 'delete' : 'disable' })}
-              className="w-full"
-            />
-            {onceInvalid && <div className="text-[11px]" style={{ color: 'var(--err)' }}>请选择未来的执行时间</div>}
-          </div>
+          <OncePicker
+            value={onceAt}
+            after={task.onceAfter ?? 'disable'}
+            onChange={(ts) => onChange({ ...task, onceAt: ts })}
+            onAfterChange={(val) => onChange({ ...task, onceAfter: val })}
+            warnPast={task.id ? false : true}
+          />
         )}
       </Field>
 
@@ -892,7 +865,17 @@ function TaskForm({
           type="file"
           accept="image/*"
           multiple
-          className="hidden"
+          tabIndex={-1}
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            top: '-9999px',
+            left: '-9999px',
+            opacity: 0,
+            width: '1px',
+            height: '1px',
+            pointerEvents: 'none',
+          }}
           onChange={(e) => {
             void addFiles(e.target.files);
             e.target.value = '';
