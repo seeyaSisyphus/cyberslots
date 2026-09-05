@@ -1,0 +1,95 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { describe, expect, it } from 'vitest';
+import type { SessionSummary } from '../rpc/protocol';
+import { arrangeSessions, filterCollapsedBranches } from './sessionTree';
+
+const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
+  id,
+  engine: 'kimi',
+  title: `title-${id}`,
+  cwd: '/workspace/app',
+  chatMode: 'work',
+  modelId: 'kimi-k2',
+  permissionMode: 'auto',
+  planMode: false,
+  status: 'idle',
+  pinned: false,
+  updatedAt: 1000,
+  ...patch,
+});
+
+describe('sessionTree 移动端树形编排算法', () => {
+  const rootA = makeSession('A', { engine: 'claude' });
+  const forkB = makeSession('B', { parentId: 'A', engine: 'codex', chained: true });
+  const forkC = makeSession('C', { parentId: 'B', engine: 'opencode', chained: true });
+  const forkD = makeSession('D', { parentId: 'C', engine: 'kimi', chained: true });
+
+  it('正确编排一层与二层嵌套关系，且深度硬封顶为 2', () => {
+    const arranged = arrangeSessions([rootA, forkB, forkC, forkD], [rootA, forkB, forkC, forkD]);
+    expect(arranged.map((r) => [r.session.id, r.depth])).toEqual([
+      ['A', 0],
+      ['B', 1],
+      ['C', 2],
+      ['D', 2], // 移动端 depth 硬封顶在 2
+    ]);
+
+    // 检查 parentEngine 解析
+    expect(arranged[1]?.parentEngine).toBe('claude');
+    expect(arranged[1]?.isBranch).toBe(true);
+    expect(arranged[2]?.parentEngine).toBe('codex');
+  });
+
+  it('当直接父级被归档/隐藏时，沿祖先链重新挂靠至最近存活祖先', () => {
+    // forkB 隐藏，forkC 应挂靠到最近祖先 rootA 下，depth 为 1
+    const all = [rootA, forkB, forkC];
+    const visible = [rootA, forkC];
+    const arranged = arrangeSessions(visible, all);
+
+    expect(arranged.map((r) => [r.session.id, r.depth])).toEqual([
+      ['A', 0],
+      ['C', 1],
+    ]);
+    expect(arranged[1]?.parentEngine).toBe('codex'); // directParent 仍保留实际父引擎信息
+  });
+
+  it('整条祖先链不可见时平滑回退为 root（depth 0）', () => {
+    const arranged = arrangeSessions([forkC], [rootA, forkB, forkC]);
+    expect(arranged.map((r) => [r.session.id, r.depth])).toEqual([['C', 0]]);
+    expect(arranged[0]?.isBranch).toBe(false);
+  });
+
+  it('正确标识 isLastChild 与 hasChildren', () => {
+    const child1 = makeSession('B1', { parentId: 'A' });
+    const child2 = makeSession('B2', { parentId: 'A' });
+    const arranged = arrangeSessions([rootA, child1, child2], [rootA, child1, child2]);
+
+    expect(arranged[0]?.hasChildren).toBe(true);
+    expect(arranged[0]?.childrenCount).toBe(2);
+
+    expect(arranged[1]?.session.id).toBe('B1');
+    expect(arranged[1]?.isLastChild).toBe(false);
+
+    expect(arranged[2]?.session.id).toBe('B2');
+    expect(arranged[2]?.isLastChild).toBe(true);
+  });
+
+  it('filterCollapsedBranches 能够沿深度栈过滤被折叠的子分支', () => {
+    const child1 = makeSession('B1', { parentId: 'A' });
+    const grandChild = makeSession('C1', { parentId: 'B1' });
+    const arranged = arrangeSessions([rootA, child1, grandChild], [rootA, child1, grandChild]);
+
+    // 折叠 rootA 的子分支
+    const collapsedA = new Set(['A']);
+    const filteredA = filterCollapsedBranches(arranged, collapsedA);
+    expect(filteredA.map((r) => r.session.id)).toEqual(['A']);
+    expect(filteredA[0]?.childrenCollapsed).toBe(true);
+
+    // 仅折叠 child1
+    const collapsedB = new Set(['B1']);
+    const filteredB = filterCollapsedBranches(arranged, collapsedB);
+    expect(filteredB.map((r) => r.session.id)).toEqual(['A', 'B1']);
+    expect(filteredB[1]?.childrenCollapsed).toBe(true);
+  });
+});

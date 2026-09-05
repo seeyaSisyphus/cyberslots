@@ -1,0 +1,187 @@
+/**
+ * sessionTree — 移动端会话列表树形编排算法与血统导轨组件。
+ *
+ * 核心设计契约：
+ * 1. 沿 parentId 链寻找当前展示集中仍存活的最近祖先；
+ *    若父级被归档/筛选隐藏，自动挂靠最近存活祖先；整链不可见才兜底 root（深度 0）。
+ * 2. 深度硬封顶：移动端视口有限，最大深度限制为 depth <= 2（0: 根会话，1: 一级分支，2: 二级分支），
+ *    防止多重切引擎/连续 fork 导致的卡片过度缩进与右侧文本挤压。
+ * 3. 树遍历严格保留同层级兄弟间的原有排序顺序（按传入 sessions 的排序权重）。
+ * 4. 解析 directParent 的 engine 供子会话渲染「接续自 X ⇄ Y」血统接续徽标。
+ * 5. BranchRail 采用极细半透明拐角导轨（1.5px），严禁使用带实线边框小方盒。
+ */
+
+import React from 'react';
+import type { EngineId, SessionSummary } from '../rpc/protocol';
+
+export interface ArrangedSessionRow {
+  session: SessionSummary;
+  depth: number;
+  isBranch: boolean;
+  parentId?: string;
+  parentEngine?: EngineId;
+  isLastChild: boolean;
+  hasChildren: boolean;
+  childrenCount: number;
+}
+
+/**
+ * 将移动端会话列表编排为具有树形层级（父子分支）的展开序列。
+ */
+export function arrangeSessions(
+  sessions: SessionSummary[],
+  allSessions: SessionSummary[],
+): ArrangedSessionRow[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const byId = new Map(allSessions.map((s) => [s.id, s]));
+  const byParent = new Map<string, SessionSummary[]>();
+  const roots: SessionSummary[] = [];
+
+  /** 沿 parentId 链寻找当前展示集 ids 中的最近存活祖先；防御环检测 */
+  const nearestAncestor = (s: SessionSummary): string | null => {
+    let cur: string | undefined = s.parentId;
+    const seen = new Set<string>();
+    while (cur) {
+      if (seen.has(cur)) return null; // 环检测防御：降级为 root
+      seen.add(cur);
+      if (ids.has(cur)) return cur;
+      cur = byId.get(cur)?.parentId; // 父级不可见时沿链继续向上寻找
+    }
+    return null;
+  };
+
+  for (const s of sessions) {
+    const anchor = nearestAncestor(s);
+    if (anchor) {
+      const children = byParent.get(anchor) ?? [];
+      children.push(s);
+      byParent.set(anchor, children);
+    } else {
+      roots.push(s);
+    }
+  }
+
+  const out: ArrangedSessionRow[] = [];
+  const walk = (session: SessionSummary, depth: number, stack: Set<string>, isLastChild: boolean): void => {
+    if (stack.has(session.id)) return;
+    stack.add(session.id);
+
+    const children = byParent.get(session.id) ?? [];
+    const directParent = session.parentId ? byId.get(session.parentId) : undefined;
+
+    out.push({
+      session,
+      depth,
+      isBranch: depth > 0,
+      parentId: session.parentId,
+      parentEngine: directParent?.engine,
+      isLastChild,
+      hasChildren: children.length > 0,
+      childrenCount: children.length,
+    });
+
+    // 移动端深度硬封顶在 depth = 2
+    children.forEach((child, index) => {
+      walk(child, Math.min(depth + 1, 2), stack, index === children.length - 1);
+    });
+
+    stack.delete(session.id);
+  };
+
+  for (const r of roots) {
+    walk(r, 0, new Set(), false);
+  }
+
+  return out;
+}
+
+/**
+ * 沿深度栈过滤被折叠的子分支，返回当前可见的行列表及各节点的折叠状态。
+ */
+export function filterCollapsedBranches(
+  rows: ArrangedSessionRow[],
+  collapsedBranchIds: ReadonlySet<string>,
+): Array<ArrangedSessionRow & { childrenCollapsed: boolean }> {
+  const stack: { depth: number; collapsed: boolean }[] = [];
+  const result: Array<ArrangedSessionRow & { childrenCollapsed: boolean }> = [];
+
+  rows.forEach((row) => {
+    while (stack.length && stack[stack.length - 1]!.depth >= row.depth) {
+      stack.pop();
+    }
+    const hidden = stack.some((e) => e.collapsed);
+    const childrenCollapsed = collapsedBranchIds.has(row.session.id);
+
+    if (!hidden) {
+      result.push({
+        ...row,
+        childrenCollapsed,
+      });
+    }
+
+    stack.push({ depth: row.depth, collapsed: childrenCollapsed });
+  });
+
+  return result;
+}
+
+/**
+ * BranchRail — 分支引线导轨。
+ *
+ * 视觉实现：
+ * - 纯 CSS 矢量圆角引线，免去 SVG 百分比拉伸与视图裁切问题；
+ * - 1.5px 线宽，柔和低透明墨色（var(--ink) 18% 透明度）；
+ * - 曲线中心精准正对子卡片 32px 头像垂直中线（y = 28px 从卡顶开始算，y = 36px 从 -top-2 开始算）；
+ * - 非末尾子分支引线向下贯通，无缝与后续兄弟节点的顶部引线衔接。
+ */
+export function BranchRail({ depth, isLastChild }: { depth: number; isLastChild: boolean }): JSX.Element {
+  const isDepth2 = depth >= 2;
+  // depth=1 导轨干线钉在 left: 1px 对齐主对话边框；depth=2 钉在 left: 18px 对齐一级分支边框（最左侧不绘制孤立多余的虚假轴线）
+  const trunkLeft = isDepth2 ? 18 : 1;
+  const width = isDepth2 ? 34 : 18;
+  // 遵循极简轻量通透规范：导轨采用 11% 极淡低不透明度微弱墨色，视线扫过时自然退居背景
+  const lineColor = 'color-mix(in srgb, var(--ink) 11%, transparent)';
+
+  return (
+    <div
+      className="pointer-events-none absolute left-0 -top-2 bottom-0 select-none overflow-visible"
+      style={{ width }}
+      aria-hidden="true"
+    >
+      {/* 顶部进线：自上方直接父/兄节点底部（-top-2 = -8px）无缝垂下至拐角顶部 */}
+      <span
+        className="absolute top-0 w-[1.5px]"
+        style={{
+          left: trunkLeft,
+          height: 21,
+          background: lineColor,
+        }}
+      />
+
+      {/* 平滑拐角：采用符合本项目统一规范的 16px 圆角弧度 (rounded-bl-[16px])，优雅接入子卡片头像中心线 */}
+      <span
+        className="absolute rounded-bl-[16px]"
+        style={{
+          left: trunkLeft,
+          top: 20,
+          width: isDepth2 ? 16 : 17,
+          height: 16,
+          borderLeft: `1.5px solid ${lineColor}`,
+          borderBottom: `1.5px solid ${lineColor}`,
+        }}
+      />
+
+      {/* 下延导轨：若非末尾兄弟，主干轴自拐角处向下贯通至本卡片底部（bottom: 0），与下一同级兄弟无缝接力 */}
+      {!isLastChild && (
+        <span
+          className="absolute bottom-0 w-[1.5px]"
+          style={{
+            left: trunkLeft,
+            top: 36,
+            background: lineColor,
+          }}
+        />
+      )}
+    </div>
+  );
+}

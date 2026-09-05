@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Lock, Pin } from 'lucide-react';
 
-import type { SessionSummary } from '../rpc/protocol';
+import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { StatusBadge } from './StatusBadge';
 import { EngineIcon } from './EngineIcon';
@@ -66,7 +66,31 @@ interface Sample {
   t: number;
 }
 
-export function SessionCard({ session, onOpen }: { session: SessionSummary; onOpen: () => void }): JSX.Element {
+export interface SessionCardProps {
+  session: SessionSummary;
+  onOpen: () => void;
+  depth?: number;
+  isBranch?: boolean;
+  isLastChild?: boolean;
+  parentEngine?: EngineId;
+  hasChildren?: boolean;
+  childrenCount?: number;
+  childrenCollapsed?: boolean;
+  onToggleChildren?: () => void;
+}
+
+export function SessionCard({
+  session,
+  onOpen,
+  depth = 0,
+  isBranch = false,
+  isLastChild = false,
+  parentEngine,
+  hasChildren = false,
+  childrenCount = 0,
+  childrenCollapsed = false,
+  onToggleChildren,
+}: SessionCardProps): JSX.Element {
   const dispatching = useRemoteStore((s) => !!s.dispatching[session.id]);
   const archiveSession = useRemoteStore((s) => s.archiveSession);
   const showToast = useRemoteStore((s) => s.showToast);
@@ -92,6 +116,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   const extraRoots = session.workspaceRoots
     ? session.workspaceRoots.filter((r) => r !== session.cwd).length
     : 0;
+  const branchActive = isBranch || depth > 0;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const clipRef = useRef<HTMLDivElement>(null);
@@ -140,7 +165,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
     disc.style.opacity = (0.35 + 0.65 * p).toFixed(3);
     disc.style.transform = deep ? 'scale(1.15)' : `scale(${(0.62 + 0.38 * p).toFixed(3)})`;
     label.style.opacity = (p * p).toFixed(3);
-    label.textContent = locked ? t('locked') : deep ? '松手归档' : '归档';
+    label.textContent = locked ? t('locked') : deep ? t('releaseToArchive') : t('archive');
   };
 
   /** 全局单卡互斥：其他卡片展开或列表滚动时，当前卡片若处于展开态则自动平滑弹回 */
@@ -172,7 +197,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
   }, [isOpen, collapsed]);
 
   /** 执行归档离场动画并提交 */
-  const executeArchive = (): void => {
+  const executeArchive = (fromDeepSwipe = false): void => {
     if (committingRef.current || collapsed) return;
     committingRef.current = true;
     setActiveSwipeId(null);
@@ -182,7 +207,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
 
     root.classList.add('swipe-settle');
     const w = track.offsetWidth || 280;
-    paint(-(w + 36), 0, true);
+    paint(-(w + 36), 0, fromDeepSwipe);
     // 错峰两段式离场：滑出先行，110ms 后行高合拢并行，收尾才动数据
     timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
     timers.current.push(window.setTimeout(() => void archiveSession(session.id), 360));
@@ -326,7 +351,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
 
     // 2. 贯穿深滑：直接归档
     if (dist >= COMMIT_DEEP) {
-      executeArchive();
+      executeArchive(true);
       return;
     }
 
@@ -376,7 +401,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
       <div>
         <div
           ref={rootRef}
-          className="select-none"
+          className="select-none relative"
           style={{ touchAction: 'pan-y', WebkitTouchCallout: 'none' } as React.CSSProperties}
           onTouchStart={onTouchStart}
           onTouchMove={onTouchMove}
@@ -409,10 +434,10 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                       showToast(t('archiveLockedToast'));
                       return;
                     }
-                    executeArchive();
-                  }}
-                  className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
-                  aria-label={locked ? t('lockedSwipe') : '归档'}
+                  executeArchive(false);
+                }}
+                className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
+                aria-label={locked ? t('lockedSwipe') : t('archive')}
                 >
                   <div
                     ref={discRef}
@@ -448,7 +473,7 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                   className="swipe-label text-[10px] font-medium leading-none"
                   style={{ color: deepArmed ? 'var(--accent)' : 'var(--ink-soft)', opacity: 0 }}
                 >
-                  {locked ? t('locked') : deepArmed ? '松手归档' : '归档'}
+                  {locked ? t('locked') : deepArmed ? t('releaseToArchive') : t('archive')}
                 </div>
               </button>
             </div>
@@ -476,15 +501,15 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
               >
                 {/* 引擎图标圆片：执行态外圈星芒公转轨道绕转 */}
                 <span
-                  className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                  className={`relative flex ${branchActive ? 'h-8 w-8' : 'h-10 w-10'} shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
                     busy ? 'ring-1.5 ring-accent/35 shadow-sm' : ''
                   }`}
                   style={{ background: 'var(--bg-hover)' }}
                   aria-hidden
                 >
-                  <EngineIcon engine={session.engine} size={17} />
+                  <EngineIcon engine={session.engine} size={branchActive ? 14 : 17} />
                   {busy && (
-                    <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+                    <div className={`pointer-events-none absolute -inset-1 flex items-center justify-center ${branchActive ? 'scale-[0.82]' : ''}`}>
                       <svg width="48" height="48" viewBox="0 0 48 48" fill="none" className="overflow-visible">
                         {/* 淡淡的金色引力星轨 */}
                         <circle
@@ -525,13 +550,56 @@ export function SessionCard({ session, onOpen }: { session: SessionSummary; onOp
                   )}
                 </span>
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-baseline gap-2">
+                  <span className="flex items-baseline gap-1.5">
                     <StatusBadge status={raceAwaiting ? 'awaiting' : session.status} interrupted={!!session.interrupted} />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
                     </span>
-                        {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
-                        {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
+                    {/* 父会话具有子分支时的折叠/展开指示钮 */}
+                    {hasChildren && childrenCount > 0 && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onToggleChildren?.();
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.stopPropagation();
+                            onToggleChildren?.();
+                          }
+                        }}
+                        className={`inline-flex shrink-0 items-center gap-0.5 self-center rounded-full px-1.5 py-0.5 text-[9.5px] leading-none font-mono cursor-pointer select-none transition-all duration-150 active:scale-95 ${
+                          childrenCollapsed ? 'font-medium' : ''
+                        }`}
+                        style={
+                          childrenCollapsed
+                            ? {
+                                background: 'var(--accent-soft)',
+                                color: 'var(--accent)',
+                                boxShadow: '0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent)',
+                              }
+                            : {
+                                background: 'var(--bg-hover)',
+                                color: 'var(--ink-faint)',
+                              }
+                        }
+                        title={childrenCollapsed ? '展开分支' : '折叠分支'}
+                        aria-label={childrenCollapsed ? '展开分支' : '折叠分支'}
+                      >
+                        <span className="text-[10px]">⑂</span>
+                        <span>{childrenCount}</span>
+                        <span
+                          className="transition-transform duration-200"
+                          style={{ transform: childrenCollapsed ? 'rotate(0deg)' : 'rotate(90deg)' }}
+                        >
+                          <Ic name="chevR" size={9} />
+                        </span>
+                      </span>
+                    )}
+                    {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
+                    {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
                   </span>
                   {/* 元信息行（items-baseline + 非文本项 self-center）：工作区位
