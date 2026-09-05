@@ -47,6 +47,8 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     updatedAt: m.updatedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
+    parentId: m.parentId,
+    chained: m.chained,
   };
 }
 
@@ -257,6 +259,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           stopReason: raw.stopReason,
           durationMs: raw.durationMs,
           apiDurationMs: raw.apiDurationMs,
+          outputDurationMs: raw.outputDurationMs,
           createdAt: raw.createdAt,
           usage: raw.usage
             ? {

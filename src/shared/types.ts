@@ -572,8 +572,12 @@ export type UnifiedMessage =
       stopReason: string;
       usage?: UsageInfo;
       durationMs?: number;
-      /** 纯 API/模型耗时（墙钟 − 工具执行 − 审批等待），t/s 的分母；缺省退回 durationMs。 */
+      /** 纯 API/模型耗时（墙钟 − 工具执行 − 审批等待）；旧口径，保留给会话耗时类指标。 */
       apiDurationMs?: number;
+      /** LLM 实际输出流的耗时（首 token → 末 token，多段求和；不含首 token
+       *  等待 / 工具执行 / 审批等待）。t/s 优先用此值；缺省依次退回
+       *  apiDurationMs / durationMs。 */
+      outputDurationMs?: number;
       /** 回合结束时刻的引擎/模型快照 —— 回答信息 tooltip 用；旧消息文件
        *  无此字段，UI 回退显示会话当前值。 */
       engine?: EngineId;
@@ -1202,6 +1206,7 @@ export type EngineEvent =
       usage?: UsageInfo;
       durationMs?: number;
       apiDurationMs?: number;
+      outputDurationMs?: number;
       /** 引擎解析出的后端实际模型全名（claude 用 init.model）；用于 turn_end
        *  快照，让按模型聚合落到真实模型名而非 'sonnet' 别名。 */
       resolvedModel?: string;

@@ -145,7 +145,13 @@ describe('summarizeMessages 耗时/性能口径', () => {
       durationMs,
       createdAt: 1_700_000_000_000 + turnId * 60_000,
     }) as UnifiedMessage;
-  const end = (turnId: number, usage: UsageInfo, durationMs?: number, apiDurationMs?: number): UnifiedMessage =>
+  const end = (
+    turnId: number,
+    usage: UsageInfo,
+    durationMs?: number,
+    apiDurationMs?: number,
+    outputDurationMs?: number,
+  ): UnifiedMessage =>
     ({
       kind: 'turn_end',
       id: `te-${turnId}`,
@@ -154,6 +160,7 @@ describe('summarizeMessages 耗时/性能口径', () => {
       usage,
       durationMs,
       apiDurationMs,
+      outputDurationMs,
       createdAt: 1_700_000_000_000 + turnId * 60_000 + 60_000,
     }) as UnifiedMessage;
 
@@ -163,6 +170,16 @@ describe('summarizeMessages 耗时/性能口径', () => {
     expect(s.toolMs).toBe(0);
     expect(s.tokensPerSec).toBe(2);
     expect(s.firstTokenAvgMs).toBe(5_000);
+  });
+
+  it('有 outputDuration 时 tok/s 只按 LLM 输出流耗时计算', () => {
+    const s = summarizeMessages([
+      user(1, 0),
+      at(1, 5),
+      end(1, { inputTokens: 10, outputTokens: 100 }, 50_000, 40_000, 10_000),
+    ]);
+    expect(s.llmMs).toBe(40_000);
+    expect(s.tokensPerSec).toBe(10);
   });
 
   it('工具卡耗时：LLM = 墙钟 − 工具耗时；tok/s 不把工具时间当分母', () => {

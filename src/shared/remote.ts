@@ -156,6 +156,10 @@ export interface SessionSummary {
   updatedAt: number;
   completedAt?: number;
   interrupted?: { at: number };
+  /** 父会话 ID（fork 或切引擎产生）。 */
+  parentId?: string;
+  /** 切换引擎接管标记（forkToEngine 产物）。 */
+  chained?: boolean;
   lastMessagePreview?: string; // MVP 留空（Phase 2 尾消息缓存）
 }
 
@@ -442,6 +446,7 @@ export type RemoteMessage =
       stopReason: string;
       durationMs?: number;
       apiDurationMs?: number;
+      outputDurationMs?: number;
       createdAt: number;
       /** 回合统计（手机端统计行同桌面 TurnStats）：原始 usage 白名单投影。 */
       usage?: {
@@ -639,6 +644,18 @@ export interface RemoteQueuedItem {
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
   /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
+  goal?: boolean;
+}
+
+/** 队列项被派发消费的外发通知（remote:queue-consumed → session.queueConsumed 推送）：
+ *  只有 dispatchNextQueued 消费（回合结束自动派发）才发，与「手动删除/编辑出队」精确
+ *  区分——手机端据此把消失的队列行桥接成消息流 pending 气泡，消除「队列行已消失、
+ *  气泡尚未落账」空窗里只剩 Working… 的顺序倒置。 */
+export interface RemoteQueueConsumedItem {
+  id: string;
+  text: string;
+  imageCount?: number;
+  /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */
   goal?: boolean;
 }
 

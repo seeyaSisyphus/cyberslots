@@ -217,7 +217,9 @@ export class CodexAdapter implements EngineAdapter {
    *  tokenUsage 更新，逐条累计即真实请求数（仅 prompt 回合）。 */
   private turnApiCalls = 0;
   private turnStartedAt = 0;
-  /** 回合内"非 API"区间（工具执行 / 等待审批）的并集累计 ms — t/s 只按 API 时间算。 */
+  /** 回合内"非 API"区间（工具执行 / 等待审批）的并集累计 ms — 供
+   *  apiDurationMs（LLM 耗时类指标）扣除；t/s 的分母改由 SessionManager
+   *  跟踪的 outputDurationMs（纯输出流耗时）承担。 */
   private turnBusyMs = 0;
   private busySince = 0;
   private readonly busyKeys = new Set<string>();

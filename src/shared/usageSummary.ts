@@ -84,7 +84,8 @@ export interface SessionUsageSummary {
   /** 首 token 平均耗时（ms）。仅统计同时有回合起点与首个文本/思考输出的
    *  可计 token 回合；缺省 = 无样本。 */
   firstTokenAvgMs?: number;
-  /** 下行 token / LLM 秒（纯模型耗时口径，与回合统计行一致）。 */
+  /** 下行 token / LLM 输出流秒（优先 outputDurationMs；旧数据退回 LLM 秒，
+   *  与回合统计行同口径）。 */
   tokensPerSec?: number;
 }
 
@@ -138,6 +139,8 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
 
   let firstTokenSum = 0;
   let firstTokenTurns = 0;
+  /** t/s 分母：新数据优先 LLM 实际输出流耗时，旧数据退回该回合 LLM 耗时。 */
+  let rateMs = 0;
   for (const m of msgs) {
     if (m.kind !== 'turn_end') continue;
     s.turns += 1;
@@ -184,6 +187,8 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
     }
     s.llmMs += Math.max(0, llmMs);
     s.toolMs += Math.max(0, toolMs);
+    const turnRateMs = m.outputDurationMs != null && m.outputDurationMs > 0 ? m.outputDurationMs : llmMs;
+    if (turnRateMs > 0) rateMs += turnRateMs;
 
     // ---- 首 token 平均：回合起点 → 首个文本/思考块 ----
     const outputAt = firstOutputAtByTurn.get(turnId);
@@ -195,6 +200,6 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
     }
   }
   if (firstTokenTurns > 0) s.firstTokenAvgMs = firstTokenSum / firstTokenTurns;
-  if (s.llmMs > 0 && s.output > 0) s.tokensPerSec = s.output / (s.llmMs / 1000);
+  if (rateMs > 0 && s.output > 0) s.tokensPerSec = s.output / (rateMs / 1000);
   return s;
 }
