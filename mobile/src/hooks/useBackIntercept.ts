@@ -34,6 +34,18 @@ function snapshot(): BackEntry[] {
   return entries.map((e) => ({ ...e }));
 }
 
+/** 当前 history 条目是否仍是某个 back-intercept 虚拟条目。
+ *  pushState 存进去的 state 会以结构化克隆返回，不能只比较引用。 */
+function sameHistoryState(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const ao = a as Record<string, unknown>;
+  const bo = b as Record<string, unknown>;
+  const ak = Object.keys(ao);
+  const bk = Object.keys(bo);
+  return ak.length === bk.length && ak.every((key) => ao[key] === bo[key]);
+}
+
 function reconcile(): void {
   // 栈顶若已是“已关闭”的幽灵记录，说明它不再对应任何可见弹层，直接trim掉，
   // 并在下面按差值回退 history，让用户不会为已关闭的弹层多按一次返回。
@@ -53,6 +65,15 @@ function reconcile(): void {
       history.pushState(state, '');
     }
   } else if (delta < 0) {
+    // 程序化关闭前 history 可能已经离开该弹层压入的条目（例如点击搜索结果
+    // 先 location.hash 跳转、再关闭抽屉）：此时再 back()/go() 会把刚完成的
+    // 跳转退回去。直接同步虚拟栈，残留的虚拟条目 URL 与底页相同，后续返回
+    // 不会造成可见跳变。
+    const prevTop = prevEntries[prevLen - 1];
+    if (prevTop && !sameHistoryState(history.state, prevTop.state ?? { modalBack: true })) {
+      prevEntries = cur;
+      return;
+    }
     // 关掉了弹层：回退多余的虚拟历史。单个用 back()（既有测试/行为依赖），
     // 多个同帧关闭时用 go() 一次到位，避免连续 back() 被浏览器合并/竞态。
     suppressPopCount += 1;
