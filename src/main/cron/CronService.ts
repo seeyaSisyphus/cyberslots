@@ -22,6 +22,8 @@ import { cronMatches, validateCron } from './cronMatch';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { notifyWithSession } from '../notify';
+import { generateTitle } from '../titleGen';
+import type { DirectUsageRecorder } from '../usage/directUsage';
 
 const TICK_MS = 20_000;
 
@@ -35,6 +37,8 @@ export class CronService {
   constructor(
     private readonly sessions: SessionManager,
     private readonly settings: SettingsStore,
+    /** 可选：AI 标题生成的用量记账（缺省 = 跳过 AI 档，只落截取式标题）。 */
+    private readonly directUsage?: DirectUsageRecorder,
   ) {
     this.load();
   }
@@ -203,6 +207,9 @@ export class CronService {
           }
           runSessionId = task.sessionId;
           fired = true;
+          // 定时任务直发不经渲染层 sendPromptTo：绑定的新会话（默认标题）也要
+          // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
+          this.autoTitleFirstPrompt(task.sessionId, task.prompt);
           this.sessions.announceUser(task.sessionId, task.prompt, task.attachments);
           await this.sessions.prompt(task.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
           task.lastSessionId = task.sessionId;
@@ -254,6 +261,41 @@ export class CronService {
       }
       this.persist();
     }
+  }
+
+  /**
+   * 定时任务直发路径的首条消息自动命名：绑定到新会话（标题仍是默认哨兵）的
+   * 任务经主进程 prompt，不经过渲染层 sendPromptTo，因此不会触发桌面端的
+   * autoTitleSession。这里与桌面/远端同口径：AI 模式等 AI 标题一步到位，
+   * 失败/未配置回退截取式；program 模式立即落截取式。期间用户手动改名则放弃。
+   * 独立任务会话带 `⏰` 任务名标题，不是哨兵，保持原样。
+   */
+  private autoTitleFirstPrompt(sessionId: string, text: string): void {
+    const meta = this.sessions.list().find((s) => s.id === sessionId);
+    if (!meta || !(meta.title === '新会话' || meta.title === 'New chat')) return;
+    const startTitle = meta.title;
+    const fallback = text.trim().slice(0, 24) || startTitle;
+    const applyFallback = (): void => {
+      const cur = this.sessions.list().find((s) => s.id === sessionId);
+      if (cur && cur.title === startTitle && fallback !== startTitle) this.sessions.rename(sessionId, fallback);
+    };
+    const titleGen = this.settings.get().titleGen;
+    if (!titleGen || titleGen.mode !== 'ai' || !text.trim() || !this.directUsage) {
+      applyFallback();
+      return;
+    }
+    void generateTitle(titleGen, text, this.directUsage)
+      .then((ai) => {
+        const cur = this.sessions.list().find((s) => s.id === sessionId);
+        if (!cur || cur.title !== startTitle) return;
+        if (ai) {
+          this.sessions.rename(sessionId, ai);
+          log.info('cron', 'session auto-titled from scheduled prompt', { sessionId });
+        } else {
+          applyFallback();
+        }
+      })
+      .catch(() => applyFallback());
   }
 
   /** 会话归档/还原时暂停/恢复其绑定任务的调度。

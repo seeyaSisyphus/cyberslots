@@ -137,7 +137,23 @@ function createWindow(appSettings: AppSettings): void {
 
   applyWindowTheme(mainWindow, appearance);
   pet?.watch(mainWindow);
-  mainWindow.once('ready-to-show', () => mainWindow?.show());
+
+  // 主窗首次显示：优先等首帧 ready-to-show 避免白闪；但 Windows 打包版在
+  // 部分环境下 ready-to-show 可能不触发（did-finish-load 已发生，窗口仍
+  // 保持隐藏，表现就是只出现托盘图标）。这里加 did-finish-load 兜底：
+  // 若渲染完成后 500ms 仍未显示，则强制 show + focus 唤到前台。
+  let initialRevealDone = false;
+  const revealMainWindow = (reason: string): void => {
+    if (initialRevealDone || !mainWindow || mainWindow.isDestroyed()) return;
+    initialRevealDone = true;
+    showMainWindow();
+    log.info('app.window', 'main window revealed', { reason });
+  };
+  mainWindow.once('ready-to-show', () => revealMainWindow('ready-to-show'));
+  mainWindow.webContents.once('did-finish-load', () => {
+    setTimeout(() => revealMainWindow('did-finish-load-fallback'), 500);
+  });
+
   if (settingsStore && mainWindow) {
     const win = mainWindow;
     const store = settingsStore;
@@ -185,6 +201,10 @@ function showMainWindow(): void {
   if (!mainWindow.isVisible()) mainWindow.show();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.focus();
+  // Windows 前台锁：进程在托盘/开机自启/二次启动等后台场景下，单纯
+  // BrowserWindow.focus() 可能只闪任务栏而不真正抢到前台。补 app.focus()
+  // 让 Electron 聚焦应用首个窗口，提升唤回成功率。
+  if (process.platform === 'win32') app.focus();
 }
 
 function focusSession(sessionId: string): void {
@@ -329,12 +349,8 @@ if (isDev) {
 
 function startApp(): void {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      // 缩到托盘后主窗已隐藏：二次启动先把窗口唤回再聚焦。
-      if (!mainWindow.isVisible()) mainWindow.show();
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    // 缩到托盘后主窗已隐藏：二次启动统一走 showMainWindow 唤回并抢前台。
+    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
   });
 
   void app.whenReady().then(() => {
@@ -375,7 +391,7 @@ function startApp(): void {
     // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
-    cron = new CronService(sessions, settings);
+    cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
     webBrowser = new WebBrowserService(settings);
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
