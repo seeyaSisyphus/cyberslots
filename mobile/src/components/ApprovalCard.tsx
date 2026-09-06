@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
@@ -161,7 +161,8 @@ export function ApprovalCard({
                 <MdFenceScope text={card.body}>
                   <div className="md-body text-[12px] leading-relaxed">
                     <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
+                      remarkPlugins={defaultRemarkPlugins}
+                      rehypePlugins={defaultRehypePlugins}
                       components={{
                           pre: StableMdPre,
                         a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,

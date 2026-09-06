@@ -1,3 +1,4 @@
+@import 'katex/dist/katex.min.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -262,6 +263,42 @@ body {
 .md-body th {
   border: 1px solid var(--line);
   padding: 3px 7px;
+}
+
+/* ============ KaTeX 数学公式渲染 ============ */
+.md-body .katex {
+  font-size: 1.05em;
+  text-rendering: auto;
+  line-height: normal;
+}
+
+.md-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35em 0;
+  margin: 0.5em 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar {
+  height: 4px;
+}
+
+.md-body .katex-display::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 9999px;
+}
+
+.md-body .katex-display > .katex {
+  display: inline-block;
+  white-space: nowrap;
+  text-align: initial;
 }
 
 /* Markdown 围栏代码块（MdCodeBlock.MdPre）— 头部语言标签 + 复制 + 折叠；

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
 import type { RemoteMessage } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
@@ -429,7 +429,8 @@ function Md({ text, onImage }: { text: string; onImage: (src: string) => void })
     <MdFenceScope text={text}>
       <div className="md-body">
         <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
+          remarkPlugins={defaultRemarkPlugins}
+          rehypePlugins={defaultRehypePlugins}
           components={{
               pre: StableMdPre,
             a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,

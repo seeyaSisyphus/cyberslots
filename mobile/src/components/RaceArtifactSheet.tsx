@@ -7,7 +7,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -72,7 +72,8 @@ export default function RaceArtifactSheet({
           <MdFenceScope text={text}>
             <div className="md-body text-[12.5px] leading-relaxed">
               <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
+                remarkPlugins={defaultRemarkPlugins}
+                rehypePlugins={defaultRehypePlugins}
                 components={{
                   pre: StableMdPre,
                   a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,

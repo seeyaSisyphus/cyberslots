@@ -7,8 +7,7 @@
 
 import { memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import { rehypeCodeContext } from '../rehypeCodeContext';
+import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import {
   Bot,
@@ -97,8 +96,8 @@ function MessageItem({
         <div className="md-body max-w-none">
           <MdFenceScope text={msg.text}>
             <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeCodeContext]}
+              remarkPlugins={defaultRemarkPlugins}
+              rehypePlugins={defaultRehypePlugins}
               components={{
                 code: (props) => <MdCode {...props} sessionId={sessionId} />,
                 pre: MdPre,
@@ -1045,8 +1044,8 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           <div className="md-body max-w-none">
             <MdFenceScope text={msg.text}>
               <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                rehypePlugins={[rehypeCodeContext]}
+                remarkPlugins={defaultRemarkPlugins}
+                rehypePlugins={defaultRehypePlugins}
                 components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
               >
                 {msg.text}
@@ -1094,7 +1093,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <MdFenceScope text={msg.text}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
+                <MdFenceScope text={msg.text}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
               </div>
             </div>
           </div>
@@ -2224,7 +2223,7 @@ function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kin
             <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">{t('raceResultPlanShortWarning')}</div>
           )}
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
           </div>
         </div>
       </Collapsible>

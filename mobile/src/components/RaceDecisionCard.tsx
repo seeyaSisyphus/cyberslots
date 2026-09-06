@@ -10,7 +10,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Check, Maximize2, PenLine } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -268,7 +268,8 @@ export default function RaceDecisionCard({
             <MdFenceScope text={planText}>
               <div className="md-body text-[12px] leading-relaxed">
                 <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
+                  remarkPlugins={defaultRemarkPlugins}
+                  rehypePlugins={defaultRehypePlugins}
                   components={{
                     pre: StableMdPre,
                     a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,

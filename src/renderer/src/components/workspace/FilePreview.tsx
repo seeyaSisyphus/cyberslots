@@ -7,8 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import { rehypeCodeContext } from '../../rehypeCodeContext';
+import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
 import hljs from 'highlight.js';
 import CodeMirror from '@uiw/react-codemirror';
 import { languages } from '@codemirror/language-data';
@@ -2199,7 +2198,7 @@ function MdSelectionArea({
       onKeyUp={(e) => { if (e.shiftKey) evalSelection(); }}
     >
       <div className="md-body px-4 py-3">
-        <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{text}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{text}</ReactMarkdown>
       </div>
       {selBtn && (
         <button

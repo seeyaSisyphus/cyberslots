@@ -28,7 +28,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
 import { MessageSquarePlus, Pencil, Save } from 'lucide-react';
 
 import type { RemoteFileContent, RemoteGitBaseContent } from '../../rpc/protocol';
@@ -443,7 +443,8 @@ export function FilePreviewView({
             <div className="h-full overflow-auto px-4 py-3">
               <div className="md-body">
                 <ReactMarkdown
-                  remarkPlugins={[remarkGfm]}
+                  remarkPlugins={defaultRemarkPlugins}
+                  rehypePlugins={defaultRehypePlugins}
                   components={{
                     a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
                   }}

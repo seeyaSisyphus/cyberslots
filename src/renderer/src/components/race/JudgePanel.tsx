@@ -8,14 +8,13 @@
 import { Check, Maximize2, PenLine, Square, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
 import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { adoptStrategyLabel, useT } from '../../i18n';
-import { rehypeCodeContext } from '../../rehypeCodeContext';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
@@ -296,7 +295,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{race.finalPlan ?? ''}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{race.finalPlan ?? ''}</ReactMarkdown>
           </div>
         </div>
       </div>
