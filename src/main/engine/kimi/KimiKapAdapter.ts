@@ -36,6 +36,7 @@ import type {
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { cleanGoalObjective } from '@shared/goal';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
@@ -2032,9 +2033,7 @@ function displayView(display: Json | undefined): {
     case 'plan_review':
       return { title: L('计划评审', 'Plan review'), content: { text: String(display.plan ?? '') } };
     case 'goal_start':
-      return { title: `${L('Goal 启动确认：', 'Goal start confirmation: ')}${String(display.objective ?? '')}` };
-    case 'generic':
-      return { title: String(display.summary ?? '') };
+      return { title: `${L('Goal 启动确认：', 'Goal start confirmation: ')}${cleanGoalObjective(String(display.objective ?? ''))}` };
     default:
       return {};
   }
@@ -2051,7 +2050,7 @@ function displayBody(raw: unknown): string | undefined {
     return plan || undefined;
   }
   if (kind === 'goal_start') {
-    const objective = String(d.objective ?? '');
+    const objective = cleanGoalObjective(String(d.objective ?? ''));
     const criterion = d.completionCriterion == null ? '' : String(d.completionCriterion);
     const body = criterion ? `${objective}\n\n${L('完成判据：', 'Completion criterion: ')}${criterion}` : objective;
     return body || undefined;
@@ -2083,8 +2082,7 @@ function displaySummary(raw: unknown): string {
   if (kind === 'agent_call') return `${L('子代理', 'Subagent')} ${String(d.agent_name ?? '')}`;
   if (kind === 'skill_call') return `skill ${String(d.skill_name ?? '')}`;
   if (kind === 'plan_review') return L('退出计划评审', 'Exit plan review');
-  if (kind === 'goal_start') return `${L('启动 Goal：', 'Start Goal: ')}${String(d.objective ?? '')}`;
-  if (kind === 'generic') return String(d.summary ?? '');
+  if (kind === 'goal_start') return `${L('启动 Goal：', 'Start Goal: ')}${cleanGoalObjective(String(d.objective ?? ''))}`;
   return kind;
 }
 

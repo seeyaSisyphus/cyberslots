@@ -47,6 +47,7 @@ import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@sha
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
+import { cleanGoalObjective } from '@shared/goal';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey, raceStageKey } from '../i18n';
@@ -2945,9 +2946,9 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
           </span>
         </Tip>
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
-        <Tip content={goal.objective} side="bottom">
+        <Tip content={cleanGoalObjective(goal.objective)} side="bottom">
           <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-soft">
-            {goal.objective}
+            {cleanGoalObjective(goal.objective)}
           </span>
         </Tip>
         <span
@@ -2964,7 +2965,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
             <Pause size={11} />
           </IconBtn>
         ))}
-        <IconBtn title={t('goalEdit')} onClick={() => onEdit(goal.objective)}>
+        <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
           <Pencil size={11} />
         </IconBtn>
         <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
@@ -2974,7 +2975,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
       <GoalDeleteDialog
         open={deleteOpen}
         sessionId={sessionId}
-        objective={goal.objective}
+        objective={cleanGoalObjective(goal.objective)}
         busy={busy}
         onClose={() => setDeleteOpen(false)}
       />

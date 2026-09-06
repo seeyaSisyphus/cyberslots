@@ -80,6 +80,7 @@ import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
+import { cleanGoalObjective } from '@shared/goal';
 import { serializeHistory } from './historySeed';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
@@ -4771,6 +4772,12 @@ export class SessionManager {
         // ② cancel 时联动暂停（见 cancel()）。
         const wasActive = this.goalStatus.get(sessionId) === 'active';
         if (event.goal?.status) this.goalStatus.set(sessionId, event.goal.status); else this.goalStatus.delete(sessionId);
+        if (event.goal) {
+          event.goal = {
+            ...event.goal,
+            objective: cleanGoalObjective(event.goal.objective),
+          };
+        }
         if (event.goal?.status === 'complete' && wasActive) this.notifyGoalComplete(s.meta, event.goal.objective);
       } else if (event.type === 'steer.confirmed') {
         // 引擎确认已真正消费该 steer：此刻补发 user.echo（turnId 已映射为
@@ -4851,7 +4858,7 @@ export class SessionManager {
     if (!prefs.taskComplete) return;
     notifyWithSession({
       title: L(`Goal 执行完成：${meta.title}`, `Goal completed: ${meta.title}`),
-      body: objective.slice(0, 100),
+      body: cleanGoalObjective(objective).slice(0, 100),
       sessionId: meta.id,
       kind: 'goal',
     });

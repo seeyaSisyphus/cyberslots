@@ -9,6 +9,7 @@ import { create } from 'zustand';
 import { useRaceStore } from './raceStore';
 
 import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
+import { cleanGoalObjective } from '@shared/goal';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -4220,7 +4221,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       }
       return;
     case 'goal.update': {
-      const g = event.goal;
+      const g = event.goal ? { ...event.goal, objective: cleanGoalObjective(event.goal.objective) } : null;
       if (g && g.status === 'complete') {
         // 完成公告仅发给「本地已知进行中」的 goal —— resume 快照会重放引擎
         // DB 里的 complete 残留行（codex 完成不删行），那种只清状态条，

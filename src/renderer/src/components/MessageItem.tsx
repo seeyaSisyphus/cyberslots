@@ -10,6 +10,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { rehypeCodeContext } from '../rehypeCodeContext';
 import { MdFenceScope } from '../mdFence';
+import { sanitizeGoalSystemMessage } from '@shared/goal';
 import {
   Bot,
   Brain,
@@ -145,7 +146,7 @@ function MessageItem({
           </div>
         );
       // 安静的左对齐小字提示行（goal 完成公告等），不加高亮框不居中。
-      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{msg.text}</div>;
+      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{sanitizeGoalSystemMessage(msg.text)}</div>;
 
     default:
       return null;

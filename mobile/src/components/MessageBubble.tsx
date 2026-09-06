@@ -12,6 +12,7 @@ import { useLongPress } from '../hooks/useLongPress';
 import { useT } from '../i18n';
 import { MdFenceScope } from './mdFence';
 import MdPre from './MdCodeBlock';
+import { sanitizeGoalSystemMessage } from '../services/goal';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -102,7 +103,7 @@ export function MessageBubble({
     case 'system':
       return (
         <div className="text-center text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-          — {msg.text} —
+          — {sanitizeGoalSystemMessage(msg.text)} —
         </div>
       );
     default:

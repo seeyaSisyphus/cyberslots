@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
+import { cleanGoalObjective } from '@shared/goal';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { BrandSpinner } from '../brand';
@@ -390,7 +391,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {goal && (
         <div className="mt-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">
           <div className="flex items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">🎯 {goal.objective}</span>
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">🎯 {cleanGoalObjective(goal.objective)}</span>
             <Tip content={goal.status === 'paused' ? t('mcGoalResume') : t('mcGoalPause')}>
               <button
                 onClick={(e) => {
