@@ -2212,10 +2212,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     sending ||
     !!session &&
       (session.status === 'starting' || session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
-  // 桌面同款双轨：turnBusy = 可中止的回合在跑；inFlight = 广义在途（含
-  // starting/投递在途 —— 无回合可停，只显示进行中指示）。
+  // 桌面同款双轨：turnBusy = 可中止的回合在跑；inFlight = 广义在途（
+  // running/awaiting/dispatching/sending —— 排队/停止钮用它；
+  // starting 启动期不算在途，直发后台自动投递）。
   const turnBusy = sending || !!session && (session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
-  const inFlight = busy;
+  const isStarting = !!session && session.status === 'starting' && !dispatching[sessionId];
+  const inFlight = turnBusy || (!!session && !!dispatching[sessionId]);
   // 发送入口的排队边界（与桌面 session.send 预检同口径）：starting 必须直发 ——
   // 服务端会等引擎启动完成后投递 prompt；若折进队列，新建会话没有 turn.ended
   // 触发点，首条消息会滞留到引擎 idle 才派发，白白多等一整段启动时间。
@@ -3657,10 +3659,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
               </button>
             )}
-            {/* 单按钮随状态变形（桌面 Composer 同款状态机 + 样式，仅图标）：
-                在途+有输入 = 时钟（入队，accent 圆钮）；在途+空输入+回合在跑 =
-                停止（bg-ink 深色圆钮 + 反色方块）；在途+空输入+无回合可停 =
-                禁用转圈；空闲 = 发送（accent 圆钮 + ↑） */}
+            {/* 单按钮随状态变形（桌面 Composer 同款状态机 + 移动端优雅动效）：
+                1. 在途+有输入 = 时钟（入队，accent 圆钮）；
+                2. 在途+空输入+回合在跑 = 停止（bg-ink 深色圆钮 + 反色方块）；
+                3. 在途+空输入+无回合可停 = 正在处理（accent 圆钮 + 白色 BrandSpinner）；
+                4. 启动中+空输入 = 预热呼吸待命态（通透底 + 半透明金色发送箭头 + 柔和呼吸光圈，呼应「发送后自动投递」）；
+                5. 普通空闲 = 发送（accent 圆钮 + ↑，空输入 30% 透明待命） */}
             {inFlight ? (
               (input.trim() || sttActive || images.length > 0) ? (
                 <button
@@ -3679,13 +3683,35 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                   style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
                 >
-                  {stopping ? <BrandSpinner size={14} /> : <Ic name="stop" size={13} />}
+                  {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={13} />}
                 </button>
               ) : (
                 <button disabled aria-label="正在处理" className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
-                  <BrandSpinner size={14} />
+                  <BrandSpinner size={14} color="#fff" />
                 </button>
               )
+            ) : isStarting && (!input.trim() && !sttActive && images.length === 0) ? (
+              <button
+                disabled
+                aria-label={isZh ? '引擎启动中…（可直接输入发送）' : 'Starting… (auto deliver)'}
+                className="relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-200"
+                style={{
+                  background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
+                  border: '1px solid color-mix(in srgb, var(--accent) 36%, transparent)',
+                  boxShadow: '0 0 10px color-mix(in srgb, var(--accent) 18%, transparent)',
+                  color: 'var(--accent)',
+                }}
+              >
+                <span
+                  className="pointer-events-none absolute inset-0 animate-pulse rounded-full"
+                  style={{
+                    boxShadow: '0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent)',
+                  }}
+                />
+                <span className="opacity-75">
+                  <Ic name="send" size={15} />
+                </span>
+              </button>
             ) : (
               <button
                 onClick={() => void send()}
