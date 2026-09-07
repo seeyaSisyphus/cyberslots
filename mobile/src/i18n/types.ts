@@ -45,6 +45,7 @@ export interface MobileTranslations {
   worktreeMergeCommitTitlePh: string;
   worktreeMergeAiCommit: string;
   worktreeMergeQuickCommit: string;
+  worktreeMergeCommitted: string;
   worktreeMergeTitleFromChat: string;
   worktreeMergeConflictHint: string;
   worktreeMergeAiResolve: string;

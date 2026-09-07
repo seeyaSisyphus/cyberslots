@@ -46,7 +46,10 @@ function useProjects(): Array<{ cwd: string; name: string }> {
     }
     return [...byKey.values()]
       .sort((a, b) => b.latest - a.latest)
-      .map((v) => ({ cwd: v.cwd, name: v.cwd.split(/[\\/]/).pop() ?? v.cwd }));
+      .map((v) => {
+        const clean = v.cwd.replace(/[\\/]+$/, '');
+        return { cwd: v.cwd, name: clean.split(/[\\/]/).pop() || clean };
+      });
   }, [sessions, workspaces]);
 }
 

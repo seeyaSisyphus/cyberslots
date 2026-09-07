@@ -330,11 +330,15 @@ export default function HomePage(): JSX.Element {
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [sortKey, setSortKey] = useState<SessionSortKey>(readStoredSort);
   const [sortOpen, setSortOpen] = useState(false);
-  // 「仅看待合流」开关：会话级临时筛选，不持久化（每次进首页默认关）。
+  // 「仅看待合流」开关：内存级 remoteStore 持有 —— 进会话页再回来（组件卸载重挂）
+  // 开关与快照都不丢；应用退出即消失（用户决策：不持久化）。
   // pendingMerge = 桌面 worktree.pendingSummary 快照；null = 尚未拉取/旧桌面不可用，
   // 开关开启时按「无待合流」过滤。
-  const [pendingOnly, setPendingOnly] = useState(false);
-  const [pendingMerge, setPendingMerge] = useState<WorktreePendingSummary | null>(null);
+  const pendingOnly = useRemoteStore((s) => s.pendingMergeOnly);
+  const pendingMerge = useRemoteStore((s) => s.pendingMerge);
+  const setPendingOnly = (v: boolean): void => {
+    useRemoteStore.setState({ pendingMergeOnly: v });
+  };
   /** pendingSummary 在途去重（开关翻转/抽屉重开连发时防重入）。 */
   const pendingInflightRef = useRef(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
@@ -354,7 +358,7 @@ export default function HomePage(): JSX.Element {
     pendingInflightRef.current = true;
     void client
       .call<WorktreePendingSummary>('worktree.pendingSummary', {})
-      .then((r) => setPendingMerge(r ?? {}))
+      .then((r) => useRemoteStore.setState({ pendingMerge: r ?? {} }))
       .catch(() => undefined)
       .finally(() => {
         pendingInflightRef.current = false;
@@ -365,6 +369,10 @@ export default function HomePage(): JSX.Element {
   useEffect(() => {
     if (pendingOnly && sortOpen) fetchPendingMerge();
   }, [pendingOnly, sortOpen, fetchPendingMerge]);
+  // ③组件重挂（进会话页再回来）且开关仍在 → 重拉一次保新鲜。
+  useEffect(() => {
+    if (useRemoteStore.getState().pendingMergeOnly) fetchPendingMerge();
+  }, [fetchPendingMerge]);
 
   const toggleGroup = (key: string): void => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const [collapsedBranches, setCollapsedBranches] = useState<ReadonlySet<string>>(new Set());
@@ -1019,7 +1027,7 @@ export default function HomePage(): JSX.Element {
         {/* 「仅看待合流」开关行：整行可点，勾选态与上方排序列表项同构（accent-soft 底 + accent 字 + 右侧对勾）。 */}
         <button
           type="button"
-          onClick={() => setPendingOnly((v) => !v)}
+          onClick={() => setPendingOnly(!pendingOnly)}
           aria-pressed={pendingOnly}
           className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
           style={{ background: pendingOnly ? 'var(--accent-soft)' : 'transparent', color: pendingOnly ? 'var(--accent)' : 'var(--ink)' }}

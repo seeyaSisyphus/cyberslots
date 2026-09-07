@@ -44,6 +44,7 @@ export const zh: MobileTranslations = {
   worktreeMergeCommitTitlePh: '提交标题（留空由 AI 自拟）',
   worktreeMergeAiCommit: '让 AI 提交',
   worktreeMergeQuickCommit: '立即提交',
+  worktreeMergeCommitted: '已提交「{title}」',
   worktreeMergeTitleFromChat: '带入对话标题',
   worktreeMergeConflictHint: '合并进入冲突状态，还有未解决的冲突文件：',
   worktreeMergeAiResolve: '让 AI 解冲突',

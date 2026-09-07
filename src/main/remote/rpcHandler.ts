@@ -8,7 +8,7 @@
 
 import { hostname } from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
 import { stat, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
 
@@ -19,6 +19,8 @@ import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMet
 import { ENGINE_LABELS } from '@shared/types';
 import {
   isRemoteVisible,
+  pathKey,
+  sessionProjectKey,
   type EngineInfo,
   type PublicSettings,
   type RemoteCronTask,
@@ -1906,25 +1908,27 @@ export class RpcHandler {
     }
   }
 
-  /** 已有项目列表（桌面 NewSessionView useProjects 同口径：work 会话的
-   *  cwd 去重，排除已归属工作区者，按最近使用排序）。 */
+  /** 已有项目列表（桌面 NewSessionView useProjects 同口径：work 会话按
+   *  项目分组键去重，排除已归属工作区者，按最近使用排序）。 */
   private projectList(): RemoteProjectEntry[] {
     const wsIds = new Set(this.deps.settings.get().workspaces.map((w) => w.id));
-    const seen = new Set<string>();
-    const latest = new Map<string, number>();
+    const byKey = new Map<string, { cwd: string; latest: number }>();
     for (const s of this.deps.sessions.list()) {
       if (!isRemoteVisible(s)) continue;
-      if (s.chatMode !== 'work' || !s.cwd) continue;
-      // worktree 会话的 cwd 指向 userData 隔离检出 —— 归源项目组（桌面侧栏
-      // 按 repoRoot 归组），不作为独立项目暴露给手机端新建入口。
-      if (s.worktree) continue;
+      if (s.chatMode !== 'work') continue;
       if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
-      seen.add(s.cwd);
-      latest.set(s.cwd, Math.max(latest.get(s.cwd) ?? 0, s.updatedAt));
+      // worktree 会话归源仓库主工作区根（不暴露 userData 隔离检出，与桌面 NewSessionView 同口径）
+      const raw = sessionProjectKey(s);
+      if (!raw) continue;
+      const k = pathKey(raw);
+      const normalizedCwd = normalize(raw).replace(/[\\/]+$/, '');
+      const slot = byKey.get(k) ?? { cwd: normalizedCwd, latest: 0 };
+      slot.latest = Math.max(slot.latest, s.updatedAt);
+      byKey.set(k, slot);
     }
-    return [...seen]
-      .map((cwd) => ({ cwd, name: cwd.split(/[\\/]/).pop() ?? cwd }))
-      .sort((a, b) => (latest.get(b.cwd) ?? 0) - (latest.get(a.cwd) ?? 0));
+    return [...byKey.values()]
+      .sort((a, b) => b.latest - a.latest)
+      .map((v) => ({ cwd: v.cwd, name: v.cwd.split(/[\\/]/).pop() || v.cwd }));
   }
 
   /** worktree 开关可用性预查（手机端创建流）：cwd 项目 / workspaceId 工作区二选一。 */

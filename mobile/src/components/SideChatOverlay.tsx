@@ -37,7 +37,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
-import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs } from '../services/images';
+import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
 import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemKey, type MessageWindow } from '../pages/messageWindow';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
@@ -1156,8 +1156,7 @@ export default function SideChatOverlay({
           <div className="flex items-center gap-1.5 px-2 pb-2">
             <button
               onClick={() => {
-                haptics.impact('light');
-                fileInputRef.current?.click();
+                triggerImagePicker(fileInputRef.current);
               }}
               aria-label={t('addImage')}
               className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 active:bg-bg-hover"

@@ -5,6 +5,8 @@
  */
 
 import type { SessionMeta, SessionWorktree, WorkspaceInfo } from '@shared/types';
+import { pathKey, sessionProjectKey } from '@shared/remote';
+export { pathKey, sessionProjectKey };
 
 /** 会话 slot 顺序的根目录列表（不去重排序，保持加入顺序）。 */
 export function sessionWorkspaceRoots(meta: SessionMeta | undefined, workspace: WorkspaceInfo | undefined): string[] {
@@ -34,18 +36,6 @@ function samePath(a: string, b: string): boolean {
   return pathKey(a) === pathKey(b);
 }
 
-/** 跨平台路径比较键：正斜杠 + 去尾 slash + 小写（Windows 不区分大小写）。
- *  分组/谓词对 cwd 与 worktree repoRoot 混用时必须经此归一 —— cwd 来自
- *  realpath 规范化（反斜杠），repoRoot 来自 git 输出（正斜杠）。 */
-export function pathKey(p: string): string {
-  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-}
-
-/** 会话的项目分组键：隔离 worktree 会话归进源仓库主工作区根（不另立项目组），
- *  普通会话 = cwd。所有按目录推导项目组的点位统一走这里。 */
-export function sessionProjectKey(meta: SessionMeta): string {
-  return meta.worktree?.entries[0]?.repoRoot ?? meta.cwd;
-}
 
 /** 两个 worktree 身份是否共享同一检出（entries 路径相交）—— 换引擎/sidechat
  *  分支与原会话共享同一隔离区（fork 是独立检出）。与主进程 WorktreeService.sharesWorktree 同口径。 */

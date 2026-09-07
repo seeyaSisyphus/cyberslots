@@ -22,6 +22,7 @@ import { modelDisplayLabel } from './SessionToolbar';
 import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
+import { triggerImagePicker } from '../services/images';
 
 const ENGINE_DISPLAY: Record<string, string> = {
   kimi: 'Kimi',
@@ -848,7 +849,7 @@ function TaskForm({
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
             <button
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => triggerImagePicker(fileInputRef.current)}
               className="shrink-0 rounded-lg p-1.5 transition"
               style={{ color: 'var(--ink-faint)' }}
               aria-label="添加图片"
