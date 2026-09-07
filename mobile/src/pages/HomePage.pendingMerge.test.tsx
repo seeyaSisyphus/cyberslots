@@ -6,6 +6,8 @@
  *  - 打开开关 → 调 worktree.pendingSummary → 只留 ahead>0 或 merging 的 worktree 会话
  *    （普通会话 / ahead=0 / 无条目 worktree 会话一律滤掉）；抽屉重开重拉保新鲜；
  *  - 筛选图标 filterActive 高亮点随开关变化；
+ *  - 开关状态存 remoteStore（内存级）：进会话页再回来（卸载重挂）开关与快照不丢，
+ *    重挂即重拉一次保新鲜；
  *  - 旧桌面无此方法（-32601）静默：不弹 Toast，开关仍生效（按空快照过滤）。
  */
 import { createRoot } from 'react-dom/client';
@@ -121,6 +123,8 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
       races: [],
       toast: null,
       sessionsLoaded: true,
+      pendingMergeOnly: false,
+      pendingMerge: null,
       refreshAll: vi.fn().mockResolvedValue(true),
       refreshSessions: vi.fn().mockResolvedValue(undefined),
       refreshRaces: vi.fn().mockResolvedValue(undefined),
@@ -236,5 +240,31 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     expect(host.textContent).not.toContain('待合流会话');
 
     await act(async () => root.unmount());
+  });
+
+  it('进出会话页（卸载重挂）：开关与快照不丢，重挂即重拉保新鲜', async () => {
+    seedSessions();
+    let root = await renderHome();
+
+    await click(filterButton());
+    await click(pendingToggle());
+    expect(pendingCalls.length).toBe(1);
+    expect(host.textContent).toContain('待合流会话');
+    expect(host.textContent).not.toContain('普通会话');
+
+    // 进会话页 → 首页卸载（开关在 remoteStore，不随组件销毁）
+    await act(async () => root.unmount());
+
+    // 回首页（重挂）：开关仍在 → 仍按快照过滤；重挂触发一次重拉
+    root = await renderHome();
+    expect(host.textContent).toContain('待合流会话');
+    expect(host.textContent).toContain('合并中会话');
+    expect(host.textContent).not.toContain('普通会话');
+    expect(host.textContent).not.toContain('干净隔离会话');
+    expect(filterActiveDot()).toBe(true);
+    expect(pendingCalls.length).toBe(2);
+
+    await act(async () => root.unmount());
+    useRemoteStore.setState({ pendingMergeOnly: false, pendingMerge: null });
   });
 });

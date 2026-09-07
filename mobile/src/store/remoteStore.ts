@@ -34,6 +34,7 @@ import type {
   SessionDigest,
   SessionRuntimeView,
   SessionSummary,
+  WorktreePendingSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
 import { rpcErrorMessage } from '../rpc/errors';
@@ -123,6 +124,11 @@ interface RemoteStore extends PersistedState {
   /** session.list 至少成功拉取过一次：会话页据此区分「未加载」与「真不存在」，
    *  防 F5 直达详情页时拿空列表误判成「会话已删除」。 */
   sessionsLoaded: boolean;
+  /** 「仅看待合流」筛选开关（首页）：内存级——路由切换（进会话页再回来）不丢，
+   *  应用退出即消失（用户决策：不持久化）。配合 pendingMerge 快照使用。 */
+  pendingMergeOnly: boolean;
+  /** 桌面 worktree.pendingSummary 快照；null = 尚未拉取/旧桌面不可用。 */
+  pendingMerge: WorktreePendingSummary | null;
   sessions: SessionSummary[];
   /** 已归档会话投影（session.listArchived；归档页专用，普通首页列表不含）。 */
   archivedLoaded: boolean;
@@ -301,6 +307,8 @@ export const useRemoteStore = create<RemoteStore>()(
       hostInfo: null,
       latencyMs: null,
       sessionsLoaded: false,
+      pendingMergeOnly: false,
+      pendingMerge: null,
       sessions: [],
       archivedLoaded: false,
       archivedSessions: [],
