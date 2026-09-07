@@ -136,6 +136,44 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roleViews.racerA?.outputTokens).toBe(30);
   });
 
+  it('done：跑过的角色按冲线显示，避免赛后 lane 卡误显示等待中', () => {
+    const g = makeRace({
+      stage: 'done',
+      sessions: { racerA: 'sA', racerB: 'sB', judge: 'sJ', builder: 'sBld', auditor: 'sAud' },
+    });
+    const r = toRemoteRaceGroup(g, sessionsMock({}, []));
+    expect(r.roleViews.racerA?.finished).toBe(true);
+    expect(r.roleViews.racerB?.finished).toBe(true);
+    expect(r.roleViews.judge?.finished).toBe(true);
+    expect(r.roleViews.builder?.finished).toBe(true);
+    expect(r.roleViews.auditor?.finished).toBe(true);
+    expect(r.roleViews.preJudge).toBeUndefined();
+  });
+
+  it('AI 初审开启时投影 preJudge 配置与实时视图（手机端初审直播数据源）', () => {
+    const g = makeRace({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      roles: {
+        ...makeRace().roles,
+        preJudge: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      sessions: { racerA: 'sA', racerB: 'sB', preJudge: 'sP' },
+    });
+    const sessions = sessionsMock(
+      {
+        sP: [
+          msg({ kind: 'thinking', id: 'p1', turnId: 1, text: '正在对比方案 A/B 的取舍…', streaming: false, createdAt: 1 }),
+        ],
+      },
+      [meta('sP', 'running')],
+    );
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roles.preJudge?.engine).toBe('codex');
+    expect(r.roleViews.preJudge?.active).toBe(true);
+    expect(r.roleViews.preJudge?.activity).toContain('正在对比方案');
+  });
+
   it('buildRaceContextSeed：用户/助手正文拼接 + 尾部 8000 截断', () => {
     const seed = buildRaceContextSeed([
       msg({ kind: 'user', id: 'u1', turnId: 1, text: '任务是什么', createdAt: 1 }),

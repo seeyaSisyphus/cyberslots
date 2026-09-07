@@ -616,7 +616,9 @@ export interface MobileTranslations {
     racePageResume: string;
     racePageReview: string;
     racePageEmpty: string;
+    racePageLoading: string;
     racePageLaneMessages: string;
+    raceLaneLoadFailed: string;
     raceDecisionTitle: string;
     raceDecisionDesc: string;
     raceDecisionCommentPh: string;

@@ -44,6 +44,9 @@ function roleActive(g: RaceGroup, role: RaceRole): boolean {
 
 /** 角色当前阶段产物是否已落盘（与桌面 RacePitWall 同口径）。 */
 function roleFinished(g: RaceGroup, role: RaceRole): boolean {
+  // 赛后回看：只要该角色真实跑过（有会话）就按冲线显示，避免选手等
+  // 阶段产物判定在 done 阶段落到 false，手机端 lane 卡误显示「等待中」。
+  if (g.stage === 'done') return !!g.sessions[role];
   const art = g.artifacts ?? {};
   switch (role) {
     case 'racerA':
@@ -58,7 +61,7 @@ function roleFinished(g: RaceGroup, role: RaceRole): boolean {
       return g.preJudgeSettled === true || !!g.preJudgeRecommendation || !!g.adopt;
     case 'builder': {
       if (g.stage === 'repairing') return false;
-      return g.stage === 'done' || STAGE_ORDER.indexOf(g.stage) > STAGE_ORDER.indexOf('building');
+      return STAGE_ORDER.indexOf(g.stage) > STAGE_ORDER.indexOf('building');
     }
     case 'auditor':
       return !!g.audit;
@@ -135,6 +138,19 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
       };
     }
     roleViews[role] = roleView(g, role, sessions);
+  }
+  // preJudge 不在 RACE_ROLES 配置遍历里，但手机端 AI 初审卡片/直播 lane
+  // 需要它的配置与实时视图（activity = 正在输出的一行）。
+  if (g.roles.preJudge || g.sessions.preJudge || (g.preJudgeMode && g.preJudgeMode !== 'off')) {
+    const cfg = g.roles.preJudge;
+    if (cfg) {
+      roles.preJudge = {
+        engine: cfg.engine,
+        modelId: cfg.modelId || undefined,
+        effort: cfg.effort || undefined,
+      };
+    }
+    roleViews.preJudge = roleView(g, 'preJudge', sessions);
   }
   const art = g.artifacts ?? {};
   return {

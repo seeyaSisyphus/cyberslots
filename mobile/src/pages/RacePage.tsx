@@ -146,6 +146,7 @@ function RetryLaneButton({ onRetry }: { onRetry: () => void }): JSX.Element {
 export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const races = useRemoteStore((s) => s.races ?? []);
+  const racesLoaded = useRemoteStore((s) => s.racesLoaded);
   const raceMessages = useRemoteStore((s) => s.raceMessages);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const loadRace = useRemoteStore((s) => s.loadRace);
@@ -187,22 +188,60 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const laneMessages = laneRole ? raceMessages[laneKey] ?? [] : [];
   const laneBodyRef = useRef<HTMLDivElement>(null);
   const lanePinRef = useRef(true);
+  const [laneLoading, setLaneLoading] = useState(false);
+  const [laneFailed, setLaneFailed] = useState(false);
+  const [laneReloadNonce, setLaneReloadNonce] = useState(0);
 
   // 页面打开期间投影轮询 2.5s（低延迟链路下近实时；race.updated 推送仍是主通道）。
+  // 锁屏/切后台回前台时立即补拉，避免 iOS 挂起定时器造成短暂「不存在」空态。
   useEffect(() => {
-    void loadRace(raceId);
-    void refreshRaces();
+    const reload = (): void => {
+      void loadRace(raceId);
+      void refreshRaces();
+    };
+    reload();
     const timer = window.setInterval(() => void refreshRaces(), 2500);
-    return () => window.clearInterval(timer);
+    const onVisible = (): void => {
+      if (document.visibilityState === 'visible') reload();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('pageshow', onVisible);
+    window.addEventListener('online', onVisible);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('pageshow', onVisible);
+      window.removeEventListener('online', onVisible);
+    };
   }, [raceId, loadRace, refreshRaces]);
 
   // lane 直播 Sheet 打开期间：该角色消息 tail 窗口 2s 轮询，关闭即停。
+  // 首次加载失败显示可重试错误态，不再把「请求失败」误显示成「等待中」。
   useEffect(() => {
     if (!laneRole) return;
-    void loadRaceMessages(raceId, laneRole);
-    const timer = window.setInterval(() => void loadRaceMessages(raceId, laneRole), 2000);
-    return () => window.clearInterval(timer);
-  }, [raceId, laneRole, loadRaceMessages]);
+    let alive = true;
+    let hasLoaded = false;
+    setLaneLoading(true);
+    setLaneFailed(false);
+    const load = async (): Promise<void> => {
+      const ok = await loadRaceMessages(raceId, laneRole);
+      if (!alive) return;
+      if (ok) {
+        hasLoaded = true;
+        setLaneLoading(false);
+        setLaneFailed(false);
+      } else if (!hasLoaded) {
+        setLaneLoading(false);
+        setLaneFailed(true);
+      }
+    };
+    void load();
+    const timer = window.setInterval(() => void load(), 2000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [raceId, laneRole, loadRaceMessages, laneReloadNonce]);
 
   // 换 lane 时重置贴底跟随。
   useEffect(() => {
@@ -219,18 +258,41 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   useBackIntercept(!!artifactKind, () => setArtifactKind(null), { modal: 'race-artifact' });
 
   if (!race) {
+    // 尚未成功同步过 race.list：优先显示加载态并继续轮询，而不是直接
+    // 抛「赛马不存在或尚未同步」（锁屏恢复/冷启动直达 race 路由时尤其明显）。
+    if (!racesLoaded) {
+      return (
+        <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
+          <BrandSpinner size={22} />
+          {t('racePageLoading')}
+        </div>
+      );
+    }
     return (
       <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
         <span className="text-[24px]">🏇</span>
         {t('racePageEmpty')}
-        <button
-          type="button"
-          onClick={() => history.back()}
-          className="mt-2 rounded-lg border px-3 py-1.5"
-          style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
-        >
-          {t('racePageBack')}
-        </button>
+        <div className="mt-2 flex gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void loadRace(raceId);
+              void refreshRaces();
+            }}
+            className="rounded-lg border px-3 py-1.5"
+            style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
+          >
+            {t('raceRetry')}
+          </button>
+          <button
+            type="button"
+            onClick={() => history.back()}
+            className="rounded-lg border px-3 py-1.5"
+            style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
+          >
+            {t('racePageBack')}
+          </button>
+        </div>
       </div>
     );
   }
@@ -443,7 +505,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             const view = race.roleViews[role];
             const cfg = race.roles[role];
             const hasSession = !!race.sessions[role];
-            const status = laneStatus(view ?? { finished: false, active: false }, hasSession);
+            const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
             const statusText =
               status === 'finished' ? t('racePillFinished') : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
             // 选手操作（与桌面同窗口）：剔除 = 规划/反驳/裁判未采纳且剩余 >2；
@@ -462,7 +524,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             return (
               <div
                 key={role}
-                onClick={() => setLaneRole(role)}
+                onClick={() => {
+                  setLaneLoading(true);
+                  setLaneFailed(false);
+                  setLaneRole(role);
+                }}
                 className="w-full cursor-pointer rounded-2xl border px-3 py-2.5 text-left"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
               >
@@ -535,9 +601,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           }}
           className="max-h-[70vh] overflow-y-auto px-3 py-2"
         >
-          {laneMessages.length === 0 ? (
-            <div className="py-10 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('racePillWaiting')}</div>
-          ) : (
+          {laneMessages.length > 0 ? (
             laneMessages.map((m, idx) => {
               const line = messageLine(m);
               if (!line.text) return null;
@@ -550,6 +614,24 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 </div>
               );
             })
+          ) : laneLoading ? (
+            <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+              <BrandSpinner size={14} /> {t('racePageLaneMessages')}…
+            </div>
+          ) : laneFailed ? (
+            <div className="flex flex-col items-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+              <span>{t('raceLaneLoadFailed')}</span>
+              <button
+                type="button"
+                onClick={() => setLaneReloadNonce((n) => n + 1)}
+                className="rounded-lg border px-3 py-1"
+                style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
+              >
+                {t('raceRetry')}
+              </button>
+            </div>
+          ) : (
+            <div className="py-10 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('raceArtifactEmpty')}</div>
           )}
         </div>
       </Sheet>

@@ -36,7 +36,7 @@ vi.mock('../rpc/client', () => {
 });
 
 import { client, useRemoteStore } from './remoteStore';
-import type { RemoteRaceCreateResult, RemoteRaceDefaults, RemoteRaceGroup } from '../rpc/protocol';
+import type { RemoteRaceCreateResult, RemoteRaceDefaults, RemoteRaceGroup, RemoteMessage } from '../rpc/protocol';
 
 const callMock = vi.mocked(client.call);
 
@@ -69,7 +69,7 @@ const group: RemoteRaceGroup = {
 
 describe('remoteStore 赛马发令数据流', () => {
   beforeEach(() => {
-    useRemoteStore.setState({ races: [], raceDefaults: null });
+    useRemoteStore.setState({ races: [], racesLoaded: false, raceDefaults: null });
     callMock.mockReset();
   });
 
@@ -119,6 +119,15 @@ describe('remoteStore 赛马发令数据流', () => {
     callMock.mockResolvedValueOnce({} as never);
     await useRemoteStore.getState().refreshRaces('host');
     expect(useRemoteStore.getState().races).toEqual([]);
+    expect(useRemoteStore.getState().racesLoaded).toBe(true);
+  });
+
+  it('refreshRaces 失败保留上一次赛马列表（锁屏/断连不清空页面）', async () => {
+    useRemoteStore.setState({ races: [group], racesLoaded: true });
+    callMock.mockRejectedValueOnce(new Error('not connected'));
+    await useRemoteStore.getState().refreshRaces();
+    expect(useRemoteStore.getState().races).toEqual([group]);
+    expect(useRemoteStore.getState().racesLoaded).toBe(true);
   });
 });
 
@@ -196,9 +205,15 @@ describe('remoteStore 赛马裁判决策闭环', () => {
     expect(await useRemoteStore.getState().acceptPreJudge('r-new')).toBe(false);
   });
 
-  it('loadRaceMessages 以 tail 窗口拉取（lane 直播只关心最新尾巴）', async () => {
+  it('loadRaceMessages 以 tail 窗口拉取；失败保留旧缓存并返回 false', async () => {
     callMock.mockResolvedValueOnce({ total: 300, items: [] });
-    await useRemoteStore.getState().loadRaceMessages('r-new', 'racerA');
+    expect(await useRemoteStore.getState().loadRaceMessages('r-new', 'racerA')).toBe(true);
     expect(callMock).toHaveBeenCalledWith('race.messages', { raceId: 'r-new', role: 'racerA', limit: 120, tail: true }, 30_000);
+
+    const cached = [{ kind: 'text' as const, id: 'm1', turnId: 1, text: '旧输出', streaming: false, createdAt: 1 }];
+    useRemoteStore.setState({ raceMessages: { 'r-new:racerA': cached } });
+    callMock.mockRejectedValueOnce(new Error('timeout'));
+    expect(await useRemoteStore.getState().loadRaceMessages('r-new', 'racerA')).toBe(false);
+    expect(useRemoteStore.getState().raceMessages['r-new:racerA']).toEqual(cached);
   });
 });

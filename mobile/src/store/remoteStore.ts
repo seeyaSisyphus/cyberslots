@@ -146,6 +146,8 @@ interface RemoteStore extends PersistedState {
   runtimeBySession: Record<string, SessionRuntimeView>;
   /** 赛马组投影（race.list）：手机端 RaceStatusPill 数据源；普通会话列表不含角色会话。 */
   races: RemoteRaceGroup[];
+  /** race.list 至少成功拉取过一次：RacePage 据此区分「同步中」与「真不存在」。 */
+  racesLoaded: boolean;
   /** 赛马角色消息缓存（key = raceId:role；按需拉取）。 */
   raceMessages: Record<string, RemoteMessage[]>;
   /** 赛马产物正文缓存（key = raceId:kind；race.artifact 按需拉取，冻结产物不变、finalPlan 随版本重拉）。 */
@@ -181,12 +183,12 @@ interface RemoteStore extends PersistedState {
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
   unpair: () => void;
   refreshAll: () => Promise<boolean>;
-  /** 拉取赛马组投影（可选按会话过滤）；旧桌面无此方法时静默空数组。 */
+  /** 拉取赛马组投影（可选按会话过滤）；失败保留上次列表（避免锁屏/断连时把页面刷成「不存在」）。 */
   refreshRaces: (sessionId?: string) => Promise<void>;
   refreshRaceDefaults: () => Promise<void>;
   fireRace: (input: RaceFireInput) => Promise<RemoteRaceCreateResult | null>;
   loadRace: (raceId: string) => Promise<void>;
-  loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<void>;
+  loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
   stopRace: (raceId: string) => Promise<void>;
   resumeRace: (raceId: string) => Promise<void>;
   /** 裁判决策：选定采纳策略（+可选评语）→ 裁判出最终方案。失败返回 false（状态门槛不满足/网络错误）。 */
@@ -323,6 +325,7 @@ export const useRemoteStore = create<RemoteStore>()(
       engines: [],
       runtimeBySession: {},
       races: [],
+      racesLoaded: false,
       raceDefaults: null,
       dispatching: {},
       streamBySession: {},
@@ -378,7 +381,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {} });
       },
 
       refreshAll: async () => {
@@ -401,6 +404,7 @@ export const useRemoteStore = create<RemoteStore>()(
         } catch (err) {
           if (err instanceof RpcError && err.code === -32000) return false; // 超时静默，等下轮刷新
         }
+        void get().refreshRaces(); // 重连/回前台全量刷新时同步赛马投影，避免 RacePage 短暂空态。
         void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
         return ok;
       },
@@ -446,7 +450,7 @@ export const useRemoteStore = create<RemoteStore>()(
           );
           const list = Array.isArray(result) ? (result as RemoteRaceGroup[]) : [];
           if (!sessionId) {
-            set({ races: list });
+            set({ races: list, racesLoaded: true });
           } else {
             const newIds = new Set(list.map((r) => r.id));
             const prev = get().races ?? [];
@@ -454,12 +458,13 @@ export const useRemoteStore = create<RemoteStore>()(
               const belongs = r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId);
               return !belongs && !newIds.has(r.id);
             });
-            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt) });
+            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt), racesLoaded: true });
           }
-        } catch {
-          if (!sessionId) {
-            set({ races: [] });
-          }
+        } catch (err) {
+          // 锁屏/断连（-32000）保留上一次列表：RacePage 回前台仍能渲染；
+          // 带 sessionId 的局部刷新失败时也必须保留其它会话的赛马。
+          // 旧桌面确实没有 race.list（-32601）时标记已加载，避免一直转圈。
+          if (err instanceof RpcError && err.code === -32601) set({ racesLoaded: true });
         }
       },
 
@@ -490,28 +495,34 @@ export const useRemoteStore = create<RemoteStore>()(
           timeout,
         );
         // 就地插入返回投影，RaceStatusPill 立即出现，无需等下一轮 5s 轮询。
-        set({ races: [result.race, ...(get().races ?? []).filter((r) => r.id !== result.race.id)] });
+        set({ races: [result.race, ...(get().races ?? []).filter((r) => r.id !== result.race.id)], racesLoaded: true });
         return result;
       },
 
       loadRace: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.get', { raceId }, 15_000);
-          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)], racesLoaded: true });
         } catch {
           // 页面仍可用本地 races 缓存；无缓存时页面自行展示空态。
         }
       },
 
       loadRaceMessages: async (raceId, role) => {
-        // tail 模式拉最新窗口：lane 直播只关心尾部；长回合从头分页永远拉不到新内容。
-        const result = await client.call<{ total: number; items: RemoteMessage[] }>(
-          'race.messages',
-          { raceId, role, limit: 120, tail: true },
-          30_000,
-        );
-        const key = `${raceId}:${role}`;
-        set({ raceMessages: { ...get().raceMessages, [key]: result.items } });
+        try {
+          // tail 模式拉最新窗口：lane 直播只关心尾部；长回合从头分页永远拉不到新内容。
+          const result = await client.call<{ total: number; items: RemoteMessage[] }>(
+            'race.messages',
+            { raceId, role, limit: 120, tail: true },
+            30_000,
+          );
+          const key = `${raceId}:${role}`;
+          set({ raceMessages: { ...get().raceMessages, [key]: result.items } });
+          return true;
+        } catch {
+          // 失败保留旧缓存：lane Sheet 据此区分「仍在加载/加载失败」与「真的没有输出」。
+          return false;
+        }
       },
 
       stopRace: async (raceId) => {
@@ -1155,11 +1166,17 @@ function ensureClientWiring(): void {
       location.hash = '#pair';
     });
     client.onEvent((method, params) => useRemoteStore.getState().handleEvent(method, params));
+    const onForeground = (): void => {
+      client.ensureForegroundConnection();
+      // 锁屏/切后台期间定时器停摆、事件推送可能已错过：回前台立即补一次
+      // 赛马投影，避免 RacePage 停在「不存在或尚未同步」空态。
+      void useRemoteStore.getState().refreshRaces();
+    };
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') client.ensureForegroundConnection();
+      if (document.visibilityState === 'visible') onForeground();
     });
-    window.addEventListener('pageshow', () => client.ensureForegroundConnection());
-    window.addEventListener('online', () => client.ensureForegroundConnection());
+    window.addEventListener('pageshow', onForeground);
+    window.addEventListener('online', onForeground);
   }
   const s = useRemoteStore.getState();
   if (s.relayUrl && s.hostId && s.deviceToken && !client.isConnected()) {
