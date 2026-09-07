@@ -41,9 +41,8 @@ const callMock = vi.spyOn(client, 'call');
 const now = 1_700_000_000_000;
 
 function waitDelay(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, ms);
-  return promise;
+  // tsconfig lib 停在 ES2022（无 Promise.withResolvers），等价手写。
+  return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
 function seedSession(id: string): void {
