@@ -11,7 +11,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import type { TencentASRCredentials } from '@shared/stt';
 
 export const TENCENT_ASR_HOST = 'asr.cloud.tencent.com';
-export const TENCENT_ASR_DEFAULT_ENGINE = '16k_zh';
+export const TENCENT_ASR_DEFAULT_ENGINE = '16k_zh_large';
 
 /**
  * 计算腾讯云 ASR WebSocket 鉴权签名（HMAC-SHA1）。

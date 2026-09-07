@@ -294,7 +294,7 @@ export default function RaceSetup(): JSX.Element | null {
             onChange={(e) => setPrompt(e.target.value)}
             onPaste={onPaste}
             placeholder={t('raceSetupPromptPlaceholder')}
-            className="mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
+            className="no-scrollbar mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
           />
         </div>
 

@@ -245,4 +245,63 @@ describe('ExportSheet 手机端对话导出抽屉', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('打开电脑目录选择器后按系统返回键，应优先关闭目录选择器，不触发外层 onClose', async () => {
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'session.exportData') return mockExportData;
+      if (method === 'fs.browse') return { path: '', parent: null, roots: ['C:', 'D:'], dirs: [] };
+      return null;
+    });
+    const onClose = vi.fn();
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <ExportSheet
+          open={true}
+          onClose={onClose}
+          sessionId="s1"
+          sessionTitle="测试对话"
+        />,
+      );
+    });
+
+    // 切换到电脑主机
+    const hostTabBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('电脑主机'),
+    );
+    await act(async () => {
+      hostTabBtn!.click();
+    });
+
+    // 点击「更改目录」打开 FolderBrowser
+    const changeDirBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('更改目录'),
+    );
+    expect(changeDirBtn).toBeDefined();
+    await act(async () => {
+      changeDirBtn!.click();
+    });
+
+    // FolderBrowser 弹窗出现（包含「选择电脑上的文件夹」）
+    expect(document.body.textContent).toContain('选择电脑上的文件夹');
+
+    // 触发 popstate（模拟系统返回键）
+    await act(async () => {
+      window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+    });
+
+    // 目录选择器关闭，但外层 onClose 绝不被调用
+    expect(onClose).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain('选择电脑上的文件夹');
+
+    // 外层导出对话仍正常展示
+    expect(host.textContent).toContain('导出对话');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

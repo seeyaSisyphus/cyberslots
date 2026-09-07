@@ -34,7 +34,7 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
   const tencent = stt.tencentAsr ?? {
     secretId: '',
     secretKey: '',
-    engineModelType: '16k_zh',
+    engineModelType: '16k_zh_large',
     voiceFormat: 1,
     filterDirty: 0,
     filterModal: 0,
@@ -136,16 +136,33 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                 </label>
                 <select
                   className={SELECT_CLS}
-                  value={tencent.engineModelType ?? '16k_zh'}
+                  value={tencent.engineModelType ?? '16k_zh_large'}
                   onChange={(e) => patchTencent({ engineModelType: e.target.value })}
                 >
-                  <option value="16k_zh">{t('sttTencentEngine16kZh')}</option>
                   <option value="16k_zh_large">{t('sttTencentEngine16kZhLarge')}</option>
+                  <option value="16k_zh">{t('sttTencentEngine16kZh')}</option>
                   <option value="16k_en">{t('sttTencentEngine16kEn')}</option>
                   <option value="16k_yue">{t('sttTencentEngine16kYue')}</option>
                   <option value="16k_ja">{t('sttTencentEngine16kJa')}</option>
                   <option value="16k_ko">{t('sttTencentEngine16kKo')}</option>
                 </select>
+              </div>
+            </div>
+
+            {/* 热词表 ID 配置 */}
+            <div>
+              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
+                {t('sttTencentHotwordId')}
+              </label>
+              <input
+                type="text"
+                className={MONO_INPUT_CLS}
+                placeholder={t('sttTencentHotwordIdPlaceholder')}
+                value={tencent.hotwordId ?? ''}
+                onChange={(e) => patchTencent({ hotwordId: e.target.value.trim() || undefined })}
+              />
+              <div className="mt-1 text-[11px] text-ink-faint">
+                {t('sttTencentHotwordIdHint')}
               </div>
             </div>
 

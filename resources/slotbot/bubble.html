@@ -27,7 +27,7 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    padding: 4px 6px;
+    padding: 8px 12px;
   }
 
   /* 气泡主体：深邃黑曜石金质磨砂卡片 */
@@ -35,12 +35,11 @@
     position: relative;
     width: 100%;
     height: 56px;
-    background: linear-gradient(135deg, rgba(26, 24, 30, 0.94) 0%, rgba(13, 12, 16, 0.98) 100%);
-    backdrop-filter: blur(24px) saturate(190%);
-    -webkit-backdrop-filter: blur(24px) saturate(190%);
+    background: linear-gradient(135deg, rgba(26, 24, 30, 0.97) 0%, rgba(13, 12, 16, 0.99) 100%);
     border: 1px solid rgba(245, 208, 111, 0.22);
     border-radius: 14px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.06) inset, 0 0 18px rgba(245, 208, 111, 0.08);
+    /* 紧凑精致微阴影 + 金色内发光：四周边缘自然衰减至纯透明，杜绝透明窗口边界硬裁切产生的矩形黑框 */
+    box-shadow: 0 1.5px 6px rgba(0, 0, 0, 0.42), 0 0 0 1px rgba(255, 255, 255, 0.06) inset, 0 0 8px rgba(245, 208, 111, 0.08);
     display: flex;
     align-items: center;
     padding: 0 10px 0 8px;
@@ -51,7 +50,7 @@
 
   #card:hover {
     border-color: rgba(245, 208, 111, 0.55);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.1) inset, 0 0 22px rgba(245, 208, 111, 0.18);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.08) inset, 0 0 10px rgba(245, 208, 111, 0.12);
     transform: translateY(-1px);
   }
 
@@ -168,28 +167,27 @@
     transform: scale(1.08);
   }
 
-  /* 下方/上方有机平滑指示尖角 */
+  /* 下方/上方有机平滑指示尖角：直接锚定在卡片外边缘并微贴入 1px 无缝贴合 */
   #arrow-box {
     position: absolute;
     width: 14px;
-    height: 7px;
+    height: 6px;
     left: 50%;
     margin-left: -7px;
     pointer-events: none;
-    transition: all 0.2s ease;
+    z-index: 10;
   }
   .arrow-down {
-    bottom: 0px;
+    top: calc(100% - 1px);
   }
   .arrow-up {
-    top: 0px;
+    bottom: calc(100% - 1px);
   }
   .arrow-svg {
     width: 100%;
     height: 100%;
     display: block;
   }
-
   /* 动态星芒脉冲 */
   .spin-sparkle {
     animation: spin-pulse 1.3s ease-in-out infinite;
@@ -217,13 +215,13 @@
         <line x1="10" y1="2" x2="2" y2="10" />
       </svg>
     </div>
-  </div>
 
-  <!-- 指示微三角 -->
-  <div id="arrow-box" class="arrow-down">
-    <svg viewBox="0 0 14 7" class="arrow-svg">
-      <path id="arrow-path" d="M 1 0 C 4 0 5.5 5 7 6.5 C 8.5 5 10 0 13 0 Z" fill="rgba(16, 15, 19, 0.98)" stroke="rgba(245, 208, 111, 0.24)" stroke-width="0.8" />
-    </svg>
+    <!-- 指示微三角：置于 card 内部随卡片联动定位，无论如何完美吸附边框 -->
+    <div id="arrow-box" class="arrow-down">
+      <svg viewBox="0 0 14 6" class="arrow-svg">
+        <path id="arrow-path" d="M 1 0 C 4 0 5.5 4.5 7 5.8 C 8.5 4.5 10 0 13 0 Z" fill="rgba(16, 15, 19, 0.99)" stroke="rgba(245, 208, 111, 0.24)" stroke-width="0.8" />
+      </svg>
+    </div>
   </div>
 </div>
 
@@ -248,10 +246,10 @@
   function setArrowDirection(dir) {
     if (dir === 'up') {
       arrowBox.className = 'arrow-up';
-      arrowPath.setAttribute('d', 'M 1 7 C 4 7 5.5 2 7 0.5 C 8.5 2 10 7 13 7 Z');
+      arrowPath.setAttribute('d', 'M 1 6 C 4 6 5.5 1.5 7 0.2 C 8.5 1.5 10 6 13 6 Z');
     } else {
       arrowBox.className = 'arrow-down';
-      arrowPath.setAttribute('d', 'M 1 0 C 4 0 5.5 5 7 6.5 C 8.5 5 10 0 13 0 Z');
+      arrowPath.setAttribute('d', 'M 1 0 C 4 0 5.5 4.5 7 5.8 C 8.5 4.5 10 0 13 0 Z');
     }
   }
 

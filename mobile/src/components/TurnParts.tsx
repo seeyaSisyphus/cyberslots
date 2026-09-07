@@ -503,7 +503,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {summary && (
             <div>
               <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                {t('subagentResult')}
+                {taskView?.receipt ? t('subagentReceipt') : t('subagentResult')}
               </div>
               <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
                 {summary}
@@ -716,17 +716,17 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
           <span
-            className="inline-grid shrink-0 self-center gap-x-2 font-mono text-[11px] tabular-nums"
+            className="inline-grid shrink-0 items-baseline gap-x-2 font-mono text-[11px] leading-none tabular-nums"
             style={{ gridTemplateColumns: '4ch 4ch' }}
           >
             <span
-              className={`text-right text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
+              className={`text-right leading-none text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
               aria-hidden={counts.adds > 0 ? undefined : 'true'}
             >
               +{counts.adds}
             </span>
             <span
-              className={`relative top-[0.3px] text-right text-err ${counts.dels > 0 ? '' : 'invisible'}`}
+              className={`text-right leading-none text-err ${counts.dels > 0 ? '' : 'invisible'}`}
               aria-hidden={counts.dels > 0 ? undefined : 'true'}
             >
               −{counts.dels}

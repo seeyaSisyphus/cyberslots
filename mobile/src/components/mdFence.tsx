@@ -37,6 +37,10 @@ export function hasUnclosedFence(text: string): boolean {
 /** true = 当前 markdown 源文本存在未闭合围栏（伪巨型代码块的信号）。 */
 export const MdFenceUnclosedContext = createContext(false);
 
+/** true = 当前消息仍处流式输出中。长代码块在流式期间禁止自动折叠，
+ *  避免行数越过阈值时整块高度突变，把阅读位置甩出屏幕。 */
+export const MdStreamingContext = createContext(false);
+
 /** MdPre 消费：本次渲染的源文本是否带未闭合围栏。 */
 export function useSourceHasUnclosedFence(): boolean {
   return useContext(MdFenceUnclosedContext);

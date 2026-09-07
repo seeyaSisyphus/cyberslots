@@ -370,12 +370,6 @@ export default function UsageView(): JSX.Element | null {
                 <BrandHero size={56} />
               </div>
             )}
-            <div className="mt-3 flex flex-wrap items-center justify-center gap-4 text-[11.5px] text-ink-soft">
-              <LegendDot color={COLOR_INPUT} label={t('usageInputSeries')} />
-              <LegendDot color={COLOR_OUTPUT} label={t('usageOutputSeries')} />
-              <LegendDot color={COLOR_CACHE} label={t('usageCacheSeries')} />
-              <LegendDot color={COLOR_REQ} label={t('usageReqSeries')} dashed />
-            </div>
           </div>
         </div>
       </div>
@@ -647,17 +641,52 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
     </div>
   );
 }
+type ChartSeries = 'input' | 'output' | 'cache' | 'req';
 
-function LegendDot({ color, label, dashed }: { color: string; label: string; dashed?: boolean }): JSX.Element {
+function LegendButton({
+  color,
+  label,
+  dashed,
+  active,
+  onClick,
+}: {
+  color: string;
+  label: string;
+  dashed?: boolean;
+  active: boolean;
+  onClick: () => void;
+}): JSX.Element {
   return (
-    <span className="flex items-center gap-1.5">
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11.5px] transition select-none cursor-pointer ${
+        active
+          ? 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+          : 'text-ink-faint opacity-45 hover:opacity-75 hover:bg-bg-hover'
+      }`}
+    >
       {dashed ? (
-        <svg width="14" height="4"><line x1="0" y1="2" x2="14" y2="2" stroke={color} strokeWidth="2" strokeDasharray="3 2" /></svg>
+        <svg width="14" height="4">
+          <line
+            x1="0"
+            y1="2"
+            x2="14"
+            y2="2"
+            stroke={active ? color : 'currentColor'}
+            strokeWidth="2"
+            strokeDasharray="3 2"
+            className={active ? '' : 'opacity-60'}
+          />
+        </svg>
       ) : (
-        <span className="h-2 w-2 rounded-full" style={{ backgroundColor: color }} />
+        <span
+          className={`h-2 w-2 rounded-full transition-colors ${active ? '' : 'border border-current opacity-60'}`}
+          style={{ backgroundColor: active ? color : 'transparent' }}
+        />
       )}
-      {label}
-    </span>
+      <span className={active ? '' : 'line-through decoration-current/50'}>{label}</span>
+    </button>
   );
 }
 
@@ -677,6 +706,16 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [hover, setHover] = useState<number | null>(null);
+  const [visible, setVisible] = useState<Record<ChartSeries, boolean>>({
+    input: true,
+    output: true,
+    cache: true,
+    req: true,
+  });
+
+  const toggle = (s: ChartSeries): void => {
+    setVisible((prev) => ({ ...prev, [s]: !prev[s] }));
+  };
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -697,8 +736,10 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
     let mt = 0;
     let mr = 0;
     for (const b of buckets) {
-      mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens), b.outputTokens, b.cachedTokens);
-      mr = Math.max(mr, b.requests);
+      if (visible.input) mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens));
+      if (visible.output) mt = Math.max(mt, b.outputTokens);
+      if (visible.cache) mt = Math.max(mt, b.cachedTokens);
+      if (visible.req) mr = Math.max(mr, b.requests);
     }
     const maxT = niceCeil(mt);
     const maxR = niceCeil(mr);
@@ -716,8 +757,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
     });
     return { maxTok: maxT, maxReq: maxR, points: pts };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, width, n]);
-
+  }, [buckets, width, n, visible]);
   const baseY = H - PAD.b;
   const first = points[0];
   const last = points[points.length - 1];
@@ -757,7 +797,8 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
 
   const hovered = hover != null ? buckets[hover] : undefined;
   const hoverPt = hover != null ? points[hover] : undefined;
-  const empty = result.totals.requests === 0 && result.totals.questions === 0;
+  const allHidden = !visible.input && !visible.output && !visible.cache && !visible.req;
+  const empty = (result.totals.requests === 0 && result.totals.questions === 0) || allHidden;
 
   return (
     <div ref={wrapRef} className="relative w-full select-none">
@@ -783,15 +824,20 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
             const y = PAD.t + (i / 4) * (H - PAD.t - PAD.b);
             const vTok = maxTok * (1 - i / 4);
             const vReq = maxReq * (1 - i / 4);
+            const hasTok = visible.input || visible.output || visible.cache;
             return (
               <g key={i}>
                 <line x1={PAD.l} y1={y} x2={width - PAD.r} y2={y} stroke="var(--line)" strokeDasharray="3 3" opacity={0.6} />
-                <text x={PAD.l - 6} y={y + 3.5} textAnchor="end" fontSize={10.5} fill="var(--ink-faint)">
-                  {fmtAxis(vTok)}
-                </text>
-                <text x={width - PAD.r + 6} y={y + 3.5} textAnchor="start" fontSize={10.5} fill={COLOR_REQ} opacity={0.85}>
-                  {fmtAxis(vReq)}
-                </text>
+                {hasTok && (
+                  <text x={PAD.l - 6} y={y + 3.5} textAnchor="end" fontSize={10.5} fill="var(--ink-faint)">
+                    {fmtAxis(vTok)}
+                  </text>
+                )}
+                {visible.req && (
+                  <text x={width - PAD.r + 6} y={y + 3.5} textAnchor="start" fontSize={10.5} fill={COLOR_REQ} opacity={0.85}>
+                    {fmtAxis(vReq)}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -806,13 +852,13 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
           {/* 面积 + 折线 */}
           {!empty && (
             <>
-              <path d={areaOf(pCache)} fill="url(#usage-grad-cache)" />
-              <path d={areaOf(pIn)} fill="url(#usage-grad-in)" />
-              <path d={areaOf(pOut)} fill="url(#usage-grad-out)" />
-              <path d={pCache} fill="none" stroke={COLOR_CACHE} strokeWidth={2} />
-              <path d={pIn} fill="none" stroke={COLOR_INPUT} strokeWidth={2} />
-              <path d={pOut} fill="none" stroke={COLOR_OUTPUT} strokeWidth={2} />
-              <path d={pReq} fill="none" stroke={COLOR_REQ} strokeWidth={1.8} strokeDasharray="4 3" />
+              {visible.cache && <path d={areaOf(pCache)} fill="url(#usage-grad-cache)" />}
+              {visible.input && <path d={areaOf(pIn)} fill="url(#usage-grad-in)" />}
+              {visible.output && <path d={areaOf(pOut)} fill="url(#usage-grad-out)" />}
+              {visible.cache && <path d={pCache} fill="none" stroke={COLOR_CACHE} strokeWidth={2} />}
+              {visible.input && <path d={pIn} fill="none" stroke={COLOR_INPUT} strokeWidth={2} />}
+              {visible.output && <path d={pOut} fill="none" stroke={COLOR_OUTPUT} strokeWidth={2} />}
+              {visible.req && <path d={pReq} fill="none" stroke={COLOR_REQ} strokeWidth={1.8} strokeDasharray="4 3" />}
             </>
           )}
 
@@ -820,10 +866,10 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
           {hovered && hoverPt && (
             <g>
               <line x1={hoverPt.x} y1={PAD.t} x2={hoverPt.x} y2={baseY} stroke="var(--ink-faint)" strokeDasharray="3 3" opacity={0.7} />
-              <circle cx={hoverPt.x} cy={hoverPt.yIn} r={3} fill={COLOR_INPUT} />
-              <circle cx={hoverPt.x} cy={hoverPt.yOut} r={3} fill={COLOR_OUTPUT} />
-              <circle cx={hoverPt.x} cy={hoverPt.yCache} r={3} fill={COLOR_CACHE} />
-              <circle cx={hoverPt.x} cy={hoverPt.yReq} r={3} fill={COLOR_REQ} />
+              {visible.input && <circle cx={hoverPt.x} cy={hoverPt.yIn} r={3} fill={COLOR_INPUT} />}
+              {visible.output && <circle cx={hoverPt.x} cy={hoverPt.yOut} r={3} fill={COLOR_OUTPUT} />}
+              {visible.cache && <circle cx={hoverPt.x} cy={hoverPt.yCache} r={3} fill={COLOR_CACHE} />}
+              {visible.req && <circle cx={hoverPt.x} cy={hoverPt.yReq} r={3} fill={COLOR_REQ} />}
             </g>
           )}
         </svg>
@@ -843,12 +889,48 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
           style={{ left: Math.max(4, Math.min(hoverPt.x - 78, width - 176)), top: 4 }}
         >
           <div className="mb-1 text-[11px] font-medium text-ink">{bucketLabel(hovered.ts)}</div>
-          <TooltipRow color={COLOR_INPUT} label={t('usageInputSeries')} value={fmtShort(Math.max(0, hovered.inputTokens - hovered.cachedTokens), lang)} />
-          <TooltipRow color={COLOR_OUTPUT} label={t('usageOutputSeries')} value={fmtShort(hovered.outputTokens, lang)} />
-          <TooltipRow color={COLOR_CACHE} label={t('usageCacheSeries')} value={fmtShort(hovered.cachedTokens, lang)} />
-          <TooltipRow color={COLOR_REQ} label={t('usageReqSeries')} value={fmtInt(hovered.requests)} />
+          {visible.input && (
+            <TooltipRow color={COLOR_INPUT} label={t('usageInputSeries')} value={fmtShort(Math.max(0, hovered.inputTokens - hovered.cachedTokens), lang)} />
+          )}
+          {visible.output && (
+            <TooltipRow color={COLOR_OUTPUT} label={t('usageOutputSeries')} value={fmtShort(hovered.outputTokens, lang)} />
+          )}
+          {visible.cache && (
+            <TooltipRow color={COLOR_CACHE} label={t('usageCacheSeries')} value={fmtShort(hovered.cachedTokens, lang)} />
+          )}
+          {visible.req && (
+            <TooltipRow color={COLOR_REQ} label={t('usageReqSeries')} value={fmtInt(hovered.requests)} />
+          )}
         </div>
       )}
+      {/* 底部交互式图例 — 点击可切换对应折线显隐 */}
+      <div className="mt-3 flex flex-wrap items-center justify-center gap-3 text-[11.5px]">
+        <LegendButton
+          color={COLOR_INPUT}
+          label={t('usageInputSeries')}
+          active={visible.input}
+          onClick={() => toggle('input')}
+        />
+        <LegendButton
+          color={COLOR_OUTPUT}
+          label={t('usageOutputSeries')}
+          active={visible.output}
+          onClick={() => toggle('output')}
+        />
+        <LegendButton
+          color={COLOR_CACHE}
+          label={t('usageCacheSeries')}
+          active={visible.cache}
+          onClick={() => toggle('cache')}
+        />
+        <LegendButton
+          color={COLOR_REQ}
+          label={t('usageReqSeries')}
+          dashed
+          active={visible.req}
+          onClick={() => toggle('req')}
+        />
+      </div>
     </div>
   );
 }

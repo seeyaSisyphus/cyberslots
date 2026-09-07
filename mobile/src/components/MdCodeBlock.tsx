@@ -7,12 +7,10 @@ import { Children, Fragment, isValidElement, useContext, useMemo, useRef, useSta
 import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { MdFenceUnclosedContext } from './mdFence';
+import { MdFenceUnclosedContext, MdStreamingContext } from './mdFence';
 import MdMermaid from './MdMermaid';
 import { haptics } from '../services/haptics';
 
-/** 折叠后展示的行数（视觉预览行数，非阈值本身）。 */
-const PREVIEW_LINES = 4;
 
 function diffLineClass(line: string): string {
   if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) return 'md-diff-hunk';
@@ -43,10 +41,15 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
     return typeof value === 'string' ? value.replace(/\n$/, '') : '';
   }, [codeChild]);
   const lines = useMemo(() => rawText.split('\n'), [rawText]);
-  const threshold = useRemoteStore((s) => s.settings?.codeCollapseThreshold ?? 20);
-  const sourceUnclosed = useContext(MdFenceUnclosedContext);
-  // 源文本存在未闭合围栏时禁用自动折叠，避免把伪巨型代码块藏进 4 行预览
-  const canCollapse = !sourceUnclosed && threshold > 0 && lines.length > threshold;
+    const threshold = useRemoteStore((s) => s.settings?.codeCollapseThreshold ?? 20);
+    const sourceUnclosed = useContext(MdFenceUnclosedContext);
+    const streaming = useContext(MdStreamingContext);
+    // 折叠能力在首帧冻结：流式期不自动折叠，流式结束后也不补折；只有首帧
+    // 就是已完成消息时才按阈值折叠。这样不会在行数越过阈值/设置水合时高度突变。
+    const collapseAllowedRef = useRef(!streaming);
+    // 源文本存在未闭合围栏时禁用自动折叠，避免把伪巨型代码块藏进折叠预览
+    const canCollapse =
+      collapseAllowedRef.current && !sourceUnclosed && threshold > 0 && lines.length > threshold;
 
   // 空代码块没有可读内容，直接隐藏（引擎裸 ``` 工具噪音的兜底）
   if (!rawText.trim()) return null;
@@ -112,7 +115,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
       </div>
       <pre
         ref={preRef}
-        style={canCollapse && !expanded ? { maxHeight: `${PREVIEW_LINES * 1.55 * 12}px`, overflowY: 'hidden' } : undefined}
+        style={canCollapse && !expanded ? { maxHeight: `${threshold * 1.55 * 12 + 10}px`, overflowY: 'hidden' } : undefined}
       >
         {codeBody}
       </pre>
@@ -127,7 +130,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
           style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-faint)' }}
         >
           {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          {expanded ? t('codeCollapse') : t('codeMoreLines', { n: lines.length - PREVIEW_LINES })}
+          {expanded ? t('codeCollapse') : t('codeMoreLines', { n: lines.length - threshold })}
         </button>
       )}
     </div>

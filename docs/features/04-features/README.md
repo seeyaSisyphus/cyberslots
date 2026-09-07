@@ -1,4 +1,4 @@
-本章 114 个功能模块（编号至 4.121）已按模块拆分为独立文件：
+本章 115 个功能模块（编号至 4.122）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -116,4 +116,5 @@
 | 4.119 手机端文件编辑卡片 EditCard 桌面同构 · 官方品牌 Logo 识别体系 · Diff/Patch 折叠展开 · 长路径截断与折叠箭头防漂移收口 | [04-119-mobile-edit-card-parity-and-path-truncation.md](04-119-mobile-edit-card-parity-and-path-truncation.md) |
 | 4.120 手机端会话选项加号菜单纵向网格节奏与等高对齐收口（单项高度 36px 绝对等高 · px-2.5 py-2 对称内边距 · 单容器 space-y-0.5 统一 2px 间隙 · 消除 mt-1.5 pt-1 组间断层与上疏下密视觉失衡） | [04-120-mobile-session-options-grid-rhythm-polish.md](04-120-mobile-session-options-grid-rhythm-polish.md) |
 | 4.121 手机端向用户提问卡片单行贯穿排布与桌面端同构收口 · 序号徽标与长文本自适应换行 · 兜底跳过抽离与多选确认链路 · 自定义输入平滑切换 | [04-121-mobile-question-card-singleline-parity.md](04-121-mobile-question-card-singleline-parity.md) |
+| 4.122 会话级 Git Worktree 独立工作区隔离开发与安全合流全链路（v2）· 零污染独立检出 · 冲突零副作用预演与隔离区解决 · 纯 FF/CAS 原子合流 · 跨端支持 | [04-122-git-worktree-isolation-and-safe-merge.md](04-122-git-worktree-isolation-and-safe-merge.md) |
 

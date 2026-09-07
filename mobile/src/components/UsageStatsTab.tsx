@@ -12,6 +12,7 @@ import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFrom
 import type { ModelUsageRow, OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
@@ -91,6 +92,8 @@ interface ModelSortMenuProps {
 function ModelSortMenu({ open, current, anchorRect, onSelect, onClose }: ModelSortMenuProps): JSX.Element | null {
   const t = useT();
   const { mounted, leaving } = useEnterLeave(open, 160);
+
+  useBackIntercept(open, onClose, { modal: 'model-sort-menu' });
 
   useEffect(() => {
     if (!open) return;
@@ -520,12 +523,6 @@ export default function UsageStatsTab(): JSX.Element {
               </span>
             </div>
             <TrendChart result={data} lang={lang} />
-            <div className="mt-2 flex flex-wrap items-center justify-center gap-3 text-[10.5px]" style={{ color: 'var(--ink-soft)' }}>
-              <LegendDot color={COLOR_INPUT} label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'} />
-              <LegendDot color={COLOR_OUTPUT} label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'} />
-              <LegendDot color={COLOR_CACHE} label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'} />
-              <LegendDot color={COLOR_REQ} label={useI18nStore.getState().locale === 'zh' ? '请求' : 'Requests'} dashed />
-            </div>
           </div>
 
           {/* 套餐余量 */}
@@ -795,18 +792,51 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
   );
 }
 
-function LegendDot({ color, label, dashed }: { color: string; label: string; dashed?: boolean }): JSX.Element {
+type ChartSeries = 'input' | 'output' | 'cache' | 'req';
+
+function LegendButton({
+  color,
+  label,
+  dashed,
+  active,
+  onClick,
+}: {
+  color: string;
+  label: string;
+  dashed?: boolean;
+  active: boolean;
+  onClick: () => void;
+}): JSX.Element {
   return (
-    <span className="flex items-center gap-1">
+    <button
+      type="button"
+      onClick={onClick}
+      className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] transition active:scale-95 select-none cursor-pointer ${
+        active ? '' : 'line-through opacity-45'
+      }`}
+      style={{ color: active ? 'var(--ink-soft)' : 'var(--ink-faint)' }}
+    >
       {dashed ? (
         <svg width="12" height="3">
-          <line x1="0" y1="1.5" x2="12" y2="1.5" stroke={color} strokeWidth="1.5" strokeDasharray="3 2" />
+          <line
+            x1="0"
+            y1="1.5"
+            x2="12"
+            y2="1.5"
+            stroke={active ? color : 'currentColor'}
+            strokeWidth="1.5"
+            strokeDasharray="3 2"
+            className={active ? '' : 'opacity-60'}
+          />
         </svg>
       ) : (
-        <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: color }} />
+        <span
+          className={`h-1.5 w-1.5 rounded-full transition-colors ${active ? '' : 'border border-current opacity-60'}`}
+          style={{ backgroundColor: active ? color : 'transparent' }}
+        />
       )}
-      {label}
-    </span>
+      <span>{label}</span>
+    </button>
   );
 }
 
@@ -821,6 +851,16 @@ interface ChartPoint {
 function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }): JSX.Element {
   const wrapRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
+  const [visible, setVisible] = useState<Record<ChartSeries, boolean>>({
+    input: true,
+    output: true,
+    cache: true,
+    req: true,
+  });
+
+  const toggle = (s: ChartSeries): void => {
+    setVisible((prev) => ({ ...prev, [s]: !prev[s] }));
+  };
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -841,8 +881,10 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
     let mt = 0;
     let mr = 0;
     for (const b of buckets) {
-      mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens), b.outputTokens, b.cachedTokens);
-      mr = Math.max(mr, b.requests);
+      if (visible.input) mt = Math.max(mt, Math.max(0, b.inputTokens - b.cachedTokens));
+      if (visible.output) mt = Math.max(mt, b.outputTokens);
+      if (visible.cache) mt = Math.max(mt, b.cachedTokens);
+      if (visible.req) mr = Math.max(mr, b.requests);
     }
     const maxT = niceCeil(mt);
     const maxR = niceCeil(mr);
@@ -860,7 +902,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
     });
     return { maxTok: maxT, maxReq: maxR, points: pts };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, width, n]);
+  }, [buckets, width, n, visible]);
 
   const baseY = H - PAD.b;
   const first = points[0];
@@ -889,7 +931,8 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buckets, points, n, hourly]);
 
-  const empty = result.totals.requests === 0 && result.totals.questions === 0;
+  const allHidden = !visible.input && !visible.output && !visible.cache && !visible.req;
+  const empty = (result.totals.requests === 0 && result.totals.questions === 0) || allHidden;
 
   return (
     <div ref={wrapRef} className="relative w-full select-none">
@@ -914,15 +957,20 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
             const y = PAD.t + (i / 4) * (H - PAD.t - PAD.b);
             const vTok = maxTok * (1 - i / 4);
             const vReq = maxReq * (1 - i / 4);
+            const hasTok = visible.input || visible.output || visible.cache;
             return (
               <g key={i}>
                 <line x1={PAD.l} y1={y} x2={width - PAD.r} y2={y} stroke="var(--line)" strokeDasharray="3 3" opacity={0.6} />
-                <text x={PAD.l - 5} y={y + 3} textAnchor="end" fontSize={9} fill="var(--ink-faint)">
-                  {fmtAxis(vTok)}
-                </text>
-                <text x={width - PAD.r + 5} y={y + 3} textAnchor="start" fontSize={9} fill={COLOR_REQ} opacity={0.85}>
-                  {fmtAxis(vReq)}
-                </text>
+                {hasTok && (
+                  <text x={PAD.l - 5} y={y + 3} textAnchor="end" fontSize={9} fill="var(--ink-faint)">
+                    {fmtAxis(vTok)}
+                  </text>
+                )}
+                {visible.req && (
+                  <text x={width - PAD.r + 5} y={y + 3} textAnchor="start" fontSize={9} fill={COLOR_REQ} opacity={0.85}>
+                    {fmtAxis(vReq)}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -935,13 +983,13 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
 
           {!empty && (
             <>
-              <path d={areaOf(pCache)} fill="url(#mobile-usage-grad-cache)" />
-              <path d={areaOf(pIn)} fill="url(#mobile-usage-grad-in)" />
-              <path d={areaOf(pOut)} fill="url(#mobile-usage-grad-out)" />
-              <path d={pCache} fill="none" stroke={COLOR_CACHE} strokeWidth={1.8} />
-              <path d={pIn} fill="none" stroke={COLOR_INPUT} strokeWidth={1.8} />
-              <path d={pOut} fill="none" stroke={COLOR_OUTPUT} strokeWidth={1.8} />
-              <path d={pReq} fill="none" stroke={COLOR_REQ} strokeWidth={1.5} strokeDasharray="4 3" />
+              {visible.cache && <path d={areaOf(pCache)} fill="url(#mobile-usage-grad-cache)" />}
+              {visible.input && <path d={areaOf(pIn)} fill="url(#mobile-usage-grad-in)" />}
+              {visible.output && <path d={areaOf(pOut)} fill="url(#mobile-usage-grad-out)" />}
+              {visible.cache && <path d={pCache} fill="none" stroke={COLOR_CACHE} strokeWidth={1.8} />}
+              {visible.input && <path d={pIn} fill="none" stroke={COLOR_INPUT} strokeWidth={1.8} />}
+              {visible.output && <path d={pOut} fill="none" stroke={COLOR_OUTPUT} strokeWidth={1.8} />}
+              {visible.req && <path d={pReq} fill="none" stroke={COLOR_REQ} strokeWidth={1.5} strokeDasharray="4 3" />}
             </>
           )}
         </svg>
@@ -951,6 +999,34 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
           暂无数据
         </div>
       )}
+      {/* 底部交互式图例 — 点击可切换对应折线显隐 */}
+      <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10.5px]">
+        <LegendButton
+          color={COLOR_INPUT}
+          label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'}
+          active={visible.input}
+          onClick={() => toggle('input')}
+        />
+        <LegendButton
+          color={COLOR_OUTPUT}
+          label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'}
+          active={visible.output}
+          onClick={() => toggle('output')}
+        />
+        <LegendButton
+          color={COLOR_CACHE}
+          label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'}
+          active={visible.cache}
+          onClick={() => toggle('cache')}
+        />
+        <LegendButton
+          color={COLOR_REQ}
+          label={useI18nStore.getState().locale === 'zh' ? '请求' : 'Requests'}
+          dashed
+          active={visible.req}
+          onClick={() => toggle('req')}
+        />
+      </div>
     </div>
   );
 }

@@ -24,7 +24,7 @@ import { CronBuilder } from './cron/CronBuilder';
 import { describeCrons, describeOnce } from './cron/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { effortLabel, modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
-
+import { FolderBrowserModal } from './FolderBrowserModal';
 const EMPTY: CronTask = {
   id: '',
   name: '',
@@ -518,11 +518,18 @@ function TaskForm({
     if (val === '__custom__') onChange({ ...task, workspaceId: undefined, cwd: task.cwd || '' });
     else onChange({ ...task, workspaceId: val || undefined, cwd: '' });
   };
-  const pickFolder = async (): Promise<void> => {
-    const dir = await window.cyberslots.dialogPickFolder();
-    if (dir) onChange({ ...task, cwd: dir });
-  };
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
+  const settings = useChatStore((s) => s.settings);
 
+  const pickFolder = async (): Promise<void> => {
+    const mode = settings?.folderPickerMode ?? 'builtin';
+    if (mode === 'native') {
+      const dir = await window.cyberslots.dialogPickFolder();
+      if (dir) onChange({ ...task, cwd: dir });
+    } else {
+      setFolderBrowserOpen(true);
+    }
+  };
   return (
     <div className="space-y-3.5">
       <Field label={t('cronFieldName')}>
@@ -802,6 +809,13 @@ function TaskForm({
       </div>
 
       <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <FolderBrowserModal
+        open={folderBrowserOpen}
+        onClose={() => setFolderBrowserOpen(false)}
+        onPick={(folders) => {
+          if (folders[0]) onChange({ ...task, cwd: folders[0] });
+        }}
+      />
     </div>
   );
 }
@@ -835,7 +849,7 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
  */
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
-  const dragging = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;
@@ -849,21 +863,24 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
     onSelect(Math.round(ratio * steps));
   };
 
+  const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
+
   return (
     <div
       ref={trackRef}
       onPointerDown={(e) => {
-        dragging.current = true;
+        setIsDragging(true);
         (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
         pick(e.clientX);
       }}
-      onPointerMove={(e) => dragging.current && pick(e.clientX)}
-      onPointerUp={() => (dragging.current = false)}
+      onPointerMove={(e) => isDragging && pick(e.clientX)}
+      onPointerUp={() => setIsDragging(false)}
+      onPointerCancel={() => setIsDragging(false)}
       className="relative h-7 cursor-pointer touch-none select-none"
     >
       <div className="effort-track-base absolute left-0 right-0 top-1/2 h-5 -translate-y-1/2 rounded-full" />
       <div
-        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full transition-all duration-200 ease-out ${
+        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full ${animCls} ${
           maxed ? 'effort-max-fill' : 'effort-energy-fill'
         }`}
         style={{
@@ -876,14 +893,14 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
       {Array.from({ length: count }).map((_, i) => (
         <span
           key={`${count}-${i}`}
-          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${
+          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
             i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
           }`}
           style={{ left: `calc(${(i / steps)} * (100% - 20px) + 10px)` }}
         />
       ))}
       <span
-        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ease-out ${
+        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
           maxed ? 'effort-max-thumb' : ''
         }`}
         style={{ left: `calc(${safeRatio} * (100% - 20px) + 10px)` }}

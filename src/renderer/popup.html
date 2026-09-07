@@ -101,6 +101,22 @@
     #bar button.active {
       background: var(--btn-active);
     }
+    #btn-debug.has-dot {
+      position: relative;
+    }
+    #btn-debug.has-dot::after {
+      content: '';
+      position: absolute;
+      top: 5px;
+      right: 5px;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #c5493f;
+    }
+    #btn-error:not(:disabled) {
+      color: #c5493f;
+    }
 
     #bar button svg {
       width: 16px;
@@ -219,9 +235,8 @@
     <button id="btn-debug" type="button" title="Debug data">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
-        <rect x="2" y="5" width="20" height="14" rx="2" />
-        <path d="M9 15h6" />
-        <path d="M9 11h.01" />
+        <rect width="18" height="18" x="3" y="3" rx="2" />
+        <path d="M3 15h18" />
       </svg>
     </button>
     <button id="btn-error" type="button" title="Report errors to Agent">

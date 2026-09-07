@@ -6,7 +6,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
+import { CalendarDays, ChevronRight, CircleGauge, Clock } from 'lucide-react';
 import { Tip } from './Tip';
 
 
@@ -574,6 +574,8 @@ export function UsageQuickButton(): JSX.Element {
   const timer = useRef(0);
   const bigTimer = useRef(0);
   const [today, setToday] = useState<UsageStatsResult | null>(null);
+  const lastFetchTs = useRef(0);
+  const fetchingRef = useRef(false);
   const { quotas } = useProviderQuotas(open);
   // Antigravity 余量已暂隐藏：不再拉取当前活动账号额度（恢复时取消注释并加回显示条件/行）
   // const { quota: agyQuota } = useActiveAgyQuota(open);
@@ -584,17 +586,26 @@ export function UsageQuickButton(): JSX.Element {
     window.clearTimeout(bigTimer.current);
   }, []);
 
-  // 悬浮打开时拉当天聚合（kimi 已在主进程侧排除）
+  // 悬浮打开时拉当天聚合（kimi 已在主进程侧排除；带 30s 内存缓存与防重入守卫）
   useEffect(() => {
     if (!open) return;
     const now = Date.now();
+    if (today && now - lastFetchTs.current < 30_000) return;
+    if (fetchingRef.current) return;
+    fetchingRef.current = true;
     const d = new Date(now);
     d.setHours(0, 0, 0, 0);
-    void window.cyberslots
+    window.cyberslots
       .usageStats({ startTs: d.getTime(), endTs: now })
-      .then(setToday)
-      .catch(() => undefined);
-  }, [open]);
+      .then((res) => {
+        lastFetchTs.current = Date.now();
+        setToday(res);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        fetchingRef.current = false;
+      });
+  }, [open, today]);
 
   const show = (): void => {
     window.clearTimeout(timer.current);
@@ -604,16 +615,20 @@ export function UsageQuickButton(): JSX.Element {
       if (!useChatStore.getState().usageOpen && !bigTimer.current) {
         setOpen(true);
       }
-    }, 180);
+    }, 240);
   };
   const hide = (): void => {
     window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setOpen(false), 160);
+    timer.current = window.setTimeout(() => setOpen(false), 200);
   };
   const openBig = (): void => {
     window.clearTimeout(timer.current);
-    // 小窗先收起（pop-out 160ms）→ 播完再开大窗，两段动画串行不叠影：
-    // 小窗 fixed z-50 高于大窗 z-30，若同时触发，小窗收起期会浮在大窗之上。
+    // 小窗未展示时直接秒开大窗，无需等待收起动画延时
+    if (!open && !menuOpen) {
+      useChatStore.setState({ usageOpen: true });
+      return;
+    }
+    // 小窗已展示时先收起（pop-out 160ms）→ 播完再开大窗，两段动画串行不叠影
     setOpen(false);
     window.clearTimeout(bigTimer.current);
     bigTimer.current = window.setTimeout(() => {
@@ -639,8 +654,23 @@ export function UsageQuickButton(): JSX.Element {
         /* fixed 锚在侧栏左下角上方 — 小窗比按钮宽得多，absolute right-0 对齐按钮
            会向左伸出窗口左缘被裁（实测）；锚定后完整落在侧栏区域内。
            pop-in/pop-out：弹出缩放淡入、收起反向播放（useMenuAnimation 控制卸载时机）。 */
-        <div className={`fixed bottom-11 left-2 z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
-          <div className="mb-2 text-[11px] font-semibold text-ink">{t('usageTodayTitle')}</div>
+        <div
+          onMouseEnter={show}
+          onMouseLeave={hide}
+          className={`fixed bottom-11 left-2 z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
+        >
+          <button
+            onClick={openBig}
+            className="group -mx-1 -mt-1 mb-2 flex w-[calc(100%+8px)] items-center justify-between rounded-lg px-1 py-1 text-left transition hover:bg-bg-hover"
+          >
+            <span className="text-[11px] font-semibold text-ink transition group-hover:text-accent">
+              {t('usageTodayTitle')}
+            </span>
+            <span className="flex items-center gap-0.5 text-[10.5px] text-ink-faint transition group-hover:text-accent">
+              <span>{t('usageEntry')}</span>
+              <ChevronRight size={12} className="transition group-hover:translate-x-0.5" />
+            </span>
+          </button>
           <FlyRow label={t('usageTotalRequests')} value={totals ? fmtInt(totals.requests) : pending} />
           <FlyRow label={t('usageTotalTokens')} value={totals ? fmtShort(totals.totalTokens, lang) : pending} />
           <FlyRow label={`↑ ${t('usageUp')}`} value={totals ? fmtShort(totals.inputTokens, lang) : pending} />

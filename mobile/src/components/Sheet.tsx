@@ -21,6 +21,8 @@ interface SheetProps {
   children: ReactNode;
   /** 点击遮罩关闭；编辑类（含输入框）传 false。 */
   dismissable?: boolean;
+  /** 是否允许下拉手势拖拽关闭；移动端默认一律禁用（false），防止列表滚动/滑块拖动误关闭。统一靠遮罩点击、关闭按钮或系统返回关闭。 */
+  dragToDismiss?: boolean;
   /** 贴底通栏抽屉（新建对话/目录浏览）；默认悬浮卡片。 */
   dock?: boolean;
   /** 追加到卡片根元素的类（dock 变体传内部布局类）。 */
@@ -35,6 +37,7 @@ export function Sheet({
   onClose,
   children,
   dismissable = true,
+  dragToDismiss = false,
   dock = false,
   cardClassName = '',
   fullHeight = false,
@@ -52,7 +55,7 @@ export function Sheet({
   if (!mounted) return null;
 
   const onTouchStart = (e: TouchEvent<HTMLDivElement>): void => {
-    if (!dock || !dismissable || fullHeight) return;
+    if (!dock || !dismissable || !dragToDismiss || fullHeight) return;
     const t = e.touches[0];
     if (!t) return;
     startYRef.current = t.clientY;

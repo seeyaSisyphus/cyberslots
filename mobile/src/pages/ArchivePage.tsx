@@ -8,7 +8,7 @@
  *  - 卡片上可直接「还原」回会话列表或「删除」彻底清除（二次确认）。 */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ArrowUpDown, ChevronsUpDown, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, ChevronsUpDown, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -17,11 +17,12 @@ import { StatusBadge } from '../components/StatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { MobileSelect } from '../components/SelectSheet';
 import { SearchSheet } from '../components/SearchSheet';
+import { ArchiveCleanupSheet } from '../components/ArchiveCleanupSheet';
 import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
 import { useI18nStore, useT } from '../i18n';
 
-type ArchiveSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'titleDesc';
+type ArchiveSortKey = 'archivedAt' | 'archivedAtAsc' | 'updatedAt' | 'updatedAtAsc' | 'title' | 'titleDesc';
 
 const REVEAL_W = 80;
 const REVEAL_THRESHOLD = 32;
@@ -74,7 +75,7 @@ interface SessionGroup {
 function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): SessionGroup[] {
   const groups = new Map<string, SessionSummary[]>();
   for (const s of sorted) {
-    const key = s.chatMode === 'work' && s.cwd ? s.cwd : '';
+    const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
     const list = groups.get(key);
     if (list) list.push(s);
     else groups.set(key, [s]);
@@ -439,7 +440,7 @@ const ArchivedCard = memo(function ArchivedCard({
   };
 
   return (
-    <div className={`collapsible ${collapsed ? '' : 'open'}`}>
+    <div className={`collapsible session-collapsible ${collapsed ? '' : 'open'}`}>
       <div>
         <div
           ref={rootRef}
@@ -451,6 +452,8 @@ const ArchivedCard = memo(function ArchivedCard({
           onTouchEnd={onTouchEnd}
           onTouchCancel={() => { if (gesture.current.locked === 'h') closeReveal(); }}
         onClickCapture={(e) => {
+          const target = e.target as HTMLElement;
+          if (target?.closest?.('button[aria-label]')) return;
           if (Date.now() - lastSwipeAt.current < 320) {
             e.preventDefault();
             e.stopPropagation();
@@ -599,7 +602,7 @@ const ArchivedCard = memo(function ArchivedCard({
                   <Ic name="folder" size={11} />
                 </span>
                 <span className="min-w-0 truncate font-mono">
-                  {session.chatMode === 'work' && session.cwd ? baseName(session.cwd) : t('tabSessions')}
+                  {session.chatMode === 'work' && (session.worktreeSource ?? session.cwd) ? baseName(session.worktreeSource ?? session.cwd!) : t('tabSessions')}
                 </span>
               </span>
             </span>
@@ -705,6 +708,8 @@ function GroupSessionList({
 
 export default function ArchivePage(): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
+  const zh = locale === 'zh';
   const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : []));
   const refreshArchivedSessions = useRemoteStore((s) => s.refreshArchivedSessions);
@@ -712,12 +717,21 @@ export default function ArchivePage(): JSX.Element {
   const deleteArchivedSession = useRemoteStore((s) => s.deleteArchivedSession);
   const connState = useRemoteStore((s) => s.connState);
   const deviceToken = useRemoteStore((s) => s.deviceToken);
+  const showToast = useRemoteStore((s) => s.showToast);
   const [refreshing, setRefreshing] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<SessionSummary | null>(null);
 
+  // 按天清理与批量删除状态（对齐桌面端 ArchivedView 逻辑）
+  const [cleanupSheetOpen, setCleanupSheetOpen] = useState(false);
+  const [cleanupDays, setCleanupDays] = useState(30);
+  const [preview, setPreview] = useState(false);
+  const [confirmCleanupTargets, setConfirmCleanupTargets] = useState<SessionSummary[] | null>(null);
+  const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
+  const [cleaningBatch, setCleaningBatch] = useState(false);
+
   const [searchOpen, setSearchOpen] = useState(false);
-  const [sortKey, setSortKey] = useState<ArchiveSortKey>('updatedAt');
+  const [sortKey, setSortKey] = useState<ArchiveSortKey>('archivedAt');
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
   const [flatLimit, setFlatLimit] = useState(FLAT_PAGE_SIZE);
@@ -750,18 +764,91 @@ export default function ArchivePage(): JSX.Element {
 
   const sortedArchived = useMemo(() => {
     const arr = [...archivedSessions];
-    if (sortKey === 'title') arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
-    else if (sortKey === 'titleDesc') arr.sort((a, b) => b.title.localeCompare(a.title, 'zh') || b.updatedAt - a.updatedAt);
-    else arr.sort((a, b) => (sortKey === 'updatedAtAsc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt));
+    if (sortKey === 'archivedAt') {
+      arr.sort((a, b) => (b.archivedAt ?? b.updatedAt) - (a.archivedAt ?? a.updatedAt));
+    } else if (sortKey === 'archivedAtAsc') {
+      arr.sort((a, b) => (a.archivedAt ?? a.updatedAt) - (b.archivedAt ?? b.updatedAt));
+    } else if (sortKey === 'title') {
+      arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
+    } else if (sortKey === 'titleDesc') {
+      arr.sort((a, b) => b.title.localeCompare(a.title, 'zh') || b.updatedAt - a.updatedAt);
+    } else {
+      arr.sort((a, b) => (sortKey === 'updatedAtAsc' ? a.updatedAt - b.updatedAt : b.updatedAt - a.updatedAt));
+    }
     return arr;
   }, [archivedSessions, sortKey]);
+
+  // 动态计算截止时间戳与匹配项
+  const cutoff = useMemo(() => Date.now() - cleanupDays * 86_400_000, [cleanupDays]);
+  const cleanupMatches = useMemo(
+    () => sortedArchived.filter((s) => s.updatedAt < cutoff),
+    [sortedArchived, cutoff],
+  );
+  const matchCount = cleanupMatches.length;
+
+  // 预览模式：仅展示将被清理的这批会话；正常模式：展示全量归档
+  const activeSessions = useMemo(
+    () => (preview ? cleanupMatches : sortedArchived),
+    [preview, cleanupMatches, sortedArchived],
+  );
+
   const groups = useMemo(() => {
-    return groupByProject ? groupSessions(sortedArchived, sortKey) : [];
-  }, [sortedArchived, sortKey, groupByProject]);
+    return groupByProject ? groupSessions(activeSessions, sortKey) : [];
+  }, [activeSessions, sortKey, groupByProject]);
 
   const displayedFlat = useMemo(() => {
-    return sortedArchived.slice(0, flatLimit);
-  }, [sortedArchived, flatLimit]);
+    return activeSessions.slice(0, flatLimit);
+  }, [activeSessions, flatLimit]);
+
+  // 批量删除执行：逐条删除并在完成后弹出结果提示
+  const handleBatchDelete = async (targets: SessionSummary[]): Promise<void> => {
+    if (targets.length === 0 || cleaningBatch) return;
+    setConfirmCleanupTargets(null);
+    setPreview(false);
+    setCleaningBatch(true);
+    haptics.impact('heavy');
+
+    const ids = targets.map((s) => s.id);
+    let deleted = 0;
+    let failed = 0;
+
+    for (const id of ids) {
+      const ok = await deleteArchivedSession(id);
+      if (ok) deleted += 1;
+      else failed += 1;
+    }
+
+    setCleaningBatch(false);
+
+    if (failed === 0) {
+      showToast(t('archivedCleanupDoneToast', { n: deleted }));
+    } else {
+      showToast(t('archivedCleanupFailedPartial', { deleted, failed }));
+      void refreshArchivedSessions();
+    }
+  };
+
+  // 一键清空全部已归档会话
+  const handleClearAll = async (): Promise<void> => {
+    if (archivedSessions.length === 0 || cleaningBatch) return;
+    setConfirmClearAllOpen(false);
+    setPreview(false);
+    setCleaningBatch(true);
+    haptics.impact('heavy');
+
+    const ids = archivedSessions.map((s) => s.id);
+    let deleted = 0;
+    for (const id of ids) {
+      const ok = await deleteArchivedSession(id);
+      if (ok) deleted += 1;
+    }
+
+    setCleaningBatch(false);
+
+    if (deleted > 0) {
+      showToast(t('archivedClearAllDoneToast'));
+    }
+  };
   const allGroupKeys = useMemo(() => groups.map((g) => g.key), [groups]);
   const allCollapsed = allGroupKeys.length > 0 && allGroupKeys.every((k) => !!collapsedGroups[k]);
 
@@ -816,10 +903,10 @@ export default function ArchivePage(): JSX.Element {
   const handleDelete = async (): Promise<void> => {
     const target = confirmTarget;
     if (!target || busyId) return;
+    setConfirmTarget(null);
     setBusyId(target.id);
-    const ok = await deleteArchivedSession(target.id);
+    await deleteArchivedSession(target.id);
     setBusyId(null);
-    if (ok) setConfirmTarget(null);
   };
 
   return (
@@ -955,8 +1042,35 @@ export default function ArchivePage(): JSX.Element {
           )}
         </div>
 
-        {/* 右侧：搜索 + 排序（34px 舒适触控圆钮） */}
-        <div className="flex items-center gap-2.5">
+        {/* 右侧：清理 + 搜索 + 排序（34px 舒适触控圆钮） */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              haptics.impact('light');
+              setCleanupSheetOpen(true);
+            }}
+            aria-label={t('archivedCleanup')}
+            title={t('archivedCleanup')}
+            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90"
+            style={
+              preview || cleanupSheetOpen
+                ? {
+                    background: 'var(--accent-soft)',
+                    color: 'var(--accent)',
+                    border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
+                    boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 15%, transparent)',
+                  }
+                : {
+                    background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+                    color: 'var(--ink-soft)',
+                    border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+                  }
+            }
+          >
+            <CalendarX2 size={16} className="shrink-0" />
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -979,6 +1093,8 @@ export default function ArchivePage(): JSX.Element {
             title={t('sortAndView')}
             value={sortKey}
             options={[
+              { value: 'archivedAt', label: t('sortArchivedRecent') },
+              { value: 'archivedAtAsc', label: t('sortArchivedOldest') },
               { value: 'updatedAt', label: t('sortRecent') },
               { value: 'updatedAtAsc', label: t('sortOldest') },
               { value: 'title', label: t('sortTitle') },
@@ -986,7 +1102,7 @@ export default function ArchivePage(): JSX.Element {
             ]}
             onChange={setSortKey}
             renderTrigger={(selected, openSheet) => {
-              const isDefaultSort = sortKey === 'updatedAt';
+              const isDefaultSort = sortKey === 'archivedAt';
               return (
                 <button
                   type="button"
@@ -1041,11 +1157,73 @@ export default function ArchivePage(): JSX.Element {
         }}
         className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-6"
       >
+        {/* 预览清理模式黄色高光横幅 */}
+        {preview && (
+          <div className="rounded-2xl border border-warn/30 bg-warn/10 p-3 shadow-xs">
+            <div className="flex items-center justify-between">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-warn/20 text-warn">
+                  <CalendarX2 size={13} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[12px] font-semibold text-warn">
+                    {t('archivedCleanupPreviewTitle', { n: matchCount })}
+                  </div>
+                  <div className="text-[10px] text-ink-faint">
+                    {t('archivedCleanupCutoff', {
+                      cutoff: new Date(cutoff).toLocaleDateString(zh ? 'zh-CN' : 'en-US', {
+                        year: 'numeric',
+                        month: 'numeric',
+                        day: 'numeric',
+                      }),
+                    })}
+                  </div>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5 pl-2">
+                {matchCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.impact('medium');
+                      setConfirmCleanupTargets(cleanupMatches);
+                    }}
+                    className="rounded-full bg-err px-3 py-1 text-[11px] font-semibold text-white shadow-xs transition active:scale-95"
+                  >
+                    {t('archivedDelete')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    setPreview(false);
+                  }}
+                  className="rounded-full border border-line bg-bg px-2.5 py-1 text-[11px] text-ink-soft transition active:scale-95"
+                >
+                  {t('archivedCleanupPreviewExit')}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {!archivedLoaded ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={32} />
             <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
+          </div>
+        ) : preview && cleanupMatches.length === 0 ? (
+          <div className="flex h-full flex-col items-center justify-center gap-2 py-16 text-ink-faint">
+            <CalendarX2 size={32} className="opacity-40 text-warn" />
+            <span className="text-[13px]">{t('archivedCleanupPreviewEmpty', { n: cleanupDays })}</span>
+            <button
+              type="button"
+              onClick={() => setPreview(false)}
+              className="mt-2 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft active:scale-95"
+            >
+              {t('archivedCleanupPreviewExit')}
+            </button>
           </div>
         ) : sortedArchived.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 py-16" style={{ color: 'var(--ink-faint)' }}>
@@ -1161,6 +1339,42 @@ export default function ArchivePage(): JSX.Element {
         onClose={() => {
           if (busyId !== confirmTarget?.id) setConfirmTarget(null);
         }}
+      />
+
+      {/* 按天批量清理抽屉 */}
+      <ArchiveCleanupSheet
+        open={cleanupSheetOpen}
+        onClose={() => setCleanupSheetOpen(false)}
+        sessions={sortedArchived}
+        days={cleanupDays}
+        onDaysChange={(d) => setCleanupDays(d)}
+        onPreview={() => setPreview(true)}
+        onRunCleanup={() => setConfirmCleanupTargets(cleanupMatches)}
+        onClearAll={() => setConfirmClearAllOpen(true)}
+      />
+
+      {/* 按天批量清理二次确认弹窗 */}
+      <ConfirmDialog
+        open={confirmCleanupTargets !== null}
+        title={t('archivedCleanupConfirmTitle', { n: confirmCleanupTargets?.length ?? 0 })}
+        message={t('archivedCleanupConfirmBody')}
+        confirmLabel={t('archivedDelete')}
+        danger
+        onConfirm={() => {
+          if (confirmCleanupTargets) void handleBatchDelete(confirmCleanupTargets);
+        }}
+        onClose={() => setConfirmCleanupTargets(null)}
+      />
+
+      {/* 清空全部已归档会话二次确认弹窗 */}
+      <ConfirmDialog
+        open={confirmClearAllOpen}
+        title={t('archivedClearAllConfirmTitle')}
+        message={t('archivedClearAllConfirmBody', { n: archivedSessions.length })}
+        confirmLabel={t('archivedClearAll')}
+        danger
+        onConfirm={() => void handleClearAll()}
+        onClose={() => setConfirmClearAllOpen(false)}
       />
     </div>
   );

@@ -5,8 +5,7 @@
  * 未闭合围栏的半截语法）回退为普通源码展示。图表就绪后支持导出
  * PNG（2x 光栅化）与 SVG 矢量文件。
  */
-
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
@@ -38,6 +37,22 @@ function loadMermaid(): Promise<MermaidApi> {
 
 function themeForMode(mode: 'light' | 'dark'): MermaidTheme {
   return mode === 'dark' ? 'dark' : 'default';
+}
+
+/** 模型生成的 mermaid 常见把英文括号直接写进未加引号的方括号节点文本
+ *  （如 A[主目录文件变动 (Working Copy)]），mermaid v11 会把 "(" 当作
+ *  形状语法导致解析失败；未加引号的 subgraph 标题里若带冒号/括号也会失败。
+ *  这里在原始语法解析失败后做保守补引号，再重试一次。 */
+function normalizeMermaidSource(code: string): string {
+  const squareLabelsQuoted = code.replace(/\b([A-Za-z_][\w-]*)\[([^\]\n"]*[()][^\]\n]*)\]/g, (_m, id, label) => {
+    const escaped = label.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `${id}["${escaped}"]`;
+  });
+  return squareLabelsQuoted.replace(/^([ \t]*)subgraph[ \t]+([^\n\[]+?)[ \t]*$/gm, (line, indent, title) => {
+    const text = title.trim();
+    if (/^".*"$/.test(text) || !/[:()]/.test(text)) return line;
+    return `${indent}subgraph "${text}"`;
+  });
 }
 
 /** 失败渲染可能在 body 残留临时节点（id 与 d 前缀错误容器），兜底清扫。 */
@@ -78,6 +93,9 @@ function download(blob: Blob, filename: string): void {
 }
 
 export default function MdMermaid({ code }: { code: string }): JSX.Element {
+  const rootRef = useRef<HTMLDivElement>(null);
+  /** 异步 SVG 渲染前后用于补偿父滚动位置的尺寸快照。 */
+  const shiftRef = useRef<{ height: number; top: number; wasAtBottom: boolean } | null>(null);
   const t = useT();
   const mode = useThemeStore((s) => s.effectiveTheme);
   const [svg, setSvg] = useState<string | null>(null);
@@ -86,6 +104,16 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
 
   useEffect(() => {
     let cancelled = false;
+    const captureShift = (): void => {
+      const root = rootRef.current;
+      const scroller = root?.closest<HTMLElement>('.session-scroll');
+      if (!root || !scroller) return;
+      shiftRef.current = {
+        height: root.offsetHeight,
+        top: root.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop,
+        wasAtBottom: scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80,
+      };
+    };
     setSvg(null);
     setFailed(false);
     void (async () => {
@@ -94,11 +122,24 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
         const mermaid = await loadMermaid();
         // initialize 可重复调用：换肤时以新主题重初始化，render 按当前配置出图
         mermaid.initialize({ ...MERMAID_BASE_CONFIG, theme: themeForMode(mode) });
-        await mermaid.parse(code);
-        const { svg: out } = await mermaid.render(id, code);
-        if (!cancelled) setSvg(out);
+        let source = code;
+        try {
+          await mermaid.parse(source);
+        } catch {
+          // 原图解析失败时，先尝试修复「方括号节点文本含未引号英文括号」的常见模型写法
+          source = normalizeMermaidSource(code);
+          await mermaid.parse(source);
+        }
+        const { svg: out } = await mermaid.render(id, source);
+        if (!cancelled) {
+          captureShift();
+          setSvg(out);
+        }
       } catch {
-        if (!cancelled) setFailed(true);
+        if (!cancelled) {
+          captureShift();
+          setFailed(true);
+        }
       } finally {
         sweepTempNodes(id);
       }
@@ -107,6 +148,21 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
       cancelled = true;
     };
   }, [code, mode]);
+
+  useLayoutEffect(() => {
+    const shift = shiftRef.current;
+    shiftRef.current = null;
+    if (!shift || shift.wasAtBottom) return;
+    const root = rootRef.current;
+    const scroller = root?.closest<HTMLElement>('.session-scroll');
+    if (!root || !scroller) return;
+    const delta = root.offsetHeight - shift.height;
+    if (delta <= 0) return;
+    // 图表在视口上方长高时，把 scroller 向下补同样高度，保持当前可见内容不动。
+    const topAfter = root.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+    const growthAbove = Math.max(0, Math.min(delta, scroller.scrollTop - topAfter));
+    if (growthAbove > 0) scroller.scrollTop += growthAbove;
+  }, [svg, failed]);
 
   const exportName = useMemo(() => deriveExportName(code), [code]);
 
@@ -164,7 +220,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
     'flex shrink-0 items-center rounded-md p-1 transition active:scale-95';
 
   return (
-    <div className="md-code-block">
+      <div className="md-code-block" ref={rootRef}>
       <div
         className="flex items-center gap-2 rounded-t-lg border border-b-0 px-3 py-1"
         style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}

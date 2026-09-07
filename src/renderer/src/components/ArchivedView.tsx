@@ -34,6 +34,7 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
@@ -48,7 +49,7 @@ const SEARCH_LIMIT = 200;
 let searchNonce = 0;
 
 type ArchiveSearchMode = 'all' | 'titles' | 'messages';
-type ArchiveSortMode = 'updated-desc' | 'updated-asc' | 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
+type ArchiveSortMode = 'archived-desc' | 'archived-asc' | 'updated-desc' | 'updated-asc' | 'created-desc' | 'created-asc' | 'title-asc' | 'title-desc';
 
 /** 单个归档会话在当前搜索词下的聚合命中（与 GlobalSearchDialog 同构）。 */
 interface SessionSearchResult {
@@ -66,8 +67,8 @@ export default function ArchivedView(): JSX.Element | null {
   // 会把 useSyncExternalStore 送进无限重渲染。
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const archived = useMemo(() => sessions.filter((s) => s.archived), [sessions]);
-  // 排序：默认与侧栏一致（最近更新在前），支持创建时间与标题正倒序。
-  const [sortMode, setSortMode] = useState<ArchiveSortMode>('updated-desc');
+  // 排序：默认按归档时间（最近归档在前），支持更新时间/创建时间与标题正倒序。
+  const [sortMode, setSortMode] = useState<ArchiveSortMode>('archived-desc');
   const sortedArchived = useMemo(() => sortArchived(archived, sortMode), [archived, sortMode]);
   // 全文搜索：与 GlobalSearchDialog 相同，请求主进程 sessionSearch 后按
   // archived sessionIds 过滤。标题与内容均命中同一会话时按会话聚合展示。
@@ -241,12 +242,19 @@ export default function ArchivedView(): JSX.Element | null {
     setConfirmOpen(true);
   };
 
-  /** 一键清空全部已归档 —— 取全量快照重过滤，逐条走 store 删除（与逐行删同路径）。 */
+  /** 一键清空全部已归档 —— 取全量快照重过滤，逐条走 store 删除（与逐行删同路径）。
+   *  单项失败不阻断其余（脏 worktree 会话会由 deleteSession 兜底弹确认框）。 */
   const clearAll = async (): Promise<void> => {
     setClearingAll(true);
     try {
       const list = useChatStore.getState().sessions.filter((s) => s.archived);
-      for (const s of list) await useChatStore.getState().deleteSession(s.id);
+      for (const s of list) {
+        try {
+          await useChatStore.getState().deleteSession(s.id);
+        } catch {
+          // deleteSession 内部已落 rlog；继续删除剩余项。
+        }
+      }
     } finally {
       setClearingAll(false);
     }
@@ -433,6 +441,8 @@ export default function ArchivedView(): JSX.Element | null {
                       className="h-[26px] shrink-0 appearance-none cursor-pointer rounded-lg border border-line bg-bg-input pl-2 pr-6 text-[11.5px] text-ink-soft outline-none transition hover:border-line/80 hover:text-ink focus:border-accent"
                       aria-label={t('archivedSort')}
                     >
+                      <option value="archived-desc">{t('archivedSortRecent')}</option>
+                      <option value="archived-asc">{t('archivedSortOldest')}</option>
                       <option value="updated-desc">{t('archivedSortUpdatedDesc')}</option>
                       <option value="updated-asc">{t('archivedSortUpdatedAsc')}</option>
                       <option value="created-desc">{t('archivedSortCreatedDesc')}</option>
@@ -594,13 +604,17 @@ export default function ArchivedView(): JSX.Element | null {
                       onOpenHit={openHit}
                       collect={() => {
                         // 谓词与 groupArchived 的项目分组规则一致：无 workspaceId
-                        // 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员。
+                        // 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员；
+                        // 分组键经 sessionProjectKey + pathKey（worktree 归源仓库组）。
                         const wsIds = new Set((useChatStore.getState().settings?.workspaces ?? []).map((w) => w.id));
                         return useChatStore
                           .getState()
                           .sessions.filter(
                             (s) =>
-                              s.archived && s.chatMode === 'work' && s.cwd === cwd && (!s.workspaceId || !wsIds.has(s.workspaceId)),
+                              s.archived &&
+                              s.chatMode === 'work' &&
+                              pathKey(sessionProjectKey(s)) === pathKey(cwd) &&
+                              (!s.workspaceId || !wsIds.has(s.workspaceId)),
                           );
                       }}
                       collapsed={!!collapsedGroups[cwd]}
@@ -707,12 +721,14 @@ export default function ArchivedView(): JSX.Element | null {
 // ------------------------------------------------------------- sorting
 
 function sortArchived(list: SessionMeta[], mode: ArchiveSortMode): SessionMeta[] {
-  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'created' : 'updated';
+  const base = mode.startsWith('title') ? 'title' : mode.startsWith('created') ? 'created' : mode.startsWith('archived') ? 'archived' : 'updated';
   const ascending = mode.endsWith('-asc');
   return [...list].sort((a, b) => {
     let diff = 0;
     if (base === 'title') {
       diff = a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' });
+    } else if (base === 'archived') {
+      diff = (a.archivedAt ?? a.updatedAt) - (b.archivedAt ?? b.updatedAt);
     } else {
       diff = (base === 'created' ? a.createdAt : a.updatedAt) - (base === 'created' ? b.createdAt : b.updatedAt);
     }
@@ -728,20 +744,25 @@ interface ArchivedGroups {
 }
 
 /** 分组谓词与侧栏 groupSessions 同源：有效 workspaceId → workspace 组（按
- *  设置里的工作区顺序）；其余 chatMode=work → 按 cwd 归 project 组（组顺序
- *  跟随入参排序，入参已按用户选择的排序条件排好）；剩下的纯聊天进 chats 组。
+ *  设置里的工作区顺序）；其余 chatMode=work → 按项目分组键归 project 组
+ *  （worktree 会话 = 源仓库主工作区根，pathKey 归一化表示差；组顺序跟随
+ *  入参排序，入参已按用户选择的排序条件排好）；剩下的纯聊天进 chats 组。
  *  空组不渲染。 */
 function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): ArchivedGroups {
   const wsIds = new Set(workspaces.map((w) => w.id));
   const chats: SessionMeta[] = [];
   const byWs = new Map<string, SessionMeta[]>();
-  const byCwd = new Map<string, SessionMeta[]>();
+  const byCwd = new Map<string, { raw: string; list: SessionMeta[] }>();
 
   for (const s of archived) {
     if (s.workspaceId && wsIds.has(s.workspaceId)) {
       byWs.set(s.workspaceId, [...(byWs.get(s.workspaceId) ?? []), s]);
     } else if (s.chatMode === 'work') {
-      byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
+      const raw = sessionProjectKey(s);
+      const k = pathKey(raw);
+      const slot = byCwd.get(k) ?? { raw, list: [] };
+      slot.list.push(s);
+      byCwd.set(k, slot);
     } else {
       chats.push(s);
     }
@@ -753,9 +774,9 @@ function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): Ar
       .filter((g) => g.sessions.length > 0),
     // 项目组顺序跟随入参排序：Map 按首个插入顺序，即组内排在第一的会话所
     // 在的 cwd；默认 updatedAt 降序时与旧的「组内最新活跃」排序完全一致。
-    projects: [...byCwd.entries()].map(([cwd, list]) => ({
-      cwd,
-      name: cwd.split(/[\/]/).pop() ?? cwd,
+    projects: [...byCwd.values()].map(({ raw, list }) => ({
+      cwd: raw,
+      name: raw.split(/[\\/]/).pop() ?? raw,
       sessions: list,
     })),
     chats,
@@ -807,7 +828,14 @@ function GroupBlock({
   const clearGroup = async (): Promise<void> => {
     setClearing(true);
     try {
-      for (const s of collect()) await useChatStore.getState().deleteSession(s.id);
+      // 单项失败不阻断其余（脏 worktree 会话会由 deleteSession 兜底弹确认框）。
+      for (const s of collect()) {
+        try {
+          await useChatStore.getState().deleteSession(s.id);
+        } catch {
+          // deleteSession 内部已落 rlog；继续删除剩余项。
+        }
+      }
     } finally {
       setClearing(false);
     }
@@ -877,7 +905,6 @@ function ArchivedRow({
   const t = useT();
   const selectSession = useChatStore((s) => s.selectSession);
   const archiveSession = useChatStore((s) => s.archiveSession);
-  const deleteSession = useChatStore((s) => s.deleteSession);
   const [deleting, setDeleting] = useState(false);
 
   const openSession = (): void => {
@@ -929,7 +956,13 @@ function ArchivedRow({
             busy={deleting}
             onConfirm={() => {
               setDeleting(true);
-              void deleteSession(meta.id).finally(() => setDeleting(false));
+              // worktree 会话先走删除预检（脏工作区/分支有提交 → 弹确认框）；
+              // 预检期间 busy 保持 BrandSpinner。
+              void useChatStore
+                .getState()
+                .requestDeleteSession(meta.id)
+                .catch(() => undefined) // deleteSession 内已落 rlog
+                .finally(() => setDeleting(false));
             }}
           />
         </div>

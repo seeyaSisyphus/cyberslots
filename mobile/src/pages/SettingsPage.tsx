@@ -80,7 +80,8 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
                 secretId: patch.stt.tencentAsr?.secretId ?? prev.stt?.tencentAsr?.secretId ?? '',
                 hasSecretKey: patch.stt.tencentAsr?.secretKey ? true : (prev.stt?.tencentAsr?.hasSecretKey ?? false),
                 appId: patch.stt.tencentAsr?.appId ?? prev.stt?.tencentAsr?.appId ?? '',
-                engineModelType: patch.stt.tencentAsr?.engineModelType ?? prev.stt?.tencentAsr?.engineModelType ?? '16k_zh',
+                engineModelType: patch.stt.tencentAsr?.engineModelType ?? prev.stt?.tencentAsr?.engineModelType ?? '16k_zh_large',
+                hotwordId: patch.stt.tencentAsr?.hotwordId ?? prev.stt?.tencentAsr?.hotwordId,
               },
             }
           : {}),
@@ -775,6 +776,27 @@ export default function SettingsPage(): JSX.Element {
                         className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] text-ink outline-none transition focus:ring-1 focus:ring-accent"
                       />
                     </div>
+
+                    <div className="flex items-center justify-between gap-3 px-4 py-3">
+                      <span className="text-[12.5px] font-medium text-ink">{t('sttTencentHotwordId')}</span>
+                      <input
+                        type="text"
+                        value={settings.stt.tencentAsr?.hotwordId ?? ''}
+                        onChange={(e) =>
+                          commit({
+                            stt: {
+                              ...settings.stt,
+                              tencentAsr: {
+                                ...settings.stt?.tencentAsr,
+                                hotwordId: e.target.value.trim() || undefined,
+                              },
+                            },
+                          })
+                        }
+                        placeholder="选填"
+                        className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
+                      />
+                    </div>
                   </>
                 )}
               </SettingGroup>
@@ -852,6 +874,19 @@ export default function SettingsPage(): JSX.Element {
                 <div className="mt-2 px-1 text-[11.5px] leading-relaxed text-ink-faint">{t('relaySwitchHint')}</div>
               </Section>
             )}
+
+              <Section title={t('fullLoadRttTitle')}>
+                <SettingGroup>
+                  <SettingRow label={t('fullLoadRttLabel')} hint={t('fullLoadRttHint')}>
+                    <NumberField
+                      value={settings.fullLoadRttMs ?? 200}
+                      min={50}
+                      max={2000}
+                      onCommit={(next) => commit({ fullLoadRttMs: next })}
+                    />
+                  </SettingRow>
+                </SettingGroup>
+              </Section>
 
             <div className="mt-4 rounded-2xl bg-bg-panel/75 p-3.5 text-[11.5px] leading-relaxed text-ink-faint">
               {t('transferCodeHint')}
