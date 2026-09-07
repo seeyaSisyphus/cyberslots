@@ -7,7 +7,7 @@
  * 产物正文的全屏查看统一交给 RacePage 的 RaceArtifactSheet（onViewArtifact）。
  */
 
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Maximize2, PenLine } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
@@ -18,7 +18,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import MdPre from './MdCodeBlock';
 import { MdFenceScope } from './mdFence';
-import type { RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
 
 /** 稳定 pre 渲染器：轮询刷新时避免 <pre> 重建丢代码块滚动位置（同 ApprovalCard）。 */
 function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
@@ -40,13 +40,40 @@ const RACER_LETTERS = [
   { role: 'racerC', letter: 'C' },
 ] as const;
 
-function WaitingCard({ text }: { text: string }): JSX.Element {
+/** 取 preJudge 最新一条正文/思考内容：与桌面 JudgePanel.AdoptStep 同口径。 */
+function latestPreJudgeText(messages: RemoteMessage[]): string {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.kind === 'text' && m.text.trim()) return m.text;
+    if (m.kind === 'thinking' && m.text.trim()) return m.text;
+  }
+  return '';
+}
+
+function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX.Element {
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [preview]);
   return (
     <div
-      className="mb-3 flex items-center justify-center gap-2 rounded-2xl px-3 py-3 text-[12.5px]"
+      className="mb-3 flex flex-col items-center gap-2 rounded-2xl px-3 py-3 text-[12.5px]"
       style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
     >
-      <BrandSpinner size={14} /> {text}
+      <div className="flex items-center justify-center gap-2">
+        <BrandSpinner size={14} /> {text}
+      </div>
+      {preview && (
+        <div
+          ref={scrollRef}
+          className="w-full overflow-y-auto font-mono text-[11px] leading-[16px]"
+          style={{ maxHeight: 48, color: 'var(--ink-faint)' }}
+        >
+          <p className="whitespace-pre-wrap break-all">{preview}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -67,6 +94,8 @@ export default function RaceDecisionCard({
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const showToast = useRemoteStore((s) => s.showToast);
   const planText = useRemoteStore((s) => s.raceArtifacts[`${race.id}:finalPlan`]);
+  const raceMessages = useRemoteStore((s) => s.raceMessages);
+  const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
 
   const [strategy, setStrategy] = useState<RemoteRaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
@@ -80,6 +109,17 @@ export default function RaceDecisionCard({
   useEffect(() => {
     if (preJudgeStrategy && !strategy) setStrategy(preJudgeStrategy);
   }, [preJudgeStrategy, strategy]);
+
+  // AI 初审评审中：2s 拉取 preJudge 消息尾巴，播放一行正在输出的正文/思考。
+  // 会话尚未创建或旧桌面不支持 preJudge 消息时，降级用投影里的 activity 摘要。
+  const preJudgeMessages = raceMessages[`${race.id}:preJudge`] ?? [];
+  const preJudgePreview = useMemo(() => latestPreJudgeText(preJudgeMessages), [preJudgeMessages]);
+  useEffect(() => {
+    if (!race.preJudgeReviewing) return;
+    void loadRaceMessages(race.id, 'preJudge');
+    const timer = window.setInterval(() => void loadRaceMessages(race.id, 'preJudge'), 2000);
+    return () => window.clearInterval(timer);
+  }, [race.id, race.preJudgeReviewing, loadRaceMessages]);
 
   // 定稿评审卡：按版本拉取/重拉最终方案正文。
   useEffect(() => {
@@ -99,7 +139,10 @@ export default function RaceDecisionCard({
   }, [judgeStatus, race.interrupted]);
 
   if (race.stage !== 'judging' || race.interrupted) return null;
-  if (race.preJudgeReviewing) return <WaitingCard text={t('racePreJudgeReviewing')} />;
+  if (race.preJudgeReviewing) {
+    const preview = preJudgePreview || race.roleViews.preJudge?.activity;
+    return <WaitingCard text={t('racePreJudgeReviewing')} preview={preview} />;
+  }
 
   // ④a 采纳决策
   if (race.awaitingDecision) {

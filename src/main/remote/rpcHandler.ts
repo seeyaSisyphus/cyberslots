@@ -882,7 +882,9 @@ export class RpcHandler {
   private raceMessages(params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
     const { group } = this.requireRace(params.raceId);
     const role = params.role;
-    if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) {
+    // preJudge 是编排器内部临时角色，不在 RACE_ROLES 配置遍历里，但手机端
+    // AI 初审直播 lane 需要单独拉取它的消息。
+    if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
       throw new RemoteError(-32602, 'invalid_params: role');
     }
     const sessionId = group.sessions[role as RaceRole];
