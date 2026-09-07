@@ -67,4 +67,5 @@
 - **Tooltip 智能截断溢出检测（`onlyOverflow`）**：基础组件 `Tip.tsx` 扩展 `onlyOverflow?: boolean` 属性与 `isElementOverflowing`（`scrollWidth > clientWidth + 1`）动态检测机制；Headers 请求头/响应头、URL、Console 日志、Storage 键值等文本行仅在真实产生截断省略号时才触发悬停浮层，未截断短文本静默展示，消除冗余遮挡。
 - **双态工具条图标 Chrome 同款化与黄金动线重构**：
   - **图标 100% 同款收口**：DevTools 彻底废弃小虫子（Bug），双端统一为 Chrome 官方代码窗口图标（`<rect>` 窗口 + `< >` 代码）；调试抽屉双端统一为标准 `PanelBottom` 底栏抽屉图标（有网络错误时均亮起右上角红点 `has-dot`）；报错给 Agent 彻底废弃文件感叹号（FileWarning），统一为 Chrome 控制台同款三角警示牌（`TriangleAlert`，有错标红、无错置灰）；批注统一为斜笔 `PenLine`；弹出独立窗使用行业标准 `ExternalLink`（废除容易误解的画中画图标），回嵌主窗使用 `PanelRight`（对应 Chrome DevTools 的 `Undock` ↔ `Dock to right`）。
-  - **动线逻辑重组**：从左往右严格遵循【页面内容交互（批注）】→【开发者调试诊断（DevTools / 停靠位置 / 调试抽屉 / 错误报告）】→【窗口与布局控制（置顶 / 放大 / 弹出或回嵌 / 更多）】三大功能区，两端功能相对位置与视觉符号完全同构。[→ 返回总览](../index.md)
+  - **动线逻辑重组**：从左往右严格遵循【页面内容交互（批注）】→【开发者调试诊断（DevTools / 停靠位置 / 调试抽屉 / 错误报告）】→【窗口与布局控制（置顶 / 放大 / 弹出或回嵌 / 更多）】三大功能区，两端功能相对位置与视觉符号完全同构。
+- **弹出窗口品牌图标挂载（消除 Electron 默认蓝色原子图标）**：此前 `WebBrowserService.ts` 创建独立弹出的 `BrowserWindow` 时未声明 `icon`，导致 Windows 任务栏缩略图预览与 Alt+Tab 列表回退为 Electron 官方蓝色原子图标。收口为将 `appIconPath()` 提至 `src/main/windowTheme.ts` 共享单源，弹出窗口创建时显式注入 `icon: appIconPath()` 并在建窗后显式调用 `popup.setIcon(appIconPath())`，彻底对齐 CyberSlots 品牌图标。[→ 返回总览](../index.md)
