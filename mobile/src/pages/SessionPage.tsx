@@ -2165,6 +2165,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           .catch(() => undefined);
         void refreshSessions();
       } else {
+        // 输入框草稿（正文/图片）随切换引擎带到新会话：fork 分支复制一份到
+        // 新会话 id，原会话草稿保留（切回原会话仍可继续编辑）；原地换引擎
+        // 时 id 不变，无需复制。图片草稿为纯内存，复制引用即可。
+        const snap = useRemoteStore.getState();
+        const carriedText = snap.drafts[sessionId];
+        const carriedImages = snap.draftImages[sessionId];
+        if (carriedText !== undefined) snap.setDraft(r.newSessionId, carriedText);
+        if (carriedImages !== undefined && carriedImages.length > 0) {
+          snap.setDraftImages(r.newSessionId, carriedImages);
+        }
         showToast(isZh ? '已创建新会话' : 'New session created');
         // 切换引擎生成新会话时以 replaceState 覆盖当前主会话历史，
         // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
