@@ -129,13 +129,12 @@ const OFF = { x: 0, y: 0, width: 0, height: 0 };
 const STREAM_BODY_MAX = 2 * 1024 * 1024;
 /** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
 const DEBUGGER_BOUND = new WeakSet<Electron.Debugger>();
-/** 弹出窗自绘工具条（chrome bar）高度（DIP）：view 铺在 chrome 以下区域。 */
-const POPUP_CHROME_H = 36;
-/** 弹出窗页签条高度（DIP）：位于工具条下方，避开 titleBarOverlay 窗口控制钮区。 */
-const POPUP_TABSTRIP_H = 32;
-/** chrome 总高 = 工具条 + 页签条：popup 内 view 铺在这条线以下。
- *  titleBarOverlay 仍只按 POPUP_CHROME_H —— 原生窗口控制钮区停在顶部 36px。 */
-const POPUP_CHROME_TOTAL_H = POPUP_CHROME_H + POPUP_TABSTRIP_H;
+/** 弹出窗页签条（tab strip）高度（DIP）：位于最顶层，右侧避让 titleBarOverlay 控制钮区。 */
+const POPUP_TABSTRIP_H = 36;
+/** 弹出窗自绘工具条（chrome toolbar）高度（DIP）：位于页签条下方，包含前进后退刷新与胶囊地址栏。 */
+const POPUP_TOOLBAR_H = 38;
+/** chrome 总高 = 页签条 + 工具条：popup 内 WebContentsView 铺在这条线以下。 */
+const POPUP_CHROME_TOTAL_H = POPUP_TABSTRIP_H + POPUP_TOOLBAR_H;
 
 /** Page.getFrameTree 平铺用 frame 节点。 */
 interface LayerFrameNode { id: string; parentId?: string; url?: string; children?: LayerFrameNode[] }
@@ -360,7 +359,8 @@ export class WebBrowserService {
         preload: join(import.meta.dirname, '../preload/webview.cjs'),
       },
     });
-    view.setBackgroundColor('#00000000');
+    // 对齐标准桌面浏览器：默认画布底色恒为纯白 #ffffff（防未显式声明 body 背景色的浅色网页透出窗口深色底变成大花脸）
+    view.setBackgroundColor('#ffffff');
     view.setBounds(OFF);
     this.wireWebContents(g, tab, view);
     // Network 捕获 best-effort：不阻塞 loadURL，先挂 debugger/Network.enable；
@@ -995,12 +995,12 @@ export class WebBrowserService {
     for (const g of this.groups.values()) {
       const popup = g.popup;
       if (!popup || popup.isDestroyed()) continue;
-      applyWindowTheme(popup, { mode }, POPUP_CHROME_H);
+      applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
       popup.webContents.send(IPC.webTheme, mode);
     }
   }
 
-  /** popup 内 view 铺满 chrome 以下区域（顶部 36px 工具条 + 32px 页签条留给自绘 chrome）。 */
+  /** popup 内 view 铺满 chrome 以下区域（顶部 36px 页签条 + 38px 工具条留给自绘 chrome）。 */
   private fitPopup(g: WebGroup): void {
     const popup = g.popup;
     const view = this.activeTab(g)?.view;
@@ -1026,9 +1026,9 @@ export class WebBrowserService {
       backgroundColor: chrome.bg,
       icon: appIconPath(),
       // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区由 titleBarOverlay
-      // 按主题上色（顶部 36px 自绘 chrome 条正好作为拖拽标题区）。
+      // 按主题上色（顶部 36px 自绘页签条右侧正好作为系统控制钮区）。
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: POPUP_CHROME_H },
+      titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
       title: title?.trim() || tab.title || 'CyberSlots Browser',
       show: false,
       webPreferences: {
@@ -1043,7 +1043,7 @@ export class WebBrowserService {
       },
     });
     try { popup.setIcon(appIconPath()); } catch { /* noop */ }
-    applyWindowTheme(popup, { mode }, POPUP_CHROME_H);
+    applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
     this.win.contentView.removeChildView(view);
     // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时
     // 有概率连带 view 不再出新帧（弹窗全黑）。故先摘出待命，等 chrome 页 did-finish-load
