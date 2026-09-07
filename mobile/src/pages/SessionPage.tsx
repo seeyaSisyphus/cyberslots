@@ -3943,23 +3943,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <button
                 disabled
                 aria-label={isZh ? '引擎启动中…（可直接输入发送）' : 'Starting… (auto deliver)'}
-                className="relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-200"
-                style={{
-                  background: 'color-mix(in srgb, var(--accent) 12%, transparent)',
-                  border: '1px solid color-mix(in srgb, var(--accent) 36%, transparent)',
-                  boxShadow: '0 0 10px color-mix(in srgb, var(--accent) 18%, transparent)',
-                  color: 'var(--accent)',
-                }}
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                style={{ background: 'var(--accent)' }}
               >
-                <span
-                  className="pointer-events-none absolute inset-0 animate-pulse rounded-full"
-                  style={{
-                    boxShadow: '0 0 0 2px color-mix(in srgb, var(--accent) 26%, transparent)',
-                  }}
-                />
-                <span className="opacity-75">
-                  <Ic name="send" size={15} />
-                </span>
+                <BrandSpinner size={14} color="#fff" />
               </button>
             ) : (
               <button
@@ -4891,7 +4878,7 @@ function ExpandedInputSheet({
                 opacity: !canSend || sending ? 0.4 : 1,
               }}
             >
-              {sending ? <BrandSpinner size={13} /> : null}
+              {sending ? <BrandSpinner size={13} color="#fff" /> : null}
               {t('send')}
             </button>
           </div>

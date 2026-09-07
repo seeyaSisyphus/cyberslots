@@ -1126,10 +1126,13 @@ export default function HomePage(): JSX.Element {
                       worktree: worktreeOn && wtInspect?.available === true,
                     })
                   }
-                  className="flex shrink-0 items-center justify-center rounded-full px-3.5 py-1.5 text-[12px] font-medium text-white transition active:scale-[0.98] disabled:opacity-50"
-                  style={{ background: 'var(--accent)' }}
+                  className="flex h-7 min-w-[54px] shrink-0 items-center justify-center rounded-full px-3 text-[12px] font-medium text-white transition active:scale-[0.98]"
+                  style={{
+                    background: 'var(--accent)',
+                    opacity: !engineId || (worktreeOn && wtInspect?.available !== true) ? 0.5 : 1,
+                  }}
                 >
-                  {creating ? <BrandSpinner size={13} /> : t('worktreeCreateStart')}
+                  {creating ? <BrandSpinner size={13} color="#fff" /> : t('worktreeCreateStart')}
                 </button>
               </div>
               <WorktreeToggle

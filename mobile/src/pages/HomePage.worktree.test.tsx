@@ -216,6 +216,39 @@ describe('HomePage 隔离 worktree 创建条', () => {
 
     await act(async () => root.unmount());
   });
+  it('开始创建在途（creating）期间：开始按钮渲染 BrandSpinner 三星芒 loading 动效，保持实色背景与稳定尺寸', async () => {
+    const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
+    vi.spyOn(client, 'call').mockImplementation((method: string, params?: unknown) => {
+      if (method === 'session.create') return pendingPromise as Promise<never>;
+      if (method === 'worktree.inspect') return Promise.resolve(inspectResult);
+      return Promise.resolve({});
+    });
+
+    const root = await openCreateSheet();
+    await click(projectButton());
+    const startBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '开始') as HTMLButtonElement | null;
+    expect(startBtn).not.toBeNull();
+    expect(startBtn?.className).toContain('min-w-[54px]');
+
+    // 点击开始，进入 creating 状态
+    await click(startBtn);
+
+    // 此时按钮内应展示 BrandSpinner（带 loading 语义与 24x24 viewBox）
+    const spinner = host.querySelector('button svg[aria-label="loading"]');
+    expect(spinner).not.toBeNull();
+    expect(spinner?.getAttribute('viewBox')).toBe('0 0 24 24');
+
+    // 按钮处于禁用状态，但透明度不被淡化为 0.5
+    const creatingBtn = spinner?.closest('button') as HTMLButtonElement | null;
+    expect(creatingBtn?.disabled).toBe(true);
+    expect(creatingBtn?.style.opacity).toBe('1');
+
+    // 完成创建
+    await act(async () => {
+      resolveCreate?.({ sessionId: 'sess-wt-1', session: makeSession('sess-wt-1') });
+    });
+    await act(async () => root.unmount());
+  });
 
   it('会话卡：worktreeBranch 存在时显示 GitBranch 徽标（只读）', async () => {
     const wtSession = { ...makeSession('sess-wt-2'), title: '隔离会话', worktreeBranch: 'cs/0906-ab12' };
