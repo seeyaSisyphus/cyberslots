@@ -77,6 +77,36 @@ export function byCompletionDesc(a: SessionMeta, b: SessionMeta): number {
   return (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt);
 }
 
+/** 看板原始分桶（排序前）。starting 是引擎生命周期状态，不是对话回合在途：
+ *  单独出现进默认 done 桶；只有 running 或发送/主进程投递在途才进 running 桶。 */
+export interface BoardPartition {
+  running: SessionMeta[];
+  inbox: SessionMeta[];
+  interrupted: SessionMeta[];
+  done: SessionMeta[];
+}
+
+export function partitionBoardSessions(
+  sessions: SessionMeta[],
+  sending: Record<string, boolean>,
+  dispatching: Record<string, boolean>,
+): BoardPartition {
+  const running: SessionMeta[] = [];
+  const inbox: SessionMeta[] = [];
+  const interrupted: SessionMeta[] = [];
+  const done: SessionMeta[] = [];
+  for (const s of sessions) {
+    if (s.status === 'awaiting' || s.status === 'error') inbox.push(s);
+    else if (s.interrupted) interrupted.push(s);
+    else if (s.status === 'running' || sending[s.id] || dispatching[s.id]) running.push(s);
+    else {
+      // starting 不进入「执行中」泳道；与 idle/closed 同落默认桶。
+      done.push(s);
+    }
+  }
+  return { running, inbox, interrupted, done };
+}
+
 export default function MissionControl(): JSX.Element {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
@@ -125,16 +155,7 @@ export default function MissionControl(): JSX.Element {
   const runningOrderRef = useRef<SessionMeta[]>([]);
 
   const columns = useMemo(() => {
-    const running: SessionMeta[] = [];
-    const inbox: SessionMeta[] = [];
-    const interrupted: SessionMeta[] = [];
-    const done: SessionMeta[] = [];
-    for (const s of filtered) {
-      if (s.status === 'awaiting' || s.status === 'error') inbox.push(s);
-      else if (s.interrupted) interrupted.push(s);
-      else if (s.status === 'running' || s.status === 'starting' || sending[s.id] || dispatching[s.id]) running.push(s);
-      else done.push(s);
-    }
+    const { running, inbox, interrupted, done } = partitionBoardSessions(filtered, sending, dispatching);
     const byUpdated = (a: SessionMeta, b: SessionMeta): number => b.updatedAt - a.updatedAt;
     // 进行中列走稳定排序（持 ref 快照）；最近完成列按完成时刻（completedAt），
     // 其余列仍按 updatedAt 降序。

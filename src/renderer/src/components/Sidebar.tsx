@@ -488,7 +488,8 @@ export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: 
     out = out.filter((s) => {
       switch (f.status) {
         case 'running':
-          return s.status === 'running' || s.status === 'starting';
+          // 引擎启动中（starting）不是对话回合在途，不归入「进行中」筛选。
+          return s.status === 'running';
         case 'awaiting':
           return s.status === 'awaiting';
         case 'error':
@@ -1157,10 +1158,15 @@ function SessionRow({
   const archiveSession = useChatStore((s) => s.archiveSession);
   // 反应式拦截态：会话在跑 / 名下有进行中赛马（选择器返回布尔，不产生新引用）。
   const raceBusy = useRaceStore((s) => Object.values(s.races).some((g) => g.parentSessionId === meta.id && isRaceActive(g)));
-  // 发送在途（消息已发出、引擎尚未回 starting/running）时 meta.status 可能仍是
-  // idle/closed —— 与总控台 SessionCard 的 dispatching 同源判定，按「启动中」展示，
-  // 避免误显「已完成/空闲」。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
-  const dispatching = useChatStore((s) => !!(s.sending[meta.id] || s.dispatching[meta.id]) && (meta.status === 'idle' || meta.status === 'closed'));
+  // 发送/主进程投递在途（消息已发出）属于真实对话在途；引擎未回 running/awaiting
+  // 时 meta.status 可能是 idle/closed/starting。starting 单独出现只是引擎预热，
+  // 不按对话进行中展示 —— 这里把它纳入 dispatching 的条件，保证「引擎启动中 +
+  // 已发出消息」仍显示进行中。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
+  const dispatching = useChatStore(
+    (s) =>
+      !!(s.sending[meta.id] || s.dispatching[meta.id]) &&
+      (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting'),
+  );
   const blocked = meta.locked || meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
   const archiveTitle = meta.locked
     ? t('archiveBlockedLocked')
@@ -1285,8 +1291,8 @@ function SessionRow({
   );
 }
 
-/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 黄问号=等回答 /
- *  红叹号=报错 / 金点=未读；空闲已读显示相对时间。会话自身空闲且名下
+/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 金点=引擎启动中或未读 /
+ *  黄问号=等回答 / 红叹号=报错；空闲已读显示相对时间。会话自身空闲且名下
  *  有赛马时兜底提示赛马状态：黄问号=赛马等处理（待决策/定稿/恢复），
  *  spinner=赛马进行中。 */
 function RowIndicator({ meta, raceHint, dispatching }: {
@@ -1303,12 +1309,18 @@ function RowIndicator({ meta, raceHint, dispatching }: {
     <span className="flex h-[17px] w-[17px] shrink-0 items-center justify-center">{node}</span>
   );
 
-  // 发送在途（引擎尚未回 starting/running）按「启动中」展示品牌三星动效。
+  // 发送/投递在途是真实对话进行中，用品牌三星动效；starting 单独出现只是
+  // 引擎启动，与对话状态无关，改用静态金色圆点，不表达「进行中」。
   if (dispatching) return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
   switch (meta.status) {
     case 'running':
-    case 'starting':
       return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
+    case 'starting':
+      return (
+        <Tip content={t('startingEngine')}>
+          {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
+        </Tip>
+      );
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
       return slot(<CircleHelp size={14} className="animate-pulse text-warn" />);

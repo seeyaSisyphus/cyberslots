@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
-import { byCompletionDesc, stableRunningOrder } from './MissionControl';
+import { byCompletionDesc, partitionBoardSessions, stableRunningOrder } from './MissionControl';
 
 const meta = (id: string, updatedAt: number, completedAt?: number): SessionMeta => ({
   id,
@@ -34,7 +34,7 @@ describe('stableRunningOrder · 进行中泳道稳定排序', () => {
     expect(stableRunningOrder(prev, [b2, a, c]).map((s) => s.id)).toEqual(['a', 'b', 'c']);
   });
 
-  it('老成员始终引用最新 meta 快照（状态从 starting 变 running 时卡片不冻结）', () => {
+  it('老成员始终引用最新 meta 快照（列内状态推进时卡片不冻结）', () => {
     const a = meta('a', 100);
     const b = meta('b', 200);
     const prev = [a, b];
@@ -72,6 +72,24 @@ describe('stableRunningOrder · 进行中泳道稳定排序', () => {
     // b 重新开跑（新成员）→ 顶部；a 保持原位。
     const back = stableRunningOrder(only, [a, b]);
     expect(back.map((s) => s.id)).toEqual(['b', 'a']);
+  });
+});
+
+describe('partitionBoardSessions · 引擎启动态与对话进行中解耦', () => {
+  it('starting 单独出现进默认 done 桶，不进 running 桶', () => {
+    const starting = { ...meta('s', 10), status: 'starting' as const };
+    const idle = { ...meta('i', 5), status: 'idle' as const };
+    const p = partitionBoardSessions([starting, idle], {}, {});
+    expect(p.running.map((s) => s.id)).toEqual([]);
+    expect(p.done.map((s) => s.id)).toEqual(['s', 'i']);
+  });
+
+  it('starting 叠加发送或主进程投递在途仍按对话进行中进 running 桶', () => {
+    const bySending = { ...meta('send', 10), status: 'starting' as const };
+    const byDispatching = { ...meta('dispatch', 20), status: 'starting' as const };
+    const p = partitionBoardSessions([bySending, byDispatching], { send: true }, { dispatch: true });
+    expect(p.running.map((s) => s.id).sort()).toEqual(['dispatch', 'send']);
+    expect(p.done).toEqual([]);
   });
 });
 

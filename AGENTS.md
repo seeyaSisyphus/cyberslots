@@ -131,7 +131,8 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 
 | 状态 | 图标 | 写法 |
 |---|---|---|
-| running / starting（执行中 / 启动中，含发送在途瞬态 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
+| running（执行中，含发送/投递在途 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
+| starting（引擎启动中；**不是对话进行中**） | 金色静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-accent" />` |
 | awaiting（等待操作） | 黄问号呼吸 | `<CircleHelp size={13~14} className="animate-pulse text-warn" />` |
 | interrupted（被打断） | 琥珀静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-warn" />` |
 | error（出错） | 红点或红叹号 | `bg-err` 圆点 / `<CircleAlert className="text-err" />` |
@@ -141,7 +142,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 规则：
 
 - 新增或修改任何会话状态展示（侧栏、总控台、计划面板、通知等），必须同步 `src/renderer/src/components/Sidebar.tsx` 的 `RowIndicator` 与 `src/renderer/src/components/mission/SessionCard.tsx` 两处既有实现，禁止同一状态在不同位置长得不一样。
-- 「执行中 / 启动中」是进行中语义，一律用 BrandSpinner（Lv1），**不**归入状态呼吸灯例外；只有纯存在状态（interrupted / error / idle / closed / unread）才用静态圆点。
+- 「执行中」是对话进行中语义，一律用 BrandSpinner（Lv1）。**引擎启动中（starting）是引擎生命周期状态，与对话是否进行中无关**：单独出现时用静态金点（可配「正在启动」文字），不得用 BrandSpinner / 流光 / 呼吸动效；仅当 `starting` 叠加发送或主进程投递在途（dispatching）时，才按对话进行中展示。
 - 状态徽章行内 BrandSpinner 推荐 12–13px（侧栏 13 / 总控台 12），保持 11–18px 红线内；行内需配状态文字时保持 `gap-1` 混排。
 
 ### 硬性规则
@@ -153,7 +154,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 - 品牌动画不加 `prefers-reduced-motion` 降级——loading 是运行状态语义而非装饰（历史决策，勿「规范化」回来）。
 - 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
 - 进行态文字禁止把 `background-clip:text` / `-webkit-background-clip: text` 渐变遮罩直接挂到正文：遮罩绘制路径丢 LCD 亚像素抗锯齿，文字发虚。如需流光动效，一律用 `.activity-text` + `data-text` 双层流光（底层 `ink-faint` 实色文字保 LCD 清晰，`::after` 以 `content: attr(data-text)` 复制一层、只让这层高光 ramp 到 `--shimmer-hi` 走遮罩流光——浅色为 ink-faint↔ink 中点柔波防闪黑带、暗色为 ink 亮扫，语义 token 主题单点维护）并搭配 BrandSpinner。进行态文字一律中性墨配色、不用金色；effort 拉满档 `.effort-max-label` 同款中性墨流光（选择器组单点共享），仅以 `font-weight: 600` 区分，同带 `data-text`，拉满判定通配 `index === options.length - 1`（末档即拉满，勿按档位名硬编码）。
-- **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中 / 启动中」是进行中语义，必须用 BrandSpinner，不适用本例外。
+- **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、引擎启动中（starting）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中」是进行中语义，必须用 BrandSpinner，不适用本例外。
 
 ### SVG 动效技术红线（改 brand.tsx 时）
 

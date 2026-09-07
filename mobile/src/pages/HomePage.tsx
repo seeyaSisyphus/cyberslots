@@ -130,8 +130,9 @@ function sortSessions(list: SessionSummary[], key: SessionSortKey, dispatching: 
   return arr;
 }
 
-function statusRank(s: SessionSummary, dispatching = false): number {
-  if (dispatching || s.status === 'starting' || s.status === 'running') return 0;
+export function statusRank(s: SessionSummary, dispatching = false): number {
+  // starting 只是引擎启动，与对话是否进行中无关：不进入「进行中优先」的第一梯队。
+  if (dispatching || s.status === 'running') return 0;
   switch (s.status) {
     case 'awaiting':
       return 1;

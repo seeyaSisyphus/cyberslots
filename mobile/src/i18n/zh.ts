@@ -111,6 +111,7 @@ export const zh: MobileTranslations = {
   locked: '已锁定',
   archiveLockedToast: '对话已锁定，请先解锁后再归档',
   archiveBusyToast: '会话进行中，无法归档',
+  archiveStartingToast: '引擎启动中，暂不能归档',
   archiveBlockedRace: '赛马进行中，无法归档',
   archivedTitle: '已归档会话',
   collapseAll: '全部折叠',

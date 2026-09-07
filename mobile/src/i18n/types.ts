@@ -112,6 +112,7 @@ export interface MobileTranslations {
   locked: string;
   archiveLockedToast: string;
   archiveBusyToast: string;
+  archiveStartingToast: string;
   archiveBlockedRace: string;
   archivedTitle: string;
   collapseAll: string;

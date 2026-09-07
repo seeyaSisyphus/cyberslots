@@ -124,7 +124,8 @@ function planProgress(messages: UnifiedMessage[] | undefined): { done: number; t
 }
 
 const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
-  starting: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
+  // starting 只表示引擎启动，不属于对话进行中：静态金点 + 「正在启动」文字。
+  starting: { dot: 'bg-accent', text: 'text-accent' },
   running: { dot: 'bg-accent animate-pulse', text: 'text-accent' },
   bgRunning: { dot: 'bg-accent', text: 'text-accent' },
   awaiting: { dot: 'bg-warn animate-pulse', text: 'text-warn' },
@@ -251,21 +252,24 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const summary = column === 'done' ? finalReply(messages) : null;
   const stats = column === 'done' ? fileStats(messages) : null;
   const step = column === 'interrupted' ? lastStep(messages) : null;
-  // 发送在途（引擎尚未回 starting/running）时，卡片已因 sending 标记进入
-  // 「进行中」泳道，但 meta.status 可能仍是 idle/closed —— 徽章按「启动中」
-  // 展示，避免误显「已完成」（两个状态源不同步的视觉错位）。
+  // 发送/主进程投递在途（消息已发出）属于真实对话在途；meta.status 可能是
+  // idle/closed/starting。starting 单独出现只是引擎启动，不算对话进行中，
+  // 但「starting + 发送在途」仍需按进行中展示（徽章沿用「启动中」文案）。
   // mainDispatching 覆盖 cron/赛马等主进程来源（无 sending 标记）。
   const mainDispatching = useChatStore((s) => !!s.dispatching[meta.id]);
-  const dispatching = (sending || mainDispatching) && (meta.status === 'idle' || meta.status === 'closed');
+  const dispatching =
+    (sending || mainDispatching) && (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting');
   // 后台任务挂起（回合收尾后仍有后台任务存活/待接续）：徽章按「进行中」展示，
   // 与侧栏 RowIndicator 同表达；显示优先级同侧栏（盖过 interrupted/unread）。
   const bg = ui?.bgPending;
   const bgRunning = meta.status !== 'running' && meta.status !== 'starting' && meta.status !== 'awaiting' &&
     meta.status !== 'error' && !dispatching && !!bg && bg.alive + bg.pending > 0;
   const style = STATUS_STYLE[bgRunning ? 'bgRunning' : meta.interrupted ? 'interrupted' : dispatching ? 'starting' : meta.status] ?? STATUS_STYLE.idle!;
-  const live = meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting' || dispatching;
-  // 状态图标源：进行中（含发送在途的「启动中」）用品牌三星动效；等待操作用黄问号。
-  const busyUi = meta.status === 'running' || meta.status === 'starting' || dispatching;
+  // 对话进行中 = running / awaiting / 发送或主进程投递在途；starting 不在此列。
+  const live = meta.status === 'running' || meta.status === 'awaiting' || dispatching;
+  // 状态图标源：对话进行中用品牌三星动效；等待操作用黄问号；
+  // starting 单独出现用静态金点，不表达「进行中」。
+  const busyUi = meta.status === 'running' || dispatching;
 
   const showTip = (text: string): void => {
     setSteerTip(text);

@@ -111,6 +111,7 @@ export const en: MobileTranslations = {
   locked: 'Locked',
   archiveLockedToast: 'This chat is locked — unlock it before archiving',
   archiveBusyToast: 'Session is running — cannot archive',
+  archiveStartingToast: 'Engine is starting — cannot archive yet',
   archiveBlockedRace: 'Race in progress — cannot archive',
   archivedTitle: 'Archived Sessions',
   collapseAll: 'Collapse all',

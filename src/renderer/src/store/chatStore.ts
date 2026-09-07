@@ -3462,7 +3462,8 @@ function clearCancelling(set: SetFn, sessionId: string): void {
 // ---------------------------------------------- 本轮计时（Heartbeat「执行中 · Ns」）
 
 function isBusyStatus(status: SessionMeta['status'] | undefined): boolean {
-  return status === 'running' || status === 'awaiting' || status === 'starting';
+  // starting 是引擎启动，不是对话回合在途：不进入回合计时忙碌判定。
+  return status === 'running' || status === 'awaiting';
 }
 
 /** 会话当前是否忙碌（含 sending/dispatching 在途）——本轮计时的跳变判定口径。 */
@@ -3471,9 +3472,10 @@ function sessionTurnBusy(get: GetFn, sessionId: string): boolean {
   return !!get().sending[sessionId] || !!get().dispatching[sessionId];
 }
 
-/** 空闲→忙碌跳变时盖章本轮起点；已忙碌（steer 注入 / 排队续发 / 状态推进
- *  starting→running）不重盖。调用方必须在置位 sending/dispatching/新状态
- *  **之前**调用，否则内部守卫看到的已是忙碌态、永远盖不上。 */
+/** 空闲→对话忙碌跳变时盖章本轮起点；已忙碌（running/awaiting、steer 注入 /
+ *  排队续发、sending/dispatching 在途）不重盖。starting 只是引擎启动、不算
+ *  忙碌，待其推进到 running 时才盖章。调用方必须在置位 sending/dispatching /
+ *  新状态**之前**调用，否则内部守卫看到的已是忙碌态、永远盖不上。 */
 function stampTurnStart(set: SetFn, get: GetFn, sessionId: string): void {
   if (sessionTurnBusy(get, sessionId)) return;
   mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
