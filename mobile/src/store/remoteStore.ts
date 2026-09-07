@@ -444,12 +444,22 @@ export const useRemoteStore = create<RemoteStore>()(
             sessionId ? { sessionId } : undefined,
             15_000,
           );
-          // 旧桌面 mock / 异常载荷兜底：非数组一律按空处理，pill 自然隐藏。
-          set({ races: Array.isArray(result) ? (result as RemoteRaceGroup[]) : [] });
+          const list = Array.isArray(result) ? (result as RemoteRaceGroup[]) : [];
+          if (!sessionId) {
+            set({ races: list });
+          } else {
+            const newIds = new Set(list.map((r) => r.id));
+            const prev = get().races ?? [];
+            const remaining = prev.filter((r) => {
+              const belongs = r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId);
+              return !belongs && !newIds.has(r.id);
+            });
+            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt) });
+          }
         } catch {
-          // 旧桌面没有 race.list（method_not_found / 超时）时静默空数组，
-          // RaceStatusPill 自然不显示；下次轮询会再试。
-          set({ races: [] });
+          if (!sessionId) {
+            set({ races: [] });
+          }
         }
       },
 

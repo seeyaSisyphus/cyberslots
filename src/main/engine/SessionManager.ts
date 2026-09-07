@@ -83,6 +83,7 @@ import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
 import { cleanGoalObjective } from '@shared/goal';
 import { serializeHistory } from './historySeed';
+import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -1756,29 +1757,37 @@ export class SessionManager {
         return;
       }
       s.meta.engineSessionId = engineSessionId;
-      // 恢复静默降级兜底：adapter 内部 resume 失败会自降级新建引擎会话并返回
-      // 全新 id（kimi KAP/ACP openSession catch 兜底、omp/dsh 同族）——此刻
-      // 上一轮 prompt 早已清掉 contextSeed，引擎侧又是白纸，用户感知即「突然
-      // 失忆」。命中判定（曾 resume + id 变了 + 无种子 + 本地有历史 + 非分支
+      // cwd 绑死引擎的会话存储锚点：本次建链时的 cwd。合流回源/迁移换目录后
+      // 与 meta.cwd 失配 → buildAdapter 据此跳过必败的 resume。
+      if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine)) s.meta.engineSessionCwd = s.meta.cwd;
+      // 恢复静默降级兜底：adapter 内部 resume 失败（或被 cwd 失配跳过）会自降级
+      // 新建引擎会话并返回全新 id（kimi KAP/ACP openSession catch 兜底、omp/dsh
+      // 同族）——此刻上一轮 prompt 早已清掉 contextSeed，引擎侧又是白纸，用户
+      // 感知即「突然失忆」。命中判定（曾 resume + id 变了 + 本地有历史 + 非分支
       // 会话）就把当前历史序列化进 contextSeed，下一条 prompt 自动附带重播。
+      // 已有种子本就是这次的全量历史（startsWith 命中，重复重启/重入）不重复灌；
+      // 只是合流/迁移一句话注记（或旧版 note-only 残留）则前置全量历史、注记
+      // 保留在尾部。
       if (
         wasResume &&
         priorEngineSessionId &&
         priorEngineSessionId !== engineSessionId &&
-        !s.meta.contextSeed &&
         !s.meta.parentId &&
         !s.meta.chained &&
         this.getMessages(s.meta.id).length > 0
       ) {
         const seed = serializeHistory(this.getMessages(s.meta.id));
-        s.meta.contextSeed = seed;
-        log.warn('session', 'engine resume silently downgraded to a fresh session — history serialized into contextSeed', {
-          sessionId: s.meta.id,
-          engine: s.meta.engine,
-          priorEngineSessionId,
-          engineSessionId,
-          contextSeedChars: seed.length,
-        });
+        const existing = s.meta.contextSeed;
+        if (!existing?.startsWith(seed)) {
+          s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
+          log.warn('session', 'engine resume silently downgraded to a fresh session — history serialized into contextSeed', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+            priorEngineSessionId,
+            engineSessionId,
+            contextSeedChars: s.meta.contextSeed.length,
+          });
+        }
       }
       s.meta.status = 'idle';
       this.persistMetas();
@@ -2128,6 +2137,7 @@ export class SessionManager {
       await this.close(sessionId);
       src.meta.engine = engine;
       src.meta.engineSessionId = undefined;
+      src.meta.engineSessionCwd = undefined;
       // channel tag belongs to the kimi engine only -- clear it when switching
       // away (buildAdapter re-stamps it if the session ever switches back).
       if (engine !== 'kimi') src.meta.kimiChannel = undefined;
@@ -2401,6 +2411,7 @@ export class SessionManager {
       //    统一换新会话 + contextSeed 重播，三引擎行为一致。
       await this.close(sessionId);
       s.meta.engineSessionId = undefined;
+      s.meta.engineSessionCwd = undefined;
       // 引擎会话已换新：旧会话里「图片已以文本进过引擎」的登记不再成立，必须
       // 清掉 —— 下一条 prompt 的 buildHistoryImageNote 才会把截断后历史里的
       // 图片描述补注进新会话（走缓存/截止线/进度/跳过按钮）。
@@ -4587,9 +4598,14 @@ export class SessionManager {
     // 统一扩展管理：MCP 注册表按引擎启用位投影（settings.mcpManager flag 关闭
     // 即回到注入前行为）；注册表源与内置 browser/computer 源在投影层 concat。
     const mcpEntries = settings.mcpManager ? settings.mcpServers : [];
+    // cwd 绑死会话存储的引擎（dsh/omp/opencode，名单见 sessionCwdBinding）：
+    // engineSessionCwd 与当前 cwd 失配 = 会话刚被合流回源/迁移换目录，resume
+    // 必败（dsh session-conflict 永久卡死、omp/opencode 按 cwd 分目录找不到）
+    // ——跳过 resume 直接新建，历史由 contextSeed 重播兜底。
+    const effectiveResumeSessionId = cwdBoundResumeBlocked(meta, resumeSessionId) ? undefined : resumeSessionId;
     // 空会话（无客户端历史）恢复失败时静默降级 — 没发过消息的线程
     // 引擎侧常未落盘（no rollout），报错纯噪音。
-    const quietResumeFallback = resumeSessionId ? this.getMessages(meta.id).length === 0 : undefined;
+    const quietResumeFallback = effectiveResumeSessionId ? this.getMessages(meta.id).length === 0 : undefined;
     // 多根工作区的其余根目录（提示注入只解决「认知」，有访问控制的
     // 引擎还需原生硬放行）。以会话级 workspaceRoots 快照为准 —— 会话
     // 可单独增删目录，不能反查工作区实体；热重启后立即按新集合生效。
@@ -4740,7 +4756,7 @@ export class SessionManager {
           modelId: meta.modelId,
           permissionMode: meta.permissionMode,
           planMode: meta.planMode,
-          resumeSessionId,
+          resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
@@ -4777,7 +4793,7 @@ export class SessionManager {
           modelId: meta.modelId,
           effort: meta.effort,
           permissionMode: meta.permissionMode,
-          resumeSessionId,
+          resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
@@ -4808,7 +4824,7 @@ export class SessionManager {
           modelId: meta.modelId,
           permissionMode: meta.permissionMode,
           planMode: meta.planMode,
-          resumeSessionId,
+          resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
