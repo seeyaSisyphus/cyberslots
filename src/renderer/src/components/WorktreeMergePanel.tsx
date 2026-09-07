@@ -139,6 +139,9 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const [confirmAbort, setConfirmAbort] = useState(false);
   /** dirty 态自定义提交标题（留空 = AI 自拟）；仅单仓脏时展示输入框。 */
   const [commitTitle, setCommitTitle] = useState('');
+  /** 程序化提交成功横幅：{ title, hashes } 非空即显示（merge/conflict/nothing 视图顶部），
+   *  后续动作开始或再次变脏（新改动）时撤下。 */
+  const [justCommitted, setJustCommitted] = useState<{ title: string; hashes: string } | null>(null);
   // 嵌套中止确认框打开期间，外层面板的 Esc/关闭要让位（两个 DialogFrame 的 Esc
   // 监听都挂在 document capture，同节点 stopPropagation 挡不住彼此，靠 ref 守卫）。
   const confirmAbortRef = useRef(false);
@@ -251,6 +254,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     const cl = forceCleanup ?? effectiveCleanup;
     setBusy('finalize');
     setEntryErrors({});
+    setJustCommitted(null);
     try {
       const r = await window.cyberslots.worktreeMergeFinalize({ sessionId, cleanup: cl, returnToSource: cl });
       // 合流后待合流汇总表必变（提交并入基线/身份清除）——筛选开启时重拉（自 gate）。
@@ -279,6 +283,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     setBusy(mode === 'ai' ? 'ai' : 'apply');
     setEntryErrors({});
     setError(null);
+    setJustCommitted(null);
     try {
       const r = await window.cyberslots.worktreeMergeApply(sessionId);
       if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
@@ -323,6 +328,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
   const doAbort = async (): Promise<void> => {
     if (!sessionId || busy) return;
     setBusy('abort');
+    setJustCommitted(null);
     try {
       await window.cyberslots.worktreeMergeAbort(sessionId);
       setConfirmAbort(false);
@@ -361,6 +367,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     setBusy('commit');
     setError(null);
     setEntryErrors({});
+    setJustCommitted(null);
     try {
       const r = await window.cyberslots.worktreeQuickCommit({ sessionId, title });
       // 提交改变 ahead/脏状态 —— 筛选汇总表与对话内合流条跟进刷新（均自 gate）。
@@ -371,6 +378,8 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
         setEntryErrors(errs);
       } else {
+        const done = r.entries.filter((e) => e.status === 'done');
+        if (done.length > 0) setJustCommitted({ title, hashes: done.map((e) => `${e.branch}@${e.hash}`).join(', ') });
         setCommitTitle(''); // 全部成功才清输入框；部分失败保留标题便于修正重试
       }
       await refresh(sessionId);
@@ -597,6 +606,16 @@ export default function WorktreeMergePanel(): JSX.Element | null {
 
         {(view === 'merge' || view === 'conflict' || view === 'dirty' || view === 'nothing' || view === 'blocked') && data && (
           <>
+            {/* 程序化提交成功横幅：完成反馈 + 明确的「已落盘」语义；再次变脏自动撤下 */}
+            {justCommitted && (view === 'merge' || view === 'conflict' || view === 'nothing') && (
+              <div className="mb-3 flex items-baseline gap-2 rounded-lg bg-ok/10 px-3 py-2">
+                <Check size={13} className="shrink-0 self-center text-ok" />
+                <span className="min-w-0 flex-1 truncate text-ui leading-[20px] text-ink">
+                  {t('worktreeMergeCommitted', { title: justCommitted.title })}
+                  <span className="text-ink-faint">（{justCommitted.hashes}）</span>
+                </span>
+              </div>
+            )}
             {/* 冲突解决态顶部中性提示：AI 在跑 → 进行中；空闲 → 完成后点完成合流 */}
             {view === 'conflict' && (
               <div className="mb-3 flex items-baseline gap-2 rounded-lg bg-warn/10 px-3 py-2">

@@ -177,6 +177,9 @@ export interface SessionMeta {
   engine: EngineId;
   /** Engine-native id: ACP sessionId / codex threadId. */
   engineSessionId?: string;
+  /** engineSessionId 建立时的 cwd（仅 cwd 绑死会话存储的引擎维护：dsh/omp/opencode）。
+   *  与 meta.cwd 失配 = 会话已被合流回源/迁移换目录，resume 必败应跳过重开。 */
+  engineSessionCwd?: string;
   title: string;
   /** Working directory ('' = pure-chat mode, no workspace bound). */
   cwd: string;

@@ -349,7 +349,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
     // 未裁剪宽，主进程会把原生 WCV 摆到对话区上方（网页/panel 看似 z-index 不同）。
     <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel transition-[width] duration-200 ease-out" style={{ width }}>
-      {/* tab 条（V1.5 §4 多 tab；弹出态不显示——popup 只承载弹出时的活动 tab） */}
+      {/* tab 条（V1.5 §4 多 tab；弹出态不显示——popup 自带页签条承载同一份 tabs） */}
       {hasView && !popped && (
         <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-1">
           {tabs.map((tab) => {
@@ -781,8 +781,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         </div>
       ) : popped ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-ink-faint">
-          <ExternalLink size={28} />
-          <div className="text-[12.5px]">{t('webPoppedHint')}</div>
+          <div className="text-[12.5px]">{tabs.length > 1 ? t('webPoppedHintTabs', { n: tabs.length }) : t('webPoppedHint')}</div>
           <button
             className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             onClick={onPopToggle}

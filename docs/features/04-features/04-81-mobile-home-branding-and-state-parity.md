@@ -52,7 +52,7 @@
   - 桌面端侧栏规范（`Sidebar.tsx:1271`）中，空闲会话（`idle` / `closed`）直接展示相对时间文本，不占用圆点指示位；手机端此前将 `idle`/`closed` 绘制成绿色圆点，属于移植时的规范理解偏差。
   - `StatusBadge` 组件中移除 `idle` 和 `closed` 状态渲染分支（直接返回 `null`）；
   - 仅在以下异常或进行态时展示徽章：
-    - `running` / `starting`：`BrandSpinner`（12px）；
+    - `running` / 投递在途：左侧引擎图标外圈星芒轨道 + 活动行流光；`starting`：静态金点（引擎启动态，不算对话进行中）；
     - `awaiting`：黄问号呼吸动画（`CircleHelp` + `animate-pulse`）；
     - `interrupted`：琥珀色静态圆点；
     - `error`：红色静态圆点。

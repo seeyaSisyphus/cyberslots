@@ -550,3 +550,69 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     await adapter.dispose();
   });
 });
+
+// ---------------------------------------------------------------- 等待卡标题换名
+
+describe('KimiKapAdapter 后台任务等待卡标题（task id → 可读名）', () => {
+  it('background.task.started 登记的 description → 等待卡标题换成任务名', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', {
+      info: { taskId: 'bash-380iv3f2', description: '跑 WorktreeMergeSheet 测试', status: 'running', kind: 'process' },
+    });
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-wait',
+      name: 'TaskOutput',
+      description: 'Waiting up to 300s for task bash-380iv3f2',
+    });
+    const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
+    expect(wait?.title).toBe('等待后台任务：跑 WorktreeMergeSheet 测试');
+    await adapter.dispose();
+  });
+
+  it('回执 description 段配对（agent 任务）→ 等待卡标题换成任务名', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-bg', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('tool.result', {
+      toolCallId: 'tc-bg',
+      output: 'task_id: agent-7eix8jua\nstatus: running\ndescription: 研读 worktree 设计\nnext_step: do not wait.',
+    });
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-wait',
+      name: 'TaskOutput',
+      description: 'Waiting up to 600s for task agent-7eix8jua',
+    });
+    const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
+    expect(wait?.title).toBe('等待后台任务：研读 worktree 设计');
+    await adapter.dispose();
+  });
+
+  it('回执无 description 段 → 回退发起卡标题（命令行）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-sh',
+      name: 'Bash',
+      display: { kind: 'command', command: 'npm run test -- WorktreeMergeSheet' },
+    });
+    as.onEvent('tool.result', { toolCallId: 'tc-sh', output: 'task_id: bash-k9nwwvcw\nstatus: running' });
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-wait',
+      name: 'TaskOutput',
+      description: 'Waiting up to 600s for task bash-k9nwwvcw',
+    });
+    const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
+    expect(wait?.title).toBe('等待后台任务：npm run test -- WorktreeMergeSheet');
+    await adapter.dispose();
+  });
+
+  it('未登记的 task id → 标题保持原样', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-wait',
+      name: 'TaskOutput',
+      description: 'Waiting up to 300s for task bash-unknown9',
+    });
+    const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
+    expect(wait?.title).toBe('Waiting up to 300s for task bash-unknown9');
+    await adapter.dispose();
+  });
+});

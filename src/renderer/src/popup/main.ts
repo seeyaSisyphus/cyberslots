@@ -30,6 +30,12 @@ const I18N = {
     debug: '调试数据（Console/Network）',
     debugOpened: '调试数据面板已在主窗「浏览器」面板打开',
     reportError: '发送报错给 Agent',
+    tabNew: '新建标签页',
+    tabClose: '关闭标签页',
+    tabUntitled: '新标签页',
+    tabLimit: '标签页已达上限（{n}）',
+    tabFrozen: '已冻结（点击重新加载）',
+    tabAgent: 'AI 页签',
   },
   en: {
     back: 'Back',
@@ -48,6 +54,12 @@ const I18N = {
     debug: 'Debug data (Console/Network)',
     debugOpened: "Debug panel opened in the main window's web panel",
     reportError: 'Report errors to Agent',
+    tabNew: 'New tab',
+    tabClose: 'Close tab',
+    tabUntitled: 'New Tab',
+    tabLimit: 'Tab limit reached ({n})',
+    tabFrozen: 'Frozen (click to reload)',
+    tabAgent: 'AI tab',
   },
 } as const;
 const t = I18N[lang];
@@ -73,6 +85,7 @@ const btnPin = el<HTMLButtonElement>('btn-pin');
 const btnDock = el<HTMLButtonElement>('btn-dock');
 const addr = el<HTMLInputElement>('addr');
 const hint = el<HTMLDivElement>('hint');
+const tabStrip = el<HTMLDivElement>('tabs');
 
 btnBack.title = t.back;
 btnForward.title = t.forward;
@@ -118,6 +131,64 @@ function showHint(text: string, anchor: HTMLElement): void {
 // 本地批注态镜像：以主进程推送为准，点击时用镜像取反发指令
 let annotating = false;
 
+// ---------- 页签条 ----------
+// 数据源 = 主进程 web:event 全量推送的 tabs / activeTabId（与 dock 面板 rail 同源），
+// 无需新 IPC：点页签 = webTabActivate，关闭 = webTabClose，末尾「+」= webTabNew。
+// 冻结 tab 显示雪花徽标（点击激活即走主进程既有的惰性重建路径）；agent 页签带机器人标识。
+const TAB_SNOWFLAKE_SVG = '<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 0 20"/><path d="m2 12 20 0"/><path d="m4.93 4.93 14.14 14.14"/><path d="m4.93 19.07 14.14-14.14"/></svg>';
+const TAB_BOT_SVG = '<svg class="icon owner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>';
+const TAB_CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+const TAB_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>';
+
+/** 页签条渲染：全量重建（页签数受 tabLimit 约束，量级 ≤8，重建成本可忽略）。 */
+function applyTabs(s: WebViewState): void {
+  const tabs = s.tabs ?? [];
+  const limit = s.tabLimit || 8;
+  const frag = document.createDocumentFragment();
+  for (const tab of tabs) {
+    const active = tab.id === s.activeTabId;
+    const item = document.createElement('div');
+    item.className = `tab${active ? ' active' : ''}${tab.frozen ? ' frozen' : ''}`;
+    item.setAttribute('role', 'tab');
+    item.setAttribute('aria-selected', active ? 'true' : 'false');
+    const title = tab.title || tab.url || t.tabUntitled;
+    // 冻结 / agent 徽标：与 dock 面板 rail 同语义（雪花 = 冻结，机器人 = AI 页签）
+    item.innerHTML = (tab.frozen ? TAB_SNOWFLAKE_SVG : '') + (tab.owner === 'agent' ? TAB_BOT_SVG : '');
+    const label = document.createElement('span');
+    label.className = 'label';
+    label.textContent = title;
+    item.appendChild(label);
+    const close = document.createElement('button');
+    close.className = 'close';
+    close.type = 'button';
+    close.innerHTML = TAB_CLOSE_SVG;
+    close.title = t.tabClose;
+    // 关闭钮独立热区：阻止冒泡避免误触发切页签
+    close.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void window.cyberslots.webTabClose(sessionId, tab.id);
+    });
+    item.appendChild(close);
+    item.title = tab.frozen ? `${title}\n${t.tabFrozen}` : tab.owner === 'agent' ? `${title}\n${t.tabAgent}` : title;
+    item.addEventListener('click', () => void window.cyberslots.webTabActivate(sessionId, tab.id));
+    frag.appendChild(item);
+  }
+  const plus = document.createElement('button');
+  plus.className = 'newtab';
+  plus.type = 'button';
+  plus.innerHTML = TAB_PLUS_SVG;
+  const full = tabs.length >= limit;
+  plus.disabled = full;
+  plus.title = full ? t.tabLimit.replace('{n}', String(limit)) : t.tabNew;
+  plus.addEventListener('click', () => void window.cyberslots.webTabNew(sessionId));
+  frag.appendChild(plus);
+  // 右侧留白吃掉剩余宽度（拖拽移动窗口）
+  const spacer = document.createElement('div');
+  spacer.className = 'tabs-spacer';
+  frag.appendChild(spacer);
+  tabStrip.replaceChildren(frag);
+}
+
 function applyState(s: WebViewState): void {
   btnBack.disabled = !s.canBack;
   btnForward.disabled = !s.canForward;
@@ -130,6 +201,7 @@ function applyState(s: WebViewState): void {
   applyDevtoolsMode(s.devtoolsMode);
   // 地址栏聚焦输入时不回写，避免覆盖用户正在敲的内容
   if (document.activeElement !== addr && addr.value !== s.url) addr.value = s.url;
+  applyTabs(s);
 }
 
 btnBack.addEventListener('click', () => void window.cyberslots.webGoBack(sessionId));

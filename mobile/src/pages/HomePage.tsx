@@ -6,7 +6,7 @@
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
 
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -39,6 +39,15 @@ const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
   { key: 'status', msgKey: 'sortStatus' },
   { key: 'unread', msgKey: 'sortUnread' },
 ];
+const STAGE_KEYS: Record<string, MobileMsgKey> = {
+  planning: 'raceStagePlanning',
+  rebuttal: 'raceStageRebuttal',
+  judging: 'raceStageJudging',
+  building: 'raceStageBuilding',
+  auditing: 'raceStageAuditing',
+  repairing: 'raceStageRepairing',
+  done: 'raceStageDone',
+};
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
@@ -130,8 +139,9 @@ function sortSessions(list: SessionSummary[], key: SessionSortKey, dispatching: 
   return arr;
 }
 
-function statusRank(s: SessionSummary, dispatching = false): number {
-  if (dispatching || s.status === 'starting' || s.status === 'running') return 0;
+export function statusRank(s: SessionSummary, dispatching = false): number {
+  // starting 只是引擎启动，与对话是否进行中无关：不进入「进行中优先」的第一梯队。
+  if (dispatching || s.status === 'running') return 0;
   switch (s.status) {
     case 'awaiting':
       return 1;
@@ -299,6 +309,16 @@ export default function HomePage(): JSX.Element {
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
+  const races = useRemoteStore((s) => s.races);
+  const activeHomeRace = useMemo(() => {
+    return (races ?? [])
+      .filter((r) => {
+        if (r.stage === 'config') return false;
+        if (r.stage !== 'done') return true;
+        return r.delivered === false || !!r.error || !!r.interrupted;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  }, [races]);
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
@@ -330,11 +350,15 @@ export default function HomePage(): JSX.Element {
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [sortKey, setSortKey] = useState<SessionSortKey>(readStoredSort);
   const [sortOpen, setSortOpen] = useState(false);
-  // 「仅看待合流」开关：会话级临时筛选，不持久化（每次进首页默认关）。
+  // 「仅看待合流」开关：内存级 remoteStore 持有 —— 进会话页再回来（组件卸载重挂）
+  // 开关与快照都不丢；应用退出即消失（用户决策：不持久化）。
   // pendingMerge = 桌面 worktree.pendingSummary 快照；null = 尚未拉取/旧桌面不可用，
   // 开关开启时按「无待合流」过滤。
-  const [pendingOnly, setPendingOnly] = useState(false);
-  const [pendingMerge, setPendingMerge] = useState<WorktreePendingSummary | null>(null);
+  const pendingOnly = useRemoteStore((s) => s.pendingMergeOnly);
+  const pendingMerge = useRemoteStore((s) => s.pendingMerge);
+  const setPendingOnly = (v: boolean): void => {
+    useRemoteStore.setState({ pendingMergeOnly: v });
+  };
   /** pendingSummary 在途去重（开关翻转/抽屉重开连发时防重入）。 */
   const pendingInflightRef = useRef(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
@@ -354,7 +378,7 @@ export default function HomePage(): JSX.Element {
     pendingInflightRef.current = true;
     void client
       .call<WorktreePendingSummary>('worktree.pendingSummary', {})
-      .then((r) => setPendingMerge(r ?? {}))
+      .then((r) => useRemoteStore.setState({ pendingMerge: r ?? {} }))
       .catch(() => undefined)
       .finally(() => {
         pendingInflightRef.current = false;
@@ -365,6 +389,10 @@ export default function HomePage(): JSX.Element {
   useEffect(() => {
     if (pendingOnly && sortOpen) fetchPendingMerge();
   }, [pendingOnly, sortOpen, fetchPendingMerge]);
+  // ③组件重挂（进会话页再回来）且开关仍在 → 重拉一次保新鲜。
+  useEffect(() => {
+    if (useRemoteStore.getState().pendingMergeOnly) fetchPendingMerge();
+  }, [fetchPendingMerge]);
 
   const toggleGroup = (key: string): void => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const [collapsedBranches, setCollapsedBranches] = useState<ReadonlySet<string>>(new Set());
@@ -764,10 +792,58 @@ export default function HomePage(): JSX.Element {
                 {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
               </span>
             </div>
-          ) : filtered.length === 0 && approvals.length === 0 ? (
+          ) : filtered.length === 0 && approvals.length === 0 && !activeHomeRace ? (
             <Empty text={t('noSessions')} />
           ) : (
             <>
+              {/* 活跃/待处理赛马专属条：仅在有活跃/中断赛马时浮现，点击直达赛马大厅 */}
+              {activeHomeRace && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    location.hash = `#race/${activeHomeRace.id}`;
+                  }}
+                  className="flex w-full items-center justify-between gap-2.5 overflow-hidden rounded-[18px] p-2.5 text-left transition active:scale-[0.98] active:bg-bg-hover"
+                  style={{
+                    background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
+                    border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
+                  }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="text-[14px] shrink-0">🏇</span>
+                    {activeHomeRace.stage !== 'done' && !activeHomeRace.interrupted && !activeHomeRace.error && !activeHomeRace.awaitingDecision && !activeHomeRace.awaitingFinalize ? (
+                      <BrandSpinner size={13} color="var(--accent)" />
+                    ) : (
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{
+                          background:
+                            activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
+                              ? 'var(--err)'
+                              : 'var(--warn)',
+                        }}
+                      />
+                    )}
+                    <span className="shrink-0 text-[12.5px] font-semibold text-accent">
+                      {activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
+                        ? t('raceHomeStripError')
+                        : activeHomeRace.interrupted
+                          ? t('raceHomeStripInterrupted', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStageDone') })
+                          : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize
+                            ? t('raceHomeStripAttention', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStageJudging') })
+                            : t('raceHomeStripRunning', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStagePlanning') })}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+                      {activeHomeRace.prompt}
+                    </span>
+                  </div>
+                  <span className="flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-accent">
+                    <span>{t('raceHomeStripEnter')}</span>
+                    <ArrowUpRight size={12} />
+                  </span>
+                </button>
+              )}
               {/* 待审批动态提醒卡片：有待审批或待提问时在会话列表最顶部自然浮现 */}
               {approvals.length > 0 && (
                 <div
@@ -1019,7 +1095,7 @@ export default function HomePage(): JSX.Element {
         {/* 「仅看待合流」开关行：整行可点，勾选态与上方排序列表项同构（accent-soft 底 + accent 字 + 右侧对勾）。 */}
         <button
           type="button"
-          onClick={() => setPendingOnly((v) => !v)}
+          onClick={() => setPendingOnly(!pendingOnly)}
           aria-pressed={pendingOnly}
           className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
           style={{ background: pendingOnly ? 'var(--accent-soft)' : 'transparent', color: pendingOnly ? 'var(--accent)' : 'var(--ink)' }}

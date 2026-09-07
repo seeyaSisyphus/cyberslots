@@ -120,6 +120,9 @@ export default function WorktreeMergeSheet(props: {
   const [confirmAbort, setConfirmAbort] = useState(false);
   /** dirty 态提交标题：「立即提交」必填；「让 AI 提交」仅单脏仓注入、留空 AI 自拟。 */
   const [commitTitle, setCommitTitle] = useState('');
+  /** 程序化提交成功横幅（{ title, hashes }）：merge/conflict/nothing 视图顶部展示，
+   *  后续动作开始或再次变脏时撤下。 */
+  const [justCommitted, setJustCommitted] = useState<{ title: string; hashes: string } | null>(null);
   // 在途 precheck 归属的抽屉实例：关闭/换会话后迟到的响应直接丢弃。
   const reqToken = useRef(0);
 
@@ -152,6 +155,7 @@ export default function WorktreeMergeSheet(props: {
     setCleanup(true);
     setCommitTitle('');
     setEntryErrors({});
+    setJustCommitted(null);
     void refresh(sessionId);
   }, [open, sessionId, refresh]);
 
@@ -167,6 +171,7 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('ai');
     setError(null);
+    setJustCommitted(null);
     try {
       await client.call('worktree.mergeDispatch', { sessionId, kind, title: title || undefined });
       onChanged();
@@ -179,7 +184,9 @@ export default function WorktreeMergeSheet(props: {
   };
 
   /** 「立即提交」：主进程纯 git 路径瞬时提交（不经引擎），多仓共用同一标题；
-   *  ok=false 逐仓行内错误，不清输入框；有真实提交时主进程落系统公告 → 重拉消息。 */
+   *  ok=false 逐仓行内错误，不清输入框；有真实提交时主进程落系统公告 → 重拉消息。
+   *  成功 = 顶部成功横幅 + Toast + 自重拉 precheck（视图流转走「已完成」语义，
+   *  dirty 表单消失防重复提交）。 */
   const doQuickCommit = async (): Promise<void> => {
     if (acting || busy) return;
     const title = commitTitle.trim();
@@ -188,13 +195,17 @@ export default function WorktreeMergeSheet(props: {
     setActing('commit');
     setError(null);
     setEntryErrors({});
+    setJustCommitted(null);
     try {
       const r = await client.call('worktree.quickCommit', { sessionId, title }) as WorktreeQuickCommitResult;
       if (r.entries.some((e) => e.status === 'done')) {
         useRemoteStore.getState().invalidateMessages(sessionId);
       }
       if (r.ok) {
+        const done = r.entries.filter((e) => e.status === 'done');
+        if (done.length > 0) setJustCommitted({ title, hashes: done.map((e) => `${e.branch}@${e.hash}`).join(', ') });
         setCommitTitle('');
+        useRemoteStore.getState().showToast(tg('worktreeMergeCommitted', { title }));
       } else {
         const errs: Record<string, string> = {};
         for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
@@ -202,6 +213,7 @@ export default function WorktreeMergeSheet(props: {
       }
       // 成败都重拉 precheck（部分成功同样改变脏态），视图随数据自然流转。
       onChanged();
+      await refresh(sessionId);
     } catch (err) {
       setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
@@ -213,6 +225,7 @@ export default function WorktreeMergeSheet(props: {
     if (acting || busy) return;
     setActing('abort');
     setError(null);
+    setJustCommitted(null);
     try {
       await client.call('worktree.mergeAbort', { sessionId });
       setConfirmAbort(false);
@@ -229,6 +242,7 @@ export default function WorktreeMergeSheet(props: {
   const doFinalize = async (cl: boolean): Promise<void> => {
     setActing('finalize');
     setError(null);
+    setJustCommitted(null);
     try {
       const r = await client.call('worktree.mergeFinalize', { sessionId, cleanup: cl }) as WorktreeMergeFinalizeResult;
       if (r.ok) {
@@ -254,6 +268,7 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('apply');
     setError(null);
+    setJustCommitted(null);
     try {
       const r = await client.call('worktree.mergeApply', { sessionId }) as WorktreeMergeApplyResult;
       onChanged();
@@ -331,6 +346,19 @@ export default function WorktreeMergeSheet(props: {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 pt-1">
+        {/* 程序化提交成功横幅：完成反馈（横幅 + Toast）；再次变脏自动撤下 */}
+        {justCommitted && (view === 'merge' || view === 'conflict' || view === 'nothing') && (
+          <div
+            className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
+            style={{ background: 'color-mix(in srgb, var(--ok) 12%, transparent)' }}
+          >
+            <Check size={13} className="shrink-0" style={{ color: 'var(--ok)' }} />
+            <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--ink)' }}>
+              {t('worktreeMergeCommitted', { title: justCommitted.title })}
+              <span style={{ color: 'var(--ink-faint)' }}>（{justCommitted.hashes}）</span>
+            </span>
+          </div>
+        )}
         {/* 动作/预查失败：行内错误 + 重试 */}
         {error && (
           <div

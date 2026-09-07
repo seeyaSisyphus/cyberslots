@@ -143,6 +143,7 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
     stage: g.stage,
     stageAt: g.stageAt,
     interrupted: g.interrupted,
+    error: g.error,
     repairRound: g.repairRound,
     parentSessionId: g.parentSessionId,
     eliminated: g.eliminated,

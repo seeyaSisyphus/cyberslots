@@ -8,7 +8,10 @@
  * - 回合结束权威信号 = 会话事件 `turn/end`（session/prompt 的 RPC 响应只作
  *   准入/错误通道，回合异步跑，事件流经 follow 流推送）。
  * - 会话创建幂等：session/create 预分配 sessionId = cyberslots 会话 id，
- *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）。
+ *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）；异 cwd 报
+ *   session-conflict（服务端 id↔cwd 焊死、无释放端点），适配器换全新 id
+ *   重建并返回新 engineSessionId（worktree 合流回源/迁移场景，历史经
+ *   SessionManager contextSeed 重播兜底）。
  * - 权限档经 Typert Remote `commands/execute` 发 `/permission <preset>`
  *  （0.1.2 起 prompt 通道不再有斜杠拦截，'/' 开头文本直接发给模型）；映射：
  *   default/auto → workspace-write（auto 由适配器对 approval 自动应答
@@ -842,9 +845,22 @@ export class DshAdapter implements EngineAdapter {
 
   /** 建会话（幂等预分配 id）。agent-preset-conflict（既存会话preset不同）
    *  退化为不带 preset 收养；session-conflict（cwd 不符）等其余失败返回 ''。 */
+  /**
+   * 建会话（幂等）：同 id 同 cwd 重复 create 返回同一会话。session-conflict
+   * （该 id 已被绑到别的 cwd —— worktree 合流回源/迁移后热重启的必然结果，
+   * 服务端注册表 id↔cwd 焊死且无释放端点）时换全新 id 重建：engineSessionId
+   * 随之换新，历史由 SessionManager 的 contextSeed 降级重播兜底。
+   */
   private async createSession(sessionId: string, withPreset: boolean): Promise<string> {
+    const first = await this.createSessionOnce(sessionId, withPreset);
+    if (first.sid || !first.conflict) return first.sid;
+    log.warn('dsh', 'session/create id already bound to another cwd — recreating with a fresh id', { sessionId });
+    return (await this.createSessionOnce(randomUUID(), withPreset)).sid;
+  }
+
+  private async createSessionOnce(sessionId: string, withPreset: boolean): Promise<{ sid: string; conflict: boolean }> {
     const conn = this.host.conn();
-    if (!conn) return '';
+    if (!conn) return { sid: '', conflict: false };
     let call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? 'minimal' : undefined }), DSH_CONTROL_TIMEOUT_MS);
     if (!call.ok && 'error' in call && call.error.code === 'agent-preset-conflict') {
       call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
@@ -852,14 +868,14 @@ export class DshAdapter implements EngineAdapter {
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
       log.warn('dsh', 'session/create failed', { sessionId, message });
-      return '';
+      return { sid: '', conflict: 'error' in call && call.error.code === 'session-conflict' };
     }
     const created = parseSessionCreated(call.value);
     if (!created) {
       compatAudit.record('dsh', 'parse-error', 'session/create:value', call.value);
-      return '';
+      return { sid: '', conflict: false };
     }
-    return created.sessionId;
+    return { sid: created.sessionId, conflict: false };
   }
 
   /** 权限档断言：/permission <preset> 经 Typert commands/execute 下发。 */

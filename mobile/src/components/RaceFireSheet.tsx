@@ -6,17 +6,21 @@
  * - 无草稿：每次打开都从默认配置重新初始化，关闭即丢弃
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, ImagePlus, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, ImagePlus, Mic, Square, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
-import { addImageFiles } from '../services/images';
+import { addImageFiles, triggerImagePicker } from '../services/images';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Sheet } from './Sheet';
+import { VoiceInputOverlay } from './VoiceInputOverlay';
+import { STTClient } from '../services/stt/STTClient';
+import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
+import { haptics } from '../services/haptics';
 import type {
   EngineInfo,
   RemoteEngineSettingsCatalog,
@@ -64,6 +68,7 @@ export default function RaceFireSheet({
   const refreshRaceDefaults = useRemoteStore((s) => s.refreshRaceDefaults);
   const fireRace = useRemoteStore((s) => s.fireRace);
   const showToast = useRemoteStore((s) => s.showToast);
+  const settings = useRemoteStore((s) => s.settings);
 
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RemoteRaceRole, RemoteRaceRoleConfig>>(
@@ -81,6 +86,171 @@ export default function RaceFireSheet({
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
   const [defaultsApplied, setDefaultsApplied] = useState(false);
   const [loading, setLoading] = useState(true);
+
+  // ── STT 语音识别状态机 ──
+  const [sttActive, setSttActive] = useState(false);
+  const [sttReady, setSttReady] = useState(false);
+  const [sttFinalText, setSttFinalText] = useState('');
+  const [sttInterim, setSttInterim] = useState('');
+  const [sttVolume, setSttVolume] = useState(0);
+  const sttClientRef = useRef<STTClient | null>(null);
+  const sttEpochRef = useRef(0);
+  const sttActiveRef = useRef(false);
+  const sttFinalTextRef = useRef('');
+  const sttInterimRef = useRef('');
+  const sttSelectionRef = useRef<TextSelection | null>(null);
+  const promptInputRef = useRef<HTMLTextAreaElement>(null);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
+
+  const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
+    const el = targetEl ?? promptInputRef.current;
+    if (el) {
+      sttSelectionRef.current = {
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+    }
+  }, []);
+
+  const sttLiveText = useMemo(() => {
+    const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
+    return parts.join(' ');
+  }, [sttFinalText, sttInterim]);
+
+  const finishVoiceInput = useCallback((explicitBase?: string): string => {
+    sttEpochRef.current += 1;
+    const wasActive = sttActiveRef.current;
+    sttActiveRef.current = false;
+    if (wasActive) {
+      sttClientRef.current?.stop();
+    }
+    const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
+    const voiceText = voiceParts.join(' ');
+    const base = explicitBase !== undefined ? explicitBase : promptRef.current;
+    let next = base;
+
+    if (voiceText) {
+      const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
+      next = spliceRes.text;
+      promptRef.current = next;
+      setPrompt(next);
+      const nextCursor = spliceRes.cursor;
+      sttSelectionRef.current = { start: nextCursor, end: nextCursor };
+
+      const targetEl = promptInputRef.current;
+      if (targetEl) {
+        try {
+          targetEl.setSelectionRange(nextCursor, nextCursor);
+        } catch { /* ignore */ }
+      }
+    }
+
+    setSttActive(false);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+
+    return next;
+  }, []);
+
+  const stopVoiceInput = useCallback((): void => {
+    finishVoiceInput();
+    haptics.impact('light');
+  }, [finishVoiceInput]);
+
+  const startVoiceInput = useCallback(async (): Promise<void> => {
+    if (sttActiveRef.current) return;
+    sttActiveRef.current = true;
+    const targetEl = promptInputRef.current;
+    if (targetEl) {
+      sttSelectionRef.current = {
+        start: targetEl.selectionStart,
+        end: targetEl.selectionEnd,
+      };
+    }
+    if (!sttClientRef.current) {
+      sttClientRef.current = new STTClient();
+    }
+    const epoch = ++sttEpochRef.current;
+    const clientInstance = sttClientRef.current;
+    setSttActive(true);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+    haptics.impact('light');
+
+    try {
+      await clientInstance.start(sessionId, {
+        onReady: () => {
+          if (epoch !== sttEpochRef.current) return;
+          setSttReady(true);
+          haptics.selection();
+        },
+        onInterim: (text: string) => {
+          if (epoch !== sttEpochRef.current) return;
+          sttInterimRef.current = text;
+          setSttInterim(text);
+        },
+        onFinal: (text: string) => {
+          if (epoch !== sttEpochRef.current) return;
+          const trimmed = text.trim();
+          if (!trimmed) return;
+          const prev = sttFinalTextRef.current.trim();
+          const next = prev ? `${prev} ${trimmed}` : trimmed;
+          sttFinalTextRef.current = next;
+          setSttFinalText(next);
+          sttInterimRef.current = '';
+          setSttInterim('');
+          haptics.notification('success');
+        },
+        onError: (err: Error) => {
+          if (epoch !== sttEpochRef.current) return;
+          showToast(err.message || '语音识别出错');
+          haptics.notification('error');
+          finishVoiceInput();
+        },
+        onVolume: (level: number) => {
+          if (epoch !== sttEpochRef.current) return;
+          setSttVolume(level);
+        },
+      });
+    } catch (err) {
+      if (epoch !== sttEpochRef.current) return;
+      showToast(err instanceof Error ? err.message : '语音识别出错');
+      haptics.notification('error');
+      sttActiveRef.current = false;
+      setSttActive(false);
+      setSttReady(false);
+      setSttFinalText('');
+      setSttInterim('');
+      setSttVolume(0);
+      sttFinalTextRef.current = '';
+      sttInterimRef.current = '';
+    }
+  }, [finishVoiceInput, showToast]);
+
+  const toggleVoiceInput = useCallback((): void => {
+    if (sttActiveRef.current) {
+      stopVoiceInput();
+    } else {
+      void startVoiceInput();
+    }
+  }, [startVoiceInput, stopVoiceInput]);
+
+  useEffect(() => {
+    return () => {
+      sttEpochRef.current += 1;
+      sttClientRef.current?.abort();
+      sttActiveRef.current = false;
+    };
+  }, []);
 
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -145,15 +315,18 @@ export default function RaceFireSheet({
     });
   }, [open, catalog]);
 
-  // 系统返回：先关策略/字段选择器，再关整个发令 sheet。
-  useBackIntercept(open && strategyOpen, () => setStrategyOpen(false), { modal: 'race-fire-strategy' });
-  useBackIntercept(open && !!picker, () => setPicker(null), { modal: 'race-fire-picker' });
-  useBackIntercept(open && !picker && !strategyOpen, onClose, { modal: 'race-fire-sheet' });
+  // 系统返回：先关语音、策略/字段选择器，再关整个发令 sheet。
+  useBackIntercept(open && sttActive, stopVoiceInput, { modal: 'race-fire-voice' });
+  useBackIntercept(open && !sttActive && strategyOpen, () => setStrategyOpen(false), { modal: 'race-fire-strategy' });
+  useBackIntercept(open && !sttActive && !!picker, () => setPicker(null), { modal: 'race-fire-picker' });
+  useBackIntercept(open && !sttActive && !picker && !strategyOpen, onClose, { modal: 'race-fire-sheet' });
 
-  const engineOptions = useMemo<SelectOption[]>(
-    () => engines.map((e) => ({ value: e.id, label: e.label })),
-    [engines],
-  );
+  const engineOptionsFor = (role: RemoteRaceRole): SelectOption[] =>
+    engines.map((e) => ({
+      value: e.id,
+      label: e.id === 'dsh' && role !== 'builder' ? `${e.label}${t('raceDshBuilderOnly')}` : e.label,
+      disabled: e.id === 'dsh' && role !== 'builder',
+    }));
 
   const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(
     () => [
@@ -218,7 +391,11 @@ export default function RaceFireSheet({
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
   const submit = async (): Promise<void> => {
     if (sending) return;
-    if (!prompt.trim()) {
+    let promptText = prompt.trim();
+    if (sttActiveRef.current) {
+      promptText = finishVoiceInput().trim();
+    }
+    if (!promptText) {
       showToast(t('raceFireNeedPrompt'));
       return;
     }
@@ -238,8 +415,9 @@ export default function RaceFireSheet({
         }
       const result = await fireRace({
         parentSessionId: sessionId,
-        prompt: prompt.trim(),
+        prompt: promptText,
         roles: payloadRoles,
+        racerC,
         preJudgeMode,
         designateStrategy: preJudgeMode === 'designate' && designateStrategy ? designateStrategy : undefined,
         designateComment: preJudgeMode === 'designate' && designateComment.trim() ? designateComment.trim() : undefined,
@@ -299,14 +477,47 @@ export default function RaceFireSheet({
               </div>
             )}
 
-          <textarea
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            rows={4}
-            placeholder={t('raceFirePromptPlaceholder')}
-            className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 text-[13px] outline-none"
-            style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-          />
+          {/* 提示词输入区域 + 语音转写 */}
+          <div className="relative">
+            <VoiceInputOverlay
+              active={sttActive}
+              ready={sttReady}
+              interimText={sttLiveText}
+              volume={sttVolume}
+              onComplete={stopVoiceInput}
+            />
+            <textarea
+              ref={promptInputRef}
+              value={prompt}
+              onChange={(e) => {
+                setPrompt(e.target.value);
+                recordSelection(e.currentTarget);
+              }}
+              onSelect={(e) => recordSelection(e.currentTarget)}
+              onClick={(e) => recordSelection(e.currentTarget)}
+              onKeyUp={(e) => recordSelection(e.currentTarget)}
+              rows={4}
+              placeholder={t('raceFirePromptPlaceholder')}
+              className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 pr-10 text-[13px] outline-none"
+              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
+            />
+            {settings?.stt?.enabled !== false && (
+              <button
+                type="button"
+                onClick={toggleVoiceInput}
+                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                className={`absolute bottom-2.5 right-2 flex h-7 w-7 items-center justify-center rounded-full transition-all active:scale-90 ${
+                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                }`}
+                style={{
+                  background: sttActive ? 'var(--err)' : 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+                  boxShadow: sttActive ? '0 0 12px rgba(220, 38, 38, 0.4)' : 'none',
+                }}
+              >
+                {sttActive ? <Square size={11} fill="currentColor" /> : <Mic size={14} />}
+              </button>
+            )}
+          </div>
 
           {/* 图片附件：仅图片，复用现有选图/压缩/上限 */}
           <div className="mt-3">
@@ -314,7 +525,7 @@ export default function RaceFireSheet({
               <span>{t('raceFireImages')}</span>
               <button
                 type="button"
-                onClick={() => fileRef.current?.click()}
+                onClick={() => triggerImagePicker(fileRef.current)}
                 className="flex items-center gap-1 rounded-md px-2 py-0.5"
                 style={{ color: 'var(--accent)' }}
               >
@@ -384,10 +595,14 @@ export default function RaceFireSheet({
             <div className="space-y-1.5">
               {visibleRoles.map((role) => {
                 const cfg = roles[role];
+                const effortOpts = effortOptionsFor(role);
+                const hasEffort = effortOpts.length > 0;
+                const roleName = t(`raceRole${role[0].toUpperCase()}${role.slice(1)}` as never);
+                const curModelLabel = modelLabel(cfg);
                 return (
                   <div key={role} className="flex items-center gap-1.5 rounded-xl border px-2 py-1.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
                     <EngineIcon engine={cfg.engine} size={14} />
-                    <span className="w-14 shrink-0 text-[11.5px] font-semibold" style={{ color: 'var(--ink)' }}>{t(`raceRole${role[0].toUpperCase()}${role.slice(1)}` as never)}</span>
+                    <span className="w-14 shrink-0 text-[11.5px] font-semibold" style={{ color: 'var(--ink)' }}>{roleName}</span>
                     <button
                       type="button"
                       onClick={() => setPicker({ role, field: 'engine' })}
@@ -396,26 +611,29 @@ export default function RaceFireSheet({
                     >
                       {engineLabel(cfg.engine)}
                     </button>
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => setPicker({ role, field: 'model' })}
-                          className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                          style={{ color: 'var(--ink-soft)' }}
-                        >
-                          {modelLabel(cfg)}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPicker({ role, field: 'effort' })}
-                          className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                          style={{ color: 'var(--ink-soft)' }}
-                        >
-                          {effortLabel(cfg)}
-                        </button>
-                      </>
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setPicker({ role, field: 'model' })}
+                        className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
+                        style={{ color: curModelLabel ? 'var(--ink-soft)' : 'var(--ink-faint)' }}
+                      >
+                        {curModelLabel || t('raceFireModelEmpty')}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => hasEffort && setPicker({ role, field: 'effort' })}
+                        disabled={!hasEffort}
+                        className={`min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px] ${
+                          !hasEffort ? 'opacity-40 pointer-events-none cursor-default' : ''
+                        }`}
+                        style={{ color: 'var(--ink-soft)' }}
+                      >
+                        {hasEffort ? (effortLabel(cfg) || t('raceFireEffortDefault')) : '—'}
+                      </button>
+                    </>
                     <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
-                    </div>
+                  </div>
                 );
               })}
             </div>
@@ -489,31 +707,32 @@ export default function RaceFireSheet({
           <SelectSheet
             open={pickerField === 'engine'}
             onClose={() => setPicker(null)}
-            title={t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)}
+            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('engine')}`}
             value={roles[pickerRole].engine}
-            options={engineOptions}
-              searchable={false}
+            options={engineOptionsFor(pickerRole)}
+            searchable={false}
             onChange={(v) => pickEngine(v)}
           />
           <SelectSheet
             open={pickerField === 'model'}
             onClose={() => setPicker(null)}
-            title={t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)}
-              value={roles[pickerRole].modelId ?? ''}
+            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('model')}`}
+            value={roles[pickerRole].modelId ?? ''}
             options={modelOptionsFor(pickerRole)}
+            emptyText={t('raceFireModelEmpty')}
             onChange={(v) => pickModel(v)}
           />
           <SelectSheet
             open={pickerField === 'effort'}
             onClose={() => setPicker(null)}
-            title={t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)}
+            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('thinking')}`}
             value={roles[pickerRole].effort || ''}
             options={effortOptionsFor(pickerRole)}
+            emptyText={t('raceFireEffortUnsupported')}
             onChange={(v) => pickEffort(v)}
           />
         </>
       )}
-
       {/* designate 策略选择器 */}
       <SelectSheet
         open={strategyOpen}

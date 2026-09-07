@@ -34,6 +34,7 @@ import type {
   SessionDigest,
   SessionRuntimeView,
   SessionSummary,
+  WorktreePendingSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
 import { rpcErrorMessage } from '../rpc/errors';
@@ -56,6 +57,7 @@ export interface RaceFireInput {
   parentSessionId: string;
   prompt: string;
   roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
+  racerC?: boolean;
   preJudgeMode?: RemoteRacePreJudgeMode;
   designateStrategy?: string;
   designateComment?: string;
@@ -123,6 +125,11 @@ interface RemoteStore extends PersistedState {
   /** session.list 至少成功拉取过一次：会话页据此区分「未加载」与「真不存在」，
    *  防 F5 直达详情页时拿空列表误判成「会话已删除」。 */
   sessionsLoaded: boolean;
+  /** 「仅看待合流」筛选开关（首页）：内存级——路由切换（进会话页再回来）不丢，
+   *  应用退出即消失（用户决策：不持久化）。配合 pendingMerge 快照使用。 */
+  pendingMergeOnly: boolean;
+  /** 桌面 worktree.pendingSummary 快照；null = 尚未拉取/旧桌面不可用。 */
+  pendingMerge: WorktreePendingSummary | null;
   sessions: SessionSummary[];
   /** 已归档会话投影（session.listArchived；归档页专用，普通首页列表不含）。 */
   archivedLoaded: boolean;
@@ -301,6 +308,8 @@ export const useRemoteStore = create<RemoteStore>()(
       hostInfo: null,
       latencyMs: null,
       sessionsLoaded: false,
+      pendingMergeOnly: false,
+      pendingMerge: null,
       sessions: [],
       archivedLoaded: false,
       archivedSessions: [],
@@ -435,12 +444,22 @@ export const useRemoteStore = create<RemoteStore>()(
             sessionId ? { sessionId } : undefined,
             15_000,
           );
-          // 旧桌面 mock / 异常载荷兜底：非数组一律按空处理，pill 自然隐藏。
-          set({ races: Array.isArray(result) ? (result as RemoteRaceGroup[]) : [] });
+          const list = Array.isArray(result) ? (result as RemoteRaceGroup[]) : [];
+          if (!sessionId) {
+            set({ races: list });
+          } else {
+            const newIds = new Set(list.map((r) => r.id));
+            const prev = get().races ?? [];
+            const remaining = prev.filter((r) => {
+              const belongs = r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId);
+              return !belongs && !newIds.has(r.id);
+            });
+            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt) });
+          }
         } catch {
-          // 旧桌面没有 race.list（method_not_found / 超时）时静默空数组，
-          // RaceStatusPill 自然不显示；下次轮询会再试。
-          set({ races: [] });
+          if (!sessionId) {
+            set({ races: [] });
+          }
         }
       },
 
@@ -462,6 +481,7 @@ export const useRemoteStore = create<RemoteStore>()(
             parentSessionId: input.parentSessionId,
             prompt: input.prompt,
             roles: input.roles,
+            racerC: input.racerC,
             preJudgeMode: input.preJudgeMode,
             designateStrategy: input.designateStrategy,
             designateComment: input.designateComment,

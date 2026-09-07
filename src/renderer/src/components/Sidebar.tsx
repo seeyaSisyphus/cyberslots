@@ -35,10 +35,11 @@ import {
 
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { RaceHorse } from './RaceHorse';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
-import { isRaceActive, raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
@@ -488,7 +489,8 @@ export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: 
     out = out.filter((s) => {
       switch (f.status) {
         case 'running':
-          return s.status === 'running' || s.status === 'starting';
+          // 引擎启动中（starting）不是对话回合在途，不归入「进行中」筛选。
+          return s.status === 'running';
         case 'awaiting':
           return s.status === 'awaiting';
         case 'error':
@@ -1157,10 +1159,15 @@ function SessionRow({
   const archiveSession = useChatStore((s) => s.archiveSession);
   // 反应式拦截态：会话在跑 / 名下有进行中赛马（选择器返回布尔，不产生新引用）。
   const raceBusy = useRaceStore((s) => Object.values(s.races).some((g) => g.parentSessionId === meta.id && isRaceActive(g)));
-  // 发送在途（消息已发出、引擎尚未回 starting/running）时 meta.status 可能仍是
-  // idle/closed —— 与总控台 SessionCard 的 dispatching 同源判定，按「启动中」展示，
-  // 避免误显「已完成/空闲」。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
-  const dispatching = useChatStore((s) => !!(s.sending[meta.id] || s.dispatching[meta.id]) && (meta.status === 'idle' || meta.status === 'closed'));
+  // 发送/主进程投递在途（消息已发出）属于真实对话在途；引擎未回 running/awaiting
+  // 时 meta.status 可能是 idle/closed/starting。starting 单独出现只是引擎预热，
+  // 不按对话进行中展示 —— 这里把它纳入 dispatching 的条件，保证「引擎启动中 +
+  // 已发出消息」仍显示进行中。s.dispatching 覆盖 cron/赛马等主进程来源（无 sending）。
+  const dispatching = useChatStore(
+    (s) =>
+      !!(s.sending[meta.id] || s.dispatching[meta.id]) &&
+      (meta.status === 'idle' || meta.status === 'closed' || meta.status === 'starting'),
+  );
   const blocked = meta.locked || meta.status === 'running' || meta.status === 'starting' || dispatching || raceBusy;
   const archiveTitle = meta.locked
     ? t('archiveBlockedLocked')
@@ -1183,6 +1190,18 @@ function SessionRow({
     }
     return running ? ('running' as const) : null;
   });
+  // 名下最近一场赛马（用于标题右侧赛马徽标：活跃金色、已完赛浅灰）
+  const sessionRace = useRaceStore((s) => {
+    let latest: RaceGroup | undefined;
+    for (const g of Object.values(s.races)) {
+      if (g.parentSessionId === meta.id) {
+        if (!latest || g.updatedAt > latest.updatedAt) latest = g;
+      }
+    }
+    return latest;
+  });
+  const hasRace = sessionRace != null;
+  const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
   const [confirming, setConfirming] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>();
 
@@ -1236,6 +1255,18 @@ function SessionRow({
         <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
       )}
       <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      {/* 赛马标识：名下发起过赛马时显示，活跃态金色高亮、已完赛浅灰，Tip 显示任务名 */}
+      {hasRace && (
+        <Tip content={t('raceSessionBadgeTip', { prompt: sessionRace.prompt })}>
+          <span className="flex shrink-0 self-center items-center justify-center">
+            <RaceHorse
+              size={13}
+              strokeWidth={1.7}
+              className={`shrink-0 ${raceActive ? 'text-accent' : 'text-ink-faint'}`}
+            />
+          </span>
+        </Tip>
+      )}
       {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot），行内小图标
           标明身份，Tip 显示分支名。 */}
       {meta.worktree && (
@@ -1285,8 +1316,8 @@ function SessionRow({
   );
 }
 
-/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 黄问号=等回答 /
- *  红叹号=报错 / 金点=未读；空闲已读显示相对时间。会话自身空闲且名下
+/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 金点=引擎启动中或未读 /
+ *  黄问号=等回答 / 红叹号=报错；空闲已读显示相对时间。会话自身空闲且名下
  *  有赛马时兜底提示赛马状态：黄问号=赛马等处理（待决策/定稿/恢复），
  *  spinner=赛马进行中。 */
 function RowIndicator({ meta, raceHint, dispatching }: {
@@ -1303,12 +1334,18 @@ function RowIndicator({ meta, raceHint, dispatching }: {
     <span className="flex h-[17px] w-[17px] shrink-0 items-center justify-center">{node}</span>
   );
 
-  // 发送在途（引擎尚未回 starting/running）按「启动中」展示品牌三星动效。
+  // 发送/投递在途是真实对话进行中，用品牌三星动效；starting 单独出现只是
+  // 引擎启动，与对话状态无关，改用静态金色圆点，不表达「进行中」。
   if (dispatching) return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
   switch (meta.status) {
     case 'running':
-    case 'starting':
       return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
+    case 'starting':
+      return (
+        <Tip content={t('startingEngine')}>
+          {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
+        </Tip>
+      );
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
       return slot(<CircleHelp size={14} className="animate-pulse text-warn" />);

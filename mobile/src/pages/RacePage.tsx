@@ -15,6 +15,7 @@ import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { Sheet } from '../components/Sheet';
 import RaceArtifactSheet from '../components/RaceArtifactSheet';
@@ -233,9 +234,37 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </div>
     );
   }
-
   const roles = mobileRaceRolesForStage(race, race.stage);
   const currentIdx = stageRank(race.stage);
+  const hasRacerC = Boolean(race.roles.racerC);
+  const currentStageTitle = useMemo(() => {
+    if (race.stage === 'planning') {
+      return hasRacerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
+    }
+    if (race.stage === 'repairing') {
+      return `${t('raceStageBuilding')} (${t('raceStageRepairing')})`;
+    }
+    return t(STAGE_KEYS[race.stage]);
+  }, [race.stage, hasRacerC, t]);
+
+  const stageShortLabel = (stage: RemoteRaceStage): string => {
+    switch (stage) {
+      case 'planning':
+        return hasRacerC ? t('raceStageShortPlanningThree') : t('raceStageShortPlanning');
+      case 'rebuttal':
+        return t('raceStageShortRebuttal');
+      case 'judging':
+        return t('raceStageShortJudging');
+      case 'building':
+        return t('raceStageShortBuilding');
+      case 'auditing':
+        return t('raceStageShortAuditing');
+      case 'done':
+        return t('raceStageShortDone');
+      default:
+        return t(STAGE_KEYS[stage]);
+    }
+  };
   // 在场选手数（剔除按钮的「剩余 ≥2」铁规门槛，服务端另有硬校验）。
   const activeRacers = (['racerA', 'racerB', 'racerC'] as const).filter((r) => race.roles[r] && !race.eliminated?.includes(r)).length;
   const goBack = (): void => {
@@ -267,26 +296,113 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        {/* 纵向阶段 stepper */}
-        <div className="mb-3 rounded-2xl border px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-          {STAGE_ORDER.map((stage, i) => {
-            const rank = stageRank(stage);
-            const reached = rank <= currentIdx;
-            const current = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
-            return (
-              <div key={stage} className="flex items-stretch gap-2.5">
-                <div className="flex w-4 flex-col items-center">
-                  <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full text-[11px]" style={{ background: current ? 'var(--accent-soft)' : reached ? 'var(--bg-active)' : 'var(--bg-input)', color: reached ? 'var(--accent)' : 'var(--ink-faint)', border: '1px solid var(--line)' }}>
-                    {reached ? '✓' : i + 1}
-                  </span>
-                  {i < STAGE_ORDER.length - 1 && <span className="w-px flex-1" style={{ background: rank < currentIdx ? 'var(--accent)' : 'var(--line)' }} />}
-                </div>
-                <span className="pb-4 pt-1 text-[12px]" style={{ color: current ? 'var(--accent)' : reached ? 'var(--ink)' : 'var(--ink-faint)' }}>
-                  {t(STAGE_KEYS[stage])}
+        {/* 现代赛道阶段仪表板（Horizontal Circuit Stage Board） */}
+        <div
+          className="mb-3 rounded-2xl border px-3.5 py-2.5 shadow-sm"
+          style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+        >
+          {/* 顶栏：当前阶段状态徽章与辅助信息 */}
+          <div className="flex items-center justify-between pb-2">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {race.stage === 'done' ? (
+                <span className="text-[13px] leading-none">🏁</span>
+              ) : race.interrupted ? (
+                <span className="h-2 w-2 shrink-0 rounded-full bg-warn" />
+              ) : (
+                <BrandSpinner size={13} />
+              )}
+              <span className="truncate text-[12.5px] font-semibold text-ink">
+                {currentStageTitle}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-ink-faint">
+              {race.stage === 'repairing' && (
+                <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[10.5px] font-medium text-accent">
+                  {t('raceStageRepairing')} · 第 {race.repairRound ?? 1} 轮
                 </span>
-              </div>
-            );
-          })}
+              )}
+              {race.interrupted && (
+                <span className="rounded-full bg-warn/15 px-2 py-0.5 text-[10.5px] font-medium text-warn">
+                  {t('racePageStop')}
+                </span>
+              )}
+              {race.stage !== 'done' && !race.interrupted && (
+                <span className="text-[11px] font-mono text-ink-soft">
+                  {currentIdx + 1}/{STAGE_ORDER.length}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {/* 阶段轨道时间轴：6 节点水平分布 */}
+          <div className="relative pt-1 pb-0.5">
+            {/* 贯穿底线：居中在圆点高度 (top: 11px) */}
+            <div
+              className="absolute left-[8%] right-[8%] top-[11px] h-[2px] -translate-y-1/2 rounded-full"
+              style={{ background: 'var(--line)' }}
+            />
+            {/* 已完成部分高亮线 */}
+            <div
+              className="absolute left-[8%] top-[11px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
+              style={{
+                width: `${Math.min(84, Math.max(0, (currentIdx / (STAGE_ORDER.length - 1)) * 84))}%`,
+                background: 'var(--accent)',
+              }}
+            />
+
+            {/* 6 节点网格 */}
+            <div className="relative grid grid-cols-6 items-start gap-0.5">
+              {STAGE_ORDER.map((stage, i) => {
+                const rank = stageRank(stage);
+                const isPassed = rank < currentIdx;
+                const isCurrent = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
+                const isReached = rank <= currentIdx;
+
+                return (
+                  <div key={stage} className="flex flex-col items-center text-center">
+                    {/* 节点微徽标 */}
+                    <div
+                      className={`relative z-10 flex h-[22px] w-[22px] items-center justify-center rounded-full text-[10px] font-semibold transition-all ${
+                        isCurrent ? 'scale-110' : ''
+                      }`}
+                      style={{
+                        background: isCurrent
+                          ? 'var(--accent)'
+                          : isPassed
+                            ? 'var(--accent-soft)'
+                            : 'var(--bg-input)',
+                        color: isCurrent
+                          ? '#fff'
+                          : isPassed
+                            ? 'var(--accent)'
+                            : 'var(--ink-faint)',
+                        border: isCurrent
+                          ? '2px solid color-mix(in srgb, var(--accent) 35%, transparent)'
+                          : '1px solid var(--line)',
+                        boxShadow: isCurrent ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)' : 'none',
+                      }}
+                    >
+                      {isPassed ? '✓' : i + 1}
+                    </div>
+
+                    {/* 节点文案 */}
+                    <span
+                      className={`mt-1.5 truncate text-[10.5px] leading-tight ${
+                        isCurrent
+                          ? 'font-bold text-accent'
+                          : isReached
+                            ? 'font-medium text-ink'
+                            : 'text-ink-faint'
+                      }`}
+                      style={{ maxWidth: '100%' }}
+                    >
+                      {stageShortLabel(stage)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         {/* 裁判决策闭环（采纳/批注/定稿；非 judging 阶段内部返回 null） */}
@@ -380,8 +496,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                   <div className="mt-1 truncate text-[11px]" style={{ color: 'var(--ink-faint)' }}>{view.activity}</div>
                 )}
                 {(view?.inputTokens != null || view?.outputTokens != null) && (
-                  <div className="mt-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                    ↑ {view.inputTokens ?? 0} · ↓ {view.outputTokens ?? 0}
+                  <div className="mt-1 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="font-semibold text-ink-soft">↑</span>
+                      <span>{(view.inputTokens ?? 0).toLocaleString()}</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="font-semibold text-ink-soft">↓</span>
+                      <span>{(view.outputTokens ?? 0).toLocaleString()}</span>
+                    </span>
                   </div>
                 )}
                 <div className="mt-1 text-[10px]" style={{ color: 'var(--accent)' }}>{t('racePageLaneMessages')} →</div>

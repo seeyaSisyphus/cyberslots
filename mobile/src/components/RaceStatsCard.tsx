@@ -63,27 +63,69 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
     { durationMs: 0, inputTokens: 0, outputTokens: 0 },
   );
 
+  const hasRacerC = Boolean(race.roles.racerC);
+
   return (
-    <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
-      <div className="text-[12.5px] font-semibold" style={{ color: 'var(--ink)' }}>
+    <div className="mb-3 rounded-2xl px-3.5 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+      <div className="mb-2 text-[12.5px] font-semibold text-ink" style={{ color: 'var(--ink)' }}>
         {t('raceStatsTitle')}
       </div>
-      <div className="mt-1 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
-        {t('raceStatsTotal')} {fmtDuration(total.durationMs)} · ↑{fmtTokens(total.inputTokens)} ↓{fmtTokens(total.outputTokens)} ·{' '}
-        {fmtCost(total.costUsd ?? 0)}
+
+      {/* 结构化表头：用时、上行、下行、费用垂直贯通 */}
+      <div className="grid grid-cols-[1fr_42px_56px_56px_44px] items-center gap-x-1.5 pb-1 text-[9.5px] text-ink-faint select-none">
+        <span className="truncate">{t('raceStatsColStage')}</span>
+        <span className="text-right font-mono">{t('raceStatsColTime')}</span>
+        <span className="text-right font-mono">↑ {t('raceStatsUp')}</span>
+        <span className="text-right font-mono">↓ {t('raceStatsDown')}</span>
+        <span className="text-right font-mono">{t('raceStatsCost')}</span>
       </div>
-      <div className="mt-1.5 space-y-1">
+
+      {/* 逐阶段明细行 */}
+      <div className="space-y-1.5 border-t py-2" style={{ borderColor: 'var(--line)' }}>
         {rows.map(([stage, s]) => (
-          <div key={stage} className="flex items-baseline gap-2 text-[11px]">
-            <span className="shrink-0" style={{ color: 'var(--ink)' }}>
-              {t(STAGE_KEY[stage])}
+          <div
+            key={stage}
+            className="grid grid-cols-[1fr_42px_56px_56px_44px] items-center gap-x-1.5 text-[11px]"
+          >
+            <span className="truncate font-medium text-ink" style={{ color: 'var(--ink)' }}>
+              {stage === 'planning' && hasRacerC ? t('raceStagePlanningThree') : t(STAGE_KEY[stage])}
             </span>
-            <span className="min-w-0 flex-1" />
-            <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-              {fmtDuration(s.durationMs)} · ↑{fmtTokens(s.inputTokens)} ↓{fmtTokens(s.outputTokens)} · {fmtCost(s.costUsd ?? 0)}
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
+              {fmtDuration(s.durationMs)}
+            </span>
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft">
+              {fmtTokens(s.inputTokens)}
+            </span>
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft">
+              {fmtTokens(s.outputTokens)}
+            </span>
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
+              {fmtCost(s.costUsd ?? 0)}
             </span>
           </div>
         ))}
+      </div>
+
+      {/* 总计行：加顶边线与加粗高亮对齐 */}
+      <div
+        className="grid grid-cols-[1fr_42px_56px_56px_44px] items-center gap-x-1.5 border-t pt-2 text-[11px] font-semibold"
+        style={{ borderColor: 'var(--line)' }}
+      >
+        <span className="truncate text-ink" style={{ color: 'var(--ink)' }}>
+          {t('raceStatsTotal')}
+        </span>
+        <span className="text-right font-mono text-[11px] tabular-nums text-ink">
+          {fmtDuration(total.durationMs)}
+        </span>
+        <span className="text-right font-mono text-[11px] tabular-nums text-accent">
+          {fmtTokens(total.inputTokens)}
+        </span>
+        <span className="text-right font-mono text-[11px] tabular-nums text-accent">
+          {fmtTokens(total.outputTokens)}
+        </span>
+        <span className="text-right font-mono text-[11px] tabular-nums text-accent">
+          {fmtCost(total.costUsd ?? 0)}
+        </span>
       </div>
     </div>
   );

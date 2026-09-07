@@ -94,6 +94,26 @@ describe('remoteStore 赛马发令数据流', () => {
     expect(out?.raceId).toBe('r-new');
     expect(useRemoteStore.getState().races.map((r) => r.id)).toEqual(['r-new', 'r-old']);
   });
+  it('fireRace 正确透传 racerC 标志给 race.create', async () => {
+    const result: RemoteRaceCreateResult = { raceId: group.id, race: group };
+    callMock.mockResolvedValueOnce(result);
+
+    await useRemoteStore.getState().fireRace({
+      parentSessionId: 'host',
+      prompt: 'task with racer C',
+      roles: {},
+      racerC: true,
+    });
+    expect(callMock).toHaveBeenCalledWith(
+      'race.create',
+      expect.objectContaining({
+        parentSessionId: 'host',
+        prompt: 'task with racer C',
+        racerC: true,
+      }),
+      expect.any(Number),
+    );
+  });
 
   it('race.list 返回非数组时 refreshRaces 安全降级为空', async () => {
     callMock.mockResolvedValueOnce({} as never);

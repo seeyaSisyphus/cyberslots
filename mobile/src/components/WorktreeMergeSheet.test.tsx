@@ -240,10 +240,12 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '双仓统一标题' });
   });
 
-  it('dirty 立即提交：quickCommit 以 { sessionId, title } 调用，成功后 onChanged + 输入框清空', async () => {
+  it('dirty 立即提交：quickCommit 以 { sessionId, title } 调用，成功后 onChanged + 输入框清空 + 完成反馈（横幅/Toast）+ 提交钮随视图流转消失', async () => {
     precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
     await mount();
 
+    // 挂载的首轮 precheck 已消费脏态 —— 换成「提交后」干净态供重拉
+    precheckResult = { precheck: precheck([entry({ commitsAhead: 1 })]), lastRef: true };
     await typeTitle('修复登录闪退');
     await click(btnByText('立即提交'));
     expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '修复登录闪退' });
@@ -251,6 +253,13 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     // 程序化提交不关抽屉（视图随 precheck 重拉自然流转）
     expect(onClose).not.toHaveBeenCalled();
     expect(inputValue()).toBe('');
+    // 完成反馈：顶部横幅（标题 + 短哈希）+ Toast
+    expect(host.textContent).toContain('已提交「修复登录闪退」');
+    expect(host.textContent).toContain('c0ffee12');
+    expect(useRemoteStore.getState().toast).toBeTruthy();
+    // 视图流转到可合流：提交表单消失（不可重复提交），合并钮出现
+    expect(btnByText('立即提交')).toBeNull();
+    expect(btnByText('合并回主分支')).not.toBeNull();
   });
 
   it('dirty 立即提交部分失败（ok=false）：逐仓错误行内展示且保留输入框内容', async () => {

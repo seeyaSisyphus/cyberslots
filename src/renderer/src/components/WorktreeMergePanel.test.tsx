@@ -258,7 +258,11 @@ describe('WorktreeMergePanel', () => {
     // 成功后输入框清空 + 重拉 precheck（第二次返回干净态 → 转 merge 视图）
     expect((document.body.querySelector('input') as HTMLInputElement | null)?.value ?? '').toBe('');
     expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    // 完成反馈横幅（标题 + 短哈希）+ 视图流转后提交钮消失（不可重复提交）
+    expect(document.body.textContent).toContain('已提交「隔离会话」');
+    expect(document.body.textContent).toContain('abc1234');
     expect(document.body.textContent).toContain('合并回');
+    expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('立即提交'))).toBeUndefined();
     expect(mockSend).not.toHaveBeenCalled(); // 程序化路径不经引擎
   });
 });
