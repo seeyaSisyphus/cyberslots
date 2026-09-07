@@ -8,7 +8,7 @@
  *  - 卡片上可直接「还原」回会话列表或「删除」彻底清除（二次确认）。 */
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, ChevronsUpDown, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, ChevronsUpDown, MessageSquare, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -598,12 +598,23 @@ const ArchivedCard = memo(function ArchivedCard({
                 </span>
               </span>
               <span className="mt-0.5 flex items-baseline gap-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                <span className="flex shrink-0 self-center">
-                  <Ic name="folder" size={11} />
-                </span>
-                <span className="min-w-0 truncate font-mono">
-                  {session.chatMode === 'work' && (session.worktreeSource ?? session.cwd) ? baseName(session.worktreeSource ?? session.cwd!) : t('tabSessions')}
-                </span>
+                {session.chatMode === 'work' && (session.worktreeSource ?? session.cwd) ? (
+                  <>
+                    <span className="flex shrink-0 self-center">
+                      <Ic name="folder" size={11} />
+                    </span>
+                    <span className="min-w-0 truncate font-mono">
+                      {baseName(session.worktreeSource ?? session.cwd!)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="flex shrink-0 self-center">
+                      <MessageSquare size={11} />
+                    </span>
+                    <span className="min-w-0 truncate">chat</span>
+                  </>
+                )}
               </span>
             </span>
 

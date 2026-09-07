@@ -6,7 +6,7 @@
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, MessageSquare, Pin, RefreshCw, X } from 'lucide-react';
 
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -168,7 +168,7 @@ function baseName(p: string): string {
 
 /** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
  *  组序由传入的已排序列表自然决定；标题排序时额外按项目名 A-Z 排组。 */
-function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey): SessionGroup[] {
+function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey, chatLabel = '聊天'): SessionGroup[] {
   const groups = new Map<string, SessionSummary[]>();
   for (const s of sorted) {
     const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
@@ -178,7 +178,7 @@ function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey): Sessi
   }
   const result = [...groups.entries()].map(([key, sessions]) => ({
     key,
-    label: key ? baseName(key) : '聊天',
+    label: key ? baseName(key) : chatLabel,
     sessions,
   }));
   if (sortKey === 'title') {
@@ -683,7 +683,7 @@ export default function HomePage(): JSX.Element {
   // 置顶对话独立成首页顶部区块，不参与项目/聊天分组。
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
-  const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, sortKey) : []), [regularSessions, groupByProject, sortKey]);
+  const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, groupByProject, sortKey, isZh]);
     // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
     const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
 
@@ -921,7 +921,7 @@ export default function HomePage(): JSX.Element {
                     className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2 text-left"
                     style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
                   >
-                    <Ic name="folder" size={14} />
+                    {g.key ? <Ic name="folder" size={14} /> : <MessageSquare size={14} className="shrink-0 self-center" />}
                     <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
                       {g.label}
                     </span>

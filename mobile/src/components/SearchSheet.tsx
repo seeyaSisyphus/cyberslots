@@ -361,10 +361,15 @@ export function SearchSheet({
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-2.5 pl-2.5">
-                    {sess.cwd && (
+                    {sess.chatMode === 'work' && (sess.worktreeSource ?? sess.cwd) ? (
                       <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">
                         <FolderGit2 size={10} className="self-center text-ink-softer" />
-                        <span className="max-w-[84px] truncate">{sess.cwd.split(/[\\/]/).pop()}</span>
+                        <span className="max-w-[84px] truncate">{(sess.worktreeSource ?? sess.cwd!).split(/[\\/]/).pop()}</span>
+                      </span>
+                    ) : (
+                      <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">
+                        <MessageSquare size={10} className="self-center text-ink-softer" />
+                        <span className="truncate">chat</span>
                       </span>
                     )}
                     <span className="w-[58px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">

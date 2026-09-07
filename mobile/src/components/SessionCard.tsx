@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { GitBranch, Lock, Pin } from 'lucide-react';
+import { GitBranch, Lock, MessageSquare, Pin } from 'lucide-react';
 
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -635,15 +635,26 @@ export function SessionCard({
                       不再重复文字名。 */}
                   <span className="mt-1 flex items-baseline gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
                     <span className="flex min-w-0 flex-1 items-baseline gap-1">
-                      <span className="flex shrink-0 self-center">
-                        <Ic name="folder" size={12} />
-                      </span>
-                      {/* worktree 会话显示源项目名（检出目录名是实现细节，分支身份由右上角徽标承担） */}
-                      <span className="min-w-0 truncate font-mono text-[10.5px]">{baseName(session.worktreeSource ?? session.cwd)}</span>
-                      {extraRoots > 0 && (
-                        <span className="shrink-0 self-center rounded-full px-1.5 text-[9px] leading-[15px]" style={{ background: 'var(--bg-hover)' }}>
-                          +{extraRoots}
-                        </span>
+                      {session.chatMode === 'work' ? (
+                        <>
+                          <span className="flex shrink-0 self-center">
+                            <Ic name="folder" size={12} />
+                          </span>
+                          {/* worktree 会话显示源项目名（检出目录名是实现细节，分支身份由右上角徽标承担） */}
+                          <span className="min-w-0 truncate font-mono text-[10.5px]">{baseName(session.worktreeSource ?? session.cwd)}</span>
+                          {extraRoots > 0 && (
+                            <span className="shrink-0 self-center rounded-full px-1.5 text-[9px] leading-[15px]" style={{ background: 'var(--bg-hover)' }}>
+                              +{extraRoots}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <span className="flex shrink-0 self-center">
+                            <MessageSquare size={11} />
+                          </span>
+                          <span className="min-w-0 truncate text-[10.5px]">chat</span>
+                        </>
                       )}
                     </span>
                     <span className="shrink-0">{relative(session.updatedAt)}</span>
