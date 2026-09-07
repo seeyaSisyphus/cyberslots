@@ -35,10 +35,11 @@ import {
 
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { RaceHorse } from './RaceHorse';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
-import { isRaceActive, raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
@@ -1183,6 +1184,18 @@ function SessionRow({
     }
     return running ? ('running' as const) : null;
   });
+  // 名下最近一场赛马（用于标题右侧赛马徽标：活跃金色、已完赛浅灰）
+  const sessionRace = useRaceStore((s) => {
+    let latest: RaceGroup | undefined;
+    for (const g of Object.values(s.races)) {
+      if (g.parentSessionId === meta.id) {
+        if (!latest || g.updatedAt > latest.updatedAt) latest = g;
+      }
+    }
+    return latest;
+  });
+  const hasRace = sessionRace != null;
+  const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
   const [confirming, setConfirming] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>();
 
@@ -1236,6 +1249,18 @@ function SessionRow({
         <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
       )}
       <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      {/* 赛马标识：名下发起过赛马时显示，活跃态金色高亮、已完赛浅灰，Tip 显示任务名 */}
+      {hasRace && (
+        <Tip content={t('raceSessionBadgeTip', { prompt: sessionRace.prompt })}>
+          <span className="flex shrink-0 self-center items-center justify-center">
+            <RaceHorse
+              size={13}
+              strokeWidth={1.7}
+              className={`shrink-0 ${raceActive ? 'text-accent' : 'text-ink-faint'}`}
+            />
+          </span>
+        </Tip>
+      )}
       {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot），行内小图标
           标明身份，Tip 显示分支名。 */}
       {meta.worktree && (

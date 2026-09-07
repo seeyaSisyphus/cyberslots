@@ -60,6 +60,8 @@ describe('MobileRaceStatusPill · activeMobileRace', () => {
     const newest = makeRace({ id: 'newest', parentSessionId: 'host', stage: 'building', updatedAt: 10 });
     expect(activeMobileRace([a, newest], 'host')?.id).toBe('newest');
     expect(activeMobileRace([done], 'host')).toBeUndefined();
+    const undelivered = makeRace({ id: 'bad', parentSessionId: 'host', stage: 'done', delivered: false, updatedAt: 100 });
+    expect(activeMobileRace([undelivered], 'host')?.id).toBe('bad');
   });
 });
 
@@ -81,6 +83,11 @@ describe('MobileRaceStatusPill · tone / title', () => {
     const race = makeRace();
     expect(mobileRaceTone(race)).toBe('running');
     expect(mobileRaceTitleKey(race)).toBe('racePillRunning');
+  });
+  it('delivered=false (未交付意外终结) → error + racePillUndelivered', () => {
+    const race = makeRace({ stage: 'done', delivered: false });
+    expect(mobileRaceTone(race)).toBe('error');
+    expect(mobileRaceTitleKey(race)).toBe('racePillUndelivered');
   });
 });
 

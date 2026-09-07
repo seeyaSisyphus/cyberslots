@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, ChevronRight } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -21,16 +21,40 @@ import type {
 } from '../rpc/protocol';
 export type MobileRaceTone = 'running' | 'attention' | 'error';
 
+export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
+  if (!race) return undefined;
+  for (const [role, sid] of Object.entries(race.sessions)) {
+    if (sid === sessionId) return role as RemoteRaceRole;
+  }
+  return undefined;
+}
+
 export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, sessionId: string): RemoteRaceGroup | undefined {
-  return (races ?? [])
-    .filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId))
-    .filter((r) => r.stage !== 'done' && r.stage !== 'config')
-    .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  const list = (races ?? []).filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId));
+  if (!list.length) return undefined;
+
+  // 1. 优先取未完成赛马（运行中/待决策/被打断等）
+  const uncompleted = list.filter((r) => r.stage !== 'done' && r.stage !== 'config').sort((a, b) => b.updatedAt - a.updatedAt);
+  if (uncompleted.length > 0) return uncompleted[0];
+
+  // 2. 若当前会话本身是角色会话，即便已完成也返回（角色会话需要回跳赛马与宿主）
+  const asRole = list.find((r) => Object.values(r.sessions).includes(sessionId));
+  if (asRole) return asRole;
+
+  // 3. 若最近一场赛马是意外终结（明确未交付 delivered === false），依然保留展示供回看排查
+  const undelivered = list
+    .filter((r) => r.stage === 'done' && r.delivered === false)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (undelivered.length > 0) return undelivered[0];
+
+  return undefined;
 }
 
 export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
-  if (Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
+  if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
+  if (race.stage === 'done' && !race.delivered) return 'error';
   if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
+  if (race.stage === 'done') return 'attention';
   return 'running';
 }
 
@@ -39,10 +63,14 @@ export type MobileRaceTitleKey =
   | 'racePillDecision'
   | 'racePillFinalize'
   | 'racePillInterrupted'
-  | 'racePillError';
+  | 'racePillError'
+  | 'racePillUndelivered'
+  | 'racePillDone';
 
 export function mobileRaceTitleKey(race: RemoteRaceGroup): MobileRaceTitleKey {
-  if (Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'racePillError';
+  if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'racePillError';
+  if (race.stage === 'done' && !race.delivered) return 'racePillUndelivered';
+  if (race.stage === 'done') return 'racePillDone';
   if (race.interrupted) return 'racePillInterrupted';
   if (race.awaitingDecision) return 'racePillDecision';
   if (race.awaitingFinalize) return 'racePillFinalize';
@@ -184,8 +212,14 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
   const elapsed = race.stageAt != null ? fmtElapsed(now - race.stageAt) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
 
+  const currentRole = useMemo(() => findSessionRole(race, sessionId), [race, sessionId]);
+
   const handleOpenRace = (): void => {
     location.hash = `race/${race.id}`;
+  };
+
+  const handleBackToHost = (): void => {
+    if (race.parentSessionId) location.hash = `session/${race.parentSessionId}`;
   };
 
   return (
@@ -203,7 +237,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
           <span className="text-[12px] shrink-0">🏇</span>
           <span style={dotStyle(tone === 'error' ? 'error' : tone === 'attention' ? 'stopped' : 'running')} />
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {title}
+            {currentRole ? t('raceRoleSessionBanner', { role: t(ROLE_KEY[currentRole]) }) : title}
           </span>
           <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
             {race.prompt}
@@ -214,6 +248,19 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
             </span>
           )}
         </button>
+        {/* 角色会话支持一键返回发起该赛马的宿主对话 */}
+        {currentRole && race.parentSessionId && (
+          <button
+            type="button"
+            aria-label={t('racePillBackToHost')}
+            onClick={handleBackToHost}
+            className="flex h-5 items-center gap-0.5 shrink-0 px-1 rounded text-[10px] active:bg-bg-hover"
+            style={{ color: 'var(--ink-faint)', border: '1px solid var(--line)' }}
+          >
+            <ArrowLeft size={11} />
+            <span>{t('racePillBackToHost')}</span>
+          </button>
+        )}
         <button
           type="button"
           aria-label={t('racePillOpen')}

@@ -491,8 +491,9 @@ export class RaceOrchestrator {
   /** 摘掉打断标记（重试/续跑 = 恢复运行），免得链被此路径拉活后
    *  「继续赛马」横幅卡死（resume 的防双发守卫会早退不再清它）。 */
   private clearInterrupted(g: RaceGroup): void {
-    if (g.interrupted) {
+    if (g.interrupted || g.error) {
       g.interrupted = false;
+      g.error = undefined;
       this.touch(g);
     }
   }
@@ -1162,6 +1163,7 @@ export class RaceOrchestrator {
     // 阶段被编排器驱动 = 本进程已在实际运行 —— 打断标记随之失效（剔除
     // 选手/调参自动重跑等旁路拉活链条时也能自愈，不留假横幅）。
     g.interrupted = false;
+    g.error = undefined;
     const now = Date.now();
     if (this.isWorkStage(stage)) {
       this.stageEnteredAt.set(g.id, now);
@@ -1246,6 +1248,12 @@ export class RaceOrchestrator {
         return;
       }
       log.error('race', 'stage chain failed', { raceId }, err);
+      const g = this.groups.get(raceId);
+      if (g) {
+        g.interrupted = true;
+        g.error = message;
+        this.touch(g);
+      }
       this.host.emit(raceId, { type: 'race.error', message });
     }
   }

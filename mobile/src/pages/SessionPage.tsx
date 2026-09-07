@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
@@ -184,6 +184,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const consumedQueuedList = useRemoteStore((s) => s.consumedQueued[sessionId]);
   const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
   const hasRace = activeRace != null;
+  const sessionRaces = useMemo(
+    () => (races ?? []).filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId)).sort((a, b) => b.updatedAt - a.updatedAt),
+    [races, sessionId],
+  );
+  const unfinishedRace = useMemo(
+    () => sessionRaces.find((r) => r.stage !== 'done' && r.stage !== 'config'),
+    [sessionRaces],
+  );
+  const lastFinishedRace = useMemo(
+    () => sessionRaces.find((r) => r.stage === 'done'),
+    [sessionRaces],
+  );
   const enqueueTo = useRemoteStore((s) => s.enqueueTo);
   const removeQueued = useRemoteStore((s) => s.removeQueued);
   const moveQueued = useRemoteStore((s) => s.moveQueued);
@@ -231,6 +243,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     if (!sessionsLoaded) void refreshAll();
   }, [connState, sessionsLoaded, effectiveArchivedView, archivedLoaded, refreshAll, refreshArchivedSessions]);
+  // 进入会话时对账该会话相关的赛马状态（未完成/中断/角色身份）
+  const refreshRaces = useRemoteStore((s) => s.refreshRaces);
+  useEffect(() => {
+    if (connState === 'ready' && sessionId) {
+      void refreshRaces(sessionId);
+    }
+  }, [connState, sessionId, refreshRaces]);
   // 同步兜底重试：连接建立晚于挂载时（认证/退避），每 2.5s 重拉一次直到成功。
   useEffect(() => {
     const loaded = effectiveArchivedView ? archivedLoaded : sessionsLoaded;
@@ -4096,22 +4115,50 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <span className="min-w-0 flex-1 text-ink">{t('expandInput')}</span>
               </button>
 
-              <button
-                onClick={() => {
-                  setShowMore(false);
-                  if (activeMobileRace(races, sessionId)) {
-                    showToast(t('raceFireAlreadyActive'));
-                  } else {
-                    setRaceFireOpen(true);
-                  }
-                }}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                  <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
-                </span>
-                <span className="min-w-0 flex-1 text-ink">{t('raceFireTitle')}</span>
-              </button>
+              {unfinishedRace ? (
+                <button
+                  onClick={() => {
+                    setShowMore(false);
+                    location.hash = `race/${unfinishedRace.id}`;
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                    <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                  </span>
+                  <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
+                  <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
+                </button>
+              ) : (
+                <>
+                  <button
+                    onClick={() => {
+                      setShowMore(false);
+                      setRaceFireOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                    </span>
+                    <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
+                  </button>
+                  {lastFinishedRace && (
+                    <button
+                      onClick={() => {
+                        setShowMore(false);
+                        location.hash = `race/${lastFinishedRace.id}`;
+                      }}
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                        <ArrowUpRight size={14} className="text-ink-soft" />
+                      </span>
+                      <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
+                    </button>
+                  )}
+                </>
+              )}
 
               {runtime?.modes && (
                 <>

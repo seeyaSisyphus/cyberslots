@@ -104,6 +104,12 @@ export function SessionCard({
   // 赛马寄生会话：宿主自身无回合（idle），但赛马在进行 → 与桌面侧栏 RowIndicator
   // 同口径，用轨道环/黄问号表达赛马状态（raceHint 仅在同名自身无状态时生效）。
   const races = useRemoteStore((s) => s.races);
+  const sessionRace = useMemo(
+    () => (races ?? []).find((r) => r.parentSessionId === session.id || Object.values(r.sessions).includes(session.id)),
+    [races, session.id],
+  );
+  const hasRace = sessionRace != null;
+  const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
   const raceHint = useMemo(() => mobileRaceHintForSession(races, session.id), [races, session.id]);
   const baseBusy = session.status === 'starting' || session.status === 'running' || dispatching;
   const busy = baseBusy || raceHint === 'running';
@@ -555,6 +561,15 @@ export function SessionCard({
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
                     </span>
+                    {hasRace && (
+                      <span
+                        className="shrink-0 self-center text-[12px]"
+                        style={{ color: raceActive ? 'var(--accent)' : 'var(--ink-faint)' }}
+                        title="赛马"
+                      >
+                        🏇
+                      </span>
+                    )}
                     {/* 父会话具有子分支时的折叠/展开指示钮 */}
                     {hasChildren && childrenCount > 0 && (
                       <span

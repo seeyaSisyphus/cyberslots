@@ -6,7 +6,7 @@
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
 
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
@@ -39,6 +39,15 @@ const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
   { key: 'status', msgKey: 'sortStatus' },
   { key: 'unread', msgKey: 'sortUnread' },
 ];
+const STAGE_KEYS: Record<string, MobileMsgKey> = {
+  planning: 'raceStagePlanning',
+  rebuttal: 'raceStageRebuttal',
+  judging: 'raceStageJudging',
+  building: 'raceStageBuilding',
+  auditing: 'raceStageAuditing',
+  repairing: 'raceStageRepairing',
+  done: 'raceStageDone',
+};
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
@@ -299,6 +308,16 @@ export default function HomePage(): JSX.Element {
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
+  const races = useRemoteStore((s) => s.races);
+  const activeHomeRace = useMemo(() => {
+    return (races ?? [])
+      .filter((r) => {
+        if (r.stage === 'config') return false;
+        if (r.stage !== 'done') return true;
+        return r.delivered === false || !!r.error || !!r.interrupted;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+  }, [races]);
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
@@ -772,10 +791,58 @@ export default function HomePage(): JSX.Element {
                 {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
               </span>
             </div>
-          ) : filtered.length === 0 && approvals.length === 0 ? (
+          ) : filtered.length === 0 && approvals.length === 0 && !activeHomeRace ? (
             <Empty text={t('noSessions')} />
           ) : (
             <>
+              {/* 活跃/待处理赛马专属条：仅在有活跃/中断赛马时浮现，点击直达赛马大厅 */}
+              {activeHomeRace && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    location.hash = `#race/${activeHomeRace.id}`;
+                  }}
+                  className="flex w-full items-center justify-between gap-2.5 overflow-hidden rounded-[18px] p-2.5 text-left transition active:scale-[0.98] active:bg-bg-hover"
+                  style={{
+                    background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
+                    border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
+                  }}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="text-[14px] shrink-0">🏇</span>
+                    {activeHomeRace.stage !== 'done' && !activeHomeRace.interrupted && !activeHomeRace.error && !activeHomeRace.awaitingDecision && !activeHomeRace.awaitingFinalize ? (
+                      <BrandSpinner size={13} color="var(--accent)" />
+                    ) : (
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{
+                          background:
+                            activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
+                              ? 'var(--err)'
+                              : 'var(--warn)',
+                        }}
+                      />
+                    )}
+                    <span className="shrink-0 text-[12.5px] font-semibold text-accent">
+                      {activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
+                        ? t('raceHomeStripError')
+                        : activeHomeRace.interrupted
+                          ? t('raceHomeStripInterrupted', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStageDone') })
+                          : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize
+                            ? t('raceHomeStripAttention', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStageJudging') })
+                            : t('raceHomeStripRunning', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStagePlanning') })}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+                      {activeHomeRace.prompt}
+                    </span>
+                  </div>
+                  <span className="flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-accent">
+                    <span>{t('raceHomeStripEnter')}</span>
+                    <ArrowUpRight size={12} />
+                  </span>
+                </button>
+              )}
               {/* 待审批动态提醒卡片：有待审批或待提问时在会话列表最顶部自然浮现 */}
               {approvals.length > 0 && (
                 <div
