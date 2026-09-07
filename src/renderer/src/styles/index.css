@@ -155,12 +155,14 @@ body {
   font-size: 14px;
 }
 
-/* 原生输入框占位符统一用 ink-soft：浏览器默认 gray-400 与旧 ink-faint
-   在 12–13px 小字号下对比不足、笔画显虚；ink-soft 仍与正文 ink 分层，
-   但可读性明显更实。 */
+/* 输入框占位符统一用 ink-faint：暗色模式下 ink-soft（#bcb8af）与正文 ink（#cecdc3）
+   对比度差距不足 8%，视觉极其容易被误认为已填入真实文本；
+   统一降级至 ink-faint，明暗两端对比度均稳定在 5.2–5.5:1（远超 WCAG AA 4.5:1），
+   既确保小字号下笔画清晰，又呈现明确的占位态层级。 */
 input::placeholder,
-textarea::placeholder {
-  color: var(--ink-soft);
+textarea::placeholder,
+.placeholder\:text-ink-soft::placeholder {
+  color: var(--ink-faint);
 }
 
 /* 原生控件跟随主题明暗 —— color-scheme 告知 Chromium 按当前模式渲染
@@ -392,9 +394,8 @@ input[type='number']::-webkit-inner-spin-button {
 .oc-chip-input[data-empty='true']::before {
   content: attr(data-placeholder);
   position: absolute;
-  /* 占位符用 ink-soft 而非 ink-faint：主输入框 15px 尚可，但 12–13px
-     小字号下 faint 对比不足、视觉发虚（与原生 ::placeholder 同步收口）。 */
-  color: var(--ink-soft);
+  /* 占位符统一步调采用 ink-faint，与原生 ::placeholder 同步保持柔和分层 */
+  color: var(--ink-faint);
   pointer-events: none;
 }
 

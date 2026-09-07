@@ -1058,11 +1058,10 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
             <input
               value={navDraft}
-              placeholder={t('browserNavWhitelistPlaceholder')}
               onChange={(e) => setNavDraft(e.target.value)}
               onBlur={commitNavWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
             />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
@@ -1070,11 +1069,10 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserDevtoolsWhitelistHint')}</div>
             <input
               value={devtoolsDraft}
-              placeholder={t('browserDevtoolsWhitelistPlaceholder')}
               onChange={(e) => setDevtoolsDraft(e.target.value)}
               onBlur={commitDevtoolsWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
             />
           </div>
           <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
