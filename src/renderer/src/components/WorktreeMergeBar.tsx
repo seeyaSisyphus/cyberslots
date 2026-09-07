@@ -33,6 +33,8 @@ export interface WorktreeMergeBarState {
  *  上使其可见性参与容器空壳守卫（其它行条同手法）。 */
 export function useWorktreeMergeBarState(sessionId: string): WorktreeMergeBarState | null {
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  // 程序化快速提交（合流面板「立即提交」）无回合事件可挂 —— nonce 驱动重拉。
+  const dirtyNonce = useChatStore((s) => s.worktreeDirtyNonce);
   const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
   // 在途请求归属的会话：切会话后迟到的响应直接丢弃。
   const reqSession = useRef<string | null>(null);
@@ -58,6 +60,15 @@ export function useWorktreeMergeBarState(sessionId: string): WorktreeMergeBarSta
     setData(null);
     refresh(sessionId);
   }, [sessionId, isWorktree, refresh]);
+
+  // 程序化快速提交后重拉（nonce 翻转；首次挂载由上面的 effect 覆盖，跳过初值）。
+  const prevNonce = useRef(dirtyNonce);
+  useEffect(() => {
+    const prev = prevNonce.current;
+    prevNonce.current = dirtyNonce;
+    if (!isWorktree || prev === dirtyNonce) return;
+    refresh(sessionId);
+  }, [dirtyNonce, sessionId, isWorktree, refresh]);
 
   // 回合收尾（busy → 其它）重拉：AI 提交/解冲突完成后呈现最新 git 状态。
   const status = meta?.status;
