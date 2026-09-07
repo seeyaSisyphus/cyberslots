@@ -2134,10 +2134,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const forkToEngine = async (engineId: string): Promise<void> => {
     if (forkingEngine) return;
     setForkingEngine(engineId);
+    setShowEnginePicker(false);
     showToast(`正在分叉到 ${ENGINE_DISPLAY[engineId] ?? engineId}…`);
     try {
       const r = await client.call<SessionForkResult>('session.forkToEngine', { sessionId, engineId }, 120_000);
-      setShowEnginePicker(false);
       // 新桌面直接回传会话投影：原地换引擎（空白会话）时先更新本机会话头，
       // 再主动拉一次 runtime，避免继续显示旧引擎的模型/思考深度。
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
@@ -2150,7 +2150,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         void refreshSessions();
       } else {
         showToast(isZh ? '已创建新会话' : 'New session created');
-        location.hash = `#session/${r.newSessionId}`;
+        // 切换引擎生成新会话时以 replaceState 覆盖当前主会话历史，
+        // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
+        history.replaceState(null, '', `#session/${r.newSessionId}`);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
       }
     } catch {
       showToast(isZh ? '分叉失败' : 'Fork failed');
@@ -2170,7 +2173,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
       void refreshSessions();
       showToast(t('forkChatCreated'));
-      location.hash = `#session/${r.sessionId}`;
+      // fork 创建新分支时以 replaceState 覆盖当前主会话历史，
+      // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
+      history.replaceState(null, '', `#session/${r.sessionId}`);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
     } catch {
       showToast(t('forkChatFailed'));
     } finally {
