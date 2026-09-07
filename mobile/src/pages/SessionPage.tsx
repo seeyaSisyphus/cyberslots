@@ -30,7 +30,7 @@ import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
 import { haptics } from '../services/haptics';
-import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTimeoutMs } from '../services/images';
+import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTimeoutMs, triggerImagePicker } from '../services/images';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SessionUsageSheet } from '../components/SessionUsageSheet';
@@ -4060,12 +4060,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <button
                 type="button"
                 onClick={() => {
-                  haptics.impact('light');
-                  // 必须首先在当前纯粹的用户手势上下文中同步触发文件选择器，
-                  // 严禁在此之前调用 setShowMore(false) 等状态更新（否则会触发离开动画，
-                  // 为浮层挂上 pointer-events: none，导致 WebKit/Blink 安全策略拦截 file input click）。
-                  fileInputRef.current?.click();
-                  setShowMore(false);
+                  triggerImagePicker(fileInputRef.current, () => setShowMore(false));
                 }}
                 className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
               >
@@ -4571,7 +4566,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onStopVoice={stopVoiceInput}
         textareaRef={expandedInputRef}
         onRecordSelection={(el) => recordSelection(el)}
-        onPickImages={() => fileInputRef.current?.click()}
+        onPickImages={() => triggerImagePicker(fileInputRef.current)}
       />
       {engineMenu.mounted && (
         <div

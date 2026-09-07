@@ -5,6 +5,7 @@
  */
 
 import type { LocalImage } from '../store/remoteStore';
+import { haptics } from './haptics';
 
 /** 附件上限（与服务端 rpcHandler 同口径）：6 张 / base64 合计 ≤ 5MB。 */
 export const MAX_IMAGES = 6;
@@ -24,6 +25,58 @@ export type SetImages = (update: LocalImage[] | ((prev: LocalImage[]) => LocalIm
 export function sendTimeoutMs(attachments: { dataBase64: string }[] | undefined, baseMs = 15_000): number {
   const bytes = attachments?.reduce((n, a) => n + a.dataBase64.length, 0) ?? 0;
   return Math.min(120_000, baseMs + Math.ceil(bytes / 1_000_000) * 8_000);
+}
+
+/**
+ * 手机端安全可靠唤起系统相册/文件选择器（权威统一入口）：
+ *
+ * 核心机制与手势保护：
+ * 1. 【用户手势凭据保护（Transient User Activation）】：
+ *    在 W3C / Blink / WebKit 规范中，唤起文件选择器（input.showPicker() / input.click()）
+ *    必须持有处于激活态的用户手势。而 navigator.vibrate 属于 Consuming API，一旦在唤起前执行
+ *    会直接消耗手势凭据，导致紧随其后的 input.click() 被浏览器安全策略静默拦截（表现为点了震动但不弹相册）。
+ *    因此必须将选择器唤起置于首行，在最纯净的手势上下文中立即执行！
+ * 2. 【触觉反馈后置】：选择器指令已成功下达浏览器后，再派发 haptics.impact('light')，绝不抢占/消耗手势凭据。
+ * 3. 【优先现代 showPicker】：优先调用标准 HTMLInputElement.prototype.showPicker()（现代 Chrome/Safari
+ *    专为程序化唤起设计的权威通道），不支持或抛错时无缝降级至 input.click()。
+ * 4. 【状态变更与浮层微延迟】：关闭菜单等后续状态变更通过 setTimeout(..., 30) 延迟执行，
+ *    防止同帧触发组件重渲染为浮层挂上 pointer-events: none 或卸载容器，避免与内核 Intent 产生竞争。
+ */
+export function triggerImagePicker(
+  input: HTMLInputElement | null,
+  onAfterTrigger?: () => void,
+): void {
+  if (!input) return;
+
+  // 1. 首要执行：在最纯净的用户手势上下文中直接唤起选择器
+  let triggered = false;
+  if (typeof input.showPicker === 'function') {
+    try {
+      input.showPicker();
+      triggered = true;
+    } catch {
+      // 部分限制环境或旧 WebView 下 showPicker 可能抛出 NotAllowedError，优雅降级
+    }
+  }
+  if (!triggered) {
+    try {
+      input.click();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // 2. 选择器指令已成功派发给浏览器内核后，再提供触觉反馈（绝不抢占首发手势）
+  try {
+    haptics.impact('light');
+  } catch {
+    /* ignore */
+  }
+
+  // 3. 浮层收起/状态变更微延迟执行，防止同帧重渲染修改 pointer-events 干扰内核分发
+  if (onAfterTrigger) {
+    setTimeout(onAfterTrigger, 30);
+  }
 }
 
 /** 所有静态图（含白名单 jpeg/png、iPhone 相册 heic、安卓空 MIME）统一经 canvas

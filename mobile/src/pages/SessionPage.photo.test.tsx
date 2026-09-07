@@ -36,6 +36,7 @@ vi.mock('../rpc/client', async (importOriginal) => {
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+import { haptics } from '../services/haptics';
 
 const callMock = vi.spyOn(client, 'call');
 const now = 1_700_000_000_000;
@@ -224,5 +225,54 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     });
 
     expect(inputClickSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('相册图片唤起时序守卫：选择器派发必须严格先于触觉反馈，杜绝 vibrate 抢占消耗用户手势凭据', async () => {
+    await act(async () => {
+      root.render(<SessionPage sessionId="s1" />);
+    });
+    await act(async () => {
+      await waitDelay(50);
+    });
+
+    const fileInput = container.querySelector('input[type="file"][accept="image/*"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+
+    const callOrder: string[] = [];
+    const showPickerSpy = vi.fn(() => {
+      callOrder.push('showPicker');
+    });
+    Object.defineProperty(fileInput, 'showPicker', {
+      value: showPickerSpy,
+      configurable: true,
+      writable: true,
+    });
+
+    const hapticSpy = vi.spyOn(haptics, 'impact').mockImplementation(() => {
+      callOrder.push('haptics.impact');
+      return true;
+    });
+
+    // 打开会话选项
+    const moreBtn = container.querySelector('button[aria-label="会话选项"]') as HTMLButtonElement;
+    await act(async () => {
+      moreBtn.click();
+    });
+    await act(async () => {
+      await waitDelay(50);
+    });
+
+    // 找到并点击相册图片
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片') || b.textContent?.includes('Photos'));
+    expect(photoBtn).not.toBeUndefined();
+    await act(async () => {
+      photoBtn!.click();
+    });
+
+    // 断言：showPicker 必须优先于 haptics.impact 执行
+    expect(showPickerSpy).toHaveBeenCalledTimes(1);
+    expect(hapticSpy).toHaveBeenCalledTimes(1);
+    expect(callOrder[0]).toBe('showPicker');
+    expect(callOrder[1]).toBe('haptics.impact');
   });
 });
