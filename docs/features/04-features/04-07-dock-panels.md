@@ -63,6 +63,11 @@
 - **rail 图标职责收口（2026-08-12）**：rail 各图标（文件/变更/终端/browser/computer）点击**只负责「打开右侧面板并激活对应 tab」**，不再兼职折叠——再次点击已激活的图标保持面板打开（幂等；终端钮在已有终端时激活最近一个，已在终端 tab 也不收起）；面板开合**唯一**由 rail 顶部首个按钮负责（左侧侧栏开合同样只归标题栏折叠按钮）；无终端时 rail 终端钮单目录直接新建、多目录弹目录菜单，新开第二个终端走 dock「+」菜单
 - **rail 顶部首个按钮折叠/展开整个右侧面板区**（rail 图标列常驻不折叠；开着显 PanelRightClose、收起显 PanelRightOpen，按钮固定占位、激活态高亮）；展开回最近激活 tab，chat 会话无 tab 时直接新开 sidechat；折叠停在 plan tab 时清 planPreview 防自动重弹
 - **关闭 plan 预览 tab 时 dock 跟随收起（2026-08-19，与 PlanDocCard「收起预览」行为对齐）**：plan tab 是 `planPreview` 置位时自动弹出的预览面板，用户心智模型里「计划预览面板」是临时挂件；`ChatView.closeTab('plan')` 此前在 plan tab 正激活时只清 `planPreview` + 激活态落到邻居 tab（web / files 等），dock 保持展开——残留一个用户已点 × 关闭的预览面板，要再手动折叠 dock 才能彻底收掉；而 `PlanDocCard`「收起预览」按钮（`MessageItem.tsx:874-879`）早已实现「`planPreview` 置位即弹、关闭时 dock 一起合拢」的设计先例。`closeTab` 改为：plan + 正激活时 `setRightPanel(sessionId, { open: false })` 直接收起整个 dock、不再落到邻居 tab；非激活态关 plan tab（停在别的 tab 顺手关掉预览）仅移除 tab、不动 dock；其余 tab 类型（terminal / sidechat）维持原邻居回退逻辑。属「dock tab 关闭与卡片收起两条入口只规划了后者、前者未按同一行为对齐」的功能设计不一致收口。
+- **双端文件目录树选择器（2026-09-06 追加，`FolderBrowser` / `FolderBrowserModal` 跨端目录树浏览与路径交互）**：系统在新建工作区、调整目录、以及跨端远程控制场景下，此前过度依赖宿主系统的原生文件选择窗口；在手机端 PWA 远程交互或特定容器/无头环境下无法唤起系统对话框，且桌面端原生窗口无法平滑融入统一设计语言。本轮构建了桌面端与移动端同构的文件目录树浏览与选择组件：
+  - **① 跨盘符与多根支持** —— 支持 Windows 盘符（C: / D: 等）以及 Unix 根目录探测；顶部配备可视化盘符分段切换与路径面包屑导航条，支持一键点击任意祖先节点极速回溯跳转；
+  - **② 树状懒加载与新建目录** —— 目录列表采用逐级展开的异步懒加载机制，避免大磁盘单次扫描超时；配备「新建文件夹」行内直接输入确认能力，自动生成对应目录并选中；
+  - **③ 桌面端弹窗与移动端抽屉（`FolderBrowserModal.tsx` / `FolderBrowser.tsx`）** —— 桌面端采用模态弹窗排版（`FolderBrowserModal.tsx`），支持键盘快捷操作与路径模糊匹配；移动端采用贴底通透抽屉（`FolderBrowser.tsx`），优化触控热区与长路径截断；
+  - **④ 验证**：新增桌面单测 `FolderBrowserModal.test.tsx`（4/4 PASS）与移动端单测 `FolderBrowser.test.tsx`（5/5 PASS），覆盖盘符切换、新建目录、路径选中与权限拦截。
 
 
 

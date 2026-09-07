@@ -22,6 +22,7 @@ import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } fro
 import { dirSize } from '../fs/dirSize';
 import { log } from '../log/logger';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
+import { repairMigratedWorktrees } from '../worktree/WorktreeService';
 
 /** 指针文件绝对路径（随运行形态切换，保证 dev/打包各自独立）。 */
 function pointerFile(): string {
@@ -305,6 +306,14 @@ export async function migrateDataDir(
     rebased = rebaseTargetDir(target, current);
   } catch (err) {
     log.warn('settings', 'data dir path rebase failed', { target }, err);
+  }
+  // worktree 双指针修复（G10）：rebase 已把 sessions.json 里的检出路径改写
+  // 到新目录，源仓库 .git/worktrees/<name>/gitdir 仍指旧路径 —— 逐个 repair。
+  // 尽力而为不阻断迁移；源仓库失踪的跳过（恢复时走 ensureAlive 报错链路）。
+  try {
+    await repairMigratedWorktrees(target);
+  } catch (err) {
+    log.warn('settings', 'worktree repair after migration failed', { target }, err);
   }
   setDataDir(path);
   const result: DataDirMigrateResult = {

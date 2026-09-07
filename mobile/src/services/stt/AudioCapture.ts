@@ -58,19 +58,23 @@ export class AudioCapture {
   private stream: MediaStream | null = null;
   private processor: ScriptProcessorNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
+  private antiAliasFilter: BiquadFilterNode | null = null;
   private silentGain: GainNode | null = null;
+  private callbacks: AudioCaptureCallbacks | null = null;
   private isRecording = false;
 
   private pendingSamples: number[] = [];
   private readonly TARGET_CHUNK_SAMPLES = 1600; // 16kHz 下 100ms = 1600 采样点
-
   async start(callbacks: AudioCaptureCallbacks): Promise<void> {
     if (this.isRecording) this.stop();
+    this.callbacks = callbacks;
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
+          sampleRate: 16000,
+          sampleSize: 16,
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: true,
@@ -78,8 +82,16 @@ export class AudioCapture {
       });
       this.stream = stream;
 
-      const AudioCtxClass = window.AudioContext ?? ('webkitAudioContext' in window ? (window.webkitAudioContext as typeof AudioContext) : AudioContext);
-      const audioCtx = new AudioCtxClass();
+      const AudioCtxClass =
+        window.AudioContext ??
+        ('webkitAudioContext' in window ? (window.webkitAudioContext as typeof AudioContext) : AudioContext);
+      let audioCtx: AudioContext;
+      try {
+        // 优先请求原生 16000Hz 硬件采样，免除任何软件降采样失真
+        audioCtx = new AudioCtxClass({ sampleRate: 16000 });
+      } catch {
+        audioCtx = new AudioCtxClass();
+      }
       this.audioCtx = audioCtx;
 
       // 某些浏览器锁定时需要 resume
@@ -129,7 +141,22 @@ export class AudioCapture {
       const silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
       this.silentGain = silentGain;
-      source.connect(processor);
+
+      // 若硬件/环境无法以原生 16kHz 运行（例如 iOS Safari 强制 44.1k/48k），
+      // 在软件插值前串联抗混叠低通滤波器（Anti-Aliasing Filter），
+      // 滤除高于 7.5kHz 的高频泛音折叠杂音，保护人声辅音清脆可辨。
+      let lastNode: AudioNode = source;
+      if (audioCtx.sampleRate !== 16000) {
+        const filter = audioCtx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.value = 7500;
+        filter.Q.value = 0.707;
+        source.connect(filter);
+        lastNode = filter;
+        this.antiAliasFilter = filter;
+      }
+
+      lastNode.connect(processor);
       processor.connect(silentGain);
       silentGain.connect(audioCtx.destination);
       this.isRecording = true;
@@ -146,16 +173,31 @@ export class AudioCapture {
   stop(): void {
     this.isRecording = false;
 
-    // 冲刷剩余样本
-    if (this.pendingSamples.length > 0) {
+    // 冲刷末尾残余样本（避免丢失句尾字词）
+    if (this.pendingSamples.length > 0 && this.callbacks?.onChunk) {
+      try {
+        const int16Array = new Int16Array(this.pendingSamples);
+        const base64 = arrayBufferToBase64(int16Array.buffer);
+        this.callbacks.onChunk(base64);
+      } catch (err) {
+        console.warn('[stt] 冲刷尾部音频分片失败', err);
+      }
       this.pendingSamples = [];
     }
+    this.callbacks = null;
 
     if (this.processor) {
       try {
         this.processor.disconnect();
       } catch {}
       this.processor = null;
+    }
+
+    if (this.antiAliasFilter) {
+      try {
+        this.antiAliasFilter.disconnect();
+      } catch {}
+      this.antiAliasFilter = null;
     }
 
     if (this.source) {

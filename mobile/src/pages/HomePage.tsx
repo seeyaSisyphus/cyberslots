@@ -2,23 +2,24 @@
  *  头部：大标题（常驻显示品牌 logo + CyberSlots 名字，与文字齐高；连接建立中播拉霸动效）
  *  + 会话搜索（collapsible 展开）；连接态移至底部导航右下角（App.tsx）。
  *  新建对话入口 = 右下角金色 ✦ FAB（fab-in/out 进离场）；create 弹层走 Sheet 贴底抽屉动画，
- *  样式对齐桌面 NewSessionView（分段引擎选择器滑动胶囊 + Chat/Project/Workspace 卡 + Projects/Workspaces），
- *  引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
+ *  样式对齐桌面 NewSessionView（分段引擎选择器滑动胶囊 + Chat/Project/Workspace 卡 + Projects/Workspaces
+ *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
 
-import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary } from '../rpc/protocol';
+import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, BranchRail } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper, computeFamilyTimestamps } from '../components/sessionTree';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { SearchSheet } from '../components/SearchSheet';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
+import { WorktreeToggle } from '../components/WorktreeToggle';
 import { Sheet } from '../components/Sheet';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
@@ -117,8 +118,14 @@ function sortSessions(list: SessionSummary[], key: SessionSortKey, dispatching: 
     case 'unread':
       arr.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || b.updatedAt - a.updatedAt);
       break;
-    default:
-      arr.sort((a, b) => b.updatedAt - a.updatedAt);
+    default: {
+      const familyTimes = computeFamilyTimestamps(arr);
+      arr.sort(
+        (a, b) =>
+          (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt) ||
+          b.updatedAt - a.updatedAt,
+      );
+    }
   }
   return arr;
 }
@@ -148,12 +155,12 @@ function baseName(p: string): string {
   return i >= 0 ? norm.slice(i + 1) : norm;
 }
 
-/** 按项目（cwd）分组；纯聊天会话归入「聊天」组。组序由传入的已排序列表自然决定；
- *  标题排序时额外按项目名 A-Z 排组，避免组序看起来随机。 */
+/** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
+ *  组序由传入的已排序列表自然决定；标题排序时额外按项目名 A-Z 排组。 */
 function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey): SessionGroup[] {
   const groups = new Map<string, SessionSummary[]>();
   for (const s of sorted) {
-    const key = s.chatMode === 'work' && s.cwd ? s.cwd : '';
+    const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
     const list = groups.get(key);
     if (list) list.push(s);
     else groups.set(key, [s]);
@@ -195,9 +202,11 @@ function SessionListRows({
       {visibleRows.map((r) => (
         <div
           key={r.session.id}
-          className={`relative ${r.depth === 1 ? 'pl-[18px]' : r.depth >= 2 ? 'pl-[34px]' : ''}`}
+          className={`relative ${
+            r.depth > 0 || r.isBranch ? 'transition-[padding-left] duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]' : ''
+          } ${r.depth === 1 ? 'pl-[18px]' : r.depth >= 2 ? 'pl-[34px]' : 'pl-0'}`}
         >
-          {r.depth > 0 && <BranchRail depth={r.depth} isLastChild={r.isLastChild} />}
+          <BranchRailWrapper depth={r.depth} isLastChild={r.isLastChild} />
           <SessionCard
             session={r.session}
             depth={r.depth}
@@ -290,8 +299,8 @@ export default function HomePage(): JSX.Element {
   const refreshAll = useRemoteStore((s) => s.refreshAll);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
-  // 新建对话（同桌面 NewSessionView）：选引擎 → Chat / Project / Workspace，
-  // 已有项目/工作区直接选，或经 fs.browse 浏览桌面任意文件夹选定。
+  // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
+  // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
   // 初值直接吃模块缓存：进页即有列表，不等 RPC。
   const [engines, setEngines] = useState<EngineInfo[]>(() => createCache.engines ?? []);
@@ -305,7 +314,14 @@ export default function HomePage(): JSX.Element {
   /** workspace.list 请求代际：创建成功后 +1，使创建前发出的旧列表响应作废。 */
   const workspaceListSeqRef = useRef(0);
   /** 4030 未信任目录：记录 engine/cwd 与原参数，确认后 trust.confirm 再重试。 */
-  const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string; opts: { cwd?: string; workspaceId?: string } } | null>(null);
+  const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string; opts: { cwd?: string; workspaceId?: string; worktree?: boolean } } | null>(null);
+  // 选定目标（项目目录/工作区）后出现创建条：worktree 开关 + 开始/取消（同桌面
+  // NewSessionView 目标创建条）。纯聊天卡不涉及目录，仍一键直建。开关状态随
+  // 目标切换重置（不记忆），可用性由 worktree.inspect 按目标预查（seq 防陈旧回包）。
+  const [createTarget, setCreateTarget] = useState<{ cwd: string; workspaceId?: string; label: string } | null>(null);
+  const [worktreeOn, setWorktreeOn] = useState(false);
+  const [wtInspect, setWtInspect] = useState<WorktreeInspectResult | null>(null);
+  const wtInspectSeqRef = useRef(0);
   const showToast = useRemoteStore((s) => s.showToast);
   // 会话全局搜索抽屉开关
   const [searchOpen, setSearchOpen] = useState(false);
@@ -340,15 +356,43 @@ export default function HomePage(): JSX.Element {
     setShowWsCreate(false);
     setShowBrowser(false);
     setTrustAsk(null);
+    wtInspectSeqRef.current += 1; // 作废在途 inspect 回包
+    setCreateTarget(null);
+    setWorktreeOn(false);
+    setWtInspect(null);
     setShowCreate(false);
   };
 
-  // 搜索抽屉的返回键拦截由 SearchSheet 内部自行注册，避免同一弹层重复压入
+  /** 选定创建目标：重置 worktree 开关并按目标做 git 可用性预查（seq 防陈旧回包）。 */
+  const selectCreateTarget = (next: { cwd: string; workspaceId?: string; label: string } | null): void => {
+    const seq = ++wtInspectSeqRef.current;
+    setCreateTarget(next);
+    setWorktreeOn(false);
+    setWtInspect(null);
+    setTrustAsk(null);
+    if (!next) return;
+    void client
+      .call<WorktreeInspectResult>('worktree.inspect', { cwd: next.cwd || undefined, workspaceId: next.workspaceId })
+      .then((r) => {
+        if (wtInspectSeqRef.current === seq) setWtInspect(r);
+      })
+      .catch(() => {
+        // 旧桌面无 worktree.inspect / 检查失败：按不可用处理，开关置灰给说明。
+        if (wtInspectSeqRef.current === seq) setWtInspect({ available: false, nonGitFolders: [] });
+      });
+  };
+
+  /** 再点一次已选中的目标 = 取消选定。 */
+  const toggleCreateTarget = (next: { cwd: string; workspaceId?: string; label: string }): void => {
+    if (createTarget && createTarget.cwd === next.cwd && createTarget.workspaceId === next.workspaceId) selectCreateTarget(null);
+    else selectCreateTarget(next);
+  };
+
+  // 搜索抽屉与目录浏览器的返回键拦截分别由 SearchSheet 与 FolderBrowser 内部自行注册，避免同一弹层重复压入
   // 两条 history 记录：点击搜索结果会先写 #session/:id 再关抽屉，残留的第二条
   // 记录会在 cleanup 时 history.back()，把刚完成的跳转退回首页/归档页。
   useBackIntercept(sortOpen, () => setSortOpen(false), { modal: 'home-sort' });
   useBackIntercept(showCreate, closeCreate, { modal: 'home-create' });
-  useBackIntercept(showBrowser, () => setShowBrowser(false), { modal: 'home-browser' });
   useBackIntercept(!!trustAsk, () => setTrustAsk(null), { modal: 'home-trust' });
 
   const fab = useEnterLeave(true, 200);
@@ -478,7 +522,7 @@ export default function HomePage(): JSX.Element {
     setSortOpen(opening);
     if (opening) setSearchOpen(false);
   };
-  const createSession = async (opts: { cwd?: string; workspaceId?: string }): Promise<void> => {
+  const createSession = async (opts: { cwd?: string; workspaceId?: string; worktree?: boolean }): Promise<void> => {
     if (!engineId || creating) return;
     setCreating(true);
     try {
@@ -492,6 +536,10 @@ export default function HomePage(): JSX.Element {
       setShowWsCreate(false);
       setShowBrowser(false);
       setTrustAsk(null);
+      wtInspectSeqRef.current += 1;
+      setCreateTarget(null);
+      setWorktreeOn(false);
+      setWtInspect(null);
       haptics.notification('success');
       location.hash = `#session/${r.sessionId}`;
     } catch (err) {
@@ -503,6 +551,9 @@ export default function HomePage(): JSX.Element {
           setTrustAsk({ engine, cwd: data.cwd, opts });
         } else if (err.code === 4030) showToast('目录未受信任：请先在桌面端打开一次该项目');
         else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
+        // worktree 类型化错误（WORKTREE_* 前缀）；旧桌面内部错误码被掩码为
+        // -32603 internal_error，此时仅凭本次请求带 worktree 归因到隔离创建失败。
+        else if (err.message.startsWith('WORKTREE_') || (opts.worktree && err.code === -32603)) showToast(t('worktreeCreateFailed'));
         else showToast('新建失败（引擎可能未安装）');
       } else {
         showToast('新建失败（连接可能已断开）');
@@ -512,7 +563,8 @@ export default function HomePage(): JSX.Element {
     }
   };
 
-  /** Workspace 卡创建成功：同步本地缓存与新建抽屉列表，然后立即在该工作区开会话。 */
+  /** Workspace 卡创建成功：同步本地缓存与新建抽屉列表，然后选定它为创建目标
+   *  （出现目标创建条，可开隔离 worktree；同桌面 WorkspaceDialog onCreated）。 */
   const handleWorkspaceCreated = (workspace: RemoteWorkspaceEntry, reused: boolean): void => {
     setShowWsCreate(false);
     workspaceListSeqRef.current += 1; // 使创建前发出的 workspace.list 旧响应作废
@@ -522,7 +574,7 @@ export default function HomePage(): JSX.Element {
       return next;
     });
     showToast(reused ? t('workspaceReused') : t('workspaceCreated'));
-    void createSession({ workspaceId: workspace.id });
+    selectCreateTarget({ cwd: '', workspaceId: workspace.id, label: workspace.name });
   };
 
   /** trustAsk 确认：写信任记录（trust.confirm）→ 原参数重试创建。 */
@@ -1005,6 +1057,41 @@ export default function HomePage(): JSX.Element {
             </button>
           </div>
 
+          {/* 目标创建条：选定项目/工作区后出现（同桌面 NewSessionView）——
+              worktree 隔离开关 + 开始；再点已选中目标 = 取消选定。
+              轻柔无边框底衬，不套嵌套框。 */}
+          {createTarget && (
+            <div className="view-enter rounded-2xl px-3 py-2.5" style={{ background: 'var(--bg-panel)' }}>
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                  {t('worktreeCreateIn', { name: createTarget.label })}
+                </span>
+                <button
+                  type="button"
+                  disabled={!engineId || creating || (worktreeOn && wtInspect?.available !== true)}
+                  onClick={() =>
+                    void createSession({
+                      cwd: createTarget.cwd || undefined,
+                      workspaceId: createTarget.workspaceId,
+                      worktree: worktreeOn && wtInspect?.available === true,
+                    })
+                  }
+                  className="flex shrink-0 items-center justify-center rounded-full px-3.5 py-1.5 text-[12px] font-medium text-white transition active:scale-[0.98] disabled:opacity-50"
+                  style={{ background: 'var(--accent)' }}
+                >
+                  {creating ? <BrandSpinner size={13} /> : t('worktreeCreateStart')}
+                </button>
+              </div>
+              <WorktreeToggle
+                checked={worktreeOn}
+                onChange={setWorktreeOn}
+                available={wtInspect?.available ?? false}
+                checking={wtInspect === null}
+                nonGitFolders={wtInspect?.nonGitFolders}
+              />
+            </div>
+          )}
+
           {/* 已有 Project（work 会话 cwd 去重，同桌面九宫格纯名块） */}
           <div>
             <div className="mb-1.5 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
@@ -1016,18 +1103,26 @@ export default function HomePage(): JSX.Element {
               </div>
             ) : (
               <div className="grid grid-cols-3 gap-1.5">
-                {projects.map((p) => (
-                  <button
-                    key={p.cwd}
-                    disabled={!engineId || creating}
-                    onClick={() => void createSession({ cwd: p.cwd })}
-                    title={p.cwd}
-                    className="truncate rounded-xl border px-3 py-1.5 text-[12px] font-medium"
-                    style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
-                  >
-                    {p.name}
-                  </button>
-                ))}
+                {projects.map((p) => {
+                  const selected = createTarget?.cwd === p.cwd && !createTarget.workspaceId;
+                  return (
+                    <button
+                      key={p.cwd}
+                      disabled={!engineId || creating}
+                      aria-pressed={selected}
+                      onClick={() => toggleCreateTarget({ cwd: p.cwd, label: p.name })}
+                      title={p.cwd}
+                      className="truncate rounded-xl border px-3 py-1.5 text-[12px] font-medium transition active:scale-[0.98]"
+                      style={
+                        selected
+                          ? { borderColor: 'var(--accent)', background: 'var(--accent-soft)', color: 'var(--accent)' }
+                          : { borderColor: 'var(--line)', background: 'var(--bg-input)' }
+                      }
+                    >
+                      {p.name}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1043,23 +1138,31 @@ export default function HomePage(): JSX.Element {
               </div>
             ) : (
               <div className="space-y-1.5">
-                {workspaces.map((w) => (
-                  <button
-                    key={w.id}
-                    disabled={!engineId || creating}
-                    onClick={() => void createSession({ workspaceId: w.id })}
-                    className="flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left"
-                    style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
-                  >
-                    <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
-                      <Ic name="folder" size={14} />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{w.name}</span>
-                    <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                      {w.folderCount} 目录
-                    </span>
-                  </button>
-                ))}
+                {workspaces.map((w) => {
+                  const selected = createTarget?.workspaceId === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      disabled={!engineId || creating}
+                      aria-pressed={selected}
+                      onClick={() => toggleCreateTarget({ cwd: '', workspaceId: w.id, label: w.name })}
+                      className="flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition active:scale-[0.98]"
+                      style={
+                        selected
+                          ? { borderColor: 'var(--accent)', background: 'var(--accent-soft)' }
+                          : { borderColor: 'var(--line)', background: 'var(--bg-input)' }
+                      }
+                    >
+                      <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+                        <Ic name="folder" size={14} />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{w.name}</span>
+                      <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                        {w.folderCount} 目录
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1092,18 +1195,18 @@ export default function HomePage(): JSX.Element {
           )}
           {creating && (
             <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-              <BrandSpinner size={13} /> 正在创建…
+              <BrandSpinner size={13} /> {worktreeOn && wtInspect?.available === true ? t('worktreePreparing') : '正在创建…'}
             </div>
           )}
         </div>
       </Sheet>
-      {/* 远程目录浏览器：选定目录 → 走既有 session.create（cwd）；open 驱动进离场动画 */}
+      {/* 远程目录浏览器：选定目录 → 成为创建条目标（可开隔离 worktree 后开始）；open 驱动进离场动画 */}
       <FolderBrowser
         open={showBrowser}
         onClose={() => setShowBrowser(false)}
         onPick={(cwd) => {
           setShowBrowser(false);
-          void createSession({ cwd });
+          selectCreateTarget({ cwd, label: baseName(cwd) });
         }}
       />
       {/* Workspace 卡：新建多目录工作区 → workspace.create 成功后立即在其中开会话 */}

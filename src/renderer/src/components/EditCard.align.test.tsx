@@ -1,7 +1,7 @@
 /**
  * EditCard 对齐与排版规格单测（jsdom）：
- * 验证 EditCard 与 ChangesBar 在 +N / −N 数字列宽、真减号（U+2212）、
- * 右侧 32px 动作区对齐基准及左侧折叠箭头的一致性。
+ * 验证 EditCard 与 ChangesBar 在 +N / −N 数字列宽、真减号（U+2212）
+ * 及左侧折叠箭头的一致性（已按用户裁决移除右侧变更面板独立按钮）。
  */
 
 // @vitest-environment jsdom
@@ -15,7 +15,7 @@ import { useChatStore } from '../store/chatStore';
 import { ToolCallItem } from './MessageItem';
 
 describe('EditCard 与变更卡水平对齐契约', () => {
-  it('EditCard 渲染增删统计采用 DiffStat 网格，负号为 U+2212 真减号，且右侧保留固定 32px 动作槽位', async () => {
+  it('EditCard 渲染增删统计采用 DiffStat 网格，负号为 U+2212 真减号，且不再渲染右侧变更面板独立按钮', async () => {
     const sessionId = 'test-session-edit-align';
     useChatStore.setState({
       sessions: [
@@ -63,11 +63,9 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     // 3. 包含 M 变更徽标
     expect(host.textContent).toContain('M');
 
-    // 4. 右侧操作区固定为 w-8 (32px)，且有 border-l 分割线
+    // 4. 右侧不再渲染在变更面板中打开按钮与 32px 动作槽位，采用 px-3 纯净整卡交互
     const actionBtn = host.querySelector('button[aria-label="在右侧面板打开变更 diff"], .w-8');
-    expect(actionBtn).not.toBeNull();
-    expect(actionBtn?.className).toContain('w-8');
-
+    expect(actionBtn).toBeNull();
     // 5. 增删统计采用 inline-grid 与 tabular-nums
     const statGrid = host.querySelector('.inline-grid.tabular-nums');
     expect(statGrid).not.toBeNull();

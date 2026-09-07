@@ -140,6 +140,37 @@ export interface SessionCapabilities {
   swarm?: boolean;
 }
 
+/** 单仓库 worktree 身份条目（会话级隔离检出的最小事实集）。
+ *  身份以创建时记录为准：分支后被切走、worktree 后被外部删除都不回写本结构
+ *  （展示层读实时分支，恢复走 ensureAlive 按 branch/path 重建）。 */
+export interface WorktreeEntry {
+  /** 用户侧源目录（canonical，创建时选择的项目/工作区目录）。 */
+  sourceRepo: string;
+  /** git 主工作区根 —— 侧栏分组键；源本身是 linked worktree 时仍归组到主仓库。 */
+  repoRoot: string;
+  /** 该仓库实际建出的分支名（会话级同名，撞名仓库自动 -2/-3 后缀）。 */
+  branch: string;
+  /** worktree 检出绝对路径（默认在 userData/worktrees 下）。 */
+  path: string;
+  /** 本程序创建并托管：删除最后一个引用会话时联动清理。 */
+  managed: boolean;
+  /** 创建时基准 commit（orphan 空仓库为 ''）；删除清理据此判分支有无新增提交。 */
+  baseCommit: string;
+  /** 合流目标分支（创建时源仓 HEAD 所在分支名；同时双写仓内 git config
+   *  branch.<branch>.base 防台账丢失）。旧数据缺省 = 合流预检时回落
+   *  仓内 config → 源仓当前检出分支。 */
+  baseBranch?: string;
+  /** 源目录相对 repoRoot 的相对路径（正斜杠；子目录项目映射进 worktree 内同位置）。 */
+  relCwd?: string;
+}
+
+/** 会话级 worktree 身份：branch = 会话任务分支名（跨仓库同名，chip 显示用），
+ *  entries 逐仓库一条（单目录项目 = 1 条；同仓多目录去重后共享一条）。 */
+export interface SessionWorktree {
+  branch: string;
+  entries: WorktreeEntry[];
+}
+
 export interface SessionMeta {
   /** App-level id (stable across engine restarts). */
   id: string;
@@ -184,6 +215,10 @@ export interface SessionMeta {
    * 读取端回退 workspace.folders。详见 §4.1「会话级工作区」。 */
   workspaceRoots?: string[];
   workspaceId?: string;
+  /** 隔离 worktree 身份（创建期定死，new/existing 两种模式）：cwd/workspaceRoots 已
+   *  映射为 worktree 路径；fork = 从父分支实时 tip 新建独立检出（开新方向），
+   *  换引擎/sidechat 原样继承（同任务接力/同现场内问答，共享目录不新建）。 */
+  worktree?: SessionWorktree;
   /** 会话级子代理模型覆盖：engine → (roleSlug → model)。缺省 = 跟随全局角色表。 */
   subagentOverrides?: Partial<Record<EngineId, Record<string, string>>>;
 
@@ -191,6 +226,8 @@ export interface SessionMeta {
   unread?: boolean;
   /** 归档：不在侧栏展示，从「已归档」入口查看/还原；与删除（discard）不同，数据全保留。 */
   archived?: boolean;
+  /** 归档发生的时间戳（ms）；用于归档列表中按归档时间排序。 */
+  archivedAt?: number;
   /**
    * Fallback-fork context: serialized parent history injected before the
    * first prompt when the engine has no native session/fork. Cleared after use.
@@ -269,10 +306,16 @@ export interface ToolCallContent {
   /** 子代理免审批标记（仅 omp headless 子代理强制 yolo 时置位）——
    *  其他引擎的子代理走同一审批通道，不置此标，TaskCard 不显该标。 */
   autoApproved?: boolean;
-  /** 后台子代理标记（omp 批量 task 拆卡）：子代理跨回合在引擎侧后台运行，
-   *  主回合 turn.ended 兜底不得提前收敛为完成 —— 真实终态由逐 agent 回执
-   *  （Background task X complete/failed）驱动。 */
+  /** 后台子代理标记（跨引擎通用）：子代理跨回合在引擎侧后台运行，
+   *  主回合 turn.ended 兜底不得提前收敛为完成 —— 真实终态由引擎后续事件
+   *  驱动（omp 逐 agent 回执、claude task_notification、kimi KAP
+   *  subagent.completed、codex 子线程 turn/completed）。 */
   background?: boolean;
+  /** 派发回执标记（跨引擎通用）：卡上 text 是后台派发的回执而非执行结果
+   *  （后台 Agent/task 调用立即返回的 ack），UI 以「派发回执」标签正名。
+   *  仅打此标不打 background 的情形 = 引擎无后续终态事件，「派发即完成」
+   *  即该卡终态（opencode / omp 单发 task）。 */
+  receipt?: boolean;
   /** Claude Code Workflow / 动态工作流聚合视图。 */
   workflow?: WorkflowRunView;
   /** 工具输出图片（generate_image / inspect_image）：data URI 或文件路径。 */
@@ -2023,6 +2066,8 @@ export interface AppSettings {
   /** 点击窗口关闭按钮时的行为（Windows）：'tray' = 缩到系统托盘（默认）/
    *  'quit' = 直接退出。非 Windows 平台不生效（保持直接关闭）。 */
   closeBehavior: 'quit' | 'tray';
+  /** 文件夹选择器形态：'builtin'（应用内置，支持多选与购物车）/ 'native'（操作系统原生）。默认 'builtin'。 */
+  folderPickerMode?: 'builtin' | 'native';
   defaultPermissionMode: PermissionMode;
   /** 新建会话的初始计划模式开关（true = Plan，false = Agent）—— 与
    *  SessionMeta.planMode 同构，随会话落盘。antigravity 无真 plan（适配器
@@ -2080,6 +2125,10 @@ export interface AppSettings {
   /** 打开未信任项目/工作区时自动信任（默认关 = 弹确认框询问）：开启后
    *  卡口静默写入信任记录并同步各引擎原生状态（kimi/codex/claude），不再打断。 */
   workspaceAutoTrust: boolean;
+  /** worktree 合流的 AI 指令模板覆盖（空/缺省 = 内置模板）：
+   *  commit = 脏阻断「让 AI 提交」；conflictResolve = 冲突「让 AI 解决」。
+   *  占位符：commit 支持 {path}；conflictResolve 支持 {path}/{branch}/{baseBranch}/{files}。 */
+  worktreePrompts?: { commit?: string; conflictResolve?: string };
   /** Claude 自定义启动命令/路径（空 = 自动探测 npm/native/PATH）。
    *  可填完整路径（cli.js/.cmd/.exe）或 PATH 上的命令名（如 cc）；
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
@@ -2192,6 +2241,8 @@ export interface AppSettings {
   logRetentionDays: number;
   /** AI 回答中代码块自动折叠的行数阈值：代码超过该行数时默认折叠；0 = 不折叠。默认 20。 */
   codeCollapseThreshold: number;
+  /** 手机端整段加载延迟阈值（ms）：RTT <= 该值时进入会话一次性全量加载；默认 200，范围 50-2000。 */
+  fullLoadRttMs?: number;
   /** 右侧辅助面板默认宽度（px）：设置页与面板左缘拖拽把手共用此值。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
   panelDefaultWidth: number;
   /** 打开文件预览/diff 时文件树收窄到的宽度（px）。默认 240，范围 180–320。 */

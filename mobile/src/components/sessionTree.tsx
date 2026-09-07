@@ -11,7 +11,7 @@
  * 5. BranchRail 采用极细半透明拐角导轨（1.5px），严禁使用带实线边框小方盒。
  */
 
-import React from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 
 export interface ArrangedSessionRow {
@@ -93,6 +93,38 @@ export function arrangeSessions(
   }
 
   return out;
+}
+
+/**
+ * 计算会话及其子孙的最大 updatedAt。
+ * 当子分支有最新消息时，父级会话继承该时间戳参与排序，
+ * 确保活跃家族整体浮于顶层，且父级被归档后子级原位顶替不跳跃。
+ */
+export function computeFamilyTimestamps(sessions: SessionSummary[]): Map<string, number> {
+  const byId = new Map(sessions.map((s) => [s.id, s]));
+  const familyMax = new Map<string, number>();
+
+  for (const s of sessions) {
+    familyMax.set(s.id, s.updatedAt);
+  }
+
+  for (const s of sessions) {
+    let cur = s.parentId;
+    const seen = new Set<string>();
+    while (cur) {
+      if (seen.has(cur)) break; // 防环保护
+      seen.add(cur);
+      const parent = byId.get(cur);
+      if (!parent) break;
+      const curMax = familyMax.get(cur) ?? parent.updatedAt;
+      if (s.updatedAt > curMax) {
+        familyMax.set(cur, s.updatedAt);
+      }
+      cur = parent.parentId;
+    }
+  }
+
+  return familyMax;
 }
 
 /**
@@ -182,6 +214,52 @@ export function BranchRail({ depth, isLastChild }: { depth: number; isLastChild:
           }}
         />
       )}
+    </div>
+  );
+}
+
+/**
+ * BranchRailWrapper — 带有平滑淡出离场能力的分支引线导轨包装组件。
+ * 当深度从 > 0 降为 0（如父会话被归档或展开结构提升）时，引线保留 200ms
+ * 渐隐淡出，杜绝生硬闪断，与外层 padding 舒展平滑同步。
+ */
+export function BranchRailWrapper({
+  depth,
+  isLastChild,
+}: {
+  depth: number;
+  isLastChild: boolean;
+}): JSX.Element | null {
+  const [leavingDepth, setLeavingDepth] = useState<number | null>(null);
+  const prevDepthRef = useRef(depth);
+
+  useLayoutEffect(() => {
+    if (prevDepthRef.current > 0 && depth === 0) {
+      // 从分支退回根节点：启动淡出离场
+      setLeavingDepth(prevDepthRef.current);
+      const timer = window.setTimeout(() => {
+        setLeavingDepth(null);
+      }, 200);
+      return () => clearTimeout(timer);
+    } else if (depth > 0) {
+      setLeavingDepth(null);
+    }
+    prevDepthRef.current = depth;
+  }, [depth]);
+
+  const activeDepth = depth > 0 ? depth : leavingDepth;
+  if (!activeDepth) return null;
+
+  const isLeaving = depth === 0 && leavingDepth !== null;
+
+  return (
+    <div
+      className={`transition-opacity duration-200 ease-out ${
+        isLeaving ? 'opacity-0 pointer-events-none' : 'opacity-100'
+      }`}
+      style={{ willChange: isLeaving ? 'opacity' : undefined }}
+    >
+      <BranchRail depth={activeDepth} isLastChild={isLastChild} />
     </div>
   );
 }

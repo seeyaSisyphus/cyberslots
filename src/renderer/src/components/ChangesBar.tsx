@@ -34,8 +34,8 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      {/* 【水平对齐契约守卫】：pr-8 (32px) 为右侧 X 关闭按钮预留槽位，
-          与 MessageItem 的 EditCard 右侧 32px 动作槽位绝对对齐，确保两卡数字列在同一垂线贯通。
+      {/* 【槽位与对齐守卫】：pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位，
+          数字列与 MessageItem 的 EditCard 及 WorkspacePanel 统一采用 DiffStat 双列网格。
           严禁随意改动此处的 pr-8 或 button 内边距！ */}
       <div className="relative flex items-center py-1.5 pr-8">
         <button

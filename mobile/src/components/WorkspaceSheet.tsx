@@ -51,8 +51,7 @@ export function WorkspaceSheet({
   const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string } | null>(null);
   /** 最近一次提交的动作：ambiguous/untrusted 解决后原样重试。 */
   const pendingRef = useRef<UpdateArgs | undefined>(undefined);
-  // 工作区弹层内的二级浮层：系统返回先逐级关闭，最后才关整个工作区弹层。
-  useBackIntercept(open && showAdd, () => setShowAdd(false), { modal: 'workspace-add-folder' });
+  // 工作区弹层内的二级浮层（FolderBrowser 自身已内置拦截，此处管理状态浮层）：系统返回先逐级关闭，最后才关整个工作区弹层。
   useBackIntercept(open && !!ambiguous, () => setAmbiguous(null), { modal: 'workspace-ambiguous' });
   useBackIntercept(open && !!trustAsk, () => setTrustAsk(null), { modal: 'workspace-trust' });
   // 关闭整个工作区弹层时同步收起内部二级浮层，避免历史栈里残留子级。
@@ -130,13 +129,15 @@ export function WorkspaceSheet({
     void apply({ members: roots.filter((r) => normPath(r) !== normPath(root)) });
   };
 
-  const addToRoots = (dir: string): void => {
+  const addToRoots = (dir: string, all?: string[]): void => {
     setShowAdd(false);
-    if (roots.some((r) => normPath(r) === normPath(dir))) {
-      showToast('该目录已在工作区内');
+    const targetDirs = all && all.length > 0 ? all : [dir];
+    const toAdd = targetDirs.filter((d) => !roots.some((r) => normPath(r) === normPath(d)));
+    if (toAdd.length === 0) {
+      showToast('所选目录已在工作区内');
       return;
     }
-    void apply({ members: [...roots, dir] });
+    void apply({ members: [...roots, ...toAdd] });
   };
 
   if (!mounted) return null;
@@ -291,9 +292,6 @@ export function WorkspaceSheet({
                   )}
                 </div>
               )}
-              <p className="pt-1.5 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                只影响本会话；新增目录会触发引擎热重启并以原生会话续接。
-              </p>
             </div>
           </>
         )}

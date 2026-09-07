@@ -191,4 +191,42 @@ describe('GlobalSearchDialog', () => {
     expect(container.textContent).toContain('重构侧栏导航面板');
     expect(container.textContent).not.toContain('标题匹配');
   });
+
+  it('renders 768px width matching composer and differentiates clear vs esc close buttons', async () => {
+    const onClose = vi.fn();
+    const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
+    const input = container.querySelector('input')!;
+
+    // 1. 验证宽度为 768px（w-[768px]）
+    const dialogFrame = container.querySelector('[role="dialog"]') ?? container.firstElementChild;
+    expect(dialogFrame?.className).toContain('w-[768px]');
+
+    // 2. 初始空查询状态：只有 Esc 退出键帽按钮，没有清空按钮
+    const escBtn = container.querySelector('button[aria-label="退出"]') as HTMLButtonElement;
+    expect(escBtn).not.toBeNull();
+    expect(escBtn.textContent).toContain('Esc');
+    expect(container.querySelector('button[aria-label="清空"]')).toBeNull();
+
+    // 点击 Esc 键帽触发关闭
+    await act(async () => {
+      escBtn.click();
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 3. 键入内容：清空按钮浮现
+    await act(async () => {
+      typeInput(input, '搜索');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    const clearBtn = container.querySelector('button[aria-label="清空"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+
+    // 点击清空按钮：输入框清空，清空按钮消失，Esc 退出键帽依然存在
+    await act(async () => {
+      clearBtn.click();
+    });
+    expect(input.value).toBe('');
+    expect(container.querySelector('button[aria-label="清空"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="退出"]')).not.toBeNull();
+  });
 });

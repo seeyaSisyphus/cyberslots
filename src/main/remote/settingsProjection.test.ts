@@ -44,6 +44,15 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(out.task?.subagent?.stats).toEqual({ totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 });
   });
 
+  it('receipt 派发回执标记原样透传', () => {
+    const msg = toolMsg({
+      content: { text: '子代理已派发，后台执行中', receipt: true },
+    });
+    const out = toRemoteMessages([msg])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.task?.receipt).toBe(true);
+  });
+
   it('事件只留尾部 50 条，标题/详情逐条截断保行首', () => {
     const events = Array.from({ length: 60 }, (_, i) => ({ kind: 'text' as const, title: `ev-${i}`, detail: 'x'.repeat(300), ts: i }));
     const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', events } } })])[0];

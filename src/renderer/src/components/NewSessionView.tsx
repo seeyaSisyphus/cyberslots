@@ -7,9 +7,14 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { FolderGit2, FolderOpen, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
+import type { WorktreeInspectResult } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { engineHintTooltip, enginePseudoWsKey, useT } from '../i18n';
+import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { rlog } from '../log/logger';
 import WorkspaceDialog from './WorkspaceDialog';
+import { FolderBrowserModal } from './FolderBrowserModal';
+import WorktreeToggle from './WorktreeToggle';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandHero, BrandSpinner } from './brand';
 
@@ -24,26 +29,34 @@ function useProjects(): Array<{ cwd: string; name: string }> {
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   return useMemo(() => {
     const wsIds = new Set(workspaces.map((w) => w.id));
-    const seen = new Set<string>();
-    const latest = new Map<string, number>();
+    // 分组键与侧栏 groupSessions 同源：worktree 会话归源仓库主工作区根
+    // （pathKey 归一化表示差），不另立「worktree 检出目录」小块；
+    // 点该小块创建的是源仓库里的普通会话。
+    const byKey = new Map<string, { cwd: string; latest: number }>();
     for (const s of sessions) {
       if (s.raceId || s.sidechat) continue;
       if (s.chatMode !== 'work') continue;
       if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
-      seen.add(s.cwd);
-      latest.set(s.cwd, Math.max(latest.get(s.cwd) ?? 0, s.updatedAt));
+      const raw = sessionProjectKey(s);
+      const k = pathKey(raw);
+      const slot = byKey.get(k) ?? { cwd: raw, latest: 0 };
+      slot.latest = Math.max(slot.latest, s.updatedAt);
+      byKey.set(k, slot);
     }
-    return [...seen]
-      .map((cwd) => ({ cwd, name: cwd.split(/[\\/]/).pop() ?? cwd }))
-      .sort((a, b) => (latest.get(b.cwd) ?? 0) - (latest.get(a.cwd) ?? 0));
+    return [...byKey.values()]
+      .sort((a, b) => b.latest - a.latest)
+      .map((v) => ({ cwd: v.cwd, name: v.cwd.split(/[\\/]/).pop() ?? v.cwd }));
   }, [sessions, workspaces]);
 }
 
 export default function NewSessionView(): JSX.Element {
   const t = useT();
   const createSession = useChatStore((s) => s.createSession);
+  const addWorkspace = useChatStore((s) => s.addWorkspace);
+  const settings = useChatStore((s) => s.settings);
   const creating = useChatStore((s) => s.creating);
   const creatingEngine = useChatStore((s) => s.creatingEngine);
+  const creatingWorktree = useChatStore((s) => s.creatingWorktree);
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const availability = useChatStore((s) => s.engineAvailability);
   // 列表顺序跟随设置 engineOrder；默认选中排序首位引擎。
@@ -51,6 +64,12 @@ export default function NewSessionView(): JSX.Element {
   const [engine, setEngine] = useState<EngineId>(engineOrder[0] ?? 'codex');
   const [error, setError] = useState<string | null>(null);
   const [wsDialogOpen, setWsDialogOpen] = useState(false);
+  const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
+  // 纯聊天卡不涉及目录，仍然一键直建。
+  const [target, setTarget] = useState<{ cwd: string; workspaceId?: string; label: string } | null>(null);
+  const [worktreeOn, setWorktreeOn] = useState(false);
+  const [wtInspect, setWtInspect] = useState<WorktreeInspectResult | null>(null);
+  const wtNonce = useRef(0);
   // 滑动高亮胶囊：测量选中按钮在容器内的位置，用 transform/宽度过渡实现平移而非瞬移。
   const tabRefs = useRef<Partial<Record<EngineId, HTMLButtonElement | null>>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -69,18 +88,65 @@ export default function NewSessionView(): JSX.Element {
     if (first) setEngine(first);
   }, [availability, engine, engineOrder]);
 
-  const start = async (cwd: string, workspaceId?: string): Promise<void> => {
+  /** 选定创建目标：重置 worktree 开关并按目标做 git 可用性预查（nonce 防陈旧回包）。 */
+  const selectTarget = (next: { cwd: string; workspaceId?: string; label: string } | null): void => {
+    const nonce = ++wtNonce.current;
+    setTarget(next);
+    setWorktreeOn(false);
+    setWtInspect(null);
+    setError(null);
+    if (!next) return;
+    window.cyberslots
+      .worktreeInspect({ cwd: next.cwd || undefined, workspaceId: next.workspaceId })
+      .then((r) => {
+        if (wtNonce.current === nonce) setWtInspect(r);
+      })
+      .catch((err) => {
+        rlog.error('chat', 'worktreeInspect ipc failed', { cwd: next.cwd, workspaceId: next.workspaceId }, err);
+        if (wtNonce.current === nonce) setWtInspect({ available: false, nonGitFolders: [] });
+      });
+  };
+
+  /** 再点一次已选中的目标 = 取消选定。 */
+  const toggleTarget = (next: { cwd: string; workspaceId?: string; label: string }): void => {
+    if (target && target.cwd === next.cwd && target.workspaceId === next.workspaceId) selectTarget(null);
+    else selectTarget(next);
+  };
+
+  const start = async (cwd: string, workspaceId?: string, worktree?: boolean): Promise<void> => {
     setError(null);
     try {
-      await createSession({ engine, cwd, workspaceId });
+      await createSession({
+        engine,
+        cwd,
+        workspaceId,
+        ...(worktree ? { worktree: { mode: 'new' as const } } : {}),
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
+  const handlePickedFolders = async (picked: string[]): Promise<void> => {
+    if (!picked.length) return;
+    if (picked.length === 1) {
+      const folder = picked[0]!;
+      selectTarget({ cwd: folder, label: folder.split(/[\\/]/).filter(Boolean).pop() ?? folder });
+    } else {
+      const wsName = picked.map((f) => f.split(/[\\/]/).filter(Boolean).pop() ?? f).join(' + ');
+      const ws = await addWorkspace(wsName, picked);
+      selectTarget({ cwd: picked[0]!, workspaceId: ws.id, label: ws.name });
+    }
+  };
+
   const pickFolder = async (): Promise<void> => {
-    const folder = await window.cyberslots.dialogPickFolder();
-    if (folder) await start(folder);
+    const mode = settings?.folderPickerMode ?? 'builtin';
+    if (mode === 'native') {
+      const folder = await window.cyberslots.dialogPickFolder();
+      if (folder) selectTarget({ cwd: folder, label: folder.split(/[\\/]/).filter(Boolean).pop() ?? folder });
+    } else {
+      setFolderBrowserOpen(true);
+    }
   };
 
   const projects = useProjects();
@@ -185,17 +251,22 @@ export default function NewSessionView(): JSX.Element {
                 className="scroll-quiet grid grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
                 style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
               >
-                {projects.map((p) => (
-                  <button
-                    key={p.cwd}
-                    disabled={creating}
-                    title={p.cwd}
-                    onClick={() => void start(p.cwd)}
-                    className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50"
-                  >
-                    {p.name}
-                  </button>
-                ))}
+                {projects.map((p) => {
+                  const selected = !!target && !target.workspaceId && target.cwd === p.cwd;
+                  return (
+                    <button
+                      key={p.cwd}
+                      disabled={creating}
+                      title={p.cwd}
+                      onClick={() => toggleTarget({ cwd: p.cwd, label: p.name })}
+                      className={`truncate rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50 ${
+                        selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
+                      }`}
+                    >
+                      {p.name}
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -206,42 +277,80 @@ export default function NewSessionView(): JSX.Element {
                 className="scroll-quiet flex flex-col gap-1.5 overflow-y-auto overscroll-contain pr-1"
                 style={{ maxHeight: WORKSPACES_MAX_HEIGHT }}
               >
-                {workspaces.map((w) => (
-                  <button
-                    key={w.id}
-                    disabled={creating}
-                    title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
-                    onClick={() => void start('', w.id)}
-                    className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50"
-                  >
-                    <FolderGit2 size={14} className="shrink-0 text-accent" />
-                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
-                    {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
-                    <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
-                  </button>
-                ))}
+                {workspaces.map((w) => {
+                  const selected = target?.workspaceId === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      disabled={creating}
+                      title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
+                      onClick={() => toggleTarget({ cwd: '', workspaceId: w.id, label: w.name })}
+                      className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50 ${
+                        selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
+                      }`}
+                    >
+                      <FolderGit2 size={14} className="shrink-0 text-accent" />
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                      {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
+                      <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
+                    </button>
+                  );
+                })}
               </div>
             </div>
           )}
         </div>
       )}
 
+      {/* 目标创建条：选定项目/工作区后出现 —— worktree 隔离开关 + 开始。
+          再点一次已选中的目标卡/条目 = 取消选定，创建条收起。 */}
+      {target && (
+        <div className="flex w-full max-w-[520px] flex-col gap-1.5 rounded-xl border border-line bg-bg-panel px-4 py-2.5">
+          <div className="flex items-center gap-3">
+            <span className="min-w-0 flex-1 truncate text-ui text-ink">{t('worktreeCreateIn', { name: target.label })}</span>
+            <WorktreeToggle
+              checked={worktreeOn}
+              onChange={setWorktreeOn}
+              available={wtInspect?.available ?? false}
+              checking={wtInspect === null}
+              nonGitFolders={wtInspect?.nonGitFolders}
+              totalFolders={target.workspaceId ? (workspaces.find((w) => w.id === target.workspaceId)?.folders.length ?? 1) : 1}
+            />
+            <button
+              disabled={creating || (worktreeOn && wtInspect?.available !== true)}
+              onClick={() => void start(target.cwd, target.workspaceId, worktreeOn && wtInspect?.available === true)}
+              className="flex shrink-0 items-center justify-center rounded-full bg-accent px-4 py-1 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-50"
+            >
+              {creating ? <BrandSpinner size={13} /> : t('worktreeCreateStart')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {creating && (
         <div className="flex items-center gap-2 text-ui text-ink-soft">
-          <BrandSpinner size={14} /> {t('startingEngine')}{' '}
-          {ENGINE_LABELS[creatingEngine ?? engine]} …
+          <BrandSpinner size={14} />{' '}
+          {creatingWorktree
+            ? t('worktreePreparing')
+            : `${t('startingEngine')} ${ENGINE_LABELS[creatingEngine ?? engine]} …`}
         </div>
       )}
       {error && <div className="max-w-lg rounded-lg bg-err/10 px-4 py-2 text-ui text-err">{error}</div>}
 
-      {/* Workspace 卡：新建多目录工作区后直接在其中开会话 */}
+      {/* Workspace 卡：新建多目录工作区后选定它，经创建条开会话 */}
       <WorkspaceDialog
         open={wsDialogOpen}
         onClose={() => setWsDialogOpen(false)}
         onCreated={(ws) => {
           setWsDialogOpen(false);
-          void start('', ws.id);
+          selectTarget({ cwd: '', workspaceId: ws.id, label: ws.name });
         }}
+      />
+
+      <FolderBrowserModal
+        open={folderBrowserOpen}
+        onClose={() => setFolderBrowserOpen(false)}
+        onPick={(folders) => void handlePickedFolders(folders)}
       />
     </div>
   );

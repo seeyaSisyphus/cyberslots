@@ -52,19 +52,15 @@ export function DiffStat({
   const showDels = !hideZero || dels > 0;
   return (
     <span
-      className={`inline-grid shrink-0 self-center gap-x-2 font-mono text-[11px] tabular-nums ${className ?? ''}`}
+      className={`inline-grid shrink-0 items-baseline gap-x-2 font-mono text-[11px] leading-none tabular-nums ${className ?? ''}`}
       style={{ gridTemplateColumns: `${colCh.addsCh}ch ${colCh.delsCh}ch` }}
     >
-      <span className={`text-right text-ok ${showAdds ? '' : 'invisible'}`} aria-hidden={showAdds ? undefined : 'true'}>
+      <span className={`text-right leading-none text-ok ${showAdds ? '' : 'invisible'}`} aria-hidden={showAdds ? undefined : 'true'}>
         +{adds}
       </span>
-      {/* 负号用 U+2212 真减号：U+002D 连字符墨迹质心比数字低 1px（+ 号则对齐），
-          U+2212 与数字同中带（探针实测 Δ=−0.05px，scripts/_stat-align.cjs）；
-          宽度同为 1ch / 1 字符，changeStatCh 列宽计算不受影响。 */}
-      {/* 下移 0.3px 用 relative 而非 translate-y：分数 transform 会进合成层并按
-          亚像素重采样（dpr=1 真发虚），relative 由文本栅格吸附、不产合成层。 */}
+      {/* 负号用 U+2212 真减号，配合 items-baseline 锁定同一文本基线，0.00px 绝对平齐 */}
       <span
-        className={`relative top-[0.3px] text-right text-err ${showDels ? '' : 'invisible'}`}
+        className={`text-right leading-none text-err ${showDels ? '' : 'invisible'}`}
         aria-hidden={showDels ? undefined : 'true'}
       >
         −{dels}

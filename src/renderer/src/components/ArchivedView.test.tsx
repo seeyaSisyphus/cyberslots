@@ -117,12 +117,26 @@ describe('ArchivedView', () => {
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
-    // 标题字符串 A/B 在默认 updated 下已经同序，换 Z→A 验证排序真正生效。
+    // 标题字符串 A/B 在默认下已经同序，换 Z→A 验证排序真正生效。
     await act(async () => {
       select.value = 'title-desc';
       select.dispatchEvent(new Event('change', { bubbles: true }));
     });
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-2', 's-1']);
+
+    // 最早归档/最早更新
+    await act(async () => {
+      select.value = 'archived-asc';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-2', 's-1']);
+
+    // 切回最近归档
+    await act(async () => {
+      select.value = 'archived-desc';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
 
     const groupToggle = document.body.querySelector<HTMLButtonElement>('button[aria-expanded]');
     expect(groupToggle?.getAttribute('aria-expanded')).toBe('true');

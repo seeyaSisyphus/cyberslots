@@ -304,7 +304,7 @@ export default function RaceFireSheet({
             onChange={(e) => setPrompt(e.target.value)}
             rows={4}
             placeholder={t('raceFirePromptPlaceholder')}
-            className="w-full resize-none rounded-xl px-3 py-2 text-[13px] outline-none"
+            className="no-scrollbar w-full resize-none rounded-xl px-3 py-2 text-[13px] outline-none"
             style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
           />
 

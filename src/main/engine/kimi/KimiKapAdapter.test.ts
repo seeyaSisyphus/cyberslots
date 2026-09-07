@@ -297,7 +297,7 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     await adapter.dispose();
   });
 
-  it('后台子代理不归并：tool.result 回执卡与独立进度卡并存', async () => {
+  it('后台子代理不归并：派发回执卡（receipt 短文案）与独立进度卡并存', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', {
       toolCallId: 'tc-bg',
@@ -311,13 +311,47 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
       parentToolCallId: 'tc-bg',
       runInBackground: true,
     });
-    as.onEvent('tool.result', { toolCallId: 'tc-bg', output: '后台任务已启动（task-1）' });
+    as.onEvent('tool.result', { toolCallId: 'tc-bg', output: 'task_id: task-1\nstatus: running\nnext_step: The completion arrives automatically.' });
 
     const ups = upserts(events);
     expect(ups.some((e) => e.toolCallId === 'subagent:sa-bg' && e.title === 'explore · 后台调查')).toBe(true);
-    expect(ups.some((e) => e.toolCallId === 'tc-bg' && e.content?.text === '后台任务已启动（task-1）')).toBe(true);
+    // 回执原文不上卡：父卡改发 receipt 短文案（改写细节见下条用例）。
+    expect(ups.some((e) => e.toolCallId === 'tc-bg' && e.content?.receipt === true)).toBe(true);
+    expect(ups.every((e) => e.toolCallId !== 'tc-bg' || !e.content?.text?.includes('next_step'))).toBe(true);
     // 后台进度不锚进已完结的回执卡。
     expect(ups.every((e) => e.toolCallId !== 'tc-bg' || e.title !== 'explore · 后台调查')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('后台派发回执改写：父卡 completed + receipt 短文案带 task_id，独立子代理卡标 background', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-bg',
+      name: 'Agent',
+      display: { ...agentCallDisplay, background: true },
+    });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-bg',
+      subagentName: 'explore',
+      description: '后台调查',
+      parentToolCallId: 'tc-bg',
+      runInBackground: true,
+    });
+    as.onEvent('tool.result', {
+      toolCallId: 'tc-bg',
+      output:
+        'task_id: agent-abc123\nstatus: running\nagent_id: sa-bg\nactual_subagent_type: explore\nautomatic_notification: true\ndescription: 后台调查\nnext_step: The completion arrives automatically. Do NOT poll.',
+    });
+
+    const ups = upserts(events);
+    // 父卡：completed + receipt 标记，短文案含 task_id、不含原始回执的 next_step 等噪音。
+    const done = ups.find((e) => e.toolCallId === 'tc-bg' && e.status === 'completed');
+    expect(done?.content?.receipt).toBe(true);
+    expect(done?.content?.text).toContain('task_id: agent-abc123');
+    expect(done?.content?.text).not.toContain('next_step');
+    // 独立子代理卡：background 标记（真实终态由 subagent.completed/failed 驱动）。
+    const card = ups.find((e) => e.toolCallId === 'subagent:sa-bg');
+    expect(card?.content?.background).toBe(true);
     await adapter.dispose();
   });
 

@@ -42,6 +42,8 @@ describe('CodexAdapter 子代理事件分流', () => {
     expect(events.some((e) => e.type === 'text.delta')).toBe(false);
     const up = upserts(events);
     expect(up.some((e) => e.toolCallId === 'subagent:sub-1' && e.toolName === 'subagent' && e.toolKind === 'task' && e.status === 'in_progress')).toBe(true);
+    const open = up.find((e) => e.toolCallId === 'subagent:sub-1' && e.status === 'in_progress');
+    expect(open?.content?.background).toBe(true);
     void adapter.dispose();
   });
 

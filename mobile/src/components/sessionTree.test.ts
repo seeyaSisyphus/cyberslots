@@ -3,7 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
-import { arrangeSessions, filterCollapsedBranches } from './sessionTree';
+import { arrangeSessions, filterCollapsedBranches, computeFamilyTimestamps } from './sessionTree';
 
 const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
   id,
@@ -91,5 +91,30 @@ describe('sessionTree 移动端树形编排算法', () => {
     const filteredB = filterCollapsedBranches(arranged, collapsedB);
     expect(filteredB.map((r) => r.session.id)).toEqual(['A', 'B1']);
     expect(filteredB[1]?.childrenCollapsed).toBe(true);
+  });
+
+  it('computeFamilyTimestamps 正确向上冒泡后代最大 updatedAt，并具备防环保护', () => {
+    // 父会话 updatedAt 1000，子会话 5000，孙会话 8000
+    const p = makeSession('P', { updatedAt: 1000 });
+    const c = makeSession('C', { parentId: 'P', updatedAt: 5000 });
+    const gc = makeSession('GC', { parentId: 'C', updatedAt: 8000 });
+    const unlinked = makeSession('U', { updatedAt: 2000 });
+
+    const familyTimes = computeFamilyTimestamps([p, c, gc, unlinked]);
+    // 父节点继承其子孙最大时间 8000
+    expect(familyTimes.get('P')).toBe(8000);
+    // 子节点继承孙节点时间 8000
+    expect(familyTimes.get('C')).toBe(8000);
+    // 孙节点保持自身时间 8000
+    expect(familyTimes.get('GC')).toBe(8000);
+    // 无分支独立节点保持自身时间
+    expect(familyTimes.get('U')).toBe(2000);
+
+    // 防环测试：X -> Y -> X
+    const loopX = makeSession('X', { parentId: 'Y', updatedAt: 3000 });
+    const loopY = makeSession('Y', { parentId: 'X', updatedAt: 4000 });
+    const loopTimes = computeFamilyTimestamps([loopX, loopY]);
+    expect(loopTimes.get('X')).toBe(4000);
+    expect(loopTimes.get('Y')).toBe(4000);
   });
 });

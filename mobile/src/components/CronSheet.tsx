@@ -526,8 +526,6 @@ function TaskForm({
   const taskRef = useRef(task);
   taskRef.current = task;
   const [showFolder, setShowFolder] = useState(false);
-  // 目录选择弹层打开时，系统返回键先关目录选择
-  useBackIntercept(showFolder, () => setShowFolder(false), { modal: 'cron-folder' });
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // 引擎列表到达后，若新建独立任务的默认引擎不可用则自动切到第一个可用引擎；
@@ -845,7 +843,7 @@ function TaskForm({
             onPaste={onPasteImages}
             rows={4}
             placeholder="到点后发送给对话/新建会话的提示词…（支持粘贴图片）"
-            className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-[13px] outline-none"
+            className="no-scrollbar w-full resize-y bg-transparent px-3.5 pt-2.5 text-[13px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">

@@ -238,6 +238,10 @@ export class KimiKapAdapter implements EngineAdapter {
    *  tool.call.started → spawned → completed → tool.result），其进度/终态
    *  直接挂进那张工具卡，不再另开 subagent:<id> 重复卡。tool.result 到达即注销。 */
   private readonly agentToolCalls = new Set<string>();
+  /** 后台派发的 Agent 工具调用 id（spawned 携 runInBackground:true 时登记）——
+   *  其 tool.result 文本是「派发回执」（task_id/status: running/next_step…）
+   *  而非执行结果，tool.result 分支改发 receipt 短文案卡。tool.result 到达即注销。 */
+  private readonly bgReceiptToolCalls = new Set<string>();
 
   constructor(
     private readonly opts: KimiKapAdapterOptions,
@@ -352,6 +356,7 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     this.subagents.clear();
     this.agentToolCalls.clear();
+    this.bgReceiptToolCalls.clear();
     if (this.active) {
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       void this.api('POST', `/sessions/${this.sessionId}/prompts/${this.active.promptId}:abort`, {}).catch(
@@ -1301,13 +1306,41 @@ export class KimiKapAdapter implements EngineAdapter {
         const toolCallId = String(p.toolCallId ?? '');
         // TodoList 已投射为计划面板 — 结果不出孤儿工具卡。
         if (this.planToolCalls.delete(toolCallId)) return;
+        const wasAgentCall = this.agentToolCalls.has(toolCallId);
         this.agentToolCalls.delete(toolCallId);
+        const text = stringifyOutput(p.output);
+        // 后台派发的 tool.result 是派发回执而非执行结果：不发原始回执文本，
+        // 改发 receipt 短文案卡（UI 以「派发回执」标签正名）。命中来源有二：
+        // spawned 登记的 bgReceiptToolCalls（主路径）；输出文本模式兜底
+        //（防 spawned/result 时序颠倒与 AgentSwarm 后台回执未登记场景）。
+        const registeredReceipt = this.bgReceiptToolCalls.delete(toolCallId);
+        const isReceipt =
+          p.isError !== true &&
+          (registeredReceipt ||
+            (wasAgentCall && text != null && /^\s*task_id\s*:/m.test(text) && /\bstatus:\s*running\b/.test(text)));
+        if (isReceipt) {
+          const taskId = text == null ? undefined : /task_id:\s*(\S+)/.exec(text)?.[1];
+          const brief = taskId
+            ? L(
+                `已派发后台子代理，完成后自动汇报（task_id: ${taskId}）`,
+                `Dispatched a background subagent — it will report back on completion (task_id: ${taskId})`,
+              )
+            : L('已派发后台子代理，完成后自动汇报', 'Dispatched a background subagent — it will report back on completion');
+          this.emit({
+            type: 'tool.upsert',
+            turnId,
+            toolCallId,
+            status: 'completed',
+            content: { receipt: true, text: brief },
+          });
+          return;
+        }
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId,
           status: p.isError === true ? 'failed' : 'completed',
-          content: { text: stringifyOutput(p.output) },
+          content: { text },
         });
         return;
       }
@@ -1501,10 +1534,19 @@ export class KimiKapAdapter implements EngineAdapter {
       // parentToolCallId，需各自一卡）、嵌套子代理（父调用在另一子代理内部，
       // 主时间线无此卡）、旧引擎（spawned 无 parentToolCallId）。
       const parentTc = String(p.parentToolCallId ?? '');
+      // 后台派发登记（与 adopt 判定无关）：父工具调用的 tool.result 是派发
+      // 回执而非执行结果，届时改发 receipt 短文案卡（见 tool.result 分支）。
+      if (p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
       const adopt =
         idx == null && p.runInBackground !== true && parentTc !== '' && this.agentToolCalls.has(parentTc);
       const view: SubagentView = { toolCallId: adopt ? parentTc : `subagent:${id}`, title, buf: '', lastEmit: 0 };
       this.subagents.set(id, view);
+      // 独立卡（后台 / swarm / 嵌套 / 旧引擎）的真实终态由引擎后续
+      // subagent.completed/failed 驱动 —— 标 background，turn.ended 兜底不得
+      // 提前收敛；归并进父工具卡（adopt）的与父调用同生命周期，不标。
+      const content: ToolCallContent = {};
+      if (p.model != null) content.subagent = { model: String(p.model) };
+      if (!adopt) content.background = true;
       this.emit({
         type: 'tool.upsert',
         turnId,
@@ -1513,8 +1555,7 @@ export class KimiKapAdapter implements EngineAdapter {
         toolName: 'subagent',
         toolKind: 'task',
         status: 'in_progress',
-          content: p.model == null ? undefined : { subagent: { model: String(p.model) } },
-
+        content: Object.keys(content).length > 0 ? content : undefined,
       });
       return;
     }

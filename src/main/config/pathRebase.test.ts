@@ -120,6 +120,34 @@ describe('rebaseSessionMetas', () => {
     expect(r.metas[1]).toBe(metas[1]);
     expect(r.metas[2]!.workspaceRoots).toEqual(['D:\\p', `${NEW}\\scratch\\s3`]);
   });
+
+  it('worktree.entries[].path（userData 检出）改写；sourceRepo/repoRoot 不动', () => {
+    const metas = [
+      {
+        id: 's1',
+        cwd: `${OLD}\\worktrees\\a1b2c3d4\\cs-0906-x4k2`,
+        worktree: {
+          branch: 'cs/0906-x4k2',
+          entries: [
+            {
+              sourceRepo: 'D:\\work\\proj',
+              repoRoot: 'D:\\work\\proj',
+              branch: 'cs/0906-x4k2',
+              path: `${OLD}\\worktrees\\a1b2c3d4\\cs-0906-x4k2`,
+              managed: true,
+              baseCommit: 'deadbeef',
+            },
+          ],
+        },
+      },
+    ];
+    const r = rebaseSessionMetas(metas, OLD, NEW);
+    expect(r.changed).toBe(true);
+    const e = r.metas[0]!.worktree!.entries[0]!;
+    expect(e.path).toBe(`${NEW}\\worktrees\\a1b2c3d4\\cs-0906-x4k2`);
+    expect(e.repoRoot).toBe('D:\\work\\proj');
+    expect(e.sourceRepo).toBe('D:\\work\\proj');
+  });
 });
 
 describe('rebaseCronTasks / rebaseRaces', () => {

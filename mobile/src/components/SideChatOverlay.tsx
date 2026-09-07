@@ -1150,7 +1150,7 @@ export default function SideChatOverlay({
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={t('sidechatPlaceholder')}
-            className="max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 py-1.5 text-[13px] leading-[20px] outline-none"
+            className="no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 py-1.5 text-[13px] leading-[20px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：图片/模型/思考深度靠左，发送/停止钮靠右 */}

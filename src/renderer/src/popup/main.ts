@@ -124,6 +124,7 @@ function applyState(s: WebViewState): void {
   annotating = s.annotating;
   btnAnnotate.classList.toggle('active', s.annotating);
   btnAnnotate.disabled = !s.annotateSupported;
+  btnDebug.classList.toggle('has-dot', s.netErrorCount > 0);
   // 无 console/network 错误时「发送报错给 Agent」无内容可发，与主窗面板按钮同口径禁用。
   btnError.disabled = s.consoleErrorCount === 0 && s.netErrorCount === 0;
   applyDevtoolsMode(s.devtoolsMode);
