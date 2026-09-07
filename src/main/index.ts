@@ -38,7 +38,7 @@ import { WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
-import { TITLEBAR_HEIGHT, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
+import { TITLEBAR_HEIGHT, appIconPath, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
 import {
   applyZoom,
   attachWindowBoundsPersistence,
@@ -98,13 +98,6 @@ let remote: RemoteService | undefined;
  *  关窗）即置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
 
-/** 品牌图标路径（任务栏/Alt+Tab/托盘）：打包后随 extraResources 落在
- *  resources/icon.png，dev 直接读仓库 resources 目录。 */
-function appIconPath(): string {
-  return app.isPackaged
-    ? join(process.resourcesPath, 'icon.png')
-    : join(app.getAppPath(), 'resources', 'icon.png');
-}
 
 function createWindow(appSettings: AppSettings): void {
   const appearance: WindowAppearance = { mode: resolveMode(appSettings.themeMode) };

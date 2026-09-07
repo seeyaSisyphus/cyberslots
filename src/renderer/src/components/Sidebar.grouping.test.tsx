@@ -5,7 +5,8 @@ import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
-import { groupSessions } from './Sidebar';
+import { groupSessions, applyFilter } from './Sidebar';
+import { DEFAULT_FILTER } from '../store/chatStore';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   id,
@@ -128,5 +129,37 @@ describe('groupSessions · worktree 分组', () => {
     const g = groupSessions([a, b], [w], [a, b]);
     expect(g.projects).toHaveLength(1);
     expect(g.projects[0]!.sessions.map((s) => s.id)).toEqual(['a', 'b']);
+  });
+});
+
+describe('applyFilter · 仅看待合流（pendingMergeOnly）', () => {
+  const wtOf = (id: string): SessionMeta =>
+    meta(id, {
+      chatMode: 'work',
+      worktree: {
+        branch: 'cs/t',
+        entries: [{ sourceRepo: 'C:\\proj', repoRoot: 'C:\\proj', branch: 'cs/t', path: `C:\\wt\\${id}`, managed: true, baseCommit: 'abc' }],
+      },
+    });
+  const f = { ...DEFAULT_FILTER, pendingMergeOnly: true };
+
+  it('只留 ahead>0 或 merging 的隔离会话；普通/无数据/ahead=0 一律滤掉', () => {
+    const pending = wtOf('p');
+    const merging = wtOf('m');
+    const clean = wtOf('c');
+    const noData = wtOf('n');
+    const plain = meta('x');
+    const out = applyFilter([pending, merging, clean, noData, plain], f, {
+      p: { ahead: 2, merging: false },
+      m: { ahead: 0, merging: true },
+      c: { ahead: 0, merging: false },
+    });
+    expect(out.map((s) => s.id).sort()).toEqual(['m', 'p']);
+  });
+
+  it('筛选关闭时 pending 表不参与（恒透传）', () => {
+    const plain = meta('x');
+    const out = applyFilter([plain], DEFAULT_FILTER, {});
+    expect(out.map((s) => s.id)).toEqual(['x']);
   });
 });

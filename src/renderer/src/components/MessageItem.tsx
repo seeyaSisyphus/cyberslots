@@ -1978,7 +1978,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           ) : c?.diff ? (
             <DiffView oldText={c.diff.oldText} newText={c.diff.newText} path={c.diff.path} />
           ) : (
-            <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{c?.text}</pre>
+            <pre className="inline-block min-w-full whitespace-pre font-mono text-[12px] leading-5 text-ink-soft">{c?.text}</pre>
           )}
         </div>
       </Collapsible>
@@ -2082,7 +2082,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
 function PatchView({ patch }: { patch: string }): JSX.Element {
   const lines = patch.split('\n').filter((l) => !l.startsWith('---') && !l.startsWith('+++') && !l.startsWith('Index:') && !l.startsWith('='));
   return (
-    <div className="font-mono text-[12px] leading-5">
+    <div className="inline-block min-w-full font-mono text-[12px] leading-5">
       {lines.map((l, i) => {
         const cls = l.startsWith('+')
           ? 'bg-ok/10 text-ok'
@@ -2092,7 +2092,7 @@ function PatchView({ patch }: { patch: string }): JSX.Element {
               ? 'text-ink-faint'
               : 'text-ink-soft';
         return (
-          <div key={i} className={`whitespace-pre-wrap px-1 ${cls}`}>
+          <div key={i} className={`min-w-full whitespace-pre rounded-sm px-1 pr-3 ${cls}`}>
             {l || ' '}
           </div>
         );
@@ -2120,7 +2120,7 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
     rows.map((r, i) => (
       <div
         key={i}
-        className={`flex whitespace-pre-wrap px-1 ${r.t === 'add' ? 'bg-ok/10 text-ok' : r.t === 'del' ? 'bg-err/10 text-err' : 'text-ink-soft'}`}
+        className={`flex min-w-full whitespace-pre rounded-sm px-1 pr-3 ${r.t === 'add' ? 'bg-ok/10 text-ok' : r.t === 'del' ? 'bg-err/10 text-err' : 'text-ink-soft'}`}
       >
         <span className={`w-3 shrink-0 select-none ${r.t === 'ctx' ? 'text-transparent' : ''}`}>
           {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
@@ -2130,8 +2130,8 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
     ));
   return (
     <div>
-      <div className="mb-1 font-mono text-[11px] text-ink-faint">{path}</div>
-      <div className="font-mono text-[12px] leading-5">
+      {path && <div className="mb-1.5 select-all break-all font-mono text-[11px] text-ink-faint">{path}</div>}
+      <div className="inline-block min-w-full font-mono text-[12px] leading-5">
         {segments.map((seg, si) =>
           seg.t === 'hunk' ? (
             <div key={si}>{renderRows(seg.rows)}</div>

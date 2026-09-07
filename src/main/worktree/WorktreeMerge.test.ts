@@ -503,3 +503,76 @@ describe('合流后不清理、回头删会话', () => {
     expect(branchTip(repo, 'main')).toBe(tip);
   });
 });
+
+describe('轻量待合流探测（pendingSummary，筛选数据源）', () => {
+  it('无新增提交 → ahead 0；提交后 ahead 计数；外部并入基线后回落 0', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false });
+
+    commitIn(e.path, 'x.txt', 'task-1', 'task 1');
+    commitIn(e.path, 'y.txt', 'task-2', 'task 2');
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 2, merging: false });
+
+    // 外部合并（用户在自己的 git 工具里合过了）→ 不再算待合流
+    git(repo, ['merge', '--ff-only', e.branch]);
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false });
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('合并进行中（MERGE_HEAD）→ merging true；abort 后回落', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    // 基线与任务分支改同一文件造冲突
+    commitIn(repo, 'a.txt', 'base v2', 'base move');
+    commitIn(e.path, 'a.txt', 'task v2', 'task work');
+    try {
+      git(e.path, ['merge', 'main']);
+    } catch { /* 冲突 exit 1 预期内 */ }
+
+    const during = await worktreeService.pendingSummary(wt);
+    expect(during.merging).toBe(true);
+    expect(during.ahead).toBe(1);
+
+    git(e.path, ['merge', '--abort']);
+    expect((await worktreeService.pendingSummary(wt)).merging).toBe(false);
+    // 收尾不走红线 finalize（基线已前进且未并回任务分支，闸口正确拒绝）；
+    // 直接拆检出+删分支即可（临时仓库，不影响其它用例）。
+    git(repo, ['worktree', 'remove', '--force', e.path]);
+    git(repo, ['branch', '-D', e.branch]);
+  });
+});
+
+describe('程序化快速提交（quickCommit，「立即提交」按钮）', () => {
+  it('脏文件全量暂存提交（tracked 修改 + untracked 新增），返回短哈希；干净时 noop', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+
+    // 干净 → noop
+    expect(await worktreeService.quickCommit(wt, 't')).toEqual([
+      { sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' },
+    ]);
+
+    // tracked 修改 + untracked 新增 + gitignore 排除项不入
+    writeFileSync(join(e.path, 'a.txt'), 'modified');
+    writeFileSync(join(e.path, 'new.txt'), 'brand new');
+    const rows = await worktreeService.quickCommit(wt, 'feat: 我的提交标题');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe('done');
+    expect(rows[0]!.hash).toBeTruthy();
+
+    // 提交落在任务分支上，标题即用户指定值；工作树干净
+    expect(git(e.path, ['log', '-1', '--pretty=%s'])).toBe('feat: 我的提交标题');
+    expect(git(e.path, ['status', '--porcelain'])).toBe('');
+    expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('init'); // 基线不动
+
+    const tip = await worktreeService.mergeFinalizeEntry(e);
+    await worktreeService.mergeCleanupEntry(e, tip);
+    expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
+  });
+});

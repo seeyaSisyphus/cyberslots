@@ -31,7 +31,7 @@ import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
+import { appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
@@ -1017,6 +1017,7 @@ export class WebBrowserService {
       ...(clamped ?? { width: 1120, height: 800 }),
       autoHideMenuBar: true,
       backgroundColor: chrome.bg,
+      icon: appIconPath(),
       // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区由 titleBarOverlay
       // 按主题上色（顶部 36px 自绘 chrome 条正好作为拖拽标题区）。
       titleBarStyle: 'hidden',
@@ -1034,6 +1035,7 @@ export class WebBrowserService {
         nodeIntegration: false,
       },
     });
+    try { popup.setIcon(appIconPath()); } catch { /* noop */ }
     applyWindowTheme(popup, { mode }, POPUP_CHROME_H);
     this.win.contentView.removeChildView(view);
     // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时

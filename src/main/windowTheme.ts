@@ -4,8 +4,9 @@
  * blends into the app instead of staying OS-default.
  */
 
-import { nativeTheme } from 'electron';
+import { app, nativeTheme } from 'electron';
 import type { BrowserWindow } from 'electron';
+import { join } from 'node:path';
 
 import type { ResolvedMode, ThemeMode, WindowAppearance } from '@shared/types';
 
@@ -24,6 +25,14 @@ export const THEME_CHROME: Record<ResolvedMode, ChromeColors> = {
 };
 
 export const TITLEBAR_HEIGHT = 40;
+/** 品牌图标路径（任务栏/Alt+Tab/托盘）：打包后随 extraResources 落在
+ *  resources/icon.png，dev 直接读仓库 resources 目录。 */
+export function appIconPath(): string {
+  return app.isPackaged
+    ? join(process.resourcesPath, 'icon.png')
+    : join(app.getAppPath(), 'resources', 'icon.png');
+}
+
 
 /** 'system' 按操作系统当前明暗解析（建窗时主进程侧的一次性解析）。 */
 export function resolveMode(mode: ThemeMode): ResolvedMode {

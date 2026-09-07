@@ -129,9 +129,11 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       >
         <div className="flex items-center justify-between px-5 pb-1 pt-4">
           <span className="text-base font-semibold">{editing ? t('renameWorkspace') : t('newWorkspace')}</span>
-          <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
-            <X size={16} />
-          </button>
+          <Tip content={t('close')}>
+            <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+              <X size={16} />
+            </button>
+          </Tip>
         </div>
 
         <div className="space-y-4 px-5 py-4">
@@ -184,12 +186,14 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                         {t('defaultFolder')}
                       </span>
                     )}
-                    <button
-                      onClick={() => setFolders((prev) => prev.filter((x) => x !== f))}
-                      className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                    >
-                      <X size={13} />
-                    </button>
+                    <Tip content={t('remove')}>
+                      <button
+                        onClick={() => setFolders((prev) => prev.filter((x) => x !== f))}
+                        className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        <X size={13} />
+                      </button>
+                    </Tip>
                   </div>
                 ))}
                 <button

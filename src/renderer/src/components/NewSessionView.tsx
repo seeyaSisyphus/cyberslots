@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { FolderGit2, FolderOpen, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
+import { Folder, FolderGit2, FolderOpen, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
@@ -17,6 +17,7 @@ import { FolderBrowserModal } from './FolderBrowserModal';
 import WorktreeToggle from './WorktreeToggle';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandHero, BrandSpinner } from './brand';
+import { Tip } from './Tip';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 // 方案B：Projects/Workspaces 独立限高，超出后用内部滚动，避免把顶部引擎选择器顶出视口。
@@ -172,7 +173,6 @@ export default function NewSessionView(): JSX.Element {
       <div className="flex flex-col items-center gap-1">
         <BrandHero size={56} />
         <h1 className="text-lg font-semibold">{t('newSessionTitle')}</h1>
-        <p className="text-ui text-ink-soft">{t('newSessionHint')}</p>
       </div>
 
       <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
@@ -186,27 +186,30 @@ export default function NewSessionView(): JSX.Element {
         {engineOrder.map((id) => {
           // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
           const unavailable = availability ? !availability[id] : false;
+          const tipText = unavailable ? `${engineHintTooltip(t, id)}${t('engineNotDetectedSuffix')}` : engineHintTooltip(t, id);
           return (
-            <button
-              key={id}
-              ref={(el) => { tabRefs.current[id] = el; }}
-              title={unavailable ? `${engineHintTooltip(t, id)}${t('engineNotDetectedSuffix')}` : engineHintTooltip(t, id)}
-              disabled={unavailable}
-              onClick={() => setEngine(id)}
-              className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
-                ? 'cursor-not-allowed text-ink-faint opacity-40'
-                : engine === id
-                  ? 'font-medium text-ink'
-                  : 'text-ink-soft hover:text-ink'
-                }`}
-            >
-              <EngineIcon engine={id} size={14} />
-              {/* 隐形加粗占位：预留 font-medium 宽度，选中变粗时不再挤动相邻按钮 */}
-              <span className="grid">
-                <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
-                <span className="whitespace-nowrap [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
-              </span>
-            </button>
+            <Tip key={id} content={tipText}>
+              <button
+                ref={(el) => { tabRefs.current[id] = el; }}
+                aria-disabled={unavailable}
+                onClick={() => {
+                  if (!unavailable) setEngine(id);
+                }}
+                className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
+                  ? 'cursor-not-allowed text-ink-faint opacity-40'
+                  : engine === id
+                    ? 'font-medium text-ink'
+                    : 'text-ink-soft hover:text-ink'
+                  }`}
+              >
+                <EngineIcon engine={id} size={14} />
+                {/* 隐形加粗占位：预留 font-medium 宽度，选中变粗时不再挤动相邻按钮 */}
+                <span className="grid">
+                  <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
+                  <span className="whitespace-nowrap [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
+                </span>
+              </button>
+            </Tip>
           );
         })}
       </div>
@@ -254,17 +257,17 @@ export default function NewSessionView(): JSX.Element {
                 {projects.map((p) => {
                   const selected = !!target && !target.workspaceId && target.cwd === p.cwd;
                   return (
-                    <button
-                      key={p.cwd}
-                      disabled={creating}
-                      title={p.cwd}
-                      onClick={() => toggleTarget({ cwd: p.cwd, label: p.name })}
-                      className={`truncate rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50 ${
-                        selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
-                      }`}
-                    >
-                      {p.name}
-                    </button>
+                    <Tip key={p.cwd} content={p.cwd}>
+                      <button
+                        disabled={creating}
+                        onClick={() => toggleTarget({ cwd: p.cwd, label: p.name })}
+                        className={`truncate rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50 ${
+                          selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
+                        }`}
+                      >
+                        {p.name}
+                      </button>
+                    </Tip>
                   );
                 })}
               </div>
@@ -283,16 +286,34 @@ export default function NewSessionView(): JSX.Element {
                     <button
                       key={w.id}
                       disabled={creating}
-                      title={w.folders.length > 1 && enginePseudoWsKey(engine) ? t(enginePseudoWsKey(engine)!) : undefined}
                       onClick={() => toggleTarget({ cwd: '', workspaceId: w.id, label: w.name })}
                       className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50 ${
                         selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
                       }`}
                     >
                       <FolderGit2 size={14} className="shrink-0 text-accent" />
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                      <Tip content={w.name} onlyOverflow>
+                        <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                      </Tip>
                       {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
-                      <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
+                      <Tip
+                        content={
+                          <div className="flex flex-col gap-1 py-0.5 text-[11.5px]">
+                            {w.folders.map((f) => {
+                              const name = f.split(/[\\/]/).filter(Boolean).pop() ?? f;
+                              return (
+                                <div key={f} className="flex min-w-0 items-center gap-1.5">
+                                  <Folder size={11} className="shrink-0 text-accent" />
+                                  <span className="shrink-0 font-medium text-ink">{name}</span>
+                                  <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-faint">{f}</span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        }
+                      >
+                        <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
+                      </Tip>
                     </button>
                   );
                 })}
@@ -307,7 +328,9 @@ export default function NewSessionView(): JSX.Element {
       {target && (
         <div className="flex w-full max-w-[520px] flex-col gap-1.5 rounded-xl border border-line bg-bg-panel px-4 py-2.5">
           <div className="flex items-center gap-3">
-            <span className="min-w-0 flex-1 truncate text-ui text-ink">{t('worktreeCreateIn', { name: target.label })}</span>
+            <Tip content={t('worktreeCreateIn', { name: target.label })} onlyOverflow>
+              <span className="min-w-0 flex-1 truncate text-ui text-ink">{t('worktreeCreateIn', { name: target.label })}</span>
+            </Tip>
             <WorktreeToggle
               checked={worktreeOn}
               onChange={setWorktreeOn}

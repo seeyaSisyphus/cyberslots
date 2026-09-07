@@ -2,8 +2,10 @@
  * @vitest-environment jsdom
  *
  * WorktreeMergeSheet 合流抽屉状态机测试：
- *  - dirty 单仓：标题输入框出现，「让 AI 提交」发 mergeDispatch 且 title 透传，成功即关；
- *  - dirty 双仓：无标题输入框（多仓各自语义不同，标题无法共用）；
+ *  - dirty 单仓：标题输入框常显，「让 AI 提交」发 mergeDispatch 且 title 透传，成功即关；
+ *  - dirty 双仓：输入框照常显示；AI 提交不带 title（多仓语义不同），立即提交可带 title；
+ *  - dirty 立即提交：quickCommit 以 { sessionId, title } 调用，成功清输入框 + onChanged；
+ *    空标题禁用；「带入对话标题」填入会话标题（未命名会话隐藏该钮）；
  *  - merge 态：主按钮 → mergeApply，readyToFinalize 自动接 mergeFinalize(cleanup=true)；
  *    lastRef=false 时 cleanup 勾选置灰、finalize 携带 cleanup=false；
  *  - conflict 态：「放弃合并」行内两段确认（第一次点不 abort，第二次点才调 mergeAbort）；
@@ -35,16 +37,34 @@ vi.mock('../rpc/client', async (importOriginal) => {
 });
 
 import WorktreeMergeSheet from './WorktreeMergeSheet';
-import { client } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import type {
+  SessionSummary,
   WorktreeMergeApplyResult,
   WorktreeMergeFinalizeResult,
   WorktreeMergePrecheck,
   WorktreeMergePrecheckEntry,
+  WorktreeQuickCommitResult,
 } from '../rpc/protocol';
 
 const SID = 'sess-wt-1';
+
+function makeSession(id: string, title: string): SessionSummary {
+  return {
+    id,
+    engine: 'kimi',
+    title,
+    cwd: 'D:\\repo\\alpha',
+    status: 'idle',
+    chatMode: 'work',
+    modelId: 'k1',
+    permissionMode: 'default',
+    planMode: false,
+    pinned: false,
+    updatedAt: Date.now(),
+  } as SessionSummary;
+}
 
 function entry(extra: Partial<WorktreeMergePrecheckEntry>): WorktreeMergePrecheckEntry {
   return {
@@ -84,6 +104,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
   let precheckResult: { precheck: WorktreeMergePrecheck | null; lastRef: boolean };
   let applyResult: WorktreeMergeApplyResult;
   let finalizeResult: WorktreeMergeFinalizeResult;
+  let quickCommitResult: WorktreeQuickCommitResult;
   let onClose: ReturnType<typeof vi.fn>;
   let onChanged: ReturnType<typeof vi.fn>;
   let onFinalized: ReturnType<typeof vi.fn>;
@@ -92,6 +113,10 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     precheckResult = { precheck: null, lastRef: true };
     applyResult = { entries: [], conflicted: false, readyToFinalize: true };
     finalizeResult = { entries: [], ok: true, returned: true };
+    quickCommitResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'done', hash: 'c0ffee12' }],
+      ok: true,
+    };
     onClose = vi.fn();
     onChanged = vi.fn();
     onFinalized = vi.fn();
@@ -101,9 +126,11 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
       if (method === 'worktree.mergeFinalize') return finalizeResult;
       if (method === 'worktree.mergeAbort') return {};
       if (method === 'worktree.mergeDispatch') return { accepted: true, messageId: 'm-1' };
+      if (method === 'worktree.quickCommit') return quickCommitResult;
       return {};
     });
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ sessions: [] });
     host = document.createElement('div');
     document.body.appendChild(host);
     root = null;
@@ -147,6 +174,21 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     return [...host.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) ?? null;
   }
 
+  /** 受控输入框填值（native setter + input 事件）。 */
+  async function typeTitle(value: string): Promise<void> {
+    const input = host.querySelector('input');
+    expect(input).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setter.call(input, value);
+    await act(async () => {
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  function inputValue(): string {
+    return (host.querySelector('input') as HTMLInputElement | null)?.value ?? '';
+  }
+
   it('dirty 单仓：标题输入框出现，「让 AI 提交」透传 title 并在成功后关闭抽屉', async () => {
     precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts', 'src/b.ts'] })]), lastRef: true };
     await mount();
@@ -172,7 +214,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(onClose).toHaveBeenCalled();
   });
 
-  it('dirty 双仓：不显示标题输入框，dispatch 不带 title', async () => {
+  it('dirty 双仓：输入框常显；AI 提交不带 title（多仓语义不同），立即提交可带 title', async () => {
     precheckResult = {
       precheck: precheck([
         entry({ dirtyFiles: ['src/a.ts'] }),
@@ -182,7 +224,9 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     };
     await mount();
 
-    expect(host.querySelector('input')).toBeNull();
+    expect(host.querySelector('input')).not.toBeNull();
+    await typeTitle('双仓统一标题');
+
     await click(btnByText('让 AI 提交'));
     expect(client.call).toHaveBeenCalledWith('worktree.mergeDispatch', {
       sessionId: SID,
@@ -190,6 +234,58 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
       title: undefined,
     });
     expect(onClose).toHaveBeenCalled();
+
+    // 程序化路径不受单仓限制：多仓共用同一标题
+    await click(btnByText('立即提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '双仓统一标题' });
+  });
+
+  it('dirty 立即提交：quickCommit 以 { sessionId, title } 调用，成功后 onChanged + 输入框清空', async () => {
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    await typeTitle('修复登录闪退');
+    await click(btnByText('立即提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '修复登录闪退' });
+    expect(onChanged).toHaveBeenCalled();
+    // 程序化提交不关抽屉（视图随 precheck 重拉自然流转）
+    expect(onClose).not.toHaveBeenCalled();
+    expect(inputValue()).toBe('');
+  });
+
+  it('dirty 立即提交部分失败（ok=false）：逐仓错误行内展示且保留输入框内容', async () => {
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    quickCommitResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'error', error: 'pre-commit hook failed' }],
+      ok: false,
+    };
+    await mount();
+
+    await typeTitle('fix');
+    await click(btnByText('立即提交'));
+    expect(host.textContent).toContain('pre-commit hook failed');
+    expect(inputValue()).toBe('fix');
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('dirty 标题为空时「立即提交」禁用；「带入对话标题」填入会话标题', async () => {
+    useRemoteStore.setState({ sessions: [makeSession(SID, '修 worktree 合流')] });
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    expect(btnByText('立即提交')!.disabled).toBe(true);
+    await click(btnByText('带入对话标题'));
+    expect(inputValue()).toBe('修 worktree 合流');
+    expect(btnByText('立即提交')!.disabled).toBe(false);
+  });
+
+  it('dirty 会话未命名（新会话）时隐藏「带入对话标题」', async () => {
+    useRemoteStore.setState({ sessions: [makeSession(SID, '新会话')] });
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    expect(host.querySelector('input')).not.toBeNull();
+    expect(btnByText('带入对话标题')).toBeNull();
   });
 
   it('merge 态：主按钮 mergeApply → readyToFinalize 自动接 mergeFinalize(cleanup=true) → success', async () => {
@@ -303,5 +399,18 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: true });
     expect(onFinalized).toHaveBeenCalled();
     expect(host.textContent).toContain('ffee0011');
+  });
+
+  it('nothing 态二分：从未产生提交 → 中性「无新增提交」徽标（不暗示发生过并入）', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ commitsAhead: 0 })], { mergeable: false, nothingToMerge: true }),
+      lastRef: true,
+    };
+    await mount();
+    expect(host.textContent).toContain('无新增提交');
+    expect(host.textContent).not.toContain('已并入基线');
+    expect(host.textContent).toContain('隔离区没有新增提交');
+    // 清理入口仍可用
+    expect(btnByText('清理并回主目录')).not.toBeNull();
   });
 });

@@ -50,6 +50,8 @@ import {
     type RemoteEngineSettingsCatalog,
     type RemoteSlashItem,
     type WorktreeMergePrecheckRpcResult,
+    type WorktreePendingSummary,
+    type WorktreeQuickCommitResult,
 
     type RemoteRaceGroup,
       type RemoteRaceDefaults,
@@ -590,6 +592,10 @@ export class RpcHandler {
         return this.worktreeMergeFinalizeRpc(params);
       case 'worktree.mergeDispatch':
         return this.worktreeMergeDispatchRpc(params, ctx);
+      case 'worktree.pendingSummary':
+        return this.worktreePendingSummaryRpc();
+      case 'worktree.quickCommit':
+        return this.worktreeQuickCommitRpc(params);
       case 'workspace.create':
         return this.workspaceCreate(params);
       case 'fs.browse':
@@ -2007,6 +2013,27 @@ export class RpcHandler {
       log.info(SCOPE, 'worktree merge finalized via remote', { sessionId: meta.id, cleanup, returned: result.returned });
     }
     return result;
+  }
+
+  /** worktree.pendingSummary：全量轻量待合流汇总（手机端首页「仅看待合流」筛选
+   *  数据源）。按 isRemoteVisible 白名单过滤，隐藏会话不出现在表里。 */
+  private async worktreePendingSummaryRpc(): Promise<WorktreePendingSummary> {
+    const all = await this.deps.sessions.worktreePendingSummary();
+    const visible = new Set(this.deps.sessions.list().filter(isRemoteVisible).map((m) => m.id));
+    return Object.fromEntries(Object.entries(all).filter(([id]) => visible.has(id)));
+  }
+
+  /** worktree.quickCommit：程序化快速提交（手机端抽屉「立即提交」）。 */
+  private async worktreeQuickCommitRpc(params: Record<string, unknown>): Promise<WorktreeQuickCommitResult> {
+    const meta = this.requireWorktreeSession(params);
+    this.assertRemoteIdleForMerge(meta);
+    const title = typeof params.title === 'string' ? str(params.title, 'title', 200).trim() : '';
+    if (!title) throw new RemoteError(-32602, 'invalid_params: title');
+    try {
+      return await this.deps.sessions.worktreeQuickCommit({ sessionId: meta.id, title });
+    } catch (err) {
+      RpcHandler.rethrowWorktreeError(err);
+    }
   }
 
   /** worktree.mergeDispatch：主进程构建 AI 派发提示词（提交脏仓 / 解决冲突）并经

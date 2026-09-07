@@ -3729,36 +3729,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && hasRace} />}
           </div>
         )}
-        {images.length > 0 && (
-          <div className="view-enter mb-1 flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
-            {images.map((im) => (
-              <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
-                <img
-                  src={im.previewUrl}
-                  alt=""
-                  onClick={() => setPreviewImage(im.previewUrl)}
-                  className="h-14 w-14 cursor-zoom-in rounded-xl object-cover active:opacity-70"
-                  style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
-                />
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (im.previewUrl.startsWith('blob:')) {
-                      try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
-                    }
-                    setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
-                  }}
-                  className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
-                  style={{ background: 'var(--err)' }}
-                  aria-label="移除图片"
-                >
-                  <X size={10} strokeWidth={2.5} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
         <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
         {/* 斜线命令菜单 — 贴输入卡正上方（与桌面 SlashMenu 同款位置）*/}
         {slashOpen && (
@@ -3785,6 +3755,35 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             background: 'var(--bg-input)',
           }}
         >
+          {images.length > 0 && (
+            <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
+              {images.map((im) => (
+                <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
+                  <img
+                    src={im.previewUrl}
+                    alt=""
+                    onClick={() => setPreviewImage(im.previewUrl)}
+                    className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+                    style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (im.previewUrl.startsWith('blob:')) {
+                        try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
+                      }
+                      setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
+                    }}
+                    className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
+                    aria-label="移除图片"
+                  >
+                    <X size={9} strokeWidth={2.5} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <textarea ref={inputRef}
             value={input}
             onChange={(e) => setInput(e.target.value)}
@@ -3810,7 +3809,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className="no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 pt-3 pb-1 text-[13px] leading-[20px] outline-none"
+            className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
