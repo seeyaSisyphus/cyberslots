@@ -1926,6 +1926,22 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const onTouchStart = (e: TouchEvent): void => {
       const el = listRef.current;
       const t = e.touches[0];
+      // 列表未挂载（!listLoaded / !session 整页加载态早退，listRef=null）：仍记手势
+      // 起点——否则加载窗口内的上滑对打断机制完全不可见，首屏钉底 + 恢复定时器 +
+      // RO 会在内容落地后把视口拉回底部（entry 探针实测：全程手势零记录、钉死底部）。
+      // 没有可滚列表时不挂 touchActive（没什么可抑制），只攒位移供 onTouchMove 判方向；
+      // applyUpwardInterrupt 本身处理 !el（只置标志位），首屏钉底决策会查这些标志。
+      if (t && !el) {
+        start = { x: t.clientX, y: t.clientY };
+        lastX = t.clientX;
+        lastY = t.clientY;
+        touchDyAccum = 0;
+        touchEpochRef.current += 1;
+        touchActiveRef.current = false;
+        touchStartTopRef.current = null;
+        touchStartNearBottomRef.current = false;
+        return;
+      }
       if (!t || !el || !el.contains(e.target as Node)) {
         start = null;
         lastX = null;
