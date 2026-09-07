@@ -368,7 +368,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       <button
         onClick={() => hasDetail && setOpen(!open)}
         className={`flex w-full items-center gap-2 px-3 py-2.5 text-left ${active ? 'card-sweep' : ''} ${
-          hasDetail ? 'active:bg-bg-hover' : 'cursor-default'
+          hasDetail ? '' : 'cursor-default'
         }`}
       >
         {/* 左侧 Bot 图标：执行态微型金色星环公转绕转 */}
@@ -688,7 +688,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       <button
         onClick={() => hasDetail && setOpen(!open)}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
-          hasDetail ? 'active:bg-bg-hover' : 'cursor-default'
+          hasDetail ? '' : 'cursor-default'
         }`}
       >
         <FileTypeIcon name={file} size={13} />
