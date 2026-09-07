@@ -1277,8 +1277,9 @@ function SessionRow({
       {meta.locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
       {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
           报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
-          未读（已完成未查看）金色实心点；否则显相对时间。 */}
-      <span className={`flex shrink-0 self-center items-center ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
+          未读（已完成未查看）金色实心点；否则显相对时间。定宽 w-6 靠右对齐，
+          使左侧分支徽标（GitBranch）不随时间长短（1m vs 13m）忽左忽右、垂直贯通对齐。 */}
+      <span className={`flex w-6 shrink-0 self-center items-center justify-end ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
         <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
       </span>
       {meta.pinned && (
@@ -1294,24 +1295,26 @@ function SessionRow({
           </button>
         </Tip>
       )}
-      <Tip content={blocked ? (archiveTitle ?? t('archiveBlockedBusy')) : confirming ? t('confirmArchive') : t('archive')}>
-        <button
-          onClick={onArchive}
-          disabled={blocked}
-          onMouseLeave={() => {
-            clearTimeout(timer.current);
-            setConfirming(false);
-          }}
-          className={`${confirming ? 'flex' : 'hidden group-hover:flex'} h-[17px] w-[17px] self-center items-center justify-center rounded-md p-0.5 transition ${blocked
-              ? 'cursor-not-allowed text-ink-faint opacity-40'
-              : confirming
-                ? 'bg-warn/15 text-warn'
-                : 'text-ink-faint hover:text-ink'
-            }`}
-        >
-          {confirming ? <Check size={13} /> : <Archive size={13} />}
-        </button>
-      </Tip>
+      <span className={`${confirming ? 'flex' : 'hidden group-hover:flex'} w-6 shrink-0 self-center items-center justify-end`}>
+        <Tip content={blocked ? (archiveTitle ?? t('archiveBlockedBusy')) : confirming ? t('confirmArchive') : t('archive')}>
+          <button
+            onClick={onArchive}
+            disabled={blocked}
+            onMouseLeave={() => {
+              clearTimeout(timer.current);
+              setConfirming(false);
+            }}
+            className={`flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 transition ${blocked
+                ? 'cursor-not-allowed text-ink-faint opacity-40'
+                : confirming
+                  ? 'bg-warn/15 text-warn'
+                  : 'text-ink-faint hover:text-ink'
+              }`}
+          >
+            {confirming ? <Check size={13} /> : <Archive size={13} />}
+          </button>
+        </Tip>
+      </span>
     </div>
   );
 }
@@ -1385,7 +1388,7 @@ function RowIndicator({ meta, raceHint, dispatching }: {
             {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
           </Tip>
         );
-      return <span className="text-[10px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>;
+      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt)}</span>;
   }
 }
 
