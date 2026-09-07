@@ -19,8 +19,8 @@ import { log } from '../log/logger';
 
 const SCOPE = 'pet.bubble';
 
-export const BUBBLE_W = 260;
-export const BUBBLE_H = 76;
+export const BUBBLE_W = 268;
+export const BUBBLE_H = 80;
 const BUBBLE_GAP = 6;
 const DEFAULT_DURATION_MS = 6500;
 

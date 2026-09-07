@@ -298,6 +298,8 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
   const turnEnded = (events: EngineEvent[]) =>
     events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+  const toolUpserts = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
   const assistantMsg = (id: string, extra?: Json) => ({
     type: 'message.updated',
     properties: { info: { id, role: 'assistant', ...extra } },
@@ -336,6 +338,42 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     const bg = bgEvents(events);
     expect(bg).toHaveLength(1);
     expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: '调研方案' });
+    await adapter.dispose();
+  });
+
+  it('后台 task 工具卡 upsert → receipt 标记 + 本地化回执文案（描述取 state.title，XML 回执不再当执行结果）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    const ups = toolUpserts(events);
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.toolName).toBe('task');
+    expect(ups[0]!.content).toMatchObject({ receipt: true, text: '已在后台运行，完成后自动汇报 — 调研方案' });
+    expect(ups[0]!.content?.background).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('后台 task 无 state.title / input.description → 回执文案省略破折号段', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    const part = bgTaskPart();
+    part.state.title = undefined as never;
+    part.state.input = { prompt: '…', background: true } as never;
+    as.onSse({ type: 'message.part.updated', properties: { part } });
+    expect(toolUpserts(events)[0]!.content).toMatchObject({ receipt: true, text: '已在后台运行，完成后自动汇报' });
+    await adapter.dispose();
+  });
+
+  it('普通 task 工具（无 metadata.background）→ 原样 XML 执行结果，不打 receipt', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    const part = bgTaskPart();
+    part.state.metadata = { jobId: 'job-c1' } as never;
+    as.onSse({ type: 'message.part.updated', properties: { part } });
+    const ups = toolUpserts(events);
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.content?.receipt).toBeUndefined();
+    expect(ups[0]!.content?.text).toBe('<task id="job-c1" state="running">…</task>');
     await adapter.dispose();
   });
 

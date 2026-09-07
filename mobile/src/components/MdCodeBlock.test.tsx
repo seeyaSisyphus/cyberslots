@@ -6,7 +6,7 @@ import { act } from 'react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { PublicSettings } from '../rpc/protocol';
 
-import { hasUnclosedFence, MdFenceScope } from './mdFence';
+import { hasUnclosedFence, MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
@@ -77,8 +77,8 @@ describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
     expect(block?.classList.contains('can-collapse')).toBe(true);
 
     const pre = host.querySelector('pre');
-    expect(pre?.style.maxHeight).toBeTruthy();
-    expect(host.textContent).toContain('展开剩余 11 行');
+    expect(pre?.style.maxHeight).toBe('103px');
+    expect(host.textContent).toContain('展开剩余 10 行');
 
     // 点击底部展开按钮
     const bottomBtn = block?.querySelector(':scope > button:last-child') as HTMLButtonElement;
@@ -148,6 +148,44 @@ describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
     expect(block).toBeTruthy();
     // 禁用折叠
     expect(block?.classList.contains('can-collapse')).toBe(false);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('流式期间长代码不折叠，且结束后不补折（避免行数越阈值时高度跳变）', async () => {
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 5 } as unknown as PublicSettings });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const lines = Array.from({ length: 15 }, (_, i) => `line ${i + 1}`).join('\n');
+
+    await act(async () => {
+      root.render(
+        <MdStreamingContext.Provider value={true}>
+          <MdFenceScope text={`\`\`\`ts\n${lines}\n\`\`\``}>
+            <MdPre>
+              <code className="language-ts">{lines}</code>
+            </MdPre>
+          </MdFenceScope>
+        </MdStreamingContext.Provider>,
+      );
+    });
+    expect(host.querySelector('.md-code-block')?.classList.contains('can-collapse')).toBe(false);
+
+    await act(async () => {
+      root.render(
+        <MdStreamingContext.Provider value={false}>
+          <MdFenceScope text={`\`\`\`ts\n${lines}\n\`\`\``}>
+            <MdPre>
+              <code className="language-ts">{lines}</code>
+            </MdPre>
+          </MdFenceScope>
+        </MdStreamingContext.Provider>,
+      );
+    });
+    // 同一代码块实例在流式期已首帧冻结，流式结束不突然折叠。
+    expect(host.querySelector('.md-code-block')?.classList.contains('can-collapse')).toBe(false);
 
     await act(async () => root.unmount());
     host.remove();

@@ -16,6 +16,8 @@ import SettingsView from './components/SettingsView';
 import UsageView from './components/UsageView';
 import ScheduledView from './components/ScheduledView';
 import CronMigrateDialog from './components/CronMigrateDialog';
+import WorktreeDeleteDialog from './components/WorktreeDeleteDialog';
+import WorktreeMergePanel from './components/WorktreeMergePanel';
 import ArchivedView from './components/ArchivedView';
 import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import GlobalSearchDialog from './components/GlobalSearchDialog';
@@ -322,6 +324,8 @@ export default function App(): JSX.Element {
 
       <ScheduledView />
       <CronMigrateDialog />
+      <WorktreeDeleteDialog />
+      <WorktreeMergePanel />
       <ArchivedView />
       <RaceSetup />
       <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.setState({ sidebarSearchOpen: false })} />

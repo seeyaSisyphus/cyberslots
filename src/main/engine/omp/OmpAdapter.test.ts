@@ -592,6 +592,37 @@ describe('OmpAdapter 后台作业账本', () => {
     await adapter.dispose();
   });
 
+  it('单发 task 派发回执 → 该卡打 receipt 标记（不动 text、不打 background，每卡一次）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg13', 'j9', 'running', 'task'));
+    as.onSessionUpdate(dispatchUpdate('tc-bg13', 'j9', 'running', 'task')); // 进度回执重复携带，jobId 幂等去重
+    const receiptUps = upserts(events).filter((e) => e.toolCallId === 'tc-bg13' && e.content?.receipt === true);
+    expect(receiptUps).toHaveLength(1);
+    expect(receiptUps[0]?.content?.background).toBeUndefined();
+    expect(receiptUps[0]?.content?.text).toBeUndefined(); // 只置标记
+    await adapter.dispose();
+  });
+
+  it('fan-out 父调用的聚合派发回执不打 receipt（父卡/子卡均不带）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 批量 task 首发 tool_call 拆卡登记台账（父 id 本身不发卡）。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-bg14',
+        title: 'task',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { tasks: [{ task: '调查A' }, { task: '调查B' }] },
+      },
+    });
+    // 聚合派发回执（jobId=primaryJobId）仍走 sniff 正常记账，但不打 receipt。
+    as.onSessionUpdate(dispatchUpdate('tc-bg14', 'primaryJob', 'running', 'task'));
+    expect(as.bgAlive).toBe(1);
+    expect(upserts(events).some((e) => e.content?.receipt === true)).toBe(false);
+    await adapter.dispose();
+  });
+
   it('自发接续回合开启 = 收账：turn.started 后广播 timeout，收尾 turn.ended 带 backgroundPending:false', async () => {
     const { adapter, as, events } = makeAdapter();
     as.onSessionUpdate(dispatchUpdate('tc-bg5'));

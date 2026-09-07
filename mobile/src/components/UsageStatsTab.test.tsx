@@ -375,4 +375,56 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('点击趋势图图例可切换对应折线与图例项激活态', async () => {
+    const mockUsageStats: UsageStatsResult = {
+      bucketMs: 3600000,
+      buckets: [
+        { ts: Date.now() - 3600000, inputTokens: 1000, outputTokens: 500, cachedTokens: 200, requests: 3, questions: 1, costUsd: 0.05 },
+        { ts: Date.now(), inputTokens: 2000, outputTokens: 800, cachedTokens: 400, requests: 5, questions: 2, costUsd: 0.1 },
+      ],
+      totals: { totalTokens: 4700, inputTokens: 3000, outputTokens: 1300, cachedTokens: 600, questions: 3, requests: 8, costUsd: 0.15, costPartial: false },
+      byModel: [],
+      byEngine: [],
+    };
+
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockUsageStats;
+      if (method === 'usage.ompQuota') return { ok: true, accounts: [] };
+      if (method === 'usage.providerQuota') return [];
+      return null;
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<UsageStatsTab />);
+    });
+
+    const legendButtons = host.querySelectorAll('button[type="button"]');
+    const inputBtn = Array.from(legendButtons).find((b) => b.textContent?.includes('实际上行'));
+    const reqBtn = Array.from(legendButtons).find((b) => b.textContent?.includes('请求'));
+    expect(inputBtn).toBeTruthy();
+    expect(reqBtn).toBeTruthy();
+
+    // 初始状态：未带 line-through
+    expect(inputBtn?.className).not.toContain('line-through');
+
+    // 点击实际上行图例 -> 切换为隐藏（添加 line-through）
+    await act(async () => {
+      inputBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(inputBtn?.className).toContain('line-through');
+
+    // 再次点击 -> 恢复显示（移除 line-through）
+    await act(async () => {
+      inputBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(inputBtn?.className).not.toContain('line-through');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

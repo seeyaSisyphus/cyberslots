@@ -46,6 +46,7 @@ import type {
   WindowAppearance,
   WorkspaceInfo,
 } from './types';
+import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteStatusView } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView };
@@ -99,6 +100,22 @@ export const IPC = {
   workspaceRename: 'workspace:rename',
   workspaceRemove: 'workspace:remove',
   sessionWorkspaceUpdate: 'session:workspace-update',
+  /** worktree 开关可用性预查：逐目录 git 判定（渲染层创建入口开菜单时调用）。 */
+  worktreeInspect: 'worktree:inspect',
+  /** worktree 会话删除预检：脏文件/分支新增提交（渲染层据此弹确认框）。 */
+  worktreeDeletePrecheck: 'worktree:delete-precheck',
+  /** worktree 会话当前实时分支（chip 显示；读失败回落 meta 记录值）。 */
+  worktreeCurrentBranch: 'worktree:current-branch',
+  /** 合流预检（只读）：脏/提交/基分支/冲突预演，渲染层合流面板数据源。 */
+  worktreeMergePrecheck: 'worktree:merge-precheck',
+  /** 合流第一步：worktree 内 merge 基分支（冲突态在此产生，源仓工作树零接触）。 */
+  worktreeMergeApply: 'worktree:merge-apply',
+  /** 冲突态中止：git merge --abort（回滚到合并前）。 */
+  worktreeMergeAbort: 'worktree:merge-abort',
+  /** 合流收尾：ff 基分支 → 可选清理检出/分支 → 可选会话回源目录。 */
+  worktreeMergeFinalize: 'worktree:merge-finalize',
+  /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
+  worktreeMigrate: 'worktree:migrate',
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
   /** 视觉 MCP 配置连通性测试（内置 1x1 图片走一遍真实转写）。 */
@@ -157,6 +174,7 @@ export const IPC = {
   enginesStatus: 'engines:status',
   compatAuditGet: 'compat:audit-get',
   dialogPickFolder: 'dialog:pick-folder',
+  fsBrowse: 'fs:browse',
   fsTree: 'fs:tree',
   fsRead: 'fs:read',
   fsWrite: 'fs:write',
@@ -378,6 +396,10 @@ export interface SessionCreateRequest {
   workspaceId?: string;
   /** 赛马角色会话：所属 RaceGroup id（侧栏隐藏标记）。 */
   raceId?: string;
+  /** 隔离 worktree 创建：new = 从源仓 HEAD 建任务分支。
+   *  混合工作区部分隔离：git 目录建隔离检出，非 git 目录直通源路径。
+   *  chat 模式（cwd=''）静默忽略。 */
+  worktree?: { mode: 'new' };
 }
 
 
@@ -419,6 +441,153 @@ export interface SessionWorkspaceUpdateResult {
   ambiguous?: WorkspaceInfo[];
   /** 新增/切换目录未过 trust 门；UI 弹 trust 确认后原参数重试。 */
   untrusted?: { engine: EngineId; cwd: string };
+}
+
+
+
+/** worktree 开关可用性预查请求：cwd（项目）与 workspaceId（工作区）二选一。 */
+export interface WorktreeInspectRequest {
+  cwd?: string;
+  workspaceId?: string;
+}
+
+/** 逐目录 git 判定结果（v2 混合模式）：available = 至少一个目录是 git 仓库
+ * （部分隔离：git 目录建隔离检出，nonGitFolders 直通源路径、改动直写源目录，
+ *  Tip/系统消息点名提示）；空目录集/chat = 不适用。 */
+export interface WorktreeInspectResult {
+  available: boolean;
+  nonGitFolders: string[];
+}
+
+/** worktree 删除预检单条目：脏文件（porcelain 截断清单）与分支新增提交数。 */
+export interface WorktreeDeletePrecheckEntry {
+  sourceRepo: string;
+  branch: string;
+  path: string;
+  dirtyFiles: string[];
+  /** 相对 baseCommit 的新增提交数（>0 时删除保留分支）。 */
+  commitsAhead: number;
+  /** 分支内容已全并入基线（合流过）——删除时分支随检出一起清，不保留。 */
+  merged?: boolean;
+}
+
+/** null = 非 worktree 会话（走普通删除流）。 */
+export interface WorktreeDeletePrecheck {
+  entries: WorktreeDeletePrecheckEntry[];
+  /** 任一条目有脏文件 —— 需确认框 + force 重试。 */
+  dirty: boolean;
+  /** 任一条目分支有新增提交 —— 删除时保留分支（提示性，不阻断）。 */
+  hasCommits: boolean;
+}
+
+
+
+/** 合流预检单条目（逐仓库）。全部只读探测：脏/提交计数/基分支状态/冲突预演。 */
+export interface WorktreeMergePrecheckEntry {
+  sourceRepo: string;
+  branch: string;
+  path: string;
+  /** 合流目标分支（记录值或回落解析值）。 */
+  baseBranch: string;
+  /** baseBranch 是回落解析的（旧数据无记录 + 仓内 config 缺失）——UI 明示确认。 */
+  baseBranchFallback: boolean;
+  /** 基分支引用已不存在（合并不可能；只能清理）。 */
+  baseMissing: boolean;
+  /** 检出内当前分支已被外部切走（≠ 记录分支）——合并前须切回。 */
+  branchSwitched: boolean;
+  /** worktree 检出路径已丢失（ensureAlive 可按分支重建）。 */
+  checkoutMissing: boolean;
+  /** 检出内有进行中的合并（MERGE_HEAD 存在）——UI 恢复冲突解决态。 */
+  mergeInProgress: boolean;
+  /** 进行中合并的未解冲突文件（mergeInProgress 时有效；空 = 已全部解决待提交）。 */
+  unresolvedFiles: string[];
+  dirtyFiles: string[];
+  commitsAhead: number;
+  /** 基分支自基准后已前进（merge-base ≠ baseTip）。 */
+  baseMoved: boolean;
+  /** 基分支领先提交数（baseMoved 时 >0）。 */
+  behind: number;
+  /** 分支已全并入基线（外部合并——用户在自己的 git 工具里合过了）：
+   *  无需合并动作，面板按「已合入」呈现，只剩清理路径。 */
+  alreadyMerged?: boolean;
+  /** merge-tree 虚拟合并预演的冲突文件清单；null = 未预演
+   * （无需合并 / git <2.38 无能力 / 探测失败——真实合并时自见分晓）。 */
+  conflictFiles: string[] | null;
+  /** 基分支当前检出处（finalize 走 ff-only merge）；null = 未检出
+   * （finalize 走 update-ref CAS，不碰任何工作树）。 */
+  baseCheckedOutAt: string | null;
+  /** 源目录（基分支检出处）与本次合流触及文件重叠的未提交改动清单：
+   *  非空 = ff 会被 git 原生拒绝 —— 面板据此提前阻断并点名，而非点完才报错。 */
+  baseDirtyFiles?: string[];
+}
+
+/** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
+export interface WorktreeMergePrecheck {
+  entries: WorktreeMergePrecheckEntry[];
+  /** 任一条目有脏文件 —— 须先提交（可让 AI 提交）。 */
+  dirty: boolean;
+  /** 任一条目可合流（commitsAhead>0 且非 baseMissing/branchSwitched）。 */
+  mergeable: boolean;
+  /** 全部条目无新增提交（分支内容已被基线包含或为空）——无需合并，可直接清理。 */
+  nothingToMerge: boolean;
+}
+
+/** 合流第一步（worktree 内 merge 基分支）逐条目结果。 */
+export interface WorktreeMergeApplyEntry {
+  sourceRepo: string;
+  branch: string;
+  /** noop = 无新提交/基线已含全部；ready = 基线未动可直接 ff；
+   *  merged = worktree 内合并已完成（等 finalize）；conflicted = 进入冲突态；
+   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
+  status: 'noop' | 'ready' | 'merged' | 'conflicted' | 'error';
+  conflictFiles?: string[];
+  error?: string;
+}
+
+export interface WorktreeMergeApplyResult {
+  entries: WorktreeMergeApplyEntry[];
+  /** 任一条目进入冲突态 —— UI 转冲突解决流（AI/手动/中止）。 */
+  conflicted: boolean;
+  /** 全部应合并条目均已就绪（finalize 可一口气走完）。 */
+  readyToFinalize: boolean;
+}
+
+/** 合流收尾：ff 基分支 →（可选）清理检出与任务分支 →（可选）会话回到源目录。 */
+export interface WorktreeMergeFinalizeRequest {
+  sessionId: string;
+  /** 末引用时才允许 true：删检出 + 删任务分支（内容已含入基线，安全）。 */
+  cleanup: boolean;
+  /** 会话 cwd/workspaceRoots 反映射回源目录并热重启引擎（清 worktree 身份）。 */
+  returnToSource: boolean;
+}
+
+export interface WorktreeMergeFinalizeEntry {
+  sourceRepo: string;
+  branch: string;
+  status: 'done' | 'error';
+  /** 基分支 ff 后的新 tip（done 时）。 */
+  baseTip?: string;
+  error?: string;
+}
+
+export interface WorktreeMergeFinalizeResult {
+  entries: WorktreeMergeFinalizeEntry[];
+  ok: boolean;
+  /** 会话已回到源目录（returnToSource 且全部成功）。 */
+  returned: boolean;
+}
+
+/** 中途迁移（WT-43）：普通会话转为隔离会话。carryChanges = 携带源仓未提交
+ *  改动（tracked diff 补丁 + untracked 文件复制）；false = 仅干净会话可迁移。 */
+export interface WorktreeMigrateRequest {
+  sessionId: string;
+  carryChanges: boolean;
+}
+
+export interface WorktreeMigrateResult {
+  meta: SessionMeta;
+  /** 迁移警告（子模块/嵌套仓库未随检出、携带失败文件清单等）。 */
+  warnings: string[];
 }
 
 
@@ -843,7 +1012,24 @@ export interface CyberSlotsApi {
   sessionAnswerPermission(req: AnswerPermissionRequest): Promise<void>;
   sessionClose(sessionId: string): Promise<void>;
   sessionRename(sessionId: string, title: string): Promise<void>;
-  sessionDelete(sessionId: string): Promise<void>;
+  /** worktreeForce：worktree 会话删除预检弹窗确认后重试时携带（丢弃未提交改动）。 */
+  sessionDelete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void>;
+  /** worktree 开关可用性预查（创建入口开菜单/选目录时）。 */
+  worktreeInspect(req: WorktreeInspectRequest): Promise<WorktreeInspectResult>;
+  /** worktree 会话删除预检；null = 非 worktree 会话。 */
+  worktreeDeletePrecheck(sessionId: string): Promise<WorktreeDeletePrecheck | null>;
+  /** worktree 会话实时分支名；非 worktree 会话 / 读失败 = null。 */
+  worktreeCurrentBranch(sessionId: string): Promise<string | null>;
+  /** 合流预检（只读）；非 worktree 会话 = null。 */
+  worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null>;
+  /** 合流第一步（worktree 内 merge 基分支）。 */
+  worktreeMergeApply(sessionId: string): Promise<WorktreeMergeApplyResult>;
+  /** 冲突态中止（merge --abort）。 */
+  worktreeMergeAbort(sessionId: string): Promise<void>;
+  /** 合流收尾：ff 基分支 + 可选清理 + 可选回源目录。 */
+  worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult>;
+  /** 中途迁移：普通会话 → 隔离会话。 */
+  worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
   sessionMessagesSave(sessionId: string, messages: UnifiedMessage[]): Promise<void>;
   /** 全局搜索：跨会话搜索标题和消息内容。 */
@@ -995,6 +1181,8 @@ export interface CyberSlotsApi {
   cronDelete(id: string): Promise<CronTask[]>;
   cronRunNow(id: string): Promise<void>;
   dialogPickFolder(): Promise<string | null>;
+  /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
+  fsBrowse(path?: string): Promise<RemoteFsListing>;
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
   /** full = true 时忽略 512KB 预览截断读全量（进入编辑态用，防截断草稿覆盖大文件）。 */
   fsRead(path: string, full?: boolean): Promise<FileContent>;

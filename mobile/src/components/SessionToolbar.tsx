@@ -178,8 +178,8 @@ export function ModelPicker({
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   if (!runtime) return null;
-  const current = runtime.models.current;
-  const clean = runtime.models.available.filter(Boolean);
+  const current = runtime.models?.current ?? '';
+  const clean = runtime.models?.available?.filter(Boolean) ?? [];
   const available = clean.includes(current) || !current ? clean : [current, ...clean];
   const label = (id: string): string => (id ? modelDisplayLabel(undefined, id) : t('langAuto'));
   const buttonClass = compact
@@ -329,7 +329,7 @@ function effortLabel(id: string): string {
 
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
-  const dragging = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;
@@ -351,24 +351,24 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
     }
   };
 
+  const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
+
   return (
     <div
       ref={trackRef}
       onPointerDown={(e) => {
-        dragging.current = true;
+        setIsDragging(true);
         e.currentTarget.setPointerCapture?.(e.pointerId);
         pick(e.clientX);
       }}
-      onPointerMove={(e) => {
-        if (dragging.current) pick(e.clientX);
-      }}
-      onPointerUp={() => (dragging.current = false)}
-      onPointerCancel={() => (dragging.current = false)}
+      onPointerMove={(e) => isDragging && pick(e.clientX)}
+      onPointerUp={() => setIsDragging(false)}
+      onPointerCancel={() => setIsDragging(false)}
       className="relative h-8 cursor-pointer touch-none select-none"
     >
       <div className="effort-track-base absolute left-0 right-0 top-1/2 h-6 -translate-y-1/2 rounded-full" />
       <div
-        className={`absolute left-0 top-1/2 h-6 -translate-y-1/2 overflow-hidden rounded-full transition-all duration-200 ease-out ${
+        className={`absolute left-0 top-1/2 h-6 -translate-y-1/2 overflow-hidden rounded-full ${animCls} ${
           maxed ? 'effort-max-fill' : 'effort-energy-fill'
         }`}
         style={{
@@ -381,14 +381,14 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
       {Array.from({ length: count }).map((_, i) => (
         <span
           key={`${count}-${i}`}
-          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${
+          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
             i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
           }`}
           style={{ left: `calc(${(i / steps)} * (100% - 24px) + 12px)` }}
         />
       ))}
       <span
-        className={`effort-thumb absolute top-1/2 h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ease-out ${
+        className={`effort-thumb absolute top-1/2 h-6 w-6 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
           maxed ? 'effort-max-thumb' : ''
         }`}
         style={{ left: `calc(${safeRatio} * (100% - 24px) + 12px)` }}
@@ -450,15 +450,24 @@ export function EffortPicker({
   const select = (i: number): void => {
     const value = available[Math.max(0, Math.min(available.length - 1, i))]!;
     if (value === current) return;
-    // ack 后才报成功（同 ModelPicker：杜绝「成功→失败」双 toast 的假成功时序）。
     void client
-      .call<SessionRuntimeView>('session.setEffort', { sessionId, effort: value }, 60_000)
+      .call<SessionRuntimeView | Record<string, unknown>>('session.setEffort', { sessionId, effort: value }, 60_000)
       .then((v) => {
         if (!notifiedRef.current) {
           notifiedRef.current = true;
           onToast(t('success'));
         }
-        setRuntime(sessionId, v);
+        if (v && typeof v === 'object' && 'models' in v && (v as SessionRuntimeView).models) {
+          setRuntime(sessionId, v as SessionRuntimeView);
+        } else {
+          const old = useRemoteStore.getState().runtimeBySession[sessionId];
+          if (old) {
+            setRuntime(sessionId, {
+              ...old,
+              thinking: old.thinking ? { ...old.thinking, current: value } : old.thinking,
+            });
+          }
+        }
       })
       .catch(() => onToast(t('failed')));
   };
@@ -555,8 +564,8 @@ export function ModelEffortPicker({
 
   if (!runtime) return null;
 
-  const currentModel = runtime.models.current;
-  const cleanModels = runtime.models.available.filter(Boolean);
+  const currentModel = runtime.models?.current ?? '';
+  const cleanModels = runtime.models?.available?.filter(Boolean) ?? [];
   const availableModels = cleanModels.includes(currentModel) || !currentModel ? cleanModels : [currentModel, ...cleanModels];
   const modelName = currentModel ? modelDisplayLabel(undefined, currentModel) : t('langAuto');
 
@@ -585,10 +594,20 @@ export function ModelEffortPicker({
     const value = effortAvailable[Math.max(0, Math.min(effortAvailable.length - 1, i))]!;
     if (value === currentEffort) return;
     void client
-      .call<SessionRuntimeView>('session.setEffort', { sessionId, effort: value }, 60_000)
+      .call<SessionRuntimeView | Record<string, unknown>>('session.setEffort', { sessionId, effort: value }, 60_000)
       .then((v) => {
         onToast(t('success'));
-        setRuntime(sessionId, v);
+        if (v && typeof v === 'object' && 'models' in v && (v as SessionRuntimeView).models) {
+          setRuntime(sessionId, v as SessionRuntimeView);
+        } else {
+          const old = useRemoteStore.getState().runtimeBySession[sessionId];
+          if (old) {
+            setRuntime(sessionId, {
+              ...old,
+              thinking: old.thinking ? { ...old.thinking, current: value } : old.thinking,
+            });
+          }
+        }
       })
       .catch(() => onToast(t('failed')));
   };
@@ -613,40 +632,51 @@ export function ModelEffortPicker({
           setSheetOpen(true);
         }}
         aria-label={`${t('model')}: ${modelName}`}
-        className="flex h-7 max-w-[50vw] min-w-0 shrink items-center gap-1.5 self-center rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
+        className="flex h-7 max-w-[50vw] min-w-0 shrink items-center gap-2 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
       >
         <span className="min-w-0 truncate font-medium text-ink">{modelName}</span>
         {hasEffort && (
-          <span className="flex shrink-0 items-center gap-1 text-ink-soft">
-            <span className="h-2.5 w-px bg-line/80" />
-            <span className={`text-[10.5px] ${isMaxEffort ? 'effort-max-label font-semibold' : ''}`} data-text={effortName}>
+          <>
+            <span className="h-2.5 w-px shrink-0 self-center bg-line/90" />
+            <span
+              className={`shrink-0 font-medium ${isMaxEffort ? 'effort-max-label font-semibold text-ink' : 'text-ink-soft'}`}
+              data-text={effortName}
+            >
               {effortName}
             </span>
-          </span>
+          </>
         )}
       </button>
 
-      {/* 贴底复合算力抽屉 (Sheet Dock) */}
+      {/* 贴底复合算力抽屉 (Sheet Dock，禁用下拉关闭，防手势误触) */}
       <Sheet
         open={sheetOpen}
         onClose={() => setSheetOpen(false)}
         dock
         portal
+        dragToDismiss={false}
         cardClassName="max-h-[78vh] flex flex-col bg-bg border-t border-line/60 rounded-t-[28px] overflow-hidden"
       >
-        {/* 顶部指示手柄与标头 */}
-        <div className="flex flex-col px-4 pb-1.5 pt-2 shrink-0">
-          <div className="mx-auto mb-2 h-1 w-8 rounded-full bg-line/80" />
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Cpu size={14} className="text-accent" />
-              <span className="text-[13px] font-semibold text-ink">算力与模型配置</span>
-            </div>
+        {/* 顶部标头（双端一致标题、无硬线、无下拉手柄、带关闭按钮） */}
+        <div className="flex items-center justify-between px-4 pb-2 pt-3 shrink-0">
+          <div className="flex items-center gap-2">
+            <Cpu size={14} className="text-accent" />
+            <span className="text-[13px] font-semibold text-ink">
+              {t('model')} & {t('thinking')}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
             {engine && (
               <span className="rounded-md bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wider text-ink-faint">
                 {engine}
               </span>
             )}
+            <button
+              onClick={() => setSheetOpen(false)}
+              className="flex h-6 w-6 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-panel hover:text-ink active:scale-95"
+            >
+              <X size={14} />
+            </button>
           </div>
         </div>
 
@@ -797,8 +827,8 @@ export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string;
     <div className="flex items-center gap-1.5">
       <MobileSelect
         title={t('permission')}
-        value={runtime.modes.current}
-        options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
+        value={runtime.modes?.current ?? 'default'}
+        options={(runtime.modes?.available?.length ? runtime.modes.available : [runtime.modes?.current ?? 'default']).map((m) => ({
           value: m,
           label: modeLabel(m),
         }))}

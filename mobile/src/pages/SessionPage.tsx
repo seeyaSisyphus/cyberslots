@@ -7,8 +7,8 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitFork, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
-import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult } from '../rpc/protocol';
+import { ArchiveRestore, ArrowUp, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
 import { MessageBubble } from '../components/MessageBubble';
@@ -24,6 +24,7 @@ import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock
 import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
+import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
@@ -37,6 +38,7 @@ import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
 import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
+import GoalStatusPill from '../components/GoalStatusPill';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -71,14 +73,18 @@ const FOREGROUND_SYNC_RETRY_MS = 700;
  *  上限 120s），桌面若已接单，user 消息 createdAt 最多早于兜底项约一个超时
  *  时长；留 20s 下限与 120s 上限吸收事件调度与双端钟差。 */
 const TIMEOUT_FALLBACK_MATCH_BEFORE_MS = 20_000;
+/** 低延迟（局域网/同城 VPS）时进入会话一次性整段加载，避免渐进前插造成视口偏移。 */
+const FULL_LOAD_RTT_THRESHOLD_MS = 200;
+/** 单次 getMessages 最多 500 条（服务端 clamp）；整段加载按此分页，全部到齐才上屏。 */
+const FULL_LOAD_PAGE = 500;
 const TIMEOUT_FALLBACK_MATCH_AFTER_MS = 120_000;
 /** 历史前插分页大小。 */
-const OLDER_CHUNK = 150;
+const OLDER_CHUNK = 500;
 /** 只有贴到这个像素内才隐藏「回到底部」按钮；80px 阈值只用于自动跟随判定。 */
 const BOTTOM_EDGE_PX = 12;
 /** 首屏渲染后再开始后台续载，留出滚动位置恢复/键盘避让的稳定时间。 */
-const AUTO_LOAD_START_DELAY_MS = 700;
-const AUTO_LOAD_NEXT_DELAY_MS = 170;
+const AUTO_LOAD_START_DELAY_MS = 900;
+const AUTO_LOAD_NEXT_DELAY_MS = 260;
 const AUTO_LOAD_ERROR_DELAY_MS = 900;
 
 /** 本机队列自动重派：5s tick 扫描队首；失败按 5s→10s→…→120s 指数退避，
@@ -912,6 +918,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   //（重渲染分帧中 scrollHeight 变化，中间帧 near 可能假 false）。
   const switchGuardRef = useRef(false);
   const lastScrollTopRef = useRef<number | null>(null);
+  const lastScrollHeightRef = useRef<number | null>(null);
   const nearSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nearSettleTopRef = useRef<number | null>(null);
   const downwardAccumRef = useRef(0);
@@ -963,6 +970,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useEffect(() => {
     if (!goalMode) setShowGoalTip(false);
   }, [goalMode]);
+
+  // ── Goal 状态横条（桌面 GoalBar 同构）：引擎真实 goal 状态经 session.runtime
+  //  投影（goal.update 事件喂值），与 Plan 互斥——plan 激活时隐藏（codex 同款）。
+  const activeGoal = runtime?.goal ?? null;
+  const showGoalPill = !!activeGoal && !isPlan;
 
   const togglePlanMode = useCallback(
     (active: boolean): void => {
@@ -1163,6 +1175,77 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
   }, [enqueueWindowUpdate, sessionId]);
 
+  /** 高延迟首屏后的后台整段补全：剩余历史按 500 条分页全部拉齐后一次性前插，
+   *  避免「一次一批」造成多次视口补偿/轻微抖动。窗口有 gap 或超大时退回普通分页。 */
+  const loadAllOlder = useCallback(async (): Promise<void> => {
+    const opGen = sessionGenRef.current;
+    const snap = windowRef.current;
+    if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderMessages(snap)) return;
+    if (snap.gap || snap.start > FULL_LOAD_PAGE * 6) {
+      // 有内部缺口或历史超过 3000 条：退化为普通分页，避免一次攒太多。
+      queueAutoLoad(0);
+      return;
+    }
+    if (autoLoadTimerRef.current) {
+      clearTimeout(autoLoadTimerRef.current);
+      autoLoadTimerRef.current = null;
+    }
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    prependAnchorKeyRef.current = null;
+    prependAnchorTopRef.current = null;
+    prependFallbackHeightRef.current = null;
+    prependAnchorViewportRef.current = false;
+    let failed = false;
+    try {
+      const prefix: RemoteMessage[] = [];
+      let missingStart = snap.start;
+      while (missingStart > 0) {
+        const offset = Math.max(0, missingStart - FULL_LOAD_PAGE);
+        const count = missingStart - offset;
+        const r = await client.call<{ total: number; items: RemoteMessage[] }>(
+          'session.getMessages',
+          { sessionId, offset, limit: count },
+          30_000,
+        );
+        if (opGen !== sessionGenRef.current) return;
+        if (r.items.length === 0 || r.total !== snap.total) {
+          failed = true;
+          break;
+        }
+        prefix.splice(0, 0, ...r.items);
+        missingStart = offset;
+      }
+      const before = windowRef.current;
+      if (failed || before.sessionId !== sessionId || !sameWindowShape(before, snap)) return;
+      const applied = await enqueueWindowUpdate((cur) => {
+        if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
+        capturePrependAnchor(null, false);
+        const el = listRef.current;
+        windowCommitPinRef.current =
+          !!el &&
+          stickToBottomRef.current &&
+          !userInterruptRef.current &&
+          !upwardGestureRef.current &&
+          isNearBottom(el);
+        return mergeOlderWindow(cur, 0, prefix, snap.total);
+      });
+      if (applied) setPrependFreshIds(new Set()); // 后台整段补全不做整列入场动画
+    } catch {
+      failed = true;
+    } finally {
+      if (opGen === sessionGenRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+        const w = windowRef.current;
+        if (w.sessionId === sessionId && hasOlderMessages(w) && document.visibilityState !== 'hidden') {
+          queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
+        }
+      }
+    }
+  }, [enqueueWindowUpdate, sessionId]);
+
+
   /** 后台自动续载调度（同一时刻只排一个 timer）。 */
   const queueAutoLoad = (delay: number): void => {
     if (autoLoadTimerRef.current) return;
@@ -1175,13 +1258,57 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** 首屏：先拉尾部小窗；若尾窗里没有 user 消息，说明最后一轮问答被截断，
    *  最多向前补 FIRST_PAINT_BACKFILL_MAX 页把提问补出来（已完成 / 正在输出
    *  都适用 —— 输出中的 stream 必须接在已落盘 user 之后才不会错位）。 */
+  const fullLoadRttThreshold = settings?.fullLoadRttMs ?? FULL_LOAD_RTT_THRESHOLD_MS;
   const startInitialLoad = useCallback(async (): Promise<void> => {
     const gen = sessionGenRef.current;
     try {
-      let r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
+        // 低延迟策略：优先整段一次加载。进入会话前若还没有延迟样本，短超时补测一次。
+        if (client.latencyMs == null && typeof client.probeAlive === 'function') {
+          await client.probeAlive(1500);
+        }
+        const lowLatency = client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold;
+
+      let r = await loadTailWindow(sessionId, lowLatency ? FULL_LOAD_PAGE : FIRST_PAINT_TAIL);
       if (gen !== sessionGenRef.current) return;
       let items = r.items;
       let totalNow = r.total;
+
+      if (lowLatency && items.length < totalNow) {
+        // 总条数超过一页：按 500 条继续向前取，所有分页到齐后才提交首屏，
+        // 避免「先渲染尾部、再前插历史」造成的视口偏移。
+        const prefix: RemoteMessage[] = [];
+        let missingStart = Math.max(0, totalNow - items.length);
+        let fullLoadOk = true;
+        while (missingStart > 0) {
+          const offset = Math.max(0, missingStart - FULL_LOAD_PAGE);
+          const count = missingStart - offset;
+          const older = await client.call<{ total: number; items: RemoteMessage[] }>(
+            'session.getMessages',
+            { sessionId, offset, limit: count },
+            30_000,
+          );
+          if (gen !== sessionGenRef.current) return;
+          if (older.total !== totalNow) {
+            // 加载期间又有新消息落盘：放弃整段快照，回退到渐进式尾部加载。
+            fullLoadOk = false;
+            break;
+          }
+          prefix.unshift(...older.items);
+          missingStart = offset;
+        }
+        if (fullLoadOk) {
+          items = [...prefix, ...items];
+        } else {
+          r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
+          if (gen !== sessionGenRef.current) return;
+          items = r.items;
+          totalNow = r.total;
+        }
+      }
+
+      // 高延迟渐进式首屏：尾窗里没有 user 消息（最后一轮被截断）时，
+      // 最多向前补 FIRST_PAINT_BACKFILL_MAX 页把提问补出来（已完成/正在输出
+      // 都适用  输出中的 stream 必须接在已落盘 user 之后才不会错位）。
       let backfills = 0;
       while (
         items.length > 0 &&
@@ -1215,12 +1342,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (gen !== sessionGenRef.current) return;
       setTailLoaded(true);
       tailLoadedRef.current = true;
-      if (hasOlderMessages(windowRef.current)) queueAutoLoad(AUTO_LOAD_START_DELAY_MS);
-    } catch {
-      /* 初始失败由下方 2.5s 韧性补拉接管 */
-    }
-  }, [enqueueWindowUpdate, sessionId]);
-
+      if (hasOlderMessages(windowRef.current)) {
+        autoLoadTimerRef.current = setTimeout(() => {
+          autoLoadTimerRef.current = null;
+          void loadAllOlder();
+        }, AUTO_LOAD_START_DELAY_MS);
+      }
+      } catch {
+        /* 初始失败由下方 2.5s 韧性补拉接管 */
+      }
+    }, [enqueueWindowUpdate, sessionId, fullLoadRttThreshold]);
   /** 尾部刷新（turnEnded/invalidate/发送对账/回前台）：只刷最新窗口并合并，
    *  保留用户已经向上翻出来的旧前缀。expectId 命中时撤下对应乐观气泡。 */
   const refetch = useCallback(
@@ -1418,6 +1549,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     touchStartTopRef.current = null;
       touchStartNearBottomRef.current = false;
       lastScrollTopRef.current = null;
+      lastScrollHeightRef.current = null;
       if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
       nearSettleTimerRef.current = null;
       nearSettleTopRef.current = null;
@@ -1776,9 +1908,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         if (!el2) return;
         if (startedAt != null) {
           const lateDelta = el2.scrollTop - startedAt;
-          if (lateDelta < -4) {
-            applyUpwardInterrupt();
-          } else if (lateDelta > 4) {
+          // 迟到的 scrollTop 下降不可判为「用户上滑」：点击 Thinking 折叠、
+          // 内容高度动画收缩都会让 scrollTop 在 touchend 之后变小，若在这里
+          // applyUpwardInterrupt 会把列表错误锁成离底态。真正的向上滚动由
+          // touchmove/onScroll 负责；这里只处理明确的向下回底。
+          if (lateDelta > 4) {
             downwardIntentRef.current = true;
             upwardGestureRef.current = false;
             markAtBottom(el2);
@@ -1874,15 +2008,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!el) return;
     const scrolled = el.scrollTop > 2;
     setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
-    const prevTop = lastScrollTopRef.current;
-    const step = prevTop == null ? 0 : el.scrollTop - prevTop;
-    lastScrollTopRef.current = el.scrollTop;
-    if (step < -1) downwardAccumRef.current = 0;
-    else if (step > 0) downwardAccumRef.current += step;
-    // 慢速拖动时单次 scroll 事件步进可能只有 0~1px，按累计向底位移判定。
-    const movedTowardBottom = downwardAccumRef.current >= 4;
-    const near = isNearBottom(el);
-    const atEdge = isAtBottomEdge(el);
+      const prevTop = lastScrollTopRef.current;
+      const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+      lastScrollTopRef.current = el.scrollTop;
+      const prevHeight = lastScrollHeightRef.current;
+      const heightNow = el.scrollHeight;
+      lastScrollHeightRef.current = heightNow;
+      const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
+      const near = isNearBottom(el);
+      if (!switchGuardRef.current && step < -2 && !contentShrunk && !near) {
+        // scrollTop 真实向历史方向移动，且不是折叠动画等高度收缩造成的钳制：
+        // 即使 touchstart 在应用挂载前/被吞掉，也按实际滚动方向解除贴底。
+        userInterruptRef.current = true;
+        upwardGestureRef.current = false;
+        downwardIntentRef.current = false;
+        if (stickToBottomRef.current) {
+          stickToBottomRef.current = false;
+          setAtBottom(false);
+        }
+      }
+      if (step < -1) downwardAccumRef.current = 0;
+      else if (step > 0) downwardAccumRef.current += step;
+      // 慢速拖动时单次 scroll 事件步进可能只有 0~1px，按累计向底位移判定。
+      const movedTowardBottom = downwardAccumRef.current >= 4;
+      const atEdge = isAtBottomEdge(el);
     if (!near) {
       if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
       nearSettleTimerRef.current = null;
@@ -1957,35 +2106,38 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const el = listRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
-    const ro = new ResizeObserver(() => {
-      if (
-        stickToBottomRef.current &&
-        !userInterruptRef.current &&
-        !upwardGestureRef.current &&
-        !touchActiveRef.current
-      ) {
-        el.scrollTop = el.scrollHeight;
-      } else if (el.scrollHeight - el.clientHeight <= 0) {
-        // 内容不满一屏：离底态失去意义，就地复位贴底（同桌面 ChatView）。
-            // 首屏恢复完成前（restoredRef=false 的加载窗口）不清粘性打断 —— 加载中的
-        // 「不满屏」是假象，用户在长对话加载窗口内的上滑意图必须存活到首屏决策。
-        stickToBottomRef.current = true;
-        if (restoredRef.current) userInterruptRef.current = false;
-        setAtBottom(true);
-      }
-    });
-    ro.observe(content);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [canRenderList, sessionId]);
+      const ro = new ResizeObserver(() => {
+        if (
+          stickToBottomRef.current &&
+          !userInterruptRef.current &&
+          !upwardGestureRef.current &&
+          !touchActiveRef.current
+        ) {
+          el.scrollTop = el.scrollHeight;
+          // RO 主动贴底时同步回写按钮态：Thinking 等折叠动画逐帧收缩时，
+          // onScroll 可能错过最后一帧，避免已贴底却残留「回到底部」按钮。
+          setAtBottom(true);
+        } else if (el.scrollHeight - el.clientHeight <= 0) {
+          // 内容不满一屏：离底态失去意义，就地复位贴底（同桌面 ChatView）。
+          // 首屏恢复完成前（restoredRef=false 的加载窗口）不清粘性打断  加载中的
+          // 「不满屏」是假象，用户在长对话加载窗口内的上滑意图必须存活到首屏决策。
+          stickToBottomRef.current = true;
+          if (restoredRef.current) userInterruptRef.current = false;
+          setAtBottom(true);
+        }
+      });
+      ro.observe(content);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, [canRenderList, sessionId]);
 
   const forkToEngine = async (engineId: string): Promise<void> => {
     if (forkingEngine) return;
     setForkingEngine(engineId);
+    setShowEnginePicker(false);
     showToast(`正在分叉到 ${ENGINE_DISPLAY[engineId] ?? engineId}…`);
     try {
       const r = await client.call<SessionForkResult>('session.forkToEngine', { sessionId, engineId }, 120_000);
-      setShowEnginePicker(false);
       // 新桌面直接回传会话投影：原地换引擎（空白会话）时先更新本机会话头，
       // 再主动拉一次 runtime，避免继续显示旧引擎的模型/思考深度。
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
@@ -1998,7 +2150,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         void refreshSessions();
       } else {
         showToast(isZh ? '已创建新会话' : 'New session created');
-        location.hash = `#session/${r.newSessionId}`;
+        // 切换引擎生成新会话时以 replaceState 覆盖当前主会话历史，
+        // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
+        history.replaceState(null, '', `#session/${r.newSessionId}`);
+        window.dispatchEvent(new HashChangeEvent('hashchange'));
       }
     } catch {
       showToast(isZh ? '分叉失败' : 'Fork failed');
@@ -2018,7 +2173,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
       void refreshSessions();
       showToast(t('forkChatCreated'));
-      location.hash = `#session/${r.sessionId}`;
+      // fork 创建新分支时以 replaceState 覆盖当前主会话历史，
+      // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
+      history.replaceState(null, '', `#session/${r.sessionId}`);
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
     } catch {
       showToast(t('forkChatFailed'));
     } finally {
@@ -2232,6 +2390,47 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     (!!session &&
       (session.status === 'starting' ||
         (!!dispatching[sessionId] && session.status !== 'running' && session.status !== 'awaiting')));
+
+  // ── worktree 合流（桌面 WorktreeMergeBar/Panel 的移动端同构）──
+  // 输入框上方 rails 行条（有待合流提交/冲突解决中时浮现，点按开合流抽屉）+
+  // 顶栏 worktree 徽标入口。precheck 只读探测：挂载 + 回合收尾（invalidate 计数
+  // 变化）+ 抽屉动作回调三处触发；RPC 失败静默置 null（行条隐藏）。
+  const [mergeOpen, setMergeOpen] = useState(false);
+  const [mergePrecheck, setMergePrecheck] = useState<WorktreeMergePrecheckRpcResult | null>(null);
+  // 在途请求归属的会话：切会话后迟到的响应直接丢弃（桌面 MergeBar 同款手法）。
+  const mergeReqSession = useRef<string | null>(null);
+  const isWorktreeSession = !!session?.worktreeBranch && !effectiveArchivedView;
+  const refreshMergePrecheck = useCallback((sid: string): void => {
+    mergeReqSession.current = sid;
+    client
+      .call('worktree.mergePrecheck', { sessionId: sid })
+      .then((r) => {
+        if (mergeReqSession.current === sid) setMergePrecheck(r as WorktreeMergePrecheckRpcResult);
+      })
+      .catch(() => {
+        if (mergeReqSession.current === sid) setMergePrecheck(null);
+      });
+  }, []);
+  useEffect(() => {
+    setMergePrecheck(null);
+    if (!isWorktreeSession) return;
+    refreshMergePrecheck(sessionId);
+  }, [sessionId, isWorktreeSession, refreshMergePrecheck]);
+  // 回合收尾重拉：AI 提交/解冲突完成后行条呈现最新 git 状态。
+  useEffect(() => {
+    if (messagesInvalidated === 0 || !isWorktreeSession) return;
+    refreshMergePrecheck(sessionId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messagesInvalidated]);
+  const mergeBar = useMemo(() => {
+    const p = mergePrecheck?.precheck;
+    if (!p || !isWorktreeSession) return null;
+    const mergeInProgress = p.entries.some((e) => e.mergeInProgress);
+    // 已并入基线（外部合并）的条目不算待合流
+    const totalAhead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
+    if (!mergeInProgress && totalAhead <= 0) return null;
+    return { mergeInProgress, totalAhead };
+  }, [mergePrecheck, isWorktreeSession]);
 
   // ── 中止回答（同桌面 Composer 停止钮）──
   const [stopping, setStopping] = useState(false);
@@ -3147,6 +3346,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </button>
           {session.pinned && <Pin size={12} className="shrink-0 self-center text-ink-faint" />}
           {session.locked && <Lock size={12} className="shrink-0 self-center text-ink-faint" />}
+          {/* 隔离 worktree 徽标：点按打开合流抽屉（手机端已支持合流/清理）。
+              分支名默认不外显（用户决策），进 aria-label。 */}
+          {session.worktreeBranch && (
+            <button
+              aria-label={`${t('worktreeIsolate')}: ${session.worktreeBranch}`}
+              onClick={() => setMergeOpen(true)}
+              className="flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] transition active:scale-95"
+              style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+            >
+              <GitBranch size={12} className="shrink-0 self-center" />
+            </button>
+          )}
           {sessionCrons.length > 0 && (
             <button
               onClick={() => {
@@ -3169,32 +3380,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         )}
 
         {effectiveArchivedView && (
-          <>
-            <button
-              onClick={() => setShowExport(true)}
-              aria-label={t('exportChat')}
-              title={t('exportChat')}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-            >
-              <FileDown size={15} />
-            </button>
-            <button
-              onClick={() => void handleArchivedRestore()}
-              disabled={archivedBusy}
-              aria-label={t('archivedRestore')}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-accent transition active:scale-90 active:bg-bg-hover disabled:opacity-50"
-            >
-              {archivedBusy ? <BrandSpinner size={13} /> : <ArchiveRestore size={15} />}
-            </button>
-            <button
-              onClick={() => setConfirmArchivedDelete(true)}
-              disabled={archivedBusy}
-              aria-label={t('archivedDelete')}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-err transition active:scale-90 active:bg-bg-hover disabled:opacity-50"
-            >
-              <Trash2 size={15} />
-            </button>
-          </>
+          <button
+            onClick={() => setShowExport(true)}
+            aria-label={t('exportChat')}
+            title={t('exportChat')}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          >
+            <FileDown size={15} />
+          </button>
         )}
 
         {/* 右上角刷新按钮：点击主动增量对账尾部消息与运行状态，并滑出同步胶囊 */}
@@ -3361,22 +3554,22 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
         }}
       >
-        {/* 输入框上方的叠层行条卡（等待发送队列、赛马状态）：桌面 TopRails 同款 ——
+        {/* 输入框上方的叠层行条卡（等待发送队列、合流状态、赛马状态、Goal 状态）：桌面 TopRails 同款 ——
             贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
-        {(queueVis.mounted || hasRace) && (
+        {(queueVis.mounted || hasRace || showGoalPill || mergeBar) && (
           <div
-            className={`mx-3 -mb-px overflow-hidden rounded-t-[22px] ${queueVis.leaving && !hasRace ? 'rail-out' : 'rail-in'}`}
+            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving && !hasRace && !showGoalPill && !mergeBar ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
               borderBottom: 'none',
               background: 'var(--bg-panel)',
-              pointerEvents: queueVis.leaving && !hasRace ? 'none' : undefined,
+              pointerEvents: queueVis.leaving && !hasRace && !showGoalPill && !mergeBar ? 'none' : undefined,
             }}
           >
             {queueVis.mounted && (
               <div
                 style={{
-                  borderBottom: hasRace ? '1px solid var(--line)' : undefined,
+                  borderBottom: hasRace || showGoalPill || mergeBar ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -3476,7 +3669,48 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             </div>
               </div>
             )}
+            {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
+                整行点按开合流抽屉；下方还有行条时补分隔线（队列段同手法）。
+                图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
+            {mergeBar && (
+              <div style={{ borderBottom: hasRace || showGoalPill ? '1px solid var(--line)' : undefined }}>
+                <button
+                  onClick={() => {
+                    haptics.impact('light');
+                    setMergeOpen(true);
+                  }}
+                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px]"
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                    {turnBusy ? (
+                      <BrandSpinner size={11} />
+                    ) : (
+                      <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
+                    )}
+                  </span>
+                  {turnBusy ? (
+                    <span className="activity-text shrink-0 font-medium" data-text={t('worktreeMergeBarAiWorking')}>
+                      {t('worktreeMergeBarAiWorking')}
+                    </span>
+                  ) : (
+                    <span
+                      className="min-w-0 flex-1 truncate font-medium"
+                      style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
+                    >
+                      {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
+                    </span>
+                  )}
+                  <span className="ml-auto shrink-0 font-medium" style={{ color: 'var(--accent)' }}>
+                    {t('worktreeMergeOpen')}
+                  </span>
+                </button>
+              </div>
+            )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} />}
+            {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
+                （队列段自带 borderBottom，不重复）。 */}
+            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && hasRace} />}
           </div>
         )}
         {images.length > 0 && (
@@ -3560,12 +3794,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className="max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 pt-3 pb-1 text-[13px] leading-[20px] outline-none"
+            className="no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 pt-3 pb-1 text-[13px] leading-[20px] outline-none"
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
           <div className="flex items-center px-2 pb-2">
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex shrink-0 items-center">
               <button
                 ref={engineBtnRef}
                 onClick={() => setShowEnginePicker(true)}
@@ -3579,7 +3813,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 ref={moreBtnRef}
                 onClick={() => setShowMore(true)}
                 aria-label="会话选项"
-                className="relative ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
+                className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
                 style={{
                   color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
                 }}
@@ -3593,7 +3827,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   onClick={() => setShowExpandedInput(true)}
                   aria-label={t('expandInput')}
                   title={t('expandInput')}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:text-ink active:scale-90"
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:text-ink active:scale-90"
                 >
                   <Maximize2 size={13.5} />
                 </button>
@@ -3605,7 +3839,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   type="button"
                   onClick={() => setShowPlanTip((v) => !v)}
                   aria-label={t('planMode')}
-                  className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
                     color: 'var(--accent)',
                   }}
@@ -3620,7 +3854,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   type="button"
                   onClick={() => setShowGoalTip((v) => !v)}
                   aria-label={t('goalMode')}
-                  className="relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
                     color: 'var(--accent)',
                   }}
@@ -3777,7 +4011,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             className={`w-64 rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
+            {/* 标题：pl-[13px] 与下方选项图标左边缘（px-2.5 10px + h-5 内 14px 图标居中缩进 3px = 13px）垂直绝对对齐 */}
+            <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
 
             {/* 选项列表：统一单项尺寸与纵向网格节奏 */}
             <div className="space-y-0.5">
@@ -3832,10 +4067,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <span className="min-w-0 flex-1 text-ink">{t('raceFireTitle')}</span>
               </button>
 
-              {runtime && (
+              {runtime?.modes && (
                 <>
                   {(() => {
-                    const mode = runtime.modes.current;
+                    const mode = runtime.modes.current ?? 'default';
                     const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
                     const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
                     return (
@@ -3846,8 +4081,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
                         <MobileSelect
                           title={t('permission')}
-                          value={runtime.modes.current}
-                          options={(runtime.modes.available.length ? runtime.modes.available : [runtime.modes.current]).map((m) => ({
+                          value={mode}
+                          options={(runtime.modes.available?.length ? runtime.modes.available : [mode]).map((m) => ({
                             value: m,
                             label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
                           }))}
@@ -3921,10 +4156,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 </>
               )}
             </div>
-
-            <p className="mt-1 px-2.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-              可用档位以引擎实际支持为准；设置后以桌面回推为准。
-            </p>
           </div>
         </div>
       )}
@@ -4345,11 +4576,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           流内 Waiting 行/提问记录卡重开。guard=有挂起卡才渲染 —— 应答成功经
           approval.resolved 推送移除后自动收起；多卡排队时逐张续显。
           key=requestId：换卡即重挂，清掉上一张的作答态。 */}
-      <Sheet open={showApproval && !!currentApproval} onClose={() => setShowApproval(false)}>
+      <Sheet
+        open={showApproval && !!currentApproval}
+        onClose={() => setShowApproval(false)}
+        dock={Boolean(currentApproval?.planReview || currentApproval?.planDocument)}
+        cardClassName={currentApproval?.planReview || currentApproval?.planDocument ? 'h-[85vh] max-h-[88vh] flex flex-col p-0' : ''}
+      >
         {currentApproval && (
           <ApprovalCard
             key={currentApproval.requestId}
             card={currentApproval}
+            dock={Boolean(currentApproval.planReview || currentApproval.planDocument)}
             onClose={() => setShowApproval(false)}
             onDone={() => {
               /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
@@ -4439,6 +4676,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onClose={() => setShowCron(false)}
         sessionId={sessionId}
         initialCreate={cronInitialCreate}
+      />
+      {/* worktree 合流抽屉：顶栏徽标 / rails 行条入口；finalize 成功后重拉消息看系统公告 */}
+      <WorktreeMergeSheet
+        open={mergeOpen}
+        sessionId={sessionId}
+        busy={turnBusy}
+        onClose={() => setMergeOpen(false)}
+        onChanged={() => refreshMergePrecheck(sessionId)}
+        onFinalized={() => {
+          useRemoteStore.getState().invalidateMessages(sessionId);
+          refreshMergePrecheck(sessionId);
+        }}
       />
       <ConfirmDialog
         open={confirmArchivedDelete}
@@ -4534,7 +4783,7 @@ function ExpandedInputSheet({
           onSelect={(e) => onRecordSelection?.(e.currentTarget)}
           onClick={(e) => onRecordSelection?.(e.currentTarget)}
           onKeyUp={(e) => onRecordSelection?.(e.currentTarget)}
-          className="min-h-0 flex-1 w-full resize-none rounded-[22px] p-3.5 text-[15px] leading-relaxed outline-none transition focus:ring-1 focus:ring-[var(--accent)]"
+          className="no-scrollbar min-h-0 flex-1 w-full resize-none rounded-[22px] p-3.5 text-[15px] leading-relaxed outline-none transition focus:ring-1 focus:ring-[var(--accent)]"
           onPaste={(e) => {
             const items = Array.from(e.clipboardData?.items ?? []);
             const imageItems = items.filter((it) => it.type.startsWith('image/'));

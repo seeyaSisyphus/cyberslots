@@ -47,6 +47,9 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,
   'session.changesDiff': 30_000,
+  // worktree 合流：逐仓 merge / ff + 清理检出，git 操作给足磁盘时间。
+  'worktree.mergeApply': 30_000,
+  'worktree.mergeFinalize': 30_000,
 };
 
 interface Listeners {

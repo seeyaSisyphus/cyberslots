@@ -139,7 +139,9 @@ export function rebaseMessages(
   return { changed, msgs: changed ? (next as UnifiedMessage[]) : (msgs as UnifiedMessage[]) };
 }
 
-/** sessions.json：SessionMeta.cwd / workspaceRoots[] 命中前缀才改写。 */
+/** sessions.json：SessionMeta.cwd / workspaceRoots[] / worktree.entries[].path
+ *  命中前缀才改写（worktree 检出在 userData 下，sourceRepo/repoRoot 在 userData
+ *  外不改）。路径改写后 git 双指针断裂由 repairMigratedWorktrees 修复。 */
 export function rebaseSessionMetas(
   metas: unknown,
   oldRoot: string,
@@ -163,6 +165,22 @@ export function rebaseSessionMetas(
       const roots = rebaseList(meta.workspaceRoots as string[], oldRoot, newRoot);
       if (roots.changed) {
         out.workspaceRoots = roots.list;
+        hit = true;
+      }
+    }
+    // 托管 worktree 检出路径随 userData 迁移改写（身份其余字段不动）。
+    const wt = meta.worktree as { entries?: { path?: unknown }[] } | undefined;
+    if (wt && Array.isArray(wt.entries)) {
+      let wtHit = false;
+      const entries = wt.entries.map((e) => {
+        if (!e || typeof e !== 'object' || typeof e.path !== 'string') return e;
+        const r = rebasePath(e.path, oldRoot, newRoot);
+        if (r === e.path) return e;
+        wtHit = true;
+        return { ...e, path: r };
+      });
+      if (wtHit) {
+        out.worktree = { ...wt, entries };
         hit = true;
       }
     }

@@ -533,6 +533,23 @@ body {
   overflow: hidden;
 }
 
+/* 会话卡片合拢壳：折叠时同步将 margin-bottom 收缩为 -8px，
+   精准抵消列表 space-y-2 的相邻兄弟外边距残留，杜绝下方节点在 DOM 卸载瞬间卡顿跳位 */
+.session-collapsible {
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    margin-bottom 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 180ms ease-out;
+}
+
+.session-collapsible.open {
+  margin-bottom: 0;
+}
+
+.session-collapsible:not(.open) {
+  margin-bottom: -8px;
+}
+
 /* 文件夹折叠内层内容视差滑动淡入（Parallax Slide & Fade） */
 .folder-collapsible-inner {
   transition:
@@ -686,7 +703,7 @@ body {
 .effort-thumb {
   background: #ffffff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
-  transition: box-shadow 180ms ease, transform 180ms ease;
+  transition: left 200ms cubic-bezier(0, 0, 0.2, 1), box-shadow 180ms ease, transform 180ms ease;
 }
 
 /* 拉满档滑块：保持纯白实心钮体，仅外围带柔和香槟呼吸光晕 */

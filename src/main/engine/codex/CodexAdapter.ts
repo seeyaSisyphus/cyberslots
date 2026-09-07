@@ -1097,6 +1097,7 @@ export class CodexAdapter implements EngineAdapter {
       toolName: 'subagent',
       toolKind: 'task',
       status: 'in_progress',
+      content: { background: true },
     });
     return card;
   }

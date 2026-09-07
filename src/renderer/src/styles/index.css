@@ -570,6 +570,10 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 10px 12px;
 }
 
+.md-code-block.can-collapse pre {
+  border-radius: 0;
+}
+
 /* Markdown mermaid 图表块（MdMermaid）— 与 .md-code-block 同构容器内渲染 SVG；
    svg 等比缩放防溢出，横向超宽时滚动。 */
 .md-mermaid {
@@ -650,10 +654,32 @@ input[type='number']::-webkit-inner-spin-button {
   margin: 0.5em 0;
 }
 
+/* Markdown 表格：
+   ① display:block + width:max-content + max-width:100% + overflow-x:auto
+      彻底解决表格内容过宽（如多列长文本、深层长路径）撑破消息内容区
+      max-w-3xl（768px）宽度限制向右溢出截断的问题；紧凑表格自适应宽度，
+      超宽表格被严格锁定在 100% 内平滑横向滚动；
+   ② table .file-chip 封顶 18rem：防止长路径胶囊（如 70+ 字符文档路径）
+      在 auto-layout 表格计算中凭单行 500px+ 霸占整个列宽导致邻列被严重挤压；
+   ③ th 浅底色与字重提亮、表头防碎折行，增强层级识别。 */
 .md-body table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin: 0.6em 0;
   font-size: 0.92em;
+}
+
+.md-body table .file-chip {
+  max-width: 18rem;
+}
+
+.md-body th {
+  background: var(--bg-panel);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .md-body th,
@@ -1404,7 +1430,7 @@ input[type='number']::-webkit-inner-spin-button {
 .effort-thumb {
   background: #ffffff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
-  transition: box-shadow 180ms ease, transform 180ms ease;
+  transition: left 200ms cubic-bezier(0, 0, 0.2, 1), box-shadow 180ms ease, transform 180ms ease;
 }
 
 .effort-thumb:hover {

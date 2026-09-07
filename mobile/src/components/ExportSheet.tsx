@@ -105,8 +105,18 @@ export function ExportSheet({
   const [previewOpen, setPreviewOpen] = useState(false);
   const [copied, setCopied] = useState(false);
 
-  // 系统返回键拦截
-  useBackIntercept(open && !folderBrowserOpen, onClose, { modal: 'export-sheet' });
+  // 关闭处理：同步收起内部二级浮层
+  const handleClose = useCallback(() => {
+    setFolderBrowserOpen(false);
+    onClose();
+  }, [onClose]);
+
+  // 弹层状态复位：外层关闭时重置内部目录浏览器状态
+  useEffect(() => {
+    if (!open) {
+      setFolderBrowserOpen(false);
+    }
+  }, [open]);
 
   // 根据当前格式与输入基础名合成完整文件名
   const fullFileName = useMemo(() => {
@@ -202,7 +212,7 @@ export function ExportSheet({
         await writable.close();
         haptics.notification('success');
         showToast(isZh ? '文件保存成功' : 'File saved successfully');
-        onClose();
+        handleClose();
         return;
       } catch (err) {
         if (err instanceof Error && err.name === 'AbortError') {
@@ -223,7 +233,7 @@ export function ExportSheet({
             title: name,
           });
           haptics.notification('success');
-          onClose();
+          handleClose();
           return;
         }
       } catch (err) {
@@ -246,7 +256,7 @@ export function ExportSheet({
       setTimeout(() => URL.revokeObjectURL(url), 1000);
       haptics.notification('success');
       showToast(isZh ? '已开始下载文件' : 'Download started');
-      onClose();
+      handleClose();
     } catch {
       showToast(t('failed'));
     }
@@ -270,7 +280,7 @@ export function ExportSheet({
       if (res.ok) {
         haptics.notification('success');
         showToast(t('exportSavedToHost', { path: res.path ?? hostDir }));
-        onClose();
+        handleClose();
       } else {
         showToast(t('failed'));
       }
@@ -303,14 +313,13 @@ export function ExportSheet({
     <>
       <Sheet
         open={open}
-        onClose={onClose}
+        onClose={handleClose}
         dock
         dismissable={false}
         cardClassName="max-h-[88vh] flex flex-col bg-bg border-t border-line/60 rounded-t-[28px] overflow-hidden"
       >
         {/* 顶部把手与标题 */}
-        <div className="flex shrink-0 flex-col border-b border-line/40 px-4 pb-3 pt-2">
-          <div className="mx-auto mb-2 h-1 w-8 rounded-full bg-line/80" />
+        <div className="flex shrink-0 flex-col px-4 pb-2.5 pt-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-accent/15 text-accent">
@@ -332,7 +341,7 @@ export function ExportSheet({
               </div>
             </div>
             <button
-              onClick={onClose}
+              onClick={handleClose}
               className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
               aria-label={t('close')}
             >

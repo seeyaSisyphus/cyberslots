@@ -2,7 +2,7 @@
  * GlobalSearchDialog — 全局沉浸式搜索模态视窗（Spotlight / Command Palette 风格）。
  *
  * 特性：
- * 1. 宽幅居中模态设计（700px），彻底消除窄侧栏信息挤压与标题被截断问题；
+ * 1. 宽幅居中模态设计（768px，与主会话输入框同宽同轴），消除窄侧栏信息挤压与标题截断；
  * 2. 自动按会话（Session）智能聚合多条匹配，消除同一个会话重复刷屏；
  * 3. 区分提问（User）与回答（AI），配备关键词微光高亮与宽幅上下文预览；
  * 4. 支持分类分段快速过滤（全部 / 仅标题 / 仅正文）；
@@ -12,6 +12,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CircleX,
   Clock,
   CornerDownLeft,
   FileText,
@@ -21,16 +22,17 @@ import {
   SlidersHorizontal,
   Sparkles,
   User,
-  X,
 } from 'lucide-react';
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
+import { Tip } from './Tip';
 
 const DEBOUNCE_MS = 120;
 let searchNonce = 0;
@@ -315,7 +317,7 @@ export default function GlobalSearchDialog({
     <DialogFrame
       open={open}
       onClose={onClose}
-      className="flex h-[560px] max-h-[85vh] w-[700px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[24px] border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl"
+      className="flex h-[560px] max-h-[85vh] w-[768px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[24px] border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl"
       closeOnBackdrop={true}
       ariaLabel={t('search')}
     >
@@ -338,26 +340,32 @@ export default function GlobalSearchDialog({
         )}
 
         {query && !searching && (
-          <button
-            onClick={() => {
-              setQuery('');
-              setRawHits([]);
-              inputRef.current?.focus();
-            }}
-            className="shrink-0 self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-          >
-            <X size={14} />
-          </button>
+          <Tip content={t('searchClear')}>
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                setRawHits([]);
+                inputRef.current?.focus();
+              }}
+              className="flex shrink-0 items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+              aria-label={t('searchClear')}
+            >
+              <CircleX size={15} />
+            </button>
+          </Tip>
         )}
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="shrink-0 self-center rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-          aria-label={t('searchClose')}
-        >
-          <X size={16} />
-        </button>
+        <Tip content={`${t('searchClose')} (Esc)`}>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-6 shrink-0 items-center justify-center self-center rounded-md border border-line/60 bg-bg-panel/70 px-1.5 text-ink-faint shadow-xs transition hover:border-line hover:bg-bg-hover hover:text-ink active:scale-95"
+            aria-label={t('searchClose')}
+          >
+            <span className="font-mono text-[10.5px] font-medium leading-none">Esc</span>
+          </button>
+        </Tip>
       </div>
 
       {/* ── 次顶部分类切换 Tab ── */}
@@ -461,7 +469,7 @@ export default function GlobalSearchDialog({
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-faint sm:flex">
                           <FolderGit2 size={11} className="self-center text-ink-softer" />
-                          <span className="max-w-[140px] truncate">{meta.cwd.split(/[\\/]/).pop()}</span>
+                          <span className="max-w-[140px] truncate">{worktreeDisplayRoot(meta.worktree, meta.cwd).split(/[\\/]/).pop()}</span>
                         </span>
                       )}
                       <span className="w-[62px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
@@ -523,7 +531,7 @@ export default function GlobalSearchDialog({
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
                           <FolderGit2 size={10.5} className="self-center text-ink-softer" />
-                          <span className="max-w-[130px] truncate">{meta.cwd.split(/[\\/]/).pop()}</span>
+                          <span className="max-w-[130px] truncate">{worktreeDisplayRoot(meta.worktree, meta.cwd).split(/[\\/]/).pop()}</span>
                         </span>
                       )}
                     </div>

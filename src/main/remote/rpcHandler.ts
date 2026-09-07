@@ -14,7 +14,7 @@ import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
-import type { SearchHit } from '@shared/ipc';
+import type { SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
@@ -44,10 +44,12 @@ import {
   type SidechatOpenResult,
   type SessionDigest,
   type SessionSummary,
+  type SessionRuntimeView,
   type RemotePushDeviceView,
     type RemoteEngineModelOption,
     type RemoteEngineSettingsCatalog,
     type RemoteSlashItem,
+    type WorktreeMergePrecheckRpcResult,
 
     type RemoteRaceGroup,
       type RemoteRaceDefaults,
@@ -66,6 +68,8 @@ import { buildSessionExportContent, exportFormatExtension, safeFileName } from '
 import { assertFsEditAllowed } from '../fs/guard';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
+import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
+import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import type { RaceManager } from '../race/RaceManager';
 import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import type { CronService } from '../cron/CronService';
@@ -265,6 +269,11 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
   if (p.dshEnabled !== undefined) {
     if (typeof p.dshEnabled === 'boolean') patch.dshEnabled = p.dshEnabled;
   }
+    if (p.fullLoadRttMs !== undefined) {
+      if (typeof p.fullLoadRttMs === 'number' && Number.isFinite(p.fullLoadRttMs)) {
+        patch.fullLoadRttMs = Math.max(50, Math.min(2000, Math.round(p.fullLoadRttMs)));
+      }
+    }
   if (p.autoCompactRatio !== undefined) {
     if (typeof p.autoCompactRatio === 'number' && Number.isFinite(p.autoCompactRatio)) {
       patch.autoCompactRatio = Math.max(0, Math.min(100, Math.round(p.autoCompactRatio)));
@@ -569,6 +578,18 @@ export class RpcHandler {
         return this.projectList();
       case 'workspace.list':
         return this.workspaceList();
+      case 'worktree.inspect':
+        return this.worktreeInspectRpc(params);
+      case 'worktree.mergePrecheck':
+        return this.worktreeMergePrecheckRpc(params);
+      case 'worktree.mergeApply':
+        return this.worktreeMergeApplyRpc(params);
+      case 'worktree.mergeAbort':
+        return this.worktreeMergeAbortRpc(params);
+      case 'worktree.mergeFinalize':
+        return this.worktreeMergeFinalizeRpc(params);
+      case 'worktree.mergeDispatch':
+        return this.worktreeMergeDispatchRpc(params, ctx);
       case 'workspace.create':
         return this.workspaceCreate(params);
       case 'fs.browse':
@@ -1852,6 +1873,8 @@ export class RpcHandler {
         title,
         permissionMode: this.deps.settings.get().defaultPermissionMode,
         planMode: this.deps.settings.get().defaultPlanMode,
+        // 手机端隔离 worktree 创建入口：布尔透传（不可用目录由主进程类型化报错）。
+        ...(params.worktree === true ? { worktree: { mode: 'new' as const } } : {}),
       });
       const session = toSessionSummary(created);
       // 桌面侧栏/托盘立即出现新会话（不等 sessions.json 防抖落盘）；
@@ -1866,6 +1889,11 @@ export class RpcHandler {
       if (err instanceof UntrustedWorkspaceError) {
         throw new RemoteError(4030, 'workspace_untrusted', { engine: err.engine, cwd: err.cwd });
       }
+      // worktree 类型化错误：保留 WORKTREE_ 前缀 message 透给手机端归因展示
+      // （非 RemoteError 会被 remoteService 统一掩码成 internal_error）。
+      if (err instanceof WorktreeError) {
+        throw new RemoteError(-32602, err.message);
+      }
       throw err;
     }
   }
@@ -1879,6 +1907,9 @@ export class RpcHandler {
     for (const s of this.deps.sessions.list()) {
       if (!isRemoteVisible(s)) continue;
       if (s.chatMode !== 'work' || !s.cwd) continue;
+      // worktree 会话的 cwd 指向 userData 隔离检出 —— 归源项目组（桌面侧栏
+      // 按 repoRoot 归组），不作为独立项目暴露给手机端新建入口。
+      if (s.worktree) continue;
       if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
       seen.add(s.cwd);
       latest.set(s.cwd, Math.max(latest.get(s.cwd) ?? 0, s.updatedAt));
@@ -1886,6 +1917,129 @@ export class RpcHandler {
     return [...seen]
       .map((cwd) => ({ cwd, name: cwd.split(/[\\/]/).pop() ?? cwd }))
       .sort((a, b) => (latest.get(b.cwd) ?? 0) - (latest.get(a.cwd) ?? 0));
+  }
+
+  /** worktree 开关可用性预查（手机端创建流）：cwd 项目 / workspaceId 工作区二选一。 */
+  private async worktreeInspectRpc(params: Record<string, unknown>): Promise<WorktreeInspectResult> {
+    const cwd = typeof params.cwd === 'string' ? params.cwd.trim() : '';
+    const workspaceId = typeof params.workspaceId === 'string' ? params.workspaceId : '';
+    const ws = workspaceId ? this.deps.settings.get().workspaces.find((w) => w.id === workspaceId) : undefined;
+    const folders = ws ? ws.folders : cwd && cwd.length <= 1024 && !cwd.includes('\0') ? [cwd] : [];
+    return worktreeService.inspect(folders);
+  }
+
+  // ---------------------------------------------------------- worktree 合流（手机端面板）
+  // 全部包 SessionManager.worktreeMerge* 编排（忙闸/末引用卡口/反映射热重启继承），
+  // 本层只做可见性守卫、参数校验、WorktreeError → 可读 message 透传。
+
+  /** 合流 RPC 公共守卫：远程可见 + 是 worktree 会话（否则按参数错误处理）。 */
+  private requireWorktreeSession(params: Record<string, unknown>): SessionMeta {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    if (!meta.worktree) throw new RemoteError(-32602, 'not a worktree session');
+    return meta;
+  }
+
+  /** 忙闸镜像 assertIdleForWorktreeOps（执行中/启动中/派发中拒绝）——显式预检映射
+   *  4009，手机端据 code 置灰/提示；不预检则 SessionManager 抛的普通错误会被掩码成
+   *  -32603，手机端无法区分「忙」与「真失败」。 */
+  private assertRemoteIdleForMerge(meta: SessionMeta): void {
+    if (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') throw new RemoteError(4009, 'busy');
+    if (this.deps.sessions.isDispatching(meta.id)) throw new RemoteError(4009, 'busy');
+  }
+
+  /** WorktreeError 的 message 已经 L() 双语化（含 WORKTREE_ 前缀归因），透传给手机端
+   *  行内展示；其余错误原样抛（remoteService 统一掩码 -32603）。 */
+  private static rethrowWorktreeError(err: unknown): never {
+    throw err instanceof WorktreeError ? new RemoteError(-32603, err.message.slice(0, 160)) : err;
+  }
+
+  /** worktree.mergePrecheck：预检 + lastRef（末引用 = 无其它会话共享同一隔离检出，
+   *  手机端 cleanup 勾选态数据源；SessionSummary 无条目细节算不了）。 */
+  private async worktreeMergePrecheckRpc(params: Record<string, unknown>): Promise<WorktreeMergePrecheckRpcResult> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    if (!meta.worktree) return { precheck: null, lastRef: false };
+    const precheck = await this.deps.sessions.worktreeMergePrecheck(meta.id);
+    const lastRef = !this.deps.sessions.list().some((x) => x.id !== meta.id && sharesWorktree(x.worktree, meta.worktree));
+    return { precheck, lastRef };
+  }
+
+  /** worktree.mergeApply：隔离区内 merge 基分支（冲突留在隔离区）。 */
+  private async worktreeMergeApplyRpc(params: Record<string, unknown>): Promise<WorktreeMergeApplyResult> {
+    const meta = this.requireWorktreeSession(params);
+    this.assertRemoteIdleForMerge(meta);
+    try {
+      return await this.deps.sessions.worktreeMergeApply(meta.id);
+    } catch (err) {
+      RpcHandler.rethrowWorktreeError(err);
+    }
+  }
+
+  /** worktree.mergeAbort：放弃进行中的合并（非 worktree 会话静默，镜像桌面）。 */
+  private async worktreeMergeAbortRpc(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    if (!meta.worktree) return {};
+    this.assertRemoteIdleForMerge(meta);
+    try {
+      await this.deps.sessions.worktreeMergeAbort(meta.id);
+    } catch (err) {
+      RpcHandler.rethrowWorktreeError(err);
+    }
+    return {};
+  }
+
+  /** worktree.mergeFinalize：原子 ff 基分支 + 可选清理回源（cleanup 与 returnToSource
+   *  同真由 SessionManager 硬卡口）。成功后显式补推 session.updated —— 冷会话无引擎
+   *  热重启、系统公告也不发事件，不补推手机端徽标/cwd 刷新要等下次全量对账。 */
+  private async worktreeMergeFinalizeRpc(params: Record<string, unknown>): Promise<WorktreeMergeFinalizeResult> {
+    const meta = this.requireWorktreeSession(params);
+    this.assertRemoteIdleForMerge(meta);
+    const cleanup = params.cleanup === true;
+    let result: WorktreeMergeFinalizeResult;
+    try {
+      result = await this.deps.sessions.worktreeMergeFinalize({ sessionId: meta.id, cleanup, returnToSource: cleanup });
+    } catch (err) {
+      RpcHandler.rethrowWorktreeError(err);
+    }
+    if (result.ok) {
+      this.deps.sessions.notifyMetasChanged();
+      const fresh = this.deps.sessions.list().find((x) => x.id === meta.id);
+      if (fresh && isRemoteVisible(fresh)) this.deps.service.push('session.updated', toSessionSummary(fresh));
+      log.info(SCOPE, 'worktree merge finalized via remote', { sessionId: meta.id, cleanup, returned: result.returned });
+    }
+    return result;
+  }
+
+  /** worktree.mergeDispatch：主进程构建 AI 派发提示词（提交脏仓 / 解决冲突）并经
+   *  sessionSend 同链路投递——模板（settings.worktreePrompts）与语言留在桌面单边，
+   *  手机端零提示词拷贝。busy 由 sessionSend 自守（4009 → 手机端转排队语义）。 */
+  private async worktreeMergeDispatchRpc(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
+    const meta = this.requireWorktreeSession(params);
+    const kind = params.kind === 'commit' || params.kind === 'conflict' ? params.kind : null;
+    if (!kind) throw new RemoteError(-32602, 'invalid_params: kind');
+    const title = typeof params.title === 'string' && params.title.trim() ? str(params.title, 'title', 200).trim() : undefined;
+    const precheck = await this.deps.sessions.worktreeMergePrecheck(meta.id);
+    if (!precheck) throw new RemoteError(-32602, 'not a worktree session');
+    const settings = this.deps.settings.get();
+    const prompts: string[] =
+      kind === 'commit'
+        ? precheck.entries
+            .filter((e) => e.dirtyFiles.length > 0)
+            .map((e, _i, dirty) =>
+              // 自定义标题仅单脏仓注入（多仓语义不同无法共用，同桌面面板口径）。
+              buildCommitPrompt({ path: e.path }, settings.language, settings.worktreePrompts?.commit, dirty.length === 1 ? title : undefined),
+            )
+        : precheck.entries
+            .filter((e) => e.mergeInProgress)
+            .map((e) =>
+              buildConflictResolutionPrompt(
+                { branch: e.branch, baseBranch: e.baseBranch, path: e.path, conflictFiles: e.unresolvedFiles },
+                settings.language,
+                settings.worktreePrompts?.conflictResolve,
+              ),
+            );
+    if (prompts.length === 0) throw new RemoteError(-32602, kind === 'commit' ? 'no dirty entries' : 'no merge in progress');
+    log.info(SCOPE, 'worktree merge dispatch via remote', { sessionId: meta.id, kind, entries: prompts.length });
+    return this.sessionSend({ sessionId: meta.id, text: prompts.join('\n\n'), nonce: randomUUID() }, ctx);
   }
 
   /** 已有工作区列表（只给名称与目录数，路径不外发）。 */
@@ -2273,14 +2427,14 @@ export class RpcHandler {
     return {};
   }
 
-  private sessionSetEffort(params: Record<string, unknown>): Record<string, never> {
+  private sessionSetEffort(params: Record<string, unknown>): SessionRuntimeView {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
     const effort = params.effort === null || params.effort === undefined ? null : str(params.effort, 'effort', 64);
     sessions.setEffort(meta.id, effort);
     this.pushRuntime(meta.id);
-    return {};
+    return this.deps.service.buildRuntimeView(meta);
   }
 
   private async sessionSetMode(params: Record<string, unknown>): Promise<{ mode: string }> {

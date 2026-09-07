@@ -21,8 +21,10 @@ import {
 } from 'lucide-react';
 
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
+import { cleanGoalObjective } from '@shared/goal';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
+import { sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { fmtShort } from '../UsageQuota';
@@ -235,14 +237,16 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const plan = useMemo(() => planProgress(messages), [messages]);
   // 归属标识（workspace/project 名）：与侧栏 groupSessions 分组规则同源——
   // workspaceId 命中现有工作区 → 工作区名；否则（含孤儿 workspaceId）回退
-  // cwd 末段目录名；纯聊天会话无归属，不渲染该行。
+  // 分组键末段目录名（worktree 会话 = 源仓库主工作区根，不显示检出目录名）；
+  // 纯聊天会话无归属，不渲染该行。
   const origin = useMemo(() => {
     if (meta.chatMode !== 'work' || !meta.cwd) return null;
     const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
+    const key = sessionProjectKey(meta);
     return ws
       ? { name: ws.name, workspace: true }
-      : { name: meta.cwd.split(/[\\/]/).pop() ?? meta.cwd, workspace: false };
-  }, [meta.chatMode, meta.cwd, meta.workspaceId, workspaces]);
+      : { name: key.split(/[\\/]/).pop() ?? key, workspace: false };
+  }, [meta, workspaces]);
   const err = meta.status === 'error' ? lastError(messages) : null;
   const summary = column === 'done' ? finalReply(messages) : null;
   const stats = column === 'done' ? fileStats(messages) : null;
@@ -346,7 +350,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {/* 归属行：workspace/project 小字标识（弱化一档墨色，truncate 截断，hover 见全路径）。
           固定紧贴标题行（mt-1），全卡片同一 y 偏移，列内扫读时纵向对齐。 */}
       {origin && (
-        <Tip content={meta.cwd}>
+        <Tip content={worktreeDisplayRoot(meta.worktree, meta.cwd)}>
         <div className="mt-1 flex items-baseline gap-1 text-[10.5px] text-ink-faint">
           {origin.workspace ? (
             <FolderGit2 size={10} className="shrink-0 self-center" />
@@ -390,7 +394,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {goal && (
         <div className="mt-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">
           <div className="flex items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">🎯 {goal.objective}</span>
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">🎯 {cleanGoalObjective(goal.objective)}</span>
             <Tip content={goal.status === 'paused' ? t('mcGoalResume') : t('mcGoalPause')}>
               <button
                 onClick={(e) => {
@@ -477,13 +481,13 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
             </div>
           )}
           {stats && (
-            <div className="mt-1 flex items-center gap-2 text-[11px] tabular-nums">
-              <span className="flex items-center gap-1 text-ink-faint">
+            <div className="mt-1 flex items-baseline gap-2 font-mono text-[11px] leading-none tabular-nums">
+              <span className="flex items-center gap-1 font-sans text-ink-faint">
                 <FileDiff size={11} />
                 {stats.files}
               </span>
               {stats.add > 0 && <span className="text-ok">+{stats.add}</span>}
-              {stats.del > 0 && <span className="relative top-[0.2px] text-err">-{stats.del}</span>}
+              {stats.del > 0 && <span className="text-err">−{stats.del}</span>}
             </div>
           )}
         </div>

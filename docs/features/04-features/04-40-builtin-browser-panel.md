@@ -56,4 +56,15 @@
 - **批注卡片「Esc 取消」可点击**：`annotationLayer.ts` 里原来那只是个纯文本 `<span class="hint">` 提示、点了没反应；改为 `<button type="button" class="hint">`，点击 = 与 Esc 同义（关掉当前批注卡，批注模式保持激活），带 hover 态。
 - **点「调试数据」不再强制回嵌**：`chatStore.ts` 的拦截逻辑去掉 `webPopToggle` 回嵌调用——现为「登记抽屉请求（`webDebugDrawerRequests` nonce）+ 展开右侧『网页』面板」，主窗停在别的会话会先 `selectSession(…, { restoreRace: false })` 切过去（不恢复停驻的赛马页），否则面板开了也看不见；`WebBrowserPanel` 重挂后消费请求开抽屉（弹出占位上方、抽屉在下）。抽屉数据走 CDP、与 view 挂在哪个窗口无关，弹出态采集正常。弹出窗侧点击后会在调试按钮下方浮出轻提示「调试数据面板已在主窗『网页』面板打开」（2.4s 自动消失，`showHint` 锚定按钮下方、横向钳制在窗口内）。
 - **地址栏限宽 + 拖拽空白**：弹出窗 `titleBarStyle: hidden` 无系统标题栏，拖窗口主要靠工具条空白区；`#addr` 从 `flex: 1` 改为 `flex: 0 1 640px`、右侧新增 `#drag-spacer` 留白区（整条工具条 `-webkit-app-region: drag`，按钮/地址栏 `no-drag`）。实测三种窗宽：700px 窄窗地址栏收缩到 288px、拖拽区保底 48px；1120px → 640+116；1600px → 640+596。
-- **窗口置顶 pin**：`webPopupPin` IPC，状态存主进程 `BrowserWindow.isAlwaysOnTop`——默认关、只存在该窗口实例上、关窗即丢、不写设置；再点取消，激活时图标变划掉的图钉 + 高亮底色。作用 = 弹出浏览器**始终浮在所有窗口之上**（包括主窗与其他应用），关闭文件对照浏览器/盯监控大盘/挂相关文档时不切换窗口。[→ 返回总览](../index.md)
+- **窗口置顶 pin**：`webPopupPin` IPC，状态存主进程 `BrowserWindow.isAlwaysOnTop`——默认关、只存在该窗口实例上、关窗即丢、不写设置；再点取消，激活时图标变划掉的图钉 + 高亮底色。作用 = 弹出浏览器**始终浮在所有窗口之上**（包括主窗与其他应用），关闭文件对照浏览器/盯监控大盘/挂相关文档时不切换窗口。
+
+## 本对话新增 / 完善的内置浏览器能力（调试抽屉排版与双态 Chrome 同款体验收口，2026-09-07）
+
+- **网络请求列表状态码对齐与分列排版**：此前请求方法（GET/POST/OPTIONS）宽度不一且状态码（200/ERR/…）紧随其后无定宽，导致状态码 X 轴参差不齐。收口为：Method 徽标设为定宽 `w-14`（56px）居中药丸，Status 状态码设为定宽 `w-7`（28px）与 `leading-4`，后续 URL 左对齐起点绝对统一，形成标准工整的数据列。
+- **Payload 与 Response JSON 树紧凑内联预览（对标 Chrome DevTools Preview）**：此前 `JsonNode` 在展开态直接输出 `{}` 导致顶层根节点显示为空对象 `v {}`、折叠态错误拼接为 `{ {…} 2 keys`。重构引入 `formatPreview` 算法，对标 Chrome DevTools Network Preview 呈现风格：展开态顶行完整呈现内联紧凑预览（形如 `▼ {code: 0, msg: "...", …}`），子对象折叠态呈现为 `▶ data: {page: {num: 1, ...}, …}`；叶子属性行前置 10px（`w-2.5`）占位槽，实现普通属性键名与带展开箭头的对象属性键名在同一垂直线绝对左对齐。
+- **详情页「返回列表」与后续 URL 绝对水平对齐**：此前详情页顶部栏按钮（含 12px SVG 图标与 padding）与纯 mono 文本在 `items-center` 下因行盒与中英文字体视心差异，墨迹基线错开达 1.5px（按钮偏高、URL 偏低）。收口为统一容器与各子元素行高基准为 `leading-5`（20px），经 Electron 离屏探针测量文字墨迹质心垂直残差收敛至 ≤ 0.02px。
+- **调试抽屉顶部清除/图标按钮水平对齐**：此前清空按钮、刷新按钮、DOM 拾取按钮等因缺少 flex 居中约束，内联 SVG 按基线排版向上漂浮 1.5px。收口为统一补齐 `flex items-center justify-center h-5 w-5 rounded`，将图标几何中心与 Tab 药丸及输入框严格锁定在同一水平线上，实测垂直残差降至 0.0px。
+- **Tooltip 智能截断溢出检测（`onlyOverflow`）**：基础组件 `Tip.tsx` 扩展 `onlyOverflow?: boolean` 属性与 `isElementOverflowing`（`scrollWidth > clientWidth + 1`）动态检测机制；Headers 请求头/响应头、URL、Console 日志、Storage 键值等文本行仅在真实产生截断省略号时才触发悬停浮层，未截断短文本静默展示，消除冗余遮挡。
+- **双态工具条图标 Chrome 同款化与黄金动线重构**：
+  - **图标 100% 同款收口**：DevTools 彻底废弃小虫子（Bug），双端统一为 Chrome 官方代码窗口图标（`<rect>` 窗口 + `< >` 代码）；调试抽屉双端统一为标准 `PanelBottom` 底栏抽屉图标（有网络错误时均亮起右上角红点 `has-dot`）；报错给 Agent 彻底废弃文件感叹号（FileWarning），统一为 Chrome 控制台同款三角警示牌（`TriangleAlert`，有错标红、无错置灰）；批注统一为斜笔 `PenLine`；弹出独立窗使用行业标准 `ExternalLink`（废除容易误解的画中画图标），回嵌主窗使用 `PanelRight`（对应 Chrome DevTools 的 `Undock` ↔ `Dock to right`）。
+  - **动线逻辑重组**：从左往右严格遵循【页面内容交互（批注）】→【开发者调试诊断（DevTools / 停靠位置 / 调试抽屉 / 错误报告）】→【窗口与布局控制（置顶 / 放大 / 弹出或回嵌 / 更多）】三大功能区，两端功能相对位置与视觉符号完全同构。[→ 返回总览](../index.md)

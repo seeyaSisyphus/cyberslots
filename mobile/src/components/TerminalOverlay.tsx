@@ -20,6 +20,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
+import { useBackIntercept } from '../hooks/useBackIntercept';
 import { createPortal } from 'react-dom';
 import { Info, Monitor, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
@@ -269,6 +270,9 @@ export default function TerminalOverlay({
   const [deskTerms, setDeskTerms] = useState<RemoteTerminalEntry[] | null>(null);
   const infoAnim = useEnterLeave(showInfo, 160);
   const deskAnim = useEnterLeave(showDesk, 160);
+  // 系统返回键：优先关闭内部二级浮层，不误关整个终端覆盖层
+  useBackIntercept(showInfo, () => setShowInfo(false), { modal: 'term-info' });
+  useBackIntercept(showDesk, () => setShowDesk(false), { modal: 'term-desk' });
   /** 辅助键条按钮 → 当前「我的终端」视图的攒批发送器（只读/卸载期为 undefined 静默丢）。 */
   const sendRef = useRef<((data: string) => void) | undefined>(undefined);
 
