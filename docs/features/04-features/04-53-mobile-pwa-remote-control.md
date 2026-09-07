@@ -584,4 +584,47 @@
   - `mobile/src/pages/SessionPage.worktreeBadge.test.tsx`：2/2 PASS，覆盖分支徽标点击唤出抽屉与 rails 行条状态交互；
 - **全量验证**：全端 `npm run typecheck` 双配置通过，`npm run build:mobile` 构建成功，全量 225 个测试文件 1779 项用例全部通过。
 
+
+## 24. 移动端低延迟整段加载 RTT 阈值设置与执行中会话上滑贴底解除（2026-09-07）
+
+### 1. 整段加载 RTT 阈值设置与白名单持久化
+- **背景与痛点**：移动端在进入会话时，低延迟（如局域网直连或同城 VPS）场景下整段一次性拉取并渲染全量历史消息，相比渐进式（先拉尾窗再向前插）能消除多次分页带来的视口上下颠簸与骨架重排；此前 `FULL_LOAD_RTT_THRESHOLD_MS` 硬编码在代码内部（120ms），既未向用户暴露调优入口，也无法适应 4G/5G、外出中继或不同网络链路的真实网络延迟。
+- **设置页数字步进输入（`mobile/src/pages/SettingsPage.tsx`）**：在「关于/信息」分类下的「连接服务器」区块新增「整段加载阈值」卡片，配备 `NumberField` 步进输入框，默认 200ms，支持 50~2000ms 范围自由调控。
+- **设置白名单与双端同步（`src/main/remote/rpcHandler.ts` / `src/main/remote/settingsProjection.ts` / `src/shared/types.ts`）**：
+  - 桌面 `AppSettings`、投影 `PublicSettings` 以及 `PublicSettingsPatch` 贯通 `fullLoadRttMs?: number`；
+  - `rpcHandler.ts` 的 `sanitizeRemotePublicPatch` 对传入数值执行 50~2000 范围合法性钳制校验，安全写回桌面端 `settings.json`；
+  - `settingsProjection.ts` 将其作为公开设置下发移动端，未配置时默认兜底 200ms。
+
+### 2. 会话首屏动态加载决策（`mobile/src/pages/SessionPage.tsx`）
+- **动态消费设置**：`SessionPage.tsx` 读取 `settings?.fullLoadRttMs ?? FULL_LOAD_RTT_THRESHOLD_MS (200)` 作为低延迟门限；
+- **进入会话主动探活**：首屏初始加载 `startInitialLoad` 时，若客户端尚未采集到 RTT 样本，优先发起 1500ms 短超时探活（`probeAlive`）；
+- **全量整段到齐再上屏**：当 `client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold` 时，优先以 500 条大页拉取；若条数未满，继续向前按 500 条分页批量拉取直至全量补齐，所有分页到齐后一次性提交状态上屏，彻底消除视口跳变；高于阈值平滑回退为渐进式加载。
+
+### 3. 物理位移方向脱离底部守卫（`mobile/src/pages/SessionPage.tsx`）
+- **问题根因**：会话处于执行中（AI 持续推流）时，用户进入会话以极快速度上滑查看历史内容；若触摸手势（`touchstart`/`touchmove`）发生在组件完全挂载前或被浏览器滚动惯性吞掉，贴底状态 `stickToBottomRef` 仍保留为 true，导致后续每一个流式字符或状态更新均触发自动贴底，强行将用户视口拽回底部。该问题在低延迟与高延迟环境下均存在。
+- **独立滚动方向判定（`onListScroll`）**：在列表滚动回调中新增不依赖手势事件的物理位移判定守卫：
+  ```ts
+  const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+  const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
+  const near = isNearBottom(el);
+  if (!switchGuardRef.current && step < -2 && !contentShrunk && !near) {
+    userInterruptRef.current = true;
+    upwardGestureRef.current = false;
+    downwardIntentRef.current = false;
+    if (stickToBottomRef.current) {
+      stickToBottomRef.current = false;
+      setAtBottom(false);
+    }
+  }
+  ```
+- **三重过滤防御**：
+  1. `step < -2`：`scrollTop` 真实向历史方向（向上）移动；
+  2. `!contentShrunk`：排除 Thinking 思考折叠、代码块收起等内容总高度自然收缩导致的被动位置钳制；
+  3. `!near`：当前位置已离开底部阈值区间（`isNearBottom` 为 false）。
+  命中后即刻解除贴底，杜绝后续流式推流抢夺用户视口。
+
+**验证**：
+- 双端 `npm run typecheck`（Node + Web 双配置及 hooks-guard 静态守卫）零错误通过；
+- 移动端 `npm run build` 打包成功；
+- 离屏探针模拟会话流式推流，实测高延迟（250ms）与低延迟（10ms）下进入会话立刻上滑、中途上滑与快速上滑均稳定保持用户视口位置，距底距离恒定，贴底解除成功率 100%。
 > [← 返回总览](../index.md)
