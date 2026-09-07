@@ -1,7 +1,8 @@
 /**
  * Slash probe — slashService 扫描/可见性/发送侧路由的无引擎回归验证。
  * 用 esbuild 打包 src/main/slash/slashService.ts（engineConfigs 打桩为
- * 环境变量），在 .dev/fx-slash 下构造全引擎 fixture 目录后断言：
+ * 环境变量），在系统临时目录下构造全引擎 fixture 后断言（fixture 含假
+ * .git 目录，放仓库树内会误触 worktree 嵌套仓库警告，故不落 .dev）：
  *   - 项目级 git 根上溯（cwd 深埋子目录仍命中 git 根的 .claude/.agents）；
  *   - claude 不显示 generic(.agents) 技能（2.1.220 实测不加载）；
  *   - kimi 不显示 codex 技能（0.31.0 ACP 实测不读 ~/.codex/skills）、
@@ -25,7 +26,7 @@ const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(ROOT, 'package.json'));
 const esbuild = require('esbuild');
 
-const FX = path.join(ROOT, '.dev', 'fx-slash');
+const FX = path.join(os.tmpdir(), 'cyberslots-fx-slash');
 const HOME_DIR = path.join(FX, 'home');
 const PROJ = path.join(FX, 'proj');
 const CWD = path.join(PROJ, 'sub', 'deeper');
