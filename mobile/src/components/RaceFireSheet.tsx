@@ -256,7 +256,17 @@ export default function RaceFireSheet({
 
   // 每次打开：不保存草稿，重置为桌面默认（raceDefaults 尚未拉到时用内置兜底）。
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      sttEpochRef.current += 1;
+      sttClientRef.current?.abort();
+      sttActiveRef.current = false;
+      setSttActive(false);
+      setSttReady(false);
+      setSttFinalText('');
+      setSttInterim('');
+      setSttVolume(0);
+      return;
+    }
     const defaults = raceDefaults ?? FALLBACK_DEFAULTS;
     setPrompt('');
     setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
@@ -273,7 +283,7 @@ export default function RaceFireSheet({
     // 等 defaults / 引擎列表 / 模型目录全部收口后再展示表单，避免选项闪动。
     void Promise.allSettled([
       refreshRaceDefaults(),
-      client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000).then(setEngines).catch(() => undefined),
+      client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000).then((list) => setEngines(Array.isArray(list) ? list : [])).catch(() => undefined),
       client
         .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
         .then((cat) => setCatalog(cat ?? {}))
@@ -322,7 +332,7 @@ export default function RaceFireSheet({
   useBackIntercept(open && !sttActive && !picker && !strategyOpen, onClose, { modal: 'race-fire-sheet' });
 
   const engineOptionsFor = (role: RemoteRaceRole): SelectOption[] =>
-    engines.map((e) => ({
+    (Array.isArray(engines) ? engines : []).map((e) => ({
       value: e.id,
       label: e.id === 'dsh' && role !== 'builder' ? `${e.label}${t('raceDshBuilderOnly')}` : e.label,
       disabled: e.id === 'dsh' && role !== 'builder',
@@ -361,7 +371,7 @@ export default function RaceFireSheet({
     return opts;
   };
 
-  const engineLabel = (engine: string): string => engines.find((e) => e.id === engine)?.label ?? engine;
+  const engineLabel = (engine: string): string => (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
   const modelLabel = (cfg: RemoteRaceRoleConfig): string => {
     if (!cfg.modelId) return '' ;
     return catalog[cfg.engine]?.models?.find((m) => m.value === cfg.modelId)?.label ?? cfg.modelId;
@@ -506,7 +516,8 @@ export default function RaceFireSheet({
                 type="button"
                 onClick={toggleVoiceInput}
                 aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
-                className={`absolute bottom-2.5 right-2 flex h-7 w-7 items-center justify-center rounded-full transition-all active:scale-90 ${
+                aria-pressed={sttActive}
+                className={`absolute bottom-2.5 right-2 flex h-7 w-7 items-center justify-center rounded-full transition-all duration-150 active:scale-90 ${
                   sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
                 }`}
                 style={{

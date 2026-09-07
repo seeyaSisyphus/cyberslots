@@ -1188,23 +1188,35 @@ export default function SideChatOverlay({
                 {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
               </button>
             )}
-            {busy ? (
+            {sending ? (
+              <button
+                disabled
+                aria-label={t('send')}
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                style={{ background: 'var(--accent)', opacity: 0.9 }}
+              >
+                <BrandSpinner size={15} color="#fff" />
+              </button>
+            ) : busy ? (
               <button
                 onClick={() => void stopTurn()}
-                disabled={stopping || sending}
+                disabled={stopping}
                 aria-label={t('stopTurn')}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping || sending ? 0.8 : 1 }}
+                style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
               >
                 {stopping ? <BrandSpinner size={14} /> : <Ic name="stop" size={13} />}
               </button>
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={(!input.trim() && !sttActive && images.length === 0) || sending}
+                disabled={!input.trim() && !sttActive && images.length === 0}
                 aria-label={t('send')}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--accent)', opacity: (!input.trim() && !sttActive && images.length === 0) || sending ? 0.3 : 1 }}
+                style={{
+                  background: 'var(--accent)',
+                  opacity: (!input.trim() && !sttActive && images.length === 0) ? 0.3 : 1,
+                }}
               >
                 <Ic name="send" size={15} />
               </button>

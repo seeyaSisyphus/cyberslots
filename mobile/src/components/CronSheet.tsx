@@ -4,8 +4,8 @@
  * - sessionId + initialCreate=false → 只列该对话绑定任务，可「显示全部任务」；
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import { CalendarClock, MessageSquare, Paperclip, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
+import { CalendarClock, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { useT, useI18nStore } from '../i18n';
 
 import type { EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -23,6 +23,10 @@ import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
 import { triggerImagePicker } from '../services/images';
+import { VoiceInputOverlay } from './VoiceInputOverlay';
+import { STTClient } from '../services/stt/STTClient';
+import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
+import { haptics } from '../services/haptics';
 
 const ENGINE_DISPLAY: Record<string, string> = {
   kimi: 'Kimi',
@@ -120,7 +124,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     }
     void client
       .call<EngineInfo[]>('engine.listAvailable', {}, 30_000)
-      .then((list) => setEngines(list))
+      .then((list) => setEngines(Array.isArray(list) ? list : []))
       .catch(() => undefined);
     void client
       .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
@@ -128,7 +132,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       .catch(() => undefined);
     void client
       .call<RemoteWorkspaceEntry[]>('workspace.list', {}, 30_000)
-      .then((list) => setWorkspaces(list))
+      .then((list) => setWorkspaces(Array.isArray(list) ? list : []))
       .catch(() => undefined);
     void refreshAll().finally(() => setLoaded(true));
     // open 跳变时初始化一次；sessions/crons 后续变化由 store 驱动。
@@ -528,6 +532,172 @@ function TaskForm({
   taskRef.current = task;
   const [showFolder, setShowFolder] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const settings = useRemoteStore((s) => s.settings);
+  const showToast = useRemoteStore((s) => s.showToast);
+  const t = useT();
+
+  // ── STT 语音识别状态机（与 SessionPage / RaceFireSheet 同构）──
+  const [sttActive, setSttActive] = useState(false);
+  const [sttReady, setSttReady] = useState(false);
+  const [sttFinalText, setSttFinalText] = useState('');
+  const [sttInterim, setSttInterim] = useState('');
+  const [sttVolume, setSttVolume] = useState(0);
+  const sttClientRef = useRef<STTClient | null>(null);
+  const sttEpochRef = useRef(0);
+  const sttActiveRef = useRef(false);
+  const sttFinalTextRef = useRef('');
+  const sttInterimRef = useRef('');
+  const sttSelectionRef = useRef<TextSelection | null>(null);
+  const promptInputRef = useRef<HTMLTextAreaElement>(null);
+
+  /** 实时记录用户在 Prompt 输入框中的光标/选区位置（规范 32） */
+  const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
+    const el = targetEl ?? promptInputRef.current;
+    if (el) {
+      sttSelectionRef.current = {
+        start: el.selectionStart,
+        end: el.selectionEnd,
+      };
+    }
+  }, []);
+
+  const sttLiveText = useMemo(() => {
+    const parts = [sttFinalText.trim(), sttInterim.trim()].filter(Boolean);
+    return parts.join(' ');
+  }, [sttFinalText, sttInterim]);
+
+  const finishVoiceInput = useCallback((explicitBase?: string): string => {
+    sttEpochRef.current += 1;
+    const wasActive = sttActiveRef.current;
+    sttActiveRef.current = false;
+    if (wasActive) {
+      sttClientRef.current?.stop();
+    }
+    const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
+    const voiceText = voiceParts.join(' ');
+    const base = explicitBase !== undefined ? explicitBase : (taskRef.current.prompt ?? '');
+    let next = base;
+
+    if (voiceText) {
+      const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
+      next = spliceRes.text;
+      const current = taskRef.current;
+      onChange({ ...current, prompt: next });
+      const nextCursor = spliceRes.cursor;
+      sttSelectionRef.current = { start: nextCursor, end: nextCursor };
+
+      const targetEl = promptInputRef.current;
+      if (targetEl) {
+        requestAnimationFrame(() => {
+          targetEl.focus();
+          targetEl.setSelectionRange(nextCursor, nextCursor);
+        });
+      }
+    }
+
+    setSttActive(false);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    sttFinalTextRef.current = '';
+    sttInterimRef.current = '';
+
+    return next;
+  }, [onChange]);
+
+  const stopVoiceInput = useCallback((): void => {
+    haptics.impact('light');
+    finishVoiceInput();
+  }, [finishVoiceInput]);
+
+  const startVoiceInput = useCallback(async (): Promise<void> => {
+    if (sttActiveRef.current) return;
+    sttActiveRef.current = true;
+    const targetEl = promptInputRef.current;
+    if (targetEl) {
+      sttSelectionRef.current = {
+        start: targetEl.selectionStart,
+        end: targetEl.selectionEnd,
+      };
+    }
+    if (!sttClientRef.current) {
+      sttClientRef.current = new STTClient();
+    }
+    const epoch = ++sttEpochRef.current;
+    const clientInstance = sttClientRef.current;
+    setSttActive(true);
+    setSttReady(false);
+    setSttFinalText('');
+    setSttInterim('');
+    setSttVolume(0);
+    try {
+      await clientInstance.start(taskRef.current.sessionId || boundSession?.id || 'cron', {
+        onReady: () => {
+          if (epoch !== sttEpochRef.current) return;
+          setSttReady(true);
+          haptics.selection();
+        },
+        onInterim: (text: string) => {
+          if (epoch !== sttEpochRef.current) return;
+          sttInterimRef.current = text;
+          setSttInterim(text);
+        },
+        onFinal: (text: string) => {
+          if (epoch !== sttEpochRef.current) return;
+          const trimmed = text.trim();
+          if (!trimmed) return;
+          const prev = sttFinalTextRef.current.trim();
+          const next = prev ? `${prev} ${trimmed}` : trimmed;
+          sttFinalTextRef.current = next;
+          setSttFinalText(next);
+          sttInterimRef.current = '';
+          setSttInterim('');
+          haptics.notification('success');
+        },
+        onError: (err: Error) => {
+          if (epoch !== sttEpochRef.current) return;
+          showToast(err.message || '语音识别出错');
+          haptics.notification('error');
+          finishVoiceInput();
+        },
+        onVolume: (level: number) => {
+          if (epoch !== sttEpochRef.current) return;
+          setSttVolume(level);
+        },
+      });
+    } catch (err) {
+      if (epoch !== sttEpochRef.current) return;
+      showToast(err instanceof Error ? err.message : '语音识别出错');
+      haptics.notification('error');
+      sttActiveRef.current = false;
+      setSttActive(false);
+      setSttReady(false);
+      setSttFinalText('');
+      setSttInterim('');
+      setSttVolume(0);
+      sttFinalTextRef.current = '';
+      sttInterimRef.current = '';
+    }
+  }, [boundSession?.id, finishVoiceInput, showToast]);
+
+  const toggleVoiceInput = useCallback((): void => {
+    if (sttActiveRef.current) {
+      stopVoiceInput();
+    } else {
+      void startVoiceInput();
+    }
+  }, [startVoiceInput, stopVoiceInput]);
+
+  useEffect(() => {
+    return () => {
+      sttEpochRef.current += 1;
+      sttClientRef.current?.abort();
+      sttActiveRef.current = false;
+    };
+  }, []);
+
+  useBackIntercept(sttActive, stopVoiceInput, { modal: 'cron-voice-input' });
 
   // 引擎列表到达后，若新建独立任务的默认引擎不可用则自动切到第一个可用引擎；
   // 编辑已有任务保留原引擎（可能只是当前机器暂未安装，仍可保存留待桌面处理）。
@@ -624,9 +794,12 @@ function TaskForm({
 
   const repeatInvalid = kind === 'repeat' && (!crons.some((c) => c.trim()) || !crons.filter((c) => c.trim()).every(validateCronExpr));
   const onceInvalid = kind === 'once' && (onceAt == null || (task.enabled !== false && onceAt < Date.now() - 60_000));
-  const canSave = !saving && task.name.trim() && (task.prompt ? task.prompt.trim() : '') && !(kind === 'repeat' ? repeatInvalid : onceInvalid);
+  const hasPrompt = Boolean((task.prompt ? task.prompt.trim() : '') || (sttActive && (sttFinalText.trim() || sttInterim.trim())));
+  const canSave = !saving && task.name.trim() && hasPrompt && !(kind === 'repeat' ? repeatInvalid : onceInvalid);
 
-  const submitPayload = (): RemoteCronTask => {
+  const submitPayload = (promptOverride?: string): RemoteCronTask => {
+    const currentTask = taskRef.current;
+    const promptValue = promptOverride !== undefined ? promptOverride : (currentTask.prompt ?? '');
     const attachments: RemoteCronAttachment[] = atts.map((a) =>
       a.dataBase64 && a.mime
         ? ({ name: a.name, mime: a.mime, dataBase64: a.dataBase64 } as RemoteUserAttachment)
@@ -634,10 +807,28 @@ function TaskForm({
     );
     const attachmentField = attachments.length ? attachments : undefined;
     if (kind === 'once') {
-      return { ...task, cron: '', crons: [], onceAt, onceAfter: task.onceAfter ?? 'disable', attachments: attachmentField };
+      return { ...currentTask, prompt: promptValue, cron: '', crons: [], onceAt, onceAfter: currentTask.onceAfter ?? 'disable', attachments: attachmentField };
     }
     const nextCrons = crons.map((c) => c.trim()).filter(Boolean);
-    return { ...task, crons: nextCrons, cron: nextCrons[0] ?? '', onceAt: undefined, onceAfter: undefined, attachments: attachmentField };
+    return { ...currentTask, prompt: promptValue, crons: nextCrons, cron: nextCrons[0] ?? '', onceAt: undefined, onceAfter: undefined, attachments: attachmentField };
+  };
+
+  const handleSubmit = (): void => {
+    let finalPrompt = taskRef.current.prompt ?? '';
+    if (sttActiveRef.current) {
+      finalPrompt = finishVoiceInput();
+    }
+    onSubmit(submitPayload(finalPrompt));
+  };
+
+  const handleCancel = (): void => {
+    if (sttActiveRef.current) {
+      sttEpochRef.current += 1;
+      sttClientRef.current?.abort();
+      sttActiveRef.current = false;
+      setSttActive(false);
+    }
+    onCancel();
   };
 
   return (
@@ -797,6 +988,13 @@ function TaskForm({
       </Field>
 
       <Field label="Prompt · 附件">
+        <VoiceInputOverlay
+          active={sttActive}
+          ready={sttReady}
+          interimText={sttLiveText}
+          volume={sttVolume}
+          onComplete={stopVoiceInput}
+        />
         <div
           onDragOver={(e) => {
             e.preventDefault();
@@ -839,8 +1037,15 @@ function TaskForm({
             </div>
           )}
           <textarea
+            ref={promptInputRef}
             value={task.prompt}
-            onChange={(e) => onChange({ ...task, prompt: e.target.value })}
+            onChange={(e) => {
+              onChange({ ...taskRef.current, prompt: e.target.value });
+              recordSelection(e.currentTarget);
+            }}
+            onSelect={(e) => recordSelection(e.currentTarget)}
+            onClick={(e) => recordSelection(e.currentTarget)}
+            onKeyUp={(e) => recordSelection(e.currentTarget)}
             onPaste={onPasteImages}
             rows={4}
             placeholder="到点后发送给对话/新建会话的提示词…（支持粘贴图片）"
@@ -848,15 +1053,35 @@ function TaskForm({
             style={{ color: 'var(--ink)' }}
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
-            <button
-              onClick={() => triggerImagePicker(fileInputRef.current)}
-              className="shrink-0 rounded-lg p-1.5 transition"
-              style={{ color: 'var(--ink-faint)' }}
-              aria-label="添加图片"
-            >
-              <Paperclip size={14} />
-            </button>
-            <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>支持粘贴图片 / 相册选择</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => triggerImagePicker(fileInputRef.current)}
+                className="shrink-0 rounded-lg p-1.5 transition active:scale-90"
+                style={{ color: 'var(--ink-faint)' }}
+                aria-label="添加图片"
+              >
+                <Paperclip size={14} />
+              </button>
+              <span className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>支持粘贴图片 / 相册选择</span>
+            </div>
+            {settings?.stt?.enabled !== false && (
+              <button
+                type="button"
+                onClick={toggleVoiceInput}
+                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                aria-pressed={sttActive}
+                className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-150 active:scale-90 ${
+                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                }`}
+                style={{
+                  background: sttActive ? 'var(--err)' : 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+                  boxShadow: sttActive ? '0 0 12px rgba(220, 38, 38, 0.4)' : 'none',
+                }}
+              >
+                {sttActive ? <Square size={11} fill="currentColor" /> : <Mic size={14} />}
+              </button>
+            )}
           </div>
         </div>
         <input
@@ -885,11 +1110,11 @@ function TaskForm({
       {error && <div className="rounded-lg px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>{error}</div>}
 
       <div className="flex items-center justify-end gap-2 pt-1">
-        <button onClick={onCancel} disabled={saving} className="rounded-lg border px-4 py-1.5 text-[12px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', opacity: saving ? 0.5 : 1 }}>
+        <button onClick={handleCancel} disabled={saving} className="rounded-lg border px-4 py-1.5 text-[12px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)', opacity: saving ? 0.5 : 1 }}>
           取消
         </button>
         <button
-          onClick={() => onSubmit(submitPayload())}
+          onClick={handleSubmit}
           disabled={!canSave}
           className="flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12px] font-medium text-white"
           style={{ background: 'var(--accent)', opacity: canSave ? 1 : 0.5 }}
