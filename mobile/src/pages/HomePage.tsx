@@ -1142,15 +1142,19 @@ export default function HomePage(): JSX.Element {
             <button
               disabled={!engineId || creating}
               onClick={() => void createSession({})}
-              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm"
-              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId || creating ? 0.5 : 1 }}
+              className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm transition active:scale-[0.98]"
+              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId ? 0.5 : 1 }}
             >
-              <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
-              </svg>
+              {creating && !createTarget ? (
+                <BrandSpinner size={20} color="var(--accent)" />
+              ) : (
+                <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+                </svg>
+              )}
               <span className="text-[13px] font-medium">Chat</span>
               <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                不绑定目录的普通聊天
+                {creating && !createTarget ? '正在创建…' : '不绑定目录的普通聊天'}
               </span>
             </button>
             <button
@@ -1208,7 +1212,7 @@ export default function HomePage(): JSX.Element {
                     opacity: !engineId || (worktreeOn && wtInspect?.available !== true) ? 0.5 : 1,
                   }}
                 >
-                  {creating ? <BrandSpinner size={13} color="#fff" /> : t('worktreeCreateStart')}
+                  {creating ? <BrandSpinner size={14} color="#fff" /> : t('worktreeCreateStart')}
                 </button>
               </div>
               <WorktreeToggle
@@ -1314,10 +1318,10 @@ export default function HomePage(): JSX.Element {
                 <button
                   onClick={() => void confirmTrustCreate()}
                   disabled={creating}
-                  className="flex-1 rounded-lg py-1.5 text-[12px] font-medium text-white"
-                  style={{ background: 'var(--accent)', opacity: creating ? 0.5 : 1 }}
+                  className="flex flex-1 items-center justify-center gap-1.5 rounded-lg py-1.5 text-[12px] font-medium text-white transition active:scale-[0.98]"
+                  style={{ background: 'var(--accent)', opacity: creating ? 0.85 : 1 }}
                 >
-                  {t('confirm')}
+                  {creating ? <BrandSpinner size={13} color="#fff" /> : t('confirm')}
                 </button>
               </div>
             </div>

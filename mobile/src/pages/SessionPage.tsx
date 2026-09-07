@@ -3943,7 +3943,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 3. 在途+空输入+无回合可停 = 正在处理（accent 圆钮 + 白色 BrandSpinner）；
                 4. 启动中+空输入 = 预热呼吸待命态（通透底 + 半透明金色发送箭头 + 柔和呼吸光圈，呼应「发送后自动投递」）；
                 5. 普通空闲 = 发送（accent 圆钮 + ↑，空输入 30% 透明待命） */}
-            {inFlight ? (
+            {sending || enqueuing ? (
+              <button
+                disabled
+                aria-label={enqueuing ? '排队中' : '发送中'}
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                style={{ background: 'var(--accent)', opacity: 0.9 }}
+              >
+                <BrandSpinner size={15} color="#fff" />
+              </button>
+            ) : inFlight ? (
               (input.trim() || sttActive || images.length > 0) ? (
                 <button
                   onClick={() => void send()}
@@ -3953,7 +3962,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 >
                   <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
                 </button>
-              ) : turnBusy ? (
+              ) : (turnBusy && session && (session.status === 'running' || session.status === 'awaiting')) ? (
                 <button
                   onClick={() => void stopTurn()}
                   disabled={stopping}
@@ -3980,14 +3989,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={(!input.trim() && !sttActive && images.length === 0) || sending}
+                disabled={!input.trim() && !sttActive && images.length === 0}
                 aria-label={goalMode ? t('goalMode') : '发送'}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--accent)', opacity: (!input.trim() && !sttActive && images.length === 0) || sending ? 0.3 : 1 }}
+                style={{
+                  background: 'var(--accent)',
+                  opacity: (!input.trim() && !sttActive && images.length === 0) ? 0.3 : 1,
+                }}
               >
                 {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
                     Target 是三层同心圆，保持描边不靠 fill。 */}
-                {goalMode && goalCapable ? <Target size={15} /> : <Ic name="send" size={15} />}
+                {goalMode && goalCapable ? (
+                  <Target size={15} />
+                ) : (
+                  <Ic name="send" size={15} />
+                )}
               </button>
             )}
             </div>
