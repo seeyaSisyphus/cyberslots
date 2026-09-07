@@ -97,6 +97,7 @@ interface SessionsMock {
   worktreeMergeApply: ReturnType<typeof vi.fn>;
   worktreeMergeAbort: ReturnType<typeof vi.fn>;
   worktreeMergeFinalize: ReturnType<typeof vi.fn>;
+  worktreeQuickCommit: ReturnType<typeof vi.fn>;
 }
 
 function makeService(
@@ -117,6 +118,7 @@ function makeService(
         returned: true,
       }),
     ),
+    worktreeQuickCommit: vi.fn(async () => ({ entries: [], ok: true })),
   };
   const deps: RemoteServiceDeps = {
     settings: {
@@ -283,5 +285,39 @@ describe('worktree 合流 RPC', () => {
     expect(r.ok).toBe(false);
     expect(sessions.worktreeMergeFinalize).toHaveBeenCalledWith({ sessionId: 's1', cleanup: false, returnToSource: false });
     expect(pushes.find((p) => p.method === 'session.updated')).toBeUndefined();
+  });
+
+  it('pendingSummary：按远程可见性过滤（归档/赛马/分支会话不进表）', async () => {
+    const metas = [
+      meta({ worktree: WT }),
+      meta({ id: 's-archived', worktree: WT, archived: true }),
+      meta({ id: 's-race', worktree: WT, raceId: 'r1' }),
+      meta({ id: 's-side', worktree: WT, sidechat: true }),
+    ];
+    const { svc } = makeService(metas, {
+      sessionsExtra: {
+        worktreePendingSummary: vi.fn(async () => ({
+          s1: { ahead: 2, merging: false },
+          's-archived': { ahead: 1, merging: false },
+          's-race': { ahead: 1, merging: true },
+          's-side': { ahead: 3, merging: false },
+        })),
+      },
+    });
+    const r = (await svc.rpc.handle('worktree.pendingSummary', {}, ctx)) as Record<string, { ahead: number; merging: boolean }>;
+    expect(r).toEqual({ s1: { ahead: 2, merging: false } });
+  });
+
+  it('quickCommit：title 透传 + 空标题/非法标题 -32602 + 忙闸 4009', async () => {
+    const { svc, sessions } = makeService([meta({ worktree: WT })]);
+    const r = (await svc.rpc.handle('worktree.quickCommit', { sessionId: 's1', title: 'feat: x' }, ctx)) as { ok: boolean };
+    expect(r.ok).toBe(true);
+    expect(sessions.worktreeQuickCommit).toHaveBeenCalledWith({ sessionId: 's1', title: 'feat: x' });
+
+    expect(await codeOf(svc.rpc.handle('worktree.quickCommit', { sessionId: 's1', title: '  ' }, ctx))).toBe(-32602);
+    expect(await codeOf(svc.rpc.handle('worktree.quickCommit', { sessionId: 's1' }, ctx))).toBe(-32602);
+
+    const busy = makeService([meta({ worktree: WT, status: 'awaiting' })]);
+    expect(await codeOf(busy.svc.rpc.handle('worktree.quickCommit', { sessionId: 's1', title: 'x' }, ctx))).toBe(4009);
   });
 });

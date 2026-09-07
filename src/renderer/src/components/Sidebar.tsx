@@ -37,7 +37,7 @@ import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatS
 import { useRaceStore } from '../store/raceStore';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
-import type { WorktreeInspectResult } from '@shared/ipc';
+import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
@@ -160,6 +160,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   // sends React's useSyncExternalStore into an infinite loop (白屏根因).
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const filter = useChatStore((s) => s.filter);
+  const worktreePending = useChatStore((s) => s.worktreePending);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const selectSession = useChatStore((s) => s.selectSession);
   const settings = useChatStore((s) => s.settings);
@@ -171,7 +172,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
-  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter), [sessions, filter]);
+  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter, worktreePending), [sessions, filter, worktreePending]);
   const groups = useMemo(() => groupSessions(visible, workspaces, sessions), [visible, workspaces, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
@@ -479,8 +480,8 @@ function inProject(x: SessionMeta, cwd: string): boolean {
   return x.chatMode === 'work' && pathKey(sessionProjectKey(x)) === pathKey(cwd);
 }
 
-export // export：快捷键模块（shortcuts.ts）复用同一谓词算「Alt 系会话切换」的可见序列。
-function applyFilter(sessions: SessionMeta[], f: SidebarFilter): SessionMeta[] {
+// export：快捷键模块（shortcuts.ts）复用同一谓词算「Alt 系会话切换」的可见序列。
+export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: WorktreePendingSummary): SessionMeta[] {
   // 归档的会话不进侧栏 — 只在「已归档」入口里查看。
   let out = sessions.filter((s) => !s.archived);
   if (f.status !== 'all') {
@@ -500,6 +501,9 @@ function applyFilter(sessions: SessionMeta[], f: SidebarFilter): SessionMeta[] {
     });
   }
   if (f.unreadOnly) out = out.filter((s) => s.unread);
+  // 仅看待合流：有待合流提交（ahead>0）或冲突解决中（merging）的隔离会话；
+  // 不在汇总表里（探测失败/非隔离）一律视为无待合流。
+  if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0));
   return [...out].sort((a, b) => (f.sort === 'created' ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
 }
 
@@ -1367,11 +1371,24 @@ function FilterMenu(): JSX.Element {
     { id: 'done', label: t('statusDone') },
   ];
 
+  /** 「仅看待合流」开关：开启即拉汇总表（action 自 gate 防重复无所谓——
+   *  这里只在开启沿触发）；数据刷新其余靠菜单打开 + 回合收尾挂钩。 */
+  const togglePendingMerge = (): void => {
+    const next = !filter.pendingMergeOnly;
+    patch({ pendingMergeOnly: next });
+    if (next) void useChatStore.getState().refreshWorktreePending();
+  };
+
   return (
     <div className="relative flex">
       <Tip content={t('filter')}>
         <button
-          onClick={() => setOpen(!open)}
+          onClick={() => {
+            const opening = !open;
+            setOpen(opening);
+            // 菜单打开且筛选生效中 → 重拉一次保新鲜（覆盖外部 git 提交场景）。
+            if (opening && filter.pendingMergeOnly) void useChatStore.getState().refreshWorktreePending();
+          }}
           className={`rounded-md p-1 transition hover:bg-bg-hover ${dirty ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
         >
           <Filter size={14} />
@@ -1392,6 +1409,8 @@ function FilterMenu(): JSX.Element {
             ))}
             <MenuSection label={t('filterUnread')} />
             <MenuCheck label={t('unreadOnly')} checked={filter.unreadOnly} onClick={() => patch({ unreadOnly: !filter.unreadOnly })} />
+            <MenuSection label={t('filterMerge')} />
+            <MenuCheck label={t('pendingMergeOnly')} checked={filter.pendingMergeOnly} onClick={togglePendingMerge} />
             <div className="mx-3 my-1 border-t border-line" />
             <button
               onClick={() => {
