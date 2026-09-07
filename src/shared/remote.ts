@@ -230,6 +230,19 @@ export interface RemoteProjectEntry {
   name: string;
 }
 
+/** 跨平台路径比较键：正斜杠 + 去尾 slash + 小写（Windows 不区分大小写）。
+ *  分组/谓词对 cwd 与 worktree repoRoot 混用时必须经此归一 —— cwd 来自
+ *  realpath 规范化（反斜杠），repoRoot 来自 git 输出（正斜杠）。 */
+export function pathKey(p: string): string {
+  return p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** 会话的项目分组键：隔离 worktree 会话归进源仓库主工作区根（不另立项目组），
+ *  普通会话 = cwd。所有按目录推导项目组的点位统一走这里。 */
+export function sessionProjectKey(meta: Pick<SessionMeta, 'cwd' | 'worktree'>): string {
+  return meta.worktree?.entries[0]?.repoRoot ?? meta.cwd;
+}
+
 /** workspace.list 条目 — 多目录工作区（folders 路径不外发，只给数量）。 */
 export interface RemoteWorkspaceEntry {
   id: string;
