@@ -43,7 +43,7 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck } from '@shared/ipc';
+import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -75,9 +75,12 @@ export interface SidebarFilter {
   sort: 'updated' | 'created';
   status: 'all' | 'running' | 'done' | 'awaiting' | 'error';
   unreadOnly: boolean;
+  /** 仅看待合流：只留有待合流提交/冲突解决中的 worktree 隔离会话
+   *  （数据源 worktreePending 汇总表，开启时才拉取，见 refreshWorktreePending）。 */
+  pendingMergeOnly: boolean;
 }
 
-export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false };
+export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false, pendingMergeOnly: false };
 
 // 排队消息类型已上移到 @shared/types（preload/main IPC 共用），此处 re-export 保持旧 import 兼容。
 export type { QueuedMessage };
@@ -176,6 +179,12 @@ interface ChatState {
   lastActivity: Record<string, string>;
   cronTasks: CronTask[];
   filter: SidebarFilter;
+  /** 待合流汇总表（sessionId → ahead/merging）：filter.pendingMergeOnly 开启时
+   *  由 refreshWorktreePending 拉取；关闭时不拉取保持零成本。 */
+  worktreePending: WorktreePendingSummary;
+  /** worktree 脏状态变化 nonce：程序化快速提交（quickCommit）后递增，
+   *  对话内合流条（MergeBar）据此重拉 precheck（无回合事件可挂）。 */
+  worktreeDirtyNonce: number;
   /** Engine-native goal per session (codex thread/goal; pushed via goal.update). */
   goals: Record<string, GoalInfo | undefined>;
   /** Per-session reasoning-effort override (codex only). */
@@ -520,6 +529,11 @@ interface ChatState {
   /** worktree 合流面板开关（chip / 侧栏行 / 删除确认框链接共用入口）。 */
   openWorktreeMerge(sessionId: string): void;
   closeWorktreeMerge(): void;
+  /** 拉取待合流汇总表（自 gate：filter.pendingMergeOnly 关闭时直接 return，
+   *  各触发点可无条件调用）。 */
+  refreshWorktreePending(): Promise<void>;
+  /** 程序化快速提交后递增 nonce（MergeBar 重拉 precheck 用）。 */
+  bumpWorktreeDirty(): void;
   loadCron(): Promise<void>;
   saveCron(task: CronTask): Promise<void>;
   deleteCron(id: string): Promise<void>;
@@ -1107,6 +1121,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   lastActivity: {},
   cronTasks: [],
   filter: DEFAULT_FILTER,
+  worktreePending: {},
+  worktreeDirtyNonce: 0,
   goals: {},
   efforts: {},
   settingEffectNotice: null,
@@ -3333,6 +3349,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ worktreeMergeSessionId: null });
   },
 
+  async refreshWorktreePending() {
+    if (!get().filter.pendingMergeOnly) return;
+    try {
+      set({ worktreePending: await window.cyberslots.worktreePendingSummary() });
+    } catch (err) {
+      // 探测失败保留旧表（筛选按旧数据呈现），只落日志。
+      rlog.error('chat', 'worktreePendingSummary ipc failed', {}, err);
+    }
+  },
+
+  bumpWorktreeDirty() {
+    set((s) => ({ worktreeDirtyNonce: s.worktreeDirtyNonce + 1 }));
+  },
+
   async loadCron() {
     set({ cronTasks: await window.cyberslots.cronList() });
   },
@@ -4048,6 +4078,9 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
         // 如 session closed / background 回合，也不能让按钮永久停在「正在停止」）。
         clearCancelling(set, sessionId);
+        // 回合收尾可能产出了新提交 —— 筛选「仅看待合流」开启时重拉汇总表
+        // （action 内部自 gate，筛选关闭时零成本）。
+        void get().refreshWorktreePending();
       }
       // 新建会话 starting→idle：排队消息此前只能等 turn.ended，而新会话
       // 没有回合可结束 —— 引擎就绪后立即补派发，防首条消息滞留。

@@ -37,7 +37,7 @@ const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sou
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 type TFn = ReturnType<typeof useT>;
-type BusyKind = 'apply' | 'ai' | 'finalize' | 'abort';
+type BusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit';
 
 function FileList({ files, tone = 'text-ink-soft' }: { files: string[]; tone?: string }): JSX.Element {
   const shown = files.slice(0, FILE_LIST_CAP);
@@ -253,6 +253,8 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     setEntryErrors({});
     try {
       const r = await window.cyberslots.worktreeMergeFinalize({ sessionId, cleanup: cl, returnToSource: cl });
+      // 合流后待合流汇总表必变（提交并入基线/身份清除）——筛选开启时重拉（自 gate）。
+      void useChatStore.getState().refreshWorktreePending();
       if (useChatStore.getState().worktreeMergeSessionId !== sessionId) return;
       if (r.ok) {
         setResult(r);
@@ -348,6 +350,36 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         // 面板已关时不置错（dispatch 成功）；失败时面板仍在，显示错误。
         if (dispatchErr && useChatStore.getState().worktreeMergeSessionId) setError(dispatchErr);
       });
+  };
+
+  /** 脏阻断「立即提交」：程序直接 add -A + commit（固定纯 git 路径，不经引擎），
+   *  瞬时免费；用户指定的标题原样作为提交信息首行。 */
+  const doQuickCommit = async (): Promise<void> => {
+    if (!sessionId || !data) return;
+    const title = commitTitle.trim();
+    if (!title) return;
+    setBusy('commit');
+    setError(null);
+    setEntryErrors({});
+    try {
+      const r = await window.cyberslots.worktreeQuickCommit({ sessionId, title });
+      // 提交改变 ahead/脏状态 —— 筛选汇总表与对话内合流条跟进刷新（均自 gate）。
+      void useChatStore.getState().refreshWorktreePending();
+      useChatStore.getState().bumpWorktreeDirty();
+      if (!r.ok) {
+        const errs: Record<string, string> = {};
+        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
+        setEntryErrors(errs);
+      } else {
+        setCommitTitle(''); // 全部成功才清输入框；部分失败保留标题便于修正重试
+      }
+      await refresh(sessionId);
+    } catch (err) {
+      rlog.error('chat', 'worktreeQuickCommit ipc failed', { sessionId }, err);
+      setError(errMsg(err));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const close = (): void => {
@@ -446,18 +478,26 @@ export default function WorktreeMergePanel(): JSX.Element | null {
             </button>
           </>
         );
-      case 'dirty':
+      case 'dirty': {
+        const quickBtn = (
+          <button data-autofocus onClick={() => void doQuickCommit()} disabled={actionDisabled || !commitTitle.trim()} className={primaryBtn}>
+            {busy === 'commit' && <BrandSpinner size={13} />}
+            {t('worktreeMergeQuickCommit')}
+          </button>
+        );
         return (
           <>
             <button onClick={retry} disabled={actionDisabled} className={ghostBtn}>
               {checking && <BrandSpinner size={13} />}
               {t('worktreeMergeRefresh')}
             </button>
-            <button data-autofocus onClick={doAiCommit} disabled={actionDisabled} className={primaryBtn}>
+            <button onClick={doAiCommit} disabled={actionDisabled} className={ghostBtn}>
               {t('worktreeMergeAiCommit')}
             </button>
+            {commitTitle.trim() ? quickBtn : <Tip content={t('worktreeMergeNeedTitle')}>{quickBtn}</Tip>}
           </>
         );
+      }
       case 'nothing': {
         const btn = (
           <button data-autofocus onClick={() => void doFinalize(true)} disabled={actionDisabled || !lastRef} className={primaryBtn}>
@@ -567,13 +607,27 @@ export default function WorktreeMergePanel(): JSX.Element | null {
               </div>
             )}
             {view === 'dirty' && <p className="mb-2 text-ui text-ink-soft">{t('worktreeMergeDirty')}</p>}
-            {view === 'dirty' && entries.filter((e) => e.dirtyFiles.length > 0).length === 1 && (
-              <input
-                value={commitTitle}
-                onChange={(e) => setCommitTitle(e.target.value)}
-                placeholder={t('worktreeMergeCommitTitlePh')}
-                className="mb-3 w-full rounded-lg border border-line bg-bg-panel px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
-              />
+            {/* 提交标题：默认空（AI 自拟）；「带入对话标题」一键填入会话标题。
+                「立即提交」走程序直接提交（必填标题），「让 AI 提交」填了就用用户的。 */}
+            {view === 'dirty' && (
+              <div className="mb-3 flex items-center gap-1.5">
+                <input
+                  value={commitTitle}
+                  onChange={(e) => setCommitTitle(e.target.value)}
+                  placeholder={t('worktreeMergeCommitTitlePh')}
+                  className="min-w-0 flex-1 rounded-lg border border-line bg-bg-panel px-3 py-1.5 font-mono text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
+                />
+                {!!meta?.title && meta.title !== '新会话' && meta.title !== 'New chat' && (
+                  <Tip content={t('worktreeMergeTitleFromChatTip')}>
+                    <button
+                      onClick={() => setCommitTitle(meta.title)}
+                      className="shrink-0 rounded-lg px-2 py-1.5 text-[11.5px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('worktreeMergeTitleFromChat')}
+                    </button>
+                  </Tip>
+                )}
+              </div>
             )}
             {view === 'nothing' && <p className="mb-2 text-ui text-ink-soft">{t('worktreeMergeNothing')}</p>}
             {view === 'merge' && (

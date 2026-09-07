@@ -198,6 +198,8 @@ export function registerIpc(
   handle(IPC.worktreeMergeApply, (_e, sessionId: string) => sessions.worktreeMergeApply(sessionId));
   handle(IPC.worktreeMergeAbort, (_e, sessionId: string) => sessions.worktreeMergeAbort(sessionId));
   handle(IPC.worktreeMergeFinalize, (_e, req: WorktreeMergeFinalizeRequest) => sessions.worktreeMergeFinalize(req));
+  handle(IPC.worktreePendingSummary, () => sessions.worktreePendingSummary());
+  handle(IPC.worktreeQuickCommit, (_e, req: { sessionId: string; title: string }) => sessions.worktreeQuickCommit(req));
   handle(IPC.worktreeMigrate, (_e, req: WorktreeMigrateRequest) => sessions.worktreeMigrate(req));
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
   handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));

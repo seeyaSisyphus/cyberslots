@@ -36,7 +36,9 @@ import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
-const callMock = vi.spyOn(client, 'call');
+// callMock 必须在 beforeEach 里重新挂：afterEach 的 vi.restoreAllMocks() 会把
+// spy 摘掉（client.call 落回类里返回 {} 的桩），不复挂则第二个用例全部 mock 失效。
+let callMock: MockInstance;
 const now = 1_700_000_000_000;
 
 function seedSession(id: string): void {
@@ -78,7 +80,11 @@ function seedSession(id: string): void {
       return Promise.resolve({ total: 0, items: [] });
     }
     if (method === 'engine.listAvailable') {
-      return Promise.resolve(['codex', 'kimi', 'opencode']);
+      return Promise.resolve([
+        { id: 'codex', label: 'Codex', available: true },
+        { id: 'kimi', label: 'Kimi', available: true },
+        { id: 'opencode', label: 'OpenCode', available: true },
+      ]);
     }
     if (method === 'session.fork') {
       return Promise.resolve({
@@ -121,6 +127,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
   beforeEach(() => {
     window.location.hash = '#session/main-sess-1';
     useI18nStore.setState({ locale: 'zh' });
+    callMock = vi.spyOn(client, 'call');
     replaceStateSpy = vi.spyOn(history, 'replaceState');
     pushStateSpy = vi.spyOn(history, 'pushState');
   });
@@ -192,14 +199,12 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       await Promise.resolve();
     });
 
-    // 找到「切换引擎」菜单项
-    const engineMenuBtn = Array.from(host.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('切换引擎'),
-    );
-    expect(engineMenuBtn).toBeDefined();
+    // 「切换引擎」入口 = 输入框控件行的引擎图标钮（标题菜单无此项），点开引擎选择弹层
+    const engineMenuBtn = host.querySelector('button[aria-label^="引擎："]');
+    expect(engineMenuBtn).not.toBeNull();
 
     await act(async () => {
-      engineMenuBtn!.click();
+      (engineMenuBtn as HTMLButtonElement).click();
       await Promise.resolve();
     });
 

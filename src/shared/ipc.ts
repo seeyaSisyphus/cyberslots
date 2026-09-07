@@ -114,6 +114,10 @@ export const IPC = {
   worktreeMergeAbort: 'worktree:merge-abort',
   /** 合流收尾：ff 基分支 → 可选清理检出/分支 → 可选会话回源目录。 */
   worktreeMergeFinalize: 'worktree:merge-finalize',
+  /** 轻量待合流汇总（只读）：全量 worktree 会话 ahead/merging，筛选用。 */
+  worktreePendingSummary: 'worktree:pending-summary',
+  /** 程序化快速提交：面板「立即提交」按钮（不经引擎的固定 git 路径）。 */
+  worktreeQuickCommit: 'worktree:quick-commit',
   /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
   worktreeMigrate: 'worktree:migrate',
   settingsGet: 'settings:get',
@@ -577,6 +581,27 @@ export interface WorktreeMergeFinalizeResult {
   returned: boolean;
 }
 
+/** 轻量待合流汇总（worktree:pending-summary / worktree.pendingSummary）：
+ *  sessionId → { ahead: 分叉点起未被基线包含的提交数, merging: 有进行中合并 }。
+ *  侧栏/手机端「仅看待合流」筛选数据源；表中没有的会话视为无待合流。 */
+export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean }>;
+
+/** 程序化快速提交（worktree:quick-commit / worktree.quickCommit）逐条目结果。 */
+export interface WorktreeQuickCommitEntry {
+  sourceRepo: string;
+  branch: string;
+  /** done = 已提交（hash 为短哈希）；noop = 本条目无脏改动；
+   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
+  status: 'done' | 'noop' | 'error';
+  hash?: string;
+  error?: string;
+}
+
+export interface WorktreeQuickCommitResult {
+  entries: WorktreeQuickCommitEntry[];
+  ok: boolean;
+}
+
 /** 中途迁移（WT-43）：普通会话转为隔离会话。carryChanges = 携带源仓未提交
  *  改动（tracked diff 补丁 + untracked 文件复制）；false = 仅干净会话可迁移。 */
 export interface WorktreeMigrateRequest {
@@ -1028,6 +1053,10 @@ export interface CyberSlotsApi {
   worktreeMergeAbort(sessionId: string): Promise<void>;
   /** 合流收尾：ff 基分支 + 可选清理 + 可选回源目录。 */
   worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult>;
+  /** 轻量待合流汇总（只读）：全量未归档 worktree 会话的 ahead/merging。 */
+  worktreePendingSummary(): Promise<WorktreePendingSummary>;
+  /** 程序化快速提交（「立即提交」）：固定纯 git 路径，不经引擎。 */
+  worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;

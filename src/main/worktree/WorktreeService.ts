@@ -44,6 +44,7 @@ import type {
   WorktreeMergeApplyResult,
   WorktreeMergePrecheck,
   WorktreeMergePrecheckEntry,
+  WorktreeQuickCommitEntry,
 } from '@shared/ipc';
 import type { EngineId, SessionWorktree, WorktreeEntry } from '@shared/types';
 
@@ -715,6 +716,65 @@ class WorktreeService {
         log.info('worktree', 'merge aborted', { branch: e.branch, path: e.path });
       }
     }
+  }
+
+  /** 轻量待合流探测（侧栏/手机端「仅看待合流」筛选数据源）：ahead = 分叉点起
+   *  尚未被基线包含的提交合计（merge-base --is-ancestor 先判外部已并入，口径同
+   *  precheck 的 alreadyMerged）；merging = 任一条目 MERGE_HEAD 在。只读快速通道
+   *  —— 不做脏文件扫描与冲突预演，单条目失败按 0/非合并态计，不拖垮整表。 */
+  async pendingSummary(wt: SessionWorktree): Promise<{ ahead: number; merging: boolean }> {
+    let ahead = 0;
+    let merging = false;
+    for (const e of uniqueWorktreeEntries(wt)) {
+      try {
+        const absorbed = e.baseBranch ? await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, e.baseBranch]) : false;
+        if (!absorbed) ahead += await this.countBranchCommits(e.repoRoot, e);
+      } catch { /* 分支/基线丢失按 0 计（同删除预检口径） */ }
+      try {
+        if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) merging = true;
+      } catch { /* 检出丢失按非合并态 */ }
+    }
+    return { ahead, merging };
+  }
+
+  /** 程序化快速提交（面板/抽屉「立即提交」）：逐脏检出 git add -A → git commit -m。
+   *  固定纯 git 路径 —— 不经引擎/AI，瞬时确定（「让 AI 提交」的模板提示词核心
+   *  动作本来就是这个）。多仓共用同一标题（用户显式指定，语义明确）。
+   *  闸口（会话归属/忙闸/空标题）在 SessionManager 层；这里只按当前脏状态执行，
+   *  单条目失败记 error 不中断其余（同 finalize 口径）。 */
+  async quickCommit(wt: SessionWorktree, title: string): Promise<WorktreeQuickCommitEntry[]> {
+    const out: WorktreeQuickCommitEntry[] = [];
+    for (const e of uniqueWorktreeEntries(wt)) {
+      await this.repoMutex(e.repoRoot, async () => {
+        const row: WorktreeQuickCommitEntry = { sourceRepo: e.sourceRepo, branch: e.branch, status: 'noop' };
+        out.push(row);
+        if (!existsSync(e.path)) {
+          Object.assign(row, { status: 'error', error: 'checkout missing' });
+          return;
+        }
+        try {
+          const dirty = porcelainFiles(await gitRead(e.path, ['status', '--porcelain'], 30000));
+          if (dirty.length === 0) return; // noop
+          const add = await gitRaw(e.path, ['add', '-A'], 30000);
+          if (add.code !== 0) {
+            Object.assign(row, { status: 'error', error: (add.stderr || 'git add failed').slice(0, 300) });
+            return;
+          }
+          // commit 可能触发 pre-commit 钩子（husky/lint-staged），超时给宽。
+          const commit = await gitRaw(e.path, ['commit', '-m', title], 60000);
+          if (commit.code !== 0) {
+            Object.assign(row, { status: 'error', error: (commit.stderr || commit.stdout || 'git commit failed').slice(0, 300) });
+            return;
+          }
+          const hash = await gitRead(e.path, ['rev-parse', '--short', 'HEAD']).catch(() => '');
+          Object.assign(row, { status: 'done', hash });
+          log.info('worktree', 'quick commit', { branch: e.branch, path: e.path, hash });
+        } catch (err) {
+          Object.assign(row, { status: 'error', error: err instanceof Error ? err.message.slice(0, 300) : String(err) });
+        }
+      });
+    }
+    return out;
   }
 
   /**

@@ -44,6 +44,8 @@ export interface MobileTranslations {
   worktreeMergeDirty: string;
   worktreeMergeCommitTitlePh: string;
   worktreeMergeAiCommit: string;
+  worktreeMergeQuickCommit: string;
+  worktreeMergeTitleFromChat: string;
   worktreeMergeConflictHint: string;
   worktreeMergeAiResolve: string;
   worktreeMergeAbort: string;
@@ -54,6 +56,8 @@ export interface MobileTranslations {
   worktreeMergeBaseDirty: string;
   worktreeMergeAlreadyMerged: string;
   worktreeMergeNothing: string;
+  worktreeMergeNoCommits: string;
+  worktreeMergeNothingEmpty: string;
   worktreeMergeCleanupOnly: string;
   worktreeMergeCleanupOption: string;
   worktreeMergeCleanupBlocked: string;
@@ -96,6 +100,8 @@ export interface MobileTranslations {
   sortTitleDesc: string;
   sortStatus: string;
   sortUnread: string;
+  filterMerge: string;
+  pendingMergeOnly: string;
   pin: string;
   unpin: string;
   pinnedChats: string;

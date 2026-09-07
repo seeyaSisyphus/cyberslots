@@ -4,6 +4,7 @@ import { ArrowUp, Check, ChevronRight, ChevronUp, Folder, FolderPlus, Monitor, X
 
 import type { RemoteFsListing } from '@shared/remote';
 import { BrandSpinner } from './brand';
+import { Tip } from './Tip';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { useEscClose } from '../hooks/useEscClose';
 
@@ -111,43 +112,56 @@ export function FolderBrowserModal({
               {title || '选择文件夹'}
             </span>
           </div>
-          <button
-            onClick={onClose}
-            className="rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            aria-label="关闭"
-          >
-            <X size={16} />
-          </button>
+          <Tip content="关闭">
+            <button
+              onClick={onClose}
+              className="rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              aria-label="关闭"
+            >
+              <X size={16} />
+            </button>
+          </Tip>
         </div>
 
         {/* 导航面包屑 */}
         <div className="flex items-center gap-2 px-5 pb-3 pt-1">
-          <button
-            type="button"
-            disabled={loading || atRoots}
-            onClick={() => load()}
-            title="此电脑（盘符列表）"
-            className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95 disabled:opacity-40"
-          >
-            <Monitor size={15} />
-          </button>
-          <button
-            type="button"
-            disabled={loading || !listing?.parent}
-            onClick={() => listing?.parent && load(listing.parent)}
-            title="上级目录"
-            className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95 disabled:opacity-40"
-          >
-            <ArrowUp size={15} />
-          </button>
-          <div
-            className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-line bg-bg-panel px-3 py-1.5 font-mono text-[12px]"
-            style={{ color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
-            title={listing?.path}
-          >
-            <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
-            {loading && <BrandSpinner size={12} />}
-          </div>
+          <Tip content="此电脑（盘符列表）">
+            <button
+              type="button"
+              aria-disabled={loading || atRoots}
+              onClick={() => {
+                if (!loading && !atRoots) load();
+              }}
+              className={`flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95 ${
+                loading || atRoots ? 'cursor-not-allowed opacity-40' : ''
+              }`}
+            >
+              <Monitor size={15} />
+            </button>
+          </Tip>
+          <Tip content="上级目录">
+            <button
+              type="button"
+              aria-disabled={loading || !listing?.parent}
+              onClick={() => {
+                if (!loading && listing?.parent) load(listing.parent);
+              }}
+              className={`flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95 ${
+                loading || !listing?.parent ? 'cursor-not-allowed opacity-40' : ''
+              }`}
+            >
+              <ArrowUp size={15} />
+            </button>
+          </Tip>
+          <Tip content={listing?.path} onlyOverflow disabled={!listing?.path}>
+            <div
+              className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-line bg-bg-panel px-3 py-1.5 font-mono text-[12px]"
+              style={{ color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
+            >
+              <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
+              {loading && <BrandSpinner size={12} />}
+            </div>
+          </Tip>
         </div>
 
         {/* 目录列表展示区 */}
@@ -210,23 +224,25 @@ export function FolderBrowserModal({
                     </button>
 
                     {/* 下钻进入主体 */}
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => load(d.path)}
-                      className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 py-1.5 pr-3 text-left transition active:scale-[0.99]"
-                    >
-                      <Folder
-                        size={16}
-                        className={`shrink-0 transition-colors ${
-                          isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
-                        }`}
-                      />
-                      <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
-                        {d.name}
-                      </span>
-                      <ChevronRight size={14} className="shrink-0 text-ink-faint/40 group-hover:text-ink-soft" />
-                    </button>
+                    <Tip content={d.name} onlyOverflow>
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => load(d.path)}
+                        className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 py-1.5 pr-3 text-left transition active:scale-[0.99]"
+                      >
+                        <Folder
+                          size={16}
+                          className={`shrink-0 transition-colors ${
+                            isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
+                          }`}
+                        />
+                        <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
+                          {d.name}
+                        </span>
+                        <ChevronRight size={14} className="shrink-0 text-ink-faint/40 group-hover:text-ink-soft" />
+                      </button>
+                    </Tip>
                   </div>
                 );
               })}
@@ -257,17 +273,23 @@ export function FolderBrowserModal({
                 >
                   <Folder size={14} className="shrink-0 text-accent" />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-ui font-medium text-ink">{item.name}</div>
-                    <div className="truncate font-mono text-[10.5px] text-ink-faint">{item.path}</div>
+                    <Tip content={item.name} onlyOverflow>
+                      <div className="truncate text-ui font-medium text-ink">{item.name}</div>
+                    </Tip>
+                    <Tip content={item.path} onlyOverflow>
+                      <div className="truncate font-mono text-[10.5px] text-ink-faint">{item.path}</div>
+                    </Tip>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => removeFromCart(item.path, e)}
-                    aria-label={`移除 ${item.name}`}
-                    className="flex size-6 shrink-0 items-center justify-center rounded-lg text-ink-faint transition hover:text-ink active:scale-90"
-                  >
-                    <X size={13} />
-                  </button>
+                  <Tip content="移除">
+                    <button
+                      type="button"
+                      onClick={(e) => removeFromCart(item.path, e)}
+                      aria-label={`移除 ${item.name}`}
+                      className="flex size-6 shrink-0 items-center justify-center rounded-lg text-ink-faint transition hover:text-ink active:scale-90"
+                    >
+                      <X size={13} />
+                    </button>
+                  </Tip>
                 </div>
               ))}
             </div>
@@ -313,12 +335,11 @@ export function FolderBrowserModal({
             </>
           ) : (
             <>
-              <div
-                className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint"
-                title={listing?.path}
-              >
-                {canPick ? `当前: ${listing!.path}` : '双击或点右侧进入目标文件夹'}
-              </div>
+              <Tip content={listing?.path} onlyOverflow disabled={!listing?.path}>
+                <div className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
+                  {canPick ? `当前: ${listing!.path}` : '双击或点右侧进入目标文件夹'}
+                </div>
+              </Tip>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
