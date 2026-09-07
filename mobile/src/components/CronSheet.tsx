@@ -679,7 +679,7 @@ function TaskForm({
                   <button
                     key={e.id}
                     onClick={() => onChange({ ...task, engine: e.id, modelId: undefined, effort: undefined })}
-                    className="flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[12px] transition"
+                    className="flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] transition"
                     style={{
                       borderColor: task.engine === e.id ? 'var(--accent)' : 'var(--line)',
                       background: task.engine === e.id ? 'var(--accent-soft)' : 'var(--bg-active)',

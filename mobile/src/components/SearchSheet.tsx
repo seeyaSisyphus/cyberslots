@@ -275,7 +275,7 @@ export function SearchSheet({
             haptics.impact('light');
             setFilterMode('all');
           }}
-          className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+          className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
             filterMode === 'all'
               ? 'bg-accent/15 text-accent shadow-sm'
               : 'bg-bg-panel/50 text-ink-soft'
@@ -283,7 +283,7 @@ export function SearchSheet({
         >
           <span>{t('searchAll')}</span>
           {query.trim() && counts.all > 0 && (
-            <span className="rounded-full bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
+            <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
               {counts.all}
             </span>
           )}
@@ -295,7 +295,7 @@ export function SearchSheet({
             haptics.impact('light');
             setFilterMode('titles');
           }}
-          className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+          className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
             filterMode === 'titles'
               ? 'bg-accent/15 text-accent shadow-sm'
               : 'bg-bg-panel/50 text-ink-soft'
@@ -304,7 +304,7 @@ export function SearchSheet({
           <FileText size={12} className="self-center" />
           <span>{t('searchTitlesOnly')}</span>
           {query.trim() && counts.titles > 0 && (
-            <span className="rounded-full bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
+            <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
               {counts.titles}
             </span>
           )}
@@ -316,7 +316,7 @@ export function SearchSheet({
             haptics.impact('light');
             setFilterMode('messages');
           }}
-          className={`flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+          className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
             filterMode === 'messages'
               ? 'bg-accent/15 text-accent shadow-sm'
               : 'bg-bg-panel/50 text-ink-soft'
@@ -325,7 +325,7 @@ export function SearchSheet({
           <MessageSquare size={12} className="self-center" />
           <span>{t('searchMessagesOnly')}</span>
           {query.trim() && counts.messages > 0 && (
-            <span className="rounded-full bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
+            <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
               {counts.messages}
             </span>
           )}
@@ -429,7 +429,7 @@ export function SearchSheet({
                           {timeAgo(sess.updatedAt)}
                         </span>
                       )}
-                      <span className="rounded-full bg-bg/80 px-2 py-0.5 text-[10px] font-medium text-ink-soft">
+                      <span className="rounded-md bg-bg/80 px-2 py-0.5 text-[10px] font-medium text-ink-soft">
                         {group.totalMatches} {t('searchMatchesCount')}
                       </span>
                     </div>

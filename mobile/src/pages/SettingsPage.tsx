@@ -10,6 +10,7 @@ import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
 import { PushSettings } from '../components/PushSettings';
 import { MobileSelect } from '../components/SelectSheet';
+import { Segmented } from '../components/Segmented';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
@@ -109,56 +110,6 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
   );
 }
 
-function Segmented({
-  value,
-  options,
-  onChange,
-}: {
-  value: string;
-  options: Array<{ id: string; label: string }>;
-  onChange: (id: string) => void;
-}): JSX.Element {
-  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
-
-  useLayoutEffect(() => {
-    const el = btnRefs.current[value];
-    if (!el) return;
-    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [value, options]);
-
-  return (
-    <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-xl bg-bg-hover/80 p-0.5 select-none">
-      {pill && (
-        <div
-          className="pointer-events-none absolute rounded-lg bg-bg shadow-xs transition-all duration-200 ease-out"
-          style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
-        />
-      )}
-      {options.map((o) => {
-        const active = o.id === value;
-        return (
-          <button
-            key={o.id}
-            type="button"
-            ref={(el) => {
-              btnRefs.current[o.id] = el;
-            }}
-            onClick={() => {
-              haptics.selection();
-              onChange(o.id);
-            }}
-            className={`relative z-10 rounded-lg px-3 py-1.5 text-[12px] transition ${
-              active ? 'font-medium text-ink' : 'font-normal text-ink-soft'
-            }`}
-          >
-            {o.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
 
 function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }): JSX.Element {
   return (

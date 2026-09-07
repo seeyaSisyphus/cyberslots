@@ -21,6 +21,7 @@ import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
 import { WorktreeToggle } from '../components/WorktreeToggle';
 import { Sheet } from '../components/Sheet';
+import { Segmented } from '../components/Segmented';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
@@ -1391,44 +1392,25 @@ function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNo
 }
 
 
-/** 引擎分段选择器（桌面 NewSessionView 同款）：容器内滑动高亮胶囊跟随选中项平移。
- *  独立组件 —— 随 Sheet 挂载时自身 useLayoutEffect 必跑一次，首开即有胶囊。 */
+/** 引擎分段选择器（桌面 NewSessionView 同款）：复用 Segmented 通用分段器（size="md"，严格同心圆角）。 */
 function EnginePicker({ engines, engineId, onSelect }: { engines: EngineInfo[]; engineId: string; onSelect: (id: string) => void }): JSX.Element {
-  const refs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
   const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
-  useLayoutEffect(() => {
-    const el = refs.current[engineId];
-    if (!el) return;
-    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [engineId, availableEngines]);
+  const options = useMemo(
+    () =>
+      availableEngines.map((e) => ({
+        id: e.id,
+        label: e.label,
+        icon: <EngineIcon engine={e.id} size={14} />,
+      })),
+    [availableEngines],
+  );
   return (
-    <div className="relative flex flex-wrap gap-1 rounded-2xl p-1.5" style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-panel)' }}>
-      {pill && (
-        <div
-          className="pointer-events-none absolute rounded-full transition-all duration-300 ease-out"
-          style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height, background: 'var(--bg)', boxShadow: '0 1px 4px rgba(0,0,0,.18)' }}
-        />
-      )}
-      {availableEngines.map((e) => {
-        const selected = engineId === e.id;
-        return (
-          <button
-            key={e.id}
-            ref={(el) => {
-              refs.current[e.id] = el;
-            }}
-            onClick={() => onSelect(e.id)}
-            className="relative z-10 flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[12px] font-medium transition"
-            style={{
-              color: selected ? 'var(--ink)' : 'var(--ink-soft)',
-            }}
-          >
-            <EngineIcon engine={e.id} size={14} />
-            <span className="whitespace-nowrap">{e.label}</span>
-          </button>
-        );
-      })}
-    </div>
+    <Segmented
+      size="md"
+      value={engineId}
+      options={options}
+      onChange={onSelect}
+      className="w-full"
+    />
   );
 }

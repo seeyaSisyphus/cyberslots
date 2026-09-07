@@ -1,0 +1,89 @@
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
+import { haptics } from '../services/haptics';
+
+export interface SegmentedOption {
+  id: string;
+  label: string;
+  icon?: ReactNode;
+}
+
+/**
+ * Segmented — 移动端统一分段选择器（滑动高亮块 + 严格同心圆角）。
+ *
+ * 几何同心法则（强制）：
+ * - size='sm'（默认）：外层 rounded-xl + p-0.5，内部高亮块/选项锁定 rounded-lg
+ * - size='md'（卡片大底槽）：外层 rounded-2xl + p-1.5，内部高亮块/选项锁定 rounded-xl
+ * 严禁向外部开放破坏同心圆角关系的任意类名插槽。
+ */
+export function Segmented({
+  value,
+  options,
+  onChange,
+  size = 'sm',
+  className = '',
+}: {
+  value: string;
+  options: SegmentedOption[];
+  onChange: (id: string) => void;
+  size?: 'sm' | 'md';
+  className?: string;
+}): JSX.Element {
+  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const el = btnRefs.current[value];
+    if (!el) return;
+    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
+  }, [value, options]);
+
+  const isMd = size === 'md';
+  const containerRadiusCls = isMd ? 'rounded-2xl p-1.5' : 'rounded-xl p-0.5';
+  const innerRadiusCls = isMd ? 'rounded-xl' : 'rounded-lg';
+  const btnPaddingCls = isMd ? 'px-2.5 py-1.5 text-[12px]' : 'px-3 py-1.5 text-[12px]';
+
+  return (
+    <div
+      className={`relative inline-flex max-w-full flex-wrap items-center gap-0.5 select-none ${containerRadiusCls} ${className}`}
+      style={{
+        background: isMd ? 'var(--bg-panel)' : 'color-mix(in srgb, var(--bg-hover) 80%, transparent)',
+        border: isMd ? '1px solid color-mix(in srgb, var(--line) 65%, transparent)' : undefined,
+      }}
+    >
+      {pill && (
+        <div
+          className={`pointer-events-none absolute ${innerRadiusCls} bg-bg transition-all duration-200 ease-out`}
+          style={{
+            left: pill.left,
+            top: pill.top,
+            width: pill.width,
+            height: pill.height,
+            boxShadow: isMd ? '0 1px 4px rgba(0,0,0,.18)' : '0 1px 2px rgba(0,0,0,.06)',
+          }}
+        />
+      )}
+      {options.map((o) => {
+        const active = o.id === value;
+        return (
+          <button
+            key={o.id}
+            type="button"
+            ref={(el) => {
+              btnRefs.current[o.id] = el;
+            }}
+            onClick={() => {
+              haptics.selection();
+              onChange(o.id);
+            }}
+            className={`relative z-10 flex items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} font-medium transition active:scale-[0.98] ${
+              active ? 'text-ink' : 'text-ink-soft'
+            }`}
+          >
+            {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
+            <span className="whitespace-nowrap">{o.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}

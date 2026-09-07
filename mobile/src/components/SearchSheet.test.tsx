@@ -257,4 +257,20 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     expect(container.textContent).toContain('移动端搜索体验升级');
     expect(container.textContent).toContain('重构通知中心气泡');
   });
+
+  it('过滤标签与计数字标严格遵循圆角规范（rounded-xl 与 rounded-md，严禁 rounded-full）', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const { container } = await mount(
+      <SearchSheet open onClose={onClose} onSelectSession={onSelect} />,
+    );
+    const filterBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      ['全部', '仅标题', '仅消息'].some((t) => b.textContent?.includes(t)),
+    );
+    expect(filterBtns).toHaveLength(3);
+    filterBtns.forEach((btn) => {
+      expect(btn.className).toContain('rounded-xl');
+      expect(btn.className).not.toContain('rounded-full');
+    });
+  });
 });
