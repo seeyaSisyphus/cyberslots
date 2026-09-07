@@ -19,6 +19,8 @@ import {
   FileDown,
   FolderPlus,
   FolderTree,
+  GitBranch,
+  GitMerge,
   Globe,
   GitFork,
   Layers,
@@ -39,8 +41,11 @@ import { announceSystem, useChatStore, type TerminalTab } from '../store/chatSto
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
+import type { SessionWorktree } from '@shared/types';
+import type { WorktreeInspectResult } from '@shared/ipc';
 import { useT } from '../i18n';
-import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
+import { rlog } from '../log/logger';
+import { activeFirstRoots, sessionWorkspaceRoots, worktreeDisplayRoot } from '../workspaceContext';
 import { inCodeMirror } from '../shortcuts';
 import MessageList from './MessageList';
 import Composer from './Composer';
@@ -52,6 +57,7 @@ import OpenInRail from './OpenInRail';
 import TurnRail from './TurnRail';
 import DotMenu from './DotMenu';
 import SessionWorkspaceDialog from './workspace/SessionWorkspaceDialog';
+import WorktreeMigrateDialog from './WorktreeMigrateDialog';
 import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
@@ -93,6 +99,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 发送/主进程投递在途（用户刚发消息、引擎尚未回 starting/running 的窗口），
   // 心跳与忙碌提示统一按「启动中」处理，避免误显空闲或「执行中」。
   const dispatching = useChatStore((s) => !!(s.sending[sessionId] || s.dispatching[sessionId]));
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   // 无值用模块级常量回退：选择器若每次快照都返回新的 []，会让 ChatView
   // 在任意无关 store 更新时无谓重渲染（与 Sidebar 白屏教训同类）。
   const sidechatIds = useChatStore((s) => s.sidechats[sessionId]) ?? EMPTY_IDS;
@@ -124,6 +131,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     void window.cyberslots.notificationMarkReadForSession(sessionId);
   }, [sessionId, unreadForSession]);
   const [workspaceDialog, setWorkspaceDialog] = useState<{ open: boolean; view: 'add' | 'manage' } | null>(null);
+  // 中途迁移（WT-43）：迁移确认框开关 + 打开 ⋯ 菜单时懒查的 git 可用性预查
+  // （非 git 目录禁用菜单项并 Tip 点名；null = 尚未查）。
+  const [migrateOpen, setMigrateOpen] = useState(false);
+  const [migrateInspect, setMigrateInspect] = useState<WorktreeInspectResult | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottom = useRef(true);
@@ -148,7 +159,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   }, [myCrons]);
   const workspaceRoots = isWork && meta ? sessionWorkspaceRoots(meta, workspace) : [];
   const openFolders = isWork && meta ? activeFirstRoots(meta, workspace) : [];
-  const workspaceLabel = workspaceRoots
+  // 展示口径：worktree 会话的头部胶囊/Tip 显示用户侧源目录（内部检出路径
+  // 是实现细节，隔离身份由分支 chip 承担）；终端等操作位仍用真实生效路径。
+  const displayRoots = meta?.worktree ? workspaceRoots.map((r) => worktreeDisplayRoot(meta.worktree, r)) : workspaceRoots;
+  const displayCwd = meta?.worktree ? worktreeDisplayRoot(meta.worktree, meta.cwd) : meta?.cwd;
+  const workspaceLabel = displayRoots
     .map((p) => p.split(/[\\/]/).filter(Boolean).pop() ?? p)
     .join(' + ');
   const workspaceBusyReason: 'starting' | 'running' | 'awaiting' | null = meta
@@ -185,6 +200,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 切会话时关掉上一个会话的工作区弹窗（组件实例跨会话复用）。
   useEffect(() => {
     setWorkspaceDialog(null);
+    setMigrateOpen(false);
+    setMigrateInspect(null);
   }, [sessionId]);
 
   // ── 切会话时恢复滚动位置 ──
@@ -655,6 +672,18 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               <DotMenu
                 hoverReveal={false}
                 align="left"
+                onOpenChange={(open) => {
+                  // 迁移到隔离 worktree 入口的 git 可用性懒查：仅普通 work 会话需要；
+                  // 查过一次即缓存（切会话时随上面的 reset effect 清掉）。
+                  if (!open || !meta || meta.chatMode !== 'work' || meta.worktree || migrateInspect) return;
+                  window.cyberslots
+                    .worktreeInspect({ cwd: meta.cwd || undefined, workspaceId: meta.workspaceId })
+                    .then(setMigrateInspect)
+                    .catch((err) => {
+                      rlog.error('chat', 'worktreeInspect ipc failed', { sessionId }, err);
+                      setMigrateInspect({ available: false, nonGitFolders: [] });
+                    });
+                }}
               items={[
                 // === 组 1：基础配置与工作区 ===
                 {
@@ -677,6 +706,30 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                             open: true,
                             view: workspaceRoots.length > 1 ? 'manage' : 'add',
                           }),
+                      },
+                    ]
+                  : []),
+                // 中途迁移（WT-43）：普通 work 会话 → 隔离会话；非 git 目标禁用并 Tip 点名。
+                ...(isWork && !meta.worktree
+                  ? [
+                      {
+                        icon: <GitBranch size={13} />,
+                        label: t('worktreeMigrateMenu'),
+                        disabled: archived || workspaceBusy || (migrateInspect !== null && !migrateInspect.available),
+                        title: archived
+                          ? t('archivedActionDisabled')
+                          : workspaceBusy
+                            ? workspaceBusyTitle
+                            : migrateInspect !== null && !migrateInspect.available
+                              ? migrateInspect.nonGitFolders.length > 0
+                                ? t('worktreeMigrateNonGit', {
+                                    names: migrateInspect.nonGitFolders
+                                      .map((p) => p.split(/[\\/]/).filter(Boolean).pop() ?? p)
+                                      .join(lang === 'zh' ? '、' : ', '),
+                                  })
+                                : t('worktreeUnavailable')
+                              : undefined,
+                        onClick: () => setMigrateOpen(true),
                       },
                     ]
                   : []),
@@ -770,12 +823,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             // 路径文字墨迹质心比标题/图标/定时任务计数高 ~1.1px（py 对称 3px 时），
             // 改 pt4/pb2 把文字压下 1px，胶囊盒总高不变保持几何居中，全行收敛 ±0.4px 内。
             // 多目录工作区默认显示目录名集合（A + B），悬浮逐行展示完整路径与 active。
+            // worktree 会话一律显示源目录（displayRoots），隔离检出路径只在分支 chip 里。
             <Tip
               content={
                 <div className="space-y-1">
-                  {workspaceRoots.map((root) => (
-                    <div key={root} className={`flex items-center gap-1.5 ${root === meta.cwd ? 'text-accent' : 'text-ink'}`}>
-                      {root === meta.cwd && <span className="size-1.5 rounded-full bg-accent" />}
+                  {displayRoots.map((root) => (
+                    <div key={root} className={`flex items-center gap-1.5 ${root === displayCwd ? 'text-accent' : 'text-ink'}`}>
+                      {root === displayCwd && <span className="size-1.5 rounded-full bg-accent" />}
                       <span className="font-mono">{root}</span>
                     </div>
                   ))}
@@ -783,10 +837,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               }
             >
               <span className="max-w-64 truncate rounded-md bg-bg-panel px-2 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft">
-                {workspaceRoots.length > 1 ? workspaceLabel : meta.cwd}
+                {displayRoots.length > 1 ? workspaceLabel : displayCwd}
               </span>
             </Tip>
           )}
+          {meta?.worktree && <WorktreeBranchChip sessionId={sessionId} worktree={meta.worktree} />}
           <div className="flex-1" />
           <SessionUsageChip sessionId={sessionId} />
           <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching} awaiting={meta?.status === 'awaiting'} />
@@ -868,6 +923,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         />
       )}
 
+      {/* 中途迁移确认框（WT-43）：普通 work 会话 → 隔离会话 */}
+      {meta && <WorktreeMigrateDialog sessionId={sessionId} open={migrateOpen} onClose={() => setMigrateOpen(false)} />}
+
       {/* 右侧快捷图标 rail — 常驻不折叠；顶部按钮切换旁边的工作区面板 */}
       <div className="flex w-11 shrink-0 flex-col items-center gap-1 py-2.5">
         {railButtons}
@@ -876,11 +934,62 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   );
 }
 
+/** worktree 会话头部分支 chip：⎇ + 实时分支名（进入/切换会话时读一次
+ *  worktreeCurrentBranch，null 回落 meta 记录值；不轮询）。点击打开合流面板；
+ *  Tip 顶部为合流入口提示，下方逐条目列出检出完整路径与源仓库路径。
+ *  样式跟随旁边的 cwd 路径 chip。 */
+function WorktreeBranchChip({ sessionId, worktree }: { sessionId: string; worktree: SessionWorktree }): JSX.Element {
+  const t = useT();
+  const [branch, setBranch] = useState(worktree.branch);
+  useEffect(() => {
+    setBranch(worktree.branch);
+    let alive = true;
+    window.cyberslots
+      .worktreeCurrentBranch(sessionId)
+      .then((b) => {
+        if (alive && b) setBranch(b);
+      })
+      .catch((err) => rlog.error('chat', 'worktreeCurrentBranch ipc failed', { sessionId }, err));
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, worktree.branch]);
+  return (
+    <Tip
+      content={
+        <div className="space-y-1.5">
+          {/* 分支名只进悬浮层（用户决策：默认不外显——轻图标标身份即可） */}
+          <div className="break-all font-mono text-ink">{branch}</div>
+          <div className="flex items-center gap-1 text-accent">
+            <GitMerge size={11} className="shrink-0" />
+            {t('worktreeChipMergeTip')}
+          </div>
+          {worktree.entries.map((e) => (
+            <div key={`${e.path}|${e.sourceRepo}`}>
+              <div className="break-all font-mono">{e.path}</div>
+              <div className="break-all font-mono text-ink-faint">
+                {t('worktreeChipSource')} · {e.sourceRepo}
+              </div>
+            </div>
+          ))}
+        </div>
+      }
+    >
+      <button
+        onClick={() => useChatStore.getState().openWorktreeMerge(sessionId)}
+        aria-label={branch}
+        className="flex cursor-pointer items-center rounded-md bg-bg-panel px-1.5 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      >
+        <GitBranch size={11} className="shrink-0 self-center" />
+      </button>
+    </Tip>
+  );
+}
+
 /** 赛马角色会话面包屑：角色会话被侧栏隐藏（赛马寄生设计），从赛马视图
  *  「↗ 打开执行会话」等入口跳进来后，靠这条横幅看清自己在哪、
  *  一键回赛马视图或回发起该赛马的宿主对话。 */
-function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {
-  const t = useT();
+function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {  const t = useT();
   const race = useRaceStore((s) => s.races[raceId]);
   const openRace = useRaceStore((s) => s.openRace);
   const selectSession = useChatStore((s) => s.selectSession);

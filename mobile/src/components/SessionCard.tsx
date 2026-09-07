@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Lock, Pin } from 'lucide-react';
+import { GitBranch, Lock, Pin } from 'lucide-react';
 
 import type { EngineId, SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -208,9 +208,9 @@ export function SessionCard({
     root.classList.add('swipe-settle');
     const w = track.offsetWidth || 280;
     paint(-(w + 36), 0, fromDeepSwipe);
-    // 错峰两段式离场：滑出先行，110ms 后行高合拢并行，收尾才动数据
-    timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
-    timers.current.push(window.setTimeout(() => void archiveSession(session.id), 360));
+    // 错峰两段式离场：滑出先行，100ms 后行高与外边距合拢并行（220ms），330ms 合拢刚完立即提交数据，杜绝末尾停顿卡顿
+    timers.current.push(window.setTimeout(() => setCollapsed(true), 100));
+    timers.current.push(window.setTimeout(() => void archiveSession(session.id), 330));
   };
 
   /** 收拢弹回原位 */
@@ -397,7 +397,7 @@ export function SessionCard({
 
   return (
     /* 行高合拢壳：grid-template-rows 1fr→0fr，任意内容高度自适应 */
-    <div className={`collapsible ${collapsed ? '' : 'open'}`}>
+    <div className={`collapsible session-collapsible ${collapsed ? '' : 'open'}`}>
       <div>
         <div
           ref={rootRef}
@@ -600,6 +600,10 @@ export function SessionCard({
                     )}
                     {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
                     {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
+                    {/* 隔离 worktree 徽标（列表卡只读图标）：分支名进 aria-label；合流入口在会话页（顶栏徽标 / 输入框上方行条）。 */}
+                    {session.worktreeBranch && (
+                      <GitBranch size={11} className="shrink-0 self-center text-ink-faint" aria-label={`${t('worktreeIsolate')}: ${session.worktreeBranch}`} role="img" />
+                    )}
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
                   </span>
                   {/* 元信息行（items-baseline + 非文本项 self-center）：工作区位
@@ -610,7 +614,8 @@ export function SessionCard({
                       <span className="flex shrink-0 self-center">
                         <Ic name="folder" size={12} />
                       </span>
-                      <span className="min-w-0 truncate font-mono text-[10.5px]">{baseName(session.cwd)}</span>
+                      {/* worktree 会话显示源项目名（检出目录名是实现细节，分支身份由右上角徽标承担） */}
+                      <span className="min-w-0 truncate font-mono text-[10.5px]">{baseName(session.worktreeSource ?? session.cwd)}</span>
                       {extraRoots > 0 && (
                         <span className="shrink-0 self-center rounded-full px-1.5 text-[9px] leading-[15px]" style={{ background: 'var(--bg-hover)' }}>
                           +{extraRoots}

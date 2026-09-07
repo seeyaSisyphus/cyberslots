@@ -10,6 +10,7 @@ import type {
   BrowserActionPreview,
   ComputerActionPreview,
   EngineId,
+  GoalInfo,
   NotificationKind,
   OmpAccountQuota,
   OmpModelFamily,
@@ -27,6 +28,7 @@ import type {
 } from './types';
 import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { PublicSTTSettings } from './stt';
+import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
 export * from './stt';
 
 export interface RemoteEngineModelOption {
@@ -154,12 +156,18 @@ export interface SessionSummary {
   /** 锁定对话：锁定时禁止归档，手机端归档入口需据此禁用/提示。 */
   locked?: boolean;
   updatedAt: number;
+  archivedAt?: number;
   completedAt?: number;
   interrupted?: { at: number };
   /** 父会话 ID（fork 或切引擎产生）。 */
   parentId?: string;
   /** 切换引擎接管标记（forkToEngine 产物）。 */
   chained?: boolean;
+  /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——手机端徽标展示用。 */
+  worktreeBranch?: string;
+  /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——手机端项目名/分组键用，
+   *  内部检出路径（userData\worktrees\…）不对用户展示。 */
+  worktreeSource?: string;
   lastMessagePreview?: string; // MVP 留空（Phase 2 尾消息缓存）
 }
 
@@ -182,6 +190,7 @@ export type SafeSessionMeta = Pick<
   | 'pinned'
     | 'locked'
   | 'unread'
+  | 'archivedAt'
   | 'interrupted'
   | 'capabilities'
   | 'kimiChannel'
@@ -360,6 +369,8 @@ export interface RemoteSubagentEvent {
 export interface RemoteTaskCardView {
   /** omp headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
+  /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
+  receipt?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）。 */
   progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[] };
   /** 子代理实际模型与执行统计。 */
@@ -474,6 +485,10 @@ export interface SessionRuntimeView {
   kimiChannel?: 'kap' | 'acp';
   /** 上下文占用（ContextRing 数据源）：usage.update 事件投影；首个事件前缺省。 */
   usage?: { used: number; size: number };
+  /** 引擎原生 Goal 状态投影（goal.update 事件喂值；complete/clear 后为 null）。
+   *  恒携带（null = 无活跃 goal），手机端 GoalStatusPill 数据源；事件未到达前
+   *  （远程服务重启/开关重开窗口）退化为 null，与桌面渲染层同口径。 */
+  goal?: GoalInfo | null;
 }
 
 /** 赛马角色配置投影：只给手机端展示字段（引擎/模型/思考档），不泄露权限配置。 */
@@ -675,6 +690,27 @@ export interface RemoteTerminalEntry {
   cwd: string;
 }
 
+// ─── worktree 合流（手机端面板）───
+
+/** worktree.mergePrecheck 响应：precheck 为 null = 非 worktree 会话。
+ *  lastRef = 当前会话是隔离区最后一个引用（旧版 fork/换引擎分支仍共享时为
+ *  false，手机端据此禁用「合并后删除隔离区」勾选）。 */
+export interface WorktreeMergePrecheckRpcResult {
+  precheck: WorktreeMergePrecheck | null;
+  lastRef: boolean;
+}
+
+/** worktree.mergeDispatch 请求：主进程按 settings.worktreePrompts 模板 + 语言
+ *  构建 AI 派发提示词（提交脏仓 / 解决冲突），经 session.send 同链路投递。 */
+export interface WorktreeMergeDispatchRequest {
+  sessionId: string;
+  kind: 'commit' | 'conflict';
+  /** 自定义提交标题（仅 kind='commit' 且单个脏仓时注入，同桌面面板口径）。 */
+  title?: string;
+}
+
+export type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
+
 export interface PublicSettings {
   themeMode: string;
   language: string;
@@ -700,6 +736,8 @@ export interface PublicSettings {
   mobileTheme?: 'dark' | 'light' | 'system';
   /** 手机端首选语言（zh 简体中文 | en English | auto 跟随系统/桌面；缺省 = zh）。 */
   mobileLanguage?: 'zh' | 'en' | 'auto';
+    /** 手机端整段加载延迟阈值（ms）；缺省 200，50-2000。 */
+    fullLoadRttMs?: number;
   /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
   codeCollapseThreshold?: number;
   /** 语音转文字（STT / Voice Input）公开设置。 */

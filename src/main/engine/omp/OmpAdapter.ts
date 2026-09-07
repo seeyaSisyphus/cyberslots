@@ -938,7 +938,7 @@ export class OmpAdapter implements EngineAdapter {
       case 'tool_call':
       case 'tool_call_update': {
         // 后台作业派发嗅探（rawOutput.details.async 可见引擎侧后台化决策）。
-        this.sniffBackgroundDispatch(u);
+        this.sniffBackgroundDispatch(u, turnId);
         // 回合内收账嗅探（同回合 hub 轮询消费结果后 omp 抑制注入，接续回合不来）。
         this.sniffBackgroundSettle(u);
         const toolCallId = String(u.toolCallId ?? '');
@@ -1109,8 +1109,9 @@ export class OmpAdapter implements EngineAdapter {
    *  state:'running' 即后台作业在跑，记一次启动并广播计数快照。进度回执重复
    *  携带同一 details，按 jobId 幂等去重；批量 task 一次派发 N 个作业只计 1
    * （聚合回执 jobId=primaryJobId，降级账本从简，与 kimi 嗅探同粒度）。
-   *  反方向（完成）的收账见 bgJobs 注释与 sniffBackgroundSettle。 */
-  private sniffBackgroundDispatch(u: Record<string, unknown> & { sessionUpdate: string }): void {
+   *  反方向（完成）的收账见 bgJobs 注释与 sniffBackgroundSettle。
+   *  附带职责：单发 task 的派发回执给该卡打 receipt 标记（见体内注释）。 */
+  private sniffBackgroundDispatch(u: Record<string, unknown> & { sessionUpdate: string }, turnId: number): void {
     const rawOut = u.rawOutput as { details?: { async?: { state?: unknown; jobId?: unknown; type?: unknown } } } | undefined;
     if (rawOut?.details?.async?.state !== 'running') return;
     const jobId = rawOut.details?.async?.jobId;
@@ -1122,6 +1123,23 @@ export class OmpAdapter implements EngineAdapter {
       if (this.bgSniffedToolCalls.has(toolCallId)) return;
       this.bgSniffedToolCalls.add(toolCallId);
       this.bgAliveAnon += 1;
+    }
+    // 单发 task 的异步派发回执：卡上 text 是后台派发回执而非执行结果，且单发
+    // 卡无后续终态事件（「派发即完成」即终态）—— 只打 receipt 标记让 UI 以
+    // 「派发回执」正名，不动 text，刻意不打 background（区别于 fan-out 子卡的
+    // 跨回合存续语义）。位置在上方幂等去重之后 = 每卡只打一次。
+    // fan-out 判定：父调用已登记 taskFanouts 台账（拆成 ::i 子卡，各带
+    // background）→ 父/子卡均不打 receipt；rawInput.tasks 形态守卫兜「回执与
+    // 首发 tool_call 同帧、台账尚未登记」的时序（否则会给本不发卡的父 id 造出
+    // 幻影卡）。
+    if (rawOut.details?.async?.type === 'task') {
+      const toolCallId = String(u.toolCallId ?? '');
+      const rawIn = u.rawInput as Record<string, unknown> | undefined;
+      const isFanout =
+        this.taskFanouts.has(toolCallId) || (Array.isArray(rawIn?.tasks) && (rawIn.tasks as unknown[]).length > 0);
+      if (toolCallId && !isFanout) {
+        this.emit({ type: 'tool.upsert', turnId, toolCallId, content: { receipt: true } });
+      }
     }
     const title = u.title == null ? undefined : String(u.title);
     this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });

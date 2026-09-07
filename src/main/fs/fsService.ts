@@ -247,8 +247,9 @@ const NESTED_REPO_MAX_COUNT = 16;
 /** 在 root 下做有界 DFS 找嵌套 git 仓库（`.git` 目录，或 worktree/submodule
  *  的 `.git` 指针文件），返回仓库目录绝对路径。root 自身是仓库不算嵌套（主
  *  status 已覆盖），但仍继续向其内部找嵌套；发现的仓库不再向其内部深入
- *  （它自己的 status 覆盖整棵子树；再深一层的 submodule 不展开，保持有界）。 */
-async function findNestedRepos(root: string): Promise<string[]> {
+ *  （它自己的 status 覆盖整棵子树；再深一层的 submodule 不展开，保持有界）。
+ *  导出给 WorktreeService 做隔离检出前的嵌套仓库提示。 */
+export async function findNestedRepos(root: string): Promise<string[]> {
   const out: string[] = [];
   const walk = async (dir: string, depth: number): Promise<void> => {
     let entries;

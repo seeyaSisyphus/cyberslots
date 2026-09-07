@@ -8,11 +8,14 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Folder, FolderPlus, X } from 'lucide-react';
 import { Tip } from './Tip';
+import { FolderBrowserModal } from './FolderBrowserModal';
 
 import type { WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { useT } from '../i18n';
+import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useEscClose } from '../hooks/useEscClose';
 
 interface Props {
   open: boolean;
@@ -31,6 +34,11 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
   const [folders, setFolders] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [browserModalOpen, setBrowserModalOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const settings = useChatStore((s) => s.settings);
+  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
+  useEscClose(open, onClose);
 
   useEffect(() => {
     if (open) {
@@ -40,13 +48,48 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     }
   }, [open, editing]);
 
-  if (!open) return null;
+  if (!mounted) return null;
+
+  const addSelectedFolders = (newDirs: string[]): void => {
+    setFolders((prev) => {
+      const updated = [...prev];
+      for (const d of newDirs) {
+        if (!updated.includes(d)) updated.push(d);
+      }
+      return updated;
+    });
+    if (!name.trim() && newDirs[0]) {
+      setName(newDirs[0].split(/[\\/]/).pop() ?? '');
+    }
+  };
 
   const pickFolder = async (): Promise<void> => {
-    const dir = await window.cyberslots.dialogPickFolder();
-    if (dir && !folders.includes(dir)) {
-      setFolders((prev) => [...prev, dir]);
-      if (!name.trim()) setName(dir.split(/[\\/]/).pop() ?? '');
+    const mode = settings?.folderPickerMode ?? 'builtin';
+    if (mode === 'native') {
+      const dir = await window.cyberslots.dialogPickFolder();
+      if (dir) addSelectedFolders([dir]);
+    } else {
+      setBrowserModalOpen(true);
+    }
+  };
+
+  const onDrop = async (e: React.DragEvent): Promise<void> => {
+    e.preventDefault();
+    setDragOver(false);
+    const droppedPaths: string[] = [];
+    for (const file of Array.from(e.dataTransfer.files)) {
+      const p = window.cyberslots.getPathForFile(file);
+      if (p) {
+        try {
+          const isDir = await window.cyberslots.fsIsDir(p);
+          if (isDir) droppedPaths.push(p);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (droppedPaths.length > 0) {
+      addSelectedFolders(droppedPaths);
     }
   };
 
@@ -75,11 +118,14 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
 
   // Portal 到 body — 侧栏外层带 transform（折叠动画），会把 fixed 定位困在侧栏内
   // 编辑类弹窗：点击空白处不关闭（防误触丢失填了一半的名称/文件夹）
-  return createPortal(
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30">
+  const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
+  const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
+
+  const dialogPortal = createPortal(
+    <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${backdropCls}`}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex w-[520px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl"
+        className={`flex w-[520px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
       >
         <div className="flex items-center justify-between px-5 pb-1 pt-4">
           <span className="text-base font-semibold">{editing ? t('renameWorkspace') : t('newWorkspace')}</span>
@@ -107,9 +153,21 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                 <span>{t('sourceFolders')}</span>
                 <span className="text-[10.5px] text-ink-faint">{t('workspaceFolderHint')}</span>
               </div>
-              <div className="overflow-hidden rounded-xl border border-line">
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDragOver(true);
+                }}
+                onDragLeave={() => setDragOver(false)}
+                onDrop={(e) => void onDrop(e)}
+                className={`overflow-hidden rounded-xl border transition ${
+                  dragOver ? 'border-accent bg-accent/5' : 'border-line'
+                }`}
+              >
                 {folders.length === 0 && (
-                  <div className="px-4 py-6 text-center text-ui text-ink-faint">{t('noFoldersYet')}</div>
+                  <div className="px-4 py-6 text-center text-ui text-ink-faint">
+                    {t('noFoldersYet')} · 支持拖入文件夹
+                  </div>
                 )}
                 {folders.map((f, i) => (
                   <div key={f} className="group flex items-center gap-2.5 border-b border-line bg-bg-input px-3.5 py-2.5">
@@ -168,5 +226,17 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       </div>
     </div>,
     document.body,
+  );
+
+  return (
+    <>
+      {dialogPortal}
+      <FolderBrowserModal
+        open={browserModalOpen}
+        onClose={() => setBrowserModalOpen(false)}
+        onPick={addSelectedFolders}
+        title={t('addFolder')}
+      />
+    </>
   );
 }

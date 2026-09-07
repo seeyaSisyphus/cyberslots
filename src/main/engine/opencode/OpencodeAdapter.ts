@@ -1128,6 +1128,19 @@ export class OpencodeAdapter implements EngineAdapter {
                 ? String(meta.output)
                 : '';
         const loc = firstString(input.filePath, input.path, input.file);
+        // 后台 task 工具（实验门后 metadata.background===true，与 sniffBackgroundTask
+        // 同条件）立即返回的 <task id=… state=running> XML 是派发回执而非执行结果
+        // —— opencode 无后续终态事件写回该卡，「派发即完成」即终态，故只打 receipt
+        // 不打 background，文本改写为本地化短文案（描述取 state.title / input.description）。
+        let content = buildToolContent(tool, output, input, meta);
+        if (tool.toLowerCase() === 'task' && meta.background === true) {
+          content = content ?? {};
+          content.receipt = true;
+          const desc = firstString(state.title, input.description);
+          content.text = desc
+            ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
+            : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done');
+        }
         this.emit({
           type: 'tool.upsert',
           turnId,
@@ -1138,7 +1151,7 @@ export class OpencodeAdapter implements EngineAdapter {
           toolKind: mapToolKind(tool),
           toolName: tool,
           status: mapToolStatus(status),
-          content: buildToolContent(tool, output, input, meta),
+          content,
           locations: loc ? [loc] : undefined,
         });
         return;

@@ -316,6 +316,29 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
     await adapter.dispose();
   });
 
+  it('异步派发分支投 background 标记 upsert（task_started 登记与回执文本前缀两路径）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    // 路径一：task_started 已登记（asyncTaskIds 命中）。
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-1', content: 'Async agent launched successfully. Task ID: t-1' }] } }));
+    // 路径二：无 task_started，仅凭回执文本前缀识别。
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-2', name: 'Agent', input: { description: '巡检' } }] } }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-2', content: 'Async agent launched successfully. Task ID: x' }] } }));
+    for (const id of ['agent-1', 'agent-2']) {
+      const open = upserts(events).find((e) => e.toolCallId === id && e.status === 'in_progress');
+      const bg = upserts(events).find((e) => e.toolCallId === id && e.content?.background === true);
+      expect(bg).toBeTruthy();
+      // background 标记与开卡同一回合号（turnId 变量名取对）。
+      expect(bg?.turnId).toBe(open?.turnId);
+      // background 标记本身不收卡。
+      expect(upserts(events).some((e) => e.toolCallId === id && e.status === 'completed')).toBe(false);
+    }
+    await adapter.dispose();
+  });
+
   it('注入回合：空闲 init 起独立回合，其 result 以 background/task/showStats 收尾', async () => {
     const { adapter, as, events } = makeAdapter();
     const t = adapter as unknown as TurnInternals;
