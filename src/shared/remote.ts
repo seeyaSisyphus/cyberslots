@@ -533,6 +533,7 @@ export interface RemoteRaceGroup {
   stage: RaceStage;
   stageAt?: number;
   interrupted?: boolean;
+  error?: string;
   repairRound: number;
   parentSessionId?: string;
   eliminated?: RaceRole[];

@@ -1,0 +1,73 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 移动端 BrandSpinner 品牌三星芒组件测试：
+ * 1. 默认渲染 24x24 viewBox 的 SVG，外层带 aria-label="loading"；
+ * 2. 包含 3 颗星芒（3 个 g transform 插槽，内层 path 挂载 brand-sparkle 动画）；
+ * 3. 支持自定义 color 覆盖 fill，默认跟随 currentColor；
+ * 4. spinning=false 时取消动画类，作为定格态。
+ */
+import { createRoot } from 'react-dom/client';
+import { act } from 'react';
+import { describe, expect, it } from 'vitest';
+
+import { BrandSpinner } from './BrandSpinner';
+
+describe('BrandSpinner 移动端品牌星芒加载组件', () => {
+  it('默认正确渲染 3 颗 AI 星芒与 loading 语义标签', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<BrandSpinner size={14} />);
+    });
+
+    const svg = host.querySelector('svg[aria-label="loading"]');
+    expect(svg).not.toBeNull();
+    expect(svg?.getAttribute('width')).toBe('14');
+    expect(svg?.getAttribute('height')).toBe('14');
+    expect(svg?.getAttribute('viewBox')).toBe('0 0 24 24');
+
+    const groups = svg?.querySelectorAll('g');
+    expect(groups?.length).toBe(3);
+
+    const paths = svg?.querySelectorAll('path.brand-sparkle');
+    expect(paths?.length).toBe(3);
+
+    await act(async () => root.unmount());
+  });
+
+  it('支持自定义 color 属性注入', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<BrandSpinner size={13} color="#ffffff" />);
+    });
+
+    const svg = host.querySelector('svg');
+    expect(svg?.getAttribute('fill')).toBe('#ffffff');
+
+    await act(async () => root.unmount());
+  });
+
+  it('spinning=false 时移除 brand-sparkle 动画类定格', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<BrandSpinner size={14} spinning={false} />);
+    });
+
+    const paths = host.querySelectorAll('path.brand-sparkle');
+    expect(paths.length).toBe(0);
+
+    const staticPaths = host.querySelectorAll('path');
+    expect(staticPaths.length).toBe(3);
+
+    await act(async () => root.unmount());
+  });
+});

@@ -242,6 +242,12 @@ export class KimiKapAdapter implements EngineAdapter {
    *  其 tool.result 文本是「派发回执」（task_id/status: running/next_step…）
    *  而非执行结果，tool.result 分支改发 receipt 短文案卡。tool.result 到达即注销。 */
   private readonly bgReceiptToolCalls = new Set<string>();
+  /** 后台任务 id → 可读名（回执 description 段，缺省回退发起卡标题/命令行）：
+   *  后台 bash/agent 派发回执的 task_id 在此配对登记，「Waiting up to Ns for
+   *  task <id>」等待卡据此把裸 id 换成可读名。 */
+  private readonly bgTaskNames = new Map<string, string>();
+  /** 在途工具调用 id → 开卡标题（tool.result 收获 task_id 配对名用，到达即注销）。 */
+  private readonly pendingToolTitles = new Map<string, string>();
 
   constructor(
     private readonly opts: KimiKapAdapterOptions,
@@ -357,6 +363,8 @@ export class KimiKapAdapter implements EngineAdapter {
     this.subagents.clear();
     this.agentToolCalls.clear();
     this.bgReceiptToolCalls.clear();
+    this.bgTaskNames.clear();
+    this.pendingToolTitles.clear();
     if (this.active) {
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       void this.api('POST', `/sessions/${this.sessionId}/prompts/${this.active.promptId}:abort`, {}).catch(
@@ -1275,11 +1283,13 @@ export class KimiKapAdapter implements EngineAdapter {
         // Agent/AgentSwarm 调用登记在途表 —— spawned 携 parentToolCallId 到达时
         // 据此把子代理活动归并进这张卡（详见 onSubagentLifecycle）。
         if (display?.kind === 'agent_call' && toolCallId) this.agentToolCalls.add(toolCallId);
+        const rawTitle = view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description));
+        if (toolCallId) this.pendingToolTitles.set(toolCallId, rawTitle);
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId,
-          title: view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description)),
+          title: this.rewriteBgWaitTitle(rawTitle),
           toolName: p.name == null ? undefined : String(p.name),
           toolKind: view.toolKind,
           status: 'in_progress',
@@ -1309,6 +1319,17 @@ export class KimiKapAdapter implements EngineAdapter {
         const wasAgentCall = this.agentToolCalls.has(toolCallId);
         this.agentToolCalls.delete(toolCallId);
         const text = stringifyOutput(p.output);
+        // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
+        // 缺省回退发起卡标题/命令行），供后续等待卡把裸 id 换成名字。
+        if (text) {
+          const fallbackName = this.pendingToolTitles.get(toolCallId);
+          const desc = /^description:\s*(.+)$/m.exec(text)?.[1]?.trim();
+          for (const m of text.matchAll(/task_id:\s*(\S+)/g)) {
+            const name = desc || fallbackName;
+            if (name) this.bgTaskNames.set(m[1]!, name);
+          }
+        }
+        this.pendingToolTitles.delete(toolCallId);
         // 后台派发的 tool.result 是派发回执而非执行结果：不发原始回执文本，
         // 改发 receipt 短文案卡（UI 以「派发回执」标签正名）。命中来源有二：
         // spawned 登记的 bgReceiptToolCalls（主路径）；输出文本模式兜底
@@ -1628,6 +1649,16 @@ export class KimiKapAdapter implements EngineAdapter {
     // 其余（tool.result / turn.* 等）不进卡 — 噪音。
   }
 
+  /** 「Waiting up to Ns for task <id>」等待卡标题改写：后台任务 id 已登记
+   *  可读名（bgTaskNames）时换成名字，未登记保持原标题。 */
+  private rewriteBgWaitTitle(title: string): string {
+    const m = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/.exec(title);
+    if (!m) return title;
+    const name = this.bgTaskNames.get(m[1]!.replace(/[.,;:]$/, ''));
+    if (!name) return title;
+    return L(`等待后台任务：${name}`, `Waiting for background task: ${name}`);
+  }
+
   /** 进度行节流：窗口内只留最新一条，尾条到时必发；force = 立发。 */
   private pushSubagentLine(view: SubagentView, line: string, force: boolean): void {
     view.line = line.slice(0, 160);
@@ -1662,6 +1693,12 @@ export class KimiKapAdapter implements EngineAdapter {
   private onBackgroundTask(type: string, p: Json): void {
     if (type === 'background.task.started') {
       this.bgAlive += 1;
+      // 载荷 { info: TaskInfo }（kimi-code taskInfoSchema 核实）——登记
+      // taskId → description，等待卡标题据此把裸 id 换成可读名。
+      const start = (p.info ?? {}) as Json;
+      if (start.taskId != null && start.description != null) {
+        this.bgTaskNames.set(String(start.taskId), String(start.description));
+      }
       this.emitBackgroundStatus('started');
       return;
     }

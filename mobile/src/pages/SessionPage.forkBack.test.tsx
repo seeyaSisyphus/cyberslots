@@ -135,6 +135,8 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
   afterEach(() => {
     document.body.innerHTML = '';
     vi.restoreAllMocks();
+    // 草稿按会话残留会串到后续用例，测试结束清空。
+    useRemoteStore.setState({ drafts: {}, draftImages: {} });
   });
 
   it('点击「创建分支」时，成功后调用 replaceState 原位覆盖主会话，不压栈', async () => {
@@ -235,4 +237,52 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       root.unmount();
     });
   });
+
+  it('切换引擎生成新分支时，把当前输入框正文与图片草稿复制到新会话，原会话草稿保留', async () => {
+    seedSession('main-sess-1');
+    const draftImages = [
+      { mime: 'image/jpeg', dataBase64: 'ZmFrZQ==', previewUrl: 'data:image/jpeg;base64,ZmFrZQ==' },
+    ];
+    useRemoteStore.setState({
+      drafts: { 'main-sess-1': '把这段草稿带到新引擎' },
+      draftImages: { 'main-sess-1': draftImages },
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+
+    const engineMenuBtn = host.querySelector('button[aria-label^="引擎："]');
+    expect(engineMenuBtn).not.toBeNull();
+    await act(async () => {
+      (engineMenuBtn as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+
+    const kimiBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Kimi'),
+    );
+    expect(kimiBtn).toBeDefined();
+
+    await act(async () => {
+      kimiBtn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(useRemoteStore.getState().drafts['engine-sess-888']).toBe('把这段草稿带到新引擎');
+    expect(useRemoteStore.getState().draftImages['engine-sess-888']).toEqual(draftImages);
+    // 原会话草稿仍在：切回原会话还能继续编辑，不会被「搬空」。
+    expect(useRemoteStore.getState().drafts['main-sess-1']).toBe('把这段草稿带到新引擎');
+    expect(useRemoteStore.getState().draftImages['main-sess-1']).toEqual(draftImages);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
 });

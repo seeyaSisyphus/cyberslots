@@ -112,6 +112,7 @@ export interface MobileTranslations {
   locked: string;
   archiveLockedToast: string;
   archiveBusyToast: string;
+  archiveStartingToast: string;
   archiveBlockedRace: string;
   archivedTitle: string;
   collapseAll: string;
@@ -533,6 +534,18 @@ export interface MobileTranslations {
     racePillFinalize: string;
     racePillInterrupted: string;
     racePillError: string;
+    racePillUndelivered: string;
+    racePillDone: string;
+    racePillBackToHost: string;
+    raceRoleSessionBanner: string;
+    raceHomeStripRunning: string;
+    raceHomeStripAttention: string;
+    raceHomeStripInterrupted: string;
+    raceHomeStripError: string;
+    raceHomeStripEnter: string;
+    raceMenuReviewLast: string;
+    raceMenuFireNew: string;
+    raceMenuTitle: string;
     racePillMembers: string;
     racePillOpen: string;
     racePillOpenSoon: string;

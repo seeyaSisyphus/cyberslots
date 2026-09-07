@@ -163,3 +163,19 @@ describe('applyFilter · 仅看待合流（pendingMergeOnly）', () => {
     expect(out.map((s) => s.id)).toEqual(['x']);
   });
 });
+
+describe('applyFilter · 引擎启动态不归入「进行中」状态筛选', () => {
+  it('running 筛选只留 running；starting 被排除', () => {
+    const running = meta('r', { status: 'running' });
+    const starting = meta('s', { status: 'starting' });
+    const idle = meta('i', { status: 'idle' });
+    const out = applyFilter([running, starting, idle], { ...DEFAULT_FILTER, status: 'running' }, {});
+    expect(out.map((s) => s.id)).toEqual(['r']);
+  });
+
+  it('全部筛选仍显示 starting（不因引擎启动而隐藏会话）', () => {
+    const starting = meta('s', { status: 'starting' });
+    const out = applyFilter([starting], DEFAULT_FILTER, {});
+    expect(out.map((s) => s.id)).toEqual(['s']);
+  });
+});

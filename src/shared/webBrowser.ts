@@ -133,6 +133,8 @@ export interface WebViewState {
   tabs: WebTabInfo[];
   /** 当前活动 tab id（tabs 非空时必有对应项）。 */
   activeTabId: string;
+  /** tab 上限设置快照（弹出窗页签条的「+」据此禁用）。 */
+  tabLimit: number;
 }
 
 export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
@@ -154,6 +156,7 @@ export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
   devtoolsMode: 'detach',
   tabs: [],
   activeTabId: '',
+  tabLimit: 8,
 };
 
 /** 单条页面批注（点选元素 + 用户指令 + 裁剪图附件）。 */

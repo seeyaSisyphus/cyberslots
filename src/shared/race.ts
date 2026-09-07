@@ -331,6 +331,8 @@ export interface RaceGroup {
   /** 引擎回合被应用重启打断；由用户点「继续赛马」重跑当前阶段。
    *  judging 的纯等待态（等选策略/等批注定稿）不算打断，原样恢复。 */
   interrupted?: boolean;
+  /** 阶段执行失败/异常终止时记录的错误摘要；重试/恢复时清除。 */
+  error?: string;
   /** Set when the race was started mid-conversation (forked context source). */
   parentSessionId?: string;
   /** 被剔除的选手（标记式，不删数据）：退出后续回合与裁判输入；

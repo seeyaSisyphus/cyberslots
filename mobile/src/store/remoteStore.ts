@@ -448,11 +448,21 @@ export const useRemoteStore = create<RemoteStore>()(
             sessionId ? { sessionId } : undefined,
             15_000,
           );
-          // 旧桌面 mock / 异常载荷兜底：非数组一律按空处理，pill 自然隐藏。
-          set({ races: Array.isArray(result) ? (result as RemoteRaceGroup[]) : [], racesLoaded: true });
+          const list = Array.isArray(result) ? (result as RemoteRaceGroup[]) : [];
+          if (!sessionId) {
+            set({ races: list, racesLoaded: true });
+          } else {
+            const newIds = new Set(list.map((r) => r.id));
+            const prev = get().races ?? [];
+            const remaining = prev.filter((r) => {
+              const belongs = r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId);
+              return !belongs && !newIds.has(r.id);
+            });
+            set({ races: [...list, ...remaining].sort((a, b) => b.updatedAt - a.updatedAt), racesLoaded: true });
+          }
         } catch (err) {
-          // 锁屏/断连（-32000）保留上一次列表：RacePage 回前台仍能渲染，
-          // 待连接恢复后的 refreshAll / 轮询会覆盖为最新投影。
+          // 锁屏/断连（-32000）保留上一次列表：RacePage 回前台仍能渲染；
+          // 带 sessionId 的局部刷新失败时也必须保留其它会话的赛马。
           // 旧桌面确实没有 race.list（-32601）时标记已加载，避免一直转圈。
           if (err instanceof RpcError && err.code === -32601) set({ racesLoaded: true });
         }
