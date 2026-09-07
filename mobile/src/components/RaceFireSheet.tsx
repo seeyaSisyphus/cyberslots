@@ -12,7 +12,7 @@ import { ChevronRight, ImagePlus, X } from 'lucide-react';
 import { useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
-import { addImageFiles } from '../services/images';
+import { addImageFiles, triggerImagePicker } from '../services/images';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { SelectSheet, type SelectOption } from './SelectSheet';
@@ -314,7 +314,7 @@ export default function RaceFireSheet({
               <span>{t('raceFireImages')}</span>
               <button
                 type="button"
-                onClick={() => fileRef.current?.click()}
+                onClick={() => triggerImagePicker(fileRef.current)}
                 className="flex items-center gap-1 rounded-md px-2 py-0.5"
                 style={{ color: 'var(--accent)' }}
               >
