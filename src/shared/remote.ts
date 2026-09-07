@@ -709,7 +709,7 @@ export interface WorktreeMergeDispatchRequest {
   title?: string;
 }
 
-export type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
+export type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreePendingSummary, WorktreeQuickCommitResult } from './ipc';
 
 export interface PublicSettings {
   themeMode: string;

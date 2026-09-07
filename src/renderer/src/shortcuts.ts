@@ -59,7 +59,7 @@ export const focusComposer = (): void => composerHandler?.focus();
 /** 侧栏可见顺序的会话 id 序列（复用侧栏 applyFilter：排序/筛选口径一致）。 */
 const orderedSessionIds = (): string[] => {
   const s = useChatStore.getState();
-  return applyFilter(s.sessions, s.filter).map((m) => m.id);
+  return applyFilter(s.sessions, s.filter, s.worktreePending).map((m) => m.id);
 };
 
 const cycleSession = (dir: 1 | -1): void => {

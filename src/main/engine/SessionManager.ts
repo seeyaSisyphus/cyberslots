@@ -18,7 +18,7 @@ import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
@@ -3485,6 +3485,49 @@ export class SessionManager {
   async worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null> {
     const wt = this.sessions.get(sessionId)?.meta.worktree;
     return wt ? worktreeService.mergePrecheck(wt) : null;
+  }
+
+  /** 全部未归档 worktree 会话的轻量待合流汇总（侧栏/手机端「仅看待合流」筛选
+   *  数据源）。按需调用、无常驻轮询；单会话探测失败跳过不拖垮整表。 */
+  async worktreePendingSummary(): Promise<WorktreePendingSummary> {
+    const out: WorktreePendingSummary = {};
+    const targets = [...this.sessions.values()].filter((s) => s.meta.worktree && !s.meta.archived);
+    await Promise.all(
+      targets.map(async (s) => {
+        try {
+          out[s.meta.id] = await worktreeService.pendingSummary(s.meta.worktree!);
+        } catch { /* 单会话探测失败视为无数据（筛选按无待合流处理） */ }
+      }),
+    );
+    return out;
+  }
+
+  /** 程序化快速提交（合流面板/手机抽屉「立即提交」）：固定纯 git 路径，不经引擎。
+   *  闸口同其它合流写操作（忙闸）；标题强制单行非空。有真实提交时落系统公告
+   *  （消息流可见的检查点，与 finalize 公告同通道）。 */
+  async worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult> {
+    const s = this.require(req.sessionId);
+    const wt = s.meta.worktree;
+    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '提交', 'committing');
+    const title = req.title.replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!title) throw new WorktreeError('MERGE_FAILED', L('提交标题不能为空', 'commit title must not be empty'));
+    const entries = await worktreeService.quickCommit(wt, title);
+    const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
+    const committed = entries.filter((r) => r.status === 'done');
+    if (committed.length > 0) {
+      const summary = committed.map((r) => `${r.branch}@${r.hash}`).join(', ');
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(`📌 已在隔离区提交「${title}」（${summary}）。`, `📌 Committed in the isolated checkout: "${title}" (${summary}).`),
+        createdAt: Date.now(),
+      };
+      await this.appendSystemNote(s.meta.id, note);
+    }
+    log.info('worktree', 'quick commit via panel', { sessionId: s.meta.id, ok, entries: entries.map((r) => r.status).join(',') });
+    return { entries, ok };
   }
 
   /** 合流第一步：worktree 内 merge 基分支（检出丢失先按分支重建）。 */

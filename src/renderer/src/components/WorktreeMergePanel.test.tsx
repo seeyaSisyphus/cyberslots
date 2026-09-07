@@ -227,4 +227,38 @@ describe('WorktreeMergePanel', () => {
     expect(findButton(document.body as unknown as HTMLDivElement, '清理隔离区并回到主目录').disabled).toBe(true);
     expect(mockFinalize).not.toHaveBeenCalled();
   });
+
+  it('dirty 态双路径：标题默认空（立即提交禁用）→ 带入对话标题 → 立即提交走程序化 IPC 并重拉', async () => {
+    const mockQuickCommit = vi.fn(async () => ({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done' as const, hash: 'abc1234' }],
+      ok: true,
+    }));
+    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
+    // 脏仓 precheck；提交后重拉返回干净态
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]))
+      .mockResolvedValue(precheckOf([entry({ commitsAhead: 1 })]));
+
+    await mount();
+    const quickBtn = findButton(document.body as unknown as HTMLDivElement, '立即提交');
+    expect(quickBtn.disabled).toBe(true); // 空标题禁用
+
+    const input = document.body.querySelector('input')!;
+    expect(input.placeholder).toContain('提交标题');
+    // 带入对话标题
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
+    });
+    expect((document.body.querySelector('input') as HTMLInputElement).value).toBe('隔离会话');
+
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
+    });
+    expect(mockQuickCommit).toHaveBeenCalledWith({ sessionId: 's-wt', title: '隔离会话' });
+    // 成功后输入框清空 + 重拉 precheck（第二次返回干净态 → 转 merge 视图）
+    expect((document.body.querySelector('input') as HTMLInputElement | null)?.value ?? '').toBe('');
+    expect(mockPrecheck).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).toContain('合并回');
+    expect(mockSend).not.toHaveBeenCalled(); // 程序化路径不经引擎
+  });
 });

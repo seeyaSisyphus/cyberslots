@@ -7,11 +7,13 @@
  * 状态机按 precheck 数据驱动：
  *   loading → conflict（mergeInProgress）→ dirty → nothing（nothingToMerge / 全部已并入）
  *   → blocked（baseMissing/branchSwitched/checkoutMissing/baseDirtyFiles）→ merge。
- * dirty 单仓态带提交标题输入框 —— 输入类弹层禁遮罩关闭（dismissable=false）。
+ * dirty 态常显提交标题输入框（输入类弹层禁遮罩关闭 dismissable=false），双路径：
+ *   「立即提交」= worktree.quickCommit 程序化纯 git 路径（标题必填，瞬时不经引擎）；
+ *   「让 AI 提交」= mergeDispatch kind=commit（标题仅单脏仓注入，留空 AI 自拟）。
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, GitMerge, X } from 'lucide-react';
+import { Check, GitMerge, Minus, X } from 'lucide-react';
 
 import type {
   WorktreeMergeApplyResult,
@@ -19,9 +21,10 @@ import type {
   WorktreeMergePrecheck,
   WorktreeMergePrecheckEntry,
   WorktreeMergePrecheckRpcResult,
+  WorktreeQuickCommitResult,
 } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
-import { client } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { useT, t as tg } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -36,7 +39,7 @@ const FILE_LIST_CAP = 20;
 const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
 
 type TFn = ReturnType<typeof useT>;
-type Acting = 'apply' | 'finalize' | 'abort' | 'ai';
+type Acting = 'apply' | 'finalize' | 'abort' | 'ai' | 'commit';
 type View = 'loading' | 'dirty' | 'conflict' | 'blocked' | 'nothing' | 'merge' | 'success';
 
 function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Element {
@@ -103,15 +106,19 @@ export default function WorktreeMergeSheet(props: {
 }): JSX.Element {
   const { open, sessionId, busy, onClose, onChanged, onFinalized } = props;
   const t = useT();
+  /** 当前会话标题（「带入对话标题」数据源；未命名态隐藏该钮，同桌面面板口径）。 */
+  const chatTitle = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.title);
   const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
   const [lastRef, setLastRef] = useState(true);
   const [checking, setChecking] = useState(false);
   const [acting, setActing] = useState<Acting | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** 「立即提交」部分失败（ok=false）时的逐仓错误（entryKey → message），dirty 视图行内展示。 */
+  const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
   const [result, setResult] = useState<WorktreeMergeFinalizeResult | null>(null);
   const [cleanup, setCleanup] = useState(true);
   const [confirmAbort, setConfirmAbort] = useState(false);
-  /** dirty 态自定义提交标题（留空 = AI 自拟）；仅单仓脏时展示输入框。 */
+  /** dirty 态提交标题：「立即提交」必填；「让 AI 提交」仅单脏仓注入、留空 AI 自拟。 */
   const [commitTitle, setCommitTitle] = useState('');
   // 在途 precheck 归属的抽屉实例：关闭/换会话后迟到的响应直接丢弃。
   const reqToken = useRef(0);
@@ -144,6 +151,7 @@ export default function WorktreeMergeSheet(props: {
     setConfirmAbort(false);
     setCleanup(true);
     setCommitTitle('');
+    setEntryErrors({});
     void refresh(sessionId);
   }, [open, sessionId, refresh]);
 
@@ -163,6 +171,37 @@ export default function WorktreeMergeSheet(props: {
       await client.call('worktree.mergeDispatch', { sessionId, kind, title: title || undefined });
       onChanged();
       onClose();
+    } catch (err) {
+      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+    } finally {
+      setActing(null);
+    }
+  };
+
+  /** 「立即提交」：主进程纯 git 路径瞬时提交（不经引擎），多仓共用同一标题；
+   *  ok=false 逐仓行内错误，不清输入框；有真实提交时主进程落系统公告 → 重拉消息。 */
+  const doQuickCommit = async (): Promise<void> => {
+    if (acting || busy) return;
+    const title = commitTitle.trim();
+    if (!title) return;
+    haptics.impact('light');
+    setActing('commit');
+    setError(null);
+    setEntryErrors({});
+    try {
+      const r = await client.call('worktree.quickCommit', { sessionId, title }) as WorktreeQuickCommitResult;
+      if (r.entries.some((e) => e.status === 'done')) {
+        useRemoteStore.getState().invalidateMessages(sessionId);
+      }
+      if (r.ok) {
+        setCommitTitle('');
+      } else {
+        const errs: Record<string, string> = {};
+        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
+        setEntryErrors(errs);
+      }
+      // 成败都重拉 precheck（部分成功同样改变脏态），视图随数据自然流转。
+      onChanged();
     } catch (err) {
       setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
@@ -243,6 +282,9 @@ export default function WorktreeMergeSheet(props: {
   const unresolved = entries.filter((e) => e.mergeInProgress).flatMap((e) => e.unresolvedFiles);
   const dirtyEntries = entries.filter((e) => e.dirtyFiles.length > 0);
   const mergeEntries = entries.filter((e) => e.commitsAhead > 0 && !e.alreadyMerged);
+  // nothing 态二分：alreadyMerged = 外部真的合并过（绿「已并入基线」）；
+  // 从未产生提交 = 「无新增提交」中性徽标（不暗示发生过并入）。
+  const anyMerged = entries.some((e) => e.alreadyMerged);
 
   const view: View = result
     ? 'success'
@@ -260,7 +302,9 @@ export default function WorktreeMergeSheet(props: {
 
   const disabled = acting !== null || checking || busy;
   /** 输入类弹层（标题输入框展示中）禁遮罩点击关闭。 */
-  const showTitleInput = view === 'dirty' && dirtyEntries.length === 1;
+  const showTitleInput = view === 'dirty';
+  /** 「带入对话标题」：会话未命名（新会话/New chat）时隐藏，同桌面面板口径。 */
+  const canUseChatTitle = !!chatTitle && chatTitle !== '新会话' && chatTitle !== 'New chat';
 
   const primaryBtn =
     'flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50';
@@ -364,27 +408,56 @@ export default function WorktreeMergeSheet(props: {
                     </div>
                   )}
                   <FileList files={e.dirtyFiles} />
+                  {entryErrors[entryKey(e)] && (
+                    <div className="mt-1 break-all text-[11.5px] leading-4" style={{ color: 'var(--err)' }}>
+                      {entryErrors[entryKey(e)]}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
-            {showTitleInput && (
+            {/* 提交标题常显 + 「带入对话标题」一键填入（未命名会话隐藏） */}
+            <div className="mt-3 flex items-center gap-1.5">
               <input
                 value={commitTitle}
                 onChange={(e) => setCommitTitle(e.target.value)}
                 placeholder={t('worktreeMergeCommitTitlePh')}
-                className="mt-3 w-full rounded-xl px-3 py-2 text-[13px] outline-none placeholder:text-ink-faint"
+                className="min-w-0 flex-1 rounded-xl px-3 py-2 text-[13px] outline-none placeholder:text-ink-faint"
                 style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
               />
-            )}
-            <div className="mt-4">
+              {canUseChatTitle && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    setCommitTitle(chatTitle!);
+                  }}
+                  className="shrink-0 self-stretch rounded-full px-2.5 text-[11.5px] font-medium transition active:scale-95 active:bg-bg-hover"
+                  style={{ color: 'var(--ink-soft)' }}
+                >
+                  {t('worktreeMergeTitleFromChat')}
+                </button>
+              )}
+            </div>
+            <div className="mt-4 space-y-2">
+              <button
+                type="button"
+                disabled={disabled || !commitTitle.trim()}
+                onClick={() => void doQuickCommit()}
+                className={primaryBtn}
+                style={{ background: 'var(--accent)' }}
+              >
+                {acting === 'commit' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                {t('worktreeMergeQuickCommit')}
+              </button>
               <button
                 type="button"
                 disabled={disabled}
                 onClick={() => void doDispatch('commit', dirtyEntries.length === 1 ? commitTitle.trim() : '')}
-                className={primaryBtn}
-                style={{ background: 'var(--accent)' }}
+                className={ghostBtn}
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
               >
-                {acting === 'ai' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                {acting === 'ai' && <BrandSpinner size={13} color="var(--ink-soft)" />}
                 {t('worktreeMergeAiCommit')}
               </button>
             </div>
@@ -476,13 +549,17 @@ export default function WorktreeMergeSheet(props: {
           <div>
             <span
               className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
-              style={{ background: 'color-mix(in srgb, var(--ok) 12%, transparent)', color: 'var(--ok)' }}
+              style={
+                anyMerged
+                  ? { background: 'color-mix(in srgb, var(--ok) 12%, transparent)', color: 'var(--ok)' }
+                  : { background: 'var(--bg-active)', color: 'var(--ink-faint)' }
+              }
             >
-              <Check size={11} />
-              {t('worktreeMergeAlreadyMerged')}
+              {anyMerged ? <Check size={11} /> : <Minus size={11} />}
+              {anyMerged ? t('worktreeMergeAlreadyMerged') : t('worktreeMergeNoCommits')}
             </span>
             <p className="mt-2 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-              {t('worktreeMergeNothing')}
+              {anyMerged ? t('worktreeMergeNothing') : t('worktreeMergeNothingEmpty')}
             </p>
             {!lastRef && (
               <p className="mt-2 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>

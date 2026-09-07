@@ -218,6 +218,28 @@ export interface WorktreeMergeDispatchRequest {
   title?: string;
 }
 
+/** worktree.quickCommit 逐条目结果（抽屉「立即提交」程序化路径，主进程纯 git 不经引擎，
+ *  桌面 src/shared/ipc.ts 同构拷贝）。 */
+export interface WorktreeQuickCommitEntry {
+  sourceRepo: string;
+  branch: string;
+  /** done = 已提交（hash 为短哈希）；noop = 本条目无脏改动；
+   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
+  status: 'done' | 'noop' | 'error';
+  hash?: string;
+  error?: string;
+}
+
+export interface WorktreeQuickCommitResult {
+  entries: WorktreeQuickCommitEntry[];
+  ok: boolean;
+}
+
+/** worktree.pendingSummary 响应 — 首页「仅看待合流」筛选数据源（桌面 remote.ts 同构精简拷贝）：
+ *  key = sessionId（仅手机可见、未归档的 worktree 会话）；某会话缺席 = 无数据（视为无待合流）。
+ *  ahead = 隔离区分叉点起尚未被基线包含的提交计数合计；merging = 有进行中的合并。 */
+export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean }>;
+
 /** session.create 响应：桌面直接回传新会话投影，手机端插入本地列表即可
  *  立即跳转渲染，不必再等 session.list 刷新往返。旧桌面可能缺 session 字段，
  *  消费端需回退到 refreshSessions。 */

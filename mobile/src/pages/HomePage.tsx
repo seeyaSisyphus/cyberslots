@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CircleHelp, Pin, RefreshCw, X } from 'lucide-react';
 
-import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult } from '../rpc/protocol';
+import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
@@ -330,6 +330,13 @@ export default function HomePage(): JSX.Element {
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [sortKey, setSortKey] = useState<SessionSortKey>(readStoredSort);
   const [sortOpen, setSortOpen] = useState(false);
+  // 「仅看待合流」开关：会话级临时筛选，不持久化（每次进首页默认关）。
+  // pendingMerge = 桌面 worktree.pendingSummary 快照；null = 尚未拉取/旧桌面不可用，
+  // 开关开启时按「无待合流」过滤。
+  const [pendingOnly, setPendingOnly] = useState(false);
+  const [pendingMerge, setPendingMerge] = useState<WorktreePendingSummary | null>(null);
+  /** pendingSummary 在途去重（开关翻转/抽屉重开连发时防重入）。 */
+  const pendingInflightRef = useRef(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
   useEffect(() => {
     writeStoredSort(sortKey);
@@ -340,6 +347,24 @@ export default function HomePage(): JSX.Element {
   useEffect(() => {
     writeStoredCollapsed(collapsedGroups);
   }, [collapsedGroups]);
+
+  /** 拉取待合流摘要：失败/旧桌面无此方法（-32601）一律静默，保留旧数据不打扰用户。 */
+  const fetchPendingMerge = useCallback((): void => {
+    if (pendingInflightRef.current) return;
+    pendingInflightRef.current = true;
+    void client
+      .call<WorktreePendingSummary>('worktree.pendingSummary', {})
+      .then((r) => setPendingMerge(r ?? {}))
+      .catch(() => undefined)
+      .finally(() => {
+        pendingInflightRef.current = false;
+      });
+  }, []);
+  // 拉取时机：①开关由关转开立即拉（开关在抽屉内，此刻抽屉必开）；
+  // ②开关开启状态下重开筛选抽屉时重拉保新鲜（覆盖桌面侧外部提交场景）。
+  useEffect(() => {
+    if (pendingOnly && sortOpen) fetchPendingMerge();
+  }, [pendingOnly, sortOpen, fetchPendingMerge]);
 
   const toggleGroup = (key: string): void => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   const [collapsedBranches, setCollapsedBranches] = useState<ReadonlySet<string>>(new Set());
@@ -614,13 +639,24 @@ export default function HomePage(): JSX.Element {
   }, [refreshRaces]);
 
   const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching), [sessions, sortKey, dispatching]);
-  const filtered = visible;
+  // 「仅看待合流」：只留有待合流（merging 或 ahead>0）的 worktree 会话；
+  // 快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
+  const filtered = useMemo(
+    () =>
+      pendingOnly
+        ? visible.filter((s) => {
+            const p = s.worktreeBranch ? pendingMerge?.[s.id] : undefined;
+            return !!p && (p.merging || p.ahead > 0);
+          })
+        : visible,
+    [visible, pendingOnly, pendingMerge],
+  );
   // 置顶对话独立成首页顶部区块，不参与项目/聊天分组。
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
   const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, sortKey) : []), [regularSessions, groupByProject, sortKey]);
-    // 非默认排序或切到平铺视为“筛选已生效”，筛选图标高亮。
-    const filterActive = sortKey !== 'updatedAt' || !groupByProject;
+    // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
+    const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
 
 
   const [manualRefreshing, setManualRefreshing] = useState(false);
@@ -977,6 +1013,20 @@ export default function HomePage(): JSX.Element {
             平铺
           </button>
         </div>
+        <div className="mb-1 mt-3 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+          {t('filterMerge')}
+        </div>
+        {/* 「仅看待合流」开关行：整行可点，勾选态与上方排序列表项同构（accent-soft 底 + accent 字 + 右侧对勾）。 */}
+        <button
+          type="button"
+          onClick={() => setPendingOnly((v) => !v)}
+          aria-pressed={pendingOnly}
+          className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
+          style={{ background: pendingOnly ? 'var(--accent-soft)' : 'transparent', color: pendingOnly ? 'var(--accent)' : 'var(--ink)' }}
+        >
+          <span className="min-w-0 flex-1">{t('pendingMergeOnly')}</span>
+          {pendingOnly && <Ic name="check" size={14} />}
+        </button>
         <div className="mt-2 text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
           分组视图下，项目组按组内最新会话顺排；平铺视图按当前排序直接排列。
         </div>

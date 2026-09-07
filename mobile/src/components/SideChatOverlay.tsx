@@ -1059,36 +1059,6 @@ export default function SideChatOverlay({
       {/* 迷你 composer（无斜线/排队）：与 SessionPage 输入区同构 ——
           一张圆角卡片，无边框输入框 + 底部控件行融为一体；图片附件条同 SessionPage。 */}
       <div className="shrink-0 px-3.5 pb-3 pt-1">
-        {images.length > 0 && (
-          <div className="view-enter mb-1 flex gap-1.5 overflow-x-auto py-1 no-scrollbar">
-            {images.map((im) => (
-              <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
-                <img
-                  src={im.previewUrl}
-                  alt=""
-                  onClick={() => setPreviewImage(im.previewUrl)}
-                  className="h-14 w-14 cursor-zoom-in rounded-lg object-cover active:opacity-70"
-                  style={{ border: '1px solid var(--line)' }}
-                />
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (im.previewUrl.startsWith('blob:')) {
-                      try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
-                    }
-                    setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
-                  }}
-                  className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
-                  style={{ background: 'var(--err)' }}
-                  aria-label="移除图片"
-                >
-                  <X size={10} strokeWidth={2.5} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
         <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
         {/* 实时语音输入灵动微抽屉（Sidechat 迷你 composer 同款） */}
         <VoiceInputOverlay
@@ -1124,6 +1094,35 @@ export default function SideChatOverlay({
           className="rounded-2xl shadow-sm transition"
           style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
         >
+          {images.length > 0 && (
+            <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
+              {images.map((im) => (
+                <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
+                  <img
+                    src={im.previewUrl}
+                    alt=""
+                    onClick={() => setPreviewImage(im.previewUrl)}
+                    className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
+                    style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
+                  />
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (im.previewUrl.startsWith('blob:')) {
+                        try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
+                      }
+                      setImages((list) => list.filter((x) => x.previewUrl !== im.previewUrl));
+                    }}
+                    className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white shadow-sm backdrop-blur-md transition active:scale-90"
+                    aria-label="移除图片"
+                  >
+                    <X size={9} strokeWidth={2.5} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
           <textarea
             ref={inputRef}
             value={input}
@@ -1150,7 +1149,7 @@ export default function SideChatOverlay({
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={t('sidechatPlaceholder')}
-            className="no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 py-1.5 text-[13px] leading-[20px] outline-none"
+            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 ${images.length > 0 ? 'pt-1.5 pb-1.5' : 'py-1.5'} text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：图片/模型/思考深度靠左，发送/停止钮靠右 */}
