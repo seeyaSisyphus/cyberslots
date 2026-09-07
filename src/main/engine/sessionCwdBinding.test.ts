@@ -1,0 +1,38 @@
+/**
+ * sessionCwdBinding 纯函数测试 —— cwd 绑死引擎（dsh/omp）的 resume 跳过判定：
+ * 锚点（engineSessionCwd）与当前 cwd 失配才跳过；同 cwd / 无锚点（旧数据不证否）
+ * / 非绑死引擎 / 无恢复目标 一律维持原 resume 尝试。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
+
+describe('sessionCwdBinding.cwdBoundResumeBlocked', () => {
+  it('dsh/omp/opencode 锚点与 cwd 失配 → 跳过 resume', () => {
+    expect(cwdBoundResumeBlocked({ engine: 'dsh', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
+    expect(cwdBoundResumeBlocked({ engine: 'omp', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
+    expect(cwdBoundResumeBlocked({ engine: 'opencode', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(true);
+  });
+
+  it('锚点与 cwd 一致（正常重启续接）→ 不跳过', () => {
+    expect(cwdBoundResumeBlocked({ engine: 'dsh', cwd: 'D:\\src', engineSessionCwd: 'D:\\src' }, 'eid-1')).toBe(false);
+    // 大小写/尾斜杠差异按 isSameWorkspacePath 归一
+    expect(cwdBoundResumeBlocked({ engine: 'omp', cwd: 'D:\\src\\', engineSessionCwd: 'd:\\src' }, 'eid-1')).toBe(false);
+  });
+
+  it('无锚点（旧数据/从未建链成功）不证否 → 不跳过', () => {
+    expect(cwdBoundResumeBlocked({ engine: 'dsh', cwd: 'D:\\src' }, 'eid-1')).toBe(false);
+  });
+
+  it('无恢复目标 → 不跳过', () => {
+    expect(cwdBoundResumeBlocked({ engine: 'dsh', cwd: 'D:\\src', engineSessionCwd: 'C:\\wt' }, undefined)).toBe(false);
+  });
+
+  it('非 cwd 绑死引擎失配也不跳过（codex/kimi/claude 全局 id 恢复，实证不受影响）', () => {
+    for (const engine of ['codex', 'kimi', 'claude'] as const) {
+      expect(cwdBoundResumeBlocked({ engine, cwd: 'D:\\src', engineSessionCwd: 'C:\\wt\\task-1' }, 'eid-1')).toBe(false);
+    }
+    expect(CWD_BOUND_SESSION_ENGINES.has('codex')).toBe(false);
+  });
+});
