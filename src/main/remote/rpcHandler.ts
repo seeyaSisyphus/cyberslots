@@ -803,7 +803,9 @@ export class RpcHandler {
       const effort = typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort.trim().slice(0, 64) : fallback?.effort;
       return { engine, modelId, effort };
     };
-    const includeC = params.racerC === undefined ? defaults.enableRacerC : params.racerC === true;
+    const includeC =
+      params.racerC === true ||
+      (params.racerC === undefined && ('racerC' in rawRoles ? true : defaults.enableRacerC));
     const cfg: RaceCreateRequest['roles'] = {
       racerA: role('racerA', defaults.roles.racerA),
       racerB: role('racerB', defaults.roles.racerB),

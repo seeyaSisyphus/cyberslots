@@ -238,6 +238,8 @@ export class RemoteService {
       ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
       ...(deps.race ? { race: deps.race } : {}),
       ...(deps.terminal ? { terminal: deps.terminal } : {}),
+      ...(deps.opencodeHost ? { opencodeHost: deps.opencodeHost } : {}),
+      ...(deps.dshCatalog ? { dshCatalog: deps.dshCatalog } : {}),
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
     // remote: 前缀过滤后攒批推手机；dispose 时摘除。

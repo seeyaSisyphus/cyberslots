@@ -56,6 +56,7 @@ export interface RaceFireInput {
   parentSessionId: string;
   prompt: string;
   roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
+  racerC?: boolean;
   preJudgeMode?: RemoteRacePreJudgeMode;
   designateStrategy?: string;
   designateComment?: string;
@@ -462,6 +463,7 @@ export const useRemoteStore = create<RemoteStore>()(
             parentSessionId: input.parentSessionId,
             prompt: input.prompt,
             roles: input.roles,
+            racerC: input.racerC,
             preJudgeMode: input.preJudgeMode,
             designateStrategy: input.designateStrategy,
             designateComment: input.designateComment,
