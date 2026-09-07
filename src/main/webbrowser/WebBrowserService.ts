@@ -114,8 +114,9 @@ interface WebGroup {
   viewportPreset: WebViewportPreset;
   /** 调试抽屉开关心愿（切 tab 时把 debugWatch 迁移到新活动 tab） */
   debugWatchWanted: boolean;
-  /** V1b 弹出态：活动 tab 的 view 迁挂在 popup BrowserWindow 上（dock bounds 同步暂停）。
-   *  多 tab × popup 语义 V1.5 不碰（§4）：popup 只承载弹出时的活动 tab。 */
+  /** 弹出态：活动 tab 的 view 迁挂在 popup BrowserWindow 上（dock bounds 同步暂停）。
+   *  多 tab × popup：popup 自绘页签条承载组内全部 tab，切/关/新建均走同一套
+   *  activateTab / tabClose / newTab 路径（挂载目标由本标志决定）。 */
   popped: boolean;
   popup: BrowserWindow | null;
   /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
@@ -128,8 +129,13 @@ const OFF = { x: 0, y: 0, width: 0, height: 0 };
 const STREAM_BODY_MAX = 2 * 1024 * 1024;
 /** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
 const DEBUGGER_BOUND = new WeakSet<Electron.Debugger>();
-/** 弹出窗自绘工具条（chrome bar）高度（DIP）：view 铺在工具条以下区域。 */
+/** 弹出窗自绘工具条（chrome bar）高度（DIP）：view 铺在 chrome 以下区域。 */
 const POPUP_CHROME_H = 36;
+/** 弹出窗页签条高度（DIP）：位于工具条下方，避开 titleBarOverlay 窗口控制钮区。 */
+const POPUP_TABSTRIP_H = 32;
+/** chrome 总高 = 工具条 + 页签条：popup 内 view 铺在这条线以下。
+ *  titleBarOverlay 仍只按 POPUP_CHROME_H —— 原生窗口控制钮区停在顶部 36px。 */
+const POPUP_CHROME_TOTAL_H = POPUP_CHROME_H + POPUP_TABSTRIP_H;
 
 /** Page.getFrameTree 平铺用 frame 节点。 */
 interface LayerFrameNode { id: string; parentId?: string; url?: string; children?: LayerFrameNode[] }
@@ -294,10 +300,11 @@ export class WebBrowserService {
       popped: g.popped,
       ownership: tab.ownership,
       annotateSupported: /^https?:/.test(tab.url) && !tab.dead && !tab.frozen,
+      tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, owner: t.owner, sessionId: t.sessionId })),
+      activeTabId: g.activeTabId,
+      tabLimit: this.cfg().tabLimit || 8,
       devtoolsOpen: tab.devtoolsOpen,
       devtoolsMode: this.cfg().devtoolsMode,
-        tabs: g.tabs.map((t) => ({ id: t.id, title: t.title, url: t.url, frozen: t.frozen, owner: t.owner, sessionId: t.sessionId })),
-      activeTabId: g.activeTabId,
     };
   }
 
@@ -993,13 +1000,13 @@ export class WebBrowserService {
     }
   }
 
-  /** popup 内 view 铺满工具条以下区域（顶部 36px 留给自绘 chrome 条）。 */
+  /** popup 内 view 铺满 chrome 以下区域（顶部 36px 工具条 + 32px 页签条留给自绘 chrome）。 */
   private fitPopup(g: WebGroup): void {
     const popup = g.popup;
     const view = this.activeTab(g)?.view;
     if (!popup || popup.isDestroyed() || !view) return;
     const b = popup.getContentBounds();
-    view.setBounds({ x: 0, y: POPUP_CHROME_H, width: b.width, height: Math.max(0, b.height - POPUP_CHROME_H) });
+    view.setBounds({ x: 0, y: POPUP_CHROME_TOTAL_H, width: b.width, height: Math.max(0, b.height - POPUP_CHROME_TOTAL_H) });
   }
 
   private popOut(g: WebGroup, title?: string): void {
