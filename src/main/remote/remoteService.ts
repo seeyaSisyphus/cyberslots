@@ -816,6 +816,16 @@ export class RemoteService {
           this.pushRuntime(meta);
         }
         break;
+      case 'goal.update':
+        if (meta) {
+          // 引擎原生 Goal 状态投影（手机 GoalStatusPill 数据源）：complete / null
+          // 一律清成 null（桌面 chatStore 同语义：完成即收状态条）；投递在途期的
+          // 冷启动 null 冲残留已被 SessionManager 上游抑制，不会到达这里。
+          const c = this.runtimeFor(meta);
+          c.goal = ev.goal && ev.goal.status !== 'complete' ? { ...ev.goal } : null;
+          this.pushRuntime(meta);
+        }
+        break;
       case 'session.meta': {
         if (!meta) break;
         const engineChanged = typeof ev.patch.engine === 'string';
@@ -993,6 +1003,8 @@ export class RemoteService {
       kimiChannel: c.kimiChannel ?? meta.kimiChannel,
       // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存；首个事件前缺省。
       usage: c.usage,
+      // 引擎原生 Goal 状态：goal.update 喂的缓存（无快照源）；null = 无活跃 goal。
+      goal: c.goal ?? null,
     };
   }
 
@@ -1421,6 +1433,7 @@ function toSummary(m: SessionMeta): SessionSummary {
     pinned: m.pinned,
     locked: m.locked,
     updatedAt: m.updatedAt,
+    archivedAt: m.archivedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
   };

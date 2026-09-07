@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
 import type { RemoteMessage } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
@@ -10,8 +10,9 @@ import { PromptActionMenu } from './PromptActionMenu';
 import { RowIconSlot, ThinkingBlock } from './TurnParts';
 import { useLongPress } from '../hooks/useLongPress';
 import { useT } from '../i18n';
-import { MdFenceScope } from './mdFence';
+import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
+import { sanitizeGoalSystemMessage } from '../services/goal';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -71,7 +72,7 @@ export function MessageBubble({
       }
       return (
         <>
-          <Md text={msg.text} onImage={setZoom} />
+          <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} />
           <Lightbox src={zoom} onClose={() => setZoom(null)} />
         </>
       );
@@ -102,7 +103,7 @@ export function MessageBubble({
     case 'system':
       return (
         <div className="text-center text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-          — {msg.text} —
+          — {sanitizeGoalSystemMessage(msg.text)} —
         </div>
       );
     default:
@@ -161,7 +162,7 @@ function PlanDocCard({
 
       {/* 正文 Markdown */}
       <div className="p-3.5">
-        <Md text={msg.text} onImage={onImage} />
+          <Md text={msg.text} onImage={onImage} streaming={msg.streaming} />
       </div>
 
       {/* 卡片底部操作：按此计划实施 */}
@@ -286,7 +287,7 @@ function UserMessageBubble({
           </div>
           {overflowing && !textExpanded && (
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-10 rounded-b-[22px]"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-12"
               style={{ background: 'linear-gradient(to top, var(--accent-soft), transparent)' }}
             />
           )}
@@ -424,28 +425,31 @@ function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
 }
 
 
-function Md({ text, onImage }: { text: string; onImage: (src: string) => void }): JSX.Element {
+function Md({ text, onImage, streaming = false }: { text: string; onImage: (src: string) => void; streaming?: boolean }): JSX.Element {
   return (
-    <MdFenceScope text={text}>
-      <div className="md-body">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          components={{
+    <MdStreamingContext.Provider value={streaming}>
+      <MdFenceScope text={text}>
+        <div className="md-body">
+          <ReactMarkdown
+            remarkPlugins={defaultRemarkPlugins}
+            rehypePlugins={defaultRehypePlugins}
+            components={{
               pre: StableMdPre,
-            a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-            img: (props) => (
-              <img
-                {...props}
-                onClick={() => typeof props.src === 'string' && onImage(props.src)}
-                className="max-w-full cursor-zoom-in rounded-xl"
-                style={{ maxHeight: 320, objectFit: 'contain' }}
-              />
-            ),
-          }}
-        >
-          {text}
-        </ReactMarkdown>
-      </div>
-    </MdFenceScope>
+              a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+              img: (props) => (
+                <img
+                  {...props}
+                  onClick={() => typeof props.src === 'string' && onImage(props.src)}
+                  className="max-w-full cursor-zoom-in rounded-xl"
+                  style={{ maxHeight: 320, objectFit: 'contain' }}
+                />
+              ),
+            }}
+          >
+            {text}
+          </ReactMarkdown>
+        </div>
+      </MdFenceScope>
+    </MdStreamingContext.Provider>
   );
 }

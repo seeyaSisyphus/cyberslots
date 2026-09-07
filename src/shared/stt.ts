@@ -28,6 +28,7 @@ export interface PublicTencentASRCredentials {
   hasSecretKey: boolean;
   appId?: string;
   engineModelType?: string;
+  hotwordId?: string;
 }
 
 /** STT 完整持久化配置。 */

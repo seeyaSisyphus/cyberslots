@@ -1,3 +1,4 @@
+@import 'katex/dist/katex.min.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -154,12 +155,14 @@ body {
   font-size: 14px;
 }
 
-/* 原生输入框占位符统一用 ink-soft：浏览器默认 gray-400 与旧 ink-faint
-   在 12–13px 小字号下对比不足、笔画显虚；ink-soft 仍与正文 ink 分层，
-   但可读性明显更实。 */
+/* 输入框占位符统一用 ink-faint：暗色模式下 ink-soft（#bcb8af）与正文 ink（#cecdc3）
+   对比度差距不足 8%，视觉极其容易被误认为已填入真实文本；
+   统一降级至 ink-faint，明暗两端对比度均稳定在 5.2–5.5:1（远超 WCAG AA 4.5:1），
+   既确保小字号下笔画清晰，又呈现明确的占位态层级。 */
 input::placeholder,
-textarea::placeholder {
-  color: var(--ink-soft);
+textarea::placeholder,
+.placeholder\:text-ink-soft::placeholder {
+  color: var(--ink-faint);
 }
 
 /* 原生控件跟随主题明暗 —— color-scheme 告知 Chromium 按当前模式渲染
@@ -391,9 +394,8 @@ input[type='number']::-webkit-inner-spin-button {
 .oc-chip-input[data-empty='true']::before {
   content: attr(data-placeholder);
   position: absolute;
-  /* 占位符用 ink-soft 而非 ink-faint：主输入框 15px 尚可，但 12–13px
-     小字号下 faint 对比不足、视觉发虚（与原生 ::placeholder 同步收口）。 */
-  color: var(--ink-soft);
+  /* 占位符统一步调采用 ink-faint，与原生 ::placeholder 同步保持柔和分层 */
+  color: var(--ink-faint);
   pointer-events: none;
 }
 
@@ -569,6 +571,10 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 10px 12px;
 }
 
+.md-code-block.can-collapse pre {
+  border-radius: 0;
+}
+
 /* Markdown mermaid 图表块（MdMermaid）— 与 .md-code-block 同构容器内渲染 SVG；
    svg 等比缩放防溢出，横向超宽时滚动。 */
 .md-mermaid {
@@ -649,10 +655,32 @@ input[type='number']::-webkit-inner-spin-button {
   margin: 0.5em 0;
 }
 
+/* Markdown 表格：
+   ① display:block + width:max-content + max-width:100% + overflow-x:auto
+      彻底解决表格内容过宽（如多列长文本、深层长路径）撑破消息内容区
+      max-w-3xl（768px）宽度限制向右溢出截断的问题；紧凑表格自适应宽度，
+      超宽表格被严格锁定在 100% 内平滑横向滚动；
+   ② table .file-chip 封顶 18rem：防止长路径胶囊（如 70+ 字符文档路径）
+      在 auto-layout 表格计算中凭单行 500px+ 霸占整个列宽导致邻列被严重挤压；
+   ③ th 浅底色与字重提亮、表头防碎折行，增强层级识别。 */
 .md-body table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
   border-collapse: collapse;
   margin: 0.6em 0;
   font-size: 0.92em;
+}
+
+.md-body table .file-chip {
+  max-width: 18rem;
+}
+
+.md-body th {
+  background: var(--bg-panel);
+  font-weight: 600;
+  white-space: nowrap;
 }
 
 .md-body th,
@@ -665,6 +693,46 @@ input[type='number']::-webkit-inner-spin-button {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+/* ============ KaTeX 数学公式渲染 ============ */
+.md-body .katex {
+  font-size: 1.05em;
+  text-rendering: auto;
+  line-height: normal;
+}
+
+.md-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35em 0;
+  margin: 0.6em 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar {
+  height: 4px;
+}
+
+.md-body .katex-display::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 9999px;
+}
+
+.md-body .katex-display::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink) 25%, transparent);
+}
+
+.md-body .katex-display > .katex {
+  display: inline-block;
+  white-space: nowrap;
+  text-align: initial;
 }
 
 /* ============ activity shimmer ============
@@ -1363,7 +1431,7 @@ input[type='number']::-webkit-inner-spin-button {
 .effort-thumb {
   background: #ffffff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
-  transition: box-shadow 180ms ease, transform 180ms ease;
+  transition: left 200ms cubic-bezier(0, 0, 0.2, 1), box-shadow 180ms ease, transform 180ms ease;
 }
 
 .effort-thumb:hover {

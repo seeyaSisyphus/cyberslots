@@ -9,6 +9,7 @@ import { create } from 'zustand';
 import { useRaceStore } from './raceStore';
 
 import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
+import { cleanGoalObjective } from '@shared/goal';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -42,7 +43,7 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability } from '@shared/ipc';
+import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -74,9 +75,12 @@ export interface SidebarFilter {
   sort: 'updated' | 'created';
   status: 'all' | 'running' | 'done' | 'awaiting' | 'error';
   unreadOnly: boolean;
+  /** 仅看待合流：只留有待合流提交/冲突解决中的 worktree 隔离会话
+   *  （数据源 worktreePending 汇总表，开启时才拉取，见 refreshWorktreePending）。 */
+  pendingMergeOnly: boolean;
 }
 
-export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false };
+export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', unreadOnly: false, pendingMergeOnly: false };
 
 // 排队消息类型已上移到 @shared/types（preload/main IPC 共用），此处 re-export 保持旧 import 兼容。
 export type { QueuedMessage };
@@ -130,6 +134,9 @@ interface ChatState {
   /** 正在创建的会话引擎 — 落地页据此显示「正在启动 X」。creating 是全局标记，
    *  创建也可能来自侧栏 EnginePick，不能读落地页本地的引擎选择（曾因此选 codex 显示 kimi）。 */
   creatingEngine: EngineId | null;
+  /** worktree 隔离创建在途（仅展示用）：落地页据此显示「正在准备隔离工作区…」，
+   *  创建结束（成败）即清。 */
+  creatingWorktree: boolean;
   /** 「切换引擎继续聊」在途目标（forkToEngine 单飞锁）。切换需要回放/转写历史，
    *  可能耗时数秒；EngineBadge 据此显示进行中并挡住重复点击，避免每次点击都
    *  创建一个新引擎分支。与 creating 区分：侧栏建会话等操作也会置 creating。 */
@@ -150,6 +157,12 @@ interface ChatState {
   /** fork / 切引擎产生新分支时「定时任务迁不迁移」确认框（null=不显示；
    *  from=源对话，to=新分支对话，count=源对话绑定任务数）。 */
   cronMigrate: { from: string; to: string; count: number } | null;
+  /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
+   *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
+  worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck } | null;
+  /** worktree 合流面板（非空即显示）：按 sessionId 打开，打开即 mergePrecheck
+   *  拉取实时状态 —— git 是唯一状态机，面板不持有自己的持久状态。 */
+  worktreeMergeSessionId: string | null;
   /** 「已归档会话」查看入口（模态）。 */
   archivedOpen: boolean;
   /** 用量统计视图（全屏覆盖层）。 */
@@ -166,6 +179,12 @@ interface ChatState {
   lastActivity: Record<string, string>;
   cronTasks: CronTask[];
   filter: SidebarFilter;
+  /** 待合流汇总表（sessionId → ahead/merging）：filter.pendingMergeOnly 开启时
+   *  由 refreshWorktreePending 拉取；关闭时不拉取保持零成本。 */
+  worktreePending: WorktreePendingSummary;
+  /** worktree 脏状态变化 nonce：程序化快速提交（quickCommit）后递增，
+   *  对话内合流条（MergeBar）据此重拉 precheck（无回合事件可挂）。 */
+  worktreeDirtyNonce: number;
   /** Engine-native goal per session (codex thread/goal; pushed via goal.update). */
   goals: Record<string, GoalInfo | undefined>;
   /** Per-session reasoning-effort override (codex only). */
@@ -499,7 +518,22 @@ interface ChatState {
   lockSession(id: string, locked: boolean): Promise<void>;
   /** 归档/还原：仅影响侧栏展示，数据与引擎会话全保留（区别于删除）。 */
   archiveSession(id: string, archived: boolean): Promise<void>;
-  deleteSession(id: string): Promise<void>;
+  /** worktreeForce：worktree 会话删除确认框已确认丢弃未提交改动后的重试。 */
+  deleteSession(id: string, opts?: { worktreeForce?: boolean }): Promise<void>;
+  /** 删除会话入口（worktree 感知）：worktree 会话先 precheck —— 脏/分支有提交
+   *  弹确认框，全干净或 precheck 不可用（竞态/失败）走普通删除流。 */
+  requestDeleteSession(id: string): Promise<void>;
+  /** worktree 删除确认框动作：dirty → 带 worktreeForce 重试；仅保留分支提示 → 普通删除。 */
+  confirmWorktreeDelete(): Promise<void>;
+  closeWorktreeDeleteConfirm(): void;
+  /** worktree 合流面板开关（chip / 侧栏行 / 删除确认框链接共用入口）。 */
+  openWorktreeMerge(sessionId: string): void;
+  closeWorktreeMerge(): void;
+  /** 拉取待合流汇总表（自 gate：filter.pendingMergeOnly 关闭时直接 return，
+   *  各触发点可无条件调用）。 */
+  refreshWorktreePending(): Promise<void>;
+  /** 程序化快速提交后递增 nonce（MergeBar 重拉 precheck 用）。 */
+  bumpWorktreeDirty(): void;
   loadCron(): Promise<void>;
   saveCron(task: CronTask): Promise<void>;
   deleteCron(id: string): Promise<void>;
@@ -1067,6 +1101,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   activeSessionId: null,
   creating: false,
   creatingEngine: null,
+  creatingWorktree: false,
   engineSwitch: null,
   settings: null,
   settingsOpen: false,
@@ -1077,6 +1112,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronListSessionId: null,
   cronEditTask: null,
   cronMigrate: null,
+  worktreeDeleteConfirm: null,
+  worktreeMergeSessionId: null,
   archivedOpen: false,
   usageOpen: false,
   dockMenuCount: 0,
@@ -1084,6 +1121,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   lastActivity: {},
   cronTasks: [],
   filter: DEFAULT_FILTER,
+  worktreePending: {},
+  worktreeDirtyNonce: 0,
   goals: {},
   efforts: {},
   settingEffectNotice: null,
@@ -1547,7 +1586,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const prevSessionId = get().activeSessionId;
     if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
     raceStore.closeRace();
-    set({ creating: true, creatingEngine: req.engine });
+    set({ creating: true, creatingEngine: req.engine, creatingWorktree: !!req.worktree });
     let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>> | undefined;
     try {
       const engineDef = get().settings?.engineDefaults?.[req.engine];
@@ -1572,7 +1611,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         efforts: created.effort ? { ...s.efforts, [created.id]: created.effort } : s.efforts,
       }));
     } finally {
-      set({ creating: false, creatingEngine: null });
+      set({ creating: false, creatingEngine: null, creatingWorktree: false });
     }
   },
 
@@ -3193,7 +3232,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       queueDispatchTimers.delete(id);
     }
     set((s) => ({
-      sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, unread: archived ? false : m.unread } : m)),
+      sessions: s.sessions.map((m) => (m.id === id ? { ...m, archived, archivedAt: archived ? Date.now() : undefined, unread: archived ? false : m.unread } : m)),
       // 归档当前正打开的会话 → 退回新会话页（它已从侧栏消失）。
       activeSessionId: archived && s.activeSessionId === id ? null : s.activeSessionId,
       cronTasks,
@@ -3203,14 +3242,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     dispatchNextQueued(get, set, id);
   },
 
-  async deleteSession(id) {
-    rlog.info('chat', 'session delete requested', { sessionId: id });
+  async deleteSession(id, opts) {
+    rlog.info('chat', 'session delete requested', { sessionId: id, worktreeForce: !!opts?.worktreeForce });
     // 先摘防抖落盘计时器 —— 主进程删消息文件与下方清 ui 之间的窗口里
     // 它触发会把刚删除的文件复活（ghost file）。
     const pt = persistTimers.get(id);
     if (pt) clearTimeout(pt);
     persistTimers.delete(id);
-    await window.cyberslots.sessionDelete(id).catch((err) => {
+    await window.cyberslots.sessionDelete(id, opts).catch(async (err) => {
+      // worktree 防御兜底：脏工作区未走预检直删被主进程拦下 → 当作 dirty 处理，
+      // 重新预检并打开确认框（由确认动作带 force 重试）；原错误照常上抛。
+      if (String(err instanceof Error ? err.message : err).includes('WORKTREE_CONFIRM_REQUIRED')) {
+        const precheck = await window.cyberslots.worktreeDeletePrecheck(id).catch(() => null);
+        if (precheck) set({ worktreeDeleteConfirm: { sessionId: id, precheck } });
+      }
       rlog.error('chat', 'sessionDelete ipc failed', { sessionId: id }, err);
       throw err;
     });
@@ -3221,6 +3266,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({
       sessions: s.sessions.filter((m) => m.id !== id),
       activeSessionId: s.activeSessionId === id ? null : s.activeSessionId,
+      worktreeMergeSessionId: s.worktreeMergeSessionId === id ? null : s.worktreeMergeSessionId,
       terminals: { ...s.terminals, [id]: undefined },
       rightPanels: { ...s.rightPanels, [id]: undefined },
       workspaceViews: Object.fromEntries(Object.entries(s.workspaceViews).filter(([k]) => k !== id)),
@@ -3258,6 +3304,63 @@ export const useChatStore = create<ChatState>((set, get) => ({
     queueDispatchTimers.delete(id);
     autoCompactGuard.delete(id);
     agyAutoSwitchSessionWins.delete(id);
+  },
+
+  async requestDeleteSession(id) {
+    const meta = get().sessions.find((m) => m.id === id);
+    // sidechat 阅后即焚：无确认框，worktree 直接 force 清理（分支有提交仍保留）。
+    if (meta?.sidechat && meta.worktree) {
+      await get().deleteSession(id, { worktreeForce: true });
+      return;
+    }
+    if (!meta?.worktree) {
+      await get().deleteSession(id);
+      return;
+    }
+    const precheck = await window.cyberslots.worktreeDeletePrecheck(id).catch((err) => {
+      rlog.error('chat', 'worktreeDeletePrecheck ipc failed', { sessionId: id }, err);
+      return undefined;
+    });
+    // precheck 失败（undefined）/ 竞态返回 null / 全干净 → 走现有删除流不打扰
+    // （脏工作区有主进程 WORKTREE_CONFIRM_REQUIRED 兜底，deleteSession 会再弹框）。
+    if (!precheck || (!precheck.dirty && !precheck.hasCommits)) {
+      await get().deleteSession(id);
+      return;
+    }
+    set({ worktreeDeleteConfirm: { sessionId: id, precheck } });
+  },
+
+  async confirmWorktreeDelete() {
+    const c = get().worktreeDeleteConfirm;
+    if (!c) return;
+    set({ worktreeDeleteConfirm: null });
+    await get().deleteSession(c.sessionId, c.precheck.dirty ? { worktreeForce: true } : undefined);
+  },
+
+  closeWorktreeDeleteConfirm() {
+    set({ worktreeDeleteConfirm: null });
+  },
+
+  openWorktreeMerge(id) {
+    set({ worktreeMergeSessionId: id });
+  },
+
+  closeWorktreeMerge() {
+    set({ worktreeMergeSessionId: null });
+  },
+
+  async refreshWorktreePending() {
+    if (!get().filter.pendingMergeOnly) return;
+    try {
+      set({ worktreePending: await window.cyberslots.worktreePendingSummary() });
+    } catch (err) {
+      // 探测失败保留旧表（筛选按旧数据呈现），只落日志。
+      rlog.error('chat', 'worktreePendingSummary ipc failed', {}, err);
+    }
+  },
+
+  bumpWorktreeDirty() {
+    set((s) => ({ worktreeDirtyNonce: s.worktreeDirtyNonce + 1 }));
   },
 
   async loadCron() {
@@ -3975,6 +4078,9 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
         // 如 session closed / background 回合，也不能让按钮永久停在「正在停止」）。
         clearCancelling(set, sessionId);
+        // 回合收尾可能产出了新提交 —— 筛选「仅看待合流」开启时重拉汇总表
+        // （action 内部自 gate，筛选关闭时零成本）。
+        void get().refreshWorktreePending();
       }
       // 新建会话 starting→idle：排队消息此前只能等 turn.ended，而新会话
       // 没有回合可结束 —— 引擎就绪后立即补派发，防首条消息滞留。
@@ -4220,7 +4326,7 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       }
       return;
     case 'goal.update': {
-      const g = event.goal;
+      const g = event.goal ? { ...event.goal, objective: cleanGoalObjective(event.goal.objective) } : null;
       if (g && g.status === 'complete') {
         // 完成公告仅发给「本地已知进行中」的 goal —— resume 快照会重放引擎
         // DB 里的 complete 残留行（codex 完成不删行），那种只清状态条，
@@ -5225,14 +5331,13 @@ export function foldMessage(
         if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
           const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
           if (stamp?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
-          // 后台子代理豁免（omp 批量 task 拆卡 content.background）：子代理
-          // 跨回合在引擎侧后台运行，真实终态由逐 agent 回执驱动 —— 此处按
-          // 「派发即完成」收敛会把仍在跑的子卡误标 Done（语义同 claude 豁免）。
+          // 后台子代理豁免（content.background，跨引擎通用标记）：子代理跨
+          // 回合在引擎侧后台运行，真实终态由引擎后续事件驱动（omp 逐 agent
+          // 回执 / kimi KAP / codex 子线程 / claude task_notification 等）——
+          // 此处按「派发即完成」收敛会把仍在跑的子卡误标 Done。
           if (m.content?.background) return m;
-          // claude 豁免：其子代理（Task/Agent）卡生命周期完全由引擎事件驱动 ——
-          // 异步 Agent 跨回合在跑是常态（主回合 result 不扣留），真实终态走
-          // task_notification 收卡；此处按「派发即完成」收敛会把仍在跑的卡误标 Done。
-          if (isTaskLikeToolCall(m) && stamp?.engine !== 'claude') {
+          // claude 异步子代理卡已由适配器打 background 标记，在上方先行豁免。
+          if (isTaskLikeToolCall(m)) {
             return { ...m, status: 'completed' as const, durationMs: elapsed };
           }
           return m;

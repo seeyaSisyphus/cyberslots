@@ -502,6 +502,7 @@ const DEFAULTS: AppSettings = {
   motionPack: 'standard',
   language: 'zh',
   closeBehavior: 'tray',
+  folderPickerMode: 'builtin',
   defaultPermissionMode: 'default',
   defaultPlanMode: false,
   sendKey: 'enter',
@@ -748,7 +749,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     motionPack: sanitizeMotionPack(s.motionPack),
     language: s.language ?? DEFAULTS.language,
     closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
-    // 旧值 'plan'（单枚举时代）归一为 default —— plan 已拆为会话级独立开关。
+    folderPickerMode: s.folderPickerMode === 'native' ? 'native' : 'builtin',
     defaultPermissionMode:
       (s.defaultPermissionMode as string) === 'plan'
         ? DEFAULTS.defaultPermissionMode

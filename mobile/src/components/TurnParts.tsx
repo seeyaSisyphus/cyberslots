@@ -503,7 +503,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {summary && (
             <div>
               <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                {t('subagentResult')}
+                {taskView?.receipt ? t('subagentReceipt') : t('subagentResult')}
               </div>
               <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
                 {summary}
@@ -716,17 +716,17 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
           <span
-            className="inline-grid shrink-0 self-center gap-x-2 font-mono text-[11px] tabular-nums"
+            className="inline-grid shrink-0 items-baseline gap-x-2 font-mono text-[11px] leading-none tabular-nums"
             style={{ gridTemplateColumns: '4ch 4ch' }}
           >
             <span
-              className={`text-right text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
+              className={`text-right leading-none text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
               aria-hidden={counts.adds > 0 ? undefined : 'true'}
             >
               +{counts.adds}
             </span>
             <span
-              className={`relative top-[0.3px] text-right text-err ${counts.dels > 0 ? '' : 'invisible'}`}
+              className={`text-right leading-none text-err ${counts.dels > 0 ? '' : 'invisible'}`}
               aria-hidden={counts.dels > 0 ? undefined : 'true'}
             >
               −{counts.dels}
@@ -744,7 +744,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           ) : msg.diff ? (
             <DiffView oldText={msg.diff.oldText} newText={msg.diff.newText} path={msg.diff.path} />
           ) : (
-            <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">{msg.detail}</pre>
+            <pre className="inline-block min-w-full whitespace-pre font-mono text-[11.5px] leading-5 text-ink-soft">{msg.detail}</pre>
           )}
         </div>
       </Collapsible>
@@ -758,7 +758,7 @@ function PatchView({ patch }: { patch: string }): JSX.Element {
     .split('\n')
     .filter((l) => !l.startsWith('---') && !l.startsWith('+++') && !l.startsWith('Index:') && !l.startsWith('='));
   return (
-    <div className="font-mono text-[11.5px] leading-5">
+    <div className="inline-block min-w-full font-mono text-[11.5px] leading-5">
       {lines.map((l, i) => {
         const isAdd = l.startsWith('+');
         const isDel = l.startsWith('-');
@@ -766,7 +766,7 @@ function PatchView({ patch }: { patch: string }): JSX.Element {
         const color = isAdd ? 'text-ok' : isDel ? 'text-err' : isHunk ? 'text-accent' : 'text-ink-soft';
         const bg = isAdd ? 'bg-ok/10' : isDel ? 'bg-err/10' : undefined;
         return (
-          <div key={i} className={`whitespace-pre-wrap rounded-sm px-1 ${color} ${bg ?? ''}`}>
+          <div key={i} className={`min-w-full whitespace-pre rounded-sm px-1 pr-3 ${color} ${bg ?? ''}`}>
             {l || '\u00A0'}
           </div>
         );
@@ -794,7 +794,7 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
     rows.map((r, i) => {
       const tint = r.t === 'add' ? 'text-ok bg-ok/10' : r.t === 'del' ? 'text-err bg-err/10' : 'text-ink-soft';
       return (
-        <div key={i} className={`flex whitespace-pre-wrap rounded-sm px-1 ${tint}`}>
+        <div key={i} className={`flex min-w-full whitespace-pre rounded-sm px-1 pr-3 ${tint}`}>
           <span className={`w-3 shrink-0 select-none ${r.t === 'ctx' ? 'text-transparent' : ''}`}>
             {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
           </span>
@@ -804,8 +804,8 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
     });
   return (
     <div>
-      {path && <div className="mb-1 font-mono text-[11px] text-ink-faint">{path}</div>}
-      <div className="font-mono text-[11.5px] leading-5">
+      {path && <div className="mb-1.5 select-all break-all font-mono text-[10.5px] leading-normal text-ink-faint">{path}</div>}
+      <div className="inline-block min-w-full font-mono text-[11.5px] leading-5">
         {segments.map((seg, si) =>
           seg.t === 'hunk' ? (
             <div key={si}>{renderRows(seg.rows)}</div>

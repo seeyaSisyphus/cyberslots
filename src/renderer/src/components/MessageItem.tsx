@@ -7,9 +7,9 @@
 
 import { memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
-import { rehypeCodeContext } from '../rehypeCodeContext';
+import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
+import { sanitizeGoalSystemMessage } from '@shared/goal';
 import {
   Bot,
   Brain,
@@ -24,7 +24,6 @@ import {
   Braces,
   Code,
   FileCode2,
-  FileDiff,
   FileText,
   Palette,
   Play,
@@ -97,8 +96,8 @@ function MessageItem({
         <div className="md-body max-w-none">
           <MdFenceScope text={msg.text}>
             <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
-              rehypePlugins={[rehypeCodeContext]}
+              remarkPlugins={defaultRemarkPlugins}
+              rehypePlugins={defaultRehypePlugins}
               components={{
                 code: (props) => <MdCode {...props} sessionId={sessionId} />,
                 pre: MdPre,
@@ -145,7 +144,7 @@ function MessageItem({
           </div>
         );
       // 安静的左对齐小字提示行（goal 完成公告等），不加高亮框不居中。
-      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{msg.text}</div>;
+      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{sanitizeGoalSystemMessage(msg.text)}</div>;
 
     default:
       return null;
@@ -1045,8 +1044,8 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           <div className="md-body max-w-none">
             <MdFenceScope text={msg.text}>
               <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                rehypePlugins={[rehypeCodeContext]}
+                remarkPlugins={defaultRemarkPlugins}
+                rehypePlugins={defaultRehypePlugins}
                 components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
               >
                 {msg.text}
@@ -1094,7 +1093,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <MdFenceScope text={msg.text}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
+                <MdFenceScope text={msg.text}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
               </div>
             </div>
           </div>
@@ -1640,7 +1639,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           ) : null}
             {summary && (
               <>
-                <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentResult')}</div>
+                <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : t('subagentResult')}</div>
                 <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
               </>
             )}
@@ -1874,14 +1873,12 @@ export function FileTypeIcon({ name, size = 13 }: { name: string; size?: number 
 /** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating…"；
  *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。
  * 
- *  【核心排版契约与防破坏守卫 — 严禁非主动要求修改】：
- *  1. 左侧折叠指示器：hasDetail 折叠箭头必须保持在左侧（与全应用 CollapsibleGroup、ChangesBar、TodoCard 规范 100% 同构）；
- *     严禁将折叠箭头移至数字右侧，否则会导致右侧堆积控件将数字向左大幅推开（相差 43px），破坏与 ChangesBar 的水平对齐！
- *  2. 右侧 32px 恒定槽位：右侧动作区无论 canOpenPanel 为 true 还是 false，必须保持固定的 32px（w-8）尺寸！
- *     严禁去除无 panel 时的 w-8 占位，该占位与 ChangesBar 的 pr-8（32px 关闭钮区）几何同构，确保全卡片共享同一条右基线！
- *  3. 数字网格对齐：数字展示必须使用 DiffStat 网格并共享 sessionStatCh（保底 4ch 4ch），严禁倒退为平铺的 min-w-[3ch] 伪对齐，
+ *  【排版与交互契约】：
+ *  1. 左侧折叠指示器：hasDetail 折叠箭头保持在左侧（与全应用 Collapsible 规范同构）。
+ *  2. 纯净整卡交互与对称内边距：按用户明确裁决，移除右侧在变更面板中打开的独立冗余按钮与 32px 动作槽位；
+ *     整卡采用 px-3 对称内边距，有明细时展开卡内 diff，无明细但可定位时点击直接跳变更面板。
+ *  3. 数字网格对齐：数字展示必须使用 DiffStat 网格并共享 sessionStatCh（保底 4ch 4ch），
  *     彻底防止单数时出现 13.2px 幽灵空格及三位数时将加号列向左挤推错位！
- *  除非用户在后续会话中明确主动要求重构，否则严禁修改此处布局结构与边距契约！
  */
 function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
@@ -1927,7 +1924,6 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             : 'border-line'
       }`}
     >
-      <div className="flex items-stretch">
       <Tip
         content={
           !hasDetail && canOpenPanel
@@ -1938,57 +1934,43 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         }
         side="bottom"
       >
-      <button
-        onClick={() => {
-          if (hasDetail) setOpen(!open);
-          else if (canOpenPanel) useChatStore.getState().requestChangePreview(sessionId, panelPath!);
-        }}
-        className={`flex min-w-0 flex-1 items-center gap-2 pl-3 pr-0 py-1.5 text-left text-[12px] leading-[16px] ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
-      >
-        {hasDetail && (
-          <ChevronRight
-            size={12}
-            className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
-          />
-        )}
-        <FileTypeIcon name={file} />
-        <span className="min-w-0 truncate font-mono text-ink">{file}</span>
-        {c?.changeKind && (
-          <span className={`shrink-0 font-mono text-[11px] font-medium ${letterTone}`}>
-            {letter}
-          </span>
-        )}
-        <span className="flex-1" />
-        {active ? (
-          <span className="flex shrink-0 items-center gap-1.5 self-center">
-            <BrandSpinner size={12} className="text-accent" />
-            <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
-          </span>
-        ) : proposed ? (
-          <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[12px] font-medium leading-none text-warn">{t('previewPending')}</span>
-        ) : msg.status === 'failed' ? (
-          <span className="shrink-0 text-[12px] font-medium text-err">Failed</span>
-        ) : msg.status === 'canceled' ? (
-          <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
-        ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
-          <DiffStat adds={counts.adds} dels={counts.dels} ch={statCh} hideZero={true} />
-        ) : null}
-      </button>
-      </Tip>
-      {canOpenPanel ? (
-        <Tip content={`${panelPath} — ${t('openFileInPanel')}`} side="bottom">
         <button
-          onClick={() => useChatStore.getState().requestChangePreview(sessionId, panelPath!)}
-          aria-label={t('openFileInPanel')}
-          className="flex w-8 shrink-0 items-center justify-center border-l border-line/60 text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+          onClick={() => {
+            if (hasDetail) setOpen(!open);
+            else if (canOpenPanel) useChatStore.getState().requestChangePreview(sessionId, panelPath!);
+          }}
+          className={`flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-[12px] leading-[16px] ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
         >
-          <FileDiff size={13} />
+          {hasDetail && (
+            <ChevronRight
+              size={12}
+              className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
+            />
+          )}
+          <FileTypeIcon name={file} />
+          <span className="min-w-0 truncate font-mono text-ink">{file}</span>
+          {c?.changeKind && (
+            <span className={`shrink-0 font-mono text-[11px] font-medium ${letterTone}`}>
+              {letter}
+            </span>
+          )}
+          <span className="flex-1" />
+          {active ? (
+            <span className="flex shrink-0 items-center gap-1.5 self-center">
+              <BrandSpinner size={12} className="text-accent" />
+              <span className="shrink-0 text-[12px] font-medium activity-text" data-text="Generating…">Generating…</span>
+            </span>
+          ) : proposed ? (
+            <span className="shrink-0 self-center rounded-md bg-warn/10 px-1.5 py-0.5 text-[12px] font-medium leading-none text-warn">{t('previewPending')}</span>
+          ) : msg.status === 'failed' ? (
+            <span className="shrink-0 text-[12px] font-medium text-err">Failed</span>
+          ) : msg.status === 'canceled' ? (
+            <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
+          ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
+            <DiffStat adds={counts.adds} dels={counts.dels} ch={statCh} hideZero={true} />
+          ) : null}
         </button>
-        </Tip>
-      ) : (
-        <span className="w-8 shrink-0" aria-hidden="true" />
-      )}
-      </div>
+      </Tip>
       <Collapsible open={open && hasDetail}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {c?.patch ? (
@@ -1996,7 +1978,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           ) : c?.diff ? (
             <DiffView oldText={c.diff.oldText} newText={c.diff.newText} path={c.diff.path} />
           ) : (
-            <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{c?.text}</pre>
+            <pre className="inline-block min-w-full whitespace-pre font-mono text-[12px] leading-5 text-ink-soft">{c?.text}</pre>
           )}
         </div>
       </Collapsible>
@@ -2100,7 +2082,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
 function PatchView({ patch }: { patch: string }): JSX.Element {
   const lines = patch.split('\n').filter((l) => !l.startsWith('---') && !l.startsWith('+++') && !l.startsWith('Index:') && !l.startsWith('='));
   return (
-    <div className="font-mono text-[12px] leading-5">
+    <div className="inline-block min-w-full font-mono text-[12px] leading-5">
       {lines.map((l, i) => {
         const cls = l.startsWith('+')
           ? 'bg-ok/10 text-ok'
@@ -2110,7 +2092,7 @@ function PatchView({ patch }: { patch: string }): JSX.Element {
               ? 'text-ink-faint'
               : 'text-ink-soft';
         return (
-          <div key={i} className={`whitespace-pre-wrap px-1 ${cls}`}>
+          <div key={i} className={`min-w-full whitespace-pre rounded-sm px-1 pr-3 ${cls}`}>
             {l || ' '}
           </div>
         );
@@ -2138,7 +2120,7 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
     rows.map((r, i) => (
       <div
         key={i}
-        className={`flex whitespace-pre-wrap px-1 ${r.t === 'add' ? 'bg-ok/10 text-ok' : r.t === 'del' ? 'bg-err/10 text-err' : 'text-ink-soft'}`}
+        className={`flex min-w-full whitespace-pre rounded-sm px-1 pr-3 ${r.t === 'add' ? 'bg-ok/10 text-ok' : r.t === 'del' ? 'bg-err/10 text-err' : 'text-ink-soft'}`}
       >
         <span className={`w-3 shrink-0 select-none ${r.t === 'ctx' ? 'text-transparent' : ''}`}>
           {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
@@ -2148,8 +2130,8 @@ function DiffView({ path, oldText, newText }: { path: string; oldText?: string; 
     ));
   return (
     <div>
-      <div className="mb-1 font-mono text-[11px] text-ink-faint">{path}</div>
-      <div className="font-mono text-[12px] leading-5">
+      {path && <div className="mb-1.5 select-all break-all font-mono text-[11px] text-ink-faint">{path}</div>}
+      <div className="inline-block min-w-full font-mono text-[12px] leading-5">
         {segments.map((seg, si) =>
           seg.t === 'hunk' ? (
             <div key={si}>{renderRows(seg.rows)}</div>
@@ -2224,7 +2206,7 @@ function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kin
             <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">{t('raceResultPlanShortWarning')}</div>
           )}
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
           </div>
         </div>
       </Collapsible>

@@ -199,3 +199,120 @@ describe('ApprovalCard 提问卡单行布局与桌面同构交互', () => {
     host.remove();
   });
 });
+
+describe('ApprovalCard 计划评审专属大抽屉与主次操作布局', () => {
+  it('planReview 模式下：清洗标题底层方法名，展示复制按钮，主操作突出全宽，次操作横向收纳', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+
+    const card: PendingApproval = {
+      sessionId: 'ses-plan-1',
+      requestId: 'req-plan-1',
+      isQuestion: false,
+      planReview: true,
+      dangerous: false,
+      title: 'ExitPlanMode · Presenting plan and exiting plan mode · 退出计划评审',
+      body: '## 实施计划\n\n- 步骤1：改写布局\n- 步骤2：执行测试',
+      createdAt: 1000,
+      options: [
+        { optionId: 'allow_once', name: '允许', kind: 'allow_once' },
+        { optionId: 'allow_always', name: '本会话总是允许', kind: 'allow_always' },
+        { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ApprovalCard card={card} dock onDone={() => undefined} showSession={false} />);
+    });
+
+    // 1. 验证标题已去底层方法名噪音，渲染为计划评审 / Plan Review
+    const text = host.textContent ?? '';
+    expect(text.includes('计划评审') || text.includes('Plan Review')).toBe(true);
+    expect(text).not.toContain('Presenting plan and exiting plan mode');
+
+    // 2. 验证复制按钮存在
+    const copyBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('复制') || b.textContent?.includes('Copy'));
+    expect(copyBtn).toBeDefined();
+
+    // 3. 验证 Markdown 内容已渲染
+    expect(text).toContain('实施计划');
+    expect(text).toContain('步骤1：改写布局');
+
+    // 4. 验证操作按钮布局：主按钮为全宽批准执行，次按钮包含“拒绝”和“本会话总是允许”
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const primaryBtn = buttons.find((b) => b.textContent?.includes('批准并执行') || b.textContent?.includes('Approve & Execute'));
+    const rejectBtn = buttons.find((b) => b.textContent === '拒绝');
+    const alwaysBtn = buttons.find((b) => b.textContent === '本会话总是允许');
+
+    expect(primaryBtn).toBeDefined();
+    expect(rejectBtn).toBeDefined();
+    expect(alwaysBtn).toBeDefined();
+
+    // 主按钮应该具有 w-full 样式
+    expect(primaryBtn?.className).toContain('w-full');
+
+    // 点击主按钮批准并执行
+    await act(async () => {
+      primaryBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-plan-1',
+      requestId: 'req-plan-1',
+      optionId: 'allow_once',
+      note: undefined,
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('planDocument 模式下：渲染按此计划实施按钮，点击以 Yes 应答', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+
+    const card: PendingApproval = {
+      sessionId: 'ses-plan-2',
+      requestId: 'req-plan-2',
+      isQuestion: false,
+      planDocument: true,
+      dangerous: false,
+      title: 'plan_exit',
+      body: '测试方案内容',
+      createdAt: 1000,
+      options: [],
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ApprovalCard card={card} dock onDone={() => undefined} showSession={false} />);
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const implementBtn = buttons.find((b) => b.textContent?.includes('按此计划实施') || b.textContent?.includes('Apply Plan'));
+    expect(implementBtn).toBeDefined();
+
+    await act(async () => {
+      implementBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-plan-2',
+      requestId: 'req-plan-2',
+      optionId: 'Yes',
+      note: undefined,
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+});

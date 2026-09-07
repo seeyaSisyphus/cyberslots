@@ -74,13 +74,12 @@ export function WorkspaceCreateSheet({
     busyRef.current = false;
   }, [open]);
 
-  // 系统返回：先关二级目录浏览器，再关本弹层；busy 时不响应返回防止半途状态分叉。
+  // 系统返回：busy 时不响应返回防止半途状态分叉；二级目录浏览器由 FolderBrowser 自身独立压栈拦截。
   useBackIntercept(
     open,
     () => {
       if (busy || busyRef.current) return;
-      if (browserOpen) setBrowserOpen(false);
-      else onClose();
+      close();
     },
     { modal: 'workspace-create' },
   );
@@ -91,22 +90,44 @@ export function WorkspaceCreateSheet({
     onClose();
   };
 
-  const addFolder = (dir: string): void => {
+  const addFolders = (newDirs: string[]): void => {
     setBrowserOpen(false);
-    const duplicate = folders.find((f) => normPath(f) === normPath(dir));
-    if (duplicate) {
+    if (!newDirs.length) return;
+
+    let addedCount = 0;
+    let hasDuplicate = false;
+    let hasNested = false;
+
+    setFolders((prev) => {
+      const updated = [...prev];
+      for (const dir of newDirs) {
+        if (updated.some((f) => normPath(f) === normPath(dir))) {
+          hasDuplicate = true;
+          continue;
+        }
+        if (updated.some((f) => nestedOrSame(f, dir))) {
+          hasNested = true;
+          continue;
+        }
+        updated.push(dir);
+        addedCount++;
+      }
+      return updated;
+    });
+
+    if (folders.length === 0 && !name.trim() && newDirs[0]) {
+      setName(baseName(newDirs[0]));
+    }
+
+    if (hasDuplicate && addedCount === 0) {
       showToast(t('workspaceDuplicateFolder'));
-      return;
-    }
-    const nested = folders.find((f) => nestedOrSame(f, dir));
-    if (nested) {
+    } else if (hasNested && addedCount === 0) {
       showToast(t('workspaceNestedFolder'));
-      return;
     }
-    const isFirst = folders.length === 0;
-    setFolders((prev) => [...prev, dir]);
-    if (isFirst && !name.trim()) setName(baseName(dir));
-    haptics.selection();
+
+    if (addedCount > 0) {
+      haptics.selection();
+    }
   };
 
   const removeFolder = (dir: string): void => {
@@ -322,7 +343,7 @@ export function WorkspaceCreateSheet({
       <FolderBrowser
         open={open && browserOpen}
         onClose={() => setBrowserOpen(false)}
-        onPick={(dir) => addFolder(dir)}
+        onPick={(dir, all) => addFolders(all && all.length > 0 ? all : [dir])}
       />
     </>
   );

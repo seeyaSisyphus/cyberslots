@@ -19,6 +19,7 @@ import {
   Folder,
   FolderGit2,
   FolderOpen,
+  GitBranch,
   Languages,
   LayoutDashboard,
   Lock,
@@ -34,8 +35,11 @@ import {
 
 import { DEFAULT_FILTER, useChatStore, type SidebarFilter } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
+import { FolderBrowserModal } from './FolderBrowserModal';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
+import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
 import { OpenInList } from './OpenInRail';
@@ -43,6 +47,7 @@ import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from 
 import { UsageQuickButton } from './UsageQuota';
 import { BrandMark, BrandSpinner } from './brand';
 import DotMenu from './DotMenu';
+import WorktreeToggle from './WorktreeToggle';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEdgeFade } from '../hooks/useEdgeFade';
@@ -155,15 +160,19 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   // sends React's useSyncExternalStore into an infinite loop (白屏根因).
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
   const filter = useChatStore((s) => s.filter);
+  const worktreePending = useChatStore((s) => s.worktreePending);
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const selectSession = useChatStore((s) => s.selectSession);
+  const settings = useChatStore((s) => s.settings);
+  const addWorkspace = useChatStore((s) => s.addWorkspace);
   const [wsDialog, setWsDialog] = useState<{ open: boolean; editing: WorkspaceInfo | null }>({ open: false, editing: null });
+  const [quickProjectEngine, setQuickProjectEngine] = useState<EngineId | null>(null);
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const setSearchOpen = (v: boolean): void => useChatStore.setState({ sidebarSearchOpen: v });
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
-  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter), [sessions, filter]);
+  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter, worktreePending), [sessions, filter, worktreePending]);
   const groups = useMemo(() => groupSessions(visible, workspaces, sessions), [visible, workspaces, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
@@ -219,10 +228,14 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   }, [reveal, groups, listFade.ref]);
   const quickNewChat = (engine: EngineId): void => void createSession({ engine, cwd: '' });
   const quickNewProject = async (engine: EngineId): Promise<void> => {
-    const dir = await window.cyberslots.dialogPickFolder();
-    if (dir) await createSession({ engine, cwd: dir });
+    const mode = settings?.folderPickerMode ?? 'builtin';
+    if (mode === 'native') {
+      const dir = await window.cyberslots.dialogPickFolder();
+      if (dir) await createSession({ engine, cwd: dir });
+    } else {
+      setQuickProjectEngine(engine);
+    }
   };
-
   return (
     <aside
       className={`flex w-64 shrink-0 flex-col ${overlay ? 'h-full rounded-r-2xl bg-bg-canvas' : 'bg-transparent'
@@ -369,6 +382,23 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       </div>
 
       <WorkspaceDialog open={wsDialog.open} editing={wsDialog.editing} onClose={() => setWsDialog({ open: false, editing: null })} />
+
+      <FolderBrowserModal
+        open={quickProjectEngine !== null}
+        onClose={() => setQuickProjectEngine(null)}
+        onPick={async (folders) => {
+          const eng = quickProjectEngine;
+          setQuickProjectEngine(null);
+          if (!eng || !folders.length || !folders[0]) return;
+          if (folders.length === 1) {
+            await createSession({ engine: eng, cwd: folders[0] });
+          } else {
+            const wsName = folders.map((f) => f.split(/[\\/]/).filter(Boolean).pop() ?? f).join(' + ');
+            const ws = await addWorkspace(wsName, folders);
+            await createSession({ engine: eng, cwd: folders[0], workspaceId: ws.id });
+          }
+        }}
+      />
     </aside>
   );
 }
@@ -388,7 +418,20 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
   const pinned: SessionMeta[] = [];
   const chats: SessionMeta[] = [];
   const byWs = new Map<string, SessionMeta[]>();
+  // 项目组键 = pathKey(sessionProjectKey(s))：worktree 会话归进源仓库主工作区根
+  // （不另立组）；pathKey 归一化吸收 cwd（realpath 反斜杠）与 repoRoot（git
+  // 输出正斜杠/大小写）的表示差。rawByKey 记首个原始路径作显示/操作载体。
   const byCwd = new Map<string, SessionMeta[]>();
+  const rawByKey = new Map<string, string>();
+  const pushProject = (s: SessionMeta): void => {
+    const raw = sessionProjectKey(s);
+    const k = pathKey(raw);
+    if (!byCwd.has(k)) {
+      byCwd.set(k, []);
+      rawByKey.set(k, raw);
+    }
+    byCwd.get(k)!.push(s);
+  };
 
   for (const s of sessions) {
     // 置顶的会话收纳进置顶组，不再占原分组（归类而非复制）。
@@ -399,7 +442,7 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
     if (s.workspaceId && wsIds.has(s.workspaceId)) {
       byWs.set(s.workspaceId, [...(byWs.get(s.workspaceId) ?? []), s]);
     } else if (s.chatMode === 'work') {
-      byCwd.set(s.cwd, [...(byCwd.get(s.cwd) ?? []), s]);
+      pushProject(s);
     } else {
       chats.push(s);
     }
@@ -410,22 +453,35 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
   const latestByCwd = new Map<string, number>();
   for (const s of allSessions) {
     if (s.raceId || s.pinned || s.chatMode !== 'work' || (s.workspaceId && wsIds.has(s.workspaceId))) continue;
-    if (!byCwd.has(s.cwd)) byCwd.set(s.cwd, []);
-    latestByCwd.set(s.cwd, Math.max(latestByCwd.get(s.cwd) ?? 0, s.updatedAt));
+    const k = pathKey(sessionProjectKey(s));
+    if (!byCwd.has(k)) {
+      byCwd.set(k, []);
+      rawByKey.set(k, sessionProjectKey(s));
+    }
+    latestByCwd.set(k, Math.max(latestByCwd.get(k) ?? 0, s.updatedAt));
   }
 
   return {
     pinned,
     workspaces: workspaces.map((workspace) => ({ workspace, sessions: byWs.get(workspace.id) ?? [] })),
     projects: [...byCwd.entries()]
-      .map(([cwd, list]) => ({ cwd, name: cwd.split(/[\\/]/).pop() ?? cwd, sessions: list }))
-      .sort((a, b) => (latestByCwd.get(b.cwd) ?? 0) - (latestByCwd.get(a.cwd) ?? 0)),
+      .map(([k, list]) => {
+        const cwd = rawByKey.get(k) ?? k;
+        return { cwd, name: cwd.split(/[\\/]/).pop() ?? cwd, sessions: list };
+      })
+      .sort((a, b) => (latestByCwd.get(pathKey(b.cwd)) ?? 0) - (latestByCwd.get(pathKey(a.cwd)) ?? 0)),
     chats,
   };
 }
 
-export // export：快捷键模块（shortcuts.ts）复用同一谓词算「Alt 系会话切换」的可见序列。
-function applyFilter(sessions: SessionMeta[], f: SidebarFilter): SessionMeta[] {
+/** 项目组成员判定：分组键与 groupSessions 同源（worktree 会话归源仓库主
+ *  工作区根），路径比较经 pathKey 归一化（Windows 不区分大小写/斜杠向）。 */
+function inProject(x: SessionMeta, cwd: string): boolean {
+  return x.chatMode === 'work' && pathKey(sessionProjectKey(x)) === pathKey(cwd);
+}
+
+// export：快捷键模块（shortcuts.ts）复用同一谓词算「Alt 系会话切换」的可见序列。
+export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: WorktreePendingSummary): SessionMeta[] {
   // 归档的会话不进侧栏 — 只在「已归档」入口里查看。
   let out = sessions.filter((s) => !s.archived);
   if (f.status !== 'all') {
@@ -445,6 +501,9 @@ function applyFilter(sessions: SessionMeta[], f: SidebarFilter): SessionMeta[] {
     });
   }
   if (f.unreadOnly) out = out.filter((s) => s.unread);
+  // 仅看待合流：有待合流提交（ahead>0）或冲突解决中（merging）的隔离会话；
+  // 不在汇总表里（探测失败/非隔离）一律视为无待合流。
+  if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0));
   return [...out].sort((a, b) => (f.sort === 'created' ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
 }
 
@@ -630,19 +689,26 @@ function GroupHeader({
 
 /** 快捷创建的引擎选择 — 建会话时定引擎，避免进会话后切引擎走 forkToEngine 产生分支。
  *  列表顺序跟随设置 engineOrder。multiRootBadge = 目标是多目录工作区，
- *  无原生多根的引擎（opencode/kimi/antigravity）行尾挂「非原生工作区」徽标。 */
+ *  无原生多根的引擎（opencode/kimi/antigravity）行尾挂「非原生工作区」徽标。
+ *  worktreeTarget（项目 cwd / 工作区 workspaceId）存在时弹层底部带「隔离
+ *  worktree」开关行：打开菜单即重置为关并预查 git 可用性；勾选后点引擎
+ *  创建请求带 worktree:{mode:'new'}。
+ *  无目录目标（Chats 组 / 先选引擎后选目录的 Projects 组头）不传 target，
+ *  开关行不显示。 */
 function EnginePick({
   title,
   onPick,
   btnClass,
   iconSize,
   multiRootBadge,
+  worktreeTarget,
 }: {
   title?: string;
-  onPick: (engine: EngineId) => void;
+  onPick: (engine: EngineId, opts?: { worktree?: boolean }) => void;
   btnClass: string;
   iconSize: number;
   multiRootBadge?: boolean;
+  worktreeTarget?: { cwd?: string; workspaceId?: string };
 }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -650,15 +716,26 @@ function EnginePick({
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
   useEscClose(open, () => setOpen(false));
+  // worktree 开关无状态：每次打开菜单重置为关；inspect 结果按 nonce 防陈旧回包。
+  const [worktreeOn, setWorktreeOn] = useState(false);
+  const [wtInspect, setWtInspect] = useState<WorktreeInspectResult | null>(null);
+  const wtNonce = useRef(0);
+  // 混合模式文案要算 git 目录数：项目 = 1；工作区 = 实体目录数。
+  const wtFolderCount = useChatStore((s) =>
+    worktreeTarget?.workspaceId
+      ? (s.settings?.workspaces.find((w) => w.id === worktreeTarget.workspaceId)?.folders.length ?? 1)
+      : 1,
+  );
   // 下拉锚点：fixed 定位取按钮视口坐标；菜单本体 portal 到 body —— 侧栏
   // 滚动容器的 mask-image 边缘渐隐会裁剪 fixed 后代的绘制与命中（absolute
   // 被 overflow 切、fixed 被 mask 切，portal 才彻底脱离）。下方剩余空间不足
-  // 且上方更宽裕时向上弹出，避免菜单越出窗口下缘。
+  // 且上方更宽裕时向上弹出，避免菜单越出窗口下缘。带 worktree 行的菜单更高，
+  // 上弹阈值同步调大。
   const dropStyle = (): React.CSSProperties => {
     const r = btnRef.current?.getBoundingClientRect();
     if (!r) return {};
     const below = window.innerHeight - r.bottom;
-    const up = below < 180 && r.top > below;
+    const up = below < (worktreeTarget ? 250 : 180) && r.top > below;
     return {
       position: 'fixed',
       ...(up ? { bottom: window.innerHeight - r.top + 2 } : { top: r.bottom + 2 }),
@@ -672,6 +749,22 @@ function EnginePick({
           ref={btnRef}
           onClick={(e) => {
             e.stopPropagation();
+            if (!open) {
+              setWorktreeOn(false);
+              setWtInspect(null);
+              if (worktreeTarget) {
+                const nonce = ++wtNonce.current;
+                window.cyberslots
+                  .worktreeInspect(worktreeTarget)
+                  .then((r) => {
+                    if (wtNonce.current === nonce) setWtInspect(r);
+                  })
+                  .catch((err) => {
+                    rlog.error('chat', 'worktreeInspect ipc failed', { ...worktreeTarget }, err);
+                    if (wtNonce.current === nonce) setWtInspect({ available: false, nonGitFolders: [] });
+                  });
+              }
+            }
             setOpen(!open);
           }}
           className={btnClass}
@@ -685,7 +778,7 @@ function EnginePick({
             <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
             <div
               style={dropStyle()}
-              className={`z-20 max-h-[70vh] overflow-y-auto ${multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
+              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
             >
             <MenuSection label={t('pickEngine')} />
             {engineOrder.map((id) => {
@@ -698,7 +791,9 @@ function EnginePick({
                     onClick={(ev) => {
                       ev.stopPropagation();
                       setOpen(false);
-                      onPick(id);
+                      onPick(id, {
+                        worktree: worktreeOn && wtInspect?.available === true,
+                      });
                     }}
                     className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
                       }`}
@@ -710,6 +805,21 @@ function EnginePick({
                 </Tip>
               );
             })}
+            {worktreeTarget && (
+              <>
+                <div className="mx-3 my-1 border-t border-line" />
+                <div className="px-3 py-1">
+                  <WorktreeToggle
+                    checked={worktreeOn}
+                    onChange={setWorktreeOn}
+                    available={wtInspect?.available ?? false}
+                    checking={wtInspect === null}
+                    nonGitFolders={wtInspect?.nonGitFolders}
+                    totalFolders={wtFolderCount}
+                  />
+                </div>
+              </>
+            )}
             </div>
           </>,
           document.body,
@@ -809,10 +919,18 @@ function WorkspaceGroup({
         />
         <EnginePick
           title={t('newSession')}
-          onPick={(engine) => void createSession({ engine, cwd: '', workspaceId: workspace.id })}
+          onPick={(engine, opts) =>
+            void createSession({
+              engine,
+              cwd: '',
+              workspaceId: workspace.id,
+              ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
+            })
+          }
           btnClass="rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
           iconSize={13}
           multiRootBadge={workspace.folders.length > 1}
+          worktreeTarget={{ workspaceId: workspace.id }}
         />
       </div>
       <CollapsibleGroup expanded={expanded}>
@@ -870,12 +988,13 @@ function ProjectGroup({
   const createSession = useChatStore((s) => s.createSession);
   const deleteSession = useChatStore((s) => s.deleteSession);
   // 组内是否还有未归档会话（取全量列表，不受侧栏筛选器影响）。谓词与
-  // groupSessions 的项目分组规则一致：无 workspaceId 或其 workspaceId
-  // 不在现有工作区集内（孤儿）才算本项目成员——与下方 archiveAll 同源。
+  // groupSessions 的项目分组规则一致（inProject：worktree 会话归源仓库组）：
+  // 无 workspaceId 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员
+  // ——与下方 archiveAll 同源。
   const hasLiveSessions = useChatStore((s) => {
     const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
     return s.sessions.some(
-      (x) => !x.archived && x.cwd === cwd && x.chatMode === 'work' && (!x.workspaceId || !wsIds.has(x.workspaceId)),
+      (x) => !x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)),
     );
   });
   const [expanded, setExpanded] = useState(true);
@@ -888,8 +1007,7 @@ function ProjectGroup({
     return sessions.filter(
       (x) =>
         !x.archived &&
-        x.cwd === cwd &&
-        x.chatMode === 'work' &&
+        inProject(x, cwd) &&
         (!x.workspaceId || !wsIds.has(x.workspaceId)),
     );
   });
@@ -905,14 +1023,21 @@ function ProjectGroup({
 
   /** 从侧栏移除空项目：删除该 cwd 下全部已归档会话（项目按 cwd 派生，
    *  归档会话清空后项目自然消失）。组内还有未归档对话时禁用——先归档。
-   *  谓词与 archiveAll 同源，只取 archived 分支。 */
+   *  谓词与 archiveAll 同源（inProject），只取 archived 分支。 */
   const removeFromSidebar = async (): Promise<void> => {
     const { sessions, settings } = useChatStore.getState();
     const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
     const list = sessions.filter(
-      (x) => x.archived && x.cwd === cwd && x.chatMode === 'work' && (!x.workspaceId || !wsIds.has(x.workspaceId)),
+      (x) => x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)),
     );
-    for (const s of list) await deleteSession(s.id);
+    for (const s of list) {
+      try {
+        await deleteSession(s.id);
+      } catch {
+        // 单项失败不阻断其余（脏 worktree 会话会由 deleteSession 兜底弹确认框，
+        // 错误已在 deleteSession 内落 rlog）。
+      }
+    }
   };
 
   return (
@@ -962,9 +1087,16 @@ function ProjectGroup({
         />
         <EnginePick
           title={t('newSession')}
-          onPick={(engine) => void createSession({ engine, cwd })}
+          onPick={(engine, opts) =>
+            void createSession({
+              engine,
+              cwd,
+              ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
+            })
+          }
           btnClass="rounded-md p-0.5 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ink group-hover:opacity-100"
           iconSize={13}
+          worktreeTarget={{ cwd }}
         />
       </div>
       <CollapsibleGroup expanded={expanded}>
@@ -1104,6 +1236,13 @@ function SessionRow({
         <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
       )}
       <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot），行内小图标
+          标明身份，Tip 显示分支名。 */}
+      {meta.worktree && (
+        <Tip content={t('worktreeBranchTip', { branch: meta.worktree.branch })}>
+          <GitBranch size={13} className="shrink-0 self-center text-ink-faint" />
+        </Tip>
+      )}
       {meta.locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
       {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
           报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
@@ -1232,11 +1371,24 @@ function FilterMenu(): JSX.Element {
     { id: 'done', label: t('statusDone') },
   ];
 
+  /** 「仅看待合流」开关：开启即拉汇总表（action 自 gate 防重复无所谓——
+   *  这里只在开启沿触发）；数据刷新其余靠菜单打开 + 回合收尾挂钩。 */
+  const togglePendingMerge = (): void => {
+    const next = !filter.pendingMergeOnly;
+    patch({ pendingMergeOnly: next });
+    if (next) void useChatStore.getState().refreshWorktreePending();
+  };
+
   return (
     <div className="relative flex">
       <Tip content={t('filter')}>
         <button
-          onClick={() => setOpen(!open)}
+          onClick={() => {
+            const opening = !open;
+            setOpen(opening);
+            // 菜单打开且筛选生效中 → 重拉一次保新鲜（覆盖外部 git 提交场景）。
+            if (opening && filter.pendingMergeOnly) void useChatStore.getState().refreshWorktreePending();
+          }}
           className={`rounded-md p-1 transition hover:bg-bg-hover ${dirty ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
         >
           <Filter size={14} />
@@ -1257,6 +1409,8 @@ function FilterMenu(): JSX.Element {
             ))}
             <MenuSection label={t('filterUnread')} />
             <MenuCheck label={t('unreadOnly')} checked={filter.unreadOnly} onClick={() => patch({ unreadOnly: !filter.unreadOnly })} />
+            <MenuSection label={t('filterMerge')} />
+            <MenuCheck label={t('pendingMergeOnly')} checked={filter.pendingMergeOnly} onClick={togglePendingMerge} />
             <div className="mx-3 my-1 border-t border-line" />
             <button
               onClick={() => {

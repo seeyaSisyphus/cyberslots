@@ -2232,6 +2232,9 @@ export class ClaudeAdapter implements EngineAdapter {
       if (this.asyncTaskIds.has(id) || (content ?? '').startsWith('Async agent launched successfully')) {
         this.asyncTaskIds.add(id);
           if (meta?.outputFile && meta.canReadOutputFile !== false) this.startOutputPolling(id, meta.outputFile);
+        // 跨引擎通用 background 标记：渲染层 turn.ended 兜底凭它不提前收敛卡片
+        //（与下方 progress upsert 并存，mergeToolContent 是 spread 合并不互冲）。
+        this.emit({ type: 'tool.upsert', turnId, toolCallId: id, content: { background: true } });
         this.pushSubagentLine(id, L('已在后台运行，完成后自动汇报…', 'Running in background — will report back on completion…'), true, 'tool');
         return;
       }

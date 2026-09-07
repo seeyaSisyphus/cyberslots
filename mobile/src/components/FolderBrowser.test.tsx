@@ -1,0 +1,292 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { createRoot } from 'react-dom/client';
+import { act } from 'react';
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import type { RemoteFsListing } from '../rpc/protocol';
+import { FolderBrowser } from './FolderBrowser';
+import { client } from '../store/remoteStore';
+
+describe('FolderBrowser 手机端目录多选与购物车', () => {
+  let host: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    host = document.createElement('div');
+    document.body.appendChild(host);
+  });
+
+  afterEach(() => {
+    host.remove();
+    document.body.innerHTML = '';
+  });
+
+  const rootListing: RemoteFsListing = {
+    path: '',
+    parent: undefined,
+    dirs: [
+      { name: 'C:', path: 'C:\\' },
+      { name: 'D:', path: 'D:\\' },
+    ],
+    truncated: false,
+  };
+
+  const cListing: RemoteFsListing = {
+    path: 'C:\\Projects',
+    parent: 'C:\\',
+    dirs: [
+      { name: 'frontend', path: 'C:\\Projects\\frontend' },
+      { name: 'backend', path: 'C:\\Projects\\backend' },
+      { name: 'shared', path: 'C:\\Projects\\shared' },
+    ],
+    truncated: false,
+  };
+
+  it('列表式渲染目录与圆点 Checkbox，默认显示单选兼容态', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const onPick = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={onPick} />);
+    });
+
+    // 目录项以列表展示，包含 frontend, backend, shared
+    expect(document.body.textContent).toContain('frontend');
+    expect(document.body.textContent).toContain('backend');
+    expect(document.body.textContent).toContain('shared');
+
+    // 默认没有勾选任何项，底部显示「选择此文件夹」
+    const pickCurrentBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选择此文件夹'),
+    );
+    expect(pickCurrentBtn).toBeDefined();
+
+    // 点击选择此文件夹
+    await act(async () => {
+      pickCurrentBtn?.click();
+    });
+    expect(onPick).toHaveBeenCalledWith('C:\\Projects', ['C:\\Projects']);
+  });
+
+  it('勾选圆点 Checkbox 进入购物车，并支持确认多选目录', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const onPick = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={onPick} />);
+    });
+
+    // 找到勾选按钮（具有 aria-label="勾选 ..."）
+    const checkBtns = Array.from(document.body.querySelectorAll('button')).filter((b) =>
+      b.getAttribute('aria-label')?.startsWith('勾选'),
+    );
+    expect(checkBtns.length).toBe(3);
+
+    // 勾选 frontend 和 backend
+    await act(async () => {
+      checkBtns[0]?.click();
+    });
+    await act(async () => {
+      checkBtns[1]?.click();
+    });
+
+    // 底部显示「确认选择 (2)」
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('确认选择 (2)'),
+    );
+    expect(confirmBtn).toBeDefined();
+
+    // 点击确认选择
+    await act(async () => {
+      confirmBtn?.click();
+    });
+
+    expect(onPick).toHaveBeenCalledWith('C:\\Projects\\frontend', [
+      'C:\\Projects\\frontend',
+      'C:\\Projects\\backend',
+    ]);
+  });
+
+  it('跨目录浏览时购物车依然保留，回到已选目录保持勾选态', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockImplementation(async (_method, args) => {
+      const p = typeof args === 'object' && args !== null && 'path' in args ? String((args as Record<string, unknown>).path) : undefined;
+      if (p === 'C:\\Projects\\frontend') {
+        return {
+          path: 'C:\\Projects\\frontend',
+          parent: 'C:\\Projects',
+          dirs: [{ name: 'src', path: 'C:\\Projects\\frontend\\src' }],
+          truncated: false,
+        };
+      }
+      return cListing;
+    });
+
+    const onPick = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={onPick} />);
+    });
+
+    // 勾选 backend
+    const backendCheck = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '勾选 backend',
+    );
+    await act(async () => {
+      backendCheck?.click();
+    });
+
+    // 点击 frontend 行下钻进入子目录
+    const frontendRow = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('frontend') && !b.getAttribute('aria-label'),
+    );
+    await act(async () => {
+      frontendRow?.click();
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('fs.browse', { path: 'C:\\Projects\\frontend' });
+
+    // 当前在 frontend 下，购物车中仍有 1 项（backend）
+    expect(document.body.textContent).toContain('确认选择 (1)');
+
+    // 勾选 src
+    const srcCheck = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '勾选 src',
+    );
+    await act(async () => {
+      srcCheck?.click();
+    });
+
+    expect(document.body.textContent).toContain('确认选择 (2)');
+
+    // 确认选择时，包含了两个不同层级的目录
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('确认选择 (2)'),
+    );
+    await act(async () => {
+      confirmBtn?.click();
+    });
+
+    expect(onPick).toHaveBeenCalledWith('C:\\Projects\\backend', [
+      'C:\\Projects\\backend',
+      'C:\\Projects\\frontend\\src',
+    ]);
+  });
+
+  it('支持展开购物车抽屉查看与单项移除/清空', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
+    });
+
+    // 勾选 frontend 和 backend
+    const checkBtns = Array.from(document.body.querySelectorAll('button')).filter((b) =>
+      b.getAttribute('aria-label')?.startsWith('勾选'),
+    );
+    await act(async () => {
+      checkBtns[0]?.click();
+      checkBtns[1]?.click();
+    });
+
+    // 点击已选文件夹胶囊展开抽屉
+    const cartPill = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('已选文件夹'),
+    );
+    expect(cartPill).toBeDefined();
+    await act(async () => {
+      cartPill?.click();
+    });
+
+    // 展开后看到已选列表
+    expect(document.body.textContent).toContain('已选文件夹 (2)');
+
+    // 单项移除 frontend
+    const removeFrontendBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '移除 frontend',
+    );
+    expect(removeFrontendBtn).toBeDefined();
+    await act(async () => {
+      removeFrontendBtn?.click();
+    });
+
+    expect(document.body.textContent).toContain('已选文件夹 (1)');
+
+    // 点击清空
+    const clearBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '清空',
+    );
+    await act(async () => {
+      clearBtn?.click();
+    });
+    // 购物车清空后，回到默认「选择此文件夹」态
+    expect(document.body.textContent).toContain('选择此文件夹');
+  });
+
+  it('已选文件夹滚动区域挂载 no-scrollbar 类，且切换子目录时旧列表保持不卸载', async () => {
+    let resolveLoad: ((val: RemoteFsListing) => void) | null = null;
+    vi.spyOn(client, 'call').mockImplementation(async (_method, args) => {
+      const p = typeof args === 'object' && args !== null && 'path' in args ? String((args as Record<string, unknown>).path) : undefined;
+      if (p === 'C:\\Projects\\frontend') {
+        return new Promise<RemoteFsListing>((resolve) => {
+          resolveLoad = resolve;
+        });
+      }
+      return cListing;
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
+    });
+
+    // 勾选一个目录打开购物车
+    const checkBtn = document.body.querySelector('button[aria-label="勾选 frontend"]') as HTMLButtonElement;
+    await act(async () => {
+      checkBtn.click();
+    });
+
+    const cartPill = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('已选文件夹'),
+    );
+    await act(async () => {
+      cartPill?.click();
+    });
+
+    // 验证已选列表容器挂载了 no-scrollbar 类名
+    const cartListContainer = document.body.querySelector('.no-scrollbar');
+    expect(cartListContainer).not.toBeNull();
+
+    // 点击 frontend 行下钻（进入 pending 加载态）
+    const frontendRow = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('frontend') && !b.getAttribute('aria-label'),
+    );
+    await act(async () => {
+      frontendRow?.click();
+    });
+
+    // 此时在加载中，但旧列表项（frontend / backend / shared）依然留在 DOM 中（挂了 opacity-40），没有被暴力卸载！
+    expect(document.body.textContent).toContain('frontend');
+    expect(document.body.textContent).toContain('backend');
+    expect(document.body.textContent).toContain('shared');
+
+    // 完成加载
+    await act(async () => {
+      resolveLoad?.({
+        path: 'C:\\Projects\\frontend',
+        parent: 'C:\\Projects',
+        dirs: [{ name: 'src', path: 'C:\\Projects\\frontend\\src' }],
+        truncated: false,
+      });
+    });
+
+    // 新内容就地替换出现
+    expect(document.body.textContent).toContain('src');
+  });
+});

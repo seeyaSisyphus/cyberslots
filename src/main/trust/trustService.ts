@@ -186,6 +186,23 @@ export class TrustService {
     }
   }
 
+  /**
+   * worktree 隔离创建的信任继承（G1）：调用方保证源目录已过 trust 门，
+   * 这里把本程序自建的隔离检出路径静默落信任（含引擎原生传播）——
+   * 否则 codex 对陌生路径默认只读沙盒，隔离会话里的 AI 无法写盘。
+   * 逐目标尽力而为，单点失败不阻断其余（confirm 内部已不抛传播错）。
+   */
+  async inheritTrusted(engine: EngineId, targets: string[]): Promise<void> {
+    for (const t of targets) {
+      if (!t) continue;
+      try {
+        await this.confirm(engine, t);
+      } catch (err) {
+        log.warn('trust', 'worktree trust inherit failed', { engine, target: t }, err instanceof Error ? err : undefined);
+      }
+    }
+  }
+
   /** 引擎原生信任状态：undefined = 无面/未知。 */
   private async engineTrusted(engine: EngineId, cwd: string): Promise<boolean | undefined> {
     switch (engine) {

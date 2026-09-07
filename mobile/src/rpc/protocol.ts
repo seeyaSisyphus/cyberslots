@@ -98,13 +98,147 @@ export interface SessionSummary {
   /** 锁定对话：锁定时禁止归档，手机端归档入口需禁用/提示。 */
   locked?: boolean;
   updatedAt: number;
+  archivedAt?: number;
   completedAt?: number;
   interrupted?: { at: number };
   /** 父会话 ID（fork 或切引擎产生）。 */
   parentId?: string;
   /** 切换引擎接管标记（forkToEngine 产物）。 */
   chained?: boolean;
+  /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——列表/头部徽标展示用。 */
+  worktreeBranch?: string;
+  /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——项目名/分组键用。 */
+  worktreeSource?: string;
 }
+
+/** worktree.inspect 响应 — 创建流「隔离 worktree」开关可用性预查：
+ *  available = 至少一个 git 目录；nonGitFolders = 无 git 将直通源路径的目录。 */
+export interface WorktreeInspectResult {
+  available: boolean;
+  nonGitFolders: string[];
+}
+
+// ─── worktree 合流（手机端抽屉；桌面 shared/ipc.ts 同构精简拷贝）───
+
+/** 合流预检单条目（逐仓库）。全部只读探测：脏/提交计数/基分支状态/冲突预演。 */
+export interface WorktreeMergePrecheckEntry {
+  sourceRepo: string;
+  branch: string;
+  path: string;
+  /** 合流目标分支（记录值或回落解析值）。 */
+  baseBranch: string;
+  /** baseBranch 是回落解析的（旧数据无记录 + 仓内 config 缺失）——UI 明示确认。 */
+  baseBranchFallback: boolean;
+  /** 基分支引用已不存在（合并不可能；只能清理）。 */
+  baseMissing: boolean;
+  /** 检出内当前分支已被外部切走（≠ 记录分支）——合并前须切回。 */
+  branchSwitched: boolean;
+  /** worktree 检出路径已丢失（ensureAlive 可按分支重建）。 */
+  checkoutMissing: boolean;
+  /** 检出内有进行中的合并（MERGE_HEAD 存在）——UI 恢复冲突解决态。 */
+  mergeInProgress: boolean;
+  /** 进行中合并的未解冲突文件（mergeInProgress 时有效；空 = 已全部解决待提交）。 */
+  unresolvedFiles: string[];
+  dirtyFiles: string[];
+  commitsAhead: number;
+  /** 基分支自基准后已前进（merge-base ≠ baseTip）。 */
+  baseMoved: boolean;
+  /** 基分支领先提交数（baseMoved 时 >0）。 */
+  behind: number;
+  /** 分支已全并入基线（外部合并）：无需合并动作，只剩清理路径。 */
+  alreadyMerged?: boolean;
+  /** merge-tree 虚拟合并预演的冲突文件清单；null = 未预演。 */
+  conflictFiles: string[] | null;
+  /** 基分支当前检出处（finalize 走 ff-only merge）；null = 未检出（update-ref CAS）。 */
+  baseCheckedOutAt: string | null;
+  /** 源目录与本次合流触及文件重叠的未提交改动清单：非空 = ff 会被 git 原生拒绝。 */
+  baseDirtyFiles?: string[];
+}
+
+/** 合流预检汇总：mergeable = 至少一条目有新增提交且无硬阻断。 */
+export interface WorktreeMergePrecheck {
+  entries: WorktreeMergePrecheckEntry[];
+  /** 任一条目有脏文件 —— 须先提交（可让 AI 提交）。 */
+  dirty: boolean;
+  /** 任一条目可合流（commitsAhead>0 且非 baseMissing/branchSwitched）。 */
+  mergeable: boolean;
+  /** 全部条目无新增提交 —— 无需合并，可直接清理。 */
+  nothingToMerge: boolean;
+}
+
+/** 合流第一步（worktree 内 merge 基分支）逐条目结果。 */
+export interface WorktreeMergeApplyEntry {
+  sourceRepo: string;
+  branch: string;
+  /** noop = 无新提交/基线已含全部；ready = 基线未动可直接 ff；
+   *  merged = worktree 内合并已完成（等 finalize）；conflicted = 进入冲突态；
+   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
+  status: 'noop' | 'ready' | 'merged' | 'conflicted' | 'error';
+  conflictFiles?: string[];
+  error?: string;
+}
+
+export interface WorktreeMergeApplyResult {
+  entries: WorktreeMergeApplyEntry[];
+  /** 任一条目进入冲突态 —— UI 转冲突解决流（AI/中止）。 */
+  conflicted: boolean;
+  /** 全部应合并条目均已就绪（finalize 可一口气走完）。 */
+  readyToFinalize: boolean;
+}
+
+export interface WorktreeMergeFinalizeEntry {
+  sourceRepo: string;
+  branch: string;
+  status: 'done' | 'error';
+  /** 基分支 ff 后的新 tip（done 时）。 */
+  baseTip?: string;
+  error?: string;
+}
+
+export interface WorktreeMergeFinalizeResult {
+  entries: WorktreeMergeFinalizeEntry[];
+  ok: boolean;
+  /** 会话已回到源目录（cleanup 自动绑定 returnToSource 且全部成功）。 */
+  returned: boolean;
+}
+
+/** worktree.mergePrecheck 响应：precheck 为 null = 非 worktree 会话。
+ *  lastRef = 当前会话是隔离区最后一个引用（false 时禁用「合并后删除隔离区」）。 */
+export interface WorktreeMergePrecheckRpcResult {
+  precheck: WorktreeMergePrecheck | null;
+  lastRef: boolean;
+}
+
+/** worktree.mergeDispatch 请求：主进程按设置模板 + 语言构建 AI 派发提示词
+ *  （提交脏仓 / 解决冲突），经 session.send 同链路投递。 */
+export interface WorktreeMergeDispatchRequest {
+  sessionId: string;
+  kind: 'commit' | 'conflict';
+  /** 自定义提交标题（仅 kind='commit' 且单个脏仓时注入，同桌面面板口径）。 */
+  title?: string;
+}
+
+/** worktree.quickCommit 逐条目结果（抽屉「立即提交」程序化路径，主进程纯 git 不经引擎，
+ *  桌面 src/shared/ipc.ts 同构拷贝）。 */
+export interface WorktreeQuickCommitEntry {
+  sourceRepo: string;
+  branch: string;
+  /** done = 已提交（hash 为短哈希）；noop = 本条目无脏改动；
+   *  error = 本条目失败（error 携带原因），其余条目照常推进。 */
+  status: 'done' | 'noop' | 'error';
+  hash?: string;
+  error?: string;
+}
+
+export interface WorktreeQuickCommitResult {
+  entries: WorktreeQuickCommitEntry[];
+  ok: boolean;
+}
+
+/** worktree.pendingSummary 响应 — 首页「仅看待合流」筛选数据源（桌面 remote.ts 同构精简拷贝）：
+ *  key = sessionId（仅手机可见、未归档的 worktree 会话）；某会话缺席 = 无数据（视为无待合流）。
+ *  ahead = 隔离区分叉点起尚未被基线包含的提交计数合计；merging = 有进行中的合并。 */
+export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean }>;
 
 /** session.create 响应：桌面直接回传新会话投影，手机端插入本地列表即可
  *  立即跳转渲染，不必再等 session.list 刷新往返。旧桌面可能缺 session 字段，
@@ -179,6 +313,8 @@ export interface RemoteSubagentEvent {
 export interface RemoteTaskCardView {
   /** omp headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
+  /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
+  receipt?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）。 */
   progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[] };
   /** 子代理实际模型与执行统计。 */
@@ -279,6 +415,16 @@ export type RemoteMessage =
       effort?: string;
     };
 
+/** 引擎原生 Goal 状态投影（桌面 GoalInfo 同构精简拷贝）：goal.update 事件喂值，
+ *  complete / clear 后为 null。GoalStatusPill 数据源。 */
+export interface RemoteGoalView {
+  objective: string;
+  status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
+  tokensUsed: number;
+  timeUsedSeconds: number;
+  tokenBudget?: number;
+}
+
 export interface SessionRuntimeView {
   models: { current: string; available: string[] };
   thinking?: { current: string; available: string[] };
@@ -286,6 +432,8 @@ export interface SessionRuntimeView {
   capabilities?: SessionCapabilities;
   kimiChannel?: 'kap' | 'acp';
   usage?: { used: number; size: number };
+  /** 引擎原生 Goal 状态（null/缺省 = 无活跃 goal）。 */
+  goal?: RemoteGoalView | null;
 }
 
 export type RemoteRaceStage =
@@ -685,6 +833,7 @@ export interface PublicTencentASRCredentials {
   hasSecretKey: boolean;
   appId?: string;
   engineModelType?: string;
+  hotwordId?: string;
 }
 
 export interface PublicSTTSettings {
@@ -702,6 +851,7 @@ export interface PublicSTTSettingsPatch {
     secretKey?: string;
     appId?: string;
     engineModelType?: string;
+    hotwordId?: string;
   };
 }
 
@@ -730,6 +880,8 @@ export interface PublicSettings {
   mobileLanguage?: 'zh' | 'en' | 'auto';
   /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
   codeCollapseThreshold?: number;
+  /** 手机端整段加载延迟阈值（ms）；缺省 120，50-2000。 */
+  fullLoadRttMs?: number;
   /** 语音转文字（STT / Voice Input）公开设置。 */
   stt?: PublicSTTSettings;
 }

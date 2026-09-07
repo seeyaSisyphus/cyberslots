@@ -92,7 +92,54 @@ function prettyBody(body: string): string {
   }
 }
 
-/** 单个 JSON 节点：对象/数组可展开折叠；前三层默认展开，更深层收起。 */
+/** 生成类似 Chrome DevTools 的紧凑内联对象/数组预览字符串 */
+function formatPreview(val: unknown, depth = 0): string {
+  if (val === null) return 'null';
+  if (val === undefined) return 'undefined';
+  if (typeof val === 'string') {
+    const s = val.length > 30 ? val.slice(0, 30) + '…' : val;
+    return JSON.stringify(s);
+  }
+  if (typeof val === 'number' || typeof val === 'boolean') {
+    return String(val);
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return '[]';
+    if (depth > 0) return `Array(${val.length})`;
+    const items: string[] = [];
+    let len = 0;
+    for (const item of val) {
+      if (items.length >= 4 || len > 60) {
+        items.push('…');
+        break;
+      }
+      const p = formatPreview(item, depth + 1);
+      items.push(p);
+      len += p.length;
+    }
+    return `[${items.join(', ')}]`;
+  }
+  if (typeof val === 'object') {
+    const entries = Object.entries(val as Record<string, unknown>);
+    if (entries.length === 0) return '{}';
+    if (depth > 1) return '{…}';
+    const items: string[] = [];
+    let len = 0;
+    for (const [k, v] of entries) {
+      if (items.length >= 4 || len > 80) {
+        items.push('…');
+        break;
+      }
+      const p = formatPreview(v, depth + 1);
+      items.push(`${k}: ${p}`);
+      len += k.length + p.length;
+    }
+    return `{${items.join(', ')}}`;
+  }
+  return String(val);
+}
+
+/** 单个 JSON 节点：类似 Chrome DevTools 展示内联 preview 与属性树 */
 function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth: number }): JSX.Element {
   const [open, setOpen] = useState(depth < 1);
   const isObj = value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -101,20 +148,23 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
     const entries = isArr
       ? (value as unknown[]).map((v, i) => [String(i), v] as const)
       : Object.entries(value as Record<string, unknown>);
-    const summary = isArr ? `[…] ${entries.length} items` : `{…} ${entries.length} keys`;
+    const isEmpty = entries.length === 0;
+    const preview = formatPreview(value);
     return (
       <div>
         <button
-          className="inline-flex items-center gap-0.5 rounded px-0.5 text-left font-mono text-[11px] leading-5 text-ink-soft transition hover:bg-bg-hover"
-          onClick={() => setOpen((v) => !v)}
+          className="inline-flex items-center gap-1 rounded px-0.5 text-left font-mono text-[11px] leading-5 text-ink-soft transition hover:bg-bg-hover"
+          onClick={() => !isEmpty && setOpen((v) => !v)}
         >
-          {open ? <ChevronDown size={10} className="shrink-0 text-ink-faint" /> : <ChevronRight size={10} className="shrink-0 text-ink-faint" />}
-          {name !== undefined && <span className="text-ink-soft">{name}:</span>}
-          <span className="text-ink-faint">{isArr ? '[' : '{'}</span>
-          {!open && <span className="ml-1 text-ink-faint">{summary}</span>}
-          {open && <span className="text-ink-faint">{isArr ? ']' : '}'}</span>}
+          {!isEmpty && (open ? (
+            <ChevronDown size={10} className="shrink-0 text-ink-faint" />
+          ) : (
+            <ChevronRight size={10} className="shrink-0 text-ink-faint" />
+          ))}
+          {name !== undefined && <span className="text-ink-soft">{name}: </span>}
+          <span className="text-ink-faint">{preview}</span>
         </button>
-        {open && (
+        {open && !isEmpty && (
           <div className="ml-3 border-l border-line/60 pl-2">
             {entries.map(([k, v]) => (
               <JsonNode key={k} name={k} value={v} depth={depth + 1} />
@@ -139,8 +189,10 @@ function JsonNode({ name, value, depth }: { name?: string; value: unknown; depth
           ? 'text-warn'
           : 'text-ink-soft';
   return (
-    <div className="font-mono text-[11px] leading-5">
-      {name !== undefined && <span className="text-ink-soft">{name}:</span>} <span className={color}>{text}</span>
+    <div className="inline-flex items-center gap-1 font-mono text-[11px] leading-5">
+      <span className="w-2.5 shrink-0" />
+      {name !== undefined && <span className="text-ink-soft">{name}: </span>}
+      <span className={color}>{text}</span>
     </div>
   );
 }
@@ -670,7 +722,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         ))}
         <Tip content={t('dbgClearHint')}>
           <button
-            className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+            className="flex shrink-0 items-center justify-center h-5 w-5 rounded text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
             disabled={!hasDebugData}
             onClick={clearDebug}
           >
@@ -736,7 +788,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         {tab === 'storage' && (
           <Tip content={t('dbgRefresh')}>
             <button
-              className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+              className="flex shrink-0 items-center justify-center h-5 w-5 rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
               onClick={loadStorage}
             >
               <RotateCw size={12} />
@@ -745,7 +797,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         )}
         <Tip content={external ? t('dbgExternalDisabled') : t('dbgPickDom')}>
           <button
-            className={`shrink-0 rounded p-1 transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            className={`flex shrink-0 items-center justify-center h-5 w-5 rounded transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
             disabled={picking || external}
             onClick={onPickDom}
           >
@@ -873,20 +925,20 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       <div className="min-h-0 flex-1 overflow-y-auto">
         {tab === 'network' && netDetail ? (
           <div className="flex h-full flex-col">
-            <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
+            <div className="flex shrink-0 items-center gap-1.5 border-b border-line px-2 py-1">
               <button
-                className="flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                className="flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] leading-5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                 onClick={() => setNetDetailId(null)}
               >
-                <ChevronLeft size={12} />
-                {t('dbgBack')}
+                <ChevronLeft size={12} className="shrink-0" />
+                <span className="leading-5">{t('dbgBack')}</span>
               </button>
-              <Tip content={netDetail.url}>
-                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-soft">
+              <Tip content={netDetail.url} onlyOverflow>
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-5 text-ink-soft">
                   {netDetail.method} {netDetail.url}
                 </span>
               </Tip>
-              <span className={`font-mono text-[11px] ${statusClass(netDetail)}`}>
+              <span className={`shrink-0 font-mono text-[11px] leading-5 ${statusClass(netDetail)}`}>
                 {netDetail.error ? 'ERR' : (netDetail.status ?? '…')}
               </span>
             </div>
@@ -912,7 +964,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     <div className="text-ink-faint">{t('dbgNoData')}</div>
                   ) : (
                     sanitizeHeaders(netDetail.reqHeaders).map(([k, v]) => (
-                      <Tip content={`${k}: ${v}`} key={`req:${k}`}>
+                      <Tip content={`${k}: ${v}`} key={`req:${k}`} onlyOverflow>
                         <div className="truncate">
                           <span className="text-accent">{k}:</span> {v}
                         </div>
@@ -924,7 +976,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     <div className="text-ink-faint">{t('dbgNoData')}</div>
                   ) : (
                     sanitizeHeaders(netDetail.resHeaders).map(([k, v]) => (
-                      <Tip content={`${k}: ${v}`} key={`res:${k}`}>
+                      <Tip content={`${k}: ${v}`} key={`res:${k}`} onlyOverflow>
                         <div className="truncate">
                           <span className="text-accent">{k}:</span> {v}
                         </div>
@@ -964,7 +1016,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 <span className={`shrink-0 rounded px-1 py-px font-mono text-[9px] font-semibold leading-4 ${tone.badge}`}>
                   {e.level === 'error' ? 'ERR' : e.level === 'warn' ? 'WARN' : e.level.toUpperCase()}
                 </span>
-                <Tip content={e.text}><span className={`min-w-0 flex-1 truncate font-mono text-[11px] ${tone.text}`}>{e.text}</span></Tip>
+                <Tip content={e.text} onlyOverflow><span className={`min-w-0 flex-1 truncate font-mono text-[11px] ${tone.text}`}>{e.text}</span></Tip>
               </label>
             );
           })
@@ -986,9 +1038,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     setNetDetailTab(netTypeBucket(e) === 'ws' || netTypeBucket(e) === 'sse' ? 'stream' : 'headers');
                   }}
                 >
-                  <span className="shrink-0 rounded bg-bg-input px-1 font-mono text-[10px] text-ink-soft">{e.method}</span>
-                  <span className={`shrink-0 font-mono text-[11px] ${statusClass(e)}`}>{e.error ? 'ERR' : (e.status ?? '…')}</span>
-                  <Tip content={e.url}><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-soft">{e.url}</span></Tip>
+                  <span className="shrink-0 w-14 text-center rounded bg-bg-input px-1 font-mono text-[10px] leading-4 text-ink-soft">{e.method}</span>
+                  <span className={`shrink-0 w-7 font-mono text-[11px] leading-4 ${statusClass(e)}`}>{e.error ? 'ERR' : (e.status ?? '…')}</span>
+                  <Tip content={e.url} onlyOverflow><span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-soft">{e.url}</span></Tip>
                 </button>
               </div>
             );
@@ -999,8 +1051,8 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             return (
               <label key={key} className="flex cursor-pointer items-center gap-2 px-2 py-0.5 transition hover:bg-bg-hover">
                 <input type="checkbox" checked={selected.has(key)} onChange={() => toggleSel(key)} />
-                <Tip content={k}><span className="w-2/5 shrink-0 truncate font-mono text-[11px] text-ink">{k}</span></Tip>
-                <Tip content={v}><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
+                <Tip content={k} onlyOverflow><span className="w-2/5 shrink-0 truncate font-mono text-[11px] text-ink">{k}</span></Tip>
+                <Tip content={v} onlyOverflow><span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
                   {v.length > 200 ? `${v.slice(0, 200)}…` : v}
                 </span></Tip>
               </label>

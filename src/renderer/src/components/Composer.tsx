@@ -47,6 +47,7 @@ import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@sha
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
+import { cleanGoalObjective } from '@shared/goal';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey, raceStageKey } from '../i18n';
@@ -74,6 +75,7 @@ import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from './planVisibility';
 import ChangesBar from './ChangesBar';
+import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import { resolveVisibleChanges } from './changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -1077,11 +1079,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </div>
           )}
 
-          <div className={`flex items-center gap-1.5 px-3 pb-2.5 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
+          <div className={`flex items-center gap-1.5 pl-[9px] pr-3 pb-2.5 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框。承接了原右侧
                 独立放大按钮的功能，与引擎图标同为永不退避项（引擎仍最左）。 */}
-            <AddMenu sessionId={sessionId} disabled={archived} className="ml-1.5" onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
+            <AddMenu sessionId={sessionId} disabled={archived} onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
             {/* 隐藏的系统文件选择器 — 选中后走与拖拽同一条 addFiles 链路 */}
             <input
               ref={fileInputRef}
@@ -1218,7 +1220,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
 // ------------------------------------------------------------ top rails
 
-/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 等待发送 → 待办 → 赛马 → 变更 → Goal
+/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 等待发送 → 待办 → 赛马 → 合流 → 变更 → Goal
  *  均无内容时整体不渲染，避免空卡片残边。 */
 function TopRails({
   sessionId,
@@ -1244,12 +1246,15 @@ function TopRails({
   const changesDismissed = useChatStore((s) => s.dismissedChanges[sessionId]);
   const visibleChanges = resolveVisibleChanges(changeEntries, changesDismissed);
   const hasRace = useRaceStore((s) => !!activeComposerRace(Object.values(s.races), sessionId));
-  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace) return null;
+  // 合流条可见性同处一栏（precheck 懒拉在 hook 内，切会话/回合收尾自动重取）。
+  const mergeBar = useWorktreeMergeBarState(sessionId);
+  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar) return null;
   return (
-    <div className="mx-4 -mb-px overflow-hidden rounded-t-[20px] border border-b-0 border-line bg-bg-panel">
+    <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
+      {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
@@ -1497,7 +1502,7 @@ function EngineBadge({
         <button
           disabled={switching}
           onClick={() => setOpen(!open)}
-          className={`flex items-center rounded-full px-2.5 py-1 text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover'}`}
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover hover:text-ink'}`}
         >
           {switching ? <BrandSpinner size={14} /> : <EngineIcon engine={meta.engine} size={14} />}
         </button>
@@ -2040,18 +2045,21 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
           if (!open) void maybeRefreshEngineConfigs();
           setOpen(!open);
         }}
-        className="group flex h-8 max-w-[44vw] min-w-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        className="group flex h-8 max-w-[44vw] min-w-0 cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
       >
         <span className="min-w-0 truncate font-medium text-ink">
           {labelFor(activeId)}
         </span>
         {resolved && (
-          <span className="flex shrink-0 items-center gap-1 text-ink-soft">
-            <span className="h-2.5 w-px bg-line/80" />
-            <span className={`text-[11px] ${effortMaxed ? 'effort-max-label font-semibold' : 'text-ink-soft'}`} data-text={effortDisplay}>
+          <>
+            <span className="h-3 w-px shrink-0 self-center bg-line/90" />
+            <span
+              className={`shrink-0 font-medium ${effortMaxed ? 'effort-max-label font-semibold' : 'text-ink-soft'}`}
+              data-text={effortDisplay}
+            >
               {effortDisplay}
             </span>
-          </span>
+          </>
         )}
         {(subagentEntryVisible || kimiUnifiedVisible) && subagentSpecificCount > 0 && (
           <span className="flex shrink-0 items-center gap-0.5 rounded bg-bg-hover px-1 py-0.2 text-[10px] font-medium text-accent">
@@ -2651,7 +2659,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
  *  星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。 */
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
-  const dragging = useRef(false);
+  const [isDragging, setIsDragging] = useState(false);
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;
@@ -2665,21 +2673,24 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
     onSelect(Math.round(ratio * steps));
   };
 
+  const animCls = isDragging ? '!transition-none' : 'transition-all duration-200 ease-out';
+
   return (
     <div
       ref={trackRef}
       onPointerDown={(e) => {
-        dragging.current = true;
+        setIsDragging(true);
         (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
         pick(e.clientX);
       }}
-      onPointerMove={(e) => dragging.current && pick(e.clientX)}
-      onPointerUp={() => (dragging.current = false)}
+      onPointerMove={(e) => isDragging && pick(e.clientX)}
+      onPointerUp={() => setIsDragging(false)}
+      onPointerCancel={() => setIsDragging(false)}
       className="relative h-7 cursor-pointer touch-none select-none"
     >
       <div className="effort-track-base absolute left-0 right-0 top-1/2 h-5 -translate-y-1/2 rounded-full" />
       <div
-        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full transition-all duration-200 ease-out ${
+        className={`absolute left-0 top-1/2 h-5 -translate-y-1/2 overflow-hidden rounded-full ${animCls} ${
           maxed ? 'effort-max-fill' : 'effort-energy-fill'
         }`}
         style={{
@@ -2692,14 +2703,14 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
       {Array.from({ length: count }).map((_, i) => (
         <span
           key={`${count}-${i}`}
-          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ${
+          className={`absolute top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
             i <= safeIndex ? (maxed ? 'effort-node-maxed' : 'effort-node-active') : 'effort-node-inactive'
           }`}
           style={{ left: `calc(${(i / steps)} * (100% - 20px) + 10px)` }}
         />
       ))}
       <span
-        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-all duration-200 ease-out ${
+        className={`effort-thumb absolute top-1/2 h-5 w-5 -translate-x-1/2 -translate-y-1/2 rounded-full ${animCls} ${
           maxed ? 'effort-max-thumb' : ''
         }`}
         style={{ left: `calc(${safeRatio} * (100% - 20px) + 10px)` }}
@@ -2945,9 +2956,9 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
           </span>
         </Tip>
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
-        <Tip content={goal.objective} side="bottom">
+        <Tip content={cleanGoalObjective(goal.objective)} side="bottom">
           <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-soft">
-            {goal.objective}
+            {cleanGoalObjective(goal.objective)}
           </span>
         </Tip>
         <span
@@ -2964,7 +2975,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
             <Pause size={11} />
           </IconBtn>
         ))}
-        <IconBtn title={t('goalEdit')} onClick={() => onEdit(goal.objective)}>
+        <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
           <Pencil size={11} />
         </IconBtn>
         <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
@@ -2974,7 +2985,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
       <GoalDeleteDialog
         open={deleteOpen}
         sessionId={sessionId}
-        objective={goal.objective}
+        objective={cleanGoalObjective(goal.objective)}
         busy={busy}
         onClose={() => setDeleteOpen(false)}
       />
@@ -3115,7 +3126,7 @@ function AddMenu({ sessionId, disabled = false, className, onExpand, onPickFiles
         <button
           onClick={() => setOpen(!open)}
           disabled={disabled}
-          className={`shrink-0 rounded-lg p-1.5 transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
         >
           <Plus size={14} />
         </button>
@@ -3188,7 +3199,7 @@ function ExpandDialog({
           autoFocus
           value={value}
           onChange={(e) => onChange(e.target.value)}
-          className="min-h-0 flex-1 resize-none rounded-xl border border-line bg-bg-input px-4 py-3 text-body leading-6 outline-none transition focus:border-accent"
+          className="no-scrollbar min-h-0 flex-1 resize-none rounded-xl border border-line bg-bg-input px-4 py-3 text-body leading-6 outline-none transition focus:border-accent"
         />
         <div className="mt-3 flex justify-end gap-2">
           <button onClick={onClose} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">

@@ -12,12 +12,12 @@ import { useLayoutEffect, useMemo, useState } from 'react';
 import { useEscClose } from '../../hooks/useEscClose';
 import ColumnOverlay from '../ColumnOverlay';
 import { Check, ChevronLeft, Folder, FolderPlus, Layers, Search, X } from 'lucide-react';
-
+import { FolderBrowserModal } from '../FolderBrowserModal';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
-import { sessionWorkspaceRoots } from '../../workspaceContext';
+import { sessionProjectKey, sessionWorkspaceRoots } from '../../workspaceContext';
 import { BrandHero, BrandSpinner } from '../brand';
 import { Tip } from '../Tip';
 
@@ -79,6 +79,7 @@ export default function SessionWorkspaceDialog({
   const [ambiguous, setAmbiguous] = useState<WorkspaceInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [acting, setActing] = useState(false);
+  const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
 
   useLayoutEffect(() => {
@@ -97,9 +98,11 @@ export default function SessionWorkspaceDialog({
     const seen = new Set<string>();
     const out: string[] = [];
     for (const m of sessions) {
-      if (m.chatMode === 'work' && m.cwd && !m.archived && !m.raceId && !m.sidechat && !existing.has(normPath(m.cwd)) && !seen.has(normPath(m.cwd))) {
-        seen.add(normPath(m.cwd));
-        out.push(m.cwd);
+      // 候选按项目分组键推导：worktree 会话贡献源仓库根而非检出目录。
+      const key = m.chatMode === 'work' ? sessionProjectKey(m) : '';
+      if (key && !m.archived && !m.raceId && !m.sidechat && !existing.has(normPath(key)) && !seen.has(normPath(key))) {
+        seen.add(normPath(key));
+        out.push(key);
       }
     }
     for (const w of settings?.workspaces ?? []) {
@@ -159,11 +162,26 @@ export default function SessionWorkspaceDialog({
     }
   };
 
+  const addBrowsedFolders = (dirs: string[]): void => {
+    const valid = dirs.filter((dir) => !roots.some((r) => normPath(r) === normPath(dir)));
+    if (!valid.length) return;
+    setSelected((prev) => {
+      const next = [...prev];
+      for (const d of valid) {
+        if (!next.some((p) => normPath(p) === normPath(d))) next.push(d);
+      }
+      return next;
+    });
+  };
+
   const browse = async (): Promise<void> => {
-    const dir = await window.cyberslots.dialogPickFolder();
-    if (!dir) return;
-    if (roots.some((r) => normPath(r) === normPath(dir))) return;
-    setSelected((prev) => (prev.some((p) => normPath(p) === normPath(dir)) ? prev : [...prev, dir]));
+    const mode = settings?.folderPickerMode ?? 'builtin';
+    if (mode === 'native') {
+      const dir = await window.cyberslots.dialogPickFolder();
+      if (dir) addBrowsedFolders([dir]);
+    } else {
+      setBrowserModalOpen(true);
+    }
   };
 
   const toggleSelected = (path: string): void => {
@@ -194,12 +212,13 @@ export default function SessionWorkspaceDialog({
     void applyMembers(members, undefined);
   };
 
-  const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : stage === 'entering' ? 'overlay-fade-in' : '';
-  const modalCls = stage === 'leaving' ? 'modal-scale-out' : stage === 'entering' ? 'modal-scale-in' : '';
+  const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
+  const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
 
   // 操作/编辑类弹窗：点击空白处不关闭（防误触丢失已选文件夹与搜索草稿）；仅 Esc / 关闭按钮可关
   return (
-    <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${backdropCls}`}>
+    <>
+      <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${backdropCls}`}>
       <div
         className={`flex w-[480px] max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
         style={{ height: 'min(78vh, 720px)' }}
@@ -428,5 +447,12 @@ export default function SessionWorkspaceDialog({
         </div>
       </div>
     </ColumnOverlay>
+    <FolderBrowserModal
+      open={browserModalOpen}
+      onClose={() => setBrowserModalOpen(false)}
+      onPick={addBrowsedFolders}
+      title={t('slotBrowse')}
+    />
+  </>
   );
 }

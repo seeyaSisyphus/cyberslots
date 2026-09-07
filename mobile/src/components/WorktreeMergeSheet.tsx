@@ -1,0 +1,634 @@
+/**
+ * WorktreeMergeSheet — 手机端 worktree 合流抽屉（桌面 WorktreeMergePanel 的移动端同构）。
+ *
+ * git 是唯一状态机：打开即 worktree.mergePrecheck，之后每个动作（apply/abort/finalize）
+ * 完成都重新 precheck，抽屉不持有自己的持久状态；AI 派发（提交/解冲突）成功即关抽屉，
+ * 反馈移交会话页 rails 行条的 busy 态与回合自身通道。
+ * 状态机按 precheck 数据驱动：
+ *   loading → conflict（mergeInProgress）→ dirty → nothing（nothingToMerge / 全部已并入）
+ *   → blocked（baseMissing/branchSwitched/checkoutMissing/baseDirtyFiles）→ merge。
+ * dirty 态常显提交标题输入框（输入类弹层禁遮罩关闭 dismissable=false），双路径：
+ *   「立即提交」= worktree.quickCommit 程序化纯 git 路径（标题必填，瞬时不经引擎）；
+ *   「让 AI 提交」= mergeDispatch kind=commit（标题仅单脏仓注入，留空 AI 自拟）。
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, GitMerge, Minus, X } from 'lucide-react';
+
+import type {
+  WorktreeMergeApplyResult,
+  WorktreeMergeFinalizeResult,
+  WorktreeMergePrecheck,
+  WorktreeMergePrecheckEntry,
+  WorktreeMergePrecheckRpcResult,
+  WorktreeQuickCommitResult,
+} from '../rpc/protocol';
+import { rpcErrorMessage } from '../rpc/errors';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { useT, t as tg } from '../i18n';
+import { haptics } from '../services/haptics';
+import { useBackIntercept } from '../hooks/useBackIntercept';
+import { Sheet } from './Sheet';
+import { BrandSpinner } from './BrandSpinner';
+import { BrandHero } from './BrandHero';
+
+const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+/** 文件清单展示截断（dirty/conflict/unresolved 都可能很长，抽屉只给样本）。 */
+const FILE_LIST_CAP = 20;
+
+const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
+
+type TFn = ReturnType<typeof useT>;
+type Acting = 'apply' | 'finalize' | 'abort' | 'ai' | 'commit';
+type View = 'loading' | 'dirty' | 'conflict' | 'blocked' | 'nothing' | 'merge' | 'success';
+
+function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Element {
+  const shown = files.slice(0, FILE_LIST_CAP);
+  return (
+    <div className="mt-1">
+      {shown.map((f) => (
+        <div
+          key={f}
+          className="break-all font-mono text-[11.5px] leading-5"
+          style={{ color: tone ?? 'var(--ink-soft)' }}
+        >
+          {f}
+        </div>
+      ))}
+      {files.length > shown.length && (
+        <div className="text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
+          … +{files.length - shown.length}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** 逐仓合流行：仓库名 + branch → baseBranch + 「N 个提交」+ 基线前进/预演冲突提示。 */
+function MergeEntryRow({ e, t }: { e: WorktreeMergePrecheckEntry; t: TFn }): JSX.Element {
+  return (
+    <div className="px-3 py-2">
+      <div className="flex items-center gap-2">
+        <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+          {baseName(e.sourceRepo)}
+          <span className="ml-2 font-mono text-[11px] font-normal" style={{ color: 'var(--ink-faint)' }}>
+            {e.branch}{e.baseBranch ? ` → ${e.baseBranch}` : ''}
+          </span>
+        </span>
+        <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+          {t('worktreeMergeCommitsAhead', { n: e.commitsAhead })}
+        </span>
+      </div>
+      {e.baseMoved && e.behind > 0 && (
+        <div className="mt-0.5 text-[11px] leading-4" style={{ color: 'var(--ink-faint)' }}>
+          {t('worktreeMergeBaseMoved', { n: e.behind })}
+        </div>
+      )}
+      {(e.conflictFiles?.length ?? 0) > 0 && (
+        <div className="mt-0.5 text-[11px] leading-4" style={{ color: 'var(--warn)' }}>
+          {t('worktreeMergeConflictPreview', { n: e.conflictFiles!.length })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function WorktreeMergeSheet(props: {
+  open: boolean;
+  sessionId: string;
+  /** 会话执行中（turnBusy 口径）—— 全部动作钮置灰（服务端也会 4009）。 */
+  busy: boolean;
+  onClose: () => void;
+  /** 动作完成后让父级重拉 precheck 的回调（dispatch/apply/abort/finalize 完成后都调）。 */
+  onChanged: () => void;
+  /** finalize 成功且 ok 后调（父级据此 invalidateMessages 重拉消息看系统公告）。 */
+  onFinalized: () => void;
+}): JSX.Element {
+  const { open, sessionId, busy, onClose, onChanged, onFinalized } = props;
+  const t = useT();
+  /** 当前会话标题（「带入对话标题」数据源；未命名态隐藏该钮，同桌面面板口径）。 */
+  const chatTitle = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.title);
+  const [data, setData] = useState<WorktreeMergePrecheck | null>(null);
+  const [lastRef, setLastRef] = useState(true);
+  const [checking, setChecking] = useState(false);
+  const [acting, setActing] = useState<Acting | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  /** 「立即提交」部分失败（ok=false）时的逐仓错误（entryKey → message），dirty 视图行内展示。 */
+  const [entryErrors, setEntryErrors] = useState<Record<string, string>>({});
+  const [result, setResult] = useState<WorktreeMergeFinalizeResult | null>(null);
+  const [cleanup, setCleanup] = useState(true);
+  const [confirmAbort, setConfirmAbort] = useState(false);
+  /** dirty 态提交标题：「立即提交」必填；「让 AI 提交」仅单脏仓注入、留空 AI 自拟。 */
+  const [commitTitle, setCommitTitle] = useState('');
+  // 在途 precheck 归属的抽屉实例：关闭/换会话后迟到的响应直接丢弃。
+  const reqToken = useRef(0);
+
+  const refresh = useCallback(async (sid: string): Promise<void> => {
+    const token = ++reqToken.current;
+    setChecking(true);
+    try {
+      const r = await client.call('worktree.mergePrecheck', { sessionId: sid }) as WorktreeMergePrecheckRpcResult;
+      if (reqToken.current !== token) return;
+      setData(r.precheck);
+      setLastRef(r.lastRef);
+      setError(null);
+    } catch (err) {
+      if (reqToken.current !== token) return;
+      // 回调里用模块级 translate（useT() 每渲染新引用，进 deps 会无限循环）。
+      setError(rpcErrorMessage(err, tg('worktreeMergeFailed')));
+    } finally {
+      if (reqToken.current === token) setChecking(false);
+    }
+  }, []);
+
+  // 打开/换目标会话：重置全部抽屉态并拉首次 precheck。
+  useEffect(() => {
+    if (!open) return;
+    setData(null);
+    setResult(null);
+    setError(null);
+    setActing(null);
+    setConfirmAbort(false);
+    setCleanup(true);
+    setCommitTitle('');
+    setEntryErrors({});
+    void refresh(sessionId);
+  }, [open, sessionId, refresh]);
+
+  const handleClose = useCallback((): void => {
+    if (acting) return; // 动作在途禁关（防误触丢失执行语义）
+    onClose();
+  }, [acting, onClose]);
+  useBackIntercept(open, handleClose, { modal: 'worktree-merge' });
+
+  /** AI 派发（提交脏仓 / 解冲突）：成功即关抽屉，反馈移交 rails 行条 busy 态。 */
+  const doDispatch = async (kind: 'commit' | 'conflict', title?: string): Promise<void> => {
+    if (acting || busy) return;
+    haptics.impact('light');
+    setActing('ai');
+    setError(null);
+    try {
+      await client.call('worktree.mergeDispatch', { sessionId, kind, title: title || undefined });
+      onChanged();
+      onClose();
+    } catch (err) {
+      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+    } finally {
+      setActing(null);
+    }
+  };
+
+  /** 「立即提交」：主进程纯 git 路径瞬时提交（不经引擎），多仓共用同一标题；
+   *  ok=false 逐仓行内错误，不清输入框；有真实提交时主进程落系统公告 → 重拉消息。 */
+  const doQuickCommit = async (): Promise<void> => {
+    if (acting || busy) return;
+    const title = commitTitle.trim();
+    if (!title) return;
+    haptics.impact('light');
+    setActing('commit');
+    setError(null);
+    setEntryErrors({});
+    try {
+      const r = await client.call('worktree.quickCommit', { sessionId, title }) as WorktreeQuickCommitResult;
+      if (r.entries.some((e) => e.status === 'done')) {
+        useRemoteStore.getState().invalidateMessages(sessionId);
+      }
+      if (r.ok) {
+        setCommitTitle('');
+      } else {
+        const errs: Record<string, string> = {};
+        for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
+        setEntryErrors(errs);
+      }
+      // 成败都重拉 precheck（部分成功同样改变脏态），视图随数据自然流转。
+      onChanged();
+    } catch (err) {
+      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const doAbort = async (): Promise<void> => {
+    if (acting || busy) return;
+    setActing('abort');
+    setError(null);
+    try {
+      await client.call('worktree.mergeAbort', { sessionId });
+      setConfirmAbort(false);
+      onChanged();
+      await refresh(sessionId);
+    } catch (err) {
+      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+      setConfirmAbort(false);
+    } finally {
+      setActing(null);
+    }
+  };
+
+  const doFinalize = async (cl: boolean): Promise<void> => {
+    setActing('finalize');
+    setError(null);
+    try {
+      const r = await client.call('worktree.mergeFinalize', { sessionId, cleanup: cl }) as WorktreeMergeFinalizeResult;
+      if (r.ok) {
+        setResult(r);
+        onFinalized();
+        onChanged();
+      } else {
+        const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
+        setError(msg ?? t('worktreeMergeFailed'));
+        onChanged();
+        await refresh(sessionId);
+      }
+    } catch (err) {
+      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+    } finally {
+      setActing(null);
+    }
+  };
+
+  /** 合流主链：mergeApply → 全部就绪自动接 finalize；conflicted 重新 precheck 切冲突态。 */
+  const doApply = async (): Promise<void> => {
+    if (acting || busy || !data) return;
+    haptics.impact('light');
+    setActing('apply');
+    setError(null);
+    try {
+      const r = await client.call('worktree.mergeApply', { sessionId }) as WorktreeMergeApplyResult;
+      onChanged();
+      if (r.readyToFinalize) {
+        await doFinalize(cleanup && lastRef);
+        return;
+      }
+      if (!r.conflicted) {
+        const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
+        if (msg) setError(msg);
+      }
+      await refresh(sessionId);
+    } catch (err) {
+      setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
+    } finally {
+      setActing(null);
+    }
+  };
+
+  // ---- 状态机推导（git 数据驱动，同桌面面板口径） ----
+  const entries = data?.entries ?? [];
+  const isBlockedEntry = (e: WorktreeMergePrecheckEntry): boolean =>
+    e.baseMissing || e.branchSwitched || e.checkoutMissing || (e.baseDirtyFiles?.length ?? 0) > 0;
+  const blockedEntries = entries.filter(isBlockedEntry);
+  const mergeInProgress = entries.some((e) => e.mergeInProgress);
+  const unresolved = entries.filter((e) => e.mergeInProgress).flatMap((e) => e.unresolvedFiles);
+  const dirtyEntries = entries.filter((e) => e.dirtyFiles.length > 0);
+  const mergeEntries = entries.filter((e) => e.commitsAhead > 0 && !e.alreadyMerged);
+  // nothing 态二分：alreadyMerged = 外部真的合并过（绿「已并入基线」）；
+  // 从未产生提交 = 「无新增提交」中性徽标（不暗示发生过并入）。
+  const anyMerged = entries.some((e) => e.alreadyMerged);
+
+  const view: View = result
+    ? 'success'
+    : !data
+      ? 'loading'
+      : mergeInProgress
+        ? 'conflict'
+        : data.dirty
+          ? 'dirty'
+          : data.nothingToMerge && blockedEntries.length === 0
+            ? 'nothing'
+            : blockedEntries.length > 0 || !data.mergeable
+              ? 'blocked'
+              : 'merge';
+
+  const disabled = acting !== null || checking || busy;
+  /** 输入类弹层（标题输入框展示中）禁遮罩点击关闭。 */
+  const showTitleInput = view === 'dirty';
+  /** 「带入对话标题」：会话未命名（新会话/New chat）时隐藏，同桌面面板口径。 */
+  const canUseChatTitle = !!chatTitle && chatTitle !== '新会话' && chatTitle !== 'New chat';
+
+  const primaryBtn =
+    'flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50';
+  const ghostBtn =
+    'flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-50';
+
+  return (
+    <Sheet open={open} onClose={handleClose} dock dismissable={!showTitleInput} cardClassName="min-h-[30vh]">
+      {/* 顶部标题栏：去硬线，自然留白分层 */}
+      <div className="flex items-center justify-between px-4 pb-2 pt-3">
+        <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+          <GitMerge size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
+          <span className="truncate">{t('worktreeMergeTitle')}</span>
+        </span>
+        <button
+          type="button"
+          onClick={handleClose}
+          aria-label={t('close')}
+          className="flex h-7 w-7 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
+          style={{ color: 'var(--ink-faint)' }}
+        >
+          <X size={15} />
+        </button>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 pt-1">
+        {/* 动作/预查失败：行内错误 + 重试 */}
+        {error && (
+          <div
+            className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
+            style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)' }}
+          >
+            <span className="min-w-0 flex-1 break-all text-[12px] leading-snug" style={{ color: 'var(--err)' }}>
+              {error}
+            </span>
+            <button
+              type="button"
+              onClick={() => void refresh(sessionId)}
+              className="shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium active:scale-95"
+              style={{ color: 'var(--err)' }}
+            >
+              {checking ? <BrandSpinner size={11} color="var(--err)" /> : t('retry')}
+            </button>
+          </div>
+        )}
+
+        {view === 'loading' && !error && (
+          <div className="flex flex-col items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
+            <BrandHero size={44} />
+            {t('worktreeMergeLoading')}
+          </div>
+        )}
+
+        {view === 'success' && result && (
+          <div>
+            <div className="space-y-1.5">
+              {result.entries.map((r) => (
+                <div
+                  key={entryKey(r)}
+                  className="flex items-center gap-2 rounded-2xl px-3 py-2"
+                  style={{ background: 'var(--bg-panel)' }}
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--ok)' }}>
+                    <Check size={13} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[12.5px]" style={{ color: 'var(--ink)' }}>
+                    {baseName(r.sourceRepo)}
+                    <span className="ml-2 font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>{r.branch}</span>
+                  </span>
+                  {r.baseTip && (
+                    <span className="shrink-0 font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                      → {r.baseTip.slice(0, 8)}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+            <p className="mt-3 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+              {result.returned ? t('worktreeMergeSuccessReturned') : t('worktreeMergeSuccessKept')}
+            </p>
+            <div className="mt-4">
+              <button type="button" onClick={onClose} className={primaryBtn} style={{ background: 'var(--accent)' }}>
+                {t('worktreeMergeDone')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === 'dirty' && data && (
+          <div>
+            <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+              {t('worktreeMergeDirty')}
+            </p>
+            <div className="mt-2 rounded-2xl px-3 py-2" style={{ background: 'var(--bg-panel)' }}>
+              {dirtyEntries.map((e) => (
+                <div key={entryKey(e)}>
+                  {dirtyEntries.length > 1 && (
+                    <div className="mt-1 truncate text-[11.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                      {baseName(e.sourceRepo)}
+                      <span className="ml-2 font-mono text-[10.5px] font-normal" style={{ color: 'var(--ink-faint)' }}>{e.branch}</span>
+                    </div>
+                  )}
+                  <FileList files={e.dirtyFiles} />
+                  {entryErrors[entryKey(e)] && (
+                    <div className="mt-1 break-all text-[11.5px] leading-4" style={{ color: 'var(--err)' }}>
+                      {entryErrors[entryKey(e)]}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+            {/* 提交标题常显 + 「带入对话标题」一键填入（未命名会话隐藏） */}
+            <div className="mt-3 flex items-center gap-1.5">
+              <input
+                value={commitTitle}
+                onChange={(e) => setCommitTitle(e.target.value)}
+                placeholder={t('worktreeMergeCommitTitlePh')}
+                className="min-w-0 flex-1 rounded-xl px-3 py-2 text-[13px] outline-none placeholder:text-ink-faint"
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+              />
+              {canUseChatTitle && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptics.impact('light');
+                    setCommitTitle(chatTitle!);
+                  }}
+                  className="shrink-0 self-stretch rounded-full px-2.5 text-[11.5px] font-medium transition active:scale-95 active:bg-bg-hover"
+                  style={{ color: 'var(--ink-soft)' }}
+                >
+                  {t('worktreeMergeTitleFromChat')}
+                </button>
+              )}
+            </div>
+            <div className="mt-4 space-y-2">
+              <button
+                type="button"
+                disabled={disabled || !commitTitle.trim()}
+                onClick={() => void doQuickCommit()}
+                className={primaryBtn}
+                style={{ background: 'var(--accent)' }}
+              >
+                {acting === 'commit' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                {t('worktreeMergeQuickCommit')}
+              </button>
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => void doDispatch('commit', dirtyEntries.length === 1 ? commitTitle.trim() : '')}
+                className={ghostBtn}
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
+              >
+                {acting === 'ai' && <BrandSpinner size={13} color="var(--ink-soft)" />}
+                {t('worktreeMergeAiCommit')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === 'conflict' && data && (
+          <div>
+            <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--warn)' }}>
+              {t('worktreeMergeConflictHint')}
+            </p>
+            {unresolved.length > 0 && (
+              <div className="mt-2 rounded-2xl px-3 py-2" style={{ background: 'var(--bg-panel)' }}>
+                <FileList files={unresolved} tone="var(--warn)" />
+              </div>
+            )}
+            <div className="mt-4 space-y-2">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => void doDispatch('conflict')}
+                className={primaryBtn}
+                style={{ background: 'var(--accent)' }}
+              >
+                {acting === 'ai' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                {t('worktreeMergeAiResolve')}
+              </button>
+              {/* 放弃合并（破坏性）：行内两段确认，第二次点才真的 abort */}
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => {
+                  if (!confirmAbort) {
+                    haptics.impact('light');
+                    setConfirmAbort(true);
+                    return;
+                  }
+                  void doAbort();
+                }}
+                className={ghostBtn}
+                style={
+                  confirmAbort
+                    ? { background: 'color-mix(in srgb, var(--warn) 14%, transparent)', color: 'var(--warn)' }
+                    : { background: 'var(--bg-panel)', color: 'var(--ink)' }
+                }
+              >
+                {acting === 'abort' && <BrandSpinner size={13} color="var(--warn)" />}
+                {confirmAbort ? t('worktreeMergeAbortConfirm') : t('worktreeMergeAbort')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === 'blocked' && data && (
+          <div>
+            {blockedEntries.map((e) => (
+              <div key={entryKey(e)} className="mb-2 rounded-2xl px-3 py-2" style={{ background: 'var(--bg-panel)' }}>
+                <div className="truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+                  {baseName(e.sourceRepo)}
+                  <span className="ml-2 font-mono text-[11px] font-normal" style={{ color: 'var(--ink-faint)' }}>{e.branch}</span>
+                </div>
+                {e.baseMissing && (
+                  <div className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--err)' }}>
+                    {t('worktreeMergeBlockedBase', { base: e.baseBranch || '?' })}
+                  </div>
+                )}
+                {e.branchSwitched && (
+                  <div className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--err)' }}>
+                    {t('worktreeMergeBlockedSwitched', { branch: e.branch })}
+                  </div>
+                )}
+                {e.checkoutMissing && (
+                  <div className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--err)' }}>
+                    {t('worktreeMergeBlockedMissing')}
+                  </div>
+                )}
+                {(e.baseDirtyFiles?.length ?? 0) > 0 && (
+                  <div className="mt-1 text-[12px] leading-relaxed" style={{ color: 'var(--err)' }}>
+                    {t('worktreeMergeBaseDirty')}
+                    <FileList files={e.baseDirtyFiles!} />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
+        {view === 'nothing' && data && (
+          <div>
+            <span
+              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium"
+              style={
+                anyMerged
+                  ? { background: 'color-mix(in srgb, var(--ok) 12%, transparent)', color: 'var(--ok)' }
+                  : { background: 'var(--bg-active)', color: 'var(--ink-faint)' }
+              }
+            >
+              {anyMerged ? <Check size={11} /> : <Minus size={11} />}
+              {anyMerged ? t('worktreeMergeAlreadyMerged') : t('worktreeMergeNoCommits')}
+            </span>
+            <p className="mt-2 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+              {anyMerged ? t('worktreeMergeNothing') : t('worktreeMergeNothingEmpty')}
+            </p>
+            {!lastRef && (
+              <p className="mt-2 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t('worktreeMergeCleanupBlocked')}
+              </p>
+            )}
+            <div className="mt-4">
+              <button
+                type="button"
+                disabled={disabled || !lastRef}
+                onClick={() => void doFinalize(true)}
+                className={primaryBtn}
+                style={{ background: 'var(--accent)' }}
+              >
+                {acting === 'finalize' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                {t('worktreeMergeCleanupOnly')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {view === 'merge' && data && (
+          <div>
+            <div className="rounded-2xl py-1" style={{ background: 'var(--bg-panel)' }}>
+              {mergeEntries.map((e) => (
+                <MergeEntryRow key={entryKey(e)} e={e} t={t} />
+              ))}
+            </div>
+            {/* cleanup 勾选行（默认勾；非末引用置灰 + 说明） */}
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={cleanup && lastRef}
+              disabled={!lastRef || disabled}
+              onClick={() => setCleanup(!cleanup)}
+              className="mt-3 flex items-center gap-2 text-[12.5px] active:opacity-70 disabled:opacity-50"
+              style={{ color: lastRef ? 'var(--ink-soft)' : 'var(--ink-faint)' }}
+            >
+              <span
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded-md text-white"
+                style={{
+                  background: cleanup && lastRef ? 'var(--accent)' : 'var(--bg-panel)',
+                  border: cleanup && lastRef ? 'none' : '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+                }}
+              >
+                {cleanup && lastRef && <Check size={11} />}
+              </span>
+              {t('worktreeMergeCleanupOption')}
+            </button>
+            {!lastRef && (
+              <p className="mt-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t('worktreeMergeCleanupBlocked')}
+              </p>
+            )}
+            <div className="mt-4">
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => void doApply()}
+                className={primaryBtn}
+                style={{ background: 'var(--accent)' }}
+              >
+                {(acting === 'apply' || acting === 'finalize') && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                {t('worktreeMergeApply')}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </Sheet>
+  );
+}

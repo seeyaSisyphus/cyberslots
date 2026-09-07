@@ -46,6 +46,11 @@
   - **② 供应商配额拉取整合（`src/main/usage/providerQuota.ts`）** —— `detectKeys` 引入 `{ dshEnabled?: boolean }` 选项；当 dsh 引擎启用且前序引擎未探测到 DeepSeek 密钥时自动补充 DSH 凭据探测；TTL 缓存键并入 `dshEnabled` 状态，防止切换引擎时命中陈旧空缓存；
   - **③ 桌面 IPC 与移动端远程 RPC 双端同构透传（`src/main/ipc.ts` / `src/main/remote/rpcHandler.ts`）** —— IPC `usage:provider-quota` 与远程 RPC `usage.providerQuota` 统一透传 `{ dshEnabled: !!settings.get().dshEnabled }`，两端无需修改任何渲染层 UI 代码（已具备 balances 原币与符号展示），服务端生效后桌面与移动端即刻同步展示 DeepSeek 账户余额；
   - **④ 验证**：新增单测 `src/main/usage/dshCredential.test.ts`（5/5 PASS：优先级阶梯、records 分节串扰隔离、带引号/空格解析、.env 回退、文件异常容忍）；实机探测验证；全量 `npm run typecheck` 零错误。
+- **全量用量行缓存磁盘持久化与启动分批预热（2026-09-06 追加，`UsageRowCache` 消除多会话启动扫描与用量统计查询卡顿，性能与功能设计补齐）**：系统在拥有数百个活跃/历史会话时，此前 `usageStats` 每次查询都需要同步反序列化并解析全部会话的 `messages.json` 来提取 `turn_end` 行（虽有内存 Map 缓存，但应用重启后全部丢失，首次进入用量页或悬浮仪表盘触发卡顿）；且时间范围查询（如查今天或最近 1 小时）依然会无差别读取历史几个月前的陈旧文件。属「用量行缓存只按单次运行纯内存规划、未按『跨重启磁盘持久化 + 后台分批预热 + 时间范围短路』规划」的性能与功能设计补齐。落地四件：
+  - **① 磁盘持久化机制（`userData/usage-row-cache.json`）** —— 主进程 `SessionManager` 新增 `loadUsageRowCache` / `persistUsageRowCacheNow`，启动时从磁盘快速恢复所有会话已解析的用量抽取行快照（记录 `mtimeMs`、`fallbackModel`、`fallbackEngine` 与 `rows[]`）；写操作接入 2s 防抖原子链式落盘（`.tmp` + rename），应用退出时通过 `disposeAll` 补发 `flush`，保证重启零冷启动解析消耗；
+  - **② 启动 3 秒延迟后台分批预热（`scheduleWarmupUsageRowCache`）** —— 应用启动 3 秒后在后台启动懒唤醒预热循环（`warmupUsageRowCache`）；遍历全量会话比对磁盘文件的真实 `mtimeMs`，未命中或已过期的条目分批解析，每扫描 20 个会话通过 `Promise.withResolvers` 主动让出 10ms 事件循环（`setTimeout(resolve, 10)`），彻底杜绝启动期突发 CPU 飙高与主线程假死；
+  - **③ 消息写盘增量更新与主动维护** —— `SessionManager.saveMessages()` 在落盘完成时直接利用内存中已有的 `messages` 数组增量生成抽取行并写入缓存，不再调用 `delete` 导致下一次查询重新读盘；会话删除时同步从缓存移除并刷盘；
+  - **④ 时间范围短路剪枝（`startTs` 优化）** —— 在 `usageStats` 查询中增加时间前置短路门禁：当查询传入了有效 `startTs > 0` 时，若该会话的最后修改时间 `mtimeMs < startTs`，则该会话在逻辑上绝无可能产生落在 `[startTs, endTs]` 区间内的提问或完成回合，立即直接 `continue` 跳过，使日内或近期用量统计在几毫秒内瞬时返回。
 - 实现：`src/main/usage/providerQuota.ts`、`src/main/usage/dshCredential.ts`、`src/main/usage/ompQuota.ts`、`SessionManager.usageStats`、`src/renderer/src/components/UsageView.tsx`（大窗+趋势图+日历选择器）/ `UsageQuota.tsx`（入口按钮+小窗+QuotaRow+useProviderQuotas + `OmpAccountsGrid`/`OmpQuotaRow`/`useOmpQuota`）、`mobile/src/components/UsageStatsTab.tsx`（`OmpAccountRow`）；i18n `usage*` / `quota*` / `quotaLeft` / `quotaDaily` 词条（zh+en）
 
 > [← 返回总览](../index.md)

@@ -53,6 +53,21 @@ describe('TencentAsrAuth', () => {
     expect(url).toContain('signature=');
   });
 
+  it('buildTencentAsrWsUrl 默认 engineModelType 应当为 16k_zh_large 并正确附加 hotword_id', () => {
+    const url = buildTencentAsrWsUrl(
+      {
+        secretId: 'AKIDtest',
+        secretKey: 'sk-test',
+        appId: '1250000000',
+        hotwordId: 'hotword-123456',
+      },
+      'test_voice_456',
+    );
+
+    expect(url).toContain('engine_model_type=16k_zh_large');
+    expect(url).toContain('hotword_id=hotword-123456');
+  });
+
   it('缺少 APPID 时应当抛错（官方接口路径必填）', () => {
     expect(() =>
       buildTencentAsrWsUrl(

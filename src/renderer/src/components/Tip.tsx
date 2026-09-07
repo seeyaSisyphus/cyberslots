@@ -49,6 +49,8 @@ interface TipProps {
   disabled?: boolean;
   /** 强制单行（whitespace-nowrap），适合短文本 token 统计等不需要折行的场景 */
   nowrap?: boolean;
+  /** 仅在目标元素内容实际溢出截断（产生省略号或尺寸超出）时才显示 tooltip */
+  onlyOverflow?: boolean;
   children: ReactElement;
 }
 
@@ -170,8 +172,20 @@ function Arrow({ side, left, top }: { side: Side; left?: number; top?: number })
     </svg>
   );
 }
+/** 检查元素（或其直属子容器）内容是否产生横向或纵向截断溢出（1px 容差防次像素抖动） */
+function isElementOverflowing(el: HTMLElement): boolean {
+  if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1) {
+    return true;
+  }
+  const child = el.firstElementChild as HTMLElement | null;
+  if (child && (child.scrollWidth > child.clientWidth + 1 || child.scrollHeight > child.clientHeight + 1)) {
+    return true;
+  }
+  return false;
+}
 
-export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, children }: TipProps): ReactElement {
+
+export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, onlyOverflow, children }: TipProps): ReactElement {
   const [visible, setVisible] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [pos, setPos] = useState<ReturnType<typeof calcPosition> | null>(null);
@@ -270,6 +284,10 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   const trigger = cloneElement(child as ReactElement<Record<string, unknown>>, {
     ref: mergedRef,
     onPointerEnter: (e: PointerEvent) => {
+      if (onlyOverflow) {
+        const el = triggerRef.current;
+        if (el && !isElementOverflowing(el)) return;
+      }
       hoveredRef.current = true;
       show();
       if (typeof childProps.onPointerEnter === 'function') (childProps.onPointerEnter as (e: PointerEvent) => void)(e);

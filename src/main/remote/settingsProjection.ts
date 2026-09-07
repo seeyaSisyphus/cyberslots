@@ -15,6 +15,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { isRemoteVisible } from '@shared/remote';
+import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import type {
   PublicSettings,
   RemoteBrowserActionPreview,
@@ -45,10 +46,13 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     pinned: m.pinned,
       locked: m.locked,
     updatedAt: m.updatedAt,
+    archivedAt: m.archivedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
     parentId: m.parentId,
     chained: m.chained,
+    worktreeBranch: m.worktree?.branch,
+    worktreeSource: m.worktree ? mapWorktreeToRoot(m.worktree, m.cwd) : undefined,
   };
 }
 
@@ -72,6 +76,7 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
       locked: m.locked,
     pinned: m.pinned,
     unread: m.unread,
+    archivedAt: m.archivedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
     capabilities: m.capabilities,
     kimiChannel: m.kimiChannel,
@@ -143,6 +148,7 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   const sub = c?.subagent;
   return {
     autoApproved: c?.autoApproved || undefined,
+    receipt: c?.receipt || undefined,
     progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events } : undefined,
     subagent: sub
       ? {
@@ -380,6 +386,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
               hasSecretKey: !!s.stt.tencentAsr.secretKey && s.stt.tencentAsr.secretKey.trim().length > 0,
               appId: s.stt.tencentAsr.appId,
               engineModelType: s.stt.tencentAsr.engineModelType,
+              hotwordId: s.stt.tencentAsr.hotwordId,
             }
           : undefined,
       }
@@ -407,6 +414,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     mobileTheme: s.remote?.mobileTheme ?? 'dark',
     mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
+      fullLoadRttMs: s.fullLoadRttMs ?? 200,
     stt,
   };
 }

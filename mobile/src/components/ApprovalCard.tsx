@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
@@ -35,11 +35,13 @@ export function ApprovalCard({
   onDone,
   onClose,
   showSession = true,
+  dock = false,
 }: {
   card: PendingApproval;
   onDone: () => void;
   onClose?: () => void;
   showSession?: boolean;
+  dock?: boolean;
 }): JSX.Element {
   const t = useT();
   const [busy, setBusy] = useState(false);
@@ -52,6 +54,7 @@ export function ApprovalCard({
   const foundSkip = card.isQuestion ? card.options.find(isRejectOption) : undefined;
   const skipOption = foundSkip && card.options.length > 1 ? foundSkip : undefined;
   const choices = card.isQuestion ? (skipOption ? card.options.filter((o) => o !== skipOption) : card.options) : card.options;
+  const isPlan = Boolean(card.planDocument || card.planReview);
   const respond = async (optionId: string | string[] | null, withNote?: string): Promise<void> => {
     if (busy) return;
     setBusy(true);
@@ -85,6 +88,170 @@ export function ApprovalCard({
       </div>
     );
   }
+  if (isPlan) {
+    const allowAlwaysOpt = card.options.find((o) => o.kind === 'allow_always' || o.optionId.includes('always'));
+    const rejectOpt = card.options.find(isRejectOption);
+    const primaryApproveOpt =
+      card.options.find(
+        (o) => (KIND_MAIN[o.kind] || /^approve/i.test(o.optionId) || o.optionId === 'true') && o !== allowAlwaysOpt,
+      ) ?? card.options.find((o) => KIND_MAIN[o.kind] || /^approve/i.test(o.optionId) || o.optionId === 'true');
+    const otherSecondaryOptions = card.options.filter(
+      (o) => o !== primaryApproveOpt && o !== allowAlwaysOpt && o !== rejectOpt,
+    );
+
+    const primaryBtnText =
+      primaryApproveOpt && (primaryApproveOpt.name === '允许' || primaryApproveOpt.name === 'Allow')
+        ? (t('planApprovedAndExecute') || (isZh ? '批准并执行' : 'Approve & Execute'))
+        : primaryApproveOpt?.name ?? (t('planApprovedAndExecute') || (isZh ? '批准并执行' : 'Approve & Execute'));
+
+    return (
+      <div
+        className={`flex flex-col transition ${
+          dock ? 'h-full min-h-0' : 'max-h-[85vh] rounded-2xl border p-3.5 shadow-sm'
+        }`}
+        style={{
+          borderColor: card.dangerous ? 'var(--err)' : 'var(--line)',
+          background: 'var(--bg)',
+        }}
+      >
+        {/* 计划评审专属 Header：去底层方法名噪音，左侧标题+会话徽标，右侧复制+关闭 */}
+        <div className="flex shrink-0 items-center justify-between px-4 pt-3.5 pb-2">
+          <div className="min-w-0 flex-1 pr-2">
+            <div className="flex items-center gap-1.5">
+              <Lightbulb size={15} className="shrink-0 text-accent" />
+              <span className="truncate text-[14px] font-semibold text-ink">
+                {t('planReviewTitle') || (isZh ? '计划评审' : 'Plan Review')}
+              </span>
+            </div>
+            {showSession && host && (
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-ink-faint">
+                <span className="flex shrink-0 self-center text-accent">
+                  <EngineIcon engine={host.engine ?? ''} size={11} />
+                </span>
+                <span className="truncate max-w-[220px]">{host.title ?? `Session ${card.sessionId.slice(0, 8)}`}</span>
+              </div>
+            )}
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {card.body && (
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(card.body ?? '').then(() => {
+                    setCopied(true);
+                    setTimeout(() => setCopied(false), 1500);
+                  });
+                }}
+                className="flex items-center gap-1 rounded-full border border-line bg-bg-panel px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+              >
+                {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                <span>{copied ? t('copied') : t('planCopy')}</span>
+              </button>
+            )}
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label={t('close')}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-90"
+              >
+                <X size={15} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* 方案正文区：撑满剩余高度，去嵌套框、无硬线，流畅自然滚动 */}
+        {card.body ? (
+          <div className="relative flex-1 min-h-0 overflow-y-auto px-4 py-2 overscroll-contain">
+            <MdFenceScope text={card.body}>
+              <div className="md-body text-[12.5px] leading-relaxed select-text">
+                <ReactMarkdown
+                  remarkPlugins={defaultRemarkPlugins}
+                  rehypePlugins={defaultRehypePlugins}
+                  components={{
+                    pre: StableMdPre,
+                    a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                  }}
+                >
+                  {card.body}
+                </ReactMarkdown>
+              </div>
+            </MdFenceScope>
+          </div>
+        ) : (
+          <div className="flex flex-1 min-h-0 items-center justify-center px-4 py-6 text-center text-[12px] text-ink-faint">
+            {card.title}
+          </div>
+        )}
+
+        {/* 底部操作区：主次分层，主操作突出全宽，次操作横向双列收纳 */}
+        <div className="shrink-0 p-4 pt-2 space-y-2">
+          {card.planDocument ? (
+            <button
+              disabled={busy}
+              onClick={() => void respond('Yes')}
+              className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+              style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
+            >
+              <Play size={14} fill="currentColor" />
+              <span>{t('planImplement')}</span>
+            </button>
+          ) : (
+            <>
+              {primaryApproveOpt && (
+                <button
+                  disabled={busy}
+                  onClick={() => void respond(primaryApproveOpt.optionId)}
+                  className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+                  style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
+                >
+                  <Play size={14} fill="currentColor" />
+                  <span>{primaryBtnText}</span>
+                </button>
+              )}
+              {(rejectOpt || allowAlwaysOpt || otherSecondaryOptions.length > 0) && (
+                <div className="flex gap-2">
+                  {rejectOpt && (
+                    <button
+                      disabled={busy}
+                      onClick={() => void respond(rejectOpt.optionId)}
+                      className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+                      style={{ opacity: busy ? 0.5 : 1 }}
+                    >
+                      {rejectOpt.name}
+                    </button>
+                  )}
+                  {allowAlwaysOpt && (
+                    <button
+                      disabled={busy}
+                      onClick={() => void respond(allowAlwaysOpt.optionId)}
+                      className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+                      style={{ opacity: busy ? 0.5 : 1 }}
+                    >
+                      {allowAlwaysOpt.name}
+                    </button>
+                  )}
+                  {otherSecondaryOptions.map((o) => (
+                    <button
+                      key={o.optionId}
+                      disabled={busy}
+                      onClick={() => void respond(o.optionId)}
+                      className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+                      style={{ opacity: busy ? 0.5 : 1 }}
+                    >
+                      {o.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
 
   return (
     <div
@@ -134,98 +301,7 @@ export function ApprovalCard({
         )}
       </div>
 
-      {card.planDocument || card.planReview ? (
-        <div className="mt-2 space-y-2.5">
-          {card.body && (
-            <div className="relative overflow-hidden rounded-2xl border border-line bg-bg-panel p-3">
-              <div className="mb-1.5 flex items-center justify-between border-b border-line pb-1.5 text-[11px] text-ink-faint">
-                <span className="flex items-center gap-1 font-medium text-ink-soft">
-                  <Lightbulb size={12} className="text-accent" />
-                  <span>{t('planReviewTitle')}</span>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(card.body ?? '').then(() => {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    });
-                  }}
-                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
-                >
-                  {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
-                  <span>{copied ? t('copied') : t('planCopy')}</span>
-                </button>
-              </div>
-              <div className="max-h-60 overflow-y-auto pr-1 text-[12px]">
-                <MdFenceScope text={card.body}>
-                  <div className="md-body text-[12px] leading-relaxed">
-                    <ReactMarkdown
-                      remarkPlugins={[remarkGfm]}
-                      components={{
-                          pre: StableMdPre,
-                        a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
-                      }}
-                    >
-                      {card.body}
-                    </ReactMarkdown>
-                  </div>
-                </MdFenceScope>
-              </div>
-            </div>
-          )}
-
-          {card.planDocument ? (
-            <button
-              disabled={busy}
-              onClick={() => void respond('Yes')}
-              className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
-              style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
-            >
-              <Play size={14} fill="currentColor" />
-              <span>{t('planImplement')}</span>
-            </button>
-          ) : (
-            <div className="space-y-1.5 pt-0.5">
-              {(() => {
-                const primaryOptions = card.options.filter((o) => KIND_MAIN[o.kind] || /^approve/i.test(o.optionId) || o.optionId === 'true');
-                const secondaryOptions = card.options.filter((o) => !KIND_MAIN[o.kind] && !/^approve/i.test(o.optionId) && o.optionId !== 'true');
-                return (
-                  <>
-                    {primaryOptions.map((o) => (
-                      <button
-                        key={o.optionId}
-                        disabled={busy}
-                        onClick={() => void respond(o.optionId)}
-                        className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
-                        style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
-                      >
-                        <Play size={14} fill="currentColor" />
-                        <span>{o.name}</span>
-                      </button>
-                    ))}
-                    {secondaryOptions.length > 0 && (
-                      <div className="flex gap-2">
-                        {secondaryOptions.map((o) => (
-                          <button
-                            key={o.optionId}
-                            disabled={busy}
-                            onClick={() => void respond(o.optionId)}
-                            className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
-                            style={{ opacity: busy ? 0.5 : 1 }}
-                          >
-                            {o.name}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-          )}
-        </div>
-      ) : card.isQuestion ? (
+      {card.isQuestion ? (
         <div className="mt-1">
           {card.body && (
             <div className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft">

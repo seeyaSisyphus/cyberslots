@@ -54,6 +54,93 @@ describe('MdMermaid 移动端图表渲染', () => {
     host.remove();
   });
 
+  it('方括号节点文本含未引号英文括号时，自动补引号后成功渲染', async () => {
+    const code = [
+      'graph TD',
+      '  WT[Worktree 任务完成] --> Choice{用户交互选择}',
+      '  Choice --> WorkingTree[主目录文件变动 (Working Copy)]',
+    ].join('\n');
+    mermaidMock.parse.mockImplementation(async (source: string) => {
+      if (source.includes('WorkingTree[主目录文件变动 (Working Copy)]')) {
+        throw new Error('Parse error');
+      }
+      return undefined;
+    });
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">normalized-ok</text></svg>',
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+          <MdPre>
+            <code className="language-mermaid">{code}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    // 原图失败后，第二次用「自动补引号」的源码解析成功
+    expect(mermaidMock.parse).toHaveBeenCalledTimes(2);
+    expect(mermaidMock.parse).toHaveBeenLastCalledWith(
+      expect.stringContaining('WorkingTree["主目录文件变动 (Working Copy)"]'),
+    );
+    expect(host.textContent).toContain('normalized-ok');
+    expect(host.querySelector('.md-mermaid-failed')).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('未加引号且含冒号/括号的 subgraph 标题，自动补引号后成功渲染', async () => {
+    const code = [
+      'graph TD',
+      '  WS[Workspace 复合工作区] --> Sub1[子应用 A]',
+      '',
+      '  subgraph 模式 A: 单子应用局部隔离 (80% 任务)',
+      '    Sub1 --> WT_A[临时 Worktree]',
+      '  end',
+    ].join('\n');
+    mermaidMock.parse.mockImplementation(async (source: string) => {
+      if (source.includes('subgraph 模式 A: 单子应用局部隔离 (80% 任务)')) {
+        throw new Error('Parse error');
+      }
+      return undefined;
+    });
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">subgraph-ok</text></svg>',
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+          <MdPre>
+            <code className="language-mermaid">{code}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    // 原图失败后，第二次用「subgraph 标题补引号」的源码解析成功
+    expect(mermaidMock.parse).toHaveBeenCalledTimes(2);
+    expect(mermaidMock.parse).toHaveBeenLastCalledWith(
+      expect.stringContaining('subgraph "模式 A: 单子应用局部隔离 (80% 任务)"'),
+    );
+    expect(host.textContent).toContain('subgraph-ok');
+    expect(host.querySelector('.md-mermaid-failed')).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('mermaid 围栏渲染成功时注入 SVG，并显示导出按钮', async () => {
     mermaidMock.parse.mockResolvedValue(undefined);
     mermaidMock.render.mockResolvedValue({

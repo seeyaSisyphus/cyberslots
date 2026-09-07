@@ -6,7 +6,7 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { join } from 'node:path';
 
-import type { AnswerPermissionRequest, FsCreateKind, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
@@ -44,6 +44,7 @@ import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
 import { trustService } from './trust/trustService';
+import { worktreeService } from './worktree/WorktreeService';
 import { getProviderQuotas } from './usage/providerQuota';
 import { effectivePricingTable, setPricingExcluded, setUserPricing } from './usage/pricing';
 import { queryOmpQuota } from './usage/ompQuota';
@@ -52,6 +53,7 @@ import { L, setMainLang } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
+import { listDirs, listRoots } from './remote/fsBrowse';
 
 /**
  * IPC 统一包装：handler 抛错一律记 error 日志（含通道名与参数摘要）后原样
@@ -176,14 +178,29 @@ export function registerIpc(
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
     sessions.rename(sessionId, title),
   );
-  handle(IPC.sessionDelete, (_e, sessionId: string) => {
+  handle(IPC.sessionDelete, (_e, sessionId: string, opts?: { worktreeForce?: boolean }) => {
     notificationCenter().markReadForSession(sessionId);
     // 删除对话时级联清理其绑定的定时任务，避免孤儿任务向已删会话里发。
     cron.deleteBySession(sessionId);
     // 级联清掉赛马侧可能残留的后台挂起标记（同 cron 级联模式）。
     race.onSessionDeleted(sessionId);
-    return sessions.delete(sessionId);
+    return sessions.delete(sessionId, opts);
   });
+  // worktree 开关可用性预查：工作区按实体目录集逐目录判定，项目按 cwd。
+  handle(IPC.worktreeInspect, (_e, req: WorktreeInspectRequest) => {
+    const ws = req.workspaceId ? settings.get().workspaces.find((w) => w.id === req.workspaceId) : undefined;
+    const folders = ws ? ws.folders : req.cwd ? [req.cwd] : [];
+    return worktreeService.inspect(folders);
+  });
+  handle(IPC.worktreeDeletePrecheck, (_e, sessionId: string) => sessions.worktreeDeletePrecheck(sessionId));
+  handle(IPC.worktreeCurrentBranch, (_e, sessionId: string) => sessions.worktreeCurrentBranch(sessionId));
+  handle(IPC.worktreeMergePrecheck, (_e, sessionId: string) => sessions.worktreeMergePrecheck(sessionId));
+  handle(IPC.worktreeMergeApply, (_e, sessionId: string) => sessions.worktreeMergeApply(sessionId));
+  handle(IPC.worktreeMergeAbort, (_e, sessionId: string) => sessions.worktreeMergeAbort(sessionId));
+  handle(IPC.worktreeMergeFinalize, (_e, req: WorktreeMergeFinalizeRequest) => sessions.worktreeMergeFinalize(req));
+  handle(IPC.worktreePendingSummary, () => sessions.worktreePendingSummary());
+  handle(IPC.worktreeQuickCommit, (_e, req: { sessionId: string; title: string }) => sessions.worktreeQuickCommit(req));
+  handle(IPC.worktreeMigrate, (_e, req: WorktreeMigrateRequest) => sessions.worktreeMigrate(req));
   handle(IPC.sessionMessagesGet, (_e, sessionId: string) => sessions.getMessages(sessionId));
   handle(IPC.sessionSearch, (_e, req: SessionSearchRequest) => sessions.search(req));
   handle(IPC.sessionExport, async (e, sessionId: string) => {
@@ -436,7 +453,7 @@ export function registerIpc(
       : await dialog.showOpenDialog({ properties: ['openDirectory'] });
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
-
+  handle(IPC.fsBrowse, (_e, p?: string) => (p ? listDirs(p) : listRoots()));
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
   handle(IPC.fsRead, (_e, path: string, full?: boolean) => readFilePreview(path, full));
   handle(IPC.fsWrite, (_e, path: string, text: string, root: string) =>

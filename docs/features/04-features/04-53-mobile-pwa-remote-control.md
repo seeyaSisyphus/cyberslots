@@ -515,4 +515,116 @@
 - `mobile/src/components/SearchSheet.test.tsx` / `mobile/src/pages/ArchivePage.test.tsx`（单测用例覆盖）
 - `AGENTS.md`（沉淀第 41 条规范）
 
+---
+
+## 22. 手机端体验综合补齐（2026-09-06，Goal 目标模式 / 归档批量清理抽屉 / 树形血统导轨 / Worktree 跨端联动）
+
+为提升移动端与桌面端的同构能力与历史数据治理体验，本轮针对移动端（`mobile/` PWA）补齐了四项关键能力：
+
+### 1. 移动端会话目标模式（Goal Mode）与 GoalStatusPill 状态横条
+- **交互入口**：在 `SessionPage` 的输入框左侧「＋」加号菜单中新增「目标模式（Goal）」切换项；点击后加号右侧浮出 Target 目标图标，输入框发送按钮就地变形为 Target 目标图标；
+- **状态横条（`GoalStatusPill.tsx`）**：输入框上方挂载轻柔通透的 Goal 状态横条：
+  - 展示当前目标文本内容；
+  - 实时动态耗时计时器（`00:00`）；
+  - 状态胶囊展示：运行中（金色脉冲）、已暂停（定格不外推）、已完成（绿色 Check 勾选）；
+  - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约 100% 保持一致；
+- **协议与投影**：服务端 `remoteService.ts` 随会话状态向移动端投影 `goal?: GoalInfo | null`，由 `goal.update` 事件实时响应。
+
+### 2. 移动端已归档会话批量管理与清理抽屉（ArchiveCleanupSheet）
+- **批量清理入口**：在归档管理页（`ArchivePage.tsx`）右上角搜索按钮左侧新增「批量清理」入口；
+- **清理抽屉（`ArchiveCleanupSheet.tsx`）**：采用无硬线通透底衬，支持按时间范围快捷筛选：
+  - 7 天前 / 14 天前 / 30 天前 / 全部归档；
+  - 实时计算符合筛选条件的会话数量与占用统计；
+  - 展开展示即将被清理的会话标题清单预览；
+  - 底部提供实色危险大按钮，并配备安全二次确认防误删，一键调用批量删除 RPC 清理历史会话。
+
+### 3. 移动端会话树形拓扑与父子血统导轨（sessionTree.rail）
+- **父子分支导轨**：移动端会话列表（`sessionTree.tsx` / `SessionCard.tsx`）全面引入树形血统连线导轨；
+- **视觉呈现**：针对从父会话派生、Fork 或由 Sidechat 分支出来的子会话，左侧渲染精细中性淡墨的纵向贯通线与折角导轨（`└─`）；
+- **层级缩进与呼吸节奏**：每级缩进严格计算（16px 步长），导轨中心与父级图标精准贯穿，使会话演进血统关系一目了然，滚动流畅无抖动。
+
+### 4. 移动端 Worktree 隔离工作区状态与分支徽标展示
+- **首页创建条**：`HomePage` 选定目标项目后，即时通过 `worktree.inspect` 探测该目录是否支持 Git 隔离，并在输入区上方浮出「隔离工作区 (Worktree)」卡片开关；
+- **分支徽标与源目录展示**：`SessionPage` 顶部工具栏展示 Worktree 分支胶囊（`worktreeBranch`，如 `cs/0906-ab12`）；点击弹出详情面板，展示映射后的源工程目录（`worktreeSource`），内部物理路径（`userData/worktrees/...`）保持静默不露，保证跨端心智纯净。
+
+**验证**：
+- 运行单测 `mobile/src/components/GoalStatusPill.test.tsx`（4/4 PASS）、`mobile/src/pages/SessionPage.goalMode.test.tsx`（3/3 PASS）、`mobile/src/components/ArchiveCleanupSheet.test.tsx`（1/1 PASS）、`mobile/src/components/sessionTree.rail.test.tsx`（2/2 PASS）、`mobile/src/pages/HomePage.worktree.test.tsx`（8/8 PASS）、`mobile/src/pages/SessionPage.worktreeBadge.test.tsx`（2/2 PASS），全部通过。
+
+---
+
+## 23. 手机端 Git Worktree 隔离开发合流全链路（2026-09-07）
+
+此前移动端（`mobile/` PWA）虽然具备了创建 Worktree 隔离会话并在顶栏显示分支胶囊的能力，但合流与冲突解决一直停留在「请回电脑桌面端操作」的只读提示。本轮全面补齐了移动端 Worktree 合流能力，实现与桌面端合流面板的 100% 同构对齐：
+
+### 1. 服务端 5 项合流 RPC 编排与主进程提示词装配（`src/main/remote/rpcHandler.ts`）
+- **合流动作 RPC**：新增 `worktree.mergePrecheck`、`worktree.mergeApply`、`worktree.mergeAbort`、`worktree.mergeFinalize` 与 `worktree.mergeDispatch` 5 项方法；
+- **全量复用 SessionManager 编排**：合流动作直接调用主进程 `SessionManager.worktreeMerge*`，严格继承忙闸门禁（`status === 'running' || status === 'awaiting' || isDispatching` 阻断返回 4009）、末引用安全卡口（`lastRef` 校验）、原子 fast-forward/CAS 推进与回源反映射热重启；
+- **AI 提示词主进程拼装零漂移**：针对「让 AI 提交」与「让 AI 解冲突」操作，由主进程在 `worktree.mergeDispatch` 中统一读取桌面设置中的模板（`settings.worktreePrompts`）与全局语言偏好（`settings.language`），在服务端组装完备提示词后复用 `sessionSend` 内部通道投递（自带 busy 校验、nonce 去重、announceUser 与 dispatching 事件），移动端零提示词模板拷贝，彻底规避跨端文案与指令策略漂移；
+- **广播与通知闭环**：`mergeFinalize` 成功后服务端显式补推 `session.updated`，移动端触发 `invalidateMessages` 重新拉取消息，流中即刻呈现系统合流成功总结公告。
+
+### 2. 贴底合流抽屉（`mobile/src/components/WorktreeMergeSheet.tsx`）
+- **全状态机镜像**：以 Git 预检数据为唯一状态源，动作完成后重新预检，涵盖全部状态：
+  - **loading**：BrandSpinner + 加载状态文案；
+  - **未提交改动（dirty）**：展示脏文件清单，单仓库时露出轻柔无边框输入框允许自定义提交标题（默认生成 `feat: ...`），点击「让 AI 提交」一键派发并收起抽屉，反馈移交至会话页；
+  - **冲突解决中（conflict）**：列出冲突文件，支持一键「让 AI 解冲突」以及带两段式防误触确认的「放弃合并」；
+  - **可合流（mergeable）**：逐仓展示提交计数、behind 提示与冲突预演，配备「合并后删除隔离区并回到主目录」勾选（非末引用时置灰并附说明），主按钮一键合流并自动 finalize；
+  - **已并入基线（nothingToMerge / alreadyMerged）**：展示「已并入基线」徽标，末引用时提供「清理并回主目录」；
+  - **主仓脏阻断（blocked）**：主仓库存在未提交改动（baseDirtyFiles）时明确提示回电脑端提交或 stash，安全阻断移动端误操作；
+- **设计契约守卫**：采用 `Sheet dock` 通透毛玻璃底衬，无硬线、去嵌套框，主按钮实色品牌金 + `active:scale-[0.98]`。
+
+### 3. 会话页合流行条与顶栏徽标联动（`mobile/src/pages/SessionPage.tsx`）
+- **输入框上方合流行条**：在输入框上方的 rails 区域（与队列、赛马、Goal 状态条同槽位）挂载合流行条；在隔离区有待合流提交或处于冲突状态时动态展开（`rail-in`）；回合执行中展示 BrandSpinner 11 与「AI 正在处理…」中性墨双层流光；点击整行直接唤出合流抽屉；
+- **顶栏徽标交互升级**：顶栏分支胶囊点按动作从单纯弹出 Toast 提示分支名重构为一键唤出 `WorktreeMergeSheet`；
+- **多时机对账刷新**：挂载时、回合收尾（`messagesInvalidated`）以及抽屉内动作完成均自动触发预检，确保状态实时精准。
+
+**验证**：
+- **单元测试**：
+  - `src/main/remote/remoteService.worktreeMerge.test.ts`：10/10 PASS，覆盖可见性、非 worktree 校验、busy 4009、AI 提示词拼装（含 title 注入与 conflict 文件清单）与 finalize 补推；
+  - `mobile/src/components/WorktreeMergeSheet.test.tsx`：8/8 PASS，覆盖 loading、dirty 标题输入、dispatch 传参、conflict 放弃确认、mergeable 合流全链路与 cleanup 置灰；
+  - `mobile/src/pages/SessionPage.worktreeBadge.test.tsx`：2/2 PASS，覆盖分支徽标点击唤出抽屉与 rails 行条状态交互；
+- **全量验证**：全端 `npm run typecheck` 双配置通过，`npm run build:mobile` 构建成功，全量 225 个测试文件 1779 项用例全部通过。
+
+
+## 24. 移动端低延迟整段加载 RTT 阈值设置与执行中会话上滑贴底解除（2026-09-07）
+
+### 1. 整段加载 RTT 阈值设置与白名单持久化
+- **背景与痛点**：移动端在进入会话时，低延迟（如局域网直连或同城 VPS）场景下整段一次性拉取并渲染全量历史消息，相比渐进式（先拉尾窗再向前插）能消除多次分页带来的视口上下颠簸与骨架重排；此前 `FULL_LOAD_RTT_THRESHOLD_MS` 硬编码在代码内部（120ms），既未向用户暴露调优入口，也无法适应 4G/5G、外出中继或不同网络链路的真实网络延迟。
+- **设置页数字步进输入（`mobile/src/pages/SettingsPage.tsx`）**：在「关于/信息」分类下的「连接服务器」区块新增「整段加载阈值」卡片，配备 `NumberField` 步进输入框，默认 200ms，支持 50~2000ms 范围自由调控。
+- **设置白名单与双端同步（`src/main/remote/rpcHandler.ts` / `src/main/remote/settingsProjection.ts` / `src/shared/types.ts`）**：
+  - 桌面 `AppSettings`、投影 `PublicSettings` 以及 `PublicSettingsPatch` 贯通 `fullLoadRttMs?: number`；
+  - `rpcHandler.ts` 的 `sanitizeRemotePublicPatch` 对传入数值执行 50~2000 范围合法性钳制校验，安全写回桌面端 `settings.json`；
+  - `settingsProjection.ts` 将其作为公开设置下发移动端，未配置时默认兜底 200ms。
+
+### 2. 会话首屏动态加载决策（`mobile/src/pages/SessionPage.tsx`）
+- **动态消费设置**：`SessionPage.tsx` 读取 `settings?.fullLoadRttMs ?? FULL_LOAD_RTT_THRESHOLD_MS (200)` 作为低延迟门限；
+- **进入会话主动探活**：首屏初始加载 `startInitialLoad` 时，若客户端尚未采集到 RTT 样本，优先发起 1500ms 短超时探活（`probeAlive`）；
+- **全量整段到齐再上屏**：当 `client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold` 时，优先以 500 条大页拉取；若条数未满，继续向前按 500 条分页批量拉取直至全量补齐，所有分页到齐后一次性提交状态上屏，彻底消除视口跳变；高于阈值平滑回退为渐进式加载。
+
+### 3. 物理位移方向脱离底部守卫（`mobile/src/pages/SessionPage.tsx`）
+- **问题根因**：会话处于执行中（AI 持续推流）时，用户进入会话以极快速度上滑查看历史内容；若触摸手势（`touchstart`/`touchmove`）发生在组件完全挂载前或被浏览器滚动惯性吞掉，贴底状态 `stickToBottomRef` 仍保留为 true，导致后续每一个流式字符或状态更新均触发自动贴底，强行将用户视口拽回底部。该问题在低延迟与高延迟环境下均存在。
+- **独立滚动方向判定（`onListScroll`）**：在列表滚动回调中新增不依赖手势事件的物理位移判定守卫：
+  ```ts
+  const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+  const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
+  const near = isNearBottom(el);
+  if (!switchGuardRef.current && step < -2 && !contentShrunk && !near) {
+    userInterruptRef.current = true;
+    upwardGestureRef.current = false;
+    downwardIntentRef.current = false;
+    if (stickToBottomRef.current) {
+      stickToBottomRef.current = false;
+      setAtBottom(false);
+    }
+  }
+  ```
+- **三重过滤防御**：
+  1. `step < -2`：`scrollTop` 真实向历史方向（向上）移动；
+  2. `!contentShrunk`：排除 Thinking 思考折叠、代码块收起等内容总高度自然收缩导致的被动位置钳制；
+  3. `!near`：当前位置已离开底部阈值区间（`isNearBottom` 为 false）。
+  命中后即刻解除贴底，杜绝后续流式推流抢夺用户视口。
+
+**验证**：
+- 双端 `npm run typecheck`（Node + Web 双配置及 hooks-guard 静态守卫）零错误通过；
+- 移动端 `npm run build` 打包成功；
+- 离屏探针模拟会话流式推流，实测高延迟（250ms）与低延迟（10ms）下进入会话立刻上滑、中途上滑与快速上滑均稳定保持用户视口位置，距底距离恒定，贴底解除成功率 100%。
 > [← 返回总览](../index.md)

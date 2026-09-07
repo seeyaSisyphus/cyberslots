@@ -94,7 +94,7 @@ describe('ArchivePage', () => {
     expect(ids()).toEqual(['a-1', 'a-2']);
 
     // 打开排序选择器并选择「最早更新」。
-    const sortTrigger = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('最近更新'));
+    const sortTrigger = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('最近归档'));
     expect(sortTrigger).toBeTruthy();
     await act(async () => {
       sortTrigger!.click();
@@ -143,5 +143,19 @@ describe('ArchivePage', () => {
     const deleteBtn = firstCard?.querySelector('button[aria-label="删除"]');
     expect(restoreBtn).toBeTruthy();
     expect(deleteBtn).toBeTruthy();
+  });
+
+  it('点击工具栏按天清理按钮可唤起清理抽屉', async () => {
+    const container = await mount();
+    const cleanupBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label')?.includes('按天清理'),
+    );
+    expect(cleanupBtn).toBeTruthy();
+
+    // 点击唤起清理抽屉
+    await act(async () => {
+      cleanupBtn!.click();
+    });
+    expect(document.body.textContent).toContain('符合条件的会话');
   });
 });

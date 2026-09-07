@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
@@ -39,7 +39,7 @@ import FadeScroll from './FadeScroll';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-title' | 'tool-remote';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-worktree' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -67,6 +67,7 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
   { id: 'tool-documents', key: 'settingsToolDocuments', icon: <FileText size={15} />, hintKey: 'settingsToolDocumentsHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
+  { id: 'tool-worktree', key: 'settingsToolWorktree', icon: <GitBranch size={15} />, hintKey: 'settingsToolWorktreeHint' },
   { id: 'tool-title', key: 'settingsToolTitle', icon: <Sparkles size={15} />, hintKey: 'settingsToolTitleHint' },
   { id: 'tool-remote', key: 'settingsToolRemote', icon: <Smartphone size={15} />, hintKey: 'settingsToolRemoteHint' },
 ];
@@ -84,6 +85,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
     'autoCompactOff', 'contextFallbackMatch', 'contextFallbackTo', 'contextFallbackAdd',
     'motionPack', 'motionStandard', 'motionSnappy', 'motionCalm', 'motionOff',
+    'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
   ],
   permissions: [
     'defaultPlanMode', 'defaultPermMode', 'workspaceTrustSection', 'fsGuardSection',
@@ -155,6 +157,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'skillReproject', 'skillInstallBtn', 'skillEmpty',
   ],
   'tool-title': ['titleGen', 'titleGenProgram', 'titleGenAi', 'titleGenBaseUrl', 'titleGenApiKey', 'titleGenModel'],
+  'tool-worktree': ['worktreePromptCommitLabel', 'worktreePromptConflictLabel', 'worktreePromptReset'],
   'tool-remote': [
     'remoteEnableLabel', 'remoteRelayUrl', 'remoteDeviceTrustLabel', 'remoteMobilePrefsTitle',
     'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
@@ -639,6 +642,17 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           <p className="text-[11px] leading-5 text-ink-faint">{t('closeBehaviorHint')}</p>
         </Section>
       )}
+      <Section title={t('folderPickerMode')}>
+        <Segmented
+          value={settings.folderPickerMode ?? 'builtin'}
+          options={[
+            { id: 'builtin', label: t('folderPickerBuiltin') },
+            { id: 'native', label: t('folderPickerNative') },
+          ]}
+          onChange={(mode) => commit({ folderPickerMode: mode as AppSettings['folderPickerMode'] })}
+        />
+        <p className="text-[11px] leading-5 text-ink-faint">{t('folderPickerModeHint')}</p>
+      </Section>
       <Section title={t('settingsOpenAtLogin')}>
         <Toggle
           checked={settings.openAtLogin === true && loginItem?.enabled === true}
@@ -944,6 +958,8 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
       return <SkillsSection settings={settings} commit={commit} />;
     case 'tool-title':
       return <TitleGenSection settings={settings} commit={commit} />;
+    case 'tool-worktree':
+      return <WorktreePromptsSection settings={settings} commit={commit} />;
     case 'tool-remote':
       return <RemoteSection settings={settings} />;
     case 'tool-voice':
@@ -1042,11 +1058,10 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
             <input
               value={navDraft}
-              placeholder={t('browserNavWhitelistPlaceholder')}
               onChange={(e) => setNavDraft(e.target.value)}
               onBlur={commitNavWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
             />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
@@ -1054,11 +1069,10 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserDevtoolsWhitelistHint')}</div>
             <input
               value={devtoolsDraft}
-              placeholder={t('browserDevtoolsWhitelistPlaceholder')}
               onChange={(e) => setDevtoolsDraft(e.target.value)}
               onBlur={commitDevtoolsWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
             />
           </div>
           <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
@@ -1181,6 +1195,54 @@ function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
           </div>
         )}
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('titleGenHint')}</p>
+      </Section>
+    </div>
+  );
+}
+
+/** Worktree 隔离 — 合流面板「让 AI 提交 / 让 AI 解决冲突」的指令模板覆盖
+ *  （settings.worktreePrompts；占位符见各行小字，留空回落内置默认）。
+ *  实时保存：同 TitleGenSection，每次改动直接 commit 写回。 */
+function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
+  const t = useT();
+  const prompts = settings.worktreePrompts ?? {};
+  const patchPrompts = (p: Partial<NonNullable<AppSettings['worktreePrompts']>>): void =>
+    commit({ worktreePrompts: { ...prompts, ...p } });
+  const textareaCls =
+    'mt-1.5 w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-soft';
+  return (
+    <div className="space-y-7">
+      <Section title={t('settingsToolWorktree')}>
+        <div className="space-y-4">
+          <div>
+            <div className="text-ui font-medium">{t('worktreePromptCommitLabel')}</div>
+            <textarea
+              value={prompts.commit ?? ''}
+              onChange={(e) => patchPrompts({ commit: e.target.value || undefined })}
+              rows={4}
+              className={textareaCls}
+            />
+            <span className="mt-1 block text-[11px] leading-5 text-ink-faint">{t('worktreePromptCommitHint')}</span>
+          </div>
+          <div>
+            <div className="text-ui font-medium">{t('worktreePromptConflictLabel')}</div>
+            <textarea
+              value={prompts.conflictResolve ?? ''}
+              onChange={(e) => patchPrompts({ conflictResolve: e.target.value || undefined })}
+              rows={7}
+              className={textareaCls}
+            />
+            <span className="mt-1 block text-[11px] leading-5 text-ink-faint">{t('worktreePromptConflictHint')}</span>
+          </div>
+          <div className="flex justify-end">
+            <button
+              onClick={() => commit({ worktreePrompts: {} })}
+              className="text-[11px] text-ink-soft transition hover:text-ink"
+            >
+              {t('worktreePromptReset')}
+            </button>
+          </div>
+        </div>
       </Section>
     </div>
   );

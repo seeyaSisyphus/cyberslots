@@ -1,0 +1,416 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * WorktreeMergeSheet 合流抽屉状态机测试：
+ *  - dirty 单仓：标题输入框常显，「让 AI 提交」发 mergeDispatch 且 title 透传，成功即关；
+ *  - dirty 双仓：输入框照常显示；AI 提交不带 title（多仓语义不同），立即提交可带 title；
+ *  - dirty 立即提交：quickCommit 以 { sessionId, title } 调用，成功清输入框 + onChanged；
+ *    空标题禁用；「带入对话标题」填入会话标题（未命名会话隐藏该钮）；
+ *  - merge 态：主按钮 → mergeApply，readyToFinalize 自动接 mergeFinalize(cleanup=true)；
+ *    lastRef=false 时 cleanup 勾选置灰、finalize 携带 cleanup=false；
+ *  - conflict 态：「放弃合并」行内两段确认（第一次点不 abort，第二次点才调 mergeAbort）；
+ *  - blocked（baseDirtyFiles）：源目录指引文案 + 无主按钮。
+ */
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+import type * as RpcClientModule from '../rpc/client';
+
+class ResizeObserverStub {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
+
+vi.mock('../rpc/client', async (importOriginal) => {
+  const orig = await importOriginal<typeof RpcClientModule>();
+  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
+  class RpcClientMock {
+    call = vi.fn(impl);
+    onEvent(): () => void { return () => undefined; }
+    onState(): () => void { return () => undefined; }
+    onRefresh(): () => void { return () => undefined; }
+  }
+  return { ...orig, RpcClient: RpcClientMock };
+});
+
+import WorktreeMergeSheet from './WorktreeMergeSheet';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
+import type {
+  SessionSummary,
+  WorktreeMergeApplyResult,
+  WorktreeMergeFinalizeResult,
+  WorktreeMergePrecheck,
+  WorktreeMergePrecheckEntry,
+  WorktreeQuickCommitResult,
+} from '../rpc/protocol';
+
+const SID = 'sess-wt-1';
+
+function makeSession(id: string, title: string): SessionSummary {
+  return {
+    id,
+    engine: 'kimi',
+    title,
+    cwd: 'D:\\repo\\alpha',
+    status: 'idle',
+    chatMode: 'work',
+    modelId: 'k1',
+    permissionMode: 'default',
+    planMode: false,
+    pinned: false,
+    updatedAt: Date.now(),
+  } as SessionSummary;
+}
+
+function entry(extra: Partial<WorktreeMergePrecheckEntry>): WorktreeMergePrecheckEntry {
+  return {
+    sourceRepo: 'D:\\repo\\alpha',
+    branch: 'cs/0907-a1b2',
+    path: 'C:\\Users\\x\\AppData\\Roaming\\CyberSlots\\worktrees\\e4d32c21\\cs-0907-a1b2',
+    baseBranch: 'main',
+    baseBranchFallback: false,
+    baseMissing: false,
+    branchSwitched: false,
+    checkoutMissing: false,
+    mergeInProgress: false,
+    unresolvedFiles: [],
+    dirtyFiles: [],
+    commitsAhead: 0,
+    baseMoved: false,
+    behind: 0,
+    conflictFiles: null,
+    baseCheckedOutAt: 'D:\\repo\\alpha',
+    ...extra,
+  };
+}
+
+function precheck(entries: WorktreeMergePrecheckEntry[], flags?: Partial<WorktreeMergePrecheck>): WorktreeMergePrecheck {
+  return {
+    entries,
+    dirty: entries.some((e) => e.dirtyFiles.length > 0),
+    mergeable: entries.some((e) => e.commitsAhead > 0 && !e.baseMissing && !e.branchSwitched),
+    nothingToMerge: entries.every((e) => e.commitsAhead === 0 || e.alreadyMerged),
+    ...flags,
+  };
+}
+
+describe('WorktreeMergeSheet 合流抽屉', () => {
+  let host: HTMLDivElement;
+  let root: Root | null;
+  let precheckResult: { precheck: WorktreeMergePrecheck | null; lastRef: boolean };
+  let applyResult: WorktreeMergeApplyResult;
+  let finalizeResult: WorktreeMergeFinalizeResult;
+  let quickCommitResult: WorktreeQuickCommitResult;
+  let onClose: ReturnType<typeof vi.fn>;
+  let onChanged: ReturnType<typeof vi.fn>;
+  let onFinalized: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    precheckResult = { precheck: null, lastRef: true };
+    applyResult = { entries: [], conflicted: false, readyToFinalize: true };
+    finalizeResult = { entries: [], ok: true, returned: true };
+    quickCommitResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'done', hash: 'c0ffee12' }],
+      ok: true,
+    };
+    onClose = vi.fn();
+    onChanged = vi.fn();
+    onFinalized = vi.fn();
+    vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'worktree.mergePrecheck') return precheckResult;
+      if (method === 'worktree.mergeApply') return applyResult;
+      if (method === 'worktree.mergeFinalize') return finalizeResult;
+      if (method === 'worktree.mergeAbort') return {};
+      if (method === 'worktree.mergeDispatch') return { accepted: true, messageId: 'm-1' };
+      if (method === 'worktree.quickCommit') return quickCommitResult;
+      return {};
+    });
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ sessions: [] });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = null;
+  });
+
+  afterEach(() => {
+    if (root) {
+      const r = root;
+      act(() => {
+        r.unmount();
+      });
+    }
+    host.remove();
+    vi.restoreAllMocks();
+  });
+
+  async function mount(): Promise<void> {
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(
+        <WorktreeMergeSheet
+          open
+          sessionId={SID}
+          busy={false}
+          onClose={onClose as () => void}
+          onChanged={onChanged as () => void}
+          onFinalized={onFinalized as () => void}
+        />,
+      );
+    });
+  }
+
+  async function click(el: Element | null | undefined): Promise<void> {
+    expect(el).toBeTruthy();
+    await act(async () => {
+      el!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+  }
+
+  function btnByText(text: string): HTMLButtonElement | null {
+    return [...host.querySelectorAll('button')].find((b) => b.textContent?.includes(text)) ?? null;
+  }
+
+  /** 受控输入框填值（native setter + input 事件）。 */
+  async function typeTitle(value: string): Promise<void> {
+    const input = host.querySelector('input');
+    expect(input).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setter.call(input, value);
+    await act(async () => {
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  function inputValue(): string {
+    return (host.querySelector('input') as HTMLInputElement | null)?.value ?? '';
+  }
+
+  it('dirty 单仓：标题输入框出现，「让 AI 提交」透传 title 并在成功后关闭抽屉', async () => {
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts', 'src/b.ts'] })]), lastRef: true };
+    await mount();
+
+    const input = host.querySelector('input');
+    expect(input).not.toBeNull();
+    expect(host.textContent).toContain('src/a.ts');
+
+    // 输入自定义提交标题（受控组件：走 native setter + input 事件）
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
+    setter.call(input, '修复登录闪退');
+    await act(async () => {
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    await click(btnByText('让 AI 提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeDispatch', {
+      sessionId: SID,
+      kind: 'commit',
+      title: '修复登录闪退',
+    });
+    expect(onChanged).toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('dirty 双仓：输入框常显；AI 提交不带 title（多仓语义不同），立即提交可带 title', async () => {
+    precheckResult = {
+      precheck: precheck([
+        entry({ dirtyFiles: ['src/a.ts'] }),
+        entry({ sourceRepo: 'D:\\repo\\beta', branch: 'cs/0907-b2c3', dirtyFiles: ['lib/b.ts'] }),
+      ]),
+      lastRef: true,
+    };
+    await mount();
+
+    expect(host.querySelector('input')).not.toBeNull();
+    await typeTitle('双仓统一标题');
+
+    await click(btnByText('让 AI 提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeDispatch', {
+      sessionId: SID,
+      kind: 'commit',
+      title: undefined,
+    });
+    expect(onClose).toHaveBeenCalled();
+
+    // 程序化路径不受单仓限制：多仓共用同一标题
+    await click(btnByText('立即提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '双仓统一标题' });
+  });
+
+  it('dirty 立即提交：quickCommit 以 { sessionId, title } 调用，成功后 onChanged + 输入框清空', async () => {
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    await typeTitle('修复登录闪退');
+    await click(btnByText('立即提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '修复登录闪退' });
+    expect(onChanged).toHaveBeenCalled();
+    // 程序化提交不关抽屉（视图随 precheck 重拉自然流转）
+    expect(onClose).not.toHaveBeenCalled();
+    expect(inputValue()).toBe('');
+  });
+
+  it('dirty 立即提交部分失败（ok=false）：逐仓错误行内展示且保留输入框内容', async () => {
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    quickCommitResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'error', error: 'pre-commit hook failed' }],
+      ok: false,
+    };
+    await mount();
+
+    await typeTitle('fix');
+    await click(btnByText('立即提交'));
+    expect(host.textContent).toContain('pre-commit hook failed');
+    expect(inputValue()).toBe('fix');
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('dirty 标题为空时「立即提交」禁用；「带入对话标题」填入会话标题', async () => {
+    useRemoteStore.setState({ sessions: [makeSession(SID, '修 worktree 合流')] });
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    expect(btnByText('立即提交')!.disabled).toBe(true);
+    await click(btnByText('带入对话标题'));
+    expect(inputValue()).toBe('修 worktree 合流');
+    expect(btnByText('立即提交')!.disabled).toBe(false);
+  });
+
+  it('dirty 会话未命名（新会话）时隐藏「带入对话标题」', async () => {
+    useRemoteStore.setState({ sessions: [makeSession(SID, '新会话')] });
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    expect(host.querySelector('input')).not.toBeNull();
+    expect(btnByText('带入对话标题')).toBeNull();
+  });
+
+  it('merge 态：主按钮 mergeApply → readyToFinalize 自动接 mergeFinalize(cleanup=true) → success', async () => {
+    precheckResult = { precheck: precheck([entry({ commitsAhead: 3 })]), lastRef: true };
+    applyResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'ready' }],
+      conflicted: false,
+      readyToFinalize: true,
+    };
+    finalizeResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'done', baseTip: 'abcdef1234567890' }],
+      ok: true,
+      returned: true,
+    };
+    await mount();
+
+    // cleanup 勾选默认勾上
+    const checkbox = host.querySelector('button[role="checkbox"]');
+    expect(checkbox?.getAttribute('aria-checked')).toBe('true');
+
+    await click(btnByText('合并回主分支'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeApply', { sessionId: SID });
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: true });
+    expect(onFinalized).toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalled();
+    // success 视图：短哈希前 8 位
+    expect(host.textContent).toContain('abcdef12');
+  });
+
+  it('merge 态 lastRef=false：cleanup 勾选置灰，finalize 携带 cleanup=false', async () => {
+    precheckResult = { precheck: precheck([entry({ commitsAhead: 2 })]), lastRef: false };
+    applyResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'ready' }],
+      conflicted: false,
+      readyToFinalize: true,
+    };
+    await mount();
+
+    const checkbox = host.querySelector('button[role="checkbox"]') as HTMLButtonElement | null;
+    expect(checkbox).not.toBeNull();
+    expect(checkbox!.disabled).toBe(true);
+    expect(host.textContent).toContain('其他会话仍在共享该隔离区');
+
+    await click(btnByText('合并回主分支'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: false });
+  });
+
+  it('conflict 态：「放弃合并」两段确认——第一次点不 abort，第二次点才调 mergeAbort', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ mergeInProgress: true, unresolvedFiles: ['src/x.ts'] })], { mergeable: false }),
+      lastRef: true,
+    };
+    await mount();
+
+    expect(host.textContent).toContain('src/x.ts');
+    const abortBtn = btnByText('放弃合并');
+    await click(abortBtn);
+    // 第一次点：只变为确认态，不调 abort
+    expect(client.call).not.toHaveBeenCalledWith('worktree.mergeAbort', { sessionId: SID });
+    expect(btnByText('再次点击确认放弃')).not.toBeNull();
+
+    await click(btnByText('再次点击确认放弃'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeAbort', { sessionId: SID });
+    expect(onChanged).toHaveBeenCalled();
+  });
+
+  it('conflict 态主按钮：「让 AI 解冲突」发 mergeDispatch kind=conflict 并关闭', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ mergeInProgress: true, unresolvedFiles: ['src/x.ts'] })], { mergeable: false }),
+      lastRef: true,
+    };
+    await mount();
+
+    await click(btnByText('让 AI 解冲突'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeDispatch', {
+      sessionId: SID,
+      kind: 'conflict',
+      title: undefined,
+    });
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('blocked（baseDirtyFiles）：源目录指引文案 + 无主按钮', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ commitsAhead: 2, baseDirtyFiles: ['src/shared.ts'] })]),
+      lastRef: true,
+    };
+    await mount();
+
+    expect(host.textContent).toContain('请回电脑端在源目录提交或 stash 后再合并');
+    expect(host.textContent).toContain('src/shared.ts');
+    expect(btnByText('合并回主分支')).toBeNull();
+    expect(btnByText('让 AI 提交')).toBeNull();
+    expect(btnByText('清理并回主目录')).toBeNull();
+  });
+
+  it('nothing 态：已并入基线徽标 + 清理主按钮 → finalize cleanup=true → success', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ alreadyMerged: true })], { mergeable: false, nothingToMerge: true }),
+      lastRef: true,
+    };
+    finalizeResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'done', baseTip: 'ffee0011223344' }],
+      ok: true,
+      returned: true,
+    };
+    await mount();
+
+    expect(host.textContent).toContain('已并入基线');
+    await click(btnByText('清理并回主目录'));
+    expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: true });
+    expect(onFinalized).toHaveBeenCalled();
+    expect(host.textContent).toContain('ffee0011');
+  });
+
+  it('nothing 态二分：从未产生提交 → 中性「无新增提交」徽标（不暗示发生过并入）', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ commitsAhead: 0 })], { mergeable: false, nothingToMerge: true }),
+      lastRef: true,
+    };
+    await mount();
+    expect(host.textContent).toContain('无新增提交');
+    expect(host.textContent).not.toContain('已并入基线');
+    expect(host.textContent).toContain('隔离区没有新增提交');
+    // 清理入口仍可用
+    expect(btnByText('清理并回主目录')).not.toBeNull();
+  });
+});

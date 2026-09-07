@@ -1,3 +1,4 @@
+@import 'katex/dist/katex.min.css';
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
@@ -264,6 +265,42 @@ body {
   padding: 3px 7px;
 }
 
+/* ============ KaTeX 数学公式渲染 ============ */
+.md-body .katex {
+  font-size: 1.05em;
+  text-rendering: auto;
+  line-height: normal;
+}
+
+.md-body .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.35em 0;
+  margin: 0.5em 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar {
+  height: 4px;
+}
+
+.md-body .katex-display::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 9999px;
+}
+
+.md-body .katex-display > .katex {
+  display: inline-block;
+  white-space: nowrap;
+  text-align: initial;
+}
+
 /* Markdown 围栏代码块（MdCodeBlock.MdPre）— 头部语言标签 + 复制 + 折叠；
    pre 覆盖上方 .md-body pre 的圆角/外边距，去掉顶部边框与头部无缝衔接。 */
 .md-code-block {
@@ -496,6 +533,23 @@ body {
   overflow: hidden;
 }
 
+/* 会话卡片合拢壳：折叠时同步将 margin-bottom 收缩为 -8px，
+   精准抵消列表 space-y-2 的相邻兄弟外边距残留，杜绝下方节点在 DOM 卸载瞬间卡顿跳位 */
+.session-collapsible {
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    margin-bottom 220ms cubic-bezier(0.32, 0.72, 0, 1),
+    opacity 180ms ease-out;
+}
+
+.session-collapsible.open {
+  margin-bottom: 0;
+}
+
+.session-collapsible:not(.open) {
+  margin-bottom: -8px;
+}
+
 /* 文件夹折叠内层内容视差滑动淡入（Parallax Slide & Fade） */
 .folder-collapsible-inner {
   transition:
@@ -649,7 +703,7 @@ body {
 .effort-thumb {
   background: #ffffff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.05);
-  transition: box-shadow 180ms ease, transform 180ms ease;
+  transition: left 200ms cubic-bezier(0, 0, 0.2, 1), box-shadow 180ms ease, transform 180ms ease;
 }
 
 /* 拉满档滑块：保持纯白实心钮体，仅外围带柔和香槟呼吸光晕 */

@@ -12,13 +12,13 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
-import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
+import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
@@ -58,6 +58,7 @@ import {
 import type { SettingsStore } from '../config/settings';
 import { L } from '../i18n';
 import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
+import { mapRootToWorktree, mapWorktreeToRoot, sharesWorktree, uniqueWorktreeEntries, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { notifyWithSession } from '../notify';
 import type { AiServerHost } from '../proxy/AiServerHost';
 import { routeSlashPrompt } from '../slash/slashService';
@@ -80,6 +81,7 @@ import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
+import { cleanGoalObjective } from '@shared/goal';
 import { serializeHistory } from './historySeed';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
@@ -398,6 +400,8 @@ export class SessionManager {
     this.usageRollbackLedger = new UsageLedger(join(app.getPath('userData'), 'usage-rollback-ledger.json'));
     this.usageCheckpointLedger = new UsageLedger(join(app.getPath('userData'), 'usage-checkpoint-ledger.json'));
     this.loadPersistedMetas();
+    this.loadUsageRowCache();
+    this.scheduleWarmupUsageRowCache();
     this.idleAdapterSweep = setInterval(() => this.sweepIdleAdapters(), this.ADAPTER_SWEEP_INTERVAL_MS);
     this.idleAdapterSweep.unref?.();
     this.usageCheckpointSweep = setInterval(() => this.sweepUsageCheckpoints(), this.USAGE_CHECKPOINT_SWEEP_MS);
@@ -820,21 +824,44 @@ export class SessionManager {
       if (settings.workspaceAutoTrust) await trustService.confirm(req.engine, cwd);
       else throw new UntrustedWorkspaceError(req.engine, cwd);
     }
+    // 隔离 worktree：信任门之后（源目录已信任）、meta 落盘之前。
+    // 创建失败抛类型化错误 —— 会话不建、已建检出回滚、不留空目录。
+    // chat 模式（cwd=''）不进入；cwd/workspaceRoots 随后映射为 worktree 路径。
+    // new = 从源检出 HEAD 建任务分支（混合工作区部分隔离：非 git 目录直通）。
+    let worktreeMeta: SessionWorktree | undefined;
+    let worktreeWarnings: string[] = [];
+    let effectiveCwd = cwd;
+    let effectiveRoots = workspace ? [...workspace.folders] : cwd ? [cwd] : undefined;
+    if (req.worktree?.mode === 'new' && cwd) {
+      const created = await worktreeService.create(workspace ? workspace.folders : [cwd], req.engine);
+      worktreeMeta = created.worktree;
+      worktreeWarnings = created.warnings;
+      effectiveCwd = mapRootToWorktree(created.worktree, cwd);
+      effectiveRoots = effectiveRoots?.map((r) => mapRootToWorktree(created.worktree, r));
+    }
     const meta: SessionMeta = {
       id,
       engine: req.engine,
       title: req.title ?? L('新会话', 'New chat'),
-      cwd: cwd || this.makeScratchDir(id),
+      cwd: effectiveCwd || this.makeScratchDir(id),
       chatMode: cwd ? 'work' : 'chat',
       workspaceId: workspace?.id,
       // 会话级目录快照：工作区会话初始 = 实体定义；普通项目 = [cwd]。
-      workspaceRoots: workspace ? [...workspace.folders] : cwd ? [cwd] : undefined,
+      // worktree 会话 = 映射后的隔离检出路径（源目录身份在 meta.worktree）。
+      workspaceRoots: effectiveRoots,
+      worktree: worktreeMeta,
       raceId: req.raceId,
       // 初始 contextSeed：多根工作区提示 +（仅无真 system 注入面的引擎）每引擎
       // 系统提示词降级前缀。claude/omp/codex 有真注入面（buildAdapter 里走
       // --append-system-prompt / developer_instructions），这里不重复塞。
       // 系统提示词置最前（权重最高）；首条用户消息注入后即清空。
-      contextSeed: buildInitialContextSeed(workspace, settings.engineDefaults, req.engine),
+      // worktree 会话必须喂映射后的隔离路径——否则 AI 会看到源目录路径并
+      // 可能直接读写源目录，隔离形同虚设。
+      contextSeed: buildInitialContextSeed(
+        workspace ? { name: workspace.name, folders: effectiveRoots ?? workspace.folders } : undefined,
+        settings.engineDefaults,
+        req.engine,
+      ),
       // 新会话默认模型优先级：请求显式指定 → 本程序每引擎默认 → antigravity
       // 旧字段回退 → 空（引擎自身配置默认）。历史会话不经过 create，不受影响。
       modelId:
@@ -868,10 +895,22 @@ export class SessionManager {
       cwd: meta.cwd,
       workspaceId: meta.workspaceId,
       raceId: meta.raceId,
+      worktree: meta.worktree?.branch,
       modelId: meta.modelId || undefined,
       effort: meta.effort,
       permissionMode: meta.permissionMode,
     });
+    // G9 提示落首条系统消息：子模块/嵌套仓库内容未随隔离检出包含。
+    if (worktreeWarnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: worktreeWarnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.saveMessages(id, [note]);
+    }
 
     // 不等引擎起完 — 立刻返回 meta 让 UI 秒跳新会话，进程后台启动，
     // 状态由 session.status 事件推进（starting → idle / error）。
@@ -1654,6 +1693,9 @@ export class SessionManager {
 
   private async startRuntime(s: LiveSession): Promise<void> {
     this.noteAdapterUse(s);
+    // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
+    // 引擎 resume 不受影响）；源仓库/分支没了抛类型化错误，绝不静默回主仓库。
+    if (s.meta.worktree) await worktreeService.ensureAlive(s.meta.worktree);
     // workspaceTrust 第二道卡：create 之前存在的历史会话懒唤醒也在这里拦
     //（omp/opencode 项目代码在引擎启动时执行，spawn 前必须过信任门）。
     if (s.meta.cwd && !(await trustService.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
@@ -1967,16 +2009,34 @@ export class SessionManager {
     const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
       | { id: string; text: string }
       | undefined;
+    // worktree 会话的 fork = 开新方向（用户决策 2026-09-06）：从父任务分支实时
+    // tip 建独立检出 + 新分支（含未提交改动携带），cwd/roots 经 pathMap 翻译。
+    // 任意对话不共用 worktree（含 sidechat 临时问答）——无共享就无引用计数
+    // 心智，清理/归档检测只剩旧数据兜底。
+    let forkedWorktree: SessionWorktree | undefined;
+    let forkedWarnings: string[] = [];
+    let cwd = src.meta.cwd;
+    let workspaceRoots = src.meta.workspaceRoots;
+    if (src.meta.worktree) {
+      const fk = await worktreeService.forkFrom(src.meta.worktree, src.meta.engine);
+      forkedWorktree = fk.worktree;
+      forkedWarnings = fk.warnings;
+      const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
+      cwd = translate(cwd);
+      workspaceRoots = workspaceRoots?.map(translate);
+    }
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread, which leaked
       // archived/unread/raceId/capabilities/kimiChannel onto the branch).
       id,
       engine: src.meta.engine,
       kimiChannel: src.meta.engine === 'kimi' ? src.meta.kimiChannel : undefined,
-      cwd: src.meta.cwd,
+      cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
-      workspaceRoots: src.meta.workspaceRoots,
+      workspaceRoots,
+      // 隔离身份：fork（含 sidechat）一律新建独立检出（上文 forkFrom）。
+      worktree: forkedWorktree ?? src.meta.worktree,
       modelId: src.meta.modelId,
       effort: src.meta.effort,
         subagentOverrides: src.meta.subagentOverrides,
@@ -2003,6 +2063,16 @@ export class SessionManager {
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
     await this.saveMessages(id, history);
+    if (forkedWarnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: forkedWarnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.appendSystemNote(id, note);
+    }
     log.info('session', 'session forked', {
       sessionId: id,
       parentId: src.meta.id,
@@ -2010,6 +2080,7 @@ export class SessionManager {
       nativeFork: !!native,
       claudeFork: claudeForkNewId ? 'file' : claudeForkPending ? 'lazy' : false,
       historyMessages: history.length,
+      worktreeFork: forkedWorktree?.branch,
     });
     return meta;
   }
@@ -2092,6 +2163,19 @@ export class SessionManager {
       return src.meta;
     }
     const id = randomUUID();
+    // worktree 会话换引擎 = 带着全部代码走（用户决策 2026-09-06）：从父任务分支
+    // 实时 tip 建独立检出（含未提交改动携带），任意对话不共用 worktree —— 后续
+    // 合流/清理/归档都无需引用计数（共享判定仅为旧数据兜底）。
+    let forkedWorktree: SessionWorktree | undefined;
+    let cwd = src.meta.cwd;
+    let workspaceRoots = src.meta.workspaceRoots;
+    if (src.meta.worktree) {
+      const fk = await worktreeService.forkFrom(src.meta.worktree, engine);
+      forkedWorktree = fk.worktree;
+      const translate = (p: string): string => fk.pathMap.find((m) => isSameWorkspacePath(m.from, p))?.to ?? p;
+      cwd = translate(cwd);
+      workspaceRoots = workspaceRoots?.map(translate);
+    }
     // 目标引擎 + 目标模型（切引擎用目标默认模型；同引擎续聊沿用当前模型）
     // 判定是否命中视觉配置 —— 命中则把历史图片转写为文字描述注入种子，
     // 让纯文本目标模型能看到历史里的图；转写成功的登记 textedImages。
@@ -2106,10 +2190,12 @@ export class SessionManager {
       id,
       engine,
       kimiChannel: engine === 'kimi' ? src.meta.kimiChannel : undefined,
-      cwd: src.meta.cwd,
+      cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
-      workspaceRoots: src.meta.workspaceRoots,
+      workspaceRoots,
+      // 隔离身份：换引擎同样新建独立检出（forkFrom，携带全部代码）。
+      worktree: forkedWorktree ?? src.meta.worktree,
       engineSessionId: undefined,
       title: src.meta.title.replace(/^[⑂⇄] /, ''), // 视觉连续：沿用原标题，不加分支前缀
       parentId: src.meta.id,
@@ -2969,12 +3055,13 @@ export class SessionManager {
       throw new Error(L('对话已锁定，请先解锁后再归档', 'This chat is locked — unlock it before archiving'));
     }
     s.meta.archived = archived;
+    s.meta.archivedAt = archived ? Date.now() : undefined;
     if (archived) {
       s.meta.unread = false;
       this.cancelTurnRetry(sessionId, 'closed', false);
     }
     this.touch(s.meta);
-    this.forward(sessionId, { type: 'session.meta', patch: { archived, unread: s.meta.unread } });
+    this.forward(sessionId, { type: 'session.meta', patch: { archived, archivedAt: s.meta.archivedAt, unread: s.meta.unread } });
   }
 
   /** 置顶/取消置顶 — 只改展示态（侧栏「置顶对话」分组），不碰引擎进程。 */
@@ -3064,7 +3151,7 @@ export class SessionManager {
     const settings = this.settings.get();
     const currentRoots = this.effectiveWorkspaceRoots(s.meta);
     const setChanged = req.members !== undefined;
-    const members = req.members
+    let members = req.members
       ? canonicalWorkspaceFolders(req.members)
       : currentRoots.length
         ? currentRoots
@@ -3095,6 +3182,12 @@ export class SessionManager {
       return { meta: { ...s.meta }, settings };
     }
 
+    // G7：隔离会话的 worktree 根不可移除/换回主仓库（移除语义属合流回源
+    // finalize 的地界，这里焊死）；新增外部根走下方信任门 + 自动隔离。
+    if (s.meta.worktree && removed.length > 0) {
+      throw new Error(L('隔离会话不能移除 worktree 目录', 'Isolated sessions cannot remove worktree folders'));
+    }
+
     // 安全门先于任何写操作：新增根 / 切到未信任根都必须先过 workspaceTrust
     //（approval never 之后这是扩大工具读写边界的最后一道确认）。未确认时
     // 不创建工作区实体，取消信任不会留下空壳。
@@ -3113,6 +3206,28 @@ export class SessionManager {
         } else {
           return { meta: { ...s.meta }, settings, untrusted: { engine: s.meta.engine, cwd: root } };
         }
+      }
+    }
+
+    // WT 中途加入：隔离会话新增的 git 目录自动为其建同分支隔离检出
+    // （保持会话「全部 git 根都隔离」语义）；新增目录全非 git → 直通。
+    // 在 meta 落账前完成，create 失败整体中止不留半成品。
+    let midJoinWarnings: string[] = [];
+    if (s.meta.worktree && added.length > 0) {
+      try {
+        const ext = await worktreeService.create(added, s.meta.engine, s.meta.worktree.branch);
+        s.meta.worktree.entries.push(...ext.worktree.entries);
+        members = members.map((m) => mapRootToWorktree(ext.worktree, m));
+        if (added.some((m) => isSameWorkspacePath(m, activeCwd))) {
+          activeCwd = mapRootToWorktree(ext.worktree, activeCwd);
+        }
+        midJoinWarnings = ext.warnings;
+        log.info('worktree', 'mid-session folders isolated', { sessionId: s.meta.id, branch: s.meta.worktree.branch, added: added.length, entries: ext.worktree.entries.length });
+      } catch (err) {
+        if (!(err instanceof WorktreeError && err.code === 'NOT_GIT')) throw err;
+        midJoinWarnings = [
+          L(`以下目录不在 git 仓库内，未做隔离（改动将直写源目录）：\n${added.join('\n')}`, `Not in git repositories, changes go straight to the source folders:\n${added.join('\n')}`),
+        ];
       }
     }
 
@@ -3192,8 +3307,9 @@ export class SessionManager {
               `Current working directory switched to: ${activeCwd} (other roots remain accessible via absolute paths)`,
             )
           : undefined;
-    if (seed) {
-      s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+    if (seed || midJoinWarnings.length > 0) {
+      const warn = midJoinWarnings.length > 0 ? midJoinWarnings.map((w) => `⚠ ${w}`).join('\n') : '';
+      s.meta.contextSeed = [s.meta.contextSeed, seed, warn].filter(Boolean).join('\n\n');
       this.persistMetas();
     }
 
@@ -3261,9 +3377,22 @@ export class SessionManager {
     this.touch(s.meta);
   }
 
-  async delete(sessionId: string): Promise<void> {
+  async delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void> {
     if (!this.sessions.has(sessionId)) return; // 防重复删除：不重入清理（避免误抹台账）
     const deletedMeta = this.sessions.get(sessionId)!.meta;
+    // worktree 末引用清理闸口（G2）：最后一个引用该 worktree 的会话被删时才联动
+    // 清理（换引擎/sidechat 分支共享同一检出，引用计数按路径判重；fork 是独立
+    // 检出各占各的引用）；有未提交改动须渲染层预检弹窗确认后 force 重试 ——
+    // 此处类型化错误是防御兜底。
+    const wt = deletedMeta.worktree;
+    const wtLastRef = !!wt && ![...this.sessions.values()].some((x) => x.meta.id !== sessionId && sharesWorktree(x.meta.worktree, wt));
+    // sidechat 阅后即焚没有确认框链路：渲染层已带 worktreeForce，主进程同口径放行。
+    if (wt && wtLastRef && !opts?.worktreeForce && !deletedMeta.sidechat) {
+      const pre = await worktreeService.precheckDelete(wt);
+      if (pre.dirty) {
+        throw new WorktreeError('CONFIRM_REQUIRED', `${pre.entries.reduce((n, e) => n + e.dirtyFiles.length, 0)} dirty file(s)`);
+      }
+    }
     const engine = deletedMeta.engine;
     const modelId = deletedMeta.modelId;
     await this.close(sessionId);
@@ -3302,6 +3431,7 @@ export class SessionManager {
     // 影响，usageStats 叠加台账 — 归档/删除统一保留已发生消耗），再删文件。
     const rows = this.usageRows(sessionId, modelId, engine);
     this.usageRowCache.delete(sessionId);
+    this.schedulePersistUsageRowCache();
     this.searchIndexCache.delete(sessionId);
     if (rows.length > 0) {
       await this.usageLedger.append(sessionId, engine, rows);
@@ -3318,7 +3448,248 @@ export class SessionManager {
     } catch {
       /* best effort */
     }
+    // worktree 末引用清理（G2）：脏阻断已在上方闸口通过（或 force 确认）；
+    // 分支有新增提交时 cleanup 保留分支只删检出。失败只记日志 —— 会话已删，
+    // 检出残留由用户手动清或下次启动状态可见，不回滚删除本身。
+    if (wt && wtLastRef) {
+      await worktreeService.cleanup(wt).catch((err) => {
+        log.warn('worktree', 'worktree cleanup failed', { sessionId, branch: wt.branch }, err instanceof Error ? err : undefined);
+      });
+    }
     log.info('session', 'session deleted', { sessionId, engine });
+  }
+
+  /** worktree 删除预检（渲染层确认框数据源）；非 worktree 会话 = null。 */
+  async worktreeDeletePrecheck(sessionId: string): Promise<WorktreeDeletePrecheck | null> {
+    const wt = this.sessions.get(sessionId)?.meta.worktree;
+    return wt ? worktreeService.precheckDelete(wt) : null;
+  }
+
+  /** worktree 实时分支（头部 chip）；读失败/非 worktree 回落 meta 记录值或 null。 */
+  async worktreeCurrentBranch(sessionId: string): Promise<string | null> {
+    const wt = this.sessions.get(sessionId)?.meta.worktree;
+    if (!wt) return null;
+    return (await worktreeService.currentBranch(wt)) ?? wt.branch;
+  }
+
+  // ------------------------------------------------------------ worktree 合流 / 迁移
+
+  /** worktree 操作的忙闸（合流/迁移都改文件基座，执行中会话禁止）。 */
+  private assertIdleForWorktreeOps(s: LiveSession, actionZh: string, actionEn: string): void {
+    if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting' || (this.dispatchingCount.get(s.meta.id) ?? 0) > 0) {
+      throw new Error(L(`会话执行中，结束后才能${actionZh}`, `Finish the current turn before ${actionEn}`));
+    }
+  }
+
+  /** 合流预检（只读）；非 worktree 会话 = null。 */
+  async worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null> {
+    const wt = this.sessions.get(sessionId)?.meta.worktree;
+    return wt ? worktreeService.mergePrecheck(wt) : null;
+  }
+
+  /** 全部未归档 worktree 会话的轻量待合流汇总（侧栏/手机端「仅看待合流」筛选
+   *  数据源）。按需调用、无常驻轮询；单会话探测失败跳过不拖垮整表。 */
+  async worktreePendingSummary(): Promise<WorktreePendingSummary> {
+    const out: WorktreePendingSummary = {};
+    const targets = [...this.sessions.values()].filter((s) => s.meta.worktree && !s.meta.archived);
+    await Promise.all(
+      targets.map(async (s) => {
+        try {
+          out[s.meta.id] = await worktreeService.pendingSummary(s.meta.worktree!);
+        } catch { /* 单会话探测失败视为无数据（筛选按无待合流处理） */ }
+      }),
+    );
+    return out;
+  }
+
+  /** 程序化快速提交（合流面板/手机抽屉「立即提交」）：固定纯 git 路径，不经引擎。
+   *  闸口同其它合流写操作（忙闸）；标题强制单行非空。有真实提交时落系统公告
+   *  （消息流可见的检查点，与 finalize 公告同通道）。 */
+  async worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult> {
+    const s = this.require(req.sessionId);
+    const wt = s.meta.worktree;
+    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '提交', 'committing');
+    const title = req.title.replace(/\s+/g, ' ').trim().slice(0, 200);
+    if (!title) throw new WorktreeError('MERGE_FAILED', L('提交标题不能为空', 'commit title must not be empty'));
+    const entries = await worktreeService.quickCommit(wt, title);
+    const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
+    const committed = entries.filter((r) => r.status === 'done');
+    if (committed.length > 0) {
+      const summary = committed.map((r) => `${r.branch}@${r.hash}`).join(', ');
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(`📌 已在隔离区提交「${title}」（${summary}）。`, `📌 Committed in the isolated checkout: "${title}" (${summary}).`),
+        createdAt: Date.now(),
+      };
+      await this.appendSystemNote(s.meta.id, note);
+    }
+    log.info('worktree', 'quick commit via panel', { sessionId: s.meta.id, ok, entries: entries.map((r) => r.status).join(',') });
+    return { entries, ok };
+  }
+
+  /** 合流第一步：worktree 内 merge 基分支（检出丢失先按分支重建）。 */
+  async worktreeMergeApply(sessionId: string): Promise<WorktreeMergeApplyResult> {
+    const s = this.require(sessionId);
+    if (!s.meta.worktree) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '合并', 'merging');
+    await worktreeService.ensureAlive(s.meta.worktree);
+    return worktreeService.mergeApply(s.meta.worktree);
+  }
+
+  /** 冲突态中止（merge --abort）。 */
+  async worktreeMergeAbort(sessionId: string): Promise<void> {
+    const s = this.require(sessionId);
+    if (!s.meta.worktree) return;
+    this.assertIdleForWorktreeOps(s, '中止合并', 'aborting the merge');
+    await worktreeService.mergeAbort(s.meta.worktree);
+  }
+
+  /**
+   * 合流收尾编排：逐仓 ff 基分支（原子）→ 全部成功且 cleanup → 删检出 +
+   * 删任务分支（内容已含入基线才删）→ returnToSource → 会话反映射回源目录
+   * 热重启。cleanup 与 returnToSource 必须同真（检出删了会话无处工作）；
+   * 非末引用（fork/换引擎分支仍共享隔离区）禁止清理。
+   */
+  async worktreeMergeFinalize(req: WorktreeMergeFinalizeRequest): Promise<WorktreeMergeFinalizeResult> {
+    const s = this.require(req.sessionId);
+    const wt = s.meta.worktree;
+    if (!wt) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
+    this.assertIdleForWorktreeOps(s, '合并', 'merging');
+    if (req.cleanup !== req.returnToSource) {
+      throw new WorktreeError('MERGE_FAILED', L('清理与回源必须同时选择', 'cleanup and returnToSource must be paired'));
+    }
+    if (req.cleanup) {
+      const lastRef = ![...this.sessions.values()].some((x) => x.meta.id !== s.meta.id && sharesWorktree(x.meta.worktree, wt));
+      if (!lastRef) {
+        throw new WorktreeError('MERGE_FAILED', L('fork/换引擎分支仍在共享该隔离区，不能清理（可保留隔离区合并）', 'Branched sessions still share this isolated checkout; merge without cleanup'));
+      }
+    }
+    await worktreeService.ensureAlive(wt);
+    const rows: WorktreeMergeFinalizeEntry[] = [];
+    const tips = new Map<string, string>();
+    for (const e of uniqueWorktreeEntries(wt)) {
+      try {
+        const tip = await worktreeService.mergeFinalizeEntry(e);
+        tips.set(e.path, tip);
+        rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'done', baseTip: tip });
+      } catch (err) {
+        rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'error', error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    const ok = rows.every((r) => r.status === 'done');
+    let returned = false;
+    if (ok && req.cleanup) {
+      for (const e of uniqueWorktreeEntries(wt)) {
+        await worktreeService.mergeCleanupEntry(e, tips.get(e.path)!).catch((err) => {
+          log.warn('worktree', 'merge cleanup entry failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
+        });
+      }
+      const summary = rows.map((r) => `${r.branch} → ${r.baseTip?.slice(0, 8)}`).join(', ');
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(`✅ 隔离区改动已合并回源仓库（${summary}），隔离检出与任务分支已清理。`, `✅ Merged back to the source repo (${summary}); isolated checkout and task branch cleaned up.`),
+        createdAt: Date.now(),
+      };
+      await this.appendSystemNote(s.meta.id, note);
+    }
+    if (ok && req.returnToSource) {
+      await this.rebindFromWorktree(s, wt);
+      returned = true;
+    }
+    log.info('worktree', 'merge finalized', { sessionId: s.meta.id, ok, cleanup: req.cleanup, returned, entries: rows.map((r) => r.status).join(',') });
+    return { entries: rows, ok, returned };
+  }
+
+  /** 合流后会话回源：反映射 cwd/workspaceRoots、清 worktree 身份、公告 + 热重启。 */
+  private async rebindFromWorktree(s: LiveSession, wt: SessionWorktree): Promise<void> {
+    s.meta.cwd = mapWorktreeToRoot(wt, s.meta.cwd);
+    if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapWorktreeToRoot(wt, r));
+    s.meta.worktree = undefined;
+    this.touch(s.meta);
+    this.forward(s.meta.id, {
+      type: 'session.meta',
+      patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
+    });
+    const seed = L(
+      `隔离区的改动已合并回源仓库，本会话已回到源目录继续工作。当前工作目录（相对路径基准）：${s.meta.cwd}`,
+      `The isolated checkout was merged back; this conversation now works in the source folder. Current working directory: ${s.meta.cwd}`,
+    );
+    s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+    this.persistMetas();
+    if (s.adapter) {
+      const adapter = s.adapter;
+      s.adapter = undefined;
+      void this.trackStarting(s, this.rehomeRuntime(s, adapter)).catch(() => undefined);
+    }
+  }
+
+  /**
+   * 中途迁移（WT-43）：普通 work 会话 → 隔离会话。建检出（混合模式部分隔离）
+   * →（可选）携带源仓未提交改动 → meta 反映射 + 公告 + 热重启。
+   * 携带失败全回滚（删检出删分支），会话维持原样。
+   */
+  async worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult> {
+    const s = this.require(req.sessionId);
+    if (s.meta.chatMode !== 'work') throw new Error(L('纯聊天会话不能迁移到隔离区', 'Chat sessions cannot migrate to an isolated worktree'));
+    if (s.meta.worktree) throw new Error(L('本会话已是隔离会话', 'This session is already isolated'));
+    if (s.meta.raceId) throw new Error(L('赛马角色会话不支持隔离迁移', 'Race role sessions cannot migrate to an isolated worktree'));
+    this.assertIdleForWorktreeOps(s, '迁移到隔离区', 'migrating to an isolated worktree');
+    const roots = this.effectiveWorkspaceRoots(s.meta);
+    if (roots.length === 0) throw new WorktreeError('NOT_GIT', s.meta.cwd);
+    const created = await worktreeService.create(roots, s.meta.engine);
+    const warnings = [...created.warnings];
+    if (req.carryChanges) {
+      try {
+        const carried = await worktreeService.carryChanges(created.worktree.entries);
+        warnings.push(...carried.warnings);
+      } catch (err) {
+        // 携带失败全回滚：删检出删分支（无提交，cleanup 语义刚好覆盖），会话不动。
+        await worktreeService.cleanup(created.worktree).catch(() => undefined);
+        throw err;
+      }
+    }
+    s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
+    if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
+    s.meta.worktree = created.worktree;
+    this.touch(s.meta);
+    this.forward(s.meta.id, {
+      type: 'session.meta',
+      patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
+    });
+    const seed = L(
+      `本会话已迁移到隔离 worktree（分支 ${created.worktree.branch}）继续工作，改动不再直接写入源目录。当前工作目录（相对路径基准）：${s.meta.cwd}\n当前根目录列表：\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
+      `This conversation was migrated to an isolated worktree (branch ${created.worktree.branch}); changes no longer write to the source folders directly. Current working directory: ${s.meta.cwd}\nRoots:\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
+    );
+    s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+    this.persistMetas();
+    if (warnings.length > 0) {
+      const note: UnifiedMessage = {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: warnings.map((w) => `⚠ ${w}`).join('\n'),
+        createdAt: Date.now(),
+      };
+      await this.appendSystemNote(s.meta.id, note);
+    }
+    log.info('worktree', 'session migrated to worktree', { sessionId: s.meta.id, branch: created.worktree.branch, carried: req.carryChanges, warnings: warnings.length });
+    if (s.adapter) {
+      const adapter = s.adapter;
+      s.adapter = undefined;
+      void this.trackStarting(s, this.rehomeRuntime(s, adapter)).catch(() => undefined);
+    }
+    return { meta: { ...s.meta }, warnings };
+  }
+
+  /** 会话级系统公告落账（system 消息追加，不入回合统计）。 */
+  private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
+    const msgs = await this.getMessages(sessionId);
+    await this.saveMessages(sessionId, [...msgs, note]);
   }
 
   // ------------------------------------------------------- shadow-git 维护
@@ -3452,8 +3823,16 @@ export class SessionManager {
         const tmp = `${file}.tmp`;
         await writeFileAsync(tmp, JSON.stringify(messages), 'utf8');
         await renameWithRetry(tmp, file);
-        // turn_end 抽取行按 mtime 缓存：本会话消息已变，下一份 usageStats
-        this.usageRowCache.delete(sessionId);
+        // turn_end 抽取行直接基于内存中的 messages 增量更新，避免随后重新读盘解析
+        try {
+          const mtimeMs = statSync(file).mtimeMs;
+          const meta = this.sessions.get(sessionId)?.meta;
+          const rows = SessionManager.extractUsageRows(messages, meta?.modelId, 0, meta?.engine);
+          this.usageRowCache.set(sessionId, { mtimeMs, fallbackModel: meta?.modelId, fallbackEngine: meta?.engine, rows });
+          this.schedulePersistUsageRowCache();
+        } catch {
+          this.usageRowCache.delete(sessionId);
+        }
         this.searchIndexCache.delete(sessionId);
       } catch (err) {
         log.error('session', 'save messages failed', { sessionId }, err);
@@ -3597,7 +3976,106 @@ export class SessionManager {
 
   /** turn_end 抽取行缓存 — mtime + fallback model/engine 命中直接复用；模型名或
    *  引擎变化会影响无快照旧行的归属，因此 fallback model 与 engine 均参与缓存键。 */
-  private readonly usageRowCache = new Map<string, { mtimeMs: number; fallbackModel: string | undefined; fallbackEngine: LedgerEngineId | undefined; rows: UsageRow[] }>();
+  private readonly usageRowCache = new Map<string, { mtimeMs: number; fallbackModel?: string | undefined; fallbackEngine?: LedgerEngineId | undefined; rows: UsageRow[] }>();
+  private persistUsageCacheTimer: NodeJS.Timeout | null = null;
+  private persistUsageCacheChain: Promise<void> = Promise.resolve();
+  private warmupUsageRowCacheTimer: NodeJS.Timeout | null = null;
+
+  private loadUsageRowCache(): void {
+    const file = join(app.getPath('userData'), 'usage-row-cache.json');
+    if (!existsSync(file)) return;
+    try {
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, {
+        mtimeMs: number;
+        fallbackModel?: string | undefined;
+        fallbackEngine?: LedgerEngineId | undefined;
+        rows: UsageRow[];
+      }>;
+      if (raw && typeof raw === 'object') {
+        for (const [sid, item] of Object.entries(raw)) {
+          if (item && typeof item.mtimeMs === 'number' && Array.isArray(item.rows)) {
+            this.usageRowCache.set(sid, item);
+          }
+        }
+      }
+      log.info('session', 'loaded usage row cache', { entries: this.usageRowCache.size });
+    } catch (err) {
+      log.warn('session', 'failed to load usage row cache', undefined, err);
+    }
+  }
+  private schedulePersistUsageRowCache(): void {
+    if (this.persistUsageCacheTimer) return;
+    this.persistUsageCacheTimer = setTimeout(() => {
+      this.persistUsageCacheTimer = null;
+      void this.persistUsageRowCacheNow();
+    }, 2000);
+    this.persistUsageCacheTimer.unref?.();
+  }
+
+  private async persistUsageRowCacheNow(): Promise<void> {
+    if (this.persistUsageCacheTimer) {
+      clearTimeout(this.persistUsageCacheTimer);
+      this.persistUsageCacheTimer = null;
+    }
+    const file = join(app.getPath('userData'), 'usage-row-cache.json');
+    const obj: Record<string, {
+      mtimeMs: number;
+      fallbackModel?: string;
+      fallbackEngine?: LedgerEngineId;
+      rows: UsageRow[];
+    }> = {};
+    for (const [sid, val] of this.usageRowCache.entries()) {
+      obj[sid] = val;
+    }
+    const run = async (): Promise<void> => {
+      try {
+        const tmp = `${file}.tmp`;
+        await writeFileAsync(tmp, JSON.stringify(obj), 'utf8');
+        await renameAsync(tmp, file);
+      } catch (err) {
+        log.warn('session', 'failed to persist usage row cache', undefined, err);
+      }
+    };
+    this.persistUsageCacheChain = this.persistUsageCacheChain.then(run, run);
+    return this.persistUsageCacheChain;
+  }
+
+  private scheduleWarmupUsageRowCache(): void {
+    this.warmupUsageRowCacheTimer = setTimeout(() => {
+      this.warmupUsageRowCacheTimer = null;
+      void this.warmupUsageRowCache();
+    }, 3000);
+    this.warmupUsageRowCacheTimer.unref?.();
+  }
+
+  private async warmupUsageRowCache(): Promise<void> {
+    let checked = 0;
+    let loaded = 0;
+    for (const s of this.sessions.values()) {
+      const f = this.messagesFile(s.meta.id);
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(f).mtimeMs;
+      } catch {
+        continue;
+      }
+      const hit = this.usageRowCache.get(s.meta.id);
+      if (!hit || hit.mtimeMs !== mtimeMs || hit.fallbackModel !== s.meta.modelId || hit.fallbackEngine !== s.meta.engine) {
+        this.usageRows(s.meta.id, s.meta.modelId, s.meta.engine);
+        loaded++;
+      }
+      checked++;
+      if (checked % 20 === 0) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 10);
+        await promise;
+      }
+    }
+    if (loaded > 0) {
+      log.info('session', 'warmup usage row cache completed', { checked, loaded });
+      await this.persistUsageRowCacheNow();
+    }
+  }
   /** 全文搜索纯文本索引缓存：key = sessionId，缓存 mtime + 预提小写文本条目。
    *  命中时 0 磁盘 IO、0 JSON.parse，纯内存检索毫秒级返回，彻底根除搜索卡顿。 */
   private readonly searchIndexCache = new Map<string, {
@@ -3756,6 +4234,8 @@ export class SessionManager {
     };
     // 人民币原价模型折算 USD 的汇率（与设置页/用量页共用；主进程即时读设置）。
     const cnyRate = this.settings.get().cnyRate;
+    // 费率表一次性获取，避免在 accum 紧密循环中被重复调用数千次
+    const pricingTbl = pricingTable();
     // 按模型名聚合（跨引擎同名合并）：key = 模型名（空串 = 引擎默认）。
     const byModelMap = new Map<string, ModelUsageRow>();
     // 按引擎聚合（活会话行挂会话引擎，台账行自带引擎）。
@@ -3799,7 +4279,7 @@ export class SessionManager {
       let cost = 0;
       let pricing: PricingEntry | undefined;
       if (r.input + r.output + r.cached > 0) {
-        const entry = findPricing(r.model, pricingTable());
+        const entry = findPricing(r.model, pricingTbl);
         if (entry) {
           cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
           pricing = entry;
@@ -3857,6 +4337,21 @@ export class SessionManager {
     // 每行优先采用回合结束时真实落盘的 engine 快照，回退会话 meta.engine。
     // 彻底解决切换引擎后早期回合在原引擎用量页丢失、被错误归入新引擎的问题。
     for (const s of this.sessions.values()) {
+      // 时间短路：当查询带 startTs 时，若会话最后修改时间早于 startTs，
+      // 绝无可能产生在 [startTs, endTs] 区间内的提问或完成回合，立即短路跳过。
+      if (startTs > 0) {
+        const cached = this.usageRowCache.get(s.meta.id);
+        let mtimeMs = cached?.mtimeMs;
+        if (mtimeMs === undefined) {
+          try {
+            mtimeMs = statSync(this.messagesFile(s.meta.id)).mtimeMs;
+          } catch {
+            continue;
+          }
+        }
+        if (mtimeMs < startTs) continue;
+      }
+
       for (const r of this.usageRows(s.meta.id, s.meta.modelId, s.meta.engine)) {
         const rowEngine = r.engine || s.meta.engine;
         if (query.engine && rowEngine !== query.engine) continue;
@@ -3867,6 +4362,7 @@ export class SessionManager {
     // 台账行是回退时刻冻结的模型名，读时重归一，与活会话同一口径合桶。
     for (const e of this.usageRollbackLedger.entries()) {
       for (const r of e.rows) {
+        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
@@ -3878,6 +4374,7 @@ export class SessionManager {
     for (const e of this.usageLedger.entries()) {
       if (this.sessions.has(e.sessionId)) continue; // 防御：同名会话复活不重复计
       for (const r of e.rows) {
+        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
@@ -3889,6 +4386,7 @@ export class SessionManager {
     if (!query.engine) {
       for (const e of this.directUsage.entries()) {
         for (const r of e.rows) {
+          if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
           accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
         }
       }
@@ -3900,6 +4398,7 @@ export class SessionManager {
     // 守卫。读时重归一模型名，与其它来源同口径合桶。
     for (const e of this.usageCheckpointLedger.entries()) {
       for (const r of e.rows) {
+        if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
@@ -4009,6 +4508,7 @@ export class SessionManager {
       rows = [];
     }
     this.usageRowCache.set(sessionId, { mtimeMs, fallbackModel, fallbackEngine, rows });
+    this.schedulePersistUsageRowCache();
     return rows;
   }
 
@@ -4022,7 +4522,10 @@ export class SessionManager {
       clearInterval(this.usageCheckpointSweep);
       this.usageCheckpointSweep = null;
     }
-    for (const retry of this.turnRetries.values()) if (retry.timer) clearTimeout(retry.timer);
+    if (this.warmupUsageRowCacheTimer) {
+      clearTimeout(this.warmupUsageRowCacheTimer);
+      this.warmupUsageRowCacheTimer = null;
+    }
     this.turnRetries.clear();
     this.retryPromptMarkers.clear();
     this.turnError.clear();
@@ -4051,6 +4554,7 @@ export class SessionManager {
     await this.usageLedger.flush();
     await this.usageRollbackLedger.flush();
     await this.usageCheckpointLedger.flush();
+    await this.persistUsageRowCacheNow();
     await this.persistMetasNow();
   }
 
@@ -4771,6 +5275,12 @@ export class SessionManager {
         // ② cancel 时联动暂停（见 cancel()）。
         const wasActive = this.goalStatus.get(sessionId) === 'active';
         if (event.goal?.status) this.goalStatus.set(sessionId, event.goal.status); else this.goalStatus.delete(sessionId);
+        if (event.goal) {
+          event.goal = {
+            ...event.goal,
+            objective: cleanGoalObjective(event.goal.objective),
+          };
+        }
         if (event.goal?.status === 'complete' && wasActive) this.notifyGoalComplete(s.meta, event.goal.objective);
       } else if (event.type === 'steer.confirmed') {
         // 引擎确认已真正消费该 steer：此刻补发 user.echo（turnId 已映射为
@@ -4851,7 +5361,7 @@ export class SessionManager {
     if (!prefs.taskComplete) return;
     notifyWithSession({
       title: L(`Goal 执行完成：${meta.title}`, `Goal completed: ${meta.title}`),
-      body: objective.slice(0, 100),
+      body: cleanGoalObjective(objective).slice(0, 100),
       sessionId: meta.id,
       kind: 'goal',
     });

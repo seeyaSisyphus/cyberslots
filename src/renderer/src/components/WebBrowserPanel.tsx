@@ -12,8 +12,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bot, Bug, Expand, FileWarning, Globe, MoreHorizontal, PanelBottom, PictureInPicture2,
-  Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, SquarePen, Star, Trash2, X,
+  ArrowLeft, ArrowRight, Bookmark, Bot, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
+  PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
 
@@ -61,6 +61,17 @@ function visibleRectOf(el: HTMLElement): { x: number; y: number; width: number; 
   }
   return { x: r.left, y: r.top, width: r.width, height: r.height };
 }
+/** Chrome DevTools 经典代码窗口图标（与 popup.html 100% 同款） */
+function DevtoolsIcon({ size = 13 }: { size?: number }): JSX.Element {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="2" y="4" width="20" height="16" rx="2" />
+      <path d="m8 9-3 3 3 3" />
+      <path d="m16 9 3 3-3 3" />
+    </svg>
+  );
+}
+
 
 const VIEWPORT_OPTIONS: { id: WebViewportPreset; label: string }[] = [
   { id: 'adaptive', label: 'Adaptive' },
@@ -544,7 +555,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
               disabled={!view?.annotateSupported}
               onClick={() => void window.cyberslots.webAnnotate(sessionId, !annotating)}
             >
-              <SquarePen size={13} />
+              <PenLine size={13} />
             </button>
           </Tip>
         )}
@@ -554,7 +565,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             disabled={!hasView}
             onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
           >
-            <Bug size={13} />
+            <DevtoolsIcon size={13} />
           </button>
         </Tip>
         <Tip content={t('webDebug')}>
@@ -567,6 +578,15 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             {(view?.netErrorCount ?? 0) > 0 && (
               <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-err" />
             )}
+          </button>
+        </Tip>
+        <Tip content={t('webReportErrors', { n: errTotal })}>
+          <button
+            className={`rounded p-1 transition disabled:opacity-40 ${errTotal > 0 ? 'text-err hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            disabled={!hasView || errTotal === 0}
+            onClick={() => void sendWebErrorReport(sessionId)}
+          >
+            <TriangleAlert size={13} />
           </button>
         </Tip>
         {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
@@ -585,16 +605,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             disabled={!hasView}
             onClick={onPopToggle}
           >
-            <PictureInPicture2 size={13} />
-          </button>
-        </Tip>
-        <Tip content={t('webReportErrors', { n: errTotal })}>
-          <button
-            className={`rounded p-1 transition disabled:opacity-40 ${errTotal > 0 ? 'text-err hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!hasView || errTotal === 0}
-            onClick={() => void sendWebErrorReport(sessionId)}
-          >
-            <FileWarning size={13} />
+            <ExternalLink size={13} />
           </button>
         </Tip>
         <div className="relative">
@@ -770,7 +781,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         </div>
       ) : popped ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-ink-faint">
-          <PictureInPicture2 size={28} />
+          <ExternalLink size={28} />
           <div className="text-[12.5px]">{t('webPoppedHint')}</div>
           <button
             className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"

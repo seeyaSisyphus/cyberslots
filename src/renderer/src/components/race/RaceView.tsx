@@ -8,7 +8,7 @@ import { ArrowLeft, CircleAlert, Maximize2, OctagonX, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
 
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
@@ -16,7 +16,6 @@ import { RaceHorse } from '../RaceHorse';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { raceRoleKey, raceStageKey, useT } from '../../i18n';
-import { rehypeCodeContext } from '../../rehypeCodeContext';
 import { MdFenceScope } from '../../mdFence';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -472,7 +471,7 @@ function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.E
   if (audit.body) {
     return (
       <div className="md-body pr-1 text-[13px]">
-        <MdFenceScope text={audit.body}><ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeCodeContext]} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown></MdFenceScope>
+        <MdFenceScope text={audit.body}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown></MdFenceScope>
       </div>
     );
   }
