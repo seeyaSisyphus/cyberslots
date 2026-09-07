@@ -250,6 +250,31 @@ describe('HomePage 隔离 worktree 创建条', () => {
     await act(async () => root.unmount());
   });
 
+  it('点击 Chat 卡片直接创建在途（creating）期间：Chat 卡渲染 BrandSpinner 动效且文字变为「正在创建…」', async () => {
+    const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
+    vi.spyOn(client, 'call').mockImplementation((method: string) => {
+      if (method === 'session.create') return pendingPromise as Promise<never>;
+      return Promise.resolve({});
+    });
+
+    const root = await openCreateSheet();
+    const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) as HTMLButtonElement | null;
+    expect(chatBtn).not.toBeNull();
+
+    // 点击 Chat 开始创建
+    await click(chatBtn);
+
+    // 此时 Chat 按钮内部应展示 BrandSpinner，且提示文字变为「正在创建…」
+    const spinner = chatBtn?.querySelector('svg[aria-label="loading"]');
+    expect(spinner).not.toBeNull();
+    expect(chatBtn?.textContent).toContain('正在创建…');
+
+    await act(async () => {
+      resolveCreate?.({ sessionId: 'sess-chat-1', session: makeSession('sess-chat-1') });
+    });
+    await act(async () => root.unmount());
+  });
+
   it('会话卡：worktreeBranch 存在时显示 GitBranch 徽标（只读）', async () => {
     const wtSession = { ...makeSession('sess-wt-2'), title: '隔离会话', worktreeBranch: 'cs/0906-ab12' };
     useRemoteStore.setState({ sessions: [wtSession] });

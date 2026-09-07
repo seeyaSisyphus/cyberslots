@@ -10,6 +10,7 @@ import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { BrandMark } from '../components/BrandMark';
+import { BrandSpinner } from '../components/BrandSpinner';
 type PastedCode = { kind: 'pair'; offer: PairingOffer } | { kind: 'transfer'; transfer: DeviceTransferCode };
 
 function decodePayload(raw: string): unknown {
@@ -277,9 +278,9 @@ export default function PairPage(): JSX.Element {
             }
             void connect(parsed);
           }}
-          className="w-full rounded-xl border border-line bg-bg-panel py-2.5 text-[13.5px] font-semibold text-ink shadow-xs transition hover:bg-bg-hover active:scale-[0.99] disabled:opacity-40"
+          className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-line bg-bg-panel py-2.5 text-[13.5px] font-semibold text-ink shadow-xs transition hover:bg-bg-hover active:scale-[0.99] disabled:opacity-40"
         >
-          {t('pairSubmit')}
+          {busy ? <BrandSpinner size={14} /> : t('pairSubmit')}
         </button>
       </div>
     </div>

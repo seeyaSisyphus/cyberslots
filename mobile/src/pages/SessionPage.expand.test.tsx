@@ -325,4 +325,56 @@ describe('SessionPage 长文输入弹层', () => {
       host.remove();
     }
   });
+
+  it('发送消息在途（sending）期间：主发送按钮渲染 BrandSpinner 三星芒 loading 动效', async () => {
+    seedSession('s-send-loading');
+    const { promise: sendPromise, resolve: resolveSend } = Promise.withResolvers<unknown>();
+    const baseImpl = callMock.getMockImplementation();
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'session.send') return sendPromise as Promise<never>;
+      return baseImpl ? baseImpl(method, params) : Promise.resolve({});
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-send-loading" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      await act(async () => {
+        typeIntoTextarea(textarea, '你好测试');
+      });
+
+      const sendBtn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '发送',
+      )!;
+      expect(sendBtn).toBeTruthy();
+
+      // 点击发送
+      await act(async () => {
+        sendBtn.click();
+      });
+
+      // sending 期间，按钮 aria-label 为「发送中」且内部展示 BrandSpinner
+      const sendingBtn = host.querySelector('button[aria-label="发送中"]') as HTMLButtonElement | null;
+      expect(sendingBtn).not.toBeNull();
+      expect(sendingBtn?.disabled).toBe(true);
+      const spinner = sendingBtn?.querySelector('svg[aria-label="loading"]');
+      expect(spinner).not.toBeNull();
+      expect(spinner?.getAttribute('viewBox')).toBe('0 0 24 24');
+
+      // 完成发送
+      await act(async () => {
+        resolveSend?.({ accepted: true, messageId: 'm-1' });
+      });
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });
