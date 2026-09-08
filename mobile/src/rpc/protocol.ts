@@ -330,10 +330,12 @@ export interface WorktreeQuickCommitResult {
   ok: boolean;
 }
 
-/** worktree.pendingSummary 响应 — 首页「仅看待合流」筛选数据源（桌面 remote.ts 同构精简拷贝）：
- *  key = sessionId（仅手机可见、未归档的 worktree 会话）；某会话缺席 = 无数据（视为无待合流）。
- *  ahead = 隔离区分叉点起尚未被基线包含的提交计数合计；merging = 有进行中的合并。 */
-export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean }>;
+/** worktree.pendingSummary 响应 — 首页「仅看待合流」筛选 + 分支图标默认高亮数据源
+ *  （桌面 remote.ts 同构精简拷贝）：key = sessionId（仅手机可见、未归档的 worktree 会话）；
+ *  某会话缺席 = 无数据（视为无待合流）。ahead = 隔离区分叉点起尚未被基线包含的提交计数
+ *  合计；merging = 有进行中的合并；dirty = 有未提交改动（含 untracked）。旧桌面不返回
+ *  dirty 字段（undefined 按 false 处理，消费端勿用严格相等）。 */
+export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean; dirty?: boolean }>;
 
 /** session.create 响应：桌面直接回传新会话投影，手机端插入本地列表即可
  *  立即跳转渲染，不必再等 session.list 刷新往返。旧桌面可能缺 session 字段，

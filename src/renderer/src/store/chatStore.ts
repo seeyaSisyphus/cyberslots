@@ -76,8 +76,8 @@ export interface SidebarFilter {
   sort: 'updated' | 'created';
   status: 'all' | 'running' | 'done' | 'awaiting' | 'error';
   unreadOnly: boolean;
-  /** 仅看待合流：只留有待合流提交/冲突解决中的 worktree 隔离会话
-   *  （数据源 worktreePending 汇总表，开启时才拉取，见 refreshWorktreePending）。 */
+  /** 仅看待合流：只留有待合流提交/未提交改动/冲突解决中的 worktree 隔离会话
+   *  （数据源 worktreePending 汇总表，见 refreshWorktreePending 的事件驱动时机）。 */
   pendingMergeOnly: boolean;
 }
 
@@ -180,8 +180,9 @@ interface ChatState {
   lastActivity: Record<string, string>;
   cronTasks: CronTask[];
   filter: SidebarFilter;
-  /** 待合流汇总表（sessionId → ahead/merging）：filter.pendingMergeOnly 开启时
-   *  由 refreshWorktreePending 拉取；关闭时不拉取保持零成本。 */
+  /** 待合流汇总表（sessionId → ahead/merging/dirty）：事件驱动拉取（启动 init /
+   *  回合收尾 / 合流面板动作 / 筛选开关），是侧栏分支图标默认高亮与「仅看待合流」
+   *  筛选的共用数据源；null 值缺席视为无待合流。 */
   worktreePending: WorktreePendingSummary;
   /** worktree 脏状态变化 nonce：程序化快速提交（quickCommit）后递增，
    *  对话内合流条（MergeBar）据此重拉 precheck（无回合事件可挂）。 */
@@ -535,8 +536,9 @@ interface ChatState {
   /** worktree 合流面板开关（chip / 侧栏行 / 删除确认框链接共用入口）。 */
   openWorktreeMerge(sessionId: string): void;
   closeWorktreeMerge(): void;
-  /** 拉取待合流汇总表（自 gate：filter.pendingMergeOnly 关闭时直接 return，
-   *  各触发点可无条件调用）。 */
+  /** 拉取待合流汇总表：无条件执行（侧栏分支图标默认高亮需要数据）——内部
+   *  在途去重 + 尾随补拉，各触发点（启动/回合收尾/合流面板动作/筛选开关）
+   *  可放心连发。 */
   refreshWorktreePending(): Promise<void>;
   /** 程序化快速提交后递增 nonce（MergeBar 重拉 precheck 用）。 */
   bumpWorktreeDirty(): void;
@@ -744,6 +746,10 @@ function persistDiffComments(value: Record<string, DiffComment[]>): void {
 }
 
 let unsubscribe: (() => void) | undefined;
+// worktreePending 汇总表拉取的在途/尾随标记（refreshWorktreePending 去重用，
+// 模块级单例即可——store 本身单例，测试间由 finally 复位不留脏态）。
+let worktreePendingInflight = false;
+let worktreePendingQueued = false;
 let unsubscribeCompat: (() => void) | undefined;
 let browserUnsubscribe: (() => void) | undefined;
 let computerUnsubscribe: (() => void) | undefined;
@@ -1324,6 +1330,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (items?.length) restoredQueues[sid] = items.map((q) => ({ ...q, steering: false }));
     }
     set({ sessions, settings, efforts: restoredEfforts, queues: restoredQueues });
+    // 启动首拉待合流汇总表：侧栏分支图标默认高亮的数据源（后续靠回合收尾/
+    // 合流面板动作/筛选开关事件驱动增量刷新，无轮询）。
+    void get().refreshWorktreePending();
     // 启动恢复后全量推一次队列快照：预热主进程镜像（session.getQueued 拉取可用），
     // 并让重连后的手机立即拿到与 outbox 一致的 synced 镜像。
     flushQueueSync(get);
@@ -3390,12 +3399,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async refreshWorktreePending() {
-    if (!get().filter.pendingMergeOnly) return;
+    // 在途去重 + 尾随补拉：pendingSummary 每次要跑全套 git 探测，多触发点
+    // （回合收尾连发/面板动作叠启动首拉）合并为单次在途请求；在途期间的新
+    // 调用记尾随标记，完成后补拉一次防陈旧（如 quickCommit 恰逢回合收尾在途）。
+    if (worktreePendingInflight) {
+      worktreePendingQueued = true;
+      return;
+    }
+    worktreePendingInflight = true;
     try {
       set({ worktreePending: await window.cyberslots.worktreePendingSummary() });
     } catch (err) {
-      // 探测失败保留旧表（筛选按旧数据呈现），只落日志。
+      // 探测失败保留旧表（筛选/高亮按旧数据呈现），只落日志。
       rlog.error('chat', 'worktreePendingSummary ipc failed', {}, err);
+    } finally {
+      worktreePendingInflight = false;
+      if (worktreePendingQueued) {
+        worktreePendingQueued = false;
+        void get().refreshWorktreePending();
+      }
     }
   },
 
@@ -4120,8 +4142,8 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
         // 如 session closed / background 回合，也不能让按钮永久停在「正在停止」）。
         clearCancelling(set, sessionId);
-        // 回合收尾可能产出了新提交 —— 筛选「仅看待合流」开启时重拉汇总表
-        // （action 内部自 gate，筛选关闭时零成本）。
+        // 回合收尾可能产出了新提交/新改动 —— 重拉待合流汇总表（侧栏分支
+        // 图标高亮与「仅看待合流」筛选共用数据源；action 内部在途去重）。
         void get().refreshWorktreePending();
       }
       // 新建会话 starting→idle：排队消息此前只能等 turn.ended，而新会话
