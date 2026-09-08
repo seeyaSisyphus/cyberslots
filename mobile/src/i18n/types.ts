@@ -538,6 +538,9 @@ export interface MobileTranslations {
     racePillUndelivered: string;
     racePillDone: string;
     racePillBackToHost: string;
+    racePageBackToChat: string;
+    raceParentSessionLabel: string;
+    raceParentSessionDeleted: string;
     raceRoleSessionBanner: string;
     raceHomeStripRunning: string;
     raceHomeStripAttention: string;

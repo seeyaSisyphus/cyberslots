@@ -314,12 +314,17 @@ export default function HomePage(): JSX.Element {
   const activeHomeRace = useMemo(() => {
     return (races ?? [])
       .filter((r) => {
+        // 已归档 / 已删除对话的赛马无需展示到首页
+        if (r.parentSessionId) {
+          const parent = sessions.find((s) => s.id === r.parentSessionId);
+          if (!parent || parent.archivedAt) return false;
+        }
         if (r.stage === 'config') return false;
         if (r.stage !== 'done') return true;
         return r.delivered === false || !!r.error || !!r.interrupted;
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)[0];
-  }, [races]);
+  }, [races, sessions]);
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
