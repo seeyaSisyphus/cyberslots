@@ -5280,6 +5280,7 @@ export function foldMessage(
               title: event.title,
               body: event.body,
               toolCallId: event.toolCallId,
+              planReview: event.planReview,
               options: event.options,
               origin: event.origin,
               browserAction: event.browserAction,

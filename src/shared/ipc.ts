@@ -44,6 +44,7 @@ import type {
   UsageStatsResult,
   VisionTestResult,
   WindowAppearance,
+  ScriptExplanation,
   WorkspaceInfo,
 } from './types';
 import type { RemoteFsListing } from './remote';
@@ -149,6 +150,7 @@ export const IPC = {
   storageShadowClean: 'storage:shadow-clean',
   storageShadowGc: 'storage:shadow-gc',
   titleGenerate: 'title:generate',
+  scriptExplain: 'script:explain',
   usageStats: 'usage:stats',
   sessionUsageCost: 'usage:session-cost',
   turnUsageCosts: 'usage:turn-costs',
@@ -1151,6 +1153,8 @@ export interface CyberSlotsApi {
   /** AI 生成会话标题（主进程调用设置里的 OpenAI 兼容接口）；
    *  未配置/失败返回 null，渲染层回退截取式标题。 */
   titleGenerate(text: string): Promise<string | null>;
+  /** AI 解读审批弹窗中的危险脚本/命令用途与风险；未配置/失败返回 null。 */
+  scriptExplain(params: { script: string; title?: string }): Promise<ScriptExplanation | null>;
   /** 用量统计：主进程扫描各会话 turn_end 统计行（含删除/回退台账）按时间桶聚合，
    *  提问次数按提问发起时刻入桶。 */
   usageStats(query: UsageStatsQuery): Promise<UsageStatsResult>;

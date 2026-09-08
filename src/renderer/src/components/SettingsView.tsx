@@ -1155,7 +1155,7 @@ function PetSection({ settings, commit }: PaneProps): JSX.Element {
   );
 }
 
-/** 标题生成（settings.titleGen）— 独立设置子页，从通用页移入工具分组。 */
+/** 轻量辅助模型（settings.titleGen）— 独立设置子页，从通用页移入工具分组。用于自动生成会话标题与审批弹窗脚本意图/风险解读。 */
 function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   const titleGen = settings.titleGen ?? { mode: 'program', baseUrl: '', apiKey: '', model: '' };

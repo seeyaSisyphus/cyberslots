@@ -555,6 +555,7 @@ export type UnifiedMessage =
        *  卡内滚动展示；缺省 = 纯标题卡。 */
       body?: string;
       toolCallId?: string;
+      planReview?: boolean;
       options: PermissionOptionView[];
       /** 请求来源（'browser' = 工具服务层出口钩子审批，缺省 = 引擎原生）。 */
       origin?: 'engine' | 'browser' | 'computer';
@@ -851,6 +852,16 @@ export interface ComputerPanelState {
   acting?: boolean;
   error?: string;
 }
+/** 审批弹窗危险脚本/命令的 AI 意图与风险解读结果。 */
+export interface ScriptExplanation {
+  /** 脚本意图的精炼通俗总结（1-2 句话）。 */
+  summary: string;
+  /** 风险评级：low = 只读/查询/常规构建，medium = 常规文件写入/普通配置变更，high = 递归删除/终止进程/外联下载执行/修改系统关键配置。 */
+  riskLevel: 'low' | 'medium' | 'high';
+  /** 关键操作特征或潜在风险要点（如：“递归删除目标目录”、“终止指定 PID 进程”）。 */
+  risks?: string[];
+}
+
 
 /** 敏感目录权限控制表规则。pattern 支持绝对路径前缀与 `*`/`**` glob
  *  （正斜杠、Windows 盘符大小写不敏感）；匹配语义见 shared/fsGuard.ts。 */

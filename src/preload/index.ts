@@ -136,6 +136,7 @@ const api: CyberSlotsApi = {
   storageShadowClean: () => ipcRenderer.invoke(IPC.storageShadowClean),
   storageShadowGc: () => ipcRenderer.invoke(IPC.storageShadowGc),
   titleGenerate: (text) => ipcRenderer.invoke(IPC.titleGenerate, text),
+  scriptExplain: (params) => ipcRenderer.invoke(IPC.scriptExplain, params),
   usageStats: (query) => ipcRenderer.invoke(IPC.usageStats, query),
   sessionUsageCost: (sessionId) => ipcRenderer.invoke(IPC.sessionUsageCost, sessionId),
   turnUsageCosts: (sessionId, turns) => ipcRenderer.invoke(IPC.turnUsageCosts, sessionId, turns),
