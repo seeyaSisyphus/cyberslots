@@ -834,6 +834,70 @@ function EmptyHint(): JSX.Element {
   const t = useT();
   return <div className="px-2 py-1 text-[11px] text-ink-faint/70">{t('noSessions')}</div>;
 }
+/** Workspace 悬浮目录结构 Tip：展示该工作区名称及包含的各个物理目录路径 */
+export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo }): JSX.Element {
+  const t = useT();
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const isZh = lang === 'zh';
+  const folders = workspace.folders;
+
+  return (
+    <div className="w-[300px] max-w-[320px] select-none text-left py-0.5">
+      {/* 头部：工作区名称 + 目录数量徽标 */}
+      <div className="flex items-center gap-1.5 pb-1">
+        <FolderGit2 size={13} className="shrink-0 text-accent" />
+        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-ink">
+          {workspace.name}
+        </span>
+        <span className="shrink-0 rounded bg-bg-active px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-ink-faint">
+          {isZh ? `${folders.length} 个目录` : `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}`}
+        </span>
+      </div>
+
+      {/* 轻微分割线 */}
+      <div className="my-1.5 h-px bg-line/60" />
+
+      {/* 目录列表 */}
+      {folders.length === 0 ? (
+        <div className="py-1 text-[11px] italic text-ink-faint">
+          {isZh ? '暂无包含目录' : 'No folders'}
+        </div>
+      ) : (
+        <div className="max-h-60 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
+          {folders.map((folder, idx) => {
+            const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+            return (
+              <div
+                key={folder || idx}
+                className="group/item flex items-start gap-2 rounded-md border border-line/40 bg-bg/50 px-2 py-1.5 transition-colors"
+              >
+                <Folder size={13} className="mt-0.5 shrink-0 text-accent/80" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink leading-tight">
+                      {folderName}
+                    </span>
+                    {idx === 0 && folders.length > 1 && (
+                      <span className="shrink-0 rounded bg-accent/15 px-1 py-0.2 text-[9px] font-medium text-accent leading-none">
+                        {t('defaultFolder')}
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="truncate font-mono text-[10px] text-ink-faint leading-tight mt-0.5"
+                    title={folder}
+                  >
+                    {folder}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 function WorkspaceGroup({
   workspace,
@@ -877,16 +941,24 @@ function WorkspaceGroup({
   return (
     <div>
       <div className={`group flex items-center gap-1 rounded-md px-2 py-1 ${menuOpen ? 'bg-bg-hover' : 'hover:bg-bg-hover'}`}>
-        <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
-          {/* 文件夹开合即展开态（取代旋转箭头）；workspace 叠加 git 徽标区分 */}
-          {expanded ? (
-            <FolderOpen size={15} className="shrink-0 text-ink-soft" />
-          ) : (
-            <FolderGit2 size={15} className="shrink-0 text-ink-soft" />
-          )}
-          <span className="min-w-0 truncate font-medium">{workspace.name}</span>
-          <span className="shrink-0 text-[10px] text-ink-faint">×{workspace.folders.length}</span>
-        </button>
+        <Tip
+          content={<WorkspaceFoldersTip workspace={workspace} />}
+          side="bottom"
+          align="start"
+          maxWidth={340}
+          delay={400}
+        >
+          <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
+            {/* 文件夹开合即展开态（取代旋转箭头）；workspace 叠加 git 徽标区分 */}
+            {expanded ? (
+              <FolderOpen size={15} className="shrink-0 text-ink-soft" />
+            ) : (
+              <FolderGit2 size={15} className="shrink-0 text-ink-soft" />
+            )}
+            <span className="min-w-0 truncate font-medium">{workspace.name}</span>
+            <span className="shrink-0 text-[10px] text-ink-faint">×{workspace.folders.length}</span>
+          </button>
+        </Tip>
         <DotMenu
           onOpenChange={(open) => {
             setMenuOpen(open);
@@ -1254,7 +1326,15 @@ function SessionRow({
       {isBranch && (
         <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
       )}
-      <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      <Tip
+        content={<span className="break-words text-[11.5px] leading-relaxed text-ink">{meta.title}</span>}
+        delay={500}
+        onlyOverflow
+        side="top"
+        align="start"
+      >
+        <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
+      </Tip>
       {/* 赛马标识：名下发起过赛马时显示，活跃态金色高亮、已完赛浅灰，Tip 显示任务名 */}
       {hasRace && (
         <Tip content={t('raceSessionBadgeTip', { prompt: sessionRace.prompt })}>
@@ -1319,11 +1399,11 @@ function SessionRow({
   );
 }
 
-/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 金点=引擎启动中或未读 /
- *  黄问号=等回答 / 红叹号=报错；空闲已读显示相对时间。会话自身空闲且名下
+/** 行尾状态指示（取代左侧小图标）：spinner=运行 / 金点=未读 /
+ *  黄问号=等回答 / 红叹号=报错；空闲与引擎启动中显示相对时间（启动中不显示图标防误判未读）。会话自身空闲且名下
  *  有赛马时兜底提示赛马状态：黄问号=赛马等处理（待决策/定稿/恢复），
  *  spinner=赛马进行中。 */
-function RowIndicator({ meta, raceHint, dispatching }: {
+export function RowIndicator({ meta, raceHint, dispatching }: {
   meta: SessionMeta;
   raceHint: 'awaiting' | 'running' | null;
   dispatching?: boolean;
@@ -1338,17 +1418,13 @@ function RowIndicator({ meta, raceHint, dispatching }: {
   );
 
   // 发送/投递在途是真实对话进行中，用品牌三星动效；starting 单独出现只是
-  // 引擎启动，与对话状态无关，改用静态金色圆点，不表达「进行中」。
+  // 引擎启动，与对话状态无关，在左侧对话列表中不显示任何图标（仅显示相对时间），防误判未读小黄点。
   if (dispatching) return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
   switch (meta.status) {
     case 'running':
       return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
     case 'starting':
-      return (
-        <Tip content={t('startingEngine')}>
-          {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
-        </Tip>
-      );
+      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt)}</span>;
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
       return slot(<CircleHelp size={14} className="animate-pulse text-warn" />);

@@ -49,6 +49,8 @@ interface TipProps {
   disabled?: boolean;
   /** 强制单行（whitespace-nowrap），适合短文本 token 统计等不需要折行的场景 */
   nowrap?: boolean;
+  /** 自定义最大宽度（默认 280；nowrap 时为 none） */
+  maxWidth?: number | string;
   /** 仅在目标元素内容实际溢出截断（产生省略号或尺寸超出）时才显示 tooltip */
   onlyOverflow?: boolean;
   children: ReactElement;
@@ -185,7 +187,7 @@ function isElementOverflowing(el: HTMLElement): boolean {
 }
 
 
-export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, onlyOverflow, children }: TipProps): ReactElement {
+export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, maxWidth, onlyOverflow, children }: TipProps): ReactElement {
   const [visible, setVisible] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [pos, setPos] = useState<ReturnType<typeof calcPosition> | null>(null);
@@ -328,7 +330,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
               pos?.actualSide === 'left' ? '2px' :
               '0px',
             pointerEvents: 'none',
-            maxWidth: nowrap ? 'none' : 280,
+            maxWidth: maxWidth ?? (nowrap ? 'none' : 280),
             whiteSpace: nowrap ? 'nowrap' : undefined,
             wordBreak: nowrap ? 'normal' : 'break-word',
             padding: '4px 8px',
