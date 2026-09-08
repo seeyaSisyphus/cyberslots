@@ -44,6 +44,15 @@ const ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   preJudge: 'raceRolePreJudge',
 };
 
+const STRATEGY_KEYS: Record<string, MobileMsgKey> = {
+  adoptA: 'raceAdoptAdoptA',
+  adoptB: 'raceAdoptAdoptB',
+  adoptC: 'raceAdoptAdoptC',
+  preferA: 'raceAdoptPreferA',
+  preferB: 'raceAdoptPreferB',
+  preferC: 'raceAdoptPreferC',
+};
+
 const STAGE_KEYS: Record<RemoteRaceStage, MobileMsgKey> = {
   config: 'raceStageConfig',
   planning: 'raceStagePlanning',
@@ -172,6 +181,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     () => (race?.parentSessionId ? sessions.find((s) => s.id === race.parentSessionId) : undefined),
     [sessions, race?.parentSessionId],
   );
+  const adoptedRacer = useMemo<RemoteRaceRole | null>(() => {
+    const strat = race?.adoptStrategy;
+    if (!strat) return null;
+    if (strat === 'adoptA' || strat === 'preferA') return 'racerA';
+    if (strat === 'adoptB' || strat === 'preferB') return 'racerB';
+    if (strat === 'adoptC' || strat === 'preferC') return 'racerC';
+    return null;
+  }, [race?.adoptStrategy]);
+
 
   // 产物 chips：存在性位图驱动（planA/B/C、rebuttalA/B/C）+ 最终方案。
   const artifactChips = useMemo(() => {
@@ -308,6 +326,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     );
   }
   const roles = mobileRaceRolesForStage(race, race.stage);
+  const racerRoles = useMemo(
+    () => roles.filter((r) => r === 'racerA' || r === 'racerB' || r === 'racerC'),
+    [roles],
+  );
+  const executionRoles = useMemo(
+    () => roles.filter((r) => r !== 'racerA' && r !== 'racerB' && r !== 'racerC'),
+    [roles],
+  );
   const currentIdx = stageRank(race.stage);
   const hasRacerC = Boolean(race.roles.racerC);
   const currentStageTitle = useMemo(() => {
@@ -372,11 +398,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 location.hash = `#session/${parentSession.id}`;
               }}
               className="flex items-center gap-1 text-[10.5px] text-left truncate active:opacity-70"
-              style={{ color: 'var(--accent)' }}
+              style={{ color: 'var(--ink-soft)' }}
             >
-              <MessageSquare size={10} className="shrink-0" />
+              <MessageSquare size={10} className="shrink-0 text-ink-faint" />
               <span className="truncate font-medium">{t('raceParentSessionLabel', { title: parentSession.title })}</span>
-              <ArrowUpRight size={10} className="shrink-0" />
+              <ArrowUpRight size={10} className="shrink-0 text-ink-faint" />
             </button>
           ) : race.parentSessionId && sessionsLoaded ? (
             <span className="text-[10px] text-left truncate" style={{ color: 'var(--ink-faint)' }}>
@@ -521,116 +547,242 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         <RaceAuditCard race={race} onViewArtifact={openArtifact} />
 
         {race.stage === 'done' ? (
-          <div className="mb-3 rounded-2xl border px-3 py-3 text-center text-[13px] font-semibold" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--accent)' }}>
-            🏁 {race.delivered ? (race.auditOverridden ? t('racePageDoneOverridden') : t('racePageDoneDelivered')) : t('racePageDoneEnded')}
+          <div
+            className="mb-3 rounded-2xl border px-3.5 py-2.5 text-[12px]"
+            style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 font-medium text-ink">
+                <span>{race.delivered ? '✓' : '—'}</span>
+                <span>
+                  {race.delivered
+                    ? race.auditOverridden
+                      ? t('raceSummaryDoneOverridden')
+                      : t('raceSummaryDoneTitle')
+                    : t('raceSummaryUndelivered')}
+                </span>
+              </span>
+              {race.adoptStrategy && (
+                <span className="text-[11px] text-ink-faint">
+                  {t('raceStrategyLabel', { strategy: t(STRATEGY_KEYS[race.adoptStrategy] ?? race.adoptStrategy) })}
+                </span>
+              )}
+            </div>
           </div>
         ) : null}
 
         {/* 产物 chips（方案/反驳/最终方案，点击看正文） */}
         {artifactChips.length > 0 && (
           <div className="mb-3">
-            <div className="mb-1.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>{t('raceArtifacts')}</div>
+            <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">{t('raceArtifacts')}</div>
             <div className="flex flex-wrap gap-1.5">
-              {artifactChips.map((c) => (
-                <button
-                  key={c.kind}
-                  type="button"
-                  onClick={() => openArtifact(c.kind, c.title)}
-                  className="rounded-full px-2.5 py-1 text-[11px]"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
-                >
-                  {c.title}
-                </button>
-              ))}
+              {artifactChips.map((c) => {
+                const isFinal = c.kind === 'finalPlan';
+                return (
+                  <button
+                    key={c.kind}
+                    type="button"
+                    onClick={() => openArtifact(c.kind, c.title)}
+                    className="rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95"
+                    style={{
+                      border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
+                      background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
+                      color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
+                    }}
+                  >
+                    {c.title}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}
 
-        {/* 纵向 lane cards */}
-        <div className="space-y-2">
-          {roles.map((role) => {
-            const view = race.roleViews[role];
-            const cfg = race.roles[role];
-            const hasSession = !!race.sessions[role];
-            const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
-            const statusText =
-              status === 'finished' ? t('racePillFinished') : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
-            // 选手操作（与桌面同窗口）：剔除 = 规划/反驳/裁判未采纳且剩余 >2；
-            // 重试 = 当前阶段产物缺失且回合停摆（停止/出错）。
-            const letter = RACER_LETTER[role];
-            const eliminateWindow = race.stage === 'planning' || race.stage === 'rebuttal' || (race.stage === 'judging' && !race.adoptStrategy);
-            const canEliminate = !!letter && eliminateWindow && activeRacers > 2;
-            const stageArtifactKey =
-              race.stage === 'planning' && letter
-                ? (`plan${letter}` as const)
-                : race.stage === 'rebuttal' && letter
-                  ? (`rebuttal${letter}` as const)
-                  : null;
-            const canRetry =
-              !!letter && stageArtifactKey !== null && !race.artifacts?.[stageArtifactKey] && (status === 'stopped' || view?.status === 'error');
-            return (
-              <div
-                key={role}
-                onClick={() => {
-                  setLaneLoading(true);
-                  setLaneFailed(false);
-                  setLaneRole(role);
-                }}
-                className="w-full cursor-pointer rounded-2xl border px-3 py-2.5 text-left"
-                style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
-              >
-                <div className="flex items-center gap-2">
-                  <span style={dotStyle(status)} />
-                  {cfg && <EngineIcon engine={cfg.engine} size={14} />}
-                  <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t(ROLE_KEYS[role])}</span>
-                  {canRetry && (
-                    <RetryLaneButton
-                      onRetry={() =>
-                        void retryRacer(race.id, role).then((ok) => {
-                          if (!ok) showToast(t('raceDecisionError'));
-                        })
-                      }
-                    />
-                  )}
-                  {canEliminate && (
-                    <EliminateLaneButton
-                      onConfirm={() =>
-                        void eliminateRacer(race.id, role).then((ok) => {
-                          if (!ok) showToast(t('raceDecisionError'));
-                        })
-                      }
-                    />
-                  )}
-                  <span className="ml-auto text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
-                    {statusText}
-                  </span>
-                </div>
-                {view?.activity && (
-                  <div className="mt-1 truncate text-[11px]" style={{ color: 'var(--ink-faint)' }}>{view.activity}</div>
-                )}
-                {(view?.inputTokens != null || view?.outputTokens != null) && (
-                  <div className="mt-1 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="font-semibold text-ink-soft">↑</span>
-                      <span>{(view.inputTokens ?? 0).toLocaleString()}</span>
-                    </span>
-                    <span className="inline-flex items-center gap-1">
-                      <span className="font-semibold text-ink-soft">↓</span>
-                      <span>{(view.outputTokens ?? 0).toLocaleString()}</span>
-                    </span>
+        {/* 参赛选手对决区 */}
+        {racerRoles.length > 0 && (
+          <div className="mb-3">
+            <div className="mb-1.5 flex items-center justify-between px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+              <span>{t('raceSectionRacers')}</span>
+              {adoptedRacer && <span className="text-[10px] text-ink-faint">已采纳方案</span>}
+            </div>
+            <div className="space-y-2">
+              {racerRoles.map((role) => {
+                const view = race.roleViews[role];
+                const cfg = race.roles[role];
+                const hasSession = !!race.sessions[role];
+                const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const statusText =
+                  status === 'finished' ? t('racePillFinished') : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                const letter = RACER_LETTER[role];
+                const eliminateWindow = race.stage === 'planning' || race.stage === 'rebuttal' || (race.stage === 'judging' && !race.adoptStrategy);
+                const canEliminate = !!letter && eliminateWindow && activeRacers > 2;
+                const stageArtifactKey =
+                  race.stage === 'planning' && letter
+                    ? (`plan${letter}` as const)
+                    : race.stage === 'rebuttal' && letter
+                      ? (`rebuttal${letter}` as const)
+                      : null;
+                const canRetry =
+                  !!letter && stageArtifactKey !== null && !race.artifacts?.[stageArtifactKey] && (status === 'stopped' || view?.status === 'error');
+                const isWinner = adoptedRacer === role;
+
+                return (
+                  <div
+                    key={role}
+                    onClick={() => {
+                      setLaneLoading(true);
+                      setLaneFailed(false);
+                      setLaneRole(role);
+                    }}
+                    className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
+                    style={{
+                      borderColor: isWinner ? 'color-mix(in srgb, var(--accent) 30%, var(--line))' : 'var(--line)',
+                      background: 'var(--bg-panel)',
+                    }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span style={dotStyle(status)} />
+                      {cfg && <EngineIcon engine={cfg.engine} size={14} className="shrink-0" />}
+                      <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+                        {t(ROLE_KEYS[role])}
+                      </span>
+                      {cfg?.modelId && (
+                        <span className="truncate text-[10.5px] font-mono text-ink-faint max-w-[120px]">
+                          {cfg.modelId}
+                        </span>
+                      )}
+                      {isWinner && (
+                        <span className="rounded px-1.5 py-0.5 text-[9.5px] font-medium text-accent" style={{ background: 'var(--accent-soft)' }}>
+                          {t('raceWinnerBadge')}
+                        </span>
+                      )}
+                      {canRetry && (
+                        <RetryLaneButton
+                          onRetry={() =>
+                            void retryRacer(race.id, role).then((ok) => {
+                              if (!ok) showToast(t('raceDecisionError'));
+                            })
+                          }
+                        />
+                      )}
+                      {canEliminate && (
+                        <EliminateLaneButton
+                          onConfirm={() =>
+                            void eliminateRacer(race.id, role).then((ok) => {
+                              if (!ok) showToast(t('raceDecisionError'));
+                            })
+                          }
+                        />
+                      )}
+                      <span className="ml-auto text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                        {statusText}
+                      </span>
+                    </div>
+                    {view?.activity && (
+                      <div className="mt-1.5 truncate text-[11px] font-sans" style={{ color: 'var(--ink-soft)' }}>
+                        {view.activity}
+                      </div>
+                    )}
+                    {(view?.inputTokens != null || view?.outputTokens != null) && (
+                      <div className="mt-1.5 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-semibold text-ink-soft">↑</span>
+                          <span>{(view.inputTokens ?? 0).toLocaleString()}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-semibold text-ink-soft">↓</span>
+                          <span>{(view.outputTokens ?? 0).toLocaleString()}</span>
+                        </span>
+                      </div>
+                    )}
+                    <div className="mt-2 flex items-center justify-between border-t pt-1.5" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
+                      <span className="text-[10.5px] text-ink-faint">
+                        {status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
+                      </span>
+                      <ArrowUpRight size={11} className="text-ink-faint shrink-0" />
+                    </div>
                   </div>
-                )}
-                <div className="mt-1 text-[10px]" style={{ color: 'var(--accent)' }}>{t('racePageLaneMessages')} →</div>
-              </div>
-            );
-          })}
-        </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* 裁决与实施阶段区 */}
+        {executionRoles.length > 0 && (
+          <div className="mb-3">
+            <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+              <span>{t('raceSectionExecution')}</span>
+            </div>
+            <div className="space-y-2">
+              {executionRoles.map((role) => {
+                const view = race.roleViews[role];
+                const cfg = race.roles[role];
+                const hasSession = !!race.sessions[role];
+                const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const statusText =
+                  status === 'finished' ? t('racePillFinished') : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                return (
+                  <div
+                    key={role}
+                    onClick={() => {
+                      setLaneLoading(true);
+                      setLaneFailed(false);
+                      setLaneRole(role);
+                    }}
+                    className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
+                    style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span style={dotStyle(status)} />
+                      {cfg && <EngineIcon engine={cfg.engine} size={14} className="shrink-0" />}
+                      <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+                        {t(ROLE_KEYS[role])}
+                      </span>
+                      {cfg?.modelId && (
+                        <span className="truncate text-[10.5px] font-mono text-ink-faint max-w-[120px]">
+                          {cfg.modelId}
+                        </span>
+                      )}
+                      <span className="ml-auto text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                        {statusText}
+                      </span>
+                    </div>
+                    {view?.activity && (
+                      <div className="mt-1.5 truncate text-[11px] font-sans" style={{ color: 'var(--ink-soft)' }}>
+                        {view.activity}
+                      </div>
+                    )}
+                    {(view?.inputTokens != null || view?.outputTokens != null) && (
+                      <div className="mt-1.5 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-semibold text-ink-soft">↑</span>
+                          <span>{(view.inputTokens ?? 0).toLocaleString()}</span>
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <span className="font-semibold text-ink-soft">↓</span>
+                          <span>{(view.outputTokens ?? 0).toLocaleString()}</span>
+                        </span>
+                      </div>
+                    )}
+                    <div className="mt-2 flex items-center justify-between border-t pt-1.5" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
+                      <span className="text-[10.5px] text-ink-faint">
+                        {status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
+                      </span>
+                      <ArrowUpRight size={11} className="text-ink-faint shrink-0" />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {/* 赛马统计卡（有数据才渲染） */}
         <RaceStatsCard race={race} />
       </div>
 
-      {/* 单角色直播内容 Sheet */}
+      {/* 单角色执行过程 Sheet */}
       <Sheet open={!!laneRole} onClose={() => setLaneRole(null)} dock>
         <div className="flex items-center justify-between px-4 pb-2 pt-3">
           <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
