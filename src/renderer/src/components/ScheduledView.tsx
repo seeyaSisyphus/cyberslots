@@ -811,6 +811,7 @@ function TaskForm({
       <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
       <FolderBrowserModal
         open={folderBrowserOpen}
+        multi={false}
         onClose={() => setFolderBrowserOpen(false)}
         onPick={(folders) => {
           if (folders[0]) onChange({ ...task, cwd: folders[0] });

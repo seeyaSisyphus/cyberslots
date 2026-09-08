@@ -355,10 +355,12 @@ export interface RemoteWorkspaceCreateResult {
   reused: boolean;
 }
 
-/** fs.browse 条目 — 手机端目录浏览器（只列子目录，不含文件）。 */
+/** fs.browse 条目 — 目录浏览器条目（只列子目录，不含文件）。 */
 export interface RemoteFsEntry {
   name: string;
   path: string;
+  /** 修改时间戳（毫秒） */
+  mtime?: number;
 }
 
 /** fs.browse 返回 — path='' 表示根层（Windows 盘符列表）；parent 缺省 = 无上级。 */

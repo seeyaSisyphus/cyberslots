@@ -2425,6 +2425,10 @@ export class RpcHandler {
       }
     }
     sessions.setArchived(meta.id, archived);
+    // 与桌面 IPC 归档链路同口径：归档暂停其绑定定时任务的调度、还原时恢复
+    //（此前 RPC 路径漏调，任务保持 enabled 但 tick 对归档会话静默跳过 ——
+    //  任务永远悬在「即将触发」不再触发也不再消耗）。
+    this.deps.cron.setSessionArchived(meta.id, archived);
     if (archived) this.deps.notifications.markReadForSession(meta.id);
     log.info(SCOPE, archived ? 'session archived via remote' : 'session unarchived via remote', { sessionId: meta.id });
     return {};

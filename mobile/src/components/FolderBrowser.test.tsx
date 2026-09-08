@@ -106,9 +106,9 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
       confirmBtn?.click();
     });
 
-    expect(onPick).toHaveBeenCalledWith('C:\\Projects\\frontend', [
-      'C:\\Projects\\frontend',
+    expect(onPick).toHaveBeenCalledWith('C:\\Projects\\backend', [
       'C:\\Projects\\backend',
+      'C:\\Projects\\frontend',
     ]);
   });
 
@@ -288,5 +288,81 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     // 新内容就地替换出现
     expect(document.body.textContent).toContain('src');
+  });
+
+  it('multi=false 严格单选模式下隐藏 Checkbox 与购物车抽屉', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const onPick = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowser open={true} multi={false} onClose={vi.fn()} onPick={onPick} />);
+    });
+
+    expect(document.body.textContent).toContain('frontend');
+
+    // 不应存在任何勾选按钮（aria-label 包含「勾选」）
+    const checkBtns = Array.from(document.body.querySelectorAll('button')).filter((b) =>
+      b.getAttribute('aria-label')?.includes('勾选'),
+    );
+    expect(checkBtns).toHaveLength(0);
+
+    // 默认显示单选按钮
+    const pickCurrentBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选择此文件夹'),
+    );
+    expect(pickCurrentBtn).toBeDefined();
+
+    await act(async () => {
+      pickCurrentBtn?.click();
+    });
+
+    expect(onPick).toHaveBeenCalledWith('C:\\Projects', ['C:\\Projects']);
+  });
+
+  it('支持切换大图标视图与排序方式，并记忆到 localStorage', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
+    });
+
+    // 点击切换为大图标
+    const viewToggleBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.getAttribute('title')?.includes('大图标') || b.getAttribute('title')?.includes('详细信息'),
+    );
+    expect(viewToggleBtn).toBeDefined();
+
+    await act(async () => {
+      viewToggleBtn?.click();
+    });
+
+    expect(localStorage.getItem('cyberslots:folder-browser:view')).toBe('grid');
+
+    // 网格展示
+    expect(document.body.querySelector('.grid.grid-cols-3')).not.toBeNull();
+
+    // 打开排序菜单
+    const sortBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.getAttribute('title') === '排序方式',
+    );
+    expect(sortBtn).toBeDefined();
+
+    await act(async () => {
+      sortBtn?.click();
+    });
+
+    expect(document.body.textContent).toContain('名称 (Z 到 A)');
+
+    const zaBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('名称 (Z 到 A)'),
+    );
+    await act(async () => {
+      zaBtn?.click();
+    });
+
+    expect(localStorage.getItem('cyberslots:folder-browser:sort')).toBe('name-desc');
   });
 });

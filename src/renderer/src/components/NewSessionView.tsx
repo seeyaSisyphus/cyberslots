@@ -55,7 +55,6 @@ function useProjects(): Array<{ cwd: string; name: string }> {
 export default function NewSessionView(): JSX.Element {
   const t = useT();
   const createSession = useChatStore((s) => s.createSession);
-  const addWorkspace = useChatStore((s) => s.addWorkspace);
   const settings = useChatStore((s) => s.settings);
   const creating = useChatStore((s) => s.creating);
   const creatingEngine = useChatStore((s) => s.creatingEngine);
@@ -131,16 +130,10 @@ export default function NewSessionView(): JSX.Element {
   };
 
   const handlePickedFolders = async (picked: string[]): Promise<void> => {
-    if (!picked.length) return;
-    if (picked.length === 1) {
-      const folder = picked[0]!;
-      const label = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
-      void start(folder, undefined, worktreeOn, label);
-    } else {
-      const wsName = picked.map((f) => f.split(/[\\/]/).filter(Boolean).pop() ?? f).join(' + ');
-      const ws = await addWorkspace(wsName, picked);
-      void start('', ws.id, worktreeOn, ws.name);
-    }
+    if (!picked.length || !picked[0]) return;
+    const folder = picked[0];
+    const label = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+    void start(folder, undefined, worktreeOn, label);
   };
 
   const pickFolder = async (): Promise<void> => {
@@ -358,6 +351,7 @@ export default function NewSessionView(): JSX.Element {
 
       <FolderBrowserModal
         open={folderBrowserOpen}
+        multi={false}
         onClose={() => setFolderBrowserOpen(false)}
         onPick={(folders) => void handlePickedFolders(folders)}
       />

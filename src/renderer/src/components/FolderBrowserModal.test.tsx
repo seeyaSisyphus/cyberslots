@@ -98,7 +98,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
       confirmBtn?.click();
     });
 
-    expect(onPick).toHaveBeenCalledWith(['C:\\Projects\\frontend', 'C:\\Projects\\backend']);
+    expect(onPick).toHaveBeenCalledWith(['C:\\Projects\\backend', 'C:\\Projects\\frontend']);
     expect(onClose).toHaveBeenCalled();
   });
 
@@ -190,5 +190,86 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     });
 
     expect(document.body.textContent).toContain('src');
+  });
+
+  it('multi=false 严格单选模式下隐藏 Checkbox 与购物车抽屉', async () => {
+    vi.mocked(window.cyberslots.fsBrowse).mockResolvedValue(cListing);
+
+    const onPick = vi.fn();
+    const onClose = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowserModal open={true} multi={false} onClose={onClose} onPick={onPick} />);
+    });
+
+    expect(document.body.textContent).toContain('frontend');
+
+    // 不应存在任何勾选 Checkbox（aria-label 包含「勾选」）
+    const checkBtns = Array.from(document.body.querySelectorAll('button')).filter((b) =>
+      b.getAttribute('aria-label')?.includes('勾选'),
+    );
+    expect(checkBtns).toHaveLength(0);
+
+    // 存在单选按钮「选择此文件夹」
+    const pickBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选择此文件夹'),
+    );
+    expect(pickBtn).toBeDefined();
+
+    await act(async () => {
+      pickBtn?.click();
+    });
+
+    expect(onPick).toHaveBeenCalledWith(['C:\\Projects']);
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('支持切换大图标视图与排序方式', async () => {
+    vi.mocked(window.cyberslots.fsBrowse).mockResolvedValue(cListing);
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<FolderBrowserModal open={true} onClose={vi.fn()} onPick={vi.fn()} />);
+    });
+
+    // 点击切换为大图标视图
+    const viewToggleBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label')?.includes('视图'),
+    );
+    expect(viewToggleBtn).toBeDefined();
+
+    await act(async () => {
+      viewToggleBtn?.click();
+    });
+
+    // 视图切换为 grid，内容区域包含 grid 类
+    const gridContainer = document.body.querySelector('.grid.grid-cols-4');
+    expect(gridContainer).not.toBeNull();
+
+    // 打开排序菜单
+    const sortBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label') === '排序方式',
+    );
+    expect(sortBtn).toBeDefined();
+
+    await act(async () => {
+      sortBtn?.click();
+    });
+
+    // 排序菜单弹出
+    expect(document.body.textContent).toContain('名称 (Z 到 A)');
+
+    // 点击「名称 (Z 到 A)」
+    const zaBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('名称 (Z 到 A)'),
+    );
+    await act(async () => {
+      zaBtn?.click();
+    });
+
+    // Z 到 A 排序后，shared 应该排在首位
+    const dirCards = Array.from(document.body.querySelectorAll('.grid.grid-cols-4 > div'));
+    expect(dirCards[0]?.textContent).toContain('shared');
   });
 });

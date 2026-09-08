@@ -42,6 +42,23 @@ export class CronService {
     private readonly directUsage?: DirectUsageRecorder,
   ) {
     this.load();
+    this.reconcileArchivedBindings();
+  }
+
+  /** 启动自愈：绑定会话已归档但任务仍 enabled 的存量脏数据（历史上远程归档
+   *  漏调 setSessionArchived 所致）按归档暂停口径一次性修正 —— enabled=false
+   *  + pausedByArchive 标记，还原会话时随既有逻辑恢复调度。 */
+  private reconcileArchivedBindings(): void {
+    let changed = false;
+    for (const task of this.tasks) {
+      if (!task.sessionId || !task.enabled || task.pausedByArchive) continue;
+      if (!this.sessions.isArchived(task.sessionId)) continue;
+      task.enabled = false;
+      task.pausedByArchive = true;
+      changed = true;
+      log.info('cron', 'paused task bound to archived session (startup reconcile)', { taskId: task.id, name: task.name, sessionId: task.sessionId });
+    }
+    if (changed) this.persist();
   }
 
   start(): void {

@@ -560,6 +560,7 @@ function cronNextAt(task: CronTask, now: number): number | null {
 function CronStrip(): JSX.Element | null {
   const t = useT();
   const tasks = useChatStore((s) => s.cronTasks);
+  const sessions = useChatStore((s) => s.sessions);
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -569,11 +570,16 @@ function CronStrip(): JSX.Element | null {
   }, []);
 
   const visible = useMemo(
-    () =>
-      tasks
+    () => {
+      // 防御：绑定会话已归档的任务调度已暂停（历史脏数据可能仍 enabled），不算临近。
+      const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
+      return tasks
         .map((task) => ({ task, next: cronNextAt(task, now) }))
-        .filter((r): r is { task: CronTask; next: number } => r.next != null && r.next - now <= CRON_STRIP_WINDOW_MS),
-    [tasks, now],
+        .filter((r): r is { task: CronTask; next: number } =>
+          r.next != null && r.next - now <= CRON_STRIP_WINDOW_MS && !(r.task.sessionId != null && archivedIds.has(r.task.sessionId)),
+        );
+    },
+    [tasks, sessions, now],
   );
 
   // 5 小时内无临近任务 → 整卡不显示（卡片只承载「临近执行窗口」的信息，空窗口无需占位）。
