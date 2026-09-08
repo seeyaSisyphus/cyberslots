@@ -607,6 +607,7 @@ export function ExportSheet({
       {folderBrowserOpen && (
         <FolderBrowser
           open={folderBrowserOpen}
+          multi={false}
           onClose={() => setFolderBrowserOpen(false)}
           onPick={(dir) => {
             setHostDir(dir);

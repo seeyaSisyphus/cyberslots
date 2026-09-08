@@ -165,7 +165,6 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const activeSessionId = useChatStore((s) => s.activeSessionId);
   const selectSession = useChatStore((s) => s.selectSession);
   const settings = useChatStore((s) => s.settings);
-  const addWorkspace = useChatStore((s) => s.addWorkspace);
   const [wsDialog, setWsDialog] = useState<{ open: boolean; editing: WorkspaceInfo | null }>({ open: false, editing: null });
   const [quickProjectEngine, setQuickProjectEngine] = useState<EngineId | null>(null);
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
@@ -386,18 +385,13 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
       <FolderBrowserModal
         open={quickProjectEngine !== null}
+        multi={false}
         onClose={() => setQuickProjectEngine(null)}
         onPick={async (folders) => {
           const eng = quickProjectEngine;
           setQuickProjectEngine(null);
           if (!eng || !folders.length || !folders[0]) return;
-          if (folders.length === 1) {
-            await createSession({ engine: eng, cwd: folders[0] });
-          } else {
-            const wsName = folders.map((f) => f.split(/[\\/]/).filter(Boolean).pop() ?? f).join(' + ');
-            const ws = await addWorkspace(wsName, folders);
-            await createSession({ engine: eng, cwd: folders[0], workspaceId: ws.id });
-          }
+          await createSession({ engine: eng, cwd: folders[0] });
         }}
       />
     </aside>

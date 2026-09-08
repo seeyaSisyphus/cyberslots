@@ -1126,6 +1126,7 @@ function TaskForm({
 
       <FolderBrowser
         open={showFolder}
+        multi={false}
         onClose={() => setShowFolder(false)}
         onPick={(cwd) => {
           setShowFolder(false);

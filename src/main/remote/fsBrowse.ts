@@ -73,8 +73,18 @@ export async function listDirs(input: string): Promise<RemoteFsListing> {
     try {
       const dirent = await fsp.lstat(full);
       // 普通目录直接收；symlink/junction 跟随一跳判断是否指向目录（断链静默跳过）。
-      const isDir = dirent.isDirectory() || (dirent.isSymbolicLink() && (await fsp.stat(full)).isDirectory());
-      if (isDir) dirs.push({ name, path: full });
+      let isDir = dirent.isDirectory();
+      let mtime = Math.round(dirent.mtimeMs);
+      if (dirent.isSymbolicLink()) {
+        try {
+          const targetStat = await fsp.stat(full);
+          isDir = targetStat.isDirectory();
+          mtime = Math.round(targetStat.mtimeMs);
+        } catch {
+          isDir = false;
+        }
+      }
+      if (isDir) dirs.push({ name, path: full, mtime });
     } catch {
       /* 无权限访问的子项：跳过不阻断整层 */
     }

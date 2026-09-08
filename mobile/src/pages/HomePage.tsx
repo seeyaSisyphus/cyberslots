@@ -1279,6 +1279,7 @@ export default function HomePage(): JSX.Element {
       {/* 远程目录浏览器：选定目录直接发起创建 */}
       <FolderBrowser
         open={showBrowser}
+        multi={false}
         onClose={() => setShowBrowser(false)}
         onPick={(cwd) => {
           setShowBrowser(false);

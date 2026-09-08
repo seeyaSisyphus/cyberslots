@@ -1,25 +1,70 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, Check, ChevronRight, ChevronUp, Folder, FolderPlus, Monitor, X } from 'lucide-react';
+import { ArrowUp, ArrowUpDown, Check, ChevronRight, ChevronUp, Folder, FolderPlus, LayoutGrid, List, Monitor, X } from 'lucide-react';
 
 import type { RemoteFsListing } from '@shared/remote';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { useEscClose } from '../hooks/useEscClose';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
 
 export interface FolderBrowserModalProps {
   open: boolean;
   onClose: () => void;
   onPick: (folders: string[]) => void;
   title?: string;
+  /** 是否支持多选与购物车；false 为严格单选模式（隐藏勾选框与购物车） */
+  multi?: boolean;
 }
 
+export type FolderViewMode = 'details' | 'grid';
+export type FolderSortMode = 'name-asc' | 'name-desc' | 'mtime-desc' | 'mtime-asc';
+
+const STORAGE_VIEW_KEY = 'cyberslots:folder-browser:view';
+const STORAGE_SORT_KEY = 'cyberslots:folder-browser:sort';
+
+const SORT_OPTIONS: Array<{ id: FolderSortMode; label: string }> = [
+  { id: 'name-asc', label: '名称 (A 到 Z)' },
+  { id: 'name-desc', label: '名称 (Z 到 A)' },
+  { id: 'mtime-desc', label: '修改时间 (从新到旧)' },
+  { id: 'mtime-asc', label: '修改时间 (从旧到新)' },
+];
+const readSavedView = (): FolderViewMode => {
+  try {
+    const saved = localStorage.getItem(STORAGE_VIEW_KEY);
+    return saved === 'grid' ? 'grid' : 'details';
+  } catch {
+    return 'details';
+  }
+};
+
+const readSavedSort = (): FolderSortMode => {
+  try {
+    const saved = localStorage.getItem(STORAGE_SORT_KEY) as FolderSortMode;
+    if (saved && ['name-asc', 'name-desc', 'mtime-desc', 'mtime-asc'].includes(saved)) return saved;
+  } catch {
+    /* ignore */
+  }
+  return 'name-asc';
+};
+
+function formatMtime(mtimeMs?: number): string {
+  if (!mtimeMs) return '';
+  const d = new Date(mtimeMs);
+  const year = d.getFullYear();
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hour = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${year}/${month}/${day} ${hour}:${min}`;
+}
 export function FolderBrowserModal({
   open,
   onClose,
   onPick,
   title,
+  multi = true,
 }: FolderBrowserModalProps): JSX.Element | null {
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
   useEscClose(open, onClose);
@@ -29,6 +74,50 @@ export function FolderBrowserModal({
   const [error, setError] = useState('');
   const [cart, setCart] = useState<Map<string, { name: string; path: string }>>(() => new Map());
   const [cartOpen, setCartOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<FolderViewMode>(readSavedView);
+  const [sortMode, setSortMode] = useState<FolderSortMode>(readSavedSort);
+  const [sortOpen, setSortOpen] = useState(false);
+  const sortBtnRef = useRef<HTMLButtonElement>(null);
+  const { menuOpen: sortMenuOpen, leaving: sortMenuLeaving } = useMenuAnimation(sortOpen);
+
+  useEffect(() => {
+    if (!sortOpen) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setSortOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sortOpen]);
+
+  const sortedDirs = useMemo(() => {
+    if (!listing?.dirs) return [];
+    const copy = [...listing.dirs];
+    copy.sort((a, b) => {
+      if (sortMode === 'name-asc') {
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      }
+      if (sortMode === 'name-desc') {
+        return b.name.localeCompare(a.name, undefined, { sensitivity: 'base', numeric: true });
+      }
+      if (sortMode === 'mtime-desc') {
+        const ma = a.mtime ?? 0;
+        const mb = b.mtime ?? 0;
+        if (ma !== mb) return mb - ma;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      }
+      if (sortMode === 'mtime-asc') {
+        const ma = a.mtime ?? 0;
+        const mb = b.mtime ?? 0;
+        if (ma !== mb) return ma - mb;
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+      }
+      return 0;
+    });
+    return copy;
+  }, [listing?.dirs, sortMode]);
 
   const load = useCallback((p?: string): void => {
     setLoading(true);
@@ -47,6 +136,8 @@ export function FolderBrowserModal({
     if (open) {
       setCart(new Map());
       setCartOpen(false);
+      setViewMode(readSavedView());
+      setSortMode(readSavedSort());
       void load();
     }
   }, [open, load]);
@@ -82,7 +173,7 @@ export function FolderBrowserModal({
   };
 
   const handleConfirm = (): void => {
-    if (cart.size > 0) {
+    if (multi && cart.size > 0) {
       const all = Array.from(cart.values()).map((item) => item.path);
       onPick(all);
     } else if (canPick) {
@@ -162,6 +253,42 @@ export function FolderBrowserModal({
               {loading && <BrandSpinner size={12} />}
             </div>
           </Tip>
+
+          {/* 排序下拉触发按钮 */}
+          <Tip content="排序方式">
+            <button
+              ref={sortBtnRef}
+              type="button"
+              onClick={() => setSortOpen((v) => !v)}
+              className={`flex size-8 shrink-0 items-center justify-center rounded-xl border transition active:scale-95 ${
+                sortOpen
+                  ? 'border-accent/50 bg-accent/10 text-accent font-medium'
+                  : 'border-line bg-bg-panel text-ink-soft hover:bg-bg-hover hover:text-ink'
+              }`}
+              aria-label="排序方式"
+            >
+              <ArrowUpDown size={14} />
+            </button>
+          </Tip>
+          {/* 视图切换按钮（大图标 / 详细信息） */}
+          <Tip content={viewMode === 'grid' ? '切换为详细信息' : '切换为大图标'}>
+            <button
+              type="button"
+              onClick={() => {
+                const next: FolderViewMode = viewMode === 'grid' ? 'details' : 'grid';
+                setViewMode(next);
+                try {
+                  localStorage.setItem(STORAGE_VIEW_KEY, next);
+                } catch {
+                  /* ignore */
+                }
+              }}
+              className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+              aria-label={viewMode === 'grid' ? '详细信息视图' : '大图标视图'}
+            >
+              {viewMode === 'grid' ? <List size={14} /> : <LayoutGrid size={14} />}
+            </button>
+          </Tip>
         </div>
 
         {/* 目录列表展示区 */}
@@ -190,68 +317,145 @@ export function FolderBrowserModal({
             </div>
           )}
 
-          {listing && listing.dirs.length > 0 && (
+          {listing && sortedDirs.length > 0 && (
             <div
-              className={`space-y-1 transition-opacity duration-150 ${
+              className={`transition-opacity duration-150 ${
                 loading ? 'pointer-events-none opacity-40' : 'opacity-100'
               }`}
             >
-              {listing.dirs.map((d) => {
-                const isSelected = cart.has(d.path);
-                return (
-                  <div
-                    key={d.path}
-                    className={`group flex items-center rounded-xl transition ${
-                      isSelected ? 'bg-accent/10' : 'hover:bg-bg-panel/70'
-                    }`}
-                  >
-                    {/* 圆形 Checkbox */}
-                    <button
-                      type="button"
-                      onClick={(e) => toggleSelect(d, e)}
-                      aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                      className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-transform active:scale-90"
-                    >
-                      <span
-                        className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
-                          isSelected
-                            ? 'border-accent bg-accent text-bg shadow-sm'
-                            : 'border-line/90 bg-bg-panel/40 group-hover:border-ink-soft/60'
+              {viewMode === 'grid' ? (
+                <div className="grid grid-cols-4 gap-2.5 p-1">
+                  {sortedDirs.map((d) => {
+                    const isSelected = cart.has(d.path);
+                    return (
+                      <div
+                        key={d.path}
+                        className={`group relative flex flex-col items-center justify-between rounded-xl border p-2.5 text-center transition ${
+                          multi && isSelected
+                            ? 'border-accent/40 bg-accent/10 shadow-sm'
+                            : 'border-transparent bg-bg-panel/40 hover:border-line hover:bg-bg-panel/90'
                         }`}
                       >
-                        {isSelected && <Check size={11} strokeWidth={3} />}
-                      </span>
-                    </button>
+                        {/* 圆形 Checkbox（大图标多选模式） */}
+                        {multi && (
+                          <button
+                            type="button"
+                            onClick={(e) => toggleSelect(d, e)}
+                            aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
+                            className="absolute left-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-md transition-transform active:scale-90"
+                          >
+                            <span
+                              className={`flex size-[16px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent text-bg shadow-sm'
+                                  : 'border-line/90 bg-bg/80 opacity-60 group-hover:border-ink-soft/60 group-hover:opacity-100'
+                              }`}
+                            >
+                              {isSelected && <Check size={10} strokeWidth={3} />}
+                            </span>
+                          </button>
+                        )}
 
-                    {/* 下钻进入主体 */}
-                    <Tip content={d.name} onlyOverflow>
-                      <button
-                        type="button"
-                        disabled={loading}
-                        onClick={() => load(d.path)}
-                        className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 py-1.5 pr-3 text-left transition active:scale-[0.99]"
+                        {/* 卡片下钻主体 */}
+                        <Tip content={d.name + (d.mtime ? `\n修改时间：${formatMtime(d.mtime)}` : '')}>
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => load(d.path)}
+                            className="flex w-full flex-col items-center gap-1.5 pt-1 text-center transition active:scale-[0.98]"
+                          >
+                            <Folder
+                              size={38}
+                              strokeWidth={1.5}
+                              className={`transition-colors ${
+                                multi && isSelected ? 'text-accent' : 'text-accent/80 group-hover:text-accent'
+                              }`}
+                            />
+                            <div className="w-full">
+                              <div className="line-clamp-2 break-all text-[12px] font-medium leading-tight text-ink">
+                                {d.name}
+                              </div>
+                              {d.mtime && (
+                                <div className="mt-1 font-mono text-[10px] text-ink-faint">
+                                  {formatMtime(d.mtime).split(' ')[0]}
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        </Tip>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {sortedDirs.map((d) => {
+                    const isSelected = cart.has(d.path);
+                    return (
+                      <div
+                        key={d.path}
+                        className={`group flex items-center rounded-xl transition ${
+                          multi && isSelected ? 'bg-accent/10' : 'hover:bg-bg-panel/70'
+                        }`}
                       >
-                        <Folder
-                          size={16}
-                          className={`shrink-0 transition-colors ${
-                            isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
-                          }`}
-                        />
-                        <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
-                          {d.name}
-                        </span>
-                        <ChevronRight size={14} className="shrink-0 text-ink-faint/40 group-hover:text-ink-soft" />
-                      </button>
-                    </Tip>
-                  </div>
-                );
-              })}
+                        {/* 圆形 Checkbox（详细信息多选模式） */}
+                        {multi && (
+                          <button
+                            type="button"
+                            onClick={(e) => toggleSelect(d, e)}
+                            aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
+                            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-transform active:scale-90"
+                          >
+                            <span
+                              className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent text-bg shadow-sm'
+                                  : 'border-line/90 bg-bg-panel/40 group-hover:border-ink-soft/60'
+                              }`}
+                            >
+                              {isSelected && <Check size={11} strokeWidth={3} />}
+                            </span>
+                          </button>
+                        )}
+
+                        {/* 下钻进入主体 */}
+                        <Tip content={d.name} onlyOverflow>
+                          <button
+                            type="button"
+                            disabled={loading}
+                            onClick={() => load(d.path)}
+                            className={`flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 py-1.5 pr-3 text-left transition active:scale-[0.99] ${
+                              multi ? '' : 'pl-3'
+                            }`}
+                          >
+                            <Folder
+                              size={16}
+                              className={`shrink-0 transition-colors ${
+                                multi && isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
+                              }`}
+                            />
+                            <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
+                              {d.name}
+                            </span>
+                            {d.mtime && (
+                              <span className="mr-1 shrink-0 font-mono text-[11px] text-ink-faint">
+                                {formatMtime(d.mtime)}
+                              </span>
+                            )}
+                            <ChevronRight size={14} className="shrink-0 text-ink-faint/40 group-hover:text-ink-soft" />
+                          </button>
+                        </Tip>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
 
-        {/* 购物车抽屉 */}
-        {cartOpen && cart.size > 0 && (
+        {/* 购物车抽屉（仅在多选模式下启用） */}
+        {multi && cartOpen && cart.size > 0 && (
           <div className="mx-5 mb-2 flex max-h-[36vh] flex-col rounded-2xl border border-line bg-bg-panel p-3 shadow-xl">
             <div className="flex items-center justify-between pb-2">
               <span className="text-[12px] font-semibold text-ink">
@@ -298,10 +502,9 @@ export function FolderBrowserModal({
 
         {/* 底部操作条 */}
         <div className="flex items-center justify-between border-t border-line px-5 py-3.5">
-          {cart.size > 0 ? (
+          {multi && cart.size > 0 ? (
             <>
               <button
-                type="button"
                 onClick={() => setCartOpen((v) => !v)}
                 className="flex items-center gap-1.5 rounded-xl border border-line bg-bg-panel px-3 py-1.5 text-ui font-medium text-ink transition hover:bg-bg-hover active:scale-95"
               >
@@ -360,6 +563,62 @@ export function FolderBrowserModal({
             </>
           )}
         </div>
+
+        {/* 排序方式下拉菜单（Portal 到 body，避免弹窗内部裁剪） */}
+        {sortMenuOpen &&
+        createPortal(
+          <>
+            <div
+              className={`fixed inset-0 z-[60] ${sortMenuLeaving ? 'overlay-out pointer-events-none' : 'overlay-in'}`}
+              onClick={() => setSortOpen(false)}
+            />
+            <div
+              style={(() => {
+                const r = sortBtnRef.current?.getBoundingClientRect();
+                if (!r) return {};
+                return {
+                  position: 'fixed',
+                  top: r.bottom + 6,
+                  right: window.innerWidth - r.right,
+                  zIndex: 61,
+                };
+              })()}
+              className={`w-48 overflow-hidden rounded-xl border border-line bg-bg-panel p-1 shadow-2xl ${
+                sortMenuLeaving ? 'pop-out pointer-events-none' : 'pop-in'
+              }`}
+            >
+              <div className="px-2.5 py-1 text-[10.5px] font-semibold tracking-wider text-ink-faint uppercase">
+                排序方式
+              </div>
+              {SORT_OPTIONS.map((opt) => {
+                const active = sortMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    onClick={() => {
+                      setSortMode(opt.id);
+                      try {
+                        localStorage.setItem(STORAGE_SORT_KEY, opt.id);
+                      } catch {
+                        /* ignore */
+                      }
+                      setSortOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-ui transition ${
+                      active
+                        ? 'bg-accent/10 font-medium text-accent'
+                        : 'text-ink hover:bg-bg-hover hover:text-ink'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {active && <Check size={13} className="shrink-0 text-accent" />}
+                  </button>
+                );
+              })}
+            </div>
+          </>,
+          document.body,
+        )}
       </div>
     </div>,
     document.body,
