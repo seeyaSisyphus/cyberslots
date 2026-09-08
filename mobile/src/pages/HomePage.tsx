@@ -414,9 +414,10 @@ export default function HomePage(): JSX.Element {
   useEffect(() => {
     if (pendingOnly && sortOpen) fetchPendingMerge();
   }, [pendingOnly, sortOpen, fetchPendingMerge]);
-  // ③组件重挂（进会话页再回来）且开关仍在 → 重拉一次保新鲜。
+  // ③组件重挂（进会话页再回来）无条件拉一次 —— 分支图标默认高亮依赖最新
+  //   快照，不再 gate 在「仅看待合流」开关上（开关只是筛选视图）。
   useEffect(() => {
-    if (useRemoteStore.getState().pendingMergeOnly) fetchPendingMerge();
+    fetchPendingMerge();
   }, [fetchPendingMerge]);
 
   const toggleGroup = (key: string): void => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -649,17 +650,21 @@ export default function HomePage(): JSX.Element {
     }
   };
 
-  // 聚焦时重拉（定时任务编辑等不做实时推送，聚焦刷新兜底）。
+  // 聚焦时重拉（定时任务编辑等不做实时推送，聚焦刷新兜底）。回前台一并重拉
+  // 待合流快照 —— 会话可能刚在桌面侧跑完回合产出新提交/改动，分支图标高亮
+  // 需要最新状态。仅挂载期 fetch 不在此处（effect ③ 已覆盖，且本 effect 随
+  // refreshAll 身份变化重跑，直接 fetch 会跟着 state 抖动连发）。
   useEffect(() => {
     void refreshAll();
     const onVisible = (): void => {
       if (document.visibilityState === 'visible') {
         void refreshAll();
+        fetchPendingMerge();
       }
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [refreshAll]);
+  }, [refreshAll, fetchPendingMerge]);
 
   // 赛马状态轮询：race.updated 推送之外的首页兜底（角色回合期间无逐条事件推送，
   // 宿主会话卡片要靠 races 投影表达「赛马进行中/待决策」）。
@@ -670,14 +675,14 @@ export default function HomePage(): JSX.Element {
   }, [refreshRaces]);
 
   const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching), [sessions, sortKey, dispatching]);
-  // 「仅看待合流」：只留有待合流（merging 或 ahead>0）的 worktree 会话；
-  // 快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
+  // 「仅看待合流」：只留有待合流（merging / ahead>0 / dirty 未提交改动）的
+  // worktree 会话；快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
   const filtered = useMemo(
     () =>
       pendingOnly
         ? visible.filter((s) => {
             const p = s.worktreeBranch ? pendingMerge?.[s.id] : undefined;
-            return !!p && (p.merging || p.ahead > 0);
+            return !!p && (p.merging || p.ahead > 0 || p.dirty === true);
           })
         : visible,
     [visible, pendingOnly, pendingMerge],
@@ -710,6 +715,7 @@ export default function HomePage(): JSX.Element {
         refreshAll(),
         client.pingOnce().catch(() => undefined),
       ]);
+      fetchPendingMerge(); // 手动刷新联动待合流快照（分支图标高亮保新鲜）
       void loadCreateData();
       await minSpin;
       const ok = listRes.status === 'fulfilled' && listRes.value === true;
