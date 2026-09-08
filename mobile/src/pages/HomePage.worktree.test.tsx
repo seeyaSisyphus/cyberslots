@@ -1,15 +1,16 @@
 /**
  * @vitest-environment jsdom
  *
- * HomePage 新建对话「隔离 worktree」创建条测试：
- *  - 选定项目目标 → worktree.inspect 预查 → 创建条出现（开关 + 开始）；
- *  - 开关状态随目标切换重置（不记忆）；
- *  - available=false 开关置灰并点名非 git 目录；
- *  - 开始 → session.create 携带 worktree:true；
- *  - WORKTREE_ 前缀失败 → 既有 Toast 通道透出本地化文案；
- *  - 会话卡 worktreeBranch 徽标。
+ * HomePage 新建对话「隔离 worktree」常驻开关与一步直达测试：
+ *  - 抽屉常驻隔离开关，加载自 localStorage 并支持持久化；
+ *  - 点击项目目标直接发起 session.create（一步直达，不再弹出 target 条或需要点击开始）；
+ *  - 开启隔离后点击项目：session.create 携带 worktree:true 并插入会话投影；
+ *  - 未开隔离点击项目：不带 worktree 参数；
+ *  - 非 git 目录抛出 WORKTREE_NOT_GIT 时弹出 ConfirmDialog 确认框，支持以普通模式创建；
+ *  - 非 git 目录确认框点击取消正常关闭；
+ *  - 会话卡 worktreeBranch 徽标与源项目名展示。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -58,21 +59,18 @@ function makeSession(id: string): SessionSummary {
   } as SessionSummary;
 }
 
-describe('HomePage 隔离 worktree 创建条', () => {
+describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
   let host: HTMLDivElement;
   let createParams: Record<string, unknown> | null;
-  let inspectResult: { available: boolean; nonGitFolders: string[] };
   let createError: Error | null;
 
   beforeEach(() => {
     createParams = null;
     createError = null;
-    inspectResult = { available: true, nonGitFolders: [] };
     vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
       if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
       if (method === 'project.list') return [PROJECT];
       if (method === 'workspace.list') return [];
-      if (method === 'worktree.inspect') return inspectResult;
       if (method === 'session.create') {
         createParams = (params ?? {}) as Record<string, unknown>;
         if (createError) throw createError;
@@ -103,9 +101,8 @@ describe('HomePage 隔离 worktree 创建条', () => {
     localStorage.clear();
     vi.restoreAllMocks();
   });
-
   /** 渲染首页 → 点 FAB 打开新建抽屉。 */
-  async function openCreateSheet(): Promise<ReturnType<typeof createRoot>> {
+  async function openCreateSheet(): Promise<Root> {
     const root = createRoot(host);
     await act(async () => {
       root.render(<HomePage />);
@@ -133,121 +130,82 @@ describe('HomePage 隔离 worktree 创建条', () => {
     return [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('隔离 worktree')) ?? null;
   }
 
-  it('选定项目目标后出现创建条并发起 worktree.inspect 预查；开关随目标切换重置', async () => {
+  it('常驻隔离开关加载自 localStorage 并支持切换与持久化', async () => {
+    localStorage.setItem('cyberslots:mobile-worktree', 'true');
     const root = await openCreateSheet();
 
-    await click(projectButton());
-    expect(host.textContent).toContain('在 alpha 中创建');
-    expect(client.call).toHaveBeenCalledWith('worktree.inspect', { cwd: PROJECT.cwd, workspaceId: undefined });
-
-    // inspect 返回可用 → 开关可点开
     const toggle = toggleRow();
     expect(toggle).not.toBeNull();
-    expect(toggle!.disabled).toBe(false);
-    await click(toggle);
-    expect(toggleRow()!.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle!.getAttribute('aria-pressed')).toBe('true');
 
-    // 取消选定再重选 → 开关重置为关（不记忆）
-    await click(projectButton());
-    expect(host.textContent).not.toContain('在 alpha 中创建');
-    await click(projectButton());
-    expect(toggleRow()!.getAttribute('aria-pressed')).toBe('false');
+    // 点击切换关闭
+    await click(toggle);
+    expect(localStorage.getItem('cyberslots:mobile-worktree')).toBe('false');
 
     await act(async () => root.unmount());
   });
 
-  it('开启隔离后点开始：session.create 携带 worktree:true 并插入会话投影', async () => {
+  it('开启隔离后点击项目直接创建（一步直达）：session.create 携带 worktree:true 并插入会话投影', async () => {
+    localStorage.setItem('cyberslots:mobile-worktree', 'true');
     const root = await openCreateSheet();
-    await click(projectButton());
-    await click(toggleRow());
-    const startBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '开始') ?? null;
-    await click(startBtn);
 
-    expect(createParams).toEqual({ engineId: 'kimi', cwd: PROJECT.cwd, workspaceId: undefined, worktree: true });
+    // 点击项目，直接发起创建，不再有中间“开始”按钮
+    await click(projectButton());
+
+    expect(createParams).toEqual({ engineId: 'kimi', cwd: PROJECT.cwd, worktree: true });
     expect(useRemoteStore.getState().sessions.some((s) => s.id === 'sess-wt-1')).toBe(true);
 
     await act(async () => root.unmount());
   });
 
-  it('未开隔离直接开始：不带 worktree 参数', async () => {
+  it('未开隔离直接点击项目：不带 worktree 参数', async () => {
+    localStorage.setItem('cyberslots:mobile-worktree', 'false');
     const root = await openCreateSheet();
+
     await click(projectButton());
-    const startBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '开始') ?? null;
-    await click(startBtn);
+
+    expect(createParams).toEqual({ engineId: 'kimi', cwd: PROJECT.cwd, worktree: false });
+
+    await act(async () => root.unmount());
+  });
+
+  it('目录非 git 抛出 NOT_GIT 时弹出 ConfirmDialog，支持以普通模式创建', async () => {
+    localStorage.setItem('cyberslots:mobile-worktree', 'true');
+    createError = new RpcError(-32603, 'WORKTREE_NOT_GIT: D:\\repo\\alpha');
+    const root = await openCreateSheet();
+
+    await click(projectButton());
+
+    // 弹出确认弹层
+    expect(host.textContent).toContain('未检测到 Git 仓库');
+    expect(host.textContent).toContain('以普通模式创建');
+
+    // 点击以普通模式创建
+    createError = null;
+    const confirmBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('以普通模式创建')) ?? null;
+    expect(confirmBtn).not.toBeNull();
+    await click(confirmBtn);
 
     expect(createParams).toEqual({ engineId: 'kimi', cwd: PROJECT.cwd, workspaceId: undefined, worktree: false });
 
     await act(async () => root.unmount());
   });
 
-  it('目录非 git（available=false）：开关置灰并点名目录；无法开启隔离', async () => {
-    inspectResult = { available: false, nonGitFolders: [PROJECT.cwd] };
-    const root = await openCreateSheet();
-    await click(projectButton());
-
-    const toggle = toggleRow();
-    expect(toggle).not.toBeNull();
-    expect(toggle!.disabled).toBe(true);
-    expect(host.textContent).toContain('alpha 不是 git 仓库，无法开启隔离');
-
-    await act(async () => root.unmount());
-  });
-
-  it('工作区部分目录无 git（available=true + nonGitFolders 非空）：给直通源目录说明', async () => {
-    inspectResult = { available: true, nonGitFolders: ['D:\\repo\\beta'] };
-    const root = await openCreateSheet();
-    await click(projectButton());
-
-    expect(toggleRow()!.disabled).toBe(false);
-    expect(host.textContent).toContain('部分目录无 git 将直写源目录：beta');
-
-    await act(async () => root.unmount());
-  });
-
-  it('创建失败带 WORKTREE_ 前缀：经既有 Toast 透出本地化文案', async () => {
+  it('目录非 git 弹层点击取消关闭确认框', async () => {
+    localStorage.setItem('cyberslots:mobile-worktree', 'true');
     createError = new RpcError(-32603, 'WORKTREE_NOT_GIT: D:\\repo\\alpha');
     const root = await openCreateSheet();
     await click(projectButton());
-    await click(toggleRow());
-    const startBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '开始') ?? null;
-    await click(startBtn);
+    const dialog = host.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
 
-    expect(useRemoteStore.getState().toast?.message).toBe('隔离工作区创建失败，请改用普通模式重试');
+    createParams = null;
+    const cancelBtn = [...dialog!.querySelectorAll('button')].find((b) => b.textContent?.includes('取消')) ?? null;
+    expect(cancelBtn).not.toBeNull();
+    await click(cancelBtn);
 
-    await act(async () => root.unmount());
-  });
-  it('开始创建在途（creating）期间：开始按钮渲染 BrandSpinner 三星芒 loading 动效，保持实色背景与稳定尺寸', async () => {
-    const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
-    vi.spyOn(client, 'call').mockImplementation((method: string, params?: unknown) => {
-      if (method === 'session.create') return pendingPromise as Promise<never>;
-      if (method === 'worktree.inspect') return Promise.resolve(inspectResult);
-      return Promise.resolve({});
-    });
-
-    const root = await openCreateSheet();
-    await click(projectButton());
-    const startBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '开始') as HTMLButtonElement | null;
-    expect(startBtn).not.toBeNull();
-    expect(startBtn?.className).toContain('min-w-[54px]');
-
-    // 点击开始，进入 creating 状态
-    await click(startBtn);
-
-    // 此时按钮内应展示 BrandSpinner（带 loading 语义与 24x24 viewBox）
-    const spinner = host.querySelector('button svg[aria-label="loading"]');
-    expect(spinner).not.toBeNull();
-    expect(spinner?.getAttribute('viewBox')).toBe('0 0 24 24');
-
-    // 按钮处于禁用状态，但透明度不被淡化为 0.5
-    const creatingBtn = spinner?.closest('button') as HTMLButtonElement | null;
-    expect(creatingBtn?.disabled).toBe(true);
-    expect(creatingBtn?.style.opacity).toBe('1');
-
-    // 完成创建
-    await act(async () => {
-      resolveCreate?.({ sessionId: 'sess-wt-1', session: makeSession('sess-wt-1') });
-    });
-    await act(async () => root.unmount());
+    // 确认框退出，未触发第二次（普通模式）创建
+    expect(createParams).toBeNull();
   });
 
   it('点击 Chat 卡片直接创建在途（creating）期间：Chat 卡渲染 BrandSpinner 动效且文字变为「正在创建…」', async () => {
@@ -304,8 +262,8 @@ describe('HomePage 隔离 worktree 创建条', () => {
       root.render(<HomePage />);
     });
 
-    expect(host.textContent).toContain('alpha'); // 源项目名（分组标签 + 卡内元信息行）
-    expect(host.textContent).not.toContain('cs-0906-abcc'); // 检出目录名不外显
+    expect(host.textContent).toContain(PROJECT.name);
+    expect(host.textContent).not.toContain('worktrees');
 
     await act(async () => root.unmount());
   });

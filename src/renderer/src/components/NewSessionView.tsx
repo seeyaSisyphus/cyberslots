@@ -4,26 +4,25 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Folder, FolderGit2, FolderOpen, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
+import { Folder, FolderGit2, FolderOpen, GitBranch, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
-import type { WorktreeInspectResult } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { engineHintTooltip, enginePseudoWsKey, useT } from '../i18n';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
-import { rlog } from '../log/logger';
 import WorkspaceDialog from './WorkspaceDialog';
 import { FolderBrowserModal } from './FolderBrowserModal';
-import WorktreeToggle from './WorktreeToggle';
+import DialogFrame from './DialogFrame';
+import { Toggle } from './SettingsView';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
+const WORKTREE_STORAGE_KEY = 'cyberslots:new-session-worktree';
 // 方案B：Projects/Workspaces 独立限高，超出后用内部滚动，避免把顶部引擎选择器顶出视口。
 const PROJECTS_MAX_HEIGHT = 148;
 const WORKSPACES_MAX_HEIGHT = 252;
-
 /** Derive unique project directories from sessions (same logic as sidebar groupSessions). */
 function useProjects(): Array<{ cwd: string; name: string }> {
   const sessions = useChatStore((s) => s.sessions);
@@ -69,11 +68,22 @@ export default function NewSessionView(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [wsDialogOpen, setWsDialogOpen] = useState(false);
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
-  // 纯聊天卡不涉及目录，仍然一键直建。
-  const [target, setTarget] = useState<{ cwd: string; workspaceId?: string; label: string } | null>(null);
-  const [worktreeOn, setWorktreeOn] = useState(false);
-  const [wtInspect, setWtInspect] = useState<WorktreeInspectResult | null>(null);
-  const wtNonce = useRef(0);
+  // 常驻隔离 worktree 开关：偏好记录在 localStorage，创建时一步直达。
+  const [worktreeOn, setWorktreeOn] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(WORKTREE_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [nonGitConfirm, setNonGitConfirm] = useState<{ cwd: string; workspaceId?: string; label: string } | null>(null);
+
+  const handleWorktreeToggle = (val: boolean): void => {
+    setWorktreeOn(val);
+    try {
+      localStorage.setItem(WORKTREE_STORAGE_KEY, String(val));
+    } catch {}
+  };
   // 滑动高亮胶囊：测量选中按钮在容器内的位置，用 transform/宽度过渡实现平移而非瞬移。
   const tabRefs = useRef<Partial<Record<EngineId, HTMLButtonElement | null>>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -92,32 +102,12 @@ export default function NewSessionView(): JSX.Element {
     if (first) setEngine(first);
   }, [availability, engine, engineOrder]);
 
-  /** 选定创建目标：重置 worktree 开关并按目标做 git 可用性预查（nonce 防陈旧回包）。 */
-  const selectTarget = (next: { cwd: string; workspaceId?: string; label: string } | null): void => {
-    const nonce = ++wtNonce.current;
-    setTarget(next);
-    setWorktreeOn(false);
-    setWtInspect(null);
-    setError(null);
-    if (!next) return;
-    window.cyberslots
-      .worktreeInspect({ cwd: next.cwd || undefined, workspaceId: next.workspaceId })
-      .then((r) => {
-        if (wtNonce.current === nonce) setWtInspect(r);
-      })
-      .catch((err) => {
-        rlog.error('chat', 'worktreeInspect ipc failed', { cwd: next.cwd, workspaceId: next.workspaceId }, err);
-        if (wtNonce.current === nonce) setWtInspect({ available: false, nonGitFolders: [] });
-      });
-  };
-
-  /** 再点一次已选中的目标 = 取消选定。 */
-  const toggleTarget = (next: { cwd: string; workspaceId?: string; label: string }): void => {
-    if (target && target.cwd === next.cwd && target.workspaceId === next.workspaceId) selectTarget(null);
-    else selectTarget(next);
-  };
-
-  const start = async (cwd: string, workspaceId?: string, worktree?: boolean): Promise<void> => {
+  const start = async (
+    cwd: string,
+    workspaceId?: string,
+    worktree?: boolean,
+    label?: string,
+  ): Promise<void> => {
     setError(null);
     try {
       await createSession({
@@ -127,7 +117,16 @@ export default function NewSessionView(): JSX.Element {
         ...(worktree ? { worktree: { mode: 'new' as const } } : {}),
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (worktree && (msg.includes('NOT_GIT') || msg.includes('not a git repository'))) {
+        setNonGitConfirm({
+          cwd,
+          workspaceId,
+          label: label || cwd.split(/[\\/]/).filter(Boolean).pop() || cwd,
+        });
+      } else {
+        setError(msg);
+      }
     }
   };
 
@@ -135,11 +134,12 @@ export default function NewSessionView(): JSX.Element {
     if (!picked.length) return;
     if (picked.length === 1) {
       const folder = picked[0]!;
-      selectTarget({ cwd: folder, label: folder.split(/[\\/]/).filter(Boolean).pop() ?? folder });
+      const label = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+      void start(folder, undefined, worktreeOn, label);
     } else {
       const wsName = picked.map((f) => f.split(/[\\/]/).filter(Boolean).pop() ?? f).join(' + ');
       const ws = await addWorkspace(wsName, picked);
-      selectTarget({ cwd: picked[0]!, workspaceId: ws.id, label: ws.name });
+      void start('', ws.id, worktreeOn, ws.name);
     }
   };
 
@@ -147,7 +147,10 @@ export default function NewSessionView(): JSX.Element {
     const mode = settings?.folderPickerMode ?? 'builtin';
     if (mode === 'native') {
       const folder = await window.cyberslots.dialogPickFolder();
-      if (folder) selectTarget({ cwd: folder, label: folder.split(/[\\/]/).filter(Boolean).pop() ?? folder });
+      if (folder) {
+        const label = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+        void start(folder, undefined, worktreeOn, label);
+      }
     } else {
       setFolderBrowserOpen(true);
     }
@@ -216,6 +219,23 @@ export default function NewSessionView(): JSX.Element {
           );
         })}
       </div>
+      {/* 隔离 worktree 常驻开关 */}
+      <Tip content={t('worktreeIsolateTip')}>
+        <div
+          onClick={() => handleWorktreeToggle(!worktreeOn)}
+          className={`flex cursor-pointer select-none items-center gap-2 rounded-full border px-3 py-1 transition ${
+            worktreeOn
+              ? 'border-accent/50 bg-accent/10 text-accent font-medium'
+              : 'border-line/70 bg-bg-panel text-ink-soft hover:text-ink'
+          }`}
+        >
+          <GitBranch size={13} className="shrink-0" />
+          <span className="text-ui">
+            {t('worktreeIsolate')}
+          </span>
+          <Toggle checked={worktreeOn} onChange={handleWorktreeToggle} />
+        </div>
+      </Tip>
 
       <div className="flex gap-3">
         <button
@@ -257,22 +277,17 @@ export default function NewSessionView(): JSX.Element {
                 className="scroll-quiet grid grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
                 style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
               >
-                {projects.map((p) => {
-                  const selected = !!target && !target.workspaceId && target.cwd === p.cwd;
-                  return (
-                    <Tip key={p.cwd} content={p.cwd}>
-                      <button
-                        disabled={creating}
-                        onClick={() => toggleTarget({ cwd: p.cwd, label: p.name })}
-                        className={`truncate rounded-lg border px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50 ${
-                          selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
-                        }`}
-                      >
-                        {p.name}
-                      </button>
-                    </Tip>
-                  );
-                })}
+                {projects.map((p) => (
+                  <Tip key={p.cwd} content={p.cwd}>
+                    <button
+                      disabled={creating}
+                      onClick={() => void start(p.cwd, undefined, worktreeOn, p.name)}
+                      className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                    >
+                      {p.name}
+                    </button>
+                  </Tip>
+                ))}
               </div>
             </div>
           )}
@@ -283,73 +298,41 @@ export default function NewSessionView(): JSX.Element {
                 className="scroll-quiet flex flex-col gap-1.5 overflow-y-auto overscroll-contain pr-1"
                 style={{ maxHeight: WORKSPACES_MAX_HEIGHT }}
               >
-                {workspaces.map((w) => {
-                  const selected = target?.workspaceId === w.id;
-                  return (
-                    <button
-                      key={w.id}
-                      disabled={creating}
-                      onClick={() => toggleTarget({ cwd: '', workspaceId: w.id, label: w.name })}
-                      className={`flex items-center gap-2.5 rounded-lg border px-3 py-2 text-left shadow-sm transition hover:bg-bg-hover disabled:opacity-50 ${
-                        selected ? 'border-accent/60 bg-bg-active' : 'border-line bg-bg-input'
-                      }`}
+                {workspaces.map((w) => (
+                  <button
+                    key={w.id}
+                    disabled={creating}
+                    onClick={() => void start('', w.id, worktreeOn, w.name)}
+                    className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <FolderGit2 size={14} className="shrink-0 text-accent" />
+                    <Tip content={w.name} onlyOverflow>
+                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                    </Tip>
+                    {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
+                    <Tip
+                      content={
+                        <div className="flex flex-col gap-1 py-0.5 text-[11.5px]">
+                          {w.folders.map((f) => {
+                            const name = f.split(/[\\/]/).filter(Boolean).pop() ?? f;
+                            return (
+                              <div key={f} className="flex min-w-0 items-center gap-1.5">
+                                <Folder size={11} className="shrink-0 text-accent" />
+                                <span className="shrink-0 font-medium text-ink">{name}</span>
+                                <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-faint">{f}</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      }
                     >
-                      <FolderGit2 size={14} className="shrink-0 text-accent" />
-                      <Tip content={w.name} onlyOverflow>
-                        <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
-                      </Tip>
-                      {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
-                      <Tip
-                        content={
-                          <div className="flex flex-col gap-1 py-0.5 text-[11.5px]">
-                            {w.folders.map((f) => {
-                              const name = f.split(/[\\/]/).filter(Boolean).pop() ?? f;
-                              return (
-                                <div key={f} className="flex min-w-0 items-center gap-1.5">
-                                  <Folder size={11} className="shrink-0 text-accent" />
-                                  <span className="shrink-0 font-medium text-ink">{name}</span>
-                                  <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-faint">{f}</span>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        }
-                      >
-                        <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
-                      </Tip>
-                    </button>
-                  );
-                })}
+                      <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
+                    </Tip>
+                  </button>
+                ))}
               </div>
             </div>
           )}
-        </div>
-      )}
-
-      {/* 目标创建条：选定项目/工作区后出现 —— worktree 隔离开关 + 开始。
-          再点一次已选中的目标卡/条目 = 取消选定，创建条收起。 */}
-      {target && (
-        <div className="flex w-full max-w-[520px] flex-col gap-1.5 rounded-xl border border-line bg-bg-panel px-4 py-2.5">
-          <div className="flex items-center gap-3">
-            <Tip content={t('worktreeCreateIn', { name: target.label })} onlyOverflow>
-              <span className="min-w-0 flex-1 truncate text-ui text-ink">{t('worktreeCreateIn', { name: target.label })}</span>
-            </Tip>
-            <WorktreeToggle
-              checked={worktreeOn}
-              onChange={setWorktreeOn}
-              available={wtInspect?.available ?? false}
-              checking={wtInspect === null}
-              nonGitFolders={wtInspect?.nonGitFolders}
-              totalFolders={target.workspaceId ? (workspaces.find((w) => w.id === target.workspaceId)?.folders.length ?? 1) : 1}
-            />
-            <button
-              disabled={creating || (worktreeOn && wtInspect?.available !== true)}
-              onClick={() => void start(target.cwd, target.workspaceId, worktreeOn && wtInspect?.available === true)}
-              className="flex shrink-0 items-center justify-center rounded-full bg-accent px-4 py-1 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-50"
-            >
-              {creating ? <BrandSpinner size={13} /> : t('worktreeCreateStart')}
-            </button>
-          </div>
         </div>
       )}
 
@@ -363,13 +346,13 @@ export default function NewSessionView(): JSX.Element {
       )}
       {error && <div className="max-w-lg rounded-lg bg-err/10 px-4 py-2 text-ui text-err">{error}</div>}
 
-      {/* Workspace 卡：新建多目录工作区后选定它，经创建条开会话 */}
+      {/* Workspace 卡：新建多目录工作区后选定它直接开会话 */}
       <WorkspaceDialog
         open={wsDialogOpen}
         onClose={() => setWsDialogOpen(false)}
         onCreated={(ws) => {
           setWsDialogOpen(false);
-          selectTarget({ cwd: '', workspaceId: ws.id, label: ws.name });
+          void start('', ws.id, worktreeOn, ws.name);
         }}
       />
 
@@ -378,6 +361,52 @@ export default function NewSessionView(): JSX.Element {
         onClose={() => setFolderBrowserOpen(false)}
         onPick={(folders) => void handlePickedFolders(folders)}
       />
+
+      {/* 非 Git 目录确认弹窗：开启隔离但选了非 Git 仓库时触发，回车直接以普通模式创建，Esc 关掉 */}
+      <DialogFrame
+        open={!!nonGitConfirm}
+        onClose={() => setNonGitConfirm(null)}
+        z="z-50"
+        ariaLabel={t('worktreeNotGitTitle')}
+        onEnter={() => {
+          if (nonGitConfirm) {
+            const { cwd, workspaceId, label } = nonGitConfirm;
+            setNonGitConfirm(null);
+            void start(cwd, workspaceId, false, label);
+          }
+        }}
+        className="w-[400px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+        closeOnBackdrop
+      >
+        <div className="mb-2.5 flex items-center gap-2">
+          <GitBranch size={16} className="shrink-0 text-warn" />
+          <span className="text-sm font-semibold text-ink">{t('worktreeNotGitTitle')}</span>
+        </div>
+        <p className="text-ui leading-relaxed text-ink-soft">
+          {t('worktreeNotGitDesc', { name: nonGitConfirm?.label ?? '' })}
+        </p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button
+            onClick={() => setNonGitConfirm(null)}
+            className="rounded-full border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+          >
+            {t('cancel')}
+          </button>
+          <button
+            data-autofocus
+            onClick={() => {
+              if (nonGitConfirm) {
+                const { cwd, workspaceId, label } = nonGitConfirm;
+                setNonGitConfirm(null);
+                void start(cwd, workspaceId, false, label);
+              }
+            }}
+            className="flex items-center gap-1.5 rounded-full bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+          >
+            {t('worktreeStartNormal')}
+          </button>
+        </div>
+      </DialogFrame>
     </div>
   );
 }

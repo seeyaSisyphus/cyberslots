@@ -33,6 +33,7 @@ export class CronService {
   /** Minute key of the last evaluated tick — guarantees one firing per minute. */
   private lastMinuteKey = '';
   private readonly running = new Set<string>();
+  private readonly changeListeners = new Set<() => void>();
 
   constructor(
     private readonly sessions: SessionManager,
@@ -116,6 +117,14 @@ export class CronService {
   /** 当前正在执行的定时任务数（迁移前置检查用：>0 说明有 cron 正在写数据）。 */
   runningCount(): number {
     return this.running.size;
+  }
+
+  /** 任务列表变更监听（返回取消函数）；persist 落盘时触发 —— 任务触发消耗
+   *  （一次性任务自动停用/删除、lastRunAt/lastResult 回写）与 UI 编辑同源，
+   *  桌面渲染层与手机远程端据此推送全量列表，避免各自内存副本陈旧。 */
+  onChanged(listener: () => void): () => void {
+    this.changeListeners.add(listener);
+    return () => this.changeListeners.delete(listener);
   }
 
   /** Manual "run now" from the UI — fires in the background. */
@@ -420,6 +429,13 @@ export class CronService {
       writeFileSync(this.file, JSON.stringify(this.tasks, null, 2), 'utf8');
     } catch (err) {
       log.error('cron', 'persist failed', { file: this.file }, err);
+    }
+    for (const listener of this.changeListeners) {
+      try {
+        listener();
+      } catch (err) {
+        log.warn('cron', 'change listener failed', undefined, err);
+      }
     }
   }
 

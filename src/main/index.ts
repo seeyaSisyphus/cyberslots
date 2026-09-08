@@ -490,6 +490,12 @@ function startApp(): void {
     sessions.onMetasChanged(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.sessionMetasChanged, sessions!.list());
     });
+    // 定时任务列表变更（任务触发消耗：一次性任务自动停用/删除、lastRunAt/lastResult
+    // 回写；远程编辑等）→ 直接推全量列表给渲染层，总控台 cron 条与定时任务面板
+    // 此前只在挂载时拉一次，主进程侧触发消耗后界面会一直显示陈旧的「即将触发」。
+    cron.onChanged(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronChanged, cron!.list());
+    });
     registerRemoteIpc(remote, settings);
     cron.start();
     registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);

@@ -36,6 +36,9 @@ export interface MobileTranslations {
   worktreeUnavailable: string;
   worktreeCreateIn: string;
   worktreeCreateStart: string;
+  worktreeNotGitTitle: string;
+  worktreeNotGitDesc: string;
+  worktreeStartNormal: string;
   worktreePreparing: string;
   worktreeCreateFailed: string;
   worktreeMergeTitle: string;
@@ -538,6 +541,9 @@ export interface MobileTranslations {
     racePillUndelivered: string;
     racePillDone: string;
     racePillBackToHost: string;
+    racePageBackToChat: string;
+    raceParentSessionLabel: string;
+    raceParentSessionDeleted: string;
     raceRoleSessionBanner: string;
     raceHomeStripRunning: string;
     raceHomeStripAttention: string;

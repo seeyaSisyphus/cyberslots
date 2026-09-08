@@ -1,5 +1,5 @@
 import { extname, join } from 'node:path';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
@@ -11,6 +11,7 @@ function precompress(outDir: string): Plugin {
   const EXTS = new Set(['.js', '.css', '.html', '.json', '.svg', '.xml', '.txt']);
   const MIN_SIZE = 1024; // 小于 1KB 压缩无收益
   const walk = (dir: string): void => {
+    if (!existsSync(dir)) return;
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
       const st = statSync(p);
