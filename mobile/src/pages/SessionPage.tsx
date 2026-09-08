@@ -2489,6 +2489,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!mergeInProgress && totalAhead <= 0) return null;
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
+  // 顶栏分支徽标高亮状态（比 rails 行条口径宽一档）：含「未提交改动」——
+  // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
+  // 数据复用本页已有 precheck（挂载/回合收尾/抽屉动作三处刷新），零额外请求。
+  const wtBadgeTone = useMemo<'conflict' | 'pending' | null>(() => {
+    const p = mergePrecheck?.precheck;
+    if (!p || !isWorktreeSession) return null;
+    if (p.entries.some((e) => e.mergeInProgress)) return 'conflict';
+    const ahead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
+    const dirty = p.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
+    return ahead > 0 || dirty ? 'pending' : null;
+  }, [mergePrecheck, isWorktreeSession]);
 
   // ── 中止回答（同桌面 Composer 停止钮）──
   const [stopping, setStopping] = useState(false);
@@ -3405,13 +3416,26 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           {session.pinned && <Pin size={12} className="shrink-0 self-center text-ink-faint" />}
           {session.locked && <Lock size={12} className="shrink-0 self-center text-ink-faint" />}
           {/* 隔离 worktree 徽标：点按打开合流抽屉（手机端已支持合流/清理）。
-              分支名默认不外显（用户决策），进 aria-label。 */}
+              分支名默认不外显（用户决策），进 aria-label；默认高亮待合流
+              状态 —— 冲突琥珀 / 待合流提交或未提交改动金色 / 干净中性。 */}
           {session.worktreeBranch && (
             <button
-              aria-label={`${t('worktreeIsolate')}: ${session.worktreeBranch}`}
+              aria-label={`${t('worktreeIsolate')}: ${session.worktreeBranch}${
+                wtBadgeTone === 'conflict'
+                  ? ` · ${t('worktreeTipConflict')}`
+                  : wtBadgeTone === 'pending'
+                    ? ` · ${t('worktreeTipPending')}`
+                    : ''
+              }`}
               onClick={() => setMergeOpen(true)}
               className="flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] transition active:scale-95"
-              style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+              style={
+                wtBadgeTone === 'conflict'
+                  ? { background: 'color-mix(in srgb, var(--warn) 14%, transparent)', color: 'var(--warn)' }
+                  : wtBadgeTone === 'pending'
+                    ? { background: 'color-mix(in srgb, var(--accent) 12%, transparent)', color: 'var(--accent)' }
+                    : { background: 'var(--bg-active)', color: 'var(--ink-soft)' }
+              }
             >
               <GitBranch size={12} className="shrink-0 self-center" />
             </button>

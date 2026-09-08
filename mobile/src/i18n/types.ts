@@ -30,6 +30,11 @@ export interface MobileTranslations {
   workspaceCardHint: string;
   worktreeIsolate: string;
   worktreeIsolateTip: string;
+  worktreeTipAhead: string;
+  worktreeTipDirty: string;
+  worktreeTipPending: string;
+  worktreeTipConflict: string;
+  worktreeTipJoin: string;
   worktreeChecking: string;
   worktreeNonGit: string;
   worktreePartial: string;
@@ -626,6 +631,14 @@ export interface MobileTranslations {
     racePageLoading: string;
     racePageLaneMessages: string;
     raceLaneLoadFailed: string;
+    raceLaneViewAction: string;
+    raceLaneRunningAction: string;
+    raceWinnerBadge: string;
+    raceSectionRacers: string;
+    raceSectionExecution: string;
+    raceSummaryDoneTitle: string;
+    raceSummaryDoneOverridden: string;
+    raceSummaryUndelivered: string;
     raceDecisionTitle: string;
     raceDecisionDesc: string;
     raceDecisionCommentPh: string;

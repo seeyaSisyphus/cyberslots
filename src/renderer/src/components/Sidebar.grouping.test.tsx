@@ -152,9 +152,9 @@ describe('applyFilter · 仅看待合流（pendingMergeOnly）', () => {
     const noData = wtOf('n');
     const plain = meta('x');
     const out = applyFilter([pending, merging, clean, noData, plain], f, {
-      p: { ahead: 2, merging: false },
-      m: { ahead: 0, merging: true },
-      c: { ahead: 0, merging: false },
+      p: { ahead: 2, merging: false, dirty: false },
+      m: { ahead: 0, merging: true, dirty: false },
+      c: { ahead: 0, merging: false, dirty: false },
     });
     expect(out.map((s) => s.id).sort()).toEqual(['m', 'p']);
   });

@@ -497,9 +497,9 @@ export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: 
     });
   }
   if (f.unreadOnly) out = out.filter((s) => s.unread);
-  // 仅看待合流：有待合流提交（ahead>0）或冲突解决中（merging）的隔离会话；
-  // 不在汇总表里（探测失败/非隔离）一律视为无待合流。
-  if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0));
+  // 仅看待合流：有待合流提交（ahead>0）/未提交改动（dirty）/冲突解决中
+  // （merging）的隔离会话；不在汇总表里（探测失败/非隔离）一律视为无待合流。
+  if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0 || pending[s.id]!.dirty));
   return [...out].sort((a, b) => (f.sort === 'created' ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
 }
 
@@ -1268,6 +1268,21 @@ function SessionRow({
   });
   const hasRace = sessionRace != null;
   const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
+  // 隔离 worktree 待合流状态（分支图标默认高亮数据源）：冲突中（merging）琥珀、
+  // 有待合流提交或未提交改动（ahead/dirty）金色、干净/无数据中性灰。表更新时
+  // 只有本会话条目引用变化才触发本行重渲染（zustand selector 引用比较）。
+  const wtPending = useChatStore((s) => (meta.worktree ? s.worktreePending[meta.id] : undefined));
+  const wtConflict = !!wtPending?.merging;
+  const wtHasWork = !wtConflict && !!wtPending && (wtPending.ahead > 0 || !!wtPending.dirty);
+  const wtTip = (() => {
+    const base = t('worktreeBranchTip', { branch: meta.worktree?.branch ?? '' });
+    if (!wtPending) return base;
+    const bits: string[] = [];
+    if (wtPending.ahead > 0) bits.push(t('worktreeTipAhead', { n: wtPending.ahead }));
+    if (wtPending.dirty) bits.push(t('worktreeTipDirty'));
+    const suffix = wtConflict ? t('worktreeTipConflict') : bits.join(t('worktreeTipJoin'));
+    return suffix ? `${base}${suffix}` : base;
+  })();
   const [confirming, setConfirming] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>();
 
@@ -1341,11 +1356,21 @@ function SessionRow({
           </span>
         </Tip>
       )}
-      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot），行内小图标
-          标明身份，Tip 显示分支名。 */}
+      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。默认高亮待
+          合流状态 —— 冲突中琥珀（text-warn）、待合流提交/未提交改动金色
+          （text-accent）、干净中性灰；Tip 详述状态，点击直达合流面板。 */}
       {meta.worktree && (
-        <Tip content={t('worktreeBranchTip', { branch: meta.worktree.branch })}>
-          <GitBranch size={13} className="shrink-0 self-center text-ink-faint" />
+        <Tip content={wtTip}>
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              useChatStore.getState().openWorktreeMerge(meta.id);
+            }}
+            aria-label={wtTip}
+            className="flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center rounded-md p-0.5 transition hover:bg-bg-active"
+          >
+            <GitBranch size={13} className={`shrink-0 ${wtConflict ? 'text-warn' : wtHasWork ? 'text-accent' : 'text-ink-faint'}`} />
+          </button>
         </Tip>
       )}
       {meta.locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}

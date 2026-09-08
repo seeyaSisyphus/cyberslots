@@ -510,15 +510,31 @@ describe('轻量待合流探测（pendingSummary，筛选数据源）', () => {
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
 
-    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false });
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: false });
 
     commitIn(e.path, 'x.txt', 'task-1', 'task 1');
     commitIn(e.path, 'y.txt', 'task-2', 'task 2');
-    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 2, merging: false });
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 2, merging: false, dirty: false });
 
     // 外部合并（用户在自己的 git 工具里合过了）→ 不再算待合流
     git(repo, ['merge', '--ff-only', e.branch]);
-    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false });
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: false });
+
+    await worktreeService.cleanup(wt);
+  });
+
+  it('未提交改动（含 untracked）→ dirty true；提交后回落 false', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+
+    // 改 tracked + 新增 untracked，均不提交 → dirty true、ahead 仍 0
+    writeFileSync(join(e.path, 'a.txt'), 'changed');
+    writeFileSync(join(e.path, 'new.txt'), 'untracked');
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: true });
+
+    commitIn(e.path, 'a.txt', 'changed again', 'task');
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 1, merging: false, dirty: false });
 
     await worktreeService.cleanup(wt);
   });
