@@ -201,6 +201,8 @@ export class RemoteService {
   /** 手机端附着的桌面终端（PTY key → sessionId）：附着期间的输出才转发手机，
    *  不附着零带宽零泄露。只读由 rpcHandler 结构性保证（input 只映射 remote: key）。 */
   private attachedTerminals = new Map<string, string>();
+  /** CronService.onChanged 订阅的取消函数（dispose 摘除）。 */
+  private cronChangedUnsubscribe: (() => void) | undefined;
 
   /** terminal.attach RPC 登记附着（幂等）。 */
   attachTerminal(sessionId: string, terminalId: string): void {
@@ -244,6 +246,10 @@ export class RemoteService {
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
     // remote: 前缀过滤后攒批推手机；dispose 时摘除。
     deps.terminal?.setRemoteTap((id, data) => this.ingestTerminalData(id, data));
+    // cron 任务任何来源的变更（桌面 IPC 编辑、任务触发消耗：一次性任务自动停用/
+    // 删除、执行结果回写、RPC 编辑）都经 persist → onChanged 单点推出，手机端
+    // 任务列表与主进程实时对账；dispose 时摘除。
+    this.cronChangedUnsubscribe = deps.cron.onChanged(() => this.rpc.pushCronUpdated());
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
@@ -395,6 +401,8 @@ export class RemoteService {
   dispose(): void {
     this.disposed = true;
     this.deps.terminal?.setRemoteTap(undefined);
+    this.cronChangedUnsubscribe?.();
+    this.cronChangedUnsubscribe = undefined;
     this.attachedTerminals.clear();
     this.lanRelay?.dispose();
     for (const leg of this.legs.values()) leg.dispose();

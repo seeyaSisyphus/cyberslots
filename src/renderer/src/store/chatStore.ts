@@ -749,6 +749,7 @@ let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
+let cronChangedUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
 let queuesSyncUnsubscribe: (() => void) | undefined;
@@ -1380,6 +1381,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
         });
       if (unchanged) return;
       set({ sessions: list });
+    });
+    // 定时任务列表变更推送（主进程侧触发消耗：一次性任务自动停用/删除、
+    // lastRunAt/lastResult 回写；手机远程编辑等）→ 直接应用全量列表。
+    // 此前渲染层只在总控台/定时任务面板挂载时拉一次，任务执行完后总控台
+    // cron 条会一直显示陈旧的「下次 即将触发」。
+    cronChangedUnsubscribe?.();
+    cronChangedUnsubscribe = window.cyberslots.onCronChanged((list) => {
+      if (!Array.isArray(list)) return;
+      set({ cronTasks: list });
     });
     // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息列表
     // 并立即落盘。否则渲染层常驻的回退前完整历史会随下一条消息的流式事件

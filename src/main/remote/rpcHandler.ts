@@ -1395,6 +1395,15 @@ export class RpcHandler {
     return out;
   }
 
+  /** cron 任务变更广播（CronService.onChanged 由 RemoteService 接线）：任务触发
+   *  消耗（一次性任务自动停用/删除、执行结果回写）等主进程侧变更也实时推手机端，
+   *  与桌面 cron:changed 推送同源，避免移动端任务列表陈旧。返回全量投影列表。 */
+  pushCronUpdated(): RemoteCronTask[] {
+    const list = this.cronList();
+    this.deps.service.push('cron.updated', { items: list });
+    return list;
+  }
+
   /** cron.save — 新建/编辑定时任务（upsert，与桌面 IPC cron:save 同源语义）。
    *  兼容两种调用：`{ task }` 包装，或直接把任务字段放在 params 顶层。
    *  附件支持桌面路径字符串，也支持手机新上传的 base64 图片载荷。 */
@@ -1430,10 +1439,9 @@ export class RpcHandler {
     };
     const attachments = await this.ingestCronAttachments(p.attachments, taskId);
     if (attachments.length) task.attachments = attachments;
+    // 推送走 CronService.onChanged（persist 单点触发），这里只回传全量列表。
     this.deps.cron.save(task);
-    const list = this.cronList();
-    this.deps.service.push('cron.updated', { items: list });
-    return list;
+    return this.cronList();
   }
 
   /** cron.save 的附件落盘：保留桌面路径字符串；base64 图片先写入
@@ -1476,13 +1484,12 @@ export class RpcHandler {
     return paths.slice(0, 64);
   }
 
-  /** cron.delete — 删除定时任务（与桌面 IPC cron:delete 同源语义）。 */
+  /** cron.delete — 删除定时任务（与桌面 IPC cron:delete 同源语义）。
+   *  推送走 CronService.onChanged（persist 单点触发），这里只回传全量列表。 */
   private cronDelete(params: Record<string, unknown>): RemoteCronTask[] {
     const id = str(params.id, 'id', 128);
     this.deps.cron.delete(id);
-    const list = this.cronList();
-    this.deps.service.push('cron.updated', { items: list });
-    return list;
+    return this.cronList();
   }
 
   // ------------------------------------------------------------- 动作实现
