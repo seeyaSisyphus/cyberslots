@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, OctagonX, Play, RotateCcw, Scissors } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, MessageSquare, OctagonX, Play, RotateCcw, Scissors } from 'lucide-react';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -156,11 +156,22 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const eliminateRacer = useRemoteStore((s) => s.eliminateRacer);
   const retryRacer = useRemoteStore((s) => s.retryRacer);
   const showToast = useRemoteStore((s) => s.showToast);
+  const sessions = useRemoteStore((s) => s.sessions);
+  const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
+  const refreshSessions = useRemoteStore((s) => s.refreshSessions);
+
+  useEffect(() => {
+    if (!sessionsLoaded) void refreshSessions();
+  }, [sessionsLoaded, refreshSessions]);
   const [laneRole, setLaneRole] = useState<RemoteRaceRole | null>(null);
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
   const [artifactTitle, setArtifactTitle] = useState('');
 
   const race = useMemo(() => races.find((r) => r.id === raceId), [races, raceId]);
+  const parentSession = useMemo(
+    () => (race?.parentSessionId ? sessions.find((s) => s.id === race.parentSessionId) : undefined),
+    [sessions, race?.parentSessionId],
+  );
 
   // 产物 chips：存在性位图驱动（planA/B/C、rebuttalA/B/C）+ 最终方案。
   const artifactChips = useMemo(() => {
@@ -330,17 +341,49 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   // 在场选手数（剔除按钮的「剩余 ≥2」铁规门槛，服务端另有硬校验）。
   const activeRacers = (['racerA', 'racerB', 'racerC'] as const).filter((r) => race.roles[r] && !race.eliminated?.includes(r)).length;
   const goBack = (): void => {
-    location.hash = race.parentSessionId ? `#session/${race.parentSessionId}` : '#home';
+    if (parentSession) {
+      location.hash = `#session/${parentSession.id}`;
+    } else {
+      location.hash = '#home';
+    }
   };
 
   return (
     <div className="flex h-full flex-col" style={{ background: 'var(--bg)' }}>
       {/* 顶栏 */}
       <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
-        <button type="button" onClick={goBack} className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-          <ArrowLeft size={14} /> {t('racePageBack')}
+        <button
+          type="button"
+          onClick={goBack}
+          className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12px] active:bg-bg-hover"
+          style={{ color: 'var(--ink-faint)' }}
+        >
+          <ArrowLeft size={14} />
+          <span>{parentSession ? t('racePageBackToChat') : t('racePageBack')}</span>
         </button>
-        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>🏇 {race.prompt}</span>
+        <div className="flex min-w-0 flex-1 flex-col justify-center">
+          <span className="truncate text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+            🏇 {race.prompt}
+          </span>
+          {parentSession ? (
+            <button
+              type="button"
+              onClick={() => {
+                location.hash = `#session/${parentSession.id}`;
+              }}
+              className="flex items-center gap-1 text-[10.5px] text-left truncate active:opacity-70"
+              style={{ color: 'var(--accent)' }}
+            >
+              <MessageSquare size={10} className="shrink-0" />
+              <span className="truncate font-medium">{t('raceParentSessionLabel', { title: parentSession.title })}</span>
+              <ArrowUpRight size={10} className="shrink-0" />
+            </button>
+          ) : race.parentSessionId && sessionsLoaded ? (
+            <span className="text-[10px] text-left truncate" style={{ color: 'var(--ink-faint)' }}>
+              {t('raceParentSessionDeleted')}
+            </span>
+          ) : null}
+        </div>
         {race.stage !== 'done' && (
           <button
             type="button"
@@ -348,7 +391,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               if (race.interrupted) void resumeRace(race.id).then(() => showToast(t('racePageResume')));
               else void stopRace(race.id).then(() => showToast(t('racePageStop')));
             }}
-            className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px]"
+            className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px]"
             style={{ color: race.interrupted ? 'var(--accent)' : 'var(--err)' }}
           >
             {race.interrupted ? <Play size={13} /> : <OctagonX size={13} />}
@@ -398,20 +441,24 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
           {/* 阶段轨道时间轴：6 节点水平分布 */}
           <div className="relative pt-1 pb-0.5">
-            {/* 贯穿底线：居中在圆点高度 (top: 11px) */}
+            {/* 贯穿底线：居中在圆点中心高度 (4px padding-top + 11px 半径 = 15px) */}
             <div
-              className="absolute left-[8%] right-[8%] top-[11px] h-[2px] -translate-y-1/2 rounded-full"
-              style={{ background: 'var(--line)' }}
+              className="absolute top-[15px] h-[2px] -translate-y-1/2 rounded-full"
+              style={{
+                left: 'calc(100% / 12)',
+                right: 'calc(100% / 12)',
+                background: 'var(--line)',
+              }}
             />
             {/* 已完成部分高亮线 */}
             <div
-              className="absolute left-[8%] top-[11px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
+              className="absolute top-[15px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
               style={{
-                width: `${Math.min(84, Math.max(0, (currentIdx / (STAGE_ORDER.length - 1)) * 84))}%`,
+                left: 'calc(100% / 12)',
+                width: `calc((100% - 100% / 6) * ${Math.min(1, Math.max(0, currentIdx / (STAGE_ORDER.length - 1)))})`,
                 background: 'var(--accent)',
               }}
             />
-
             {/* 6 节点网格 */}
             <div className="relative grid grid-cols-6 items-start gap-0.5">
               {STAGE_ORDER.map((stage, i) => {

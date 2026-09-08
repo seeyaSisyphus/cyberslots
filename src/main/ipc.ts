@@ -49,6 +49,7 @@ import { getProviderQuotas } from './usage/providerQuota';
 import { effectivePricingTable, setPricingExcluded, setUserPricing } from './usage/pricing';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
+import { explainScript } from './scriptExplain';
 import { L, setMainLang } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
@@ -363,6 +364,10 @@ export function registerIpc(
   });
   // AI 生成会话标题 — key 只在主进程使用；失败返回 null 由渲染层回退。
   handle(IPC.titleGenerate, (_e, text: string) => generateTitle(settings.get().titleGen, text, directUsage));
+  // AI 解读审批弹窗中的危险脚本/命令用途与风险。
+  handle(IPC.scriptExplain, (_e, params: { script: string; title?: string }) =>
+    explainScript(settings.get().titleGen, params, directUsage),
+  );
   // 用量统计 — 扫描各会话消息文件的 turn_end 统计行按时间桶聚合。
   handle(IPC.usageStats, (_e, query: UsageStatsQuery) => sessions.usageStats(query));
   // 会话顶栏累计费用：与该会话 usageRows 同口径（fork/切引擎历史自然保留）。

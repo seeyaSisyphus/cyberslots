@@ -44,6 +44,7 @@ import type {
   UsageStatsResult,
   VisionTestResult,
   WindowAppearance,
+  ScriptExplanation,
   WorkspaceInfo,
 } from './types';
 import type { RemoteFsListing } from './remote';
@@ -149,6 +150,7 @@ export const IPC = {
   storageShadowClean: 'storage:shadow-clean',
   storageShadowGc: 'storage:shadow-gc',
   titleGenerate: 'title:generate',
+  scriptExplain: 'script:explain',
   usageStats: 'usage:stats',
   sessionUsageCost: 'usage:session-cost',
   turnUsageCosts: 'usage:turn-costs',
@@ -175,6 +177,8 @@ export const IPC = {
   cronSave: 'cron:save',
   cronDelete: 'cron:delete',
   cronRunNow: 'cron:run-now',
+  /** 定时任务列表变更推送（任务触发消耗/自动停用删除、远程编辑等主进程侧变更）→ 携带全量列表。 */
+  cronChanged: 'cron:changed',
   enginesStatus: 'engines:status',
   compatAuditGet: 'compat:audit-get',
   dialogPickFolder: 'dialog:pick-folder',
@@ -1151,6 +1155,8 @@ export interface CyberSlotsApi {
   /** AI 生成会话标题（主进程调用设置里的 OpenAI 兼容接口）；
    *  未配置/失败返回 null，渲染层回退截取式标题。 */
   titleGenerate(text: string): Promise<string | null>;
+  /** AI 解读审批弹窗中的危险脚本/命令用途与风险；未配置/失败返回 null。 */
+  scriptExplain(params: { script: string; title?: string }): Promise<ScriptExplanation | null>;
   /** 用量统计：主进程扫描各会话 turn_end 统计行（含删除/回退台账）按时间桶聚合，
    *  提问次数按提问发起时刻入桶。 */
   usageStats(query: UsageStatsQuery): Promise<UsageStatsResult>;
@@ -1209,6 +1215,8 @@ export interface CyberSlotsApi {
   cronSave(task: CronTask): Promise<CronTask[]>;
   cronDelete(id: string): Promise<CronTask[]>;
   cronRunNow(id: string): Promise<void>;
+  /** 定时任务列表变更推送（主进程侧触发消耗/自动停用删除、远程编辑等）→ 携带全量列表，返回取消订阅函数。 */
+  onCronChanged(listener: (tasks: CronTask[]) => void): () => void;
   dialogPickFolder(): Promise<string | null>;
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;

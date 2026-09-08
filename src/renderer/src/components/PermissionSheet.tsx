@@ -13,7 +13,7 @@
  * Skip）不进列表，映射为右下角 Skip 按钮。
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Check,
@@ -24,16 +24,21 @@ import {
   MessageCircleQuestion,
   Paperclip,
   SendHorizonal,
+  Sparkles,
   X,
 } from 'lucide-react';
 
-import type { UnifiedMessage } from '@shared/types';
+import type { ScriptExplanation, UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { Tip } from './Tip';
+import { BrandSpinner } from './brand';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 
 type Decision = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
+
+/** 模块级请求缓存，防止切卡或稍后决定收起恢复时重复调用模型分析。 */
+const explanationCache = new Map<string, ScriptExplanation>();
 
 export default function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
@@ -344,6 +349,57 @@ function ApprovalCard({
   onSnooze: () => void;
 }): JSX.Element {
   const t = useT();
+  const isAiMode = useChatStore((s) => s.settings?.titleGen?.mode === 'ai');
+  const [loading, setLoading] = useState(false);
+  const [explanation, setExplanation] = useState<ScriptExplanation | null>(() =>
+    explanationCache.get(msg.requestId) ?? null,
+  );
+
+  useEffect(() => {
+    const cached = explanationCache.get(msg.requestId);
+    if (cached) {
+      setExplanation(cached);
+      setLoading(false);
+      return;
+    }
+    const isScript =
+      Boolean(msg.body?.trim()) &&
+      !msg.planReview &&
+      msg.origin !== 'browser' &&
+      msg.origin !== 'computer';
+
+    if (!isAiMode || !isScript || !msg.body) {
+      setExplanation(null);
+      setLoading(false);
+      return;
+    }
+
+    let active = true;
+    setLoading(true);
+
+    void window.cyberslots
+      .scriptExplain({ script: msg.body, title: msg.title })
+      .then((res) => {
+        if (!active) return;
+        if (res) {
+          explanationCache.set(msg.requestId, res);
+          setExplanation(res);
+        } else {
+          setExplanation(null);
+        }
+      })
+      .catch(() => {
+        if (active) setExplanation(null);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [msg.requestId, msg.body, msg.title, msg.planReview, msg.origin, isAiMode]);
+
   return (
     <div className="animate-[sheet-in_.18s_ease-out] rounded-2xl border border-line bg-bg-input shadow-lg">
       <div className="flex items-center gap-2.5 px-4 pb-1 pt-3">
@@ -356,6 +412,53 @@ function ApprovalCard({
         </div>
         {pager}
       </div>
+      {/* 方案 B：轻量辅助模型自动异步解读脚本用途与风险 */}
+      {loading && (
+        <div className="mx-4 mt-1.5 flex items-center gap-2 rounded-xl border border-line/60 bg-bg px-3.5 py-2 text-[12px]">
+          <BrandSpinner size={13} />
+          <span className="activity-text text-ink-faint" data-text={t('scriptExplaining')}>
+            {t('scriptExplaining')}
+          </span>
+        </div>
+      )}
+      {!loading && explanation && (
+        <div className="mx-4 mt-1.5 space-y-1.5 rounded-xl border border-line/70 bg-bg px-3.5 py-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[12px] font-medium text-ink">
+              <Sparkles size={13} className="shrink-0 text-accent" />
+              <span>{t('scriptIntent')}</span>
+            </div>
+            <span
+              className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10.5px] font-medium ${
+                explanation.riskLevel === 'high'
+                  ? 'border-err/40 bg-err/10 text-err'
+                  : explanation.riskLevel === 'medium'
+                    ? 'border-warn/40 bg-warn/10 text-warn'
+                    : 'border-ok/40 bg-ok/10 text-ok'
+              }`}
+            >
+              {explanation.riskLevel === 'high'
+                ? t('scriptRiskHigh')
+                : explanation.riskLevel === 'medium'
+                  ? t('scriptRiskMedium')
+                  : t('scriptRiskLow')}
+            </span>
+          </div>
+          <p className="text-[12.5px] leading-relaxed text-ink-soft">{explanation.summary}</p>
+          {explanation.risks && explanation.risks.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {explanation.risks.map((r, idx) => (
+                <span
+                  key={idx}
+                  className="rounded border border-line/60 bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-faint"
+                >
+                  {r}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
       {/* 富确认正文（计划全文 / Goal objective / 长命令）— 卡内滚动 */}
       {msg.body && (
         <pre className="mx-4 mt-1 max-h-56 overflow-auto whitespace-pre-wrap rounded-lg bg-bg px-3 py-2 text-[12px] leading-5 text-ink-soft">

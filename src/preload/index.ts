@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
+import type { CompatAuditSnapshot, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
@@ -136,6 +136,7 @@ const api: CyberSlotsApi = {
   storageShadowClean: () => ipcRenderer.invoke(IPC.storageShadowClean),
   storageShadowGc: () => ipcRenderer.invoke(IPC.storageShadowGc),
   titleGenerate: (text) => ipcRenderer.invoke(IPC.titleGenerate, text),
+  scriptExplain: (params) => ipcRenderer.invoke(IPC.scriptExplain, params),
   usageStats: (query) => ipcRenderer.invoke(IPC.usageStats, query),
   sessionUsageCost: (sessionId) => ipcRenderer.invoke(IPC.sessionUsageCost, sessionId),
   turnUsageCosts: (sessionId, turns) => ipcRenderer.invoke(IPC.turnUsageCosts, sessionId, turns),
@@ -166,6 +167,11 @@ const api: CyberSlotsApi = {
   cronSave: (task) => ipcRenderer.invoke(IPC.cronSave, task),
   cronDelete: (id) => ipcRenderer.invoke(IPC.cronDelete, id),
   cronRunNow: (id) => ipcRenderer.invoke(IPC.cronRunNow, id),
+  onCronChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, tasks: CronTask[]): void => listener(tasks);
+    ipcRenderer.on(IPC.cronChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.cronChanged, wrapped);
+  },
   dialogPickFolder: () => ipcRenderer.invoke(IPC.dialogPickFolder),
   fsBrowse: (path) => ipcRenderer.invoke(IPC.fsBrowse, path),
   fsTree: (root, sub) => ipcRenderer.invoke(IPC.fsTree, root, sub),
