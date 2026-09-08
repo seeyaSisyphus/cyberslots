@@ -407,49 +407,6 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </Tip>
         </div>
       )}
-
-      {/* 书签条（V1 极简书签：星标当前页 + 横向滚动打开/删除；无 view 且无书签时隐藏） */}
-      {(hasView || bookmarks.length > 0) && (
-        <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-0.5">
-          <Tip content={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}>
-            <button
-              className={`shrink-0 rounded p-1 transition disabled:opacity-30 ${
-                isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-              }`}
-              disabled={!view?.url || !/^https?:/i.test(view.url)}
-              onClick={toggleBookmark}
-            >
-              <Star size={12} />
-            </button>
-          </Tip>
-          {bookmarks.length === 0 ? (
-            <span className="px-1 text-[10.5px] text-ink-faint">{t('webBookmarkEmpty')}</span>
-          ) : (
-            bookmarks.map((b) => (
-              <div key={b.id} className="group/bm relative shrink-0">
-                <Tip content={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`} side="bottom">
-                  <button
-                    className="flex max-w-40 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                    onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
-                  >
-                    <Bookmark size={10} className="shrink-0 text-ink-faint" />
-                    <span className="truncate">{b.title}</span>
-                  </button>
-                </Tip>
-                <Tip content={t('webBookmarkDelete')}>
-                  <button
-                    className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
-                    onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
-                  >
-                    <X size={9} />
-                  </button>
-                </Tip>
-              </div>
-            ))
-          )}
-        </div>
-      )}
-
       {/* 工具行：导航钮 + 地址栏 */}
       <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
         <Tip content={t('webBack')} side="bottom">
@@ -666,6 +623,47 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           )}
         </div>
       </div>
+      {/* 书签条（V1 极简书签：模仿 Chrome 位于工具条/地址栏下方；无 view 且无书签时隐藏） */}
+      {(hasView || bookmarks.length > 0) && (
+        <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-0.5">
+          <Tip content={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}>
+            <button
+              className={`shrink-0 rounded p-1 transition disabled:opacity-30 ${
+                isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+              }`}
+              disabled={!view?.url || !/^https?:/i.test(view.url)}
+              onClick={toggleBookmark}
+            >
+              <Star size={12} />
+            </button>
+          </Tip>
+          {bookmarks.length === 0 ? (
+            <span className="px-1 text-[10.5px] text-ink-faint">{t('webBookmarkEmpty')}</span>
+          ) : (
+            bookmarks.map((b) => (
+              <div key={b.id} className="group/bm relative shrink-0">
+                <Tip content={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`} side="bottom">
+                  <button
+                    className="flex max-w-40 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
+                  >
+                    <Bookmark size={10} className="shrink-0 text-ink-faint" />
+                    <span className="truncate">{b.title}</span>
+                  </button>
+                </Tip>
+                <Tip content={t('webBookmarkDelete')}>
+                  <button
+                    className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
+                    onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
+                  >
+                    <X size={9} />
+                  </button>
+                </Tip>
+              </div>
+            ))
+          )}
+        </div>
+      )}
 
       {/* OAuth 回退提示：页面被 Electron UA 拒绝时，一键改系统浏览器完成登录 */}
       {oauthFallback && (

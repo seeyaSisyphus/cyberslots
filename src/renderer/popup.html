@@ -7,43 +7,52 @@
     content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: file:; font-src 'self' data:" />
   <title>CyberSlots Browser</title>
   <style>
-    /* 弹出窗自绘工具条（chrome bar）：条高 36px，与主进程 POPUP_CHROME_H 对齐 */
+    /* 弹出窗 Chrome 经典双层顶栏：
+       第一层：页签条（#tabs），高 36px，右侧让出系统控制按钮（titleBarOverlay）；
+       第二层：工具栏（#bar），高 38px，包含导航钮、大圆角胶囊地址栏与功能钮；
+       总高 74px，与主进程 POPUP_CHROME_TOTAL_H 对齐。
+    */
     html[data-theme="dark"] {
-      --bar-bg: #0f0e0e;
+      --tabstrip-bg: #0f0e0e;
+      --bar-bg: #1c1b19;
       --bar-fg: #cecdc3;
       --bar-border: #2a2926;
       --btn-hover: #262522;
       --btn-active: #35494f;
-      --input-bg: #1c1b19;
+      --tab-hover: #21201d;
+      --input-bg: #121110;
       --input-fg: #e8e6df;
-      --input-placeholder: #bcb8af;
-      /* 页签条强调色 = 品牌香槟金（与渲染层 --accent 同值） */
+      --input-placeholder: #8c887f;
       --accent: #cea54b;
       --err: #d14d41;
     }
 
     html[data-theme="light"] {
-      --bar-bg: #f0ecdf;
+      --tabstrip-bg: #f0ecdf;
+      --bar-bg: #f7f4ec;
       --bar-fg: #37352f;
       --bar-border: #d8d3c3;
       --btn-hover: #e3ddcc;
       --btn-active: #bcd3da;
+      --tab-hover: #e8e3d3;
       --input-bg: #ffffff;
       --input-fg: #37352f;
-      --input-placeholder: #605e56;
+      --input-placeholder: #8a877f;
       --accent: #96721f;
       --err: #c5493f;
     }
 
     html[data-theme="white"] {
-      --bar-bg: #ececec;
+      --tabstrip-bg: #ececec;
+      --bar-bg: #f5f5f5;
       --bar-fg: #2b2c30;
       --bar-border: #d5d5d5;
       --btn-hover: #e0e0e0;
       --btn-active: #bcd3da;
+      --tab-hover: #e4e4e4;
       --input-bg: #ffffff;
       --input-fg: #2b2c30;
-      --input-placeholder: #5a5c63;
+      --input-placeholder: #88898e;
       --accent: #96721f;
       --err: #c5493f;
     }
@@ -54,30 +63,171 @@
       padding: 0;
       height: 100%;
       overflow: hidden;
-      background: var(--bar-bg);
+      background: var(--tabstrip-bg);
+      font-family: system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
     }
 
-    #bar {
+    /* ---------- 页签条（最顶层，36px，模仿 Chrome Tab Strip） ----------
+       整条设置 drag 属性，右侧精确让出 titleBarOverlay 窗口控制三键安全区；
+       贴底排列使得活动页签与下方的工具栏无缝融合。 */
+    #tabs {
       box-sizing: border-box;
       height: 36px;
+      display: flex;
+      align-items: flex-end;
+      gap: 2px;
+      padding: 0 6px 0 8px;
+      padding-right: calc(100% - env(titlebar-area-width, 100%) + 8px);
+      background: var(--tabstrip-bg);
+      user-select: none;
+      -webkit-app-region: drag;
+      overflow: hidden;
+    }
+
+    #tabs .tab {
+      -webkit-app-region: no-drag;
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      height: 30px;
+      max-width: 190px;
+      min-width: 60px;
+      padding: 0 6px 0 10px;
+      border: none;
+      border-radius: 8px 8px 0 0;
+      background: transparent;
+      color: var(--bar-fg);
+      opacity: 0.78;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      flex: 0 1 auto;
+      transition: background .12s ease, opacity .12s ease, color .12s ease;
+      position: relative;
+    }
+
+    #tabs .tab:hover {
+      background: var(--tab-hover);
+      opacity: 1;
+    }
+
+    /* 活动页签：与下方 #bar 完全同底色，形成从工具栏向上隆起的一体感 */
+    #tabs .tab.active {
+      background: var(--bar-bg);
+      color: var(--bar-fg);
+      opacity: 1;
+      font-weight: 500;
+    }
+
+    #tabs .tab.frozen {
+      opacity: 0.55;
+    }
+
+    #tabs .tab .label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 1 1 auto;
+      line-height: 1.2;
+    }
+
+    #tabs .tab .icon {
+      flex: none;
+      width: 12px;
+      height: 12px;
+    }
+
+    #tabs .tab .icon.owner {
+      color: var(--accent);
+    }
+
+    #tabs .tab .close {
+      -webkit-app-region: no-drag;
+      flex: none;
+      width: 18px;
+      height: 18px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: none;
+      border-radius: 50%;
+      padding: 0;
+      background: transparent;
+      color: inherit;
+      opacity: 0.55;
+      cursor: pointer;
+      margin-left: 2px;
+      transition: background .12s ease, opacity .12s ease, color .12s ease;
+    }
+
+    #tabs .tab .close:hover {
+      background: var(--btn-hover);
+      opacity: 1;
+      color: var(--err);
+    }
+
+    #tabs .tab .close svg {
+      width: 11px;
+      height: 11px;
+    }
+
+    /* 新建标签按钮（+）：圆钮形态，紧随页签其后 */
+    #tabs .newtab {
+      -webkit-app-region: no-drag;
+      flex: none;
+      width: 26px;
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: none;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--bar-fg);
+      cursor: pointer;
+      padding: 0;
+      margin-left: 2px;
+      margin-bottom: 2px;
+      opacity: 0.8;
+      transition: background .12s ease, opacity .12s ease;
+    }
+
+    #tabs .newtab:hover:not(:disabled) {
+      background: var(--tab-hover);
+      opacity: 1;
+    }
+
+    #tabs .newtab:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
+    #tabs .newtab svg {
+      width: 14px;
+      height: 14px;
+    }
+
+    /* 标签栏右侧留白区（拖拽移动窗口） */
+    #tabs .tabs-spacer {
+      flex: 1 1 auto;
+      min-width: 16px;
+      align-self: stretch;
+      -webkit-app-region: drag;
+    }
+
+    /* ---------- 工具栏 / 导航栏（页签条下方，38px，模仿 Chrome Toolbar） ---------- */
+    #bar {
+      box-sizing: border-box;
+      height: 38px;
       display: flex;
       align-items: center;
       gap: 4px;
       padding: 0 8px;
-      /* titleBarOverlay 的原生窗口控制按钮叠在右上角；右侧让出控制按钮区。
-         env(titlebar-area-width) = 控件左侧的可用安全区宽度，因此
-         padding-right = 100% - 安全区宽 + 8px 恰好等于「控件宽 + 常规右留白」。 */
-      padding-right: calc(100% - env(titlebar-area-width, 100%) + 8px);
       background: var(--bar-bg);
       color: var(--bar-fg);
       border-bottom: 1px solid var(--bar-border);
       user-select: none;
-      -webkit-app-region: drag;
-      font-family: system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
-    }
-
-    #bar button,
-    #addr {
       -webkit-app-region: no-drag;
     }
 
@@ -89,11 +239,12 @@
       align-items: center;
       justify-content: center;
       border: none;
-      border-radius: 6px;
+      border-radius: 50%;
       background: transparent;
       color: var(--bar-fg);
       cursor: pointer;
       padding: 0;
+      transition: background .12s ease;
     }
 
     #bar button:hover:not(:disabled) {
@@ -108,6 +259,7 @@
     #bar button.active {
       background: var(--btn-active);
     }
+
     #btn-debug.has-dot {
       position: relative;
     }
@@ -119,10 +271,11 @@
       width: 6px;
       height: 6px;
       border-radius: 50%;
-      background: #c5493f;
+      background: var(--err);
     }
+
     #btn-error:not(:disabled) {
-      color: #c5493f;
+      color: var(--err);
     }
 
     #bar button svg {
@@ -130,24 +283,26 @@
       height: 16px;
     }
 
+    /* 地址栏：Chrome 经典大圆角胶囊 Omnibox */
     #addr {
-      /* 不占满整行：给窗口拖拽留空白区（#drag-spacer 吃掉剩余宽度）。 */
-      flex: 0 1 640px;
-      min-width: 0;
-      height: 26px;
+      flex: 1 1 auto;
+      min-width: 140px;
+      height: 28px;
       box-sizing: border-box;
       border: 1px solid var(--bar-border);
-      border-radius: 6px;
+      border-radius: 9999px;
       background: var(--input-bg);
       color: var(--input-fg);
-      font-size: 12px;
-      padding: 0 8px;
+      font-size: 12.5px;
+      padding: 0 14px;
       outline: none;
       margin: 0 4px;
+      transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
     }
 
     #addr:focus {
-      border-color: var(--bar-fg);
+      border-color: var(--accent);
+      box-shadow: 0 0 0 1px var(--accent);
     }
 
     #addr::placeholder {
@@ -155,148 +310,10 @@
       color: var(--input-placeholder);
     }
 
-    /* 地址栏右侧的留白拖拽区（继承 #bar 的 drag 区域属性，拖这里移动窗口）。 */
-    #drag-spacer {
-      flex: 1;
-      min-width: 48px;
-      align-self: stretch;
-    }
-
-    /* ---------- 页签条（工具条下方 32px，与主进程 POPUP_TABSTRIP_H 对齐） ----------
-       常驻显示（含单页签）：chrome 总高恒定，无 1↔N 切换的布局跳动。
-       数据来自主进程 web:event 的 tabs/activeTabId，无需额外 IPC。 */
-    #tabs {
-      box-sizing: border-box;
-      height: 32px;
-      display: flex;
-      align-items: center;
-      gap: 2px;
-      padding: 0 6px;
-      background: var(--bar-bg);
-      border-bottom: 1px solid var(--bar-border);
-      user-select: none;
-      -webkit-app-region: drag;
-      overflow: hidden;
-    }
-
-    #tabs .tab {
-      -webkit-app-region: no-drag;
-      box-sizing: border-box;
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      height: 24px;
-      max-width: 180px;
-      min-width: 0;
-      padding: 0 4px 0 8px;
-      border: none;
-      border-radius: 6px;
-      background: transparent;
-      color: var(--bar-fg);
-      font-size: 11.5px;
-      font-family: inherit;
-      cursor: pointer;
-      flex: 0 1 auto;
-    }
-
-    #tabs .tab:hover {
-      background: var(--btn-hover);
-    }
-
-    /* 活动页签：与 dock 面板 rail 同语义（accent 淡底 + accent 文字）。 */
-    #tabs .tab.active {
-      background: var(--btn-active);
-      color: var(--accent);
-    }
-
-    #tabs .tab.frozen {
-      opacity: .6;
-    }
-
-    #tabs .tab .label {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    #tabs .tab .icon {
-      flex: none;
-      width: 12px;
-      height: 12px;
-    }
-
-    #tabs .tab .icon.owner {
-      color: var(--accent);
-    }
-
-    #tabs .tab .close {
-      flex: none;
-      width: 16px;
-      height: 16px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border: none;
-      border-radius: 4px;
-      padding: 0;
-      background: transparent;
-      color: inherit;
-      opacity: .55;
-      cursor: pointer;
-    }
-
-    #tabs .tab .close:hover {
-      background: var(--btn-hover);
-      opacity: 1;
-      color: var(--err);
-    }
-
-    #tabs .tab .close svg {
-      width: 11px;
-      height: 11px;
-    }
-
-    #tabs .newtab {
-      -webkit-app-region: no-drag;
-      flex: none;
-      width: 24px;
-      height: 24px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      border: none;
-      border-radius: 6px;
-      background: transparent;
-      color: var(--bar-fg);
-      cursor: pointer;
-      padding: 0;
-    }
-
-    #tabs .newtab:hover:not(:disabled) {
-      background: var(--btn-hover);
-    }
-
-    #tabs .newtab:disabled {
-      opacity: .35;
-      cursor: default;
-    }
-
-    #tabs .newtab svg {
-      width: 14px;
-      height: 14px;
-    }
-
-    #tabs .tabs-spacer {
-      flex: 1;
-      min-width: 0;
-      align-self: stretch;
-    }
-
-    /* 轻提示（锚定触发按钮下方，2.4s 自动消失）：如「调试面板已在主窗打开」。
-       top = 工具条 36 + 页签条 32 + 6 偏移。 */
+    /* 轻提示（锚定在触发按钮下方）：如「调试面板已在主窗打开」 */
     #hint {
       position: fixed;
-      top: 74px;
+      top: 80px;
       left: 50%;
       transform: translateX(-50%) translateY(-4px);
       background: var(--input-bg);
@@ -321,6 +338,9 @@
 </head>
 
 <body>
+  <!-- 页签条（最顶部第一行，Chrome 经典顶栏；36px；内容由 main.ts 依 tabs/activeTabId 渲染） -->
+  <div id="tabs" role="tablist"></div>
+  <!-- 导航与工具条（页签条下方，38px；包含前进/后退/刷新、胶囊地址栏与功能钮） -->
   <div id="bar">
     <button id="btn-back" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
@@ -346,7 +366,6 @@
       </svg>
     </button>
     <input id="addr" type="text" spellcheck="false" autocomplete="off" />
-    <div id="drag-spacer" aria-hidden="true"></div>
     <button id="btn-annotate" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
@@ -385,7 +404,7 @@
         <path d="M12 17h.01" />
       </svg>
     </button>
-        <button id="btn-pin" type="button">
+    <button id="btn-pin" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
         <path d="M12 17v5" />
@@ -402,8 +421,6 @@
     </button>
   </div>
   <div id="hint" role="status"></div>
-  <!-- 页签条（工具条下方，32px；内容由 main.ts 依 tabs/activeTabId 渲染） -->
-  <div id="tabs" role="tablist"></div>
   <script type="module" src="/src/popup/main.ts"></script>
 </body>
 
