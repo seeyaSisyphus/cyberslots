@@ -341,8 +341,8 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     expect(localStorage.getItem('cyberslots:folder-browser:view')).toBe('grid');
 
-    // 网格展示
-    expect(document.body.querySelector('.grid.grid-cols-3')).not.toBeNull();
+    // 网格展示（优化后的 2 列自适应大卡片）
+    expect(document.body.querySelector('.grid.grid-cols-2')).not.toBeNull();
 
     // 打开排序菜单
     const sortBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
@@ -364,5 +364,42 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     });
 
     expect(localStorage.getItem('cyberslots:folder-browser:sort')).toBe('name-desc');
+  });
+
+  it('排序菜单为绝对定位 Popover，支持遮罩点击收起，且弹窗容器保持稳定高抽屉（h-[88vh]）', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<FolderBrowser open={true} onClose={vi.fn()} onPick={vi.fn()} />);
+    });
+
+    // 弹窗卡片固定高度 88vh，防止内容少时塌缩露出底层一级弹窗 header
+    const card = document.body.querySelector('.rounded-t-\\[20px\\]') as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card.className).toContain('h-[88vh]');
+    expect(card.style.height).toBe('88vh');
+
+    // 打开排序方式
+    const sortBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.getAttribute('title') === '排序方式',
+    );
+    await act(async () => {
+      sortBtn?.click();
+    });
+
+    // 排序菜单为 absolute 浮层
+    const popover = document.body.querySelector('.absolute.right-0.top-full') as HTMLElement;
+    expect(popover).not.toBeNull();
+    expect(popover.textContent).toContain('排序方式');
+
+    // 点击透明遮罩关闭 Popover
+    const mask = document.body.querySelector('.fixed.inset-0.z-30') as HTMLElement;
+    expect(mask).not.toBeNull();
+    await act(async () => {
+      mask.click();
+    });
+
+    expect(document.body.querySelector('.absolute.right-0.top-full')).toBeNull();
   });
 });

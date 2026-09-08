@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowUp, ArrowUpDown, Check, ChevronRight, ChevronUp, Folder, LayoutGrid, List, Monitor, X } from 'lucide-react';
+import { ArrowUp, ArrowUpDown, Check, ChevronRight, ChevronUp, Folder, HardDrive, LayoutGrid, List, Monitor, X } from 'lucide-react';
 
 import type { RemoteFsListing } from '../rpc/protocol';
 import { client } from '../store/remoteStore';
@@ -195,70 +195,147 @@ export function FolderBrowser({
   if (!mounted) return null;
   return (
     <div
-      className={`fixed inset-0 z-50 flex items-end justify-center bg-black/40 ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
+      className={`fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
       style={leaving ? { pointerEvents: 'none' } : undefined}
       onClick={onClose}
     >
       <div
-        className={`flex max-h-[82vh] w-full max-w-md flex-col rounded-t-[20px] ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        className={`relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-[20px] shadow-2xl border-t border-white/10 ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
         style={{
           background: 'var(--bg)',
           marginBottom: kbInset || undefined,
-          maxHeight: kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
+          height: kbInset ? `calc(88vh - ${kbInset}px)` : '88vh',
+          maxHeight: kbInset ? `calc(88vh - ${kbInset}px)` : '88vh',
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-4 pb-2 pt-3">
-          <span className="text-[13px] font-medium">选择电脑上的文件夹</span>
-          <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label="关闭">
-            ✕
+        {/* 顶部 Header：字重与操作对称平衡 */}
+        <div className="flex items-center justify-between px-4 pb-2.5 pt-3.5">
+          <div className="flex items-center gap-2">
+            <span className="text-[14px] font-semibold text-ink">选择电脑上的文件夹</span>
+            {listing && !atRoots && (
+              <span className="rounded-md bg-bg-panel px-1.5 py-0.5 text-[10.5px] font-mono text-ink-faint">
+                {sortedDirs.length} 个子目录
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex size-7 items-center justify-center rounded-full bg-bg-panel text-ink-soft transition active:scale-90 active:bg-bg-hover hover:text-ink"
+            aria-label="关闭"
+          >
+            <X size={14} />
           </button>
         </div>
 
         {/* 导航条：根层（此电脑）/ 上级 / 当前路径 */}
-        <div className="flex items-center gap-2 px-4 pb-2">
+        <div className="flex items-center gap-1.5 px-4 pb-2.5">
           <button
             type="button"
             disabled={loading || atRoots}
             onClick={() => load()}
             title="此电脑（盘符列表）"
-            className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-bg-panel text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-40"
+            className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-35"
           >
-            <Monitor size={15} />
+            <Monitor size={14} />
           </button>
           <button
             type="button"
             disabled={loading || !listing?.parent}
             onClick={() => listing?.parent && load(listing.parent)}
             title="上级"
-            className="flex size-8 shrink-0 items-center justify-center rounded-xl bg-bg-panel text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-40"
+            className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 active:bg-bg-hover hover:text-ink disabled:opacity-35"
           >
-            <ArrowUp size={15} />
+            <ArrowUp size={14} />
           </button>
           <div
-            className="flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-xl bg-bg-panel px-3 py-1.5 font-mono text-[11.5px]"
+            className="flex h-8 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-xl border border-line/40 bg-bg-panel/60 px-3 font-mono text-[11.5px]"
             style={{ color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
             title={listing?.path}
           >
-            <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
+            <div className="flex min-w-0 items-center gap-1.5 truncate">
+              {atRoots ? (
+                <HardDrive size={13} className="shrink-0 text-accent" />
+              ) : (
+                <Folder size={13} className="shrink-0 text-accent fill-accent/20" />
+              )}
+              <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
+            </div>
             {loading && <BrandSpinner size={12} />}
           </div>
-          {/* 排序触发按钮 */}
-          <button
-            type="button"
-            onClick={() => {
-              haptics.selection();
-              setSortOpen((v) => !v);
-            }}
-            title="排序方式"
-            className={`flex size-8 shrink-0 items-center justify-center rounded-xl border transition active:scale-95 ${
-              sortOpen
-                ? 'border-accent/40 bg-accent/10 text-accent font-medium'
-                : 'border-line bg-bg-panel text-ink-soft hover:text-ink'
-            }`}
-          >
-            <ArrowUpDown size={14} />
-          </button>
+          {/* 排序触发按钮与下拉浮层 */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                haptics.selection();
+                setSortOpen((v) => !v);
+              }}
+              title="排序方式"
+              className={`flex size-8 shrink-0 items-center justify-center rounded-xl border transition active:scale-95 ${
+                sortOpen
+                  ? 'border-accent/40 bg-accent/10 text-accent font-medium'
+                  : 'border-line/40 bg-bg-panel/80 text-ink-soft hover:text-ink'
+              }`}
+            >
+              <ArrowUpDown size={14} />
+            </button>
+
+            {/* 排序浮动菜单（绝对定位 Popover，悬浮于列表上方，零文档流挤占，不改变弹窗高度与列表位置） */}
+            {sortOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSortOpen(false);
+                  }}
+                />
+                <div
+                  className="absolute right-0 top-full mt-2 z-40 w-48 overflow-hidden rounded-2xl border border-line p-1 shadow-2xl pop-in"
+                  style={{
+                    background: 'color-mix(in srgb, var(--bg-panel) 94%, transparent)',
+                    backdropFilter: 'blur(20px)',
+                  }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="px-3 py-1.5 text-[10px] font-semibold tracking-wider text-ink-faint uppercase">
+                    排序方式
+                  </div>
+                  <div className="space-y-0.5">
+                    {SORT_OPTIONS.map((opt) => {
+                      const active = sortMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            haptics.selection();
+                            setSortMode(opt.id);
+                            try {
+                              localStorage.setItem(STORAGE_SORT_KEY, opt.id);
+                            } catch {
+                              /* ignore */
+                            }
+                            setSortOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left text-[12px] transition active:scale-[0.98] ${
+                            active
+                              ? 'bg-accent/10 font-medium text-accent'
+                              : 'text-ink active:bg-bg-hover'
+                          }`}
+                        >
+                          <span>{opt.label}</span>
+                          {active && <Check size={13} className="shrink-0 text-accent" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
           {/* 视图切换按钮（大图标 / 详细信息） */}
           <button
             type="button"
@@ -273,47 +350,12 @@ export function FolderBrowser({
               }
             }}
             title={viewMode === 'grid' ? '详细信息' : '大图标'}
-            className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line bg-bg-panel text-ink-soft transition active:scale-95 hover:text-ink"
+            className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-line/40 bg-bg-panel/80 text-ink-soft transition active:scale-95 hover:text-ink"
           >
             {viewMode === 'grid' ? <List size={14} /> : <LayoutGrid size={14} />}
           </button>
         </div>
 
-        {/* 排序浮动菜单 */}
-        {sortOpen && (
-          <div className="mx-4 mb-2 overflow-hidden rounded-2xl border border-line bg-bg-panel p-1 shadow-xl animate-in fade-in zoom-in-95 duration-150">
-            <div className="px-3 py-1 text-[10px] font-semibold tracking-wider text-ink-faint uppercase">
-              排序方式
-            </div>
-            {SORT_OPTIONS.map((opt) => {
-              const active = sortMode === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => {
-                    haptics.selection();
-                    setSortMode(opt.id);
-                    try {
-                      localStorage.setItem(STORAGE_SORT_KEY, opt.id);
-                    } catch {
-                      /* ignore */
-                    }
-                    setSortOpen(false);
-                  }}
-                  className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
-                    active
-                      ? 'bg-accent/10 font-medium text-accent'
-                      : 'text-ink active:bg-bg-hover'
-                  }`}
-                >
-                  <span>{opt.label}</span>
-                  {active && <Check size={13} className="shrink-0 text-accent" />}
-                </button>
-              );
-            })}
-          </div>
-        )}
 
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-1">
           {loading && listing == null && (
@@ -347,16 +389,16 @@ export function FolderBrowser({
                 }`}
               >
                 {viewMode === 'grid' ? (
-                  <div className="grid grid-cols-3 gap-2 p-1">
+                  <div className="grid grid-cols-2 gap-2.5 p-1">
                     {sortedDirs.map((d) => {
                       const isSelected = cart.has(d.path);
                       return (
                         <div
                           key={d.path}
-                          className={`group relative flex flex-col items-center justify-between rounded-2xl border p-2 text-center transition ${
+                          className={`group relative flex min-h-[58px] items-center rounded-2xl border p-2.5 transition ${
                             multi && isSelected
                               ? 'border-accent/40 bg-accent/10 shadow-sm'
-                              : 'border-transparent bg-bg-panel/40 active:bg-bg-panel/90'
+                              : 'border-line/40 bg-bg-panel/40 hover:bg-bg-panel/80 active:bg-bg-panel active:scale-[0.98]'
                           }`}
                         >
                           {multi && (
@@ -364,13 +406,13 @@ export function FolderBrowser({
                               type="button"
                               onClick={(e) => toggleSelect(d, e)}
                               aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                              className="absolute left-1 top-1 z-10 flex size-6 items-center justify-center rounded-md transition-transform active:scale-90"
+                              className="absolute right-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-full transition active:scale-90"
                             >
                               <span
-                                className={`flex size-[16px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                className={`flex size-[17px] shrink-0 items-center justify-center rounded-full border transition-all ${
                                   isSelected
                                     ? 'border-accent bg-accent text-bg shadow-sm'
-                                    : 'border-line/90 bg-bg/80 opacity-60'
+                                    : 'border-line/80 bg-bg/90'
                                 }`}
                               >
                                 {isSelected && <Check size={10} strokeWidth={3} />}
@@ -381,24 +423,18 @@ export function FolderBrowser({
                             type="button"
                             disabled={loading}
                             onClick={() => load(d.path)}
-                            className="flex w-full flex-col items-center gap-1 pt-1 text-center transition active:scale-[0.98]"
+                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                           >
-                            <Folder
-                              size={34}
-                              strokeWidth={1.5}
-                              className={`transition-colors ${
-                                multi && isSelected ? 'text-accent' : 'text-accent/80'
-                              }`}
-                            />
-                            <div className="w-full">
-                              <div className="line-clamp-2 break-all text-[11.5px] font-medium leading-tight text-ink">
+                            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent transition-transform group-hover:scale-105">
+                              <Folder size={20} className="fill-accent/25" strokeWidth={1.8} />
+                            </div>
+                            <div className="min-w-0 flex-1 pr-1">
+                              <div className="truncate text-[12.5px] font-medium leading-snug text-ink" title={d.name}>
                                 {d.name}
                               </div>
-                              {d.mtime && (
-                                <div className="mt-0.5 font-mono text-[9.5px] text-ink-faint">
-                                  {formatMtime(d.mtime).split(' ')[0]}
-                                </div>
-                              )}
+                              <div className="mt-0.5 truncate font-mono text-[10px] text-ink-faint">
+                                {d.mtime ? formatMtime(d.mtime).split(' ')[0] : '文件夹'}
+                              </div>
                             </div>
                           </button>
                         </div>
@@ -406,14 +442,16 @@ export function FolderBrowser({
                     })}
                   </div>
                 ) : (
-                  <div className="space-y-1">
+                  <div className="space-y-1.5">
                     {sortedDirs.map((d) => {
                       const isSelected = cart.has(d.path);
                       return (
                         <div
                           key={d.path}
-                          className={`group flex items-center rounded-xl transition ${
-                            multi && isSelected ? 'bg-accent/10' : 'hover:bg-bg-panel/60 active:bg-bg-panel/90'
+                          className={`group flex items-center rounded-2xl border transition ${
+                            multi && isSelected
+                              ? 'border-accent/40 bg-accent/10 shadow-sm'
+                              : 'border-transparent hover:bg-bg-panel/50 active:bg-bg-panel/80'
                           }`}
                         >
                           {multi && (
@@ -421,13 +459,13 @@ export function FolderBrowser({
                               type="button"
                               onClick={(e) => toggleSelect(d, e)}
                               aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-transform active:scale-90"
+                              className="flex h-12 w-10 shrink-0 items-center justify-center pl-2"
                             >
                               <span
                                 className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
                                   isSelected
                                     ? 'border-accent bg-accent text-bg shadow-sm'
-                                    : 'border-line/90 bg-bg-panel/40 group-hover:border-ink-soft/60'
+                                    : 'border-line/90 bg-bg-panel/40'
                                 }`}
                               >
                                 {isSelected && <Check size={11} strokeWidth={3} />}
@@ -438,25 +476,22 @@ export function FolderBrowser({
                             type="button"
                             disabled={loading}
                             onClick={() => load(d.path)}
-                            className={`flex min-h-[44px] min-w-0 flex-1 items-center gap-2.5 py-2 pr-3 text-left transition active:scale-[0.99] ${
-                              multi ? '' : 'pl-3'
+                            className={`flex min-h-[52px] min-w-0 flex-1 items-center gap-3 py-2 pr-3 text-left transition active:scale-[0.99] ${
+                              multi ? 'pl-1' : 'pl-3'
                             }`}
                           >
-                            <Folder
-                              size={16}
-                              className={`shrink-0 transition-colors ${
-                                multi && isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
-                              }`}
-                            />
-                            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
-                              {d.name}
-                            </span>
-                            {d.mtime && (
-                              <span className="mr-1 shrink-0 font-mono text-[10.5px] text-ink-faint">
-                                {formatMtime(d.mtime)}
-                              </span>
-                            )}
-                            <ChevronRight size={14} className="shrink-0 text-ink-faint/40 group-hover:text-ink-soft" />
+                            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent transition-transform group-hover:scale-105">
+                              <Folder size={18} className="fill-accent/25" strokeWidth={1.8} />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-[13.5px] font-medium text-ink">
+                                {d.name}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1 font-mono text-[10.5px] text-ink-faint">
+                                {d.mtime ? formatMtime(d.mtime) : '文件夹'}
+                              </div>
+                            </div>
+                            <ChevronRight size={15} className="shrink-0 text-ink-faint/50 transition-transform group-hover:translate-x-0.5 group-hover:text-ink-soft" />
                           </button>
                         </div>
                       );
@@ -513,13 +548,13 @@ export function FolderBrowser({
           </div>
         )}
 
-        {/* 底部操作条 */}
-        <div className="flex items-center gap-2 px-4 pb-5 pt-3">
+        {/* 底部一体化 Action Dock */}
+        <div className="flex items-center gap-3 border-t border-line/40 bg-bg/85 px-4 pb-5 pt-3 backdrop-blur-md">
           {multi && cart.size > 0 ? (
             <>
               <button
                 onClick={() => setCartOpen((v) => !v)}
-                className="flex min-w-0 flex-1 items-center gap-1.5 truncate rounded-xl bg-bg-panel px-3 py-2 text-[12px] font-medium text-ink transition active:scale-95"
+                className="flex min-w-0 flex-1 items-center gap-2 truncate rounded-xl bg-bg-panel px-3 py-2 text-[12px] font-medium text-ink transition active:scale-95"
               >
                 <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-accent text-[10px] font-bold text-bg">
                   {cart.size}
@@ -535,25 +570,33 @@ export function FolderBrowser({
               <button
                 type="button"
                 onClick={handleConfirm}
-                className="shrink-0 rounded-xl bg-accent px-4 py-2 text-[12.5px] font-medium text-white shadow-sm transition active:scale-95"
+                className="shrink-0 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98]"
               >
                 确认选择 ({cart.size})
               </button>
             </>
           ) : (
             <>
-              <div
-                className="min-w-0 flex-1 truncate text-[11px] text-ink-faint"
-                title={listing?.path}
-              >
-                {canPick ? `当前: ${listing!.path}` : '点击文件夹进入'}
+              <div className="flex min-w-0 flex-1 items-center gap-2 truncate">
+                <div className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
+                  {atRoots ? (
+                    <HardDrive size={13} />
+                  ) : (
+                    <Folder size={13} className="fill-accent/20" />
+                  )}
+                </div>
+                <span
+                  className="truncate font-mono text-[11px] text-ink-soft"
+                  title={listing?.path}
+                >
+                  {canPick ? listing!.path : '点击进入文件夹后选择'}
+                </span>
               </div>
               <button
                 type="button"
                 disabled={!canPick}
                 onClick={handleConfirm}
-                className="shrink-0 rounded-xl bg-accent px-4 py-2 text-[12.5px] font-medium text-white transition active:scale-95"
-                style={{ opacity: canPick ? 1 : 0.4 }}
+                className="shrink-0 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
               >
                 选择此文件夹
               </button>
