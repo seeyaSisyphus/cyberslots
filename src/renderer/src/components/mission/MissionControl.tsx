@@ -136,9 +136,9 @@ export default function MissionControl(): JSX.Element {
     [sessions],
   );
 
-  // 宿主对话已归档的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
-  const archivedIds = useMemo(() => new Set(sessions.filter((s) => s.archived).map((s) => s.id)), [sessions]);
-
+  // 宿主对话已归档或已删除的赛马一并收纳（不进泳道/待办），还原宿主后自动回来。
+  const liveSessionIds = useMemo(() => new Set(sessions.filter((s) => !s.archived).map((s) => s.id)), [sessions]);
+  const isHostHidden = (g: RaceGroup): boolean => !!g.parentSessionId && !liveSessionIds.has(g.parentSessionId);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return visible;
@@ -189,17 +189,17 @@ export default function MissionControl(): JSX.Element {
   const decisionRaces = useMemo(
     () =>
       Object.values(races)
-        .filter((g) => raceAwaitingDecision(g) && !raceHostArchived(g, archivedIds))
+        .filter((g) => raceAwaitingDecision(g) && !isHostHidden(g))
         .sort((a, b) => b.updatedAt - a.updatedAt),
-    [races, archivedIds],
+    [races, liveSessionIds],
   );
   /** 进行中的赛马（非终态）→ 泳道条。 */
   const liveRaces = useMemo(
     () =>
       Object.values(races)
-        .filter((g) => g.stage !== 'done' && g.stage !== 'config' && !raceHostArchived(g, archivedIds))
+        .filter((g) => g.stage !== 'done' && g.stage !== 'config' && !isHostHidden(g))
         .sort((a, b) => b.updatedAt - a.updatedAt),
-    [races, archivedIds],
+    [races, liveSessionIds],
   );
 
   // ---------------------------------------------------------- 键盘流

@@ -175,6 +175,8 @@ export const IPC = {
   cronSave: 'cron:save',
   cronDelete: 'cron:delete',
   cronRunNow: 'cron:run-now',
+  /** 定时任务列表变更推送（任务触发消耗/自动停用删除、远程编辑等主进程侧变更）→ 携带全量列表。 */
+  cronChanged: 'cron:changed',
   enginesStatus: 'engines:status',
   compatAuditGet: 'compat:audit-get',
   dialogPickFolder: 'dialog:pick-folder',
@@ -1209,6 +1211,8 @@ export interface CyberSlotsApi {
   cronSave(task: CronTask): Promise<CronTask[]>;
   cronDelete(id: string): Promise<CronTask[]>;
   cronRunNow(id: string): Promise<void>;
+  /** 定时任务列表变更推送（主进程侧触发消耗/自动停用删除、远程编辑等）→ 携带全量列表，返回取消订阅函数。 */
+  onCronChanged(listener: (tasks: CronTask[]) => void): () => void;
   dialogPickFolder(): Promise<string | null>;
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
