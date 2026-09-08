@@ -334,13 +334,23 @@ export default function HomePage(): JSX.Element {
   const [projects, setProjects] = useState<RemoteProjectEntry[]>(() => createCache.projects ?? []);
   const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>(() => createCache.workspaces ?? []);
   const [engineId, setEngineId] = useState<string>('');
-  const [creating, setCreating] = useState(false);
+  const [creatingTarget, setCreatingTarget] = useState<{
+    kind: 'chat' | 'project' | 'workspace';
+    id?: string;
+    name?: string;
+  } | null>(null);
+  const creating = creatingTarget !== null;
   const [showBrowser, setShowBrowser] = useState(false);
   const [showWsCreate, setShowWsCreate] = useState(false);
   /** workspace.list 请求代际：创建成功后 +1，使创建前发出的旧列表响应作废。 */
   const workspaceListSeqRef = useRef(0);
   /** 4030 未信任目录：记录 engine/cwd 与原参数，确认后 trust.confirm 再重试。 */
-  const [trustAsk, setTrustAsk] = useState<{ engine: string; cwd: string; opts: { cwd?: string; workspaceId?: string; worktree?: boolean } } | null>(null);
+  const [trustAsk, setTrustAsk] = useState<{
+    engine: string;
+    cwd: string;
+    opts: { cwd?: string; workspaceId?: string; worktree?: boolean };
+    targetLabel?: string;
+  } | null>(null);
   // 常驻隔离 worktree 开关：偏好记录在 localStorage，创建时一步直达。
   const WORKTREE_STORAGE_KEY = 'cyberslots:mobile-worktree';
   const [worktreeOn, setWorktreeOn] = useState<boolean>(() => {
@@ -566,7 +576,10 @@ export default function HomePage(): JSX.Element {
     targetLabel?: string,
   ): Promise<void> => {
     if (!engineId || creating) return;
-    setCreating(true);
+    const kind: 'chat' | 'project' | 'workspace' = opts.workspaceId ? 'workspace' : opts.cwd ? 'project' : 'chat';
+    const id = opts.workspaceId || opts.cwd;
+    const name = targetLabel || (opts.cwd ? opts.cwd.split(/[\\/]/).filter(Boolean).pop() : undefined);
+    setCreatingTarget({ kind, id, name });
     try {
       const r = await client.call<SessionCreateResult>('session.create', { engineId, ...opts }, 60_000);
       // 新桌面直接回传 SessionSummary：先插入本地列表再跳转，SessionPage 首帧即可
@@ -587,9 +600,8 @@ export default function HomePage(): JSX.Element {
         const data = err.data;
         if (err.code === 4030 && data && typeof data === 'object' && 'cwd' in data && typeof data.cwd === 'string') {
           const engine = 'engine' in data && typeof data.engine === 'string' ? data.engine : engineId;
-          setTrustAsk({ engine, cwd: data.cwd, opts });
-        } else if (err.code === 4030) showToast('目录未受信任：请先在桌面端打开一次该项目');
-        else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
+          setTrustAsk({ engine, cwd: data.cwd, opts, targetLabel: name });
+        } else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
         else if (opts.worktree && (err.message.includes('NOT_GIT') || err.message.includes('not a git repository'))) {
           setNonGitConfirm({
             cwd: opts.cwd,
@@ -605,7 +617,7 @@ export default function HomePage(): JSX.Element {
         showToast('新建失败（连接可能已断开）');
       }
     } finally {
-      setCreating(false);
+      setCreatingTarget(null);
     }
   };
 
@@ -625,16 +637,15 @@ export default function HomePage(): JSX.Element {
   /** trustAsk 确认：写信任记录（trust.confirm）→ 原参数重试创建。 */
   const confirmTrustCreate = async (): Promise<void> => {
     if (!trustAsk) return;
-    setCreating(true);
+    setCreatingTarget({ kind: 'project', id: trustAsk.cwd, name: trustAsk.targetLabel });
     try {
       await client.call('trust.confirm', { engine: trustAsk.engine, cwd: trustAsk.cwd }, 30_000);
-      const { opts } = trustAsk;
+      const { opts, targetLabel } = trustAsk;
       setTrustAsk(null);
-      await createSession(opts);
+      await createSession(opts, targetLabel);
     } catch {
       showToast('信任确认失败，请重试');
-    } finally {
-      setCreating(false);
+      setCreatingTarget(null);
     }
   };
 
@@ -1143,9 +1154,15 @@ export default function HomePage(): JSX.Element {
               disabled={!engineId || creating}
               onClick={() => void createSession({})}
               className="flex h-full flex-col items-center gap-1.5 rounded-2xl px-2 py-4 shadow-sm transition active:scale-[0.98]"
-              style={{ border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg-input)', opacity: !engineId ? 0.5 : 1 }}
+              style={{
+                border: creatingTarget?.kind === 'chat'
+                  ? '1px solid var(--accent)'
+                  : '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+                background: 'var(--bg-input)',
+                opacity: !engineId ? 0.5 : (creating && creatingTarget?.kind !== 'chat' ? 0.6 : 1),
+              }}
             >
-              {creating ? (
+              {creatingTarget?.kind === 'chat' ? (
                 <BrandSpinner size={20} color="var(--accent)" />
               ) : (
                 <svg width={20} height={20} viewBox="0 0 24 24" fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
@@ -1154,7 +1171,7 @@ export default function HomePage(): JSX.Element {
               )}
               <span className="text-[13px] font-medium">Chat</span>
               <span className="text-center text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-                {creating ? '正在创建…' : '不绑定目录的普通聊天'}
+                {creatingTarget?.kind === 'chat' ? '正在创建…' : '不绑定目录的普通聊天'}
               </span>
             </button>
             <button
@@ -1197,17 +1214,27 @@ export default function HomePage(): JSX.Element {
               </div>
             ) : (
               <div className="grid grid-cols-3 gap-1.5">
-                {projects.map((p) => (
-                  <button
-                    key={p.cwd}
-                    disabled={!engineId || creating}
-                    onClick={() => void createSession({ cwd: p.cwd, worktree: worktreeOn }, p.name)}
-                    title={p.cwd}
-                    className="truncate rounded-xl border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition active:scale-[0.98]"
-                  >
-                    {p.name}
-                  </button>
-                ))}
+                {projects.map((p) => {
+                  const isThisCreating = creatingTarget?.kind === 'project' && creatingTarget.id === p.cwd;
+                  return (
+                    <button
+                      key={p.cwd}
+                      disabled={!engineId || creating}
+                      onClick={() => void createSession({ cwd: p.cwd, worktree: worktreeOn }, p.name)}
+                      title={p.cwd}
+                      className="inline-flex items-center justify-center gap-1.5 truncate rounded-xl border px-3 py-1.5 text-[12px] font-medium transition active:scale-[0.98]"
+                      style={{
+                        borderColor: isThisCreating ? 'var(--accent)' : 'var(--line)',
+                        background: isThisCreating ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-input))' : 'var(--bg-input)',
+                        color: isThisCreating ? 'var(--accent)' : 'var(--ink)',
+                        opacity: !engineId ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
+                      }}
+                    >
+                      {isThisCreating && <BrandSpinner size={12} color="var(--accent)" />}
+                      <span className="truncate">{p.name}</span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1223,22 +1250,32 @@ export default function HomePage(): JSX.Element {
               </div>
             ) : (
               <div className="space-y-1.5">
-                {workspaces.map((w) => (
-                  <button
-                    key={w.id}
-                    disabled={!engineId || creating}
-                    onClick={() => void createSession({ cwd: '', workspaceId: w.id, worktree: worktreeOn }, w.name)}
-                    className="flex w-full items-center gap-2.5 rounded-xl border border-line bg-bg-input px-3 py-2 text-left transition active:scale-[0.98]"
-                  >
-                    <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
-                      <Ic name="folder" size={14} />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium">{w.name}</span>
-                    <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                      {w.folderCount} 目录
-                    </span>
-                  </button>
-                ))}
+                {workspaces.map((w) => {
+                  const isThisCreating = creatingTarget?.kind === 'workspace' && creatingTarget.id === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      disabled={!engineId || creating}
+                      onClick={() => void createSession({ cwd: '', workspaceId: w.id, worktree: worktreeOn }, w.name)}
+                      className="flex w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition active:scale-[0.98]"
+                      style={{
+                        borderColor: isThisCreating ? 'var(--accent)' : 'var(--line)',
+                        background: isThisCreating ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-input))' : 'var(--bg-input)',
+                        opacity: !engineId ? 0.5 : (creating && !isThisCreating ? 0.5 : 1),
+                      }}
+                    >
+                      <span className="shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+                        {isThisCreating ? <BrandSpinner size={14} color="var(--accent)" /> : <Ic name="folder" size={14} />}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: isThisCreating ? 'var(--accent)' : 'var(--ink)' }}>
+                        {w.name}
+                      </span>
+                      <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                        {isThisCreating ? '正在创建…' : `${w.folderCount} 目录`}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1270,8 +1307,11 @@ export default function HomePage(): JSX.Element {
             </div>
           )}
           {creating && (
-            <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-              <BrandSpinner size={13} /> {worktreeOn ? t('worktreePreparing') : '正在创建…'}
+            <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
+              <BrandSpinner size={13} />{' '}
+              {worktreeOn
+                ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
+                : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}
             </div>
           )}
         </div>

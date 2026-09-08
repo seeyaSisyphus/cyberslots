@@ -233,6 +233,38 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
     await act(async () => root.unmount());
   });
 
+  it('点击 Project 项目卡片创建在途期间：Chat 卡绝不展示 BrandSpinner，被点击的项目按钮展示 BrandSpinner', async () => {
+    const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
+    vi.spyOn(client, 'call').mockImplementation((method: string) => {
+      if (method === 'session.create') return pendingPromise as Promise<never>;
+      return Promise.resolve({});
+    });
+
+    const root = await openCreateSheet();
+    const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) as HTMLButtonElement | null;
+    const projectBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === PROJECT.name) as HTMLButtonElement | null;
+    expect(chatBtn).not.toBeNull();
+    expect(projectBtn).not.toBeNull();
+
+    // 点击项目开始创建
+    await click(projectBtn);
+
+    // Chat 按钮绝不展示 BrandSpinner，且保持普通聊天提示
+    const chatSpinner = chatBtn?.querySelector('svg[aria-label="loading"]');
+    expect(chatSpinner).toBeNull();
+    expect(chatBtn?.textContent).toContain('不绑定目录的普通聊天');
+
+    // 被点击的 project 按钮自身展示 BrandSpinner
+    const projectSpinner = projectBtn?.querySelector('svg[aria-label="loading"]');
+    expect(projectSpinner).not.toBeNull();
+    expect(host.textContent).toContain(`正在创建「${PROJECT.name}」…`);
+
+    await act(async () => {
+      resolveCreate?.({ sessionId: 'sess-proj-1', session: makeSession('sess-proj-1') });
+    });
+    await act(async () => root.unmount());
+  });
+
   it('会话卡：worktreeBranch 存在时显示 GitBranch 徽标（只读）', async () => {
     const wtSession = { ...makeSession('sess-wt-2'), title: '隔离会话', worktreeBranch: 'cs/0906-ab12' };
     useRemoteStore.setState({ sessions: [wtSession] });
