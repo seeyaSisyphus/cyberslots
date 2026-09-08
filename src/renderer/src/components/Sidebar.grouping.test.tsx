@@ -2,10 +2,12 @@
 // 需要 jsdom：Sidebar 的依赖链（chatStore → logger.ts 等）模块级访问 window。
 
 import { describe, expect, it } from 'vitest';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
 
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
-import { groupSessions, applyFilter } from './Sidebar';
+import { groupSessions, applyFilter, RowIndicator, WorkspaceFoldersTip } from './Sidebar';
 import { DEFAULT_FILTER } from '../store/chatStore';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -177,5 +179,153 @@ describe('applyFilter · 引擎启动态不归入「进行中」状态筛选', (
     const starting = meta('s', { status: 'starting' });
     const out = applyFilter([starting], DEFAULT_FILTER, {});
     expect(out.map((s) => s.id)).toEqual(['s']);
+  });
+});
+
+describe('RowIndicator · 引擎启动态不显示任何图标（防误判未读小黄点）', () => {
+  it('starting 单独出现时不渲染任何状态圆点或图标，仅渲染时间文本', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const startingMeta = meta('s-starting', { status: 'starting', updatedAt: Date.now() - 1000 });
+
+    await act(async () => {
+      root.render(<RowIndicator meta={startingMeta} raceHint={null} dispatching={false} />);
+    });
+
+    // 不存在任何圆点（bg-accent、bg-warn、bg-err 等）或 svg 图标
+    expect(host.querySelector('.bg-accent')).toBeNull();
+    expect(host.querySelector('.bg-warn')).toBeNull();
+    expect(host.querySelector('svg')).toBeNull();
+    // 只渲染时间文字（例如 刚刚 / now）
+    expect(host.textContent).toMatch(/刚刚|now/);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('starting 态下即使遗留 unread 标记，也绝对不渲染未读小黄点或任何图标', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const startingUnreadMeta = meta('s-starting-unread', { status: 'starting', unread: true, updatedAt: Date.now() - 2000 });
+
+    await act(async () => {
+      root.render(<RowIndicator meta={startingUnreadMeta} raceHint={null} dispatching={false} />);
+    });
+
+    expect(host.querySelector('.bg-accent')).toBeNull();
+    expect(host.querySelector('svg')).toBeNull();
+    expect(host.textContent).toMatch(/刚刚|now/);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('starting 态叠加 dispatching（真实发送在途）时按对话进行中渲染 BrandSpinner 动效', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const startingMeta = meta('s-dispatching', { status: 'starting', updatedAt: Date.now() });
+
+    await act(async () => {
+      root.render(<RowIndicator meta={startingMeta} raceHint={null} dispatching={true} />);
+    });
+
+    // 渲染品牌动效 SVG
+    expect(host.querySelector('svg')).not.toBeNull();
+    expect(host.querySelector('.bg-accent')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('idle 态且 unread: true 时正常渲染未读小黄点', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const idleUnreadMeta = meta('s-idle-unread', { status: 'idle', unread: true, updatedAt: Date.now() });
+
+    await act(async () => {
+      root.render(<RowIndicator meta={idleUnreadMeta} raceHint={null} dispatching={false} />);
+    });
+
+    // 正常显示未读小黄点
+    expect(host.querySelector('.bg-accent')).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+});
+
+describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
+  it('展示工作区名称、目录数量及各个目录的项目名和物理路径', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const sampleWs: WorkspaceInfo = {
+      id: 'ws-sample',
+      name: 'Alpha Workspace',
+      folders: ['C:\\projects\\frontend', 'D:\\repos\\backend'],
+      createdAt: 100,
+    };
+
+    await act(async () => {
+      root.render(<WorkspaceFoldersTip workspace={sampleWs} />);
+    });
+
+    expect(host.textContent).toContain('Alpha Workspace');
+    expect(host.textContent).toContain('2 个目录');
+    // 包含两个目录的叶子名称与完整路径
+    expect(host.textContent).toContain('frontend');
+    expect(host.textContent).toContain('C:\\projects\\frontend');
+    expect(host.textContent).toContain('backend');
+    expect(host.textContent).toContain('D:\\repos\\backend');
+    // 首个目录展示「默认」标签
+    expect(host.textContent).toMatch(/默认|Default/);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('当工作区无目录时展示空目录提示', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const emptyWs: WorkspaceInfo = {
+      id: 'ws-empty',
+      name: 'Empty Workspace',
+      folders: [],
+      createdAt: 100,
+    };
+
+    await act(async () => {
+      root.render(<WorkspaceFoldersTip workspace={emptyWs} />);
+    });
+
+    expect(host.textContent).toContain('Empty Workspace');
+    expect(host.textContent).toContain('0 个目录');
+    expect(host.textContent).toMatch(/暂无包含目录|No folders/);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
   });
 });
