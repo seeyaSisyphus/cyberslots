@@ -36,6 +36,9 @@ export interface MobileTranslations {
   worktreeUnavailable: string;
   worktreeCreateIn: string;
   worktreeCreateStart: string;
+  worktreeNotGitTitle: string;
+  worktreeNotGitDesc: string;
+  worktreeStartNormal: string;
   worktreePreparing: string;
   worktreeCreateFailed: string;
   worktreeMergeTitle: string;
