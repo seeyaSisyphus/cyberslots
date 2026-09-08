@@ -591,9 +591,10 @@ export interface WorktreeMergeFinalizeResult {
 }
 
 /** 轻量待合流汇总（worktree:pending-summary / worktree.pendingSummary）：
- *  sessionId → { ahead: 分叉点起未被基线包含的提交数, merging: 有进行中合并 }。
- *  侧栏/手机端「仅看待合流」筛选数据源；表中没有的会话视为无待合流。 */
-export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean }>;
+ *  sessionId → { ahead: 分叉点起未被基线包含的提交数, merging: 有进行中合并,
+ *  dirty: 任一检出存在未提交改动（AI 写了没提交同样要高亮） }。
+ *  侧栏/手机端分支图标高亮与「仅看待合流」筛选共用数据源；表中没有的会话视为无待合流。 */
+export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean; dirty: boolean }>;
 
 /** 程序化快速提交（worktree:quick-commit / worktree.quickCommit）逐条目结果。 */
 export interface WorktreeQuickCommitEntry {

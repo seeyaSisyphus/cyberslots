@@ -510,15 +510,15 @@ describe('轻量待合流探测（pendingSummary，筛选数据源）', () => {
     const { worktree: wt } = await worktreeService.create([repo], 'codex');
     const e = wt.entries[0]!;
 
-    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false });
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: false });
 
     commitIn(e.path, 'x.txt', 'task-1', 'task 1');
     commitIn(e.path, 'y.txt', 'task-2', 'task 2');
-    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 2, merging: false });
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 2, merging: false, dirty: false });
 
     // 外部合并（用户在自己的 git 工具里合过了）→ 不再算待合流
     git(repo, ['merge', '--ff-only', e.branch]);
-    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false });
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: false });
 
     await worktreeService.cleanup(wt);
   });
@@ -544,6 +544,29 @@ describe('轻量待合流探测（pendingSummary，筛选数据源）', () => {
     // 直接拆检出+删分支即可（临时仓库，不影响其它用例）。
     git(repo, ['worktree', 'remove', '--force', e.path]);
     git(repo, ['branch', '-D', e.branch]);
+  });
+
+  it('存在未提交改动（修改/新增未跟踪文件）→ dirty true；提交后回落 false', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+
+    // 干净检出
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: false });
+
+    // 修改既有文件（未提交）
+    writeFileSync(join(e.path, 'a.txt'), 'dirty content', 'utf8');
+    expect((await worktreeService.pendingSummary(wt)).dirty).toBe(true);
+
+    // 提交后变干净
+    commitIn(e.path, 'a.txt', 'clean commit', 'commit dirty');
+    expect((await worktreeService.pendingSummary(wt)).dirty).toBe(false);
+
+    // 新增未跟踪文件
+    writeFileSync(join(e.path, 'untracked.txt'), 'untracked content', 'utf8');
+    expect((await worktreeService.pendingSummary(wt)).dirty).toBe(true);
+
+    await worktreeService.cleanup(wt);
   });
 });
 

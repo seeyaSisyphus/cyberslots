@@ -718,13 +718,16 @@ class WorktreeService {
     }
   }
 
-  /** 轻量待合流探测（侧栏/手机端「仅看待合流」筛选数据源）：ahead = 分叉点起
-   *  尚未被基线包含的提交合计（merge-base --is-ancestor 先判外部已并入，口径同
-   *  precheck 的 alreadyMerged）；merging = 任一条目 MERGE_HEAD 在。只读快速通道
-   *  —— 不做脏文件扫描与冲突预演，单条目失败按 0/非合并态计，不拖垮整表。 */
-  async pendingSummary(wt: SessionWorktree): Promise<{ ahead: number; merging: boolean }> {
+  /** 轻量待合流探测（侧栏/手机端分支图标高亮与「仅看待合流」筛选数据源）：ahead =
+   *  分叉点起尚未被基线包含的提交合计（merge-base --is-ancestor 先判外部已并入，
+   *  口径同 precheck 的 alreadyMerged）；merging = 任一条目 MERGE_HEAD 在；dirty =
+   *  任一检出存在未提交改动（status --porcelain 非空——「AI 写了还没提交」的
+   *  高亮盲区）。只读快速通道——不做冲突预演，单条目失败按 0/非合并态/非脏计，
+   *  不拖垮整表。 */
+  async pendingSummary(wt: SessionWorktree): Promise<{ ahead: number; merging: boolean; dirty: boolean }> {
     let ahead = 0;
     let merging = false;
+    let dirty = false;
     for (const e of uniqueWorktreeEntries(wt)) {
       try {
         const absorbed = e.baseBranch ? await gitOk(e.repoRoot, ['merge-base', '--is-ancestor', e.branch, e.baseBranch]) : false;
@@ -733,8 +736,13 @@ class WorktreeService {
       try {
         if (await gitOk(e.path, ['rev-parse', '-q', '--verify', 'MERGE_HEAD'])) merging = true;
       } catch { /* 检出丢失按非合并态 */ }
+      if (!dirty) {
+        try {
+          dirty = existsSync(e.path) && porcelainFiles(await gitRead(e.path, ['status', '--porcelain'], 30000)).length > 0;
+        } catch { /* 探测失败按非脏计 */ }
+      }
     }
-    return { ahead, merging };
+    return { ahead, merging, dirty };
   }
 
   /** 程序化快速提交（面板/抽屉「立即提交」）：逐脏检出 git add -A → git commit -m。
