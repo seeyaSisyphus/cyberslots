@@ -10,13 +10,15 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bot, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
+  ArrowLeft, ArrowRight, Bookmark, Bot, Check, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
   PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
-
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useEscClose } from '../hooks/useEscClose';
 
 import type { SessionMeta } from '@shared/types';
 import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
@@ -129,6 +131,26 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const [chromeHistory, setChromeHistory] = useState<WebChromeHistoryEntry[]>([]);
   const [bookmarks, setBookmarks] = useState<WebBookmark[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
+  const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
+  useEscClose(menuOpen, () => setMenuOpen(false));
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const [showBookmarks, setShowBookmarks] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem('cs.webShowBookmarks');
+      return v === null ? true : v === '1';
+    } catch {
+      return true;
+    }
+  });
+  const toggleShowBookmarks = useCallback(() => {
+    setShowBookmarks((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('cs.webShowBookmarks', next ? '1' : '0');
+      } catch {}
+      return next;
+    });
+  }, []);
   const [editingAnn, setEditingAnn] = useState<string | null>(null);
   const [drawerOpen, setDrawerOpen] = useState(false);
   // 页内查找（Ctrl+F 白名单）：输入即查，Esc/关闭按钮清空高亮。
@@ -175,7 +197,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     };
   }, [pool, chromeHistory, sessionId]);
 
-  const hidden = overlayOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuOpen || dockMenusOpen;
+  const hidden = overlayOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuShown || dockMenusOpen;
 
   // ---------- 布局同步通道 ----------
   useEffect(() => {
@@ -344,387 +366,474 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const removeAcceptBatch = useWebAcceptStore((s) => s.removeBatch);
   const openAcceptCompare = useWebAcceptStore((s) => s.openCompare);
 
+  const moreDropStyle = (): React.CSSProperties => {
+    const r = moreBtnRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    const margin = 8;
+    const gap = 4;
+    return {
+      position: 'fixed',
+      top: r.bottom + gap,
+      right: Math.max(margin, window.innerWidth - r.right),
+      zIndex: 50,
+    };
+  };
+
   return (
     // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
     // 未裁剪宽，主进程会把原生 WCV 摆到对话区上方（网页/panel 看似 z-index 不同）。
     <aside className="panel-in flex min-h-0 min-w-0 flex-col bg-bg-panel transition-[width] duration-200 ease-out" style={{ width }}>
-      {/* tab 条（V1.5 §4 多 tab；弹出态不显示——popup 自带页签条承载同一份 tabs） */}
-      {hasView && !popped && (
-        <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-1">
-          {tabs.map((tab) => {
-            const active = tab.id === activeTabId;
-            return (
-              <div
-                key={tab.id}
-                className={`flex max-w-36 min-w-0 shrink-0 items-center gap-0.5 rounded-md py-0.5 pl-2 pr-0.5 text-[11px] transition ${
-                  active ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
-                } ${tab.frozen ? 'opacity-55' : ''}`}
-              >
-                <Tip content={tab.url || tab.title || t('webTabUntitled')} side="bottom">
-                  <button
-                    className="flex min-w-0 items-center gap-1"
-                    onClick={() => void window.cyberslots.webTabActivate(sessionId, tab.id)}
+      {/* 苹果风一体化顶栏（去层层硬横线，统一胶囊底槽与卡片层级） */}
+      <header className="flex shrink-0 flex-col border-b border-line/50 bg-bg-panel/95">
+        {/* tab 条（Safari 浮起卡片式标签页；弹出态不显示） */}
+        {hasView && !popped && (
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-1.5 pb-0.5">
+            {tabs.map((tab) => {
+              const active = tab.id === activeTabId;
+              return (
+                <div
+                  key={tab.id}
+                  className={`group/tab flex max-w-40 min-w-0 shrink-0 items-center gap-1 rounded-lg py-1 pl-2.5 pr-1 text-[11.5px] transition-all duration-150 ${
+                    active
+                      ? 'bg-bg text-ink shadow-[0_1px_3px_rgba(0,0,0,0.06)] dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)] font-medium'
+                      : 'text-ink-soft hover:bg-bg/40 hover:text-ink'
+                  } ${tab.frozen ? 'opacity-55' : ''}`}
+                >
+                  <Tip
+                    content={`${tab.title || tab.url || t('webTabUntitled')}${tab.owner === 'agent' ? ` (${t('webTabAgent')})` : ''}`}
+                    side="bottom"
                   >
-                    {tab.frozen && <Snowflake size={10} className="shrink-0" />}
-                      {tab.owner === 'agent' && <Bot size={10} className="shrink-0 text-accent" />}
-                    <span className="truncate">{tab.title || tab.url || t('webTabUntitled')}</span>
-                  </button>
-                </Tip>
-                {!tab.frozen && tab.owner !== 'agent' && (
-                  <Tip content={t('webTabFreeze')} side="bottom">
                     <button
-                      className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:opacity-100 disabled:opacity-25"
-                      disabled={active && tabs.length < 2}
-                      onClick={() => void window.cyberslots.webTabFreeze(sessionId, tab.id, true)}
+                      className="flex min-w-0 items-center gap-1.5"
+                      onClick={() => void window.cyberslots.webTabActivate(sessionId, tab.id)}
                     >
-                      <Snowflake size={10} />
+                      {tab.frozen && <Snowflake size={11} className="shrink-0 text-ink-faint" />}
+                      {tab.owner === 'agent' && (
+                        <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded bg-accent/25 text-accent ring-1 ring-accent/40">
+                          <Bot size={11} strokeWidth={2.2} />
+                        </span>
+                      )}
+                      <span className="truncate">{tab.title || tab.url || t('webTabUntitled')}</span>
                     </button>
                   </Tip>
-                )}
-                <Tip content={t('webTabClose')} side="bottom">
-                  <button
-                    className="shrink-0 rounded p-0.5 opacity-50 transition hover:bg-bg-hover hover:text-err hover:opacity-100"
-                    onClick={() => void window.cyberslots.webTabClose(sessionId, tab.id)}
-                  >
-                    <X size={10} />
-                  </button>
-                </Tip>
-              </div>
-            );
-          })}
-          <Tip content={tabs.length >= tabLimit ? t('webTabLimit', { n: tabLimit }) : t('webTabNew')} side="bottom">
-            <button
-              className="shrink-0 rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-              disabled={tabs.length >= tabLimit}
-              onClick={() => {
-                void window.cyberslots.webTabNew(sessionId);
-                addrRef.current?.focus();
-              }}
-            >
-              <Plus size={11} />
-            </button>
-          </Tip>
-        </div>
-      )}
-      {/* 工具行：导航钮 + 地址栏 */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1.5">
-        <Tip content={t('webBack')} side="bottom">
-          <button
-            className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-            disabled={!view?.canBack}
-            onClick={() => void window.cyberslots.webGoBack(sessionId)}
-          >
-            <ArrowLeft size={13} />
-          </button>
-        </Tip>
-        <Tip content={t('webForward')} side="bottom">
-          <button
-            className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-            disabled={!view?.canForward}
-            onClick={() => void window.cyberslots.webGoForward(sessionId)}
-          >
-            <ArrowRight size={13} />
-          </button>
-        </Tip>
-        <Tip content={t('webReload')} side="bottom">
-          <button
-            className={`rounded p-1 transition hover:bg-bg-hover hover:text-ink disabled:opacity-40 ${view?.status === 'loading' ? 'animate-spin text-accent' : 'text-ink-soft'}`}
-            disabled={!hasView}
-            onClick={() => void window.cyberslots.webReload(sessionId, false)}
-          >
-            <RotateCw size={13} />
-          </button>
-        </Tip>
-        <div className="relative min-w-0 flex-1">
-          <input
-            ref={addrRef}
-            value={address}
-            placeholder={t('webAddressPlaceholder')}
-            spellCheck={false}
-            className="w-full rounded-md border border-line bg-bg px-2 py-1 text-[12px] text-ink outline-none focus:border-accent"
-            onChange={(e) => setAddress(e.target.value)}
-            onFocus={() => { setAddrFocused(true); loadPool(); loadChromeHistory(); }}
-            onBlur={() => setTimeout(() => setAddrFocused(false), 150)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') openUrl(address);
-              if (e.key === 'Escape') { setAddrFocused(false); addrRef.current?.blur(); }
-            }}
-          />
-          {/* URL 池下拉（本会话 → 同工程其他会话 → Chrome 导入；airspace：打开期间 view 已隐藏） */}
-          {addrFocused && groupedPool.total.length > 0 && (
-            <div className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-md border border-line bg-bg-input py-1 shadow-lg">
-              {groupedPool.total.map((p, i) => (
-                <div key={p.key}>
-                  {i === groupedPool.otherStart && i > 0 && (
-                    <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
-                      {t('webUrlOtherSessions')}
-                    </div>
-                  )}
-                  {i === groupedPool.chromeStart && i > 0 && (
-                    <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
-                      {t('webUrlFromChrome')}
-                    </div>
-                  )}
-                  <div className="group/pool relative">
-                    <Tip content={p.title !== p.url ? p.title : undefined} side="bottom">
+                  {!tab.frozen && tab.owner !== 'agent' && (
+                    <Tip content={t('webTabFreeze')} side="bottom">
                       <button
-                        className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                        onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
+                        className="shrink-0 rounded-md p-0.5 text-ink-faint opacity-0 transition-all hover:bg-bg/60 hover:text-ink hover:opacity-100 group-hover/tab:opacity-60 disabled:opacity-20"
+                        disabled={active && tabs.length < 2}
+                        onClick={() => void window.cyberslots.webTabFreeze(sessionId, tab.id, true)}
                       >
-                        {p.url}
+                        <Snowflake size={10} />
                       </button>
                     </Tip>
-                    {/* 悬浮右侧删除：onMouseDown 先于地址栏 blur 执行，避免下拉先关掉点不到 */}
-                    <Tip content={t('webUrlRemove')} side="bottom">
-                      <button
-                        className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
-                        onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url, p.kind); }}
-                      >
-                        <X size={12} />
-                      </button>
-                    </Tip>
-                  </div>
+                  )}
+                  <Tip content={t('webTabClose')} side="bottom">
+                    <button
+                      className="shrink-0 rounded-md p-0.5 text-ink-faint opacity-0 transition-all hover:bg-bg/60 hover:text-err hover:opacity-100 group-hover/tab:opacity-60"
+                      onClick={() => void window.cyberslots.webTabClose(sessionId, tab.id)}
+                    >
+                      <X size={10} />
+                    </button>
+                  </Tip>
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* 工具行 2：视口档位 + 批注/DevTools/查找/更多 */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
-        <Tip content={t('webViewport')} side="bottom">
-        <select
-          className="rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
-          value={view?.viewportPreset ?? 'adaptive'}
-          disabled={!hasView}
-          onChange={(e) => void window.cyberslots.webSetViewport(sessionId, e.target.value as WebViewportPreset)}
-        >
-          {VIEWPORT_OPTIONS.map((o) => <option key={o.id} value={o.id}>{o.label}</option>)}
-        </select>
-        </Tip>
-        <div className="flex-1" />
-        {canAnnotate && (
-          <Tip content={annotating ? t('webAnnotateOff') : t('webAnnotate')}>
-            <button
-              className={`rounded p-1 transition disabled:opacity-40 ${annotating ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-              disabled={!view?.annotateSupported}
-              onClick={() => void window.cyberslots.webAnnotate(sessionId, !annotating)}
-            >
-              <PenLine size={13} />
-            </button>
-          </Tip>
+              );
+            })}
+            <Tip content={tabs.length >= tabLimit ? t('webTabLimit', { n: tabLimit }) : t('webTabNew')} side="bottom">
+              <button
+                className="shrink-0 rounded-lg p-1 text-ink-faint transition-colors hover:bg-bg/40 hover:text-ink disabled:opacity-30"
+                disabled={tabs.length >= tabLimit}
+                onClick={() => {
+                  void window.cyberslots.webTabNew(sessionId);
+                  addrRef.current?.focus();
+                }}
+              >
+                <Plus size={11} />
+              </button>
+            </Tip>
+          </div>
         )}
-        <Tip content={t('webDevtools')}>
-          <button
-            className={`rounded p-1 transition disabled:opacity-40 ${view?.devtoolsOpen ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!hasView}
-            onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
-          >
-            <DevtoolsIcon size={13} />
-          </button>
-        </Tip>
-        <Tip content={t('webDebug')}>
-          <button
-            className={`relative rounded p-1 transition disabled:opacity-40 ${drawerOpen ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!hasView}
-            onClick={() => setDrawerOpen((v) => !v)}
-          >
-            <PanelBottom size={13} />
-            {(view?.netErrorCount ?? 0) > 0 && (
-              <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-err" />
-            )}
-          </button>
-        </Tip>
-        <Tip content={t('webReportErrors', { n: errTotal })}>
-          <button
-            className={`rounded p-1 transition disabled:opacity-40 ${errTotal > 0 ? 'text-err hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!hasView || errTotal === 0}
-            onClick={() => void sendWebErrorReport(sessionId)}
-          >
-            <TriangleAlert size={13} />
-          </button>
-        </Tip>
-        {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
-        <Tip content={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}>
-          <button
-            className={`rounded p-1 transition disabled:opacity-40 ${dockFocus ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!hasView}
-            onClick={toggleDockFocus}
-          >
-            {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
-          </button>
-        </Tip>
-        <Tip content={popped ? t('webPopIn') : t('webPopOut')}>
-          <button
-            className={`rounded p-1 transition disabled:opacity-40 ${popped ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-            disabled={!hasView}
-            onClick={onPopToggle}
-          >
-            <ExternalLink size={13} />
-          </button>
-        </Tip>
-        <div className="relative">
-          {/* 菜单恒可用：「批注外部浏览器窗口」不依赖内置 view（无 view 空态也可达），
-              依赖 view 的条目在菜单内按 hasView 禁用 */}
-          <Tip content={t('webMore')}>
+
+        {/* 工具行：导航钮 + 地址胶囊 + 操作按钮组 */}
+        <div className="flex shrink-0 items-center gap-1 px-2 py-1.5">
+          <Tip content={t('webBack')} side="bottom">
             <button
-              className="rounded p-1 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-              onClick={() => setMenuOpen((v) => !v)}
+              className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
+              disabled={!view?.canBack}
+              onClick={() => void window.cyberslots.webGoBack(sessionId)}
             >
-              <MoreHorizontal size={13} />
+              <ArrowLeft size={13} />
             </button>
           </Tip>
-          {menuOpen && (
-            <div className="absolute right-0 top-full z-10 mt-1 w-52 rounded-md border border-line bg-bg-input py-1 shadow-lg">
+          <Tip content={t('webForward')} side="bottom">
+            <button
+              className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
+              disabled={!view?.canForward}
+              onClick={() => void window.cyberslots.webGoForward(sessionId)}
+            >
+              <ArrowRight size={13} />
+            </button>
+          </Tip>
+          <Tip content={t('webReload')} side="bottom">
+            <button
+              className={`rounded-lg p-1.5 transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30 ${view?.status === 'loading' ? 'animate-spin text-accent' : 'text-ink-soft'}`}
+              disabled={!hasView}
+              onClick={() => void window.cyberslots.webReload(sessionId, false)}
+            >
+              <RotateCw size={13} />
+            </button>
+          </Tip>
+          {/* 苹果风格内嵌胶囊地址栏（无生硬灰色外边框，柔和微凹底槽） */}
+          <div className="relative min-w-0 flex-1">
+            <div className="group/addr flex w-full items-center rounded-lg bg-bg/50 px-2.5 py-1 text-[12px] text-ink transition-all duration-150 hover:bg-bg/80 focus-within:bg-bg focus-within:shadow-[0_1px_2px_rgba(0,0,0,0.05)] focus-within:ring-1 focus-within:ring-accent/40">
+              <input
+                ref={addrRef}
+                value={address}
+                placeholder={t('webAddressPlaceholder')}
+                spellCheck={false}
+                className="w-full bg-transparent text-[12px] text-ink placeholder:text-ink-faint outline-none"
+                onChange={(e) => setAddress(e.target.value)}
+                onFocus={() => { setAddrFocused(true); loadPool(); loadChromeHistory(); }}
+                onBlur={() => setTimeout(() => setAddrFocused(false), 150)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') openUrl(address);
+                  if (e.key === 'Escape') { setAddrFocused(false); addrRef.current?.blur(); }
+                }}
+              />
+            </div>
+            {/* URL 池下拉（本会话 → 同工程其他会话 → Chrome 导入；airspace：打开期间 view 已隐藏） */}
+            {addrFocused && groupedPool.total.length > 0 && (
+              <div className="absolute left-0 right-0 top-full z-10 mt-1 max-h-56 overflow-y-auto rounded-xl border border-line/80 bg-bg-input py-1 shadow-xl">
+                {groupedPool.total.map((p, i) => (
+                  <div key={p.key}>
+                    {i === groupedPool.otherStart && i > 0 && (
+                      <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
+                        {t('webUrlOtherSessions')}
+                      </div>
+                    )}
+                    {i === groupedPool.chromeStart && i > 0 && (
+                      <div className="sticky top-0 border-b border-line/60 bg-bg-input px-2.5 py-0.5 text-[10px] font-medium text-ink-faint">
+                        {t('webUrlFromChrome')}
+                      </div>
+                    )}
+                    <div className="group/pool relative">
+                      <Tip content={p.title !== p.url ? p.title : undefined} side="bottom">
+                        <button
+                          className="block w-full truncate px-2.5 py-1 pr-8 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                          onMouseDown={(e) => { e.preventDefault(); openUrl(p.url); }}
+                        >
+                          {p.url}
+                        </button>
+                      </Tip>
+                      {/* 悬浮右侧删除：onMouseDown 先于地址栏 blur 执行，避免下拉先关掉点不到 */}
+                      <Tip content={t('webUrlRemove')} side="bottom">
+                        <button
+                          className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-err group-hover/pool:opacity-100"
+                          onMouseDown={(e) => { e.preventDefault(); e.stopPropagation(); removePoolUrl(p.url, p.kind); }}
+                        >
+                          <X size={12} />
+                        </button>
+                      </Tip>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          {/* 右侧操作按钮组（幽灵图标按钮，圆角微交互） */}
+          {canAnnotate && (
+            <Tip content={annotating ? t('webAnnotateOff') : t('webAnnotate')}>
+              <button
+                className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${annotating ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+                disabled={!view?.annotateSupported}
+                onClick={() => void window.cyberslots.webAnnotate(sessionId, !annotating)}
+              >
+                <PenLine size={13} />
+              </button>
+            </Tip>
+          )}
+          <Tip content={t('webDevtools')}>
+            <button
+              className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${view?.devtoolsOpen ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+              disabled={!hasView}
+              onClick={() => void window.cyberslots.webOpenDevtools(sessionId)}
+            >
+              <DevtoolsIcon size={13} />
+            </button>
+          </Tip>
+          <Tip content={t('webDebug')}>
+            <button
+              className={`relative rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${drawerOpen ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+              disabled={!hasView}
+              onClick={() => setDrawerOpen((v) => !v)}
+            >
+              <PanelBottom size={13} />
+              {(view?.netErrorCount ?? 0) > 0 && (
+                <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-err" />
+              )}
+            </button>
+          </Tip>
+          <Tip content={t('webReportErrors', { n: errTotal })}>
+            <button
+              className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${errTotal > 0 ? 'text-err hover:bg-bg/60' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+              disabled={!hasView || errTotal === 0}
+              onClick={() => void sendWebErrorReport(sessionId)}
+            >
+              <TriangleAlert size={13} />
+            </button>
+          </Tip>
+          {/* 放大模式：收起左侧栏+挤窄对话区，右侧尽量宽（属网页操作，放工具区而非右边栏） */}
+          <Tip content={dockFocus ? t('dockFocusOffHint') : t('dockFocusOnHint')}>
+            <button
+              className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${dockFocus ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+              disabled={!hasView}
+              onClick={toggleDockFocus}
+            >
+              {dockFocus ? <Shrink size={13} /> : <Expand size={13} />}
+            </button>
+          </Tip>
+          <Tip content={popped ? t('webPopIn') : t('webPopOut')}>
+            <button
+              className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${popped ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+              disabled={!hasView}
+              onClick={onPopToggle}
+            >
+              <ExternalLink size={13} />
+            </button>
+          </Tip>
+          <div className="relative">
+            {/* 菜单恒可用：「批注外部浏览器窗口」不依赖内置 view（无 view 空态也可达），
+                依赖 view 的条目在菜单内按 hasView 禁用 */}
+            <Tip content={view?.viewportPreset && view.viewportPreset !== 'adaptive' ? `${t('webMore')} (${view.viewportPreset})` : t('webMore')}>
+              <button
+                ref={moreBtnRef}
+                className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${menuOpen ? 'bg-bg/80 text-ink shadow-sm' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+                onClick={() => setMenuOpen((v) => !v)}
+              >
+                <MoreHorizontal size={13} />
+              </button>
+            </Tip>
+          </div>
+        </div>
+
+      {/* 更多操作弹出菜单（Portal 到 body，支持 clickoutside 与动画） */}
+      {menuShown &&
+        createPortal(
+          <>
+            <div
+              className={`fixed inset-0 z-40 ${menuLeaving ? 'overlay-out' : 'overlay-in'}`}
+              onClick={() => setMenuOpen(false)}
+            />
+            <div
+              style={moreDropStyle()}
+              className={`z-50 w-56 rounded-xl border border-line/80 bg-bg-input py-1 shadow-2xl ${
+                menuLeaving ? 'pop-out pointer-events-none' : 'pop-in'
+              }`}
+            >
+              {/* 视口档位预设（原 Adaptive 移入） */}
+              <div className="px-2.5 py-1 text-[10px] font-medium text-ink-faint">
+                {t('webViewport')}
+              </div>
+              <div className="space-y-0.5 px-1 py-0.5">
+                {VIEWPORT_OPTIONS.map((o) => {
+                  const active = (view?.viewportPreset ?? 'adaptive') === o.id;
+                  return (
+                    <button
+                      key={o.id}
+                      className={`flex w-full items-center justify-between rounded-md px-2 py-1 text-left text-[12px] transition ${
+                        active
+                          ? 'bg-accent/15 font-medium text-accent'
+                          : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                      } disabled:opacity-40`}
+                      disabled={!hasView}
+                      onClick={() => {
+                        setMenuOpen(false);
+                        void window.cyberslots.webSetViewport(sessionId, o.id);
+                      }}
+                    >
+                      <span>{o.label}</span>
+                      {active && <Check size={13} className="shrink-0 text-accent" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="my-1 border-t border-line/60" />
+
+              {/* 书签栏开关 */}
+              <button
+                className="flex w-full items-center justify-between px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                onClick={toggleShowBookmarks}
+              >
+                <span>{t('webShowBookmarksBar')}</span>
+                {showBookmarks && <Check size={13} className="shrink-0 text-accent" />}
+              </button>
+
+              <div className="my-1 border-t border-line/60" />
+
               {/* 来源 2（V1.5 无 CDP 降级形态）：批注系统里任意浏览器窗口；赛马会话不显示批注入口（附录 B） */}
               {!meta.raceId && (
                 <>
                   <button
                     className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                    onClick={() => { setMenuOpen(false); useWebExternalAnnotateStore.getState().open(sessionId); }}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      useWebExternalAnnotateStore.getState().open(sessionId);
+                    }}
                   >
                     {t('webExtAnnotate')}
                   </button>
-                  <div className="my-1 border-t border-line" />
+                  <div className="my-1 border-t border-line/60" />
                 </>
               )}
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
                 disabled={!hasView}
-                onClick={() => { setMenuOpen(false); void window.cyberslots.webReload(sessionId, true); }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void window.cyberslots.webReload(sessionId, true);
+                }}
               >
                 {t('webHardReload')}
               </button>
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
                 disabled={!hasView}
-                onClick={() => { setMenuOpen(false); void window.cyberslots.webClearData(sessionId, true); }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void window.cyberslots.webClearData(sessionId, true);
+                }}
               >
                 {t('webClearDataKeepLogin')}
               </button>
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
                 disabled={!hasView}
-                onClick={() => { setMenuOpen(false); void window.cyberslots.webClearData(sessionId, false); }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void window.cyberslots.webClearData(sessionId, false);
+                }}
               >
                 {t('webClearDataAll')}
               </button>
-              <div className="my-1 border-t border-line" />
+              <div className="my-1 border-t border-line/60" />
               <button
                 className="block w-full px-2.5 py-1 text-left text-[12px] text-err transition hover:bg-bg-hover disabled:opacity-40"
                 disabled={!hasView}
-                onClick={() => { setMenuOpen(false); void window.cyberslots.webClose(sessionId); }}
+                onClick={() => {
+                  setMenuOpen(false);
+                  void window.cyberslots.webClose(sessionId);
+                }}
               >
                 {t('webCloseView')}
               </button>
             </div>
-          )}
-        </div>
-      </div>
-      {/* 书签条（V1 极简书签：模仿 Chrome 位于工具条/地址栏下方；无 view 且无书签时隐藏） */}
-      {(hasView || bookmarks.length > 0) && (
-        <div className="flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line px-1.5 py-0.5">
-          <Tip content={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}>
+          </>,
+          document.body,
+        )}
+
+        {/* 书签条（受 showBookmarks 控制；无 view 且无书签时隐藏） */}
+        {showBookmarks && (hasView || bookmarks.length > 0) && (
+          <div className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 py-0.5 text-[11px]">
+            <Tip content={isBookmarked ? t('webBookmarkRemoveCurrent') : t('webBookmarkCurrent')}>
+              <button
+                className={`shrink-0 rounded-md p-1 transition disabled:opacity-30 ${
+                  isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg/60 hover:text-ink'
+                }`}
+                disabled={!view?.url || !/^https?:/i.test(view.url)}
+                onClick={toggleBookmark}
+              >
+                <Star size={12} />
+              </button>
+            </Tip>
+            {bookmarks.length === 0 ? (
+              <span className="px-1 text-[10.5px] text-ink-faint">{t('webBookmarkEmpty')}</span>
+            ) : (
+              bookmarks.map((b) => (
+                <div key={b.id} className="group/bm relative shrink-0">
+                  <Tip content={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`} side="bottom">
+                    <button
+                      className="flex max-w-40 items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg/60 hover:text-ink"
+                      onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
+                    >
+                      <Bookmark size={10} className="shrink-0 text-ink-faint" />
+                      <span className="truncate">{b.title}</span>
+                    </button>
+                  </Tip>
+                  <Tip content={t('webBookmarkDelete')}>
+                    <button
+                      className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
+                      onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
+                    >
+                      <X size={9} />
+                    </button>
+                  </Tip>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* OAuth 回退提示：页面被 Electron UA 拒绝时，一键改系统浏览器完成登录 */}
+        {oauthFallback && (
+          <div className="flex shrink-0 items-center gap-2 bg-warn/10 px-3 py-1.5">
+            <span className="min-w-0 flex-1 truncate text-[11.5px] leading-4 text-warn">{t('webOauthFallback')}</span>
             <button
-              className={`shrink-0 rounded p-1 transition disabled:opacity-30 ${
-                isBookmarked ? 'text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-              }`}
-              disabled={!view?.url || !/^https?:/i.test(view.url)}
-              onClick={toggleBookmark}
+              className="shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-0.5 text-[11px] text-warn transition hover:bg-warn/20"
+              onClick={() => { if (view?.url) window.open(view.url, '_blank', 'noopener'); }}
             >
-              <Star size={12} />
+              {t('webOpenExternal')}
             </button>
-          </Tip>
-          {bookmarks.length === 0 ? (
-            <span className="px-1 text-[10.5px] text-ink-faint">{t('webBookmarkEmpty')}</span>
-          ) : (
-            bookmarks.map((b) => (
-              <div key={b.id} className="group/bm relative shrink-0">
-                <Tip content={`${b.title}\n${b.url}${b.source === 'chrome' ? `\n${t('webBookmarkFromChrome')}` : ''}`} side="bottom">
-                  <button
-                    className="flex max-w-40 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                    onMouseDown={(e) => { e.preventDefault(); openUrl(b.url); }}
-                  >
-                    <Bookmark size={10} className="shrink-0 text-ink-faint" />
-                    <span className="truncate">{b.title}</span>
-                  </button>
-                </Tip>
-                <Tip content={t('webBookmarkDelete')}>
-                  <button
-                    className="absolute -right-0.5 -top-0.5 z-10 hidden rounded-full bg-bg-input p-0.5 text-ink-faint shadow group-hover/bm:block hover:text-err"
-                    onClick={(e) => { e.stopPropagation(); void window.cyberslots.webBookmarkRemove(b.id).then(setBookmarks).catch(() => undefined); }}
-                  >
-                    <X size={9} />
-                  </button>
-                </Tip>
-              </div>
-            ))
-          )}
-        </div>
-      )}
+          </div>
+        )}
 
-      {/* OAuth 回退提示：页面被 Electron UA 拒绝时，一键改系统浏览器完成登录 */}
-      {oauthFallback && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-line bg-warn/10 px-3 py-1.5">
-          <span className="min-w-0 flex-1 truncate text-[11.5px] leading-4 text-warn">{t('webOauthFallback')}</span>
-          <button
-            className="shrink-0 rounded-md border border-warn/40 bg-warn/10 px-2 py-0.5 text-[11px] text-warn transition hover:bg-warn/20"
-            onClick={() => { if (view?.url) window.open(view.url, '_blank', 'noopener'); }}
-          >
-            {t('webOpenExternal')}
-          </button>
-        </div>
-      )}
-
-      {/* 页内查找条（Ctrl+F 白名单；输入即查，Enter 下一个，Esc 关闭并清除高亮） */}
-      {findOpen && hasView && (
-        <div className="flex shrink-0 items-center gap-1 border-b border-line bg-bg-input px-2 py-1">
-          <Search size={12} className="shrink-0 text-ink-faint" />
-          <input
-            ref={findRef}
-            value={findText}
-            placeholder={t('webFindPlaceholder')}
-            spellCheck={false}
-            className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
-            onChange={(e) => {
-              const text = e.target.value;
-              setFindText(text);
-              void window.cyberslots.webFindInPage(sessionId, text).catch(() => undefined);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                void window.cyberslots.webFindInPage(sessionId, findText, true).catch(() => undefined);
-              } else if (e.key === 'Escape') {
-                setFindOpen(false);
-                setFindText('');
-                void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
-              }
-            }}
-          />
-          <Tip content={t('close')}>
-            <button
-              className="rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              onClick={() => {
-                setFindOpen(false);
-                setFindText('');
-                void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
+        {/* 页内查找条（Ctrl+F 白名单；输入即查，Enter 下一个，Esc 关闭并清除高亮） */}
+        {findOpen && hasView && (
+          <div className="flex shrink-0 items-center gap-1 bg-bg-input px-2.5 py-1">
+            <Search size={12} className="shrink-0 text-ink-faint" />
+            <input
+              ref={findRef}
+              value={findText}
+              placeholder={t('webFindPlaceholder')}
+              spellCheck={false}
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none"
+              onChange={(e) => {
+                const text = e.target.value;
+                setFindText(text);
+                void window.cyberslots.webFindInPage(sessionId, text).catch(() => undefined);
               }}
-            >
-              <X size={12} />
-            </button>
-          </Tip>
-        </div>
-      )}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  void window.cyberslots.webFindInPage(sessionId, findText, true).catch(() => undefined);
+                } else if (e.key === 'Escape') {
+                  setFindOpen(false);
+                  setFindText('');
+                  void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
+                }
+              }}
+            />
+            <Tip content={t('close')}>
+              <button
+                className="rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                onClick={() => {
+                  setFindOpen(false);
+                  setFindText('');
+                  void window.cyberslots.webStopFind(sessionId).catch(() => undefined);
+                }}
+              >
+                <X size={12} />
+              </button>
+            </Tip>
+          </div>
+        )}
 
-      {/* 窄视口提示（§8.4：dock 宽度 <768px 页面呈移动布局，防「假 bug」批注） */}
-      {view?.narrowViewport && !blocking && (
-        <div className="shrink-0 border-b border-line bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn">
-          {t('webNarrowHint')}
-        </div>
-      )}
-
+        {/* 窄视口提示（§8.4：dock 宽度 <768px 页面呈移动布局，防「假 bug」批注） */}
+        {view?.narrowViewport && !blocking && (
+          <div className="shrink-0 bg-warn/10 px-3 py-1 text-[11px] leading-4 text-warn">
+            {t('webNarrowHint')}
+          </div>
+        )}
+      </header>
       {/* 主体：占位 div（view 叠加区）或状态占位 */}
       {blocking ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
