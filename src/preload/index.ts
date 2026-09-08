@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
+import type { CompatAuditSnapshot, ContextMenuStatus, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
@@ -125,6 +125,13 @@ const api: CyberSlotsApi = {
   },
   appLoginItemGet: () => ipcRenderer.invoke(IPC.appLoginItemGet) as Promise<LoginItemStatus>,
   appLoginItemSet: (enabled) => ipcRenderer.invoke(IPC.appLoginItemSet, enabled) as Promise<LoginItemStatus>,
+  appContextMenuGet: () => ipcRenderer.invoke(IPC.appContextMenuGet) as Promise<ContextMenuStatus>,
+  appContextMenuSet: (enabled) => ipcRenderer.invoke(IPC.appContextMenuSet, enabled) as Promise<ContextMenuStatus>,
+  onAppOpenExternalFolder: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, folderPath: string): void => listener(folderPath);
+    ipcRenderer.on(IPC.appOpenExternalFolder, wrapped);
+    return () => ipcRenderer.removeListener(IPC.appOpenExternalFolder, wrapped);
+  },
   appZoomGet: () => ipcRenderer.invoke(IPC.appZoomGet),
   appZoomSet: (factor) => ipcRenderer.invoke(IPC.appZoomSet, factor),
   onDataDirMigrateProgress: (listener) => {

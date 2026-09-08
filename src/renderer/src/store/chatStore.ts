@@ -51,6 +51,7 @@ import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import { pathKey, sessionProjectKey } from '../workspaceContext';
 import {
   agyWindowThreshold,
   blockedEmailsOf,
@@ -279,6 +280,11 @@ interface ChatState {
   searchHighlight: { sessionId: string; messageId?: string; query: string; nonce: number } | null;
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
   sidebarSearchOpen: boolean;
+  /** 外部传入的目标项目（如系统右键「通过 CyberSlots 打开」），进入 NewSessionView 预选聚焦态。 */
+  externalProjectTarget: { cwd: string; name: string } | null;
+  setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
+  /** 响应系统右键/命令行打开文件夹：清空当前会话、聚焦新建页并预选目标项目。 */
+  openExternalFolder: (folderPath: string) => void;
   /** codex model_catalog_json 目录（init 时读取，↻/选择器打开时刷新；模型/思考深度选择器用）。 */
   codexCatalog: CodexCatalogModel[];
   /** ~/.codex/config.toml 的 model_reasoning_effort（codex 全局默认档）。 */
@@ -1159,6 +1165,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   searchHighlight: null,
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
   sidebarSearchOpen: false,
+  externalProjectTarget: null,
   codexCatalog: [],
   codexDefaultEffort: undefined,
   codexDefaultModel: undefined,
@@ -1905,6 +1912,29 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   requestSidebarReveal(sessionId) {
     set((s) => ({ sidebarReveal: { sessionId, nonce: (s.sidebarReveal?.nonce ?? 0) + 1 } }));
+  },
+  setExternalProjectTarget(target) {
+    set({ externalProjectTarget: target });
+  },
+  openExternalFolder(folderPath) {
+    const clean = folderPath.replace(/[\\/]+$/, '');
+    const name = clean.split(/[\\/]/).filter(Boolean).pop() || clean;
+    const raceStore = useRaceStore.getState();
+    const prevSessionId = get().activeSessionId;
+    if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
+    raceStore.closeRace();
+    set({
+      activeSessionId: null,
+      dashboardOpen: false,
+      sidebarSearchOpen: false,
+      externalProjectTarget: { cwd: folderPath, name },
+    });
+    const matched = get().sessions.find(
+      (s) => !s.archived && s.chatMode === 'work' && pathKey(sessionProjectKey(s)) === pathKey(folderPath),
+    );
+    if (matched) {
+      get().requestSidebarReveal(matched.id);
+    }
   },
 
   setRightPanel(sessionId, patch) {

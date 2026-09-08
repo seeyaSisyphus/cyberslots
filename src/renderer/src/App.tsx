@@ -154,6 +154,13 @@ export default function App(): JSX.Element {
     };
     return window.cyberslots.onAppNewChat(goNewSession);
   }, []);
+  // 系统右键「通过 CyberSlots 打开」/ 命令行外部文件夹传入：定位新建会话页并预选项目。
+  useEffect(() => {
+    return window.cyberslots.onAppOpenExternalFolder((folder) => {
+      useChatStore.getState().openExternalFolder(folder);
+    });
+  }, []);
+
 
   // 全局快捷键（会话/看板/新建会话页均生效）：Ctrl+D 打开总控台、Ctrl+N
   // 新建会话、Ctrl+` 折叠/展开侧栏、Ctrl+, 打开设置。跳过终端焦点 ——
