@@ -241,4 +241,22 @@ describe('ScreencastHub', () => {
     h.hub.detachConn('c1');
     expect(h.hub.subscribe('c9', 'dev9', 's1', 'auto').activeKind).toBeNull(); // 流已销毁重建
   });
+
+  it('回归：acting 投影必须耐受账本活 Map 原地变异（先持有引用=永远自己比自己，事件全静默）', () => {
+    const h = makeHarness();
+    const live = new Map<string, number>(); // 模拟 ActingLedger.byKey：同一对象原地增删
+    // 第一次执行开始
+    live.set('s1', 1);
+    h.browser.stateListener!({ actions: [] } as never, live);
+    // 执行结束（原地清空同一 Map）
+    live.delete('s1');
+    h.browser.stateListener!({ actions: [] } as never, live);
+    // 第二次执行开始（同一 Map 再次原地写入）
+    live.set('s1', 1);
+    h.browser.stateListener!({ actions: [] } as never, live);
+    live.delete('s1');
+    h.browser.stateListener!({ actions: [] } as never, live);
+    const events = h.pushedAll.filter((m) => m.method === 'session.toolActivity').map((m) => (m.params as { acting: boolean }).acting);
+    expect(events).toEqual([true, false, true, false]); // 四个边沿一个都不能丢
+  });
 });
