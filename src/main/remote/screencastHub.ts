@@ -475,7 +475,9 @@ export class ScreencastHub {
       };
       this.deps.pushAll('session.toolActivity', event);
     }
-    this.acting[kind] = acting;
+    // 必须快照拷贝：acting 是 ActingLedger 内部的活 Map（原地增删），持有引用会让
+    // 下一次 diff 变成「自己比自己」——边沿事件永远不再触发（实测首条后全静默）。
+    this.acting[kind] = new Map(acting);
     // acting 边沿驱动 auto 源重估。
     for (const stream of this.streams.values()) {
       if (stream.desired === 'auto') this.reevaluate(stream);

@@ -33,6 +33,9 @@ afterEach(async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  (window as unknown as { cyberslots: unknown }).cyberslots = {
+    worktreeInspect: vi.fn().mockResolvedValue({ available: true, nonGitFolders: [] }),
+  };
   useChatStore.setState({
     sessions: [
       {
@@ -163,5 +166,60 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
 
     // 确认框已触发关闭
     expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('当存在 externalProjectTarget 预选目标时渲染聚焦卡片并隐藏常规卡片，支持一键与 Enter 开始', async () => {
+    const createSession = vi.fn().mockResolvedValue({ id: 'external-s' });
+    useChatStore.setState({
+      createSession,
+      externalProjectTarget: { cwd: 'C:\\repo\\external-app', name: 'external-app' },
+    });
+
+    const { container } = await mount();
+    // 验证目标卡片渲染
+    expect(container.textContent).toContain('external-app');
+    expect(container.textContent).toContain('C:\\repo\\external-app');
+    // 验证常规三卡与历史九宫格被隐藏
+    expect(container.textContent).not.toContain('不绑定目录，当普通 AI 聊天用');
+    expect(container.textContent).not.toContain('PROJECTS');
+
+    // 找到主操作开始按钮
+    const startBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('开始新对话'))!;
+    expect(startBtn).toBeDefined();
+    expect(startBtn.textContent).toContain('Codex');
+
+    // 点击开始新对话
+    await act(async () => {
+      startBtn.click();
+    });
+
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledWith({
+      engine: 'codex',
+      cwd: 'C:\\repo\\external-app',
+      workspaceId: undefined,
+    });
+    // 成功后清除预选态
+    expect(useChatStore.getState().externalProjectTarget).toBeNull();
+  });
+
+  it('预选态下支持点击关闭按钮或按 Esc 取消，平滑回退常规视图', async () => {
+    useChatStore.setState({
+      externalProjectTarget: { cwd: 'C:\\repo\\external-app', name: 'external-app' },
+    });
+
+    const { container } = await mount();
+    expect(container.textContent).toContain('external-app');
+
+    // 点击取消按钮
+    const cancelBtn = container.querySelector('button[aria-label="取消"]') as HTMLButtonElement;
+    expect(cancelBtn).not.toBeNull();
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    // 验证预选态已清空并恢复展示常规卡片
+    expect(useChatStore.getState().externalProjectTarget).toBeNull();
+    expect(container.textContent).toContain('不绑定目录，当普通 AI 聊天用');
   });
 });

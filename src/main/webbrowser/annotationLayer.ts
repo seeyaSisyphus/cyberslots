@@ -295,15 +295,15 @@ export const ANNOTATION_LAYER_SRC = `
     '.rg{position:fixed;border:1.5px dashed var(--cs-gold);background:var(--cs-goldFillSoft);border-radius:6px;pointer-events:none;z-index:2147483646;display:none;box-sizing:border-box}',
     '.badge{position:fixed;min-width:20px;height:20px;border-radius:10px;background:var(--cs-accent);color:var(--cs-accentText);font:600 12px/20px system-ui;text-align:center;pointer-events:none;z-index:2147483646;display:none;box-shadow:0 2px 6px rgba(0,0,0,.18)}',
     '.pickhint{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--cs-panel);color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:5px 14px;font:12px/1.6 system-ui;z-index:2147483646;pointer-events:none;box-shadow:var(--cs-shadow)}',
-    '.card{position:fixed;z-index:2147483647;width:304px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:12px;box-shadow:var(--cs-shadow);padding:12px;display:none;font:13px/1.5 system-ui;pointer-events:auto;box-sizing:border-box;animation:cspop .12s ease-out}',
+    '.card{position:fixed;z-index:2147483647;width:304px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:12px;box-shadow:var(--cs-shadow);padding:12px;display:none;font:13px/1.5 system-ui;pointer-events:auto;box-sizing:border-box;animation:cspop .12s ease-out;cursor:default}',
     '@keyframes cspop{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:scale(1)}}',
-    '.sel{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cs-gold);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:8px;letter-spacing:.2px}',
-    '.warn{font-size:11px;color:var(--cs-err);margin-bottom:8px;display:none}',
-    'textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:56px;background:var(--cs-input);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:8px;padding:7px 10px;font:12.5px/1.5 system-ui;outline:none;transition:border-color .12s,box-shadow .12s}',
+    '.sel{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cs-gold);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:8px;letter-spacing:.2px;cursor:default;user-select:none}',
+    '.warn{font-size:11px;color:var(--cs-err);margin-bottom:8px;display:none;cursor:default}',
+    'textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:56px;background:var(--cs-input);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:8px;padding:7px 10px;font:12.5px/1.5 system-ui;outline:none;transition:border-color .12s,box-shadow .12s;cursor:text}',
     'textarea:focus{border-color:var(--cs-accent);box-shadow:0 0 0 2px var(--cs-accentSoft)}',
     'textarea::placeholder{color:var(--cs-soft)}',
     '.ce,.di{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--cs-soft);margin:6px 0;cursor:pointer;user-select:none}',
-    '.ce input,.di input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px}',
+    '.ce input,.di input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px;cursor:pointer}',
     '.row{display:flex;align-items:center;gap:8px;margin-top:8px}',
     'button{cursor:pointer;border-radius:7px;font:12.5px system-ui;padding:5px 14px;border:1px solid transparent;transition:filter .12s,background .12s}',
     '.primary{background:var(--cs-accent);color:var(--cs-accentText);font-weight:500}',
@@ -319,7 +319,7 @@ export const ANNOTATION_LAYER_SRC = `
     if (!document.documentElement) return false;
     host = document.createElement('div');
     host.id = '__cyber-annotate-host';
-    host.style.cssText = 'position:fixed;inset:0;z-index:2147483645;pointer-events:none;';
+    host.style.cssText = 'position:fixed;inset:0;z-index:2147483645;pointer-events:none;cursor:auto;';
     applyTheme();
     shadow = host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
@@ -605,7 +605,7 @@ export const ANNOTATION_LAYER_SRC = `
       // crosshair：注入页面文档（isolated world 共享 DOM）
       cursorStyle = document.createElement('style');
       cursorStyle.id = '__cyber-annotate-cursor';
-      cursorStyle.textContent = '*{cursor:crosshair!important}';
+      cursorStyle.textContent = '*{cursor:crosshair!important}#__cyber-annotate-host,#__cyber-annotate-host *{cursor:auto!important}#__cyber-annotate-host .card{cursor:default!important}#__cyber-annotate-host textarea{cursor:text!important}#__cyber-annotate-host button,#__cyber-annotate-host label,#__cyber-annotate-host input{cursor:pointer!important}';
       (document.head || document.documentElement).appendChild(cursorStyle);
       window.addEventListener('mousemove', onMouseMove, true);
       window.addEventListener('click', onClick, true);
@@ -713,7 +713,7 @@ export const ANNOTATION_LAYER_SRC = `
     // crosshair 复用批注的页面级样式节点思路
     cursorStyle = document.createElement('style');
     cursorStyle.id = '__cyber-annotate-cursor';
-    cursorStyle.textContent = '*{cursor:crosshair!important}';
+    cursorStyle.textContent = '*{cursor:crosshair!important}#__cyber-annotate-host,#__cyber-annotate-host *{cursor:auto!important}#__cyber-annotate-host .card{cursor:default!important}#__cyber-annotate-host textarea{cursor:text!important}#__cyber-annotate-host button,#__cyber-annotate-host label,#__cyber-annotate-host input{cursor:pointer!important}';
     (document.head || document.documentElement).appendChild(cursorStyle);
     // 顶部居中提示条，退出时移除
     pickHint = document.createElement('div');

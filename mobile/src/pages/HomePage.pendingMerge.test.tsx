@@ -2,9 +2,11 @@
  * @vitest-environment jsdom
  *
  * HomePage 首页筛选抽屉「仅看待合流」开关测试：
- *  - 默认关：列表不受 pendingMerge 影响，且不发 worktree.pendingSummary 调用；
- *  - 打开开关 → 调 worktree.pendingSummary → 只留 ahead>0 或 merging 的 worktree 会话
- *    （普通会话 / ahead=0 / 无条目 worktree 会话一律滤掉）；抽屉重开重拉保新鲜；
+ *  - 默认关：列表不受 pendingMerge 影响，但挂载即默认拉取一次
+ *    worktree.pendingSummary（分支图标默认高亮数据源；重挂与聚焦两处触发
+ *    在途去重合并为单次 RPC）；
+ *  - 打开开关 → 只留 ahead>0 / dirty / merging 的 worktree 会话（普通会话 /
+ *    ahead=0 干净 / 无条目 worktree 会话一律滤掉）；抽屉重开重拉保新鲜；
  *  - 筛选图标 filterActive 高亮点随开关变化；
  *  - 开关状态存 remoteStore（内存级）：进会话页再回来（卸载重挂）开关与快照不丢，
  *    重挂即重拉一次保新鲜；
@@ -79,6 +81,7 @@ function seedSessions(): void {
     sessions: [
       makeSession('s-plain', '普通会话'),
       makeWorktree('s-wt-pending', '待合流会话'),
+      makeWorktree('s-wt-dirty', '未提交会话'),
       makeWorktree('s-wt-merging', '合并中会话'),
       makeWorktree('s-wt-clean', '干净隔离会话'),
       makeWorktree('s-wt-nodata', '无数据隔离会话'),
@@ -87,9 +90,10 @@ function seedSessions(): void {
 }
 
 const SUMMARY: WorktreePendingSummary = {
-  's-wt-pending': { ahead: 2, merging: false },
-  's-wt-merging': { ahead: 0, merging: true },
-  's-wt-clean': { ahead: 0, merging: false },
+  's-wt-pending': { ahead: 2, merging: false, dirty: false },
+  's-wt-dirty': { ahead: 0, merging: false, dirty: true },
+  's-wt-merging': { ahead: 0, merging: true, dirty: false },
+  's-wt-clean': { ahead: 0, merging: false, dirty: false },
   // s-wt-nodata 缺席 = 无数据（视为无待合流）
 };
 
@@ -168,7 +172,7 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     return !!btn && [...btn.querySelectorAll('span')].some((s) => s.className.includes('rounded-full'));
   }
 
-  it('默认关闭：列表不受 pendingMerge 影响，且不发 worktree.pendingSummary', async () => {
+  it('默认关闭：列表不受筛选影响，但挂载即默认拉取一次（分支图标高亮数据源）', async () => {
     seedSessions();
     const root = await renderHome();
 
@@ -177,7 +181,10 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     expect(host.textContent).toContain('合并中会话');
     expect(host.textContent).toContain('干净隔离会话');
     expect(host.textContent).toContain('无数据隔离会话');
-    expect(pendingCalls).toEqual([]);
+    // 挂载首拉：重挂 effect 与聚焦 effect 同帧连发，在途去重合并为单次 RPC
+    expect(pendingCalls.length).toBe(1);
+    // 快照入 store —— 分支图标默认高亮的数据源
+    expect(useRemoteStore.getState().pendingMerge).toEqual(SUMMARY);
     expect(filterActiveDot()).toBe(false);
 
     await act(async () => root.unmount());
@@ -189,10 +196,10 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
 
     await click(filterButton());
     expect(pendingToggle()).not.toBeNull();
-    expect(pendingCalls).toEqual([]); // 仅开抽屉、未碰开关时不拉
+    expect(pendingCalls.length).toBe(1); // 挂载首拉一次；仅开抽屉、未碰开关不新增
 
     await click(pendingToggle());
-    expect(pendingCalls.length).toBe(1);
+    expect(pendingCalls.length).toBe(2);
     expect(host.textContent).toContain('待合流会话');
     expect(host.textContent).toContain('合并中会话');
     expect(host.textContent).not.toContain('普通会话');
@@ -202,7 +209,7 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     // 开关保持开启 → 关掉抽屉再打开重拉保新鲜（覆盖外部提交场景）
     await click(filterButton());
     await click(filterButton());
-    expect(pendingCalls.length).toBe(2);
+    expect(pendingCalls.length).toBe(3);
 
     await act(async () => root.unmount());
   });
@@ -231,7 +238,7 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
 
     await click(filterButton());
     await click(pendingToggle());
-    expect(pendingCalls.length).toBe(1);
+    expect(pendingCalls.length).toBe(2); // 挂载首拉 + 开关开启
 
     expect(useRemoteStore.getState().toast).toBeNull();
     expect(filterActiveDot()).toBe(true);
@@ -248,7 +255,7 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
 
     await click(filterButton());
     await click(pendingToggle());
-    expect(pendingCalls.length).toBe(1);
+    expect(pendingCalls.length).toBe(2); // 挂载首拉 + 开关开启
     expect(host.textContent).toContain('待合流会话');
     expect(host.textContent).not.toContain('普通会话');
 
@@ -262,7 +269,7 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     expect(host.textContent).not.toContain('普通会话');
     expect(host.textContent).not.toContain('干净隔离会话');
     expect(filterActiveDot()).toBe(true);
-    expect(pendingCalls.length).toBe(2);
+    expect(pendingCalls.length).toBe(3); // 重挂重拉一次
 
     await act(async () => root.unmount());
     useRemoteStore.setState({ pendingMergeOnly: false, pendingMerge: null });

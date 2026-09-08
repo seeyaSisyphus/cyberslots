@@ -718,12 +718,12 @@ class WorktreeService {
     }
   }
 
-  /** 轻量待合流探测（侧栏/手机端分支图标高亮与「仅看待合流」筛选数据源）：ahead =
-   *  分叉点起尚未被基线包含的提交合计（merge-base --is-ancestor 先判外部已并入，
-   *  口径同 precheck 的 alreadyMerged）；merging = 任一条目 MERGE_HEAD 在；dirty =
-   *  任一检出存在未提交改动（status --porcelain 非空——「AI 写了还没提交」的
-   *  高亮盲区）。只读快速通道——不做冲突预演，单条目失败按 0/非合并态/非脏计，
-   *  不拖垮整表。 */
+  /** 轻量待合流探测（侧栏/手机端「仅看待合流」筛选 + 分支图标默认高亮数据源）：
+   *  ahead = 分叉点起尚未被基线包含的提交合计（merge-base --is-ancestor 先判
+   *  外部已并入，口径同 precheck 的 alreadyMerged）；merging = 任一条目
+   *  MERGE_HEAD 在；dirty = 任一检出有未提交改动（porcelain 含 untracked——
+   *  AI 新建未跟踪文件同样算产出）。只读快速通道——不做冲突预演，单条目
+   *  失败按 0/非合并态/非脏计，不拖垮整表。 */
   async pendingSummary(wt: SessionWorktree): Promise<{ ahead: number; merging: boolean; dirty: boolean }> {
     let ahead = 0;
     let merging = false;
@@ -738,8 +738,8 @@ class WorktreeService {
       } catch { /* 检出丢失按非合并态 */ }
       if (!dirty) {
         try {
-          dirty = existsSync(e.path) && porcelainFiles(await gitRead(e.path, ['status', '--porcelain'], 30000)).length > 0;
-        } catch { /* 探测失败按非脏计 */ }
+          if (porcelainFiles(await gitRead(e.path, ['status', '--porcelain'], 30000)).length > 0) dirty = true;
+        } catch { /* 检出丢失按非脏 */ }
       }
     }
     return { ahead, merging, dirty };

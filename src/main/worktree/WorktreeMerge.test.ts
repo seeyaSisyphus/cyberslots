@@ -523,6 +523,22 @@ describe('轻量待合流探测（pendingSummary，筛选数据源）', () => {
     await worktreeService.cleanup(wt);
   });
 
+  it('未提交改动（含 untracked）→ dirty true；提交后回落 false', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+
+    // 改 tracked + 新增 untracked，均不提交 → dirty true、ahead 仍 0
+    writeFileSync(join(e.path, 'a.txt'), 'changed');
+    writeFileSync(join(e.path, 'new.txt'), 'untracked');
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 0, merging: false, dirty: true });
+
+    commitIn(e.path, 'a.txt', 'changed again', 'task');
+    expect(await worktreeService.pendingSummary(wt)).toEqual({ ahead: 1, merging: false, dirty: false });
+
+    await worktreeService.cleanup(wt);
+  });
+
   it('合并进行中（MERGE_HEAD）→ merging true；abort 后回落', async () => {
     const repo = await makeRepo();
     const { worktree: wt } = await worktreeService.create([repo], 'codex');

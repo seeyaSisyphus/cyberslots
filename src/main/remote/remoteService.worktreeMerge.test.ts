@@ -137,7 +137,9 @@ function makeService(
       ...opts.sessionsExtra,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
-    cron: {} as RemoteServiceDeps['cron'],
+    // e1a1124 起 RemoteService 构造即接 cron.onChanged（全端实时对账）——空对象
+    // 会炸构造；给最小 stub（其余 cron 能力本文件用不到）。
+    cron: { onChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
   };
   const svc = new RemoteService(deps, () => undefined);
   const pushes: { method: string; params: unknown }[] = [];
@@ -297,15 +299,15 @@ describe('worktree 合流 RPC', () => {
     const { svc } = makeService(metas, {
       sessionsExtra: {
         worktreePendingSummary: vi.fn(async () => ({
-          s1: { ahead: 2, merging: false },
-          's-archived': { ahead: 1, merging: false },
-          's-race': { ahead: 1, merging: true },
-          's-side': { ahead: 3, merging: false },
+          s1: { ahead: 2, merging: false, dirty: true },
+          's-archived': { ahead: 1, merging: false, dirty: false },
+          's-race': { ahead: 1, merging: true, dirty: false },
+          's-side': { ahead: 3, merging: false, dirty: false },
         })),
       },
     });
-    const r = (await svc.rpc.handle('worktree.pendingSummary', {}, ctx)) as Record<string, { ahead: number; merging: boolean }>;
-    expect(r).toEqual({ s1: { ahead: 2, merging: false } });
+    const r = (await svc.rpc.handle('worktree.pendingSummary', {}, ctx)) as Record<string, { ahead: number; merging: boolean; dirty: boolean }>;
+    expect(r).toEqual({ s1: { ahead: 2, merging: false, dirty: true } });
   });
 
   it('quickCommit：title 透传 + 空标题/非法标题 -32602 + 忙闸 4009', async () => {
