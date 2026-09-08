@@ -437,6 +437,7 @@ export interface MobileTranslations {
   workspaceOldDesktop: string;
   filesTab: string;
   changesTab: string;
+  changesPillCount: string;
   browseDir: string;
   noChanges: string;
   noFiles: string;

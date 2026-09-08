@@ -82,9 +82,11 @@ export function WorkspaceFilesSheet({
   sessionId,
   meta,
   refreshKey,
+  initialTab,
   onClose,
   onAddToDraft,
 }: {
+  initialTab?: 'files' | 'changes';
   open: boolean;
   sessionId: string;
   meta: SafeSessionMeta | null;
@@ -102,7 +104,7 @@ export function WorkspaceFilesSheet({
     return [];
   }, [meta]);
 
-  const [tab, setTab] = useState<'files' | 'changes'>('files');
+  const [tab, setTab] = useState<'files' | 'changes'>(() => initialTab ?? 'files');
   const [detail, setDetail] = useState<{ kind: 'file' | 'diff'; path: string } | null>(null);
   // 文件预览编辑态的未保存拦截（FilePreviewView 注册；无 guard 或无脏草稿时直接放行）。
   const leaveGuardRef = useRef<((proceed: () => void) => void) | null>(null);
@@ -243,8 +245,11 @@ export function WorkspaceFilesSheet({
 
   // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂。
   useEffect(() => {
-    if (open) setDetail(null);
-  }, [open]);
+    if (open) {
+      setDetail(null);
+      if (initialTab) setTab(initialTab);
+    }
+  }, [open, initialTab]);
 
   const toggleDir = (dir: string): void => {
     setExpanded((prev) => {
@@ -585,7 +590,7 @@ export function WorkspaceFilesSheet({
               ) : (
                 <div className="space-y-1.5">
                   {changes.map((c) => {
-                    const st = CHANGE_STATUS[c.status];
+                    const st = CHANGE_STATUS[c.status] ?? CHANGE_STATUS.modified;
                     return (
                       <button
                         key={c.path}

@@ -436,6 +436,7 @@ export const en: MobileTranslations = {
   workspaceOldDesktop: 'Update CyberSlots desktop to create workspaces',
   filesTab: 'Files',
   changesTab: 'Changes',
+  changesPillCount: '{n} files modified',
   browseDir: 'Browse Directory',
   noChanges: 'No modified files in workspace',
   noFiles: 'No files in this directory',

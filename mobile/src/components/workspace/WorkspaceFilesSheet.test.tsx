@@ -151,4 +151,57 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('传入 initialTab="changes" 时首屏直接展示变更列表 Tab', async () => {
+    const onClose = vi.fn();
+    const meta: SafeSessionMeta = {
+      id: 'session-3',
+      title: '测试变更 Tab',
+      engine: 'codex',
+      chatMode: 'work',
+      modelId: 'gpt-4',
+      permissionMode: 'default',
+      planMode: false,
+      pinned: false,
+      status: 'idle',
+      cwd: '/workspace/project',
+      workspaceRoots: ['/workspace/project'],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'session.changesList') {
+        return [
+          { path: '/workspace/project/src/index.ts', name: 'index.ts', status: 'modified', adds: 5, dels: 1, tracked: true },
+        ];
+      }
+      return {};
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open={true}
+          initialTab="changes"
+          sessionId="session-3"
+          meta={meta}
+          refreshKey={1}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    // 验证展示了变更列表内容而非文件树
+    expect(document.body.textContent).toContain('index.ts');
+    expect(document.body.textContent).toContain('+5');
+    expect(document.body.textContent).toContain('-1');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

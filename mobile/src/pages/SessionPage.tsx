@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
-import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
+import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
 import { MessageBubble } from '../components/MessageBubble';
@@ -41,6 +41,7 @@ import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
 import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
 import GoalStatusPill from '../components/GoalStatusPill';
+import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -307,6 +308,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [showWs, setShowWs] = useState(false);
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
   const [showFiles, setShowFiles] = useState(false);
+  const [filesInitialTab, setFilesInitialTab] = useState<'files' | 'changes'>('files');
   const [forking, setForking] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
   const [showMore, setShowMore] = useState(false);
@@ -1049,6 +1051,32 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */
   const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
+  // ── 会话文件变更（Changes）──
+  const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>([]);
+  useEffect(() => {
+    if (effectiveArchivedView) {
+      setChanges([]);
+      return;
+    }
+    let alive = true;
+    client
+      .call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 20_000)
+      .then((entries) => {
+        if (alive && Array.isArray(entries)) {
+          setChanges(entries);
+        }
+      })
+      .catch(() => {
+        // 静默兜底
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, workspaceRefreshKey, effectiveArchivedView]);
+  const changesCount = changes.length;
+  const changesAdds = useMemo(() => changes.filter((c) => c.tracked !== false).reduce((sum, c) => sum + (c.adds || 0), 0), [changes]);
+  const changesDels = useMemo(() => changes.filter((c) => c.tracked !== false).reduce((sum, c) => sum + (c.dels || 0), 0), [changes]);
+  const showChangesPill = changesCount > 0 && !effectiveArchivedView;
   // ── 渐进式消息加载 ───────────────────────────────────────────
   // 窗口提交串行化：old/latest 两类提交都走同一条 Promise 链，避免「前插历史」
   // 与「尾部刷新」并发时互相覆盖。fetch 可以并发（RPC 只读），提交按完成顺序落。
@@ -2302,8 +2330,25 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   };
 
   /** 文件与变更：先拉最新 SafeSessionMeta，再开只读浏览抽屉。 */
-  const openFilesSheet = async (): Promise<void> => {
+  const openFilesSheet = async (initialTab: 'files' | 'changes' = 'files'): Promise<void> => {
     setShowTitleMenu(false);
+    setFilesInitialTab(initialTab);
+    try {
+      const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+      setWsMeta(m);
+      setShowFiles(true);
+    } catch {
+      showToast('读取会话信息失败');
+    }
+  };
+
+  /** 变更 Pill 直达：设置变更 Tab，拉取 meta 并打开抽屉。 */
+  const openChangesSheet = async (): Promise<void> => {
+    setFilesInitialTab('changes');
+    if (wsMeta) {
+      setShowFiles(true);
+      return;
+    }
     try {
       const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
       setWsMeta(m);
@@ -3614,20 +3659,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       >
         {/* 输入框上方的叠层行条卡（等待发送队列、合流状态、赛马状态、Goal 状态、画面观测）：桌面 TopRails 同款 ——
             贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
-        {(queueVis.mounted || hasRace || showGoalPill || mergeBar || showLivePill) && (
+        {(queueVis.mounted || hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill) && (
           <div
-            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill ? 'rail-out' : 'rail-in'}`}
+            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill && !showChangesPill ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
               borderBottom: 'none',
               background: 'var(--bg-panel)',
-              pointerEvents: queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill ? 'none' : undefined,
+              pointerEvents: queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill && !showChangesPill ? 'none' : undefined,
             }}
           >
             {queueVis.mounted && (
               <div
                 style={{
-                  borderBottom: hasRace || showGoalPill || mergeBar || showLivePill ? '1px solid var(--line)' : undefined,
+                  borderBottom: hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -3731,7 +3776,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 整行点按开合流抽屉；下方还有行条时补分隔线（队列段同手法）。
                 图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
             {mergeBar && (
-              <div style={{ borderBottom: hasRace || showGoalPill || showLivePill ? '1px solid var(--line)' : undefined }}>
+              <div style={{ borderBottom: hasRace || showGoalPill || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined }}>
                 <button
                   onClick={() => {
                     haptics.impact('light');
@@ -3775,6 +3820,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 separator={queueVis.mounted || !!mergeBar || hasRace || showGoalPill}
                 onOpen={() => setShowLive(true)}
+              />
+            )}
+            {/* 变更行条：存在代码变更时浮现，单行纯触发器直达变更抽屉。 */}
+            {showChangesPill && (
+              <ChangesStatusPill
+                count={changesCount}
+                adds={changesAdds}
+                dels={changesDels}
+                separator={queueVis.mounted || !!mergeBar || hasRace || showGoalPill || showLivePill}
+                onOpen={() => void openChangesSheet()}
               />
             )}
           </div>
@@ -4730,6 +4785,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           open={showFiles}
           sessionId={sessionId}
           meta={wsMeta}
+          initialTab={filesInitialTab}
           refreshKey={workspaceRefreshKey}
           onClose={() => setShowFiles(false)}
           onAddToDraft={appendDraftSnippet}

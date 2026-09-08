@@ -436,6 +436,7 @@ export const zh: MobileTranslations = {
   workspaceOldDesktop: '桌面端版本较旧，请升级后再创建工作区',
   filesTab: '文件树',
   changesTab: '变更列表',
+  changesPillCount: '{n} 个文件改动',
   browseDir: '浏览目录',
   noChanges: '工作区无代码变更',
   noFiles: '当前目录下无文件',
