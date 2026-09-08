@@ -2071,60 +2071,32 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
 
       {menuOpen && (
         <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
-          <div className="w-[316px] overflow-hidden text-ui">
-            {/* 状态 A: 默认复合总控态 (Dashboard View) */}
+          <div className="w-[276px] overflow-hidden text-ui">
+            {/* 状态 A: 纯单体算力仪表盘 (Monolithic Dashboard View) */}
             {cardView === 'dashboard' && (
-              <div className="space-y-2 p-2.5">
-                {/* 顶部标题栏（无硬线，留白呼吸） */}
-                <div className="flex items-center justify-between px-1 pb-1">
-                  <div className="flex items-center gap-1.5">
-                    <Cpu size={13} className="text-accent" />
-                    <span className="text-[11.5px] font-semibold text-ink">{t('model')} & {t('effort')}</span>
-                  </div>
-                  <span className="rounded bg-bg-hover px-1.5 py-0.2 font-mono text-[9.5px] uppercase tracking-wider text-ink-faint">
-                    {meta?.engine}
-                  </span>
-                </div>
-
-                {/* 1. 主控模型卡片（整卡切换，极简无多余箭头文字） */}
+              <div className="space-y-3 p-3">
+                {/* 1. 主控模型识别行（水平居中，纯净大字，无 1M 杂质，整行点击切模型） */}
                 <button
                   onClick={() => setCardView('models')}
-                  className="group flex w-full cursor-pointer flex-col rounded-xl border border-line/70 bg-bg p-2.5 text-left transition hover:border-accent/50 hover:bg-bg-hover/60 hover:shadow-sm"
+                  className="group flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-center transition hover:bg-bg-hover active:scale-[0.99]"
                 >
-                  <div className="mb-1 flex w-full items-center justify-between">
-                    <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                      {t('model')}
-                    </span>
-                  </div>
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="min-w-0 flex-1 truncate font-medium text-[13px] text-ink">
-                      {labelFor(activeId)}
-                    </span>
-                    {(() => {
-                      const entry = entryOf(activeId);
-                      const oEntry = ompEntryOf(activeId);
-                      const ctx = entry?.contextWindow ?? oEntry?.contextWindow;
-                      const hasImg = entry?.inputModalities?.includes('image');
-                      return (
-                        <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-ink-faint">
-                          {ctx ? <span className="font-mono">{fmtCtxWindow(ctx)}</span> : null}
-                          {hasImg ? <ImageIcon size={12} className="text-accent/80" /> : null}
-                        </span>
-                      );
-                    })()}
-                  </div>
+                  <span className="shrink-0 text-accent text-[12px]">✦</span>
+                  <span className="truncate text-[13.5px] font-semibold text-ink transition-colors group-hover:text-accent">
+                    {labelFor(activeId)}
+                  </span>
+                  <ChevronRight size={13} className="shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />
                 </button>
 
-                {/* 2. 思考深度星尘能量轨卡片 (带自适应高度平滑过渡) */}
+                {/* 2. 思考深度星尘能量舱（紧随主脑，自然延展，无嵌套小框） */}
                 <HeightMorph open={!!resolved} duration={180}>
                   {resolved ? (
-                    <div className="rounded-xl border border-line/70 bg-bg p-2.5 transition-all duration-200">
-                      <div className="mb-2 flex items-center justify-between">
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                    <div className="space-y-1.5 px-1 pt-0.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-ink-faint">
                           {t('effort')}
                         </span>
                         <span
-                          className={`text-[11.5px] font-medium transition-colors duration-200 ${
+                          className={`text-[12px] font-medium transition-colors duration-200 ${
                             effortMaxed ? 'effort-max-label' : 'text-ink'
                           }`}
                           data-text={effortDisplay}
@@ -2132,18 +2104,18 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
                           {effortDisplay}
                         </span>
                       </div>
-                      <div className="px-1 py-1">
+                      <div className="py-0.5">
                         <EffortSlider
                           index={resolved.index}
                           count={resolved.options.length}
                           onSelect={handleEffortSelect}
                         />
                       </div>
-                      <div className="mt-1 flex justify-between px-0.5 text-[10px] text-ink-faint transition-opacity duration-200">
+                      <div className="flex justify-between px-0.5 text-[10px] text-ink-faint transition-opacity duration-200">
                         {resolved.options.map((e) => (
                           <span
                             key={e}
-                            className={`transition-colors duration-150 ${e === resolved.value ? 'font-medium text-ink' : ''}`}
+                            className={`transition-colors duration-150 ${e === resolved.value ? 'font-semibold text-ink' : ''}`}
                           >
                             {effortItemLabel(e)}
                           </span>
@@ -2153,32 +2125,21 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
                   ) : null}
                 </HeightMorph>
 
-                {/* 3. 子代理模型矩阵卡片 */}
+                {/* 3. 子代理极简幽灵行（仅在支持多代理时透出，无沉重大盒子） */}
                 {(subagentEntryVisible || kimiUnifiedVisible) && (
                   <button
                     onClick={() => setCardView('subagents')}
-                    className="group flex w-full flex-col gap-1 rounded-xl border border-line/70 bg-bg p-2.5 text-left transition hover:border-accent/40"
+                    className="group flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
                   >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-1.5">
-                        <Users size={12} className="text-ink-faint" />
-                        <span className="text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                          {t('subagentModels')}
-                        </span>
-                      </div>
-                      <span className="text-[10.5px] font-medium text-ink-soft">
-                        {kimiUnifiedVisible
-                          ? ((kimiUnified?.model ?? 'inherit') === 'inherit' ? '0' : '1') + '/1'
-                          : subagentSpecificCount + '/' + subagentRows.length}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1 text-[10.5px] text-ink-soft">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px]">
+                      <Users size={12} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
                       <span className="truncate">
-                        {subagentSpecificCount === 0
-                          ? t('subagentFollowMain')
-                          : `${subagentSpecificCount} 个角色独立指定`}
+                        {t('subagentModels')} ({kimiUnifiedVisible
+                          ? ((kimiUnified?.model ?? 'inherit') === 'inherit' ? '0' : '1') + '/1'
+                          : subagentSpecificCount + '/' + subagentRows.length})
                       </span>
                     </div>
+                    <ChevronRight size={12} className="shrink-0 text-ink-faint transition-transform group-hover:translate-x-0.5 group-hover:text-ink" />
                   </button>
                 )}
               </div>

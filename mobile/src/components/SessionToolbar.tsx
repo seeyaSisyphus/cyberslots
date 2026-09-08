@@ -683,36 +683,31 @@ export function ModelEffortPicker({
         {/* 抽屉内容区：Dashboard 或 Model List */}
         <div className="flex-1 overflow-y-auto px-4 py-3">
           {view === 'dashboard' ? (
-            <div className="space-y-3">
-              {/* 1. 主控模型卡片 */}
+            <div className="space-y-4 px-1 py-1">
+              {/* 1. 主脑模型行（水平居中，大字纯净，整行点击切模型） */}
               <div
                 onClick={() => {
                   haptics.impact('light');
                   setView('models');
                 }}
-                className="flex cursor-pointer flex-col gap-1 rounded-2xl border border-line/60 bg-bg-panel p-3.5 transition active:scale-[0.99] active:bg-bg-hover"
+                className="flex cursor-pointer items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-center transition active:bg-bg-hover"
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                    {t('model')}
-                  </span>
-                </div>
-                <div className="flex items-center justify-between pt-0.5">
-                  <span className="text-[14px] font-semibold text-ink truncate pr-2">
-                    {modelName}
-                  </span>
-                </div>
+                <span className="shrink-0 text-accent text-[13px]">✦</span>
+                <span className="truncate text-[15px] font-semibold text-ink">
+                  {modelName}
+                </span>
+                <ChevronRight size={15} className="shrink-0 text-ink-faint" />
               </div>
 
-              {/* 2. 思考深度星尘能量舱 (24px 宽管 Codex 质感) */}
+              {/* 2. 思考深度星尘能量舱（紧随主脑，自然延展，无嵌套小框） */}
               {hasEffort && (
-                <div className="flex flex-col gap-2 rounded-2xl border border-line/60 bg-bg-panel p-3.5">
+                <div className="space-y-2 px-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                    <span className="text-[11.5px] font-medium text-ink-faint">
                       {t('thinking')}
                     </span>
                     <span
-                      className={`text-[12px] font-medium ${
+                      className={`text-[12.5px] font-medium ${
                         isMaxEffort ? 'effort-max-label' : 'text-ink'
                       }`}
                       data-text={effortName}
@@ -727,15 +722,24 @@ export function ModelEffortPicker({
                       onSelect={handleSelectEffort}
                     />
                   </div>
-                  <div className="flex justify-between px-0.5 text-[10px] text-ink-faint">
+                  <div className="flex justify-between px-0.5 text-[10.5px] text-ink-faint">
                     {allLabels ? (
                       effortAvailable.map((e, i) => (
-                        <span key={`${e}-${i}`}>{effortLabel(e)}</span>
+                        <span
+                          key={`${e}-${i}`}
+                          className={e === currentEffort ? 'font-semibold text-ink' : ''}
+                        >
+                          {effortLabel(e)}
+                        </span>
                       ))
                     ) : (
                       <>
-                        <span>{effortLabel(effortAvailable[0]!)}</span>
-                        <span>{effortLabel(effortAvailable[effortAvailable.length - 1]!)}</span>
+                        <span className={effortAvailable[0] === currentEffort ? 'font-semibold text-ink' : ''}>
+                          {effortLabel(effortAvailable[0]!)}
+                        </span>
+                        <span className={effortAvailable[effortAvailable.length - 1] === currentEffort ? 'font-semibold text-ink' : ''}>
+                          {effortLabel(effortAvailable[effortAvailable.length - 1]!)}
+                        </span>
                       </>
                     )}
                   </div>
