@@ -1021,7 +1021,7 @@ export default function SideChatOverlay({
             {items.length === 0 ? (
               !tailLoaded ? (
                 <div className="flex flex-col items-center justify-center gap-2 py-8 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                  <BrandSpinner size={32} />
+                  <BrandSpinner size={32} color="var(--brand-star)" />
                   <span>{t('loading')}</span>
                 </div>
               ) : busy ? (

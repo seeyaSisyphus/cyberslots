@@ -87,7 +87,7 @@ export default function RaceArtifactSheet({
           <div className="py-10 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('raceArtifactEmpty')}</div>
         ) : (
           <div className="flex justify-center py-10">
-            <BrandSpinner size={18} />
+            <BrandSpinner size={18} color="var(--brand-star)" />
           </div>
         )}
       </div>

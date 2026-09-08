@@ -385,7 +385,7 @@ export function SearchSheet({
         {/* 2. 搜索中占位 */}
         {searching && query.trim() && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-20">
-            <BrandSpinner size={22} />
+            <BrandSpinner size={22} color="var(--brand-star)" />
             <span className="text-xs text-ink-soft">{t('searchSearching')}</span>
           </div>
         )}
