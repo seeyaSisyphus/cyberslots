@@ -132,9 +132,50 @@ describe('MdMermaid 移动端图表渲染', () => {
     // 原图失败后，第二次用「subgraph 标题补引号」的源码解析成功
     expect(mermaidMock.parse).toHaveBeenCalledTimes(2);
     expect(mermaidMock.parse).toHaveBeenLastCalledWith(
-      expect.stringContaining('subgraph "模式 A: 单子应用局部隔离 (80% 任务)"'),
+      expect.stringContaining('subgraph mmd_sg_3["模式 A: 单子应用局部隔离 (80% 任务)"]'),
     );
     expect(host.textContent).toContain('subgraph-ok');
+    expect(host.querySelector('.md-mermaid-failed')).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('节点文本内嵌套方括号时，自动补引号后成功渲染', async () => {
+    const code = [
+      'graph TD',
+      '  E -->|有活跃会话| F[直接定位到该活跃会话<br/>(顶栏轻提示: 已定位到当前项目 · [新建对话])]',
+    ].join('\n');
+    mermaidMock.parse.mockImplementation(async (source: string) => {
+      if (source.includes('F[直接定位到该活跃会话')) {
+        throw new Error('Parse error');
+      }
+      return undefined;
+    });
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">nested-bracket-ok</text></svg>',
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+          <MdPre>
+            <code className="language-mermaid">{code}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    // 应识别到真正的结束括号，而不是内层 [新建对话] 的 ]
+    expect(mermaidMock.parse).toHaveBeenCalledTimes(2);
+    expect(mermaidMock.parse).toHaveBeenLastCalledWith(
+      expect.stringContaining('F["直接定位到该活跃会话<br/>(顶栏轻提示: 已定位到当前项目 · [新建对话])"]'),
+    );
+    expect(host.textContent).toContain('nested-bracket-ok');
     expect(host.querySelector('.md-mermaid-failed')).toBeNull();
 
     await act(async () => root.unmount());

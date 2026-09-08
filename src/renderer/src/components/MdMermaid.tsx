@@ -11,6 +11,7 @@ import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT } from '../i18n';
+import { findParseableMermaidSource } from './mermaidRepair';
 import { rlog } from '../log/logger';
 
 type MermaidApi = (typeof import('mermaid'))['default'];
@@ -40,22 +41,6 @@ function themeForMode(mode: string): MermaidTheme {
   if (mode === 'dark') return 'dark';
   if (mode === 'white') return 'neutral';
   return 'default';
-}
-
-/** 模型生成的 mermaid 常见把英文括号直接写进未加引号的方括号节点文本
- *  （如 A[主目录文件变动 (Working Copy)]），mermaid v11 会把 "(" 当作
- *  形状语法导致解析失败；未加引号的 subgraph 标题里若带冒号/括号也会失败。
- *  这里在原始语法解析失败后做保守补引号，再重试一次。 */
-function normalizeMermaidSource(code: string): string {
-  const squareLabelsQuoted = code.replace(/\b([A-Za-z_][\w-]*)\[([^\]\n"]*[()][^\]\n]*)\]/g, (_m, id, label) => {
-    const escaped = label.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    return `${id}["${escaped}"]`;
-  });
-  return squareLabelsQuoted.replace(/^([ \t]*)subgraph[ \t]+([^\n\[]+?)[ \t]*$/gm, (line, indent, title) => {
-    const text = title.trim();
-    if (/^".*"$/.test(text) || !/[:()]/.test(text)) return line;
-    return `${indent}subgraph "${text}"`;
-  });
 }
 
 /** 失败渲染可能在 body 残留临时节点（id 与 d 前缀错误容器），兜底清扫。 */
@@ -117,15 +102,12 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
         const mermaid = await loadMermaid();
         // initialize 可重复调用：换肤时以新主题重初始化，render 按当前配置出图
         mermaid.initialize({ ...MERMAID_BASE_CONFIG, theme: themeForMode(mode) });
-        let source = code;
-        try {
-          await mermaid.parse(source);
-        } catch {
-          // 原图解析失败时，先尝试修复模型常见的「未引号括号节点 / subgraph 标题」写法
-          source = normalizeMermaidSource(code);
-          await mermaid.parse(source);
+        const parsed = await findParseableMermaidSource(mermaid, code);
+        if (!parsed) {
+          if (!cancelled) setFailed(true);
+          return;
         }
-        const { svg: out } = await mermaid.render(id, source);
+        const { svg: out } = await mermaid.render(id, parsed.source);
         if (!cancelled) setSvg(out);
       } catch {
         if (!cancelled) setFailed(true);
