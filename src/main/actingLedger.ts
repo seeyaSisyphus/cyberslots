@@ -19,6 +19,12 @@ export class ActingLedger {
     return this.total > 0;
   }
 
+  /** 仍有执行中的 key → 计数视图（只读暴露内部表，byKey 只留正计数；
+   *  远程 acting 投影按会话过滤与计数用）。 */
+  get activeByKey(): ReadonlyMap<string, number> {
+    return this.byKey;
+  }
+
   /** 执行开始；返回当前 generation 供 end 配对。 */
   begin(key: string): number {
     if (!this.generation.has(key)) this.generation.set(key, 0);

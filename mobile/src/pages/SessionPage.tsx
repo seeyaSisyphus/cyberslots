@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
@@ -36,6 +36,8 @@ import { UndoSheet } from '../components/UndoSheet';
 import { SessionUsageSheet } from '../components/SessionUsageSheet';
 import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
+import { LiveScreenPill } from '../components/LiveScreenPill';
+import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
 import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
 import GoalStatusPill from '../components/GoalStatusPill';
@@ -184,6 +186,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const consumedQueuedList = useRemoteStore((s) => s.consumedQueued[sessionId]);
   const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
   const hasRace = activeRace != null;
+  // 画面观测：能力投影（settings.screencast）决定入口显隐；acting 投影驱动 Pill 浮现。
+  const liveActivity = useRemoteStore((s) => s.toolActivity[sessionId]);
+  const liveCap = settings?.screencast;
+  const liveCapable = !!liveCap && (liveCap.browserEnabled || liveCap.computerEnabled);
+  const showLivePill = liveCapable && !!(liveActivity?.browser?.acting || liveActivity?.computer?.acting);
   const sessionRaces = useMemo(
     () => (races ?? []).filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId)).sort((a, b) => b.updatedAt - a.updatedAt),
     [races, sessionId],
@@ -360,6 +367,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [showUsageSheet, setShowUsageSheet] = useState(false);
   // 远程终端全屏覆盖层（桌面 dock 终端的远程对等物）
   const [showTerm, setShowTerm] = useState(false);
+  // 实时画面观测层（browser/computer 远程推流 + 触控接管）
+  const [showLive, setShowLive] = useState(false);
   // 分支对话全屏覆盖层（乐观更新）：visible 控制挂载（点击即 true，层内
   // loading），sidechat 为 sidechat.open 返回的分支投影（幂等：同父已有活分支
   // 直接复用）；opening = RPC 在途。失败保持挂载，层内错误卡 + 重试。
@@ -568,6 +577,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const goalTipMenu = useEnterLeave(showGoalTip, 160);
   const titleMenu = useEnterLeave(showTitleMenu, 160);
   const termOverlay = useEnterLeave(showTerm, 220);
+  const liveOverlay = useEnterLeave(showLive, 220);
   const engineMenu = useEnterLeave(showEnginePicker, 160);
   // ── 系统返回键拦截：对话内任何弹层打开时，back 只关弹层不退出对话 ──
   useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
@@ -576,6 +586,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useBackIntercept(showGoalTip, () => setShowGoalTip(false), { modal: 'goal-tip' });
   useBackIntercept(showTitleMenu, () => setShowTitleMenu(false), { modal: 'title-menu' });
   useBackIntercept(showTerm, () => setShowTerm(false), { modal: 'terminal' });
+  useBackIntercept(showLive, () => setShowLive(false), { modal: 'live-screen' });
   useBackIntercept(showEnginePicker, () => setShowEnginePicker(false), { modal: 'engine-picker' });
   useBackIntercept(showRename, () => setShowRename(false), { modal: 'rename' });
   useBackIntercept(showFiles, () => setShowFiles(false), { modal: 'workspace-files' });
@@ -3601,22 +3612,22 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
         }}
       >
-        {/* 输入框上方的叠层行条卡（等待发送队列、合流状态、赛马状态、Goal 状态）：桌面 TopRails 同款 ——
+        {/* 输入框上方的叠层行条卡（等待发送队列、合流状态、赛马状态、Goal 状态、画面观测）：桌面 TopRails 同款 ——
             贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
-        {(queueVis.mounted || hasRace || showGoalPill || mergeBar) && (
+        {(queueVis.mounted || hasRace || showGoalPill || mergeBar || showLivePill) && (
           <div
-            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving && !hasRace && !showGoalPill && !mergeBar ? 'rail-out' : 'rail-in'}`}
+            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
               borderBottom: 'none',
               background: 'var(--bg-panel)',
-              pointerEvents: queueVis.leaving && !hasRace && !showGoalPill && !mergeBar ? 'none' : undefined,
+              pointerEvents: queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill ? 'none' : undefined,
             }}
           >
             {queueVis.mounted && (
               <div
                 style={{
-                  borderBottom: hasRace || showGoalPill || mergeBar ? '1px solid var(--line)' : undefined,
+                  borderBottom: hasRace || showGoalPill || mergeBar || showLivePill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -3720,7 +3731,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 整行点按开合流抽屉；下方还有行条时补分隔线（队列段同手法）。
                 图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
             {mergeBar && (
-              <div style={{ borderBottom: hasRace || showGoalPill ? '1px solid var(--line)' : undefined }}>
+              <div style={{ borderBottom: hasRace || showGoalPill || showLivePill ? '1px solid var(--line)' : undefined }}>
                 <button
                   onClick={() => {
                     haptics.impact('light');
@@ -3758,6 +3769,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
             {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && hasRace} />}
+            {/* 画面观测行条：browser/computer 工具 acting 时浮现，整行点按开观测层。 */}
+            {showLivePill && (
+              <LiveScreenPill
+                sessionId={sessionId}
+                separator={queueVis.mounted || !!mergeBar || hasRace || showGoalPill}
+                onOpen={() => setShowLive(true)}
+              />
+            )}
           </div>
         )}
         <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
@@ -4410,6 +4429,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         <span>终端</span>
                       </button>
                     )}
+                    {/* 画面观测入口（能力投影开启时；acting 驱动的行条之外的手动入口） */}
+                    {liveCapable && (
+                      <button
+                        onClick={() => {
+                          setShowTitleMenu(false);
+                          setShowLive(true);
+                        }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                      >
+                        <span className="flex w-5 shrink-0 items-center justify-center">
+                          <MonitorSmartphone size={14} />
+                        </span>
+                        <span>{t('liveMenuEntry')}</span>
+                      </button>
+                    )}
 
                     {/* 分隔线 */}
                     <div className="my-1 mx-1 border-t border-line/40" />
@@ -4738,6 +4772,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             onClose={() => setShowTerm(false)}
           />
         </Suspense>
+      )}
+      {/* 实时画面观测覆盖层（browser/computer 远程推流；关层即 unsubscribe 停桌面推流） */}
+      {liveOverlay.mounted && (
+        <LiveScreenOverlay
+          sessionId={sessionId}
+          leaving={liveOverlay.leaving}
+          onClose={() => setShowLive(false)}
+        />
       )}
       {/* 分支对话全屏覆盖层（进出场状态机内置，离场播完才回调 onClose 卸载）；
           乐观挂载：visible 即挂层，branch 未回前层内 loading / 失败错误卡 + 重试 */}

@@ -17,7 +17,7 @@ import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/e
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
-import { sanitizeDeviceTrustHours } from '@shared/remote';
+import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { log } from '../log/logger';
 
 const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh'];
@@ -95,6 +95,23 @@ function sanitizeRemoteSettings(raw: unknown): RemoteSettings | undefined {
     }
     if (Array.isArray(r.devices) && r.devices.length > 8) {
       log.warn('settings', 'remote devices trimmed to cap', { count: r.devices.length });
+    }
+  }
+  // 触控接管配置：salt/hash 成对校验（缺一即双双丢弃 = 口令失效需重设，fail closed）；
+  // ttlMin 钳位 5–480（远端可自定义上限 8 小时，防「近似永久放行」绕过口令语义）。
+  if (r.screencastInput && typeof r.screencastInput === 'object' && !Array.isArray(r.screencastInput)) {
+    const si = r.screencastInput as Record<string, unknown>;
+    out.screencastInput = { ttlMin: sanitizeScreencastPinTtlMin(si.ttlMin) };
+    if (si.enabled === false) out.screencastInput.enabled = false;
+    if (si.everyday === 'off' || si.everyday === 'pin') out.screencastInput.everyday = si.everyday;
+    if (si.computer === 'off' || si.computer === 'pin') out.screencastInput.computer = si.computer;
+    const saltOk = typeof si.pinSalt === 'string' && /^[0-9a-f]{32}$/.test(si.pinSalt);
+    const hashOk = typeof si.pinHash === 'string' && /^[0-9a-f]{64}$/.test(si.pinHash);
+    if (saltOk && hashOk) {
+      out.screencastInput.pinSalt = si.pinSalt as string;
+      out.screencastInput.pinHash = si.pinHash as string;
+    } else if (saltOk !== hashOk) {
+      log.warn('settings', 'screencast pin salt/hash pair incomplete, dropped');
     }
   }
   return out;

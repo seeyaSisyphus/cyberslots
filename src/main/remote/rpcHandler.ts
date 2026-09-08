@@ -62,6 +62,9 @@ import {
       type RemoteRaceArtifactKind,
   type WebPushConfig,
   type WebPushPayload,
+  type RemoteScreencastSubscribeResult,
+  type RemoteScreencastSnapshotResult,
+  type RemoteScreencastUnlockResult,
 } from '@shared/remote';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import type { SettingsStore } from '../config/settings';
@@ -99,6 +102,8 @@ import { queryOmpQuota } from '../usage/ompQuota';
 import { listSlashItems } from '../slash/slashService';
 import { buildTencentAsrWsUrl, generateTencentVoiceId } from '../stt/tencent/TencentAsrAuth';
 import type { TerminalService } from '../terminal/TerminalService';
+import { SCREENCAST_ERR } from './inputUnlock';
+import type { ScreencastHub } from './screencastHub';
 const SCOPE = 'remote.rpc';
 
 /** 远程终端 PTY key 前缀：与桌面 tab 的 uuid 隔离；同会话幂等复用同一 PTY。 */
@@ -433,6 +438,8 @@ export class RpcHandler {
         /** 可选：引擎设置页模型目录（opencode / dsh 需要）。 */
         opencodeHost?: OpencodeServerHost;
         dshCatalog?: DshCatalogService;
+        /** 画面观测/接管枢纽（缺省 = screencast.* 回 screencast_unavailable）。 */
+        hub?: ScreencastHub;
     },
   ) {}
 
@@ -746,6 +753,19 @@ export class RpcHandler {
         return this.terminalAttach(params);
       case 'terminal.detach':
         return this.terminalDetach(params);
+      // ---------------------------------------------------------- 画面观测/接管
+      case 'screencast.subscribe':
+        return this.screencastSubscribe(params, ctx);
+      case 'screencast.unsubscribe':
+        return this.screencastUnsubscribe(params, ctx);
+      case 'screencast.snapshot':
+        return this.screencastSnapshot(params);
+      case 'screencast.input':
+        return this.screencastInput(params, ctx);
+      case 'screencast.unlockInput':
+        return this.screencastUnlockInput(params, ctx);
+      case 'screencast.stat':
+        return this.screencastStat(params);
       default:
         throw new RemoteError(-32601, 'method_not_found');
     }
@@ -2752,6 +2772,56 @@ export class RpcHandler {
   private terminalDetach(params: Record<string, unknown>): { ok: true } {
     requireRemoteSession(this.deps.sessions, params.sessionId);
     this.deps.service.detachTerminal(str(params.terminalId, 'terminalId', 128));
+    return { ok: true };
+  }
+
+  // ---------------------------------------------------------- 画面观测/接管
+
+  private requireHub(): ScreencastHub {
+    if (!this.deps.hub) throw new RemoteError(SCREENCAST_ERR.unavailable, 'screencast_unavailable');
+    return this.deps.hub;
+  }
+
+  /** screencast.subscribe — 幂等；kind 缺省 auto（跟随最近活动源）。可见性守卫与
+   *  会话操作同口径：sidechat/赛马/归档会话不可观测。 */
+  private screencastSubscribe(params: Record<string, unknown>, ctx: RpcCtx): RemoteScreencastSubscribeResult {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    const kindRaw = params.kind;
+    const kind = kindRaw === 'browser' || kindRaw === 'computer' || kindRaw === 'auto' ? kindRaw : 'auto';
+    return this.requireHub().subscribe(ctx.connId, ctx.deviceId, meta.id, kind);
+  }
+
+  private screencastUnsubscribe(params: Record<string, unknown>, ctx: RpcCtx): { ok: true } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    this.requireHub().unsubscribe(ctx.connId, meta.id);
+    return { ok: true };
+  }
+
+  /** screencast.snapshot — 手动高质量单帧（下拉刷新兜底）。 */
+  private screencastSnapshot(params: Record<string, unknown>): Promise<RemoteScreencastSnapshotResult> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    return this.requireHub().snapshot(meta.id);
+  }
+
+  /** screencast.input — 触控注入。闸口全在 hub（总开关/源档位/口令放行/坐标反算）；
+   *  text 内容绝不进日志。 */
+  private screencastInput(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ ok: true }> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    return this.requireHub().input(ctx.deviceId, { ...params, sessionId: meta.id });
+  }
+
+  /** screencast.unlockInput — 口令验证放行（设备级、固定有效期窗口）。pin 参数
+   *  只在内存短暂存在：不落盘、不进日志、不进审计通道。 */
+  private screencastUnlockInput(params: Record<string, unknown>, ctx: RpcCtx): RemoteScreencastUnlockResult {
+    const hub = this.requireHub();
+    const { expiresAt } = hub.unlock.unlock(ctx.deviceId, params.pin);
+    return { ok: true, expiresAt };
+  }
+
+  /** screencast.stat — 手机端渲染滞后反馈（自适应降级数据源；低频：≥5s/次）。 */
+  private screencastStat(params: Record<string, unknown>): { ok: true } {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    this.requireHub().stat(meta.id, params.behindMs);
     return { ok: true };
   }
 }

@@ -80,6 +80,101 @@ export interface RemoteTerminalEntry {
   cwd: string;
 }
 
+// ─── 远程画面观测（screencast；桌面 src/shared/remote.ts 同构拷贝）───
+
+export type RemoteScreencastKind = 'browser' | 'computer';
+export type RemoteScreencastDesired = 'auto' | RemoteScreencastKind;
+
+export interface RemoteScreencastFrameMeta {
+  title?: string;
+  url?: string;
+  deviceWidth?: number;
+  deviceHeight?: number;
+  screenWidth?: number;
+  screenHeight?: number;
+}
+
+/** screencast.frame 推送：data = base64 JPEG；滞后 >1.5s 的帧直接丢弃。 */
+export interface RemoteScreencastFrame {
+  sessionId: string;
+  frameId: number;
+  timestamp: number;
+  kind: RemoteScreencastKind;
+  data: string;
+  width: number;
+  height: number;
+  metadata?: RemoteScreencastFrameMeta;
+}
+
+export type RemoteScreencastPauseReason = 'occluded' | 'locked' | 'unavailable' | 'error';
+
+export interface RemoteScreencastState {
+  sessionId: string;
+  activeKind?: RemoteScreencastKind | null;
+  paused?: boolean;
+  reason?: RemoteScreencastPauseReason;
+  /** degraded=true 表示处于 poll 兜底档（低帧率）。 */
+  degraded?: boolean;
+  observers?: number;
+  message?: string;
+}
+
+/** session.toolActivity 推送：browser/computer 工具 acting 投影（LivePill 数据源）。 */
+export interface RemoteToolActivity {
+  sessionId: string;
+  kind: RemoteScreencastKind;
+  acting: boolean;
+  running: number;
+  summary?: string;
+  at: number;
+}
+
+export interface RemoteScreencastSubscribeResult {
+  ok: true;
+  activeKind: RemoteScreencastKind | null;
+}
+
+export interface RemoteScreencastSnapshotResult {
+  frame: { kind: RemoteScreencastKind; data: string; width: number; height: number } | null;
+}
+
+export interface RemoteScreencastUnlockResult {
+  ok: true;
+  expiresAt: number;
+}
+
+/** screencast.input 载荷：x/y 为帧像素坐标（桌面侧按帧元数据反算注入坐标）。 */
+export interface RemoteScreencastInputRequest {
+  sessionId: string;
+  kind: 'click' | 'rightClick' | 'wheel' | 'key' | 'text';
+  x?: number;
+  y?: number;
+  deltaY?: number;
+  key?: string;
+  text?: string;
+}
+
+/** 观测能力投影（settings.getPublic 的 screencast 字段）。 */
+export interface PublicScreencastSettings {
+  browserEnabled: boolean;
+  computerEnabled: boolean;
+  inputEnabled: boolean;
+  pinSet: boolean;
+  ttlMin: number;
+  everydayInput: 'off' | 'pin';
+  computerInput: 'off' | 'pin';
+}
+
+/** screencast 相关 RPC 错误码（与桌面 rpcHandler 约定）。 */
+export const SCREENCAST_ERR = {
+  unavailable: 4020,
+  inputLocked: 4021,
+  pinFailed: 4022,
+  pinLockedOut: 4023,
+  pinNotSet: 4024,
+  inputDisabled: 4025,
+} as const;
+
 export interface SessionSummary {
   id: string;
   engine: EngineId;
@@ -885,6 +980,8 @@ export interface PublicSettings {
   fullLoadRttMs?: number;
   /** 语音转文字（STT / Voice Input）公开设置。 */
   stt?: PublicSTTSettings;
+  /** 画面观测/接管能力投影。 */
+  screencast?: PublicScreencastSettings;
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。 */

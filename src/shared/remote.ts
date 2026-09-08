@@ -106,6 +106,104 @@ export function isRemoteEventVisible(m: Pick<SessionMeta, 'archived' | 'raceId'>
   return !m.archived && !m.raceId;
 }
 
+// ─── 远程画面观测（screencast：手机观测/接管浏览器与桌面）───
+
+/** 观测源类别：browser = 受管/日常/内置浏览器页；computer = Windows 主屏桌面。 */
+export type RemoteScreencastKind = 'browser' | 'computer';
+/** 订阅目标：auto = 跟随最近活动源（并列时 browser 优先，无活动源挂起等待）。 */
+export type RemoteScreencastDesired = 'auto' | RemoteScreencastKind;
+
+/** 帧元数据（坐标反算与标题展示用；全部可缺省——poll 兜底模式可能缺几何字段）。 */
+export interface RemoteScreencastFrameMeta {
+  /** 网页标题 / 前台窗口提示。 */
+  title?: string;
+  /** 脱敏 URL（origin+path，剥 query/hash；对齐 get_console 既有口径）。 */
+  url?: string;
+  /** browser：CSS 视口尺寸（cssX = shotX * deviceWidth / width 反算注入坐标）。 */
+  deviceWidth?: number;
+  deviceHeight?: number;
+  /** computer：屏幕尺寸（screenX = shotX * screenWidth / width 反算注入坐标）。 */
+  screenWidth?: number;
+  screenHeight?: number;
+}
+
+/** screencast.frame 推送载荷：data 为 base64 JPEG（无前缀）；width/height = 帧像素
+ *  尺寸。timestamp 供手机端丢弃滞后帧（>1.5s 直接弃，跳帧追实时自愈弱网积压）。 */
+export interface RemoteScreencastFrame {
+  sessionId: string;
+  frameId: number;
+  timestamp: number;
+  kind: RemoteScreencastKind;
+  data: string;
+  width: number;
+  height: number;
+  metadata?: RemoteScreencastFrameMeta;
+}
+
+export type RemoteScreencastPauseReason =
+  /** 窗口最小化/面板收起，产帧挂起（等待恢复，手机端展示暂停态）。 */
+  | 'occluded'
+  /** 桌面锁屏：computer 源停止推帧（隐私底线）。 */
+  | 'locked'
+  /** 请求的源当前不可用（开关未开/无活动页），auto 订阅挂起等待中。 */
+  | 'unavailable'
+  | 'error';
+
+/** screencast.state 推送：源切换/暂停/恢复/观测者计数变化。 */
+export interface RemoteScreencastState {
+  sessionId: string;
+  /** 当前实际推帧源；null = 无活动源（挂起等待）。缺省 = 未变化。 */
+  activeKind?: RemoteScreencastKind | null;
+  paused?: boolean;
+  reason?: RemoteScreencastPauseReason;
+  /** degraded=true 表示处于 poll 兜底档（cast 停流后的低帧率续命模式）。 */
+  degraded?: boolean;
+  /** 当前订阅设备数。 */
+  observers?: number;
+  message?: string;
+}
+
+/** session.toolActivity 推送：browser/computer 工具 acting 的会话级投影
+ * （LivePill 数据源；summary 复用源头已脱敏动作摘要，绝不新造文案）。 */
+export interface RemoteToolActivity {
+  sessionId: string;
+  kind: RemoteScreencastKind;
+  acting: boolean;
+  /** 该会话名下仍在执行的工具数（>0 即 acting）。 */
+  running: number;
+  /** 最近动作摘要（源头已脱敏）。 */
+  summary?: string;
+  at: number;
+}
+
+/** screencast.subscribe 返回：activeKind=null 表示当前无活动源、订阅已挂起等待。 */
+export interface RemoteScreencastSubscribeResult {
+  ok: true;
+  activeKind: RemoteScreencastKind | null;
+}
+
+/** screencast.snapshot 返回：手动高质量单帧（无可用帧时 frame=null）。 */
+export interface RemoteScreencastSnapshotResult {
+  frame: { kind: RemoteScreencastKind; data: string; width: number; height: number } | null;
+}
+
+/** screencast.unlockInput 返回：固定有效期窗口（不滑动）的到期时刻。 */
+export interface RemoteScreencastUnlockResult {
+  ok: true;
+  expiresAt: number;
+}
+
+/** 远程接管口令有效期档位（分钟）：固定窗口、不滑动；默认 30，上限 8 小时。 */
+export const SCREENCAST_PIN_TTL_MIN = 5;
+export const SCREENCAST_PIN_TTL_MAX = 480;
+export const SCREENCAST_PIN_TTL_DEFAULT = 30;
+
+export function sanitizeScreencastPinTtlMin(raw: unknown): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : NaN;
+  if (!Number.isFinite(n)) return SCREENCAST_PIN_TTL_DEFAULT;
+  return Math.max(SCREENCAST_PIN_TTL_MIN, Math.min(SCREENCAST_PIN_TTL_MAX, n));
+}
+
 // ─── relay 信封 ───
 
 /** relay 信封 — relay 只消费 conn/relay，不解读 rpc 业务字段 */
@@ -756,6 +854,26 @@ export interface PublicSettings {
   codeCollapseThreshold?: number;
   /** 语音转文字（STT / Voice Input）公开设置。 */
   stt?: PublicSTTSettings;
+  /** 远程画面观测/接管公开投影（口令本体与 hash 永不下发，只给 pinSet 布尔）。 */
+  screencast?: PublicScreencastSettings;
+}
+
+/** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */
+export interface PublicScreencastSettings {
+  /** browser use 已开启（browser 源可观测）。 */
+  browserEnabled: boolean;
+  /** computer use 已开启（computer 源可观测）。 */
+  computerEnabled: boolean;
+  /** 触控接管总开关。 */
+  inputEnabled: boolean;
+  /** 桌面端已设置接管口令（未设置时手机端提示先回电脑设置）。 */
+  pinSet: boolean;
+  /** 放行有效期（分钟，固定窗口）。 */
+  ttlMin: number;
+  /** 日常浏览器接管档位（off = 禁止；pin = 口令放行）。 */
+  everydayInput: 'off' | 'pin';
+  /** 桌面键鼠接管档位（off = 禁止；pin = 口令放行）。 */
+  computerInput: 'off' | 'pin';
 }
 
 export interface RemoteCronTask {
@@ -906,4 +1024,22 @@ export interface RemoteStatusView {
   protocolVersion: number;
   reconnectAttempt: number;
   safeStorageAvailable: boolean;
+  /** 画面观测接管配置视图（设置页卡片数据源；口令本体/hash 永不外发）。 */
+  screencastInput: RemoteScreencastInputView;
+}
+
+/** 远程接管配置视图（桌面设置页 + remoteScreencastInput* IPC 返回体）。 */
+export interface RemoteScreencastInputView {
+  /** 触控接管总开关。 */
+  enabled: boolean;
+  /** 已设置接管口令。 */
+  pinSet: boolean;
+  /** 放行有效期（分钟，固定窗口不滑动）。 */
+  ttlMin: number;
+  /** 日常浏览器接管档位。 */
+  everyday: 'off' | 'pin';
+  /** 桌面键鼠接管档位。 */
+  computer: 'off' | 'pin';
+  /** 当前持有有效放行的设备数（吊销按钮旁展示）。 */
+  unlockedCount: number;
 }

@@ -51,6 +51,7 @@ import type {
   EngineEventEnvelope,
   EngineId,
   PermissionMode,
+  RemoteInputAction,
 } from '@shared/types';
 
 import type { SettingsStore } from '../config/settings';
@@ -109,6 +110,29 @@ interface PendingApproval {
   timer: NodeJS.Timeout;
   /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
   memKey?: string;
+}
+
+/** 桌面推流画质档位（ScreencastHub 按网络反馈逐档降级/回升）。 */
+export interface ComputerStreamProfile {
+  intervalMs: number;
+  quality: number;
+  /** 帧最长边像素上限（等比缩放）。 */
+  maxDim: number;
+}
+
+/** 桌面推流帧：data = base64 JPEG；screenWidth/Height = 桌面物理尺寸（触控坐标反算用）。 */
+export interface ComputerStreamFrame {
+  data: string;
+  width: number;
+  height: number;
+  screenWidth: number;
+  screenHeight: number;
+}
+
+export interface ComputerStreamState {
+  paused: boolean;
+  reason?: 'locked' | 'error';
+  message?: string;
 }
 
 /** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。 */
@@ -224,6 +248,7 @@ export class ComputerService {
       screenshot: this.screenshot,
       actions: [...this.actions].reverse(),
       acting: this.acting.active,
+      ...(this.remoteObservers > 0 ? { remoteObservers: this.remoteObservers } : {}),
       error: this.error,
     };
   }
@@ -331,6 +356,11 @@ export class ComputerService {
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.computerEvent, this.getState());
     }
+    if (this.stateListeners.size > 0) {
+      const state = this.getState();
+      const actingSessions = this.acting.activeByKey;
+      for (const cb of this.stateListeners) cb(state, actingSessions);
+    }
   }
 
   /** 标记一次工具执行开始；返回 generation 供结束/回合作废配对。 */
@@ -347,6 +377,172 @@ export class ComputerService {
   turnEnded(sessionId: string): void {
     if (!sessionId) return;
     this.acting.reset(sessionId);
+    // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
+    this.pushState();
+  }
+
+  // ------------------------------------------------------------ 远程画面观测（手机端 screencast 源）
+
+  /** 远程 acting 投影订阅（ScreencastHub）：状态快照 + 各会话进行中计数表。 */
+  private readonly stateListeners = new Set<(state: ComputerPanelState, acting: ReadonlyMap<string, number>) => void>();
+  /** 正在观测画面流的手机设备数（面板知悉徽标）。 */
+  private remoteObservers = 0;
+  /** 桌面推流订阅者（全局单流多路扇出：屏幕只有一块，所有观测会话共享同一抓帧循环）。 */
+  private readonly streamSubs = new Set<{ onFrame: (f: ComputerStreamFrame) => void; onState: (s: ComputerStreamState) => void }>();
+  private streamTimer: NodeJS.Timeout | undefined;
+  private streamInFlight = false;
+  private streamSample: Uint8Array | undefined;
+  private streamLastSentAt = 0;
+  private streamPaused = false;
+  private streamProfile: ComputerStreamProfile = { intervalMs: 700, quality: 60, maxDim: 1280 };
+
+  onStateChange(cb: (state: ComputerPanelState, acting: ReadonlyMap<string, number>) => void): () => void {
+    this.stateListeners.add(cb);
+    return () => this.stateListeners.delete(cb);
+  }
+
+  setRemoteObservers(n: number): void {
+    if (this.remoteObservers === n) return;
+    this.remoteObservers = n;
+    this.pushState();
+  }
+
+  /**
+   * 订阅桌面主屏推流（desktopCapturer 现抓 + 帧差跳帧，不经侧车）。锁屏期间
+   * 停止抓帧并报 paused/locked（隐私底线：锁屏画面不出主机）。多订阅共享同一
+   * 循环，全部退订即停。首帧立即发（不等首个间隔）。
+   */
+  startScreenStream(
+    profile: ComputerStreamProfile,
+    cbs: { onFrame: (f: ComputerStreamFrame) => void; onState: (s: ComputerStreamState) => void },
+  ): { stop: () => void } {
+    this.streamProfile = profile;
+    this.streamSubs.add(cbs);
+    if (!this.streamTimer) {
+      this.streamPaused = false;
+      this.streamTimer = setInterval(() => void this.streamTick(), profile.intervalMs);
+      void this.streamTick();
+      log.info('computer', 'screen stream started', { intervalMs: profile.intervalMs, maxDim: profile.maxDim });
+    }
+    let stopped = false;
+    return {
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        this.streamSubs.delete(cbs);
+        if (this.streamSubs.size === 0 && this.streamTimer) {
+          clearInterval(this.streamTimer);
+          this.streamTimer = undefined;
+          this.streamSample = undefined;
+          log.info('computer', 'screen stream stopped', {});
+        }
+      },
+    };
+  }
+
+  private async streamTick(): Promise<void> {
+    if (this.streamInFlight || this.streamSubs.size === 0) return;
+    this.streamInFlight = true;
+    try {
+      if (this.isLocked()) {
+        if (!this.streamPaused) {
+          this.streamPaused = true;
+          for (const s of this.streamSubs) s.onState({ paused: true, reason: 'locked' });
+        }
+        return;
+      }
+      const thumbnail = await this.capturePrimaryThumbnail(this.streamProfile.maxDim);
+      const size = thumbnail.getSize();
+      if (size.width <= 0 || size.height <= 0) return;
+      // 帧差跳帧：画面没变不重复发（心跳带宽浪费）；至多 4s 强制一帧保活。
+      const bmp = thumbnail.toBitmap();
+      const channels = bmp.length / (size.width * size.height);
+      const now = Date.now();
+      if (Number.isInteger(channels) && channels >= 3) {
+        const sample = sampleBitmap(bmp, size.width, size.height, channels);
+        const prev = this.streamSample;
+        this.streamSample = sample;
+        if (prev && prev.length === sample.length && diffPercent(prev, sample) < 1.2 && now - this.streamLastSentAt < 4000) return;
+      }
+      this.streamLastSentAt = now;
+      const primary = screen.getPrimaryDisplay();
+      const frame: ComputerStreamFrame = {
+        data: thumbnail.toJPEG(this.streamProfile.quality).toString('base64'),
+        width: size.width,
+        height: size.height,
+        screenWidth: primary.size.width,
+        screenHeight: primary.size.height,
+      };
+      if (this.streamPaused) {
+        this.streamPaused = false;
+        for (const s of this.streamSubs) s.onState({ paused: false });
+      }
+      for (const s of this.streamSubs) s.onFrame(frame);
+    } catch (err) {
+      log.warn('computer', 'screen stream capture failed', { error: err instanceof Error ? err.message : String(err) });
+      if (!this.streamPaused) {
+        this.streamPaused = true;
+        for (const s of this.streamSubs) s.onState({ paused: true, reason: 'error', message: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      this.streamInFlight = false;
+    }
+  }
+
+  /** 手动高质量单帧（手机端下拉刷新兜底）：复用审批截图同一取帧路径。 */
+  async captureNow(): Promise<{ data: string; width: number; height: number } | undefined> {
+    const data = await this.captureScreenJpeg();
+    if (!data) return undefined;
+    const sc = this.lastShotScale;
+    return { data, width: sc?.shotW ?? 0, height: sc?.shotH ?? 0 };
+  }
+
+  /**
+   * 远程用户触控注入（用户亲自操作通道，已口令放行）：不产生审批，但保留
+   * 锁屏硬拒（安全底线）与 write 独占互斥（注入即获取/续租本会话占用，防
+   * 与 AI 会话同时写桌面）。坐标为桌面物理像素（hub 已从帧坐标反算）。
+   * 文字经侧车剪贴板粘贴路径（中文 IME 安全），内容不落日志只记长度。
+   */
+  async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
+    if (process.platform !== 'win32') throw new Error('computer use 仅支持 Windows');
+    if (!this.settings.get().computerUse) throw new Error('computer use 未开启');
+    if (this.isLocked()) throw new Error('locked');
+    await this.ensure();
+    this.acquireOwner(sessionId);
+    const gen = this.beginActing(sessionId);
+    const t0 = Date.now();
+    try {
+      switch (action.kind) {
+        case 'click':
+          await this.host.call('click', { x: Math.round(action.x), y: Math.round(action.y) });
+          break;
+        case 'rightClick':
+          await this.host.call('right_click', { x: Math.round(action.x), y: Math.round(action.y) });
+          break;
+        case 'wheel':
+          await this.host.call('scroll', { x: Math.round(action.x), y: Math.round(action.y), delta: Math.round(action.deltaY) });
+          break;
+        case 'key':
+          await this.host.call('hotkey', { keys: action.key });
+          break;
+        case 'text':
+          await this.host.call('type', { focused: true, text: action.text });
+          break;
+      }
+      this.invalidateTreeCache();
+      log.info('computer', 'remote input injected', {
+        kind: action.kind,
+        sessionId,
+        durationMs: Date.now() - t0,
+        ok: true,
+        ...(action.kind === 'text' ? { textLength: action.text.length } : {}),
+      });
+    } catch (err) {
+      log.warn('computer', 'remote input failed', { kind: action.kind, sessionId, error: err instanceof Error ? err.message : String(err) });
+      throw err;
+    } finally {
+      this.endActing(sessionId, gen);
+    }
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -383,7 +579,7 @@ export class ComputerService {
     return this.getState();
   }
 
-  /** 关停（幂等）：拒掉挂起审批 → 关 HTTP → 树杀侧车。 */
+  /** 关停（幂等）：拒掉挂起审批 → 停桌面推流 → 关 HTTP → 树杀侧车。 */
   async stop(): Promise<void> {
     for (const [id, p] of this.pending) {
       clearTimeout(p.timer);
@@ -393,6 +589,12 @@ export class ComputerService {
     this.pending.clear();
     this.grants.clear();
     this.releaseOwner('服务停止');
+    if (this.streamTimer) {
+      clearInterval(this.streamTimer);
+      this.streamTimer = undefined;
+    }
+    this.streamSubs.clear();
+    this.streamSample = undefined;
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
     this.invalidateTreeCache();
@@ -1075,12 +1277,12 @@ export class ComputerService {
     return preview;
   }
 
-  /** 主屏缩略图唯一出口（desktopCapturer、等比缩到 ≤1568px，不经侧车）：
-   *  截图工具与写后自动验证共用同一条取帧路径。 */
-  private async capturePrimaryThumbnail(): Promise<NativeImage> {
+  /** 主屏缩略图唯一出口（desktopCapturer、等比缩到 ≤maxDim，不经侧车）：
+   *  截图工具、写后自动验证与桌面推流共用同一条取帧路径。 */
+  private async capturePrimaryThumbnail(maxDim: number = BUDGET.screenshotMaxDim): Promise<NativeImage> {
     const primary = screen.getPrimaryDisplay();
     const { width, height } = primary.size;
-    const scale = Math.min(1, BUDGET.screenshotMaxDim / Math.max(width, height));
+    const scale = Math.min(1, maxDim / Math.max(width, height));
     const thumbnailSize = {
       width: Math.max(1, Math.round(width * scale)),
       height: Math.max(1, Math.round(height * scale)),

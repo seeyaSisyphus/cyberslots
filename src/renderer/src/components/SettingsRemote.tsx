@@ -12,6 +12,7 @@ import QRCode from 'qrcode';
 
 import type { AppSettings } from '@shared/types';
 import { DEVICE_TRUST_HOURS_MAX, DEVICE_TRUST_HOURS_MIN, type RemotePushDeviceView, type RemoteStatusView } from '@shared/remote';
+import type { RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
@@ -51,6 +52,12 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   // 局域网中继：地址复制反馈 + 证书导出落盘路径回显。
   const [lanCopied, setLanCopied] = useState(false);
   const [lanCertSaved, setLanCertSaved] = useState<string | null>(null);
+  // 触控接管口令编辑态：草稿只存内存，两次输入一致才提交；口令永不回显。
+  const [pinEditing, setPinEditing] = useState(false);
+  const [pinDraft, setPinDraft] = useState('');
+  const [pinDraft2, setPinDraft2] = useState('');
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinNotice, setPinNotice] = useState<string | null>(null);
 
   useEffect(() => {
     // 先订阅再拉取：订阅前的状态变更不会漏（规格 4.9）。
@@ -243,6 +250,47 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
       rlog.info('remote', 'push subscription removed');
     } catch (err) {
       rlog.warn('remote', 'push remove failed', { deviceId });
+    }
+  };
+
+  // -------------------------------------------------- 画面观测接管配置
+
+  const configureCast = async (req: RemoteScreencastInputConfigureRequest): Promise<void> => {
+    try {
+      setStatus(await window.cyberslots.remoteScreencastInputConfigure(req));
+      rlog.info('remote', 'screencast input configured', { fields: Object.keys(req).filter((k) => k !== 'pin') });
+    } catch (err) {
+      rlog.error('remote', 'screencast input configure failed', undefined, err);
+    }
+  };
+
+  const savePin = async (): Promise<void> => {
+    if (!/^\d{6}$/.test(pinDraft) || pinDraft !== pinDraft2) {
+      setPinError(t('remoteCastPinMismatch'));
+      return;
+    }
+    setPinError(null);
+    await configureCast({ pin: pinDraft });
+    setPinEditing(false);
+    setPinDraft('');
+    setPinDraft2('');
+    setPinNotice(t('remoteCastPinSaved'));
+    setTimeout(() => setPinNotice(null), 3000);
+  };
+
+  const clearPin = async (): Promise<void> => {
+    await configureCast({ clearPin: true });
+    setPinNotice(t('remoteCastPinCleared'));
+    setTimeout(() => setPinNotice(null), 3000);
+  };
+
+  const revokeCastGrants = async (): Promise<void> => {
+    if (!window.confirm(t('remoteCastRevokeConfirm'))) return;
+    try {
+      setStatus(await window.cyberslots.remoteScreencastInputRevoke());
+      rlog.info('remote', 'screencast input grants revoked');
+    } catch (err) {
+      rlog.warn('remote', 'screencast input revoke failed', {});
     }
   };
 
@@ -444,6 +492,154 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
               />
             </div>
           </div>
+        </div>
+        {/* 手机画面观测与触控接管 */}
+        <div className="rounded-xl border border-line px-4 py-3">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="text-ui font-medium">{t('remoteCastLabel')}</div>
+              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteCastHint')}</div>
+            </div>
+            <Toggle
+              checked={status.screencastInput.enabled}
+              onChange={(v) => void configureCast({ enabled: v })}
+            />
+          </div>
+          {status.screencastInput.enabled && (
+            <div className="mt-2.5 space-y-3 border-t border-line/60 pt-2.5">
+              {/* 接管口令（6 位数字；本体不回显，只显设置状态） */}
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[12px] text-ink-soft">{t('remoteCastPinLabel')}</span>
+                  <span
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] leading-[14px] ${
+                      status.screencastInput.pinSet ? 'bg-ok/15 text-ok' : 'bg-warn/15 text-warn'
+                    }`}
+                  >
+                    {status.screencastInput.pinSet ? t('remoteCastPinSet') : t('remoteCastPinUnset')}
+                  </span>
+                </div>
+                {pinEditing ? (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      maxLength={6}
+                      value={pinDraft}
+                      onChange={(e) => setPinDraft(e.target.value.replace(/\D/g, ''))}
+                      placeholder={t('remoteCastPinPlaceholder')}
+                      className={`${INPUT_CLS} w-28 font-mono text-[12px]`}
+                    />
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      autoComplete="off"
+                      maxLength={6}
+                      value={pinDraft2}
+                      onChange={(e) => setPinDraft2(e.target.value.replace(/\D/g, ''))}
+                      onKeyDown={(e) => e.key === 'Enter' && void savePin()}
+                      placeholder={t('remoteCastPinConfirmPlaceholder')}
+                      className={`${INPUT_CLS} w-28 font-mono text-[12px]`}
+                    />
+                    <button
+                      onClick={() => void savePin()}
+                      disabled={!/^\d{6}$/.test(pinDraft) || pinDraft2.length !== 6}
+                      className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {status.screencastInput.pinSet ? t('remoteCastPinChange') : t('remoteCastPinSetBtn')}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setPinEditing(false);
+                        setPinDraft('');
+                        setPinDraft2('');
+                        setPinError(null);
+                      }}
+                      className={BTN_GHOST_CLS}
+                    >
+                      {t('cancel')}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="mt-2 flex items-center gap-2">
+                    <button onClick={() => setPinEditing(true)} className={BTN_GHOST_CLS}>
+                      {status.screencastInput.pinSet ? t('remoteCastPinChange') : t('remoteCastPinSetBtn')}
+                    </button>
+                    {status.screencastInput.pinSet && (
+                      <button onClick={() => void clearPin()} className={BTN_GHOST_CLS}>
+                        {t('remoteCastPinClear')}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {pinError && <div className="mt-1 text-[11px] text-err">{pinError}</div>}
+                {pinNotice && <div className="mt-1 text-[11px] text-ok">{pinNotice}</div>}
+              </div>
+              {/* 口令有效期（固定窗口；修改立即作废现有放行） */}
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-[12px] text-ink-soft">{t('remoteCastTtlLabel')}</span>
+                  <Segmented
+                    small
+                    value={String(status.screencastInput.ttlMin)}
+                    options={[5, 15, 30, 60, 120, 240, 480].map((m) => ({
+                      id: String(m),
+                      label: m < 60 ? t('remoteCastTtlMin').replace('{n}', String(m)) : t('remoteCastTtlHour').replace('{n}', String(m / 60)),
+                    }))}
+                    onChange={(v) => void configureCast({ ttlMin: Number(v) })}
+                  />
+                </div>
+                <div className="mt-1 text-[11px] text-ink-faint">{t('remoteCastTtlHint')}</div>
+              </div>
+              {/* 源档位：日常浏览器 / 电脑桌面（off = 结构性禁止，pin = 口令放行） */}
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-[12px] text-ink-soft">{t('remoteCastEverydayLabel')}</span>
+                  <Segmented
+                    small
+                    value={status.screencastInput.everyday}
+                    options={[
+                      { id: 'pin', label: t('remoteCastModePin') },
+                      { id: 'off', label: t('remoteCastModeOff') },
+                    ]}
+                    onChange={(v) => void configureCast({ everyday: v as 'off' | 'pin' })}
+                  />
+                </div>
+                <div className="mt-1 text-[11px] text-ink-faint">{t('remoteCastEverydayHint')}</div>
+              </div>
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-[12px] text-ink-soft">{t('remoteCastComputerLabel')}</span>
+                  <Segmented
+                    small
+                    value={status.screencastInput.computer}
+                    options={[
+                      { id: 'pin', label: t('remoteCastModePin') },
+                      { id: 'off', label: t('remoteCastModeOff') },
+                    ]}
+                    onChange={(v) => void configureCast({ computer: v as 'off' | 'pin' })}
+                  />
+                </div>
+                <div className="mt-1 text-[11px] text-warn/90">{t('remoteCastComputerHint')}</div>
+              </div>
+              {/* 吊销全部放行 */}
+              <div className="flex items-center justify-between gap-3 border-t border-line/60 pt-2.5">
+                <span className="text-[11px] text-ink-faint">
+                  {status.screencastInput.unlockedCount > 0
+                    ? t('remoteCastUnlockedNow').replace('{n}', String(status.screencastInput.unlockedCount))
+                    : ''}
+                </span>
+                <button
+                  onClick={() => void revokeCastGrants()}
+                  disabled={status.screencastInput.unlockedCount === 0}
+                  className="shrink-0 rounded-lg border border-line px-3 py-1.5 text-ui text-err transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  {t('remoteCastRevoke')}
+                </button>
+              </div>
+            </div>
+          )}
         </div>
         {/* Host Secret */}
         <div className="rounded-xl border border-line px-4 py-3">

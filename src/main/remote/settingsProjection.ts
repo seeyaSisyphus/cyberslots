@@ -14,7 +14,7 @@ import type {
   SessionMeta,
   UnifiedMessage,
 } from '@shared/types';
-import { isRemoteVisible } from '@shared/remote';
+import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import type {
   PublicSettings,
@@ -416,6 +416,16 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     stt,
+    // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
+    screencast: {
+      browserEnabled: s.browserUse.enabled,
+      computerEnabled: s.computerUse,
+      inputEnabled: s.remote?.screencastInput?.enabled !== false,
+      pinSet: typeof s.remote?.screencastInput?.pinHash === 'string' && typeof s.remote?.screencastInput?.pinSalt === 'string',
+      ttlMin: sanitizeScreencastPinTtlMin(s.remote?.screencastInput?.ttlMin),
+      everydayInput: s.remote?.screencastInput?.everyday === 'off' ? 'off' : 'pin',
+      computerInput: s.remote?.screencastInput?.computer === 'off' ? 'off' : 'pin',
+    },
   };
 }
 

@@ -49,8 +49,8 @@ import type {
 } from './types';
 import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
-import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteStatusView } from './remote';
-export type { RemoteStatusView, RemotePushDeviceView };
+import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
+export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
 import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
@@ -371,6 +371,11 @@ export const IPC = {
   remotePushList: 'remote:push-list',
   /**  (deviceId) RemotePushDeviceView[]；仅关闭该设备的系统通知 */
   remotePushRemove: 'remote:push-remove',
+  /** 手机画面观测接管配置：读取/修改（口令设置/有效期/源档位/总开关）/吊销全部放行。
+   *  → RemoteScreencastInputView；口令本体只进不出（设置后只回 pinSet 布尔）。 */
+  remoteScreencastInputGet: 'remote:screencast-input-get',
+  remoteScreencastInputConfigure: 'remote:screencast-input-configure',
+  remoteScreencastInputRevoke: 'remote:screencast-input-revoke',
   /** main → renderer 状态推送（订阅先于 getStatus 拉取，防缝隙丢状态） */
   remoteStatusChanged: 'remote:status-changed',
   /** renderer → main 队列快照推送（fire-and-forget）：chatStore 防抖广播全量
@@ -1002,6 +1007,23 @@ export interface RemotePairingResult {
   expiresAt: number;
 }
 
+/** remoteScreencastInputConfigure 请求：全部字段可选（省略 = 保持当前值）。
+ *  pin 设置/变更、clearPin、ttlMin 变更都会立即作废全部已放行的设备（紧急止血）。 */
+export interface RemoteScreencastInputConfigureRequest {
+  /** 触控接管总开关。 */
+  enabled?: boolean;
+  /** 新口令（6 位数字）；设置后旧口令与全部放行作废。 */
+  pin?: string;
+  /** 清除口令（清除后手机端无法解锁接管，需重新设置）。 */
+  clearPin?: boolean;
+  /** 放行有效期（分钟，5–480，固定窗口不滑动）。 */
+  ttlMin?: number;
+  /** 日常浏览器接管档位。 */
+  everyday?: 'off' | 'pin';
+  /** 桌面键鼠接管档位。 */
+  computer?: 'off' | 'pin';
+}
+
 /** workspaceTrust：用户确认信任（trust.confirm）——写本程序记录并传播到引擎原生状态。 */
 export interface TrustConfirmRequest {
   engine: EngineId;
@@ -1514,6 +1536,12 @@ export interface CyberSlotsApi {
   remotePushRemove(deviceId: string): Promise<RemotePushDeviceView[]>;
   /** 订阅远程状态推送（main → renderer）。 */
   onRemoteStatus(listener: (status: RemoteStatusView) => void): () => void;
+  /** 读取手机画面观测接管配置（口令只回 pinSet，本体不出主进程）。 */
+  remoteScreencastInputGet(): Promise<RemoteStatusView>;
+  /** 修改接管配置（口令/有效期/源档位/总开关）；口令类变更立即作废全部放行。 */
+  remoteScreencastInputConfigure(req: RemoteScreencastInputConfigureRequest): Promise<RemoteStatusView>;
+  /** 吊销全部设备的接管放行（紧急止血）。 */
+  remoteScreencastInputRevoke(): Promise<RemoteStatusView>;
   /** 读取持久化排队队列（userData/outbox.json；应用重启后恢复用）。 */
   outboxLoad(): Promise<Record<string, QueuedMessage[]>>;
   /** 保存排队队列快照（防抖落盘；空对象也保存以清空旧文件）。 */

@@ -793,6 +793,8 @@ export interface BrowserPanelState {
   actions: BrowserActionRecord[];
   /** 工具正在执行中（边缘发光提示用）：execute 进入 true、结束回 false。 */
   acting?: boolean;
+  /** 正在观测该画面流的手机设备数（>0 时面板展示「手机观测中」知悉徽标）。 */
+  remoteObservers?: number;
   error?: string;
 }
 
@@ -836,6 +838,15 @@ export interface ComputerActionRecord {
 
 export type ComputerServiceStatus = 'off' | 'starting' | 'running' | 'error';
 
+/** 远程用户触控注入动作（browser/computer 共用；坐标已换算为目标空间：
+ *  browser = CSS 视口像素，computer = 桌面物理像素）。用户亲自操作通道：
+ *  不产生审批，审计只记摘要（文本只记长度）。 */
+export type RemoteInputAction =
+  | { kind: 'click' | 'rightClick'; x: number; y: number }
+  | { kind: 'wheel'; x: number; y: number; deltaY: number }
+  | { kind: 'key'; key: string }
+  | { kind: 'text'; text: string };
+
 /** 渲染层「电脑」面板状态快照（computerGetState 返回 / computerEvent 全量推送）。 */
 export interface ComputerPanelState {
   /** 当前占用电脑控制的会话（write 独占：首个写动作获取，空闲超时/会话关闭释放）；无 = 空闲。 */
@@ -850,6 +861,8 @@ export interface ComputerPanelState {
   actions: ComputerActionRecord[];
   /** 工具正在执行中（边缘发光提示用）：execute 进入 true、结束回 false。 */
   acting?: boolean;
+  /** 正在观测该画面流的手机设备数（>0 时面板展示「手机观测中」知悉徽标）。 */
+  remoteObservers?: number;
   error?: string;
 }
 /** 审批弹窗危险脚本/命令的 AI 意图与风险解读结果。 */
@@ -2322,6 +2335,24 @@ export interface RemoteSettings {
   mobileTheme?: 'dark' | 'light' | 'system';
   /** 手机端首选语言（zh 简体中文 | en English | auto 跟随系统/桌面；缺省 = zh）。 */
   mobileLanguage?: 'zh' | 'en' | 'auto';
+  /** 手机画面观测的触控接管配置（口令只存 salt+hash；桌面设置页独占管理，远程
+   *  settings.update 白名单不放行本组字段 —— 桌面是信任根）。 */
+  screencastInput?: RemoteScreencastInputSettings;
+}
+
+/** 手机触控接管配置（settings.remote.screencastInput）。 */
+export interface RemoteScreencastInputSettings {
+  /** 触控接管总开关（缺省 true；false = 全源禁止 screencast.input）。 */
+  enabled?: boolean;
+  /** 口令盐（hex 16 字节）与 sha256(salt+pin) hex；二者同生同灭。 */
+  pinSalt?: string;
+  pinHash?: string;
+  /** 放行有效期（分钟，固定窗口不滑动），5–480，缺省 30。 */
+  ttlMin?: number;
+  /** 日常浏览器（真实 profile）接管档位：off = 禁止；pin = 口令放行（缺省）。 */
+  everyday?: 'off' | 'pin';
+  /** 桌面键鼠接管档位：off = 禁止；pin = 口令放行（缺省）。 */
+  computer?: 'off' | 'pin';
 }
 
 // ------------------------------------------------------------ cron tasks

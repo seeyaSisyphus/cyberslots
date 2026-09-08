@@ -69,6 +69,7 @@ import type {
   EngineEventEnvelope,
   EngineId,
   PermissionMode,
+  RemoteInputAction,
 } from "@shared/types";
 
 import type { SettingsStore } from "../config/settings";
@@ -110,6 +111,7 @@ import {
   searchSnapshot,
   type SnapNode,
 } from "./snapshot";
+import { BrowserScreencast, jpegSize, type ScreencastFrameOut, type ScreencastProfile, type ScreencastStateOut } from "./browserScreencast";
 
 const APPROVAL_TIMEOUT_MS = 120_000;
 const ACTION_HISTORY_MAX = 100;
@@ -154,6 +156,18 @@ const NAV_READY_FRESH_MS = 250;
 const SNAPSHOT_COLLECT_TIMEOUT_MS = 10_000;
 /** 大载荷落盘目录每会话保留份数（超量按 mtime 淘汰最旧，best-effort）。 */
 const PAYLOAD_KEEP_PER_SESSION = 20;
+
+/** 观测帧 URL 元数据脱敏：剥 query/hash/凭据，仅 http(s) 外发（about:blank 等缺省）。 */
+function redactUrlForMeta(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+  } catch {
+    return undefined;
+  }
+  return stripUrlSensitive(raw);
+}
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -359,6 +373,7 @@ export class BrowserService {
       screenshot: focus?.screenshot,
       actions: [...this.actions].reverse(),
       acting: this.acting.active,
+      ...(this.remoteObservers > 0 ? { remoteObservers: this.remoteObservers } : {}),
       error: this.error,
     };
   }
@@ -366,6 +381,11 @@ export class BrowserService {
   private pushState(): void {
     if (this.target && !this.target.isDestroyed()) {
       this.target.send(IPC.browserEvent, this.getState());
+    }
+    if (this.stateListeners.size > 0) {
+      const state = this.getState();
+      const actingSessions = this.acting.activeByKey;
+      for (const cb of this.stateListeners) cb(state, actingSessions);
     }
   }
 
@@ -386,6 +406,130 @@ export class BrowserService {
     this.acting.reset(sessionId);
     // 回合结束回收该会话的 agent tab（用户手动打开的 tab 永不触碰）。
     if (isBuiltinHost(this.host)) this.host.closeAgentTabs(sessionId);
+    // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
+    this.pushState();
+  }
+
+  // ------------------------------------------------------------ 远程画面观测（手机端 screencast 源）
+
+  /** 远程 acting 投影订阅（ScreencastHub）：状态快照 + 各会话进行中计数表。 */
+  private readonly stateListeners = new Set<(state: BrowserPanelState, acting: ReadonlyMap<string, number>) => void>();
+  /** 正在观测画面流的手机设备数（面板知悉徽标）。 */
+  private remoteObservers = 0;
+  /** 进行中的推流（sessionId → 流；同会话重复订阅先停旧流）。 */
+  private readonly screencasts = new Map<string, BrowserScreencast>();
+
+  onStateChange(cb: (state: BrowserPanelState, acting: ReadonlyMap<string, number>) => void): () => void {
+    this.stateListeners.add(cb);
+    return () => this.stateListeners.delete(cb);
+  }
+
+  setRemoteObservers(n: number): void {
+    if (this.remoteObservers === n) return;
+    this.remoteObservers = n;
+    this.pushState();
+  }
+
+  /**
+   * 启动该会话活动页的画面推流。页解析复用工具链同一入口（refFor/sessionPage：
+   * 内置模式自带 view 就绪等待与面板唤起请求）。帧/状态经回调外流；
+   * stop 幂等（关页/崩溃会自动停）。
+   */
+  async startScreencast(
+    sessionId: string,
+    profile: ScreencastProfile,
+    cbs: { onFrame: (f: ScreencastFrameOut) => void; onState: (s: ScreencastStateOut) => void },
+  ): Promise<{ stop: () => Promise<void> }> {
+    await this.stopScreencast(sessionId);
+    await this.ensure();
+    const ref = this.refFor(sessionId);
+    await this.sessionPage(sessionId, ref);
+    const cast = new BrowserScreencast(
+      {
+        resolvePage: async () => this.sessionPage(sessionId, ref),
+        getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(ref.pageUrl) }),
+      },
+      profile,
+      cbs.onFrame,
+      cbs.onState,
+    );
+    this.screencasts.set(sessionId, cast);
+    const stop = async (): Promise<void> => {
+      if (this.screencasts.get(sessionId) === cast) this.screencasts.delete(sessionId);
+      await cast.stop();
+    };
+    try {
+      await cast.start();
+    } catch (err) {
+      await stop();
+      throw err;
+    }
+    return { stop };
+  }
+
+  async stopScreencast(sessionId: string): Promise<void> {
+    const cast = this.screencasts.get(sessionId);
+    if (!cast) return;
+    this.screencasts.delete(sessionId);
+    await cast.stop();
+  }
+
+  /** 手动高质量单帧（手机端下拉刷新兜底）：复用工具链截图路径（含离屏回退）。 */
+  async captureNow(sessionId: string): Promise<{ data: string; width: number; height: number } | undefined> {
+    await this.ensure();
+    const ref = this.refFor(sessionId);
+    const page = await this.sessionPage(sessionId, ref);
+    const b64 = await this.captureJpeg(ref, page);
+    if (!b64) return undefined;
+    const size = jpegSize(Buffer.from(b64, "base64"));
+    return { data: b64, width: size?.width ?? 0, height: size?.height ?? 0 };
+  }
+
+  /**
+   * 远程用户触控注入（用户亲自操作通道）：不产生审批（操作者即用户本人），
+   * 与 AI 工具共用会话串行锁互斥；坐标为 CSS 视口像素（hub 已从帧坐标反算）。
+   * 审计只记摘要，文本内容只记长度。
+   */
+  async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
+    await this.ensure();
+    const t0 = Date.now();
+    await this.withLock(sessionId, async () => {
+      const ref = this.refFor(sessionId);
+      const page = await this.sessionPage(sessionId, ref);
+      const gen = this.beginActing(sessionId);
+      try {
+        switch (action.kind) {
+          case "click":
+            await page.mouse.click(action.x, action.y);
+            break;
+          case "rightClick":
+            await page.mouse.click(action.x, action.y, { button: "right" });
+            break;
+          case "wheel":
+            await page.mouse.move(action.x, action.y);
+            await page.mouse.wheel(0, action.deltaY);
+            break;
+          case "key":
+            await page.keyboard.press(action.key);
+            break;
+          case "text":
+            await page.keyboard.insertText(action.text);
+            break;
+        }
+        log.info("browser", "remote input injected", {
+          kind: action.kind,
+          sessionId,
+          durationMs: Date.now() - t0,
+          ok: true,
+          ...(action.kind === "text" ? { textLength: action.text.length } : {}),
+        });
+      } catch (err) {
+        log.warn("browser", "remote input failed", { kind: action.kind, sessionId, error: err instanceof Error ? err.message : String(err) });
+        throw err;
+      } finally {
+        this.endActing(sessionId, gen);
+      }
+    });
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -511,6 +655,8 @@ export class BrowserService {
     if (!sessionId) return;
     // 0) 会话关闭先把边缘光账本收口：执行段可能已悬挂，不能等它自然结束。
     this.turnEnded(sessionId);
+    // 0.5) 远程观测流随会话回收（手机侧页面已销毁/会话不可见）。
+    await this.stopScreencast(sessionId);
     // 1) 挂起审批按拒绝收尾（卡片不再悬置；对应 execute 走拒绝路径退出）。
     for (const [id, p] of this.pending) {
       if (p.sessionId !== sessionId) continue;

@@ -7,17 +7,19 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { writeFileSync } from 'node:fs';
 
 import { BrowserWindow, dialog, ipcMain } from 'electron';
 
-import { sanitizeDeviceTrustHours, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
-import type { RemoteConfigureRequest, RemotePairingResult } from '@shared/ipc';
+import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin, type RemotePushDeviceView, type RemoteQueueConsumedItem, type RemoteQueuedItem, type RemoteStatusView } from '@shared/remote';
+import type { RemoteConfigureRequest, RemotePairingResult, RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { RemoteSettings } from '@shared/types';
+import type { RemoteSettings, RemoteScreencastInputSettings } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { decryptSecret, encryptSecret, generateHostSecret, isSecretStorageAvailable } from './secretStore';
+import { generatePinSalt } from './inputUnlock';
 import type { RemoteService } from './remoteService';
 
 const SCOPE = 'remote.ipc';
@@ -158,6 +160,56 @@ export function registerRemoteIpc(service: RemoteService, settings: SettingsStor
     log.info(SCOPE, 'push subscription removed via ipc', { deviceId });
     const devices = new Map(service.registry.list().map((d) => [d.deviceId, d]));
     return service.webPush.list(devices);
+  });
+
+  // -------------------------------------------------- 画面观测接管配置（桌面信任根独占）
+
+  handle(IPC.remoteScreencastInputGet, (): RemoteStatusView => service.statusView());
+
+  handle(IPC.remoteScreencastInputConfigure, (_e, req: RemoteScreencastInputConfigureRequest): RemoteStatusView => {
+    if (!req || typeof req !== 'object') throw new Error('invalid request');
+    const cur = settings.get().remote;
+    const next: RemoteSettings = cur ?? emptyRemote();
+    const si: RemoteScreencastInputSettings = { ...(next.screencastInput ?? {}) };
+    // 口令类/有效期变更 = 紧急止血语义：全部已放行设备立即作废（重启主进程同理）。
+    let invalidate = false;
+    if (req.enabled !== undefined) si.enabled = req.enabled === true;
+    if (req.everyday !== undefined) {
+      if (req.everyday !== 'off' && req.everyday !== 'pin') throw new Error('invalid everyday');
+      si.everyday = req.everyday;
+    }
+    if (req.computer !== undefined) {
+      if (req.computer !== 'off' && req.computer !== 'pin') throw new Error('invalid computer');
+      si.computer = req.computer;
+    }
+    if (req.ttlMin !== undefined) {
+      const ttl = sanitizeScreencastPinTtlMin(req.ttlMin);
+      if (ttl !== si.ttlMin) invalidate = true;
+      si.ttlMin = ttl;
+    }
+    if (req.pin !== undefined) {
+      if (typeof req.pin !== 'string' || !/^\d{6}$/.test(req.pin)) throw new Error('invalid pin');
+      const salt = generatePinSalt();
+      si.pinSalt = salt;
+      si.pinHash = createHash('sha256').update(`${salt}:${req.pin}`, 'utf8').digest('hex');
+      invalidate = true;
+      log.info(SCOPE, 'screencast input pin updated');
+    }
+    if (req.clearPin === true) {
+      delete si.pinSalt;
+      delete si.pinHash;
+      invalidate = true;
+      log.info(SCOPE, 'screencast input pin cleared');
+    }
+    settings.set({ remote: { ...next, screencastInput: si } });
+    if (invalidate) service.inputUnlock.clearAll('pin/ttl changed');
+    return service.statusView();
+  });
+
+  /** 吊销全部放行（紧急止血按钮）：不影响口令本身。 */
+  handle(IPC.remoteScreencastInputRevoke, (): RemoteStatusView => {
+    service.inputUnlock.clearAll('manual revoke');
+    return service.statusView();
   });
 
   // 渲染层队列快照推送（send/on 无应答）：转发手机 session.queued + 维护镜像。

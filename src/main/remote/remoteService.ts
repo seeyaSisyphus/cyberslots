@@ -62,6 +62,10 @@ import { toSessionSummary } from './settingsProjection';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { TerminalService } from '../terminal/TerminalService';
+import type { BrowserService } from '../browser/BrowserService';
+import type { ComputerService } from '../computer/ComputerService';
+import { InputUnlockManager } from './inputUnlock';
+import { ScreencastHub } from './screencastHub';
 const SCOPE = 'remote';
 
 /** 未认证 conn 的 auth 完成期限。 */
@@ -145,6 +149,10 @@ export interface RemoteServiceDeps {
     dshCatalog?: DshCatalogService;
     /** 可选：远程终端 PTY 后端（缺省 = terminal.* RPC 回 terminal_unavailable）。 */
     terminal?: TerminalService;
+    /** 可选：画面观测 browser 源（缺省 = screencast browser 源不可用降级）。 */
+    browser?: BrowserService;
+    /** 可选：画面观测 computer 源（缺省 = computer 源不可用降级）。 */
+    computer?: ComputerService;
 }
 
 export class RemoteService {
@@ -155,6 +163,10 @@ export class RemoteService {
   readonly rpc: RpcHandler;
   /** Web Push 系统通知发送器（手机 PWA）。 */
   readonly webPush: WebPushService;
+  /** 触控接管口令放行管理（桌面设置页 IPC 与 RPC unlockInput 共用）。 */
+  readonly inputUnlock: InputUnlockManager;
+  /** 画面观测/接管枢纽（screencast.* RPC 委托；acting 投影源）。 */
+  readonly hub: ScreencastHub;
 
   /** 多归腿表：key = relay URL；每条腿一条出站连接（生命周期/重连自理，relayLeg.ts）。 */
   private legs = new Map<string, RelayLeg>();
@@ -226,6 +238,19 @@ export class RemoteService {
       relays: this.advertisedRelayUrls(),
     }));
     this.webPush = new WebPushService();
+    this.inputUnlock = new InputUnlockManager(deps.settings);
+    this.hub = new ScreencastHub({
+      settings: deps.settings,
+      unlock: this.inputUnlock,
+      ...(deps.browser ? { browser: deps.browser } : {}),
+      ...(deps.computer ? { computer: deps.computer } : {}),
+      pushTo: (connId, method, params) => this.pushTo(connId, method, params),
+      pushAll: (method, params) => this.push(method, params),
+      isSessionVisible: (sessionId) => {
+        const meta = this.metaOf(sessionId);
+        return !!meta && isRemoteEventVisible(meta);
+      },
+    });
     for (const item of deps.notifications.list?.() ?? []) this.knownNotificationIds.add(item.id);
     this.webPush.pruneToDevices(new Set(this.registry.list().map((d) => d.deviceId)));
     this.rpc = new RpcHandler({
@@ -242,6 +267,7 @@ export class RemoteService {
       ...(deps.terminal ? { terminal: deps.terminal } : {}),
       ...(deps.opencodeHost ? { opencodeHost: deps.opencodeHost } : {}),
       ...(deps.dshCatalog ? { dshCatalog: deps.dshCatalog } : {}),
+      hub: this.hub,
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
     // remote: 前缀过滤后攒批推手机；dispose 时摘除。
@@ -383,6 +409,11 @@ export class RemoteService {
     for (const t of this.activityTimers.values()) clearTimeout(t);
     this.activityTimers.clear();
     if (!this.enabled()) this.tracker.reconcile([]);
+    if (!this.enabled()) {
+      // 远程停用 = 信任域整体关闭：观测流全停、全部口令放行即时作废。
+      this.hub.stopAll();
+      this.inputUnlock.clearAll('remote disabled');
+    }
     this.lanRelay?.sync(); // 内置局域网中继按开关对账（异步就绪后 onStateChange → syncLegs）
     this.syncLegs();
   }
@@ -400,6 +431,8 @@ export class RemoteService {
 
   dispose(): void {
     this.disposed = true;
+    this.hub.dispose();
+    this.inputUnlock.clearAll('dispose');
     this.deps.terminal?.setRemoteTap(undefined);
     this.cronChangedUnsubscribe?.();
     this.cronChangedUnsubscribe = undefined;
@@ -440,6 +473,7 @@ export class RemoteService {
       if (conn.leg === leg) {
         if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
         this.conns.delete(key);
+        this.hub.detachConn(key);
       }
     }
     this.clearTerminalBuffers();
@@ -480,6 +514,7 @@ export class RemoteService {
     const conn = this.conns.get(connId);
     if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
     this.conns.delete(connId);
+    this.hub.detachConn(connId);
     if (conn?.leg && conn.rawConnId !== undefined) {
       conn.leg.sendRaw({
         v: 1,
@@ -537,6 +572,7 @@ export class RemoteService {
         const conn = this.conns.get(key);
         if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
         this.conns.delete(key);
+        this.hub.detachConn(key);
         log.info(SCOPE, 'client gone', { leg: leg.tag, conn: p.conn });
       }
       return;
@@ -1408,6 +1444,7 @@ export class RemoteService {
       protocolVersion: REMOTE_PROTOCOL_VERSION,
       reconnectAttempt: connected ? 0 : legs.reduce((m, l) => Math.max(m, l.reconnectAttempt), 0),
       safeStorageAvailable: isSecretStorageAvailable(),
+      screencastInput: this.inputUnlock.view(),
     };
   }
 

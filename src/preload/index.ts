@@ -5,7 +5,7 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteStatusView } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { CompatAuditSnapshot, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
@@ -404,6 +404,9 @@ const api: CyberSlotsApi = {
   remoteRevokeDevice: (deviceId) => ipcRenderer.invoke(IPC.remoteRevokeDevice, deviceId) as Promise<RemoteStatusView>,
   remotePushList: () => ipcRenderer.invoke(IPC.remotePushList) as Promise<RemotePushDeviceView[]>,
   remotePushRemove: (deviceId) => ipcRenderer.invoke(IPC.remotePushRemove, deviceId) as Promise<RemotePushDeviceView[]>,
+  remoteScreencastInputGet: () => ipcRenderer.invoke(IPC.remoteScreencastInputGet) as Promise<RemoteStatusView>,
+  remoteScreencastInputConfigure: (req) => ipcRenderer.invoke(IPC.remoteScreencastInputConfigure, req) as Promise<RemoteStatusView>,
+  remoteScreencastInputRevoke: () => ipcRenderer.invoke(IPC.remoteScreencastInputRevoke) as Promise<RemoteStatusView>,
   onRemoteStatus: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, status: RemoteStatusView): void => listener(status);
     ipcRenderer.on(IPC.remoteStatusChanged, wrapped);

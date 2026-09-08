@@ -8,7 +8,7 @@
 
 import { useState } from 'react';
 
-import { ArrowDown, Monitor } from 'lucide-react';
+import { ArrowDown, Monitor, Smartphone } from 'lucide-react';
 
 import type { ComputerActionRecord, ComputerPanelState } from '@shared/types';
 import { useStickToBottom } from '../hooks/useStickToBottom';
@@ -77,6 +77,14 @@ export default function ComputerPanel({ width }: { width: number }): JSX.Element
         <Monitor size={14} className="shrink-0 self-center text-accent" />
         <span className={`h-1.5 w-1.5 shrink-0 self-center rounded-full ${STATUS_DOT[state.status]}`} />
         <span className="text-ui font-medium">{t(STATUS_KEY[state.status])}</span>
+        {!!state.remoteObservers && state.remoteObservers > 0 && (
+          <Tip content={t('panelRemoteObserversHint')}>
+            <span className="flex shrink-0 items-center gap-1 self-center rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] leading-[14px] text-accent">
+              <Smartphone size={10} />
+              {t('panelRemoteObservers', { n: state.remoteObservers })}
+            </span>
+          </Tip>
+        )}
         <div className="flex-1" />
         {starting ? (
           <span className="flex items-baseline gap-1.5 self-center rounded-md border border-line px-2 py-0.5 text-[11px] text-ink-faint">

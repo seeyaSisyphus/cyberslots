@@ -701,6 +701,37 @@ export interface MobileTranslations {
   success: string;
   failed: string;
   refresh: string;
+  // Live screen (remote screencast observe/takeover)
+  liveMenuEntry: string;
+  livePillBrowser: string;
+  livePillComputer: string;
+  livePillOpen: string;
+  liveTitle: string;
+  liveSourceAuto: string;
+  liveSourceBrowser: string;
+  liveSourceComputer: string;
+  liveWaiting: string;
+  liveWaitingHint: string;
+  livePausedOccluded: string;
+  livePausedLocked: string;
+  livePausedError: string;
+  liveDegraded: string;
+  liveTouchOff: string;
+  liveTouchOn: string;
+  liveTouchLocked: string;
+  liveTouchDisabled: string;
+  livePinTitle: string;
+  livePinHint: string;
+  livePinSubmit: string;
+  livePinWrong: string;
+  livePinLocked: string;
+  livePinNotSet: string;
+  liveInputLockedToast: string;
+  liveKeyText: string;
+  liveTextPlaceholder: string;
+  liveApprovalPending: string;
+  liveDesktopLockedToast: string;
+  liveSubscribeFailed: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

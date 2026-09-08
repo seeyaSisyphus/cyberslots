@@ -29,6 +29,7 @@ import type {
   RemoteRacePreJudgeMode,
   RemoteRaceRole,
   RemoteRaceRoleConfig,
+  RemoteToolActivity,
   RemoteUserAttachment,
   SafeSessionMeta,
   SessionDigest,
@@ -153,6 +154,9 @@ interface RemoteStore extends PersistedState {
   /** 赛马产物正文缓存（key = raceId:kind；race.artifact 按需拉取，冻结产物不变、finalPlan 随版本重拉）。 */
   raceArtifacts: Record<string, string>;
   dispatching: Record<string, boolean>;
+  /** browser/computer 工具 acting 投影（session.toolActivity 推送）：LivePill 数据源。
+   *  sessionId → 按源分类的最近活动；acting=false 事件落地即复位该源。 */
+  toolActivity: Record<string, { browser?: RemoteToolActivity; computer?: RemoteToolActivity }>;
   /** 流式回显（sessionId → 当前回合累计正文）：session.stream 增量追加。
    *  回合收尾（turnEnded / session.updated 回 idle）不再立即删除条目，只标
    *  ended=true——mergeStreamEcho 的前缀对齐会让 live 气泡随落盘 refetch 逐段
@@ -328,6 +332,7 @@ export const useRemoteStore = create<RemoteStore>()(
       racesLoaded: false,
       raceDefaults: null,
       dispatching: {},
+      toolActivity: {},
       streamBySession: {},
       metaBySession: {},
       messagesInvalidated: {},
@@ -381,7 +386,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, toolActivity: {} });
       },
 
       refreshAll: async () => {
@@ -956,6 +961,16 @@ export const useRemoteStore = create<RemoteStore>()(
             if (csid && citem && typeof citem.id === 'string' && typeof citem.text === 'string') {
               get().noteQueueConsumed(csid, citem);
             }
+            break;
+          }
+          case 'session.toolActivity': {
+            // browser/computer 工具 acting 投影（LivePill 数据源）：按源落位，
+            // acting=false 边沿即复位（桌面 pushState 边沿推送，天然收口）。
+            const a = p as unknown as RemoteToolActivity;
+            const sid = String(a.sessionId ?? '');
+            if (!sid || (a.kind !== 'browser' && a.kind !== 'computer')) break;
+            const cur = get().toolActivity[sid] ?? {};
+            set({ toolActivity: { ...get().toolActivity, [sid]: { ...cur, [a.kind]: a } } });
             break;
           }
           default:
