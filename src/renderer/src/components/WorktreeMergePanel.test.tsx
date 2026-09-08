@@ -265,4 +265,49 @@ describe('WorktreeMergePanel', () => {
     expect([...document.querySelectorAll('button')].find((b) => b.textContent?.includes('立即提交'))).toBeUndefined();
     expect(mockSend).not.toHaveBeenCalled(); // 程序化路径不经引擎
   });
+
+  it('dirty 立即提交零产出（noop）：显式中性提示，不再只有按钮置灰', async () => {
+    const mockQuickCommit = vi.fn(async () => ({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'noop' as const }],
+      ok: true,
+    }));
+    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
+    // 重拉仍是脏态（打开面板时的脏是陈旧数据）→ 视图不流转，noop 横幅是唯一反馈
+    mockPrecheck.mockResolvedValue(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]));
+
+    await mount();
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
+    });
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
+    });
+
+    expect(mockQuickCommit).toHaveBeenCalledWith({ sessionId: 's-wt', title: '隔离会话' });
+    expect(document.body.textContent).toContain('没有需要提交的改动');
+    expect(document.body.textContent).not.toContain('已提交「');
+    expect((document.body.querySelector('input') as HTMLInputElement | null)?.value ?? '').toBe('');
+  });
+
+  it('提交成功但合流被源目录脏重叠阻断（blocked 视图）：成功横幅仍展示', async () => {
+    const mockQuickCommit = vi.fn(async () => ({
+      entries: [{ sourceRepo: 'C:\\proj', branch: 'cs/task-1', status: 'done' as const, hash: 'abc1234' }],
+      ok: true,
+    }));
+    window.cyberslots = { ...window.cyberslots, worktreeQuickCommit: mockQuickCommit };
+    mockPrecheck
+      .mockResolvedValueOnce(precheckOf([entry({ dirtyFiles: ['a.ts'], commitsAhead: 0 })]))
+      .mockResolvedValue(precheckOf([entry({ commitsAhead: 1, baseDirtyFiles: ['a.ts'] })]));
+
+    await mount();
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '带入对话标题').click();
+    });
+    await act(async () => {
+      findButton(document.body as unknown as HTMLDivElement, '立即提交').click();
+    });
+
+    expect(document.body.textContent).toContain('已提交「隔离会话」');
+    expect(document.body.textContent).toContain('abc1234');
+  });
 });

@@ -13,7 +13,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, GitMerge, Minus, X } from 'lucide-react';
+import { Check, GitMerge, Info, Minus, X } from 'lucide-react';
 
 import type {
   WorktreeMergeApplyResult,
@@ -120,9 +120,10 @@ export default function WorktreeMergeSheet(props: {
   const [confirmAbort, setConfirmAbort] = useState(false);
   /** dirty 态提交标题：「立即提交」必填；「让 AI 提交」仅单脏仓注入、留空 AI 自拟。 */
   const [commitTitle, setCommitTitle] = useState('');
-  /** 程序化提交成功横幅（{ title, hashes }）：merge/conflict/nothing 视图顶部展示，
-   *  后续动作开始或再次变脏时撤下。 */
-  const [justCommitted, setJustCommitted] = useState<{ title: string; hashes: string } | null>(null);
+  /** 程序化提交结果横幅：done = 有真实提交（标题+hash，merge/conflict/nothing/blocked
+   *  视图展示）；noop = ok 但零提交（点击前脏态已消失）——全数据视图展示，视图不
+   *  流转时它是唯一反馈。后续动作开始或再次变脏时撤下。 */
+  const [commitOutcome, setCommitOutcome] = useState<{ kind: 'done'; title: string; hashes: string } | { kind: 'noop' } | null>(null);
   // 在途 precheck 归属的抽屉实例：关闭/换会话后迟到的响应直接丢弃。
   const reqToken = useRef(0);
 
@@ -155,7 +156,7 @@ export default function WorktreeMergeSheet(props: {
     setCleanup(true);
     setCommitTitle('');
     setEntryErrors({});
-    setJustCommitted(null);
+    setCommitOutcome(null);
     void refresh(sessionId);
   }, [open, sessionId, refresh]);
 
@@ -171,7 +172,7 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('ai');
     setError(null);
-    setJustCommitted(null);
+    setCommitOutcome(null);
     try {
       await client.call('worktree.mergeDispatch', { sessionId, kind, title: title || undefined });
       onChanged();
@@ -195,7 +196,7 @@ export default function WorktreeMergeSheet(props: {
     setActing('commit');
     setError(null);
     setEntryErrors({});
-    setJustCommitted(null);
+    setCommitOutcome(null);
     try {
       const r = await client.call('worktree.quickCommit', { sessionId, title }) as WorktreeQuickCommitResult;
       if (r.entries.some((e) => e.status === 'done')) {
@@ -203,9 +204,16 @@ export default function WorktreeMergeSheet(props: {
       }
       if (r.ok) {
         const done = r.entries.filter((e) => e.status === 'done');
-        if (done.length > 0) setJustCommitted({ title, hashes: done.map((e) => `${e.branch}@${e.hash}`).join(', ') });
+        // noop（ok 但零提交）：脏态在点击前已消失（改动已被提交/还原）——显式中性
+        // 提示，且绝不弹「已提交」Toast 造成假象。
+        if (done.length > 0) {
+          setCommitOutcome({ kind: 'done', title, hashes: done.map((e) => `${e.branch}@${e.hash}`).join(', ') });
+          useRemoteStore.getState().showToast(tg('worktreeMergeCommitted', { title }));
+        } else {
+          setCommitOutcome({ kind: 'noop' });
+          useRemoteStore.getState().showToast(tg('worktreeMergeCommitNoop'));
+        }
         setCommitTitle('');
-        useRemoteStore.getState().showToast(tg('worktreeMergeCommitted', { title }));
       } else {
         const errs: Record<string, string> = {};
         for (const e of r.entries) if (e.status === 'error' && e.error) errs[entryKey(e)] = e.error;
@@ -225,7 +233,7 @@ export default function WorktreeMergeSheet(props: {
     if (acting || busy) return;
     setActing('abort');
     setError(null);
-    setJustCommitted(null);
+    setCommitOutcome(null);
     try {
       await client.call('worktree.mergeAbort', { sessionId });
       setConfirmAbort(false);
@@ -242,7 +250,7 @@ export default function WorktreeMergeSheet(props: {
   const doFinalize = async (cl: boolean): Promise<void> => {
     setActing('finalize');
     setError(null);
-    setJustCommitted(null);
+    setCommitOutcome(null);
     try {
       const r = await client.call('worktree.mergeFinalize', { sessionId, cleanup: cl }) as WorktreeMergeFinalizeResult;
       if (r.ok) {
@@ -268,7 +276,7 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('apply');
     setError(null);
-    setJustCommitted(null);
+    setCommitOutcome(null);
     try {
       const r = await client.call('worktree.mergeApply', { sessionId }) as WorktreeMergeApplyResult;
       onChanged();
@@ -346,16 +354,25 @@ export default function WorktreeMergeSheet(props: {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-4 pt-1">
-        {/* 程序化提交成功横幅：完成反馈（横幅 + Toast）；再次变脏自动撤下 */}
-        {justCommitted && (view === 'merge' || view === 'conflict' || view === 'nothing') && (
+        {/* 程序化提交结果横幅：done = 完成反馈（横幅 + Toast），blocked 视图也保留；
+            noop = 中性提示（视图不流转时的唯一反馈）。再次变脏自动撤下 done 横幅 */}
+        {commitOutcome?.kind === 'done' && (view === 'merge' || view === 'conflict' || view === 'nothing' || view === 'blocked') && (
           <div
             className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
             style={{ background: 'color-mix(in srgb, var(--ok) 12%, transparent)' }}
           >
             <Check size={13} className="shrink-0" style={{ color: 'var(--ok)' }} />
             <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--ink)' }}>
-              {t('worktreeMergeCommitted', { title: justCommitted.title })}
-              <span style={{ color: 'var(--ink-faint)' }}>（{justCommitted.hashes}）</span>
+              {t('worktreeMergeCommitted', { title: commitOutcome.title })}
+              <span style={{ color: 'var(--ink-faint)' }}>（{commitOutcome.hashes}）</span>
+            </span>
+          </div>
+        )}
+        {commitOutcome?.kind === 'noop' && view !== 'loading' && view !== 'success' && (
+          <div className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2" style={{ background: 'var(--bg-panel)' }}>
+            <Info size={13} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
+            <span className="min-w-0 flex-1 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
+              {t('worktreeMergeCommitNoop')}
             </span>
           </div>
         )}

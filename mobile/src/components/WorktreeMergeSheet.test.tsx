@@ -262,6 +262,24 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(btnByText('合并回主分支')).not.toBeNull();
   });
 
+  it('dirty 立即提交零产出（noop）：中性横幅 + 中性 Toast，不制造「已提交」假象', async () => {
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    quickCommitResult = {
+      entries: [{ sourceRepo: 'D:\\repo\\alpha', branch: 'cs/0907-a1b2', status: 'noop' }],
+      ok: true,
+    };
+    await mount();
+
+    await typeTitle('修复登录闪退');
+    await click(btnByText('立即提交'));
+    expect(client.call).toHaveBeenCalledWith('worktree.quickCommit', { sessionId: SID, title: '修复登录闪退' });
+    // 重拉仍是脏态（视图不流转）→ noop 横幅是唯一反馈，必须显式可见
+    expect(host.textContent).toContain('没有需要提交的改动');
+    expect(host.textContent).not.toContain('已提交「');
+    expect(useRemoteStore.getState().toast?.message ?? '').toContain('没有需要提交的改动');
+    expect(inputValue()).toBe('');
+  });
+
   it('dirty 立即提交部分失败（ok=false）：逐仓错误行内展示且保留输入框内容', async () => {
     precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
     quickCommitResult = {

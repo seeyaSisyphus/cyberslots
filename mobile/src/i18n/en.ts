@@ -45,6 +45,7 @@ export const en: MobileTranslations = {
   worktreeMergeAiCommit: 'Let AI commit',
   worktreeMergeQuickCommit: 'Commit now',
   worktreeMergeCommitted: 'Committed "{title}"',
+  worktreeMergeCommitNoop: 'Nothing to commit — the isolated checkout is already clean (changes may already be committed or reverted)',
   worktreeMergeTitleFromChat: 'Use chat title',
   worktreeMergeConflictHint: 'The merge is in conflict — unresolved files:',
   worktreeMergeAiResolve: 'Let AI resolve',
