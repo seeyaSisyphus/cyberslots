@@ -21,6 +21,7 @@ import {
 } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { MENU_SWAP_MS, useMenuAnimation } from '../hooks/useMenuAnimation';
+import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { fmtCost, fmtInt, fmtShort } from './UsageQuota';
 import { RollingNumber } from './RollingNumber';
@@ -80,6 +81,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const chipRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const hovering = useRef(false);
   const openTimer = useRef(0);
   const closeTimer = useRef(0);
@@ -181,6 +183,38 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     scheduleClose(160);
   };
 
+  const onToggle = (): void => {
+    window.clearTimeout(openTimer.current);
+    window.clearTimeout(closeTimer.current);
+    setOpen((prev) => {
+      if (prev) hovering.current = false;
+      return !prev;
+    });
+  };
+
+  useEscClose(open, () => {
+    hovering.current = false;
+    window.clearTimeout(openTimer.current);
+    window.clearTimeout(closeTimer.current);
+    setOpen(false);
+  });
+
+  // 浮层外点击关闭（不阻断页面其余区域交互）
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent): void => {
+      const target = e.target;
+      if (!(target instanceof Node)) return;
+      if (panelRef.current?.contains(target) || chipRef.current?.contains(target)) return;
+      hovering.current = false;
+      window.clearTimeout(openTimer.current);
+      window.clearTimeout(closeTimer.current);
+      setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => document.removeEventListener('pointerdown', onPointerDown, true);
+  }, [open]);
+
   // 台账兜底回合（中断/已回退，无 turn_end 行）并入合计：请求/token 与全局
   // 统计同口径；耗时/速率类无台账数据，仍只反映正常收尾回合。
   const ledgerAgg = cost?.ledger;
@@ -259,10 +293,11 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
 
   return (
     <span className="flex shrink-0 items-center" onMouseEnter={onEnter} onMouseLeave={onLeave}>
-        <button
-          ref={chipRef}
-          className="flex items-center gap-1 rounded-md bg-bg-panel px-2 py-[3px] text-[11px] leading-[1.2] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-        >
+      <button
+        ref={chipRef}
+        onClick={onToggle}
+        className="flex items-center gap-1 rounded-md bg-bg-panel px-2 py-[3px] text-[11px] leading-[1.2] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+      >
         <span>↑↓</span>
         {noData ? (
           <span className="font-mono">—</span>
@@ -274,6 +309,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
         rect &&
         createPortal(
           <div
+            ref={panelRef}
             className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`}
             style={{ top: rect.bottom + 6, right: window.innerWidth - rect.right }}
             onMouseEnter={onEnter}
