@@ -94,13 +94,16 @@ export interface RemoteScreencastFrameMeta {
   screenHeight?: number;
 }
 
-/** screencast.frame 推送：data = base64 JPEG；滞后 >1.5s 的帧直接丢弃。 */
+/** screencast.frame 推送：data = base64 JPEG；滞后 >1.5s 的帧直接丢弃。
+ *  二进制通道（screencastBinary 线格式）解码后 data 填本地 blob: URL 并以
+ *  blob=true 标记（随用随 revoke，不可持久化）。 */
 export interface RemoteScreencastFrame {
   sessionId: string;
   frameId: number;
   timestamp: number;
   kind: RemoteScreencastKind;
   data: string;
+  blob?: boolean;
   width: number;
   height: number;
   metadata?: RemoteScreencastFrameMeta;
@@ -456,7 +459,7 @@ export type RemoteMessage =
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
     }
-  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
+  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
       kind: 'permission';
       id: string;

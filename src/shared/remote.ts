@@ -128,13 +128,16 @@ export interface RemoteScreencastFrameMeta {
 }
 
 /** screencast.frame 推送载荷：data 为 base64 JPEG（无前缀）；width/height = 帧像素
- *  尺寸。timestamp 供手机端丢弃滞后帧（>1.5s 直接弃，跳帧追实时自愈弱网积压）。 */
+ *  尺寸。timestamp 供手机端丢弃滞后帧（>1.5s 直接弃，跳帧追实时自愈弱网积压）。
+ *  二进制通道（screencastBinary 线格式）下手机端解码后把 data 填为本地 blob: URL
+ *  并以 blob=true 标记（随用随 revoke，不可持久化）。 */
 export interface RemoteScreencastFrame {
   sessionId: string;
   frameId: number;
   timestamp: number;
   kind: RemoteScreencastKind;
   data: string;
+  blob?: boolean;
   width: number;
   height: number;
   metadata?: RemoteScreencastFrameMeta;
@@ -529,7 +532,7 @@ export type RemoteMessage =
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
     }
-  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
+  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
       kind: 'permission';
       id: string;
