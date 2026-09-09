@@ -231,7 +231,7 @@ interface ChatState {
    *  该会话在回退完成前禁止再次回退/直接投递，但允许切换到其他对话。 */
   undoing: Record<string, boolean>;
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
-  composerDrafts: Record<string, { text: string; attachments?: string[]; nonce: number } | undefined>;
+  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; nonce: number } | undefined>;
   /** 输入框未发送草稿（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
   drafts: Record<string, string>;
   /** 输入框未发送附件（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
@@ -407,7 +407,8 @@ interface ChatState {
   snoozeDecision(sessionId: string, requestId: string): void;
   /** 恢复该会话所有被收起的授权卡（弹层重新出卡）。 */
   resumeDecisions(sessionId: string): void;
-  /** 手动关闭输入框上方的待办条（记录当前 plan 签名；待办内容变化后自动恢复显示）。 */
+  /** 手动关闭输入框上方的待办条（记录关闭键 = planVisibility.planDismissKey：
+   *  清单签名@关闭时回合号；同回合内容不变保持隐藏，待办更新或新回合起跑自动恢复）。 */
   dismissPlan(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的变更栏（记录当前清单签名；清单内容变化后自动恢复显示）。 */
   dismissChanges(sessionId: string, signature: string): void;
@@ -2730,7 +2731,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
-          [sessionId]: { text: removed.text, attachments: removed.attachments, nonce: Date.now() },
+          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, nonce: Date.now() },
         },
       }));
       completed = true;

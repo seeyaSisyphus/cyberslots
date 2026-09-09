@@ -53,6 +53,7 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     chained: m.chained,
     worktreeBranch: m.worktree?.branch,
     worktreeSource: m.worktree ? mapWorktreeToRoot(m.worktree, m.cwd) : undefined,
+    worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
   };
 }
 
@@ -82,6 +83,7 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     kimiChannel: m.kimiChannel,
     parentId: m.parentId,
     chained: m.chained,
+    worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
   };
 }
 

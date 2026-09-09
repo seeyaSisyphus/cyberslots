@@ -39,7 +39,6 @@ import {
   type RemoteScreencastFrame,
   type RemoteStatusView,
   type SessionRuntimeView,
-  type SessionSummary,
   type WebPushPayload,
 } from '@shared/remote';
 import { encodeScreencastBinary, screencastHeaderFromFrame } from '@shared/screencastBinary';
@@ -1269,7 +1268,7 @@ export class RemoteService {
         this.updatedPending.clear();
         for (const id of ids) {
           const meta = this.metaOf(id);
-          if (meta && isRemoteVisible(meta)) this.push('session.updated', toSummary(meta));
+          if (meta && isRemoteVisible(meta)) this.push('session.updated', toSessionSummary(meta));
         }
       }, UPDATED_FLUSH_MS);
     }
@@ -1473,29 +1472,6 @@ export class RemoteService {
 }
 
 // ------------------------------------------------------------------ helpers
-
-function toSummary(m: SessionMeta): SessionSummary {
-  return {
-    id: m.id,
-    engine: m.engine,
-    title: m.title,
-    cwd: m.cwd,
-    workspaceRoots: m.workspaceRoots ? [...m.workspaceRoots] : undefined,
-    status: m.status,
-    chatMode: m.chatMode,
-    modelId: m.modelId,
-    effort: m.effort,
-    permissionMode: m.permissionMode,
-    planMode: m.planMode,
-    unread: m.unread,
-    pinned: m.pinned,
-    locked: m.locked,
-    updatedAt: m.updatedAt,
-    archivedAt: m.archivedAt,
-    completedAt: m.completedAt,
-    interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
-  };
-}
 
 function toRemoteNotification(n: NotificationCenterItem): RemoteNotificationItem {
   return {

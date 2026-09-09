@@ -12,7 +12,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -2334,7 +2334,7 @@ export class SessionManager {
    * 上下文（下次 prompt 以截断后历史作 contextSeed 新建引擎会话）。
    * 返回被移除的提问内容供输入框回填。
    */
-  async undoToMessage(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[] }> {
+  async undoToMessage(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[] }> {
     const s = this.require(sessionId);
     if (s.meta.archived) {
       throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
@@ -2431,7 +2431,9 @@ export class SessionManager {
         contextSeedChars: s.meta.contextSeed?.length ?? 0,
       });
 
-      return { text: target.text, attachments: target.attachments };
+      // selections 快照一并返回：回填输入框时按标记原位重建选区/批注胶囊，
+      // 否则魔法贴退化为纯文本、发送时不再携带快照内容。
+      return { text: target.text, attachments: target.attachments, selections: target.selections };
     } finally {
       this.undoingSessions.delete(sessionId);
     }

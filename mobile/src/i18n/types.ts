@@ -80,7 +80,6 @@ export interface MobileTranslations {
   worktreeMergeDone: string;
   worktreeMergeBarPending: string;
   worktreeMergeBarConflict: string;
-  worktreeMergeBarAiWorking: string;
   worktreeMergeOpen: string;
   searchPlaceholder: string;
   noSessionsFound: string;
@@ -433,6 +432,9 @@ export interface MobileTranslations {
   workspaceFolderHint: string;
   workspaceNoFolders: string;
   workspaceAddFolder: string;
+  workspaceApplying: string;
+  workspaceBusyStarting: string;
+  workspaceBusyTurn: string;
   workspaceNeedTwoFolders: string;
   workspaceCreateBtn: string;
   workspaceCreating: string;

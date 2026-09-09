@@ -16,6 +16,7 @@ import type {
   ContextMenuStatus,
   CompatAuditSnapshot,
   CronTask,
+  ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
   EngineEventEnvelope,
@@ -1122,7 +1123,7 @@ export interface CyberSlotsApi {
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填。 */
-  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[] }>;
+  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[] }>;
   /** Steer the in-flight turn; resolves false when not steerable. */
   sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
   /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
