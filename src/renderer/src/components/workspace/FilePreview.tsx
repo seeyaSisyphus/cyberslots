@@ -2752,7 +2752,9 @@ function DiffOverview({ lineDiff, total, onJump }: { lineDiff: LineDiff; total: 
     return bars;
   }, [lineDiff]);
 
-  const step = height > 0 && total > 0 ? height / total : 0;
+  // step 封顶 20px/行（= 编辑器行高）：文档不足一屏时退化为 1:1 映射（minimap 语义），
+  // 否则 1~2 行的小文件里一行修改会被等比放大成半屏/全屏长的条。
+  const step = height > 0 && total > 0 ? Math.min(height / total, 20) : 0;
   const KIND_LABEL = { add: t('fpDiffAdd'), mod: t('fpDiffMod'), del: t('fpDiffDel') } as const;
 
   return (
