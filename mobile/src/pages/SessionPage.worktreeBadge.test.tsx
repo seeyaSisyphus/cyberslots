@@ -186,4 +186,74 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
 
     await act(async () => root.unmount());
   });
+
+  it('pendingMerge 快照有待合流：precheck 未回前徽标首帧即金色（无灰窗）', async () => {
+    seed('sess-wt-5', { worktreeBranch: 'cs/0906-ab12' });
+    useRemoteStore.setState({ pendingMerge: { 'sess-wt-5': { ahead: 2, merging: false, dirty: false } } });
+    // precheck 永不返回：色调必须只靠快照驱动
+    vi.mocked(client.call).mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'worktree.mergePrecheck') return new Promise(() => undefined);
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') return { total: 0, items: [] };
+      if (method === 'session.getRuntime') {
+        return { models: { current: 'kimi-k1', available: ['kimi-k1'] }, modes: { current: 'default', available: ['default'], planMode: false } };
+      }
+      return {};
+    });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-wt-5" />);
+    });
+
+    const badge = host.querySelector('button[aria-label^="隔离 worktree"]') as HTMLButtonElement | null;
+    expect(badge).not.toBeNull();
+    expect(badge!.style.color).toBe('var(--accent)');
+
+    await act(async () => root.unmount());
+  });
+
+  it('precheck 回写快照：快照金色但 precheck 干净 → 徽标回落中性灰且快照被纠正', async () => {
+    mergePrecheckResult = {
+      lastRef: true,
+      precheck: {
+        dirty: false,
+        mergeable: true,
+        nothingToMerge: true,
+        entries: [
+          {
+            sourceRepo: 'D:\\repo\\alpha',
+            branch: 'cs/0906-ab12',
+            path: 'C:\\wt',
+            baseBranch: 'main',
+            baseBranchFallback: false,
+            baseMissing: false,
+            branchSwitched: false,
+            checkoutMissing: false,
+            mergeInProgress: false,
+            unresolvedFiles: [],
+            dirtyFiles: [],
+            commitsAhead: 0,
+            baseMoved: false,
+            behind: 0,
+            conflictFiles: null,
+            baseCheckedOutAt: 'D:\\repo\\alpha',
+          },
+        ],
+      },
+    };
+    seed('sess-wt-6', { worktreeBranch: 'cs/0906-ab12' });
+    useRemoteStore.setState({ pendingMerge: { 'sess-wt-6': { ahead: 2, merging: false, dirty: true } } });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-wt-6" />);
+    });
+
+    const badge = host.querySelector('button[aria-label^="隔离 worktree"]') as HTMLButtonElement | null;
+    expect(badge).not.toBeNull();
+    // precheck 已返回干净态：徽标回落中性灰
+    expect(badge!.style.color).toBe('var(--ink-soft)');
+    // 共享快照被回写纠正（首页卡片/筛选同源受益）
+    expect(useRemoteStore.getState().pendingMerge?.['sess-wt-6']).toEqual({ ahead: 0, merging: false, dirty: false });
+
+    await act(async () => root.unmount());
+  });
 });

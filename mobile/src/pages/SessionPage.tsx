@@ -2547,7 +2547,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     client
       .call('worktree.mergePrecheck', { sessionId: sid })
       .then((r) => {
-        if (mergeReqSession.current === sid) setMergePrecheck(r as WorktreeMergePrecheckRpcResult);
+        if (mergeReqSession.current !== sid) return;
+        const res = r as WorktreeMergePrecheckRpcResult;
+        setMergePrecheck(res);
+        // 回写共享 pendingSummary 快照：顶栏徽标色调的唯一数据源（同桌面 Sidebar
+        // worktreePending 口径），本次结果即刻生效、下次进入首帧即正确着色；
+        // 首页卡片/「仅看待合流」筛选同步受益。precheck 为 null（非隔离会话）不写。
+        const p = res.precheck;
+        if (p) {
+          const ahead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
+          const merging = p.entries.some((e) => e.mergeInProgress);
+          const dirty = p.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
+          const cur = useRemoteStore.getState().pendingMerge;
+          useRemoteStore.setState({ pendingMerge: { ...(cur ?? {}), [sid]: { ahead, merging, dirty } } });
+        }
       })
       .catch(() => {
         if (mergeReqSession.current === sid) setMergePrecheck(null);
@@ -2573,7 +2586,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!mergeInProgress && totalAhead <= 0) return null;
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
-  // 顶栏分支徽标高亮状态（比 rails 行条口径宽一档）：含「未提交改动」——
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
   const railsActive =
     queued.length > 0 ||
@@ -2586,15 +2598,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     showChangesPill;
   const railsVis = useEnterLeave(railsActive, 200);
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
-  // 数据复用本页已有 precheck（挂载/回合收尾/抽屉动作三处刷新），零额外请求。
+  // 徽标色调唯一数据源 = remoteStore.pendingMerge 共享快照（同桌面 Sidebar
+  // worktreePending 口径）：首页聚合拉取 + 本页 precheck 回写双通道保鲜，
+  // 进入会话首帧即正确着色，无 precheck 往返灰窗；快照缺失（未曾拉取/旧桌面）= 中性灰。
+  const wtPendingSeed = useRemoteStore((s) => (session?.worktreeBranch ? s.pendingMerge?.[sessionId] : undefined));
   const wtBadgeTone = useMemo<'conflict' | 'pending' | null>(() => {
-    const p = mergePrecheck?.precheck;
-    if (!p || !isWorktreeSession) return null;
-    if (p.entries.some((e) => e.mergeInProgress)) return 'conflict';
-    const ahead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
-    const dirty = p.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
-    return ahead > 0 || dirty ? 'pending' : null;
-  }, [mergePrecheck, isWorktreeSession]);
+    if (!isWorktreeSession || !wtPendingSeed) return null;
+    if (wtPendingSeed.merging) return 'conflict';
+    return wtPendingSeed.ahead > 0 || wtPendingSeed.dirty === true ? 'pending' : null;
+  }, [isWorktreeSession, wtPendingSeed]);
 
   // ── 中止回答（同桌面 Composer 停止钮）──
   const [stopping, setStopping] = useState(false);
