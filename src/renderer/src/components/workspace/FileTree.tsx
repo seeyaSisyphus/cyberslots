@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
+import { AlertCircle, ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
@@ -609,14 +609,22 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                   if (e.target.dataset.cancelled) return;
                   const newName = e.target.value.trim();
                   if (newName && newName !== n.name) {
-                    void window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName).then(() => void refresh());
-                    if (selectedNode && normKey(selectedNode.path) === normKey(n.path)) {
-                      const parent = n.path.replace(/[\\/][^\\/]+$/, '');
-                      const newPath = parent ? `${parent}/${newName}` : newName;
-                      const updatedNode = { ...selectedNode, name: newName, path: newPath };
-                      setSelectedNode(updatedNode);
-                      focusedNode.current = updatedNode;
-                    }
+                    void (async () => {
+                      try {
+                        await window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName);
+                        if (selectedNode && normKey(selectedNode.path) === normKey(n.path)) {
+                          const parent = n.path.replace(/[\\/][^\\/]+$/, '');
+                          const newPath = parent ? `${parent}/${newName}` : newName;
+                          const updatedNode = { ...selectedNode, name: newName, path: newPath };
+                          setSelectedNode(updatedNode);
+                          focusedNode.current = updatedNode;
+                        }
+                        setError(null);
+                        await refresh();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      }
+                    })();
                   }
                   setEditingPath(null);
                 }}
@@ -745,7 +753,19 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
           }
         }}
       >
-        {error && <div className="px-2 py-1 text-[11px] text-err">{error}</div>}
+        {error && (
+          <div className="mb-1.5 flex items-start gap-1.5 rounded-lg border border-err/20 bg-err/10 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-err">
+            <AlertCircle size={13} className="mt-0.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{error}</span>
+            <button
+              onClick={() => setError(null)}
+              className="ml-1 shrink-0 rounded p-0.5 text-err/70 transition hover:bg-err/15 hover:text-err"
+              aria-label={t('close') ?? 'Close'}
+            >
+              <X size={12} />
+            </button>
+          </div>
+        )}
         {dragOver && <div className="px-2 py-1 text-[11px] text-accent">{t('treeDropImport', { name: primary.split(/[\\/]/).pop() ?? '' })}</div>}
         {/* 根目录未到达（undefined）= 读盘中，与空目录（[]）区分 — 避免初载瞬间的无指示空白 */}
         {children[primary] === undefined && !error ? (
@@ -996,14 +1016,20 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       {/* 删除确认弹窗 — 自绘主题化模态 */}
       <DeleteConfirmModal
         target={deleteTarget}
-        onConfirm={() => {
-          if (!deleteTarget) return;
-          void window.cyberslots.fsDelete(ownerRoot(deleteTarget.path, roots), deleteTarget.path).then(() => void refresh());
-          if (selectedNode && selectedNode.path === deleteTarget.path) {
-            setSelectedNode(null);
-            focusedNode.current = null;
+        onConfirm={async (targetNode) => {
+          try {
+            await window.cyberslots.fsDelete(ownerRoot(targetNode.path, roots), targetNode.path);
+            if (selectedNode && normKey(selectedNode.path) === normKey(targetNode.path)) {
+              setSelectedNode(null);
+              focusedNode.current = null;
+            }
+            setError(null);
+            await refresh();
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setError(msg);
+            throw err;
           }
-          setDeleteTarget(null);
         }}
         onClose={() => setDeleteTarget(null)}
       />
@@ -1018,12 +1044,28 @@ function DeleteConfirmModal({
   onClose,
 }: {
   target: FsNode | null;
-  onConfirm: () => void;
+  onConfirm: (target: FsNode) => Promise<void>;
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
+  const [deleting, setDeleting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const { mounted, stage } = useOverlayTransition(target !== null, MODAL_DURATION);
-  useEscClose(target !== null, onClose);
+
+  const handleClose = (): void => {
+    if (deleting) return;
+    onClose();
+  };
+
+  useEscClose(target !== null && !deleting, handleClose);
+
+  // 每次打开新的 target 时重置错误与加载状态
+  useEffect(() => {
+    if (target) {
+      setError(null);
+      setDeleting(false);
+    }
+  }, [target]);
 
   // 离场动画期间 target 已被置 null，缓存最后一个 target 避免动画中闪空。
   const lastTarget = useRef<FsNode | null>(null);
@@ -1032,10 +1074,24 @@ function DeleteConfirmModal({
 
   if (!mounted || !display) return null;
 
+  const handleConfirm = async (): Promise<void> => {
+    if (deleting || !display) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await onConfirm(display);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return createPortal(
     <div
       className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -1044,8 +1100,9 @@ function DeleteConfirmModal({
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('treeDelete')}</span>
           <button
-            onClick={onClose}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            disabled={deleting}
+            onClick={handleClose}
+            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
           >
             <X size={16} />
           </button>
@@ -1054,18 +1111,27 @@ function DeleteConfirmModal({
           {t('treeDeleteConfirm', { name: display.name })}
         </div>
         <div className="mt-1 text-[12px] text-ink-faint">{t('treeDeleteWarn')}</div>
+        {error && (
+          <div className="mt-3 flex items-start gap-2 rounded-xl border border-err/20 bg-err/10 p-2.5 text-[12px] leading-relaxed text-err">
+            <AlertCircle size={14} className="mt-0.5 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{error}</span>
+          </div>
+        )}
         <div className="mt-4 flex justify-end gap-2">
           <button
-            onClick={onClose}
-            className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
+            disabled={deleting}
+            onClick={handleClose}
+            className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
           >
             {t('cancel')}
           </button>
           <button
-            onClick={() => { onConfirm(); onClose(); }}
-            className="rounded-lg bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+            disabled={deleting}
+            onClick={() => void handleConfirm()}
+            className="flex items-center justify-center gap-1.5 rounded-lg bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-60"
           >
-            {t('treeDelete')}
+            {deleting && <BrandSpinner size={14} />}
+            <span>{t('treeDelete')}</span>
           </button>
         </div>
       </div>
