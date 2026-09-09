@@ -125,7 +125,8 @@ export function buildHighlightedSource(text: string, ext: string): HighlightedSo
 
 export type PreviewLineKind = 'add' | 'mod' | 'del';
 
-/** 单行 gutter 状态。gitBase 缺状态/base 为空时返回空（与桌面口径一致）。 */
+/** 单行 gutter 状态（源码预览与编辑态共用）。gitBase 缺状态/base 为空时
+ *  返回空（与桌面口径一致：非 git 或新增/未跟踪文件不做逐行对比）。 */
 export function previewLineDiff(gitBase: { base: string | null; status: string } | null, current: string): LineDiff {
   if (!gitBase || !gitBase.status || gitBase.base == null) return EMPTY_LINE_DIFF;
   if (current.length > MOBILE_HLJS_MAX_CHARS || current.split('\n').length > DIFF_MAX_LINES) return EMPTY_LINE_DIFF;
