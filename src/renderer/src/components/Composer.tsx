@@ -184,10 +184,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const chipRef = useRef<ChipInputHandle>(null);
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // 控件条响应式收缩（codex 风）：右侧面板挤压到窄宽时，按优先级依次退避
-  // —— level 越大越窄。引擎图标 / + 菜单（含放大输入框） / 发送按钮永不退避。
-  //   level>=1 隐思考深度 → >=2 计划胶囊变纯图标 → >=3 隐模型名 → >=4 隐权限图标
-  //   → >=5 隐 Plan 开关。
+  // 控件条响应式收缩：右侧面板挤压到窄宽时，核心认知资产（模型/思考深度/上下文）与发送按钮优先保住，
+  // 左侧低频与模式开关依次收纳进 + 菜单；极端空间不足时再依次隐藏上下文与思考深度，模型名死守到底：
+  //   level>=1 (w < 680): 收纳第一梯队低频开关（Swarm / Race / Goal）进 + 菜单
+  //   level>=2 (w < 580): 收纳第二梯队模式开关（Plan / Permission）进 + 菜单，底栏左侧仅剩引擎与 + 菜单
+  //   level>=3 (w < 480): 模型名与思考深度进入紧凑截断态（compact max-w-[100px]）
+  //   level>=4 (w < 400): 空间实在不够时，隐藏上下文环（ContextRing）
+  //   level>=5 (w < 340): 极限狭窄时，隐藏思考深度（Effort），死守模型名（ModelPicker）到底
   const cardRef = useRef<HTMLDivElement>(null);
   const [level, setLevel] = useState(0);
   const ui = useChatStore((s) => s.ui[sessionId]);
@@ -227,7 +230,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     if (!el) return;
     // 断点从窄到宽依次判定，取第一个命中的 level（阈值 = 控件条内容宽度经验值）。
     const compute = (w: number): number =>
-      w < 400 ? 5 : w < 470 ? 4 : w < 560 ? 3 : w < 650 ? 2 : w < 730 ? 1 : 0;
+      w < 340 ? 5 : w < 400 ? 4 : w < 480 ? 3 : w < 580 ? 2 : w < 680 ? 1 : 0;
     const ro = new ResizeObserver(() => setLevel(compute(el.clientWidth)));
     ro.observe(el);
     return () => ro.disconnect();
@@ -1081,9 +1084,24 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
           <div className={`flex items-center gap-1.5 pl-[9px] pr-3 pb-2.5 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
-            {/* + 菜单（codex 同款）：选择文件 / 放大输入框。承接了原右侧
-                独立放大按钮的功能，与引擎图标同为永不退避项（引擎仍最左）。 */}
-            <AddMenu sessionId={sessionId} disabled={archived} onExpand={() => setExpanded(true)} onPickFiles={() => fileInputRef.current?.click()} onToolBlocked={setToolBlocked} />
+            {/* + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器 / 电脑控制。
+                当输入框因右侧面板变窄时，按梯队承接从底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
+                并在内部存在活跃模式时点亮金色微标，彻底释放右侧空间以保全模型与思考深度。 */}
+            <AddMenu
+              sessionId={sessionId}
+              disabled={archived}
+              level={level}
+              isPlan={isPlan}
+              onTogglePlan={cycleMode}
+              planSupported={planSupported}
+              goalMode={goalMode}
+              goalActive={goalActive}
+              goalCapable={!!goalCapable}
+              onToggleGoal={toggleGoalMode}
+              onExpand={() => setExpanded(true)}
+              onPickFiles={() => fileInputRef.current?.click()}
+              onToolBlocked={setToolBlocked}
+            />
             {/* 隐藏的系统文件选择器 — 选中后走与拖拽同一条 addFiles 链路 */}
             <input
               ref={fileInputRef}
@@ -1097,44 +1115,48 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 e.target.value = '';
               }}
             />
-            {level < 4 && <PermissionPicker sessionId={sessionId} />}
-            {level < 5 && (
+            {/* Level 0-1 时在外部显示 Permission 和 Plan；Level >= 2 收进 + 菜单 */}
+            {level < 2 && <PermissionPicker sessionId={sessionId} />}
+            {level < 2 && (
               <PlanToggle
                 isPlan={isPlan}
                 onToggle={cycleMode}
                 planSupported={planSupported}
               />
             )}
-            <SwarmToggle sessionId={sessionId} />
-            <RaceToggle sessionId={sessionId} />
-            {/* 始终展示：不支持的引擎置灰（不用 disabled —— 仍可点击，点击弹「不支持」提示，显式告知而非隐藏）*/}
-            <Tip content={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}>
-              <button
-                onClick={toggleGoalMode}
-                className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${!goalCapable
-                  ? 'cursor-not-allowed text-ink-faint/50'
-                  : goalMode || goalActive
-                    ? 'bg-accent-soft font-medium text-accent'
-                    : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-                  }`}
-              >
-                {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分（与发送按钮的 Target 同款）*/}
-                <Target size={13} />
-              </button>
-            </Tip>
+            {/* Level 0 时在外部显示 Swarm、Race、Goal；Level >= 1 收进 + 菜单 */}
+            {level < 1 && <SwarmToggle sessionId={sessionId} />}
+            {level < 1 && <RaceToggle sessionId={sessionId} />}
+            {level < 1 && (
+              <Tip content={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}>
+                <button
+                  onClick={toggleGoalMode}
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${!goalCapable
+                    ? 'cursor-not-allowed text-ink-faint/50'
+                    : goalMode || goalActive
+                      ? 'bg-accent-soft font-medium text-accent'
+                      : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+                    }`}
+                >
+                  {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分（与发送按钮的 Target 同款）*/}
+                  <Target size={13} />
+                </button>
+              </Tip>
+            )}
 
             <div className="flex-1" />
 
-            {level < 3 &&
-              (meta?.engine === 'opencode' ? (
-                <>
-                  <OpencodeModelPicker sessionId={sessionId} />
-                  {level < 2 && <EffortPicker sessionId={sessionId} />}
-                </>
-              ) : (
-                <ModelPicker sessionId={sessionId} />
-              ))}
-            <ContextRing sessionId={sessionId} />
+            {/* 模型选择：永远保住！死守到底。level >= 3 紧凑截断；level >= 5 仅隐藏思考深度 */}
+            {meta?.engine === 'opencode' ? (
+              <>
+                <OpencodeModelPicker sessionId={sessionId} compact={level >= 3} />
+                {level < 5 && <EffortPicker sessionId={sessionId} />}
+              </>
+            ) : (
+              <ModelPicker sessionId={sessionId} compact={level >= 3} hideEffort={level >= 5} />
+            )}
+            {/* 上下文环：level < 4 时可见；空间实在不够时最先退避 */}
+            {level < 4 && <ContextRing sessionId={sessionId} />}
             {inFlight ? (
               text.trim() || attachments.length > 0 || selections.length > 0 ? (
                 // 有输入 → 与发送按钮合并为「加入等待队列」（时钟），本轮结束后自动发送
@@ -1769,7 +1791,19 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
 /** 导出供单测：hook 顺序稳定性（切引擎瞬时模型列表为空时早期 return
  *  不得跳过 useMemo——曾触发 "Rendered fewer hooks than expected"）。
  *  复合算力卡片（Compound Card）：主控模型 + 星尘能量轨 + 子代理拓扑三位一体。 */
-export function ModelPicker({ sessionId, align = 'right', portal = false }: { sessionId: string; align?: 'left' | 'right'; portal?: boolean }): JSX.Element | null {
+export function ModelPicker({
+  sessionId,
+  align = 'right',
+  portal = false,
+  hideEffort = false,
+  compact = false,
+}: {
+  sessionId: string;
+  align?: 'left' | 'right';
+  portal?: boolean;
+  hideEffort?: boolean;
+  compact?: boolean;
+}): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
@@ -2045,12 +2079,12 @@ export function ModelPicker({ sessionId, align = 'right', portal = false }: { se
           if (!open) void maybeRefreshEngineConfigs();
           setOpen(!open);
         }}
-        className="group flex h-8 max-w-[44vw] min-w-0 cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        className={`group flex h-8 min-w-0 cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink ${compact ? 'max-w-[100px]' : 'max-w-[44vw]'}`}
       >
         <span className="min-w-0 truncate font-medium text-ink">
           {labelFor(activeId)}
         </span>
-        {resolved && (
+        {!hideEffort && resolved && (
           <>
             <span className="h-3 w-px shrink-0 self-center bg-line/90" />
             <span
@@ -3035,8 +3069,39 @@ function GoalDeleteDialog({
 // ----------------------------------------------------------- add (+) menu
 
 /** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
- *  位置固定在引擎图标之后，不参与响应式退避。 */
-function AddMenu({ sessionId, disabled = false, className, onExpand, onPickFiles, onToolBlocked }: { sessionId: string; disabled?: boolean; className?: string; onExpand: () => void; onPickFiles: () => void; onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void }): JSX.Element {
+ *  当控件条因右侧面板挤压变窄时，按梯队承接底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
+ *  并在内部存在活跃模式时点亮金色微标，彻底释放右侧空间以保全模型与思考深度。 */
+function AddMenu({
+  sessionId,
+  disabled = false,
+  level = 0,
+  isPlan = false,
+  onTogglePlan,
+  planSupported = true,
+  goalMode = false,
+  goalActive = false,
+  goalCapable = true,
+  onToggleGoal,
+  className,
+  onExpand,
+  onPickFiles,
+  onToolBlocked,
+}: {
+  sessionId: string;
+  disabled?: boolean;
+  level?: number;
+  isPlan?: boolean;
+  onTogglePlan?: () => void;
+  planSupported?: boolean;
+  goalMode?: boolean;
+  goalActive?: boolean;
+  goalCapable?: boolean;
+  onToggleGoal?: () => void;
+  className?: string;
+  onExpand: () => void;
+  onPickFiles: () => void;
+  onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void;
+}): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   useEffect(() => {
@@ -3063,6 +3128,7 @@ function AddMenu({ sessionId, disabled = false, className, onExpand, onPickFiles
   const blockedCls = blocked ? ' opacity-45 cursor-not-allowed' : '';
   const item =
     'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
+
   // 打开受管浏览器/桌面面板：引擎无注入面 → 瞬态提示（点击有说明，悬浮另有
   // tooltip）；开关未开 → 跳设置页引导开启（项目无全局 toast，用设置跳转代替
   // 提示）；已开 → ensure 懒启动（幂等）+ dock 切到对应 tab。
@@ -3081,15 +3147,91 @@ function AddMenu({ sessionId, disabled = false, className, onExpand, onPickFiles
     useChatStore.getState().setRightPanel(sessionId, { activeTab: kind, open: true });
     void (kind === 'browser' ? window.cyberslots.browserEnsure() : window.cyberslots.computerEnsure()).catch(() => undefined);
   };
+
+  // --- 折叠收纳项的状态与交互 ---
+  // 1. Swarm
+  const swarmBoost = useChatStore((s) => s.swarmBoost);
+  const nativeCapable = useChatStore(
+    (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.swarm,
+  );
+  const nativeOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
+  const codexOff = useChatStore((s) => {
+    const m = s.sessions.find((x) => x.id === sessionId);
+    if (m?.engine !== 'codex') return false;
+    return resolveCodexMultiAgentVersion({
+      config: {
+        multiAgentV2: s.codexMultiAgentV2,
+        multiAgent: s.codexMultiAgentCollab,
+        agentsEnabled: s.codexAgentsEnabled,
+      },
+      modelId: m.modelId || s.ui[sessionId]?.models?.current || s.codexDefaultModel || '',
+      catalogModels: s.codexCatalog,
+      sessionVersion: m.codexMultiAgentVersion,
+    }) === 'off';
+  });
+  const swarmDisabled = codexOff;
+  const swarmOn = swarmDisabled ? false : nativeCapable ? nativeOn : swarmBoost;
+  const toggleSwarm = (): void => {
+    if (swarmDisabled) return;
+    if (nativeCapable) void useChatStore.getState().setSwarm(sessionId, !nativeOn);
+    else useChatStore.setState({ swarmBoost: !swarmBoost });
+  };
+
+  // 2. Race
+  const races = useRaceStore((s) => s.races);
+  const openSetup = useRaceStore((s) => s.openSetup);
+  const openRace = useRaceStore((s) => s.openRace);
+  const mineRaces = racesForComposer(Object.values(races), sessionId);
+  const unfinishedRaces = mineRaces.filter((r) => r.stage !== 'done');
+  const doneRaces = mineRaces.filter((r) => r.stage === 'done');
+  const raceRunning = unfinishedRaces.some((r) => !r.interrupted);
+  const handleRace = (): void => {
+    if (unfinishedRaces.length > 0) openRace(unfinishedRaces[0]!.id);
+    else if (doneRaces.length > 0) openRace(doneRaces[0]!.id);
+    else openSetup();
+  };
+
+  // 3. Permission
+  const permUi = useChatStore((s) => s.ui[sessionId]);
+  const currentPerm: PermissionMode = permUi?.modes.current ?? 'default';
+  const effectBusy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'awaiting';
+  });
+  const setMode = useChatStore((s) => s.setMode);
+  const isAgy = meta?.engine === 'antigravity';
+  const cyclePermission = (): void => {
+    const opts: PermissionMode[] = isAgy ? ['auto', 'yolo'] : ['default', 'auto', 'yolo'];
+    const idx = opts.indexOf(currentPerm);
+    const next = opts[(idx + 1) % opts.length] as PermissionMode;
+    if (effectBusy && next !== currentPerm) {
+      useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'permission');
+    }
+    void setMode(next);
+  };
+  const CurrentPermIcon = PERM_ICONS[currentPerm];
+
+  // 4. Goal
+  const goalOn = goalMode || goalActive;
+
+  // 活跃状态判定：如果收进加号菜单的模式中有处于生效中的，加号按钮挂金色微点提示
+  const raceActive = unfinishedRaces.length > 0;
+  const hasActiveCollapsed =
+    (level >= 1 && (swarmOn || raceActive || goalOn)) ||
+    (level >= 2 && isPlan);
+
   return (
     <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
         <button
           onClick={() => setOpen(!open)}
           disabled={disabled}
-          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+          className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
         >
           <Plus size={14} />
+          {hasActiveCollapsed && (
+            <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent pointer-events-none" />
+          )}
         </button>
       </Tip>
       {menuOpen && !disabled && (
@@ -3126,6 +3268,117 @@ function AddMenu({ sessionId, disabled = false, className, onExpand, onPickFiles
               {t('computerControl')}
             </button>
           </Tip>
+
+          {/* Level >= 1 时将低频与模式开关依次收纳在此 */}
+          {level >= 1 && (
+            <>
+              <div className="my-1 border-t border-line" />
+
+              {/* Level >= 2: Plan 与 Permission 进菜单 */}
+              {level >= 2 && (
+                <>
+                  <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
+                    <button
+                      onClick={() => {
+                        setOpen(false);
+                        onTogglePlan?.();
+                      }}
+                      disabled={!planSupported}
+                      className={`${item} justify-between ${!planSupported ? 'opacity-45 cursor-not-allowed' : ''}`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <ClipboardList size={13} className={isPlan ? 'text-accent' : 'text-ink-faint'} />
+                        <span>{t('modePlan')}</span>
+                      </span>
+                      {isPlan && (
+                        <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                          ON
+                        </span>
+                      )}
+                    </button>
+                  </Tip>
+
+                  <button
+                    onClick={cyclePermission}
+                    className={`${item} justify-between`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <CurrentPermIcon size={13} className={PERM_ICON_TINTS[currentPerm]} />
+                      <span>{t('permission')}</span>
+                    </span>
+                    <span className="text-[11px] font-medium text-ink-soft">
+                      {t(PERM_LABEL_KEYS[currentPerm])}
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {/* Level >= 1: Goal, Swarm, Race 进菜单 */}
+              <Tip content={!goalCapable ? `${meta?.engine} ${t('goalUnsupported')}` : undefined} disabled={goalCapable}>
+                <button
+                  onClick={() => {
+                    setOpen(false);
+                    onToggleGoal?.();
+                  }}
+                  disabled={!goalCapable}
+                  className={`${item} justify-between ${!goalCapable ? 'opacity-45 cursor-not-allowed' : ''}`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
+                    <span>{t('goalSet')}</span>
+                  </span>
+                  {goalOn && (
+                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      ON
+                    </span>
+                  )}
+                </button>
+              </Tip>
+
+              <Tip content={swarmDisabled ? t('swarmCodexOff') : undefined} disabled={!swarmDisabled}>
+                <button
+                  onClick={() => {
+                    setOpen(false);
+                    toggleSwarm();
+                  }}
+                  disabled={swarmDisabled}
+                  className={`${item} justify-between ${swarmDisabled ? 'opacity-45 cursor-not-allowed' : ''}`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
+                    <span>Swarm</span>
+                  </span>
+                  {swarmOn && (
+                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      ON
+                    </span>
+                  )}
+                </button>
+              </Tip>
+
+              <button
+                onClick={() => {
+                  setOpen(false);
+                  handleRace();
+                }}
+                className={`${item} justify-between`}
+              >
+                <span className="flex items-center gap-2">
+                  <RaceHorse size={14} className={raceRunning ? 'text-accent' : 'text-ink-faint'} />
+                  <span>{t('composerRaceMenu')}</span>
+                </span>
+                {raceRunning ? (
+                  <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                    {t('statusRunning')}
+                  </span>
+                ) : unfinishedRaces.length > 0 ? (
+                  <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                    {t('interrupted')}
+                  </span>
+                ) : null}
+              </button>
+            </>
+          )}
         </Dropdown>
       )}
     </div>
