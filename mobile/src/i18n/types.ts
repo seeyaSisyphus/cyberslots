@@ -432,6 +432,9 @@ export interface MobileTranslations {
   workspaceFolderHint: string;
   workspaceNoFolders: string;
   workspaceAddFolder: string;
+  workspaceApplying: string;
+  workspaceBusyStarting: string;
+  workspaceBusyTurn: string;
   workspaceNeedTwoFolders: string;
   workspaceCreateBtn: string;
   workspaceCreating: string;

@@ -52,12 +52,13 @@ import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
-import { isAnnotationSelection } from '../selections';
+import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../selections';
 import type { ChatSelection } from '@shared/types';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
+import SelectionViewerModal from './SelectionViewerModal';
 import ColumnOverlay from './ColumnOverlay';
 import { Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
@@ -395,6 +396,7 @@ function renderUserTextWithChips(
   selections: ChatSelection[] | undefined,
   sessionId: string,
   t: (key: MsgKey, params?: Record<string, string | number>) => string,
+  onOpenSelection?: (sel: ChatSelection) => void,
 ): React.ReactNode {
   const parts = splitChipMarkers(text, attachments, selections, t);
   if (!parts) return text;
@@ -407,29 +409,81 @@ function renderUserTextWithChips(
             return <span key={`tx-${i}`}>{seg.text}</span>;
           case 'file':
             return <FileChip key={`fc-${seg.path}-${i}`} path={seg.path} sessionId={sessionId} />;
-          case 'sel':
+          case 'sel': {
+            const matched = selections?.find((s) => s.id === seg.id) ??
+              selections?.find((s) => {
+                if (isTerminalSelection(s)) return s.fileName === seg.name && s.cwd === seg.path;
+                if (isCodeSelection(s)) return s.fileName === seg.name && s.path === seg.path;
+                return false;
+              });
+            const selObj: ChatSelection = matched ?? {
+              id: seg.id,
+              termId: '',
+              cwd: seg.path,
+              fileName: seg.name,
+              text: '',
+            };
+            const isTerm = isTerminalSelection(selObj);
+            const lineCount = selectionLineCount(selObj);
+            const rangeText = isTerm ? t('selLineCount', { n: lineCount }) : seg.rangeLabel;
+            const tipContent = (
+              <div className="space-y-0.5">
+                <div className="font-semibold text-ink">
+                  {isTerm ? `${t('termSel')} · ${seg.name}` : seg.name}
+                  <span className="ml-1.5 font-mono text-accent">{rangeText}</span>
+                </div>
+                <div className="max-w-xs truncate font-mono text-[11px] text-ink-faint">{seg.path}</div>
+                <div className="pt-0.5 text-[11px] font-medium text-accent">{t('selClickToView')}</div>
+              </div>
+            );
+
             return (
-              <Tip content={`${seg.path} ${seg.rangeLabel}`}>
-              <span
-                key={`sc-${seg.id}-${i}`}
-                className="oc-file-chip oc-sel-chip"
-              >
-                <span>{seg.name}</span>
-                <span className="oc-sel-range">{seg.rangeLabel}</span>
-              </span>
+              <Tip key={`sc-${seg.id}-${i}`} content={tipContent}>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenSelection?.(selObj);
+                  }}
+                  className="oc-file-chip oc-sel-chip cursor-pointer text-left transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98]"
+                >
+                  <span>{seg.name}</span>
+                  <span className="oc-sel-range">{seg.rangeLabel}</span>
+                </button>
               </Tip>
             );
-          case 'ann':
+          }
+          case 'ann': {
+            // 与 sel 段同款：点击打开批注详情（指令全文 / 元素截图 / 定位信息）。
+            const matched = selections?.find((s) => s.id === seg.id);
+            const annObj: ChatSelection = matched ?? {
+              id: seg.id,
+              kind: 'annotation',
+              instruction: seg.name,
+              url: seg.path,
+            };
+            const annTip = (
+              <div className="space-y-0.5">
+                <div className="font-semibold text-ink">{seg.name}</div>
+                <div className="max-w-xs truncate font-mono text-[11px] text-ink-faint">{seg.path}</div>
+                <div className="pt-0.5 text-[11px] font-medium text-accent">{t('selClickToView')}</div>
+              </div>
+            );
             return (
-              <Tip content={`${seg.name} — ${seg.path}`}>
-              <span
-                key={`ac-${seg.id}-${i}`}
-                className="oc-file-chip oc-ann-chip"
-              >
-                🔖 {seg.name}
-              </span>
+              <Tip key={`ac-${seg.id}-${i}`} content={annTip}>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenSelection?.(annObj);
+                  }}
+                  className="oc-file-chip oc-ann-chip cursor-pointer text-left transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98]"
+                >
+                  🔖 {seg.name}
+                </button>
               </Tip>
             );
+          }
         }
       })}
     </>
@@ -524,11 +578,18 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
   );
 }
 
-/** 浏览器批注魔法贴：从「发送到对话」进入输入框的批注引用，在对话区显示为摘要卡。 */
-function AnnotationSelectionCard({ sel }: { sel: Extract<ChatSelection, { kind: 'annotation' }> }): JSX.Element {
+/** 浏览器批注魔法贴：从「发送到对话」进入输入框的批注引用，在对话区显示为摘要卡。
+ *  整卡可点 → 打开 SelectionViewerModal 查看指令全文、元素截图与定位信息。 */
+function AnnotationSelectionCard({ sel, onOpen }: { sel: Extract<ChatSelection, { kind: 'annotation' }>; onOpen?: (sel: ChatSelection) => void }): JSX.Element {
   const t = useT();
   return (
-    <div className="mb-2 flex items-start gap-2 rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm">
+    <div
+      role={onOpen ? 'button' : undefined}
+      tabIndex={onOpen ? 0 : undefined}
+      onClick={onOpen ? () => onOpen(sel) : undefined}
+      onKeyDown={onOpen ? (e) => { if (e.key === 'Enter') onOpen(sel); } : undefined}
+      className={`mb-2 flex items-start gap-2 rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm${onOpen ? ' cursor-pointer transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.99]' : ''}`}
+    >
       <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-input text-[13px] leading-none">🔖</span>
       <div className="min-w-0 flex-1">
         <div className="flex items-baseline gap-1 text-[12.5px] font-semibold leading-5 text-ink">
@@ -558,6 +619,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   }, [archived]);
   const [copied, setCopied] = useState(false);
   // 超长提问折叠（codex 同款）：默认限高约 10 行，确实溢出才显展开/收起。
+  const [viewingSel, setViewingSel] = useState<ChatSelection | null>(null);
   const [textExpanded, setTextExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
   const textRef = useRef<HTMLDivElement>(null);
@@ -625,7 +687,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
           {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
           {msg.selections?.filter(isAnnotationSelection).map((sel) => (
-            <AnnotationSelectionCard key={sel.id} sel={sel as Extract<ChatSelection, { kind: 'annotation' }>} />
+            <AnnotationSelectionCard key={sel.id} sel={sel as Extract<ChatSelection, { kind: 'annotation' }>} onOpen={setViewingSel} />
           ))}
           {/* 调试数据魔法贴：摘要卡 + 折叠原文；普通提问仍走原正文渲染 */}
           {msg.webDebugCard && <WebDebugMagicCard msg={msg} />}
@@ -638,7 +700,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
               className="overflow-hidden"
               style={textExpanded || !overflowing ? undefined : { maxHeight: USER_TEXT_CLAMP_PX }}
             >
-              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t)}
+              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t, setViewingSel)}
             </div>
             {overflowing && !textExpanded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-hover to-transparent" />
@@ -692,6 +754,11 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
           onClose={() => setUndoOpen(false)}
         />
       )}
+      <SelectionViewerModal
+        open={!!viewingSel}
+        onClose={() => setViewingSel(null)}
+        selections={viewingSel ? [viewingSel] : null}
+      />
     </div>
   );
 }
