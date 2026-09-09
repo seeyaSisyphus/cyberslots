@@ -220,10 +220,14 @@ export interface MobileTranslations {
   planCopy: string;
   todoLabel: string;
   todoDismissHint: string;
+  todoDismissToast: string;
+  railHide: string;
+  railUndo: string;
   subagentTask: string;
   subagentProcess: string;
   subagentResult: string;
   subagentReceipt: string;
+  subagentBrief: string;
   subagentAutoApproved: string;
   toolCalls: string;
   copyMessage: string;
@@ -448,6 +452,7 @@ export interface MobileTranslations {
   changesTab: string;
   changesPillCount: string;
   changesDismissHint: string;
+  changesDismissToast: string;
   browseDir: string;
   noChanges: string;
   noFiles: string;
@@ -757,6 +762,8 @@ export interface MobileTranslations {
   liveTickThinking: string;
   liveTickExpand: string;
   liveTickCollapse: string;
+  liveRotate: string;
+  liveRotateExit: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

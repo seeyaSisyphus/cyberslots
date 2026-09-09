@@ -126,7 +126,7 @@ describe('SessionPage PlanWidget 集成', () => {
     // 1. 验证输入框上方出现了“待办”行条，并显示进度 1/2
     const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     expect(closeBtn).not.toBeNull();
-    expect(closeBtn.parentElement?.textContent).toContain('1/2');
+    expect(host.textContent).toContain('1/2');
 
     // 2. 点击关闭按钮 X
     await act(async () => {
@@ -165,7 +165,7 @@ describe('SessionPage PlanWidget 集成', () => {
     // 4. 验证条目内容发生变化后，待办行条自动重新出现！显示进度 2/3
     const restoredCloseBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     expect(restoredCloseBtn).not.toBeNull();
-    expect(restoredCloseBtn.parentElement?.textContent).toContain('2/3');
+    expect(host.textContent).toContain('2/3');
 
     // 5. 再次关闭后，新回合起跑但引擎未重推 plan（仅新增用户消息）→ 行条随新一轮工作复活
     await act(async () => {
@@ -190,7 +190,7 @@ describe('SessionPage PlanWidget 集成', () => {
 
     const revivedCloseBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     expect(revivedCloseBtn).not.toBeNull();
-    expect(revivedCloseBtn.parentElement?.textContent).toContain('2/3');
+    expect(host.textContent).toContain('2/3');
 
     await act(async () => root.unmount());
   });

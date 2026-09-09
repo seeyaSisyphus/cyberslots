@@ -8,13 +8,13 @@
  * 20px 定宽居中图标槽（h-5 w-5）+ gap-1.5，右侧展示 +adds / −dels（真减号 U+2212）。
  */
 import { useState } from 'react';
-import { FileCode2, X } from 'lucide-react';
+import { ChevronRight, FileCode2 } from 'lucide-react';
 
 import type { RemoteSessionChangeEntry } from '../rpc/protocol';
-import { haptics } from '../services/haptics';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { changesSignature, resolveVisibleChanges } from './changesVisibility';
+import { SwipeRail } from './SwipeRail';
 
 export interface ChangesStatusPillProps {
   sessionId: string;
@@ -33,7 +33,7 @@ export function ChangesStatusPill({
   const changesDismissed = useRemoteStore((s) => s.changesDismissed[sessionId]);
   const dismissChanges = useRemoteStore((s) => s.dismissChanges);
   const visible = resolveVisibleChanges(entries, changesDismissed);
-  // 离场态派生自「正在关闭的签名」：点击 X 记录当前清单签名并播 rail-row-out；
+  // 离场态派生自「正在关闭的签名」：滑动隐藏记录当前清单签名并播 rail-row-out；
   // 210ms 窗口内清单若真更新（签名变化）→ 离场态自动失效，行条带新内容原地弹出。
   const [dismissingSig, setDismissingSig] = useState<string | null>(null);
   const signature = visible ? changesSignature(entries) : null;
@@ -46,18 +46,33 @@ export function ChangesStatusPill({
   const adds = tracked.reduce((sum, c) => sum + (c.adds || 0), 0);
   const dels = tracked.reduce((sum, c) => sum + (c.dels || 0), 0);
 
+  const handleDismiss = (): void => {
+    if (dismissing) return;
+    const sig = changesSignature(entries);
+    setDismissingSig(sig);
+    setTimeout(() => {
+      dismissChanges(sessionId, sig);
+      setDismissingSig(null);
+    }, 210);
+  };
+
+  const handleUndoDismiss = (): void => {
+    dismissChanges(sessionId, '');
+    setDismissingSig(null);
+  };
+
   return (
-    <div
-      className={`bg-bg-panel ${dismissing ? 'rail-row-out' : 'rail-row-in'}`}
-      style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
+    <SwipeRail
+      onDismiss={handleDismiss}
+      onUndoDismiss={handleUndoDismiss}
+      dismissToastText={t('changesDismissToast')}
+      dismissing={dismissing}
+      separator={separator}
     >
       <div className="flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
-          onClick={() => {
-            haptics.impact('light');
-            onOpen();
-          }}
+          onClick={() => onOpen()}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:opacity-70 transition"
         >
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
@@ -73,28 +88,12 @@ export function ChangesStatusPill({
               {dels > 0 && <span style={{ color: 'var(--err)' }}>−{dels}</span>}
             </div>
           )}
-        </button>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            haptics.impact('light');
-            if (dismissing) return;
-            const sig = changesSignature(entries);
-            setDismissingSig(sig);
-            setTimeout(() => {
-              dismissChanges(sessionId, sig);
-              setDismissingSig(null);
-            }, 210);
-          }}
-          title={t('changesDismissHint')}
-          aria-label={t('changesDismissHint')}
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition active:bg-bg-hover text-ink-faint active:text-ink"
-        >
-          <X size={12} />
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+            <ChevronRight size={12} className="shrink-0" />
+          </span>
         </button>
       </div>
-    </div>
+    </SwipeRail>
   );
 }
 export default ChangesStatusPill;

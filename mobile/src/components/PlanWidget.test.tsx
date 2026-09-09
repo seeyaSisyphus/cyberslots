@@ -96,7 +96,7 @@ describe('PlanWidget 移动端待办行条组件', () => {
     ];
     renderWidget({ sessionId: 's1', messages: msgs, running: true });
 
-    const expandBtn = host.querySelector('button')!;
+    const expandBtn = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
     const collapsible = host.querySelector('.collapsible') as HTMLElement;
     expect(collapsible).not.toBeNull();
     // 默认折叠：不含 open 类，aria-expanded 为 false
@@ -111,7 +111,11 @@ describe('PlanWidget 移动端待办行条组件', () => {
     expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
     expect(host.textContent).toContain('创建数据表');
     expect(host.textContent).toContain('编写控制器');
-
+    // 验证展开项的图标插槽规格为 h-5 w-5，与 header 的折叠箭头插槽（h-5 w-5）同轴对齐，杜绝内容对号偏左
+    const headerSlot = expandBtn.querySelector('span.h-5.w-5') as HTMLElement;
+    expect(headerSlot).not.toBeNull();
+    const entrySlots = collapsible.querySelectorAll('span.h-5.w-5');
+    expect(entrySlots.length).toBe(2);
     // 再次点击折叠
     act(() => {
       expandBtn.click();
@@ -134,11 +138,14 @@ describe('PlanWidget 移动端待办行条组件', () => {
 
     expect(host.textContent).toContain('待办');
 
-    // 找到关闭按钮（带 aria-label="隐藏这条待办（待办更新或新回合后自动恢复）"），验证 h-5 w-5 插槽规格
+    // 最右侧为统一的微箭头（h-5 w-5 定宽插槽）
+    const rightSlot = host.querySelector('.swipe-track span.h-5.w-5:last-child') as HTMLElement;
+    expect(rightSlot).not.toBeNull();
+    expect(rightSlot.querySelector('svg')).not.toBeNull();
+
+    // 找到滑动露出的隐藏按钮
     const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     expect(closeBtn).not.toBeNull();
-    expect(closeBtn.className).toContain('h-5');
-    expect(closeBtn.className).toContain('w-5');
     act(() => {
       closeBtn.click();
     });
