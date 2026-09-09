@@ -17,8 +17,9 @@
  *  - 未保存草稿快照存模块级 Map（sessionId+path 键），切文件/弹层关闭重开后
  *    原位恢复编辑态（桌面 chatStore setFilePreviewView 同款语义）；恢复后读盘
  *    发现磁盘已变走同一条冲突条；
- *  - 编辑器 = CodeEditor（透明 textarea 叠行号+语法高亮底层，手机端不引 CodeMirror），
- *    原文进原文出、不动行尾；超 60KB/3000 行退化纯文本高亮（防逐键整块 hljs 卡输入）。
+ *  - 编辑器 = CodeEditor（透明 textarea 叠行号 + git gutter + 语法高亮底层，手机端不引
+ *    CodeMirror），原文进原文出、不动行尾；超 60KB/3000 行退化纯文本高亮
+ *    （防逐键整块 hljs 卡输入）；gutter 随未保存草稿实时重算（同桌面口径）；
  *
  * 「添加到对话」：头部按钮引用整个文件（`name(path)` 标记）；源码视图选中
  * 一段文本后弹「添加到对话」气泡，引用选区快照（<selection> 块）—— 两种
@@ -42,7 +43,6 @@ import { CodeEditor } from './CodeEditor';
 import { useEnterLeave } from '../../hooks/useEnterLeave';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
-import { EMPTY_LINE_DIFF } from './diffRows';
 import { formatFileSize, previewLineDiff } from './sourcePreview';
 
 const GIT_COLORS: Record<string, string> = {
@@ -162,11 +162,13 @@ export function FilePreviewView({
         // 干净编辑中（无用户输入可丢）跟随磁盘并同步草稿。
         if (editingRef.current && draftRef.current !== null) {
           if (content.binary || content.imageUrl) return;
+          // gitBase 无论干净/脏草稿都必须落地：恢复未保存快照进入编辑态时原先会
+          // 跳过 setGitBase，导致行号 gutter 与头部 git 状态徽标一直缺失。
+          setGitBase(base);
           if (draftRef.current !== baselineRef.current) {
             if (content.text !== baselineRef.current) setConflictText(content.text);
           } else {
             setData(content);
-            setGitBase(base);
             setBaseline(content.text);
             setDraft(content.text);
           }
@@ -188,7 +190,12 @@ export function FilePreviewView({
     };
   }, [sessionId, path, refreshKey, reloadTick]);
 
-  const lineDiff = useMemo(() => previewLineDiff(gitBase, data?.text ?? ''), [gitBase, data?.text]);
+  // 预览态对已加载文本；编辑态对未保存草稿实时重算（桌面 FilePreview 同口径：
+  // 改一行立刻看到 gutter 色条变化，不必等保存）。
+  const lineDiff = useMemo(
+    () => previewLineDiff(gitBase, editing && draft !== null ? draft : data?.text ?? ''),
+    [gitBase, editing, draft, data?.text],
+  );
   const fileName = path.split(/[\\/]/).pop() ?? path;
 
   const addFileRef = (): void => {
@@ -429,7 +436,7 @@ export function FilePreviewView({
             <span>{error}</span>
           </div>
         ) : editing && draft !== null ? (
-          <CodeEditor draft={draft} ext={data?.ext ?? path.split('.').pop()?.toLowerCase() ?? ''} onChange={setDraft} />
+          <CodeEditor draft={draft} ext={data?.ext ?? path.split('.').pop()?.toLowerCase() ?? ''} lineDiff={lineDiff} onChange={setDraft} />
         ) : data?.imageUrl ? (
           <div className="h-full overflow-auto p-3" style={{ background: 'var(--bg-panel)' }}>
             <img src={data.imageUrl} alt={fileName} className="mx-auto max-h-full max-w-full rounded-lg object-contain" />

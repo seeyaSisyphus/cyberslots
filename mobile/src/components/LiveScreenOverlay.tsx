@@ -4,8 +4,11 @@
  * 关键设计：
  * - 生命周期：先订阅 screencast.frame/.state 事件再发 subscribe RPC（往返期间帧不丢）；
  *   关层即 unsubscribe（桌面停源，零带宽残留）；切源 chips 变更 = 重订阅。
+ * - 帧通道按订阅协商：声明 binary=true 后桌面走二进制线格式（magic 0xCB + JSON 头
+ *   + JPEG 原字节，去 base64 税），客户端解码为 blob: URL 直接上屏；旧桌面/快照
+ *   兜底仍是 base64 data: URL，双通道同管线。blob URL 随双缓冲翻层 revoke。
  * - 帧渲染走双缓冲 <img> 直改 DOM（隐藏层解码完 onLoad 才翻可见层，解码期间新帧
- *   原地覆盖隐藏层）——每帧 base64 大字符串不进 React 渲染管线；滞后 >1.5s 的帧
+ *   原地覆盖隐藏层）——每帧大字符串不进 React 渲染管线；滞后 >1.5s 的帧
  *   直接丢弃并按 ≥5s 节流上报 screencast.stat（桌面据此逐档降帧率/画质）。
  * - 触控接管：默认「仅观测」；切触控需设备级口令放行（INPUT_LOCKED 错误自动弹
  *   PinSheet，解锁成功自动重发被拦截动作）。坐标按 contain 几何 + 缩放/平移逆变换
@@ -16,6 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, Globe, Hand, Keyboard, Lock, Monitor, MonitorOff, RefreshCw, ZoomOut } from 'lucide-react';
 
 import type {
+  RemoteMessage,
   RemoteScreencastDesired,
   RemoteScreencastFrame,
   RemoteScreencastInputRequest,
@@ -32,9 +36,11 @@ import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { Segmented } from './Segmented';
 import { PinSheet } from './PinSheet';
+import { LiveTicker } from './LiveTicker';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useMediaQuery } from '../hooks/useMediaQuery';
 
 /** 滞后帧丢弃阈值（与桌面 timestamp 对齐；超此值的帧渲染出来也是旧画面）。 */
 const STALE_DROP_MS = 1500;
@@ -70,10 +76,13 @@ interface GestureState {
 
 export function LiveScreenOverlay({
   sessionId,
+  messages,
   leaving,
   onClose,
 }: {
   sessionId: string;
+  /** 会话页消息窗口透传（执行动态滚动区数据源，与会话流同源同序）。 */
+  messages: RemoteMessage[];
   leaving: boolean;
   onClose: () => void;
 }): JSX.Element {
@@ -81,6 +90,7 @@ export function LiveScreenOverlay({
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
   const approvals = useRemoteStore((s) => s.approvals);
+  const stream = useRemoteStore((s) => s.streamBySession[sessionId]);
   const sessionApproval = useMemo(
     () => approvals.filter((a) => a.sessionId === sessionId).sort((a, b) => a.createdAt - b.createdAt)[0],
     [approvals, sessionId],
@@ -102,12 +112,19 @@ export function LiveScreenOverlay({
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textDraft, setTextDraft] = useState('');
   const [zoomed, setZoomed] = useState(false);
+  // 横屏：物理旋转（manifest orientation:any 放开），布局随方向自适应；帧延迟指示。
+  const isLandscape = useMediaQuery('(orientation: landscape)');
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   // ── refs ──
+  const latencyAtRef = useRef(0);
   const stageRef = useRef<HTMLDivElement>(null);
   const frameBoxRef = useRef<HTMLDivElement>(null);
   const imgARef = useRef<HTMLImageElement>(null);
   const imgBRef = useRef<HTMLImageElement>(null);
+  /** 各层当前 src 是否为 blob URL（二进制帧通道）；翻层时回收，防内存泄漏。 */
+  const layerBlobRef = useRef<[string | null, string | null]>([null, null]);
+  const pendingRevokeRef = useRef<[string | null, string | null]>([null, null]);
   const visibleLayerRef = useRef<0 | 1>(0);
   const decodingLayerRef = useRef<0 | 1 | null>(null);
   const lastFrameIdRef = useRef(0);
@@ -138,6 +155,12 @@ export function LiveScreenOverlay({
     if (prev && prev !== img) prev.style.opacity = '0';
     img.style.opacity = '1';
     visibleLayerRef.current = layer;
+    // 新图已上屏：回收本层上一张 blob URL（旧图解码早完成，revoke 不影响显示）。
+    const stale = pendingRevokeRef.current[layer];
+    if (stale) {
+      URL.revokeObjectURL(stale);
+      pendingRevokeRef.current[layer] = null;
+    }
     setHasFrame(true);
   }, []);
 
@@ -161,12 +184,23 @@ export function LiveScreenOverlay({
         return;
       }
       lastFrameIdRef.current = f.frameId;
+      // 帧延迟指示（节流 1s）：桌面出帧时刻 → 手机收到渲染的端到端滞后。
+      if (now - latencyAtRef.current >= 1000) {
+        latencyAtRef.current = now;
+        setLatencyMs(behind);
+      }
       const next = decodingLayerRef.current === null ? (visibleLayerRef.current === 0 ? 1 : 0) : decodingLayerRef.current;
       decodingLayerRef.current = next;
       const img = next === 0 ? imgARef.current : imgBRef.current;
       if (!img) return;
       kindRef.current = f.kind;
-      img.src = `data:image/jpeg;base64,${f.data}`;
+      // blob URL 生命周期：本层旧 URL 挂起待回收（新图 onLoad 后 revoke）；上一张
+      // 还没解码完就被覆盖的（滞后丢弃竞态）立即 revoke 防漏。
+      const prevBlob = layerBlobRef.current[next];
+      if (pendingRevokeRef.current[next]) URL.revokeObjectURL(pendingRevokeRef.current[next]!);
+      pendingRevokeRef.current[next] = prevBlob;
+      layerBlobRef.current[next] = f.blob ? f.data : null;
+      img.src = f.blob ? f.data : `data:image/jpeg;base64,${f.data}`;
       const m = f.metadata;
       if (m && (m.title || m.url) && now - headerAtRef.current > HEADER_FLUSH_MS) {
         headerAtRef.current = now;
@@ -196,7 +230,7 @@ export function LiveScreenOverlay({
       if (!disposed) setRetryNonce((n) => n + 1);
     });
     client
-      .call<RemoteScreencastSubscribeResult>('screencast.subscribe', { sessionId, kind: desired }, 15_000)
+      .call<RemoteScreencastSubscribeResult>('screencast.subscribe', { sessionId, kind: desired, binary: true }, 15_000)
       .then((r) => {
         if (disposed) return;
         kindRef.current = r.activeKind;
@@ -211,6 +245,12 @@ export function LiveScreenOverlay({
       disposed = true;
       off();
       offRefresh();
+      // 二进制帧 blob URL 全量回收（防泄漏进会话页）。
+      for (const u of [...layerBlobRef.current, ...pendingRevokeRef.current]) {
+        if (u) URL.revokeObjectURL(u);
+      }
+      layerBlobRef.current = [null, null];
+      pendingRevokeRef.current = [null, null];
       // 关层即停桌面推流（同 TerminalOverlay 关层 dispose PTY 语义）。
       void client.call('screencast.unsubscribe', { sessionId }, 5000).catch(() => undefined);
     };
@@ -292,6 +332,13 @@ export function LiveScreenOverlay({
     zoomRef.current = { scale: 1, x: 0, y: 0 };
     applyZoom();
   }, [applyZoom]);
+
+  // ──────────────────────────────────────────── 横屏适配
+
+  // 方向翻转后画面几何重排：缩放/平移归零重适配（防旧变换把画面甩出视口）。
+  useEffect(() => {
+    resetZoom();
+  }, [isLandscape, resetZoom]);
 
   // ──────────────────────────────────────────── 手势识别（tap/长按/滚动/捏合）
 
@@ -459,10 +506,8 @@ export function LiveScreenOverlay({
     }
     const unlocked = unlockUntilRef.current !== null && unlockUntilRef.current > Date.now();
     if (!unlocked) {
-      if (!castCap?.pinSet) {
-        showToast(t('livePinNotSet'));
-        return;
-      }
+      // 直接弹口令抽屉：pinSet 来自连接期缓存快照（可能滞后于桌面端配置），
+      // 不做前置拦截——口令是否已设置由 unlockInput RPC 权威裁决（pinNotSet 走抽屉错误位）。
       setPinOpen(true);
       return;
     }
@@ -519,6 +564,9 @@ export function LiveScreenOverlay({
           ? null // 无源挂起 = waiting 卡片
           : t('livePausedOccluded')
     : null;
+  // 帧延迟指示：三级分级（≤1.5s 绿 / ≤3s 黄 / >3s 红，与连接指示器同口径）。
+  const latencyColor = latencyMs === null ? 'var(--ink-faint)' : latencyMs <= 1500 ? 'var(--ok)' : latencyMs <= 3000 ? 'var(--warn)' : 'var(--err)';
+  const latencyText = latencyMs === null ? '' : latencyMs < 1000 ? `${Math.round(latencyMs)}ms` : `${(latencyMs / 1000).toFixed(1)}s`;
   const keyChips: Array<{ id: string; label: string }> = [
     { id: 'escape', label: 'Esc' },
     { id: 'tab', label: 'Tab' },
@@ -558,19 +606,38 @@ export function LiveScreenOverlay({
           <span className="flex h-6 w-6 shrink-0 items-center justify-center" style={{ color: 'var(--accent)' }}>
             {activeKind === 'computer' ? <Monitor size={14} /> : <Globe size={14} />}
           </span>
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-[12.5px] font-medium leading-[18px]" style={{ color: 'var(--ink)' }}>
-              {header.title || (activeKind === 'computer' ? t('liveSourceComputer') : t('liveTitle'))}
-            </div>
-            {header.url && (
-              <div className="truncate font-mono text-[10px] leading-[14px]" style={{ color: 'var(--ink-faint)' }}>
-                {header.url}
+          {/* 标题/URL：竖屏独占一行；横屏让位给行内源切换（垂直空间全留给画面） */}
+          {!isLandscape && (
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[12.5px] font-medium leading-[18px]" style={{ color: 'var(--ink)' }}>
+                {header.title || (activeKind === 'computer' ? t('liveSourceComputer') : t('liveTitle'))}
               </div>
-            )}
-          </div>
+              {header.url && (
+                <div className="truncate font-mono text-[10px] leading-[14px]" style={{ color: 'var(--ink-faint)' }}>
+                  {header.url}
+                </div>
+              )}
+            </div>
+          )}
+          {isLandscape && sourceOptions.length > 1 && (
+            <div className="flex min-w-0 flex-1 justify-center">
+              <Segmented
+                value={desired}
+                options={sourceOptions}
+                onChange={(id) => setDesired(id as RemoteScreencastDesired)}
+              />
+            </div>
+          )}
+          {isLandscape && sourceOptions.length <= 1 && <span className="flex-1" />}
           {streamState?.degraded && (
             <span className="shrink-0 rounded-md px-1.5 py-0.5 text-[9.5px]" style={{ background: 'color-mix(in srgb, var(--warn) 14%, transparent)', color: 'var(--warn)' }}>
               {t('liveDegraded')}
+            </span>
+          )}
+          {latencyMs !== null && !paused && hasFrame && (
+            <span className="flex shrink-0 items-center gap-1" style={{ color: latencyColor }}>
+              <span className="h-1.5 w-1.5 rounded-full" style={{ background: 'currentColor' }} />
+              <span className="text-[9.5px] leading-none tabular-nums">{latencyText}</span>
             </span>
           )}
           <button
@@ -596,7 +663,8 @@ export function LiveScreenOverlay({
             </button>
           )}
         </div>
-        {sourceOptions.length > 1 && (
+        {/* 源切换第二行：仅竖屏（横屏已行内化） */}
+        {sourceOptions.length > 1 && !isLandscape && (
           <div className="mt-1 flex justify-center">
             <Segmented
               value={desired}
@@ -640,7 +708,7 @@ export function LiveScreenOverlay({
         {zoomed && (
           <button
             onClick={resetZoom}
-            className="pop-in absolute right-3 top-3 flex h-8 w-8 items-center justify-center rounded-full"
+            className="pop-in absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full"
             style={{ background: 'color-mix(in srgb, var(--bg) 78%, transparent)', backdropFilter: 'blur(12px)', color: 'var(--ink-soft)' }}
             aria-label={t('liveTouchOff')}
           >
@@ -702,6 +770,9 @@ export function LiveScreenOverlay({
             )}
           </div>
         )}
+
+        {/* 执行动态滚动区：画面直播时浮于底部，同步 AI 正在进行什么 */}
+        {phase === 'live' && hasFrame && !paused && <LiveTicker messages={messages} stream={stream} />}
       </div>
 
       {/* 审批快捷条（观测不挡审批：队首卡紧凑呈现，选项即点即答） */}

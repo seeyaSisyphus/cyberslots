@@ -4,6 +4,8 @@
  * 无数据库、不解读业务 payload；只做：
  *  - host 注册认证（Authorization: Bearer <RELAY_HOST_SECRET>，timingSafeEqual）
  *  - connId 信封路由：host 帧 conn=undefined 广播 / 已知 id 单播 / 未知 id 丢弃（绝不降级广播）
+ *  - 二进制帧直通（screencast 画面，去 base64 税）：magic 0xCB + u16le 头长 + JSON 头
+ *    （relay 只读 conn 路由，原 Buffer 零拷贝转发、不压缩）；仅 host 可发，client 发即断
  *  - host 失联宽限（5 分钟）+ 心跳清场 + 连接数流控
  *
  * 部署见规格 §2.4-2.6（Caddy wss 反代 + systemd + /etc/relay.env）。
@@ -266,7 +268,43 @@ wss.on('connection', (ws, req) => {
     for (const w of pair.clients.values()) sendRaw(w, raw);
   };
 
-  ws.on('message', (data) => {
+  ws.on('message', (data, isBinary) => {
+    // 二进制帧（screencast 画面直通）：[0xCB][ver][u16le 头长][JSON 头][JPEG]。
+    // 只解析小头取 conn 路由，载荷零拷贝原样转发；不压缩（JPEG 不可压）。
+    if (isBinary) {
+      if (role !== 'host') {
+        ws.close(4002, 'binary from client');
+        return;
+      }
+      if (data.length < 4 || data[0] !== 0xcb) {
+        ws.close(4002, 'bad binary envelope');
+        return;
+      }
+      const hlen = data.readUInt16LE(2);
+      if (4 + hlen > data.length) {
+        ws.close(4002, 'bad binary envelope');
+        return;
+      }
+      let head;
+      try {
+        head = JSON.parse(data.subarray(4, 4 + hlen).toString('utf8'));
+      } catch {
+        ws.close(4002, 'bad binary envelope');
+        return;
+      }
+      const sendBin = (w) => {
+        if (w && w.readyState === 1) w.send(data, { binary: true, compress: false });
+      };
+      if (typeof head.conn === 'string') {
+        // 与 JSON 同口径：conn 不认识时丢弃，绝不降级广播。
+        const target = pair.clients.get(head.conn);
+        if (target) sendBin(target);
+        else console.warn('host sent binary to unknown conn, dropped', { hostId, conn: head.conn });
+      } else {
+        for (const w of pair.clients.values()) sendBin(w);
+      }
+      return;
+    }
     let frame;
     try {
       frame = JSON.parse(data.toString());

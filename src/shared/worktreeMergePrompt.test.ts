@@ -37,6 +37,15 @@ describe('buildCommitPrompt', () => {
     expect(buildCommitPrompt(args, 'en')).toContain(args.path);
     expect(buildCommitPrompt(args, 'zh')).not.toBe(buildCommitPrompt(args, 'en'));
   });
+
+  it('只提交不修改红线：禁止编辑文件与改写命令，发现问题只报告', () => {
+    const zh = buildCommitPrompt(args, 'zh');
+    const en = buildCommitPrompt(args, 'en');
+    expect(zh).toContain('只提交不修改');
+    expect(zh).toContain('绝不顺手修复');
+    expect(en).toContain('Strictly commit-only');
+    expect(en).toContain('never fix them');
+  });
 });
 
 describe('设置页模板覆盖（worktreePrompts）', () => {

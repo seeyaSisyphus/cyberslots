@@ -4,8 +4,8 @@
  */
 
 import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
-import { existsSync, unlinkSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 
 import { processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 
@@ -199,6 +199,29 @@ function showMainWindow(): void {
   // 让 Electron 聚焦应用首个窗口，提升唤回成功率。
   if (process.platform === 'win32') app.focus();
 }
+/** 从命令行参数中解析出目标工作区文件夹路径（忽略 flags 与非目录）。 */
+function extractFolderFromArgv(argv: string[]): string | null {
+  for (let i = 1; i < argv.length; i++) {
+    const raw = argv[i]?.trim();
+    if (!raw || raw.startsWith('-')) continue;
+    if (!app.isPackaged && (raw === '.' || raw === app.getAppPath())) continue;
+    try {
+      const target = resolve(raw);
+      if (existsSync(target)) {
+        const st = statSync(target);
+        if (st.isDirectory()) {
+          return target;
+        }
+      }
+    } catch {
+      // 静默忽略无法解析的路径
+    }
+  }
+  return null;
+}
+
+let pendingExternalFolder: string | null = null;
+
 
 function focusSession(sessionId: string): void {
   showMainWindow();
@@ -341,9 +364,21 @@ if (isDev) {
 }
 
 function startApp(): void {
-  app.on('second-instance', () => {
+  pendingExternalFolder = extractFolderFromArgv(process.argv);
+  if (pendingExternalFolder) {
+    log.info('app.startup', 'external folder detected on cold launch', { folder: pendingExternalFolder });
+  }
+
+  app.on('second-instance', (_event, argv) => {
     // 缩到托盘后主窗已隐藏：二次启动统一走 showMainWindow 唤回并抢前台。
-    if (mainWindow && !mainWindow.isDestroyed()) showMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      showMainWindow();
+      const folder = extractFolderFromArgv(argv);
+      if (folder) {
+        log.info('app.startup', 'external folder received via second-instance', { folder });
+        mainWindow.webContents.send(IPC.appOpenExternalFolder, folder);
+      }
+    }
   });
 
   void app.whenReady().then(() => {
@@ -504,6 +539,17 @@ function startApp(): void {
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
     // 远端 send 的 user.echo 不会落在加载窗口。
     mainWindow?.webContents.once('did-finish-load', () => remote?.start());
+    mainWindow?.webContents.once('did-finish-load', () => {
+      if (pendingExternalFolder && mainWindow && !mainWindow.isDestroyed()) {
+        const target = pendingExternalFolder;
+        pendingExternalFolder = null;
+        setTimeout(() => {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send(IPC.appOpenExternalFolder, target);
+          }
+        }, 120);
+      }
+    });
     // shadow-git 启动维护（延迟 20s 避开启动竞争）：孤儿仓库/陈旧 tmp 垃圾
     // 清扫 + 到期（>7 天）安全 gc；失败只留痕不阻断。
     setTimeout(() => {

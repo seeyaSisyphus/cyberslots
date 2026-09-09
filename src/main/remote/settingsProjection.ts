@@ -227,7 +227,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
         break;
       }
       case 'plan':
-        out.push({ kind: 'plan', id: raw.id, turnId: raw.turnId, entries: raw.entries, createdAt: raw.createdAt });
+        out.push({ kind: 'plan', id: raw.id, turnId: raw.turnId, entries: raw.entries, createdAt: raw.createdAt, sessionLevel: raw.sessionLevel });
         break;
       case 'permission':
         out.push(toPermissionRemote(raw));

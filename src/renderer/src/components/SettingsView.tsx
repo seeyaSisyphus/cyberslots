@@ -11,7 +11,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, Ci
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
@@ -77,7 +77,7 @@ const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; h
  *  文本命中到具体配置行并高亮（见 applySettingsSearchHighlights）。 */
 const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   general: [
-    'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsZoom',
+    'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu', 'settingsZoom',
     'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
     'errorRetry', 'codeCollapseThreshold', 'autoCompact', 'contextFallback',
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
@@ -522,6 +522,20 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
       alive = false;
     };
   }, []);
+  const [contextMenu, setContextMenu] = useState<ContextMenuStatus | null>(null);
+  const [contextMenuBusy, setContextMenuBusy] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void window.cyberslots
+      .appContextMenuGet()
+      .then((r) => {
+        if (alive) setContextMenu(r);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
   const zoom = settings.zoomFactor ?? 1;
   // 回合活性看门狗（分钟，全引擎）：连续无响应判僵死；0 = 关。非法/空输入回退默认 30。
   const timeoutMin = settings.engineTurnTimeoutMin ?? 30;
@@ -663,6 +677,33 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           }}
         />
         <p className="text-[11px] leading-5 text-ink-faint">{t('settingsOpenAtLoginHint')}</p>
+      </Section>
+      <Section title={t('settingsContextMenu')}>
+        <div className="flex items-center gap-3">
+          <Toggle
+            checked={contextMenu?.enabled === true}
+            disabled={!contextMenu?.supported || contextMenuBusy}
+            onChange={(v) => {
+              setContextMenuBusy(true);
+              void window.cyberslots
+                .appContextMenuSet(v)
+                .then((r) => {
+                  setContextMenu(r);
+                  commit({ contextMenuEnabled: r.enabled });
+                })
+                .finally(() => setContextMenuBusy(false));
+            }}
+          />
+          {contextMenu?.pathMismatch && (
+            <span className="flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-[11px] text-warn">
+              <CircleAlert size={12} className="shrink-0" />
+              {t('settingsContextMenuMismatch')}
+            </span>
+          )}
+        </div>
+        <p className="text-[11px] leading-5 text-ink-faint">
+          {contextMenu?.supported ? t('settingsContextMenuHint') : t('settingsContextMenuNotSupported')}
+        </p>
       </Section>
       <Section title={t('settingsZoom')}>
         <div className="flex items-center gap-2">

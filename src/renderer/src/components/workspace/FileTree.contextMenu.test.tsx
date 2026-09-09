@@ -158,3 +158,124 @@ describe('FileTree context menu positioning', () => {
     expect(menuEl.style.maxHeight).toBeTruthy();
   });
 });
+
+describe('FileTree delete confirmation and error handling', () => {
+  beforeEach(() => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 1200 });
+    Object.defineProperty(window, 'innerHeight', { writable: true, configurable: true, value: 900 });
+    Object.assign(window, {
+      cyberslots: {
+        fsTree: vi.fn().mockResolvedValue([
+          { name: 'locked-file.ts', path: '/project/locked-file.ts', dir: false },
+        ]),
+        fsGitStatus: vi.fn().mockResolvedValue({ status: {}, ignored: [] }),
+        openIn: vi.fn(),
+        fsDelete: vi.fn().mockResolvedValue(true),
+      },
+    });
+  });
+
+  afterEach(async () => {
+    while (roots.length > 0) {
+      const root = roots.pop();
+      await act(async () => {
+        root?.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('文件被占用无法删除时：弹窗内展示具体报错信息且弹窗不被直接关闭', async () => {
+    const busyError = new Error('删除失败，文件或目录正被其他程序占用：locked-file.ts');
+    window.cyberslots.fsDelete = vi.fn().mockRejectedValue(busyError);
+
+    const { container } = await mount(
+      <FileTree sessionId="s-test" roots={['/project']} activeRoot="/project" onOpenFile={() => {}} />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const fileBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('locked-file.ts'),
+    );
+    expect(fileBtn).toBeTruthy();
+
+    // 触发右键菜单
+    await act(async () => {
+      fileBtn!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 50, clientY: 100 }));
+    });
+
+    // 找到删除菜单项并点击
+    const menuEl = document.querySelector('.min-w-52') as HTMLElement;
+    expect(menuEl).toBeTruthy();
+    const deleteMenuItem = Array.from(menuEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('删除'),
+    );
+    expect(deleteMenuItem).toBeTruthy();
+
+    await act(async () => {
+      deleteMenuItem!.click();
+    });
+
+    // 删除弹窗出现
+    const modalConfirmBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.classList.contains('bg-err') && b.textContent?.includes('删除'),
+    );
+    expect(modalConfirmBtn).toBeTruthy();
+
+    // 点击删除确认按钮
+    await act(async () => {
+      modalConfirmBtn!.click();
+    });
+
+    // 弹窗依然存在（未被静默关闭），且展示了错误信息
+    const modalAfterError = document.body.querySelector('.bg-err\\/10');
+    expect(modalAfterError).toBeTruthy();
+    expect(modalAfterError?.textContent).toContain('删除失败，文件或目录正被其他程序占用：locked-file.ts');
+
+    // FileTree 顶部也呈现了该错误提示
+    expect(container.textContent).toContain('删除失败，文件或目录正被其他程序占用：locked-file.ts');
+  });
+
+  it('删除成功时：正常刷新且调用 fsDelete', async () => {
+    window.cyberslots.fsDelete = vi.fn().mockResolvedValue(true);
+
+    const { container } = await mount(
+      <FileTree sessionId="s-test" roots={['/project']} activeRoot="/project" onOpenFile={() => {}} />,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const fileBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('locked-file.ts'),
+    );
+    expect(fileBtn).toBeTruthy();
+
+    // 触发右键菜单
+    await act(async () => {
+      fileBtn!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 50, clientY: 100 }));
+    });
+
+    const menuEl = document.querySelector('.min-w-52') as HTMLElement;
+    const deleteMenuItem = Array.from(menuEl.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('删除'),
+    );
+    await act(async () => {
+      deleteMenuItem!.click();
+    });
+
+    const modalConfirmBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.classList.contains('bg-err') && b.textContent?.includes('删除'),
+    );
+    expect(modalConfirmBtn).toBeTruthy();
+
+    await act(async () => {
+      modalConfirmBtn!.click();
+    });
+
+    expect(window.cyberslots.fsDelete).toHaveBeenCalledWith('/project', '/project/locked-file.ts');
+  });
+});

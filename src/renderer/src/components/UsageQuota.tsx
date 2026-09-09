@@ -666,10 +666,7 @@ export function UsageQuickButton(): JSX.Element {
             <span className="text-[11px] font-semibold text-ink transition group-hover:text-accent">
               {t('usageTodayTitle')}
             </span>
-            <span className="flex items-center gap-0.5 text-[10.5px] text-ink-faint transition group-hover:text-accent">
-              <span>{t('usageEntry')}</span>
-              <ChevronRight size={12} className="transition group-hover:translate-x-0.5" />
-            </span>
+            <ChevronRight size={12} className="text-ink-faint transition group-hover:translate-x-0.5 group-hover:text-accent" />
           </button>
           <FlyRow label={t('usageTotalRequests')} value={totals ? fmtInt(totals.requests) : pending} />
           <FlyRow label={t('usageTotalTokens')} value={totals ? fmtShort(totals.totalTokens, lang) : pending} />

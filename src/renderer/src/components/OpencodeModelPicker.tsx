@@ -44,10 +44,12 @@ export default function OpencodeModelPicker({
   sessionId,
   align = "right",
   portal = false,
+  compact = false,
 }: {
   sessionId: string;
   align?: "left" | "right";
   portal?: boolean;
+  compact?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -372,7 +374,7 @@ export default function OpencodeModelPicker({
         ref={btnRef}
         onClick={() => setOpen(!open)}
         title={activeEntry?.displayName ?? current}
-        className="flex h-8 w-full min-w-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        className={`flex h-8 w-full min-w-0 cursor-pointer select-none items-center gap-1.5 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink ${compact ? 'max-w-[100px]' : ''}`}
       >
         <span className="min-w-0 truncate font-medium text-ink">
           {activeEntry?.displayName ?? (current || t("ocPickModel"))}

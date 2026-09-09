@@ -1,5 +1,5 @@
 /**
- * CodeEditor — 手机端文件编辑器：透明 textarea 叠在「行号 + 语法高亮」底层上。
+ * CodeEditor — 手机端文件编辑器：透明 textarea 叠在「行号 + git gutter + 语法高亮」底层上。
  *
  * 结构（react-simple-code-editor 同款叠层思路）：
  *  - textarea 是唯一滚动容器（overflow-auto），文字透明（color + -webkit-text-fill-color）
@@ -7,6 +7,8 @@
  *  - 底层 pre 渲染 hljs 高亮 HTML（超阈值退化为转义纯文本），与 textarea 同字体、
  *    同字号、同行高、同 tab-size；内容 = 草稿 + 末尾补 '\n'（pre 的尾换行不占行高，
  *    补一个才能让「末行是空行」的草稿与 textarea 逐行对齐）；
+ *  - 行号列复用只读 CodeViewer 的 gutterKind / pv-diff-gutter-* 三色条（同桌面口径：
+ *    add 绿 / mod 琥珀 / del 红，inset box-shadow 画色条不占布局宽度）；
  *  - 滚动同步 = textarea onScroll 里直接写 transform（translate(-x,-y)），不进 React
  *    状态；行号列反向 translateX 钉在左缘，且不透明底色盖住滑过的代码（桌面 sticky
  *    gutter 透明透出同款坑，勿改成透明）；
@@ -17,37 +19,54 @@
 
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { buildHighlightedSource, escapeHtml } from './sourcePreview';
+import { EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
+import { buildHighlightedSource, escapeHtml, gutterKind } from './sourcePreview';
 
 const ROW_H = 20;
 /** 逐键重高亮的输入可接受上限（只读预览是 240KB/8000 行，一次性渲染可以慢，打字不行）。 */
 const EDIT_HL_MAX_CHARS = 60_000;
 const EDIT_HL_MAX_LINES = 3000;
 
-/** 行号列（memo：行数不变时跳过整列重渲染，大文件逐键输入只动 pre/textarea）。 */
-const Gutter = memo(function Gutter({ count }: { count: number }): JSX.Element {
-  const rows: JSX.Element[] = [];
-  for (let i = 1; i <= count; i++) {
-    rows.push(
-      <div
-        key={i}
-        className="pr-2 text-right font-mono text-[11px]"
-        style={{ height: ROW_H, lineHeight: `${ROW_H}px`, color: 'var(--ink-faint)' }}
-      >
-        {i}
-      </div>,
-    );
-  }
-  return <>{rows}</>;
-});
+/** LineDiff 按内容相等比较：草稿逐键重算会产生新对象，但只有变更行集合真正变化
+ *  时才值得重排行号列（保住「大文件逐键输入只动 pre/textarea」的性能约定）。 */
+function sameLineDiff(a: LineDiff, b: LineDiff): boolean {
+  if (a === b) return true;
+  if (a.rows.size !== b.rows.size || a.dels.size !== b.dels.size) return false;
+  for (const [ln, kind] of a.rows) if (b.rows.get(ln) !== kind) return false;
+  for (const ln of a.dels) if (!b.dels.has(ln)) return false;
+  return true;
+}
+
+/** 行号列（memo：行数不变且 diff 集合不变时跳过整列重渲染，大文件逐键输入只动 pre/textarea）。 */
+const Gutter = memo(
+  function Gutter({ count, lineDiff }: { count: number; lineDiff: LineDiff }): JSX.Element {
+    const rows: JSX.Element[] = [];
+    for (let i = 1; i <= count; i++) {
+      const kind = gutterKind(lineDiff, i);
+      rows.push(
+        <div
+          key={i}
+          className={`pl-2 pr-2 text-right font-mono text-[11px]${kind ? ` pv-diff-gutter-${kind}` : ''}`}
+          style={{ height: ROW_H, lineHeight: `${ROW_H}px`, color: 'var(--ink-faint)' }}
+        >
+          {i}
+        </div>,
+      );
+    }
+    return <>{rows}</>;
+  },
+  (prev, next) => prev.count === next.count && sameLineDiff(prev.lineDiff, next.lineDiff),
+);
 
 export function CodeEditor({
   draft,
   ext,
+  lineDiff = EMPTY_LINE_DIFF,
   onChange,
 }: {
   draft: string;
   ext: string;
+  lineDiff?: LineDiff;
   onChange: (next: string) => void;
 }): JSX.Element {
   const taRef = useRef<HTMLTextAreaElement | null>(null);
@@ -90,10 +109,12 @@ export function CodeEditor({
         <div className="flex w-max items-start py-2">
           <div
             ref={gutterBoxRef}
-            className="relative z-10 shrink-0 select-none pl-2"
+            className="relative z-10 shrink-0 select-none"
             style={{ background: 'var(--bg-panel)' }}
           >
-            <Gutter count={lineCount} />
+            {/* 行号行自带 pl-2：diff 色条画在 gutterBox 左缘，与 CodeViewer .pv-gutter
+                的 inset box-shadow 位置一致；父容器不能再加 padding。 */}
+            <Gutter count={lineCount} lineDiff={lineDiff} />
           </div>
           <pre
             className="hljs m-0 whitespace-pre pr-3 font-mono text-[11.5px]"

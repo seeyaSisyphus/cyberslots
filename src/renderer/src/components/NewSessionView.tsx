@@ -4,7 +4,9 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Folder, FolderGit2, FolderOpen, GitBranch, MessageCircle, Layers, TriangleAlert } from 'lucide-react';
+import { Folder, FolderGit2, FolderOpen, GitBranch, MessageCircle, Layers, Sparkles, TriangleAlert, X } from 'lucide-react';
+import { useEscClose } from '../hooks/useEscClose';
+import { isEditableTarget } from '../shortcuts';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -60,6 +62,8 @@ export default function NewSessionView(): JSX.Element {
   const creatingEngine = useChatStore((s) => s.creatingEngine);
   const creatingWorktree = useChatStore((s) => s.creatingWorktree);
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
+  const externalProjectTarget = useChatStore((s) => s.externalProjectTarget);
+  const setExternalProjectTarget = useChatStore((s) => s.setExternalProjectTarget);
   const availability = useChatStore((s) => s.engineAvailability);
   // 列表顺序跟随设置 engineOrder；默认选中排序首位引擎。
   const engineOrder = useEngineOrder();
@@ -76,6 +80,48 @@ export default function NewSessionView(): JSX.Element {
     }
   });
   const [nonGitConfirm, setNonGitConfirm] = useState<{ cwd: string; workspaceId?: string; label: string } | null>(null);
+  const [gitInfo, setGitInfo] = useState<{ isGit: boolean } | null>(null);
+
+  // 预选外部项目时的 Git 仓库异步轻量探测
+  useEffect(() => {
+    if (!externalProjectTarget?.cwd) {
+      setGitInfo(null);
+      return;
+    }
+    let alive = true;
+    if (window.cyberslots?.worktreeInspect) {
+      window.cyberslots
+        .worktreeInspect({ cwd: externalProjectTarget.cwd })
+        .then((r) => {
+          if (alive) setGitInfo({ isGit: r.available });
+        })
+        .catch(() => {
+          if (alive) setGitInfo({ isGit: false });
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [externalProjectTarget?.cwd]);
+
+  // Esc 键退出预选聚焦态
+  useEscClose(!!externalProjectTarget, () => setExternalProjectTarget(null));
+
+  // Enter 键快捷起飞（仅在预选态且未聚焦其他可编辑文本框时触发）
+  useEffect(() => {
+    if (!externalProjectTarget) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (isEditableTarget(e.target)) return;
+        if (creating || nonGitConfirm) return;
+        e.preventDefault();
+        void start(externalProjectTarget.cwd, undefined, worktreeOn, externalProjectTarget.name);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [externalProjectTarget, creating, nonGitConfirm, worktreeOn, engine]);
+
 
   const handleWorktreeToggle = (val: boolean): void => {
     setWorktreeOn(val);
@@ -115,6 +161,7 @@ export default function NewSessionView(): JSX.Element {
         workspaceId,
         ...(worktree ? { worktree: { mode: 'new' as const } } : {}),
       });
+      setExternalProjectTarget(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (worktree && (msg.includes('NOT_GIT') || msg.includes('not a git repository'))) {
@@ -230,103 +277,162 @@ export default function NewSessionView(): JSX.Element {
         </div>
       </Tip>
 
-      <div className="flex gap-3">
-        <button
-          disabled={creating}
-          onClick={() => void start('')}
-          className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
-        >
-          <MessageCircle size={20} className="text-accent" />
-          <div className="text-sm font-medium">Chat</div>
-          <div className="text-center text-[11px] leading-4 text-ink-soft">{t('chatCardHint')}</div>
-        </button>
-        <button
-          disabled={creating}
-          onClick={() => void pickFolder()}
-          className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
-        >
-          <FolderOpen size={20} className="text-accent" />
-          <div className="text-sm font-medium">Project</div>
-          <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workCardHint')}</div>
-        </button>
-        <button
-          disabled={creating}
-          onClick={() => void setWsDialogOpen(true)}
-          className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
-        >
-          <Layers size={20} className="text-accent" />
-          <div className="text-sm font-medium">Workspace</div>
-          <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workspaceCardHint')}</div>
-        </button>
-      </div>
-
-      {/* ---- PROJECTS 九宫格紧凑小块 + WORKSPACES 合并展示 ---- */}
-      {(projects.length > 0 || workspaces.length > 0) && (
-        <div className="flex w-full max-w-[520px] flex-col gap-3">
-          {projects.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{t('projects')}</div>
-              <div
-                className="scroll-quiet grid grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
-                style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
-              >
-                {projects.map((p) => (
-                  <Tip key={p.cwd} content={p.cwd}>
-                    <button
-                      disabled={creating}
-                      onClick={() => void start(p.cwd, undefined, worktreeOn, p.name)}
-                      className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
-                    >
-                      {p.name}
-                    </button>
+      {externalProjectTarget ? (
+        <div className="view-enter flex w-full max-w-[480px] flex-col items-center gap-4">
+          {/* 预选目标项目卡片 */}
+          <div className="group relative flex w-full flex-col gap-3 rounded-2xl border border-line/80 bg-bg-panel/90 p-5 shadow-sm transition hover:border-accent/40">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-center gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent">
+                  <FolderGit2 size={20} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[15px] font-semibold tracking-tight text-ink">
+                    {externalProjectTarget.name}
+                  </div>
+                  <Tip content={externalProjectTarget.cwd} onlyOverflow>
+                    <div className="mt-0.5 truncate font-mono text-[11px] text-ink-soft">
+                      {externalProjectTarget.cwd}
+                    </div>
                   </Tip>
-                ))}
+                </div>
               </div>
+              <Tip content={t('cancel')}>
+                <button
+                  onClick={() => setExternalProjectTarget(null)}
+                  className="rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                  aria-label={t('cancel')}
+                >
+                  <X size={15} />
+                </button>
+              </Tip>
             </div>
-          )}
-          {workspaces.length > 0 && (
-            <div className="flex flex-col gap-1.5">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Workspaces</div>
-              <div
-                className="scroll-quiet flex flex-col gap-1.5 overflow-y-auto overscroll-contain pr-1"
-                style={{ maxHeight: WORKSPACES_MAX_HEIGHT }}
+
+            {gitInfo !== null && (
+              <div className="flex items-center gap-1.5 text-[11px] text-ink-faint">
+                <GitBranch size={12} className={gitInfo.isGit ? 'text-accent' : 'text-ink-faint'} />
+                <span>{gitInfo.isGit ? t('gitRepository') : t('normalFolder')}</span>
+              </div>
+            )}
+          </div>
+
+          {/* 主操作按钮：回车起飞 */}
+          <div className="flex w-full flex-col items-center gap-2.5">
+            <button
+              disabled={creating}
+              onClick={() => void start(externalProjectTarget.cwd, undefined, worktreeOn, externalProjectTarget.name)}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3 text-[14px] font-medium text-white shadow-md transition hover:brightness-105 active:scale-[0.99] disabled:opacity-50"
+            >
+              {creating ? (
+                <BrandSpinner size={15} />
+              ) : (
+                <Sparkles size={15} />
+              )}
+              <span>{t('startConversationWith', { engine: ENGINE_LABELS[engine] })}</span>
+              <kbd className="ml-1 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10px] font-normal text-white/90">
+                Enter
+              </kbd>
+            </button>
+
+            <div className="flex items-center gap-1 text-[11.5px] text-ink-faint">
+              <span>按</span>
+              <kbd className="rounded border border-line bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">Enter</kbd>
+              <span>立即开始，或按</span>
+              <kbd className="rounded border border-line bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">Esc</kbd>
+              <button
+                onClick={() => setExternalProjectTarget(null)}
+                className="ml-0.5 text-accent underline underline-offset-2 transition hover:brightness-110"
               >
-                {workspaces.map((w) => (
-                  <button
-                    key={w.id}
-                    disabled={creating}
-                    onClick={() => void start('', w.id, worktreeOn, w.name)}
-                    className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                {t('switchOtherProject')}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="flex gap-3">
+            <button
+              disabled={creating}
+              onClick={() => void start('')}
+              className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+            >
+              <MessageCircle size={20} className="text-accent" />
+              <div className="text-sm font-medium">Chat</div>
+              <div className="text-center text-[11px] leading-4 text-ink-soft">{t('chatCardHint')}</div>
+            </button>
+            <button
+              disabled={creating}
+              onClick={() => void pickFolder()}
+              className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+            >
+              <FolderOpen size={20} className="text-accent" />
+              <div className="text-sm font-medium">Project</div>
+              <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workCardHint')}</div>
+            </button>
+            <button
+              disabled={creating}
+              onClick={() => void setWsDialogOpen(true)}
+              className="flex w-40 flex-col items-center gap-2 rounded-2xl border border-line/70 bg-bg-input px-4 py-5 shadow-sm transition hover:bg-bg-hover hover:shadow-md disabled:opacity-50"
+            >
+              <Layers size={20} className="text-accent" />
+              <div className="text-sm font-medium">Workspace</div>
+              <div className="text-center text-[11px] leading-4 text-ink-soft">{t('workspaceCardHint')}</div>
+            </button>
+          </div>
+
+          {/* ---- PROJECTS 九宫格紧凑小块 + WORKSPACES 合并展示 ---- */}
+          {(projects.length > 0 || workspaces.length > 0) && (
+            <div className="flex w-full max-w-[520px] flex-col gap-3">
+              {projects.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">{t('projects')}</div>
+                  <div
+                    className="scroll-quiet grid grid-cols-4 gap-1.5 overflow-y-auto overscroll-contain pr-1"
+                    style={{ maxHeight: PROJECTS_MAX_HEIGHT }}
                   >
-                    <FolderGit2 size={14} className="shrink-0 text-accent" />
-                    <Tip content={w.name} onlyOverflow>
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
-                    </Tip>
-                    {w.folders.length > 1 && <PseudoWorkspaceBadge engine={engine} />}
-                    <Tip
-                      content={
-                        <div className="flex flex-col gap-1 py-0.5 text-[11.5px]">
-                          {w.folders.map((f) => {
-                            const name = f.split(/[\\/]/).filter(Boolean).pop() ?? f;
-                            return (
-                              <div key={f} className="flex min-w-0 items-center gap-1.5">
-                                <Folder size={11} className="shrink-0 text-accent" />
-                                <span className="shrink-0 font-medium text-ink">{name}</span>
-                                <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-ink-faint">{f}</span>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      }
-                    >
-                      <span className="shrink-0 text-[11px] text-ink-faint">{w.folders.length} {t('folders')}</span>
-                    </Tip>
-                  </button>
-                ))}
-              </div>
+                    {projects.map((p) => (
+                      <Tip key={p.cwd} content={p.cwd}>
+                        <button
+                          disabled={creating}
+                          onClick={() => void start(p.cwd, undefined, worktreeOn, p.name)}
+                          className="truncate rounded-lg border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                        >
+                          {p.name}
+                        </button>
+                      </Tip>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {workspaces.length > 0 && (
+                <div className="flex flex-col gap-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">Workspaces</div>
+                  <div
+                    className="scroll-quiet flex flex-col gap-1.5 overflow-y-auto overscroll-contain pr-1"
+                    style={{ maxHeight: WORKSPACES_MAX_HEIGHT }}
+                  >
+                    {workspaces.map((w) => (
+                      <button
+                        key={w.id}
+                        disabled={creating}
+                        onClick={() => void start('', w.id, worktreeOn, w.name)}
+                        className="flex items-center gap-2.5 rounded-lg border border-line bg-bg-input px-3 py-2 text-left shadow-sm transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.98] disabled:opacity-50"
+                      >
+                        <FolderGit2 size={14} className="shrink-0 text-accent" />
+                        <Tip content={w.name} onlyOverflow>
+                          <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{w.name}</span>
+                        </Tip>
+                        <span className="shrink-0 text-[11px] text-ink-faint">
+                          {w.folders.length} {w.folders.length === 1 ? 'folder' : 'folders'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
-        </div>
+        </>
       )}
 
       {creating && (

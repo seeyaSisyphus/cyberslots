@@ -123,6 +123,22 @@ export function SessionCard({
   const archiveBlocked = busy || engineStarting || raceHint !== null;
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
   const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;
+  // 隔离 worktree 待合流状态（分支图标默认高亮）：冲突中琥珀、待合流提交/
+  // 未提交改动金色、干净/无数据中性灰。dirty===true 判等（旧桌面不返回该
+  // 字段，undefined 按 false 处理）。快照更新时仅本会话条目引用变化的卡重渲染。
+  const wtPending = useRemoteStore((s) => (session.worktreeBranch ? s.pendingMerge?.[session.id] : undefined));
+  const wtConflict = !!wtPending?.merging;
+  const wtHasWork = !wtConflict && !!wtPending && (wtPending.ahead > 0 || wtPending.dirty === true);
+  const wtAria = (() => {
+    const base = `${t('worktreeIsolate')}: ${session.worktreeBranch ?? ''}`;
+    if (!wtPending) return base;
+    if (wtConflict) return `${base} · ${t('worktreeTipConflict')}`;
+    const bits: string[] = [];
+    if (wtPending.ahead > 0) bits.push(t('worktreeTipAhead', { n: wtPending.ahead }));
+    if (wtPending.dirty === true) bits.push(t('worktreeTipDirty'));
+    const suffix = bits.join(' · ');
+    return suffix ? `${base} · ${suffix}` : base;
+  })();
   const extraRoots = session.workspaceRoots
     ? session.workspaceRoots.filter((r) => r !== session.cwd).length
     : 0;
@@ -624,9 +640,16 @@ export function SessionCard({
                     )}
                     {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
                     {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
-                    {/* 隔离 worktree 徽标（列表卡只读图标）：分支名进 aria-label；合流入口在会话页（顶栏徽标 / 输入框上方行条）。 */}
+                    {/* 隔离 worktree 徽标（列表卡只读图标）：默认高亮待合流状态 ——
+                        冲突琥珀 / 待合流提交或未提交改动金色 / 干净中性灰；状态进
+                        aria-label；合流入口在会话页（顶栏徽标 / 输入框上方行条）。 */}
                     {session.worktreeBranch && (
-                      <GitBranch size={11} className="shrink-0 self-center text-ink-faint" aria-label={`${t('worktreeIsolate')}: ${session.worktreeBranch}`} role="img" />
+                      <GitBranch
+                        size={11}
+                        className={`shrink-0 self-center ${wtConflict ? 'text-warn' : wtHasWork ? 'text-accent' : 'text-ink-faint'}`}
+                        aria-label={wtAria}
+                        role="img"
+                      />
                     )}
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
                   </span>

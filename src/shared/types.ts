@@ -2284,6 +2284,8 @@ export interface AppSettings {
   zoomFactor?: number;
   /** 开机自启（仅打包后的 Windows/macOS 生效）。 */
   openAtLogin?: boolean;
+  /** Windows 资源管理器右键菜单「通过 CyberSlots 打开」偏好状态。 */
+  contextMenuEnabled?: boolean;
   /** 语音转文字（STT / Voice Input）配置。 */
   stt?: STTSettings;
 }
@@ -2298,6 +2300,20 @@ export interface EngineDefaults {
   systemPrompt?: string;
 }
 
+
+/** Windows 系统右键菜单「通过 CyberSlots 打开」状态。 */
+export interface ContextMenuStatus {
+  /** 当前系统平台是否支持（Windows 支持）。 */
+  supported: boolean;
+  /** 是否已在注册表中注册。 */
+  enabled: boolean;
+  /** 注册表中绑定的路径与当前运行的 exe 路径是否失配（如免安装版移动了文件夹）。 */
+  pathMismatch: boolean;
+  /** 当前注册表内已绑定的命令（失配时提示用户）。 */
+  registeredPath?: string;
+  /** 当前程序可执行文件实际路径。 */
+  currentPath: string;
+}
 // ------------------------------------------------------------ remote control
 
 /** 已配对设备的对外视图（设置页/状态推送；永不携带 tokenHash）。 */

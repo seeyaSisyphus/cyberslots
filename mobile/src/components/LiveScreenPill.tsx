@@ -1,8 +1,9 @@
 /**
  * LiveScreenPill — 输入框上方 rails 行条：browser/computer 工具活动（acting）时浮现，
  * 整行点按打开实时画面观测层。数据源 = store.toolActivity（session.toolActivity 推送，
- * 桌面按会话过滤投影）；无活动时整行消失（纯活动驱动，不做常驻入口——常驻入口在
- * 标题 ⋯ 菜单「画面观测」）。
+ * 桌面按会话过滤投影）。acting 是秒级瞬逝信号，父级经 useLinger 驻留挂载：结束后
+ * 行条转为「操作了浏览器/电脑」定格态（BrandSpinner 定格）继续可点，倒计时结束才
+ * 卸载；常驻入口另在标题 ⋯ 菜单「画面观测」。
  *
  * 样式遵循 rails 行条范式（GoalStatusPill 同款）：20px 定宽图标槽 + gap-1.5，
  * acting = BrandSpinner（会话状态图标统一映射：执行中一律 Lv1）。
@@ -10,6 +11,7 @@
 import { Globe, Monitor } from 'lucide-react';
 
 import { useRemoteStore } from '../store/remoteStore';
+import type { RemoteToolActivity } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { haptics } from '../services/haptics';
 import { useT } from '../i18n';
@@ -26,12 +28,29 @@ export function LiveScreenPill({
 }): JSX.Element | null {
   const t = useT();
   const act = useRemoteStore((s) => s.toolActivity[sessionId]);
-  const browser = act?.browser?.acting ? act.browser : undefined;
-  const computer = act?.computer?.acting ? act.computer : undefined;
+  const browser = act?.browser;
+  const computer = act?.computer;
   if (!browser && !computer) return null;
-  // 并列时 browser 优先（与桌面 hub 的 auto 源选择同口径）。
-  const kind = browser ? 'browser' : 'computer';
-  const summary = (browser ?? computer)?.summary;
+  // 源选择：acting 优先（双源并列时 browser 优先，与桌面 hub auto 源选择同口径）；
+  // 双源均静默（驻留态）时取最近一次活动源。
+  const pick: RemoteToolActivity = browser?.acting
+    ? browser
+    : computer?.acting
+      ? computer
+      : browser && computer
+        ? (browser.at ?? 0) >= (computer.at ?? 0)
+          ? browser
+          : computer
+        : (browser ?? computer)!;
+  const acting = !!pick.acting;
+  const kind = pick.kind;
+  const label = acting
+    ? kind === 'browser'
+      ? t('livePillBrowser')
+      : t('livePillComputer')
+    : kind === 'browser'
+      ? t('livePillBrowserRecent')
+      : t('livePillComputerRecent');
   return (
     <div
       className="bg-bg-panel"
@@ -52,13 +71,13 @@ export function LiveScreenPill({
             <Monitor size={12} style={{ color: 'var(--accent)' }} />
           )}
         </span>
-        <BrandSpinner size={11} />
+        <BrandSpinner size={11} spinning={acting} />
         <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-          {kind === 'browser' ? t('livePillBrowser') : t('livePillComputer')}
+          {label}
         </span>
-        {summary && (
+        {pick.summary && (
           <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            {summary}
+            {pick.summary}
           </span>
         )}
         <span className="ml-auto shrink-0 font-medium" style={{ color: 'var(--accent)' }}>

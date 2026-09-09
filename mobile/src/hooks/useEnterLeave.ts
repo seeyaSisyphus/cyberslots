@@ -8,24 +8,35 @@
  * open→false 时 mounted 派生值会先变 false 把浮层硬切卸载一帧、effect 再置
  * leaving 重挂载 —— 表现为「闪一下 + 离场动画没播」。
  */
-import { useLayoutEffect, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 
 export function useEnterLeave(open: boolean, ms = 200): { mounted: boolean; leaving: boolean } {
   const [mounted, setMounted] = useState(open);
   const [leaving, setLeaving] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   useLayoutEffect(() => {
     if (open) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
       setMounted(true);
       setLeaving(false);
       return;
     }
-    setLeaving(mounted);
-    if (!mounted) return;
-    const t = setTimeout(() => {
+    if (!mounted) {
+      setLeaving(false);
+      return;
+    }
+    setLeaving(true);
+    if (timerRef.current !== null) return;
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
       setMounted(false);
       setLeaving(false);
     }, ms);
-    return () => clearTimeout(t);
   }, [open, mounted, ms]);
+
   return { mounted, leaving };
 }

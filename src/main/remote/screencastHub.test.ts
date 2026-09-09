@@ -99,6 +99,7 @@ interface Harness {
   computer: ComputerStub;
   pushed: Array<{ connId: string; method: string; params: unknown }>;
   pushedAll: Array<{ method: string; params: unknown }>;
+  pushedBin: Array<{ connId: string; frame: unknown; jpeg: Buffer }>;
   unlock: InputUnlockManager;
   settings: SettingsStore;
 }
@@ -110,6 +111,7 @@ function makeHarness(opts?: { pin?: string; settings?: SettingsStore; noComputer
   const unlock = new InputUnlockManager(settings);
   const pushed: Harness['pushed'] = [];
   const pushedAll: Harness['pushedAll'] = [];
+  const pushedBin: Harness['pushedBin'] = [];
   const hub = new ScreencastHub({
     settings,
     unlock,
@@ -117,9 +119,10 @@ function makeHarness(opts?: { pin?: string; settings?: SettingsStore; noComputer
     ...(opts?.noComputer ? {} : { computer: computer as unknown as ComputerService }),
     pushTo: (connId, method, params) => pushed.push({ connId, method, params }),
     pushAll: (method, params) => pushedAll.push({ method, params }),
+    pushBinaryTo: (connId, frame, jpeg) => pushedBin.push({ connId, frame, jpeg }),
     isSessionVisible: () => true,
   });
-  return { hub, browser, computer, pushed, pushedAll, unlock, settings };
+  return { hub, browser, computer, pushed, pushedAll, pushedBin, unlock, settings };
 }
 
 const FRAME: ScreencastFrameOut = { data: 'a'.repeat(64), width: 1024, height: 768, deviceWidth: 1280, deviceHeight: 800, title: 'T', url: 'https://x.dev/a' };
@@ -215,11 +218,11 @@ describe('ScreencastHub', () => {
     const h = makeHarness();
     h.hub.subscribe('c1', 'dev1', 's1', 'browser');
     await vi.advanceTimersByTimeAsync(0);
-    expect(h.browser.lastProfile?.intervalMs).toBe(250);
+    expect(h.browser.lastProfile?.intervalMs).toBe(400);
     h.hub.stat('s1', 3000);
     await vi.advanceTimersByTimeAsync(0);
     expect(h.browser.startScreencast).toHaveBeenCalledTimes(2);
-    expect(h.browser.lastProfile?.intervalMs).toBe(400);
+    expect(h.browser.lastProfile?.intervalMs).toBe(500);
     h.hub.stat('s1', 3000); // 防抖窗口内
     await vi.advanceTimersByTimeAsync(0);
     expect(h.browser.startScreencast).toHaveBeenCalledTimes(2);
@@ -240,5 +243,45 @@ describe('ScreencastHub', () => {
     expect(last!.params).toMatchObject({ sessionId: 's1', acting: false, running: 0 });
     h.hub.detachConn('c1');
     expect(h.hub.subscribe('c9', 'dev9', 's1', 'auto').activeKind).toBeNull(); // 流已销毁重建
+  });
+
+  it('回归：acting 投影必须耐受账本活 Map 原地变异（先持有引用=永远自己比自己，事件全静默）', () => {
+    const h = makeHarness();
+    const live = new Map<string, number>(); // 模拟 ActingLedger.byKey：同一对象原地增删
+    // 第一次执行开始
+    live.set('s1', 1);
+    h.browser.stateListener!({ actions: [] } as never, live);
+    // 执行结束（原地清空同一 Map）
+    live.delete('s1');
+    h.browser.stateListener!({ actions: [] } as never, live);
+    // 第二次执行开始（同一 Map 再次原地写入）
+    live.set('s1', 1);
+    h.browser.stateListener!({ actions: [] } as never, live);
+    live.delete('s1');
+    h.browser.stateListener!({ actions: [] } as never, live);
+    const events = h.pushedAll.filter((m) => m.method === 'session.toolActivity').map((m) => (m.params as { acting: boolean }).acting);
+    expect(events).toEqual([true, false, true, false]); // 四个边沿一个都不能丢
+  });
+
+  it('二进制帧分流：binary 订阅走 JPEG 直发（解码一次复用），未声明 conn 保持 JSON base64', async () => {
+    const h = makeHarness();
+    h.hub.subscribe('c-bin', 'dev1', 's1', 'browser', true);
+    h.hub.subscribe('c-json', 'dev2', 's1', 'browser');
+    await vi.advanceTimersByTimeAsync(0);
+    h.browser.lastCbs!.onFrame(FRAME);
+    // binary conn：pushBinaryTo 收到 frame + 解码后的 JPEG Buffer
+    expect(h.pushedBin).toHaveLength(1);
+    expect(h.pushedBin[0]!.connId).toBe('c-bin');
+    expect(h.pushedBin[0]!.frame).toMatchObject({ sessionId: 's1', kind: 'browser', width: 1024 });
+    expect(h.pushedBin[0]!.jpeg.equals(Buffer.from(FRAME.data, 'base64'))).toBe(true);
+    // JSON conn：保持 screencast.frame 事件（base64 原文）
+    const jsonFrame = h.pushed.find((m) => m.method === 'screencast.frame' && m.connId === 'c-json');
+    expect(jsonFrame).toBeTruthy();
+    expect((jsonFrame!.params as { data: string }).data).toBe(FRAME.data);
+    expect(h.pushed.filter((m) => m.method === 'screencast.frame' && m.connId === 'c-bin')).toHaveLength(0);
+    // 新 binary 订阅者补最新帧也走二进制（秒显）
+    h.hub.subscribe('c-bin2', 'dev3', 's1', 'browser', true);
+    expect(h.pushedBin).toHaveLength(2);
+    expect(h.pushedBin[1]!.connId).toBe('c-bin2');
   });
 });

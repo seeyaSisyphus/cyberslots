@@ -8,10 +8,11 @@ import type { UnifiedMessage } from '@shared/types';
 
 export type PlanMsg = Extract<UnifiedMessage, { kind: 'plan' }>;
 
-/** 待办条目内容签名（不含状态）：状态翻转（进行中→待办、回合收尾重置）
- *  不算模型真的更新了清单，只有增删改条目内容才变。 */
+/** 待办状态快照签名（内容 + 状态逐行拼接）：待办条出现任何变化 ——
+ *  增删改条目、状态翻转（pending→in_progress→completed）—— 都算真更新，
+ *  关闭后一旦有变化即重新弹出。 */
 export function planSignature(plan: PlanMsg): string {
-  return plan.entries.map((e) => e.content).join('\n');
+  return plan.entries.map((e) => `${e.status}:${e.content}`).join('\n');
 }
 
 /**
@@ -20,7 +21,8 @@ export function planSignature(plan: PlanMsg): string {
  * - 全部完成且回合已结束（非运行态）→ 隐藏。
  * - 全部完成的「旧回合」清单（已有更大 turnId 的消息）→ 新回合起跑后也不再
  *   复活；待办真更新时会以新 turnId 生成最新 plan，自然重新出现。
- * - 手动关闭（dismissed === 内容签名）→ 跨回合保持隐藏，直至条目内容真更新。
+ * - 手动关闭（dismissed === 状态快照签名）→ 跨回合保持隐藏，直至待办出现
+ *   任何变化（增删改条目 / 状态翻转）后重新弹出。
  */
 export function resolveVisiblePlan(
   messages: UnifiedMessage[],

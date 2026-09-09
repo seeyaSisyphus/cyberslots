@@ -39,6 +39,7 @@ import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
+import { disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
 import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
@@ -348,6 +349,19 @@ export function registerIpc(
   });
   handle(IPC.appLoginItemGet, () => loginItemStatus());
   handle(IPC.appLoginItemSet, (_e, enabled: boolean) => setLoginItemEnabled(!!enabled));
+  handle(IPC.appContextMenuGet, () => getContextMenuStatus());
+  handle(IPC.appContextMenuSet, async (_e, enabled: boolean) => {
+    if (enabled) {
+      const lang = settings.get().language;
+      const label = lang === 'en' ? 'Open with CyberSlots' : '通过 CyberSlots 打开';
+      await enableContextMenu(label);
+      settings.set({ contextMenuEnabled: true });
+    } else {
+      await disableContextMenu();
+      settings.set({ contextMenuEnabled: false });
+    }
+    return getContextMenuStatus();
+  });
   handle(IPC.appZoomGet, () => clampZoom(settings.get().zoomFactor));
   handle(IPC.appZoomSet, (_e, factor: number) => setZoomFactor(factor, settings));
   // 存储占用：分类统计带缓存；清理/压缩后失效缓存，前端重扫拿新值。

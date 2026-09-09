@@ -612,7 +612,19 @@ export async function renameEntry(root: string, oldPath: string, newName: string
   } catch (e: unknown) {
     if (e instanceof Error && 'code' in e && (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
-  await rename(resolvedOld, newPath);
+  try {
+    await rename(resolvedOld, newPath);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const name = basename(resolvedOld);
+    if (code === 'EBUSY') {
+      throw new Error(L(`重命名失败，文件正被其他程序占用：${name}`, `Failed to rename, file is locked by another program: ${name}`));
+    }
+    if (code === 'EPERM' || code === 'EACCES') {
+      throw new Error(L(`重命名失败，没有权限或文件受保护：${name}`, `Failed to rename, permission denied or file is protected: ${name}`));
+    }
+    throw err;
+  }
   log.info('fs', 'renamed', { from: resolvedOld, to: newPath });
   return newPath;
 }
@@ -710,7 +722,19 @@ export async function deleteEntry(root: string, path: string): Promise<boolean> 
   if (!rel || rel === '.') {
     throw new Error(L('不能删除工作区根目录', 'Cannot delete the workspace root'));
   }
-  await rm(resolved, { recursive: true });
+  try {
+    await rm(resolved, { recursive: true });
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const name = basename(resolved);
+    if (code === 'EBUSY') {
+      throw new Error(L(`删除失败，文件或目录正被其他程序占用：${name}`, `Failed to delete, file or directory is locked by another program: ${name}`));
+    }
+    if (code === 'EPERM' || code === 'EACCES') {
+      throw new Error(L(`删除失败，没有权限或文件受保护：${name}`, `Failed to delete, permission denied or file is protected: ${name}`));
+    }
+    throw err;
+  }
   log.info('fs', 'deleted', { path: resolved });
   return true;
 }

@@ -39,11 +39,13 @@ import { SCREENCAST_ERR, type InputUnlockManager } from './inputUnlock';
 
 const SCOPE = 'remote.cast';
 
-/** 推流画质档位（滞后逐级降、健康逐级升；CDP screencast 只认启动参数需重启源）。 */
+/** 推流画质档位（滞后逐级降、健康逐级升；CDP screencast 只认启动参数需重启源）。
+ *  首档清晰优先（1920w/q80：1080p 桌面原生宽、双指放大文字可读），帧率让位带宽；
+ *  弱网由滞后降档兜底。 */
 const PROFILES = [
-  { intervalMs: 250, quality: 55, maxWidth: 1024, maxHeight: 768 },
-  { intervalMs: 400, quality: 45, maxWidth: 960, maxHeight: 720 },
-  { intervalMs: 800, quality: 40, maxWidth: 800, maxHeight: 600 },
+  { intervalMs: 400, quality: 80, maxWidth: 1920, maxHeight: 1080 },
+  { intervalMs: 500, quality: 65, maxWidth: 1440, maxHeight: 810 },
+  { intervalMs: 800, quality: 50, maxWidth: 1024, maxHeight: 576 },
 ] as const;
 
 /** 源启动失败后的重试间隔（auto 挂起等待活动源的轮询同值）。 */
@@ -81,6 +83,8 @@ interface Subscription {
   connId: string;
   deviceId: string;
   desired: RemoteScreencastDesired;
+  /** 二进制帧能力（subscribe params.binary=true 声明）：JPEG 直发去 base64 税。 */
+  binary: boolean;
 }
 
 interface SessionStream {
@@ -112,6 +116,8 @@ export interface ScreencastHubDeps {
   computer?: ComputerService;
   pushTo: (connId: string, method: string, params: unknown) => void;
   pushAll: (method: string, params: unknown) => void;
+  /** 二进制帧单播（JPEG 原始字节；RemoteService 经腿 sendBinary → relay 原样转发）。 */
+  pushBinaryTo: (connId: string, frame: RemoteScreencastFrame, jpeg: Buffer) => void;
   /** 会话远程事件可见性（非归档/非赛马；RemoteService metaOf + isRemoteEventVisible）。 */
   isSessionVisible: (sessionId: string) => boolean;
 }
@@ -155,7 +161,7 @@ export class ScreencastHub {
 
   // ------------------------------------------------------------ 订阅管理
 
-  subscribe(connId: string, deviceId: string, sessionId: string, desired: RemoteScreencastDesired): RemoteScreencastSubscribeResult {
+  subscribe(connId: string, deviceId: string, sessionId: string, desired: RemoteScreencastDesired, binary = false): RemoteScreencastSubscribeResult {
     if (this.disposed) throw new RemoteError(SCREENCAST_ERR.unavailable, 'screencast_unavailable');
     let stream = this.streams.get(sessionId);
     if (!stream) {
@@ -175,13 +181,14 @@ export class ScreencastHub {
       };
       this.streams.set(sessionId, stream);
     }
-    stream.subs.set(connId, { connId, deviceId, desired });
+    const sub: Subscription = { connId, deviceId, desired, binary };
+    stream.subs.set(connId, sub);
     stream.desired = desired; // 多设备分歧时以最新订阅意图为准
-    log.info(SCOPE, 'subscribed', { sessionId, desired, conns: stream.subs.size });
+    log.info(SCOPE, 'subscribed', { sessionId, desired, conns: stream.subs.size, binary });
     this.reevaluate(stream);
     // 新订阅者立即补最新帧（秒显）+ 状态快照（force 绕过流级去重——去重键是流
     // 而非 conn，否则同状态会挡住后订阅设备的首次下发）。
-    if (stream.lastFrame) this.deps.pushTo(connId, 'screencast.frame', stream.lastFrame);
+    if (stream.lastFrame) this.sendFrame(sub, stream.lastFrame);
     this.pushStateTo(connId, stream, {}, true);
     this.updateObservers();
     return { ok: true, activeKind: stream.activeKind };
@@ -286,6 +293,25 @@ export class ScreencastHub {
     }, SOURCE_RETRY_MS);
   }
 
+  // ------------------------------------------------------------ 帧分发
+
+  /** 按订阅能力分流：binary conn 走 JPEG 直发（解码一次复用），其余保持 JSON base64。 */
+  private sendFrame(sub: Subscription, frame: RemoteScreencastFrame, sharedJpeg?: Buffer): void {
+    if (sub.binary) {
+      this.deps.pushBinaryTo(sub.connId, frame, sharedJpeg ?? Buffer.from(frame.data, 'base64'));
+      return;
+    }
+    this.deps.pushTo(sub.connId, 'screencast.frame', frame);
+  }
+
+  private fanoutFrame(stream: SessionStream, frame: RemoteScreencastFrame): void {
+    let jpeg: Buffer | undefined;
+    for (const sub of stream.subs.values()) {
+      if (sub.binary && !jpeg) jpeg = Buffer.from(frame.data, 'base64');
+      this.sendFrame(sub, frame, jpeg);
+    }
+  }
+
   // ------------------------------------------------------------ browser 源
 
   private startBrowserSource(stream: SessionStream): void {
@@ -335,7 +361,7 @@ export class ScreencastHub {
       },
     };
     stream.lastFrame = frame;
-    for (const connId of stream.subs.keys()) this.deps.pushTo(connId, 'screencast.frame', frame);
+    this.fanoutFrame(stream, frame);
   }
 
   private onBrowserState(stream: SessionStream, s: ScreencastStateOut): void {
@@ -399,7 +425,7 @@ export class ScreencastHub {
       metadata: { screenWidth: raw.screenWidth, screenHeight: raw.screenHeight },
     };
     stream.lastFrame = frame;
-    for (const connId of stream.subs.keys()) this.deps.pushTo(connId, 'screencast.frame', frame);
+    this.fanoutFrame(stream, frame);
   }
 
   private onComputerState(s: ComputerStreamState): void {
@@ -475,7 +501,9 @@ export class ScreencastHub {
       };
       this.deps.pushAll('session.toolActivity', event);
     }
-    this.acting[kind] = acting;
+    // 必须快照拷贝：acting 是 ActingLedger 内部的活 Map（原地增删），持有引用会让
+    // 下一次 diff 变成「自己比自己」——边沿事件永远不再触发（实测首条后全静默）。
+    this.acting[kind] = new Map(acting);
     // acting 边沿驱动 auto 源重估。
     for (const stream of this.streams.values()) {
       if (stream.desired === 'auto') this.reevaluate(stream);

@@ -30,6 +30,11 @@ export interface MobileTranslations {
   workspaceCardHint: string;
   worktreeIsolate: string;
   worktreeIsolateTip: string;
+  worktreeTipAhead: string;
+  worktreeTipDirty: string;
+  worktreeTipPending: string;
+  worktreeTipConflict: string;
+  worktreeTipJoin: string;
   worktreeChecking: string;
   worktreeNonGit: string;
   worktreePartial: string;
@@ -214,6 +219,8 @@ export interface MobileTranslations {
   thinkingTime: string;
   planTitle: string;
   planCopy: string;
+  todoLabel: string;
+  todoDismissHint: string;
   subagentTask: string;
   subagentProcess: string;
   subagentResult: string;
@@ -437,6 +444,8 @@ export interface MobileTranslations {
   workspaceOldDesktop: string;
   filesTab: string;
   changesTab: string;
+  changesPillCount: string;
+  changesDismissHint: string;
   browseDir: string;
   noChanges: string;
   noFiles: string;
@@ -626,6 +635,14 @@ export interface MobileTranslations {
     racePageLoading: string;
     racePageLaneMessages: string;
     raceLaneLoadFailed: string;
+    raceLaneViewAction: string;
+    raceLaneRunningAction: string;
+    raceWinnerBadge: string;
+    raceSectionRacers: string;
+    raceSectionExecution: string;
+    raceSummaryDoneTitle: string;
+    raceSummaryDoneOverridden: string;
+    raceSummaryUndelivered: string;
     raceDecisionTitle: string;
     raceDecisionDesc: string;
     raceDecisionCommentPh: string;
@@ -705,6 +722,8 @@ export interface MobileTranslations {
   liveMenuEntry: string;
   livePillBrowser: string;
   livePillComputer: string;
+  livePillBrowserRecent: string;
+  livePillComputerRecent: string;
   livePillOpen: string;
   liveTitle: string;
   liveSourceAuto: string;
@@ -732,6 +751,10 @@ export interface MobileTranslations {
   liveApprovalPending: string;
   liveDesktopLockedToast: string;
   liveSubscribeFailed: string;
+  liveTickTitle: string;
+  liveTickThinking: string;
+  liveTickExpand: string;
+  liveTickCollapse: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

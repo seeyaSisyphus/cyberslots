@@ -13,6 +13,7 @@ import type {
   AppSettings,
   BrowserPanelState,
   ComputerPanelState,
+  ContextMenuStatus,
   CompatAuditSnapshot,
   CronTask,
   DshCatalog,
@@ -143,6 +144,11 @@ export const IPC = {
   /** 开机自启状态（打包版 Windows/macOS 才支持）。 */
   appLoginItemGet: 'app:login-item-get',
   appLoginItemSet: 'app:login-item-set',
+  /** Windows 资源管理器右键菜单状态（Windows 平台生效）。 */
+  appContextMenuGet: 'app:context-menu-get',
+  appContextMenuSet: 'app:context-menu-set',
+  /** 外部（如系统右键菜单/命令行）打开文件夹路径通知（主 → 渲染）。 */
+  appOpenExternalFolder: 'app:open-external-folder',
   /** 全局界面缩放（Ctrl/Cmd +/-/0）。 */
   appZoomGet: 'app:zoom-get',
   appZoomSet: 'app:zoom-set',
@@ -593,9 +599,10 @@ export interface WorktreeMergeFinalizeResult {
 }
 
 /** 轻量待合流汇总（worktree:pending-summary / worktree.pendingSummary）：
- *  sessionId → { ahead: 分叉点起未被基线包含的提交数, merging: 有进行中合并 }。
- *  侧栏/手机端「仅看待合流」筛选数据源；表中没有的会话视为无待合流。 */
-export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean }>;
+ *  sessionId → { ahead: 分叉点起未被基线包含的提交数, merging: 有进行中合并,
+ *  dirty: 有未提交改动（含 untracked） }。侧栏/手机端「仅看待合流」筛选 +
+ *  分支图标默认高亮数据源；表中没有的会话视为无待合流。 */
+export type WorktreePendingSummary = Record<string, { ahead: number; merging: boolean; dirty?: boolean }>;
 
 /** 程序化快速提交（worktree:quick-commit / worktree.quickCommit）逐条目结果。 */
 export interface WorktreeQuickCommitEntry {
@@ -1164,6 +1171,12 @@ export interface CyberSlotsApi {
   appLoginItemGet(): Promise<LoginItemStatus>;
   /** 设置开机自启；返回设置后的状态。 */
   appLoginItemSet(enabled: boolean): Promise<LoginItemStatus>;
+  /** Windows 资源管理器右键菜单状态查询。 */
+  appContextMenuGet(): Promise<ContextMenuStatus>;
+  /** 设置/切换 Windows 资源管理器右键菜单；返回最新状态。 */
+  appContextMenuSet(enabled: boolean): Promise<ContextMenuStatus>;
+  /** 订阅外部通过右键菜单或命令行打开项目文件夹事件；返回退订函数。 */
+  onAppOpenExternalFolder(listener: (folderPath: string) => void): () => void;
   /** 当前全局缩放（0.75–1.5，1 = 100%）。 */
   appZoomGet(): Promise<number>;
   /** 设置全局缩放并广播到所有窗口。 */
