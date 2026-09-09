@@ -207,6 +207,9 @@ export interface SessionSummary {
   worktreeBranch?: string;
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——项目名/分组键用。 */
   worktreeSource?: string;
+  /** 隔离检出 → 源仓库的逐条目映射（非 worktree 会话缺省）——工作区管理把检出路径
+   *  换回用户可读的源项目名/路径展示（桌面 shared/remote.ts 同构）。 */
+  worktreeEntries?: { path: string; sourceRepo: string }[];
 }
 
 /** worktree.inspect 响应 — 创建流「隔离 worktree」开关可用性预查：
