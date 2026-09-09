@@ -82,7 +82,7 @@ export function serializeSelections(sels?: ChatSelection[]): string {
 }
 
 /** 浏览器批注序列化：请求/定位/组件上下文结构化注入，截图附件走 attachments 通道。 */
-function serializeAnnotationSelection(sel: AnnotationSelection): string {
+export function serializeAnnotationSelection(sel: AnnotationSelection): string {
   const lines = ['<browser-annotation>', `Request: ${sel.instruction}`];
   if (sel.selector) lines.push(`Target: ${sel.selector}`);
   if (sel.componentPath) lines.push(`Component: ${sel.componentPath}`);

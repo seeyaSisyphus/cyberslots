@@ -76,6 +76,10 @@ interface Props {
     e: React.ClipboardEvent<HTMLDivElement>,
     opts: { text: string; html: string; selids: string[]; cut: boolean },
   ) => void;
+  /** 点击选区胶囊时回调其 selId（Composer 据此展开快照预览）。 */
+  onSelectionClick?: (selId: string) => void;
+  /** 点击文件胶囊时回调其路径（Composer 据此在右侧 dock 打开预览；目录胶囊不触发）。 */
+  onFileClick?: (path: string) => void;
   placeholder?: string;
   className?: string;
   /** 只读态（已归档会话）：禁止编辑/粘贴/插入芯片，保留文本选择与复制。 */
@@ -139,8 +143,14 @@ function createFileChipElement(name: string, path: string, dir?: boolean): HTMLE
   if (dir) chip.dataset.dir = '1';
   chip.contentEditable = 'false';
   chip.className = 'oc-file-chip';
-  if (!dir) applyBrandLogo(chip, name);
-  chip.title = path;
+  // 文件胶囊可点击 → 右侧 dock 文件预览（与气泡 FileChip 同链路，非 work 会话静默无动作）；目录胶囊保持纯展示。
+  if (!dir) {
+    applyBrandLogo(chip, name);
+    chip.classList.add('cursor-pointer');
+    chip.title = `${path} · 点击预览文件`;
+  } else {
+    chip.title = path;
+  }
   chip.appendChild(document.createTextNode(name));
   return chip;
 }
@@ -153,8 +163,8 @@ function createSelectionChipElement(id: string, name: string, rangeLabel: string
   chip.dataset.path = path;
   chip.dataset.selid = id;
   chip.contentEditable = 'false';
-  chip.className = 'oc-file-chip oc-sel-chip';
-  chip.title = `${path} ${rangeLabel}`;
+  chip.className = 'oc-file-chip oc-sel-chip cursor-pointer';
+  chip.title = `${path} ${rangeLabel} · 点击查看快照内容`;
   // 选区引用的也是文件——品牌 logo 与文件胶囊同源（按路径 basename 派生，
   // 未命中保持默认 `</>`）。
   applyBrandLogo(chip, path.split(/[\\/]/).pop() ?? path);
@@ -175,7 +185,7 @@ function createAnnotationChipElement(id: string, name: string, path: string): HT
   chip.dataset.path = path;
   chip.dataset.annid = id;
   chip.contentEditable = 'false';
-  chip.className = 'oc-file-chip oc-ann-chip';
+  chip.className = 'oc-file-chip oc-ann-chip cursor-pointer';
   chip.title = `${name} — ${path}`;
   const iconEl = document.createElement('span');
   iconEl.textContent = '🔖';
@@ -186,7 +196,7 @@ function createAnnotationChipElement(id: string, name: string, path: string): HT
 }
 
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
-  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, placeholder, className, disabled },
+  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, onSelectionClick, onFileClick, placeholder, className, disabled },
   ref,
 ) {
   const elRef = useRef<HTMLDivElement>(null);
@@ -658,6 +668,24 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     document.execCommand('insertText', false, text);
     onInput();
   };
+  const handleClick = (e: React.MouseEvent<HTMLDivElement>): void => {
+    // 选区（selid）与页面批注（annid）胶囊共用点击查看通道。
+    const chip = (e.target as HTMLElement).closest<HTMLElement>('[data-selid],[data-annid]');
+    const chipId = chip?.dataset.selid ?? chip?.dataset.annid;
+    if (chipId && onSelectionClick) {
+      e.stopPropagation();
+      onSelectionClick(chipId);
+      return;
+    }
+    // 文件胶囊（filepath 标识，目录除外）点击 → 父组件打开文件预览。
+    const fileChip = (e.target as HTMLElement).closest<HTMLElement>('[data-filepath]');
+    const filePath = fileChip?.dataset.filepath;
+    if (filePath && !fileChip?.dataset.dir && onFileClick) {
+      e.stopPropagation();
+      onFileClick(filePath);
+    }
+    };
+
 
   return (
     <div
@@ -675,6 +703,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       onPaste={onPaste}
       onCopy={onCopyCut}
       onCut={onCopyCut}
+      onClick={handleClick}
       className={`oc-chip-input whitespace-pre-wrap break-words outline-none ${disabled ? 'cursor-not-allowed' : ''} ${className ?? ''}`}
     />
   );

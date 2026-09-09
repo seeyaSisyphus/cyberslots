@@ -108,12 +108,18 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
   it('返回时磁盘已是截断后内容（saveMessages 已 await）', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
-    const all = [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2), textMsg('a2', 2)];
+    // u2 携带终端选区快照：回退必须连同 selections 一起返回（回填重建魔法贴的契约）。
+    const u2WithSel = {
+      ...userMsg('u2', 2),
+      selections: [{ id: 'sel1', termId: 't1', cwd: 'C:\\x', fileName: 'x', text: 'snap' }],
+    } as UnifiedMessage;
+    const all = [userMsg('u1', 1), textMsg('a1', 1), u2WithSel, textMsg('a2', 2)];
     writeMessages('s1', all);
 
     const removed = await sm.undoToMessage('s1', 'u2');
 
     expect(removed.text).toBe('text of u2');
+    expect(removed.selections?.map((s) => s.id)).toEqual(['sel1']);
     // 关键回归断言：await 返回后同步读盘必须立即拿到截断结果
     //（旧实现此处写链尚未落盘，读到的仍是 4 条旧消息）。
     const onDisk = sm.getMessages('s1');

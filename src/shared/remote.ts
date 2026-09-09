@@ -8,6 +8,7 @@
 
 import type {
   BrowserActionPreview,
+  ChatSelection,
   ComputerActionPreview,
   EngineId,
   GoalInfo,
@@ -445,6 +446,8 @@ export interface RemoteUndoResult {
   text: string;
   /** 桌面磁盘路径 —— 仅桌面端可直接用；手机端用 images 字段回填。 */
   attachments?: string[];
+  /** 被移除提问携带的选区引用快照（桌面端回填输入框用；手机端无选区胶囊概念，忽略即可）。 */
+  selections?: ChatSelection[];
   /** 附件中白名单图片（≤2MB）转成的 data URL，供手机端输入框回填缩略图。 */
   images?: string[];
 }
