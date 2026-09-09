@@ -269,6 +269,10 @@ export interface SessionSummary {
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——手机端项目名/分组键用，
    *  内部检出路径（userData\worktrees\…）不对用户展示。 */
   worktreeSource?: string;
+  /** 隔离检出 → 源仓库的逐条目映射（非 worktree 会话缺省）——工作区管理把检出路径
+   *  换回用户可读的源项目名/路径展示（多仓会话各条目源仓库可能不同，单个
+   *  worktreeSource 表达不了）。 */
+  worktreeEntries?: { path: string; sourceRepo: string }[];
   lastMessagePreview?: string; // MVP 留空（Phase 2 尾消息缓存）
 }
 
@@ -299,7 +303,11 @@ export type SafeSessionMeta = Pick<
   | 'workspaceId'
   | 'workspaceRoots'
   | 'chained'
->;
+> & {
+  /** 隔离检出 → 源仓库映射（非 worktree 会话缺省）：同 SessionSummary.worktreeEntries，
+   *  getMeta/workspaceUpdate 返回路径也要带（手机端工作区管理展示源项目名）。 */
+  worktreeEntries?: { path: string; sourceRepo: string }[];
+};
 
 /** sidechat.open 响应：分支 meta 投影 + fork 锚点信息（手机端据此切片种子
  *  历史、展示分叉缝）。forkSeedCount 为 fork 时从父会话继承的历史条数。 */

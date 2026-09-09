@@ -1082,7 +1082,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </div>
           )}
 
-          <div className={`flex items-center gap-1.5 pl-[9px] pr-3 pb-2.5 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
+          <div className={`flex items-center gap-1.5 pl-[9px] pr-2 pb-2 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器 / 电脑控制。
                 当输入框因右侧面板变窄时，按梯队承接从底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
