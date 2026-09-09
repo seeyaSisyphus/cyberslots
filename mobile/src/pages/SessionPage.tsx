@@ -959,8 +959,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）
   const enginePopupStyle = (): CSSProperties => {
     const r = engineBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
     const width = Math.min(300, window.innerWidth - 16);
+    if (!r) {
+      return {
+        position: 'fixed',
+        bottom: 60,
+        left: 8,
+        width,
+        zIndex: 40,
+      };
+    }
     return {
       position: 'fixed',
       bottom: window.innerHeight - r.top + 4,
@@ -4844,33 +4852,44 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            className={`rounded-[20px] p-4 shadow-2xl ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            style={{ ...enginePopupStyle(), background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            className={`rounded-[20px] p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-[13px] font-medium">切换引擎（将 fork 新会话）</div>
+            <div className="text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>
             <p className="mt-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-              当前对话上下文完整保留在新分支中；原会话不受影响。
+              {isZh ? '当前对话上下文完整保留在新分支中；原会话不受影响。' : 'Current context is carried over to the new branch; original session remains unchanged.'}
             </p>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              {engines.filter((e) => e.available).map((e) => (
-                <button
-                  key={e.id}
-                  disabled={forkingEngine !== null}
-                  onClick={() => void forkToEngine(e.id)}
-                  className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition active:scale-[0.98]"
-                  style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    <EngineIcon engine={e.id} size={14} />
-                  </span>
-                  <span className="min-w-0 flex-1">{e.label}</span>
-                  {forkingEngine === e.id && <BrandSpinner size={12} />}
-                </button>
-              ))}
+              {engines.filter((e) => e.available).map((e) => {
+                const isCurrent = e.id === session.engine;
+                return (
+                  <button
+                    key={e.id}
+                    disabled={forkingEngine !== null}
+                    onClick={() => void forkToEngine(e.id)}
+                    className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                    style={{
+                      border: isCurrent
+                        ? '1px solid color-mix(in srgb, var(--accent) 55%, transparent)'
+                        : '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
+                      background: isCurrent
+                        ? 'color-mix(in srgb, var(--accent) 8%, transparent)'
+                        : undefined,
+                    }}
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <EngineIcon engine={e.id} size={14} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{e.label}</span>
+                    {forkingEngine === e.id && <BrandSpinner size={12} />}
+                  </button>
+                );
+              })}
             </div>
             {forkingEngine && (
               <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                正在复制上下文并启动新引擎，可能需要几十秒…
+                {isZh ? '正在复制上下文并启动新引擎，可能需要几十秒…' : 'Copying context and launching new engine, may take tens of seconds…'}
               </p>
             )}
           </div>

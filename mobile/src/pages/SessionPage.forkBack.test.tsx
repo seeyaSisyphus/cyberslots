@@ -209,6 +209,14 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       (engineMenuBtn as HTMLButtonElement).click();
       await Promise.resolve();
     });
+    // 验证弹窗卡片具有实体背景色与浮层边框、且挂载定位样式，绝非无样式裸露在顶部
+    const popupCard = host.querySelector('.pop-in');
+    expect(popupCard).not.toBeNull();
+    const styleAttr = popupCard?.getAttribute('style') || '';
+    expect(styleAttr).toContain('background: var(--bg)');
+    expect(styleAttr).toContain('position: fixed');
+    expect(popupCard?.classList.contains('border')).toBe(true);
+
 
     // 在抽屉中选择 Kimi 引擎
     const kimiBtn = Array.from(host.querySelectorAll('button')).find((b) =>
