@@ -2787,12 +2787,13 @@ export class RpcHandler {
   }
 
   /** screencast.subscribe — 幂等；kind 缺省 auto（跟随最近活动源）。可见性守卫与
-   *  会话操作同口径：sidechat/赛马/归档会话不可观测。 */
+   *  会话操作同口径：sidechat/赛马/归档会话不可观测。params.binary=true 声明二进
+   *  制帧能力（旧客户端无此字段 → 保持 JSON base64，新旧混跑）。 */
   private screencastSubscribe(params: Record<string, unknown>, ctx: RpcCtx): RemoteScreencastSubscribeResult {
     const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
     const kindRaw = params.kind;
     const kind = kindRaw === 'browser' || kindRaw === 'computer' || kindRaw === 'auto' ? kindRaw : 'auto';
-    return this.requireHub().subscribe(ctx.connId, ctx.deviceId, meta.id, kind);
+    return this.requireHub().subscribe(ctx.connId, ctx.deviceId, meta.id, kind, params.binary === true);
   }
 
   private screencastUnsubscribe(params: Record<string, unknown>, ctx: RpcCtx): { ok: true } {

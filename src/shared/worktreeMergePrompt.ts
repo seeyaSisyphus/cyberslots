@@ -61,6 +61,8 @@ export function buildConflictResolutionPrompt(a: ConflictPromptArgs, lang: 'zh' 
 }
 
 /** 脏阻断时「让 AI 提交」的 prompt：提交隔离区内全部未提交改动。
+ *  红线：只提交不修改——禁止编辑/新建/删除文件、禁止 format/lint --fix 等
+ *  改写命令，审查发现问题只报告绝不顺手修复。
  *  支持设置页模板覆盖（worktreePrompts.commit，占位符 {path}）与逐次自定义
  *  提交标题（title：合流面板 dirty 态输入框，留空由 AI 自拟）。 */
 export function buildCommitPrompt(args: { path: string }, lang: 'zh' | 'en', template?: string, title?: string): string {
@@ -75,10 +77,12 @@ export function buildCommitPrompt(args: { path: string }, lang: 'zh' | 'en', tem
     return [
       `Commit all uncommitted changes in this isolated checkout (${args.path}) onto the current task branch.`,
       `Review the changes first (git status / git diff), then git add the relevant files and create one well-described commit. Do not push, do not switch branches, do not touch anything outside this checkout.`,
+      `Strictly commit-only: never create, edit, or delete any file, and do not run commands that rewrite files (formatters, lint --fix, codemods). If you spot problems while reviewing, report them in your reply — never fix them as part of this commit.`,
     ].join('\n') + titleLine;
   }
   return [
     `请把本隔离检出（${args.path}）里所有未提交的改动提交到当前任务分支。`,
     `先 git status / git diff 过一遍改动，再 git add 相关文件并提交（提交信息写清楚做了什么）。不要 push、不要切换分支、不要动检出目录以外的任何东西。`,
+    `严格只提交不修改：禁止新建、编辑、删除任何文件，禁止运行会改写文件的命令（格式化、lint --fix 等）；审查时发现问题只在回复里说明，绝不顺手修复。`,
   ].join('\n') + titleLine;
 }

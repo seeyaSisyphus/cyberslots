@@ -118,7 +118,7 @@ function makeService(metas: SessionMeta[], opts?: { noTerminal?: boolean }): { s
     settings: settingsStore(remote),
     sessions: { list: () => metas } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
-    cron: {} as RemoteServiceDeps['cron'],
+    cron: { onChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
     ...(opts?.noTerminal ? {} : { terminal: term as unknown as NonNullable<RemoteServiceDeps['terminal']> }),
   };
   return { svc: new RemoteService(deps, () => undefined), term };

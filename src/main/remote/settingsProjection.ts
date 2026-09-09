@@ -53,6 +53,7 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     chained: m.chained,
     worktreeBranch: m.worktree?.branch,
     worktreeSource: m.worktree ? mapWorktreeToRoot(m.worktree, m.cwd) : undefined,
+    worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
   };
 }
 
@@ -82,6 +83,7 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     kimiChannel: m.kimiChannel,
     parentId: m.parentId,
     chained: m.chained,
+    worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
   };
 }
 
@@ -227,7 +229,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
         break;
       }
       case 'plan':
-        out.push({ kind: 'plan', id: raw.id, turnId: raw.turnId, entries: raw.entries, createdAt: raw.createdAt });
+        out.push({ kind: 'plan', id: raw.id, turnId: raw.turnId, entries: raw.entries, createdAt: raw.createdAt, sessionLevel: raw.sessionLevel });
         break;
       case 'permission':
         out.push(toPermissionRemote(raw));

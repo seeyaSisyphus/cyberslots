@@ -323,6 +323,7 @@ function UserMessageBubble({
 
 /** 待办卡片 — 桌面 TodoCard / PlanWidget 像素移植：折叠箭头 + 待办标题 + 进度计数 Header。 */
 function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' }>['entries'] }): JSX.Element | null {
+  const t = useT();
   const [open, setOpen] = useState(true);
   if (!entries || entries.length === 0) return null;
   const done = entries.filter((e) => e.status === 'completed').length;
@@ -340,7 +341,7 @@ function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' 
           style={{ color: 'var(--ink-faint)' }}
         />
         <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-          待办
+          {t('todoLabel')}
         </span>
         <span className="flex-1" />
         <span className="shrink-0 font-mono text-[11.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>

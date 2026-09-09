@@ -407,7 +407,8 @@ interface ChatState {
   snoozeDecision(sessionId: string, requestId: string): void;
   /** 恢复该会话所有被收起的授权卡（弹层重新出卡）。 */
   resumeDecisions(sessionId: string): void;
-  /** 手动关闭输入框上方的待办条（记录当前 plan 签名；待办内容变化后自动恢复显示）。 */
+  /** 手动关闭输入框上方的待办条（记录关闭键 = planVisibility.planDismissKey：
+   *  清单签名@关闭时回合号；同回合内容不变保持隐藏，待办更新或新回合起跑自动恢复）。 */
   dismissPlan(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的变更栏（记录当前清单签名；清单内容变化后自动恢复显示）。 */
   dismissChanges(sessionId: string, signature: string): void;
@@ -639,18 +640,9 @@ function seedMetaMode(ui: SessionUiState | undefined, meta: SessionMeta | undefi
 /** 手动关闭待办条的 localStorage 键（按会话 id 键控，重启保留）。 */
 const PLAN_DISMISS_KEY = 'cs.planDismissed';
 
-/** 兼容旧版签名：早期格式为 "planId|status:content…"，逐行带状态前缀；
- *  现在统一为纯内容快照（状态翻转不算模型更新，不能触发恢复）。 */
-function normalizePlanDismissed(raw: string): string {
-  let v = raw;
-  const bar = v.indexOf('|');
-  if (bar > 0 && /^[0-9a-f-]{36}$/i.test(v.slice(0, bar))) v = v.slice(bar + 1);
-  return v
-    .split('\n')
-    .map((line) => line.replace(/^(completed|pending|in_progress|failed|canceled):/, ''))
-    .join('\n');
-}
-
+/** 签名随 planVisibility.planSignature 直接读写：历史遗留的旧格式
+ *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
+ *  一次性行条重现，无需读时清洗。 */
 function readPlanDismissed(): Record<string, string | undefined> {
   try {
     const raw = localStorage.getItem(PLAN_DISMISS_KEY);
@@ -659,7 +651,7 @@ function readPlanDismissed(): Record<string, string | undefined> {
     if (!parsed || typeof parsed !== 'object') return {};
     const out: Record<string, string | undefined> = {};
     for (const [k, val] of Object.entries(parsed)) {
-      if (typeof val === 'string') out[k] = normalizePlanDismissed(val);
+      if (typeof val === 'string') out[k] = val;
     }
     return out;
   } catch {
