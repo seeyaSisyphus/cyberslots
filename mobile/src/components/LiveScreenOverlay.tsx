@@ -14,9 +14,13 @@
  *   PinSheet，解锁成功自动重发被拦截动作）。坐标按 contain 几何 + 缩放/平移逆变换
  *   映射回帧像素，桌面侧再反算到 CSS 视口/桌面物理像素。
  * - 观测态手势（双指捏合缩放/平移）是纯本地变换，不发回主机。
+ * - 横屏双通道：OS 物理旋转（manifest orientation:any，布局自适应 + 头部单行化）；
+ *   右上角横屏钮 = CSS 旋转（包装层宽高互换 + 顺时针 90°，坐标/缩放/滚轮增量做
+ *   R(-90°) 逆变换）——不进 fullscreen 不调 orientation.lock，零系统提示、
+ *   系统方向锁与 iOS 均可用；OS 真横屏时自动退出手动横屏防双旋转。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, Globe, Hand, Keyboard, Lock, Monitor, MonitorOff, RefreshCw, ZoomOut } from 'lucide-react';
+import { ChevronLeft, Globe, Hand, Keyboard, Lock, Monitor, MonitorOff, RectangleHorizontal, RectangleVertical, RefreshCw, ZoomOut } from 'lucide-react';
 
 import type {
   RemoteMessage,
@@ -42,7 +46,7 @@ import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useMediaQuery } from '../hooks/useMediaQuery';
 
-/** 滞后帧丢弃阈值（与桌面 timestamp 对齐；超此值的帧渲染出来也是旧画面）。 */
+/** 滞后帧丢弃阈值（有效滞后 = 裸差 − 最快帧基线，吸收双端钟差；超此值的帧渲染出来也是旧画面）。 */
 const STALE_DROP_MS = 1500;
 /** 降级反馈节流窗口。 */
 const STAT_MIN_INTERVAL_MS = 5000;
@@ -112,11 +116,19 @@ export function LiveScreenOverlay({
   const [textBarOpen, setTextBarOpen] = useState(false);
   const [textDraft, setTextDraft] = useState('');
   const [zoomed, setZoomed] = useState(false);
-  // 横屏：物理旋转（manifest orientation:any 放开），布局随方向自适应；帧延迟指示。
+  // 横屏：① 物理旋转（manifest orientation:any，OS 允许时布局随方向自适应）；
+  //  ② 手动横屏钮 = CSS 旋转（画面在竖屏视口转 90° 铺满长边，系统方向锁用户可用；
+  //  不进 fullscreen 不调 orientation.lock —— 零系统提示，iOS 通用）。
   const isLandscape = useMediaQuery('(orientation: landscape)');
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  /** 手动横屏（CSS 旋转 90°）；OS 真横屏时强制退出（防双旋转）。 */
+  const [rotated, setRotated] = useState(false);
+  /** 舞台像素尺寸（手动横屏的旋转几何基准；ResizeObserver 跟随布局变化）。 */
+  const [stageSize, setStageSize] = useState<{ w: number; h: number } | null>(null);
 
   // ── refs ──
+  const rotatedRef = useRef(false);
+  rotatedRef.current = rotated;
   const latencyAtRef = useRef(0);
   const stageRef = useRef<HTMLDivElement>(null);
   const frameBoxRef = useRef<HTMLDivElement>(null);
@@ -128,6 +140,9 @@ export function LiveScreenOverlay({
   const visibleLayerRef = useRef<0 | 1>(0);
   const decodingLayerRef = useRef<0 | 1 | null>(null);
   const lastFrameIdRef = useRef(0);
+  /** 跨设备钟差基线：帧时间戳是桌面钟、滞后计算用手机钟，裸差可为负。
+   *  取「观测到的最快帧裸差」为偏移基准，有效滞后 = 裸差 − 基线（恒 ≥0）。 */
+  const skewRef = useRef<number | null>(null);
   const naturalRef = useRef({ w: 0, h: 0 });
   const kindRef = useRef<RemoteScreencastKind | null>(null);
   const zoomRef = useRef({ scale: 1, x: 0, y: 0 });
@@ -171,7 +186,10 @@ export function LiveScreenOverlay({
       if (document.hidden) return;
       const now = Date.now();
       if (f.frameId <= lastFrameIdRef.current) return; // 乱序旧帧
-      const behind = now - f.timestamp;
+      const rawBehind = now - f.timestamp;
+      // 钟差基线：最快帧归零（慢漂移/新最优自动跟进）。
+      if (skewRef.current === null || rawBehind < skewRef.current) skewRef.current = rawBehind;
+      const behind = rawBehind - (skewRef.current ?? rawBehind);
       if (behind > STALE_DROP_MS && lastFrameIdRef.current !== 0) {
         // 滞后帧丢弃（跳帧追实时）+ 滞后反馈节流上报（桌面逐档降级）。
         dropStatRef.current.count++;
@@ -290,21 +308,35 @@ export function LiveScreenOverlay({
     [sessionId, showToast, t],
   );
 
-  /** 手势落点 → 帧像素坐标（contain 适配 + 缩放/平移逆变换；越界返回 null）。 */
+  /** 手势落点 → 帧像素坐标（contain 适配 + 缩放/平移逆变换；越界返回 null）。
+   *  手动横屏时先绕舞台中心反旋转（R(-90°)）到包装层本地坐标，几何按宽高互换计算。 */
   const mapPoint = useCallback((clientX: number, clientY: number): { x: number; y: number } | null => {
     const stage = stageRef.current;
     const nat = naturalRef.current;
     if (!stage || nat.w <= 0 || nat.h <= 0) return null;
     const r = stage.getBoundingClientRect();
     const z = zoomRef.current;
-    const base = Math.min(r.width / nat.w, r.height / nat.h);
+    let px = clientX - r.left;
+    let py = clientY - r.top;
+    let boxW = r.width;
+    let boxH = r.height;
+    if (rotatedRef.current) {
+      // 包装层顺时针 90°：本地坐标 q = C2 + (dy, -dx)（C2 = 交换后的半宽半高）。
+      const dx = px - r.width / 2;
+      const dy = py - r.height / 2;
+      px = r.height / 2 + dy;
+      py = r.width / 2 - dx;
+      boxW = r.height;
+      boxH = r.width;
+    }
+    const base = Math.min(boxW / nat.w, boxH / nat.h);
     const scale = base * z.scale;
     const rw = nat.w * scale;
     const rh = nat.h * scale;
-    const left = r.left + (r.width - rw) / 2 + z.x;
-    const top = r.top + (r.height - rh) / 2 + z.y;
-    const nx = (clientX - left) / rw;
-    const ny = (clientY - top) / rh;
+    const left = (boxW - rw) / 2 + z.x;
+    const top = (boxH - rh) / 2 + z.y;
+    const nx = (px - left) / rw;
+    const ny = (py - top) / rh;
     if (nx < 0 || ny < 0 || nx > 1 || ny > 1) return null;
     return { x: nx * nat.w, y: ny * nat.h };
   }, []);
@@ -315,12 +347,14 @@ export function LiveScreenOverlay({
     if (!box || !stage) return;
     const z = zoomRef.current;
     const nat = naturalRef.current;
-    // 平移钳位：画面边缘不拖出视口太远（60px 余量）。
+    // 平移钳位：画面边缘不拖出视口太远（60px 余量）；手动横屏按宽高互换几何。
     if (nat.w > 0 && nat.h > 0) {
       const r = stage.getBoundingClientRect();
-      const base = Math.min(r.width / nat.w, r.height / nat.h);
-      const maxX = Math.max(0, (nat.w * base * z.scale - r.width) / 2) + 60;
-      const maxY = Math.max(0, (nat.h * base * z.scale - r.height) / 2) + 60;
+      const boxW = rotatedRef.current ? r.height : r.width;
+      const boxH = rotatedRef.current ? r.width : r.height;
+      const base = Math.min(boxW / nat.w, boxH / nat.h);
+      const maxX = Math.max(0, (nat.w * base * z.scale - boxW) / 2) + 60;
+      const maxY = Math.max(0, (nat.h * base * z.scale - boxH) / 2) + 60;
       z.x = Math.max(-maxX, Math.min(maxX, z.x));
       z.y = Math.max(-maxY, Math.min(maxY, z.y));
     }
@@ -335,10 +369,39 @@ export function LiveScreenOverlay({
 
   // ──────────────────────────────────────────── 横屏适配
 
-  // 方向翻转后画面几何重排：缩放/平移归零重适配（防旧变换把画面甩出视口）。
+  // 舞台尺寸跟踪：手动横屏的包装层需要像素级宽高互换。
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setStageSize({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // OS 进入真横屏时退出手动横屏（防双旋转）；方向翻转后画面几何重排：
+  // 缩放/平移归零重适配（防旧变换把画面甩出视口）。
+  useEffect(() => {
+    if (isLandscape && rotated) setRotated(false);
+  }, [isLandscape, rotated]);
+
   useEffect(() => {
     resetZoom();
-  }, [isLandscape, resetZoom]);
+  }, [isLandscape, rotated, resetZoom]);
+
+  /** 手动横屏开关：退出时缩放归零（旋回竖屏几何全变）。 */
+  const onToggleRotate = useCallback((): void => {
+    haptics.impact('light');
+    zoomRef.current = { scale: 1, x: 0, y: 0 };
+    setZoomed(false);
+    setRotated((v) => {
+      if (v) {
+        // 退出旋转：翻层 transform 归零（applyZoom 用错几何会算歪，直接内联复位）。
+        const box = frameBoxRef.current;
+        if (box) box.style.transform = 'translate(0px, 0px) scale(1)';
+      }
+      return !v;
+    });
+  }, []);
 
   // ──────────────────────────────────────────── 手势识别（tap/长按/滚动/捏合）
 
@@ -390,9 +453,11 @@ export function LiveScreenOverlay({
         if (g.pinchDist0 >= 8) {
           const z = zoomRef.current;
           z.scale = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, g.pinchScale0 * (dist / g.pinchDist0)));
-          // 双指中心平移增量 = 拖动画面。
-          z.x += midX - g.lastMidX;
-          z.y += midY - g.lastMidY;
+          // 双指中心平移增量 = 拖动画面；手动横屏下屏幕增量旋回画面本地系（R(-90°)）。
+          const mdx = midX - g.lastMidX;
+          const mdy = midY - g.lastMidY;
+          z.x += rotatedRef.current ? mdy : mdx;
+          z.y += rotatedRef.current ? -mdx : mdy;
           g.lastMidX = midX;
           g.lastMidY = midY;
           applyZoom();
@@ -412,9 +477,11 @@ export function LiveScreenOverlay({
       const moveY = p.clientY - g.lastY;
       g.lastX = p.clientX;
       g.lastY = p.clientY;
+      // 手动横屏下屏幕增量旋回画面本地系（R(-90°)）：滚轮沿画面纵轴、拖动方向跟手。
+      const localDy = rotatedRef.current ? -moveX : moveY;
       if (touchModeRef.current) {
-        // 触控态：单指拖动 = 滚轮注入（手指上滑内容下移 = deltaY 为正）。
-        g.wheelAccY += moveY;
+        // 触控态：单指拖动 = 滚轮注入（沿画面纵轴上滑内容下移 = deltaY 为正）。
+        g.wheelAccY += localDy;
         const now = Date.now();
         if (now - g.lastWheelAt >= WHEEL_INTERVAL_MS && Math.abs(g.wheelAccY) >= 8) {
           const pt = mapPoint(p.clientX, p.clientY);
@@ -424,9 +491,9 @@ export function LiveScreenOverlay({
           if (pt) sendInput({ kind: 'wheel', x: pt.x, y: pt.y, deltaY: Math.round(deltaY * 2) });
         }
       } else if (zoomRef.current.scale > 1.01) {
-        // 观测态 + 已缩放：单指平移画面。
-        zoomRef.current.x += moveX;
-        zoomRef.current.y += moveY;
+        // 观测态 + 已缩放：单指平移画面（本地系增量）。
+        zoomRef.current.x += rotatedRef.current ? moveY : moveX;
+        zoomRef.current.y += localDy;
         applyZoom();
       }
     },
@@ -584,7 +651,9 @@ export function LiveScreenOverlay({
       className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
       style={{ background: 'var(--bg-canvas)' }}
     >
-      {/* 头部：返回 + 源图标 + 标题/URL + 刷新 + 触控开关（毛玻璃悬浮，无分割线） */}
+      {/* 头部：返回 + 源图标 + 标题/URL + 刷新 + 触控开关（毛玻璃悬浮，无分割线）；
+          手动横屏时整行隐藏——垂直空间全给画面，退出横屏即恢复。 */}
+      {!rotated && (
       <header
         className="shrink-0 px-2 pb-1.5"
         style={{
@@ -674,6 +743,7 @@ export function LiveScreenOverlay({
           </div>
         )}
       </header>
+      )}
 
       {/* 画面舞台：双缓冲 img 层 + 手势层（touchAction:none 全接管） */}
       <div
@@ -685,30 +755,71 @@ export function LiveScreenOverlay({
         onTouchEnd={onTouchEnd}
         onTouchCancel={onTouchEnd}
       >
-        <div ref={frameBoxRef} className="absolute inset-0 will-change-transform" style={{ transformOrigin: 'center center' }}>
-          <img
-            ref={imgARef}
-            alt=""
-            draggable={false}
-            onLoad={() => onImgLoad(0)}
-            className="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain"
-            style={{ opacity: 0, transition: 'opacity 120ms ease-out' }}
-          />
-          <img
-            ref={imgBRef}
-            alt=""
-            draggable={false}
-            onLoad={() => onImgLoad(1)}
-            className="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain"
-            style={{ opacity: 0, transition: 'opacity 120ms ease-out' }}
-          />
+        {/* 画面包装层：手动横屏 = 宽高互换 + 顺时针 90°（铺满舞台长边）；
+            frameBox 不随模式切换卸载（帧/解码状态零丢失）。 */}
+        <div
+          className="absolute"
+          style={
+            rotated && stageSize
+              ? {
+                  width: stageSize.h,
+                  height: stageSize.w,
+                  left: (stageSize.w - stageSize.h) / 2,
+                  top: (stageSize.h - stageSize.w) / 2,
+                  transform: 'rotate(90deg)',
+                  transition: 'transform 180ms ease-out',
+                }
+              : { inset: 0 }
+          }
+        >
+          <div ref={frameBoxRef} className="absolute inset-0 will-change-transform" style={{ transformOrigin: 'center center' }}>
+            <img
+              ref={imgARef}
+              alt=""
+              draggable={false}
+              onLoad={() => onImgLoad(0)}
+              className="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain"
+              style={{ opacity: 0, transition: 'opacity 120ms ease-out' }}
+            />
+            <img
+              ref={imgBRef}
+              alt=""
+              draggable={false}
+              onLoad={() => onImgLoad(1)}
+              className="absolute inset-0 m-auto max-h-full max-w-full select-none object-contain"
+              style={{ opacity: 0, transition: 'opacity 120ms ease-out' }}
+            />
+          </div>
+          {/* 退出横屏：随内容同转（物理横持时正对用户），永远可见作出口 */}
+          {rotated && (
+            <button
+              onClick={onToggleRotate}
+              className="absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full"
+              style={{ background: 'color-mix(in srgb, var(--bg) 78%, transparent)', backdropFilter: 'blur(12px)', color: 'var(--ink-soft)' }}
+              aria-label={t('liveRotateExit')}
+            >
+              <RectangleVertical size={14} />
+            </button>
+          )}
         </div>
 
-        {/* 缩放复位（仅缩放后浮现） */}
-        {zoomed && (
+        {/* 横屏切换（竖屏常态右上角；CSS 旋转实现，零系统提示） */}
+        {!rotated && (
+          <button
+            onClick={onToggleRotate}
+            className="pop-in absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full"
+            style={{ background: 'color-mix(in srgb, var(--bg) 78%, transparent)', backdropFilter: 'blur(12px)', color: 'var(--ink-soft)' }}
+            aria-label={t('liveRotate')}
+          >
+            <RectangleHorizontal size={14} />
+          </button>
+        )}
+
+        {/* 缩放复位（仅缩放后浮现；让位横屏钮下移） */}
+        {zoomed && !rotated && (
           <button
             onClick={resetZoom}
-            className="pop-in absolute right-3 top-3 z-10 flex h-8 w-8 items-center justify-center rounded-full"
+            className="pop-in absolute right-3 top-[52px] z-10 flex h-8 w-8 items-center justify-center rounded-full"
             style={{ background: 'color-mix(in srgb, var(--bg) 78%, transparent)', backdropFilter: 'blur(12px)', color: 'var(--ink-soft)' }}
             aria-label={t('liveTouchOff')}
           >
@@ -771,8 +882,8 @@ export function LiveScreenOverlay({
           </div>
         )}
 
-        {/* 执行动态滚动区：画面直播时浮于底部，同步 AI 正在进行什么 */}
-        {phase === 'live' && hasFrame && !paused && <LiveTicker messages={messages} stream={stream} />}
+        {/* 执行动态滚动区：画面直播时浮于底部，同步 AI 正在进行什么（手动横屏隐藏） */}
+        {phase === 'live' && hasFrame && !paused && !rotated && <LiveTicker messages={messages} stream={stream} />}
       </div>
 
       {/* 审批快捷条（观测不挡审批：队首卡紧凑呈现，选项即点即答） */}
