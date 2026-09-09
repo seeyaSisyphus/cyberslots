@@ -1371,8 +1371,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
       let r = await loadTailWindow(sessionId, lowLatency ? FULL_LOAD_PAGE : FIRST_PAINT_TAIL);
       if (gen !== sessionGenRef.current) return;
-      let items = r.items;
-      let totalNow = r.total;
+      let items = Array.isArray(r?.items) ? r.items : [];
+      let totalNow = typeof r?.total === 'number' ? r.total : items.length;
 
       if (lowLatency && items.length < totalNow) {
         // 总条数超过一页：按 500 条继续向前取，所有分页到齐后才提交首屏，
@@ -1483,7 +1483,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             !userInterruptRef.current &&
             !upwardGestureRef.current &&
             isNearBottom(el);
-          return mergeTailWindow(cur, r.total, r.items);
+          return mergeTailWindow(cur, r.total ?? 0, Array.isArray(r.items) ? r.items : []);
         });
         if (gen !== sessionGenRef.current) return false;
       setTailLoaded(true);
@@ -2934,7 +2934,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (sttActiveRef.current) {
       text = finishVoiceInput(explicitText !== undefined ? explicitText : input).trim();
     }
-    if ((!text && images.length === 0) || !session || sending || enqueuing) return;
+    if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0) || !session || sending || enqueuing) return;
     if (images.some((im) => !im.dataBase64)) {
       showToast('图片处理中，请稍候');
       return;
@@ -4024,6 +4024,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
                 e.preventDefault();
+                if (!tailLoaded) return;
                 void send();
               }
             }}
@@ -4146,9 +4147,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               (input.trim() || sttActive || images.length > 0) ? (
                 <button
                   onClick={() => void send()}
+                  disabled={!tailLoaded}
                   aria-label={queueBusy ? '排队' : '发送'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
-                  style={{ background: 'var(--accent)' }}
+                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
+                  style={{ background: 'var(--accent)', opacity: !tailLoaded ? 0.3 : 1 }}
                 >
                   <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
                 </button>
@@ -4179,12 +4181,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!input.trim() && !sttActive && images.length === 0}
+                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0)}
                 aria-label={goalMode ? t('goalMode') : '发送'}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 style={{
                   background: 'var(--accent)',
-                  opacity: (!input.trim() && !sttActive && images.length === 0) ? 0.3 : 1,
+                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0)) ? 0.3 : 1,
                 }}
               >
                 {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
@@ -4815,8 +4817,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         value={input}
         onChange={setInput}
         sending={sending}
+        tailLoaded={tailLoaded}
         onClose={() => setShowExpandedInput(false)}
         onSend={() => {
+          if (!tailLoaded) return;
           setShowExpandedInput(false);
           void send();
         }}
@@ -4840,7 +4844,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            style={{ ...enginePopupStyle(), border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)', background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
             className={`rounded-[20px] p-4 shadow-2xl ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -4857,7 +4860,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition active:scale-[0.98]"
                   style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
                 >
-                  <span className="shrink-0" style={{ color: 'var(--ink)' }}>
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                     <EngineIcon engine={e.id} size={14} />
                   </span>
                   <span className="min-w-0 flex-1">{e.label}</span>
@@ -5022,6 +5025,7 @@ function ExpandedInputSheet({
   onChange,
   sending,
   onClose,
+  tailLoaded = true,
   onSend,
   hasImages,
   onPasteImages,
@@ -5041,6 +5045,7 @@ function ExpandedInputSheet({
   onChange: (value: string) => void;
   sending: boolean;
   onClose: () => void;
+  tailLoaded?: boolean;
   onSend: () => void;
   hasImages: boolean;
   onPasteImages?: (files: File[]) => void;
@@ -5056,7 +5061,7 @@ function ExpandedInputSheet({
   onPickImages?: () => void;
 }): JSX.Element {
   const t = useT();
-  const canSend = Boolean(value.trim() || sttActive || hasImages);
+  const canSend = Boolean(tailLoaded && (value.trim() || sttActive || hasImages));
   return (
     <Sheet open={open} onClose={onClose} dock fullHeight dismissable={false} cardClassName="h-[100dvh] flex flex-col">
       <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3.5">

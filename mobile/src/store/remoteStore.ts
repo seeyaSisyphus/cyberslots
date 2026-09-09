@@ -1307,15 +1307,18 @@ export async function loadTail(sessionId: string): Promise<{ total: number; item
  *  limit 会被服务端 clamp 到 1..500。 */
 export async function loadTailWindow(sessionId: string, limit: number): Promise<{ total: number; items: RemoteMessage[] }> {
   try {
-    return await client.call<{ total: number; items: RemoteMessage[] }>(
+    const res = await client.call<{ total: number; items: RemoteMessage[] }>(
       'session.getMessagesTail',
       { sessionId, limit: Math.max(1, Math.min(500, Math.floor(limit))) },
       30_000,
     );
+    const items = Array.isArray(res?.items) ? res.items : [];
+    const total = typeof res?.total === 'number' ? res.total : items.length;
+    return { total, items };
   } catch (err) {
     if (!(err instanceof RpcError) || err.code !== -32601) throw err;
     const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);
-    const total = head.total;
+    const total = head?.total ?? 0;
     if (total <= 0) return { total: 0, items: [] };
     const count = Math.min(Math.max(1, Math.min(500, Math.floor(limit))), total);
     const tail = await client.call<{ total: number; items: RemoteMessage[] }>(
@@ -1323,8 +1326,10 @@ export async function loadTailWindow(sessionId: string, limit: number): Promise<
       { sessionId, offset: total - count, limit: count },
       30_000,
     );
-    if (tail.total <= 0) return { total: 0, items: [] };
-    if (tail.total === total) return { total, items: tail.items };
+    const tailItems = Array.isArray(tail?.items) ? tail.items : [];
+    const tailTotal = typeof tail?.total === 'number' ? tail.total : tailItems.length;
+    if (tailTotal <= 0) return { total: 0, items: [] };
+    if (tailTotal === total) return { total, items: tailItems };
     // 两次 getMessages 之间会话又落了新消息：按 tail.total 重取一次真正尾部。
     const count2 = Math.min(Math.max(1, Math.min(500, Math.floor(limit))), tail.total);
     const tail2 = await client.call<{ total: number; items: RemoteMessage[] }>(
@@ -1332,7 +1337,9 @@ export async function loadTailWindow(sessionId: string, limit: number): Promise<
       { sessionId, offset: tail.total - count2, limit: count2 },
       30_000,
     );
-    return { total: tail2.total, items: tail2.items };
+    const tail2Items = Array.isArray(tail2?.items) ? tail2.items : [];
+    const tail2Total = typeof tail2?.total === 'number' ? tail2.total : tail2Items.length;
+    return { total: tail2Total, items: tail2Items };
   }
 }
 
