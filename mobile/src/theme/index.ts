@@ -30,34 +30,20 @@ interface ThemeState {
 const initialTheme = getInitialTheme();
 const initialEffective = initialTheme === 'system' ? getSystemTheme() : (initialTheme as EffectiveTheme);
 
-/** 安装时烘焙的状态栏底色。当前 Chrome WebAPK 处于 edge-to-edge 过渡态：状态栏背景
- *  锁死为 manifest theme_color（已烘白），仅图标对比度跟随运行时 meta——已安装 PWA 下
- *  meta 恒写烘焙色，保住深色图标在白条上可读；浏览器标签页染色链路正常，保持动态。
- *  TODO: Chrome WebAppShortEdgesCutoutMode 全量（约 M154+，状态栏透明 + 页面延伸至
- *  状态栏后面）后移除此锁定恢复全量动态，并同步补 safe-area-inset-top 顶部留白。 */
-const BAKED_STATUS_BAR_COLOR = '#ffffff';
-
-function isInstalledPwa(): boolean {
-  return typeof window !== 'undefined'
-    && typeof window.matchMedia === 'function'
-    && window.matchMedia('(display-mode: standalone)').matches;
-}
-
 /** 更新全部 theme-color meta（Android Chromium PWA 状态栏 / 浏览器 UI 取色）。
  *  冷启动默认值 = --bg（首页/会话页顶部底色）；设置/配对页顶部是 --bg-canvas，
  *  由 App 按路由再调本函数对齐，否则状态栏与页顶交界处会出现一条分隔线。 */
 export function setStatusBarThemeColor(color: string): void {
   if (typeof document === 'undefined') return;
-  const effective = isInstalledPwa() ? BAKED_STATUS_BAR_COLOR : color;
   const metaList = document.querySelectorAll('meta[name="theme-color"]');
   if (metaList.length === 0) {
     const meta = document.createElement('meta');
     meta.setAttribute('name', 'theme-color');
-    meta.setAttribute('content', effective);
+    meta.setAttribute('content', color);
     document.head.appendChild(meta);
   } else {
     metaList.forEach((meta) => {
-      meta.setAttribute('content', effective);
+      meta.setAttribute('content', color);
     });
   }
 }

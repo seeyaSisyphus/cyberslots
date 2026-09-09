@@ -61,7 +61,7 @@ describe('theme/index status bar and DOM theme', () => {
     expect(appleMeta?.getAttribute('content')).toBe('black-translucent');
   });
 
-  it('已安装 PWA（standalone）下 meta 恒写烘焙白，保住状态栏深色图标可读', () => {
+  it('已安装 PWA（standalone）下也应忠实响应传入的深色/浅色主题色，不被白条锁死', () => {
     const meta = document.createElement('meta');
     meta.setAttribute('name', 'theme-color');
     document.head.appendChild(meta);
@@ -77,8 +77,11 @@ describe('theme/index status bar and DOM theme', () => {
       dispatchEvent: () => false,
     })) as unknown as typeof window.matchMedia;
     try {
-      // 即使深色主题传入深色，standalone 下也必须锁定为烘焙白
+      // 深色主题传入深色，standalone 下忠实设置为深色
       setStatusBarThemeColor('#1b1814');
+      expect(meta.getAttribute('content')).toBe('#1b1814');
+      // 浅色主题传入浅色，standalone 下忠实设置为浅色
+      setStatusBarThemeColor('#ffffff');
       expect(meta.getAttribute('content')).toBe('#ffffff');
     } finally {
       window.matchMedia = original;
