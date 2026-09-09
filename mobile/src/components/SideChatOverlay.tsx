@@ -683,7 +683,7 @@ export default function SideChatOverlay({
     if (sttActiveRef.current) {
       text = finishVoiceInput().trim();
     }
-    if ((!text && images.length === 0) || busy) return;
+    if (!tailLoaded || (!text && images.length === 0) || busy) return;
     if (images.some((im) => !im.dataBase64)) {
       toast(isZh ? '图片处理中，请稍候' : 'Processing images…');
       return;
@@ -1146,6 +1146,7 @@ export default function SideChatOverlay({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
                 e.preventDefault();
+                if (!tailLoaded) return;
                 void send();
               }
             }}
@@ -1216,12 +1217,12 @@ export default function SideChatOverlay({
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!input.trim() && !sttActive && images.length === 0}
+                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0)}
                 aria-label={t('send')}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90"
+                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 style={{
                   background: 'var(--accent)',
-                  opacity: (!input.trim() && !sttActive && images.length === 0) ? 0.3 : 1,
+                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0)) ? 0.3 : 1,
                 }}
               >
                 <Ic name="send" size={15} />
