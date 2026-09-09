@@ -36,6 +36,10 @@ export class PetBubbleWindow {
   private onBubblePick?: (event: PetBubbleClickEvent) => void;
   private isHovered = false;
   private isHoverStatus = false;
+  private lastPetBounds?: { x: number; y: number; width: number; height: number };
+  private isExpanded = false;
+  private isHiding = false;
+  private bubbleHideTimer: NodeJS.Timeout | undefined;
   constructor(
     private readonly settings: SettingsStore,
     onPick?: (event: PetBubbleClickEvent) => void,
@@ -69,6 +73,18 @@ export class PetBubbleWindow {
         this.startDismissTimer(this.isHoverStatus ? 350 : 1800);
       }
     });
+
+    ipcMain.on(IPC.petBubbleToggleExpand, (e, expanded: boolean, taskCount: number) => {
+      if (e.sender !== this.win?.webContents) return;
+      this.handleToggleExpand(!!expanded, taskCount);
+    });
+
+    ipcMain.on(IPC.petBubblePickTask, (e, sessionId: string) => {
+      if (e.sender !== this.win?.webContents) return;
+      log.info(SCOPE, 'task picked in bubble', { sessionId });
+      this.hideBubble();
+      this.onBubblePick?.({ sessionId });
+    });
   }
 
   showBubble(
@@ -78,6 +94,12 @@ export class PetBubbleWindow {
   ): void {
     if (this.settings.get().pet === 'off') return;
 
+    if (this.bubbleHideTimer) {
+      clearTimeout(this.bubbleHideTimer);
+      this.bubbleHideTimer = undefined;
+    }
+    this.isHiding = false;
+
     // 如果当前正展示非 hover 触发的真实通知（任务完成/审批），且本次仅为 hover 探测，不覆盖通知
     if (isHoverStatus && this.currentPayload && !this.isHoverStatus && this.win?.isVisible()) {
       this.clearDismissTimer();
@@ -86,6 +108,8 @@ export class PetBubbleWindow {
 
     this.currentPayload = payload;
     this.isHoverStatus = isHoverStatus;
+    this.lastPetBounds = petBounds;
+    this.isExpanded = false;
     this.clearDismissTimer();
 
     if (!this.win || this.win.isDestroyed()) {
@@ -93,18 +117,14 @@ export class PetBubbleWindow {
     }
     if (!this.win) return;
 
-    const { x, y, arrow } = this.calculatePosition(petBounds);
-    this.win.setPosition(x, y);
+    const { x, y, arrow, arrowOffset } = this.calculatePosition(petBounds, BUBBLE_H);
+    this.win.setBounds({ x, y, width: BUBBLE_W, height: BUBBLE_H });
 
     this.win.webContents.send(IPC.petBubbleShow, {
       ...payload,
       arrow,
+      arrowOffset,
     });
-
-    if (!this.win.isVisible()) {
-      this.win.showInactive();
-    }
-
     // 仅非 hover 气泡自动计时淡出；hover 气泡随鼠标离开萌宠和气泡触发淡出
     if (!isHoverStatus) {
       const duration = payload.duration ?? (payload.kind === 'awaiting' ? 14000 : DEFAULT_DURATION_MS);
@@ -123,27 +143,66 @@ export class PetBubbleWindow {
   isNotificationActive(): boolean {
     return !!(this.currentPayload && !this.isHoverStatus && this.win && !this.win.isDestroyed() && this.win.isVisible());
   }
+  isHoverActive(): boolean {
+    return !!(this.currentPayload && this.isHoverStatus && this.win && !this.win.isDestroyed() && this.win.isVisible());
+  }
   updatePosition(petBounds: { x: number; y: number; width: number; height: number }): void {
     if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
-    const { x, y, arrow } = this.calculatePosition(petBounds);
+    this.lastPetBounds = petBounds;
+    const currentH = this.isExpanded ? this.win.getBounds().height : BUBBLE_H;
+    const { x, y, arrow, arrowOffset } = this.calculatePosition(petBounds, currentH);
     this.win.setPosition(x, y);
-    this.win.webContents.send('pet:bubble-arrow', arrow);
+    this.win.webContents.send('pet:bubble-arrow', { arrow, arrowOffset });
   }
 
-  hideBubble(): void {
+  /** 实时更新气泡正文（运行中流式动态同步，零重载闪烁）。 */
+  updateBodyText(body: string, sessionId?: string): void {
+    if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
+    if (this.currentPayload && (!sessionId || this.currentPayload.sessionId === sessionId)) {
+      this.currentPayload.body = body;
+      this.win.webContents.send('pet:bubble-update-body', body);
+    }
+  }
+
+  getCurrentSessionId(): string | undefined {
+    return this.currentPayload?.sessionId;
+  }
+  hideBubble(immediate = false): void {
     this.clearDismissTimer();
     this.currentPayload = undefined;
     this.isHoverStatus = false;
     this.isHovered = false;
-    if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
-      this.win.hide();
-      log.info(SCOPE, 'bubble hidden');
-    }
-  }
+    this.isExpanded = false;
 
+    if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
+
+    if (immediate) {
+      if (this.bubbleHideTimer) {
+        clearTimeout(this.bubbleHideTimer);
+        this.bubbleHideTimer = undefined;
+      }
+      this.isHiding = false;
+      this.win.hide();
+      log.info(SCOPE, 'bubble hidden immediately');
+      return;
+    }
+
+    if (this.isHiding) return;
+    this.isHiding = true;
+    this.win.webContents.send('pet:bubble-closing');
+
+    this.bubbleHideTimer = setTimeout(() => {
+      this.bubbleHideTimer = undefined;
+      this.isHiding = false;
+      if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+        this.win.hide();
+        log.info(SCOPE, 'bubble hidden with leaving animation');
+      }
+    }, 160);
+  }
   applyMode(mode: PetMode): void {
     if (mode === 'off') {
-      this.hideBubble();
+      this.hideBubble(true);
     } else if (this.win && !this.win.isDestroyed()) {
       this.win.setAlwaysOnTop(mode === 'overlay');
     }
@@ -155,19 +214,20 @@ export class PetBubbleWindow {
 
   destroy(): void {
     this.clearDismissTimer();
+    if (this.bubbleHideTimer) {
+      clearTimeout(this.bubbleHideTimer);
+      this.bubbleHideTimer = undefined;
+    }
+    this.isHiding = false;
     if (this.win && !this.win.isDestroyed()) {
       this.win.destroy();
     }
     this.win = undefined;
   }
-
-  // ------------------------------------------------------------ 内部计算
-  private calculatePosition(petBounds: {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-  }): { x: number; y: number; arrow: 'down' | 'up' } {
+  calculatePosition(
+    petBounds: { x: number; y: number; width: number; height: number },
+    customH = BUBBLE_H,
+  ): { x: number; y: number; arrow: 'down' | 'up'; arrowOffset: number } {
     const disp = screen.getDisplayNearestPoint({ x: petBounds.x, y: petBounds.y });
     const a = disp.workArea;
 
@@ -176,8 +236,14 @@ export class PetBubbleWindow {
     // 约束进屏幕可见工作区
     x = Math.max(a.x + 8, Math.min(x, a.x + a.width - BUBBLE_W - 8));
 
+    // 计算萌宠中轴相对气泡窗口左侧的真实相对 X 偏移量
+    const petCenterX = petBounds.x + petBounds.width / 2;
+    const rawOffset = petCenterX - x;
+    // 气泡卡片左右内边距 12px、圆角 14px、箭头半宽 7px，约束在安全范围内平滑吸附底边
+    const arrowOffset = Math.round(Math.max(33, Math.min(rawOffset, BUBBLE_W - 33)));
+
     // 默认在萌宠上方（气泡小尖角朝下指向萌宠）
-    let y = petBounds.y - BUBBLE_H - BUBBLE_GAP;
+    let y = petBounds.y - customH - BUBBLE_GAP;
     let arrow: 'down' | 'up' = 'down';
 
     // 若上方超出工作区顶边界，则自适应翻转到萌宠下方（小尖角朝上）
@@ -186,7 +252,20 @@ export class PetBubbleWindow {
       arrow = 'up';
     }
 
-    return { x, y, arrow };
+    return { x, y, arrow, arrowOffset };
+  }
+
+  private handleToggleExpand(expanded: boolean, taskCount: number): void {
+    this.isExpanded = expanded;
+    if (!this.win || this.win.isDestroyed() || !this.lastPetBounds) return;
+
+    // 展开高度：头部 30px + 每行 44px + 容器 padding 与箭头 24px；封顶展示 4 项，超出内滚
+    const visibleCount = Math.max(1, Math.min(taskCount || 2, 4));
+    const targetH = expanded ? 30 + visibleCount * 44 + 24 : BUBBLE_H;
+
+    const { x, y, arrow, arrowOffset } = this.calculatePosition(this.lastPetBounds, targetH);
+    this.win.setBounds({ x, y, width: BUBBLE_W, height: targetH });
+    this.win.webContents.send('pet:bubble-arrow', { arrow, arrowOffset });
   }
 
   private startDismissTimer(ms: number): void {

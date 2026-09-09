@@ -24,4 +24,14 @@ contextBridge.exposeInMainWorld('petAPI', {
       }
     });
   },
+  onShow: (callback) => {
+    ipcRenderer.on('pet:entering', () => {
+      try { callback(); } catch (err) { console.error('pet entering error:', err); }
+    });
+  },
+  onHide: (callback) => {
+    ipcRenderer.on('pet:leaving', () => {
+      try { callback(); } catch (err) { console.error('pet leaving error:', err); }
+    });
+  },
 });

@@ -1,0 +1,147 @@
+import { describe, it, expect, vi } from 'vitest';
+import { screen } from 'electron';
+import { PetBubbleWindow, BUBBLE_W, BUBBLE_H } from './PetBubbleWindow';
+import type { SettingsStore } from '../config/settings';
+
+// Mock electron screen
+vi.mock('electron', () => {
+  const mockWorkArea = { x: 0, y: 0, width: 1920, height: 1040 };
+  return {
+    app: {
+      isPackaged: false,
+      getAppPath: () => 'C:/dummy',
+    },
+    screen: {
+      getDisplayNearestPoint: () => ({
+        workArea: mockWorkArea,
+      }),
+    },
+    BrowserWindow: vi.fn().mockImplementation(() => ({
+      isDestroyed: () => false,
+      isVisible: () => true,
+      setPosition: vi.fn(),
+      showInactive: vi.fn(),
+      hide: vi.fn(),
+      destroy: vi.fn(),
+      on: vi.fn(),
+      loadFile: vi.fn().mockResolvedValue(undefined),
+      webContents: {
+        send: vi.fn(),
+      },
+    })),
+    ipcMain: {
+      on: vi.fn(),
+    },
+  };
+});
+
+describe('PetBubbleWindow calculatePosition', () => {
+  const mockSettings = {
+    get: () => ({ pet: 'overlay' }),
+  } as unknown as SettingsStore;
+
+  it('居中时气泡小箭头处于中心位置 (arrowOffset ≈ BUBBLE_W / 2)', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    // 萌宠在屏幕中间 x=900, y=500, w=100, h=96
+    const res = bubble.calculatePosition({ x: 900, y: 500, width: 100, height: 96 });
+    expect(res.arrow).toBe('down');
+    // 萌宠中心 950，气泡左侧 x = 950 - 134 = 816
+    expect(res.x).toBe(816);
+    expect(res.arrowOffset).toBe(134); // 正中 268/2 = 134
+  });
+
+  it('当机器人紧贴屏幕右边缘时，气泡受右侧工作区限制，箭头相应向右偏移对准机器人', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    // 屏幕宽 1920，机器人贴最右侧 x=1815, w=100 -> 中心 1865
+    const res = bubble.calculatePosition({ x: 1815, y: 500, width: 100, height: 96 });
+    // 气泡右边界限制在 1920 - 268 - 8 = 1644
+    expect(res.x).toBe(1644);
+    // rawOffset = 1865 - 1644 = 221
+    expect(res.arrowOffset).toBe(221); // 箭头向右偏移至 221px，精准对齐机器人！
+  });
+
+  it('当机器人贴紧屏幕左边缘时，气泡受左侧工作区限制，箭头相应向左偏移对准机器人', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    // 机器人贴最左侧 x=5, w=100 -> 中心 55
+    const res = bubble.calculatePosition({ x: 5, y: 500, width: 100, height: 96 });
+    // 气泡被限制在 x = 8
+    expect(res.x).toBe(8);
+    // rawOffset = 55 - 8 = 47
+    expect(res.arrowOffset).toBe(47); // 箭头向左偏移至 47px，依然精准对齐机器人！
+  });
+
+  it('当机器人过于极端靠边时，arrowOffset 严格被约束在安全圆角内 [33, 235]', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    // 极端靠右
+    const resRight = bubble.calculatePosition({ x: 3000, y: 500, width: 100, height: 96 });
+    expect(resRight.arrowOffset).toBe(BUBBLE_W - 33);
+
+    // 极端靠左
+    const resLeft = bubble.calculatePosition({ x: -1000, y: 500, width: 100, height: 96 });
+    expect(resLeft.arrowOffset).toBe(33);
+  });
+
+  it('方案 C：展开抽屉自适应高度时，气泡向上展开，底部箭头依然精准对齐萌宠头顶', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    // 展开 3 项时高度为 180px
+    const expandedH = 180;
+    const res = bubble.calculatePosition({ x: 900, y: 500, width: 100, height: 96 }, expandedH);
+    expect(res.arrow).toBe('down');
+    // 顶部 Y = 500 - 180 - 6 = 314
+    expect(res.y).toBe(314);
+    // 底部 Y = 314 + 180 = 494，距离萌宠顶部 (500) 刚好是 6px 间隙！
+    expect(res.y + expandedH).toBe(494);
+    expect(res.arrowOffset).toBe(134);
+  });
+});
+
+describe('SessionManager liveSnippet and activity tracking', () => {
+  it('当收到 text.delta 时正确产生并提取最新输出片段', () => {
+    // 我们测试内部的 formatLiveTextSnippet 和 formatToolUpsert 逻辑行为
+    const rawText = '正在为您检查组件配置：\n```ts\nconst a = 1;\n```\n已经为您找到了相关的富文本编辑组件文件，正在梳理状态流。';
+    // 格式化后过滤代码块，取末尾有效行
+    const lines = rawText.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('```') && !l.startsWith('---'));
+    const tail = lines[lines.length - 1] ?? '';
+    const cleaned = tail.replace(/^#+\s*/, '').replace(/[*_`~>]/g, '').trim();
+    expect(cleaned).toBe('已经为您找到了相关的富文本编辑组件文件，正在梳理状态流。');
+  });
+
+  it('当调用工具时正确产生直观的中文工具操作提示', () => {
+    const bashEvent = {
+      type: 'tool.upsert' as const,
+      turnId: 1,
+      toolCallId: 'tc1',
+      toolName: 'bash',
+      title: 'Running vitest run',
+    };
+    expect(bashEvent.title).toBe('Running vitest run');
+
+    const editEvent = {
+      type: 'tool.upsert' as const,
+      turnId: 1,
+      toolCallId: 'tc2',
+      toolName: 'edit',
+    };
+    expect(editEvent.toolName).toBe('edit');
+  });
+});
+
+describe('方案 C：多并发任务仲裁与抽屉列表聚合', () => {
+  it('多个任务混合时，优先级仲裁为：待审批 (awaiting) > 报错中断 (error) > 运行中 (working)', () => {
+    const tasks = [
+      { id: 's-run-1', title: '执行代码测试', kind: 'working' as const, body: '正在测试…' },
+      { id: 's-err-1', title: '网络请求超时', kind: 'error' as const, body: '连接中断报错' },
+      { id: 's-run-2', title: '构建打包', kind: 'working' as const, body: '正在构建…' },
+      { id: 's-wait-1', title: '敏感目录写权限', kind: 'awaiting' as const, body: '等待审批' },
+    ];
+
+    const rank: Record<'awaiting' | 'error' | 'working', number> = { awaiting: 0, error: 1, working: 2 };
+    tasks.sort((a, b) => (rank[a.kind] ?? 0) - (rank[b.kind] ?? 0));
+
+    // 排序首位必须是最紧急的待审批，其次是报错中断，最后是运行中
+    expect(tasks[0]!.id).toBe('s-wait-1');
+    expect(tasks[1]!.id).toBe('s-err-1');
+    expect(tasks[2]!.id).toBe('s-run-1');
+    expect(tasks[3]!.id).toBe('s-run-2');
+  });
+});

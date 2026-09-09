@@ -351,6 +351,8 @@ export const IPC = {
       /** 桌面萌宠气泡点击/关闭（bubble-preload.cjs send，主进程恢复主窗并定位会话）。 */
       petBubbleClick: 'pet:bubble-click',
       petBubbleDismiss: 'pet:bubble-dismiss',
+      petBubbleToggleExpand: 'pet:bubble-toggle-expand',
+      petBubblePickTask: 'pet:bubble-pick-task',
       /** 桌面萌宠状态与气泡下发。 */
       petMood: 'pet:mood',
       petBubbleShow: 'pet:bubble-show',

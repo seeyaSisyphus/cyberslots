@@ -6,6 +6,8 @@ contextBridge.exposeInMainWorld('bubbleAPI', {
   click: () => ipcRenderer.send('pet:bubble-click'),
   dismiss: () => ipcRenderer.send('pet:bubble-dismiss'),
   hover: (hovering) => ipcRenderer.send('pet:bubble-hover', !!hovering),
+  toggleExpand: (expanded, taskCount) => ipcRenderer.send('pet:bubble-toggle-expand', !!expanded, taskCount),
+  pickTask: (sessionId) => ipcRenderer.send('pet:bubble-pick-task', sessionId),
   onShow: (callback) => {
     ipcRenderer.on('pet:bubble-show', (_event, payload) => {
       try {
@@ -21,6 +23,24 @@ contextBridge.exposeInMainWorld('bubbleAPI', {
         callback(arrow);
       } catch (err) {
         console.error('bubble arrow callback error:', err);
+      }
+    });
+  },
+  onUpdateBody: (callback) => {
+    ipcRenderer.on('pet:bubble-update-body', (_event, body) => {
+      try {
+        callback(body);
+      } catch (err) {
+        console.error('bubble update body error:', err);
+      }
+    });
+  },
+  onClosing: (callback) => {
+    ipcRenderer.on('pet:bubble-closing', () => {
+      try {
+        callback();
+      } catch (err) {
+        console.error('bubble closing error:', err);
       }
     });
   },

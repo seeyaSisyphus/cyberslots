@@ -767,6 +767,14 @@ export type PetMood =
   | 'error'
   | 'dragging';
 
+/** 桌面萌宠多任务并发项（供抽屉展开列表点选）。 */
+export interface PetTaskItem {
+  id: string; // sessionId
+  title: string;
+  kind: 'working' | 'awaiting' | 'error';
+  body: string;
+}
+
 /** 桌面萌宠气泡提示载荷。 */
 export interface PetBubblePayload {
   id: string;
@@ -776,6 +784,8 @@ export interface PetBubblePayload {
   sessionId?: string;
   requestId?: string;
   duration?: number;
+  /** 多任务并发时的完整活跃任务列表（供展开抽屉展示）。 */
+  tasks?: PetTaskItem[];
 }
 
 /** 渲染层「浏览器」面板状态快照（browserGetState 返回 / browserEvent 全量推送）。 */
