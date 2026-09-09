@@ -27,7 +27,7 @@ function makeService(): RemoteService {
     // metaOf 只走 list()；可见性 = 非 archived/sidechat/raceId。
     sessions: { list: () => [{ id: 's1', archived: false, sidechat: false }] } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
-    cron: {} as RemoteServiceDeps['cron'],
+    cron: { onChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
   };
   const svc = new RemoteService(deps, () => undefined);
   // enabled() 依赖 safeStorage（测试环境无）——测试仅覆盖流缓冲管线，直接置真。
