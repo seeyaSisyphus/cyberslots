@@ -4,7 +4,7 @@
  * 1. commitsAhead 合计 > 0 → 中性态「隔离区有 N 个提交待合流」+ 右侧合并钮；
  * 2. 任一条目 mergeInProgress → 琥珀态「冲突解决中…」；
  * 3. 两者都不满足 / precheck 失败 / 非 worktree 会话 → 不渲染；
- * 4. 会话 busy → BrandSpinner + activity-text 流光「AI 正在处理…」；
+ * 4. 会话 busy → 图标换 BrandSpinner，文案恒为合流状态（不再用「AI 正在处理…」顶替）；
  * 5. 点击条（含右侧钮）→ openWorktreeMerge(sessionId)；
  * 6. 回合收尾（busy → idle）自动重拉 precheck。
  */
@@ -163,13 +163,12 @@ describe('WorktreeMergeBar', () => {
     expect(mockPrecheck).not.toHaveBeenCalled();
   });
 
-  it('会话 busy：BrandSpinner + 流光「AI 正在处理…」', async () => {
+  it('会话 busy：图标换 BrandSpinner，文案恒为合流状态（不用「AI 正在处理…」顶替）', async () => {
     useChatStore.setState({ sessions: [wtSession({ status: 'running' })] });
     mockPrecheck.mockResolvedValue(precheckOf([entry({ commitsAhead: 2 })]));
     const container = await mount();
-    const shimmer = container.querySelector('.activity-text');
-    expect(shimmer?.textContent).toBe('AI 正在处理…');
-    // busy 态下合并状态文案仍保留
+    expect(container.querySelector('.brand-spinner, svg')).not.toBeNull();
+    expect(container.textContent).not.toContain('AI 正在处理');
     expect(container.textContent).toContain('隔离区有 2 个提交待合流');
   });
 

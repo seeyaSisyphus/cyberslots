@@ -136,7 +136,7 @@ describe('SessionPage PlanWidget 集成', () => {
 
     // 验证关闭后待办行条从 TopRails 消失（关闭按钮不再存在）
     expect(host.querySelector('button[aria-label*="隐藏"]')).toBeNull();
-    expect(useRemoteStore.getState().planDismissed['s-todo-1']).toBe('completed:第一阶段\npending:第二阶段');
+    expect(useRemoteStore.getState().planDismissed['s-todo-1']).toBe('completed:第一阶段\npending:第二阶段@1');
 
     // 3. 模拟接收到新消息（条目内容更新：新增第三阶段）
     currentMessages = [
@@ -166,6 +166,31 @@ describe('SessionPage PlanWidget 集成', () => {
     const restoredCloseBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     expect(restoredCloseBtn).not.toBeNull();
     expect(restoredCloseBtn.parentElement?.textContent).toContain('2/3');
+
+    // 5. 再次关闭后，新回合起跑但引擎未重推 plan（仅新增用户消息）→ 行条随新一轮工作复活
+    await act(async () => {
+      restoredCloseBtn.click();
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(host.querySelector('button[aria-label*="隐藏"]')).toBeNull();
+    expect(useRemoteStore.getState().planDismissed['s-todo-1']).toBe(
+      'completed:第一阶段\ncompleted:第二阶段\npending:第三阶段@2',
+    );
+
+    currentMessages = [
+      ...currentMessages,
+      { kind: 'user', id: 'u2', turnId: 3, text: '继续下一步', createdAt: 400 },
+    ];
+    await act(async () => {
+      useRemoteStore.getState().invalidateMessages('s-todo-1');
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+
+    const revivedCloseBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
+    expect(revivedCloseBtn).not.toBeNull();
+    expect(revivedCloseBtn.parentElement?.textContent).toContain('2/3');
 
     await act(async () => root.unmount());
   });

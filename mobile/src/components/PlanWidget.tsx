@@ -1,9 +1,10 @@
 /**
  * PlanWidget — 手机端输入框上方「待办」行条（与桌面端 PlanWidget 同构）。
  * 默认收起仅展示进度（done/total），点击整行展开任务列表；右侧 X 按钮支持关闭。
- * 关闭后条目内容更新（增删改任务）时自动重新出现，逻辑与桌面完全一致。
+ * 关闭记录完整键 = 清单签名@关闭时回合号（snooze 语义，与桌面一致）：同回合
+ * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Check, ChevronRight, X } from 'lucide-react';
 
 import type { RemoteMessage } from '../rpc/protocol';
@@ -12,7 +13,7 @@ import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './TurnParts';
-import { planSignature, resolveVisiblePlan } from './planVisibility';
+import { latestTurnId, planDismissKey, planSignature, resolveVisiblePlan, type RemotePlanMsg } from './planVisibility';
 
 export interface PlanWidgetProps {
   sessionId: string;
@@ -39,6 +40,10 @@ export function PlanWidget({
   // 离场态派生自「正在关闭的签名」：点击 X 记录当前待办签名并播 rail-row-out；
   // 210ms 窗口内待办若真更新（签名变化）→ 离场态自动失效，行条带新内容原地弹出。
   const [dismissingSig, setDismissingSig] = useState<string | null>(null);
+  // 关闭键在动画末尾（210ms 后）才落库，届时需用最新数据计算 —— 闭包里的
+  // plan/messages 是点击瞬间的快照，这里持 ref 每渲染刷新锚点。
+  const latestRef = useRef<{ plan: RemotePlanMsg | null; messages: RemoteMessage[] }>({ plan: null, messages: [] });
+  latestRef.current = { plan, messages };
 
   const done = plan?.entries.filter((e) => e.status === 'completed').length ?? 0;
   const signature = plan ? planSignature(plan) : '';
@@ -84,12 +89,18 @@ export function PlanWidget({
             e.stopPropagation();
             haptics.impact('light');
             if (dismissing) return;
-            setDismissingSig(signature);
+            const clickedSig = signature;
+            setDismissingSig(clickedSig);
             setOpen(false);
             onDismiss?.();
+            // 落库完整关闭键（签名@回合号，动画末尾以最新数据计算，与
+            // resolveVisiblePlan 尾扫同源）：同回合内容不变保持隐藏，待办真更新
+            // 或新回合起跑自动复活；窗口期内待办真更新（签名变化）→ 取消落键。
             setTimeout(() => {
-              dismissPlan(sessionId, signature);
               setDismissingSig(null);
+              const { plan: latestPlan, messages: latestMessages } = latestRef.current;
+              if (!latestPlan || planSignature(latestPlan) !== clickedSig) return;
+              dismissPlan(sessionId, planDismissKey(latestPlan, latestTurnId(latestMessages)));
             }, 210);
           }}
           title={t('todoDismissHint')}

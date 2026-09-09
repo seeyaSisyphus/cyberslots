@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { planSignature, resolveVisiblePlan } from './planVisibility';
+import { planDismissKey, planSignature, resolveVisiblePlan } from './planVisibility';
 
 type PlanMsg = Extract<UnifiedMessage, { kind: 'plan' }>;
 
@@ -66,17 +66,31 @@ describe('resolveVisiblePlan', () => {
     expect(resolveVisiblePlan(msgs, false, undefined)).not.toBeNull();
   });
 
-  it('手动关闭：签名一致保持隐藏，待办出现任何变化（增删改条目/状态翻转）后恢复显示', () => {
+  it('手动关闭：关闭键 = 签名@关闭时回合号，同回合内容不变保持隐藏，待办任何变化后恢复显示', () => {
     const msgs = [userMsg(1), planMsg(1, todo2)];
-    const sig = planSignature(msgs[1] as PlanMsg);
-    expect(resolveVisiblePlan(msgs, true, sig)).toBeNull();
+    const key = planDismissKey(msgs[1] as PlanMsg, 1);
+    expect(key).toBe(`${planSignature(msgs[1] as PlanMsg)}@1`);
+    expect(resolveVisiblePlan(msgs, true, key)).toBeNull();
+    // 裸签名（历史遗留键）不匹配完整键 → 不隐藏，杜绝旧数据误伤
+    expect(resolveVisiblePlan(msgs, true, planSignature(msgs[1] as PlanMsg))).not.toBeNull();
     // 状态翻转（待办 → 进行中）也算更新 —— 签名变化，恢复显示。
     const flipped = [userMsg(1), planMsg(1, todo2.map((e) => ({ ...e, status: 'in_progress' as const })))];
-    expect(resolveVisiblePlan(flipped, true, sig)).not.toBeNull();
+    expect(resolveVisiblePlan(flipped, true, key)).not.toBeNull();
     // 内容真更新（增删改条目）→ 恢复显示。
     const updated = [userMsg(1), planMsg(1, [...todo2, { content: '任务三', status: 'pending' as const }])];
-    expect(resolveVisiblePlan(updated, true, sig)).not.toBeNull();
+    expect(resolveVisiblePlan(updated, true, key)).not.toBeNull();
     // 状态与内容均无变化（仅顺序相同的重发）→ 仍隐藏。
-    expect(resolveVisiblePlan(msgs, true, sig)).toBeNull();
+    expect(resolveVisiblePlan(msgs, true, key)).toBeNull();
+  });
+
+  it('手动关闭 snooze：新回合起跑（引擎不再推 plan 更新）→ 行条随新一轮工作复活', () => {
+    const msgs = [userMsg(1), planMsg(1, todo2)];
+    const key = planDismissKey(msgs[1] as PlanMsg, 1);
+    expect(resolveVisiblePlan(msgs, true, key)).toBeNull();
+    // 新回合用户消息到达，引擎未重推 plan（真实数据常见形态）→ 回合号前进 → 键变 → 复活
+    const nextTurn = [...msgs, userMsg(2)];
+    expect(resolveVisiblePlan(nextTurn, true, key)).not.toBeNull();
+    // 复活后未完成清单在新回合继续展示（不误伤）
+    expect(resolveVisiblePlan(nextTurn, false, key)).not.toBeNull();
   });
 });
