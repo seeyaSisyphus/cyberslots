@@ -59,7 +59,7 @@ export function buildStream(messages: RemoteMessage[]): StreamItem[] {
   for (const m of messages) {
     // 空计划不渲染；已定稿的空 text 段跳过（流式中的保留——正在往里写）；
     // 已作答的授权/提问不留痕；todo 工具行不渲染（内容已由 To-dos 卡呈现）。
-    if (m.kind === 'plan' && m.entries.length === 0) continue;
+    if (m.kind === 'plan' && (m.entries.length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !m.text.trim()) continue;
       // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
       if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text)) continue;
