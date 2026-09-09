@@ -7,11 +7,14 @@
 import { useState } from 'react';
 import { Check, ChevronRight, X } from 'lucide-react';
 
+import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { HeightMorph } from './HeightMorph';
-import { planSignature, resolveVisiblePlan } from './planVisibility';
+import { latestTurnId, planDismissKey, resolveVisiblePlan } from './planVisibility';
+
+const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
 export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
@@ -24,11 +27,12 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
     const meta = s.sessions.find((m) => m.id === sessionId);
     return meta?.status === 'running' || meta?.status === 'awaiting';
   });
+  // 关闭键的回合分量：与 resolveVisiblePlan 尾扫同一口径（最新真实回合号）。
+  const currentTurnId = useChatStore((s) => latestTurnId(s.ui[sessionId]?.messages ?? EMPTY_MESSAGES));
   const [open, setOpen] = useState(false);
 
   if (!plan) return null;
   const done = plan.entries.filter((e) => e.status === 'completed').length;
-  const signature = planSignature(plan);
 
   return (
     <div className="group border-b border-line bg-bg-panel">
@@ -46,7 +50,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
           </span>
         </button>
         <button
-          onClick={() => useChatStore.getState().dismissPlan(sessionId, signature)}
+          onClick={() => useChatStore.getState().dismissPlan(sessionId, planDismissKey(plan, currentTurnId))}
           title={t('todoDismissHint')}
           aria-label={t('todoDismissHint')}
           className="absolute right-1 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"

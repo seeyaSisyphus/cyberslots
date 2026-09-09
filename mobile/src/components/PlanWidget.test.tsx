@@ -5,8 +5,8 @@
  * 1. 无有效待办 / 全部完成且非运行态：整条不渲染（返回 null）；
  * 2. 有未完成待办：正常渲染待办标题与进度计数（done/total）；
  * 3. 点击整行按钮切换展开/折叠，展开时展示各项内容；
- * 4. 点击 X 按钮关闭待办条，调用 dismissPlan 并立即隐藏；
- * 5. 关闭后待办出现任何变化（增删改条目、状态翻转）都自动重新出现。
+ * 4. 点击 X 按钮关闭待办条，调用 dismissPlan 记录完整关闭键（签名@回合号）并隐藏；
+ * 5. 关闭后待办出现任何变化（增删改条目、状态翻转）或新回合起跑时都自动重新出现。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -134,7 +134,7 @@ describe('PlanWidget 移动端待办行条组件', () => {
 
     expect(host.textContent).toContain('待办');
 
-    // 找到关闭按钮（带 aria-label="隐藏这条待办（待办更新后自动恢复）"），验证 h-5 w-5 插槽规格
+    // 找到关闭按钮（带 aria-label="隐藏这条待办（待办更新或新回合后自动恢复）"），验证 h-5 w-5 插槽规格
     const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
     expect(closeBtn).not.toBeNull();
     expect(closeBtn.className).toContain('h-5');
@@ -152,9 +152,42 @@ describe('PlanWidget 移动端待办行条组件', () => {
     });
     expect(host.innerHTML).toBe('');
 
-    // store 中已记录该会话的待办关闭签名（内容 + 状态快照）
-    const dismissedSig = useRemoteStore.getState().planDismissed['s1'];
-    expect(dismissedSig).toBe('pending:优化性能');
+    // store 中已记录该会话的待办关闭键（签名@关闭时回合号，snooze 语义）
+    const dismissedKey = useRemoteStore.getState().planDismissed['s1'];
+    expect(dismissedKey).toBe('pending:优化性能@1');
+  });
+
+  it('关闭后新回合起跑（引擎未重推 plan）时行条随新一轮工作复活', () => {
+    const msgs: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一轮', createdAt: 100 },
+      {
+        kind: 'plan',
+        id: 'p1',
+        turnId: 1,
+        createdAt: 200,
+        entries: [{ status: 'pending', content: '任务A' }],
+      },
+    ];
+    renderWidget({ sessionId: 's1', messages: msgs, running: true });
+
+    const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
+    act(() => {
+      closeBtn.click();
+    });
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(host.innerHTML).toBe('');
+    expect(useRemoteStore.getState().planDismissed['s1']).toBe('pending:任务A@1');
+
+    // 新回合用户消息到达、清单未变（引擎不再推 plan 更新）→ 回合号前进 → 复活
+    const nextTurnMsgs: RemoteMessage[] = [
+      ...msgs,
+      { kind: 'user', id: 'u2', turnId: 2, text: '第二轮', createdAt: 300 },
+    ];
+    renderWidget({ sessionId: 's1', messages: nextTurnMsgs, running: true });
+    expect(host.textContent).toContain('待办');
+    expect(host.textContent).toContain('0/1');
   });
 
   it('关闭后状态翻转或内容更新时都自动重新出现', () => {
