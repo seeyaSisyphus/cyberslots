@@ -264,6 +264,12 @@ interface RemoteStore extends PersistedState {
   ) => void;
   /** 记本机已读：打开/离开会话页及查看中 updatedAt 跳变时调用。 */
   markLocallyRead: (sessionId: string, updatedAt: number) => void;
+  /** 会话 → 被手动关闭的待办签名（内容+状态快照）；待办出现任何变化后自动恢复显示。localStorage 持久。 */
+  planDismissed: Record<string, string | undefined>;
+  dismissPlan: (sessionId: string, signature: string) => void;
+  /** 会话 → 被手动关闭的变更行条签名（清单快照）；清单真更新后自动恢复显示。localStorage 持久。 */
+  changesDismissed: Record<string, string | undefined>;
+  dismissChanges: (sessionId: string, signature: string) => void;
 }
 
 let seq = 1;
@@ -297,6 +303,55 @@ function stripStaleActivity(
   return touched ? { dispatching: d, streamBySession: s } : {};
 }
 
+/** 手动关闭待办条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.planDismissed 同构）。 */
+const PLAN_DISMISS_KEY = 'cs.planDismissed';
+/** 手动关闭变更行条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.changesDismissed 同构）。 */
+const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
+
+/** 签名随 planVisibility.planSignature 直接读写：历史遗留的旧格式
+ *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
+ *  一次性行条重现，无需读时清洗。 */
+function readDismissedMap(key: string): Record<string, string | undefined> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, string | undefined> = {};
+    for (const [k, val] of Object.entries(parsed)) {
+      if (typeof val === 'string') out[k] = val;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function readPlanDismissed(): Record<string, string | undefined> {
+  return readDismissedMap(PLAN_DISMISS_KEY);
+}
+
+export function readChangesDismissed(): Record<string, string | undefined> {
+  return readDismissedMap(CHANGES_DISMISS_KEY);
+}
+
+function persistDismissedMap(key: string, val: Record<string, string | undefined>): void {
+  try {
+    const clean = Object.fromEntries(Object.entries(val).filter(([, v]) => typeof v === 'string'));
+    localStorage.setItem(key, JSON.stringify(clean));
+  } catch {
+    // ignore
+  }
+}
+
+export function persistPlanDismissed(val: Record<string, string | undefined>): void {
+  persistDismissedMap(PLAN_DISMISS_KEY, val);
+}
+
+export function persistChangesDismissed(val: Record<string, string | undefined>): void {
+  persistDismissedMap(CHANGES_DISMISS_KEY, val);
+}
+
 export const client = new RpcClient();
 
 export const useRemoteStore = create<RemoteStore>()(
@@ -321,6 +376,18 @@ export const useRemoteStore = create<RemoteStore>()(
       archivedSessions: [],
       digests: {},
       approvals: [],
+      planDismissed: readPlanDismissed(),
+      dismissPlan: (sessionId, signature) => {
+        const next = { ...get().planDismissed, [sessionId]: signature };
+        persistPlanDismissed(next);
+        set({ planDismissed: next });
+      },
+      changesDismissed: readChangesDismissed(),
+      dismissChanges: (sessionId, signature) => {
+        const next = { ...get().changesDismissed, [sessionId]: signature };
+        persistChangesDismissed(next);
+        set({ changesDismissed: next });
+      },
       notifications: [],
       crons: [],
       raceMessages: {},
@@ -966,11 +1033,15 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'session.toolActivity': {
             // browser/computer 工具 acting 投影（LivePill 数据源）：按源落位，
             // acting=false 边沿即复位（桌面 pushState 边沿推送，天然收口）。
+            // 合并而非替换：收口事件不带 summary（JSON 丢 undefined 键），保留最近
+            // 一次动作摘要供 Pill 驻留态展示。
             const a = p as unknown as RemoteToolActivity;
             const sid = String(a.sessionId ?? '');
             if (!sid || (a.kind !== 'browser' && a.kind !== 'computer')) break;
             const cur = get().toolActivity[sid] ?? {};
-            set({ toolActivity: { ...get().toolActivity, [sid]: { ...cur, [a.kind]: a } } });
+            const prev = cur[a.kind];
+            const merged = prev ? { ...prev, ...a } : a;
+            set({ toolActivity: { ...get().toolActivity, [sid]: { ...cur, [a.kind]: merged } } });
             break;
           }
           default:
