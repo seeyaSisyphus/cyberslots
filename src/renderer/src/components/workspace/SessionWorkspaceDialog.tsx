@@ -24,6 +24,11 @@ import { Tip } from '../Tip';
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
 const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
+/** 隔离会话的检出路径换回源仓库路径展示（userData\worktrees\…\cs-MMDD-xxxx 检出
+ *  目录名对用户无意义）；直通目录（非 git，未隔离）不在 entries 内，原样返回。 */
+const sourceOf = (meta: SessionMeta, root: string): string =>
+  meta.worktree?.entries.find((e) => normPath(e.path) === normPath(root))?.sourceRepo ?? root;
+
 type View = 'add' | 'manage';
 
 interface Props {
@@ -378,12 +383,13 @@ export default function SessionWorkspaceDialog({
               {roots.map((root) => {
                 const active = normPath(root) === normPath(meta.cwd);
                 const removable = roots.length > 1;
+                const src = sourceOf(meta, root);
                 return (
                   <div
                     key={root}
                     className={`group flex items-center gap-1 rounded-lg px-1.5 py-1 transition ${active ? 'bg-accent/10' : 'hover:bg-bg-hover'}`}
                   >
-                    <Tip content={`${root}${active ? ` · ${t('slotActive')}` : ''}`} side="top">
+                    <Tip content={`${src}${active ? ` · ${t('slotActive')}` : ''}`} side="top">
                       <button
                         disabled={busy}
                         onClick={() => switchActive(root)}
@@ -393,8 +399,8 @@ export default function SessionWorkspaceDialog({
                           {active && <span className="size-2 rounded-full bg-accent" />}
                         </span>
                         <Folder size={14} className={`shrink-0 ${active ? 'text-accent' : 'text-ink-soft'}`} />
-                        <span className="min-w-0 flex-1 truncate text-ui text-ink">{baseName(root)}</span>
-                        <span className="max-w-40 shrink-0 truncate font-mono text-[10px] text-ink-faint">{root}</span>
+                        <span className="min-w-0 flex-1 truncate text-ui text-ink">{baseName(src)}</span>
+                        <span className="max-w-40 shrink-0 truncate font-mono text-[10px] text-ink-faint">{src}</span>
                         {active ? (
                           <span className="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 text-[9.5px] font-medium text-accent">{t('slotActive')}</span>
                         ) : (
