@@ -305,6 +305,7 @@ const api: CyberSlotsApi = {
   webDebugClear: (sessionId) => ipcRenderer.invoke(IPC.webDebugClear, { sessionId }),
   webDebugDrawerToggle: (sessionId) => ipcRenderer.invoke(IPC.webDebugDrawerToggle, { sessionId }),
   webErrorReportSend: (sessionId) => ipcRenderer.invoke(IPC.webErrorReportSend, { sessionId }),
+  webFocusSession: (sessionId) => ipcRenderer.invoke(IPC.webFocusSession, { sessionId }),
   webFindInPage: (sessionId, text, findNext) => ipcRenderer.invoke(IPC.webFindInPage, { sessionId, text, findNext }),
   webStopFind: (sessionId) => ipcRenderer.invoke(IPC.webStopFind, { sessionId }),
   webLocalStorage: (sessionId) => ipcRenderer.invoke(IPC.webLocalStorage, { sessionId }),

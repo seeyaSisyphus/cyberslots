@@ -119,6 +119,7 @@ interface WebGroup {
    *  activateTab / tabClose / newTab 路径（挂载目标由本标志决定）。 */
   popped: boolean;
   popup: BrowserWindow | null;
+  sessionTitle?: string;
   /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
    *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
   popupGuests: Set<BrowserWindow>;
@@ -989,6 +990,14 @@ export class WebBrowserService {
     win.focus();
   }
 
+  /** 激活主窗并定位到指定会话（popup 顶部会话微胶囊点击）。 */
+  focusSession(sessionId: string): void {
+    this.focusMainWindow();
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.webContents.send(IPC.sessionActivate, sessionId);
+    }
+  }
+
   /** 主题联动（主窗 App 每次 themeSync 都会同步调用）：
    *  已弹出的 BrowserWindow 原生标题栏 overlay + 自绘 chrome 条一起切主题。 */
   syncTheme(mode: ResolvedMode): void {
@@ -1052,7 +1061,14 @@ export class WebBrowserService {
     g.popped = true;
     g.popup = popup;
     g.visible = false;
-    const query: Record<string, string> = { sessionId: g.sessionId, lang, theme: mode };
+    const sessionTitle = title?.trim() || '';
+    g.sessionTitle = sessionTitle;
+    const query: Record<string, string> = {
+      sessionId: g.sessionId,
+      lang,
+      theme: mode,
+      ...(sessionTitle ? { sessionTitle } : {}),
+    };
     if (process.env.ELECTRON_RENDERER_URL) {
       void popup.loadURL(`${process.env.ELECTRON_RENDERER_URL}/popup.html?${new URLSearchParams(query).toString()}`);
     } else {
@@ -2622,6 +2638,7 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webErrorReport, (_e, a: { sessionId: string }) => service.errorReport(a.sessionId));
   ipcMain.handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) => service.popToggle(a.sessionId, a.title));
   ipcMain.handle(IPC.webPopupPin, (_e, a: { sessionId: string }) => service.popupPin(a.sessionId));
+  ipcMain.handle(IPC.webFocusSession, (_e, a: { sessionId: string }) => service.focusSession(a.sessionId));
   ipcMain.handle(IPC.webTrustCert, (_e, a: { sessionId: string }) => service.trustCert(a.sessionId));
   ipcMain.handle(IPC.webClearData, (_e, a: { sessionId: string; keepCookies: boolean }) =>
     service.clearData(a.sessionId, a.keepCookies, cwdOf(a.sessionId) ?? ''));

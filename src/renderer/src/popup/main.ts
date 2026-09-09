@@ -7,10 +7,10 @@ import type { WebViewState } from '@shared/webBrowser';
 
 const query = new URLSearchParams(location.search);
 const sessionId = query.get('sessionId') ?? '';
+const sessionTitle = query.get('sessionTitle') ?? '';
 const lang = query.get('lang') === 'en' ? 'en' : 'zh';
 const themeQuery = query.get('theme');
 const theme = themeQuery === 'light' || themeQuery === 'white' ? themeQuery : 'dark';
-
 // 内置小字典（不进渲染层 i18n.ts）：chrome 页与主窗渲染层生命周期独立
 const I18N = {
   zh: {
@@ -36,6 +36,8 @@ const I18N = {
     tabLimit: '标签页已达上限（{n}）',
     tabFrozen: '已冻结（点击重新加载）',
     tabAgent: 'AI 页签',
+    sessionPrefix: '所属对话',
+    clickToFocusSession: '点击在主窗口中定位此对话',
   },
   en: {
     back: 'Back',
@@ -60,12 +62,18 @@ const I18N = {
     tabLimit: 'Tab limit reached ({n})',
     tabFrozen: 'Frozen (click to reload)',
     tabAgent: 'AI tab',
+    sessionPrefix: 'Chat Session',
+    clickToFocusSession: 'Click to locate this session in main window',
   },
 } as const;
 const t = I18N[lang];
 
 document.documentElement.dataset.theme = theme;
 document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -139,12 +147,29 @@ const TAB_SNOWFLAKE_SVG = '<svg class="icon" viewBox="0 0 24 24" fill="none" str
 const TAB_BOT_SVG = '<svg class="icon owner" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/></svg>';
 const TAB_CLOSE_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 const TAB_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>';
+const SESSION_ICON_SVG = '<svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>';
 
 /** 页签条渲染：全量重建（页签数受 tabLimit 约束，量级 ≤8，重建成本可忽略）。 */
 function applyTabs(s: WebViewState): void {
   const tabs = s.tabs ?? [];
   const limit = s.tabLimit || 8;
   const frag = document.createDocumentFragment();
+  if (sessionTitle) {
+    const pill = document.createElement('button');
+    pill.className = 'session-pill';
+    pill.type = 'button';
+    const shortTitle = sessionTitle.split(' · ')[0] || sessionTitle;
+    pill.title = `${t.sessionPrefix}: ${sessionTitle}\n${t.clickToFocusSession}`;
+    pill.innerHTML = `${SESSION_ICON_SVG}<span class="session-title">${escapeHtml(shortTitle)}</span>`;
+    pill.addEventListener('click', () => {
+      void window.cyberslots.webFocusSession(sessionId);
+    });
+    frag.appendChild(pill);
+    const div = document.createElement('div');
+    div.className = 'session-divider';
+    frag.appendChild(div);
+  }
+
   for (const tab of tabs) {
     const active = tab.id === s.activeTabId;
     const item = document.createElement('div');
