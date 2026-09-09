@@ -186,4 +186,33 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
 
     await act(async () => root.unmount());
   });
+
+  it('合流行条右侧「合并」文本与 ChevronRight 图标在 h-5 w-5 定宽插槽内对齐', async () => {
+    mergePrecheckResult = MERGEABLE_PRECHECK;
+    seed('sess-wt-5', { worktreeBranch: 'cs/0906-ab12' });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-wt-5" />);
+    });
+
+    const rail = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('隔离区有 2 个提交待合流')) ?? null;
+    expect(rail).not.toBeNull();
+    // 验证文本为「合并」，且右侧拥有 h-5 w-5 定宽插槽，内部渲染 ChevronRight svg
+    expect(rail!.textContent).toContain('合并');
+    const rightSlot = rail!.querySelector('.ml-auto span.h-5.w-5') as HTMLElement | null;
+    expect(rightSlot).not.toBeNull();
+    expect(rightSlot!.querySelector('svg')).not.toBeNull();
+
+    // 切换英文模式验证 Merge 文案与插槽结构依然同构
+    useI18nStore.setState({ locale: 'en' });
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-wt-5" />);
+    });
+    expect(rail!.textContent).toContain('Merge');
+    const rightSlotEn = rail!.querySelector('.ml-auto span.h-5.w-5') as HTMLElement | null;
+    expect(rightSlotEn).not.toBeNull();
+    expect(rightSlotEn!.querySelector('svg')).not.toBeNull();
+
+    await act(async () => root.unmount());
+  });
 });
