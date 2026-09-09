@@ -1489,10 +1489,11 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
 
 // ------------------------------------------------------------ filter menu
 
-function FilterMenu(): JSX.Element {
+export function FilterMenu(): JSX.Element {
   const t = useT();
   const filter = useChatStore((s) => s.filter);
   const [open, setOpen] = useState(false);
+  const btnRef = useRef<HTMLButtonElement>(null);
   useEscClose(open, () => setOpen(false));
   const { menuOpen, leaving } = useMenuAnimation(open);
   const dirty = JSON.stringify(filter) !== JSON.stringify(DEFAULT_FILTER);
@@ -1514,10 +1515,27 @@ function FilterMenu(): JSX.Element {
     if (next) void useChatStore.getState().refreshWorktreePending();
   };
 
+  /** 下拉浮层定位：portal 到 body 规避侧栏图层重叠与合成穿透；
+   *  右对齐 Filter 按钮（right 锚定），使菜单完全收纳在侧栏 256px 内部，不横跨主区域。 */
+  const dropStyle = (): React.CSSProperties => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    const vh = window.innerHeight;
+    const below = vh - r.bottom;
+    const up = below < 300 && r.top > below;
+    return {
+      position: 'fixed',
+      zIndex: 50,
+      ...(up ? { bottom: vh - r.top + 4 } : { top: r.bottom + 4 }),
+      right: Math.max(8, window.innerWidth - r.right),
+    };
+  };
+
   return (
     <div className="relative flex">
       <Tip content={t('filter')}>
         <button
+          ref={btnRef}
           onClick={() => {
             const opening = !open;
             setOpen(opening);
@@ -1529,36 +1547,41 @@ function FilterMenu(): JSX.Element {
           <Filter size={14} />
         </button>
       </Tip>
-      {menuOpen && (
-        <>
-          <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
-          <div className={`absolute left-0 top-7 z-20 w-52 rounded-xl border border-line bg-bg-input py-1.5 shadow-lg ${
-            leaving ? 'pop-out pointer-events-none' : 'pop-in'
-          }`}>
-            <MenuSection label={t('sortBy')} />
-            <MenuCheck label={t('sortUpdated')} checked={filter.sort === 'updated'} onClick={() => patch({ sort: 'updated' })} />
-            <MenuCheck label={t('sortCreated')} checked={filter.sort === 'created'} onClick={() => patch({ sort: 'created' })} />
-            <MenuSection label={t('filterStatus')} />
-            {statusItems.map((s) => (
-              <MenuCheck key={s.id} label={s.label} checked={filter.status === s.id} onClick={() => patch({ status: s.id })} />
-            ))}
-            <MenuSection label={t('filterUnread')} />
-            <MenuCheck label={t('unreadOnly')} checked={filter.unreadOnly} onClick={() => patch({ unreadOnly: !filter.unreadOnly })} />
-            <MenuSection label={t('filterMerge')} />
-            <MenuCheck label={t('pendingMergeOnly')} checked={filter.pendingMergeOnly} onClick={togglePendingMerge} />
-            <div className="mx-3 my-1 border-t border-line" />
-            <button
-              onClick={() => {
-                useChatStore.setState({ filter: DEFAULT_FILTER });
-                setOpen(false);
-              }}
-              className="block w-full px-3 py-1.5 text-left text-ui text-ink-soft transition hover:bg-bg-hover"
+      {menuOpen &&
+        createPortal(
+          <>
+            <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
+            <div
+              style={dropStyle()}
+              className={`w-52 max-h-[calc(100vh-80px)] overflow-y-auto scroll-quiet rounded-xl border border-line bg-bg-input py-1.5 shadow-lg ${
+                leaving ? 'pop-out pointer-events-none' : 'pop-in'
+              }`}
             >
-              {t('reset')}
-            </button>
-          </div>
-        </>
-      )}
+              <MenuSection label={t('sortBy')} />
+              <MenuCheck label={t('sortUpdated')} checked={filter.sort === 'updated'} onClick={() => patch({ sort: 'updated' })} />
+              <MenuCheck label={t('sortCreated')} checked={filter.sort === 'created'} onClick={() => patch({ sort: 'created' })} />
+              <MenuSection label={t('filterStatus')} />
+              {statusItems.map((s) => (
+                <MenuCheck key={s.id} label={s.label} checked={filter.status === s.id} onClick={() => patch({ status: s.id })} />
+              ))}
+              <MenuSection label={t('filterUnread')} />
+              <MenuCheck label={t('unreadOnly')} checked={filter.unreadOnly} onClick={() => patch({ unreadOnly: !filter.unreadOnly })} />
+              <MenuSection label={t('filterMerge')} />
+              <MenuCheck label={t('pendingMergeOnly')} checked={filter.pendingMergeOnly} onClick={togglePendingMerge} />
+              <div className="mx-3 my-1 border-t border-line" />
+              <button
+                onClick={() => {
+                  useChatStore.setState({ filter: DEFAULT_FILTER });
+                  setOpen(false);
+                }}
+                className="block w-full px-3 py-1.5 text-left text-ui text-ink-soft transition hover:bg-bg-hover"
+              >
+                {t('reset')}
+              </button>
+            </div>
+          </>,
+          document.body,
+        )}
     </div>
   );
 }
