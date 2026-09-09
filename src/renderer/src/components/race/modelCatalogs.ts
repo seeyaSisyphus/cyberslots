@@ -136,6 +136,7 @@ export function modelDisplayLabel(
   ctx: {
     codexCatalog?: CodexCatalogModel[];
     ompCatalog?: OmpCatalog | null;
+    opencodeCatalog?: OpencodeCatalog | null;
     dshCatalog?: DshCatalog | null;
     claudeLabels?: Record<string, string> | null;
     lang: 'zh' | 'en';
@@ -150,6 +151,13 @@ export function modelDisplayLabel(
 		if (ompName) return ompName;
 		// 目录缺条目（如扩展模型超时未拉全）→ 去掉 provider/ 前缀显示裸模型 id，
 		// 避免选择器里出现 codebuddy/glm-5.2 这种「假 provider」前缀。
+		const slash = id.indexOf('/');
+		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
+	}
+	if (engine === 'opencode') {
+		const ocName = ctx.opencodeCatalog?.models.find((m) => m.slug === id)?.displayName;
+		if (ocName) return ocName;
+		// 目录缺条目 → 去掉 provider/ 前缀显示裸模型 id（omp 同款兜底）。
 		const slash = id.indexOf('/');
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
 	}
