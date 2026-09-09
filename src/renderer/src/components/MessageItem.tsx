@@ -1706,7 +1706,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           ) : null}
             {summary && (
               <>
-                <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : t('subagentResult')}</div>
+                <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}</div>
                 <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
               </>
             )}

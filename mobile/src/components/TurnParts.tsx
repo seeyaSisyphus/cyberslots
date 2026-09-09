@@ -503,7 +503,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {summary && (
             <div>
               <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                {taskView?.receipt ? t('subagentReceipt') : t('subagentResult')}
+                {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
               </div>
               <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
                 {summary}
