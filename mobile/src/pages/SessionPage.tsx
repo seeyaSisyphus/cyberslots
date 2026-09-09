@@ -42,6 +42,9 @@ import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
+import PlanWidget from '../components/PlanWidget';
+import { resolveVisiblePlan } from '../components/planVisibility';
+import { resolveVisibleChanges } from '../components/changesVisibility';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -53,10 +56,14 @@ import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
+import { useLinger } from '../hooks/useLinger';
 import { useT, useI18nStore } from '../i18n';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
 const REFETCH_DELAYS = [300, 1200, 4000];
+// 画面观测行条驻留：acting 是秒级瞬逝信号，结束后再驻留 30s（期间转「操作了 ×」
+// 定格态仍可点开观测层），防「一闪而过来不及点」；驻留期再动作则续期。
+const LIVE_PILL_LINGER_MS = 30_000;
 
 /** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
  *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。 */
@@ -187,11 +194,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const consumedQueuedList = useRemoteStore((s) => s.consumedQueued[sessionId]);
   const activeRace = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
   const hasRace = activeRace != null;
-  // 画面观测：能力投影（settings.screencast）决定入口显隐；acting 投影驱动 Pill 浮现。
+  // 画面观测：能力投影（settings.screencast）决定入口显隐；acting 投影经 useLinger
+  // 驻留驱动 Pill（瞬逝 acting 直挂会一闪而过来不及点）。
   const liveActivity = useRemoteStore((s) => s.toolActivity[sessionId]);
   const liveCap = settings?.screencast;
   const liveCapable = !!liveCap && (liveCap.browserEnabled || liveCap.computerEnabled);
-  const showLivePill = liveCapable && !!(liveActivity?.browser?.acting || liveActivity?.computer?.acting);
+  const liveActingNow = !!(liveActivity?.browser?.acting || liveActivity?.computer?.acting);
+  const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS);
+  const showLivePill = liveCapable && livePillLinger;
   const sessionRaces = useMemo(
     () => (races ?? []).filter((r) => r.parentSessionId === sessionId || Object.values(r.sessions).includes(sessionId)).sort((a, b) => b.updatedAt - a.updatedAt),
     [races, sessionId],
@@ -669,18 +679,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 清空后先播 rail-out 再卸载；离场期 queued 已空，渲染最后一份快照续显。
   // 新消息入队时头部条闪 accent（key 计数重挂重播 queue-bump）。
   const queued = queue ?? [];
-  const queueVis = useEnterLeave(queued.length > 0, 180);
+  const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+  /** 被出列派发消费的队列项集合：用于驱动与普通删除区分开的专属出列动画（queue-row-dispatch）。 */
+  const dispatchedIdsRef = useRef<Set<string>>(new Set());
+  const prevQueueRef = useRef<QueuedMessage[]>(queued);
+  const queueSessionRef = useRef(sessionId);
+  // ── 单条消息移除/出列动画：在 render 阶段就保留刚从 queued 消失的项，
+  //    避免 useLayoutEffect 触发二次渲染前导致该项闪现 1 帧空白。
+  const curQueueIds = useMemo(() => new Set(queued.map((q) => q.id)), [queued]);
+  const hasTransientRemoved = queueSessionRef.current === sessionId && prevQueueRef.current.some((q) => !curQueueIds.has(q.id));
+  const queueVis = useEnterLeave(queued.length > 0 || leavingIds.size > 0 || hasTransientRemoved, 240);
   const syncVis = useEnterLeave(syncState !== 'idle', 200);
   const lastQueueRef = useRef(queued);
   if (queued.length > 0) lastQueueRef.current = queued;
   const shownQueue = queued.length > 0 ? queued : lastQueueRef.current;
-  // ── 单条消息移除动画：队列数据先删，DOM 用快照多留 170ms 播 queue-row-out，
-  //    播完再真正卸载。切会话时清空全部离场快照，杜绝跨会话串行。 ──
-  const [leavingIds, setLeavingIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+  // ── 单条消息移除动画：队列数据先删，DOM 用快照多留 220ms 播 queue-row-out / queue-row-dispatch，
   const leavingRowsRef = useRef<Map<string, { item: QueuedMessage; index: number }>>(new Map());
   const leaveTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
-  const prevQueueRef = useRef<QueuedMessage[]>(queued);
-  const queueSessionRef = useRef(sessionId);
   useEffect(
     () => () => {
       for (const timer of leaveTimersRef.current.values()) clearTimeout(timer);
@@ -732,12 +747,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         const timer = setTimeout(() => {
           leaveTimersRef.current.delete(id);
           leavingRowsRef.current.delete(id);
+          dispatchedIdsRef.current.delete(id);
           setLeavingIds((prevIds) => {
             const next = new Set(prevIds);
             next.delete(id);
             return next;
           });
-        }, 200);
+        }, 220);
         leaveTimersRef.current.set(id, timer);
       }
     }
@@ -776,8 +792,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const dismissIds: string[] = [];
     for (const item of consumedQueuedList) {
       dismissIds.push(item.id);
+      dispatchedIdsRef.current.add(item.id);
       // 回显已抢先落账（历史窗口已有同文本用户消息）或气泡已在场：只清理不补泡。
-      if (windowRef.current.items.some((m) => m.kind === 'user' && m.text === item.text && m.createdAt >= Date.now() - 60_000)) continue;
       const bridgeId = `disp-${item.id}`;
       setPending((p) =>
         p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
@@ -788,24 +804,40 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     dismissConsumedQueued(sessionId, dismissIds);
   }, [consumedQueuedList, sessionId, dismissConsumedQueued]);
   const displayQueue = useMemo(() => {
-    if (leavingIds.size === 0) return shownQueue;
+    const hasLeaving = leavingIds.size > 0;
+    const hasTransient = queueSessionRef.current === sessionId && prevQueueRef.current.some((q) => !curQueueIds.has(q.id));
+    if (!hasLeaving && !hasTransient) return shownQueue;
     const rows = [...shownQueue];
     const present = new Set(rows.map((q) => q.id));
-    const extras = [...leavingRowsRef.current.entries()]
-      .filter(([id]) => !present.has(id))
-      .map(([, info]) => info)
-      .sort((a, b) => a.index - b.index);
+    const extrasMap = new Map<string, { item: QueuedMessage; index: number }>();
+    // 1. 已经由 useLayoutEffect 登记定时器的离场项
+    for (const [id, info] of leavingRowsRef.current.entries()) {
+      if (!present.has(id)) extrasMap.set(id, info);
+    }
+    // 2. 刚在这一帧从 queued 消失、但 useLayoutEffect 尚未登记的瞬态项
+    if (queueSessionRef.current === sessionId) {
+      for (const item of prevQueueRef.current) {
+        if (!present.has(item.id) && !curQueueIds.has(item.id) && !extrasMap.has(item.id)) {
+          extrasMap.set(item.id, { item, index: prevQueueRef.current.indexOf(item) });
+        }
+      }
+    }
+    if (extrasMap.size === 0) return shownQueue;
+    const extras = [...extrasMap.values()].sort((a, b) => a.index - b.index);
     for (const extra of extras) {
       const insertAt = Math.min(extra.index, rows.length);
       rows.splice(insertAt, 0, extra.item);
       present.add(extra.item.id);
     }
     return rows;
-  }, [shownQueue, queued, leavingIds]);
+  }, [shownQueue, queued, leavingIds, curQueueIds, sessionId]);
   const [queueBump, setQueueBump] = useState(0);
   const prevQueueLenRef = useRef(queued.length);
   useEffect(() => {
-    if (queued.length > prevQueueLenRef.current) setQueueBump((n) => n + 1);
+    if (queued.length > prevQueueLenRef.current) {
+      setQueueBump((n) => n + 1);
+      if (prevQueueLenRef.current === 0) setQueueExpanded(true);
+    }
     prevQueueLenRef.current = queued.length;
   }, [queued.length]);
   /** 正在对账/补发的本机队首 id：超时兜底项补发前是异步对账，需防 busy 多次翻转时重复派发同一项。 */
@@ -1073,10 +1105,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       alive = false;
     };
   }, [sessionId, workspaceRefreshKey, effectiveArchivedView]);
-  const changesCount = changes.length;
-  const changesAdds = useMemo(() => changes.filter((c) => c.tracked !== false).reduce((sum, c) => sum + (c.adds || 0), 0), [changes]);
-  const changesDels = useMemo(() => changes.filter((c) => c.tracked !== false).reduce((sum, c) => sum + (c.dels || 0), 0), [changes]);
-  const showChangesPill = changesCount > 0 && !effectiveArchivedView;
+  const changesDismissed = useRemoteStore((s) => s.changesDismissed[sessionId]);
+  // 关闭后清单真更新（增删文件/行数变化）时签名变化 → 行条自动重新出现。
+  const showChangesPill = resolveVisibleChanges(changes, changesDismissed) !== null && !effectiveArchivedView;
+  // ── 会话待办清单（Plan/TodoList，桌面 PlanWidget 同构）──
+  const planDismissed = useRemoteStore((s) => s.planDismissed[sessionId]);
+  const sessionRunning = session?.status === 'running' || session?.status === 'awaiting';
+  const visiblePlan = useMemo(
+    () => resolveVisiblePlan(messages, sessionRunning, planDismissed),
+    [messages, sessionRunning, planDismissed],
+  );
+  const showPlanPill = visiblePlan !== null && !effectiveArchivedView;
   // ── 渐进式消息加载 ───────────────────────────────────────────
   // 窗口提交串行化：old/latest 两类提交都走同一条 Promise 链，避免「前插历史」
   // 与「尾部刷新」并发时互相覆盖。fetch 可以并发（RPC 只读），提交按完成顺序落。
@@ -2535,6 +2574,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
   // 顶栏分支徽标高亮状态（比 rails 行条口径宽一档）：含「未提交改动」——
+  // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
+  const railsActive =
+    queued.length > 0 ||
+    leavingIds.size > 0 ||
+    showPlanPill ||
+    hasRace ||
+    showGoalPill ||
+    !!mergeBar ||
+    showLivePill ||
+    showChangesPill;
+  const railsVis = useEnterLeave(railsActive, 200);
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
   // 数据复用本页已有 precheck（挂载/回合收尾/抽屉动作三处刷新），零额外请求。
   const wtBadgeTone = useMemo<'conflict' | 'pending' | null>(() => {
@@ -2971,6 +3021,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         clearLocalDispatchInFlight(head.id);
         return;
       }
+      dispatchedIdsRef.current.add(head.id);
       removeQueued(sessionId, head.id);
       clearLocalDispatchInFlight(head.id);
       const attempt = head.goal
@@ -3148,9 +3199,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         120_000,
       );
       if (r?.steered) {
+        dispatchedIdsRef.current.add(q.id);
         removeQueued(sessionId, q.id);
         showToast('已注入当前任务');
-      } else {
         setQueuedSteering(sessionId, q.id, false);
         const list = useRemoteStore.getState().queues[sessionId] ?? [];
         const from = list.findIndex((x) => x.id === q.id);
@@ -3163,6 +3214,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 本机项 steer 时桌面刚好空闲：与桌面 steerQueued 同语义，直接发送。
         // doSend 自建乐观气泡 → 入桥接排除表，防移除观察者补出双泡。
         steerBridgeSkipRef.current.add(q.id);
+        dispatchedIdsRef.current.add(q.id);
         removeQueued(sessionId, q.id);
         void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce).then((r) => {
           if (!r.ok) enqueueTo(sessionId, q);
@@ -3683,20 +3735,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       >
         {/* 输入框上方的叠层行条卡（等待发送队列、合流状态、赛马状态、Goal 状态、画面观测）：桌面 TopRails 同款 ——
             贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
-        {(queueVis.mounted || hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill) && (
+        {railsVis.mounted && (
           <div
-            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill && !showChangesPill ? 'rail-out' : 'rail-in'}`}
+            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
               borderBottom: 'none',
               background: 'var(--bg-panel)',
-              pointerEvents: queueVis.leaving && !hasRace && !showGoalPill && !mergeBar && !showLivePill && !showChangesPill ? 'none' : undefined,
+              pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
             {queueVis.mounted && (
               <div
+                className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
-                  borderBottom: hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
+                  borderBottom: showPlanPill || hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -3720,7 +3773,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <div>
                 <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchEnd}>
                   {displayQueue.map((q, i) => {
-                    const leaving = leavingIds.has(q.id);
+                    const isLeaving = leavingIds.has(q.id) || !curQueueIds.has(q.id);
+                    const isDispatched = dispatchedIdsRef.current.has(q.id);
+                    const animClass = isLeaving ? (isDispatched ? 'queue-row-dispatch' : 'queue-row-out') : 'queue-row-in';
                     const steering = q.steering || steeringId === q.id;
                     return (
                       <div
@@ -3728,11 +3783,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         ref={(el) => {
                           rowRefs.current[i] = el;
                         }}
-                        className={`${leaving ? 'queue-row-out' : 'queue-row-in'} flex items-center gap-1.5 py-0.5 text-[11.5px]`}
+                        className={`${animClass} flex items-center gap-1.5 py-0.5 text-[11.5px] overflow-hidden`}
                         style={{
-                          pointerEvents: leaving ? 'none' : undefined,
+                          pointerEvents: isLeaving ? 'none' : undefined,
                           transform: dragIndex === i ? `translateY(${dragDy}px)` : undefined,
-                          opacity: leaving ? undefined : dragIndex === i ? 0.6 : 1,
+                          opacity: isLeaving ? undefined : dragIndex === i ? 0.6 : 1,
                         }}
                       >
                         <button
@@ -3796,6 +3851,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             </div>
               </div>
             )}
+            {/* 待办行条（桌面 PlanWidget 同构）：存在待办清单时浮现，支持折叠展开与关闭 */}
+            {showPlanPill && (
+              <PlanWidget
+                sessionId={sessionId}
+                messages={messages}
+                running={sessionRunning}
+                separatorBottom={!!mergeBar || hasRace || showGoalPill || showLivePill || showChangesPill}
+              />
+            )}
             {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
                 整行点按开合流抽屉；下方还有行条时补分隔线（队列段同手法）。
                 图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
@@ -3837,22 +3901,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} />}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
-            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && hasRace} />}
-            {/* 画面观测行条：browser/computer 工具 acting 时浮现，整行点按开观测层。 */}
+            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && !showPlanPill && !mergeBar && hasRace} />}
+            {/* 画面观测行条：acting 浮现、结束后驻留 30s 定格态，整行点按开观测层。 */}
             {showLivePill && (
               <LiveScreenPill
                 sessionId={sessionId}
-                separator={queueVis.mounted || !!mergeBar || hasRace || showGoalPill}
+                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill}
                 onOpen={() => setShowLive(true)}
               />
             )}
-            {/* 变更行条：存在代码变更时浮现，单行纯触发器直达变更抽屉。 */}
+            {/* 变更行条：存在代码变更时浮现，整行点按直达变更抽屉；X 关闭后有新变更自动重现。 */}
             {showChangesPill && (
               <ChangesStatusPill
-                count={changesCount}
-                adds={changesAdds}
-                dels={changesDels}
-                separator={queueVis.mounted || !!mergeBar || hasRace || showGoalPill || showLivePill}
+                sessionId={sessionId}
+                entries={changes}
+                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill || showLivePill}
                 onOpen={() => void openChangesSheet()}
               />
             )}
@@ -4857,6 +4920,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       {liveOverlay.mounted && (
         <LiveScreenOverlay
           sessionId={sessionId}
+          messages={messages}
           leaving={liveOverlay.leaving}
           onClose={() => setShowLive(false)}
         />
