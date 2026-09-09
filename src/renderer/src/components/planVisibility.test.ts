@@ -66,15 +66,17 @@ describe('resolveVisiblePlan', () => {
     expect(resolveVisiblePlan(msgs, false, undefined)).not.toBeNull();
   });
 
-  it('手动关闭：签名一致保持隐藏，条目内容真更新后恢复显示', () => {
+  it('手动关闭：签名一致保持隐藏，待办出现任何变化（增删改条目/状态翻转）后恢复显示', () => {
     const msgs = [userMsg(1), planMsg(1, todo2)];
     const sig = planSignature(msgs[1] as PlanMsg);
     expect(resolveVisiblePlan(msgs, true, sig)).toBeNull();
-    // 状态翻转不算更新 —— 签名不变，仍隐藏。
+    // 状态翻转（待办 → 进行中）也算更新 —— 签名变化，恢复显示。
     const flipped = [userMsg(1), planMsg(1, todo2.map((e) => ({ ...e, status: 'in_progress' as const })))];
-    expect(resolveVisiblePlan(flipped, true, sig)).toBeNull();
+    expect(resolveVisiblePlan(flipped, true, sig)).not.toBeNull();
     // 内容真更新（增删改条目）→ 恢复显示。
     const updated = [userMsg(1), planMsg(1, [...todo2, { content: '任务三', status: 'pending' as const }])];
     expect(resolveVisiblePlan(updated, true, sig)).not.toBeNull();
+    // 状态与内容均无变化（仅顺序相同的重发）→ 仍隐藏。
+    expect(resolveVisiblePlan(msgs, true, sig)).toBeNull();
   });
 });
