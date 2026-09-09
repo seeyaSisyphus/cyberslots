@@ -42,7 +42,7 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, PermissionMode, SubagentRole } from '@shared/types';
+import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole } from '@shared/types';
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -60,10 +60,10 @@ import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from 
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import SelectionViewerModal from './SelectionViewerModal';
 import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
 import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
-import OpencodeModelPicker from './OpencodeModelPicker';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
@@ -181,6 +181,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   }, [toolBlocked]);
   // 点击缩略图放大预览的灯箱（图片 object URL；null = 关闭）。
   const [lightbox, setLightbox] = useState<string | null>(null);
+  const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -248,7 +249,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
       return;
     }
-    restoreMessage(undoDraft.text, undoDraft.attachments);
+    restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
   }, [undoDraft, sessionId, archived]);
@@ -416,9 +417,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       if (!meta || meta.archived) return;
       const uiModels = s.ui[sessionId]?.models;
       const current = uiModels?.current || meta.modelId || '';
-      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / current）。
+      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / opencode slugs / current）。
       const catalogSlugs = s.codexCatalog.map((c) => c.slug);
       const ompSlugs = meta.engine === 'omp' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
+      const ocSlugs = meta.engine === 'opencode' ? (s.opencodeCatalog?.models ?? []).map((m) => m.slug) : [];
       const rawAvailable = uiModels?.available.length
         ? uiModels.available
         : meta.engine === 'codex'
@@ -435,16 +437,26 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               ? current && !ompSlugs.includes(current)
                 ? [current, ...ompSlugs]
                 : ompSlugs
-              : current
-                ? [current]
-                : [];
-      // antigravity/omp 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
+              : meta.engine === 'opencode'
+                ? ocSlugs.length
+                  ? current && !ocSlugs.includes(current)
+                    ? [current, ...ocSlugs]
+                    : ocSlugs
+                  : current
+                    ? [current]
+                    : []
+                : current
+                  ? [current]
+                  : [];
+      // antigravity/omp/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
       const hidden =
         meta.engine === 'antigravity'
           ? (s.settings?.antigravityHiddenModels ?? [])
           : meta.engine === 'omp'
             ? (s.settings?.ompHiddenModels ?? [])
-            : [];
+            : meta.engine === 'opencode'
+              ? (s.settings?.opencodeHiddenModels ?? [])
+              : [];
       const available = hidden.length
         ? rawAvailable.filter((m) => m === current || !hidden.includes(m))
         : rawAvailable;
@@ -990,6 +1002,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             useChatStore.getState().removeQueued(sessionId, item.id);
             chipRef.current?.focus();
           }}
+          onViewSelection={(sels) => setViewingSels(sels)}
         />
         <div
           onDrop={onDrop}
@@ -1055,6 +1068,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               skipSelInsert.current = true;
               for (const sel of sels) useChatStore.getState().addSelection(sessionId, sel);
             }}
+            onSelectionClick={(selId) => {
+              const cur = useChatStore.getState().selections[sessionId] ?? [];
+              const found = cur.find((s) => s.id === selId);
+              if (found) setViewingSels([found]);
+            }}
+            onFileClick={(p) => useChatStore.getState().requestFilePreview(sessionId, p)}
             onFullCopyCut={onFullCopyCut}
             placeholder={composerPlaceholder}
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
@@ -1147,14 +1166,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <div className="flex-1" />
 
             {/* 模型选择：永远保住！死守到底。level >= 3 紧凑截断；level >= 5 仅隐藏思考深度 */}
-            {meta?.engine === 'opencode' ? (
-              <>
-                <OpencodeModelPicker sessionId={sessionId} compact={level >= 3} />
-                {level < 5 && <EffortPicker sessionId={sessionId} />}
-              </>
-            ) : (
-              <ModelPicker sessionId={sessionId} compact={level >= 3} hideEffort={level >= 5} />
-            )}
+            <ModelPicker sessionId={sessionId} compact={level >= 3} hideEffort={level >= 5} />
             {/* 上下文环：level < 4 时可见；空间实在不够时最先退避 */}
             {level < 4 && <ContextRing sessionId={sessionId} />}
             {inFlight ? (
@@ -1236,6 +1248,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       )}
 
       <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <SelectionViewerModal
+        open={!!viewingSels?.length}
+        onClose={() => setViewingSels(null)}
+        selections={viewingSels}
+      />
     </div>
   );
 }
@@ -1248,10 +1265,12 @@ function TopRails({
   sessionId,
   onEditGoal,
   onEditItem,
+  onViewSelection,
 }: {
   sessionId: string;
   onEditGoal: (initial: string) => void;
   onEditItem: (item: QueuedMessage) => void;
+  onViewSelection: (sels: ChatSelection[]) => void;
 }): JSX.Element | null {
   const hasQueue = useChatStore((s) => (s.queues[sessionId]?.length ?? 0) > 0);
   const hasGoal = useChatStore((s) => !!s.goals[sessionId]);
@@ -1273,7 +1292,7 @@ function TopRails({
   if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar) return null;
   return (
     <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
-      <QueuePanel sessionId={sessionId} onEditItem={onEditItem} />
+      <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
       {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
@@ -1292,9 +1311,11 @@ const EMPTY_QUEUE: QueuedMessage[] = [];
 function QueuePanel({
   sessionId,
   onEditItem,
+  onViewSelection,
 }: {
   sessionId: string;
   onEditItem: (item: QueuedMessage) => void;
+  onViewSelection?: (sels: ChatSelection[]) => void;
 }): JSX.Element | null {
   const t = useT();
   const queue = useChatStore((s) => s.queues[sessionId]) ?? EMPTY_QUEUE;
@@ -1375,11 +1396,16 @@ function QueuePanel({
               )}
               {item.selections && item.selections.length > 0 && (
                 <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : s.fileName)).join(', ')} side="bottom">
-                  <span
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onViewSelection?.(item.selections!);
+                    }}
                     className="shrink-0 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
                   >
                     +{item.selections.length} {t('selRefs')}
-                  </span>
+                  </button>
                 </Tip>
               )}
               {item.attachments && item.attachments.length > 0 && (
@@ -1834,28 +1860,36 @@ export function ModelPicker({
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
+  const ocHiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   const isOmp = meta?.engine === 'omp';
+  const isDsh = meta?.engine === 'dsh';
+  const isOpencode = meta?.engine === 'opencode';
   useEffect(() => {
     if (isOmp) void loadOmpCatalog();
   }, [isOmp, loadOmpCatalog]);
-  const ompLoading =
-    isOmp && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
-
-  // 思考深度（Effort）状态与数据源
-  const override = useChatStore((s) => s.efforts[sessionId]);
-  const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
-  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
-  const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
-  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
-  const isDsh = meta?.engine === 'dsh';
   useEffect(() => {
     if (isDsh) void loadDshCatalog();
   }, [isDsh, loadDshCatalog]);
+  useEffect(() => {
+    if (isOpencode) void loadOpencodeCatalog();
+  }, [isOpencode, loadOpencodeCatalog]);
+  const ompLoading =
+    isOmp && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
+  const ocLoading =
+    isOpencode && (!ocCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
+  // 思考深度（Effort）状态与数据源
+  const override = useChatStore((s) => s.efforts[sessionId]);
+  const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
+  const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
 
   const catalogSlugs = catalog.map((c) => c.slug);
   const current = uiModels?.current || meta?.modelId || '';
   const ompSlugs = isOmp ? (ompCatalog?.models ?? []).map((m) => m.slug) : [];
+  const ocSlugs = isOpencode ? (ocCatalog?.models ?? []).map((m) => m.slug) : [];
   let rawAvailable =
     uiModels?.available.length
       ? uiModels.available
@@ -1873,10 +1907,17 @@ export function ModelPicker({
             ? current && !ompSlugs.includes(current)
               ? [current, ...ompSlugs]
               : ompSlugs
-            : current
-              ? [current]
-              : [];
-
+            : isOpencode
+              ? ocSlugs.length
+                ? current && !ocSlugs.includes(current)
+                  ? [current, ...ocSlugs]
+                  : ocSlugs
+                : current
+                  ? [current]
+                  : []
+              : current
+                ? [current]
+                : [];
   if (isOmp) {
     const runtimeSlugs = (ompCatalog?.models ?? [])
       .filter((m) => (OMP_RUNTIME_PROVIDERS as readonly string[]).includes(m.provider.toLowerCase()))
@@ -1887,14 +1928,14 @@ export function ModelPicker({
       rawAvailable = merged;
     }
   }
-
   const available =
     meta?.engine === 'antigravity' && agyHiddenList?.length
       ? rawAvailable.filter((m) => m === current || !agyHiddenList.includes(m))
       : meta?.engine === 'omp' && ompHiddenList?.length
         ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
-        : rawAvailable;
-
+        : meta?.engine === 'opencode' && ocHiddenList?.length
+          ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
+          : rawAvailable;
   const ompGroups = useMemo(() => {
     if (!isOmp || !ompCatalog) return null;
     const out = new Map<string, string[]>();
@@ -1908,10 +1949,24 @@ export function ModelPicker({
     }
     return out;
   }, [isOmp, ompCatalog, available]);
+  const ocGroups = useMemo(() => {
+    if (!isOpencode || !ocCatalog) return null;
+    const out = new Map<string, string[]>();
+    for (const slug of available) {
+      const entry = ocCatalog.models.find((m) => m.slug === slug);
+      const pname = entry?.providerName ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : 'Other');
+      const list = out.get(pname) ?? [];
+      list.push(slug);
+      out.set(pname, list);
+    }
+    return out;
+  }, [isOpencode, ocCatalog, available]);
+
 
   const [open, setOpen] = useState(false);
   const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
+  const [hoveredSlug, setHoveredSlug] = useState<string | null>(null);
   const [modelQuery, setModelQuery] = useState('');
 
   const btnRef = useRef<HTMLButtonElement>(null);
@@ -1922,6 +1977,7 @@ export function ModelPicker({
     if (!open) {
       setCardView('dashboard');
       setExpandedSlug(null);
+      setHoveredSlug(null);
       setModelQuery('');
     }
   }, [open]);
@@ -1932,7 +1988,7 @@ export function ModelPicker({
   }, [open]);
 
   if (!current && !available.length) {
-    if (ompLoading) {
+    if (ompLoading || ocLoading) {
       return (
         <Tip content={t('ocModelLoading')}>
           <span className="flex items-center px-2 py-1 text-ink-faint">
@@ -1946,8 +2002,9 @@ export function ModelPicker({
 
   const entryOf = (id: string): CodexCatalogModel | undefined => catalog.find((c) => c.slug === id);
   const ompEntryOf = (id: string): OmpModelEntry | undefined => (isOmp ? ompCatalog?.models.find((c) => c.slug === id) : undefined);
+  const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (isOpencode ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
   const labelFor = (id: string): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, dshCatalog, claudeLabels, lang });
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, claudeLabels, lang });
   const activeId = current || available[0]!;
 
   const subagentCap = subagentCapability(meta?.engine);
@@ -2011,6 +2068,10 @@ export function ModelPicker({
           : OMP_BASE_EFFORTS;
         defaultEffort = newOptions[newOptions.length - 1];
       }
+    } else if (isOpencode) {
+      const ocEntry = ocEntryOf(id);
+      newOptions = ocEntry?.efforts ?? [];
+      defaultEffort = ocEntry?.defaultEffort ?? newOptions[0];
     } else if (meta?.engine === 'dsh') {
       const dEntry = dshCatalog?.models.find((m) => m.slug === id);
       newOptions = dEntry?.efforts ?? [];
@@ -2105,7 +2166,51 @@ export function ModelPicker({
 
       {menuOpen && (
         <Dropdown onClose={closeMenu} overlayOnClose={() => setOpen(false)} align={align} leaving={leaving} anchor={portal ? btnRef.current : undefined}>
-          <div className="w-[276px] overflow-hidden text-ui">
+          <div className="relative w-[276px] overflow-visible text-ui">
+            {/* opencode 浮动能力详情卡（鼠标悬停模型行时从侧边浮出，openchamber 同款硬指标呈现） */}
+            {hoveredSlug && ocEntryOf(hoveredSlug) && (() => {
+              const detail = ocEntryOf(hoveredSlug)!;
+              return (
+                <div className={`pointer-events-none absolute bottom-0 z-50 w-60 rounded-xl border border-line/70 bg-bg-input p-3 shadow-xl backdrop-blur-md ${align === 'left' ? 'left-full ml-2' : 'right-full mr-2'}`}>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-ui font-semibold text-ink">
+                      {detail.displayName ?? detail.modelID}
+                    </span>
+                  </div>
+                  <div className="mb-2 truncate font-mono text-[10px] text-ink-faint">
+                    {detail.slug}
+                  </div>
+                  <div className="space-y-1 text-[10.5px] leading-4 text-ink-soft">
+                    <div className="flex justify-between gap-3">
+                      <span className="shrink-0 text-ink-faint">{t('ocDetailCapability')}</span>
+                      <span className="min-w-0 truncate text-right">
+                        {[
+                          detail.toolCall && 'Tool calling',
+                          detail.reasoning && 'Reasoning',
+                          detail.attachment && t('ocDetailAttachment'),
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || '—'}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <span className="shrink-0 text-ink-faint">{t('ocDetailIO')}</span>
+                      <span className="min-w-0 truncate text-right">
+                        {`${(detail.inputModalities ?? ['text']).join(',')} → ${(detail.outputModalities ?? ['text']).join(',')}`}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-3">
+                      <span className="shrink-0 text-ink-faint">{t('ocDetailPrice')}</span>
+                      <span className="min-w-0 truncate text-right">
+                        {detail.costInput == null && detail.costOutput == null
+                          ? t('ocDetailUnpriced')
+                          : `In $${detail.costInput ?? '?'} · Out $${detail.costOutput ?? '?'}`}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
             {/* 状态 A: 纯单体算力仪表盘 (Monolithic Dashboard View) */}
             {cardView === 'dashboard' && (
               <div className="space-y-3 p-3">
@@ -2224,14 +2329,18 @@ export function ModelPicker({
                   const modelRow = (m: string): JSX.Element => {
                     const entry = entryOf(m);
                     const oEntry = ompEntryOf(m);
+                    const ocEntry = ocEntryOf(m);
                     return (
                       <DropdownItem
                         key={m}
                         active={m === activeId}
+                        onMouseEnter={() => setHoveredSlug(m)}
+                        onMouseLeave={() => setHoveredSlug((cur) => (cur === m ? null : cur))}
                         onClick={() => {
                           pick(m);
                           setCardView('dashboard');
                           setModelQuery('');
+                          setHoveredSlug(null);
                         }}
                       >
                         <span className="flex min-w-44 items-center gap-2">
@@ -2244,6 +2353,12 @@ export function ModelPicker({
                           )}
                           {!entry && oEntry?.contextWindow ? (
                             <span className="shrink-0 text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
+                          ) : null}
+                          {!entry && !oEntry && ocEntry ? (
+                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-ink-faint">
+                              {ocEntry.contextWindow ? fmtCtxWindow(ocEntry.contextWindow) : ''}
+                              {ocEntry.inputModalities?.includes('image') && <ImageIcon size={10} />}
+                            </span>
                           ) : null}
                         </span>
                       </DropdownItem>
@@ -2270,6 +2385,39 @@ export function ModelPicker({
                     }
                     return rendered;
                   }
+                  if (ocGroups) {
+                    const rendered = [...ocGroups.entries()]
+                      .map(([pname, slugs]) => {
+                        const matchedSlugs = slugs.filter(matches);
+                        if (matchedSlugs.length === 0) return null;
+                        return (
+                          <div key={pname}>
+                            <div className="px-3 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                              {pname}
+                            </div>
+                            {matchedSlugs.map(modelRow)}
+                          </div>
+                        );
+                      })
+                      .filter(Boolean);
+                    if (rendered.length === 0) {
+                      return <div className="px-3 py-4 text-center text-ui text-ink-faint">无匹配模型</div>;
+                    }
+                    return (
+                      <>
+                        {rendered}
+                        <div className="flex items-center gap-2 border-t border-line/40 px-3 py-1.5 text-[10px] text-ink-faint">
+                          <span className="min-w-0 flex-1 truncate">
+                            {t('ocConnectMore')}{' '}
+                            <code className="rounded bg-bg-panel px-1 py-0.5 text-ink-soft">
+                              opencode auth login
+                            </code>
+                          </span>
+                        </div>
+                      </>
+                    );
+                  }
+
 
                   const filteredAvailable = available.filter(matches);
                   if (filteredAvailable.length === 0) {
@@ -2352,7 +2500,7 @@ export function ModelPicker({
               </div>
             )}
 
-            {ompLoading && (
+            {(ompLoading || ocLoading) && (
               <div className="flex items-center gap-2 px-3 py-2 text-[11px] text-ink-faint">
                 <BrandSpinner size={12} />
                 <span>{t('ocModelLoading')}</span>
@@ -3493,14 +3641,20 @@ function DropdownItem({
   children,
   active,
   onClick,
+  onMouseEnter,
+  onMouseLeave,
 }: {
   children: React.ReactNode;
   active: boolean;
   onClick: () => void;
+  onMouseEnter?: () => void;
+  onMouseLeave?: () => void;
 }): JSX.Element {
   return (
     <button
       onClick={onClick}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
       className={`block w-full px-3 py-1.5 text-left text-ui transition hover:bg-bg-hover ${active ? 'font-semibold text-accent' : 'text-ink'}`}
     >
       {children}

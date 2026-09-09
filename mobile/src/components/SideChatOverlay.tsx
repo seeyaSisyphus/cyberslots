@@ -29,7 +29,7 @@ import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { STTClient } from '../services/stt/STTClient';
 import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
-import { ModelEffortPicker } from './SessionToolbar';
+import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -1091,8 +1091,11 @@ export default function SideChatOverlay({
           }}
         />
         <div
-          className="rounded-2xl shadow-sm transition"
-          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+          className="relative rounded-[24px] shadow-sm transition"
+          style={{
+            border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+            background: 'var(--bg-input)',
+          }}
         >
           {images.length > 0 && (
             <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
@@ -1149,45 +1152,48 @@ export default function SideChatOverlay({
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={t('sidechatPlaceholder')}
-            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent px-3 ${images.length > 0 ? 'pt-1.5 pb-1.5' : 'py-1.5'} text-[13px] leading-[20px] outline-none`}
+            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
-          {/* 控件行：图片/模型/思考深度靠左，发送/停止钮靠右 */}
-          <div className="flex items-center gap-1.5 px-2 pb-2">
-            <button
-              onClick={() => {
-                triggerImagePicker(fileInputRef.current);
-              }}
-              aria-label={t('addImage')}
-              className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 active:bg-bg-hover"
-              style={{ color: 'var(--ink-faint)' }}
-            >
-              <ImageIcon size={17} />
-            </button>
-            <div className="flex min-w-0 flex-1 items-center gap-0.5">
+          {/* 控件行：与 SessionPage 主对话同构 —— 左侧相册按钮，弹性留白，右侧模型/思考深度/上下文/语音/发送紧凑等距对齐 */}
+          <div className="flex items-center px-2 pb-2">
+            <div className="flex shrink-0 items-center">
+              <button
+                type="button"
+                onClick={() => triggerImagePicker(fileInputRef.current)}
+                aria-label={t('addImage')}
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
+              >
+                <ImageIcon size={16} />
+              </button>
+            </div>
+            {/* 弹性空位：把模型/思考深度/上下文/语音/发送推到右侧 */}
+            <div className="min-w-0 flex-1" />
+            {/* 右侧控制组：思考深度、上下文、语音、发送按钮严格等距对齐 */}
+            <div className="flex min-w-0 shrink items-center gap-1.5">
               {runtime && (
                 <>
                   <ModelEffortPicker sessionId={sessionId} runtime={runtime} engine={branch.engine} onToast={toast} />
+                  <ContextRing sessionId={sessionId} runtime={runtime} busy={busy} />
                 </>
               )}
-            </div>
-            {settings?.stt?.enabled && (
-              <button
-                type="button"
-                onClick={toggleVoiceInput}
-                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
-                aria-pressed={sttActive}
-                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
-                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
-                }`}
-                style={{
-                  background: sttActive ? 'var(--err)' : 'var(--bg-active)',
-                  boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
-                }}
-              >
-                {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
-              </button>
-            )}
+              {settings?.stt?.enabled && (
+                <button
+                  type="button"
+                  onClick={toggleVoiceInput}
+                  aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
+                  aria-pressed={sttActive}
+                  className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+                    sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
+                  }`}
+                  style={{
+                    background: sttActive ? 'var(--err)' : 'transparent',
+                    boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
+                  }}
+                >
+                  {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
+                </button>
+              )}
             {sending ? (
               <button
                 disabled
@@ -1221,6 +1227,7 @@ export default function SideChatOverlay({
                 <Ic name="send" size={15} />
               </button>
             )}
+            </div>
           </div>
         </div>
       </div>

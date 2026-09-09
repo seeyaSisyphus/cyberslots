@@ -789,6 +789,9 @@ export interface RemoteUndoResult {
   attachments?: string[];
   /** 附件中图片的 data URL（attachments 是桌面磁盘路径手机不可读，用此字段回填）。 */
   images?: string[];
+  /** 被移除提问携带的选区引用快照（桌面端回填重建魔法贴用；手机端纯文本通道无选区胶囊概念，忽略）。
+   *  桌面侧类型为 ChatSelection[]，移动端不消费故以 unknown[] 占位保持字段对齐。 */
+  selections?: unknown[];
 }
 
 /** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */

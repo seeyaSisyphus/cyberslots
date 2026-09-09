@@ -18,8 +18,7 @@ import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
-import { EffortPicker, ModelPicker } from './Composer';
-import OpencodeModelPicker from './OpencodeModelPicker';
+import { ModelPicker } from './Composer';
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
   const t = useT();
@@ -194,7 +193,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
 
       {/* mini composer：与主输入框同规格（圆角/字号/内距/按钮尺寸），pb-5 与底缘对齐 */}
       <div className="shrink-0 px-3 pb-5 pt-1">
-        <div className="rounded-2xl border border-line bg-bg-input shadow-sm">
+        <div className="relative rounded-[24px] border border-line/70 bg-bg-input shadow-sm">
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除，同主 Composer）*/}
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
@@ -240,14 +239,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
               }}
             />
             <div className="flex-1" />
-            {meta?.engine === 'opencode' ? (
-              <>
-                <OpencodeModelPicker sessionId={sessionId} portal />
-                <EffortPicker sessionId={sessionId} align="right" />
-              </>
-            ) : (
-              <ModelPicker sessionId={sessionId} portal />
-            )}
+            <ModelPicker sessionId={sessionId} portal />
             {busy ? (
               <button
                 onClick={() => void useChatStore.getState().cancelSession(sessionId)}
