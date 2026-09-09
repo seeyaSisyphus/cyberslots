@@ -190,6 +190,10 @@ export class SessionManager {
    *  本回合无产出 —— transcript 回落此段，避免慢热/截断收尾的回合被
    *  赛马误判「未产出内容」。 */
   private readonly turnFallback = new Map<string, string>();
+  /** 会话实时运行摘要（最新输出/当前工具/深度思考片段，供桌面萌宠等实时看板消费）。 */
+  private readonly liveSnippets = new Map<string, string>();
+  private readonly liveActivityListeners = new Set<(sessionId: string, snippet: string) => void>();
+  private lastLiveSnippetEmit = 0;
   /** 每会话在途的「回合末改动扫描」链（scanTurnEnd 串行化 + 等待句柄）：
    *  shell 写文件没有 fileChange 事件，归属靠回合末影子快照 diff（有耗时），
    *  changesDigest 先等它落地，否则审计会拿到「改动尚未归档」的空摘要。 */
@@ -3421,6 +3425,7 @@ export class SessionManager {
     }
     this.localListeners.delete(sessionId);
     this.turnText.delete(sessionId);
+    this.liveSnippets.delete(sessionId);
     this.turnOpen.delete(sessionId);
     this.turnOutputDuration.delete(sessionId);
     this.turnIdBase.delete(sessionId);
@@ -5540,6 +5545,7 @@ export class SessionManager {
       // 防无产出的自发回合把刚拿到的产物摧毁成空串。
       this.turnFresh.add(sessionId);
       this.turnOpen.add(sessionId);
+      this.liveSnippets.delete(sessionId);
     } else if (event.type === 'text.delta') {
       // 本回合真产出 → 上回合产物与暂存一并作废（懒重置点）。
       if (this.turnFresh.delete(sessionId)) {
@@ -5551,7 +5557,13 @@ export class SessionManager {
         this.turnFallback.delete(sessionId);
         this.turnOpen.add(sessionId);
       }
-      this.turnText.set(sessionId, (this.turnText.get(sessionId) ?? '') + event.text);
+      const full = (this.turnText.get(sessionId) ?? '') + event.text;
+      this.turnText.set(sessionId, full);
+      const snip = formatLiveTextSnippet(full);
+      if (snip) {
+        this.liveSnippets.set(sessionId, snip);
+        this.emitLiveSnippet(sessionId, snip);
+      }
     } else if (event.type === 'tool.upsert') {
       // 新工具活动开始 → 之前的正文只是过程叙述（“我先看一下…”），
       // 非最终产物；清空使 transcript 收敛为「最后一段连续正文」
@@ -5561,6 +5573,11 @@ export class SessionManager {
         this.turnOpen.has(sessionId) &&
         (event.status === 'pending' || event.status === 'in_progress')
       ) {
+        const toolSnip = formatToolUpsert(event);
+        if (toolSnip) {
+          this.liveSnippets.set(sessionId, toolSnip);
+          this.emitLiveSnippet(sessionId, toolSnip);
+        }
         // 本回合尚无正文（工具先行）→ turnText 是上回合遗留：直接清掉，
         // 不得入暂存（否则上回合产物会伪装成本回合产出被回落采用）。
         if (this.turnFresh.delete(sessionId)) {
@@ -5574,9 +5591,19 @@ export class SessionManager {
           this.turnText.set(sessionId, '');
         }
       }
+    } else if (event.type === 'thinking.delta') {
+      if (!this.turnText.get(sessionId)?.trim()) {
+        const thinkSnip = formatLiveTextSnippet(event.text);
+        if (thinkSnip) {
+          const snip = `思考中: ${thinkSnip}`;
+          this.liveSnippets.set(sessionId, snip);
+          this.emitLiveSnippet(sessionId, snip);
+        }
+      }
     } else if (event.type === 'turn.ended') {
       this.turnOpen.delete(sessionId);
       this.turnFresh.delete(sessionId);
+      this.liveSnippets.delete(sessionId);
       // 收尾正文为空但暂存非空 → transcript 将回落暂存段；每回合仅此
       // 时点留痕一次（摘要计数，正文不入日志）。
       const fallback = (this.turnFallback.get(sessionId) ?? '').trim();
@@ -5602,6 +5629,44 @@ export class SessionManager {
     // 工具后总结（"已完成。…"），真正产物在工具之前。
     if (fallback.length > final.length * 3) return fallback;
     return final;
+  }
+
+  /** 会话实时运行摘要（优先内存 liveSnippets，回退到最近 assistant 文本消息）。 */
+  getLiveSnippet(sessionId: string): string | undefined {
+    const live = this.liveSnippets.get(sessionId);
+    if (live) return live;
+    try {
+      const msgs = this.getMessages(sessionId);
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m && m.kind === 'text' && m.text.trim()) {
+          const snip = formatLiveTextSnippet(m.text);
+          if (snip) return snip;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return undefined;
+  }
+
+  /** 监听会话实时输出变动（萌宠等气泡订阅）。 */
+  onLiveActivity(listener: (sessionId: string, snippet: string) => void): () => void {
+    this.liveActivityListeners.add(listener);
+    return () => this.liveActivityListeners.delete(listener);
+  }
+
+  private emitLiveSnippet(sessionId: string, snippet: string): void {
+    const now = Date.now();
+    if (now - this.lastLiveSnippetEmit < 150) return;
+    this.lastLiveSnippetEmit = now;
+    for (const listener of this.liveActivityListeners) {
+      try {
+        listener(sessionId, snippet);
+      } catch {
+        // ignore
+      }
+    }
   }
 
   /** 赛马交接/计时用的引擎身份（引擎 id + 引擎侧会话 id）；会话不存在 → undefined。 */
@@ -5894,4 +5959,31 @@ function readMcpServersFile(path: string, sessionId: string): Record<string, unk
     log.warn('extension.mcp', 'user claudeMcpConfig parse failed, skipped', { path, sessionId }, err);
     return undefined;
   }
+}
+
+function formatToolUpsert(event: Extract<EngineEvent, { type: 'tool.upsert' }>): string {
+  if (event.title?.trim()) {
+    const t = event.title.trim();
+    return t.length > 36 ? `${t.slice(0, 36)}…` : t;
+  }
+  const name = event.toolName || event.toolKind;
+  if (name) {
+    if (name === 'bash') return '正在执行终端命令…';
+    if (name === 'edit' || name === 'write') return '正在编辑文件…';
+    if (name === 'read') return '正在读取代码文件…';
+    if (name.includes('browser')) return '正在操作浏览器…';
+    if (name.includes('computer')) return '正在操作桌面界面…';
+    return `正在调用工具: ${name}`;
+  }
+  return '正在执行工具调度…';
+}
+
+function formatLiveTextSnippet(raw: string, maxLen = 60): string {
+  if (!raw) return '';
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('```') && !l.startsWith('---'));
+  if (lines.length === 0) return '';
+  const tail = lines[lines.length - 1] ?? '';
+  const cleaned = tail.replace(/^#+\s*/, '').replace(/[*_`~>]/g, '').trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
 }

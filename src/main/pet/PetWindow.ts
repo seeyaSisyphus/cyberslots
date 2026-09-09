@@ -20,7 +20,7 @@
 import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
-import type { PetBubblePayload, PetMode, PetMood } from '@shared/types';
+import type { PetBubblePayload, PetMode, PetMood, PetTaskItem } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import { notificationCenter } from '../notify/NotificationCenter';
@@ -48,6 +48,9 @@ export class PetWindow {
   private tempMoodTimer: NodeJS.Timeout | undefined;
   private readonly bubble: PetBubbleWindow;
   private offNotification?: () => void;
+  private offLiveActivity?: () => void;
+  private hideTimer: NodeJS.Timeout | undefined;
+  private isHiding = false;
 
   constructor(
     private readonly getMain: () => BrowserWindow | undefined,
@@ -124,6 +127,7 @@ export class PetWindow {
           title: content.title,
           body: content.body,
           sessionId: content.sessionId,
+          tasks: content.tasks,
         },
         this.win.getBounds(),
         true,
@@ -133,40 +137,59 @@ export class PetWindow {
     }
   }
 
+  private getActiveTasks(): PetTaskItem[] {
+    const list = this.sessions?.list() ?? [];
+    const tasks: PetTaskItem[] = [];
+
+    for (const s of list) {
+      if (s.status === 'awaiting') {
+        tasks.push({
+          id: s.id,
+          title: s.title ? `待审批：${s.title}` : '等待你的审批 ✦',
+          kind: 'awaiting',
+          body: '有权限或方案待确认 · 点击快速处理',
+        });
+      } else if (s.status === 'error' || s.interrupted) {
+        tasks.push({
+          id: s.id,
+          title: s.title ? `中断报错：${s.title}` : '任务遇到异常中断',
+          kind: 'error',
+          body: s.interrupted ? '任务已被手动打断' : '发生执行报错或阻断 · 点击排查问题',
+        });
+      } else if (s.status === 'running' || s.status === 'starting') {
+        const live = this.sessions?.getLiveSnippet(s.id);
+        tasks.push({
+          id: s.id,
+          title: s.title ? `运行中：${s.title}` : '正在执行任务中 ✦',
+          kind: 'working',
+          body: live || (s.status === 'starting' ? '正在连接引擎启动中…' : '正在思考与处理任务…'),
+        });
+      }
+    }
+
+    // 紧迫度仲裁排序：待审批 (0) > 报错中断 (1) > 运行中 (2)
+    const rank: Record<PetTaskItem['kind'], number> = { awaiting: 0, error: 1, working: 2 };
+    tasks.sort((a, b) => rank[a.kind] - rank[b.kind]);
+    return tasks;
+  }
+
   private getStatusBubbleContent(): {
     title: string;
     body: string;
     kind: 'info' | 'working' | 'analyzing' | 'awaiting' | 'completed' | 'error';
     sessionId?: string;
+    tasks?: PetTaskItem[];
   } {
-    const list = this.sessions?.list() ?? [];
-    const awaitingSession = list.find((s) => s.status === 'awaiting');
-    if (awaitingSession || this.lastMood === 'awaiting') {
-      return {
-        title: awaitingSession?.title ? `待审批：${awaitingSession.title}` : '等待你的审批 ✦',
-        body: '有权限或方案待确认 · 点击快速处理',
-        kind: 'awaiting',
-        sessionId: awaitingSession?.id,
-      };
-    }
+    const activeTasks = this.getActiveTasks();
 
-    const runningSession = list.find((s) => s.status === 'running' || s.status === 'starting');
-    if (runningSession || this.lastMood === 'running') {
+    const top = activeTasks[0];
+    if (top) {
       return {
-        title: runningSession?.title ? `运行中：${runningSession.title}` : '正在执行任务中 ✦',
-        body: 'AI 思考与工具调度中 · 点击查看会话',
-        kind: 'working',
-        sessionId: runningSession?.id,
-      };
-    }
-
-    if (this.lastMood === 'error') {
-      const errSession = list.find((s) => s.status === 'error');
-      return {
-        title: '任务遇到异常中断',
-        body: '发生执行报错或阻断 · 点击排查问题',
-        kind: 'error',
-        sessionId: errSession?.id,
+        title: top.title,
+        body: top.body,
+        kind: top.kind,
+        sessionId: top.id,
+        tasks: activeTasks.length > 1 ? activeTasks : undefined,
       };
     }
 
@@ -196,7 +219,20 @@ export class PetWindow {
   bindSessions(sessions: SessionManager): void {
     this.sessions = sessions;
     sessions.onMetasChanged(() => this.syncStatus());
+    this.offLiveActivity = sessions.onLiveActivity((sessionId, snippet) => {
+      this.handleLiveActivity(sessionId, snippet);
+    });
     this.syncStatus();
+  }
+
+  private handleLiveActivity(sessionId: string, snippet: string): void {
+    if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
+    if (this.bubble.isHoverActive() || this.bubble.isNotificationActive()) {
+      const curSid = this.bubble.getCurrentSessionId();
+      if (!curSid || curSid === sessionId) {
+        this.bubble.updateBodyText(snippet, sessionId);
+      }
+    }
   }
 
   syncStatus(): void {
@@ -322,30 +358,63 @@ export class PetWindow {
 
   private show(): void {
     if (this.mode() === 'off') return;
+    if (this.hideTimer) {
+      clearTimeout(this.hideTimer);
+      this.hideTimer = undefined;
+      this.isHiding = false;
+    }
     if (!this.win) this.create();
     if (!this.win) return;
     this.syncStatus();
     if (!this.win.isVisible()) {
       this.win.showInactive(); // 不抢焦点
+      this.win.webContents.send('pet:entering');
       log.info('pet', 'pet shown', { mode: this.mode(), status: this.lastMood });
     }
   }
 
-  private hide(): void {
+  private hide(immediate = false): void {
     this.bubble.hideBubble();
     if (this.tempMoodTimer) {
       clearTimeout(this.tempMoodTimer);
       this.tempMoodTimer = undefined;
     }
-    if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+    if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
+
+    if (immediate) {
+      if (this.hideTimer) {
+        clearTimeout(this.hideTimer);
+        this.hideTimer = undefined;
+      }
+      this.isHiding = false;
       this.win.hide();
-      log.info('pet', 'pet hidden');
+      log.info('pet', 'pet hidden immediately');
+      return;
     }
+
+    if (this.isHiding) return;
+    this.isHiding = true;
+    this.win.webContents.send('pet:leaving');
+
+    this.hideTimer = setTimeout(() => {
+      this.hideTimer = undefined;
+      this.isHiding = false;
+      if (this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+        this.win.hide();
+        log.info('pet', 'pet hidden with dive-out animation');
+      }
+    }, 200);
   }
 
   private destroy(): void {
+    if (this.hideTimer) {
+      clearTimeout(this.hideTimer);
+      this.hideTimer = undefined;
+    }
+    this.isHiding = false;
     this.bubble.destroy();
     this.offNotification?.();
+    this.offLiveActivity?.();
     if (this.tempMoodTimer) {
       clearTimeout(this.tempMoodTimer);
       this.tempMoodTimer = undefined;
