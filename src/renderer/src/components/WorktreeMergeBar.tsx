@@ -6,10 +6,10 @@
  * 返回值同时参与 TopRails 的空壳守卫），本组件只负责行呈现——有待合流提交 /
  * 冲突解决中时浮现，点击开合流面板。
  * 数据时机：进入会话挂载时 + 回合收尾（busy → 其它）各懒跑一次；
- * IPC 失败静默隐藏（只落 rlog）。会话 busy 时左侧 BrandSpinner +
- * activity-text 流光接管「AI 正在处理」反馈（面板里 AI 派发即关面板，
- * 用户回到对话流看 AI 工作，本条持续呈现进度语义）。
- */
+ * IPC 失败静默隐藏（只落 rlog）。busy 仅把左侧图标换成 BrandSpinner（会话
+ * 忙碌由头部状态等全局指示表达），文案恒为合流状态——不再用「AI 正在处理…」
+ * 顶替合流文案：任何编程回合都会 busy，与合流动作无关，实测会误导用户以为
+ * AI 正在处理合流。 */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { GitMerge } from 'lucide-react';
@@ -106,12 +106,7 @@ export default function WorktreeMergeBar({
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         <button onClick={open} className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 text-left">
           {busy ? (
-            <>
-              <BrandSpinner size={12} className="shrink-0 self-center" />
-              <span className="activity-text shrink-0 font-medium leading-[19px]" data-text={t('worktreeBarAiWorking')}>
-                {t('worktreeBarAiWorking')}
-              </span>
-            </>
+            <BrandSpinner size={12} className="shrink-0 self-center" />
           ) : (
             <GitMerge size={12} className={`shrink-0 self-center ${mergeInProgress ? 'text-warn' : 'text-ink-faint'}`} />
           )}

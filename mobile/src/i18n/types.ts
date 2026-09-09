@@ -80,7 +80,6 @@ export interface MobileTranslations {
   worktreeMergeDone: string;
   worktreeMergeBarPending: string;
   worktreeMergeBarConflict: string;
-  worktreeMergeBarAiWorking: string;
   worktreeMergeOpen: string;
   searchPlaceholder: string;
   noSessionsFound: string;

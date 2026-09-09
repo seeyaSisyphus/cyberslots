@@ -3880,18 +3880,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
                     )}
                   </span>
-                  {turnBusy ? (
-                    <span className="activity-text shrink-0 font-medium" data-text={t('worktreeMergeBarAiWorking')}>
-                      {t('worktreeMergeBarAiWorking')}
-                    </span>
-                  ) : (
-                    <span
-                      className="min-w-0 flex-1 truncate font-medium"
-                      style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
-                    >
-                      {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
-                    </span>
-                  )}
+                  {/* 文案恒为合流状态：turnBusy 只换图标——任何编程回合都会 busy，
+                      与合流动作无关，曾用「AI 正在处理…」顶替合流文案实测误导 */}
+                  <span
+                    className="min-w-0 flex-1 truncate font-medium"
+                    style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
+                  >
+                    {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
+                  </span>
                   <span className="ml-auto shrink-0 font-medium" style={{ color: 'var(--accent)' }}>
                     {t('worktreeMergeOpen')}
                   </span>
