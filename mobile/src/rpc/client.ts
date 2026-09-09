@@ -7,8 +7,9 @@
  *  - 关闭码 4001/4004/4029 只触发重连，绝不清 token（仅 auth RPC 的 4001 才清）
  */
 
-import type { AuthResult, Envelope } from './protocol';
+import type { AuthResult, Envelope, RemoteScreencastFrame } from './protocol';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
+import { parseScreencastBinary } from './screencastBinary';
 
 export type ClientState = 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
 
@@ -156,6 +157,8 @@ export class RpcClient {
     const sep = this.relayUrl.includes('?') ? '&' : '?';
     const ws = new WebSocket(`${this.relayUrl}${sep}role=client&id=${encodeURIComponent(this.hostId)}`);
     this.ws = ws;
+    // 二进制帧（screencast 画面，去 base64 税）：要求 ArrayBuffer 交付（默认 Blob 会多一次异步读）。
+    ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
       this.backoffMs = 1000;
       this.pingFailures = 0;
@@ -163,7 +166,10 @@ export class RpcClient {
       if (this.token) void this.authenticate();
       else this.setState('connecting'); // 配对页等用户提交 invite
     };
-    ws.onmessage = (ev) => this.handleMessage(String(ev.data));
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') this.handleMessage(ev.data);
+      else if (ev.data instanceof ArrayBuffer) this.handleBinary(ev.data);
+    };
     ws.onclose = (ev) => {
       this.ws = null;
       this.stopPing();
@@ -358,6 +364,16 @@ export class RpcClient {
   }
 
   // -------------------------------------------------------------- messages
+
+  /** 二进制帧入口：解析后复用事件通道下发 screencast.frame——JPEG 不进 base64，
+   *  直接 Blob URL 上屏（overlay 双缓冲翻层时负责 revoke 旧 URL）。 */
+  private handleBinary(buf: ArrayBuffer): void {
+    const parsed = parseScreencastBinary(buf);
+    if (!parsed) return;
+    const blobUrl = URL.createObjectURL(new Blob([parsed.jpeg], { type: 'image/jpeg' }));
+    const frame: RemoteScreencastFrame = { ...parsed.frame, data: blobUrl, blob: true };
+    for (const cb of this.listeners.event) cb('screencast.frame', frame);
+  }
 
   private handleMessage(raw: string): void {
     let frame: Envelope & { relay?: boolean };

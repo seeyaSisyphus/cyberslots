@@ -8,6 +8,7 @@
 
 import type {
   BrowserActionPreview,
+  ChatSelection,
   ComputerActionPreview,
   EngineId,
   GoalInfo,
@@ -128,13 +129,16 @@ export interface RemoteScreencastFrameMeta {
 }
 
 /** screencast.frame 推送载荷：data 为 base64 JPEG（无前缀）；width/height = 帧像素
- *  尺寸。timestamp 供手机端丢弃滞后帧（>1.5s 直接弃，跳帧追实时自愈弱网积压）。 */
+ *  尺寸。timestamp 供手机端丢弃滞后帧（>1.5s 直接弃，跳帧追实时自愈弱网积压）。
+ *  二进制通道（screencastBinary 线格式）下手机端解码后把 data 填为本地 blob: URL
+ *  并以 blob=true 标记（随用随 revoke，不可持久化）。 */
 export interface RemoteScreencastFrame {
   sessionId: string;
   frameId: number;
   timestamp: number;
   kind: RemoteScreencastKind;
   data: string;
+  blob?: boolean;
   width: number;
   height: number;
   metadata?: RemoteScreencastFrameMeta;
@@ -266,6 +270,10 @@ export interface SessionSummary {
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——手机端项目名/分组键用，
    *  内部检出路径（userData\worktrees\…）不对用户展示。 */
   worktreeSource?: string;
+  /** 隔离检出 → 源仓库的逐条目映射（非 worktree 会话缺省）——工作区管理把检出路径
+   *  换回用户可读的源项目名/路径展示（多仓会话各条目源仓库可能不同，单个
+   *  worktreeSource 表达不了）。 */
+  worktreeEntries?: { path: string; sourceRepo: string }[];
   lastMessagePreview?: string; // MVP 留空（Phase 2 尾消息缓存）
 }
 
@@ -296,7 +304,11 @@ export type SafeSessionMeta = Pick<
   | 'workspaceId'
   | 'workspaceRoots'
   | 'chained'
->;
+> & {
+  /** 隔离检出 → 源仓库映射（非 worktree 会话缺省）：同 SessionSummary.worktreeEntries，
+   *  getMeta/workspaceUpdate 返回路径也要带（手机端工作区管理展示源项目名）。 */
+  worktreeEntries?: { path: string; sourceRepo: string }[];
+};
 
 /** sidechat.open 响应：分支 meta 投影 + fork 锚点信息（手机端据此切片种子
  *  历史、展示分叉缝）。forkSeedCount 为 fork 时从父会话继承的历史条数。 */
@@ -445,6 +457,8 @@ export interface RemoteUndoResult {
   text: string;
   /** 桌面磁盘路径 —— 仅桌面端可直接用；手机端用 images 字段回填。 */
   attachments?: string[];
+  /** 被移除提问携带的选区引用快照（桌面端回填输入框用；手机端无选区胶囊概念，忽略即可）。 */
+  selections?: ChatSelection[];
   /** 附件中白名单图片（≤2MB）转成的 data URL，供手机端输入框回填缩略图。 */
   images?: string[];
 }
@@ -529,7 +543,7 @@ export type RemoteMessage =
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
     }
-  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
+  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
       kind: 'permission';
       id: string;

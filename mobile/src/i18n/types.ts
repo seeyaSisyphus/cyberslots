@@ -80,7 +80,6 @@ export interface MobileTranslations {
   worktreeMergeDone: string;
   worktreeMergeBarPending: string;
   worktreeMergeBarConflict: string;
-  worktreeMergeBarAiWorking: string;
   worktreeMergeOpen: string;
   searchPlaceholder: string;
   noSessionsFound: string;
@@ -219,6 +218,8 @@ export interface MobileTranslations {
   thinkingTime: string;
   planTitle: string;
   planCopy: string;
+  todoLabel: string;
+  todoDismissHint: string;
   subagentTask: string;
   subagentProcess: string;
   subagentResult: string;
@@ -431,6 +432,9 @@ export interface MobileTranslations {
   workspaceFolderHint: string;
   workspaceNoFolders: string;
   workspaceAddFolder: string;
+  workspaceApplying: string;
+  workspaceBusyStarting: string;
+  workspaceBusyTurn: string;
   workspaceNeedTwoFolders: string;
   workspaceCreateBtn: string;
   workspaceCreating: string;
@@ -443,6 +447,7 @@ export interface MobileTranslations {
   filesTab: string;
   changesTab: string;
   changesPillCount: string;
+  changesDismissHint: string;
   browseDir: string;
   noChanges: string;
   noFiles: string;
@@ -719,6 +724,8 @@ export interface MobileTranslations {
   liveMenuEntry: string;
   livePillBrowser: string;
   livePillComputer: string;
+  livePillBrowserRecent: string;
+  livePillComputerRecent: string;
   livePillOpen: string;
   liveTitle: string;
   liveSourceAuto: string;
@@ -746,6 +753,10 @@ export interface MobileTranslations {
   liveApprovalPending: string;
   liveDesktopLockedToast: string;
   liveSubscribeFailed: string;
+  liveTickTitle: string;
+  liveTickThinking: string;
+  liveTickExpand: string;
+  liveTickCollapse: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

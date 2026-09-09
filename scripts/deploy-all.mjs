@@ -23,6 +23,20 @@ console.log('========================================');
 console.log('   CyberSlots 移动端 PWA 全量部署');
 console.log('========================================\n');
 
+// 0. 依赖自愈检测（防止外部 git 分支切换/清理后依赖丢失导致构建失败）
+const tscBin = path.join(ROOT, 'node_modules', '.bin', 'tsc');
+const tscBinWin = path.join(ROOT, 'node_modules', '.bin', 'tsc.cmd');
+const mobileTscBin = path.join(ROOT, 'mobile', 'node_modules', '.bin', 'tsc');
+const mobileTscBinWin = path.join(ROOT, 'mobile', 'node_modules', '.bin', 'tsc.cmd');
+if (!existsSync(tscBin) && !existsSync(tscBinWin)) {
+  console.log('==> [0/3] 检测到根目录依赖缺失，正在自动补全 (npm install)...');
+  execSync('npm install', { cwd: ROOT, stdio: 'inherit' });
+}
+if (!existsSync(mobileTscBin) && !existsSync(mobileTscBinWin)) {
+  console.log('==> [0/3] 检测到移动端依赖缺失，正在自动补全 (npm install --prefix mobile)...');
+  execSync('npm install --prefix mobile', { cwd: ROOT, stdio: 'inherit' });
+}
+
 // 1. 构建移动端
 console.log('==> [1/3] 执行移动端构建 (npm run build --prefix mobile)...');
 execSync('npm run build --prefix mobile', { cwd: ROOT, stdio: 'inherit' });

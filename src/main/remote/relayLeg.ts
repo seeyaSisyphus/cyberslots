@@ -132,6 +132,16 @@ export class RelayLeg {
     }
   }
 
+  /** 发送二进制帧（screencast 画面）：不压缩（JPEG 不可压，省 e2-micro CPU）。 */
+  sendBinary(buf: Buffer): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(buf, { binary: true, compress: false });
+    } catch (err) {
+      log.warn(SCOPE, 'binary send failed', { leg: this.tag }, err instanceof Error ? err : undefined);
+    }
+  }
+
   /** 系统唤醒/解锁：无连接立即连（清掉睡眠期间排队的退避）；半开连接判死重连。 */
   checkWake(): void {
     if (!this.cb.alive()) return;

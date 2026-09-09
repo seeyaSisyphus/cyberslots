@@ -84,47 +84,60 @@ body {
   overflow-anchor: none;
 }
 
-/* 极简轻量滚动条：超细宽度 + 半透明低对比度滑块，极低存在感，触屏滑动淡雅不抢视线 */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--ink) 12%, transparent) transparent;
-}
-
+/* 极简轻量滚动条：超细宽度 + 半透明低对比度滑块 + 胶囊全圆角，极低存在感，触屏滑动淡雅不抢视线，
+   杜绝 scrollbar-width / scrollbar-color 引发的系统原生直角粗滚动条退化 */
+::-webkit-scrollbar,
 *::-webkit-scrollbar {
   width: 4px;
   height: 4px;
 }
 
+::-webkit-scrollbar-track,
 *::-webkit-scrollbar-track {
   background: transparent;
 }
 
+::-webkit-scrollbar-track-piece,
+*::-webkit-scrollbar-track-piece {
+  background: transparent;
+}
+
+::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-thumb,
 *::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--ink) 12%, transparent);
   border-radius: 9999px;
 }
 
+::-webkit-scrollbar-thumb:hover,
 *::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--ink) 24%, transparent);
 }
 
+::-webkit-scrollbar-thumb:active,
 *::-webkit-scrollbar-thumb:active {
   background: color-mix(in srgb, var(--ink) 36%, transparent);
 }
 
+::-webkit-scrollbar-corner,
 *::-webkit-scrollbar-corner {
   background: transparent;
 }
 
+::-webkit-resizer,
+*::-webkit-resizer {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* 静默滚动条 — 浮层/列表等区域用：平时隐形，容器悬停才浮现 */
-.scroll-quiet {
-  scrollbar-color: transparent transparent;
-}
-
-.scroll-quiet:hover {
-  scrollbar-color: color-mix(in srgb, var(--ink) 12%, transparent) transparent;
-}
-
 .scroll-quiet::-webkit-scrollbar {
   width: 4px;
   height: 4px;
@@ -132,6 +145,16 @@ body {
 
 .scroll-quiet::-webkit-scrollbar-track {
   background: transparent;
+}
+
+.scroll-quiet::-webkit-scrollbar-track-piece {
+  background: transparent;
+}
+
+.scroll-quiet::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .scroll-quiet::-webkit-scrollbar-thumb {
@@ -143,6 +166,15 @@ body {
   background: color-mix(in srgb, var(--ink) 12%, transparent);
 }
 
+.scroll-quiet::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.scroll-quiet::-webkit-resizer {
+  display: none;
+  width: 0;
+  height: 0;
+}
 /* 横向滚动容器隐藏滚动条（仍可滑动） */
 .no-scrollbar {
   -ms-overflow-style: none;
@@ -278,8 +310,6 @@ body {
   padding: 0.35em 0;
   margin: 0.5em 0;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
 }
 
 .md-body .katex-display::-webkit-scrollbar {
@@ -288,6 +318,12 @@ body {
 
 .md-body .katex-display::-webkit-scrollbar-track {
   background: transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .md-body .katex-display::-webkit-scrollbar-thumb {
@@ -1051,13 +1087,13 @@ body {
 @keyframes queue-row-in {
   0% {
     opacity: 0;
-    transform: translateY(-8px) scale(0.98);
+    transform: translateY(-6px);
     max-height: 0;
   }
   100% {
     opacity: 1;
-    transform: translateY(0) scale(1);
-    max-height: 48px;
+    transform: translateY(0);
+    max-height: 36px;
   }
 }
 
@@ -1075,7 +1111,7 @@ body {
   }
 }
 
-/* 单条消息移除时优雅淡出并平滑收起高度，200ms 后由 React 卸载（快照续显，丝滑过渡） */
+/* 单条消息手动移除/删除时：优雅淡出并平滑收起高度，200ms 后由 React 卸载（快照续显，丝滑过渡） */
 .queue-row-out {
   animation: queue-row-out 200ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
   pointer-events: none;
@@ -1086,15 +1122,45 @@ body {
   0% {
     opacity: 1;
     transform: translateY(0) scale(1);
-    max-height: 48px;
+    max-height: 36px;
   }
   40% {
     opacity: 0;
-    transform: translateY(-4px) scale(0.97);
+    transform: translateY(-4px) scale(0.98);
   }
   100% {
     opacity: 0;
-    transform: translateY(-4px) scale(0.97);
+    transform: translateY(-4px) scale(0.98);
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    margin-top: 0;
+    margin-bottom: 0;
+  }
+}
+
+/* 单条排队项出列/派发动画（类似桌面端出列丝滑感）：轻快滑向消息流、轻盈淡出并收起高度 */
+.queue-row-dispatch {
+  animation: queue-row-dispatch 220ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+@keyframes queue-row-dispatch {
+  0% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+    max-height: 36px;
+    color: var(--accent);
+  }
+  25% {
+    opacity: 0.95;
+    transform: translateY(-4px) scale(0.99);
+    color: var(--accent);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-10px) scale(0.96);
     max-height: 0;
     padding-top: 0;
     padding-bottom: 0;
@@ -1124,6 +1190,54 @@ body {
   animation: rail-up 180ms ease-in reverse both;
   transform-origin: bottom center;
   pointer-events: none;
+}
+
+/* 行条关闭/移除动画（待办/队列整段）：平滑淡出并收缩高度 */
+.rail-row-out {
+  animation: rail-row-out 220ms cubic-bezier(0.32, 0.72, 0, 1) forwards;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+@keyframes rail-row-out {
+  0% {
+    opacity: 1;
+    transform: translateY(0);
+    max-height: 320px;
+  }
+  30% {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-6px);
+    max-height: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-top-width: 0;
+    border-bottom-width: 0;
+  }
+}
+
+/* 行条进场动画（rail-row-out 的对偶）：关闭后内容真更新重新弹出时，
+   行条从上缘平滑展开浮现（高度 0→自然高 + 淡入 + 轻微下落归位）。 */
+.rail-row-in {
+  animation: rail-row-in 220ms cubic-bezier(0.32, 0.72, 0, 1);
+  overflow: hidden;
+}
+
+@keyframes rail-row-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-4px);
+    max-height: 0;
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+    max-height: 320px;
+  }
 }
 
 /* 页面级路由切换：

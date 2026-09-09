@@ -16,6 +16,7 @@ import type {
   ContextMenuStatus,
   CompatAuditSnapshot,
   CronTask,
+  ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
   EngineEventEnvelope,
@@ -299,6 +300,8 @@ export const IPC = {
   webDebugDrawerToggle: 'web:debug-drawer-toggle',
   /** 弹出窗 chrome 工具条：请求主窗渲染层执行「一键反馈报错」。 */
   webErrorReportSend: 'web:error-report-send',
+  /** 弹出窗 chrome 工具条：点击会话微胶囊，将主窗唤回前台并定位到该会话。 */
+  webFocusSession: 'web:focus-session',
   webLocalStorage: 'web:local-storage',
   webDomPick: 'web:dom-pick',
   // 外部窗口批注（来源 2 无 CDP 降级形态，V1.5）：枚举系统窗口 + 整窗原分辨率截图
@@ -1120,7 +1123,7 @@ export interface CyberSlotsApi {
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填。 */
-  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[] }>;
+  sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[] }>;
   /** Steer the in-flight turn; resolves false when not steerable. */
   sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
   /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
@@ -1425,6 +1428,8 @@ export interface CyberSlotsApi {
   /** 弹出窗工具条：请求主窗发送一键反馈报错。 */
   webErrorReportSend(sessionId: string): Promise<void>;
   /** 页内查找（Ctrl+F 白名单）。 */
+  /** 弹出窗工具条：激活主窗并定位到指定会话。 */
+  webFocusSession(sessionId: string): Promise<void>;
   webFindInPage(sessionId: string, text: string, findNext?: boolean): Promise<void>;
   webStopFind(sessionId: string): Promise<void>;
   /** 当前页 localStorage 快照（value 已截 8KB；非 http 页/异常返回 null）。 */

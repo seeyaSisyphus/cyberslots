@@ -60,6 +60,7 @@ import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from 
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import SelectionViewerModal from './SelectionViewerModal';
 import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
 import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
@@ -180,6 +181,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   }, [toolBlocked]);
   // 点击缩略图放大预览的灯箱（图片 object URL；null = 关闭）。
   const [lightbox, setLightbox] = useState<string | null>(null);
+  const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -247,7 +249,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
       return;
     }
-    restoreMessage(undoDraft.text, undoDraft.attachments);
+    restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
   }, [undoDraft, sessionId, archived]);
@@ -1000,6 +1002,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             useChatStore.getState().removeQueued(sessionId, item.id);
             chipRef.current?.focus();
           }}
+          onViewSelection={(sels) => setViewingSels(sels)}
         />
         <div
           onDrop={onDrop}
@@ -1065,6 +1068,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               skipSelInsert.current = true;
               for (const sel of sels) useChatStore.getState().addSelection(sessionId, sel);
             }}
+            onSelectionClick={(selId) => {
+              const cur = useChatStore.getState().selections[sessionId] ?? [];
+              const found = cur.find((s) => s.id === selId);
+              if (found) setViewingSels([found]);
+            }}
+            onFileClick={(p) => useChatStore.getState().requestFilePreview(sessionId, p)}
             onFullCopyCut={onFullCopyCut}
             placeholder={composerPlaceholder}
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
@@ -1092,7 +1101,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </div>
           )}
 
-          <div className={`flex items-center gap-1.5 pl-[9px] pr-3 pb-2.5 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
+          <div className={`flex items-center gap-1.5 pl-[9px] pr-2 pb-2 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器 / 电脑控制。
                 当输入框因右侧面板变窄时，按梯队承接从底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
@@ -1239,6 +1248,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       )}
 
       <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <SelectionViewerModal
+        open={!!viewingSels?.length}
+        onClose={() => setViewingSels(null)}
+        selections={viewingSels}
+      />
     </div>
   );
 }
@@ -1251,10 +1265,12 @@ function TopRails({
   sessionId,
   onEditGoal,
   onEditItem,
+  onViewSelection,
 }: {
   sessionId: string;
   onEditGoal: (initial: string) => void;
   onEditItem: (item: QueuedMessage) => void;
+  onViewSelection: (sels: ChatSelection[]) => void;
 }): JSX.Element | null {
   const hasQueue = useChatStore((s) => (s.queues[sessionId]?.length ?? 0) > 0);
   const hasGoal = useChatStore((s) => !!s.goals[sessionId]);
@@ -1276,7 +1292,7 @@ function TopRails({
   if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar) return null;
   return (
     <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
-      <QueuePanel sessionId={sessionId} onEditItem={onEditItem} />
+      <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
       {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
@@ -1295,9 +1311,11 @@ const EMPTY_QUEUE: QueuedMessage[] = [];
 function QueuePanel({
   sessionId,
   onEditItem,
+  onViewSelection,
 }: {
   sessionId: string;
   onEditItem: (item: QueuedMessage) => void;
+  onViewSelection?: (sels: ChatSelection[]) => void;
 }): JSX.Element | null {
   const t = useT();
   const queue = useChatStore((s) => s.queues[sessionId]) ?? EMPTY_QUEUE;
@@ -1378,11 +1396,16 @@ function QueuePanel({
               )}
               {item.selections && item.selections.length > 0 && (
                 <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : s.fileName)).join(', ')} side="bottom">
-                  <span
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onViewSelection?.(item.selections!);
+                    }}
                     className="shrink-0 self-center rounded bg-accent-soft px-1.5 py-0.5 text-[10px] text-accent"
                   >
                     +{item.selections.length} {t('selRefs')}
-                  </span>
+                  </button>
                 </Tip>
               )}
               {item.attachments && item.attachments.length > 0 && (

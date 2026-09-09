@@ -36,11 +36,12 @@ import {
   type RemoteNotificationItem,
   type RemoteQueueConsumedItem,
   type RemoteQueuedItem,
+  type RemoteScreencastFrame,
   type RemoteStatusView,
   type SessionRuntimeView,
-  type SessionSummary,
   type WebPushPayload,
 } from '@shared/remote';
+import { encodeScreencastBinary, screencastHeaderFromFrame } from '@shared/screencastBinary';
 import { IPC } from '@shared/ipc';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
@@ -246,6 +247,7 @@ export class RemoteService {
       ...(deps.computer ? { computer: deps.computer } : {}),
       pushTo: (connId, method, params) => this.pushTo(connId, method, params),
       pushAll: (method, params) => this.push(method, params),
+      pushBinaryTo: (connId, frame, jpeg) => this.pushScreencastBinary(connId, frame, jpeg),
       isSessionVisible: (sessionId) => {
         const meta = this.metaOf(sessionId);
         return !!meta && isRemoteEventVisible(meta);
@@ -769,6 +771,14 @@ export class RemoteService {
     conn.leg.sendRaw({ v: 1, conn: conn.rawConnId, rpc: { jsonrpc: '2.0', method, params } });
   }
 
+  /** 画面帧二进制单播（去 base64 税）：仅声明 binary 能力的订阅 conn 走此路
+   *  （hub 按订阅协商分流）；header.conn 填 relay 视角原始 connId 供 relay 路由。 */
+  private pushScreencastBinary(connId: string, frame: RemoteScreencastFrame, jpeg: Buffer): void {
+    const conn = this.conns.get(connId);
+    if (!conn?.authed || !conn.leg || conn.rawConnId === undefined) return;
+    conn.leg.sendBinary(encodeScreencastBinary(screencastHeaderFromFrame(frame, conn.rawConnId), jpeg));
+  }
+
   // -------------------------------------------------------- terminal tap
 
   /** TerminalService 输出 tap：转发「手机自己的远程终端（remote: 前缀 key）+
@@ -1258,7 +1268,7 @@ export class RemoteService {
         this.updatedPending.clear();
         for (const id of ids) {
           const meta = this.metaOf(id);
-          if (meta && isRemoteVisible(meta)) this.push('session.updated', toSummary(meta));
+          if (meta && isRemoteVisible(meta)) this.push('session.updated', toSessionSummary(meta));
         }
       }, UPDATED_FLUSH_MS);
     }
@@ -1462,29 +1472,6 @@ export class RemoteService {
 }
 
 // ------------------------------------------------------------------ helpers
-
-function toSummary(m: SessionMeta): SessionSummary {
-  return {
-    id: m.id,
-    engine: m.engine,
-    title: m.title,
-    cwd: m.cwd,
-    workspaceRoots: m.workspaceRoots ? [...m.workspaceRoots] : undefined,
-    status: m.status,
-    chatMode: m.chatMode,
-    modelId: m.modelId,
-    effort: m.effort,
-    permissionMode: m.permissionMode,
-    planMode: m.planMode,
-    unread: m.unread,
-    pinned: m.pinned,
-    locked: m.locked,
-    updatedAt: m.updatedAt,
-    archivedAt: m.archivedAt,
-    completedAt: m.completedAt,
-    interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
-  };
-}
 
 function toRemoteNotification(n: NotificationCenterItem): RemoteNotificationItem {
   return {

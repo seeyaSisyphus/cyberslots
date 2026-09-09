@@ -94,13 +94,16 @@ export interface RemoteScreencastFrameMeta {
   screenHeight?: number;
 }
 
-/** screencast.frame 推送：data = base64 JPEG；滞后 >1.5s 的帧直接丢弃。 */
+/** screencast.frame 推送：data = base64 JPEG；滞后 >1.5s 的帧直接丢弃。
+ *  二进制通道（screencastBinary 线格式）解码后 data 填本地 blob: URL 并以
+ *  blob=true 标记（随用随 revoke，不可持久化）。 */
 export interface RemoteScreencastFrame {
   sessionId: string;
   frameId: number;
   timestamp: number;
   kind: RemoteScreencastKind;
   data: string;
+  blob?: boolean;
   width: number;
   height: number;
   metadata?: RemoteScreencastFrameMeta;
@@ -204,6 +207,9 @@ export interface SessionSummary {
   worktreeBranch?: string;
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——项目名/分组键用。 */
   worktreeSource?: string;
+  /** 隔离检出 → 源仓库的逐条目映射（非 worktree 会话缺省）——工作区管理把检出路径
+   *  换回用户可读的源项目名/路径展示（桌面 shared/remote.ts 同构）。 */
+  worktreeEntries?: { path: string; sourceRepo: string }[];
 }
 
 /** worktree.inspect 响应 — 创建流「隔离 worktree」开关可用性预查：
@@ -456,7 +462,7 @@ export type RemoteMessage =
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
     }
-  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number }
+  | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
       kind: 'permission';
       id: string;
@@ -783,6 +789,9 @@ export interface RemoteUndoResult {
   attachments?: string[];
   /** 附件中图片的 data URL（attachments 是桌面磁盘路径手机不可读，用此字段回填）。 */
   images?: string[];
+  /** 被移除提问携带的选区引用快照（桌面端回填重建魔法贴用；手机端纯文本通道无选区胶囊概念，忽略）。
+   *  桌面侧类型为 ChatSelection[]，移动端不消费故以 unknown[] 占位保持字段对齐。 */
+  selections?: unknown[];
 }
 
 /** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */
