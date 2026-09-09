@@ -189,56 +189,80 @@ input[type='number']::-webkit-inner-spin-button {
   background: var(--selection-bg);
 }
 
-/* 极简通透轻量滚动条：纤细尺寸 + 低不透明度半透明滑块，极大降低视觉存在感 */
-* {
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
-}
-
+/* 极简通透轻量滚动条：纤细 4px 纯视觉位置指示 + 胶囊全圆角 + 低不透明度半透明滑块，
+   坚决不挂载 scrollbar-width:thin / scrollbar-color，杜绝 Chromium 在 Windows 平台
+   退化为系统原生粗边、直角与小箭头三角控件。 */
+::-webkit-scrollbar,
 *::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
 }
 
+::-webkit-scrollbar-track,
 *::-webkit-scrollbar-track {
   background: transparent;
 }
 
+::-webkit-scrollbar-track-piece,
+*::-webkit-scrollbar-track-piece {
+  background: transparent;
+}
+
+::-webkit-scrollbar-button,
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-thumb,
 *::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--ink) 14%, transparent);
   border-radius: 9999px;
   transition: background-color 0.2s ease;
 }
 
+::-webkit-scrollbar-thumb:hover,
 *::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--ink) 28%, transparent);
 }
 
+::-webkit-scrollbar-thumb:active,
 *::-webkit-scrollbar-thumb:active {
   background: color-mix(in srgb, var(--ink) 42%, transparent);
 }
 
+::-webkit-scrollbar-corner,
 *::-webkit-scrollbar-corner {
   background: transparent;
 }
 
+::-webkit-resizer,
+*::-webkit-resizer {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
 /* 静默滚动条 — 侧栏等画布区域用：平时隐形，悬停容器才浮现，
    避免常驻滑块贴着浮层边缘像一条假分隔线 */
-.scroll-quiet {
-  scrollbar-color: transparent transparent;
-}
-
-.scroll-quiet:hover {
-  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
-}
-
 .scroll-quiet::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 4px;
+  height: 4px;
 }
 
 .scroll-quiet::-webkit-scrollbar-track {
   background: transparent;
+}
+
+.scroll-quiet::-webkit-scrollbar-track-piece {
+  background: transparent;
+}
+
+.scroll-quiet::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .scroll-quiet::-webkit-scrollbar-thumb {
@@ -253,6 +277,16 @@ input[type='number']::-webkit-inner-spin-button {
 
 .scroll-quiet:hover::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--ink) 28%, transparent);
+}
+
+.scroll-quiet::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+.scroll-quiet::-webkit-resizer {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 /* 无滚动条 — 输入框/横向标签栏等用：永不显滚动条 */
@@ -708,8 +742,6 @@ input[type='number']::-webkit-inner-spin-button {
   padding: 0.35em 0;
   margin: 0.6em 0;
   -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--ink) 14%, transparent) transparent;
 }
 
 .md-body .katex-display::-webkit-scrollbar {
@@ -718,6 +750,12 @@ input[type='number']::-webkit-inner-spin-button {
 
 .md-body .katex-display::-webkit-scrollbar-track {
   background: transparent;
+}
+
+.md-body .katex-display::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 .md-body .katex-display::-webkit-scrollbar-thumb {

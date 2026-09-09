@@ -5,12 +5,16 @@
  * session.workspaceUpdate 唯一入口（桌面侧含信任门、指纹绑定工作区实体、
  * 引擎热重启续接）。ambiguous = 同集合命中多个工作区实体，选一个重试；
  * untrusted = 新根未过信任门，确认后 trust.confirm 再重试原动作。
+ * 展示两条纪律：① 隔离会话的检出路径一律经 worktreeEntries 换回源仓库名/源路径
+ * （cs-MMDD-xxxx 检出目录名对用户无意义）；② 忙碌提示的 status 取 store 实时值
+ * （meta 是快照），且引擎重启中（starting）与会话执行中分开表达。
  */
 
 import { useEffect, useRef, useState } from 'react';
 
 import type { RemoteSessionWorkspaceUpdateResult, RemoteWorkspaceEntry, SafeSessionMeta } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -39,6 +43,7 @@ export function WorkspaceSheet({
   onChanged: (meta: SafeSessionMeta) => void;
 }): JSX.Element | null {
   const showToast = useRemoteStore((s) => s.showToast);
+  const t = useT();
   // 进/离场动画：关闭先播滑出，播完才卸载（open 由父级驱动）
   const { mounted, leaving } = useEnterLeave(open, 240);
   const kbInset = useKeyboardInset();
@@ -62,7 +67,18 @@ export function WorkspaceSheet({
     onClose();
   };
 
-  const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
+  // 状态取实时值：meta 是打开抽屉时的快照（仅 onChanged 才换），引擎热重启完成后的
+  // status 回流必须走 store 订阅——否则「会话进行中」提示在重启结束后残留不消。
+  const liveStatus = useRemoteStore((s) => s.sessions.find((x) => x.id === meta.id)?.status);
+  const status = liveStatus ?? meta.status;
+  // starting（引擎热重启，多由本抽屉的工作区调整自己触发）与会话执行中分开表达。
+  const starting = status === 'starting';
+  const busy = starting || status === 'running' || status === 'awaiting';
+
+  /** 隔离会话的检出路径（userData\worktrees\…\cs-MMDD-xxxx）对用户无意义：
+   *  展示换回源仓库名/源路径；直通目录（非 git，未隔离）不在映射内，原样展示。 */
+  const sourceOf = (root: string): string =>
+    meta.worktreeEntries?.find((e) => normPath(e.path) === normPath(root))?.sourceRepo ?? root;
 
   // 组件常驻保活挂动画状态机：重开时按最新 meta 复位内部态
   //（原先随关闭整体卸载自然复位，现只在 open 翻真时同步；onChanged 路径已自行 setRoots）。
@@ -98,7 +114,7 @@ export function WorkspaceSheet({
       showToast('工作区已更新');
     } catch (err) {
       const code = (err as { code?: number }).code;
-      if (code === 4009) showToast('会话进行中，结束后才能调整');
+      if (code === 4009) showToast(t('workspaceBusyTurn'));
       else showToast((err instanceof Error ? err.message : '') || '调整失败，请重试');
     } finally {
       setActing(false);
@@ -239,10 +255,10 @@ export function WorkspaceSheet({
                   return (
                     <div key={r} className="flex items-center gap-2.5 rounded-2xl bg-bg-panel p-3">
                       <span className="text-[13px]">📁</span>
-                      <button className="min-w-0 flex-1 text-left" onClick={() => switchActive(r)} disabled={busy || acting} title={r}>
-                        <span className="block truncate text-[12.5px] font-medium text-ink">{baseName(r)}</span>
+                      <button className="min-w-0 flex-1 text-left" onClick={() => switchActive(r)} disabled={busy || acting} title={sourceOf(r)}>
+                        <span className="block truncate text-[12.5px] font-medium text-ink">{baseName(sourceOf(r))}</span>
                         <span className="block truncate text-[10px] text-ink-faint">
-                          {isActive ? '当前工作目录' : r}
+                          {isActive ? '当前工作目录' : sourceOf(r)}
                         </span>
                       </button>
                       {isActive ? (
@@ -285,10 +301,12 @@ export function WorkspaceSheet({
                 <div className="flex items-center justify-center gap-2 pt-2 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
                   {acting ? (
                     <>
-                      <BrandSpinner size={12} /> 正在应用…
+                      <BrandSpinner size={12} /> {t('workspaceApplying')}
                     </>
+                  ) : starting ? (
+                    t('workspaceBusyStarting')
                   ) : (
-                    '会话进行中，结束后才能调整'
+                    t('workspaceBusyTurn')
                   )}
                 </div>
               )}

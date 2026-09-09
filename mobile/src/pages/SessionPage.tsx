@@ -68,8 +68,12 @@ const LIVE_PILL_LINGER_MS = 30_000;
 /** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
  *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。 */
 const FIRST_PAINT_TAIL = 80;
-/** 尾窗里找不到 user 消息（最后一轮被截断）时，首屏前最多向前补几页。 */
+/** 尾窗里找不到 user 消息（最后一轮被截断）时，向前补页直到把提问补出来
+ *  （或已经补到最早一条）。已结束/静止回合的首屏必须落在完整回合上，宁可
+ *  loading 多等一会，也不能先把半截正文上屏、随后工具调用前插造成内容突变。 */
 const FIRST_PAINT_BACKFILL_CHUNK = 120;
+/** 进行中回合的首屏向前补页上限：流式落盘会让 total 不断变化，不能无限等；
+ *  已结束/静止回合不设上限，必须补到本回合 user 才允许结束 loading。 */
 const FIRST_PAINT_BACKFILL_MAX = 3;
 /** 尾部刷新窗口：turnEnded / invalidate / 发送对账都只刷这个窗口，不冲掉已前插历史。 */
 const REFRESH_TAIL = 140;
@@ -1352,9 +1356,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }, delay);
   };
 
-  /** 首屏：先拉尾部小窗；若尾窗里没有 user 消息，说明最后一轮问答被截断，
-   *  最多向前补 FIRST_PAINT_BACKFILL_MAX 页把提问补出来（已完成 / 正在输出
-   *  都适用 —— 输出中的 stream 必须接在已落盘 user 之后才不会错位）。 */
+  /** 首屏：先拉尾部小窗；若尾窗里没有 user 消息，说明最后一轮问答被截断。
+   *  已结束/静止回合持续向前补页直到把提问补出来或已到最早一条；进行中回合
+   *  最多补 FIRST_PAINT_BACKFILL_MAX 页后先上屏，避免流式落盘期间空转饿死。 */
   const fullLoadRttThreshold = settings?.fullLoadRttMs ?? FULL_LOAD_RTT_THRESHOLD_MS;
   const startInitialLoad = useCallback(async (): Promise<void> => {
     const gen = sessionGenRef.current;
@@ -1404,14 +1408,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
 
       // 高延迟渐进式首屏：尾窗里没有 user 消息（最后一轮被截断）时，
-      // 最多向前补 FIRST_PAINT_BACKFILL_MAX 页把提问补出来（已完成/正在输出
-      // 都适用  输出中的 stream 必须接在已落盘 user 之后才不会错位）。
+      // 持续向前补页，直到把本回合提问补出来或已经补到最早一条（已完成/
+      // 正在输出都适用 —— 输出中的 stream 必须接在已落盘 user 之后才不会
+      // 错位）。已结束/静止回合不设固定页数上限：半截回合一旦先上屏，稍后
+      // 工具调用前插就会把正文屏“替换”掉；loading 多停一会好过首屏突变。
+      // 进行中回合仍保留上限，避免流式落盘导致 total 不断变化时空转饿死。
+      const firstPaintSettled =
+        items.some((m) => m.kind === 'turn_end') || !hasVisibleActivity(items);
       let backfills = 0;
       while (
         items.length > 0 &&
         items.length < totalNow &&
         !items.some((m) => m.kind === 'user') &&
-        backfills < FIRST_PAINT_BACKFILL_MAX
+        (firstPaintSettled || backfills < FIRST_PAINT_BACKFILL_MAX)
       ) {
         const end = totalNow - items.length;
         const count = Math.min(FIRST_PAINT_BACKFILL_CHUNK, end);
@@ -1422,6 +1431,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         );
         if (gen !== sessionGenRef.current) return;
         if (older.total !== totalNow) return; // 总数在补页期间变了：放弃本批，韧性补拉会重来
+        if (older.items.length === 0) return; // 服务端异常空页：放弃本批，避免空转
         items = [...older.items, ...items];
         totalNow = older.total;
         backfills += 1;
@@ -1432,8 +1442,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 尾部刷新已经先上屏了：不拿较早的首屏快照覆盖更新数据。
         if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= totalNow)) return null;
         // 首屏是唯一允许「从非贴底状态主动钉底」的窗口更新；用户在 loading
-        // 窗口内已上滑时（userInterrupt/upwardGesture）不得钉底。
-        windowCommitPinRef.current = !userInterruptRef.current && !upwardGestureRef.current;
+        // 窗口内已上滑时（userInterrupt/upwardGesture）不得钉底。若上次离开
+        // 时缓存的是非贴底位置，同样不先钉底，交给紧随其后的恢复 layoutEffect
+        // 在 paint 前直接落到缓存位置，避免低延迟整段加载也闪一帧「底部正文」。
+        const cachedScroll = scrollCache.get(sessionId);
+        const hasSavedScroll = !!cachedScroll && !cachedScroll.wasAtBottom;
+        windowCommitPinRef.current =
+          !hasSavedScroll && !userInterruptRef.current && !upwardGestureRef.current;
         return mergeTailWindow(cur, totalNow, items);
       });
       if (gen !== sessionGenRef.current) return;
@@ -1790,15 +1805,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [messagesInvalidated]);
 
   // ── 切会话恢复滚动位置（同桌面 ChatView）──
-  // 手机消息是异步拉的：挂载时列表还是空的，等本会话首批消息渲染后再应用
-  // 缓存位置（restoredRef 一次性）。之前贴底 → 贴底 + 短守卫兜渲染延迟；
-  // 之前离底 → 按比例恢复，500ms 后二次校准（水合分帧导致 scrollHeight 变化）。
+  // 手机消息是异步拉的：挂载时列表还是空的，等本会话首批消息进入 DOM 后在
+  // paint 前就应用缓存位置（useLayoutEffect），避免低延迟整段加载时先画一帧
+  // 「底部正文」再跳回上次的「工具调用区域」。之前贴底 → 贴底 + 短守卫兜渲染
+  // 延迟；之前离底 → 按比例恢复，500ms 后二次校准（水合分帧导致 scrollHeight
+  // 变化）。
   const hasMessages = messages.length > 0;
-  useEffect(() => {
+  const sessionReady = !!session;
+  useLayoutEffect(() => {
     if (restoredRef.current || !hasMessages) return;
-    restoredRef.current = true;
     const el = listRef.current;
-    if (!el) return;
+    if (!el) return; // 列表还没挂载（F5 直达 / 会话列表未就绪）：等 listLoaded/session 变化后再恢复
+    restoredRef.current = true;
     const cached = scrollCache.get(sessionId);
     if (cached && !cached.wasAtBottom) {
       stickToBottomRef.current = false;
@@ -1848,7 +1866,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }, 500);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasMessages, sessionId]);
+  }, [hasMessages, sessionId, listLoaded, sessionReady]);
 
   // 搜索定位与高亮：点击搜索结果进入会话后，平滑居中滚动到目标消息并高亮闪烁
   useEffect(() => {
@@ -2547,7 +2565,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     client
       .call('worktree.mergePrecheck', { sessionId: sid })
       .then((r) => {
-        if (mergeReqSession.current === sid) setMergePrecheck(r as WorktreeMergePrecheckRpcResult);
+        if (mergeReqSession.current !== sid) return;
+        const res = r as WorktreeMergePrecheckRpcResult;
+        setMergePrecheck(res);
+        // 回写共享 pendingSummary 快照：顶栏徽标色调的唯一数据源（同桌面 Sidebar
+        // worktreePending 口径），本次结果即刻生效、下次进入首帧即正确着色；
+        // 首页卡片/「仅看待合流」筛选同步受益。precheck 为 null（非隔离会话）不写。
+        const p = res.precheck;
+        if (p) {
+          const ahead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
+          const merging = p.entries.some((e) => e.mergeInProgress);
+          const dirty = p.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
+          const cur = useRemoteStore.getState().pendingMerge;
+          useRemoteStore.setState({ pendingMerge: { ...(cur ?? {}), [sid]: { ahead, merging, dirty } } });
+        }
       })
       .catch(() => {
         if (mergeReqSession.current === sid) setMergePrecheck(null);
@@ -2573,7 +2604,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!mergeInProgress && totalAhead <= 0) return null;
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
-  // 顶栏分支徽标高亮状态（比 rails 行条口径宽一档）：含「未提交改动」——
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
   const railsActive =
     queued.length > 0 ||
@@ -2586,15 +2616,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     showChangesPill;
   const railsVis = useEnterLeave(railsActive, 200);
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
-  // 数据复用本页已有 precheck（挂载/回合收尾/抽屉动作三处刷新），零额外请求。
+  // 徽标色调唯一数据源 = remoteStore.pendingMerge 共享快照（同桌面 Sidebar
+  // worktreePending 口径）：首页聚合拉取 + 本页 precheck 回写双通道保鲜，
+  // 进入会话首帧即正确着色，无 precheck 往返灰窗；快照缺失（未曾拉取/旧桌面）= 中性灰。
+  const wtPendingSeed = useRemoteStore((s) => (session?.worktreeBranch ? s.pendingMerge?.[sessionId] : undefined));
   const wtBadgeTone = useMemo<'conflict' | 'pending' | null>(() => {
-    const p = mergePrecheck?.precheck;
-    if (!p || !isWorktreeSession) return null;
-    if (p.entries.some((e) => e.mergeInProgress)) return 'conflict';
-    const ahead = p.entries.reduce((n, e) => n + (e.alreadyMerged ? 0 : e.commitsAhead), 0);
-    const dirty = p.entries.some((e) => !e.alreadyMerged && e.dirtyFiles.length > 0);
-    return ahead > 0 || dirty ? 'pending' : null;
-  }, [mergePrecheck, isWorktreeSession]);
+    if (!isWorktreeSession || !wtPendingSeed) return null;
+    if (wtPendingSeed.merging) return 'conflict';
+    return wtPendingSeed.ahead > 0 || wtPendingSeed.dirty === true ? 'pending' : null;
+  }, [isWorktreeSession, wtPendingSeed]);
 
   // ── 中止回答（同桌面 Composer 停止钮）──
   const [stopping, setStopping] = useState(false);
@@ -3888,8 +3918,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   >
                     {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
                   </span>
-                  <span className="ml-auto shrink-0 font-medium" style={{ color: 'var(--accent)' }}>
-                    {t('worktreeMergeOpen')}
+                  <span className="ml-auto flex shrink-0 items-center font-medium" style={{ color: 'var(--accent)' }}>
+                    <span className="shrink-0">{t('worktreeMergeOpen')}</span>
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <ChevronRight size={12} className="shrink-0" />
+                    </span>
                   </span>
                 </button>
               </div>
