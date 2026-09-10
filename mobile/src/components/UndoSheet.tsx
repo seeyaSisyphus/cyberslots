@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, RotateCcw, X } from 'lucide-react';
 
 import type { RemoteSessionChangeEntry, RemoteUndoPreview } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
+import { changeStatCh, DiffStat } from './changeStats';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
@@ -30,6 +31,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
   // preview 为真值但 files 缺失时按「无快照」分支渲染，绝不能让整页崩到错误边界。
   const files = preview != null && Array.isArray(preview.files) ? preview.files : undefined;
   const unattributed = preview != null && typeof preview.unattributed === 'number' ? preview.unattributed : 0;
+  const statCh = useMemo(() => changeStatCh(files ?? []), [files]);
 
   useBackIntercept(open, () => {
     if (!busy) onClose();
@@ -125,8 +127,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
                           {f.sessions} 会话
                         </span>
                       )}
-                      <span className="shrink-0 font-mono text-[11px] text-[var(--ok)]">+{f.adds}</span>
-                      <span className="shrink-0 font-mono text-[11px] text-[var(--err)]">-{f.dels}</span>
+                      <DiffStat adds={f.adds} dels={f.dels} ch={statCh} />
                     </div>
                   );
                 })}

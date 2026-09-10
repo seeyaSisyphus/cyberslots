@@ -199,8 +199,7 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     // 验证展示了变更列表内容而非文件树
     expect(document.body.textContent).toContain('index.ts');
     expect(document.body.textContent).toContain('+5');
-    expect(document.body.textContent).toContain('-1');
-
+    expect(document.body.textContent).toContain('−1');
     await act(async () => root.unmount());
     host.remove();
   });
