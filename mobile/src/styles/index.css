@@ -247,17 +247,57 @@ body {
   animation: breathe 1.6s ease-in-out infinite;
 }
 
-/* markdown 正文（SessionPage 气泡内） */
+/* markdown 正文（SessionPage 气泡内：移动端阅读体验优化） */
 .md-body {
-  font-size: 14px;
-  line-height: 1.65;
+  font-size: 14.5px;
+  /* 1.78 行高：为连续 5 行以上的技术论述长段落注入行间导向与通透感 */
+  line-height: 1.78;
   word-break: break-word;
   overflow-wrap: anywhere;
   max-width: 100%;
+  /* 微降纯黑饱和度，消除密集大段落的“黑铁块”压迫感 */
+  color: color-mix(in srgb, var(--ink) 93%, transparent);
 }
+
+/* 消除首尾元素的冗余外边距，与上方折叠工具条/下方操作区紧密贴合 */
+.md-body > :first-child {
+  margin-top: 0 !important;
+}
+.md-body > :last-child {
+  margin-bottom: 0 !important;
+}
+
+/* 段落呼吸感提升：杜绝密集文字块黏连成墙 */
 .md-body p {
-  margin: 0.35em 0;
+  margin: 0.7em 0;
 }
+
+/* 标题字阶与视觉锚点：分层清晰，避免与正文混为一团 */
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4 {
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.4;
+}
+.md-body h1 {
+  font-size: 1.25em;
+  margin: 1.15em 0 0.45em;
+}
+.md-body h2 {
+  font-size: 1.14em;
+  margin: 1.0em 0 0.4em;
+}
+.md-body h3 {
+  font-size: 1.05em;
+  margin: 0.85em 0 0.3em;
+}
+.md-body h4 {
+  font-size: 0.98em;
+  margin: 0.75em 0 0.25em;
+}
+
 .md-body pre {
   background: var(--bg-active);
   border-radius: 8px;
@@ -266,35 +306,115 @@ body {
   max-width: 100%;
   font-size: 12px;
 }
+
+/* 行内代码胶囊：柔化半透明背景 + 细微描边，告别深色狗皮膏药感，保持文字通读流畅 */
 .md-body code {
   font-family: ui-monospace, Menlo, Consolas, monospace;
-  font-size: 0.92em;
-  background: var(--bg-active);
-  border-radius: 4px;
-  padding: 0.08em 0.3em;
+  font-size: 0.88em;
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  border-radius: 5px;
+  padding: 0.06em 0.32em;
+  vertical-align: 0.04em;
 }
 .md-body pre code {
   background: transparent;
+  border: none;
   padding: 0;
+  vertical-align: baseline;
 }
+
 .md-body a {
   color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
+
+/* 列表节奏化：项与项之间拉开呼吸间距，复合段落列表条理分明 */
 .md-body ul,
 .md-body ol {
-  padding-left: 1.3em;
-  margin: 0.3em 0;
+  padding-left: 1.35em;
+  margin: 0.55em 0;
 }
+.md-body ul {
+  list-style: disc;
+}
+.md-body ol {
+  list-style: decimal;
+}
+.md-body li {
+  margin: 0.25em 0;
+}
+.md-body li + li {
+  margin-top: 0.5em;
+}
+
+/* 嵌套列表缩进紧凑化：次级列表缩进从 1.35em 收紧到 1.15em，窄屏下多级要点不被挤成细条 */
+.md-body ul ul,
+.md-body ul ol,
+.md-body ol ul,
+.md-body ol ol {
+  padding-left: 1.15em;
+  margin: 0.25em 0;
+}
+
+/* 引用块：极简左侧细线，不加厚重彩底 */
+.md-body blockquote {
+  margin: 0.65em 0;
+  padding-left: 0.8em;
+  border-left: 2.5px solid color-mix(in srgb, var(--ink) 25%, transparent);
+  color: var(--ink-soft);
+}
+.md-body blockquote p {
+  margin: 0.25em 0;
+}
+
+/* 表格：去网格线修容（仅保留极淡行横线，无外层卡片嵌套与死板纵网格），横向自然舒展 */
 .md-body table {
   border-collapse: collapse;
   display: block;
   max-width: 100%;
   overflow-x: auto; /* 宽表格在自身内部滚动，不撑破对话区 */
+  margin: 0.65em 0;
+  -webkit-overflow-scrolling: touch;
 }
-.md-body td,
+.md-body th,
+.md-body td {
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  padding: 6px 10px;
+  font-size: 0.92em;
+  text-align: left;
+}
 .md-body th {
-  border: 1px solid var(--line);
-  padding: 3px 7px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  border-bottom: 1.5px solid var(--line);
+}
+.md-body tr:last-child td {
+  border-bottom: 1px solid var(--line);
+}
+.md-body table::-webkit-scrollbar {
+  height: 4px;
+}
+.md-body table::-webkit-scrollbar-track {
+  background: transparent;
+}
+.md-body table::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.md-body table::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 9999px;
+}
+
+.md-body hr {
+  border: none;
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  margin: 0.9em 0;
 }
 
 /* ============ KaTeX 数学公式渲染 ============ */
