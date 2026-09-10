@@ -35,6 +35,8 @@ import type {
   SessionDigest,
   SessionRuntimeView,
   SessionSummary,
+  CronRailActResult,
+  CronRailDecision,
   WorktreePendingSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
@@ -239,6 +241,11 @@ interface RemoteStore extends PersistedState {
   saveCron: (task: RemoteCronTask) => Promise<void>;
   /** 删除定时任务：调用桌面 cron.delete，成功后用返回的全量列表覆盖本地。 */
   deleteCron: (id: string) => Promise<void>;
+  /** 「定时任务去向」rail 表态（fork / 切引擎产物）：调用桌面 cron.railAct 原子
+   *  批处理（候选归属实时校验 + 迁移 + 落定），成功后用响应里的会话投影刷新
+   *  本地（rail 是否收起由 meta.cronRail.decision 决定）并补拉任务列表；
+   *  失败抛错，由调用方就地提示。 */
+  actCronRail: (sessionId: string, decision: CronRailDecision) => Promise<CronRailActResult>;
   /** 修改桌面公开设置（settings.update）：成功用返回的最新 PublicSettings 覆盖本地。 */
   updateSettings: (patch: PublicSettingsPatch) => Promise<void>;
   showToast: (input: ToastInput, opts?: { actionLabel?: string; onAction?: () => void; duration?: number }) => void;
@@ -866,6 +873,24 @@ export const useRemoteStore = create<RemoteStore>()(
           get().showToast(err instanceof RpcError ? err.message : '定时任务删除失败');
           throw err;
         }
+      },
+
+      actCronRail: async (sessionId, decision) => {
+        const result = await client.call<CronRailActResult>(
+          'cron.railAct',
+          { sessionId, decision },
+          60_000,
+        );
+        if (result.session) get().upsertSession(result.session);
+        // 任务归属/列表变了：补拉全量任务，火起来的徽标与候选清单立即对齐
+        // （桌面 cron.updated 推送仍会二次自愈，失败不阻断表态）。
+        try {
+          const crons = await client.call<RemoteCronTask[]>('cron.list');
+          set({ crons });
+        } catch {
+          /* 忽略：推送自愈 */
+        }
+        return result;
       },
 
       updateSettings: async (patch) => {

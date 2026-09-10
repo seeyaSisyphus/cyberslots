@@ -178,6 +178,43 @@ export const SCREENCAST_ERR = {
   inputDisabled: 4025,
 } as const;
 
+/** 「定时任务去向」rail 表态动作：move=跟随迁移 / copy=复制一份 / keep=保持原样。 */
+export type CronRailDecision = 'move' | 'copy' | 'keep';
+
+/**
+ * 「定时任务去向」rail（桌面 SessionMeta.cronRail 的远程投影）：fork / 切引擎
+ * 产生新会话时挂在子会话上的一次性把关。taskIds 是创建那一刻源会话绑定任务的
+ * id 快照（成员资格冻结，之后新增的任务不进候选），行内容对这批 id 实时读取；
+ * 用户表态（decision 落定）后 rail 永久消失，不再因源会话变化重新点亮。
+ */
+export interface CronRailState {
+  /** 源会话（fork / 切引擎时的父会话）。 */
+  from: string;
+  /** 创建 rail 时源会话绑定任务的 id 快照。 */
+  taskIds: string[];
+  /** 已表态；缺省 = 未表态（rail 展示中）。 */
+  decision?: CronRailDecision;
+  /** 表态落定时间（ms）。 */
+  at?: number;
+}
+
+/** rail 表态里某项未能处理的原因（rail 保留时的说明文案依据）。 */
+export type CronRailSkipReason = 'missing' | 'notBound' | 'running' | 'onceCopy';
+
+/** cron.railAct 响应：主进程权威的表态结果 + 表态后的本会话投影。 */
+export interface CronRailActResult {
+  /** 实际迁移 / 复制的任务 id。 */
+  applied: string[];
+  /** 未能处理的候选与原因。 */
+  skipped: { id: string; reason: CronRailSkipReason }[];
+  /** 处理完后仍绑定源会话的候选 id；>0 = rail 保留继续处理。 */
+  remaining: string[];
+  /** 表态是否已落定（true = rail 应消失）。 */
+  resolved: boolean;
+  /** 表态后的本会话投影（cronRail.decision 已写入）。 */
+  session: SessionSummary;
+}
+
 export interface SessionSummary {
   id: string;
   engine: EngineId;
@@ -203,6 +240,8 @@ export interface SessionSummary {
   parentId?: string;
   /** 切换引擎接管标记（forkToEngine 产物）。 */
   chained?: boolean;
+  /** 「定时任务去向」rail 状态（fork / 切引擎产物的子会话；表态后 decision 落定）。 */
+  cronRail?: CronRailState;
   /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——列表/头部徽标展示用。 */
   worktreeBranch?: string;
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——项目名/分组键用。 */

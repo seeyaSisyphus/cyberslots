@@ -9,6 +9,7 @@
 import type {
   BrowserActionPreview,
   ChatSelection,
+  CronRailState,
   ComputerActionPreview,
   EngineId,
   GoalInfo,
@@ -265,6 +266,8 @@ export interface SessionSummary {
   parentId?: string;
   /** 切换引擎接管标记（forkToEngine 产物）。 */
   chained?: boolean;
+  /** 「定时任务去向」rail 状态（fork/切引擎产物的子会话；表态后 decision 落定）。 */
+  cronRail?: CronRailState;
   /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——手机端徽标展示用。 */
   worktreeBranch?: string;
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——手机端项目名/分组键用，
@@ -304,6 +307,7 @@ export type SafeSessionMeta = Pick<
   | 'workspaceId'
   | 'workspaceRoots'
   | 'chained'
+  | 'cronRail'
 > & {
   /** 隔离检出 → 源仓库映射（非 worktree 会话缺省）：同 SessionSummary.worktreeEntries，
    *  getMeta/workspaceUpdate 返回路径也要带（手机端工作区管理展示源项目名）。 */

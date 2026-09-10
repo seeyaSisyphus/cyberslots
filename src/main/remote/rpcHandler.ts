@@ -14,7 +14,7 @@ import { statSync } from 'node:fs';
 
 import { app } from 'electron';
 
-import type { SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
+import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
@@ -80,6 +80,7 @@ import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktr
 import type { RaceManager } from '../race/RaceManager';
 import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import type { CronService } from '../cron/CronService';
+import { actCronRail, attachCronRail } from '../cron/rail';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log } from '../log/logger';
 import { setMainLang } from '../i18n';
@@ -738,6 +739,8 @@ export class RpcHandler {
         return this.deps.notifications.clearRead();
       case 'cron.trigger':
         return this.cronTrigger(params);
+      case 'cron.railAct':
+        return this.cronRailAct(params);
       // ---------------------------------------------------------- 远程终端
       case 'terminal.open':
         return this.terminalOpen(params);
@@ -2564,7 +2567,7 @@ export class RpcHandler {
     const sessions = this.deps.sessions;
     const parent = requireRemoteSession(sessions, params.sessionId);
     assertNotUndoing(sessions, parent);
-    const created = await sessions.fork(parent.id);
+    const created = attachCronRail(sessions, this.deps.cron, await sessions.fork(parent.id), parent.id);
     const session = toSessionSummary(created);
     // 桌面侧栏与其它在线手机端立即看到新分支；创建端通过响应直接跳转。
     this.deps.sessions.notifyMetasChanged();
@@ -2581,7 +2584,7 @@ export class RpcHandler {
     const engines = await this.engineList(false);
     const info = engines.find((e) => e.id === engineId);
     if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
-    const created = await sessions.forkToEngine(meta.id, engineId);
+    const created = attachCronRail(sessions, this.deps.cron, await sessions.forkToEngine(meta.id, engineId), meta.id);
     const inPlace = created.id === meta.id;
     const engineChanged = engineId !== meta.engine;
     // 原地换引擎（空白会话）会返回同一个 id：旧引擎喂给 RemoteService 的
@@ -2647,6 +2650,31 @@ export class RpcHandler {
       throw new RemoteError(-32603, err instanceof Error ? err.message.slice(0, 120) : 'cron_run_failed');
     }
     return {};
+  }
+
+  /**
+   * cron.railAct — 「定时任务去向」rail 表态（手机端与桌面同源语义）。
+   * 主进程原子批处理：候选归属实时校验 + 迁移 + 表态落定；resolve 后补推一次
+   * session.updated，让其它在线端（桌面/另一台手机）立即收起 rail。
+   */
+  private async cronRailAct(params: Record<string, unknown>): Promise<CronRailActResult & { session: SessionSummary }> {
+    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+    assertNotUndoing(this.deps.sessions, meta);
+    const raw = str(params.decision, 'decision', 16);
+    if (raw !== 'move' && raw !== 'copy' && raw !== 'keep') {
+      throw new RemoteError(-32602, 'invalid_params: decision');
+    }
+    const result = actCronRail(this.deps.sessions, this.deps.cron, meta.id, raw);
+    const fresh = this.deps.sessions.list().find((m) => m.id === meta.id) ?? meta;
+    if (result.resolved && isRemoteVisible(fresh)) this.deps.service.push('session.updated', toSessionSummary(fresh));
+    log.info(SCOPE, 'cron rail act via remote', {
+      sessionId: meta.id,
+      decision: raw,
+      applied: result.applied.length,
+      remaining: result.remaining.length,
+      resolved: result.resolved,
+    });
+    return { ...result, session: toSessionSummary(fresh) };
   }
 
   /** slash.list — 手机端斜线命令候选（与桌面 IPC.slashList 同口径）。

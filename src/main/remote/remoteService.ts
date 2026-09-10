@@ -884,6 +884,9 @@ export class RemoteService {
         break;
       case 'session.meta': {
         if (!meta) break;
+        // rail 表态（桌面侧发起 / 远程侧落定）后立即补推会话投影，让其它在线端
+        // 收起「定时任务去向」rail —— 手机端没有全量台账订阅，只有这条推送。
+        if ('cronRail' in ev.patch) this.markUpdated(meta.id);
         const engineChanged = typeof ev.patch.engine === 'string';
         // 原地换引擎（空白会话 forkToEngine）后，旧引擎喂过的 models/thinking/
         // modes 全部失效：清掉本地 runtime 缓存，让 buildRuntimeView 从新 meta
