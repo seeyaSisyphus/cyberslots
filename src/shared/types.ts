@@ -255,6 +255,8 @@ export interface SessionMeta {
    * parentId 链折叠，同一条对话永远只显示链上最新叶子。
    */
   chained?: boolean;
+  /** fork / 切引擎产生新会话时的「定时任务去向」rail（一次性；见 CronRailState）。 */
+  cronRail?: CronRailState;
   /**
    * Claude 原生分叉待就：新会话首个 prompt 时以 --resume <此 id> --fork-session
    * 从父会话分叉出独立副本（引擎侧真分支，无需重放历史）。
@@ -2433,4 +2435,26 @@ export interface CronTask {
   lastResult?: 'ok' | 'error';
   /** Session created by the most recent run — lets the user inspect output. */
   lastSessionId?: string;
+}
+
+// ------------------------------------------------------------ cron rail
+
+/** rail 表态动作：move=跟随迁移 / copy=复制一份 / keep=保持原样。 */
+export type CronRailDecision = 'move' | 'copy' | 'keep';
+
+/**
+ * 「定时任务去向」rail：fork / 切引擎产生新会话时挂在子会话上的一次性状态。
+ * taskIds 是创建那一刻的成员快照（之后新增的任务永不进入候选）；行内容对
+ * 这批 id 实时读取（改名/停用/删除跟随）。用户表态（decision 落定）后
+ * rail 永久消失，不再因源会话变化重新点亮。
+ */
+export interface CronRailState {
+  /** 源会话（fork / 切引擎时的父会话）。 */
+  from: string;
+  /** 创建 rail 时源会话绑定任务的 id 快照（成员资格冻结）。 */
+  taskIds: string[];
+  /** 已表态；undefined = 未表态（rail 展示中）。 */
+  decision?: CronRailDecision;
+  /** 表态落定时间（ms）。 */
+  at?: number;
 }

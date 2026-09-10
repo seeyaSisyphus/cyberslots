@@ -12,7 +12,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -3095,6 +3095,26 @@ export class SessionManager {
     s.meta.locked = locked;
     this.touch(s.meta);
     this.forward(sessionId, { type: 'session.meta', patch: { locked } });
+  }
+
+  /** 「定时任务去向」rail：fork / 切引擎产出新会话时写入一次性快照
+   *  （成员资格冻结，行内容对这批 id 实时读取）；不碰引擎进程。 */
+  setCronRail(sessionId: string, rail: CronRailState): void {
+    const s = this.require(sessionId);
+    s.meta.cronRail = rail;
+    this.touch(s.meta);
+    this.forward(sessionId, { type: 'session.meta', patch: { cronRail: rail } });
+  }
+
+  /** rail 表态落定（decision 写入后永久消失，不再因源会话变化重新点亮）。 */
+  resolveCronRail(sessionId: string, decision: CronRailDecision): void {
+    const s = this.require(sessionId);
+    const rail = s.meta.cronRail;
+    if (!rail) return;
+    const next: CronRailState = { ...rail, decision, at: Date.now() };
+    s.meta.cronRail = next;
+    this.touch(s.meta);
+    this.forward(sessionId, { type: 'session.meta', patch: { cronRail: next } });
   }
 
   // ---------------------------------------------------------- session workspace

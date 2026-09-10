@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 import type { AnswerPermissionRequest, FsCreateKind, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -24,6 +24,7 @@ import { exportSessionToMarkdown } from './engine/sessionExport';
 import { exportSessionLogBundle } from './engine/sessionLogExport';
 import type { SettingsStore } from './config/settings';
 import type { CronService } from './cron/CronService';
+import { actCronRail, attachCronRail } from './cron/rail';
 import type { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from './engine/dsh/DshCatalog';
 import type { TerminalService } from './terminal/TerminalService';
@@ -225,12 +226,16 @@ export function registerIpc(
   );
   // 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后落定 RPC 应答。
   handle(IPC.remoteQueueOpAck, (_e, opId: string, ok: boolean) => sessions.ackRemoteQueueOp(opId, ok));
-  handle(IPC.sessionFork, (_e, sessionId: string, opts?: { sidechat?: boolean }) =>
-    sessions.fork(sessionId, opts),
-  );
-  handle(IPC.sessionForkEngine, (_e, sessionId: string, engine: EngineId) =>
-    sessions.forkToEngine(sessionId, engine),
-  );
+  // fork / 切引擎产出新会话时挂「定时任务去向」rail：源会话有绑定任务才挂，
+  // 候选是当时的任务 id 快照（原地换引擎同 id、sidechat 临时分支都不挂）。
+  handle(IPC.sessionFork, async (_e, sessionId: string, opts?: { sidechat?: boolean }) => {
+    const meta = await sessions.fork(sessionId, opts);
+    return attachCronRail(sessions, cron, meta, sessionId);
+  });
+  handle(IPC.sessionForkEngine, async (_e, sessionId: string, engine: EngineId) => {
+    const meta = await sessions.forkToEngine(sessionId, engine);
+    return attachCronRail(sessions, cron, meta, sessionId);
+  });
   handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
   handle(IPC.sessionChangesList, (_e, sessionId: string) => sessions.changesList(sessionId));
   handle(IPC.sessionChangesDiff, (_e, sessionId: string, path: string) =>
@@ -464,6 +469,10 @@ export function registerIpc(
   handle(IPC.cronSave, (_e, task: CronTask) => cron.save(task));
   handle(IPC.cronDelete, (_e, id: string) => cron.delete(id));
   handle(IPC.cronRunNow, (_e, id: string) => cron.runNow(id));
+  // rail 表态：主进程原子批处理（候选归属校验 + 迁移 + 落定），桌面/手机共用。
+  handle(IPC.cronRailAct, (_e, sessionId: string, decision: CronRailDecision) =>
+    actCronRail(sessions, cron, sessionId, decision),
+  );
 
   handle(IPC.dialogPickFolder, async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);

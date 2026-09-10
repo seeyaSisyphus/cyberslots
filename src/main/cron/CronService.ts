@@ -16,6 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronTask, NotificationKind } from '@shared/types';
+import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { cronMatches, validateCron } from './cronMatch';
@@ -26,6 +27,12 @@ import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 
 const TICK_MS = 20_000;
+
+/** rail 批量迁移结果（applied = 已处理；skipped = 未处理 + 原因）。 */
+export interface CronMigrateOutcome {
+  applied: string[];
+  skipped: { id: string; reason: CronRailSkipReason }[];
+}
 
 export class CronService {
   private tasks: CronTask[] = [];
@@ -76,6 +83,14 @@ export class CronService {
   }
 
   save(task: CronTask): CronTask[] {
+    this.upsert(task);
+    this.persist();
+    return this.list();
+  }
+
+  /** 归一化 + 落数组（不落盘）——save 与 rail 批量迁移共用同一套校验，
+   *  迁移路径因此不会绕过 cron 校验 / 附件物化 / 归档强制停用。 */
+  private upsert(task: CronTask): CronTask {
     if (!task.name.trim()) throw new Error(L('任务名不能为空', 'Task name is required'));
     if (!task.prompt.trim()) throw new Error(L('prompt 不能为空', 'Prompt is required'));
     const isOnce = typeof task.onceAt === 'number' && Number.isFinite(task.onceAt) && task.onceAt > 0;
@@ -111,8 +126,7 @@ export class CronService {
     const idx = this.tasks.findIndex((t) => t.id === normalized.id);
     if (idx >= 0) this.tasks[idx] = normalized;
     else this.tasks.push({ ...normalized, createdAt: Date.now() });
-    this.persist();
-    return this.list();
+    return normalized;
   }
 
   delete(id: string): CronTask[] {
@@ -129,6 +143,90 @@ export class CronService {
       log.warn('cron', 'failed to remove task attachment dir', { taskId: id }, err);
     }
     return this.list();
+  }
+
+  /** 源会话当前绑定任务的 id（rail 快照 / 候选实时判定共用）。 */
+  boundTaskIds(sessionId: string): string[] {
+    return this.tasks.filter((t) => t.sessionId === sessionId).map((t) => t.id);
+  }
+
+  /**
+   * rail 表态的批量迁移：整批同步完成（循环内无 await），Node 单线程下第二个
+   * 并发请求只会看到改写后的状态 —— 先到先得、幂等，不需要额外锁。
+   * 归属校验（task.sessionId === from）是防多分支竞态的核心条件：任务已被
+   * 别的分支取走就跳过，绝不"从当前持有者手里抢"。
+   * move：原地改绑 + 用目标会话刷新兜底字段（绑定会话将来被删时按目标会话
+   * 重建无头会话，不会拿旧引擎复活）；copy：新 id + 附件复制到新任务目录，
+   * 一次性任务不复制（同一时刻会双触发，rail 侧已拦，这里兜底）。
+   */
+  migrateToSession(from: string, to: string, mode: 'move' | 'copy', ids: string[]): CronMigrateOutcome {
+    const applied: string[] = [];
+    const skipped: { id: string; reason: CronRailSkipReason }[] = [];
+    const target = this.sessions.list().find((s) => s.id === to);
+    const fallback = target
+      ? {
+          engine: target.engine,
+          cwd: target.cwd,
+          workspaceId: target.workspaceId,
+          modelId: target.modelId || undefined,
+          effort: target.effort,
+        }
+      : {};
+    for (const id of ids) {
+      const task = this.tasks.find((t) => t.id === id);
+      if (!task) {
+        skipped.push({ id, reason: 'missing' });
+        continue;
+      }
+      if (task.sessionId !== from) {
+        skipped.push({ id, reason: 'notBound' });
+        continue;
+      }
+      // 执行中的任务不动：run() 的收尾会写回该任务，迁移会让本次执行落到
+      // 旧会话、且一次性任务的自动停用可能落空。
+      if (this.running.has(id)) {
+        skipped.push({ id, reason: 'running' });
+        continue;
+      }
+      if (mode === 'copy') {
+        if (task.onceAt != null) {
+          skipped.push({ id, reason: 'onceCopy' });
+          continue;
+        }
+        const created = this.upsert({
+          ...task,
+          ...fallback,
+          id: '',
+          sessionId: to,
+          lastRunAt: undefined,
+          lastResult: undefined,
+          lastSessionId: undefined,
+          // 归档暂停的任务迁入未归档会话：暂停理由消失，随迁移恢复调度
+          //（目标仍归档时 upsert 会再强制 disabled，无需这里判断）。
+          enabled: task.pausedByArchive ? true : task.enabled,
+          pausedByArchive: undefined,
+        });
+        applied.push(created.id);
+        continue;
+      }
+      this.upsert({
+        ...task,
+        ...fallback,
+        sessionId: to,
+        enabled: task.pausedByArchive ? true : task.enabled,
+        pausedByArchive: undefined,
+      });
+      applied.push(id);
+    }
+    if (applied.length) this.persist();
+    log.info('cron', 'rail act applied', {
+      from,
+      to,
+      mode,
+      applied: applied.length,
+      skipped: skipped.length,
+    });
+    return { applied, skipped };
   }
 
   /** 当前正在执行的定时任务数（迁移前置检查用：>0 说明有 cron 正在写数据）。 */
@@ -185,6 +283,12 @@ export class CronService {
     }
   }
 
+  /** 任务对象可能已被 save / rail 迁移替换 —— 写回一律按 id 回查数组里的
+   *  当前对象，避免"执行中被替换"导致收尾写丢（一次性任务会重复触发）。 */
+  private current(task: CronTask): CronTask {
+    return this.tasks.find((t) => t.id === task.id) ?? task;
+  }
+
   /** 任务的触发时间点列表：优先 `crons`，旧任务回落单条 `cron`。 */
   private effectiveCrons(task: CronTask): string[] {
     return task.crons?.length ? task.crons : [task.cron];
@@ -227,7 +331,7 @@ export class CronService {
             // finally 里按 onceAfter 停用/删除；手动试跑不消耗）。
             this.sessions.enqueueCron(task.sessionId, task.prompt, task.attachments, task.name);
             fired = true;
-            task.lastRunAt = Date.now();
+            this.current(task).lastRunAt = Date.now();
             log.info('cron', 'task queued (session busy)', { taskId: task.id, name: task.name, sessionId: task.sessionId });
             return;
           }
@@ -238,8 +342,9 @@ export class CronService {
           this.autoTitleFirstPrompt(task.sessionId, task.prompt);
           this.sessions.announceUser(task.sessionId, task.prompt, task.attachments);
           await this.sessions.prompt(task.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
-          task.lastSessionId = task.sessionId;
-          task.lastResult = 'ok';
+          const landed = this.current(task);
+          landed.lastSessionId = task.sessionId;
+          landed.lastResult = 'ok';
           log.info('cron', 'task completed in session', { taskId: task.id, name: task.name, sessionId: task.sessionId, ms: Date.now() - startTs });
           this.notifySuccess(task, task.sessionId);
           return;
@@ -256,34 +361,37 @@ export class CronService {
         workspaceId: task.workspaceId,
         title: `⏰ ${task.name}`,
       });
-      task.lastSessionId = meta.id;
+      this.current(task).lastSessionId = meta.id;
       runSessionId = meta.id;
       fired = true;
       // Echo the prompt so the session transcript shows what was asked.
       this.sessions.announceUser(meta.id, task.prompt, task.attachments);
       await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
-      task.lastResult = 'ok';
+      this.current(task).lastResult = 'ok';
       log.info('cron', 'task completed', { taskId: task.id, name: task.name, sessionId: meta.id, ms: Date.now() - startTs });
       this.notifySuccess(task, meta.id);
     } catch (err) {
-      task.lastResult = 'error';
+      this.current(task).lastResult = 'error';
       log.error('cron', 'task failed', { taskId: task.id, name: task.name, ms: Date.now() - startTs }, err);
       if (this.settings.get().notifications.error) {
         this.notify(L(`定时任务失败：${task.name}`, `Scheduled task failed: ${task.name}`), err instanceof Error ? err.message : String(err), runSessionId, 'error');
       }
     } finally {
       this.running.delete(task.id);
-      task.lastRunAt = Date.now();
+      // 收尾一律回查当前对象（可能已被 save / rail 迁移替换）：否则一次性任务
+      // 的自动停用会写到被替换掉的旧对象上，迁移后在新会话里再触发一次。
+      const cur = this.current(task);
+      cur.lastRunAt = Date.now();
       // 一次性任务触发一次即终结：按配置自动删除（连带清托管附件副本）
       // 或自动停用留档；手动试跑（manual）不消耗。
-      if (fired && !opts.manual && task.onceAt != null) {
-        if (task.onceAfter === 'delete') {
-          log.info('cron', 'once task consumed, auto-deleted', { taskId: task.id, name: task.name });
-          this.delete(task.id);
+      if (fired && !opts.manual && cur.onceAt != null) {
+        if (cur.onceAfter === 'delete') {
+          log.info('cron', 'once task consumed, auto-deleted', { taskId: cur.id, name: cur.name });
+          this.delete(cur.id);
           return;
         }
-        task.enabled = false;
-        log.info('cron', 'once task consumed, auto-disabled', { taskId: task.id, name: task.name });
+        cur.enabled = false;
+        log.info('cron', 'once task consumed, auto-disabled', { taskId: cur.id, name: cur.name });
       }
       this.persist();
     }

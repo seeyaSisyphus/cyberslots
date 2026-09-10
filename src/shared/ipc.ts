@@ -16,6 +16,7 @@ import type {
   ContextMenuStatus,
   CompatAuditSnapshot,
   CronTask,
+  CronRailDecision,
   ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
@@ -184,6 +185,8 @@ export const IPC = {
   cronSave: 'cron:save',
   cronDelete: 'cron:delete',
   cronRunNow: 'cron:run-now',
+  /** 「定时任务去向」rail 表态（跟随迁移 / 复制 / 保持原样），主进程原子批处理。 */
+  cronRailAct: 'cron:rail-act',
   /** 定时任务列表变更推送（任务触发消耗/自动停用删除、远程编辑等主进程侧变更）→ 携带全量列表。 */
   cronChanged: 'cron:changed',
   enginesStatus: 'engines:status',
@@ -1049,6 +1052,21 @@ export interface TrustConfirmResult {
 }
 
 /** Renderer-facing API exposed by the preload bridge. */
+/** rail 表态里某项未能处理的原因（rail 保留时的说明文案依据）。 */
+export type CronRailSkipReason = 'missing' | 'notBound' | 'running' | 'onceCopy';
+
+/** rail 表态结果（主进程权威）：迁移到哪些、剩哪些、是否已落定。 */
+export interface CronRailActResult {
+  /** 实际迁移/复制的任务 id。 */
+  applied: string[];
+  /** 未能处理的候选与原因。 */
+  skipped: { id: string; reason: CronRailSkipReason }[];
+  /** 处理完后仍绑定源会话的候选 id；>0 = rail 保留继续处理。 */
+  remaining: string[];
+  /** 表态是否已落定（true = rail 应消失）。 */
+  resolved: boolean;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1255,6 +1273,8 @@ export interface CyberSlotsApi {
   cronSave(task: CronTask): Promise<CronTask[]>;
   cronDelete(id: string): Promise<CronTask[]>;
   cronRunNow(id: string): Promise<void>;
+  /** 「定时任务去向」rail 表态：move=跟随迁移 / copy=复制 / keep=保持原样。 */
+  cronRailAct(sessionId: string, decision: CronRailDecision): Promise<CronRailActResult>;
   /** 定时任务列表变更推送（主进程侧触发消耗/自动停用删除、远程编辑等）→ 携带全量列表，返回取消订阅函数。 */
   onCronChanged(listener: (tasks: CronTask[]) => void): () => void;
   dialogPickFolder(): Promise<string | null>;

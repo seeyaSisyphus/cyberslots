@@ -174,6 +174,7 @@ const api: CyberSlotsApi = {
   cronSave: (task) => ipcRenderer.invoke(IPC.cronSave, task),
   cronDelete: (id) => ipcRenderer.invoke(IPC.cronDelete, id),
   cronRunNow: (id) => ipcRenderer.invoke(IPC.cronRunNow, id),
+  cronRailAct: (sessionId, decision) => ipcRenderer.invoke(IPC.cronRailAct, sessionId, decision),
   onCronChanged: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, tasks: CronTask[]): void => listener(tasks);
     ipcRenderer.on(IPC.cronChanged, wrapped);
