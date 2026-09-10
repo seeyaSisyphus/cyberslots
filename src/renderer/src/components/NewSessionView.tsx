@@ -329,9 +329,6 @@ export default function NewSessionView(): JSX.Element {
                 <Sparkles size={15} />
               )}
               <span>{t('startConversationWith', { engine: ENGINE_LABELS[engine] })}</span>
-              <kbd className="ml-1 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10px] font-normal text-white/90">
-                Enter
-              </kbd>
             </button>
 
             <div className="flex items-center gap-1 text-[11.5px] text-ink-faint">
