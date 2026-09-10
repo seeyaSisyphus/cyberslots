@@ -1,7 +1,7 @@
 /** SettingsPage — 查看 + 修改桌面公开设置（像素级对齐桌面设置页的分段控件/开关/卡片行）。 */
 
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowDown, ArrowUp, RotateCw } from 'lucide-react';
+import { ArrowDown, ArrowUp, RotateCw, X } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -15,7 +15,7 @@ import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
 import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
-import type { EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
+import type { ContextFallbackRule, EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 
 function encodeBase64Url(json: string): string {
@@ -47,6 +47,10 @@ const ENGINE_LABELS: Record<string, string> = {
 };
 
 type Category = 'general' | 'permissions' | 'context' | 'engines' | 'notifications' | 'tools' | 'info';
+
+/** 引擎目录 RPC 显式超时：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
+ *  实测 4–46s，吃默认 20s 会被砍掉（同 RPC 的 CronSheet/RaceFireSheet 都写了 30s）。 */
+const CATALOG_TIMEOUT_MS = 60_000;
 
 interface CategoryItem {
   id: Category;
@@ -92,6 +96,13 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
     ...prev,
     ...patch,
     notifications: patch.notifications ? { ...prev.notifications, ...patch.notifications } : prev.notifications,
+    // errorRetry 是嵌套对象且 patch 允许部分字段 → 显式深合并（否则回落到部分形态）。
+    errorRetry: patch.errorRetry
+      ? {
+          enabled: patch.errorRetry.enabled ?? prev.errorRetry?.enabled ?? false,
+          maxAttempts: patch.errorRetry.maxAttempts ?? prev.errorRetry?.maxAttempts ?? 3,
+        }
+      : prev.errorRetry,
     vision: patch.vision ? { ...prev.vision, ...patch.vision } : prev.vision,
     browserUse: patch.browserUse ? { ...prev.browserUse, ...patch.browserUse } : prev.browserUse,
     stt,
@@ -163,25 +174,32 @@ function NumberField({
   onCommit,
   min,
   max,
+  decimals = 0,
 }: {
   value: number;
   onCommit: (next: number) => void;
   min: number;
   max: number;
+  /** 小数位（汇率等；默认 0 = 整数）。 */
+  decimals?: number;
 }): JSX.Element {
   const [draft, setDraft] = useState(String(value));
   useEffect(() => setDraft(String(value)), [value]);
   const commit = (): void => {
     const raw = draft.trim();
-    const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : value;
+    const n = Number(raw);
+    const factor = 10 ** decimals;
+    const next =
+      raw !== '' && Number.isFinite(n)
+        ? Math.max(min, Math.min(max, Math.round(n * factor) / factor))
+        : value;
     setDraft(String(next));
     if (next !== value) onCommit(next);
   };
   return (
     <input
       value={draft}
-      inputMode="numeric"
+      inputMode={decimals > 0 ? 'decimal' : 'numeric'}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={commit}
       onKeyDown={(e) => {
@@ -189,6 +207,58 @@ function NumberField({
       }}
       className="w-20 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-right font-mono text-[12.5px] text-ink outline-none transition focus:ring-1 focus:ring-accent"
     />
+  );
+}
+
+/** 满窗降切规则行：本地草稿 + 失焦提交（同系统提示词草稿模式，防回流打断输入）。 */
+function FallbackRuleRow({
+  rule,
+  onCommit,
+  onRemove,
+}: {
+  rule: ContextFallbackRule;
+  onCommit: (next: ContextFallbackRule) => void;
+  onRemove: () => void;
+}): JSX.Element {
+  const t = useT();
+  const [match, setMatch] = useState(rule.match);
+  const [to, setTo] = useState(rule.to);
+  useEffect(() => {
+    setMatch(rule.match);
+    setTo(rule.to);
+  }, [rule.match, rule.to]);
+  const commitLocal = (): void => {
+    const next = { match: match.trim(), to: to.trim() };
+    if (next.match !== rule.match || next.to !== rule.to) onCommit(next);
+  };
+  const inputClass =
+    'min-w-0 flex-1 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent';
+  return (
+    <div className="flex items-center gap-2 px-4 py-3">
+      <input
+        value={match}
+        onChange={(e) => setMatch(e.target.value)}
+        onBlur={commitLocal}
+        placeholder={t('contextFallbackMatch')}
+        className={inputClass}
+      />
+      <span className="shrink-0 text-ink-faint">→</span>
+      <input
+        value={to}
+        onChange={(e) => setTo(e.target.value)}
+        onBlur={commitLocal}
+        placeholder={t('contextFallbackTo')}
+        className={inputClass}
+      />
+      <button
+        type="button"
+        onClick={onRemove}
+        aria-label={t('delete')}
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition active:scale-90 active:bg-bg-hover"
+      >
+        <X size={14} />
+      </button>
+    </div>
   );
 }
 
@@ -219,6 +289,9 @@ export default function SettingsPage(): JSX.Element {
   const [selectedEngine, setSelectedEngine] = useState<string>(settings?.engineOrder[0] ?? 'codex');
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState(false);
+  const [catalogRetry, setCatalogRetry] = useState(0);
+  const [addingFallback, setAddingFallback] = useState(false);
   const commit = (patch: PublicSettingsPatch): void => {
     if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
     void updateSettings(patch);
@@ -256,19 +329,25 @@ export default function SettingsPage(): JSX.Element {
     if (category !== 'engines') return;
     let cancelled = false;
     setCatalogLoading(true);
+    setCatalogError(false);
+    // 一次响应已含全部引擎 + 档位，切换引擎 chip 不必重拉（目录探测是秒级重操作）。
     client
-      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', {})
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', {}, CATALOG_TIMEOUT_MS)
       .then((c) => {
         if (!cancelled) setCatalog(c);
       })
-      .catch(() => undefined)
+      .catch(() => {
+        // 静默降级会让模型下拉只剩「跟随引擎默认」、思考深度整行禁用，
+        //  用户只会看到「改了没反应」→ 失败必须可见且可重试。
+        if (!cancelled) setCatalogError(true);
+      })
       .finally(() => {
         if (!cancelled) setCatalogLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [category, selectedEngine]);
+  }, [category, catalogRetry]);
 
   if (!settings) {
     return (
@@ -292,7 +371,11 @@ export default function SettingsPage(): JSX.Element {
   const engineDef = settings.engineDefaults?.[selectedEngine] ?? {};
   const engineModels = catalog?.[selectedEngine]?.models ?? [];
   const selectedModel = engineModels.find((m) => m.value === engineDef.modelId);
-  const engineEfforts = selectedModel?.efforts ?? [];
+  // 未选具体模型（跟随引擎默认 / 模型不在目录里）时用引擎级兜底档位：
+  //  codex/omp/claude 桌面端在同样场景下可选档位，手机端缺这层兜底会整行禁用。
+  const engineEfforts = selectedModel
+    ? selectedModel.efforts
+    : catalog?.[selectedEngine]?.defaultEfforts ?? [];
 
   return (
     <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
@@ -356,7 +439,7 @@ export default function SettingsPage(): JSX.Element {
                     onChange={(val) => {
                       const nextLang = val as MobileLocale;
                       setLocale(nextLang);
-                      commit({ language: nextLang === 'zh' ? 'zh-CN' : 'en-US', mobileLanguage: nextLang });
+                      commit({ mobileLanguage: nextLang });
                     }}
                   />
                 </SettingRow>
@@ -380,17 +463,6 @@ export default function SettingsPage(): JSX.Element {
                   <Toggle checked={hapticEnabled} onChange={setHapticEnabled} />
                 </SettingRow>
 
-                <SettingRow label={t('closeBehaviorLabel')} hint={t('closeBehaviorHint')}>
-                  <Segmented
-                    value={settings.closeBehavior}
-                    options={[
-                      { id: 'tray', label: t('closeBehaviorTray') },
-                      { id: 'quit', label: t('closeBehaviorQuit') },
-                    ]}
-                    onChange={(closeBehavior) => commit({ closeBehavior: closeBehavior as PublicSettings['closeBehavior'] })}
-                  />
-                </SettingRow>
-
                 <SettingRow label={t('timeoutLabel')} hint={t('timeoutHint')}>
                   <NumberField
                     value={settings.engineTurnTimeoutMin}
@@ -399,6 +471,53 @@ export default function SettingsPage(): JSX.Element {
                     onCommit={(engineTurnTimeoutMin) => commit({ engineTurnTimeoutMin })}
                   />
                 </SettingRow>
+
+                <SettingRow label={t('errorRetryLabel')} hint={t('errorRetryHint')}>
+                  <Toggle
+                    checked={!!settings.errorRetry?.enabled}
+                    onChange={(v) =>
+                      commit({
+                        errorRetry: { enabled: v, maxAttempts: settings.errorRetry?.maxAttempts ?? 3 },
+                      })
+                    }
+                  />
+                </SettingRow>
+                {settings.errorRetry?.enabled && (
+                  <SettingRow label={t('errorRetryAttempts')}>
+                    <NumberField
+                      value={settings.errorRetry.maxAttempts}
+                      min={1}
+                      max={10}
+                      onCommit={(maxAttempts) => commit({ errorRetry: { enabled: true, maxAttempts } })}
+                    />
+                  </SettingRow>
+                )}
+              </SettingGroup>
+            </Section>
+
+            <Section title={t('pricingDisplay')}>
+              <SettingGroup>
+                <SettingRow label={t('pricingCurrency')}>
+                  <Segmented
+                    value={settings.displayCurrency ?? 'usd'}
+                    options={[
+                      { id: 'usd', label: t('currencyUsd') },
+                      { id: 'cny', label: t('currencyCny') },
+                    ]}
+                    onChange={(v) => commit({ displayCurrency: v as 'usd' | 'cny' })}
+                  />
+                </SettingRow>
+                {(settings.displayCurrency ?? 'usd') === 'cny' && (
+                  <SettingRow label={t('pricingCnyRate')} hint={t('pricingCnyRateHint')}>
+                    <NumberField
+                      value={settings.cnyRate ?? 7.2}
+                      min={1}
+                      max={20}
+                      decimals={2}
+                      onCommit={(cnyRate) => commit({ cnyRate })}
+                    />
+                  </SettingRow>
+                )}
               </SettingGroup>
             </Section>
           </>
@@ -429,6 +548,12 @@ export default function SettingsPage(): JSX.Element {
                     onChange={(defaultPermissionMode) => commit({ defaultPermissionMode: defaultPermissionMode as PublicSettings['defaultPermissionMode'] })}
                   />
                 </SettingRow>
+                <SettingRow label={t('workspaceAutoTrustLabel')} hint={t('workspaceAutoTrustHint')}>
+                  <Toggle
+                    checked={!!settings.workspaceAutoTrust}
+                    onChange={(v) => commit({ workspaceAutoTrust: v })}
+                  />
+                </SettingRow>
               </SettingGroup>
             </Section>
           </>
@@ -453,7 +578,64 @@ export default function SettingsPage(): JSX.Element {
                     onChange={(v) => commit({ autoCompactRatio: Number(v) })}
                   />
                 </SettingRow>
+                <SettingRow label={t('codeCollapseThreshold')} hint={t('codeCollapseThresholdHint')}>
+                  <NumberField
+                    value={settings.codeCollapseThreshold ?? 20}
+                    min={0}
+                    max={200}
+                    onCommit={(codeCollapseThreshold) => commit({ codeCollapseThreshold })}
+                  />
+                </SettingRow>
               </SettingGroup>
+            </Section>
+
+            <Section title={t('contextFallbackTitle')}>
+              <SettingGroup>
+                {(settings.contextFallbackRules ?? []).length === 0 && !addingFallback && (
+                  <p className="px-4 py-3 text-[12px] text-ink-faint">{t('contextFallbackEmpty')}</p>
+                )}
+                {(settings.contextFallbackRules ?? []).map((rule, i) => (
+                  <FallbackRuleRow
+                    key={`${rule.match}→${rule.to}`}
+                    rule={rule}
+                    onCommit={(next) =>
+                      commit({
+                        contextFallbackRules: (settings.contextFallbackRules ?? []).map((r, idx) => (idx === i ? next : r)),
+                      })
+                    }
+                    onRemove={() =>
+                      commit({
+                        contextFallbackRules: (settings.contextFallbackRules ?? []).filter((_, idx) => idx !== i),
+                      })
+                    }
+                  />
+                ))}
+                {addingFallback && (
+                  <FallbackRuleRow
+                    rule={{ match: '', to: '' }}
+                    onCommit={(next) => {
+                      setAddingFallback(false);
+                      if (next.match && next.to && next.match !== next.to) {
+                        commit({ contextFallbackRules: [...(settings.contextFallbackRules ?? []), next] });
+                      }
+                    }}
+                    onRemove={() => setAddingFallback(false)}
+                  />
+                )}
+              </SettingGroup>
+              <div className="mt-1.5 flex items-start justify-between gap-2 px-1">
+                <span className="text-[11px] leading-5 text-ink-faint">{t('contextFallbackHint')}</span>
+                {!addingFallback && (
+                  <button
+                    type="button"
+                    onClick={() => setAddingFallback(true)}
+                    className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-accent transition active:scale-95"
+                    style={{ background: 'var(--bg-active)' }}
+                  >
+                    {t('contextFallbackAdd')}
+                  </button>
+                )}
+              </div>
             </Section>
           </>
         )}
@@ -520,61 +702,84 @@ export default function SettingsPage(): JSX.Element {
                 ))}
               </div>
 
-              {catalogLoading ? (
+              {catalogLoading && !catalog ? (
                 <div className="flex items-center justify-center gap-2 rounded-2xl bg-bg-panel/75 px-4 py-6 text-[12.5px] text-ink-faint">
                   <BrandSpinner size={14} />
                   <span>{t('loading')}</span>
                 </div>
+              ) : !catalog ? (
+                <div className="flex items-center justify-between gap-3 rounded-2xl bg-bg-panel/75 px-4 py-3.5">
+                  <span className="text-[12.5px] text-ink-faint">{t('engineCatalogFailed')}</span>
+                  <button
+                    type="button"
+                    onClick={() => setCatalogRetry((n) => n + 1)}
+                    className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-accent transition active:scale-95"
+                    style={{ background: 'var(--bg-active)' }}
+                  >
+                    {t('retry')}
+                  </button>
+                </div>
               ) : (
-                <SettingGroup className="mt-1">
-                  <SettingRow label={t('engineDefaultModel')}>
-                    <MobileSelect
-                      title={t('engineDefaultModel')}
-                      value={engineDef.modelId ?? ''}
-                      options={[
-                        { value: '', label: t('langAuto') },
-                        ...engineModels.map((m) => ({
-                          value: m.value,
-                          label: m.label,
-                        })),
-                      ]}
-                      onChange={(modelId) => {
-                        commit({
-                          engineDefaults: {
-                            ...settings.engineDefaults,
-                            [selectedEngine]: { ...engineDef, modelId: modelId || undefined, effort: '' },
-                          },
-                        });
-                      }}
-                      placeholder={t('langAuto')}
-                      className="max-w-[200px]"
-                    />
-                  </SettingRow>
-                  <SettingRow label={t('engineDefaultEffort')}>
-                    <MobileSelect
-                      title={t('engineDefaultEffort')}
-                      value={engineDef.effort ?? ''}
-                      disabled={!engineEfforts.length}
-                      options={[
-                        { value: '', label: t('langAuto') },
-                        ...engineEfforts.map((ef) => ({
-                          value: ef,
-                          label: ef,
-                        })),
-                      ]}
-                      onChange={(effort) => {
-                        commit({
-                          engineDefaults: {
-                            ...settings.engineDefaults,
-                            [selectedEngine]: { ...engineDef, effort: effort || undefined },
-                          },
-                        });
-                      }}
-                      placeholder={t('langAuto')}
-                      className="max-w-[140px]"
-                    />
-                  </SettingRow>
-                </SettingGroup>
+                <>
+                  {catalogError && (
+                    <div
+                      className="mb-1 flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-[11.5px] text-ink-faint"
+                      style={{ background: 'var(--bg-panel)' }}
+                    >
+                      <span>{t('engineCatalogStale')}</span>
+                      <button
+                        type="button"
+                        onClick={() => setCatalogRetry((n) => n + 1)}
+                        className="shrink-0 font-medium text-accent transition active:scale-95"
+                      >
+                        {t('retry')}
+                      </button>
+                    </div>
+                  )}
+                  <SettingGroup className="mt-1">
+                    <SettingRow label={t('engineDefaultModel')}>
+                      <MobileSelect
+                        title={t('engineDefaultModel')}
+                        value={engineDef.modelId ?? ''}
+                        options={[
+                          { value: '', label: t('engineDefaultFollow') },
+                          ...engineModels.map((m) => ({
+                            value: m.value,
+                            label: m.label,
+                          })),
+                        ]}
+                        onChange={(modelId) => {
+                          // 只提交被改引擎的条目（服务端按引擎合并），不把本地整表写回，
+                          //  避免覆盖另一端刚改的其它引擎默认值。
+                          // 空串 = 显式清空（跟随引擎默认）：写成 undefined 会在 JSON 序列化时
+                          //  丢键，服务端按「未提供」保留旧值 → 界面回弹，即用户看到的「设置失败」。
+                          commit({ engineDefaults: { [selectedEngine]: { modelId, effort: '' } } });
+                        }}
+                        placeholder={t('engineDefaultFollow')}
+                        className="max-w-[200px]"
+                      />
+                    </SettingRow>
+                    <SettingRow label={t('engineDefaultEffort')}>
+                      <MobileSelect
+                        title={t('engineDefaultEffort')}
+                        value={engineDef.effort ?? ''}
+                        disabled={!engineEfforts.length}
+                        options={[
+                          { value: '', label: t('engineDefaultFollow') },
+                          ...engineEfforts.map((ef) => ({
+                            value: ef,
+                            label: ef,
+                          })),
+                        ]}
+                        onChange={(effort) => {
+                          commit({ engineDefaults: { [selectedEngine]: { effort } } });
+                        }}
+                        placeholder={t('engineDefaultFollow')}
+                        className="max-w-[140px]"
+                      />
+                    </SettingRow>
+                  </SettingGroup>
+                </>
               )}
             </Section>
           </>
@@ -604,9 +809,6 @@ export default function SettingsPage(): JSX.Element {
           <>
             <Section title={t('catTools')}>
               <SettingGroup>
-                <SettingRow label={t('toolVision')}>
-                  <Toggle checked={settings.vision.enabled} onChange={(v) => commit({ vision: { ...settings.vision, enabled: v } })} />
-                </SettingRow>
                 <SettingRow label={t('toolBrowser')}>
                   <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
                 </SettingRow>
@@ -646,6 +848,12 @@ export default function SettingsPage(): JSX.Element {
                     <Toggle checked={settings.dshEnabled} onChange={(v) => commit({ dshEnabled: v })} />
                   </SettingRow>
                 )}
+                <SettingRow label={t('terminalScrollbackLabel')} hint={t('terminalScrollbackHint')}>
+                  <Toggle
+                    checked={!!settings.terminalScrollback}
+                    onChange={(v) => commit({ terminalScrollback: v })}
+                  />
+                </SettingRow>
               </SettingGroup>
             </Section>
 

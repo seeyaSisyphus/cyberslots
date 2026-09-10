@@ -972,7 +972,17 @@ export interface RemoteEngineModelOption {
 }
 
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
+export type RemoteEngineSettingsCatalog = Partial<
+  Record<
+    EngineId,
+    {
+      models: RemoteEngineModelOption[];
+      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
+       *  空数组 = 必须先选模型，与桌面同口径）。旧版桌面可能不下发该字段。 */
+      defaultEfforts?: string[];
+    }
+  >
+>;
 
 export type STTProviderType = 'tencent-asr';
 
@@ -1006,11 +1016,15 @@ export interface PublicSTTSettingsPatch {
 export interface PublicSettings {
   themeMode: string;
   language: string;
+  /** 桌面窗口关闭行为：桌面独占，手机端无入口；
+   *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.closeBehavior）。 */
   closeBehavior: 'quit' | 'tray';
   defaultPermissionMode: PermissionMode;
   defaultPlanMode: boolean;
   engineOrder: EngineId[];
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
+  /** 视觉转写（Vision Bridge）：桌面独占配置，手机端不提供入口；
+   *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.vision.enabled）。 */
   vision: { enabled: boolean };
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
@@ -1034,12 +1048,30 @@ export interface PublicSettings {
   stt?: PublicSTTSettings;
   /** 画面观测/接管能力投影。 */
   screencast?: PublicScreencastSettings;
+  /** 回合级错误自动重试（无人值守档）：只投影开关与次数。 */
+  errorRetry?: { enabled: boolean; maxAttempts: number };
+  /** 打开未信任项目/工作区时自动信任。 */
+  workspaceAutoTrust?: boolean;
+  /** 终端滚动历史落盘（终端面板重开还原）。 */
+  terminalScrollback?: boolean;
+  /** 满窗降切规则（达压缩阈值且模型命中时热切目标模型续跑）。 */
+  contextFallbackRules?: ContextFallbackRule[];
+}
+
+/** 满窗降切规则（settings.contextFallbackRules）。 */
+export interface ContextFallbackRule {
+  /** 命中当前模型的词元串，如 "k3 256k"。 */
+  match: string;
+  /** 降切目标的词元串，如 "k3"（在可用模型列表里找命中者）。 */
+  to: string;
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry'>
 > & {
+  /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
+  errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
   notifications?: Partial<PublicSettings['notifications']>;
   vision?: Partial<PublicSettings['vision']>;
   browserUse?: Partial<PublicSettings['browserUse']>;
