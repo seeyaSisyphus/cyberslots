@@ -119,6 +119,28 @@ describe('LiveTicker', () => {
     expect(txt).toContain('Browsed');
   });
 
+  it('思考收尾同口径：实时正文已写出（未落盘的正文尾巴 = 收尾证据）时不再报「思考中…」', () => {
+    renderTicker(
+      [msg({ id: 'u1', kind: 'user', text: 'go' }), msg({ id: 'th1', kind: 'thinking', text: '推理', streaming: true })],
+      { turnId: 1, text: '正文开头' },
+    );
+    const txt = host.textContent ?? '';
+    expect(txt).toContain('正文开头');
+    expect(txt).not.toContain('思考中…');
+  });
+
+  it('同回合后段思考（实时正文与落盘全等）：仍报「思考中…」，不误收尾', () => {
+    renderTicker(
+      [
+        msg({ id: 'u1', kind: 'user', text: 'go' }),
+        msg({ id: 'x1', kind: 'text', text: '已有正文' }),
+        msg({ id: 'th2', kind: 'thinking', text: '后段推理', streaming: true }),
+      ],
+      { turnId: 1, text: '已有正文' },
+    );
+    expect(host.textContent ?? '').toContain('思考中…');
+  });
+
   it('折叠后只留最新一行', () => {
     renderTicker([
       msg({ id: 'u1', kind: 'user', text: 'go' }),

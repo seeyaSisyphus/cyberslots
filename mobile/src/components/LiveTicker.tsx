@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 
 import type { RemoteMessage } from '../rpc/protocol';
-import { toolLabel } from './turnFold';
+import { mergeStreamEcho, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
@@ -116,10 +116,18 @@ export function LiveTicker({
   const listRef = useRef<HTMLDivElement>(null);
 
   const lines = useMemo(() => {
-    const collected = collectLines(messages, t('liveTickThinking'));
+    // 思考收尾同口径（桌面 foldMessage 契约：新正文段开启 = 上一段流式内容收尾）：
+    // 快照里仍标 streaming 的思考，一旦实时正文超出快照覆盖范围就已结束，不能再报
+    // 「思考中…」——思考卡的 streaming 只能来自节流 refetch，正文却有实时通道。
+    const view = mergeStreamEcho(
+      messages,
+      stream ? { turnId: stream.turnId, text: stream.text } : null,
+      0,
+    ).base;
+    const collected = collectLines(view, t('liveTickThinking'));
     // stream 通道的活正文：落盘流式段缺席时补一条（滚动区只要「正在进行」语义）。
     if (stream && !stream.ended && stream.text.trim()) {
-      const hasLiveText = messages.some((m) => m.kind === 'text' && m.streaming && m.turnId === stream.turnId);
+      const hasLiveText = view.some((m) => m.kind === 'text' && m.streaming && m.turnId === stream.turnId);
       if (!hasLiveText) collected.unshift({ id: `stream-${stream.turnId}`, text: plain(snippetOf(stream.text)), running: true });
     }
     if (collected.length > 0) return collected.reverse();
