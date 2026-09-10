@@ -338,10 +338,18 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: true });
     expect(onFinalized).toHaveBeenCalled();
     expect(onChanged).toHaveBeenCalled();
-    // success 视图：短哈希前 8 位
+    // success 反馈：短哈希前 8 位与就地绿底成功按钮
     expect(host.textContent).toContain('abcdef12');
+    expect(btnByText('已合并回主分支')).not.toBeNull();
+    // 600ms 后自动关闭抽屉并触发全局 Toast 反馈
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 650);
+    await act(async () => {
+      await promise;
+    });
+    expect(onClose).toHaveBeenCalled();
+    expect(useRemoteStore.getState().toast?.message).toContain('已合并回源仓库');
   });
-
   it('merge 态 lastRef=false：cleanup 勾选置灰，finalize 携带 cleanup=false', async () => {
     precheckResult = { precheck: precheck([entry({ commitsAhead: 2 })]), lastRef: false };
     applyResult = {
