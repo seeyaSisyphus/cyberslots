@@ -1,4 +1,4 @@
-本章 120 个功能模块（编号至 4.127）已按模块拆分为独立文件：
+本章 121 个功能模块（编号至 4.128）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -121,4 +121,5 @@
 | 4.125 手机端与远程设置跨端能力对齐与双向防覆盖机制（Settings Parity & Dual-way Sync）· 6大核心设置补齐 · 每引擎默认配置跨端同构 · IPC settingsChanged 实时广播防覆盖 | [04-125-mobile-settings-parity-and-dual-way-sync.md](04-125-mobile-settings-parity-and-dual-way-sync.md) |
 | 4.126 移动端普通对话与工作区会话元信息分流 · 阻断 scratch 临时目录 UUID 泄漏 · MessageSquare 对话气泡与 chat 语义重塑 · 项目分组与搜索/归档全链路收口 | [04-126-mobile-chat-mode-session-card-and-scratch-dir-isolation.md](04-126-mobile-chat-mode-session-card-and-scratch-dir-isolation.md) |
 | 4.127 移动端与桌面端 Markdown 技术阅读排版体系（双端正文呼吸感 · 异构元素降噪 · 嵌套列表收紧 · 表格去竖线与桌面 Hover 行追踪） | [04-127-markdown-typography-and-reading-experience.md](04-127-markdown-typography-and-reading-experience.md) |
+| 4.128 移动端输入框上方 Rail 行条全链路交互与几何重构（消除常驻生硬 X 按钮 · 优雅向左轻滑隐藏 SwipeRail · 关闭后有更新自动重新出现机制 · 待办展开项图标对齐与双端 TodoCard 像素级同构 · 右基准线垂直贯穿对齐） | [04-128-mobile-rails-swipe-dismiss-and-alignment-parity.md](04-128-mobile-rails-swipe-dismiss-and-alignment-parity.md) |
 
