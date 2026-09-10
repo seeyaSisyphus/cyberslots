@@ -751,6 +751,7 @@ let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
 let cronChangedUnsubscribe: (() => void) | undefined;
+let settingsChangedUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
 let queuesSyncUnsubscribe: (() => void) | undefined;
@@ -1394,6 +1395,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     cronChangedUnsubscribe = window.cyberslots.onCronChanged((list) => {
       if (!Array.isArray(list)) return;
       set({ cronTasks: list });
+    });
+    // 主进程侧设置变更（手机端 settings.update、主进程直写等非渲染层来源）→ 直接
+    // 应用随事件带来的全量设置。此前渲染层只在初始化 / 自身写入时刷新，桌面拿着
+    // 旧快照下次写设置（如引擎默认卡片）会把手机端刚改的 engineDefaults 覆盖回去。
+    settingsChangedUnsubscribe?.();
+    settingsChangedUnsubscribe = window.cyberslots.onSettingsChanged((next) => {
+      if (!next) return;
+      set({ settings: next });
     });
     // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息列表
     // 并立即落盘。否则渲染层常驻的回退前完整历史会随下一条消息的流式事件

@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, ContextMenuStatus, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
@@ -179,6 +179,11 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, tasks: CronTask[]): void => listener(tasks);
     ipcRenderer.on(IPC.cronChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.cronChanged, wrapped);
+  },
+  onSettingsChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, settings: AppSettings): void => listener(settings);
+    ipcRenderer.on(IPC.settingsChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.settingsChanged, wrapped);
   },
   dialogPickFolder: () => ipcRenderer.invoke(IPC.dialogPickFolder),
   fsBrowse: (path) => ipcRenderer.invoke(IPC.fsBrowse, path),

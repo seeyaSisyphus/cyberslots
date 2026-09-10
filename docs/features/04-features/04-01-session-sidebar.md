@@ -86,3 +86,9 @@
   - **⑤ 工作区/项目分组折叠展开**（`ArchivedView.tsx`）—— 各分组（Workspaces / Projects / Chats）头支持点击折叠与展开记忆，并展示各自包含的会话计数；
   - **⑥ 兼容保留按天批量清理** —— 原「按天清理预览」与二次确认物理删除机制完整保留，与全文搜索互不干扰独立运作；
   - **⑦ 自动化测试** —— 补充单测 `src/renderer/src/components/ArchivedView.test.tsx`（2/2 PASS：全文检索模式切换、按会话聚合展示、消息命中直达高亮）与 `src/main/engine/SessionManager.search.test.ts`。
+- **侧栏会话行分支图标定宽垂直贯通对齐（2026-09-10，功能设计遗漏收口）**：桌面端侧栏会话行（`SessionRow`）右侧状态/时间槽位（`RowIndicator`）此前采用自适应宽度，时间文本数字长短不一（如 `1m` vs `13m`，实测相差 7px）导致长时间文本将左侧 Worktree 隔离分支图标（`<GitBranch>`）往左推挤，造成整列分支图标忽左忽右、无法垂直贯通对齐。属「侧栏状态槽位未做定宽约束与对齐基准」的功能设计遗漏与视觉收口。
+  - **① 槽位统一定宽与靠右对齐（`src/renderer/src/components/Sidebar.tsx`）** —— `RowIndicator` 外层容器与悬浮归档按钮容器统一定宽为 `w-6`（24px）且挂载 `justify-end` 靠右对齐；
+  - **② 相对时间防换行与数字宽度锁定（`Sidebar.tsx`）** —— 相对时间文本增加 `whitespace-nowrap text-right`，结合既有 `tabular-nums` 确保时间字符稳定在 24px 槽位内；实测 `1m`（14.8px）、`13m`（20.4px）、未读金点（6px）、中文字符 `刚刚`（20px）均稳定容纳于槽内且不溢出；
+  - **③ 垂向绝对对齐与悬停零抖动（`Sidebar.tsx`）** —— 隔离 Worktree 徽标相对行右边缘距离恒定锁定为 53px（`GitBranch 13px + gap 8px + 槽位 24px + pr 8px`），整列分支徽标垂直贯通对齐；悬停归档槽位同为 `w-6`，鼠标悬停与移出零横向抖动；
+  - **④ 研发规范沉淀** —— 在 `AGENTS.md` 行内混排对齐规范中沉淀第 14 条「桌面侧栏状态与操作槽位定宽及分支徽标对齐规范」；
+  - **⑤ 验证** —— Playwright / Chromium 离屏驱动真实编译产物 CSS 逐像素测量（各行 GitBranch 横坐标恒定 x=235px，槽位恒定 w=24px，残差 0.0px）；`npm run typecheck` 全量通过。

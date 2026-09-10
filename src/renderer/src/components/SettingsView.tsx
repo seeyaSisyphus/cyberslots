@@ -2988,9 +2988,9 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const models = modelOptions(engine);
   const efforts = effortOptions(engine, def.modelId ?? '');
   const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string }>): void => {
-    void saveSettings({
-      engineDefaults: { ...(settings?.engineDefaults ?? {}), [engine]: { ...def, ...p } },
-    });
+    // 只提交本引擎条目（SettingsStore.set 按引擎合并）：避免用本地快照的整表
+    // 覆盖另一端（手机端 RPC settings.update）刚改的其它引擎默认值。
+    void saveSettings({ engineDefaults: { [engine]: { ...def, ...p } } });
   };
   // 系统提示词多行文本：本地草稿 + 失焦提交（同 FsGuardSection 草稿模式）。
   // 受控 value 若直接绑 store，会在「每次击键 → 异步 saveSettings 回流」时被打断

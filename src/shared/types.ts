@@ -84,8 +84,9 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
 };
 
 /** 引擎是否支持 Plan 模式独立开关。dsh 只对接 minimal preset —— 该预设仅组合
- *  bash + str_replace_editor，不挂 plan-mode 插件 —— 因此 dsh 会话不提供、
- *  不落盘、也不接受 Plan 切换；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
+ *  一个持久 shell（win32 = pwsh，POSIX = bash；0.1.3 起已无 str_replace_editor
+ *  与 fs-local），不挂 plan-mode 插件 —— 因此 dsh 会话不提供、不落盘、也不接受
+ *  Plan 切换；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
 export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   codex: true,
   kimi: true,
@@ -1710,7 +1711,7 @@ export interface OpencodeConfigSnapshot {
 }
 
 /** DSH (deepseek-harness) 模型目录条目 —— 由 host 级 `session/modelCatalog`
- *  Remote（0.1.2-alpha.1；旧名 llm.models 已移除）归一化而来。slug =
+ *  Remote（0.1.5-rc.1；旧名 llm.models 已移除）归一化而来。slug =
  *  `provider/model`（cyberslots modelId 编码，opencode/omp 先例）；
  *  reasoningEffort 走 SessionMeta.effort 独立轴。 */
 export interface DshModelEntry {
@@ -2173,7 +2174,7 @@ export interface AppSettings {
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
   /** DSH (deepseek-harness) 预览引擎总开关（默认关）：关闭时新建会话/赛马等
-   *  引擎入口不展示 dsh。web 协议无版本协商（0.1.2-alpha.1 曾整体重构），本程序侧以协议版本闸口兜底（低于它拒绝启动），故作预览引擎处理。 */
+   *  引擎入口不展示 dsh。web 协议无版本协商（0.1.2/0.1.3 两轮换面），本程序侧以协议版本闸口兜底（低于它拒绝启动），故作预览引擎处理。 */
   dshEnabled?: boolean;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;

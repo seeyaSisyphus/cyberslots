@@ -4,12 +4,12 @@
  * （protocol.ts）翻译为引擎无关的 EngineEvent。协议事实全部隔离在
  * protocol.ts；本文件不含 wire 字段名。
  *
- * 关键契约（0.1.2-alpha.1 源码实读，详见 protocol.ts 文件头）：
+ * 关键契约（0.1.5-rc.1 源码实读，详见 protocol.ts 文件头）：
  * - 回合结束权威信号 = 会话事件 `turn/end`（session/prompt 的 RPC 响应只作
  *   准入/错误通道，回合异步跑，事件流经 follow 流推送）。
  * - 会话创建幂等：session/create 预分配 sessionId = cyberslots 会话 id，
  *   同 id 同 cwd 重复调用返回同一会话（重启后续接 = 同一调用）；异 cwd 报
- *   session-conflict（服务端 id↔cwd 焊死、无释放端点），适配器换全新 id
+ *   session/conflict（服务端 id↔cwd 焊死、无释放端点），适配器换全新 id
  *   重建并返回新 engineSessionId（worktree 合流回源/迁移场景，历史经
  *   SessionManager contextSeed 重播兜底）。
  * - 权限档经 Typert Remote `commands/execute` 发 `/permission <preset>`
@@ -17,17 +17,22 @@
  *   default/auto → workspace-write（auto 由适配器对 approval 自动应答
  *   allowed-once —— preset 表没有 workspace-write+never 组合），yolo →
  *   danger-full-access（approval=never，无审批瀑布帧）。
- * - cyberslots 对 dsh 固定创建 minimal preset 会话：该预设只组合
- *   bash + str_replace_editor，不挂 plan-mode 插件 —— 适配器不提供
- *   Plan 轴（始终 planMode:false），/permission 仅由权限档映射。
+ * - cyberslots 对 dsh 固定创建 minimal preset 会话：该预设只组合一个持久
+ *   shell（win32 = pwsh，POSIX = bash；0.1.3 起已移除 str_replace_editor 与
+ *   fs-local），不挂 plan-mode 插件 —— 适配器不提供 Plan 轴（始终
+ *   planMode:false），/permission 仅由权限档映射。
  * - steer 确认：prompt 必带的 requestId 落库为 user/message 事件的
  *   source.rpcId，据此发 steer.confirmed（steerConfirmable = true）。
  * - 审批/提问 = $events 瀑布（approval/request、user-questions/request），
  *   应答 = host.respondEvent（$events/result，clientId 绑定本代事件流）；
  *   瀑布撤回（cancel 帧）与他端已答同形；WS 断连广播 eventsReset 清挂起卡，
  *   重连后服务端以新 eventId 重投。
- * - 断线续传：follow 重开即快照（records + cursor + modelSelection 投影），
- *   adapter 按 seq 去重补齐断档；首次订阅不回放历史（本程序自有消息存储）。
+ * - 断线续传：follow 重开即快照（records + cursor + modelSelection 投影 +
+ *   进程内 attempt 基线），adapter 按 seq 去重补齐断档；首次订阅不回放历史
+ *   （本程序自有消息存储）。
+ * - 实时正文/思考 = 进程内 assistant-stream 帧（follow 开流带
+ *   assistantStream:true，帧无 seq）；持久日志只落 step 级 assistant/message，
+ *   adapter 拿它的全文与 usage 对断线丢档做前缀补发（见 liveAttempt 台账）。
  */
 
 import { basename } from 'node:path';
@@ -68,6 +73,7 @@ import {
   type DshModelSelection,
   type DshNormalizedEvent,
   type DshQuestion,
+  type DshTokenUsage,
 } from './protocol';
 
 export interface DshAdapterOptions {
@@ -137,6 +143,12 @@ export class DshAdapter implements EngineAdapter {
   private spontaneous = false;
   /** follow 流已见的最大日志 seq（-1 = 首次快照前；断线重连按 seq 去重补档）。 */
   private lastSeq = -1;
+  /** 实时 attempt 台账（0.1.3 起正文/思考走进程内 assistant-stream 帧）：
+   *  attemptId 换人即开新账；断线重开的基线或 step 级 settlement 按前缀比对
+   *  只补缺口，重连不重复渲染。 */
+  private liveAttempt: { attemptId: string; text: string; thinking: string } | undefined;
+  /** 本 step 实时帧是否已报过 usage（settlement 的 usage 只在没报过时兜底）。 */
+  private liveUsageSeen = false;
 
   /** 本回合 token 聚合（usage chunk 每条 = 一次真实 API 调用；reasoning 不单列——
    *  dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数）。 */
@@ -453,12 +465,42 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'textDelta':
         if (!this.turnDone || this.cancelRequested) return;
+        this.noteLiveDelta('text', evt.attemptId, evt.text);
         this.emit({ type: 'text.delta', turnId: this.turnId, text: evt.text });
         return;
       case 'thinkingDelta':
         if (!this.turnDone || this.cancelRequested) return;
+        this.noteLiveDelta('thinking', evt.attemptId, evt.text);
         this.emit({ type: 'thinking.delta', turnId: this.turnId, text: evt.text });
         return;
+      case 'assistantBaseline': {
+        // 重连基线 = 进程内 attempt 的累积全文：无活跃 attempt 即清账（该
+        // attempt 断线期已收敛，正文交给 settlement 兜底）；换 attempt 即从空
+        // 台账整段补发；同 attempt 只补本端确未显示的缺口。
+        if (!evt.attemptId) {
+          this.liveAttempt = undefined;
+          return;
+        }
+        if (this.liveAttempt?.attemptId !== evt.attemptId) {
+          this.liveAttempt = { attemptId: evt.attemptId, text: '', thinking: '' };
+        }
+        this.repairLiveText(evt.text, evt.thinking);
+        return;
+      }
+      case 'assistantSettled': {
+        // step 级 settlement（assistant/message）：实时帧丢档时的正文/usage 兜底。
+        if (evt.usage && !this.liveUsageSeen) this.applyUsage(evt.usage);
+        this.liveUsageSeen = false;
+        if (!this.turnDone || this.cancelRequested) return;
+        if (!this.liveAttempt) {
+          // 全程没收到实时帧（订阅晚于模型调用 / 丢档）：直接补发该 step 全文。
+          if (evt.text) this.emit({ type: 'text.delta', turnId: this.turnId, text: evt.text });
+          if (evt.thinking) this.emit({ type: 'thinking.delta', turnId: this.turnId, text: evt.thinking });
+          return;
+        }
+        this.repairLiveText(evt.text, evt.thinking);
+        return;
+      }
       case 'userMessage': {
         // steer 确认：引擎真正消费（落库）了注入 —— requestId 对上预登记。
         const pending = this.pendingSteer;
@@ -495,19 +537,10 @@ export class DshAdapter implements EngineAdapter {
         });
         return;
       }
-      case 'usage': {
-        // 每条 usage chunk = 一次真实 API 调用（三 input 字段互斥计数；
-        // reasoning 是 output 的子集明细，不参与累加 —— 累加会重复计数）。
-        const u = evt.usage;
-        this.turnApiCalls += 1;
-        this.turnTokens.input += u.input;
-        this.turnTokens.output += u.output;
-        this.turnTokens.cacheRead += u.cacheRead;
-        this.turnTokens.cacheWrite += u.cacheWrite;
-        this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
-        if (this.lastCallTotal > 0) this.emit({ type: 'usage.update', used: this.lastCallTotal, size: this.contextMax });
+      case 'usage':
+        this.liveUsageSeen = true;
+        this.applyUsage(evt.usage);
         return;
-      }
       case 'requestContext':
         this.routed = { provider: evt.provider, model: evt.model };
         if (evt.contextWindow) this.contextMax = evt.contextWindow;
@@ -703,6 +736,10 @@ export class DshAdapter implements EngineAdapter {
     this.turnApiCalls = 0;
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
+    // 回合起点清实时台账：attemptId 由服务端按会话计数（重启后重号），
+    // 跨回合沿用旧账只会在前缀比对上误判。
+    this.liveAttempt = undefined;
+    this.liveUsageSeen = false;
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
 
@@ -781,6 +818,8 @@ export class DshAdapter implements EngineAdapter {
     this.turnApiCalls = 0;
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
+    this.liveAttempt = undefined;
+    this.liveUsageSeen = false;
     this.spontaneous = true;
     const turnId = ++this.turnId;
     this.emit({ type: 'turn.started', turnId });
@@ -843,13 +882,13 @@ export class DshAdapter implements EngineAdapter {
 
   // -------------------------------------------------------------- helpers
 
-  /** 建会话（幂等预分配 id）。agent-preset-conflict（既存会话preset不同）
-   *  退化为不带 preset 收养；session-conflict（cwd 不符）等其余失败返回 ''。 */
   /**
-   * 建会话（幂等）：同 id 同 cwd 重复 create 返回同一会话。session-conflict
-   * （该 id 已被绑到别的 cwd —— worktree 合流回源/迁移后热重启的必然结果，
-   * 服务端注册表 id↔cwd 焊死且无释放端点）时换全新 id 重建：engineSessionId
-   * 随之换新，历史由 SessionManager 的 contextSeed 降级重播兜底。
+   * 建会话（幂等预分配 id）：同 id 同 cwd 重复 create 返回同一会话。
+   * agent-preset/conflict（既存会话 preset 不同）退化为不带 preset 收养一次；
+   * session/conflict（该 id 已被绑到别的 cwd —— worktree 合流回源/迁移后热重启
+   * 的必然结果，服务端注册表 id↔cwd 焊死且无释放端点）时换全新 id 重建：
+   * engineSessionId 随之换新，历史由 SessionManager 的 contextSeed 降级重播兜底；
+   * 其余失败返回 ''（上层走既有降级链）。
    */
   private async createSession(sessionId: string, withPreset: boolean): Promise<string> {
     const first = await this.createSessionOnce(sessionId, withPreset);
@@ -862,13 +901,13 @@ export class DshAdapter implements EngineAdapter {
     const conn = this.host.conn();
     if (!conn) return { sid: '', conflict: false };
     let call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? 'minimal' : undefined }), DSH_CONTROL_TIMEOUT_MS);
-    if (!call.ok && 'error' in call && call.error.code === 'agent-preset-conflict') {
+    if (!call.ok && 'error' in call && call.error.code === 'agent-preset/conflict') {
       call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
     }
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
       log.warn('dsh', 'session/create failed', { sessionId, message });
-      return { sid: '', conflict: 'error' in call && call.error.code === 'session-conflict' };
+      return { sid: '', conflict: 'error' in call && call.error.code === 'session/conflict' };
     }
     const created = parseSessionCreated(call.value);
     if (!created) {
@@ -968,6 +1007,46 @@ export class DshAdapter implements EngineAdapter {
   private emitModels(): void {
     this.emit({ type: 'models.update', current: this.modelId, available: this.catalogModels });
   }
+
+  /** 实时增量入账：attemptId 换人即开新账（漏收 start 帧时自愈）。 */
+  private noteLiveDelta(kind: 'text' | 'thinking', attemptId: string | undefined, text: string): void {
+    if (!attemptId) return;
+    if (this.liveAttempt?.attemptId !== attemptId) {
+      this.liveAttempt = { attemptId, text: '', thinking: '' };
+    }
+    const live = this.liveAttempt;
+    if (kind === 'text') live.text += text;
+    else live.thinking += text;
+  }
+
+  /**
+   * 实时文本补发：台账记着本端已显示的正文/思考全文，补发目标全文相对台账的
+   * 新增后缀（目标不是台账前缀 = 对不上，保持现状不动，避免乱序错字）。
+   * 补发只落在在途回合上 —— 非在途回合仅回填台账（本轮不渲染）。
+   */
+  private repairLiveText(text: string, thinking: string): void {
+    const live = this.liveAttempt;
+    if (!live) return;
+    const textTail = suffixOf(text, live.text);
+    const thinkingTail = suffixOf(thinking, live.thinking);
+    live.text = text;
+    live.thinking = thinking;
+    if (!this.turnDone || this.cancelRequested) return;
+    if (textTail) this.emit({ type: 'text.delta', turnId: this.turnId, text: textTail });
+    if (thinkingTail) this.emit({ type: 'thinking.delta', turnId: this.turnId, text: thinkingTail });
+  }
+
+  /** 一次真实 API 调用的计量入账（三 input 字段互斥计数；reasoning 是
+   *  output 的子集明细，不参与累加 —— 累加会重复计数）。 */
+  private applyUsage(u: DshTokenUsage): void {
+    this.turnApiCalls += 1;
+    this.turnTokens.input += u.input;
+    this.turnTokens.output += u.output;
+    this.turnTokens.cacheRead += u.cacheRead;
+    this.turnTokens.cacheWrite += u.cacheWrite;
+    this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
+    if (this.lastCallTotal > 0) this.emit({ type: 'usage.update', used: this.lastCallTotal, size: this.contextMax });
+  }
 }
 
 // ------------------------------------------------------------------ utils
@@ -976,6 +1055,11 @@ export class DshAdapter implements EngineAdapter {
 // 冷编译首跑），否则外层先杀导致「刚编译完就被重启」。
 const DSH_START_DEADLINE_MS = 90_000;
 const DSH_CONTROL_TIMEOUT_MS = 15_000;
+
+/** 目标全文相对已显示前缀的新增后缀；目标不是前缀（对不上）时返回 ''。 */
+function suffixOf(full: string, shown: string): string {
+  return full.length > shown.length && full.startsWith(shown) ? full.slice(shown.length) : '';
+}
 
 /** 给 Promise 加硬性 deadline：超时执行 onTimeout 生成错误并拒绝，防止调用方永久挂起。 */
 function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Promise<T> {

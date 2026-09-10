@@ -9,6 +9,7 @@ import type { RemoteSessionChangeDiff } from '../../rpc/protocol';
 import { client } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import { BrandSpinner } from '../BrandSpinner';
+import { DiffStat } from '../changeStats';
 import { buildRows, foldRows, type Row } from './diffRows';
 
 export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: string; path: string; refreshKey: number | string }): JSX.Element {
@@ -91,12 +92,7 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
       {/* 头部信息（无生硬底线，纯净排版） */}
       <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
         <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink">{path.split(/[\\/]/).pop() ?? path}</span>
-        <span className="shrink-0 font-mono text-[11px]" style={{ color: 'var(--ok)' }}>
-          +{adds}
-        </span>
-        <span className="shrink-0 font-mono text-[11px]" style={{ color: 'var(--err)' }}>
-          -{dels}
-        </span>
+        <DiffStat adds={adds} dels={dels} />
       </div>
       {data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">

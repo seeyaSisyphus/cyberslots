@@ -312,10 +312,6 @@ export interface MobileTranslations {
   hapticFeedbackLabel: string;
   hapticFeedbackHint: string;
   mobilePrefHint: string;
-  closeBehaviorLabel: string;
-  closeBehaviorHint: string;
-  closeBehaviorTray: string;
-  closeBehaviorQuit: string;
   timeoutLabel: string;
   timeoutHint: string;
   permDefaultMode: string;
@@ -327,16 +323,39 @@ export interface MobileTranslations {
   permAuto: string;
   autoCompactRatio: string;
   autoCompactRatioHint: string;
+
+  // 手机端跨端设置补齐（错误重试 / 费用显示 / 自动信任 / 代码折叠 / 满窗降切 / 终端回滚）
+  errorRetryLabel: string;
+  errorRetryHint: string;
+  errorRetryAttempts: string;
+  pricingDisplay: string;
+  pricingCurrency: string;
+  pricingCnyRate: string;
+  pricingCnyRateHint: string;
+  workspaceAutoTrustLabel: string;
+  workspaceAutoTrustHint: string;
+  codeCollapseThreshold: string;
+  codeCollapseThresholdHint: string;
+  contextFallbackTitle: string;
+  contextFallbackHint: string;
+  contextFallbackMatch: string;
+  contextFallbackTo: string;
+  contextFallbackAdd: string;
+  contextFallbackEmpty: string;
+  terminalScrollbackLabel: string;
+  terminalScrollbackHint: string;
   engineOrder: string;
   engineOrderHint: string;
   engineDefaults: string;
   engineDefaultModel: string;
   engineDefaultEffort: string;
+  engineDefaultFollow: string;
+  engineCatalogFailed: string;
+  engineCatalogStale: string;
   engineSystemPrompt: string;
   notiTaskComplete: string;
   notiQuestion: string;
   notiError: string;
-  toolVision: string;
   toolBrowser: string;
   toolBrowserMode: string;
   toolBrowserManaged: string;
@@ -752,6 +771,7 @@ export interface MobileTranslations {
   retry: string;
   success: string;
   failed: string;
+  settingsSaveFailed: string;
   refresh: string;
   // Live screen (remote screencast observe/takeover)
   liveMenuEntry: string;

@@ -16,6 +16,7 @@ import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnF
 import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
+import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from './workspace/diffRows';
 import { useT } from '../i18n';
 // ------------------------------------------------------------------ 图标
@@ -715,23 +716,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
-          <span
-            className="inline-grid shrink-0 items-baseline gap-x-2 font-mono text-[11px] leading-none tabular-nums"
-            style={{ gridTemplateColumns: '4ch 4ch' }}
-          >
-            <span
-              className={`text-right leading-none text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
-              aria-hidden={counts.adds > 0 ? undefined : 'true'}
-            >
-              +{counts.adds}
-            </span>
-            <span
-              className={`text-right leading-none text-err ${counts.dels > 0 ? '' : 'invisible'}`}
-              aria-hidden={counts.dels > 0 ? undefined : 'true'}
-            >
-              −{counts.dels}
-            </span>
-          </span>
+          <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} />
         ) : null}
         <span className="flex w-4 shrink-0 items-center justify-end self-center text-ink-faint">
           {hasDetail && <Ic name={open ? 'chevD' : 'chevR'} size={12} />}

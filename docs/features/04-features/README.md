@@ -1,4 +1,4 @@
-本章 115 个功能模块（编号至 4.122）已按模块拆分为独立文件：
+本章 120 个功能模块（编号至 4.127）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -117,4 +117,8 @@
 | 4.120 手机端会话选项加号菜单纵向网格节奏与等高对齐收口（单项高度 36px 绝对等高 · px-2.5 py-2 对称内边距 · 单容器 space-y-0.5 统一 2px 间隙 · 消除 mt-1.5 pt-1 组间断层与上疏下密视觉失衡） | [04-120-mobile-session-options-grid-rhythm-polish.md](04-120-mobile-session-options-grid-rhythm-polish.md) |
 | 4.121 手机端向用户提问卡片单行贯穿排布与桌面端同构收口 · 序号徽标与长文本自适应换行 · 兜底跳过抽离与多选确认链路 · 自定义输入平滑切换 | [04-121-mobile-question-card-singleline-parity.md](04-121-mobile-question-card-singleline-parity.md) |
 | 4.122 会话级 Git Worktree 独立工作区隔离开发与安全合流全链路（v2）· 零污染独立检出 · 冲突零副作用预演与隔离区解决 · 纯 FF/CAS 原子合流 · 跨端支持 | [04-122-git-worktree-isolation-and-safe-merge.md](04-122-git-worktree-isolation-and-safe-merge.md) |
+| 4.123 手机端远程电脑与浏览器实时画面观测体系（Live Screencast）· 二进制推流直通 · 免权限 CSS 横屏与钟差自适应 | [04-123-mobile-remote-live-screen-and-binary-screencast.md](04-123-mobile-remote-live-screen-and-binary-screencast.md) |
+| 4.125 手机端与远程设置跨端能力对齐与双向防覆盖机制（Settings Parity & Dual-way Sync）· 6大核心设置补齐 · 每引擎默认配置跨端同构 · IPC settingsChanged 实时广播防覆盖 | [04-125-mobile-settings-parity-and-dual-way-sync.md](04-125-mobile-settings-parity-and-dual-way-sync.md) |
+| 4.126 移动端普通对话与工作区会话元信息分流 · 阻断 scratch 临时目录 UUID 泄漏 · MessageSquare 对话气泡与 chat 语义重塑 · 项目分组与搜索/归档全链路收口 | [04-126-mobile-chat-mode-session-card-and-scratch-dir-isolation.md](04-126-mobile-chat-mode-session-card-and-scratch-dir-isolation.md) |
+| 4.127 移动端与桌面端 Markdown 技术阅读排版体系（双端正文呼吸感 · 异构元素降噪 · 嵌套列表收紧 · 表格去竖线与桌面 Hover 行追踪） | [04-127-markdown-typography-and-reading-experience.md](04-127-markdown-typography-and-reading-experience.md) |
 

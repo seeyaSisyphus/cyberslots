@@ -1,7 +1,6 @@
 # DSH 对接评估与决策
 
-> 状态：**暂不对接为正式引擎**。本文记录截至 2026-08-15 的源码调研结论与后续接入设计，
-> 供 DSH 稳定后直接复用。
+> 状态：**历史调研结论（已被实现取代）**。本文记录截至 2026-08-15 的源码调研（当时 `0.1.0-rc.5`）；cyberslots 后续已把 DSH 接为第七引擎（见 `docs/features/04-features/04-47-dsh-engine.md`），本文的协议与 preset 事实按当时版本记录，**以 04-47 与 `src/main/engine/dsh/protocol.ts` 为准**。
 
 ---
 
@@ -80,7 +79,7 @@ DSH 不是 OpenAI-compatible 引擎。
 | `standard` | bash/fs/search、jobs、skills、goal、plan、compaction、subagents/workflow、ask_user、todo、web |
 | `code` PTC | 标准模式 + Code Mode SDK 工具呈现 |
 | `cordis` 创造 | 标准模式 + runtime 检查/预设创作；**本次明确不对接** |
-| `minimal` 极简 | 仅持久 bash + str_replace_editor；无 plan/goal/compaction/skills/subagent/workflow/ask_user/todo/web |
+| `minimal` 极简 | 仅一个持久 shell（win32 = pwsh，POSIX = bash；0.1.3 起已无 str_replace_editor 与 fs-local）；无 plan/goal/compaction/skills/subagent/workflow/ask_user/todo/web |
 
 ### 3.3 动态工作流归属
 
@@ -90,10 +89,10 @@ DSH 不是 OpenAI-compatible 引擎。
 
 ### 3.4 极简模式的关键风险
 
-- 官方 minimal 的 `str_replace_editor` 挂在 `dsh-fs-local` 上。
+- （当时）官方 minimal 的 `str_replace_editor` 挂在 `dsh-fs-local` 上；0.1.3-alpha.1 起该工具与 fs-local 已从 minimal/sdk-minimal 移除，极简只剩受宿主 sandbox 约束的持久 shell。
 - `fs-local` 不是沙箱，`config.cwd` 只是解析基准；绝对路径和 `..` 可逃逸。
-- 因此 `/permission read-only` 能约束 minimal 的 `bash`，**不能约束 minimal 的 `str_replace_editor`**。
-- 普通对话使用 minimal 时，cyberslots 的权限档语义会失真，应提示或标为接近全量写。
+- 因此在当时版本 `/permission read-only` 能约束 minimal 的 `bash`，**不能约束 minimal 的 `str_replace_editor`**（当前版本该缺口已随工具移除消失）。
+- 普通对话使用 minimal 时（当时）cyberslots 的权限档语义会失真；当前 minimal 只剩受沙箱约束的持久 shell，权限档语义成立。
 
 ---
 

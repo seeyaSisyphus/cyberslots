@@ -54,6 +54,7 @@ const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
 
+const PINNED_GROUP_KEY = '__pinned__';
 function readStoredSort(): SessionSortKey {
   try {
     const v = localStorage.getItem(SORT_STORAGE_KEY);
@@ -240,38 +241,52 @@ function SessionListRows({
 function PinnedGroup({
   sessions,
   allSessions,
+  collapsed,
+  onToggle,
   collapsedBranches,
   onToggleBranch,
   label,
 }: {
   sessions: SessionSummary[];
   allSessions: SessionSummary[];
+  collapsed: boolean;
+  onToggle: () => void;
   collapsedBranches: ReadonlySet<string>;
   onToggleBranch: (id: string) => void;
   label: string;
 }): JSX.Element {
   return (
     <div className="overflow-hidden rounded-[20px]">
-      <div
-        className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2"
+      <button
+        onClick={onToggle}
+        title={label}
+        className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2 text-left"
         style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
       >
-        <Pin size={14} style={{ color: 'var(--accent)' }} />
+        <Pin size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
         <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
           {label}
         </span>
         <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
           {sessions.length}
         </span>
-      </div>
-      <div className="mt-1.5 space-y-2 pl-1">
-        <SessionListRows
-          sessions={sessions}
-          allSessions={allSessions}
-          collapsedBranches={collapsedBranches}
-          onToggleBranch={onToggleBranch}
-        />
-      </div>
+        <span
+          className="shrink-0 transition-transform duration-200"
+          style={{ transform: collapsed ? 'rotate(0deg)' : 'rotate(90deg)' }}
+        >
+          <Ic name="chevR" size={13} />
+        </span>
+      </button>
+      <CollapsibleGroup open={!collapsed}>
+        <div className="mt-1.5 space-y-2 pl-1">
+          <SessionListRows
+            sessions={sessions}
+            allSessions={allSessions}
+            collapsedBranches={collapsedBranches}
+            onToggleBranch={onToggleBranch}
+          />
+        </div>
+      </CollapsibleGroup>
     </div>
   );
 }
@@ -916,6 +931,8 @@ export default function HomePage(): JSX.Element {
                 <PinnedGroup
                   sessions={pinnedSessions}
                   allSessions={sessions}
+                  collapsed={Boolean(collapsedGroups[PINNED_GROUP_KEY])}
+                  onToggle={() => toggleGroup(PINNED_GROUP_KEY)}
                   collapsedBranches={collapsedBranches}
                   onToggleBranch={toggleBranch}
                   label={t('pinnedChats')}

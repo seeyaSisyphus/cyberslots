@@ -20,7 +20,6 @@ import {
   FolderPlus,
   FolderTree,
   GitBranch,
-  GitMerge,
   Globe,
   GitFork,
   Layers,
@@ -41,7 +40,6 @@ import { announceSystem, useChatStore, type TerminalTab } from '../store/chatSto
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
-import type { SessionWorktree } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
@@ -58,6 +56,7 @@ import TurnRail from './TurnRail';
 import DotMenu from './DotMenu';
 import SessionWorkspaceDialog from './workspace/SessionWorkspaceDialog';
 import WorktreeMigrateDialog from './WorktreeMigrateDialog';
+import WorktreeBranchChip from './WorktreeBranchChip';
 import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
@@ -931,58 +930,6 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         {railButtons}
       </div>
     </div>
-  );
-}
-
-/** worktree 会话头部分支 chip：⎇ + 实时分支名（进入/切换会话时读一次
- *  worktreeCurrentBranch，null 回落 meta 记录值；不轮询）。点击打开合流面板；
- *  Tip 顶部为合流入口提示，下方逐条目列出检出完整路径与源仓库路径。
- *  样式跟随旁边的 cwd 路径 chip。 */
-function WorktreeBranchChip({ sessionId, worktree }: { sessionId: string; worktree: SessionWorktree }): JSX.Element {
-  const t = useT();
-  const [branch, setBranch] = useState(worktree.branch);
-  useEffect(() => {
-    setBranch(worktree.branch);
-    let alive = true;
-    window.cyberslots
-      .worktreeCurrentBranch(sessionId)
-      .then((b) => {
-        if (alive && b) setBranch(b);
-      })
-      .catch((err) => rlog.error('chat', 'worktreeCurrentBranch ipc failed', { sessionId }, err));
-    return () => {
-      alive = false;
-    };
-  }, [sessionId, worktree.branch]);
-  return (
-    <Tip
-      content={
-        <div className="space-y-1.5">
-          {/* 分支名只进悬浮层（用户决策：默认不外显——轻图标标身份即可） */}
-          <div className="break-all font-mono text-ink">{branch}</div>
-          <div className="flex items-center gap-1 text-accent">
-            <GitMerge size={11} className="shrink-0" />
-            {t('worktreeChipMergeTip')}
-          </div>
-          {worktree.entries.map((e) => (
-            <div key={`${e.path}|${e.sourceRepo}`}>
-              <div className="break-all font-mono">{e.path}</div>
-              <div className="break-all font-mono text-ink-faint">
-                {t('worktreeChipSource')} · {e.sourceRepo}
-              </div>
-            </div>
-          ))}
-        </div>
-      }
-    >
-      <button
-        onClick={() => useChatStore.getState().openWorktreeMerge(sessionId)}
-        aria-label={branch}
-        className="flex cursor-pointer items-center rounded-md bg-bg-panel px-1.5 pb-[2px] pt-[4px] font-mono text-[11px] leading-[1.2] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-      >
-        <GitBranch size={11} className="shrink-0 self-center" />
-      </button>
-    </Tip>
   );
 }
 

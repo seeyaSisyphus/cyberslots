@@ -256,6 +256,28 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 	});
 }
 
+/** 进程级目录缓存 —— IPC（桌面设置页）与远程 RPC（手机端设置页）共用同一份：
+ *  避免每次请求都 spawn omp models --json（冷启动 + 扩展发现单次可达数十秒，
+ *  且缺运行时 provider 时还会再跑一次）。失败结果不缓存（下次调用可重探）；
+ *  并发调用单飞；force = 显式重拉。 */
+let ompCatalogCache: OmpCatalog | undefined;
+let ompCatalogInflight: Promise<OmpCatalog> | undefined;
+
+export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
+  if (!force && ompCatalogCache && !ompCatalogCache.error) return Promise.resolve(ompCatalogCache);
+  if (!force && ompCatalogInflight) return ompCatalogInflight;
+  const load = fetchOmpCatalog().then((catalog) => {
+    ompCatalogCache = catalog;
+    return catalog;
+  });
+  let tracked: Promise<OmpCatalog>;
+  tracked = load.finally(() => {
+    if (ompCatalogInflight === tracked) ompCatalogInflight = undefined;
+  });
+  ompCatalogInflight = tracked;
+  return tracked;
+}
+
 type Json = Record<string, unknown>;
 
 function normalizeCatalog(parsed: unknown): OmpModelEntry[] {

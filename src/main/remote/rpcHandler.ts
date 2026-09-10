@@ -66,10 +66,12 @@ import {
   type RemoteScreencastSnapshotResult,
   type RemoteScreencastUnlockResult,
 } from '@shared/remote';
+import { sanitizeContextFallbackRules } from '@shared/contextFallback';
+import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
-import { fetchOmpCatalog } from '../engine/omp/resolveOmp';
+import { fetchOmpCatalogCached } from '../engine/omp/resolveOmp';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
@@ -201,7 +203,7 @@ const NONCE_RE = /^[A-Za-z0-9_-]{8,64}$/;
  *  且嵌套对象必须与当前值合并，避免把 vision.apiKey / browserUse 内部字段冲掉。 */
 const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 
-function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<AppSettings> | null {
+export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<AppSettings> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const p = raw as Record<string, unknown>;
   const patch: Partial<AppSettings> = {};
@@ -295,24 +297,63 @@ function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): Partial<
     }
   }
 
-  if (p.engineDefaults !== undefined) {
-    if (p.engineDefaults && typeof p.engineDefaults === 'object' && !Array.isArray(p.engineDefaults)) {
-      const src = p.engineDefaults as Record<string, unknown>;
-      const cur = current.engineDefaults ?? {};
-      const next: AppSettings['engineDefaults'] = { ...cur };
-      for (const id of REMOTE_ENGINE_IDS) {
-        const raw = src[id];
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-        const e = raw as Record<string, unknown>;
-        const prev = cur[id] ?? {};
-        const entry: { modelId?: string; effort?: string; systemPrompt?: string } = { ...prev };
-        if (e.modelId !== undefined && typeof e.modelId === 'string') entry.modelId = e.modelId.slice(0, 200);
-        if (e.effort !== undefined && typeof e.effort === 'string') entry.effort = e.effort.slice(0, 100);
-        if (e.systemPrompt !== undefined && typeof e.systemPrompt === 'string') entry.systemPrompt = e.systemPrompt.slice(0, 20_000);
-        next[id] = entry;
-      }
-      patch.engineDefaults = next;
+  // 手机端首选主题/语言存在 settings.remote 下：整对象合并写回（sanitizeRemoteSettings
+  //  保留 hostSecretEncrypted/devices 等既有字段，不会因这次写丢配对信息）。
+  // 手机端存在即说明本机已启用远程（配对必有 remote 记录）；缺失时跳过这两个偏好。
+  if ((p.mobileTheme !== undefined || p.mobileLanguage !== undefined) && current.remote) {
+    const nextRemote: NonNullable<AppSettings['remote']> = { ...current.remote };
+    let touched = false;
+    if (p.mobileTheme === 'dark' || p.mobileTheme === 'light' || p.mobileTheme === 'system') {
+      nextRemote.mobileTheme = p.mobileTheme;
+      touched = true;
     }
+    if (p.mobileLanguage === 'zh' || p.mobileLanguage === 'en' || p.mobileLanguage === 'auto') {
+      nextRemote.mobileLanguage = p.mobileLanguage;
+      touched = true;
+    }
+    // 非法值一律不写（避免无意义回写）。
+    if (touched) patch.remote = nextRemote;
+  }
+  if (p.displayCurrency !== undefined) {
+    if (p.displayCurrency === 'usd' || p.displayCurrency === 'cny') patch.displayCurrency = p.displayCurrency;
+  }
+  if (p.cnyRate !== undefined) {
+    if (typeof p.cnyRate === 'number' && Number.isFinite(p.cnyRate)) {
+      patch.cnyRate = Math.max(1, Math.min(20, Math.round(p.cnyRate * 10000) / 10000));
+    }
+  }
+  if (p.codeCollapseThreshold !== undefined) {
+    if (typeof p.codeCollapseThreshold === 'number' && Number.isFinite(p.codeCollapseThreshold)) {
+      patch.codeCollapseThreshold = Math.max(0, Math.min(200, Math.round(p.codeCollapseThreshold)));
+    }
+  }
+  if (p.workspaceAutoTrust !== undefined) {
+    if (typeof p.workspaceAutoTrust === 'boolean') patch.workspaceAutoTrust = p.workspaceAutoTrust;
+  }
+  if (p.terminalScrollback !== undefined) {
+    if (typeof p.terminalScrollback === 'boolean') patch.terminalScrollback = p.terminalScrollback;
+  }
+  if (p.errorRetry !== undefined) {
+    if (p.errorRetry && typeof p.errorRetry === 'object' && !Array.isArray(p.errorRetry)) {
+      const r = p.errorRetry as Record<string, unknown>;
+      // 局部更新：只放行开关与次数，退避/抖动继续沿用桌面侧已调好的值。
+      const next = { ...current.errorRetry };
+      if (typeof r.enabled === 'boolean') next.enabled = r.enabled;
+      if (typeof r.maxAttempts === 'number' && Number.isFinite(r.maxAttempts)) {
+        next.maxAttempts = Math.max(1, Math.min(10, Math.round(r.maxAttempts)));
+      }
+      patch.errorRetry = next;
+    }
+  }
+  if (p.contextFallbackRules !== undefined) {
+    patch.contextFallbackRules = sanitizeContextFallbackRules(p.contextFallbackRules);
+  }
+  if (p.engineDefaults !== undefined) {
+    // 语义在 shared/engineDefaults 单点维护：未提供的字段保持原值，
+    // 显式空值（'' / null / 纯空白）删除该字段 = 回落引擎自身默认。
+    // 手机端曾用 undefined 表达「跟随引擎默认」，经 JSON 序列化丢键后
+    // 被当作「未提供」→ 保留旧值，用户侧表现为「改了又弹回去」。
+    patch.engineDefaults = mergeEngineDefaultsPatch(current.engineDefaults, p.engineDefaults);
   }
   if (p.stt !== undefined) {
     if (p.stt && typeof p.stt === 'object' && !Array.isArray(p.stt)) {
@@ -374,6 +415,25 @@ const goalInFlight = new Map<string, SendInFlightEntry>();
 const ENGINES_SNAP_FRESH_MS = 60_000;
 let enginesCache: { at: number; snap: EngineConfigsSnapshot } | null = null;
 let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
+
+/** 手机端引擎目录整包缓存（engine.settingsCatalog）。目录探测要 spawn omp CLI +
+ *  走 opencode serve / dsh server 代理，单次实测 4–46s；设置页每次进入「引擎」分类
+ *  都会拉一次，缓存后重复调用（切引擎 chip、重进设置页）秒回。
+ *  新鲜窗口内直接命中，过期重探；force=true 绕过（显式刷新入口）。 */
+const ENGINE_CATALOG_FRESH_MS = 60_000;
+let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog } | null = null;
+let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
+
+/** 未选具体模型时的引擎级兜底思考档位 —— 与桌面 race/modelCatalogs.effortOptions
+ *  同口径：codex/omp/claude 有引擎级兜底；kimi/opencode/dsh 必须由所选模型的声明
+ *  决定（无声明 = 控件禁用）；antigravity 档位取决于具体模型 slug，不兜底。
+ *  手机端缺这层兜底时「默认模型保持跟随」就永远改不了思考深度。 */
+function defaultEffortsFor(engine: EngineId): string[] {
+  if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
+  if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
+  if (engine === 'omp') return ['off', 'auto'];
+  return [];
+}
 
 function availabilityFromSnap(settings: SettingsStore, snap: EngineConfigsSnapshot): Record<EngineId, boolean> {
   // 与渲染层 chatStore.applySnapshot 同口径：opencode/omp/antigravity/claude 真实探测，
@@ -441,6 +501,8 @@ export class RpcHandler {
         dshCatalog?: DshCatalogService;
         /** 画面观测/接管枢纽（缺省 = screencast.* 回 screencast_unavailable）。 */
         hub?: ScreencastHub;
+        /** 可选：公开设置变更后的通知（主进程 → 桌面渲染层跟手）。 */
+        onSettingsChanged?: (settings: AppSettings) => void;
     },
   ) {}
 
@@ -452,12 +514,31 @@ export class RpcHandler {
     return order.map((id) => ({ id, label: ENGINE_LABELS[id], available: avail[id] }));
   }
 
-  /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录。 */
+  /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录。
+   *  整包缓存 + 单飞：目录探测是秒级～数十秒的重操作，重复调用（切引擎 chip、
+   *  重进设置页）必须秒回；force=true 才重探。 */
   async engineSettingsCatalog(force: boolean): Promise<RemoteEngineSettingsCatalog> {
+    if (!force && engineCatalogCache && Date.now() - engineCatalogCache.at < ENGINE_CATALOG_FRESH_MS) {
+      return engineCatalogCache.data;
+    }
+    if (!force && engineCatalogLoading) return engineCatalogLoading;
+    const load = this.buildEngineSettingsCatalog(force).then((data) => {
+      engineCatalogCache = { at: Date.now(), data };
+      return data;
+    });
+    let tracked: Promise<RemoteEngineSettingsCatalog>;
+    tracked = load.finally(() => {
+      if (engineCatalogLoading === tracked) engineCatalogLoading = null;
+    });
+    engineCatalogLoading = tracked;
+    return tracked;
+  }
+
+  private async buildEngineSettingsCatalog(force: boolean): Promise<RemoteEngineSettingsCatalog> {
     const snap = await loadEngineSnap(force, this.deps.settings);
     const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([
       this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force) : Promise.resolve(null),
-      fetchOmpCatalog().catch(() => null),
+      fetchOmpCatalogCached(force).catch(() => null),
       this.deps.dshCatalog ? this.deps.dshCatalog.get(force).catch(() => null) : Promise.resolve(null),
     ]);
       const settings = this.deps.settings.get();
@@ -511,7 +592,7 @@ export class RpcHandler {
         models = (dshCatalog?.models ?? [])
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? []));
       }
-      out[engine] = { models };
+      out[engine] = { models, defaultEfforts: defaultEffortsFor(engine) };
     }
     return out;
   }
@@ -1343,7 +1424,13 @@ export class RpcHandler {
     if (!patch) throw new RemoteError(-32602, 'invalid_params');
     const next = this.deps.settings.set(patch);
     if (patch.language !== undefined) setMainLang(next.language);
-    return toPublicSettings(next);
+    const projected = toPublicSettings(next);
+    // 变更广播（桌面 + 在线手机端）：桌面渲染层 settings 此前只在初始化 / 自身写入时
+    //  刷新，拿着旧快照下次写回会把手机端刚改的 engineDefaults 整表覆盖；手机端也靠它
+    //  实时跟进桌面侧改动，不必等重连或回到前台才对齐。
+    this.deps.onSettingsChanged?.(next);
+    this.deps.service.push('settings.updated', projected);
+    return projected;
   }
 
 

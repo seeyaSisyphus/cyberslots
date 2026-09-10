@@ -136,14 +136,15 @@ if (resp.error) p.reject(new RpcError(resp.error.code, resp.error.message, resp.
 
 交互（与桌面同款逻辑，手机端做收口）：
 
-- **当前工作目录** —— 与 `meta.cwd` 相等的那项打 chip「工作中」+ 行可点切换（busy 时禁用，根成员 ≤1 时禁移除）
-- **切换** —— 走 `session.workspaceUpdate { activeCwd }`
-- **移除** —— 走 `session.workspaceUpdate { members: roots.filter(r !== root) }`，≤1 个根时按钮禁用
-- **添加** —— 复用 `mobile/src/components/FolderBrowser.tsx`（既有），选中目录 → 走 `session.workspaceUpdate { members: [...roots, dir] }`（已存在时 toast 提示）
+- **源项目名称还原（worktreeEntries 映射）** —— 隔离会话中根路径实际为 `userData\worktrees\…\cs-MMDD-xxxx` 临时检出；抽屉通过 `meta.worktreeEntries` 映射表将检出路径反向换回**源项目名 + 源仓库物理路径**展示（如 `cyberslots` · `D:\ai-agent\cyberslots`），直通非 git 目录保持原样，消除底层无意义临时分支目录名暴露；桌面端 `SessionWorkspaceDialog` 同步对齐；
+- **当前工作目录** —— 与 `meta.cwd` 相等的那项打 chip「工作中」+ 行可点切换（busy 时禁用，根成员 ≤1 时禁移除）；
+- **切换** —— 走 `session.workspaceUpdate { activeCwd }`；
+- **移除** —— 走 `session.workspaceUpdate { members: roots.filter(r !== root) }`，≤1 个根时按钮禁用；
+- **添加** —— 复用 `mobile/src/components/FolderBrowser.tsx`，选中目录 → 走 `session.workspaceUpdate { members: [...roots, dir] }`（已存在时 toast 提示）；
 
-busy 兜底：会话 `starting/running/awaiting` 时弹层内按钮全部 disabled + 文案「会话进行中，结束后才能调整」，桌面 RPC 端 4009 二次把关。
-
-### 三态响应处理
+- **busy 状态分级与实时回流**：
+  - **状态分级**：对齐桌面端口径，明确区分「引擎启动中，完成后即可调整」（`workspaceBusyStarting`，适用于添加目录后触发的引擎热重启）与「会话进行中，结束后才能调整」（`workspaceBusyWorking`，适用于 AI 推理或等待交互中）；全量接入 i18n 字典，消除硬编码；
+  - **实时状态订阅回流**：抽屉由原先只看打开时的静态 `meta.status` 改为直接订阅 `useRemoteStore` 的实时 `session.status`（快照降级兜底）；引擎热重启完成后 busy 提示即时自动消失，按钮恢复可用，无需重新打开抽屉。
 
 `apply(args)` 一份提交函数走完三种返回（`RemoteSessionWorkspaceUpdateResult`）：
 
@@ -259,22 +260,22 @@ const confirmTrustCreate = async (): Promise<void> => {
 
 ## 验证
 
-- 桌面 `npm run typecheck`（node + web）零错
-- 手机端 `tsc` + `vite build` 通过；产物已确认含 `session.workspaceUpdate` / `trust.confirm` / `浏览电脑文件夹添加` / `信任并创建` 关键字
-- `npx vitest run src/main/remote src/main/workspace` 17/17 通过（`fsBrowse` 7 + `remoteService.multiConn` 2 + 其它 8），无回归
+- 桌面 `npm run typecheck`（Node + Web 双配置）与 hooks-guard 零错误通过
+- 手机端 `npx tsc --noEmit` + `vite build` 打包通过
+- 单元测试：`mobile/src/components/WorkspaceSheet.test.tsx`（4/4 PASS，验证源项目映射展示、直通目录原样、starting 与 running 忙碌文案分级、实时状态回流覆盖快照）；桌面端 `SessionWorkspaceDialog` 换回源仓库展示对齐
 - 部署提醒：`mobile/dist` 需发布到中继 VPS 才对手机生效
 
 ## 与既有模块的关系
 
-- §4.1 会话与侧栏（桌面 `SessionWorkspaceDialog` + `SessionManager.sessionWorkspaceUpdate`）—— 手机端是同一桌面能力的 RPC 镜像入口，本轮补的就是「远程控制也能独立用会话级工作区」
+- §4.1 会话与侧栏（桌面 `SessionWorkspaceDialog` + `SessionManager.sessionWorkspaceUpdate`）—— 手机端是同一桌面能力的 RPC 镜像入口，本轮补齐源项目名称展示与实时状态感知
 - §4.2 新会话页 —— `session.create` 路径复用其未信任错误码，本轮把 4030 的 data 透传走通
 - §4.50 手机端会话标题操作菜单 + 重命名 —— 同一类「会话级动作只按桌面规划」功能设计遗漏收口；本轮把「工作区」也迁过来（与重命名同一会话级 ⋯ 菜单）
-- §4.10 设置（桌面 `TrustDialog` 工作流信任门）—— 手机端不弹桌面同款双按钮卡（桌面有「只信任本次 / 一直信任」二选），手机端简化为单按钮「信任并创建 / 信任并更新」（手机用户每次操作都是显式确认，二选语义弱化）
+- §4.10 设置（桌面 `TrustDialog` 工作流信任门）—— 手机端不弹桌面同款双按钮卡，简化为单按钮「信任并创建 / 信任并更新」
+- §4.122 会话级 Git Worktree 隔离开发（v2）—— 隔离检出目录通过 `worktreeEntries` 反向还原为用户源仓库名称与路径展示
 
 ## 实现
 
-- 桌面：`src/main/remote/rpcHandler.ts`（+`sessionWorkspaceUpdate` / `trustConfirm` / 4030 data 映射）+ `src/shared/remote.ts`（`RemoteSessionWorkspaceUpdateResult` + `SafeSessionMeta` 加 `workspaceId`/`workspaceRoots`）+ `src/main/remote/settingsProjection.ts`（投影加两字段）
-- 手机端：`mobile/src/rpc/client.ts`（+`RpcError.data`）+ `mobile/src/components/WorkspaceSheet.tsx`（新增）+ `mobile/src/pages/SessionPage.tsx`（+头部 ⋯ 菜单项 + 弹层挂载）+ `mobile/src/pages/HomePage.tsx`（+`trustAsk` / `confirmTrustCreate` / 信任确认卡）
-- 测试：桌面 vitest 17/17 通过；手机端 tsc + vite build 通过
-
+- 桌面：`src/main/remote/rpcHandler.ts`（+`sessionWorkspaceUpdate` / `trustConfirm` / 4030 data 映射）+ `src/shared/remote.ts`（`RemoteSessionWorkspaceUpdateResult` + `SafeSessionMeta` / `SessionSummary` 加 `worktreeEntries` 映射）+ `src/main/remote/settingsProjection.ts`（投影补充 `worktreeEntries`）+ `src/renderer/src/components/workspace/SessionWorkspaceDialog.tsx`（隔离检出源项目还原展示）
+- 手机端：`mobile/src/rpc/client.ts`（+`RpcError.data`）+ `mobile/src/components/WorkspaceSheet.tsx`（`worktreeEntries` 源项目映射展示 + `starting`/`running` 忙碌文案分级 + `remoteStore` 实时状态订阅）+ `mobile/src/components/WorkspaceSheet.test.tsx`（4 项单元测试）+ `mobile/src/pages/SessionPage.tsx` + `mobile/src/pages/HomePage.tsx`
+- 测试：双端类型检查通过，`WorkspaceSheet.test.tsx` 4/4 PASS，相关全量测试全部通过
 > [← 返回总览](../index.md)

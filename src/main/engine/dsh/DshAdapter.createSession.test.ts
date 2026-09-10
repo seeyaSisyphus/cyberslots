@@ -1,10 +1,10 @@
 /**
  * DshAdapter.createSession 单测 —— session/create 幂等契约的客户端侧兜底：
- *  - session-conflict（id 被绑到别的 cwd：worktree 合流回源/迁移后热重启的必然
+ *  - session/conflict（id 被绑到别的 cwd：worktree 合流回源/迁移后热重启的必然
  *    结果，服务端无释放端点）→ 换全新 UUID 重建并返回新 id，调用方以返回值为
  *    新 engineSessionId（历史由 SessionManager contextSeed 重播）；
  *  - 其余错误不触发换新（原样返回空串，上层走既有降级链）；
- *  - 同 id 同 cwd 幂等返回原 id；agent-preset-conflict 去 preset 重试行为不变。
+ *  - 同 id 同 cwd 幂等返回原 id；agent-preset/conflict 去 preset 重试行为不变。
  * fetch 全程打桩（dshRpc 的 wire 面 = {type:'server-response'} 信封），不起进程。
  */
 
@@ -19,8 +19,8 @@ interface CreateCall {
   agentPreset?: string;
 }
 
-/** 按 sessionId 路由应答的 fetch 桩：boundIds 报 session-conflict，presetConflictIds
- *  仅在带 preset 时报 agent-preset-conflict，其余幂等回显。 */
+/** 按 sessionId 路由应答的 fetch 桩：boundIds 报 session/conflict，presetConflictIds
+ *  仅在带 preset 时报 agent-preset/conflict，其余幂等回显。 */
 function stubFetch(opts: { boundIds?: Set<string>; presetConflictIds?: Set<string>; brokenIds?: Set<string> }): { calls: CreateCall[] } {
   const calls: CreateCall[] = [];
   vi.stubGlobal('fetch', async (_url: unknown, init?: { body?: unknown }) => {
@@ -31,11 +31,11 @@ function stubFetch(opts: { boundIds?: Set<string>; presetConflictIds?: Set<strin
     calls.push({ sessionId: r.sessionId, cwd: r.cwd, agentPreset: r.agentPreset });
     const error =
       opts.boundIds?.has(r.sessionId)
-        ? { code: 'session-conflict', message: `session "${r.sessionId}" belongs to elsewhere` }
+        ? { code: 'session/conflict', message: `session "${r.sessionId}" belongs to elsewhere` }
         : opts.brokenIds?.has(r.sessionId)
           ? { code: 'internal', message: 'boom' }
           : opts.presetConflictIds?.has(r.sessionId) && r.agentPreset
-            ? { code: 'agent-preset-conflict', message: 'preset mismatch' }
+            ? { code: 'agent-preset/conflict', message: 'preset mismatch' }
             : undefined;
     const result = error ? { ok: false, error } : { ok: true, value: { sessionId: r.sessionId } };
     return new Response(JSON.stringify({ type: 'server-response', rpcId: 'x', result }), { status: 200 });
@@ -60,7 +60,7 @@ function makeAdapter(): { adapter: DshAdapter; events: EngineEvent[]; create: (i
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe('DshAdapter.createSession（session-conflict 兜底）', () => {
+describe('DshAdapter.createSession（session/conflict 兜底）', () => {
   it('同 id 同 cwd 幂等：直接返回原 id，仅一次调用且带 minimal preset', async () => {
     const { calls } = stubFetch({});
     const { create } = makeAdapter();
@@ -70,7 +70,7 @@ describe('DshAdapter.createSession（session-conflict 兜底）', () => {
     expect(calls[0]).toEqual({ sessionId: 'app-ses1', cwd: 'D:\\src', agentPreset: 'minimal' });
   });
 
-  it('session-conflict：换全新 UUID 重建（preset 保留），返回新 id', async () => {
+  it('session/conflict：换全新 UUID 重建（preset 保留），返回新 id', async () => {
     const { calls } = stubFetch({ boundIds: new Set(['app-ses1']) });
     const { create } = makeAdapter();
 
@@ -100,7 +100,7 @@ describe('DshAdapter.createSession（session-conflict 兜底）', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('agent-preset-conflict 既有行为不变：去 preset 重试一次后幂等返回', async () => {
+  it('agent-preset/conflict 既有行为不变：去 preset 重试一次后幂等返回', async () => {
     const { calls } = stubFetch({ presetConflictIds: new Set(['app-ses1']) });
     const { create } = makeAdapter();
 

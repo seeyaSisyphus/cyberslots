@@ -47,6 +47,8 @@
 | `fsBrowse.ts` | `fs.browse` 远程目录浏览（只读、只列子目录；Windows 枚举盘符） |
 | `deviceTransfer.ts` | 已配对设备到另一个浏览器上下文的迁移票（10 分钟一次性 sha256 兑换） |
 | `webPushService.ts` | Web Push 系统级离线通知（VAPID 与 safeStorage 加密；Chrome FCM / iOS APNs 直连；订阅列表与脱敏管理，见 [04-94](04-94-web-push-mobile-notifications-and-device-manager.md)） |
+| `screencastHub.ts` | 画面观测与推流中枢；Browser/Computer 双源调度、二进制帧分流、触控接管安全闸口，详见 [04-123](04-123-mobile-remote-live-screen-and-binary-screencast.md) |
+| `inputUnlock.ts` | 远程触控接管口令安全校验（加盐哈希比对、防爆破速率限制、5 分钟过期） |
 | `remoteIpc.ts` | 渲染层 IPC 桥（设置页 push、状态查询） |
 | `index.ts` | 组装入口（`initRemoteService` + `registerRemoteIpc`） |
 
@@ -627,4 +629,23 @@
 - 双端 `npm run typecheck`（Node + Web 双配置及 hooks-guard 静态守卫）零错误通过；
 - 移动端 `npm run build` 打包成功；
 - 离屏探针模拟会话流式推流，实测高延迟（250ms）与低延迟（10ms）下进入会话立刻上滑、中途上滑与快速上滑均稳定保持用户视口位置，距底距离恒定，贴底解除成功率 100%。
+
+## 25. 移动端首页置顶分组（PinnedGroup）折叠展开交互收口（2026-09-10）
+
+### 1. 需求与背景
+在移动端首页（`HomePage.tsx`）中，普通项目分组（ProjectGroup）此前已完整支持点击头部折叠与平滑展开交互，但列表顶部的「置顶对话」（`PinnedGroup`）长期保持为无交互的静态展开卡片。当用户置顶了多个会话时，置顶列表会霸占大部分首屏垂直空间，导致下方活跃的项目分组严重下沉，用户必须大幅滑动才能看到日常工作区。
+
+### 2. 交互设计与状态机对齐
+1. **整卡可点击大热区与视觉统一**：
+   - 将 `PinnedGroup` 头部改为全宽 `<button onClick={onToggle}>` 交互，维持原先 `px-2.5 py-2` 对称内边距与 `bg-hover` 底衬；
+   - 左侧常驻金色图钉（`Pin`）图标，中间为「置顶对话」标题与总数微徽章，右侧新增定宽 13px 旋转箭头（`Ic chevR`），展开时 `rotate(90deg)`、折叠时 `rotate(0deg)`，带 200ms 平滑动效；
+2. **平滑折叠容器包裹**：
+   - 内部会话列表改由 `<CollapsibleGroup open={!collapsed}>` 容器包裹，依靠 CSS grid-template-rows 实现内容高度自适应平滑开合；
+3. **状态持久化与状态机同构**：
+   - 状态机完全复用既有的 `collapsedGroups` 集合，引入全局专用虚拟分组键 `const PINNED_GROUP_KEY = '__pinned__'`；
+   - 折叠状态自动持久化至 `localStorage`（键 `cs.mobile.home.collapsedProjects`），切换标签页、刷新页面或重新打开 PWA 应用后，用户的折叠/展开偏好恒定保留。
+
+### 3. 验证
+- 新增单元测试 `mobile/src/pages/HomePage.pinnedCollapse.test.tsx`（断言置顶头点击切换折叠、Chevron 角度变换、列表挂载/收起与 localStorage 同步更新，全部 PASS）；
+- 移动端 `npx tsc --noEmit` 零错误，Vite 构建打包正常。
 > [← 返回总览](../index.md)

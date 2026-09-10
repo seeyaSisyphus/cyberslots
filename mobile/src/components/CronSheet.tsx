@@ -125,7 +125,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       .then((list) => setEngines(Array.isArray(list) ? list : []))
       .catch(() => undefined);
     void client
-      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
       .then((cat) => setCatalog(cat ?? {}))
       .catch(() => undefined);
     void client

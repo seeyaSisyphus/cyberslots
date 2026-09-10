@@ -1135,6 +1135,8 @@ describe('OmpAdapter /compact 压缩后水位回填', () => {
     expect(end).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
     expect(end?.usage).toMatchObject({ contextUsed: 90500, contextMax: 1048576 });
     expect(as.lastUsage).toEqual({ used: 90500, size: 1048576 });
+    const textDelta = events.find((e) => e.type === 'text.delta');
+    expect(textDelta).toMatchObject({ type: 'text.delta', text: '已压缩上下文：201k (19.2%) → 90.5k (8.6%) · 释放 111k' });
     await adapter.dispose();
   });
 

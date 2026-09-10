@@ -14,11 +14,13 @@
  * 永不写 DSH_HOME；snapshot 的 home 字段仅展示（env DSH_HOME > ~/.dsh）。
  * 源码树形态只在显式配置 sourceDir 时启用（开发期），不做任何隐式猜测。
  *
- * 协议版本闸口：0.1.2-alpha.1 重构了 web 协议全部 wire 面（apiproxy 移除 →
- * 斜杠端点 + {args} 载荷 + 强制 Cookie 认证 + /api/remote.mux 单 WS 复用），
- * 旧版 server（≤0.1.1）对本程序的一切调用只会 404/401 —— 启动前按探测到的
- * 版本号提前拒绝（assertDshProtocolVersion；版本未知不证否，放行后由协议
- * 调用自然失败）。
+ * 协议版本闸口：0.1.2-alpha.1 重构了 web 协议传输面（apiproxy 移除 → 斜杠
+ * 端点 + {args} 载荷 + 强制 Cookie 认证 + /api/remote.mux 单 WS 复用），
+ * 0.1.3-alpha.1 又换了会话事件面（assistant/chunk 并入 assistant/message
+ * settlement、实时增量改走 assistantStream 显式开关、错误码与 commands/execute
+ * 参数改名）—— 旧版 server 对本程序的调用会 404/401 或 exact-keys 拒绝，
+ * 启动前按探测到的版本号提前拒绝（assertDshProtocolVersion；版本未知不证否，
+ * 放行后由协议调用自然失败）。
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -58,8 +60,10 @@ export interface DshLaunchSpec {
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 19;
 
-/** 协议版本下限：0.1.2-alpha.1 起的新 wire 面（斜杠端点/{args}/认证/remote.mux）。 */
-export const MIN_DSH_VERSION = '0.1.2-alpha.1';
+/** 协议版本下限：0.1.3-alpha.1 起的新 wire 面（斜杠端点/{args}/认证/remote.mux
+ *  + assistant-stream 实时帧与 assistant/message settlement + 斜杠错误码 +
+ *  commands/execute 的 submittedAttachments）。 */
+export const MIN_DSH_VERSION = '0.1.3-alpha.1';
 
 /** 简易 semver 比较（含 prerelease 点段逐段数值/字典序）；a<b 返回负数。 */
 function compareSemver(a: string, b: string): number {
@@ -114,8 +118,8 @@ export async function assertDshProtocolVersion(input: DshResolveInput): Promise<
       ? L(`源码目录 ${src}`, `source dir ${src}`)
       : 'PATH';
   throw new Error(L(
-    `dsh 版本 ${version} 过旧（来源：${from}）：0.1.2-alpha.1 起 web 协议重构（认证/端点全变）。请升级该 dsh，或在设置页把「CLI 路径 / 源码目录」指向 ≥${MIN_DSH_VERSION} 的安装`,
-    `dsh ${version} is too old (from: ${from}): the web protocol was rebuilt in 0.1.2-alpha.1 (auth/endpoints changed). Upgrade it, or point Settings → CLI path / source dir at a ≥${MIN_DSH_VERSION} install`,
+    `dsh 版本 ${version} 过旧（来源：${from}）：0.1.3-alpha.1 起会话流改为 assistant-stream 实时帧 + assistant/message settlement，错误码与 commands/execute 参数同步换名。请升级该 dsh，或在设置页把「CLI 路径 / 源码目录」指向 ≥${MIN_DSH_VERSION} 的安装`,
+    `dsh ${version} is too old (from: ${from}): since 0.1.3-alpha.1 the session stream uses assistant-stream frames plus assistant/message settlements, with renamed error codes and commands/execute arguments. Upgrade it, or point Settings → CLI path / source dir at a ≥${MIN_DSH_VERSION} install`,
   ));
 }
 

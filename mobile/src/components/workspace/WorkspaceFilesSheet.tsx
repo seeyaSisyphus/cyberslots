@@ -17,6 +17,7 @@ import { BrandSpinner } from '../BrandSpinner';
 import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
+import { changeStatCh, DiffStat } from '../changeStats';
 
 // ---------------------------------------------------------------- 路径工具
 
@@ -376,6 +377,10 @@ export function WorkspaceFilesSheet({
   const [changesError, setChangesError] = useState('');
   const [changesTick, setChangesTick] = useState(0);
   const changesSeqRef = useRef(0);
+  const statCh = useMemo(
+    () => changeStatCh(changes.filter((c) => c.tracked !== false)),
+    [changes],
+  );
 
   // 组件复用时（路由 key 未强制重挂）按会话复位清单缓存视图。
   useEffect(() => {
@@ -611,12 +616,7 @@ export function WorkspaceFilesSheet({
                             无基线
                           </span>
                         )}
-                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ok)' }}>
-                          +{c.adds}
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--err)' }}>
-                          -{c.dels}
-                        </span>
+                        <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
                         <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold" style={{ color: st.color }}>
                           {st.label}
                         </span>

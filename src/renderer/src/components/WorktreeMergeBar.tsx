@@ -20,7 +20,7 @@ import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
 
-const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
+export const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
 
 /** 合流条呈现态；null = 不渲染（无待合流提交且无进行中合并 / 非隔离会话 / precheck 失败）。 */
 export interface WorktreeMergeBarState {

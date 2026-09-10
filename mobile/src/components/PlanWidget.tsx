@@ -99,7 +99,7 @@ export function PlanWidget({
             {t('todoLabel')}
           </span>
           <span className="min-w-0 flex-1" />
-          <span className="shrink-0 font-mono text-[11px] tabular-nums mr-1.5" style={{ color: 'var(--ink-faint)' }}>
+          <span className="shrink-0 font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
             {done}/{plan.entries.length}
           </span>
           <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">

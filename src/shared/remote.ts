@@ -18,6 +18,7 @@ import type {
   OmpModelFamily,
   OmpQuota,
   OmpQuotaWindow,
+  ContextFallbackRule,
   PermissionMode,
   PermissionOptionView as PermissionOptionViewFull,
   PlanEntry,
@@ -40,7 +41,17 @@ export interface RemoteEngineModelOption {
 }
 
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
+export type RemoteEngineSettingsCatalog = Partial<
+  Record<
+    EngineId,
+    {
+      models: RemoteEngineModelOption[];
+      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
+       *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
+      defaultEfforts?: string[];
+    }
+  >
+>;
 
 export { type PairedDevicePublic, type RemoteDeviceRecord } from './types';
 export type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaTierInfo };
@@ -876,6 +887,14 @@ export interface PublicSettings {
   stt?: PublicSTTSettings;
   /** 远程画面观测/接管公开投影（口令本体与 hash 永不下发，只给 pinSet 布尔）。 */
   screencast?: PublicScreencastSettings;
+  /** 回合级错误自动重试（无人值守档）：只投影开关与次数，退避细节留桌面。 */
+  errorRetry?: { enabled: boolean; maxAttempts: number };
+  /** 打开未信任项目/工作区时自动信任（手机端建会话不再被信任门打断）。 */
+  workspaceAutoTrust?: boolean;
+  /** 终端滚动历史落盘（手机端终端面板重开可还原输出）。 */
+  terminalScrollback?: boolean;
+  /** 满窗降切规则（长任务续跑：达压缩阈值且模型命中时热切目标模型）。 */
+  contextFallbackRules?: ContextFallbackRule[];
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */
