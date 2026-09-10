@@ -1869,6 +1869,18 @@ input[type='number']::-webkit-inner-spin-button {
   box-shadow: inset 2px 0 0 color-mix(in srgb, var(--err) 55%, transparent);
 }
 
+/* ============ 并排 Diff 视图：对侧占位行 ============
+   两栏对照（左右 / 上下）里，删除行在「改后」侧、新增行在「改前」侧没有对应
+   行，渲染对角斜纹空行占位（VS Code 同款）。两栏逐行等高是纵向滚动同步的前提，
+   缺占位行会让滚动后左右行错位。斜纹用 --line 描边，浅/深色主题自动跟随。 */
+.diff-filler {
+  background-image: repeating-linear-gradient(
+    45deg,
+    transparent 0 5px,
+    color-mix(in srgb, var(--line) 80%, transparent) 5px 6px
+  );
+}
+
 /* ============ 缩进基准线（VS Code Indentation Guides） ============
    编辑模式：CodeMirror cm-indent-guide 装饰，每级缩进画 1px 竖线。
    预览模式：pv-indent-guide 同款样式。

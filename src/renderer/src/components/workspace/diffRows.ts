@@ -96,6 +96,45 @@ export function foldRows(rows: Row[], context = 3): DiffSegment[] {
   return segments;
 }
 
+/** 两栏 diff 的对齐行：before = 编辑前（左右模式的左侧 / 上下模式的上侧），
+ *  after = 编辑后；null = 该侧在这一对齐行没有内容（UI 渲染为占位填充行）。 */
+export interface AlignedRow {
+  before: Row | null;
+  after: Row | null;
+}
+
+/**
+ * 把统一 diff 行序列折成两栏对齐行（DiffView 左右/上下对照用）：
+ * ctx 行两侧共享同一行；每个最大非 ctx 连续块内，del 与 add 按各自出现顺序
+ * 一一配对，长短不齐时短侧补 null（UI 画斜纹占位行）。
+ * 纯函数 O(n)：两栏视图靠它保证两侧逐行等高，纵向滚动同步依赖严格对齐。
+ */
+export function alignRows(rows: Row[]): AlignedRow[] {
+  const out: AlignedRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const r = rows[i]!;
+    if (r.t === 'ctx') {
+      out.push({ before: r, after: r });
+      i++;
+      continue;
+    }
+    // LCS 回溯按 dp 择优推入，块内 del/add 可能交错（del,add,del…）：
+    // 先按类型分桶，再按序配对，两类各自的顺序都保留。
+    const dels: Row[] = [];
+    const adds: Row[] = [];
+    while (i < rows.length && rows[i]!.t !== 'ctx') {
+      const cur = rows[i]!;
+      if (cur.t === 'del') dels.push(cur);
+      else adds.push(cur);
+      i++;
+    }
+    const pairs = Math.max(dels.length, adds.length);
+    for (let k = 0; k < pairs; k++) out.push({ before: dels[k] ?? null, after: adds[k] ?? null });
+  }
+  return out;
+}
+
 /** 编辑器行标记：add = 纯新增行（绿），mod = 修改块内的新行（琥珀，
  *  VS Code 把相邻 del+add 合并为修改）；dels = 纯删除块关联的新行号
  *  （该行上方有被删除行，红条；文件尾删除则落在最后一行）。 */
