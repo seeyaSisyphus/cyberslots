@@ -76,6 +76,7 @@ import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from './planVisibility';
 import ChangesBar from './ChangesBar';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
+import CronRail, { useCronRailState } from './CronRail';
 import { resolveVisibleChanges } from './changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -1259,7 +1260,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
 // ------------------------------------------------------------ top rails
 
-/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 等待发送 → 待办 → 赛马 → 合流 → 变更 → Goal
+/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 定时任务去向 → 等待发送 → 待办 → 赛马 → 合流 → 变更 → Goal
  *  均无内容时整体不渲染，避免空卡片残边。 */
 function TopRails({
   sessionId,
@@ -1289,9 +1290,12 @@ function TopRails({
   const hasRace = useRaceStore((s) => !!activeComposerRace(Object.values(s.races), sessionId));
   // 合流条可见性同处一栏（precheck 懒拉在 hook 内，切会话/回合收尾自动重取）。
   const mergeBar = useWorktreeMergeBarState(sessionId);
-  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar) return null;
+  // 「定时任务去向」rail（fork / 切引擎产物的未表态任务去向）：可见性同处一栏。
+  const cronRail = useCronRailState(sessionId);
+  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail) return null;
   return (
     <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+      {cronRail && <CronRail sessionId={sessionId} />}
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
