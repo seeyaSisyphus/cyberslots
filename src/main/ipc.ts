@@ -8,7 +8,7 @@ import { join } from 'node:path';
 
 import type { AnswerPermissionRequest, FsCreateKind, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, OmpCatalog, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -35,7 +35,7 @@ import { readEngineConfigs } from './config/engineConfigs';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
-import { fetchOmpCatalog } from './engine/omp/resolveOmp';
+import { fetchOmpCatalogCached } from './engine/omp/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
@@ -416,12 +416,7 @@ export function registerIpc(
   // omp 模型目录 — 主进程代理 `omp models --json`，进程级缓存（force = 重拉）。
   // 注意：fast 路径（--no-extensions）只含静态模型，会丢 codebuddy 等运行时扩展。
   // 如果 renderer 端发现"已知运行时 provider 缺失"，应 force=true 重拉一次 full 路径。
-  let ompCatalogCache: OmpCatalog | undefined;
-  handle(IPC.ompCatalogGet, async (_e, force?: boolean) => {
-    if (!force && ompCatalogCache && !ompCatalogCache.error) return ompCatalogCache;
-    ompCatalogCache = await fetchOmpCatalog();
-    return ompCatalogCache;
-  });
+  handle(IPC.ompCatalogGet, (_e, force?: boolean) => fetchOmpCatalogCached(!!force));
   // antigravity 模型目录 — 主进程代理 `agy models`，进程级缓存。
   let agyCatalogCache: AntigravityCatalog | undefined;
   handle(IPC.antigravityCatalogGet, async (_e, force?: boolean) => {

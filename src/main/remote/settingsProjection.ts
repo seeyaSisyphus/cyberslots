@@ -399,11 +399,13 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
   return {
     themeMode: s.themeMode,
     language: s.language,
+    // 桌面窗口关闭行为为桌面独占（手机端无入口）：仍投影只为旧版缓存包不崩。
     closeBehavior: s.closeBehavior,
     defaultPermissionMode: s.defaultPermissionMode,
     defaultPlanMode: s.defaultPlanMode,
     engineOrder: s.engineOrder,
     notifications: s.notifications,
+    // 视觉转写为桌面独占配置（手机端无入口）：仍投影 enabled 只为旧版缓存包不崩。
     vision: { enabled: s.vision.enabled },
     browserUse: { enabled: s.browserUse.enabled, mode: s.browserUse.mode },
     computerUse: s.computerUse,
@@ -418,6 +420,10 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     mobileTheme: s.remote?.mobileTheme ?? 'dark',
     mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
+    errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
+    workspaceAutoTrust: s.workspaceAutoTrust,
+    terminalScrollback: s.terminalScrollback,
+    contextFallbackRules: s.contextFallbackRules ?? [],
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。

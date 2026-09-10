@@ -9,6 +9,7 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 
+import { t } from '../i18n';
 import { dualStorage } from './storage';
 import type {
   EngineInfo,
@@ -898,7 +899,7 @@ export const useRemoteStore = create<RemoteStore>()(
           const next = await client.call<PublicSettings>('settings.update', patch);
           set({ settings: next });
         } catch {
-          get().showToast('设置保存失败');
+          get().showToast(t('settingsSaveFailed'));
           void get().refreshAll(); // 与桌面重新对齐
         }
       },
@@ -925,6 +926,13 @@ export const useRemoteStore = create<RemoteStore>()(
       handleEvent: (method, paramsRaw) => {
         const p = (paramsRaw ?? {}) as Record<string, unknown>;
         switch (method) {
+          case 'settings.updated': {
+            // 桌面侧任意来源的设置变更（桌面设置页、手机端另一设备）→ 权威投影直接覆盖：
+            // 否则本机 store 会拿着旧快照继续渲染/回写，跨端互相覆盖。
+            // 以 engineOrder 数组做形状校验，异常/空载荷直接忽略，不清空本地设置。
+            if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
+            break;
+          }
           case 'race.updated':
             // 编排器事件到达：刷新赛马投影。RacePage 也保留低频轮询兜底。
             void get().refreshRaces();

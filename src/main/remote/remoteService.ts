@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import type { EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
+import type { AppSettings, EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
   REMOTE_PROTOCOL_VERSION,
@@ -154,6 +154,8 @@ export interface RemoteServiceDeps {
     browser?: BrowserService;
     /** 可选：画面观测 computer 源（缺省 = computer 源不可用降级）。 */
     computer?: ComputerService;
+    /** 可选：手机端修改公开设置后的通知（桌面渲染层 settings 跟手，防旧快照整表写回）。 */
+    onSettingsChanged?: (settings: AppSettings) => void;
 }
 
 export class RemoteService {
@@ -269,6 +271,7 @@ export class RemoteService {
       ...(deps.terminal ? { terminal: deps.terminal } : {}),
       ...(deps.opencodeHost ? { opencodeHost: deps.opencodeHost } : {}),
       ...(deps.dshCatalog ? { dshCatalog: deps.dshCatalog } : {}),
+      ...(deps.onSettingsChanged ? { onSettingsChanged: deps.onSettingsChanged } : {}),
       hub: this.hub,
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按

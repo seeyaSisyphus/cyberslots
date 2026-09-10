@@ -189,6 +189,9 @@ export const IPC = {
   cronRailAct: 'cron:rail-act',
   /** 定时任务列表变更推送（任务触发消耗/自动停用删除、远程编辑等主进程侧变更）→ 携带全量列表。 */
   cronChanged: 'cron:changed',
+  /** 设置变更推送（非渲染层来源：手机端 RPC 改公开设置、主进程直写）→ 携带全量 AppSettings。
+   *  桌面渲染层据此跟手，避免拿旧快照把手机端刚改的 engineDefaults 整表写回。 */
+  settingsChanged: 'settings:changed',
   enginesStatus: 'engines:status',
   compatAuditGet: 'compat:audit-get',
   dialogPickFolder: 'dialog:pick-folder',
@@ -1277,6 +1280,8 @@ export interface CyberSlotsApi {
   cronRailAct(sessionId: string, decision: CronRailDecision): Promise<CronRailActResult>;
   /** 定时任务列表变更推送（主进程侧触发消耗/自动停用删除、远程编辑等）→ 携带全量列表，返回取消订阅函数。 */
   onCronChanged(listener: (tasks: CronTask[]) => void): () => void;
+  /** 设置变更推送（手机端改公开设置、主进程直写等非渲染层来源）→ 携带全量设置，返回取消订阅函数。 */
+  onSettingsChanged(listener: (settings: AppSettings) => void): () => void;
   dialogPickFolder(): Promise<string | null>;
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;

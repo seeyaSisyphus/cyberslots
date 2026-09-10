@@ -492,7 +492,25 @@ function startApp(): void {
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
     // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
-    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, opencodeHost, dshCatalog, terminal, browser, computer, getMainWindow: () => mainWindow });
+    remote = initRemoteService({
+      settings,
+      sessions,
+      notifications: notificationCenter(),
+      cron: cron!,
+      race,
+      directUsage,
+      opencodeHost,
+      dshCatalog,
+      terminal,
+      browser,
+      computer,
+      getMainWindow: () => mainWindow,
+      // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
+      //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
+      onSettingsChanged: (next) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+      },
+    });
     race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
     // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，
