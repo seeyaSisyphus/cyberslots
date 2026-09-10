@@ -295,6 +295,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 10. 上文 6/7/9 条背后的共性原则——**box 几何 / baseline / vertical-align 数值三种对齐方式会因中英文墨迹视心高度不同产生不同方向的偏差**：盒几何对齐（text-top）对齐到 em 盒顶，与语种无关；baseline 锚定胶囊位置固定、视觉偏差全由邻居文字视心差异承担（胶囊内 mono 文字自身视心低 + 基线衰退会偏移）；vertical-align 数值（N em）相对基线抬高 N em 同样受基线位置影响。**选哪种对齐 + 需不需要数学校准 = 取决于胶囊是否与外语种混排**——纯中文环境三类等价；中英混排必须按第 9 条实测校准。
 11. **单行左侧图标/刻度与展开时间线中心对齐（强制）**：工具行（`ToolLine` / `ToolRow`）、思考行（`ThinkingBlock` / `ThinkRow`）、摘要行（`ToolSummary`）左侧一律使用 14px 定宽定高居中插槽 `<RowIconSlot>`，使 13px 图标、12px/14px spinner 与 3px 竖刻度在同一垂线上绝对中心对齐（残差 0.0px）；其下级展开手风琴容器的左边框统一为 `border-l-2` + `ml-[6px] pl-3.5`，使 2px 边框中心（x=7px）与上方 14px 插槽中心线（x=7px）精确贯通。
 12. **编辑卡片行数统计与 DiffStat 双列网格规范**：文件编辑卡片（`EditCard`）与输入框上方变更卡（`ChangesBar`）共享 `DiffStat` 双列网格（`gridTemplateColumns: ${colCh.addsCh}ch ${colCh.delsCh}ch`，保底 `4ch 4ch` + `gap-x-2` 8px 恒定间距）；严禁倒退为平铺的 `min-w-[3ch]` 伪对齐（会产生单数字 13.2px 幽灵空格及三位数挤推错位）；`EditCard` 折叠箭头左置于文件名前（旋转 90°，与全应用 Collapsible 规范一致）；卡面采用纯净整卡交互与 `px-3` 对称内边距（已按用户明确裁决移除右侧在变更面板中打开的独立冗余按钮与 32px 动作槽位，有明细展开卡内 diff、无明细回退跳变更面板）；单边增删时缺失列采用 `invisible` 占位保列位不塌缩；减号一律使用数学真减号 `−`（U+2212）+ `top-[0.3px]` 相对平齐。
+13. **句子内按键胶囊与文字混排规范（`<kbd>`）**：在自然语言句子中混排 `<kbd>` 按键小胶囊时，胶囊必须使用定高 `inline-flex h-4 items-center justify-center leading-none px-1.5`（严格定高 16px，严禁依赖字体默认 line-height 导致 21px 盒体外凸下垂）+ `relative -top-px`（补偿汉字字形墨迹天然偏上的视心差额，使字母基线与汉字基线、质心绝对横向贯通），提示文本严格按分段 i18n key（如 `pressKey`/`toStartOr`）拼接，杜绝硬编码。
 
 ## 移动端无硬线/无生硬嵌套框一体化规范（强制）
 

@@ -331,11 +331,15 @@ export default function NewSessionView(): JSX.Element {
               <span>{t('startConversationWith', { engine: ENGINE_LABELS[engine] })}</span>
             </button>
 
-            <div className="flex items-center gap-1 text-[11.5px] text-ink-faint">
-              <span>按</span>
-              <kbd className="rounded border border-line bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">Enter</kbd>
-              <span>立即开始，或按</span>
-              <kbd className="rounded border border-line bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">Esc</kbd>
+            <div className="flex items-center gap-1.5 text-[11.5px] text-ink-faint">
+              <span>{t('pressKey')}</span>
+              <kbd className="relative -top-px inline-flex h-4 items-center justify-center rounded border border-line bg-bg-panel px-1.5 font-mono text-[10px] leading-none text-ink-soft">
+                Enter
+              </kbd>
+              <span>{t('toStartOr')}</span>
+              <kbd className="relative -top-px inline-flex h-4 items-center justify-center rounded border border-line bg-bg-panel px-1.5 font-mono text-[10px] leading-none text-ink-soft">
+                Esc
+              </kbd>
               <button
                 onClick={() => setExternalProjectTarget(null)}
                 className="ml-0.5 text-accent underline underline-offset-2 transition hover:brightness-110"
