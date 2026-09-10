@@ -1,7 +1,7 @@
 /**
  * CronSheet — 手机端定时任务管理弹层（桌面 ScheduledView 的移动端同构）。
  * 支持全局查看/新建/编辑/删除/立即运行，也支持从对话标题菜单进入：
- * - sessionId + initialCreate=false → 只列该对话绑定任务，可「显示全部任务」；
+ * - sessionId + initialCreate=false → 只列该对话绑定任务（不提供「全部任务」跳转）；
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
@@ -28,7 +28,7 @@ import { STTClient } from '../services/stt/STTClient';
 import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
 import { haptics } from '../services/haptics';
 
-const ENGINE_DISPLAY: Record<string, string> = {
+export const ENGINE_DISPLAY: Record<string, string> = {
   kimi: 'Kimi',
   codex: 'Codex',
   opencode: 'OpenCode',
@@ -105,7 +105,6 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
-  const [viewAll, setViewAll] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
   const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>([]);
@@ -114,7 +113,6 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   useEffect(() => {
     if (!open) return;
     const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
-    setViewAll(false);
     setError('');
     setLoaded(false);
     if (initialCreate) {
@@ -140,7 +138,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   }, [open, sessionId, initialCreate]);
 
   const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
-  const scoped = !!sessionId && !viewAll;
+  const scoped = !!sessionId;
   const visibleTasks = scoped ? crons.filter((t) => t.sessionId === sessionId) : crons;
 
   const close = (): void => {
@@ -188,24 +186,6 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
           <span className="truncate">{title}</span>
         </span>
         <div className="flex items-center gap-1">
-          {!editing && scoped && (
-            <button
-              onClick={() => setViewAll(true)}
-              className="rounded-lg px-2 py-1 text-[11.5px]"
-              style={{ color: 'var(--ink-faint)' }}
-            >
-              {isZh ? '全部任务' : 'All Tasks'}
-            </button>
-          )}
-          {!editing && !scoped && sessionId && (
-            <button
-              onClick={() => setViewAll(false)}
-              className="rounded-lg px-2 py-1 text-[11.5px]"
-              style={{ color: 'var(--ink-faint)' }}
-            >
-              {isZh ? '只看本对话' : 'This Chat Only'}
-            </button>
-          )}
           <button onClick={close} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }}>
             <X size={15} />
           </button>
@@ -248,6 +228,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
               <TaskRow
                 key={taskItem.id}
                 task={taskItem}
+                scoped={scoped}
                 onToggle={() => void saveCron({ ...taskItem, prompt: taskItem.prompt ?? '', enabled: !taskItem.enabled }).catch(() => undefined)}
                 onEdit={() => {
                   setError('');
@@ -298,6 +279,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
 
 function TaskRow({
   task,
+  scoped = false,
   onToggle,
   onEdit,
   onRun,
@@ -305,6 +287,8 @@ function TaskRow({
   onNavigate,
 }: {
   task: RemoteCronTask;
+  /** 对话内清单：绑定关系与工作目录都继承自该对话，不再重复展示。 */
+  scoped?: boolean;
   onToggle: () => void;
   onEdit: () => void;
   onRun: () => void;
@@ -374,7 +358,7 @@ function TaskRow({
           {schedule}
         </span>
 
-        {task.sessionId && (
+        {task.sessionId && !scoped && (
           <button
             onClick={onNavigate}
             className="flex max-w-[160px] shrink-0 items-center gap-1 truncate rounded px-1.5 py-0.5 transition active:opacity-60"
@@ -404,7 +388,7 @@ function TaskRow({
             工作区
           </span>
         )}
-        {task.cwd && !task.workspaceId && (
+        {task.cwd && !task.workspaceId && !scoped && (
           <span className="max-w-40 shrink-0 truncate rounded px-1.5 py-0.5" title={task.cwd} style={{ background: 'var(--bg-active)' }}>
             {task.cwd}
           </span>

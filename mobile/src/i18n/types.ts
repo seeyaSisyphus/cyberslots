@@ -78,6 +78,8 @@ export interface MobileTranslations {
   worktreeMergeSuccessReturned: string;
   worktreeMergeSuccessKept: string;
   worktreeMergeDone: string;
+  worktreeMergeSuccessBtn: string;
+  worktreeMergeCleanupDoneBtn: string;
   worktreeMergeBarPending: string;
   worktreeMergeBarConflict: string;
   worktreeMergeOpen: string;
@@ -483,6 +485,29 @@ export interface MobileTranslations {
   cronRuns: string;
   cronLastRun: string;
   cronNextRun: string;
+  // Cron rail（定时任务去向：fork / 切引擎产物的一次性把关）
+  cronRailTitle: string;
+  cronRailAct: string;
+  cronRailSheetTitle: string;
+  cronRailSheetSub: string;
+  cronRailOnce: string;
+  cronRailDisabled: string;
+  cronRailDone: string;
+  cronRailMove: string;
+  cronRailMoveHint: string;
+  cronRailMoveEngineHint: string;
+  cronRailCopy: string;
+  cronRailCopyHint: string;
+  cronRailCopyBlocked: string;
+  cronRailKeep: string;
+  cronRailKeepHint: string;
+  cronRailRunningLeft: string;
+  cronRailLeft: string;
+  cronRailFailed: string;
+  cronRailMovedToast: string;
+  cronRailCopiedToast: string;
+  cronRailKeepToast: string;
+
 
   // Approval
   approvalTitle: string;

@@ -43,6 +43,7 @@ import { activeMobileRace } from '../components/RaceStatusPill';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import PlanWidget from '../components/PlanWidget';
+import CronRail, { useCronRailView } from '../components/CronRail';
 import { resolveVisiblePlan } from '../components/planVisibility';
 import { resolveVisibleChanges } from '../components/changesVisibility';
 import { RaceHorse } from '../components/RaceHorse';
@@ -2613,7 +2614,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
+  // 「定时任务去向」rail（fork / 切引擎产物的未表态任务去向）：排在最前，同处一栏。
+  const cronRail = useCronRailView(sessionId);
   const railsActive =
+    !!cronRail ||
     queued.length > 0 ||
     leavingIds.size > 0 ||
     showPlanPill ||
@@ -3783,10 +3787,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
+            {/* 定时任务去向行条（桌面 CronRail 同构）：fork / 切引擎产物的一次性把关，
+                整行点按呼起底部抽屉（三个去向动作由主进程原子处理）。 */}
+            {cronRail && (
+              <CronRail
+                sessionId={sessionId}
+                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill || showLivePill || showChangesPill}
+              />
+            )}
             {queueVis.mounted && (
               <div
                 className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
+                  borderTop: cronRail ? '1px solid var(--line)' : undefined,
                   borderBottom: showPlanPill || hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
