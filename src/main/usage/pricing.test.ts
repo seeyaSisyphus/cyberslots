@@ -38,6 +38,26 @@ describe('findPricing', () => {
   it('裸名不被短前缀误吞（deepseek-v4-flash 不落 deepseek-v4 档）', () => {
     expect(findPricing('deepseek-v4-flash', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4-flash');
   });
+  it('deepseek-v4.1-flash 与 deepseek-flash 命中（不被 deepseek-v4 吞并）', () => {
+    const v41 = findPricing('deepseek-v4.1-flash', BUILTIN_TABLE_FOR_TEST);
+    expect(v41?.model).toBe('deepseek-v4.1-flash');
+    expect(v41?.input).toBe(2.0);
+    expect(v41?.output).toBe(8.0);
+    expect(v41?.cacheRead).toBe(0.04);
+    expect(v41?.offpeak?.input).toBe(1.0);
+    expect(v41?.offpeak?.output).toBe(4.0);
+    expect(v41?.offpeak?.cacheRead).toBe(0.02);
+
+    expect(findPricing('deepseek-v4-1-flash', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4.1-flash');
+    expect(findPricing('deepseek-v4.1-flash-expires-on-0910', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4.1-flash');
+
+    const flash = findPricing('deepseek-flash', BUILTIN_TABLE_FOR_TEST);
+    expect(flash?.model).toBe('deepseek-flash');
+    expect(flash?.input).toBe(2.0);
+    expect(flash?.output).toBe(8.0);
+    expect(flash?.cacheRead).toBe(0.04);
+    expect(flash?.offpeak?.input).toBe(1.0);
+  });
 
   it('未知模型返回 undefined', () => {
     expect(findPricing('totally-unknown', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();

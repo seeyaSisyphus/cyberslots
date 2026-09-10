@@ -67,6 +67,19 @@ const BUILTIN_PRICING: PricingEntry[] = [
     input: 3.0, output: 9.0, cacheRead: 0.10,
     offpeak: { input: 1.5, output: 4.5, cacheRead: 0.05, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
   },
+  // DeepSeek V4.1 Flash（官网 2026-09-10 12:00 生效：上行 2 / 下行 8 / 缓存命中 0.04；空闲半价）
+  {
+    model: 'deepseek-v4.1-flash',
+    currency: 'cny',
+    input: 2.0, output: 8.0, cacheRead: 0.04,
+    offpeak: { input: 1.0, output: 4.0, cacheRead: 0.02, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+  },
+  {
+    model: 'deepseek-flash',
+    currency: 'cny',
+    input: 2.0, output: 8.0, cacheRead: 0.04,
+    offpeak: { input: 1.0, output: 4.0, cacheRead: 0.02, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+  },
   // 裸 `deepseek-v4`（catalog 别名）按 Pro 档
   {
     model: 'deepseek-v4',
