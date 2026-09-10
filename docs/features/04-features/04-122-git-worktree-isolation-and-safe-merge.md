@@ -97,14 +97,14 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 开启后创建会话自动携带 `worktree: true`，服务端自动分配分支与独立检出；
 2. **移动端会话页与合流抽屉（`mobile/src/pages/SessionPage.tsx` / `mobile/src/components/WorktreeMergeSheet.tsx`）**：
    - **顶栏分支徽标升级**：顶部工具栏动态呈现 Worktree 分支胶囊（`worktreeBranch`），点击直接唤出贴底通透的 `WorktreeMergeSheet` 合流抽屉，告别仅 Toast 的只读限制；
-   - **输入框上方合流行条**：输入框上方 rails 区（与队列/赛马/目标横条同槽位）在隔离区有待合流提交或处于冲突态时浮现，展示提交数、冲突告警与「合并 »」快捷入口；回合忙碌时呈现 BrandSpinner 与「AI 正在处理…」中性墨双层流光；
-   - **抽屉状态机全量镜像**：抽屉按 Git 实时预检分流呈现：
-     - **未提交改动（dirty）**：展示脏文件清单；单仓时提供无边框提交标题输入框，点击「让 AI 提交」一键派发并收起抽屉；
+   - **输入框上方合流行条与忙碌解耦（`WorktreeMergeBar` / `SessionPage`）**：输入框上方 rails 区（与队列/赛马/目标横条同槽位）在隔离区有待合流提交或处于冲突态时浮现，展示提交数、冲突告警与标准定宽插槽内的「合并」及 ChevronRight 图标；**会话忙碌时仅将左侧图标切换为 BrandSpinner 动效，文案恒定保持真实合流状态**（彻底废除误导性的「AI 正在处理…」顶替文案，消除用户误判 AI 正在自动合流的痛点）；
+   - **抽屉状态机全量镜像与精细反馈**：抽屉按 Git 实时预检分流呈现：
+     - **未提交改动（dirty）与 noop 反馈**：展示脏文件清单；单仓时提供无边框提交标题输入框，点击「让 AI 提交」一键派发并收起抽屉；支持「立即提交」快速提交，提交结果重构为 `done`（展示提交标题与 commit hash）与 `noop`（工作区已是干净状态时显式给出中性提示）状态机；
      - **冲突解决中（conflict）**：列出未解决冲突文件清单，支持一键「让 AI 解冲突」以及带两段防误触确认的「放弃合并」；
-     - **可合流（mergeable）**：展示提交计数、基线前进提示与冲突预演，支持「合并后删除隔离区并回到主目录」勾选（非末引用时安全置灰并给出说明），主按钮一键合流并自动 finalize；
+     - **可合流（mergeable）与 600ms 成功自动关闭**：展示提交计数、基线前进提示与冲突预演，支持「合并后删除隔离区并回到主目录」勾选（非末引用时安全置灰并给出说明），主按钮一键合流并自动 finalize；合流成功或纯清理成功后主按钮就地过渡为绿色 Check 成功态、条目带绿勾与短哈希，600ms 延迟平滑自动收起抽屉并弹出全局 Toast；
      - **已被基线包含（nothingToMerge / alreadyMerged）**：提示「已并入基线」，末引用时提供「清理并回主目录」；
      - **阻断状态（blocked）**：主仓库存在未提交修改（baseDirtyFiles）时明确引导「请在电脑端主仓库提交或 stash 临时改动」；
-   - **主进程提示词装配零漂移（`worktree.mergeDispatch`）**：AI 提交与解冲突的提示词统一在主进程读取桌面设置中的模板（`settings.worktreePrompts`）与全局语言偏好，在服务端拼接后复用 `sessionSend` 原路投递，移动端零模板拷贝、零提示词漂移；
+   - **主进程提示词装配零漂移与只提交不修改红线（`worktree.mergeDispatch` / `worktreeMergePrompt.ts`）**：AI 提交与解冲突的提示词统一在主进程读取桌面设置中的模板（`settings.worktreePrompts`）与全局语言偏好，在服务端拼接后复用 `sessionSend` 原路投递；**在 dirty 提交提示词中注入严格红线约束**：禁止新建、编辑、删除任何代码文件、配置或注释，禁止执行格式化或 lint --fix 等改写命令，审查发现问题仅在回复说明、绝不顺手修改，防污染任务分支；
    - **合流成功即时感知**：合流成功后服务端显式补推 `session.updated`，移动端触发 `invalidateMessages` 重拉，消息流中即刻呈现 ✅ 系统合流总结公告，会话就地变回源目录普通会话。
 ---
 
@@ -115,22 +115,24 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复 |
 | `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检与恢复自愈等 12 项系统级单测 |
 | `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带等 18 项合流单测 |
-| `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突提示词模版与生成器（含 5 项单元测试） |
+| `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
 | `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底 |
 | `src/main/ipc.ts` / `src/shared/ipc.ts` | 定义并注册 10 项 Worktree 专属 IPC 通道与数据结构（inspect, merge, delete-precheck 等） |
 | `src/main/remote/rpcHandler.ts` / `src/shared/remote.ts` | 注册 5 项远程合流 RPC（`worktree.mergePrecheck/Apply/Abort/Finalize/Dispatch`），复用 `SessionManager` 忙闸（4009）、末引用卡口与热重启编排；服务端拼装提示词 |
 | `src/main/remote/remoteService.worktreeMerge.test.ts` | 覆盖不可见会话 4004、非 worktree、busy 4009、AI 提交/解冲突提示词装配、finalize 补推等 10 项 RPC 单元测试 |
 | `mobile/src/rpc/protocol.ts` / `mobile/src/rpc/client.ts` | 移动端 Worktree 合流协议类型与 30s 动态超时覆盖 |
-| `mobile/src/components/WorktreeMergeSheet.tsx` | 移动端贴底合流抽屉组件，全量镜像桌面状态机与无硬线视觉规范 |
-| `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉 8 项单元测试（覆盖 loading / dirty 自定义标题 / conflict 两段放弃 / mergeable / cleanup 置灰） |
+| `mobile/src/components/WorktreeMergeSheet.tsx` | 移动端贴底合流抽屉组件，全量镜像桌面状态机、无硬线视觉规范、dirty noop 反馈与成功后 600ms 自动关闭 |
+| `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉 14 项单元测试（覆盖 loading / dirty 自定义标题 / conflict 两段放弃 / mergeable / cleanup 置灰 / quickCommit noop 与成功态） |
 | `src/renderer/src/components/WorktreeToggle.tsx` | 桌面端 Worktree 隔离开发开关组件 |
 | `src/renderer/src/components/WorktreeBranchPicker.tsx` | 桌面端已有任务分支附着选择器 |
-| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示与一键合流交互控制 |
+| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 快速提交（done/noop 反馈）与一键合流交互控制 |
+| `src/renderer/src/components/WorktreeMergeBar.tsx` | 桌面端会话内合流行条，busy 时 BrandSpinner 与真实合流状态解耦展示（含单测） |
 | `src/renderer/src/components/WorktreeDeleteDialog.tsx` | 桌面端会话删除未合流数据安全阻断与确认弹窗 |
 | `src/renderer/src/components/WorktreeMigrateDialog.tsx` | 桌面端中途迁移至隔离工作区确认弹窗 |
 | `mobile/src/components/WorktreeToggle.tsx` | 移动端新建会话工作区隔离抽屉开关组件 |
 | `mobile/src/pages/HomePage.worktree.test.tsx` | 移动端 Worktree 开关预查与创建会话 8 项单元测试 |
 | `mobile/src/pages/SessionPage.worktreeBadge.test.tsx` | 移动端顶栏 Worktree 分支徽标点按唤出抽屉与 rails 行条交互单元测试 |
+| `src/renderer/src/components/WorktreeMergeBar.test.tsx` | 桌面端合流行条可见性与 busy 解耦单元测试（7 项全部通过） |
 
 ---
 
