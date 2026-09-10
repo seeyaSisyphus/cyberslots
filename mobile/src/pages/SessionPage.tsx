@@ -3939,7 +3939,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   >
                     {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
                   </span>
-                  <span className="ml-auto flex shrink-0 items-center font-medium" style={{ color: 'var(--accent)' }}>
+                  <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
                     <span className="shrink-0">{t('worktreeMergeOpen')}</span>
                     <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                       <ChevronRight size={12} className="shrink-0" />
