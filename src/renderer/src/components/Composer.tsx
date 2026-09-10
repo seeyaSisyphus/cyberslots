@@ -149,6 +149,30 @@ function stripChipRefs(text: string, paths: string[]): string {
   return out;
 }
 
+/** 底栏模式开关的平滑收放包装容器（水平宽度/透明度/缩放协同平滑过渡，右外边距抵消父级 gap）。 */
+function AnimatedBarItem({
+  visible,
+  children,
+}: {
+  visible: boolean;
+  children: React.ReactNode;
+}): JSX.Element {
+  return (
+    <div
+      className={`flex shrink-0 items-center overflow-hidden transition-all duration-200 ease-out ${
+        visible
+          ? 'max-w-[120px] opacity-100 scale-100'
+          : 'pointer-events-none max-w-0 opacity-0 scale-90 -mr-1.5'
+      }`}
+      style={{
+        transitionTimingFunction: 'cubic-bezier(0.32, 0.72, 0, 1)',
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -186,15 +210,25 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const chipRef = useRef<ChipInputHandle>(null);
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // 控件条响应式收缩：右侧面板挤压到窄宽时，核心认知资产（模型/思考深度/上下文）与发送按钮优先保住，
-  // 左侧低频与模式开关依次收纳进 + 菜单；极端空间不足时再依次隐藏上下文与思考深度，模型名死守到底：
-  //   level>=1 (w < 680): 收纳第一梯队低频开关（Swarm / Race / Goal）进 + 菜单
-  //   level>=2 (w < 580): 收纳第二梯队模式开关（Plan / Permission）进 + 菜单，底栏左侧仅剩引擎与 + 菜单
-  //   level>=3 (w < 480): 模型名与思考深度进入紧凑截断态（compact max-w-[100px]）
-  //   level>=4 (w < 400): 空间实在不够时，隐藏上下文环（ContextRing）
-  //   level>=5 (w < 340): 极限狭窄时，隐藏思考深度（Effort），死守模型名（ModelPicker）到底
+  // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底。
+  // 左侧低频开关按独立优先级一个一个精确识别收起进 + 菜单（收起/展开带 200ms 平滑动效）：
+  //   1. Goal: cardWidth < 530px
+  //   2. Race: cardWidth < 490px
+  //   3. Swarm: cardWidth < 450px
+  //   4. Permission: cardWidth < 410px
+  //   5. Plan: cardWidth < 370px
+  // 极度狭窄时，右侧次级资产依次退避：
+  //   6. ContextRing: cardWidth < 330px
+  //   7. Effort: cardWidth < 280px
   const cardRef = useRef<HTMLDivElement>(null);
-  const [level, setLevel] = useState(0);
+  const [cardWidth, setCardWidth] = useState(800);
+  const hideGoal = cardWidth < 530;
+  const hideRace = cardWidth < 490;
+  const hideSwarm = cardWidth < 450;
+  const hidePermission = cardWidth < 410;
+  const hidePlan = cardWidth < 370;
+  const hideContextRing = cardWidth < 330;
+  const hideEffort = cardWidth < 280;
   const ui = useChatStore((s) => s.ui[sessionId]);
   const goalActive = useChatStore((s) => !!s.goals[sessionId]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
@@ -230,10 +264,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   useEffect(() => {
     const el = cardRef.current;
     if (!el) return;
-    // 断点从窄到宽依次判定，取第一个命中的 level（阈值 = 控件条内容宽度经验值）。
-    const compute = (w: number): number =>
-      w < 340 ? 5 : w < 400 ? 4 : w < 480 ? 3 : w < 580 ? 2 : w < 680 ? 1 : 0;
-    const ro = new ResizeObserver(() => setLevel(compute(el.clientWidth)));
+    const updateWidth = (): void => setCardWidth(el.clientWidth);
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -1110,7 +1143,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <AddMenu
               sessionId={sessionId}
               disabled={archived}
-              level={level}
+              hideGoal={hideGoal}
+              hideRace={hideRace}
+              hideSwarm={hideSwarm}
+              hidePermission={hidePermission}
+              hidePlan={hidePlan}
               isPlan={isPlan}
               onTogglePlan={cycleMode}
               planSupported={planSupported}
@@ -1135,19 +1172,33 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 e.target.value = '';
               }}
             />
-            {/* Level 0-1 时在外部显示 Permission 和 Plan；Level >= 2 收进 + 菜单 */}
-            {level < 2 && <PermissionPicker sessionId={sessionId} />}
-            {level < 2 && (
+
+            {/* PermissionPicker: 独立平滑动画展开/收起 */}
+            <AnimatedBarItem visible={!hidePermission}>
+              <PermissionPicker sessionId={sessionId} />
+            </AnimatedBarItem>
+
+            {/* PlanToggle: 独立平滑动画展开/收起 */}
+            <AnimatedBarItem visible={!hidePlan}>
               <PlanToggle
                 isPlan={isPlan}
                 onToggle={cycleMode}
                 planSupported={planSupported}
               />
-            )}
-            {/* Level 0 时在外部显示 Swarm、Race、Goal；Level >= 1 收进 + 菜单 */}
-            {level < 1 && <SwarmToggle sessionId={sessionId} />}
-            {level < 1 && <RaceToggle sessionId={sessionId} />}
-            {level < 1 && (
+            </AnimatedBarItem>
+
+            {/* SwarmToggle: 独立平滑动画展开/收起 */}
+            <AnimatedBarItem visible={!hideSwarm}>
+              <SwarmToggle sessionId={sessionId} />
+            </AnimatedBarItem>
+
+            {/* RaceToggle: 独立平滑动画展开/收起 */}
+            <AnimatedBarItem visible={!hideRace}>
+              <RaceToggle sessionId={sessionId} />
+            </AnimatedBarItem>
+
+            {/* Goal: 独立平滑动画展开/收起 */}
+            <AnimatedBarItem visible={!hideGoal}>
               <Tip content={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}>
                 <button
                   onClick={toggleGoalMode}
@@ -1158,18 +1209,20 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                       : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
                     }`}
                 >
-                  {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分（与发送按钮的 Target 同款）*/}
+                  {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分 */}
                   <Target size={13} />
                 </button>
               </Tip>
-            )}
+            </AnimatedBarItem>
 
             <div className="flex-1" />
 
-            {/* 模型选择：永远保住！死守到底。level >= 3 紧凑截断；level >= 5 仅隐藏思考深度 */}
-            <ModelPicker sessionId={sessionId} compact={level >= 3} hideEffort={level >= 5} />
-            {/* 上下文环：level < 4 时可见；空间实在不够时最先退避 */}
-            {level < 4 && <ContextRing sessionId={sessionId} />}
+            {/* 模型选择：永远保住！自适应弹性伸缩，拒绝硬编码100px截断；仅在极窄(<280px)时隐藏思考深度 */}
+            <ModelPicker sessionId={sessionId} hideEffort={hideEffort} />
+            {/* 上下文环：极窄(<330px)时平滑淡出退避 */}
+            <AnimatedBarItem visible={!hideContextRing}>
+              <ContextRing sessionId={sessionId} />
+            </AnimatedBarItem>
             {inFlight ? (
               text.trim() || attachments.length > 0 || selections.length > 0 ? (
                 // 有输入 → 与发送按钮合并为「加入等待队列」（时钟），本轮结束后自动发送
@@ -2144,7 +2197,7 @@ export function ModelPicker({
           if (!open) void maybeRefreshEngineConfigs();
           setOpen(!open);
         }}
-        className={`group flex h-8 min-w-0 cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink ${compact ? 'max-w-[100px]' : 'max-w-[44vw]'}`}
+        className="group flex h-8 min-w-0 max-w-[min(280px,44vw)] cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
       >
         <span className="min-w-0 truncate font-medium text-ink">
           {labelFor(activeId)}
@@ -3226,7 +3279,11 @@ function GoalDeleteDialog({
 function AddMenu({
   sessionId,
   disabled = false,
-  level = 0,
+  hideGoal = false,
+  hideRace = false,
+  hideSwarm = false,
+  hidePermission = false,
+  hidePlan = false,
   isPlan = false,
   onTogglePlan,
   planSupported = true,
@@ -3241,7 +3298,11 @@ function AddMenu({
 }: {
   sessionId: string;
   disabled?: boolean;
-  level?: number;
+  hideGoal?: boolean;
+  hideRace?: boolean;
+  hideSwarm?: boolean;
+  hidePermission?: boolean;
+  hidePlan?: boolean;
   isPlan?: boolean;
   onTogglePlan?: () => void;
   planSupported?: boolean;
@@ -3369,9 +3430,12 @@ function AddMenu({
   // 活跃状态判定：如果收进加号菜单的模式中有处于生效中的，加号按钮挂金色微点提示
   const raceActive = unfinishedRaces.length > 0;
   const hasActiveCollapsed =
-    (level >= 1 && (swarmOn || raceActive || goalOn)) ||
-    (level >= 2 && isPlan);
-
+    (hidePlan && isPlan) ||
+    (hideSwarm && swarmOn) ||
+    (hideRace && raceActive) ||
+    (hideGoal && goalOn);
+  const hasAnyCollapsed =
+    hideGoal || hideRace || hideSwarm || hidePermission || hidePlan;
   return (
     <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
@@ -3421,114 +3485,123 @@ function AddMenu({
             </button>
           </Tip>
 
-          {/* Level >= 1 时将低频与模式开关依次收纳在此 */}
-          {level >= 1 && (
+          {/* 当有任意模式开关从底栏收起时，在此呈现分割线并逐项渲染收起的项 */}
+          {hasAnyCollapsed && (
             <>
               <div className="my-1 border-t border-line" />
 
-              {/* Level >= 2: Plan 与 Permission 进菜单 */}
-              {level >= 2 && (
-                <>
-                  <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
-                    <button
-                      onClick={() => {
-                        setOpen(false);
-                        onTogglePlan?.();
-                      }}
-                      disabled={!planSupported}
-                      className={`${item} justify-between ${!planSupported ? 'opacity-45 cursor-not-allowed' : ''}`}
-                    >
-                      <span className="flex items-center gap-2">
-                        <ClipboardList size={13} className={isPlan ? 'text-accent' : 'text-ink-faint'} />
-                        <span>{t('modePlan')}</span>
-                      </span>
-                      {isPlan && (
-                        <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                          ON
-                        </span>
-                      )}
-                    </button>
-                  </Tip>
-
+              {/* Plan 进菜单 */}
+              {hidePlan && (
+                <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
                   <button
-                    onClick={cyclePermission}
-                    className={`${item} justify-between`}
+                    onClick={() => {
+                      setOpen(false);
+                      onTogglePlan?.();
+                    }}
+                    disabled={!planSupported}
+                    className={`${item} justify-between ${!planSupported ? 'opacity-45 cursor-not-allowed' : ''}`}
                   >
                     <span className="flex items-center gap-2">
-                      <CurrentPermIcon size={13} className={PERM_ICON_TINTS[currentPerm]} />
-                      <span>{t('permission')}</span>
+                      <ClipboardList size={13} className={isPlan ? 'text-accent' : 'text-ink-faint'} />
+                      <span>{t('modePlan')}</span>
                     </span>
-                    <span className="text-[11px] font-medium text-ink-soft">
-                      {t(PERM_LABEL_KEYS[currentPerm])}
-                    </span>
+                    {isPlan && (
+                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                        ON
+                      </span>
+                    )}
                   </button>
-                </>
+                </Tip>
               )}
 
-              {/* Level >= 1: Goal, Swarm, Race 进菜单 */}
-              <Tip content={!goalCapable ? `${meta?.engine} ${t('goalUnsupported')}` : undefined} disabled={goalCapable}>
+              {/* Permission 进菜单 */}
+              {hidePermission && (
+                <button
+                  onClick={cyclePermission}
+                  className={`${item} justify-between`}
+                >
+                  <span className="flex items-center gap-2">
+                    <CurrentPermIcon size={13} className={PERM_ICON_TINTS[currentPerm]} />
+                    <span>{t('permission')}</span>
+                  </span>
+                  <span className="text-[11px] font-medium text-ink-soft">
+                    {t(PERM_LABEL_KEYS[currentPerm])}
+                  </span>
+                </button>
+              )}
+
+              {/* Swarm 进菜单 */}
+              {hideSwarm && (
+                <Tip content={swarmDisabled ? t('swarmCodexOff') : undefined} disabled={!swarmDisabled}>
+                  <button
+                    onClick={() => {
+                      setOpen(false);
+                      toggleSwarm();
+                    }}
+                    disabled={swarmDisabled}
+                    className={`${item} justify-between ${swarmDisabled ? 'opacity-45 cursor-not-allowed' : ''}`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
+                      <span>Swarm</span>
+                    </span>
+                    {swarmOn && (
+                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                        ON
+                      </span>
+                    )}
+                  </button>
+                </Tip>
+              )}
+
+              {/* Race 进菜单 */}
+              {hideRace && (
                 <button
                   onClick={() => {
                     setOpen(false);
-                    onToggleGoal?.();
+                    handleRace();
                   }}
-                  disabled={!goalCapable}
-                  className={`${item} justify-between ${!goalCapable ? 'opacity-45 cursor-not-allowed' : ''}`}
+                  className={`${item} justify-between`}
                 >
                   <span className="flex items-center gap-2">
-                    <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
-                    <span>{t('goalSet')}</span>
+                    <RaceHorse size={14} className={raceRunning ? 'text-accent' : 'text-ink-faint'} />
+                    <span>{t('composerRaceMenu')}</span>
                   </span>
-                  {goalOn && (
+                  {raceRunning ? (
                     <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                      ON
+                      {t('statusRunning')}
                     </span>
-                  )}
-                </button>
-              </Tip>
-
-              <Tip content={swarmDisabled ? t('swarmCodexOff') : undefined} disabled={!swarmDisabled}>
-                <button
-                  onClick={() => {
-                    setOpen(false);
-                    toggleSwarm();
-                  }}
-                  disabled={swarmDisabled}
-                  className={`${item} justify-between ${swarmDisabled ? 'opacity-45 cursor-not-allowed' : ''}`}
-                >
-                  <span className="flex items-center gap-2">
-                    <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
-                    <span>Swarm</span>
-                  </span>
-                  {swarmOn && (
-                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                      ON
+                  ) : unfinishedRaces.length > 0 ? (
+                    <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                      {t('interrupted')}
                     </span>
-                  )}
+                  ) : null}
                 </button>
-              </Tip>
+              )}
 
-              <button
-                onClick={() => {
-                  setOpen(false);
-                  handleRace();
-                }}
-                className={`${item} justify-between`}
-              >
-                <span className="flex items-center gap-2">
-                  <RaceHorse size={14} className={raceRunning ? 'text-accent' : 'text-ink-faint'} />
-                  <span>{t('composerRaceMenu')}</span>
-                </span>
-                {raceRunning ? (
-                  <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                    {t('statusRunning')}
-                  </span>
-                ) : unfinishedRaces.length > 0 ? (
-                  <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-                    {t('interrupted')}
-                  </span>
-                ) : null}
-              </button>
+              {/* Goal 进菜单 */}
+              {hideGoal && (
+                <Tip content={!goalCapable ? `${meta?.engine} ${t('goalUnsupported')}` : undefined} disabled={goalCapable}>
+                  <button
+                    onClick={() => {
+                      setOpen(false);
+                      onToggleGoal?.();
+                    }}
+                    disabled={!goalCapable}
+                    className={`${item} justify-between ${!goalCapable ? 'opacity-45 cursor-not-allowed' : ''}`}
+                  >
+                    <span className="flex items-center gap-2">
+                      <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
+                      <span>{t('goalSet')}</span>
+                    </span>
+                    {goalOn && (
+                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                        ON
+                      </span>
+                    )}
+                  </button>
+                </Tip>
+              )}
             </>
           )}
         </Dropdown>
