@@ -18,6 +18,7 @@ import type {
   CodexCatalogModel,
   CompatAuditSnapshot,
   ContextFallbackRule,
+  CronRailDecision,
   CronTask,
   DiffComment,
   DshCatalog,
@@ -43,7 +44,7 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -155,9 +156,6 @@ interface ChatState {
   cronListSessionId: string | null;
   /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
   cronEditTask: CronTask | null;
-  /** fork / 切引擎产生新分支时「定时任务迁不迁移」确认框（null=不显示；
-   *  from=源对话，to=新分支对话，count=源对话绑定任务数）。 */
-  cronMigrate: { from: string; to: string; count: number } | null;
   /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
    *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
   worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck } | null;
@@ -553,12 +551,9 @@ interface ChatState {
   openCronListForSession(sessionId: string): void;
   /** 从面板编辑态进入：打开定时任务面板并载入该任务（编辑态）。 */
   openCronEdit(task: CronTask): void;
-  /** 打开「定时任务迁移」确认框（源会话无绑定任务时静默不弹）。 */
-  openCronMigrate(from: string, to: string): void;
-  /** 关闭迁移确认框（默认「不迁移」= 仅关闭）。 */
-  closeCronMigrate(): void;
-  /** 迁移确认框动作：copy=复制一份到新会话；move=改绑到新会话。 */
-  migrateCron(mode: 'copy' | 'move'): Promise<void>;
+  /** 「定时任务去向」rail 表态：move=跟随迁移 / copy=复制一份 / keep=保持原样。
+   *  主进程原子批处理（候选归属校验 + 迁移 + 落定），返回剩余与跳过原因。 */
+  actCronRail(sessionId: string, decision: CronRailDecision): Promise<CronRailActResult>;
 }
 
 /** 右侧内嵌终端 tab（渲染进程侧台账；PTY 由主进程按 id 管理）。 */
@@ -1116,7 +1111,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronAttachSessionId: null,
   cronListSessionId: null,
   cronEditTask: null,
-  cronMigrate: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
   archivedOpen: false,
@@ -1827,8 +1821,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
       }));
       get().selectSession(meta.id);
-      // 原对话存在绑定定时任务 → 弹迁移确认框（默认不迁移，20 秒自动关闭）。
-      get().openCronMigrate(id, meta.id);
+      // 主进程已在 fork 产物上挂好「定时任务去向」rail（源会话无绑定任务则不挂）；
+      // 这里补拉一次任务列表，保证候选计数/清单首帧就是最新。
+      void get().loadCron();
     } finally {
       set({ creating: false, creatingEngine: null });
     }
@@ -2303,9 +2298,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (engineDef?.effort) get().setSessionEffort(meta.id, engineDef.effort);
       else       if (get().efforts[meta.id] || meta.effort) get().setSessionEffort(meta.id, null);
       get().selectSession(meta.id);
-      // 切引擎若产生新分支（有历史）→ 和 fork 一样弹定时任务迁移确认框；
-      // 原地换引擎（同 id）任务自动跟随，不弹。
-      if (!inPlace) get().openCronMigrate(id, meta.id);
+      // 切引擎产生新分支（有历史）时主进程会挂「定时任务去向」rail；原地换引擎
+      // （同 id）任务随会话天然跟随，不挂也不打扰。补拉任务列表保鲜候选清单。
+      if (!inPlace) void get().loadCron();
     } catch (err) {
       rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
       const raw = err instanceof Error ? err.message : String(err);
@@ -3454,33 +3449,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ cronEditTask: task, cronListSessionId: null, cronOpen: true });
   },
 
-  /** 打开「定时任务迁移」确认框：源会话无绑定任务时不打扰。 */
-  openCronMigrate(from, to) {
-    const count = get().cronTasks.filter((x) => x.sessionId === from).length;
-    if (count > 0) set({ cronMigrate: { from, to, count } });
-  },
-
-  /** 默认「不迁移」：仅关闭确认框（任务保持绑定原会话）。 */
-  closeCronMigrate() {
-    set({ cronMigrate: null });
-  },
-
-  /** 迁移：copy=复制一份到新会话（注意双份触发）；move=改绑到新会话（始终一份）。 */
-  async migrateCron(mode) {
-    const { from, to } = get().cronMigrate ?? {};
-    if (!from || !to) return;
-    try {
-      for (const task of [...get().cronTasks].filter((x) => x.sessionId === from)) {
-        // copy 置空 id 让主进程生成新 id 并另建附件副本；move 同 id 原地改绑。
-        const next =
-          mode === 'copy'
-            ? { ...task, id: '', sessionId: to, lastRunAt: undefined, lastResult: undefined }
-            : { ...task, sessionId: to };
-        await get().saveCron(next);
-      }
-    } finally {
-      set({ cronMigrate: null });
-    }
+  /** 「定时任务去向」rail 表态：主进程原子处理（候选归属实时校验 + 迁移 + 落定），
+   *  两端共用同一语义；返回后补拉任务列表，rail 是否留在由 meta.cronRail 决定。 */
+  async actCronRail(sessionId, decision) {
+    const result = await window.cyberslots.cronRailAct(sessionId, decision);
+    if (result.resolved) await get().loadCron();
+    return result;
   },
 }));
 

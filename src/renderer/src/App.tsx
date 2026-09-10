@@ -15,7 +15,6 @@ import ErrorBoundary from './components/ErrorBoundary';
 import SettingsView from './components/SettingsView';
 import UsageView from './components/UsageView';
 import ScheduledView from './components/ScheduledView';
-import CronMigrateDialog from './components/CronMigrateDialog';
 import WorktreeDeleteDialog from './components/WorktreeDeleteDialog';
 import WorktreeMergePanel from './components/WorktreeMergePanel';
 import ArchivedView from './components/ArchivedView';
@@ -330,7 +329,6 @@ export default function App(): JSX.Element {
       </div>
 
       <ScheduledView />
-      <CronMigrateDialog />
       <WorktreeDeleteDialog />
       <WorktreeMergePanel />
       <ArchivedView />

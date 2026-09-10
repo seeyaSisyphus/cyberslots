@@ -167,14 +167,6 @@ export default function ScheduledView(): JSX.Element | null {
             )}
           </span>
           <div className="flex items-center gap-1">
-            {listSession && (
-              <button
-                onClick={() => useChatStore.setState({ cronListSessionId: null })}
-                className="rounded-md px-2 py-1 text-[11.5px] text-ink-faint hover:bg-bg-hover hover:text-ink"
-              >
-                {t('cronViewAll')}
-              </button>
-            )}
             <button onClick={close} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
               <X size={16} />
             </button>
@@ -214,6 +206,7 @@ export default function ScheduledView(): JSX.Element | null {
                 <TaskRow
                   key={t.id}
                   task={t}
+                  scoped={!!listSession}
                   onToggle={() => void saveCron({ ...t, enabled: !t.enabled })}
                   onEdit={() => {
                     setEditing(t);
@@ -238,6 +231,7 @@ export default function ScheduledView(): JSX.Element | null {
 
 function TaskRow({
   task,
+  scoped = false,
   onToggle,
   onEdit,
   onRun,
@@ -245,6 +239,8 @@ function TaskRow({
   onNavigate,
 }: {
   task: CronTask;
+  /** 对话内清单：绑定关系与工作目录都继承自该对话，不再重复展示。 */
+  scoped?: boolean;
   onToggle: () => void;
   onEdit: () => void;
   onRun: () => Promise<void>;
@@ -285,7 +281,7 @@ function TaskRow({
           </button>
         </Tip>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{task.name}</span>
-        {task.sessionId && (
+        {task.sessionId && !scoped && (
           <Tip content={t('cronBoundToChat')}>
             <button
               onClick={onNavigate}
