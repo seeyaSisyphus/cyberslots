@@ -18,7 +18,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { Tip } from './Tip';
 import { CronBuilder } from './cron/CronBuilder';
 import { describeCrons, describeOnce } from './cron/cronFmt';
@@ -405,7 +405,9 @@ function TaskForm({
       isImage: IMAGE_RE.test(p),
     })),
   );
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<number | null>(null);
+  // 图片附件（画廊顺序与缩略图一致）。
+  const imageAtts = atts.filter((a) => a.isImage);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // atts 的可变镜像：异步粘贴落定后据此追加，避免闭包拿到过期列表。
   const attsRef = useRef(atts);
@@ -414,10 +416,20 @@ function TaskForm({
   useEffect(() => {
     for (const a of atts) {
       if (!a.isImage || a.preview) continue;
-      window.cyberslots.attachmentDataUrl(a.path).then((dataUrl) => {
-        if (!dataUrl) return;
-        setAtts((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, preview: dataUrl } : x)));
-      });
+      // 读盘失败登记 previewFailed（灯箱显「不可用」而非永久占位）。
+      window.cyberslots
+        .attachmentDataUrl(a.path)
+        .then((dataUrl) => {
+          setAtts((prev) =>
+            prev.map((x) => {
+              if (x.path !== a.path || x.preview) return x;
+              return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
+            }),
+          );
+        })
+        .catch(() => {
+          setAtts((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, previewFailed: true } : x)));
+        });
     }
     // 仅挂载时跑一次（form 每次打开重建）。
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -718,7 +730,7 @@ function TaskForm({
                   <ImageThumb
                     key={a.path}
                     att={a}
-                    onOpen={() => a.preview && setLightbox(a.preview)}
+                    onOpen={() => setLightbox(imageAtts.indexOf(a))}
                     onRemove={() => removeAtt(a.path)}
                   />
                 ) : null,
@@ -804,7 +816,12 @@ function TaskForm({
         </div>
       </div>
 
-      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <Lightbox
+        srcs={draftLightboxSlots(imageAtts)}
+        index={lightbox}
+        onIndexChange={setLightbox}
+        onClose={() => setLightbox(null)}
+      />
       <FolderBrowserModal
         open={folderBrowserOpen}
         multi={false}

@@ -64,6 +64,9 @@ const STAGE_KEYS: Record<RemoteRaceStage, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
+/** race 尚未同步时的 roles 兜底（hook 需要无条件执行，缺省态退化为空数组）。 */
+const EMPTY_ROLES: ReturnType<typeof mobileRaceRolesForStage> = [];
+
 function stageRank(stage: RemoteRaceStage): number {
   if (stage === 'repairing') return STAGE_ORDER.indexOf('building');
   return Math.max(0, STAGE_ORDER.indexOf(stage));
@@ -286,6 +289,30 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   useBackIntercept(!!laneRole, () => setLaneRole(null), { modal: 'race-lane' });
   useBackIntercept(!!artifactKind, () => setArtifactKind(null), { modal: 'race-artifact' });
 
+  // race 派生值：相关 hook 必须在 early return 之前无条件执行（React Hook 规则，否则 race 从
+  // 有到无会切换 hook 数量触发 React #310）；race 缺省时退化为空/空串，渲染分支里不会被用到。
+  const roles = race ? mobileRaceRolesForStage(race, race.stage) : EMPTY_ROLES;
+  const racerRoles = useMemo(
+    () => roles.filter((r) => r === 'racerA' || r === 'racerB' || r === 'racerC'),
+    [roles],
+  );
+  const executionRoles = useMemo(
+    () => roles.filter((r) => r !== 'racerA' && r !== 'racerB' && r !== 'racerC'),
+    [roles],
+  );
+  const hasRacerC = Boolean(race?.roles.racerC);
+  const raceStage = race?.stage;
+  const currentStageTitle = useMemo(() => {
+    if (!raceStage) return '';
+    if (raceStage === 'planning') {
+      return hasRacerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
+    }
+    if (raceStage === 'repairing') {
+      return `${t('raceStageBuilding')} (${t('raceStageRepairing')})`;
+    }
+    return t(STAGE_KEYS[raceStage]);
+  }, [raceStage, hasRacerC, t]);
+
   if (!race) {
     // 尚未成功同步过 race.list：优先显示加载态并继续轮询，而不是直接
     // 抛「赛马不存在或尚未同步」（锁屏恢复/冷启动直达 race 路由时尤其明显）。
@@ -325,26 +352,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </div>
     );
   }
-  const roles = mobileRaceRolesForStage(race, race.stage);
-  const racerRoles = useMemo(
-    () => roles.filter((r) => r === 'racerA' || r === 'racerB' || r === 'racerC'),
-    [roles],
-  );
-  const executionRoles = useMemo(
-    () => roles.filter((r) => r !== 'racerA' && r !== 'racerB' && r !== 'racerC'),
-    [roles],
-  );
   const currentIdx = stageRank(race.stage);
-  const hasRacerC = Boolean(race.roles.racerC);
-  const currentStageTitle = useMemo(() => {
-    if (race.stage === 'planning') {
-      return hasRacerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
-    }
-    if (race.stage === 'repairing') {
-      return `${t('raceStageBuilding')} (${t('raceStageRepairing')})`;
-    }
-    return t(STAGE_KEYS[race.stage]);
-  }, [race.stage, hasRacerC, t]);
 
   const stageShortLabel = (stage: RemoteRaceStage): string => {
     switch (stage) {

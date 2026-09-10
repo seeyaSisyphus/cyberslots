@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
@@ -60,7 +60,7 @@ import { useT, type MsgKey } from '../i18n';
 import UndoConfirmDialog from './UndoConfirmDialog';
 import SelectionViewerModal from './SelectionViewerModal';
 import ColumnOverlay from './ColumnOverlay';
-import { Lightbox } from './attachments';
+import { LIGHTBOX_FAILED, Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath } from './MdLink';
 import MdPre, { MdInPreContext } from './MdCodeBlock';
@@ -302,7 +302,7 @@ function FileChip({
 const attachmentDataUrlCache = new Map<string, string>();
 
 /** 用户消息图片附件缩略图：点击灯箱放大；文件缺失时退化为文件 chip。 */
-function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string) => void }): JSX.Element {
+function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; onOpen: () => void; onLoaded: (path: string, src: string) => void; onFailed: (path: string) => void }): JSX.Element {
   const t = useT();
   const name = path.split(/[\\/]/).pop() ?? path;
   const [src, setSrc] = useState<string | null>(null);
@@ -312,6 +312,7 @@ function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string)
     const cached = attachmentDataUrlCache.get(path);
     if (cached) {
       setSrc(cached);
+      onLoaded(path, cached);
       return;
     }
     void window.cyberslots
@@ -321,12 +322,16 @@ function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string)
         if (data) {
           attachmentDataUrlCache.set(path, data);
           setSrc(data);
+          onLoaded(path, data);
         } else {
           setFailed(true);
+          onFailed(path);
         }
       })
       .catch(() => {
-        if (alive) setFailed(true);
+        if (!alive) return;
+        setFailed(true);
+        onFailed(path);
       });
     return () => {
       alive = false;
@@ -337,7 +342,7 @@ function AttachmentThumb({ path, onOpen }: { path: string; onOpen: (src: string)
     <Tip content={name}>
     <button
       type="button"
-      onClick={() => src && onOpen(src)}
+      onClick={() => { if (src) onOpen(); }}
       disabled={!src}
       className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-line bg-bg-panel transition hover:border-accent/50 disabled:cursor-default"
     >
@@ -372,17 +377,38 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
 /** 用户消息附件区：仅图片缩略图（点击灯箱预览）。文件引用已由
  *  UserBubble 内的 renderUserTextWithChips 行内渲染，不再独立显示。 */
 function UserAttachments({ attachments }: { attachments: string[] }): JSX.Element | null {
-  const [zoom, setZoom] = useState<string | null>(null);
+  // 受控画廊索引（null = 关闭）+ 已就绪 data URL 表（缩略图异步读盘回填，未就绪槽位在灯箱内显占位）。
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [srcs, setSrcs] = useState<Record<string, string>>({});
   // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
   const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
+  const rememberSrc = useCallback((path: string, src: string): void => {
+    setSrcs((prev) => (prev[path] === src ? prev : { ...prev, [path]: src }));
+  }, []);
+  // 读盘失败的附件（缩略图已退化为文件 chip）在灯箱里显「不可用」，并让箭头切换自动跳过。
+  const [failedPaths, setFailedPaths] = useState<string[]>([]);
+  const rememberFailed = useCallback((path: string): void => {
+    setFailedPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
+  }, []);
   const images = attachments.filter((p) => ATTACHMENT_IMAGE_RE.test(p));
   if (!images.length) return null;
   return (
     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-      {images.map((path) => (
-        <AttachmentThumb key={path} path={path} onOpen={(src) => { if (!controlActive) setZoom(src); }} />
+      {images.map((path, i) => (
+        <AttachmentThumb
+          key={path}
+          path={path}
+          onLoaded={rememberSrc}
+          onFailed={rememberFailed}
+          onOpen={() => { if (!controlActive) setZoom(i); }}
+        />
       ))}
-      <Lightbox src={zoom} onClose={() => setZoom(null)} />
+      <Lightbox
+        srcs={images.map((p) => (failedPaths.includes(p) ? LIGHTBOX_FAILED : srcs[p] ?? null))}
+        index={zoom}
+        onIndexChange={setZoom}
+        onClose={() => setZoom(null)}
+      />
     </div>
   );
 }
@@ -1879,7 +1905,7 @@ function fmtAgentDuration(ms: number | undefined): string {
 /** 工具输出图片（generate_image / inspect_image）：卡内缩略图，
  *  点击灯箱预览（与输入框图片附件同一 Lightbox）。 */
 function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
-  const [zoom, setZoom] = useState<string | null>(null);
+  const [zoom, setZoom] = useState<number | null>(null);
   // 冗余防护（同 ImageThumb）：桌面控制占用期禁用点击放大，防 agent 误触灯箱。
   const controlActive = useChatStore((s) => !!s.computer.ownerSessionId);
   if (!images?.length) return null;
@@ -1889,15 +1915,14 @@ function ToolImages({ images }: { images?: string[] }): JSX.Element | null {
         <img
           key={i}
           src={src}
-          onClick={() => { if (!controlActive) setZoom(src); }}
+          onClick={() => { if (!controlActive) setZoom(i); }}
           className="h-20 w-20 cursor-zoom-in rounded-md border border-line object-cover"
         />
       ))}
-      <Lightbox src={zoom} onClose={() => setZoom(null)} />
+      <Lightbox srcs={images} index={zoom} onIndexChange={setZoom} onClose={() => setZoom(null)} />
     </div>
   );
 }
-
 // ------------------------------------------------------- file type icons
 
 /** 扩展名 → 文件类型图标（lucide + 品牌色），编辑卡片文件名前缀。 */

@@ -17,14 +17,16 @@ import ts from 'typescript';
  *   事故背景：2026-08-27 SettingEffectToast 黑屏（useDockWebInset 位于
  *   两个 early return 之后，切模型/思考深度弹出气泡即 #310）。
  *
- * 实现：TypeScript AST 精确扫描（免疫注释/字符串误报），只扫
- * src/renderer/src（主进程无 React）。零新增依赖（复用 devDep 的 typescript）。
+ * 实现：TypeScript AST 精确扫描（免疫注释/字符串误报），扫桌面渲染层
+ * src/renderer/src 与手机端 mobile/src（主进程无 React；mobile 此前漏扫，
+ * 2026-09-10 修完 RacePage / RaceStatusPill 两处历史违规后一并纳入守卫）。
+ * 零新增依赖（复用 devDep 的 typescript）。
  * 已知不覆盖：三元/短路表达式里的 hook（`cond ? useA() : useB()`）——
  * 本仓库无此写法，出现时再补。
  */
 
 const PKG_ROOT = join(import.meta.dirname, '..');
-const ROOT = join(PKG_ROOT, 'src', 'renderer', 'src');
+const ROOTS = [join(PKG_ROOT, 'src', 'renderer', 'src'), join(PKG_ROOT, 'mobile', 'src')];
 const FILE_RE = /\.(tsx|ts|jsx|js)$/;
 
 function walk(dir, acc) {
@@ -147,7 +149,7 @@ function scanFile(file, violations) {
   visit(sf);
 }
 
-const files = walk(ROOT, []);
+const files = ROOTS.flatMap((root) => walk(root, []));
 const violations = [];
 for (const f of files) {
   try {

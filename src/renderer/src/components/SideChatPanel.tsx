@@ -17,7 +17,7 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
-import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import { ModelPicker } from './Composer';
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
@@ -32,7 +32,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const [attachments, setAttachments] = useState<DraftAttachment[]>(
     () => (useChatStore.getState().draftAttachments[sessionId] ?? []).filter((a) => a.isImage),
   );
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<number | null>(null);
   const textRef = useRef(text);
   textRef.current = text;
   const attachmentsRef = useRef(attachments);
@@ -56,10 +56,20 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     restoredPreviews.current = true;
     for (const a of attachmentsRef.current) {
       if (a.preview) continue;
-      window.cyberslots.attachmentDataUrl(a.path).then((dataUrl) => {
-        if (!dataUrl) return;
-        setAttachments((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, preview: dataUrl } : x)));
-      });
+      // 读盘失败登记 previewFailed（灯箱显「不可用」而非永久占位）。
+      window.cyberslots
+        .attachmentDataUrl(a.path)
+        .then((dataUrl) => {
+          setAttachments((prev) =>
+            prev.map((x) => {
+              if (x.path !== a.path || x.preview) return x;
+              return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
+            }),
+          );
+        })
+        .catch(() => {
+          setAttachments((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, previewFailed: true } : x)));
+        });
     }
   }, []);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -197,11 +207,11 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除，同主 Composer）*/}
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
-              {attachments.map((a) => (
+              {attachments.map((a, i) => (
                 <ImageThumb
                   key={a.path}
                   att={a}
-                  onOpen={() => a.preview && setLightbox(a.preview)}
+                  onOpen={() => setLightbox(i)}
                   onRemove={() => removeAttachment(a.path)}
                 />
               ))}
@@ -263,7 +273,12 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
         </div>
       </div>
 
-      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <Lightbox
+        srcs={draftLightboxSlots(attachments)}
+        index={lightbox}
+        onIndexChange={setLightbox}
+        onClose={() => setLightbox(null)}
+      />
     </aside>
   );
 }

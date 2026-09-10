@@ -611,6 +611,8 @@ export interface DraftAttachment {
   /** 文件夹引用（影响胶囊图标：文件夹 vs `</>`）。 */
   dir?: boolean;
   preview?: string;
+  /** 预览读盘失败（文件已删除/不可读）：灯箱据此显「图片不可用」，不再无限占位。 */
+  previewFailed?: boolean;
 }
 
 const emptyUi = (meta?: Pick<SessionMeta, 'permissionMode' | 'planMode'>): SessionUiState => ({

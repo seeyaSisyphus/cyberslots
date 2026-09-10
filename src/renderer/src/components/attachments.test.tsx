@@ -1,0 +1,210 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { translate } from '../i18n';
+import { LIGHTBOX_FAILED, Lightbox } from './attachments';
+
+/** 挂载 Lightbox 到独立宿主，返回宿主与 root（与 MdLink.test 同款裸渲染）。 */
+function mount(node: JSX.Element): { host: HTMLDivElement; root: Root } {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(node);
+  });
+  return { host, root };
+}
+
+function cleanup(host: HTMLDivElement, root: Root): void {
+  act(() => root.unmount());
+  host.remove();
+}
+
+/** 按 aria-label 取切换按钮（标签走 i18n，避免断言硬编码文案）。 */
+function arrowLabel(dir: 'prev' | 'next'): string {
+  return translate(dir === 'prev' ? 'lightboxPrev' : 'lightboxNext');
+}
+
+describe('Lightbox 画廊切换', () => {
+  const hosts: Array<{ host: HTMLDivElement; root: Root }> = [];
+  afterEach(() => {
+    while (hosts.length) {
+      const it0 = hosts.pop()!;
+      cleanup(it0.host, it0.root);
+    }
+    document.body.innerHTML = '';
+  });
+
+  function renderLightbox(node: JSX.Element): HTMLDivElement {
+    const m = mount(node);
+    hosts.push(m);
+    return m.host;
+  }
+
+  const srcs = ['data:image/png;base64,AAA', 'data:image/png;base64,BBB', 'data:image/png;base64,CCC'];
+
+  it('多图时展示两侧箭头与 n / m 计数，点箭头回调目标索引', () => {
+    const onIndexChange = vi.fn();
+    const host = renderLightbox(
+      <Lightbox srcs={srcs} index={0} onIndexChange={onIndexChange} onClose={() => {}} />,
+    );
+
+    expect(host.textContent).toContain('1 / 3');
+    const prev = host.querySelector<HTMLButtonElement>(`button[aria-label="${arrowLabel('prev')}"]`);
+    const next = host.querySelector<HTMLButtonElement>(`button[aria-label="${arrowLabel('next')}"]`);
+    expect(prev).not.toBeNull();
+    expect(next).not.toBeNull();
+
+    // 第一张：左箭头禁用且点击无效，右箭头切到第 2 张
+    expect(prev!.disabled).toBe(true);
+    act(() => prev!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onIndexChange).not.toHaveBeenCalled();
+
+    act(() => next!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onIndexChange).toHaveBeenCalledWith(1);
+  });
+
+  it('末张右箭头禁用，中间张两侧可用', () => {
+    const onIndexChange = vi.fn();
+    const host = renderLightbox(
+      <Lightbox srcs={srcs} index={2} onIndexChange={onIndexChange} onClose={() => {}} />,
+    );
+    const next = host.querySelector<HTMLButtonElement>(`button[aria-label="${arrowLabel('next')}"]`);
+    const prev = host.querySelector<HTMLButtonElement>(`button[aria-label="${arrowLabel('prev')}"]`);
+    expect(next!.disabled).toBe(true);
+    expect(prev!.disabled).toBe(false);
+  });
+
+  it('键盘 ←→ 切换，焦点在可编辑区时让位', () => {
+    const onIndexChange = vi.fn();
+    renderLightbox(
+      <Lightbox srcs={srcs} index={1} onIndexChange={onIndexChange} onClose={() => {}} />,
+    );
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(onIndexChange).toHaveBeenCalledWith(0);
+
+    onIndexChange.mockClear();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(onIndexChange).toHaveBeenCalledWith(2);
+
+    // 焦点在输入框：方向键属于光标移动，不抢
+    onIndexChange.mockClear();
+    const input = document.createElement('textarea');
+    document.body.appendChild(input);
+    input.focus();
+    act(() => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(onIndexChange).not.toHaveBeenCalled();
+  });
+
+  it('边界不越界：第一张按 ←、末张按 → 均不回调', () => {
+    const onIndexChange = vi.fn();
+    renderLightbox(
+      <Lightbox srcs={srcs} index={0} onIndexChange={onIndexChange} onClose={() => {}} />,
+    );
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    });
+    expect(onIndexChange).not.toHaveBeenCalled();
+  });
+
+  it('单图不渲染箭头与计数，index=null 时不渲染内容', () => {
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    expect(host.querySelector(`button[aria-label="${arrowLabel('prev')}"]`)).toBeNull();
+    expect(host.textContent).not.toContain('/');
+
+    const host2 = renderLightbox(
+      <Lightbox srcs={srcs} index={null} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    expect(host2.querySelector('img')).toBeNull();
+    expect(host2.textContent).toBe('');
+  });
+
+  it('切到未就绪槽位时用品牌占位而非上一张残留', () => {
+    const m = mount(
+      <Lightbox srcs={['data:image/png;base64,AAA', null]} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    hosts.push(m);
+    expect(m.host.querySelector('img')).not.toBeNull();
+
+    act(() => {
+      // 父级把索引切到第二张（该槽位 data URL 仍在读盘）→ 占位，不残留上一张
+      m.root.render(
+        <Lightbox srcs={['data:image/png;base64,AAA', null]} index={1} onIndexChange={() => {}} onClose={() => {}} />,
+      );
+    });
+    expect(m.host.querySelector('img')).toBeNull();
+    expect(m.host.textContent).toContain('2 / 2');
+  });
+
+  it('失败槽位显「不可用」占位，箭头与键盘自动跳过', () => {
+    const onIndexChange = vi.fn();
+    const host = renderLightbox(
+      <Lightbox
+        srcs={[srcs[0]!, LIGHTBOX_FAILED, srcs[2]!]}
+        index={0}
+        onIndexChange={onIndexChange}
+        onClose={() => {}}
+      />,
+    );
+
+    // 第 2 张读盘失败：右箭头直接跳到第 3 张
+    const next = host.querySelector<HTMLButtonElement>(`button[aria-label="${arrowLabel('next')}"]`)!;
+    act(() => next.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onIndexChange).toHaveBeenCalledWith(2);
+
+    // ←→ 同理走跳过逻辑
+    onIndexChange.mockClear();
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    expect(onIndexChange).toHaveBeenCalledWith(2);
+
+    // 直接落在失败槽位：显「图片不可用」，不显图也不显 loading 动画
+    const host2 = renderLightbox(
+      <Lightbox
+        srcs={[srcs[0]!, LIGHTBOX_FAILED, srcs[2]!]}
+        index={1}
+        onIndexChange={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(host2.textContent).toContain(translate('lightboxUnavailable'));
+    expect(host2.querySelector('img')).toBeNull();
+  });
+
+  it('受控索引失效（图片被移除/清空）时回写 onClose，防下次「自己弹开」', () => {
+    const onClose = vi.fn();
+    const m = mount(
+      <Lightbox srcs={srcs} index={2} onIndexChange={() => {}} onClose={onClose} />,
+    );
+    hosts.push(m);
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 打开期父级把同组图片清到 1 张，index=2 失效 → 立即回写关闭
+    act(() => {
+      m.root.render(
+        <Lightbox srcs={[srcs[0]!]} index={2} onIndexChange={() => {}} onClose={onClose} />,
+      );
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // 父级写回 index=null 后不再重复通知
+    act(() => {
+      m.root.render(
+        <Lightbox srcs={[srcs[0]!]} index={null} onIndexChange={() => {}} onClose={onClose} />,
+      );
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});

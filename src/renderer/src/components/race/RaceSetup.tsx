@@ -10,7 +10,7 @@
 import { Flag, Paperclip, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
-import { IMAGE_RE, ImageThumb, Lightbox } from '../attachments';
+import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
 import { FileTypeIcon } from '../MessageItem';
 import { RaceHorse } from '../RaceHorse';
 import { TREE_NODE_MIME } from '../workspace/FileTree';
@@ -81,7 +81,9 @@ export default function RaceSetup(): JSX.Element | null {
   // 任务附件（图片缩略图 + 文件胶囊）：粘贴/拖放/系统选文件三条链路，
   // 与 Composer 同款；发令时随双选手规划回合发给引擎。
   const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<number | null>(null);
+  // 图片附件（画廊顺序与缩略图一致）。
+  const imageAtts = attachments.filter((a) => a.isImage);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // AI 初审滑动胶囊：测量选中按钮位置，用 transform/宽度过渡实现平移而非瞬移（同新会话页引擎切换）。
   const preJudgeTabRefs = useRef<Partial<Record<RacePreJudgeMode, HTMLButtonElement | null>>>({});
@@ -268,7 +270,7 @@ export default function RaceSetup(): JSX.Element | null {
             <div className="mb-2 flex flex-wrap gap-2">
               {attachments.map((a) =>
                 a.isImage ? (
-                  <ImageThumb key={a.path} att={a} onOpen={() => a.preview && setLightbox(a.preview)} onRemove={() => removeAttachment(a.path)} />
+                  <ImageThumb key={a.path} att={a} onOpen={() => setLightbox(imageAtts.indexOf(a))} onRemove={() => removeAttachment(a.path)} />
                 ) : (
                   <span
                     key={a.path}
@@ -541,7 +543,12 @@ export default function RaceSetup(): JSX.Element | null {
             {starting ? <BrandSpinner size={13} /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
           </button>
         </div>
-        <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+        <Lightbox
+          srcs={draftLightboxSlots(imageAtts)}
+          index={lightbox}
+          onIndexChange={setLightbox}
+          onClose={() => setLightbox(null)}
+        />
       </div>
     </div>
   );

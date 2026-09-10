@@ -745,6 +745,9 @@ export interface MobileTranslations {
   cancel: string;
   save: string;
   close: string;
+  imagePrev: string;
+  imageNext: string;
+  imageCounter: string;
   loading: string;
   retry: string;
   success: string;

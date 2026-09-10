@@ -66,14 +66,14 @@ export function MessageBubble({
         return (
           <>
             <PlanDocCard msg={msg} onImage={setZoom} onImplement={onImplementPlan} busy={busy} />
-            <Lightbox src={zoom} onClose={() => setZoom(null)} />
+            <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
           </>
         );
       }
       return (
         <>
           <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} />
-          <Lightbox src={zoom} onClose={() => setZoom(null)} />
+          <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
         </>
       );
     case 'thinking':
@@ -213,7 +213,7 @@ function UserMessageBubble({
   onBusyClick?: () => void;
 }): JSX.Element {
   const t = useT();
-  const [zoom, setZoom] = useState<string | null>(null);
+  const [zoomIndex, setZoomIndex] = useState<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [targetRect, setTargetRect] = useState<DOMRect | null>(null);
   // 超长提问折叠（桌面端同款）：默认限高约 10 行，确实溢出才显展开/收起。
@@ -252,14 +252,14 @@ function UserMessageBubble({
         {msg.sentAsGoal && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>Sent as goal</div>}
         {previews && previews.length > 0 && (
           <div className="mb-1 flex flex-wrap gap-1">
-            {previews.map((u) => (
+            {previews.map((u, i) => (
               <img
                 key={u}
                 src={u}
                 alt=""
                 onClick={(e) => {
                   e.stopPropagation();
-                  setZoom(u);
+                  setZoomIndex(i);
                 }}
                 className="h-16 w-16 cursor-zoom-in rounded-xl object-cover active:opacity-70"
               />
@@ -307,7 +307,12 @@ function UserMessageBubble({
           </button>
         )}
       </div>
-      <Lightbox src={zoom} onClose={() => setZoom(null)} />
+      <Lightbox
+        srcs={previews ?? []}
+        index={zoomIndex}
+        onIndexChange={setZoomIndex}
+        onClose={() => setZoomIndex(null)}
+      />
       <PromptActionMenu
         open={menuOpen}
         targetRect={targetRect}

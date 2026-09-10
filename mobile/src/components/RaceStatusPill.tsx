@@ -201,6 +201,9 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
     return () => window.clearInterval(timer);
   }, [race, race?.interrupted]);
 
+  // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
+  const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
+
   if (!race) return null;
 
   const tone = mobileRaceTone(race);
@@ -211,8 +214,6 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
       : t(titleKey);
   const elapsed = race.stageAt != null ? fmtElapsed(now - race.stageAt) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
-
-  const currentRole = useMemo(() => findSessionRole(race, sessionId), [race, sessionId]);
 
   const handleOpenRace = (): void => {
     location.hash = `race/${race.id}`;

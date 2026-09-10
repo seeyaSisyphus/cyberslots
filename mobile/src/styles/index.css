@@ -1727,3 +1727,38 @@ body {
   animation: search-flash-pulse 2s ease-out;
   border-radius: 1rem;
 }
+
+/* ===== 图片灯箱换图进场（Lightbox 滑动/箭头切图）=====
+   左滑切下一张时新图自右侧滑入，右滑切上一张时自左侧滑入；
+   配合 img 按换图 nonce 重挂载重播——跟手期间的 translate 随旧节点一起丢弃，不会残留。 */
+.img-swap-in-left {
+  animation: img-swap-in-left 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@keyframes img-swap-in-left {
+  from {
+    transform: translateX(8%);
+    opacity: 0.4;
+  }
+
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.img-swap-in-right {
+  animation: img-swap-in-right 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@keyframes img-swap-in-right {
+  from {
+    transform: translateX(-8%);
+    opacity: 0.4;
+  }
+
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}

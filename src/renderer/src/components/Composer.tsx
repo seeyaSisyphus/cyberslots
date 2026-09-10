@@ -59,7 +59,7 @@ import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
-import { IMAGE_RE, ImageThumb, Lightbox } from './attachments';
+import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import SelectionViewerModal from './SelectionViewerModal';
 import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
@@ -205,7 +205,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     return () => clearTimeout(timer);
   }, [toolBlocked]);
   // 点击缩略图放大预览的灯箱（图片 object URL；null = 关闭）。
-  const [lightbox, setLightbox] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<number | null>(null);
   const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
   // 「+ 选择文件」的隐藏系统文件选择器。
@@ -805,12 +805,24 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     // 才能让缩略图显示实际内容（否则 ImageThumb 退化为空白图标占位）。
     for (const p of paths) {
       if (!IMAGE_RE.test(p)) continue;
-      window.cyberslots.attachmentDataUrl(p).then((dataUrl) => {
-        if (!dataUrl) return;
+      // 读盘失败（文件已删/不可读）登记 previewFailed：缩略图与灯箱显「不可用」而不是永久占位。
+      const markPreviewFailed = (): void => {
         setAttachments((prev) =>
-          prev.map((a) => (a.path === p && !a.preview ? { ...a, preview: dataUrl } : a)),
+          prev.map((a) => (a.path === p && !a.preview ? { ...a, previewFailed: true } : a)),
         );
-      });
+      };
+      window.cyberslots
+        .attachmentDataUrl(p)
+        .then((dataUrl) => {
+          if (!dataUrl) {
+            markPreviewFailed();
+            return;
+          }
+          setAttachments((prev) =>
+            prev.map((a) => (a.path === p && !a.preview ? { ...a, preview: dataUrl, previewFailed: false } : a)),
+          );
+        })
+        .catch(markPreviewFailed);
     }
   };
 
@@ -1070,11 +1082,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除）*/}
           {images.length > 0 && (
             <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
-              {images.map((a) => (
+              {images.map((a, i) => (
                 <ImageThumb
                   key={a.path}
                   att={a}
-                  onOpen={() => a.preview && setLightbox(a.preview)}
+                  onOpen={() => setLightbox(i)}
                   onRemove={() => {
                     if (!archived) removeAttachment(a.path);
                   }}
@@ -1301,7 +1313,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         />
       )}
 
-      <Lightbox src={lightbox} onClose={() => setLightbox(null)} />
+      <Lightbox
+        srcs={draftLightboxSlots(images)}
+        index={lightbox}
+        onIndexChange={setLightbox}
+        onClose={() => setLightbox(null)}
+      />
       <SelectionViewerModal
         open={!!viewingSels?.length}
         onClose={() => setViewingSels(null)}

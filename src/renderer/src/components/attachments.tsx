@@ -1,30 +1,48 @@
 /**
  * 附件缩略图/灯箱 —— Composer 与 RaceSetup 共用的图片附件展示件：
  * ImageThumb 输入框内小图（点击放大、悬停 × 移除），Lightbox 区域弹窗预览
- * （非全屏，滚轮缩放 + 拖拽平移）。
+ * （非全屏，滚轮缩放 + 拖拽平移 + 同组多图左右切换）。
  */
 
 import { useEffect, useRef, useState } from 'react';
 import ColumnOverlay from './ColumnOverlay';
-import { Image as ImageIcon, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Image as ImageIcon, X } from 'lucide-react';
+import { BrandHero } from './brand';
 
 import { useT } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 
+/**
+ * 灯箱槽位特殊值：该图读盘失败（文件已删除/不可读）。区别于 null（=读盘中），
+ * 用来避免「永远转圈」的占位，并让箭头切换自动跳过它。
+ */
+export const LIGHTBOX_FAILED = '__cyberslots_lightbox_failed__';
+
+/** 灯箱同组槽位：URL / null（读盘中）/ LIGHTBOX_FAILED（不可用）。 */
+export type LightboxSlot = string | null | typeof LIGHTBOX_FAILED;
+
+/** 附件三态（已就绪 / 读盘中 / 读盘失败）→ 灯箱槽位。 */
+export function draftLightboxSlots(
+  items: ReadonlyArray<Pick<DraftAttachment, 'preview' | 'previewFailed'>>,
+): LightboxSlot[] {
+  return items.map((a) => (a.previewFailed ? LIGHTBOX_FAILED : a.preview ?? null));
+}
+
 /** 可作图片附件（缩略图预览）的扩展名。 */
 export const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
-/** Escape 关闭（同 Composer 内的 useEscClose，独立副本避免互相拉扯）。 */
-function useEscClose(onClose: () => void): void {
+/** Escape 关闭（同 Composer 内的 useEscClose，独立副本避免互相拉扯）；关闭态不注册，避免每条消息常挂监听。 */
+function useEscClose(open: boolean, onClose: () => void): void {
   useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [open, onClose]);
 }
 
 /** 输入框内图片缩略图：点击放大预览，悬停右上角 × 移除。 */
@@ -73,25 +91,105 @@ interface ZoomView {
 }
 const FIT_VIEW: ZoomView = { scale: 1, x: 0, y: 0 };
 
+/** 方向键守卫：焦点在可编辑区时让位（判定同 shortcuts.isEditableTarget，内联避免引入全局快捷键模块）。 */
+function inEditableTarget(el: EventTarget | null): boolean {
+  return el instanceof HTMLElement && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
+}
+
 /**
- * 图片放大预览灯箱：非全屏——居中一块区域（76vw×72vh 上限）展示，
+ * 图片放大预览灯箱（受控画廊）：非全屏——居中一块区域（76vw×72vh 上限）展示，
  * 滚轮以光标为锚点缩放，放大后可拖拽平移，双击/「重置」复位；
- * 遮罩点击 / Esc / 右上角 × 关闭。
+ * 同组多图（输入框附件 / 消息附件 / 工具产物图）时左右两侧箭头与 ←→ 键切换、
+ * 工具条给「n / m」计数，未就绪的槽位显加载占位；
+ * 遮罩点击 / Esc / 右上角 × 关闭。父级持有 index（null = 关闭），组件不自持索引。
  */
-export function Lightbox({ src, onClose }: { src: string | null; onClose: () => void }): JSX.Element | null {
+export function Lightbox({
+  srcs,
+  index,
+  onIndexChange,
+  onClose,
+}: {
+  /** 同组图片槽位（含未就绪 null 与失败 LIGHTBOX_FAILED，长度即总数）。 */
+  srcs: ReadonlyArray<LightboxSlot>;
+  /** 当前索引；null = 关闭（受控）。 */
+  index: number | null;
+  /** 切换图片（箭头 / ←→ 触发，不越界）。 */
+  onIndexChange: (next: number) => void;
+  onClose: () => void;
+}): JSX.Element | null {
   const t = useT();
-  const { mounted, stage } = useOverlayTransition(!!src, MOTION_MODAL);
-  // 离场动画期间父级已把 src 置 null，缓存最后一张图避免动画中闪空。
+  const count = srcs.length;
+  const curIdx = index != null && index >= 0 && index < count ? index : null;
+  const curSlot = curIdx != null ? srcs[curIdx] ?? null : null;
+  const curSrc = typeof curSlot === 'string' && curSlot !== LIGHTBOX_FAILED ? curSlot : null;
+  const curFailed = curSlot === LIGHTBOX_FAILED;
+  const open = curIdx != null;
+  // 箭头/方向键按「跳过失败槽位」寻址：null（读盘中）仍可进入并显加载占位。
+  const stepTo = (from: number, dir: 1 | -1): number | null => {
+    for (let i = from + dir; i >= 0 && i < count; i += dir) {
+      if ((srcs[i] ?? null) !== LIGHTBOX_FAILED) return i;
+    }
+    return null;
+  };
+  const prevIdx = curIdx != null ? stepTo(curIdx, -1) : null;
+  const nextIdx = curIdx != null ? stepTo(curIdx, 1) : null;
+  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  // 离场动画期间父级已把 index 置 null，缓存最后一张图/失败态避免动画中闪空或错显。
   const lastSrc = useRef<string | null>(null);
-  if (src) lastSrc.current = src;
+  const lastFailed = useRef(false);
+  if (curFailed) lastFailed.current = true;
+  else if (curSrc) {
+    lastFailed.current = false;
+    lastSrc.current = curSrc;
+  }
+  // 同步缓存最后序号/总数：离场期计数不回跳 1/N、箭头不闪灰。
+  const lastIdx = useRef(0);
+  const lastCount = useRef(0);
+  if (curIdx != null) {
+    lastIdx.current = curIdx;
+    lastCount.current = count;
+  }
 
   const [view, setView] = useState<ZoomView>(FIT_VIEW);
   const viewportRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ px: number; py: number } | null>(null);
 
-  useEscClose(onClose);
+  useEscClose(open, onClose);
   // 换图/重开时复位缩放与平移。
-  useEffect(() => setView(FIT_VIEW), [src]);
+  useEffect(() => setView(FIT_VIEW), [curSrc]);
+
+  // 受控索引失效（打开期父级清空/移除图片，如 SideChatPanel 的发送清空）时回写关闭：
+  // 否则残留 index 会在图片重新变有效时让灯箱「自己弹开」。同一失效索引只通知一次。
+  const staleIdx = useRef<number | null>(null);
+  useEffect(() => {
+    if (index == null) {
+      staleIdx.current = null;
+      return;
+    }
+    if (index < 0 || index >= srcs.length) {
+      if (staleIdx.current !== index) {
+        staleIdx.current = index;
+        onClose();
+      }
+    } else {
+      staleIdx.current = null;
+    }
+  }, [index, srcs.length, onClose]);
+
+  // ←→ 键切换同组图片（不越界；焦点在输入框等可编辑区时让位，避免抢走光标移动）。
+  useEffect(() => {
+    if (curIdx == null) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (inEditableTarget(e.target)) return;
+      const next = e.key === 'ArrowLeft' ? prevIdx : nextIdx;
+      if (next == null) return;
+      e.preventDefault();
+      onIndexChange(next);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [curIdx, prevIdx, nextIdx, onIndexChange]);
 
   // 滚轮缩放：React 的 onWheel 是 passive 监听无法 preventDefault（页面会跟着滚），
   // 改挂原生非 passive 监听。以光标位置为锚点缩放——光标下的图像点缩放前后不动。
@@ -131,8 +229,18 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
     dragRef.current = null;
   };
 
-  if (!mounted || !lastSrc.current) return null;
+  if (!mounted) return null;
+  // 从未显示过任何图（例如点到的槽位 data URL 仍在读盘）时：打开态保留渲染走占位分支，关闭态不渲染。
+  if (!open && !lastSrc.current && !lastFailed.current) return null;
   const leaving = stage === 'leaving';
+  // 打开态按当前槽位三态渲染（图 / 读盘占位 / 不可用）；离场态沿用最后一次的图或失败态。
+  const shownFailed = open ? curFailed : lastFailed.current;
+  const shown = open ? curSrc : lastFailed.current ? null : lastSrc.current;
+  // 离场期用缓存值续显，进出场观感一致。
+  const dispIdx = curIdx ?? lastIdx.current;
+  const dispCount = curIdx != null ? count : lastCount.current;
+  const canPrev = open && prevIdx != null;
+  const canNext = open && nextIdx != null;
   return (
     <ColumnOverlay
       z="z-50"
@@ -143,7 +251,7 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
         className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-[24px] border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 工具条：缩放百分比 / 重置 / 关闭 */}
+        {/* 工具条：缩放百分比 / 重置 / 同组计数 / 关闭 */}
         <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-ui text-ink-faint">
           <span className="w-12 tabular-nums">{Math.round(view.scale * 100)}%</span>
           <button
@@ -153,6 +261,9 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
             {t('reset')}
           </button>
           <span className="flex-1 truncate text-center text-[11px] text-ink-faint">{t('lightboxHint')}</span>
+          {dispCount > 1 && (
+            <span className="shrink-0 tabular-nums text-ink-soft">{`${dispIdx + 1} / ${dispCount}`}</span>
+          )}
           <button
             title={t('close')}
             onClick={onClose}
@@ -161,22 +272,58 @@ export function Lightbox({ src, onClose }: { src: string | null; onClose: () => 
             <X size={15} />
           </button>
         </div>
-        <div
-          ref={viewportRef}
-          className="flex flex-1 cursor-grab items-center justify-center overflow-hidden active:cursor-grabbing"
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={endDrag}
-          onPointerCancel={endDrag}
-          onDoubleClick={() => setView(FIT_VIEW)}
-        >
-          <img
-            src={lastSrc.current}
-            alt={t('fpPreview')}
-            draggable={false}
-            className="max-h-full max-w-full select-none object-contain"
-            style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
-          />
+        <div className="relative flex min-h-0 flex-1">
+          <div
+            ref={viewportRef}
+            className="flex flex-1 cursor-grab items-center justify-center overflow-hidden active:cursor-grabbing"
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={endDrag}
+            onPointerCancel={endDrag}
+            onDoubleClick={() => setView(FIT_VIEW)}
+          >
+            {shown ? (
+              <img
+                src={shown}
+                alt={t('fpPreview')}
+                draggable={false}
+                className="max-h-full max-w-full select-none object-contain"
+                style={{ transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
+              />
+            ) : shownFailed ? (
+              // 读盘失败：显「不可用」而不是永久 loading（缩略图侧已退化为文件 chip）。
+              <div className="flex flex-col items-center gap-2 text-ink-faint">
+                <ImageIcon size={26} />
+                <span className="text-ui">{t('lightboxUnavailable')}</span>
+              </div>
+            ) : (
+              // 同组图片按需读盘，切到未就绪槽位时给品牌级占位（面板级等待用 BrandHero）。
+              <BrandHero size={48} />
+            )}
+          </div>
+          {/* 左右切换箭头：贴图片区两侧（视口外，避免被拖拽 pointer capture 吞掉点击）。 */}
+          {dispCount > 1 && (
+            <>
+              <button
+                type="button"
+                aria-label={t('lightboxPrev')}
+                disabled={open && !canPrev}
+                onClick={() => { if (prevIdx != null) onIndexChange(prevIdx); }}
+                className="absolute left-3 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-sm transition hover:bg-black/65 disabled:cursor-default disabled:opacity-25"
+              >
+                <ChevronLeft size={18} />
+              </button>
+              <button
+                type="button"
+                aria-label={t('lightboxNext')}
+                disabled={open && !canNext}
+                onClick={() => { if (nextIdx != null) onIndexChange(nextIdx); }}
+                className="absolute right-3 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full bg-black/45 text-white backdrop-blur-sm transition hover:bg-black/65 disabled:cursor-default disabled:opacity-25"
+              >
+                <ChevronRight size={18} />
+              </button>
+            </>
+          )}
         </div>
       </div>
     </ColumnOverlay>
