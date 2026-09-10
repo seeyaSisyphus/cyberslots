@@ -4627,7 +4627,7 @@ export class SessionManager {
     const mcpEntries = settings.mcpManager ? settings.mcpServers : [];
     // cwd 绑死会话存储的引擎（dsh/omp/opencode，名单见 sessionCwdBinding）：
     // engineSessionCwd 与当前 cwd 失配 = 会话刚被合流回源/迁移换目录，resume
-    // 必败（dsh session-conflict 永久卡死、omp/opencode 按 cwd 分目录找不到）
+    // 必败（dsh session/conflict 永久卡死、omp/opencode 按 cwd 分目录找不到）
     // ——跳过 resume 直接新建，历史由 contextSeed 重播兜底。
     const effectiveResumeSessionId = cwdBoundResumeBlocked(meta, resumeSessionId) ? undefined : resumeSessionId;
     // 空会话（无客户端历史）恢复失败时静默降级 — 没发过消息的线程

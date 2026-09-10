@@ -5,7 +5,7 @@
  * 生命周期模式沿用 KapServerHost/OpencodeServerHost：starting promise 去重、
  * exit 自清理、退出树杀、代际计数 + onExit 通知 + 懒重启。
  *
- * 0.1.2-alpha.1 协议重构后的关键事实（rc8 面已不存在）：
+ * 0.1.5-rc.1 协议实读的关键事实（rc8 与 0.1.2 旧面均已不存在）：
  * - 就绪信号 = stdout 的 `dsh web: http://127.0.0.1:<port>/?token=<t>` 行
  *  （官方契约：Loader 全量落位后才打印；supervisor 见到该行即可 RPC）。
  *   host.describe 已移除，不再有任何无认证探针 —— 外来实例（用户自跑的
@@ -15,7 +15,9 @@
  *   此后全部 POST 与 WS upgrade 带 Cookie（401），Host 头 loopback 过 403 栅栏。
  * - 单条 WS `/api/remote.mux` 多路复用逻辑流：`$events`（宿主广播 + 审批/提问
  *   瀑布 + ready 帧的 clientId —— 应答瀑布的 `$events/result` 必带）与每会话
- *   一条 `session/follow`（快照 + 无缝事件）。断线同代退避重连、重开全部
+ *   一条 `session/follow`（快照 + 无缝事件；开流带 assistantStream:true 才收
+ *   进程内 assistant-stream 实时帧，服务端心跳 2s 且客户端须回 pong —— ws 库
+ *   协议层自动回）。断线同代退避重连、重开全部
  *   逻辑流；服务端开 $events 时先重投未决瀑布，故 WS close 即广播
  *   eventsReset 让 adapter 清掉旧 eventId 的挂起卡（重投以新 eventId 重建）。
  *
@@ -152,8 +154,9 @@ export class DshServerHost {
   }
 
   private async start(): Promise<DshServerInfo> {
-    // 协议版本闸口：0.1.2-alpha.1 重构了全部 wire 面（斜杠端点/{args} 载荷/
-    // 认证/单 WS 复用），旧版 server 一切调用只会 404 —— 提前给可读错误。
+    // 协议版本闸口：0.1.3-alpha.1 起会话流换面（assistant-stream 实时帧、
+    // assistant/message settlement、斜杠错误码、submittedAttachments）——
+    // 更旧的 server 会在 follow 与 commands 上直接失败，提前给可读错误。
     await assertDshProtocolVersion(this.input);
 
     // 托管 spawn：显式传自选空闲端口（不抢默认 3080），--no-open 免弹浏览器。
