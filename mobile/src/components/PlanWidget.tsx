@@ -5,7 +5,7 @@
  * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
 import { useRef, useState } from 'react';
-import { Check, ChevronRight } from 'lucide-react';
+import { ChevronRight, Circle, CircleCheck } from 'lucide-react';
 import { SwipeRail } from './SwipeRail';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -118,15 +118,15 @@ export function PlanWidget({
               <div key={i} className="flex items-start gap-1.5 py-0.5 text-[12px]">
                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                   {e.status === 'completed' ? (
-                    <Check size={13} className="text-ok shrink-0" />
+                    <CircleCheck size={13} className="shrink-0 text-ink-faint" />
                   ) : e.status === 'in_progress' ? (
                     running ? (
-                      <BrandSpinner size={13} className="text-accent" />
+                      <BrandSpinner size={13} className="shrink-0 text-accent" />
                     ) : (
-                      <BrandSpinner size={13} spinning={false} className="text-ink-faint" />
+                      <BrandSpinner size={13} spinning={false} className="shrink-0 text-ink-faint" />
                     )
                   ) : (
-                    <span className="block h-2.5 w-2.5 rounded-full border border-ink-faint/50 shrink-0" />
+                    <Circle size={13} className="shrink-0 text-ink-faint" />
                   )}
                 </span>
                 <span

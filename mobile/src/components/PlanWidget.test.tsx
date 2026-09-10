@@ -116,6 +116,11 @@ describe('PlanWidget 移动端待办行条组件', () => {
     expect(headerSlot).not.toBeNull();
     const entrySlots = collapsible.querySelectorAll('span.h-5.w-5');
     expect(entrySlots.length).toBe(2);
+    // 验证完成项与未开始项图标与正文 TodoCard 保持一致：尺寸统一为 13px
+    const completedIcon = entrySlots[0].querySelector('svg');
+    expect(completedIcon?.getAttribute('width')).toBe('13');
+    const pendingIcon = entrySlots[1].querySelector('svg');
+    expect(pendingIcon?.getAttribute('width')).toBe('13');
     // 再次点击折叠
     act(() => {
       expandBtn.click();
