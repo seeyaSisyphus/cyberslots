@@ -285,7 +285,7 @@ export default function RaceFireSheet({
       refreshRaceDefaults(),
       client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000).then((list) => setEngines(Array.isArray(list) ? list : [])).catch(() => undefined),
       client
-        .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 30_000)
+        .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
         .then((cat) => setCatalog(cat ?? {}))
         .catch(() => undefined),
     ]).finally(() => setLoading(false));
