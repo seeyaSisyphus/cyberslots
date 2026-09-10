@@ -67,6 +67,7 @@ import { acpMcpServerNames } from '../mcpServerNames';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
+import { formatCompactionTitle } from '../compactionFormat';
 import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -219,6 +220,8 @@ export class OmpAdapter implements EngineAdapter {
   private watchdogKilling = false;
   /** compact() 触发的 /compact 回合标记 — 见 prompt() 的 compactTurn。 */
   private compactTurnActive = false;
+  /** 当前回合是否为 /compact 回合（收拢压缩结果统一格式化发射，防生硬原文流出）。 */
+  private compactPromptActive = false;
   private mode: PermissionMode;
   /** plan 独立开关（与 mode 的审批轴正交）：运行时 ACP set_mode 承载，
    *  不进审批桶；respawn 后由 start 尾部按此重新施加。 */
@@ -519,6 +522,7 @@ export class OmpAdapter implements EngineAdapter {
     // 收尾，chatStore 会拿着旧 usage 再次触发自动压缩
     // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
+    this.compactPromptActive = compactTurn;
     const turnId = ++this.turnId;
     this.turnToolCallIds.clear();
     this.splitter.reset();
@@ -568,6 +572,12 @@ export class OmpAdapter implements EngineAdapter {
         if (this.lastUsage && Number.isFinite(after) && after >= 0 && after < before) {
           this.lastUsage = { used: after, size: this.lastUsage.size };
           this.emit({ type: 'usage.update', used: after, size: this.lastUsage.size });
+        }
+        if (Number.isFinite(before) && Number.isFinite(after) && after < before) {
+          const t = formatCompactionTitle(before, after, this.lastUsage?.size, false);
+          this.emit({ type: 'text.delta', turnId, text: L(t.zh, t.en) });
+        } else if (this.turnTextBuffer) {
+          this.emit({ type: 'text.delta', turnId, text: this.turnTextBuffer });
         }
       }
       // 优先级：prompt 响应的真实 usage（实测 17.1.8 带 inputTokens/
@@ -653,6 +663,7 @@ export class OmpAdapter implements EngineAdapter {
     } finally {
       this.turnWatchdog.disarm();
       this.promptActive = false;
+      this.compactPromptActive = false;
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -920,6 +931,10 @@ export class OmpAdapter implements EngineAdapter {
         this.turnOutputChars += text.length;
         if (this.turnTextBuffer.length < TURN_TEXT_BUFFER_CAP) {
           this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, TURN_TEXT_BUFFER_CAP);
+        }
+        if (this.compactPromptActive) {
+          // /compact 回合延迟到收尾统一格式化发射，防生硬原文流出
+          return;
         }
         if (this.promptActive) {
           for (const part of this.splitter.push(text)) {

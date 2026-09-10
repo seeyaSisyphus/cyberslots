@@ -35,6 +35,7 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { NdjsonRpc } from './rpc';
 import { codexSpawnEnv, resolveCodexCli } from './resolveCodex';
+import { formatCompactionTitle } from '../compactionFormat';
 
 const INIT_TIMEOUT_MS = 30_000;
 
@@ -918,11 +919,12 @@ export class CodexAdapter implements EngineAdapter {
         this.emit({ type: 'usage.update', used, size });
         // 压缩完成后的首个 usage 更新 → 用 X→Y 回填压缩行标题（真实释放量）。
         if (this.compactReportId && this.compactBeforeUsed != null && used < this.compactBeforeUsed) {
+          const t = formatCompactionTitle(this.compactBeforeUsed, used, size, false);
           this.emit({
             type: 'tool.upsert',
             turnId: this.turnId,
             toolCallId: this.compactReportId,
-            title: L(`已压缩上下文：${fmtTokensK(this.compactBeforeUsed)} → ${fmtTokensK(used)} tokens`, `Context compacted: ${fmtTokensK(this.compactBeforeUsed)} → ${fmtTokensK(used)} tokens`),
+            title: L(t.zh, t.en),
             toolKind: 'other',
             status: 'completed',
           });
