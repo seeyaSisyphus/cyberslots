@@ -31,6 +31,38 @@ afterEach(() => {
   rmSync(join(tmpdir(), 'cyberslots-settings-test'), { recursive: true, force: true });
 });
 
+describe('engineDefaults 按引擎合并（跨端写入互不洗掉）', () => {
+  it('部分表写入只改目标引擎，其它引擎默认值原样保留', () => {
+    const store = storeWith({
+      engineDefaults: { codex: { modelId: 'gpt-5', effort: 'high' }, kimi: { modelId: 'k3' } },
+    });
+    const next = store.set({ engineDefaults: { codex: { effort: 'low' } } });
+    expect(next.engineDefaults).toEqual({
+      codex: { modelId: 'gpt-5', effort: 'low' },
+      kimi: { modelId: 'k3' },
+    });
+  });
+
+  it("'' / null = 清除该字段（手机端「跟随引擎默认」语义），清空后条目整条移除", () => {
+    const store = storeWith({ engineDefaults: { codex: { modelId: 'gpt-5', effort: 'high' } } });
+    expect(store.set({ engineDefaults: { codex: { modelId: '' } } }).engineDefaults).toEqual({
+      codex: { effort: 'high' },
+    });
+    // null 只会来自远程 wire（JSON null）：类型层不允许，测试按原始载荷模拟
+    const wireClear = { engineDefaults: { codex: { effort: null } } } as unknown as Parameters<SettingsStore['set']>[0];
+    expect(store.set(wireClear).engineDefaults).toBeUndefined();
+  });
+
+  it('清空落盘后新实例重读一致（不留空对象）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+    store.set({ engineDefaults: { codex: { modelId: 'gpt-5' } } });
+    store.set({ engineDefaults: { codex: { modelId: '' } } });
+    expect(new SettingsStore(dir).get().engineDefaults).toBeUndefined();
+  });
+});
+
 describe('onboardingCompleted 迁移与消毒', () => {
   it('新装（无 settings.json）默认 false', () => {
     expect(storeWith(undefined).get().onboardingCompleted).toBe(false);

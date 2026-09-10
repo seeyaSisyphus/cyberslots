@@ -1,0 +1,55 @@
+/**
+ * engineDefaults（每引擎新会话默认模型/思考深度/系统提示词）patch 合并 —— 纯函数，
+ * 桌面 IPC 与远程 RPC（手机端设置页）共用同一套「显式清空」口径。
+ *
+ * 语义（与设置页控件一一对应）：
+ * - 未提供的字段（undefined / 键缺失）：保持原值。注意 JSON 序列化会丢弃 undefined 键，
+ *   所以远程端「想清空」绝不能靠 undefined 表达，否则服务端会当作「未提供」保留旧值，
+ *   用户侧表现为「改回跟随默认又弹回去」；
+ * - 显式空值（'' / null / 纯空白串）：删除该字段 = 回落引擎自身默认；
+ * - 条目清空后整条移除，不落空对象（同 settings.ts sanitizeEngineDefaults 口径）。
+ */
+
+import { ENGINE_LABELS, type EngineDefaults, type EngineId } from './types';
+
+export type EngineDefaultsMap = Partial<Record<EngineId, EngineDefaults>>;
+
+/** 字段长度上限（远程提交侧的防滥用约束；超长截断而非丢弃）。 */
+const FIELD_LIMITS: Array<[keyof EngineDefaults, number]> = [
+  ['modelId', 200],
+  ['effort', 100],
+  ['systemPrompt', 20_000],
+];
+
+const KNOWN_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
+
+/** 合并一份 engineDefaults patch（按引擎维度，字段级覆盖）。非法 patch 保持原值。 */
+export function mergeEngineDefaultsPatch(
+  cur: EngineDefaultsMap | undefined,
+  patch: unknown,
+): EngineDefaultsMap | undefined {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return cur && Object.keys(cur).length ? { ...cur } : undefined;
+  }
+  const src = patch as Record<string, unknown>;
+  const next: EngineDefaultsMap = { ...(cur ?? {}) };
+  for (const id of KNOWN_ENGINE_IDS) {
+    const raw = src[id];
+    if (raw === undefined) continue;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const entry: EngineDefaults = { ...(next[id] ?? {}) };
+    const fields = raw as Record<string, unknown>;
+    for (const [field, max] of FIELD_LIMITS) {
+      const v = fields[field];
+      if (v === undefined) continue;
+      if (v === null || (typeof v === 'string' && v.trim() === '')) {
+        delete entry[field];
+        continue;
+      }
+      if (typeof v === 'string') entry[field] = v.slice(0, max);
+    }
+    if (entry.modelId || entry.effort || entry.systemPrompt) next[id] = entry;
+    else delete next[id];
+  }
+  return Object.keys(next).length ? next : undefined;
+}
