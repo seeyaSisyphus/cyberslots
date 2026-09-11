@@ -195,11 +195,14 @@ export interface SessionMeta {
   planMode: boolean;
   status: SessionStatus;
   createdAt: number;
+  /** 最近一次真实活动时刻（回合开跑/收尾/元数据变更只刷本会话自身；
+   *  fork/切引擎子分支的活动不物理改写祖先 —— 家族冒泡只发生在排序期，
+   *  见 `@shared/sessionFamily`）。展示时间与排序解耦：卡片显示本体时间，
+   *  排序用家族时间戳。 */
   updatedAt: number;
   /** 最近一个回合的完成时刻（turn.ended 盖章）— 总控台「最近完成」列
-   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作
-   *  及祖先链冒泡刷新，不能表达「完成顺序」；缺省（旧数据/从未跑完）
-   *  回落 updatedAt。 */
+   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作刷新，
+   *  不能表达「完成顺序」；缺省（旧数据/从未跑完）回落 updatedAt。 */
   completedAt?: number;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，必须解锁后才能归档（防止重要对话被误归档/删除）。 */

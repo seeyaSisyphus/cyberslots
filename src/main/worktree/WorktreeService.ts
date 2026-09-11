@@ -31,7 +31,7 @@ import { app } from 'electron';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -467,6 +467,11 @@ class WorktreeService {
 
   private async removeCheckout(repoRoot: string, path: string): Promise<void> {
     if (!existsSync(path)) return;
+    // 先摘链再删：`git worktree remove --force` 在 Windows 会穿透 junction 删
+    // 目标内容（本机实测）——会话在检出里建过 node_modules junction 指主仓时，
+    // 合流/删除清理会顺手清空主仓依赖（2026-09 连环 node_modules 被清的根因）。
+    // Node fs.rm 已实测不穿透，兜底路径天然安全。
+    await this.stripLinks(path);
     try {
       await git(repoRoot, ['worktree', 'remove', '--force', path], 60000);
     } catch {
@@ -474,6 +479,26 @@ class WorktreeService {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
       await git(repoRoot, ['worktree', 'prune']).catch(() => undefined);
     }
+  }
+
+  /** 摘除目录树内的 symlink/junction（只解链、绝不触碰链接目标）：
+   *  用 lstat 判定（junction 在 Dirent 层报成 directory，lstat.isSymbolicLink 才可靠）。
+   *  真实 node_modules 目录不进入——巨型依赖树无检索价值，外链也不会藏在里面。 */
+  private async stripLinks(root: string): Promise<void> {
+    const walk = async (dir: string): Promise<void> => {
+      const names = await readdir(dir).catch(() => [] as string[]);
+      for (const name of names) {
+        const p = join(dir, name);
+        const st = await lstat(p).catch(() => undefined);
+        if (!st) continue;
+        if (st.isSymbolicLink()) {
+          await unlink(p).catch(() => undefined);
+          continue;
+        }
+        if (st.isDirectory() && name !== 'node_modules') await walk(p);
+      }
+    };
+    await walk(root);
   }
 
   /** 会话实时分支（头部 chip）：读失败 = null（调用方回落 meta 记录值）。 */

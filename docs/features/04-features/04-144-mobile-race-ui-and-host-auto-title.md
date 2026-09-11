@@ -49,7 +49,7 @@
 - **顶栏极净化**：
   - 纯图标返回箭头（`ChevronLeft`，点击返回首页或前序页面）；
   - 单行主标题截断（`text-[16px] font-semibold truncate`）；
-  - 纯图标中止按钮（`<Square size={13} fill="currentColor" />`），点击触发防误触二次确认弹窗；
+  - 纯图标中止按钮（实心 `Square size={12} fill="currentColor"`），常态中性墨（`text-ink-faint`）、仅点按态转红（2026-09-11 收敛，详见 §4.153），点击触发防误触二次确认弹窗；
   - 将「所属对话」超链接解耦移出顶栏，彻底消除窄屏下的多行堆叠与挤压。
 - **赛程进度轨道（6 节点时间轴）**：
   - 废弃生硬的 "1/6" 纯文本，由 6 节点连续轨道直接呈现：双模型规划（planning）→ 交叉反驳（cross_exam）→ 裁判融合（judging）→ 实施执行（building）→ 独立审计（auditing）→ 修复回环（repairing）；

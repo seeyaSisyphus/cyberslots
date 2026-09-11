@@ -3976,22 +3976,19 @@ function formatGoalDuration(seconds: number, lang: 'zh' | 'en'): string {
   return m > 0 ? (rest > 0 ? `${m}m ${rest}s` : `${m}m`) : `${s}s`;
 }
 
-/** 子分支（fork / 切引擎 chained）活动时把整条祖先链的 updatedAt 一并刷新 —
- *  与主进程 SessionManager.bumpChain 同规则：侧栏以根锚点行定序、子行永远
- *  缩进在父下方，父不跟着动，分支里发了新任务也排不到前面。导出供单测。 */
-export function bumpSessionChain(sessions: SessionMeta[], sessionId: string): SessionMeta[] {
+/** 活动时刷新该会话自身的 updatedAt — 与主进程 SessionManager 同规则：
+ *  只刷本体，不沿祖先链物理改写父级（父卡片显示自身真实活动时间）。
+ *  排序期的家族冒泡（computeFamilyTimestamps，侧栏/总控台）负责让有新进展
+ *  的分支所在整棵树浮到顶层。导出供单测。 */
+export function bumpSessionUpdatedAt(sessions: SessionMeta[], sessionId: string): SessionMeta[] {
   const now = Date.now();
-  const byId = new Map(sessions.map((m) => [m.id, m]));
-  const ids = new Set<string>();
-  for (
-    let cur = byId.get(sessionId);
-    cur && !ids.has(cur.id);
-    cur = cur.parentId ? byId.get(cur.parentId) : undefined
-  ) {
-    ids.add(cur.id);
-  }
-  if (ids.size === 0) return sessions;
-  return sessions.map((m) => (ids.has(m.id) ? { ...m, updatedAt: now } : m));
+  let found = false;
+  const next = sessions.map((m) => {
+    if (m.id !== sessionId) return m;
+    found = true;
+    return { ...m, updatedAt: now };
+  });
+  return found ? next : sessions;
 }
 
 type StreamDeltaEvent = Extract<EngineEvent, { type: 'text.delta' | 'thinking.delta' }>;
@@ -4136,13 +4133,13 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     case 'session.status': {
       // 仅真正开跑才刷新 updatedAt — 预热/唤醒的 starting→idle 过渡
       // 不该把会话顶到侧栏顶部（曾致快速连点会话时列表顺序乱跳）。
-      // 开跑即活动：整条祖先链（fork/切引擎 chained 分支的父会话）一并
-      // 上浮 —— 侧栏以根锚点行定序。主进程侧同规则。
+      // 开跑即活动：只刷会话本体；分支所在的树整体上浮由排序期的
+      // 家族冒泡（computeFamilyTimestamps）处理。主进程侧同规则。
       const wasTurnBusy = sessionTurnBusy(get, sessionId);
       const prevStatus = get().sessions.find((m) => m.id === sessionId)?.status;
       set((s) => {
         const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
-        return { sessions: event.status === 'running' ? bumpSessionChain(base, sessionId) : base };
+        return { sessions: event.status === 'running' ? bumpSessionUpdatedAt(base, sessionId) : base };
       });
       // 本轮计时：空闲→忙碌跳变在此兜底盖章 —— 覆盖引擎自发回合（goal 续跑/
       // background）等没有 sending/dispatching 标记的起跑；用户发送路径已在
@@ -4556,11 +4553,11 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 重试耗尽或不可重试的终态错误（无重试条目）照常点亮，提醒用户处理。
       const retryInFlight = turnErrorRetryInFlight(event.stopReason, get().turnRetry[sessionId]);
       const unread = retryInFlight ? false : !active;
-      // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不沿
-      // 祖先链冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
+      // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不走任何
+      // 家族冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
       const completedAt = Date.now();
       set((s) => ({
-        sessions: bumpSessionChain(
+        sessions: bumpSessionUpdatedAt(
           s.sessions.map((m) =>
             m.id === sessionId
               ? { ...m, unread, interrupted: active ? undefined : m.interrupted, completedAt }

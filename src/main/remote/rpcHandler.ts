@@ -67,6 +67,7 @@ import {
   type RemoteScreencastUnlockResult,
 } from '@shared/remote';
 import { sanitizeContextFallbackRules } from '@shared/contextFallback';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import type { SettingsStore } from '../config/settings';
@@ -2133,8 +2134,11 @@ export class RpcHandler {
    *  项目分组键去重，排除已归属工作区者，按最近使用排序）。 */
   private projectList(): RemoteProjectEntry[] {
     const wsIds = new Set(this.deps.settings.get().workspaces.map((w) => w.id));
+    const metas = this.deps.sessions.list();
+    // 项目排序时间用家族时间戳（分支活动 = 项目最近使用），与桌面 NewSessionView 同口径。
+    const familyTimes = computeFamilyTimestamps(metas);
     const byKey = new Map<string, { cwd: string; latest: number }>();
-    for (const s of this.deps.sessions.list()) {
+    for (const s of metas) {
       if (!isRemoteVisible(s)) continue;
       if (s.chatMode !== 'work') continue;
       if (s.workspaceId && wsIds.has(s.workspaceId)) continue;
@@ -2144,7 +2148,7 @@ export class RpcHandler {
       const k = pathKey(raw);
       const normalizedCwd = normalize(raw).replace(/[\\/]+$/, '');
       const slot = byKey.get(k) ?? { cwd: normalizedCwd, latest: 0 };
-      slot.latest = Math.max(slot.latest, s.updatedAt);
+      slot.latest = Math.max(slot.latest, familyTimes.get(s.id) ?? s.updatedAt);
       byKey.set(k, slot);
     }
     return [...byKey.values()]

@@ -575,11 +575,11 @@ body {
   pointer-events: none;
   background: linear-gradient(
     90deg,
-    transparent 15%,
-    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
+    transparent 38%,
+    color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 44%,
     var(--shimmer-hi) 50%,
-    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
-    transparent 85%
+    color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 56%,
+    transparent 62%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;
@@ -778,6 +778,24 @@ body {
   background: var(--err) !important;
   border-color: var(--err) !important;
   box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--err) 30%, transparent), 0 2px 10px rgba(0, 0, 0, 0.2) !important;
+}
+
+/* ===== 待合流分支徽标（会话卡 / worktree）=====
+   有待合流代码（ahead>0 / dirty）或冲突（merging）时，在 15px 槽位给分支图标加
+   圆形底衬 —— 小图标只换颜色在列表里太弱，底衬让状态一眼可辨；
+   无界纯色块，无边框（符合移动端无硬线/无生硬嵌套框一体化规范）；
+   干净态不加底衬（中性灰不打扰）。移动端 --warn 深浅两模式均已定义，无需兜底。 */
+.wt-branch-badge {
+  border-radius: 9999px;
+  transition: background-color 160ms ease;
+}
+.wt-branch-badge--pending {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.wt-branch-badge--conflict {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
 }
 
 /* ===== EffortPicker 思考深度滑轨（拷贝桌面 index.css，样式逐像素对齐）===== */

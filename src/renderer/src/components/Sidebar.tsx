@@ -40,6 +40,7 @@ import { FolderBrowserModal } from './FolderBrowserModal';
 import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
@@ -172,7 +173,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
-  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter, worktreePending), [sessions, filter, worktreePending]);
+  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter, worktreePending, sessions), [sessions, filter, worktreePending]);
   const groups = useMemo(() => groupSessions(visible, workspaces, sessions), [visible, workspaces, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
@@ -445,6 +446,8 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
 
   // Project 组常驻：会话全部归档（或被筛选器滤空）后项目不消失，空置显示。
   // cwd 集合与排序时间戳都从全量列表推导，谓词与上面的分组规则一致。
+  // 排序时间用家族时间戳（分支活动 = 项目最近使用）。
+  const familyTimes = computeFamilyTimestamps(allSessions);
   const latestByCwd = new Map<string, number>();
   for (const s of allSessions) {
     if (s.raceId || s.pinned || s.chatMode !== 'work' || (s.workspaceId && wsIds.has(s.workspaceId))) continue;
@@ -453,7 +456,7 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
       byCwd.set(k, []);
       rawByKey.set(k, sessionProjectKey(s));
     }
-    latestByCwd.set(k, Math.max(latestByCwd.get(k) ?? 0, s.updatedAt));
+    latestByCwd.set(k, Math.max(latestByCwd.get(k) ?? 0, familyTimes.get(s.id) ?? s.updatedAt));
   }
 
   return {
@@ -476,7 +479,15 @@ function inProject(x: SessionMeta, cwd: string): boolean {
 }
 
 // export：快捷键模块（shortcuts.ts）复用同一谓词算「Alt 系会话切换」的可见序列。
-export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: WorktreePendingSummary): SessionMeta[] {
+// allSessions = 家族宇宙（全量会话，含归档/赛马角色/sidechat 这些不进侧栏的成员）：
+// 家族时间戳必须基于它计算，否则不可见子孙（如 sidechat 回合）的活动顶不起父行；
+// 展示子集只负责呈现与筛选。缺省回落到展示集（单测/无隐藏子孙场景）。
+export function applyFilter(
+  sessions: SessionMeta[],
+  f: SidebarFilter,
+  pending: WorktreePendingSummary,
+  allSessions: SessionMeta[] = sessions,
+): SessionMeta[] {
   // 归档的会话不进侧栏 — 只在「已归档」入口里查看。
   let out = sessions.filter((s) => !s.archived);
   if (f.status !== 'all') {
@@ -500,7 +511,10 @@ export function applyFilter(sessions: SessionMeta[], f: SidebarFilter, pending: 
   // 仅看待合流：有待合流提交（ahead>0）/未提交改动（dirty）/冲突解决中
   // （merging）的隔离会话；不在汇总表里（探测失败/非隔离）一律视为无待合流。
   if (f.pendingMergeOnly) out = out.filter((s) => !!s.worktree && !!pending[s.id] && (pending[s.id]!.merging || pending[s.id]!.ahead > 0 || pending[s.id]!.dirty));
-  return [...out].sort((a, b) => (f.sort === 'created' ? b.createdAt - a.createdAt : b.updatedAt - a.updatedAt));
+  const familyTimes = computeFamilyTimestamps(allSessions);
+  return [...out].sort((a, b) =>
+    f.sort === 'created' ? b.createdAt - a.createdAt : (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
+  );
 }
 
 /** Order sessions so fork branches (including engine-switch chained branches)
@@ -1300,12 +1314,15 @@ function SessionRow({
   });
   const hasRace = sessionRace != null;
   const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
-  // 隔离 worktree 待合流状态（分支图标默认高亮数据源）：冲突中（merging）琥珀、
+  // 隔离 worktree 待合流状态（分支徽标高亮数据源）：冲突中（merging）琥珀、
   // 有待合流提交或未提交改动（ahead/dirty）金色、干净/无数据中性灰。表更新时
   // 只有本会话条目引用变化才触发本行重渲染（zustand selector 引用比较）。
   const wtPending = useChatStore((s) => (meta.worktree ? s.worktreePending[meta.id] : undefined));
   const wtConflict = !!wtPending?.merging;
   const wtHasWork = !wtConflict && !!wtPending && (wtPending.ahead > 0 || !!wtPending.dirty);
+  // 待合流色调（分支徽标底衬/取色数据源）：冲突中（merging）琥珀、
+  // 有待合流提交或未提交改动（ahead/dirty）金色、干净或其他一律无色调。
+  const wtTone: 'conflict' | 'pending' | null = wtConflict ? 'conflict' : wtHasWork ? 'pending' : null;
   const wtTip = (() => {
     const base = t('worktreeBranchTip', { branch: meta.worktree?.branch ?? '' });
     if (!wtPending) return base;
@@ -1388,9 +1405,12 @@ function SessionRow({
           </span>
         </Tip>
       )}
-      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。默认高亮待
-          合流状态 —— 冲突中琥珀（text-warn）、待合流提交/未提交改动金色
-          （text-accent）、干净中性灰；Tip 详述状态，点击直达合流面板。 */}
+      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
+          不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
+          金色，均在 17px 槽位加圆形无界底衬（.wt-branch-badge，无边框），让 13px 小图标
+          在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
+          （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
+          点击直达合流面板。 */}
       {meta.worktree && (
         <Tip content={wtTip}>
           <button
@@ -1399,9 +1419,13 @@ function SessionRow({
               useChatStore.getState().openWorktreeMerge(meta.id);
             }}
             aria-label={wtTip}
-            className="flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center rounded-md p-0.5 transition hover:bg-bg-active"
+            className={`flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center transition ${
+              wtTone
+                ? `wt-branch-badge ${wtTone === 'conflict' ? 'wt-branch-badge--conflict' : 'wt-branch-badge--pending'}`
+                : 'rounded-md p-0.5 hover:bg-bg-active'
+            }`}
           >
-            <GitBranch size={13} className={`shrink-0 ${wtConflict ? 'text-warn' : wtHasWork ? 'text-accent' : 'text-ink-faint'}`} />
+            <GitBranch size={13} className={`shrink-0 ${wtTone ? '' : 'text-ink-faint'}`} />
           </button>
         </Tip>
       )}

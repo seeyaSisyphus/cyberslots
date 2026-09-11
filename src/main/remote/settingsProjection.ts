@@ -165,7 +165,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   };
 }
 
-/** UnifiedMessage → 手机可渲染投影：剥附件/选区/webDebugCard/raceResult 与工具正文。 */
+/** UnifiedMessage → 手机可渲染投影：剥附件/选区/webDebugCard 与工具正文；
+ *  raceResult 以精简投影保留（赛马结果卡手机端同构呈现）。 */
 export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
   const out: RemoteMessage[] = [];
   for (const raw of msgs) {
@@ -183,6 +184,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           imageCount: (raw.attachments ?? []).some((p) => /\.(png|jpe?g|webp|gif)$/i.test(p))
             ? (raw.attachments ?? []).filter((p) => /\.(png|jpe?g|webp|gif)$/i.test(p)).length
             : undefined,
+          raceResult: raw.raceResult,
         });
         break;
       case 'text':
