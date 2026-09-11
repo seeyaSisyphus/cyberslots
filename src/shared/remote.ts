@@ -523,9 +523,24 @@ export interface RemoteTaskCardView {
   };
 }
 
-/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard/raceResult 与工具正文 */
+/** 赛马结果汇报投影（桌面 UnifiedMessage.raceResult 的同构精简版）：
+ *  手机端据此渲染「赛马完成 · 最终方案」卡片，而非普通用户气泡。 */
+export interface RemoteRaceResult {
+  raceId: string;
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  delivered: boolean;
+  /** 审计未通过但用户人工放行交付（显示「人工放行」而非普通已交付）。 */
+  overridden?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+}
+
+/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard 与工具正文；
+ *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {

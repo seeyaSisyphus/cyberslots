@@ -466,9 +466,21 @@ export interface RemoteTaskCardView {
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
+/** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
+export interface RemoteRaceResult {
+  raceId: string;
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  delivered: boolean;
+  overridden?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+}
+
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {

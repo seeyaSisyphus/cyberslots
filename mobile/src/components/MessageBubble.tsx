@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
-import type { RemoteMessage } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
@@ -51,6 +51,9 @@ export function MessageBubble({
   const [zoom, setZoom] = useState<string | null>(null);
   switch (msg.kind) {
     case 'user':
+      if (msg.raceResult || isRaceResultText(msg.text)) {
+        return <RaceResultCard result={msg.raceResult} rawText={msg.text} onImage={setZoom} />;
+      }
       return (
         <UserMessageBubble
           msg={msg}
@@ -207,6 +210,155 @@ function PlanDocCard({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/** 解析消息文本是否为赛马结果汇报（兼容离线/未带 raceResult 字段的历史消息）。 */
+function isRaceResultText(text: string): boolean {
+  return (
+    text.includes('【最终方案') &&
+    (text.startsWith('以下是刚完成的方案赛马结果') || text.includes('【任务】') || text.includes('【执行结果】'))
+  );
+}
+
+function parseRaceResultText(text: string): {
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  auditPassed: boolean;
+  overridden: boolean;
+  raceId?: string;
+} {
+  const vMatch = text.match(/【最终方案\s*v?(\d+)】/i);
+  const version = vMatch ? parseInt(vMatch[1] ?? '1', 10) : 1;
+
+  let prompt = '';
+  const taskMatch = text.match(/【任务】\s*([\s\S]*?)(?=【最终方案|$)/);
+  if (taskMatch && taskMatch[1]) {
+    prompt = taskMatch[1].trim();
+  }
+
+  let finalPlan = '';
+  const planMatch = text.match(/【最终方案\s*v?\d*】\s*([\s\S]*?)(?=【执行结果】|$)/);
+  if (planMatch && planMatch[1]) {
+    finalPlan = planMatch[1].trim();
+  } else {
+    finalPlan = text;
+  }
+
+  const auditPassed = text.includes('审计通过');
+  const overridden = text.includes('人工放行') || text.includes('审计未通过');
+
+  return { prompt, finalPlan, version, auditPassed, overridden };
+}
+
+/** 赛马结果卡片 — 移动端与桌面端同构（可折叠查看最终方案正文，底部可直达赛马全程）。 */
+function RaceResultCard({
+  result,
+  rawText,
+  onImage,
+}: {
+  result?: RemoteRaceResult;
+  rawText: string;
+  onImage: (src: string) => void;
+}): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const parsed = useMemo(() => (!result ? parseRaceResultText(rawText) : null), [result, rawText]);
+
+  const version = result?.version ?? parsed?.version ?? 1;
+  const finalPlan = result?.finalPlan ?? parsed?.finalPlan ?? rawText;
+  const auditPassed = result ? result.auditPassed : (parsed?.auditPassed ?? true);
+  const overridden = result ? (!!result.overridden || (result.delivered && !result.auditPassed)) : (parsed?.overridden ?? false);
+  const delivered = result ? result.delivered : true;
+  const effectiveRaceId = result?.raceId ?? parsed?.raceId;
+  const repairRound = result?.repairRound ?? 0;
+
+  return (
+    <div className="my-1.5 overflow-hidden rounded-[22px] border border-line/70 bg-bg-panel shadow-sm">
+      {/* 标题行：点击折叠/展开 */}
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
+      >
+        <span className="text-[14px] leading-none select-none">🏇</span>
+        <span className="text-[13px] font-semibold text-ink">{t('raceResultTitle')}</span>
+        <span className="rounded-md border border-line/60 px-1.5 py-0.5 font-mono text-[10px] text-ink-faint">
+          v{version}
+        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span
+            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+              auditPassed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
+            }`}
+          >
+            {auditPassed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
+          </span>
+          <span
+            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+              overridden
+                ? 'bg-warn/10 text-warn'
+                : delivered
+                  ? 'bg-ok/10 text-ok'
+                  : 'bg-err/10 text-err'
+            }`}
+          >
+            {overridden
+              ? t('raceResultDeliveredOverride')
+              : delivered
+                ? t('raceResultDelivered')
+                : t('raceResultNotDelivered')}
+          </span>
+          {repairRound > 0 && (
+            <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+              {t('raceResultRepairRound', { n: repairRound })}
+            </span>
+          )}
+        </div>
+        <span className="ml-auto shrink-0 text-ink-faint">
+          <ChevronDown size={14} className={`transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
+        </span>
+      </button>
+
+      {overridden && (
+        <div className="border-t border-warn/20 bg-warn/5 px-3.5 py-1.5 text-[11px] text-warn">
+          {t('raceResultOverrideNotice')}
+        </div>
+      )}
+
+      {/* 展开后的最终方案正文 */}
+      {open && (
+        <div className="max-h-[60vh] overflow-y-auto border-t border-line/60 p-3.5">
+          <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-ink-faint">
+            {t('raceResultFinalPlan')}
+          </div>
+          {finalPlan.trim().length < 100 && (
+            <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
+              {t('raceResultPlanShortWarning')}
+            </div>
+          )}
+          <Md text={finalPlan} onImage={onImage} />
+        </div>
+      )}
+
+      {/* 底部操作行 */}
+      <div className="flex items-center justify-between border-t border-line/60 bg-bg/40 px-3.5 py-2">
+        {effectiveRaceId ? (
+          <button
+            type="button"
+            onClick={() => {
+              location.hash = `#race/${effectiveRaceId}`;
+            }}
+            className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1 text-[11px] font-medium text-ink-soft shadow-xs transition active:scale-95"
+          >
+            <ArrowUpRight size={12} />
+            <span>{t('raceResultViewFull')}</span>
+          </button>
+        ) : <span />}
+        <span className="text-[10.5px] text-ink-faint">{t('raceResultAskHint')}</span>
+      </div>
     </div>
   );
 }

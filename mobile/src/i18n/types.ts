@@ -741,6 +741,18 @@ export interface MobileTranslations {
     racePageDoneEnded: string;
     racePageAuditPassed: string;
     racePageAuditFailed: string;
+    raceResultTitle: string;
+    raceResultFinalPlan: string;
+    raceResultAuditPassed: string;
+    raceResultAuditFailed: string;
+    raceResultDelivered: string;
+    raceResultDeliveredOverride: string;
+    raceResultNotDelivered: string;
+    raceResultRepairRound: string;
+    raceResultViewFull: string;
+    raceResultAskHint: string;
+    raceResultOverrideNotice: string;
+    raceResultPlanShortWarning: string;
     raceTuneTitle: string;
     raceTuneAdjust: string;
     raceTuneSave: string;
