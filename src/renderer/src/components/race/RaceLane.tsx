@@ -127,9 +127,11 @@ export default function RaceLane({
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [showBusy]);
-  // 选手徽章统一品牌金（--warn === --accent），靠字母区分；neutral 留给裁判/执行等非选手道。
-  const toneText = tone === 'b' ? 'text-warn' : tone === 'neutral' ? 'text-ink-soft' : 'text-accent';
-  const toneBorder = tone === 'b' ? 'border-warn' : tone === 'neutral' ? 'border-line' : 'border-accent';
+  // 选手徽章三档统一品牌金（靠字母区分），neutral 留给裁判/执行等非选手道。
+  // 勿改回 warn —— warn 是警示琥珀（浅色 #b45309 / 暗色香槟金），会让 B 徽章从品牌金
+  // 里跳出来，违背「选手徽章统一品牌金」这条用户决策（2026-08-12 UI 收口）。
+  const toneText = tone === 'neutral' ? 'text-ink-soft' : 'text-accent';
+  const toneBorder = tone === 'neutral' ? 'border-line' : 'border-accent';
 
   // 流式期间贴底自动滚动；用户上翻离底后不打扰（与 SideChatPanel 同策略）。
   const scrollRef = useRef<HTMLDivElement>(null);
