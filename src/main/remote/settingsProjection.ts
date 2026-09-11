@@ -46,6 +46,7 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     pinned: m.pinned,
       locked: m.locked,
     updatedAt: m.updatedAt,
+    createdAt: m.createdAt,
     archivedAt: m.archivedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,

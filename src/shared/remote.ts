@@ -270,6 +270,8 @@ export interface SessionSummary {
   /** 锁定对话：锁定时禁止归档，手机端归档入口需据此禁用/提示。 */
   locked?: boolean;
   updatedAt: number;
+  /** 创建时刻（可选：旧桌面版本不下发，手机端消费处一律 `?? updatedAt` 回退）。 */
+  createdAt?: number;
   archivedAt?: number;
   completedAt?: number;
   interrupted?: { at: number };
