@@ -619,3 +619,18 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
   });
 });
+
+describe("carryChanges trim 回归", () => {
+  it("diff 尾部空上下文行不被 trim（corrupt patch 回归）", async () => {
+    const repo = await makeRepo();
+    git(repo, ["config", "core.autocrlf", "false"]);
+    writeFileSync(join(repo, "a.txt"), "hello\nline2\n\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "blank tail"]);
+    writeFileSync(join(repo, "a.txt"), "hello\nCHANGED\n\n");
+    const { worktree: wt } = await worktreeService.create([repo], "codex");
+    await worktreeService.carryChanges(wt.entries);
+    expect(readFileSync(join(wt.entries[0]!.path, "a.txt"), "utf8")).toBe("hello\nCHANGED\n\n");
+    await worktreeService.cleanup(wt);
+  });
+});

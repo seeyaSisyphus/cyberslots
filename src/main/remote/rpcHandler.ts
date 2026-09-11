@@ -15,7 +15,7 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, CronRun, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
   isRemoteVisible,
@@ -759,6 +759,10 @@ export class RpcHandler {
         return this.cronSave(params);
       case 'cron.delete':
         return this.cronDelete(params);
+      case 'cron.runs':
+        return this.cronRuns(params);
+      case 'cron.cancelRun':
+        return this.cronCancelRun(params);
       // ---------------------------------------------------------- STT 语音输入
       case 'stt.getTencentSignedUrl':
         return this.sttGetTencentSignedUrl();
@@ -1575,6 +1579,31 @@ export class RpcHandler {
     return list;
   }
 
+  /** cron.runs — 多目标批量任务的运行台账（firedAt 倒序，可带 taskId 过滤）。
+   *  只放行手机端可见任务的台账（与 cron.list 投影过滤同口径）。 */
+  private cronRuns(params: Record<string, unknown>): { runs: CronRun[] } {
+    const taskId = typeof params.taskId === 'string' && params.taskId ? params.taskId : undefined;
+    const visible = new Set(this.cronList().map((t) => t.id));
+    return { runs: this.deps.cron.listRuns(taskId).filter((r) => visible.has(r.taskId)) };
+  }
+
+  /** cron.cancelRun — 温和取消进行中的 run（不杀在途回合，未派发项记 canceled）。 */
+  private cronCancelRun(params: Record<string, unknown>): { ok: true } {
+    const runId = str(params.runId, 'runId', 128);
+    const visible = new Set(this.cronList().map((t) => t.id));
+    const runRec = this.deps.cron.listRuns().find((r) => r.id === runId);
+    if (!runRec || !visible.has(runRec.taskId)) throw new RemoteError(4004, 'run not found');
+    this.deps.cron.cancelRun(runId);
+    return { ok: true };
+  }
+
+  /** 运行台账变更广播（CronService.onRunsChanged 由 RemoteService 接线）：
+   *  run/item 每次状态迁移即推全量（封顶 50 条），与桌面 cron:runs-changed 同源。 */
+  pushCronRunsUpdated(): void {
+    const visible = new Set(this.cronList().map((t) => t.id));
+    this.deps.service.push('cron.runsUpdated', { runs: this.deps.cron.listRuns().filter((r) => visible.has(r.taskId)) });
+  }
+
   /** cron.save — 新建/编辑定时任务（upsert，与桌面 IPC cron:save 同源语义）。
    *  兼容两种调用：`{ task }` 包装，或直接把任务字段放在 params 顶层。
    *  附件支持桌面路径字符串，也支持手机新上传的 base64 图片载荷。 */
@@ -1589,6 +1618,15 @@ export class RpcHandler {
       // 手机端只能操作可见会话的绑定任务；归档/隐藏会话由 CronService 兜底。
       requireRemoteSession(this.deps.sessions, sessionId);
     }
+    // 多目标绑定白名单：非空 string 数组、去重、上限 50（存在性/可见性由
+    // CronService 运行时兜底，run 内按 item 记 skipped）。
+    const sessionIds = Array.isArray(p.sessionIds)
+      ? [...new Set(p.sessionIds.filter((x): x is string => typeof x === 'string' && !!x.trim()))].slice(0, 50)
+      : undefined;
+    const switchEngine =
+      typeof p.switchEngine === 'string' && (REMOTE_ENGINE_IDS as string[]).includes(p.switchEngine)
+        ? (p.switchEngine as EngineId)
+        : undefined;
     const taskId = typeof p.id === 'string' ? p.id : '';
     const task: CronTask = {
       id: taskId,
@@ -1603,6 +1641,10 @@ export class RpcHandler {
       workspaceId: typeof p.workspaceId === 'string' ? p.workspaceId : undefined,
       attachments: undefined,
       sessionId,
+      sessionIds,
+      serial: typeof p.serial === 'boolean' ? p.serial : undefined,
+      stopOnError: typeof p.stopOnError === 'boolean' ? p.stopOnError : undefined,
+      switchEngine,
       onceAt: typeof p.onceAt === 'number' && Number.isFinite(p.onceAt) ? p.onceAt : undefined,
       onceAfter: p.onceAfter === 'delete' ? 'delete' : p.onceAfter === 'disable' ? 'disable' : undefined,
       enabled: typeof p.enabled === 'boolean' ? p.enabled : true,
@@ -2793,9 +2835,14 @@ export class RpcHandler {
     const id = str(params.id, 'id', 128);
     const visible = this.cronList().find((t) => t.id === id);
     if (!visible) throw new RemoteError(4004, 'task not found');
-    if (visible.sessionId && this.deps.sessions.isUndoing(visible.sessionId)) throw new RemoteError(4009, 'undoing');
+    // 仅重跑指定目标（多目标任务「重试失败项」）：非空 string 数组白名单。
+    const onlySessionIds = Array.isArray(params.onlySessionIds)
+      ? [...new Set(params.onlySessionIds.filter((x): x is string => typeof x === 'string' && !!x.trim()))].slice(0, 50)
+      : undefined;
+    const bound = [visible.sessionId, ...(visible.sessionIds ?? [])].filter((x): x is string => !!x);
+    if (bound.some((sid) => this.deps.sessions.isUndoing(sid))) throw new RemoteError(4009, 'undoing');
     try {
-      this.deps.cron.runNow(id); // fire-and-forget；不消耗一次性计划
+      this.deps.cron.runNow(id, onlySessionIds); // fire-and-forget；不消耗一次性计划
     } catch (err) {
       // 已归档绑定会话等抛错映射为普通 RPC error（文案本地化、不含正文）。
       throw new RemoteError(-32603, err instanceof Error ? err.message.slice(0, 120) : 'cron_run_failed');

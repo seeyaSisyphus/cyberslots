@@ -2424,6 +2424,14 @@ export interface CronTask {
    * 上下文延续；无该字段 = 独立任务，每次新建无头会话。
    */
   sessionId?: string;
+  /** 多绑对话（批量任务）；与旧 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
   /**
    * 一次性任务：到该时刻（毫秒时间戳）触发一次后按 onceAfter 处理，与
    * crons 互斥 —— 设置后 cron/crons 存空串/空数组。已到期且 enabled 的
@@ -2444,6 +2452,33 @@ export interface CronTask {
   lastResult?: 'ok' | 'error';
   /** Session created by the most recent run — lets the user inspect output. */
   lastSessionId?: string;
+}
+
+// ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
+
+export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
+
+export interface CronRunItem {
+  /** 当前目标会话（lazy fork 后更新为新 id）。 */
+  sessionId: string;
+  /** fork 前的原 id。 */
+  originSessionId?: string;
+  status: CronRunItemStatus;
+  /** 失败/跳过原因（摘要，不堆栈）。 */
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface CronRun {
+  id: string;
+  taskId: string;
+  firedAt: number;
+  trigger: 'schedule' | 'manual';
+  /** partial = 有成功有失败；error = 全部失败。 */
+  status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
+  items: CronRunItem[];
+  endedAt?: number;
 }
 
 // ------------------------------------------------------------ cron rail

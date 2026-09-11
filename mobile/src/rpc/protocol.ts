@@ -466,9 +466,21 @@ export interface RemoteTaskCardView {
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
+/** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
+export interface RemoteRaceResult {
+  raceId: string;
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  delivered: boolean;
+  overridden?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+}
+
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -1094,12 +1106,47 @@ export interface RemoteCronTask {
   attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
+  /** 多绑对话（批量任务）；与 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';
   lastSessionId?: string;
+}
+
+// ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
+
+export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
+
+export interface CronRunItem {
+  /** 当前目标会话（lazy fork 后更新为新 id）。 */
+  sessionId: string;
+  /** fork 前的原 id。 */
+  originSessionId?: string;
+  status: CronRunItemStatus;
+  /** 失败/跳过原因（摘要，不堆栈）。 */
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface CronRun {
+  id: string;
+  taskId: string;
+  firedAt: number;
+  trigger: 'schedule' | 'manual';
+  /** partial = 有成功有失败；error = 全部失败。 */
+  status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
+  items: CronRunItem[];
+  endedAt?: number;
 }
 
 export interface UsageStatsQuery {

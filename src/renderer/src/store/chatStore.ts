@@ -19,6 +19,7 @@ import type {
   CompatAuditSnapshot,
   ContextFallbackRule,
   CronRailDecision,
+  CronRun,
   CronTask,
   DiffComment,
   DshCatalog,
@@ -156,6 +157,9 @@ interface ChatState {
   cronListSessionId: string | null;
   /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
   cronEditTask: CronTask | null;
+  /** 侧栏组头「批量任务」入口：打开定时任务面板并把新建表单预填为多目标
+   *  绑定这批会话；打开面板后清空。 */
+  cronPrefill: { sessionIds: string[] } | null;
   /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
    *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
   worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck } | null;
@@ -177,6 +181,9 @@ interface ChatState {
    *  看板卡片实时显示用；纯内存态，不入持久化。 */
   lastActivity: Record<string, string>;
   cronTasks: CronTask[];
+  /** 多目标定时任务的运行记录（每次运行一条 CronRun，主进程封顶 50 条/任务）；
+   *  启动首拉 + onCronRunsChanged 全量替换，TaskRow 进度/RunDetailModal 的数据源。 */
+  cronRuns: CronRun[];
   filter: SidebarFilter;
   /** 待合流汇总表（sessionId → ahead/merging/dirty）：事件驱动拉取（启动 init /
    *  回合收尾 / 合流面板动作 / 筛选开关），是侧栏分支图标默认高亮与「仅看待合流」
@@ -544,9 +551,15 @@ interface ChatState {
   loadCron(): Promise<void>;
   saveCron(task: CronTask): Promise<void>;
   deleteCron(id: string): Promise<void>;
-  runCronNow(id: string): Promise<void>;
+  runCronNow(id: string, onlySessionIds?: string[]): Promise<void>;
+  /** 多目标任务运行记录：启动首拉（之后靠 onCronRunsChanged 全量替换保鲜）。 */
+  loadCronRuns(): Promise<void>;
+  /** 温和取消一个进行中的 run：不杀在途回合，只停后续目标的派发。 */
+  cancelCronRun(runId: string): Promise<void>;
   /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
   openCronForSession(sessionId: string): void;
+  /** 侧栏组头「批量任务」进入：打开定时任务面板并预填多目标绑定会话（新建态）。 */
+  openCronBatch(sessionIds: string[]): void;
   /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表（无任务也弹窗，空态告知）。 */
   openCronListForSession(sessionId: string): void;
   /** 从面板编辑态进入：打开定时任务面板并载入该任务（编辑态）。 */
@@ -751,6 +764,7 @@ let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
 let cronChangedUnsubscribe: (() => void) | undefined;
+let cronRunsChangedUnsubscribe: (() => void) | undefined;
 let settingsChangedUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
@@ -1114,6 +1128,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronAttachSessionId: null,
   cronListSessionId: null,
   cronEditTask: null,
+  cronPrefill: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
   archivedOpen: false,
@@ -1122,6 +1137,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dashboardOpen: true,
   lastActivity: {},
   cronTasks: [],
+  cronRuns: [],
   filter: DEFAULT_FILTER,
   worktreePending: {},
   worktreeDirtyNonce: 0,
@@ -1396,6 +1412,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!Array.isArray(list)) return;
       set({ cronTasks: list });
     });
+    // 多目标任务运行记录推送（run 创建/条目状态流转/温和取消）→ 直接应用全量
+    // 列表（主进程按任务封顶 50 条）。启动首拉在下方 loadCronRuns。
+    cronRunsChangedUnsubscribe?.();
+    cronRunsChangedUnsubscribe =
+      typeof window.cyberslots.onCronRunsChanged === 'function'
+        ? window.cyberslots.onCronRunsChanged((runs) => {
+            if (!Array.isArray(runs)) return;
+            set({ cronRuns: runs });
+          })
+        : undefined;
+    void get().loadCronRuns().catch(() => undefined);
     // 主进程侧设置变更（手机端 settings.update、主进程直写等非渲染层来源）→ 直接
     // 应用随事件带来的全量设置。此前渲染层只在初始化 / 自身写入时刷新，桌面拿着
     // 旧快照下次写设置（如引擎默认卡片）会把手机端刚改的 engineDefaults 覆盖回去。
@@ -3435,12 +3462,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ cronTasks: await window.cyberslots.cronDelete(id) });
   },
 
-  async runCronNow(id) {
-    await window.cyberslots.cronRunNow(id);
+  async runCronNow(id, onlySessionIds) {
+    await window.cyberslots.cronRunNow(id, onlySessionIds);
     // Refresh sessions shortly after — the run creates a new visible session.
     setTimeout(() => {
       void window.cyberslots.sessionList().then((sessions) => set({ sessions }));
     }, 1200);
+  },
+
+  async loadCronRuns() {
+    if (typeof window.cyberslots.cronRunsList !== 'function') return;
+    set({ cronRuns: await window.cyberslots.cronRunsList() });
+  },
+
+  async cancelCronRun(runId) {
+    await window.cyberslots.cronCancelRun(runId);
+    // 终态由 onCronRunsChanged 全量推送回填；这里补拉一次兜底（事件缺失时
+    // 行内进度也能在下一拍收敛）。
+    void get().loadCronRuns().catch(() => undefined);
   },
 
   /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
@@ -3448,6 +3487,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
     if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
     set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
+  },
+
+  /** 侧栏组头「批量任务」进入：预填多目标绑定会话（不做 busy/归档过滤 ——
+   *  busy 会话主进程会排队；调用方已按作用域收集未归档会话）。 */
+  openCronBatch(sessionIds) {
+    if (!sessionIds.length) return;
+    set({
+      cronPrefill: { sessionIds },
+      cronAttachSessionId: null,
+      cronListSessionId: null,
+      cronEditTask: null,
+      cronOpen: true,
+    });
   },
 
   /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */

@@ -139,6 +139,9 @@ export function SessionCard({
     const suffix = bits.join(' · ');
     return suffix ? `${base} · ${suffix}` : base;
   })();
+  // 待合流色调：冲突（merging）琥珀 / 有待合流提交或未提交改动金色 / 干净中性灰。
+  // 有色调时图标外加圆形底衬（见 index.css .wt-branch-badge），否则只换颜色太弱。
+  const wtTone: 'conflict' | 'pending' | null = wtConflict ? 'conflict' : wtHasWork ? 'pending' : null;
   const extraRoots = session.workspaceRoots
     ? session.workspaceRoots.filter((r) => r !== session.cwd).length
     : 0;
@@ -578,10 +581,8 @@ export function SessionCard({
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-1.5">
-                    {/* 引擎启动中只显示静态金点，不套用对话进行中的轨道环/流光。 */}
-                    {engineStarting && !raceAwaiting && !session.interrupted && (
-                      <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-accent" />
-                    )}
+                    {/* 引擎启动态（starting）不在手机列表出指示图标：移动端没人关注引擎握手
+                        进度（用户决策）。归档拦截仍由 archiveBlocked / archiveStartingToast 承担。 */}
                     <StatusBadge status={raceAwaiting ? 'awaiting' : session.status} interrupted={!!session.interrupted} />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
@@ -640,16 +641,23 @@ export function SessionCard({
                     )}
                     {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
                     {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
-                    {/* 隔离 worktree 徽标（列表卡只读图标）：默认高亮待合流状态 ——
-                        冲突琥珀 / 待合流提交或未提交改动金色 / 干净中性灰；状态进
-                        aria-label；合流入口在会话页（顶栏徽标 / 输入框上方行条）。 */}
+                    {/* 隔离 worktree 徽标（列表卡只读图标）：有待合流时不止换色 —— 冲突
+                        琥珀 / 待合流提交或未提交改动金色，均加圆形底衬 + 内描边让 11px
+                        小图标一眼可辨；干净态无底衬保持中性灰。状态进 aria-label；合流
+                        入口在会话页（顶栏徽标 / 输入框上方行条）。 */}
                     {session.worktreeBranch && (
-                      <GitBranch
-                        size={11}
-                        className={`shrink-0 self-center ${wtConflict ? 'text-warn' : wtHasWork ? 'text-accent' : 'text-ink-faint'}`}
-                        aria-label={wtAria}
-                        role="img"
-                      />
+                      <span
+                        className={`flex shrink-0 items-center justify-center self-center ${
+                          wtTone ? `wt-branch-badge h-[15px] w-[15px] ${wtTone === 'conflict' ? 'wt-branch-badge--conflict' : 'wt-branch-badge--pending'}` : ''
+                        }`}
+                      >
+                        <GitBranch
+                          size={11}
+                          className={`shrink-0 ${wtTone ? '' : 'text-ink-faint'}`}
+                          aria-label={wtAria}
+                          role="img"
+                        />
+                      </span>
                     )}
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
                   </span>

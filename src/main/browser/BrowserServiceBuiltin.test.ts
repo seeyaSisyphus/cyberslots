@@ -24,6 +24,7 @@ vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
 
 const ensureAgentTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetId: string } | null>>();
 const agentViewReady = vi.fn<(sessionId: string) => boolean>();
+const onAgentViewReady = vi.fn<(sessionId: string, cb: () => void) => () => void>();
 const requestAgentPanel = vi.fn<(sessionId: string) => void>();
 const agentListTabs = vi.fn<(sessionId: string) => Array<{ targetId: string; tabId: string; sessionId: string; webContentsId: number; url: string; title: string; owner: 'user' | 'agent'; active: boolean }>>();
 const agentNewTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetId: string; tabId: string } | null>>();
@@ -40,6 +41,7 @@ vi.mock('./hostFactory', () => ({
     stop: hostStop,
     ensureAgentTab,
     agentViewReady,
+    onAgentViewReady,
     requestAgentPanel,
     agentListTabs,
     agentNewTab,
@@ -54,6 +56,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { BrowserService } from './BrowserService';
+import { log } from '../log/logger';
 
 type Send = ReturnType<typeof vi.fn>;
 
@@ -188,6 +191,9 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     agentViewReady.mockReset();
     // 默认视图就绪（面板已展开）：视图等待语义由下方独立用例覆盖。
     agentViewReady.mockReturnValue(true);
+    onAgentViewReady.mockReset();
+    // 默认订阅即返退订（事件永不到达）：事件驱动唤醒语义由下方独立用例覆盖。
+    onAgentViewReady.mockReturnValue(() => undefined);
     requestAgentPanel.mockReset();
       agentListTabs.mockReset();
       agentListTabs.mockReturnValue([]);
@@ -222,6 +228,89 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     expect(ensureAgentTab).toHaveBeenCalledWith('s1', 'D:/root/s1');
     const page = pages.find((p) => p.targetId === 'builtin-wc-s1')!;
     expect(page.gotoCalls).toEqual(['https://a.example/']);
+  });
+
+  it('视图等待改事件驱动：bounds 零→非零事件到达即刻唤醒（不烧满超时）', async () => {
+    const { svc, pages } = harness();
+    agentViewReady.mockReturnValue(false);
+    const cbs: Array<() => void> = [];
+    onAgentViewReady.mockImplementation((_sid: string, cb: () => void) => {
+      cbs.push(cb);
+      return () => undefined;
+    });
+    ensureAgentTab.mockImplementation(async (sessionId: string) => {
+      const p = new FakePage(`builtin-wc-${sessionId}`, 'about:blank');
+      pages.push(p);
+      return { targetId: p.targetId };
+    });
+
+    const pending = svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    await vi.waitFor(() => expect(onAgentViewReady).toHaveBeenCalledTimes(1));
+    // 视图变可见（用户展开面板）→ 事件到达 → 立即唤醒继续接入
+    agentViewReady.mockReturnValue(true);
+    cbs[0]!();
+    const res = await pending;
+
+    expect(res.isError).toBeUndefined();
+    expect(requestAgentPanel).toHaveBeenCalledTimes(1);
+    expect(ensureAgentTab).toHaveBeenCalledWith('s1', 'D:/root/s1');
+    expect(pages.find((p) => p.targetId === 'builtin-wc-s1')!.gotoCalls).toEqual(['https://a.example/']);
+  });
+
+  it('视图等待超时 → 熔断：窗口内后续调用快速失败（不再订阅等待/不再烧超时）', async () => {
+    const { svc } = harness();
+    (svc as unknown as { appAttachWaitMs: number }).appAttachWaitMs = 50;
+    agentViewReady.mockReturnValue(false);
+    const cbs: Array<() => void> = [];
+    onAgentViewReady.mockImplementation((_sid: string, cb: () => void) => {
+      cbs.push(cb);
+      return () => undefined;
+    });
+
+    const first = await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    expect(first.isError).toBe(true);
+    expect(textOf(first)).toContain('视图不可见');
+    // 完整等待一次：等待订阅 + 熔断解除监听
+    expect(onAgentViewReady).toHaveBeenCalledTimes(2);
+    expect(requestAgentPanel).toHaveBeenCalledTimes(1);
+    expect(ensureAgentTab).not.toHaveBeenCalled();
+    expect(vi.mocked(log.info)).toHaveBeenCalledWith('browser', 'agent view wait circuit tripped', { sessionId: 's1' });
+
+    const second = await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    expect(second.isError).toBe(true);
+    expect(textOf(second)).toContain('视图不可见');
+    // 熔断窗口内：不再进入等待（无新订阅），仍补一次面板请求保自愈
+    expect(onAgentViewReady).toHaveBeenCalledTimes(2);
+    expect(requestAgentPanel).toHaveBeenCalledTimes(2);
+    expect(ensureAgentTab).not.toHaveBeenCalled();
+  });
+
+  it('熔断后视图变可见事件到达 → 立即解除（再次不可见时重新走完整等待而非快速失败）', async () => {
+    const { svc } = harness();
+    (svc as unknown as { appAttachWaitMs: number }).appAttachWaitMs = 50;
+    agentViewReady.mockReturnValue(false);
+    const cbs: Array<() => void> = [];
+    onAgentViewReady.mockImplementation((_sid: string, cb: () => void) => {
+      cbs.push(cb);
+      return () => undefined;
+    });
+
+    const first = await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    expect(first.isError).toBe(true);
+    expect(onAgentViewReady).toHaveBeenCalledTimes(2);
+
+    // 视图变可见事件到达（第二次订阅 = 熔断解除监听）→ 熔断解除
+    agentViewReady.mockReturnValue(true);
+    cbs[1]!();
+    expect(vi.mocked(log.info)).toHaveBeenCalledWith('browser', 'agent view wait circuit released (view visible)', { sessionId: 's1' });
+
+    // 用户又遮住面板：视图再次不可见 —— 熔断已解除，必须重新走完整等待（产生新订阅）
+    agentViewReady.mockReturnValue(false);
+    const second = await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    expect(second.isError).toBe(true);
+    expect(textOf(second)).toContain('视图不可见');
+    expect(onAgentViewReady).toHaveBeenCalledTimes(4); // 再进完整等待：等待订阅 + 新熔断解除监听
+    expect(requestAgentPanel).toHaveBeenCalledTimes(2);
   });
 
   it('navigate：无 view 经 ensureAgentTab 建组（带会话 root），工具落在该 tab 对应页面上', async () => {

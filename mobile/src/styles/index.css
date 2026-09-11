@@ -780,6 +780,25 @@ body {
   box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--err) 30%, transparent), 0 2px 10px rgba(0, 0, 0, 0.2) !important;
 }
 
+/* ===== 待合流分支徽标（会话卡 / worktree）=====
+   有待合流代码（ahead>0 / dirty）或冲突（merging）时，在 15px 槽位给分支图标加
+   圆形底衬 + 内描边 —— 小图标只换颜色在列表里太弱，底衬让状态一眼可辨；
+   干净态不加底衬（中性灰不打扰）。移动端 --warn 深浅两模式均已定义，无需兜底。 */
+.wt-branch-badge {
+  border-radius: 9999px;
+  transition: background-color 160ms ease;
+}
+.wt-branch-badge--pending {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent);
+}
+.wt-branch-badge--conflict {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 30%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent);
+}
+
 /* ===== EffortPicker 思考深度滑轨（拷贝桌面 index.css，样式逐像素对齐）===== */
 
 /* 弹层与透明遮罩：160ms 缩放淡入；移动端只用进场动画（关闭立即卸载） */
