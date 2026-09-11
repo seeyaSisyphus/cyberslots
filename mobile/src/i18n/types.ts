@@ -580,6 +580,7 @@ export interface MobileTranslations {
   sessUsageCached: string;
   sessUsageOutput: string;
   sessUsageBreakdown: string;
+  sessUsageRace: string;
   sessUsageLedgerIncluded: string;
   // Slash Menu
   slashKindCommand: string;

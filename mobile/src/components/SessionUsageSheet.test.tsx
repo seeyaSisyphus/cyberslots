@@ -26,6 +26,7 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
         { model: 'deepseek-chat', costUsd: 0.007, input: 4000, output: 800, cached: 0 },
       ],
       ledger: { calls: 1, input: 1000, output: 200, cached: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
     };
 
     vi.spyOn(client, 'call').mockResolvedValue(mockUsageCost);

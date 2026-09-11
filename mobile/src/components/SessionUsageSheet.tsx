@@ -190,11 +190,15 @@ export function SessionUsageSheet({
 
   const summary = useMemo(() => summarizeMessages(messages), [messages]);
 
-  // 并入主进程返回的台账兜底（如果有中断/回退回合）
-  const totalCalls = summary.calls + (cost?.ledger?.calls ?? 0);
-  const totalInput = summary.input + (cost?.ledger?.input ?? 0);
-  const totalOutput = summary.output + (cost?.ledger?.output ?? 0);
-  const totalCached = summary.cached + (cost?.ledger?.cached ?? 0);
+  // 并入主进程返回的台账兜底（如果有中断/回退回合）与赛马归并（本对话作为
+  // 宿主的全部角色会话消耗，与桌面顶栏 chip 同口径）
+  const raceAgg = cost?.race;
+  const hasRace = raceAgg != null && raceAgg.sessions > 0;
+  const showRaceCost = hasRace && ((raceAgg?.costUsd ?? 0) > 0 || raceAgg?.costPartial === true);
+  const totalCalls = summary.calls + (cost?.ledger?.calls ?? 0) + (raceAgg?.calls ?? 0);
+  const totalInput = summary.input + (cost?.ledger?.input ?? 0) + (raceAgg?.input ?? 0);
+  const totalOutput = summary.output + (cost?.ledger?.output ?? 0) + (raceAgg?.output ?? 0);
+  const totalCached = summary.cached + (cost?.ledger?.cached ?? 0) + (raceAgg?.cached ?? 0);
   const totalFreshInput = Math.max(0, totalInput - totalCached);
   const totalTokens = totalInput + totalOutput;
   const cachePct = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
@@ -293,6 +297,20 @@ export function SessionUsageSheet({
                 </p>
               </div>
             </div>
+
+            {/* 赛马归并拆分行（费用含本场全部角色会话消耗时拆出） */}
+            {showRaceCost && (
+              <div
+                className="flex items-center justify-between rounded-xl px-3 py-2 text-[11px] text-ink-faint"
+                style={{ background: 'var(--bg-input)', border: '1px solid var(--line)' }}
+              >
+                <span>{t('sessUsageRace')}</span>
+                <span className="font-mono tabular-nums text-ink">
+                  {raceAgg?.costPartial ? '≥ ' : ''}
+                  {fmtCost(raceAgg?.costUsd ?? 0, currency, cnyRate)}
+                </span>
+              </div>
+            )}
 
             {/* 2. 2×2 核心指标宫格 */}
             <div className="grid grid-cols-2 gap-2.5">

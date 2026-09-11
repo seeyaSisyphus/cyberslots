@@ -580,6 +580,7 @@ export const zh: MobileTranslations = {
   sessUsageCached: '缓存占比',
   sessUsageOutput: '模型下行',
   sessUsageBreakdown: 'Token 构成明细',
+  sessUsageRace: '其中赛马',
   sessUsageLedgerIncluded: '已包含中断/台账兜底消耗',
   // Slash Menu
   slashKindCommand: '命令',

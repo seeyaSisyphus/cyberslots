@@ -999,7 +999,8 @@ export interface UsageStatsResult {
  *  主进程按该会话消息文件里的全部 turn_end 行计算 —— fork / 切引擎会把
  *  完整历史复制进新会话消息文件，因此历史费用随消息历史自然保留。
  *  台账兜底回合（中断/在途检查点、已回退回合）无 turn_end 行，消息文件
- *  口径看不到，但费用已并入 costUsd —— 它们同样是本对话内真实发生的消耗。 */
+ *  口径看不到，但费用已并入 costUsd —— 它们同样是本对话内真实发生的消耗。
+ *  赛马角色会话的消耗按宿主对话展示层归并（race 字段），全局统计不受影响。 */
 export interface SessionUsageCost {
   /** 累计估算费用（USD；CNY 原价条目已按 settings.cnyRate 折算）。 */
   costUsd: number;
@@ -1010,6 +1011,10 @@ export interface SessionUsageCost {
   /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
    *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。 */
   ledger: { calls: number; input: number; output: number; cached: number };
+  /** 赛马归并：本对话作为宿主发起的全部赛马的角色会话消耗合计（展示层归并，
+   *  全局用量统计按会话各自聚合、不受影响）。其 costUsd 已并入上方总额与
+   *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
 }
 
 /** 单个模型在该会话中的累计费用。 */
