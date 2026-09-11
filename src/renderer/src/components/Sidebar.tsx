@@ -969,6 +969,22 @@ function WorkspaceGroup({
               onClick: () => void archiveAll.run(),
             },
             {
+              // 批量任务：与归档全部同作用域收集，但不做 archiveBlocked 过滤 ——
+              // busy 会话主进程会排队。预填进定时任务新建表单的多目标绑定。
+              icon: <CalendarClock size={13} />,
+              label: t('cronBatchTasks'),
+              disabled: !hasSessions,
+              onClick: () =>
+                useChatStore
+                  .getState()
+                  .openCronBatch(
+                    useChatStore
+                      .getState()
+                      .sessions.filter((x) => x.workspaceId === workspace.id && !x.archived)
+                      .map((x) => x.id),
+                  ),
+            },
+            {
               icon: <Trash2 size={13} />,
               label: t('removeWorkspace'),
               danger: true,
@@ -1134,6 +1150,24 @@ function ProjectGroup({
               disabled: archiveAll.busy || !hasLiveSessions,
               title: archiveAll.busy ? t('archiveAllBusy') : undefined,
               onClick: () => void archiveAll.run(),
+            },
+            {
+              // 批量任务：与归档全部同 collect（inProject + 非孤儿工作区过滤），
+              // 不做 archiveBlocked 过滤 —— busy 会话主进程会排队。
+              icon: <CalendarClock size={13} />,
+              label: t('cronBatchTasks'),
+              disabled: !hasLiveSessions,
+              onClick: () => {
+                const { sessions, settings } = useChatStore.getState();
+                const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
+                useChatStore
+                  .getState()
+                  .openCronBatch(
+                    sessions
+                      .filter((x) => !x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)))
+                      .map((x) => x.id),
+                  );
+              },
             },
             {
               icon: <Trash2 size={13} />,
