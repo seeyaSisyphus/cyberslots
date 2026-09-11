@@ -70,6 +70,7 @@ import {
   canonicalWorkspaceRoot,
   findWorkspacesByFingerprint,
   isSameWorkspacePath,
+  normalizeWorkspacePath,
   workspaceDisplayName,
   workspacePathKey,
 } from '../workspace/workspacePaths';
@@ -845,7 +846,9 @@ export class SessionManager {
     // per-engine native 硬放行 (claude --add-dir / codex writable_roots /
     // omp --add-dir / opencode 会话级权限预放行；kimi acp 无任何原生
     // 通道 — 已验证 CLI/ACP 均不收多根参数，仅剩提示注入).
-    const cwd = workspace?.folders[0] ?? req.cwd ?? '';
+    // 路径表示归一（正反斜杠 / 尾斜杠）：cwd 是项目分组键（project.list、
+    // 桌面侧栏、手机端会话列表）的字符串来源，表示差异会拆出两个同名分组。
+    const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
     // workspaceTrust 卡口：引擎进程/会话创建前。未信任抛 UntrustedWorkspaceError，
     // 渲染层识别前缀弹确认框（chat/scratch 目录与 antigravity 由 trustService 豁免）。
     if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
@@ -1720,6 +1723,11 @@ export class SessionManager {
     return tracked;
   }
 
+  /** 冷启动最小间隔（ms）：重连/批量唤醒时摊开 spawn+握手，避免瞬时资源风暴。 */
+  private static readonly SPAWN_MIN_GAP_MS = 800;
+  /** 上一次真正开始 spawn 的时刻（节流用）。 */
+  private lastSpawnAt = 0;
+
   private async startRuntime(s: LiveSession): Promise<void> {
     this.noteAdapterUse(s);
     // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
@@ -1735,6 +1743,10 @@ export class SessionManager {
     if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
       await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
     }
+    // 冷启动节流：重连/批量唤醒时摊开 spawn，避免瞬时资源打满把主进程拖到未响应。
+    const gapMs = this.lastSpawnAt + SessionManager.SPAWN_MIN_GAP_MS - Date.now();
+    if (gapMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, gapMs));
+    this.lastSpawnAt = Date.now();
     this.activeSpawns += 1;
     try {
       await this.startRuntimeInner(s);

@@ -8,7 +8,7 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
-import { basename, isAbsolute, resolve, sep } from 'node:path';
+import { basename, isAbsolute, normalize, resolve, sep } from 'node:path';
 
 import type { WorkspaceInfo } from '@shared/types';
 
@@ -99,4 +99,18 @@ export function findWorkspacesByFingerprint(workspaces: WorkspaceInfo[], roots: 
     }
   }
   return out;
+}
+
+/** 落盘 / 比较前的路径「表示」归一：正反斜杠统一到平台分隔符、压缩重复分隔符、
+ *  去尾分隔符（盘根与 POSIX 根保留原样）。不做 realpath 与大小写修正 ——
+ *  符号链接 / 真实大小写身份仍由 canonicalWorkspaceRoot 负责。
+ *  动机：cwd 是项目分组键（project.list、桌面侧栏、手机端会话列表）的字符串
+ *  来源，同一目录的 D:\a\b 与 D:/a/b 两种写法会拆成两个同名分组。 */
+export function normalizeWorkspacePath(raw: string): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  const normalized = normalize(trimmed);
+  let out = normalized;
+  while (out.length > 1 && (out.endsWith('/') || out.endsWith('\\'))) out = out.slice(0, -1);
+  return !out || out.endsWith(':') ? normalized : out;
 }
