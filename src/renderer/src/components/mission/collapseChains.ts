@@ -5,9 +5,9 @@ import type { SessionMeta } from '@shared/types';
  * 同一条对话沿 parentId 链折叠，只显示链上最新叶子。
  *
  * 总控台是平铺看板，若不折叠，父子会以同标题出两张卡。
- * （历史背景：旧版 bumpSessionChain 会物理冒泡祖先链 updatedAt 导致父卡
- * 时间失真；现已改为排序期 computeFamilyTimestamps 家族推导，父级自身
- * updatedAt 保持真实，本折叠保留纯为去重展示。）
+ * （历史背景：旧实现会物理冒泡祖先链 updatedAt 致父卡时间失真；现改为排序期
+ * computeFamilyTimestamps 家族推导，父级自身 updatedAt 保持真实 —— 本折叠
+ * 保留纯为去重展示。）
  *
  * 普通 fork（`␂` 前缀、`chained` 未设）不算接管，父卡保留。
  */
