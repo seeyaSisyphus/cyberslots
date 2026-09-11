@@ -11,10 +11,9 @@
  *    赛马角色会话、已归档会话、被筛选器/折叠隐藏者），否则不可见子孙的活动顶不起父行；
  *    展示子集只负责呈现与筛选。缺省参数/单测场景可回落展示集自身。
  * 4. 严格防环（环形引用跳出）。
- *
- * 注意：移动端 PWA 是自包含构建（无 @shared 别名/构建期共享通道），
- * `mobile/src/components/sessionTree.tsx` 有一份同语义副本；改动本文件时
- * 必须同步那一份（含其 `sessionTree.test.ts`）。 */
+ * 消费方：桌面主进程/渲染层经 `@shared/*` 别名直接引用；移动端 PWA 经
+ * `mobile/vite.config.ts` 的 `@shared` 别名 + tsconfig paths 复用同一份实现
+ * （构建期打包进产物，运行时无跨端依赖）—— 严禁再复制副本。 */
 
 export interface SessionFamilyNode {
   id: string;

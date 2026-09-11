@@ -29,7 +29,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
-import { computeFamilyTimestamps } from './sessionTree';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 
 const DEBOUNCE_MS = 160;
 
