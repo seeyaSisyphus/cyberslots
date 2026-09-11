@@ -930,6 +930,14 @@ export interface RemoteCronTask {
   attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
+  /** 多绑对话（批量任务）；与 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
