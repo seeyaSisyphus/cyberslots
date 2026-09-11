@@ -18,6 +18,7 @@ import { useT, type MsgKey } from '../../i18n';
 import { nextRunAtAny } from '../mission/cronNext';
 import { TimePanel } from './TimePicker';
 import { Tip } from '../Tip';
+import { SlideTabs } from '../SlideTabs';
 import {
   cronsFromState,
   describeState,
@@ -147,23 +148,19 @@ export function CronBuilder({
         <RawEditor crons={crons} onChange={onChange} onBack={backToVisual} />
       ) : (
         <>
-          {/* 预设 chips */}
-          <div className="flex flex-wrap items-center gap-1">
-            {PRESET_KEYS.map(({ id, key }) => (
-              <button
-                key={id}
-                onClick={() => patch({ preset: id })}
-                className={`rounded-lg px-2.5 py-1 text-[12px] transition ${
-                  state.preset === id ? 'bg-accent-soft font-medium text-accent' : 'bg-bg-hover text-ink-soft hover:text-ink'
-                }`}
-              >
-                {t(key)}
-              </button>
-            ))}
+          {/* 预设（滑动胶囊，单行横向滚动不换行——换行会让胶囊测量跨行失真） */}
+          <div className="flex items-center gap-1">
+            <SlideTabs
+              scrollable
+              className="min-w-0 flex-1"
+              value={state.preset === 'custom' ? '' : state.preset}
+              options={PRESET_KEYS.map(({ id, key }) => ({ id, label: t(key) }))}
+              onChange={(id) => patch({ preset: id as ScheduleBuilderState['preset'] })}
+            />
             <Tip content={t('cronAdvancedToggle')}>
               <button
                 onClick={() => setRawTab(true)}
-                className="ml-auto flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                className="ml-auto flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <code className="font-mono">{t('cronAdvancedToggle')}</code>
                 <ChevronDown size={11} className="-rotate-90 self-center" />
