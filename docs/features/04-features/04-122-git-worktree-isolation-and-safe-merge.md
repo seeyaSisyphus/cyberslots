@@ -79,8 +79,9 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 ## 3. 界面交互与双端功能闭环
 
 ### 桌面端体验
-1. **新建会话页（`NewSessionView` / `WorkspaceDialog`）**：
-   - 选定项目或工作区后，展示 Worktree 隔离开关（`WorktreeToggle`），支持清晰的状态描述与工具提示；
+1. **新建会话页（`NewSessionView` / `WorkspaceDialog`，2026-09-11 演进，详见 §4.150）**：
+   - **常驻置顶与偏好记忆**：Worktree 隔离开关（`WorktreeToggle`）直接常驻于引擎选择器正下方居中展示，偏好实时存入 `localStorage`（`cyberslots:new-session-worktree`）；
+   - **一步直达开启会话**：点击 PROJECTS 历史项目、WORKSPACES 历史工作区或选定文件夹直接发起创建进入会话，移除多余确认条与开始按钮；选非 Git 目录弹轻量对话框（`DialogFrame`）支持一键以普通模式创建；
    - 点击分支切换图标可展开分支选择器（`WorktreeBranchPicker`），自由选择「创建新分支 `cs/...`」或「附着现有 `cs/*` 分支」；
 2. **会话顶栏与合流面板（`ChatView` / `WorktreeMergePanel`）**：
    - 顶部工具栏展示 Worktree 分支胶囊（`GitFork` 图标 + 分支名 + 变更状态）；
@@ -92,9 +93,9 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - `WorktreeMigrateDialog`：普通会话一键安全迁移至隔离工作区。
 
 ### 移动端体验
-1. **首页创建条（`mobile/src/pages/HomePage.tsx`）**：
-   - 选定项目目标后，即时发起 `worktree.inspect` 预查并浮现「隔离工作区 (Worktree)」卡片开关；
-   - 开启后创建会话自动携带 `worktree: true`，服务端自动分配分支与独立检出；
+1. **首页新建抽屉同构（`mobile/src/pages/HomePage.tsx`，2026-09-11 演进，详见 §4.150）**：
+   - 引擎选择器正下方常驻隔离开关（偏好存 `cyberslots:mobile-worktree`），点击项目/工作区/选定目录一步直达秒开会话；非 Git 目录弹出毛玻璃 `ConfirmDialog` 确认框；
+   - **目标级创建状态分流（`creatingTarget`）**：彻底解除点项目误触发 Chat 卡 BrandSpinner loading 动效的缺陷，被点击项目/工作区就地微光高亮并展示 Spinner，底部动态提示目标工程名；
 2. **移动端会话页与合流抽屉（`mobile/src/pages/SessionPage.tsx` / `mobile/src/components/WorktreeMergeSheet.tsx`）**：
    - **顶栏分支徽标升级**：顶部工具栏动态呈现 Worktree 分支胶囊（`worktreeBranch`），点击直接唤出贴底通透的 `WorktreeMergeSheet` 合流抽屉，告别仅 Toast 的只读限制；
    - **输入框上方合流行条与忙碌解耦（`WorktreeMergeBar` / `SessionPage`）**：输入框上方 rails 区（与队列/赛马/目标横条同槽位）在隔离区有待合流提交或处于冲突态时浮现，展示提交数、冲突告警与标准定宽插槽内的「合并」及 ChevronRight 图标；**会话忙碌时仅将左侧图标切换为 BrandSpinner 动效，文案恒定保持真实合流状态**（彻底废除误导性的「AI 正在处理…」顶替文案，消除用户误判 AI 正在自动合流的痛点）；
@@ -106,6 +107,7 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
      - **阻断状态（blocked）**：主仓库存在未提交修改（baseDirtyFiles）时明确引导「请在电脑端主仓库提交或 stash 临时改动」；
    - **主进程提示词装配零漂移与只提交不修改红线（`worktree.mergeDispatch` / `worktreeMergePrompt.ts`）**：AI 提交与解冲突的提示词统一在主进程读取桌面设置中的模板（`settings.worktreePrompts`）与全局语言偏好，在服务端拼接后复用 `sessionSend` 原路投递；**在 dirty 提交提示词中注入严格红线约束**：禁止新建、编辑、删除任何代码文件、配置或注释，禁止执行格式化或 lint --fix 等改写命令，审查发现问题仅在回复说明、绝不顺手修改，防污染任务分支；
    - **合流成功即时感知**：合流成功后服务端显式补推 `session.updated`，移动端触发 `invalidateMessages` 重拉，消息流中即刻呈现 ✅ 系统合流总结公告，会话就地变回源目录普通会话。
+   - **徽标色调快照驱动与投影 SSOT 收口（`remoteService.ts` / `SessionPage.tsx`）**：顶栏徽标三色（冲突琥珀 / 待合流或未提交金色 / 干净中性灰）的唯一数据源收敛为移动端共享 `pendingMerge` 快照（同桌面 Sidebar `worktreePending` 口径）——首页聚合拉取与本页 precheck 回写双通道保鲜，进入会话**首帧即正确着色**（无 precheck 往返灰窗）；快照缺失（未曾拉取/旧桌面）降级中性灰不误导。同时删除 `remoteService.ts` 内过期的本地 `toSummary()` 拷贝，`session.updated` 事件推送统一改用 `settingsProjection.toSessionSummary` 单一权威投影，根治引擎唤醒事件推送缺 `worktreeBranch` 字段导致「徽标消失→列表响应回来又重现」的闪烁；precheck 返回 null（非隔离会话）不回写快照。
 ---
 
 ## 4. 关键改动文件
@@ -142,7 +144,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 运行 `npx vitest run src/main/worktree/`，全量 30 项测试通过（12/12 WorktreeService，18/18 WorktreeMerge）；
    - 验证覆盖纯 FF 合流、CAS 原子引用保护、`merge-tree` 冲突预演、conflict 状态恢复、abort 回退、中途迁移二进制补丁携带以及 fork 实时 tip 派生等全部边界。
 2. **移动端与交互单测**：
-   - 运行 `npx vitest run mobile/src/pages/HomePage.worktree.test.tsx mobile/src/pages/SessionPage.worktreeBadge.test.tsx src/renderer/src/components/WorktreeMergePanel.test.tsx mobile/src/components/WorktreeMergeSheet.test.tsx src/main/remote/remoteService.worktreeMerge.test.ts`，全量单测全部绿标通过（新增 18 项合流相关测试）。
+   - 运行 `npx vitest run mobile/src/pages/HomePage.worktree.test.tsx mobile/src/pages/SessionPage.worktreeBadge.test.tsx src/renderer/src/components/WorktreeMergePanel.test.tsx mobile/src/components/WorktreeMergeSheet.test.tsx src/main/remote/remoteService.worktreeMerge.test.ts`，全量单测全部绿标通过（新增 18 项合流相关测试）；
+   - 徽标快照收口后续验证：`SessionPage.worktreeBadge.test.tsx` 7/7 PASS（新增「pendingMerge 快照有待合流：precheck 未回前徽标首帧即金色（无灰窗）」与「precheck 回写快照：快照金色但 precheck 干净 → 徽标回落中性灰且快照被纠正」2 项用例）；`SessionPage` 全部 16 文件 42 例、`remoteService.worktreeMerge` 12 例与 `settingsProjection` 6 例全部通过，`npm run typecheck` 双配置零错误。
 3. **远程 RPC 与跨端编排**：
    - `remoteService.worktreeMerge.test.ts` 10/10 PASS，验证了跨端忙闸保护、主进程统一提示词组装与 finalize 后 `session.updated` 即时广播机制。
 4. **架构规范守卫**：

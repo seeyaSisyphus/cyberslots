@@ -2615,16 +2615,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
-  // 「定时任务去向」rail（fork / 切引擎产物的未表态任务去向）：排在最前，同处一栏。
+  // worktree 的 rail 永远在最顶上，其次定时任务去向等等。
   const cronRail = useCronRailView(sessionId);
   const railsActive =
+    !!mergeBar ||
     !!cronRail ||
     queued.length > 0 ||
     leavingIds.size > 0 ||
     showPlanPill ||
     hasRace ||
     showGoalPill ||
-    !!mergeBar ||
     showLivePill ||
     showChangesPill;
   const railsVis = useEnterLeave(railsActive, 200);
@@ -3766,20 +3766,57 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
+            {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
+                永远在最顶上；下方还有行条时补分隔线（桌面 TopRails 同款）。
+                图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
+            {mergeBar && (
+              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill) ? '1px solid var(--line)' : undefined }}>
+                <button
+                  onClick={() => {
+                    haptics.impact('light');
+                    setMergeOpen(true);
+                  }}
+                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px]"
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                    {turnBusy ? (
+                      <BrandSpinner size={11} color="var(--accent)" />
+                    ) : (
+                      <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
+                    )}
+                  </span>
+                  {/* 文案恒为合流状态：turnBusy 只换图标——任何编程回合都会 busy，
+                      与合流动作无关，曾用「AI 正在处理…」顶替合流文案实测误导 */}
+                  <span
+                    className="min-w-0 flex-1 truncate font-medium"
+                    style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
+                  >
+                    {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
+                  </span>
+                  <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
+                    <span className="shrink-0">{t('worktreeMergeOpen')}</span>
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <ChevronRight size={12} className="shrink-0" />
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
             {/* 定时任务去向行条（桌面 CronRail 同构）：fork / 切引擎产物的一次性把关，
                 整行点按呼起底部抽屉（三个去向动作由主进程原子处理）。 */}
             {cronRail && (
               <CronRail
                 sessionId={sessionId}
-                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill || showLivePill || showChangesPill}
+                separator={queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill}
               />
             )}
             {queueVis.mounted && (
               <div
                 className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
-                  borderTop: cronRail ? '1px solid var(--line)' : undefined,
-                  borderBottom: showPlanPill || hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
+                  borderTop: (mergeBar || cronRail) ? '1px solid var(--line)' : undefined,
+                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -3887,55 +3924,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 messages={messages}
                 running={sessionRunning}
-                separatorBottom={!!mergeBar || hasRace || showGoalPill || showLivePill || showChangesPill}
+                separatorBottom={hasRace || showGoalPill || showLivePill || showChangesPill}
               />
-            )}
-            {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
-                整行点按开合流抽屉；下方还有行条时补分隔线（队列段同手法）。
-                图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
-            {mergeBar && (
-              <div style={{ borderBottom: hasRace || showGoalPill || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined }}>
-                <button
-                  onClick={() => {
-                    haptics.impact('light');
-                    setMergeOpen(true);
-                  }}
-                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px]"
-                  style={{ color: 'var(--ink-faint)' }}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    {turnBusy ? (
-                      <BrandSpinner size={11} color="var(--accent)" />
-                    ) : (
-                      <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
-                    )}
-                  </span>
-                  {/* 文案恒为合流状态：turnBusy 只换图标——任何编程回合都会 busy，
-                      与合流动作无关，曾用「AI 正在处理…」顶替合流文案实测误导 */}
-                  <span
-                    className="min-w-0 flex-1 truncate font-medium"
-                    style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
-                  >
-                    {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
-                  </span>
-                  <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
-                    <span className="shrink-0">{t('worktreeMergeOpen')}</span>
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <ChevronRight size={12} className="shrink-0" />
-                    </span>
-                  </span>
-                </button>
-              </div>
             )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} />}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
-            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && !showPlanPill && !mergeBar && hasRace} />}
+            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && hasRace} />}
             {/* 画面观测行条：acting 浮现、结束后驻留 30s 定格态，整行点按开观测层。 */}
             {showLivePill && (
               <LiveScreenPill
                 sessionId={sessionId}
-                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill}
                 onOpen={() => setShowLive(true)}
               />
             )}
@@ -3944,7 +3944,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <ChangesStatusPill
                 sessionId={sessionId}
                 entries={changes}
-                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill || showLivePill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
                 onOpen={() => void openChangesSheet()}
               />
             )}

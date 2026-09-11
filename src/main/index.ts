@@ -557,6 +557,11 @@ function startApp(): void {
     cron.onChanged(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronChanged, cron!.list());
     });
+    // 多目标批量任务的运行台账变更 → 全量推送（封顶 50 条，与 cronChanged 同
+    // 模式直推），定时任务面板的运行记录视图整体替换。
+    cron.onRunsChanged(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronRunsChanged, cron!.listRuns());
+    });
     registerRemoteIpc(remote, settings);
     cron.start();
     registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);

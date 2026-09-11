@@ -75,6 +75,12 @@ async function git(cwd: string, args: string[], timeoutMs = 15000): Promise<stri
   return stdout.trim();
 }
 
+/** git 原样输出：diff patch 不能用 trim，末尾空上下文行是 hunk 的一部分。 */
+async function gitExact(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024 });
+  return stdout;
+}
+
 /** 只读 git：GIT_OPTIONAL_LOCKS=0 —— 不与 AI 自己并发的 commit 抢
  *  .git/index.lock（status/diff 默认会刷新 index 可选锁）。 */
 async function gitRead(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
@@ -878,7 +884,8 @@ class WorktreeService {
   /** 单检出携带：tracked diff 补丁 + untracked 复制（有界）。apply 失败抛 MIGRATE_FAILED。 */
   private async carryOne(co: string, destPath: string, label: string, warnings: string[]): Promise<void> {
     const hasHead = await gitOk(co, ['rev-parse', '--verify', 'HEAD']);
-    const diff = await git(co, hasHead ? ['diff', '--binary', '--full-index', 'HEAD'] : ['diff', '--binary', '--full-index', '--cached'], 120000);
+    // diff 必须保留原样末尾：空上下文行是一个空格，trim 会触发 git apply: corrupt patch。
+    const diff = await gitExact(co, hasHead ? ['diff', '--binary', '--full-index', 'HEAD'] : ['diff', '--binary', '--full-index', '--cached'], 120000);
     if (diff) {
       const tmp = join(tmpdir(), `cs-migrate-${randomBytes(4).toString('hex')}.patch`);
       await writeFile(tmp, diff, 'utf8');

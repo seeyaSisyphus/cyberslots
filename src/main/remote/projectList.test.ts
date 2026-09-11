@@ -65,7 +65,7 @@ function makeService(
       isUndoing: () => false,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
-    cron: { onChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+    cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
   };
   return new RemoteService(deps, () => undefined);
 }

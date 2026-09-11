@@ -311,7 +311,7 @@ export default function RaceSetup(): JSX.Element | null {
             const d = roles[role];
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
-            // dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱，只读角色约束不住）。
+            // dsh 仅 Builder 角色可选（固定 minimal preset、无 Plan 模式，只读角色无引擎级只读约束）。
             const dshBlocked = role !== 'builder';
             return (
               <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">

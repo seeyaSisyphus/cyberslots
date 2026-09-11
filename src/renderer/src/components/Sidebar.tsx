@@ -828,67 +828,65 @@ function EmptyHint(): JSX.Element {
   const t = useT();
   return <div className="px-2 py-1 text-[11px] text-ink-faint/70">{t('noSessions')}</div>;
 }
-/** Workspace 悬浮目录结构 Tip：展示该工作区名称及包含的各个物理目录路径 */
+/** Workspace 悬浮目录结构 Tip：展示该工作区包含的各个物理目录路径与主目录 */
 export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo }): JSX.Element {
   const t = useT();
+  const folders = workspace.folders;
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const isZh = lang === 'zh';
-  const folders = workspace.folders;
+
+  if (folders.length === 0) {
+    return (
+      <div className="w-[240px] select-none py-1.5 text-center text-[11px] italic text-ink-faint">
+        {isZh ? '暂无包含目录' : 'No folders'}
+      </div>
+    );
+  }
 
   return (
-    <div className="w-[300px] max-w-[320px] select-none text-left py-0.5">
-      {/* 头部：工作区名称 + 目录数量徽标 */}
-      <div className="flex items-center gap-1.5 pb-1">
-        <FolderGit2 size={13} className="shrink-0 text-accent" />
-        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-ink">
-          {workspace.name}
-        </span>
-        <span className="shrink-0 rounded bg-bg-active px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-ink-faint">
-          {isZh ? `${folders.length} 个目录` : `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}`}
-        </span>
-      </div>
-
-      {/* 轻微分割线 */}
-      <div className="my-1.5 h-px bg-line/60" />
-
-      {/* 目录列表 */}
-      {folders.length === 0 ? (
-        <div className="py-1 text-[11px] italic text-ink-faint">
-          {isZh ? '暂无包含目录' : 'No folders'}
-        </div>
-      ) : (
-        <div className="max-h-60 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
-          {folders.map((folder, idx) => {
-            const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
-            return (
-              <div
-                key={folder || idx}
-                className="group/item flex items-start gap-2 rounded-md border border-line/40 bg-bg/50 px-2 py-1.5 transition-colors"
-              >
-                <Folder size={13} className="mt-0.5 shrink-0 text-accent/80" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink leading-tight">
-                      {folderName}
-                    </span>
-                    {idx === 0 && folders.length > 1 && (
-                      <span className="shrink-0 rounded bg-accent/15 px-1 py-0.2 text-[9px] font-medium text-accent leading-none">
-                        {t('defaultFolder')}
-                      </span>
-                    )}
-                  </div>
-                  <div
-                    className="truncate font-mono text-[10px] text-ink-faint leading-tight mt-0.5"
-                    title={folder}
+    <div className="w-[280px] max-w-[320px] select-none text-left py-0.5">
+      <div className="max-h-60 divide-y divide-line/25 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
+        {folders.map((folder, idx) => {
+          const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+          const isDefault = idx === 0 && folders.length > 1;
+          return (
+            <div
+              key={folder || idx}
+              className="flex items-start gap-2.5 py-1.5 first:pt-0.5 last:pb-0.5"
+            >
+              <div className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
+                <Folder
+                  size={13.5}
+                  className={isDefault ? 'text-accent' : 'text-ink-soft/75'}
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`min-w-0 truncate text-[12px] leading-snug ${
+                      isDefault ? 'font-medium text-ink' : 'text-ink/90'
+                    }`}
+                    title={folderName}
                   >
-                    {folder}
-                  </div>
+                    {folderName}
+                  </span>
+                  {isDefault && (
+                    <span className="shrink-0 rounded-[4px] border border-accent/25 bg-accent/12 px-1.5 py-[1.5px] text-[9.5px] font-medium leading-none text-accent">
+                      {t('defaultFolder')}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className="mt-0.5 truncate font-mono text-[10px] leading-tight text-ink-faint"
+                  title={folder}
+                >
+                  {folder}
                 </div>
               </div>
-            );
-          })}
-        </div>
-      )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -967,6 +965,22 @@ function WorkspaceGroup({
               disabled: archiveAll.busy || !hasSessions,
               title: archiveAll.busy ? t('archiveAllBusy') : undefined,
               onClick: () => void archiveAll.run(),
+            },
+            {
+              // 批量任务：与归档全部同作用域收集，但不做 archiveBlocked 过滤 ——
+              // busy 会话主进程会排队。预填进定时任务新建表单的多目标绑定。
+              icon: <CalendarClock size={13} />,
+              label: t('cronBatchTasks'),
+              disabled: !hasSessions,
+              onClick: () =>
+                useChatStore
+                  .getState()
+                  .openCronBatch(
+                    useChatStore
+                      .getState()
+                      .sessions.filter((x) => x.workspaceId === workspace.id && !x.archived)
+                      .map((x) => x.id),
+                  ),
             },
             {
               icon: <Trash2 size={13} />,
@@ -1134,6 +1148,24 @@ function ProjectGroup({
               disabled: archiveAll.busy || !hasLiveSessions,
               title: archiveAll.busy ? t('archiveAllBusy') : undefined,
               onClick: () => void archiveAll.run(),
+            },
+            {
+              // 批量任务：与归档全部同 collect（inProject + 非孤儿工作区过滤），
+              // 不做 archiveBlocked 过滤 —— busy 会话主进程会排队。
+              icon: <CalendarClock size={13} />,
+              label: t('cronBatchTasks'),
+              disabled: !hasLiveSessions,
+              onClick: () => {
+                const { sessions, settings } = useChatStore.getState();
+                const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
+                useChatStore
+                  .getState()
+                  .openCronBatch(
+                    sessions
+                      .filter((x) => !x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)))
+                      .map((x) => x.id),
+                  );
+              },
             },
             {
               icon: <Trash2 size={13} />,

@@ -442,11 +442,16 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
 }
 
 /** CronTask → 手机视图：保留 prompt/attachments/cwd/workspaceId 等编辑所需字段；
- *  绑定不可见会话的任务过滤掉。 */
+ *  绑定会话全部不可见（archived/sidechat/race/已删）的任务才过滤掉（多绑任务
+ *  任一目标可见即保留，与桌面可见性口径一致）。 */
 export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronTask | undefined {
-  if (t.sessionId) {
-    const bound = metas.find((m) => m.id === t.sessionId);
-    if (!bound || !isRemoteVisible(bound)) return undefined;
+  const bound = [...new Set([t.sessionId, ...(t.sessionIds ?? [])].filter((x): x is string => !!x))];
+  if (bound.length > 0) {
+    const anyVisible = bound.some((id) => {
+      const meta = metas.find((m) => m.id === id);
+      return !!meta && isRemoteVisible(meta);
+    });
+    if (!anyVisible) return undefined;
   }
   return {
     id: t.id,
@@ -462,6 +467,10 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     attachments: t.attachments,
     enabled: t.enabled,
     sessionId: t.sessionId,
+    sessionIds: t.sessionIds,
+    serial: t.serial,
+    stopOnError: t.stopOnError,
+    switchEngine: t.switchEngine,
     onceAt: t.onceAt,
     onceAfter: t.onceAfter,
     createdAt: t.createdAt,
