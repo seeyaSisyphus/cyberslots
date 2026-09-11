@@ -3733,7 +3733,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       data-item-key={key}
                       data-msg-id={headId ?? key}
                       data-message-ids={renderItemMessageIds(it).join(' ')}
-                      className={fresh ? 'history-row-in' : undefined}
+                      className={`min-w-0 max-w-full ${fresh ? 'history-row-in' : ''}`}
                     >
                       {renderItemNode(it)}
                     </div>

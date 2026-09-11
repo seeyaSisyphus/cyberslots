@@ -96,13 +96,30 @@ export function MessageBubble({
       return <TodoCard entries={msg.entries} />;
     case 'error':
       return (
-        <div className="rounded-xl px-3 py-2 text-[12px]" style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}>
-          ✗ {msg.message}
+        <div
+          className="flex items-start gap-1.5 min-w-0 max-w-full rounded-xl px-3 py-2 text-[12px] leading-relaxed"
+          style={{
+            background: 'color-mix(in srgb, var(--err) 10%, transparent)',
+            color: 'var(--err)',
+            overflowWrap: 'anywhere',
+            wordBreak: 'break-word',
+          }}
+        >
+          <span className="shrink-0 select-none leading-relaxed">✗</span>
+          <div
+            className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] break-words leading-relaxed"
+            style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+          >
+            {msg.message}
+          </div>
         </div>
       );
     case 'system':
       return (
-        <div className="text-center text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+        <div
+          className="text-center text-[11px] min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] break-words px-2"
+          style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+        >
           — {sanitizeGoalSystemMessage(msg.text)} —
         </div>
       );
@@ -238,7 +255,7 @@ function UserMessageBubble({
     <div className="flex justify-end">
       <div
         {...longPress}
-        className="max-w-[85%] select-none rounded-[22px] px-3.5 py-2.5 text-[13.5px]"
+        className="max-w-[85%] min-w-0 select-none rounded-[22px] px-3.5 py-2.5 text-[13.5px]"
         style={{
           background: 'var(--accent-soft)',
           color: 'var(--ink)',
@@ -280,8 +297,12 @@ function UserMessageBubble({
         <div className="relative">
           <div
             ref={textRef}
-            className="whitespace-pre-wrap overflow-hidden"
-            style={textExpanded || !overflowing ? undefined : { maxHeight: USER_TEXT_CLAMP_PX }}
+            className="whitespace-pre-wrap overflow-hidden [overflow-wrap:anywhere] break-words"
+            style={{
+              maxHeight: textExpanded || !overflowing ? undefined : USER_TEXT_CLAMP_PX,
+              overflowWrap: 'anywhere',
+              wordBreak: 'break-word',
+            }}
           >
             {msg.text}
           </div>
@@ -367,9 +388,12 @@ function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' 
                 )}
               </RowIconSlot>
               <span
+                className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]"
                 style={{
                   color: e.status === 'completed' ? 'var(--ink-soft)' : e.status === 'in_progress' ? 'var(--ink)' : 'var(--ink)',
                   fontWeight: e.status === 'in_progress' ? 500 : undefined,
+                  overflowWrap: 'anywhere',
+                  wordBreak: 'break-word',
                 }}
               >
                 {e.content}
