@@ -1330,9 +1330,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
 // ------------------------------------------------------------ top rails
 
-/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 定时任务去向 → 等待发送 → 待办 → 赛马 → 合流 → 变更 → Goal
- *  均无内容时整体不渲染，避免空卡片残边。 */
-function TopRails({
+/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 worktree合流 → 定时任务去向 → 等待发送 → 待办 → 赛马 → 变更 → Goal
+ *  均无内容时整体不渲染，避免空卡片残边。worktree 的 rail 永远在最顶上。 */
+export function TopRails({
   sessionId,
   onEditGoal,
   onEditItem,
@@ -1365,11 +1365,11 @@ function TopRails({
   if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail) return null;
   return (
     <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+      {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
       {cronRail && <CronRail sessionId={sessionId} />}
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
-      {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
