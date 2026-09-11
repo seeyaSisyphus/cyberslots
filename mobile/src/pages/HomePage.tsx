@@ -1222,7 +1222,7 @@ export default function HomePage(): JSX.Element {
               className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
               style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
             >
-              {enginesLoading && <BrandSpinner size={13} />} 正在获取引擎…
+              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
             </div>
           ) : (
             <EnginePicker engines={engines} engineId={engineId} onSelect={setEngineId} />
@@ -1397,7 +1397,7 @@ export default function HomePage(): JSX.Element {
           )}
           {creating && (
             <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              <BrandSpinner size={13} />{' '}
+              <BrandSpinner size={13} color="var(--accent)" />{' '}
               {worktreeOn
                 ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
                 : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}

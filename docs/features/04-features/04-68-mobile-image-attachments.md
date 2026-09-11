@@ -13,7 +13,7 @@
           → 系统相册/照片选择器
             → onChange(e.target.files) → addImageFiles
               → WHITELIST 内走 FileReader / 外走 canvas（§4.57）
-                → 渲染 56×56 缩略图 + ✕ 移除
+                → 渲染 44×44 缩略图 + 磨砂 ✕ 移除
                   → 点击发送 → session.send { text, attachments: [{name, mime, dataBase64}, ...] }
 ```
 
@@ -21,9 +21,9 @@
 
 ## 缩略图与移除
 
-附件区（位于 Composer 卡片上方、`max-h-44 overflow-x-auto` 横向滚动）：
+附件区（位于 Composer 输入卡片内部置顶、`overflow-x-auto` 横向滚动）：
 
-- 每张 56×56 缩略图 + 右上角红 ✕（移除按钮）
+- 每张 44×44 缩略图（`h-11 w-11 rounded-lg`）+ 右上角暗色磨砂微胶囊 ✕ 移除钮（`bg-black/65`，9px 细线条叉号）
 - 移除时 `URL.revokeObjectURL(im.previewUrl)` 释放内存 + 同步更新 `images` 列表
 - 移除后其余缩略图位置自动重排（纯 flex gap）
 
@@ -64,6 +64,21 @@ interface RemoteUserAttachment {
    - 不序列化进 `localStorage`（防止大尺寸 Base64 撑爆移动端 Web Storage 配额并拖慢应用）；
    - 切会话原位恢复，发送成功/排队即时清空，关闭应用后自然释放，与桌面端草稿附件机制严格同构。
 
+
+## 结构咬合归位与内嵌一体化重构（2026-09-11 收口）
+
+用户在手机端输入框添加图片附件草稿且上方存在等待发送队列（或赛马/合流/Goal 状态 Rail）时反馈界面断裂破损：上方等待发送 Pill 采用 `rounded-t-xl -mb-px border-b-0` 设计，原本意图与下方输入框顶边直接咬合，但图片预览容器被错误渲染在 Pill 与输入框之间，导致 Pill 底边敞开悬空，图片缩略图孤立漂浮且刺眼的高饱和度红底 ✕ 按钮破坏界面质感。收口方案如下：
+
+1. **结构咬合归位（`SessionPage.tsx` / `SideChatOverlay.tsx`）**：
+   - 将图片预览容器从输入卡片外部移入 `rounded-[24px]`（分支对话为 `rounded-2xl`）输入卡片本体内部最顶端；
+   - 无论用户是否添加图片，上方 TopRail Pill（队列/赛马/合流/Goal）的 `-mb-px` 与 `border-b-0` 永远与输入卡片顶边紧密相接，彻底消除悬空断裂；
+2. **缩略图几何与移除按钮重构**：
+   - 缩略图尺寸规整为 `h-11 w-11`（44×44px，`rounded-lg`），横向平铺滚动（`px-3.5 pt-2.5 pb-0.5`）；
+   - 废弃原先突兀的纯红底圆圈（`var(--err)`），升级为极简暗色磨砂微胶囊按钮（`bg-black/65 text-white/90 backdrop-blur-md`，9px 细线条叉号），与桌面端极简风格同构；
+3. **输入框内边距动态收紧**：
+   - 当存在图片草稿时，下方 `textarea` 顶部 padding 动态调整为 `pt-1.5`（无图片时 `pt-3`），使缩略图与文字正文垂直间距紧凑自然（8px 呼吸留白）；
+4. **规范沉淀**：
+   - 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范】中沉淀第 70 条「移动端输入框内嵌图片草稿与顶栏 Rail 咬合契约（强制）」。
 ## 验证
 
 - 单元测试：新增 `mobile/src/services/images.test.ts`（4/4 PASS），覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话（`s1 -> s2 -> s1`）草稿恢复；

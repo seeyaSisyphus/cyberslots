@@ -92,3 +92,7 @@
   - **③ 垂向绝对对齐与悬停零抖动（`Sidebar.tsx`）** —— 隔离 Worktree 徽标相对行右边缘距离恒定锁定为 53px（`GitBranch 13px + gap 8px + 槽位 24px + pr 8px`），整列分支徽标垂直贯通对齐；悬停归档槽位同为 `w-6`，鼠标悬停与移出零横向抖动；
   - **④ 研发规范沉淀** —— 在 `AGENTS.md` 行内混排对齐规范中沉淀第 14 条「桌面侧栏状态与操作槽位定宽及分支徽标对齐规范」；
   - **⑤ 验证** —— Playwright / Chromium 离屏驱动真实编译产物 CSS 逐像素测量（各行 GitBranch 横坐标恒定 x=235px，槽位恒定 w=24px，残差 0.0px）；`npm run typecheck` 全量通过。
+- **侧栏筛选与会话状态解耦「引擎启动中」与「对话进行中」（2026-09-11，功能设计遗漏与状态语义收口）**：此前侧栏筛选菜单中的「运行中」选项将 `status === 'starting'` 与 `status === 'running'` 合并处理，且行尾指示器在引擎启动中也渲染了 BrandSpinner 动效，导致用户刚发起冷启动或引擎预热的空闲会话被误判为「正在对话执行中」。属「状态语义未区分底层引擎生命周期与上层对话执行周期」的功能设计遗漏与收口。
+  - **① 筛选器精准收敛（`src/renderer/src/components/Sidebar.tsx`）** —— `applyFilter` 的 `case 'running'` 分支移除 `s.status === 'starting'` 判定，严格限定为 `return s.status === 'running'`；引擎启动中会话退出「运行中」筛选结果，但在「全部」筛选中正常保留；
+  - **② 行尾状态指示器动效降级与分流（`Sidebar.tsx`）** —— `RowIndicator` 的 `case 'starting'` 移出 BrandSpinner 动效分支，单独出现时降级为静态金色圆点（`<span className="h-1.5 w-1.5 rounded-full bg-accent" />`），消除假运行中动效误导；仅当 `starting` 叠加真实发送或主进程投递在途（`dispatching = true`）时，才按真实对话在途展示 BrandSpinner；
+  - **③ 自动化单测验证** —— 在 `src/renderer/src/components/Sidebar.grouping.test.tsx` 补充针对性单元测试 `applyFilter · 引擎启动态不归入「进行中」状态筛选`（验证 running 筛选只留 running 排除 starting、全部筛选仍正常显示 starting，2/2 PASS）；`npm run typecheck` 全量通过。

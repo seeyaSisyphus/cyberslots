@@ -62,7 +62,7 @@ export function WorktreeToggle({
       className="flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left transition active:bg-bg-hover disabled:cursor-not-allowed"
     >
       <span className="flex h-5 w-5 shrink-0 items-center justify-center self-center" style={{ color: 'var(--ink-faint)' }}>
-        {checking ? <BrandSpinner size={13} /> : <GitBranch size={14} />}
+        {checking ? <BrandSpinner size={13} color="var(--accent)" /> : <GitBranch size={14} />}
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-[12.5px] leading-snug" style={{ color: disabled ? 'var(--ink-faint)' : 'var(--ink-soft)' }}>

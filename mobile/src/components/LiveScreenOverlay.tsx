@@ -897,7 +897,7 @@ export function LiveScreenOverlay({
           }}
         >
           <div className="flex items-center gap-1.5">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
             <span className="shrink-0 text-[11px] font-medium" style={{ color: 'var(--accent)' }}>
               {t('liveApprovalPending')}
             </span>

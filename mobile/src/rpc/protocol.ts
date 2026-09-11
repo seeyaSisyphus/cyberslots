@@ -1166,6 +1166,9 @@ export interface SessionUsageCost {
   costPartial: boolean;
   byModel: SessionModelCost[];
   ledger: { calls: number; input: number; output: number; cached: number };
+  /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
+   *  会话消耗合计；costUsd 已并入总额与 byModel。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
 }
 
 export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';

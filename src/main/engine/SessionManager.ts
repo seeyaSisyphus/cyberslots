@@ -506,6 +506,15 @@ export class SessionManager {
     this.visionTools = provider;
   }
 
+  /** 按宿主会话查其发起的全部赛马的角色会话 id（sessionUsageCost 赛马归并用）。
+   *  注入而非直接依赖 RaceManager —— 依赖方向是 RaceManager → SessionManager，
+   *  反向直接引用会成环；index.ts 在两者都构造完成后装配。 */
+  private raceRoleSessionsOf: (parentSessionId: string) => string[] = () => [];
+
+  setRaceRoleSessionsResolver(resolver: (parentSessionId: string) => string[]): void {
+    this.raceRoleSessionsOf = resolver;
+  }
+
   /** 视觉 MCP 匹配用的模型 ID：claude 引擎把别名槽位（sonnet/haiku 等）解析为
    *  实际模型名（ANTHROPIC_DEFAULT_*_MODEL）—— 名单按实际模型名精确匹配，
    *  不解析别名永远匹配不上；其余引擎原样返回。 */
@@ -4142,21 +4151,83 @@ export class SessionManager {
   }>();
 
   /** 单个会话累计估算费用（会话顶栏「本对话累计用量」）：
+   *  = 会话自身消耗（ownUsageCost）+ 赛马归并 —— 本对话作为宿主发起的全部
+   *  赛马的角色会话消耗。归并是展示层口径：角色会话的 turn_end 行仍只归
+   *  各角色会话，全局 usageStats 按会话各自聚合、不受影响、绝不双计。
+   *  赛马份单列返回（out.race），渲染层把 calls/token 并进面板合计、费用
+   *  拆行展示；角色会话自身（meta.raceId 有值）不做归并，天然不递归。 */
+  sessionUsageCost(sessionId: string): SessionUsageCost {
+    const own = this.ownUsageCost(sessionId);
+    const out: SessionUsageCost = own?.cost ?? {
+      costUsd: 0,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+    };
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta || meta.raceId) return out;
+    const modelMap = new Map(out.byModel.map((m) => [m.model, { ...m }]));
+    const seen = new Set<string>();
+    for (const roleId of this.raceRoleSessionsOf(sessionId)) {
+      if (!roleId || roleId === sessionId || seen.has(roleId)) continue;
+      seen.add(roleId);
+      const sub = this.ownUsageCost(roleId);
+      // 角色会话已删：其用量已沉淀删除台账（usageStats 仍计），此处不归并 ——
+      // 与 sessionUsageCost 一贯不含删除台账的口径保持一致。
+      if (!sub) continue;
+      out.race.sessions += 1;
+      out.race.calls += sub.rows.calls;
+      out.race.input += sub.rows.input;
+      out.race.output += sub.rows.output;
+      out.race.cached += sub.rows.cached;
+      out.race.costUsd += sub.cost.costUsd;
+      out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
+      out.costUsd += sub.cost.costUsd;
+      out.costPartial = out.costPartial || sub.cost.costPartial;
+      for (const mb of sub.cost.byModel) {
+        const cur = modelMap.get(mb.model) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0 };
+        cur.costUsd += mb.costUsd;
+        cur.input += mb.input;
+        cur.output += mb.output;
+        cur.cached += mb.cached;
+        modelMap.set(mb.model, cur);
+      }
+    }
+    if (out.race.sessions > 0) {
+      out.byModel = [...modelMap.values()].filter((m) => m.costUsd > 0).sort((a, b) => b.costUsd - a.costUsd);
+    }
+    return out;
+  }
+
+  /** 单会话自身消耗（不含赛马归并）：
    *  与该会话 usageRows 完全同口径；fork / 切引擎复制来的历史 turn_end 行
    *  全部计入，因此切换引擎/分叉不会丢失历史费用。
    *  另叠加本会话的台账兜底行（回退台账 + 在途检查点台账 —— 中断/已回退
    *  回合无 turn_end 行，消息文件口径看不到，但消耗真实发生），去重口径与
    *  usageStats 一致：消息文件行先占 turnId 键，台账行同号让位（正常收尾
    *  回合的检查点残行不双计）；回退台账先于检查点扫描。台账行 token/请求
-   *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。 */
-  sessionUsageCost(sessionId: string): SessionUsageCost {
+   *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。
+   *  rows = 消息文件行 + 台账行的全部 token/请求合计（赛马归并的展示口径）。 */
+  private ownUsageCost(sessionId: string): { cost: SessionUsageCost; rows: { calls: number; input: number; output: number; cached: number } } | null {
     const meta = this.sessions.get(sessionId)?.meta;
-    if (!meta) return { costUsd: 0, costPartial: false, byModel: [], ledger: { calls: 0, input: 0, output: 0, cached: 0 } };
+    if (!meta) return null;
     const cnyRate = this.settings.get().cnyRate;
-    const out: SessionUsageCost = { costUsd: 0, costPartial: false, byModel: [], ledger: { calls: 0, input: 0, output: 0, cached: 0 } };
+    const out: SessionUsageCost = {
+      costUsd: 0,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+    };
+    const rows = { calls: 0, input: 0, output: 0, cached: 0 };
     const modelMap = new Map<string, { costUsd: number; input: number; output: number; cached: number }>();
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
     for (const r of liveRows) {
+      rows.calls += r.calls;
+      rows.input += r.input;
+      rows.output += r.output;
+      rows.cached += r.cached;
       if (r.input + r.output + r.cached <= 0) continue;
       const entry = findPricing(r.model, pricingTable());
       if (entry) {
@@ -4192,6 +4263,10 @@ export class SessionManager {
           out.ledger.input += r.input;
           out.ledger.output += r.output;
           out.ledger.cached += r.cached;
+          rows.calls += r.calls;
+          rows.input += r.input;
+          rows.output += r.output;
+          rows.cached += r.cached;
           if (r.input + r.output + r.cached <= 0) continue;
           const entry = findPricing(r.model, pricingTable());
           if (!entry) {
@@ -4214,7 +4289,7 @@ export class SessionManager {
       if (v.costUsd > 0) out.byModel.push({ model, ...v });
     }
     out.byModel.sort((a, b) => b.costUsd - a.costUsd);
-    return out;
+    return { cost: out, rows };
   }
 
   /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，

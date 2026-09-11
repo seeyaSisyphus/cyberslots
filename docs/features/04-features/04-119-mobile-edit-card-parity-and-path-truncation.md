@@ -39,7 +39,7 @@
   - 边框圆角矩形卡（`overflow-hidden rounded-lg border bg-bg-panel/60`）；
   - 左侧展示 `FileTypeIcon`，中间以 `min-w-0 flex-1 truncate font-mono text-ink` 展示提取后的纯文件名（如 `remoteService.ts`），杜绝长路径撑爆卡面；
 - **状态流光与行数变更徽章**：
-  - 执行态展示中性墨流光 `Generating…`（`activity-text`）与 `card-sweep` 底缘扫描线；
+  - 执行态展示柔焦微金描边与底衬（`border-accent/25 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]`）、右侧 12px `BrandSpinner` 品牌星芒脉冲与中性墨流光 `Generating…`（`activity-text`）（已在 4.130 消除底边 `card-sweep` 重影线）；
   - 预览态展示琥珀色 `Preview` 标签；
   - 完成态通过 `changeCounts`（优先使用引擎 additions/deletions，缺省从 patch 或 diff 行级 LCS 推算）呈现 `+N`（绿色 `text-ok`）与 `−N`（红色 `text-err`），右侧紧跟 `A / M / D` 变更性质徽章；
 - **卡内 Diff/Patch 手风琴展开**：

@@ -22,9 +22,12 @@ const NEVER_RETRY_RE =
 
 /** Transient signatures copied from the retry policies found in the engine
  *  sources under D:\ai-agent (opencode session/retry.ts, kimi retry.ts,
- *  claude-code withRetry.ts, pi provider-retry.ts). */
+ *  claude-code withRetry.ts, pi provider-retry.ts). The malformed/unexpected
+ *  tool-call entries are model-generation failures (Gemini finish reasons,
+ *  surfaced by omp as "Generation failed with finish reason: …") — a fresh
+ *  generation with 继续 normally succeeds, same transient class. */
 const RETRYABLE_RE =
-  /429|rate[ _-]?limit|too many requests|\b5\d\d\b|529|overloaded|service[ _-]?unavailable|endpoint is unavailable|upstream request failed|upstream connect|internal (server )?error|server error|try (your request )?again|at capacity|resource[ _-]?exhausted|timeout|timed? out|econnreset|econnrefused|etimedout|socket hang up|fetch failed|failed to fetch|network[ _-]?(error|request)|connection (lost|reset|refused|closed|error)|getaddrinfo|eai_again|engine exited|process exited|rpc closed|disconnected|超时|上游|不可用|服务不可用|请求失败|网络错误|进程退出|已断开|连接断开/i;
+  /429|rate[ _-]?limit|too many requests|\b5\d\d\b|529|overloaded|service[ _-]?unavailable|endpoint is unavailable|upstream request failed|upstream connect|internal (server )?error|server error|try (your request )?again|at capacity|resource[ _-]?exhausted|timeout|timed? out|econnreset|econnrefused|etimedout|socket hang up|fetch failed|failed to fetch|network[ _-]?(error|request)|connection (lost|reset|refused|closed|error)|getaddrinfo|eai_again|engine exited|process exited|rpc closed|disconnected|malformed[ _-]?function[ _-]?call|unexpected[ _-]?tool[ _-]?call|超时|上游|不可用|服务不可用|请求失败|网络错误|进程退出|已断开|连接断开/i;
 
 export function classifyTurnError(
   source: EngineEvent extends unknown ? 'client' | 'engine' | 'provider' : never,

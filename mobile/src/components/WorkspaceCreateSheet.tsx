@@ -329,7 +329,7 @@ export function WorkspaceCreateSheet({
           >
             {busy ? (
               <>
-                <BrandSpinner size={13} />
+                <BrandSpinner size={13} color="var(--accent)" />
                 <span>{t('workspaceCreating')}</span>
               </>
             ) : (

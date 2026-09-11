@@ -34,10 +34,11 @@ beforeEach(() => {
   dirs.push(state.dir);
 });
 
-/** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可。 */
+/** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可。
+ *  （workspaces 空表：构造期的 sweepWorktreeWorkspaceEntities 会读它。） */
 function makeSM(): SessionManager {
   const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2 }) } as never,
+    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
     {} as never,
     {} as never,
     {} as never,
@@ -369,6 +370,60 @@ describe('SessionManager 在途兜底记账', () => {
     // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
     expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850 });
     expect(cost.costPartial).toBe(false);
+  });
+
+  it('sessionUsageCost：宿主归并赛马角色会话消耗（race 拆分、角色不递归、全局不双计）', () => {
+    const sm = makeSM();
+    injectSession(sm, 'host', 'dsh');
+    injectSession(sm, 'racerA', 'codex');
+    // 角色会话 meta 带 raceId（归并守卫：角色自身不做归并，不递归）。
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('racerA')!.meta.raceId = 'race-1';
+    // 装配解析器（index.ts 同款）：host → 本场角色会话；含已删角色会话应跳过。
+    sm.setRaceRoleSessionsResolver((parentId) => (parentId === 'host' ? ['racerA', 'ghost'] : []));
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const now = Date.now();
+    writeFileSync(
+      join(msgDir, 'host.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 1, text: 'hi', createdAt: now - 1_000 },
+        { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', createdAt: now, usage: { inputTokens: 100, outputTokens: 50 }, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+    writeFileSync(
+      join(msgDir, 'racerA.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q2', turnId: 1, text: 'go', createdAt: now - 1_000 },
+        { kind: 'turn_end', id: 't2', turnId: 1, stopReason: 'end_turn', createdAt: now, usage: { inputTokens: 1000, outputTokens: 200 }, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+
+    const entry = findPricing('deepseek-chat', pricingTable());
+    assert(entry != null);
+    const ownCost = estimateRowCostUsd(entry, now, 100, 50, 0, 7.2);
+    const raceCost = estimateRowCostUsd(entry, now, 1000, 200, 0, 7.2);
+
+    const cost = sm.sessionUsageCost('host');
+    // 总额并入赛马份；race 拆出本场角色会话合计（已删角色会话跳过）。
+    expect(cost.race.sessions).toBe(1);
+    expect(cost.race.input).toBe(1000);
+    expect(cost.race.output).toBe(200);
+    expect(cost.race.costUsd).toBeCloseTo(raceCost, 12);
+    expect(cost.costUsd).toBeCloseTo(ownCost + raceCost, 12);
+    // byModel 合并同模型（100 + 1000）。
+    expect(cost.byModel.find((m) => m.model === 'deepseek-chat')?.input).toBe(1100);
+
+    // 角色会话自身不归并（meta.raceId 守卫）。
+    const roleCost = sm.sessionUsageCost('racerA');
+    expect(roleCost.race.sessions).toBe(0);
+    expect(roleCost.costUsd).toBeCloseTo(raceCost, 12);
+
+    // 全局统计按会话各自聚合：宿主 + 角色各一份，展示层归并不造成双计。
+    const stats = statsOf(sm);
+    expect(stats.totals.inputTokens).toBe(1100);
+    expect(stats.totals.outputTokens).toBe(250);
   });
 
   it('远程直发 user.echo（turnId=0）也能计入提问次数', () => {

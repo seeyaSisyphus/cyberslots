@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowUpRight, MessageSquare, OctagonX, Play, RotateCcw, Scissors } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CircleAlert, MessageSquare, OctagonX, Play, RotateCcw, Scissors, SlidersHorizontal, Undo2, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -22,6 +22,7 @@ import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
 import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
+import RaceTuneSheet from '../components/RaceTuneSheet';
 import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import type { RemoteMessage, RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
@@ -276,6 +277,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const eliminateRacer = useRemoteStore((s) => s.eliminateRacer);
   const retryRacer = useRemoteStore((s) => s.retryRacer);
+  const revokeRaceAdopt = useRemoteStore((s) => s.revokeRaceAdopt);
   const showToast = useRemoteStore((s) => s.showToast);
   const sessions = useRemoteStore((s) => s.sessions);
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
@@ -287,8 +289,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const [laneRole, setLaneRole] = useState<RemoteRaceRole | null>(null);
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
   const [artifactTitle, setArtifactTitle] = useState('');
+  const [tuneOpen, setTuneOpen] = useState(false);
+  // 错误横幅手动关闭（仅隐藏提示；重试入口仍在横幅/泳道重试钮上），
+  // 换一场赛马或错误内容变化时自动复位。
+  const [errorDismissed, setErrorDismissed] = useState(false);
 
   const race = useMemo(() => races.find((r) => r.id === raceId), [races, raceId]);
+  useEffect(() => {
+    setErrorDismissed(false);
+  }, [raceId, race?.error]);
   const parentSession = useMemo(
     () => (race?.parentSessionId ? sessions.find((s) => s.id === race.parentSessionId) : undefined),
     [sessions, race?.parentSessionId],
@@ -549,6 +558,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           className="mb-3 rounded-2xl border px-3.5 py-3 shadow-sm"
           style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
         >
+
           {/* 阶段轨道时间轴：6 节点水平分布 */}
           <div className="relative pt-1.5 pb-0.5">
             {/* 贯穿底线：居中在圆点中心高度 (6px padding-top + 11px 半径 = 17px) */}
@@ -626,8 +636,71 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           </div>
         </div>
 
+        {/* 错误横幅（与桌面 RaceView 同语义）：错误正文 + 按窗口给「重选策略 /
+            调整选手 / 重试当前阶段」；✕ 仅隐藏提示，恢复运行后投影自动清场。 */}
+        {race.error && !errorDismissed && (
+          <div
+            className="mb-3 rounded-2xl px-3 py-2.5"
+            style={{
+              border: '1px solid color-mix(in srgb, var(--err) 40%, transparent)',
+              background: 'color-mix(in srgb, var(--err) 6%, var(--bg-panel))',
+            }}
+          >
+            <div className="flex items-start gap-1.5">
+              <CircleAlert size={13} className="mt-[3px] shrink-0" style={{ color: 'var(--err)' }} />
+              <span className="min-w-0 flex-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--err)' }}>
+                {race.error}
+              </span>
+              <button
+                type="button"
+                onClick={() => setErrorDismissed(true)}
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition active:scale-90"
+                style={{ color: 'var(--ink-faint)' }}
+                aria-label={t('close')}
+              >
+                <X size={12} />
+              </button>
+            </div>
+            {race.stage !== 'done' && (
+              <div className="mt-2 flex gap-1.5">
+                {/* 裁判出方案前被中止/报错 → 可反悔回选策略关口（而非按原策略重跑） */}
+                {race.stage === 'judging' && race.adoptStrategy && !race.hasFinalPlan && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void revokeRaceAdopt(race.id).then((ok) => {
+                        if (!ok) showToast(t('raceDecisionError'));
+                      })
+                    }
+                    className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
+                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                  >
+                    <Undo2 size={12} /> {t('raceRevokeAdopt')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTuneOpen(true)}
+                  className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                >
+                  <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void resumeRace(race.id).then(() => showToast(t('racePageResume')))}
+                  className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
+                  style={{ background: 'var(--accent)' }}
+                >
+                  <RotateCcw size={12} /> {t('raceRetryStage')}
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* 裁判决策闭环（采纳/批注/定稿；非 judging 阶段内部返回 null） */}
-        <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} />
+        <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} onTune={() => setTuneOpen(true)} />
 
         {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
         <RaceAuditCard race={race} onViewArtifact={openArtifact} />
@@ -921,6 +994,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
       {/* 产物正文查看器（方案/反驳/最终方案） */}
       <RaceArtifactSheet raceId={raceId} kind={artifactKind} title={artifactTitle} onClose={() => setArtifactKind(null)} />
+
+      {/* 调整选手/裁判抽屉（改引擎/模型/思考深度，保存即生效） */}
+      <RaceTuneSheet race={race} open={tuneOpen} onClose={() => setTuneOpen(false)} />
     </div>
   );
 }

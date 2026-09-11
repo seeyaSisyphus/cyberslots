@@ -1,4 +1,5 @@
 # ==== Secrets & local dev (NEVER commit) ====
+scripts/_nm-audit*
 .dev/
 .env
 .env.*

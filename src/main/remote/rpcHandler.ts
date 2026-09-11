@@ -633,6 +633,14 @@ export class RpcHandler {
         return this.raceAcceptPreJudge(params);
       case 'race.dismissPreJudge':
         return this.raceDismissPreJudge(params);
+      case 'race.updateRole':
+        return this.raceUpdateRole(params);
+      case 'race.restartPlanning':
+        return this.raceRestartPlanning(params);
+      case 'race.rerunJudge':
+        return this.raceRerunJudge(params);
+      case 'race.revokeAdopt':
+        return this.raceRevokeAdopt(params);
       case 'session.list':
         return this.sessionList();
       case 'session.listArchived':
@@ -1128,6 +1136,55 @@ export class RpcHandler {
     const { race, group } = this.requireRace(params.raceId);
     if (group.stage !== 'judging' || group.adopt) throw new RemoteError(4009, 'race_invalid_state');
     race.dismissPreJudge(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.updateRole — 改选手/裁判的引擎/模型/思考档（桌面 RoleTuneDialog 同语义）：
+   *  引擎/模型变更弃用旧会话并作废该选手当前阶段产物，阶段链停摆时编排器自动重跑；
+   *  裁判在出方案/修订中或已报错时保存即自动按新配置重跑该步。 */
+  private raceUpdateRole(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (typeof role !== 'string' || (role !== 'judge' && !(RACER_ROLES as readonly string[]).includes(role))) {
+      throw new RemoteError(-32602, 'invalid_params: role');
+    }
+    if (group.stage === 'done') throw new RemoteError(4009, 'race_invalid_state');
+    if (role !== 'judge' && (!group.roles[role as RacerRole] || group.eliminated?.includes(role as RacerRole))) {
+      throw new RemoteError(4009, 'race_invalid_state');
+    }
+    const raw = params.cfg && typeof params.cfg === 'object' ? (params.cfg as Record<string, unknown>) : {};
+    const prev = group.roles[role as RaceRole];
+    const engine = typeof raw.engine === 'string' && raw.engine.trim() ? (raw.engine as EngineId) : prev?.engine;
+    if (!engine) throw new RemoteError(-32602, 'invalid_params: cfg.engine');
+    const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim().slice(0, 200) : prev?.modelId ?? '';
+    const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim().slice(0, 64) : undefined;
+    race.updateRole(group.id, role as RaceRole, { engine, modelId, effort });
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.restartPlanning — 对方案不满意，清空各方方案与反驳回炉重赛
+   *  （窗口与编排器一致：planning/rebuttal/judging 且未采纳未出方案）。 */
+  private raceRestartPlanning(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const window = group.stage === 'planning' || group.stage === 'rebuttal' || group.stage === 'judging';
+    if (!window || group.adopt || group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    race.restartPlanning(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.rerunJudge — 按既定采纳策略让裁判重新出方案（全新裁判会话白纸重出，v+1 覆盖）。 */
+  private raceRerunJudge(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    if (group.stage !== 'judging' || !group.adopt) throw new RemoteError(4009, 'race_invalid_state');
+    race.rerunJudge(group.id);
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.revokeAdopt — 撤回采纳决策，回到「选择采纳策略」关口重选（仅裁判尚未出方案时）。 */
+  private raceRevokeAdopt(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    if (group.stage !== 'judging' || !group.adopt || group.finalPlan) throw new RemoteError(4009, 'race_invalid_state');
+    race.revokeAdopt(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
 
