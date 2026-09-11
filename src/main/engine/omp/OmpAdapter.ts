@@ -324,7 +324,7 @@ export class OmpAdapter implements EngineAdapter {
   private buildSpawnArgs(): string[] {
     const args: string[] = [];
     for (const f of this.opts.configFiles ?? []) args.push('--config', f);
-    args.push('acp', ...approvalArgs(this.mode));
+    args.push('acp', ...approvalArgs(this.mode), '--no-extensions');
     if (this.currentModelId) args.push('--model', this.currentModelId);
     if (this.opts.thinking) args.push('--thinking', this.opts.thinking);
     if (this.opts.tools?.length) args.push('--tools', this.opts.tools.join(','));
