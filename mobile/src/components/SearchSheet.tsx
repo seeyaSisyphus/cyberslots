@@ -29,6 +29,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
+import { computeFamilyTimestamps } from './sessionTree';
 
 const DEBOUNCE_MS = 160;
 
@@ -200,11 +201,12 @@ export function SearchSheet({
     };
   }, [rawHits, sessionMap, filterMode]);
 
-  // 最近活跃对话（空搜索态展示）
+  // 最近活跃对话（空搜索态展示）。家族时间戳：分支活动把整棵树浮上来
+  //（与 HomePage 默认排序同口径），父级自身时间保持真实。
   const recentSessions = useMemo(() => {
-    return [...sessions]
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 5);
+    const arr = [...sessions];
+    const familyTimes = computeFamilyTimestamps(arr);
+    return arr.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt)).slice(0, 5);
   }, [sessions]);
 
   const handlePick = (sessionId: string, messageId?: string): void => {
