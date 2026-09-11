@@ -150,8 +150,8 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
 
-    // 应该包含引力星轨圆环（r="16"）
-    const orbitCircle = container.querySelector('circle[r="16"]');
+    // 应该包含引力星轨圆环（r="14"）
+    const orbitCircle = container.querySelector('circle[r="14"]');
     expect(orbitCircle).not.toBeNull();
     expect(orbitCircle?.getAttribute('stroke')).toBe('var(--accent)');
 
@@ -162,6 +162,12 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     // 应该包含主行星天体与伴星芒
     const sparkleStar = container.querySelector('.brand-sparkle');
     expect(sparkleStar).not.toBeNull();
+
+    // 节点文案应带有 mt-2.5 预留垂直间距，防星芒重叠
+    const labelSpan = Array.from(container.querySelectorAll('span')).find(
+      (el) => el.textContent?.trim() === '双规划',
+    );
+    expect(labelSpan?.className).toContain('mt-2.5');
   });
 
   it('比赛打断（interrupted=true）：当前时间轴节点不渲染公转中的行星环绕动画', async () => {
@@ -186,10 +192,8 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     });
 
     // 暂停/打断状态下不渲染活跃公转动画
-    const orbitCircle = container.querySelector('circle[r="16"]');
-    expect(orbitCircle).toBeNull();
-    const racerOrbitCircle = container.querySelector('circle[r="14"]');
-    expect(racerOrbitCircle).toBeNull();
+    const orbitGroup = container.querySelector('.engine-orbit-ring');
+    expect(orbitGroup).toBeNull();
   });
 
   it('比赛完成（stage=done）：全部节点已完成，不渲染公转中的行星环绕动画', async () => {
@@ -213,10 +217,8 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
 
-    const orbitCircle = container.querySelector('circle[r="16"]');
-    expect(orbitCircle).toBeNull();
-    const racerOrbitCircle = container.querySelector('circle[r="14"]');
-    expect(racerOrbitCircle).toBeNull();
+    const orbitGroup = container.querySelector('.engine-orbit-ring');
+    expect(orbitGroup).toBeNull();
   });
 
   it('选手对决区：进行中选手引擎图标挂载行星loading效果且无独立小点，已完成选手显示“已冲线 🏁”', async () => {
@@ -284,5 +286,28 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
 
     // 3. 所属对话移至内容区面包屑胶囊中
     expect(container.textContent).toContain('所属对话 · 主对话');
+  });
+
+  it('产物列表：产物芯片上展示对应引擎图标与模型名称', async () => {
+    const race = makeRace({
+      stage: 'judging',
+      artifacts: { planA: true, planB: true },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    expect(container.textContent).toContain('方案 A');
+    expect(container.textContent).toContain('deepseek-flash');
+    expect(container.textContent).toContain('方案 B');
+    expect(container.textContent).toContain('k3-256k');
   });
 });

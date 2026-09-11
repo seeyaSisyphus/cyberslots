@@ -146,6 +146,26 @@ function RetryLaneButton({ onRetry }: { onRetry: () => void }): JSX.Element {
     </button>
   );
 }
+/** 产物类别 → 产生该产物的角色映射 */
+function artifactRoleOf(kind: RemoteRaceArtifactKind): RemoteRaceRole {
+  switch (kind) {
+    case 'planA':
+    case 'rebuttalA':
+      return 'racerA';
+    case 'planB':
+    case 'rebuttalB':
+      return 'racerB';
+    case 'planC':
+    case 'rebuttalC':
+      return 'racerC';
+    case 'finalPlan':
+      return 'judge';
+    case 'audit':
+      return 'auditor';
+    case 'preJudgeDetail':
+      return 'preJudge';
+  }
+}
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
 function starPath(cx: number, cy: number, r: number): string {
   const q = r * 0.22;
@@ -161,7 +181,7 @@ function PlanetOrbit(): JSX.Element {
         <circle
           cx="19"
           cy="19"
-          r="16"
+          r="14"
           stroke="var(--accent)"
           strokeWidth="0.8"
           strokeDasharray="1.5 2.5"
@@ -173,21 +193,21 @@ function PlanetOrbit(): JSX.Element {
           <path
             className="brand-sparkle"
             style={{ animationDelay: '0s' }}
-            d={starPath(19, 3, 2.8)}
+            d={starPath(19, 5, 2.2)}
             fill="var(--brand-star, #cea54b)"
           />
           {/* 次星芒 (4点 120° 间距) */}
           <path
             className="brand-sparkle"
             style={{ animationDelay: '-0.8s' }}
-            d={starPath(32.86, 27, 2.2)}
+            d={starPath(31.12, 26, 1.8)}
             fill="var(--brand-star, #cea54b)"
           />
           {/* 伴星芒 (8点 240° 间距) */}
           <path
             className="brand-sparkle"
             style={{ animationDelay: '-0.4s' }}
-            d={starPath(5.14, 27, 1.8)}
+            d={starPath(6.88, 26, 1.4)}
             fill="var(--brand-star, #cea54b)"
           />
         </g>
@@ -312,20 +332,35 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   }, [race?.adoptStrategy]);
 
 
-  // 产物 chips：存在性位图驱动（planA/B/C、rebuttalA/B/C）+ 最终方案。
+  // 产物 chips：存在性位图驱动（planA/B/C、rebuttalA/B/C）+ 最终方案，并携带产出它的引擎与模型。
   const artifactChips = useMemo(() => {
     const art: Record<string, boolean | undefined> = race?.artifacts ?? {};
-    const chips: { kind: RemoteRaceArtifactKind; title: string }[] = [];
+    const chips: {
+      kind: RemoteRaceArtifactKind;
+      title: string;
+      engine?: string;
+      modelId?: string;
+    }[] = [];
     for (const letter of ['A', 'B', 'C'] as const) {
       const kind = `plan${letter}` as RemoteRaceArtifactKind;
-      if (art[kind]) chips.push({ kind, title: t('raceArtifactPlan', { letter }) });
+      const role = `racer${letter}` as const;
+      const cfg = race?.roles[role];
+      if (art[kind]) chips.push({ kind, title: t('raceArtifactPlan', { letter }), engine: cfg?.engine, modelId: cfg?.modelId });
     }
     for (const letter of ['A', 'B', 'C'] as const) {
       const kind = `rebuttal${letter}` as RemoteRaceArtifactKind;
-      if (art[kind]) chips.push({ kind, title: t('raceArtifactRebuttal', { letter }) });
+      const role = `racer${letter}` as const;
+      const cfg = race?.roles[role];
+      if (art[kind]) chips.push({ kind, title: t('raceArtifactRebuttal', { letter }), engine: cfg?.engine, modelId: cfg?.modelId });
     }
-    if (race?.hasFinalPlan) chips.push({ kind: 'finalPlan', title: t('raceFinalPlanTitle') });
-    if (race?.audit?.hasBody) chips.push({ kind: 'audit', title: t('raceAuditReport') });
+    if (race?.hasFinalPlan) {
+      const cfg = race.roles.judge;
+      chips.push({ kind: 'finalPlan', title: t('raceFinalPlanTitle'), engine: cfg?.engine, modelId: cfg?.modelId });
+    }
+    if (race?.audit?.hasBody) {
+      const cfg = race.roles.auditor;
+      chips.push({ kind: 'audit', title: t('raceAuditReport'), engine: cfg?.engine, modelId: cfg?.modelId });
+    }
     return chips;
   }, [race, t]);
 
@@ -616,9 +651,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       {isRunning && <PlanetOrbit />}
                     </div>
 
-                    {/* 节点文案 */}
+                    {/* 节点文案：mt-2.5 预留充足垂直呼吸空间，彻底杜绝星芒与文字重叠 */}
                     <span
-                      className={`mt-1.5 truncate text-[10.5px] leading-tight ${
+                      className={`mt-2.5 truncate text-[10.5px] leading-tight ${
                         isCurrent
                           ? 'font-bold text-accent'
                           : isReached
@@ -742,14 +777,20 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     key={c.kind}
                     type="button"
                     onClick={() => openArtifact(c.kind, c.title)}
-                    className="rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95"
+                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95"
                     style={{
                       border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
                       background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
                       color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
                     }}
                   >
-                    {c.title}
+                    {c.engine && <EngineIcon engine={c.engine} size={12} className="shrink-0 text-ink-faint" />}
+                    <span>{c.title}</span>
+                    {c.modelId && (
+                      <span className="max-w-[80px] truncate font-mono text-[9.5px] opacity-60">
+                        {c.modelId}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -993,7 +1034,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       </Sheet>
 
       {/* 产物正文查看器（方案/反驳/最终方案） */}
-      <RaceArtifactSheet raceId={raceId} kind={artifactKind} title={artifactTitle} onClose={() => setArtifactKind(null)} />
+      <RaceArtifactSheet
+        raceId={raceId}
+        kind={artifactKind}
+        title={artifactTitle}
+        roleConfig={artifactKind && race ? race.roles[artifactRoleOf(artifactKind)] : undefined}
+        onClose={() => setArtifactKind(null)}
+      />
 
       {/* 调整选手/裁判抽屉（改引擎/模型/思考深度，保存即生效） */}
       <RaceTuneSheet race={race} open={tuneOpen} onClose={() => setTuneOpen(false)} />
