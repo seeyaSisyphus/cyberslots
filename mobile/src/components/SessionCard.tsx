@@ -642,7 +642,7 @@ export function SessionCard({
                     {session.pinned && <Pin size={11} className="shrink-0 self-center text-ink-faint" />}
                     {locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
                     {/* 隔离 worktree 徽标（列表卡只读图标）：有待合流时不止换色 —— 冲突
-                        琥珀 / 待合流提交或未提交改动金色，均加圆形底衬 + 内描边让 11px
+                        琥珀 / 待合流提交或未提交改动金色，均加圆形无界底衬（无边框）让 11px
                         小图标一眼可辨；干净态无底衬保持中性灰。状态进 aria-label；合流
                         入口在会话页（顶栏徽标 / 输入框上方行条）。 */}
                     {session.worktreeBranch && (

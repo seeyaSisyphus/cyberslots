@@ -1407,7 +1407,7 @@ function SessionRow({
       )}
       {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
           不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
-          金色，均在 17px 槽位加圆形底衬 + 内描边（.wt-branch-badge），让 13px 小图标
+          金色，均在 17px 槽位加圆形无界底衬（.wt-branch-badge，无边框），让 13px 小图标
           在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
           （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
           点击直达合流面板。 */}
