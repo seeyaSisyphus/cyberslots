@@ -67,7 +67,7 @@ export default function RaceAuditCard({
 
       {stage === 'auditing' && !audit ? (
         <div className="mt-2 flex items-center gap-1.5 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-          <BrandSpinner size={13} /> {t('raceAuditRunning')}
+          <BrandSpinner size={13} color="var(--accent)" /> {t('raceAuditRunning')}
         </div>
       ) : audit ? (
         <>

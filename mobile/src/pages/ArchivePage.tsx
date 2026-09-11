@@ -1221,7 +1221,7 @@ export default function ArchivePage(): JSX.Element {
 
         {!archivedLoaded ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={32} />
+            <BrandSpinner size={32} color="var(--brand-star)" />
             <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
           </div>
         ) : preview && cleanupMatches.length === 0 ? (
@@ -1316,7 +1316,7 @@ export default function ArchivePage(): JSX.Element {
             ))}
             {flatLimit < sortedArchived.length && (
               <div className="flex items-center justify-center py-2 text-[11px] text-ink-faint">
-                <BrandSpinner size={13} />
+                <BrandSpinner size={13} color="var(--accent)" />
                 <span className="ml-1.5">已加载 {displayedFlat.length} / {sortedArchived.length}，滑动加载更多…</span>
               </div>
             )}

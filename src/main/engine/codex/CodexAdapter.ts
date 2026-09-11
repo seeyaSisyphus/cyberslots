@@ -27,7 +27,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { L } from '../../i18n';
-import { killEngineTree } from '../killTree';
+import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
 import { tomlScalar } from '../../extension/mcpProjection';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
@@ -480,7 +480,14 @@ export class CodexAdapter implements EngineAdapter {
     this.questionSteps.clear();
     this.rpc?.close('disposed');
     // 树杀：孙进程继承了 SingletonLock 句柄，残留会堵死下次启动。
-    if (this.child) killEngineTree(this.child);
+    // 必须等旧进程死透再返回：taskkill 是异步派单，热重启（合流回源/工作区
+    // 变更/迁移）紧跟着就重 spawn，旧进程仍持有的 codex sqlite 状态库锁会让
+    // 新进程启动即败（failed to initialize sqlite state runtime, code=1）。
+    const child = this.child;
+    if (child) {
+      killEngineTree(child);
+      await awaitEngineTreeExit(child);
+    }
     this.child = undefined;
     this.rpc = undefined;
   }

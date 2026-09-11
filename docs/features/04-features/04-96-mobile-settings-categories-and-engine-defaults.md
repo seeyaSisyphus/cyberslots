@@ -63,6 +63,32 @@
    - 当选中的模型支持思考深度时，动态展开「默认思考深度」下拉选择器（支持 `low` / `medium` / `high` / `max` 等）；
    - 用户修改即刻触发 `commit({ engineDefaults: { [engine]: { modelId, effort } } })` 保存并广播。
 
+
+### ⑤ 设备与主机信息「构建时间」手机本地时区自适应格式化（消除 UTC 偏差与原始 ISO 字符串）
+
+1. **背景与设计遗漏**：
+   - 移动端 PWA / Web 打包时在 `mobile/vite.config.ts` 中通过 `new Date().toISOString()` 注入构建时间戳 `__BUILD_AT__`，供客户端运行时版本比对与增量软重载（`useAutoUpdate`）；
+   - 此前设置页「设备 (`info`)」分类卡片中的第一行「构建时间」直接透传并渲染了原始常量 `__BUILD_AT__`（例如 `2026-09-04T13:15:20.994Z`）；
+   - 导致用户在移动端查看时，不仅带有生硬的 `T` 与 `.994Z` 毫秒零时区后缀，且时间始终停留在 UTC 零时区（如中国东八区实际时间为 21:15 时显示为 13:15），与手机状态栏系统时钟产生 8 小时视觉偏差，属功能设计遗漏与格式收口。
+2. **本地时区格式化落地**（`mobile/src/pages/SettingsPage.tsx`）：
+   - 新增 `formatBuildTime(raw: string): string` 纯函数，通过原生 `new Date(raw)` 解析 ISO 字符串，利用 `getFullYear()`、`getMonth() + 1`、`getDate()`、`getHours()`、`getMinutes()`、`getSeconds()` 等标准方法从手机宿主运行环境中提取当前本地时区的年月日时分秒；
+   - 采用标准 `YYYY-MM-DD HH:mm:ss` 格式化输出（如东八区转换为 `2026-09-04 21:15:20`），配合 `font-mono text-[11px]` 等宽排版紧凑工整，既消除了生硬的技术符号，又完美自适应用户手机系统当前所在时区；
+   - 渲染行 `span` 补充 `title={v}` 属性，兼顾长按及视口紧凑时的原生信息完整性。
+
+### ⑥ 移动端设置页表单与列表一体化分组卡片重构（消除嵌套框与白底漏灰缝 · Inset Grouped Card 规范）
+
+1. **背景与设计痛点**：
+   - 用户在手机端（`mobile/` PWA / 浏览器）使用设置页时截取实机画面反馈排版体验痛点：「设置里这些表单项和表单背景，感觉有点杂乱，不够协调。就是表单项是白色，然后边缘透出灰色的背景。重新设计一下。」；
+   - 根因分析：在「设备与主机信息」、「连接服务器」与「引擎优先级」等列表中，外层容器使用了带内边距与间距的浅灰底托盘（`rounded-2xl bg-bg-panel/75 p-1 space-y-0.5` / `space-y-1`），而内部各个数据项却单独包裹了白色背景与独立小圆角（`rounded-xl bg-bg px-3.5 py-2.5`）。导致白色条目在灰色底座上四周露出 4px 外围灰边与间隙灰缝，形成生硬且零碎的双层嵌套框（Box-in-Box），极易产生视觉杂乱感；且常规/权限/通知等各分类中的 `SettingRow` 彼此孤立分散，不同 Tab 间容器模式分裂。属功能设计遗漏与移动端视觉体验收口。
+2. **一体化内嵌分组卡片落地（`mobile/src/pages/SettingsPage.tsx`）**：
+   - **封装 `SettingGroup` 统一卡片容器**：`rounded-2xl bg-bg-panel/75 overflow-hidden divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)]`，**彻底移除外层 `p-1` 内边距与条目间距 `space-y-*`**；
+   - **移除条目独立白底与圆角**：行内条目直接融入卡片背景（透明底），行与行之间依靠半透明内嵌微细线自然划分，在浅色与深色模式下均细腻舒展，消除任何边缘漏灰缝隙；
+   - **各设置分类全量收拢**：
+     - 「设备与主机信息」：7 行参数在统一卡片中整齐对齐，左侧柔和标签，右侧等宽紧凑数值；
+     - 「连接服务器」：全宽整行高亮响应（`hover:bg-bg-hover/40 active:bg-bg-hover/70`），状态绿点与当前胶囊徽标呼应；
+     - 「引擎优先级」：引擎图标与名称占满左侧，上下移动箭头紧凑内嵌右侧操作槽；
+     - 「通用 / 权限 / 上下文 / 通知 / 工具 / 引擎配置」：各配置行全部并入统一 `SettingGroup` 分组卡片，形成规整、纯净、无嵌套的现代移动端卡片布局体系；
+   - **规范沉淀**：在 `AGENTS.md` 沉淀第 53 条「移动端表单与设置列表一体化分组卡片（Inset Grouped Card）规范（强制）」。
 ---
 
 ## 验证
@@ -88,7 +114,7 @@
 - `src/main/remote/settingsProjection.ts`（`buildPublicSettings` 投影 `engineDefaults`）
 - `src/main/remote/remoteService.ts`（`RemoteServiceDeps` 扩展注入与透传）
 - `src/main/index.ts`（注入 `opencodeServerHost` 与 `dshCatalogService`）
-- `mobile/src/pages/SettingsPage.tsx`（新增 7 大分类导航栏、新增“引擎默认”卡片与模型/思考深度选择、深层 patch 合并）
+- `mobile/src/pages/SettingsPage.tsx`（新增 7 大分类导航栏、新增“引擎默认”卡片与模型/思考深度选择、深层 patch 合并；设备信息构建时间按手机本地时区 `YYYY-MM-DD HH:mm:ss` 自适应格式化）
 - `docs/features/04-features/04-96-mobile-settings-categories-and-engine-defaults.md`（本模块功能文档）
 - `docs/features/04-features/README.md`（模块总表追加 §4.96）
 - `docs/features/04-features/04-53-mobile-pwa-remote-control.md`（移动端主模块追加对应章节引用）

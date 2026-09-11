@@ -60,4 +60,12 @@
 
 - **★ 角色会话 prompt 回显去预览截断（2026-08-23，功能设计收口）**：`RaceManager.prompt()` 此前对编排器直发的 prompt 做 **2000 字符预览截断 + 附「…（预览截断 · 完整指令已完整发送给引擎）」标注**（引擎侧收到的指令本就未截，截断只发生在用户气泡回显上）——赛马角色会话已是用户上下文中的「角色会话」（侧栏隐藏、宿主回流），气泡既非陌生人发的内容、又会被渲染层既有的「超长提问折叠（MessageItem.tsx 限高 + 展开/收起）」同款二次截断，「预览截断」与「折叠」语义重复且后者是全应用统一的长消息交互。属「赛马角色会话回显只按字面截断 + 标注『完整指令已发送』规划、未按『全应用超长提问折叠同款收纳』规划」的功能设计收口。落地：`src/main/race/RaceManager.ts` `prompt()` 删除 2000 字符截断与中英标注，`echo = text` 全文回显；引擎照常拿全文。
 
+- **★ 移动端赛马全链路 UI 视觉重构与首发宿主自动命名（2026-09-11，功能设计遗漏与体验收口，详见 §4.144）**：针对手机端赛马状态指示生硬（脱节的 7px 黄色呼吸小圆点）、顶栏信息堆叠与进度指示器粗糙、赛后统计长用时折行、首页任务卡文字噪声多，以及手机端首发赛马宿主会话一直停留「新会话」未自动命名的问题，进行系统级重构收口：
+  - **① 🪐 天体引力公转星轨 Loading 动效体系** —— 赛马进行态环节节点（`PlanetOrbit`）、选手引擎图标（`RacerEngineBadge`）与状态胶囊（`RaceHorseOrbitIcon`）全面接入金色引力星轨 + 顺时针公转行星与脉冲星芒（`engine-orbit-ring` + `brand-sparkle`），彻底废弃孤立小黄点；打断与完成态平滑停转为静态底衬；
+  - **② 赛马详情页顶栏与 6 节点赛程进度面板** —— 顶栏纯图标返回与中止按钮、单行大标题截断、所属对话解耦移出；进度面板废弃旧版 "1/6" 纯文本，由 6 节点连续轨道直接呈现赛程；选手区进行中引擎图标挂载行星 Loading，已完成展示「已冲线 🏁」；
+  - **③ 统计卡与决策卡排版收口** —— `RaceStatsCard` 用时值与表头统一声明 `whitespace-nowrap`，长用时绝不折行；`RaceDecisionCard` 初审等待卡 Loading 严格绑定主体色 `var(--accent)`；
+  - **④ 首页赛马任务条降噪** —— 移除「赛马进行中」和「进入赛场」等文字噪声，优先展示任务标题并在右侧展示环节名与用时；
+  - **⑤ 手机端首发赛马宿主会话自动命名** —— `src/main/remote/rpcHandler.ts` 处理 `race.create` 成功后复用 `autoTitleRemote`，默认标题时截取任务前 24 字或异步生成 AI 标题，与桌面端对齐；
+  - **⑥ 验证** —— 自动化单测 `RacePage.test.tsx`、`HomePage.raceStrip.test.tsx`、`RaceStatusPill.render.test.tsx`、`RaceStatsCard.test.tsx`、`RaceDecisionCard.test.tsx`（5 套件 12 项测试全部 PASS），详细架构与用例见 [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md)。
+
 > [← 返回总览](../index.md)

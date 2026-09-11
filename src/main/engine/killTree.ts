@@ -23,3 +23,24 @@ export function killEngineTree(child: ChildProcess): void {
   }, KILL_GRACE_MS);
   killer.unref();
 }
+
+/**
+ * 等被树杀的子进程真正退出。killEngineTree 只是异步派单（Windows taskkill /
+ * POSIX signal），返回时进程通常还没死；热重启链路（dispose → 立即重 spawn）
+ * 必须串行等死透，否则旧进程仍持有的状态文件锁（codex sqlite state、
+ * SingletonLock 句柄）会让新进程启动即败。超时兜底放行，永不悬挂。
+ * 注意不能用 child.killed 判死——它只表示信号已发出，不代表进程已退出。
+ */
+export function awaitEngineTreeExit(child: ChildProcess, timeoutMs = KILL_GRACE_MS): Promise<void> {
+  if (child.exitCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      child.removeListener('exit', done);
+      resolve();
+    };
+    const timer = setTimeout(done, timeoutMs);
+    timer.unref?.();
+    child.once('exit', done);
+  });
+}

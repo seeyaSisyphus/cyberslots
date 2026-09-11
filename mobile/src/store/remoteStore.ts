@@ -216,6 +216,14 @@ interface RemoteStore extends PersistedState {
   acceptPreJudge: (raceId: string) => Promise<boolean>;
   /** 忽略 AI 初审推荐（race.dismissPreJudge）。 */
   dismissPreJudge: (raceId: string) => Promise<boolean>;
+  /** 改选手/裁判的引擎/模型/思考档（race.updateRole；引擎/模型变更由编排器弃用旧会话并按需自动重跑）。 */
+  updateRaceRole: (raceId: string, role: RemoteRaceRole, cfg: RemoteRaceRoleConfig) => Promise<boolean>;
+  /** 对方案不满意，清空方案与反驳重跑规划（race.restartPlanning）。 */
+  restartRacePlanning: (raceId: string) => Promise<boolean>;
+  /** 按既定策略让裁判重新出方案（race.rerunJudge；新版本 v+1 覆盖）。 */
+  rerunRaceJudge: (raceId: string) => Promise<boolean>;
+  /** 撤回采纳决策，回到选策略关口（race.revokeAdopt；仅裁判未出方案时）。 */
+  revokeRaceAdopt: (raceId: string) => Promise<boolean>;
   refreshSessions: () => Promise<void>;
   /** 拉取已归档会话（归档页；旧桌面无此方法时静默空数组并标记已加载）。 */
   refreshArchivedSessions: () => Promise<void>;
@@ -700,6 +708,46 @@ export const useRemoteStore = create<RemoteStore>()(
       dismissPreJudge: async (raceId) => {
         try {
           const race = await client.call<RemoteRaceGroup>('race.dismissPreJudge', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      updateRaceRole: async (raceId, role, cfg) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.updateRole', { raceId, role, cfg }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      restartRacePlanning: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.restartPlanning', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      rerunRaceJudge: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.rerunJudge', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      revokeRaceAdopt: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.revokeAdopt', { raceId }, 15_000);
           set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
           return true;
         } catch {

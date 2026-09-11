@@ -97,7 +97,7 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
         {empty &&
           (starting ? (
             <div className="flex items-center gap-2 px-3 py-2.5 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-              <BrandSpinner size={12} />
+              <BrandSpinner size={12} color="var(--accent)" />
               <span>{t('slashEngineStarting')}</span>
             </div>
           ) : (
@@ -107,7 +107,7 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
           ))}
         {loading && matches.length === 0 && !empty && (
           <div className="flex items-center gap-2 px-3 py-2.5 text-[13px]" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
             <span>{t('loading')}</span>
           </div>
         )}

@@ -92,7 +92,7 @@ export function PushSettings(): JSX.Element {
         <span className="text-[13px] font-medium">{t('pushSectionTitle')}</span>
         <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
           {busy === 'checking' ? (
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           ) : subscribed ? (
             t('pushStatusEnabled')
           ) : permission === 'denied' ? (

@@ -235,7 +235,7 @@ export function SearchSheet({
 
           {searching && (
             <div className="flex shrink-0 items-center self-center px-0.5">
-              <BrandSpinner size={15} />
+              <BrandSpinner size={15} color="var(--accent)" />
             </div>
           )}
 
