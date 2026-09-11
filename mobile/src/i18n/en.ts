@@ -680,6 +680,8 @@ export const en: MobileTranslations = {
     raceLaneLoadFailed: 'Failed to load execution process',
     raceLaneViewAction: 'View execution process →',
     raceLaneRunningAction: 'Streaming output →',
+    raceWaitingOutput: 'Waiting for output...',
+    raceNoOutput: '(no output)',
     raceWinnerBadge: 'Adopted',
     raceSectionRacers: 'Racers Arena',
     raceSectionExecution: 'Judge & Build',

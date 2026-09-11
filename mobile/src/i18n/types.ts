@@ -688,6 +688,8 @@ export interface MobileTranslations {
     raceLaneLoadFailed: string;
     raceLaneViewAction: string;
     raceLaneRunningAction: string;
+    raceWaitingOutput: string;
+    raceNoOutput: string;
     raceWinnerBadge: string;
     raceSectionRacers: string;
     raceSectionExecution: string;

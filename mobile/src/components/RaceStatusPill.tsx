@@ -6,7 +6,7 @@
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 
 import { useT } from '../i18n';
@@ -91,6 +91,20 @@ export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRace
   return [];
 }
 
+/** 成员状态圆点：running 呼吸脉冲 / finished 品牌金 / stopped 琥珀 / waiting 线色。
+ *  lane 卡与执行过程抽屉头部共用同一视觉口径。 */
+export function mobileMemberDotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting'): CSSProperties {
+  return {
+    width: 7,
+    height: 7,
+    borderRadius: 99,
+    flexShrink: 0,
+    background:
+      status === 'running' || status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--line)',
+    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
+  };
+}
+
 export function mobileMemberStatus(
   view: RemoteRaceRoleView | undefined,
   hasSession: boolean,
@@ -132,7 +146,8 @@ const STAGE_KEY: Record<RemoteRaceStage, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
-const ROLE_KEY: Record<RemoteRaceRole, MobileMsgKey> = {
+/** 角色名 i18n key（RacePage / RaceLaneSheet 共用出口）。 */
+export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
   racerB: 'raceRoleRacerB',
   racerC: 'raceRoleRacerC',
@@ -238,7 +253,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
           <span className="text-[12px] shrink-0">🏇</span>
           <span style={dotStyle(tone === 'error' ? 'error' : tone === 'attention' ? 'stopped' : 'running')} />
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {currentRole ? t('raceRoleSessionBanner', { role: t(ROLE_KEY[currentRole]) }) : title}
+            {currentRole ? t('raceRoleSessionBanner', { role: t(MOBILE_ROLE_KEYS[currentRole]) }) : title}
           </span>
           <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
             {race.prompt}
@@ -305,11 +320,11 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
                       color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
                     }}
                   >
-                    {t(ROLE_KEY[role]).slice(-1)}
+                    {t(MOBILE_ROLE_KEYS[role]).slice(-1)}
                   </span>
                   {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                   <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
-                    {t(ROLE_KEY[role])}
+                    {t(MOBILE_ROLE_KEYS[role])}
                   </span>
                   <span
                     className="shrink-0 text-[10px]"

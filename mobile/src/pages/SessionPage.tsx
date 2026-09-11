@@ -11,7 +11,6 @@ import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, Cli
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
-import { MessageBubble } from '../components/MessageBubble';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConnIndicator } from '../components/ConnIndicator';
@@ -20,12 +19,14 @@ import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
 import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
-import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
+import { Ic, useTurnTexts } from '../components/TurnParts';
+import { BackToBottom } from '../components/BackToBottom';
+import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from '../components/turnFold';
+import { hasVisibleActivity, mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
@@ -3400,7 +3401,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 已结束回合的过程块折叠成「Worked for Xm Xs」行 → 结论/trailing text 常驻。
   // deps 用稳定引用（baseMessages 无流时 === messages，echo 不变）：无关重渲染不再整段重扫。
   const items = useMemo(
-    () => foldFinishedTurns(buildStream(shown), shown),
+    () => buildRenderItems(shown),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shown],
   );
@@ -3478,43 +3479,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     );
   }
 
-  const renderItemNode = (it: RenderItem): JSX.Element => {
-    if (it.type === 'worked') {
-      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItem} />;
-    }
-    return renderItem(it);
-  };
-  const renderItem = (it: StreamItem): JSX.Element => {
-    if (it.type === 'tools') return <ActivityGroup group={it} />;
-    const m = it.msg;
-    // 独立过程消息（不入组的 edit/write 等工具、游离思考）走同款紧凑渲染
-    if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
-    if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;
-    if (m.kind === 'turn_end') {
-      return (
-        <TurnStats
-          msg={m}
-          turnTexts={turnTexts.get(m.turnId) ?? []}
-          sessionEngine={session?.engine}
-          sessionModelId={session?.modelId}
-          onToast={showToast}
-        />
-      );
-    }
-    if (m.kind === 'permission') return <PermissionWaitRow title={m.title} onOpen={() => openApprovalFor(m.requestId)} />;
-    if (m.kind === 'ask_user') return <QuestionRecordCard msg={m} onOpen={() => openApprovalFor(m.requestId)} />;
-    return (
-      <MessageBubble
-        msg={m}
-        previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
-        onCopyUserPrompt={handleCopyQuestion}
-        onRequestUndo={handleRequestUndo}
-        canUndo={!effectiveArchivedView && !busy && !undoing}
-        onBusyUndoClick={() => showToast(t('undoBusyToast'))}
-        onImplementPlan={effectiveArchivedView ? undefined : handleImplementPlan}
-        busy={busy}
-      />
-    );
+  // 流项渲染口径统一收在 StreamItems（与赛马执行过程抽屉共用同一出口）：
+  // 思考卡 / 活动窗 / 工具卡 / 审批提问行 / Markdown 气泡 / 回合统计行。
+  const streamCtx: StreamRenderContext = {
+    sessionEngine: session?.engine,
+    sessionModelId: session?.modelId,
+    turnTexts,
+    onToast: showToast,
+    onOpenApproval: openApprovalFor,
+    onCopyUserPrompt: handleCopyQuestion,
+    onRequestUndo: handleRequestUndo,
+    canUndo: !effectiveArchivedView && !busy && !undoing,
+    onBusyUndoClick: () => showToast(t('undoBusyToast')),
+    onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
+    busy,
+    userPreviews: (id) => previews[id] ?? userImages[id],
   };
 
   return (
@@ -3735,7 +3714,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       data-message-ids={renderItemMessageIds(it).join(' ')}
                       className={fresh ? 'history-row-in' : undefined}
                     >
-                      {renderItemNode(it)}
+                      <RenderItemNode it={it} ctx={streamCtx} />
                     </div>
                   );
                 })}
@@ -5210,25 +5189,5 @@ function ExpandedInputSheet({
         </div>
       </div>
     </Sheet>
-  );
-}
-
-/** 「回到底部」悬浮钮：进离场状态机播 pop-in/out 后才卸载。外层 span 负责
- *  定位（-translate-x-1/2），内层按钮承担动画 —— pop 动画的 transform 会整体
- *  覆盖元素自身 transform，同元素叠用会横向跳位。 */
-function BackToBottom({ show, onClick }: { show: boolean; onClick: () => void }): JSX.Element | null {
-  const { mounted, leaving } = useEnterLeave(show, 150);
-  if (!mounted) return null;
-  return (
-    <span className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2">
-      <button
-        onClick={onClick}
-        aria-label="回到底部"
-        className={`flex h-9 w-9 items-center justify-center rounded-full text-[15px] shadow-md ${leaving ? 'pop-out' : 'pop-in'}`}
-        style={{ border: '1px solid var(--line)', background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
-      >
-        ↓
-      </button>
-    </span>
   );
 }
