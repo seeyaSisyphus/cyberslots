@@ -417,6 +417,21 @@ export class SessionManager {
       check: (cwd) => this.kimiTrustCheck(cwd),
       confirm: (cwd) => this.kimiTrustConfirm(cwd),
     });
+    this.sweepWorktreeWorkspaceEntities();
+  }
+
+  /** 启动清扫：旧版本曾把隔离会话的 worktree 检出路径（userData/worktrees/...）
+   *  持久化为工作区实体且只增不减。此类实体指向随合流销毁的临时检出，对用户
+   *  无意义，按路径特征整体移除；绑定会话保留自己的 workspaceRoots 快照继续
+   *  工作（同 workspaceRemove 语义）。 */
+  private sweepWorktreeWorkspaceEntities(): void {
+    const settings = this.settings.get();
+    if (settings.workspaces.length === 0) return;
+    const wtRoot = workspacePathKey(join(app.getPath('userData'), 'worktrees')) + '/';
+    const kept = settings.workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
+    if (kept.length === settings.workspaces.length) return;
+    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: settings.workspaces.length - kept.length });
+    this.settings.set({ workspaces: kept });
   }
 
   // ---------------------------------------------------------- workspaceTrust（kimi 桥）
@@ -3270,11 +3285,16 @@ export class SessionManager {
 
     // 解析目标工作区：>1 目录才可能是工作区；1 个目录恢复普通项目。
     // 仅切换 active（members 未传）时保持当前工作区绑定，不重查指纹。
+    // 工作区实体永远按用户侧源目录建账：隔离会话的 members 已改写为
+    // worktree 检出路径，指纹查找/新建实体前统一反映射回源目录（非隔离
+    // 会话与直通目录恒等），严禁把临时检出路径持久化进工作区实体。
+    const wt = s.meta.worktree;
+    const entityMembers = wt ? members.map((m) => mapWorktreeToRoot(wt, m)) : members;
     let workspaceId: string | undefined;
     let nextSettings = settings;
     let workspaceName: string | undefined;
-    if (members.length > 1 && setChanged) {
-      const matches = findWorkspacesByFingerprint(settings.workspaces, members);
+    if (entityMembers.length > 1 && setChanged) {
+      const matches = findWorkspacesByFingerprint(settings.workspaces, entityMembers);
       if (matches.length > 1 && !req.workspaceId) {
         return { meta: { ...s.meta }, settings, ambiguous: matches };
       }
@@ -3290,8 +3310,8 @@ export class SessionManager {
       } else {
         const created: WorkspaceInfo = {
           id: randomUUID(),
-          name: workspaceDisplayName(members),
-          folders: members,
+          name: workspaceDisplayName(entityMembers),
+          folders: entityMembers,
           createdAt: Date.now(),
         };
         nextSettings = this.settings.set({ workspaces: [...settings.workspaces, created] });
@@ -3300,7 +3320,7 @@ export class SessionManager {
         log.info('workspace', 'workspace created from session', {
           sessionId: s.meta.id,
           workspaceId: created.id,
-          folders: members,
+          folders: entityMembers,
         });
       }
     } else if (members.length > 1) {
