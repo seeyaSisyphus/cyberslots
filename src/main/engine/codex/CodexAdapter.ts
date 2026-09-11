@@ -258,13 +258,14 @@ export class CodexAdapter implements EngineAdapter {
    *  spawn_agent 异步子代理 —— 回合内 spawn 立即返回，父回合结束后子代理
    *  仍跑；子代理达 final status 时引擎向父线程投递完成通知消息，父线程
    *  空闲则自起接续回合消费（0.146.0 包源 wait_agent/followup_task 工具
-   *  描述实证）。terminated（SubAgentActivity completed / 子线程
-   *  turn/completed）与父线程接续回合的先后次序协议面不可考（完成通知可能
-   *  就在接续回合内投递；子线程 turn/completed 每回合一次、非 final
-   *  status），拿不准故不开 pendingCont：只记 bgAlive，新回合起跑收账清零
-   *  （见 settleBackgroundLedgerOnTurnStart）。unified exec 的 background
-   *  terminals 不入账：协议面无退出推送，结果靠模型回合内 write_stdin
-   *  轮询，无「完成自起接续回合」形态。 */
+   *  描述实证）。拿不准故不开 pendingCont：只记 bgAlive —— started 嗅探计数
+   *  （countBackgroundAgent）、观测到终态即减记（releaseBackgroundAgent：
+   *  SubAgentActivity completed/interrupted 与子线程 turn/completed），
+   *  新回合起跑清零是兜底（settleBackgroundLedgerOnTurnStart）。
+   *  只增不减曾在「父回合内 wait_agent 消费完子代理结果」时假阳性 —— 接续
+   *  回合不会到来，完成语义与赛马角色回合被永久挂起（2026-09-11 初审死锁）。
+   *  unified exec 的 background terminals 不入账：协议面无退出推送，结果
+   *  靠模型回合内 write_stdin 轮询，无「完成自起接续回合」形态。 */
   private bgAlive = 0;
   /** 已计数的子代理线程 id —— spawn item 的 receiverThreadIds 与
    *  SubAgentActivity(started) 两条到达路径都嗅，按 id 去重防计两回。 */
@@ -1075,6 +1076,9 @@ export class CodexAdapter implements EngineAdapter {
           thread,
           status === 'completed' ? 'completed' : status === 'interrupted' || status === 'cancelled' ? 'canceled' : 'failed',
         );
+        // 子线程回合收笔即账本减记：父回合内 wait_agent 消费完结果的场景
+        // 不会再有接续回合，只靠起跑清零会把挂起账背到死（见 bgAlive 注释）。
+        this.releaseBackgroundAgent(thread);
         return;
       }
       default:
@@ -1279,19 +1283,31 @@ export class CodexAdapter implements EngineAdapter {
     log.info('engine.codex', 'background subagent start sniffed (degraded)', { alive: this.bgAlive, agentThreadId: agentThread });
   }
 
-  /** 收账：terminated 与接续回合的先后次序协议面不可考（见 bgAlive 注释），
-   *  无限挂起会把完成通知永久抑制（比提前报喜更糟）——引擎串行保证新回合
-   *  起跑时此前的后台结果已被接续回合消费（仍活着的也只能放弃跟踪），故在
-   *  新回合（prompt / 自发）起点把 bgAlive 清零并广播兜底快照。 */
+  /** 终结减记：观测到子代理终态（SubAgentActivity completed/interrupted、
+   *  子线程 turn/completed）即从去重集删除并减一广播。删出集合后该线程若
+   *  再次 started/被 spawn 会经 countBackgroundAgent 重新计数，语义自洽；
+   *  减记只让「消停」提前成立，接续回合自起跑照常（其收尾 turn.ended 按
+   *  当时账本快照带 backgroundPending，由消费方正常结算）。 */
+  private releaseBackgroundAgent(agentThread: string): void {
+    if (!agentThread || !this.bgCountedAgents.delete(agentThread)) return;
+    this.bgAlive = Math.max(0, this.bgAlive - 1);
+    this.emit({ type: 'background.status', change: 'terminated', alive: this.bgAlive, pending: 0 });
+    log.info('engine.codex', 'background subagent terminated (degraded)', { alive: this.bgAlive, agentThreadId: agentThread });
+  }
+
+  /** 收账兜底：引擎串行保证新回合起跑时此前的后台结果已被接续回合消费
+   *  （仍活着的也只能放弃跟踪），故在新回合（prompt / 自发）起点把 bgAlive
+   *  与去重集一起清零并广播兜底快照。 */
   private settleBackgroundLedgerOnTurnStart(): void {
     if (this.bgAlive === 0) return;
     const cleared = this.bgAlive;
     this.bgAlive = 0;
+    this.bgCountedAgents.clear();
     this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
     log.info('engine.codex', 'background subagent ledger settled at turn start (degraded)', { cleared });
   }
 
-  /** 引擎（重）启动归零 + 广播 reset — 降级账本唯一的计数自愈点。 */
+  /** 引擎（重）启动归零 + 广播 reset — 账本计数自愈点。 */
   private resetBackgroundLedger(): void {
     this.bgAlive = 0;
     this.bgCountedAgents.clear();
@@ -1418,6 +1434,11 @@ export class CodexAdapter implements EngineAdapter {
           }
         } else if (kind === 'interrupted') {
           this.closeSubagentCard(agentThread, 'canceled');
+          this.releaseBackgroundAgent(agentThread);
+        } else if (kind === 'completed') {
+          // 与 started 成对的终态通知：卡片收尾等子线程 turn/completed（带尾部
+          // 摘要），这里只管挂起账本减记（幂等，双到无害）。
+          this.releaseBackgroundAgent(agentThread);
         }
         return;
       }
