@@ -3844,7 +3844,13 @@ export class SessionManager {
       // 视觉转写）看到 in_progress/streaming 是活真相 —— 渲染层防抖落盘本就
       // 含进行中状态，此时收敛会把活动窗工具改判 canceled、剥掉思考/正文的
       // streaming，手机端「执行中展开、完成才折叠」随之失效，还会把误判回写磁盘。
-      if (this.isSessionBusy(sessionId)) return raw;
+      // 「回合进行中」之外还有另一半：回合已收尾、后台子代理仍在跨回合跑
+      // （content.background 卡，完成语义延迟走 deferredCompletion）——此时
+      // meta.status 已回 idle，但落盘 in_progress 同样是活真相；账本归零/重启后
+      // 守卫自然失效，孤儿收敛照常。
+      const rec = this.sessions.get(sessionId);
+      const bgUnsettled = !!rec && (rec.bgAlive > 0 || rec.bgPending > 0 || this.deferredCompletion.has(sessionId));
+      if (this.isSessionBusy(sessionId) || bgUnsettled) return raw;
       const reconciled = reconcilePersistedMessages(raw);
       // 收敛后回写，避免磁盘文件长期留存 in_progress 脏状态。
       if (reconciled !== raw) this.saveMessages(sessionId, reconciled);
